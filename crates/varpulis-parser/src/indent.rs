@@ -24,8 +24,8 @@ fn is_block_start(line: &str) -> bool {
 }
 
 /// The block markers the grammar reads.
-const INDENT: &str = "\u{00AB}INDENT\u{00BB}";
-const DEDENT: &str = "\u{00AB}DEDENT\u{00BB}";
+pub(crate) const INDENT: &str = "\u{00AB}INDENT\u{00BB}";
+pub(crate) const DEDENT: &str = "\u{00AB}DEDENT\u{00BB}";
 
 /// Preprocess source code to add explicit INDENT/DEDENT markers
 pub fn preprocess_indentation(source: &str) -> String {
@@ -45,6 +45,9 @@ pub(crate) fn preprocess_indentation_mapped(source: &str) -> (String, OffsetMap)
     let mut indent_stack: Vec<usize> = vec![0];
     let mut expecting_block = false;
     let mut in_block_comment = false;
+    // Where the code of the last code line ends: a block closed by a marker
+    // ends there, not at the blank or comment lines before the marker.
+    let mut code_end = 0;
 
     // Write the `\n` that ends a line. It stands for the `len` bytes at `at`
     // the line ended with: `\n`, `\r\n`, dropped trailing whitespace, or
@@ -110,7 +113,7 @@ pub(crate) fn preprocess_indentation_mapped(source: &str) -> (String, OffsetMap)
             while indent_stack.len() > 1 && *indent_stack.last().unwrap() > indent {
                 indent_stack.pop();
                 result.push_str(DEDENT);
-                map.stand_in(DEDENT.len(), code, 0);
+                map.stand_in_ending(DEDENT.len(), code, 0, code_end);
             }
         } else {
             // Same level or continuation
@@ -118,6 +121,7 @@ pub(crate) fn preprocess_indentation_mapped(source: &str) -> (String, OffsetMap)
         }
         result.push_str(trimmed);
         map.copy(code, trimmed.len());
+        code_end = code + code_len(trimmed);
         // Trailing whitespace dropped with `trim` belongs to the terminator.
         end_line(
             &mut result,
@@ -136,10 +140,53 @@ pub(crate) fn preprocess_indentation_mapped(source: &str) -> (String, OffsetMap)
     while indent_stack.len() > 1 {
         indent_stack.pop();
         result.push_str(DEDENT);
-        map.stand_in(DEDENT.len(), source.len(), 0);
+        map.stand_in_ending(DEDENT.len(), source.len(), 0, code_end);
     }
 
     (result, map)
+}
+
+/// Length of the code on a trimmed line: up to its last character that is
+/// neither whitespace nor part of a trailing `#` or `/* */` comment.
+fn code_len(line: &str) -> usize {
+    let bytes = line.as_bytes();
+    let mut end = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' => break,
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                match line[i + 2..].find("*/") {
+                    Some(n) => i += n + 4,
+                    None => break,
+                }
+                continue;
+            }
+            quote @ (b'"' | b'\'' | b'`') => {
+                // To the closing quote, or the end of the line if it has none.
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += if quote == b'"' && bytes[i] == b'\\' {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                i = (i + 1).min(bytes.len());
+                end = i;
+                continue;
+            }
+            b if b.is_ascii_whitespace() => {}
+            _ => end = i + 1,
+        }
+        i += 1;
+    }
+    // `end` falls after an ASCII byte or at the end of the line, so it is
+    // a character boundary; widen it over a multi-byte character's tail.
+    while !line.is_char_boundary(end) {
+        end += 1;
+    }
+    end
 }
 
 /// Remove INDENT/DEDENT markers (for clean output)
@@ -216,5 +263,22 @@ mod tests {
         let input = "stream A = B.where(x > 0)\n";
         let output = preprocess_indentation(input);
         assert!(!output.contains("«INDENT»"));
+    }
+
+    #[test]
+    fn code_len_stops_before_trailing_comments() {
+        for (line, code) in [
+            ("a: int", "a: int"),
+            ("a: int  # note", "a: int"),
+            ("x = \"#\" # c", "x = \"#\""),
+            ("x = '#'' ' # c", "x = '#'' '"),
+            ("x = `a#b` /* c */", "x = `a#b`"),
+            ("x /* c */ + 1", "x /* c */ + 1"),
+            ("x = \"\\\"#\"", "x = \"\\\"#\""),
+            ("é = \"€\"", "é = \"€\""),
+            ("# all comment", ""),
+        ] {
+            assert_eq!(&line[..code_len(line)], code, "{line:?}");
+        }
     }
 }

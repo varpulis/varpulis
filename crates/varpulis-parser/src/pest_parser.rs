@@ -13,7 +13,9 @@ use varpulis_core::types::Type;
 
 use crate::error::{ParseError, ParseResult};
 use crate::helpers::{parse_duration, parse_timestamp};
-use crate::indent::preprocess_indentation_mapped;
+use crate::indent::{
+    preprocess_indentation_mapped, DEDENT as DEDENT_MARKER, INDENT as INDENT_MARKER,
+};
 use crate::source_map::SourceMap;
 
 thread_local! {
@@ -179,6 +181,15 @@ pub(crate) fn string_literal_value(literal: &str) -> String {
     }
 }
 
+/// A block the indentation preprocessor opened, as the nesting pre-scan
+/// sees it.
+struct NestingBlock {
+    /// The block of an `if`, `elif` or `else` statement.
+    conditional: bool,
+    /// `if` expressions open when the block opened.
+    open_if_exprs: usize,
+}
+
 /// O(n) pre-scan that rejects inputs with bracket nesting deeper than
 /// `MAX_NESTING_DEPTH` or too many unmatched open brackets. Respects string
 /// literals and comments so that brackets inside `"..."`, `# ...`, or
@@ -191,12 +202,25 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
     // bracket, so bracket depth alone does not bound it: `if if if ... 1` is
     // ~18 pest stack frames per token and overflows the stack (an abort, not a
     // catchable panic, so neither the guard thread nor the parse timeout can
-    // intervene). Track keyword nesting in the same pass: `if` opens, `else`
-    // closes. Well-formed VPL pairs them, so sequential `if` expressions never
-    // accumulate and only genuine nesting counts.
-    let mut if_depth: usize = 0;
-    let mut max_if_depth: usize = 0;
-    let mut max_if_pos: usize = 0;
+    // intervene). Track conditional nesting in the same pass. Two forms nest:
+    //
+    // - an `if ... then ... else ...` expression is open from its `if` to its
+    //   `else`, so a chain `else if` stays flat;
+    // - an `if`/`elif`/`else` statement opens the block the indentation
+    //   preprocessor marks after its header, and closes with that block.
+    //
+    // The depth at an `if` is the conditional blocks around it plus the open
+    // `if` expressions plus itself. Blocks of `fn`, `for`, `while` and the
+    // like are tracked so their markers pair up, but do not count.
+    let mut blocks: Vec<NestingBlock> = Vec::new();
+    let mut conditional_blocks: usize = 0;
+    let mut open_if_exprs: usize = 0;
+    // End of an `if`/`elif`/`else` header line whose block has not opened
+    // yet. The preprocessor writes that block's marker before the next code
+    // token, so any other token past the header means it has no block.
+    let mut pending_header: Option<usize> = None;
+    // No code token yet on the current line (markers are not code).
+    let mut line_start = true;
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -211,6 +235,65 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
 
     while i < len {
         let b = bytes[i];
+
+        // Block markers written by the indentation preprocessor.
+        if bytes[i..].starts_with(INDENT_MARKER.as_bytes()) {
+            let conditional = pending_header.take().is_some();
+            conditional_blocks += usize::from(conditional);
+            blocks.push(NestingBlock {
+                conditional,
+                open_if_exprs,
+            });
+            i += INDENT_MARKER.len();
+            continue;
+        }
+        if bytes[i..].starts_with(DEDENT_MARKER.as_bytes()) {
+            if let Some(block) = blocks.pop() {
+                conditional_blocks -= usize::from(block.conditional);
+                // An `if` expression cannot span a block: whatever opened
+                // inside it and never closed is a parse error pest reports.
+                open_if_exprs = block.open_if_exprs;
+            }
+            i += DEDENT_MARKER.len();
+            continue;
+        }
+
+        // Skip VPL line comments (# to end of line)
+        if b == b'#' {
+            i += 1;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Skip block comments
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        if b == b'\n' {
+            line_start = true;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // A code token: a header seen earlier gets no block after all.
+        if pending_header.is_some_and(|end| i > end) {
+            pending_header = None;
+        }
+        let first_on_line = std::mem::replace(&mut line_start, false);
 
         // Skip double-quoted strings
         if b == b'"' {
@@ -256,28 +339,6 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
             continue;
         }
 
-        // Skip VPL line comments (# to end of line)
-        if b == b'#' {
-            i += 1;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-
-        // Skip block comments
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < len {
-                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-
         // Consume a whole identifier word. This both keeps `if`/`else`
         // detection on word boundaries and skips the interior of identifiers.
         if b.is_ascii_alphabetic() || b == b'_' {
@@ -285,23 +346,43 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
             while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            match &source[start..i] {
+            let word = &source[start..i];
+            if !matches!(word, "if" | "elif" | "else") {
+                continue;
+            }
+            // The test the preprocessor applies to give a line a block: the
+            // keyword starts the line and the line ends with a colon. Only
+            // the first token of a line looks ahead, so the scan stays O(n).
+            let header = first_on_line && {
+                let line_end = source[start..].find('\n').map_or(len, |n| start + n);
+                let line = source[start..line_end].trim_end();
+                let header = line.ends_with(':')
+                    && (line.starts_with("if ")
+                        || line.starts_with("elif ")
+                        || line.starts_with("else:"));
+                if header {
+                    pending_header = Some(line_end);
+                }
+                header
+            };
+            match word {
                 "if" => {
-                    if_depth += 1;
-                    if if_depth > max_if_depth {
-                        max_if_depth = if_depth;
-                        max_if_pos = start;
-                    }
-                    if max_if_depth > MAX_NESTING_DEPTH {
+                    let depth = if header {
+                        conditional_blocks + open_if_exprs + 1
+                    } else {
+                        open_if_exprs += 1;
+                        conditional_blocks + open_if_exprs
+                    };
+                    if depth > MAX_NESTING_DEPTH {
                         return Err(ParseError::InvalidToken {
-                            position: max_if_pos,
+                            position: start,
                             message: format!(
                                 "Conditional nesting exceeds maximum of {MAX_NESTING_DEPTH} levels"
                             ),
                         });
                     }
                 }
-                "else" => if_depth = if_depth.saturating_sub(1),
+                "else" if !header => open_if_exprs = open_if_exprs.saturating_sub(1),
                 _ => {}
             }
             continue;
