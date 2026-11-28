@@ -90,6 +90,27 @@ pub struct VarpulisParser;
 #[cfg(not(target_arch = "wasm32"))]
 const PARSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The most rule calls pest may make in one parse.
+///
+/// The parse timeout returns to the caller, but cannot stop the parser
+/// thread: pest has no cancellation, so a pathological parse kept a core
+/// busy long after its caller gave up. Pest's call limit is the one way to
+/// make it stop, and it counts calls, not time. Real programs make about 10
+/// calls per byte (the examples: 6 to 11), a flat expression up to 70; at 85
+/// million calls a second in a release build, a billion is the order of
+/// the timeout, which already refuses a program of more than about 12 MB.
+///
+/// The limit is process-wide in pest, set once at the first parse: it also
+/// bounds any other pest grammar in the process, and a limit the embedding
+/// program sets afterwards replaces it.
+const PARSE_CALL_BUDGET: usize = 1_000_000_000;
+
+/// Set pest's call limit to [`PARSE_CALL_BUDGET`], once per process.
+fn set_call_budget() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| pest::set_call_limit(std::num::NonZeroUsize::new(PARSE_CALL_BUDGET)));
+}
+
 /// Parse a VPL source string into a Program AST.
 ///
 /// On native targets: runs pest parsing in a dedicated thread with a 16 MB
@@ -392,8 +413,8 @@ fn timestamp_len(bytes: &[u8]) -> usize {
 
 /// The length of the number literal at the start of `bytes` (which starts
 /// with a digit), as the grammar reads it: the `.` and the exponent sign of
-/// a float are part of it, as is a duration's unit. Nothing else is: the
-/// grammar's `or` and `and` need no space before them, so `1or` is `1 or`.
+/// a float are part of it, as is a duration's unit. Nothing else is: a
+/// letter right after a number is a parse error pest reports.
 fn number_len(bytes: &[u8]) -> usize {
     let digits_from = |mut i: usize| {
         while i < bytes.len() && bytes[i].is_ascii_digit() {
@@ -626,15 +647,11 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
                 i += 1;
             }
             let word = &source[start..i];
-            // The grammar matches these keywords without a word boundary,
-            // so `orx` is `or x` and `ifc then` is `if c then`: a word that
-            // starts with one may be one.
-            if word.starts_with("if") {
+            // The grammar matches keywords as whole words (`kw_*`), so
+            // `order_id` is a name, not `or der_id`.
+            if word == "if" {
                 bound.op(IF_EXPRESSION_LEVELS, start)?;
-            } else if ["and", "or", "xor", "not", "in", "is"]
-                .iter()
-                .any(|keyword| word.starts_with(keyword))
-            {
+            } else if matches!(word, "and" | "or" | "xor" | "not" | "in" | "is") {
                 bound.op(1, start)?;
             }
             if !matches!(word, "if" | "elif" | "else") {
@@ -806,8 +823,19 @@ fn parse_inner(source: &str) -> ParseResult<Program> {
     // Reject deeply nested input before pest parsing to prevent stack overflow
     check_nesting_depth(&preprocessed).map_err(|e| locate_error(e, source, &map))?;
 
-    let pairs = VarpulisParser::parse(Rule::program, &preprocessed)
-        .map_err(|e| locate_error(convert_pest_error(e), source, &map))?;
+    set_call_budget();
+    let pairs = VarpulisParser::parse(Rule::program, &preprocessed).map_err(|e| {
+        if matches!(&e.variant, pest::error::ErrorVariant::CustomError { message } if message == "call limit reached")
+        {
+            return ParseError::InvalidToken {
+                position: 0,
+                message: format!(
+                    "Parser gave up after {PARSE_CALL_BUDGET} rule calls on pathological input"
+                ),
+            };
+        }
+        locate_error(convert_pest_error(e), source, &map)
+    })?;
 
     // Spans made while building the AST go through the map; positions in
     // errors raised while building it come from those spans.
@@ -955,7 +983,14 @@ fn format_rule_name(rule: &Rule) -> String {
         Rule::additive_op => "operator (+, -)".to_string(),
         Rule::multiplicative_op => "operator (*, /, %)".to_string(),
         Rule::postfix_suffix => "method call or member access".to_string(),
-        _ => format!("{rule:?}").to_lowercase().replace('_', " "),
+        _ => {
+            let name = format!("{rule:?}");
+            match name.strip_prefix("kw_") {
+                // A keyword's whole-word check: name the keyword itself.
+                Some(keyword) => format!("'{keyword}'"),
+                None => name.to_lowercase().replace('_', " "),
+            }
+        }
     }
 }
 
@@ -980,6 +1015,8 @@ fn is_stream_op_error(positives: &[Rule]) -> bool {
         Rule::print_op,
         Rule::log_op,
         Rule::emit_op,
+        // `emit_op`'s whole-word check: `.emit` may take `as T` before `(`.
+        Rule::kw_emit,
         Rule::to_op,
         Rule::pattern_op,
         Rule::concurrent_op,

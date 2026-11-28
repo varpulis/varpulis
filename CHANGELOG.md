@@ -33,6 +33,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `.evt` line whose `@` time does not parse is reported with its line
   number, like every other error in the file.
 
+### Fixed — a keyword is a whole word
+
+- The grammar matched its keywords with no word boundary: `ifc then 1 else 2`
+  parsed as `if c then 1 else 2`, `1or 1` as `1 or 1`, `a inner` as
+  `a in ner`, `letter = 1` as `let ter = 1`, a pattern step `-> allocation`
+  as `-> all ocation`. A name that starts with a keyword (`ifName`,
+  `order_id`, `isUp`, `trueValue`) is now always a name, and a keyword must
+  end where its word ends. Besides the misreadings, the false starts made a
+  filter like `.where(ifName == "eth0" or ifName == "eth1" or ...)` backtrack
+  exponentially: 20 alternatives took 4.4 s, 25 ran into the 10 s parse
+  timeout. 30 now parse in well under 100 ms.
+- Behaviour change: a keyword or a number glued to the word after it is a
+  parse error now, where it used to be read as two tokens (`1or 1`,
+  `ifc then`, `5min`). Next to punctuation a keyword still needs no space:
+  `(1)or(2)`, `if(c)then(1)else(2)`. No program under `examples/` or in the
+  docs relied on the old reading.
+- The depth pre-scan counts a keyword only as a whole word, so long filters
+  on fields like `ifName` or `order_id` are no longer refused as too deep.
+- A parse that runs away now stops: pest's call limit is set to a billion
+  rule calls (real programs make about ten per byte). The parse timeout
+  returned to the caller but left the parser thread running.
+
 ### Fixed — a `NOT` in the middle of a pattern matches
 
 - `A -> NOT B -> C` compiled, loaded, and never matched. Every negated step
