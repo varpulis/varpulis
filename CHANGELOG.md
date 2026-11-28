@@ -69,11 +69,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   timeout. 30 now parse in well under 100 ms.
 - Behaviour change: a keyword or a number glued to the word after it is a
   parse error now, where it used to be read as two tokens (`1or 1`,
-  `ifc then`, `5min`). Next to punctuation a keyword still needs no space:
+  `ifc then`, `5mins`, which read as `5m in s`). Next to punctuation a keyword still needs no space:
   `(1)or(2)`, `if(c)then(1)else(2)`. No program under `examples/` or in the
   docs relied on the old reading.
 - The depth pre-scan counts a keyword only as a whole word, so long filters
   on fields like `ifName` or `order_id` are no longer refused as too deep.
+  It also charges one comparison per segment rather than one per
+  alternative, since a comparison holds no other: `a == "x" or a == "y" or
+  ...` counted two levels per alternative and was refused from about 150;
+  it now fits up to about 250 alternatives, the depth of the tree it
+  builds.
 - A parse that runs away now stops: pest's call limit is set to a billion
   rule calls (real programs make about ten per byte). The parse timeout
   returned to the caller but left the parser thread running.

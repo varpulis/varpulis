@@ -63,14 +63,14 @@ fn a_name_that_starts_with_a_keyword_is_a_name() {
 #[test]
 fn a_keyword_glued_to_its_operand_is_refused() {
     // Each of these parsed before, as `if c then 1 else 2`, `1 or 1`,
-    // `a in ner`, `1 and x`, `5m in x`.
+    // `a in ner`, `1 and x`, `5m in s`.
     for expr in [
         "ifc then 1 else 2",
         "1or 1",
         "1 or1",
         "a inner",
         "1and x",
-        "5min x",
+        "5mins",
     ] {
         assert!(value(expr).is_err(), "{expr} parsed as {:?}", value(expr));
     }

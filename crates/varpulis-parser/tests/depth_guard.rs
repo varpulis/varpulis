@@ -42,6 +42,11 @@ fn constructs(n: usize) -> Vec<(&'static str, String, &'static str)> {
         ("=>", emit(&format!("{}1", "a => ".repeat(n))), "=>"),
         ("+", emit(&format!("{}x", "x + ".repeat(n))), "+"),
         ("or", emit(&format!("{}x", "x or ".repeat(n))), "or"),
+        (
+            "== or",
+            emit(&format!("{}c", "x == 1.0 or ".repeat(n))),
+            "or|==",
+        ),
         (".member", emit(&format!("x{}", ".a".repeat(n))), "."),
         ("call", emit(&format!("x{}", "()".repeat(n))), "("),
         ("index", emit(&format!("x{}", "[0]".repeat(n))), "["),
@@ -124,13 +129,21 @@ fn real_depths_are_accepted() {
         "Image.lower().contains(\"x\") or ".repeat(200)
     );
     assert!(parse(&rule).is_ok(), "{:?}", parse(&rule).err());
+    // A comparison per alternative does not stack: 250 alternatives of
+    // `a == "x" or ...` are 250 levels, not 500.
+    let alternatives = emit(&format!("{}false", "x == 1.0 or ".repeat(250)));
+    assert!(
+        parse(&alternatives).is_ok(),
+        "{:?}",
+        parse(&alternatives).err()
+    );
     // A name that starts with a keyword is a name: `ifX` costs what `x`
     // costs, not what an `if` does.
     let names = emit(&format!("{}x", "ifX + order_id + ".repeat(100)));
     assert!(parse(&names).is_ok(), "{:?}", parse(&names).err());
     // Siblings do not stack either: wide is not deep.
     let wide = emit(&format!("[{}1]", "x + x, ".repeat(100_000)));
-    assert!(parse(&wide).is_ok());
+    assert!(parse(&wide).is_ok(), "{:?}", parse(&wide).err());
     let mut many = HEAD.to_string();
     for i in 0..10_000 {
         many.push_str(&format!("const k{i} = {i} + {i} * 2\n"));

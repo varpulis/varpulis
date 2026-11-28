@@ -235,6 +235,10 @@ struct DepthFrame {
     operand: usize,
     /// The deepest segment between separators before the current one.
     max: usize,
+    /// A comparison was charged in the current segment.
+    compared: bool,
+    /// An `if` was seen in the current segment.
+    saw_if: bool,
 }
 
 impl DepthFrame {
@@ -320,6 +324,32 @@ impl DepthBound {
         })
     }
 
+    /// A comparison operator (`==`, `<`, `in`, ...).
+    ///
+    /// A comparison takes no comparison for an operand: the grammar's
+    /// `comparison_expr` holds at most one, over operands that hold none
+    /// unless a bracket, a block or an `if` expression is in between. So in
+    /// one segment, `a == 1 or b == 2 or ...` crosses at most one
+    /// comparison on any path from the root, and only the first is charged.
+    /// A bracket or block is a frame of its own; after an `if`, whose
+    /// branches run to the end of the segment and may each hold one, every
+    /// comparison is charged.
+    fn comparison(&mut self, position: usize) -> ParseResult<()> {
+        let frame = self
+            .frames
+            .last()
+            .expect("the source's frame is never popped");
+        let levels = usize::from(!frame.compared || frame.saw_if);
+        self.update(position, |f| f.compared = true)?;
+        self.op(levels, position)
+    }
+
+    /// An `if` expression or statement header.
+    fn if_keyword(&mut self, position: usize) -> ParseResult<()> {
+        self.update(position, |f| f.saw_if = true)?;
+        self.op(IF_EXPRESSION_LEVELS, position)
+    }
+
     /// A postfix access of the current operand.
     fn postfix(&mut self, position: usize) -> ParseResult<()> {
         self.update(position, |f| f.postfix += 1)
@@ -333,6 +363,8 @@ impl DepthBound {
             f.postfix = 0;
             f.child = 0;
             f.operand = 0;
+            f.compared = false;
+            f.saw_if = false;
         })
     }
 
@@ -650,8 +682,10 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
             // The grammar matches keywords as whole words (`kw_*`), so
             // `order_id` is a name, not `or der_id`.
             if word == "if" {
-                bound.op(IF_EXPRESSION_LEVELS, start)?;
-            } else if matches!(word, "and" | "or" | "xor" | "not" | "in" | "is") {
+                bound.if_keyword(start)?;
+            } else if matches!(word, "in" | "is") {
+                bound.comparison(start)?;
+            } else if matches!(word, "and" | "or" | "xor" | "not") {
                 bound.op(1, start)?;
             }
             if !matches!(word, "if" | "elif" | "else") {
@@ -727,6 +761,11 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
             }
             b"." | b"?." => {
                 bound.postfix(i)?;
+                i += symbol;
+                continue;
+            }
+            b"==" | b"!=" | b"<=" | b">=" | b"<" | b">" => {
+                bound.comparison(i)?;
                 i += symbol;
                 continue;
             }
