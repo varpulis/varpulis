@@ -1,0 +1,369 @@
+// The Varpulis playground: the engine compiled to WebAssembly, run in the
+// page. `simulate(vpl, events)` is the run `varpulis simulate` makes (event
+// time, every event in order, then the end of input); see
+// crates/varpulis-engine-wasm/src/simulate.rs.
+import init, { simulate, lastPanic } from "./pkg/varpulis_engine_wasm.js";
+import EXAMPLES from "./examples.js";
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, attrs = {}, ...kids) => {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") n.className = v;
+    else if (k === "text") n.textContent = v;
+    else n.setAttribute(k, v);
+  }
+  for (const k of kids) n.append(k);
+  return n;
+};
+
+const ui = {
+  example: $("example"), desc: $("example-desc"),
+  vpl: $("vpl"), events: $("events"),
+  run: $("run"), share: $("share"), reset: $("reset"), shareStatus: $("share-status"),
+  tries: $("tries"), triesList: $("tries-list"),
+  results: document.querySelector(".results"),
+  summary: $("summary"), notes: $("notes"),
+  detections: $("detections"), table: $("emits"), json: $("emits-json"),
+  losses: $("losses"), caret: $("caret-pos"),
+};
+
+const LOSSES = [
+  ["runs_dropped", "Pattern runs not opened (run cap reached)"],
+  ["runs_evicted", "Pattern runs evicted early"],
+  ["filters_without_value", "Events a filter could not judge"],
+  ["timer_periods_skipped", "Timer periods skipped"],
+];
+const SHARED = "__shared__";
+let current = null; // the example on screen, or null for a shared program
+
+// ---------------------------------------------------------------- tabs
+
+const tabs = { program: $("tab-program"), events: $("tab-events") };
+function showTab(name, focus = false) {
+  for (const [k, tab] of Object.entries(tabs)) {
+    const on = k === name;
+    tab.setAttribute("aria-selected", String(on));
+    tab.tabIndex = on ? 0 : -1;
+    $(tab.getAttribute("aria-controls")).hidden = !on;
+  }
+  if (focus) tabs[name].focus();
+  showCaret();
+}
+for (const [name, tab] of Object.entries(tabs)) {
+  tab.addEventListener("click", () => showTab(name));
+  tab.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      e.preventDefault();
+      showTab(name === "program" ? "events" : "program", true);
+    }
+  });
+}
+const editorOf = (file) => (file === "events" ? ui.events : ui.vpl);
+const visibleEditor = () => (ui.vpl.closest("[role=tabpanel]").hidden ? ui.events : ui.vpl);
+
+function showCaret() {
+  const ta = visibleEditor();
+  const before = ta.value.slice(0, ta.selectionStart);
+  const line = before.split("\n").length;
+  const col = before.length - before.lastIndexOf("\n");
+  ui.caret.textContent = `Line ${line}, column ${col}`;
+}
+for (const ta of [ui.vpl, ui.events]) {
+  for (const ev of ["keyup", "click", "input", "focus"]) ta.addEventListener(ev, showCaret);
+  // Tab indents, as VPL is indented; Escape then Tab leaves the editor.
+  let escaped = false;
+  ta.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { escaped = true; return; }
+    if (e.key === "Tab" && !e.shiftKey && !escaped) {
+      e.preventDefault();
+      ta.setRangeText("    ", ta.selectionStart, ta.selectionEnd, "end");
+    }
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); run(); }
+    if (e.key !== "Escape") escaped = false;
+  });
+  ta.addEventListener("input", () => { ui.shareStatus.textContent = ""; });
+}
+
+// Put the caret on `line`:`column` of `file`, and select the line.
+function goTo(file, line, column) {
+  showTab(file === "events" ? "events" : "program");
+  const ta = editorOf(file);
+  const lines = ta.value.split("\n");
+  const l = Math.min(Math.max(line, 1), lines.length);
+  let start = 0;
+  for (let i = 0; i < l - 1; i++) start += lines[i].length + 1;
+  const end = start + lines[l - 1].length;
+  ta.focus();
+  ta.setSelectionRange(column ? Math.min(start + column - 1, end) : start, end);
+  const lh = parseFloat(getComputedStyle(ta).lineHeight) || 22;
+  ta.scrollTop = Math.max(0, (l - 4) * lh);
+  showCaret();
+}
+
+// ---------------------------------------------------------------- examples
+
+function fillPicker() {
+  const groups = new Map();
+  for (const ex of EXAMPLES) {
+    if (!groups.has(ex.category)) groups.set(ex.category, el("optgroup", { label: ex.category }));
+    groups.get(ex.category).append(el("option", { value: ex.id, text: ex.name }));
+  }
+  for (const g of groups.values()) ui.example.append(g);
+}
+
+// A new text starts at its first line, caret included.
+function atStart() {
+  for (const ta of [ui.vpl, ui.events]) { ta.setSelectionRange(0, 0); ta.scrollTop = 0; }
+  showCaret();
+}
+
+// After a run, the results are what to look at: bring them into view when
+// they are below the fold.
+function revealResults() {
+  const top = ui.results.getBoundingClientRect().top;
+  if (top > window.innerHeight - 120) {
+    const smooth = !matchMedia("(prefers-reduced-motion: reduce)").matches;
+    ui.results.scrollIntoView({ block: "start", behavior: smooth ? "smooth" : "auto" });
+  }
+}
+
+function loadExample(id) {
+  const ex = EXAMPLES.find((e) => e.id === id) || EXAMPLES[0];
+  current = ex;
+  ui.example.value = ex.id;
+  const shared = ui.example.querySelector(`option[value="${SHARED}"]`);
+  if (shared) shared.remove();
+  ui.desc.textContent = ex.description;
+  ui.vpl.value = ex.vpl;
+  ui.events.value = ex.events;
+  atStart();
+  ui.reset.hidden = false;
+  renderTries();
+  clearResults();
+}
+
+function loadShared(vpl, events, from) {
+  const ex = EXAMPLES.find((e) => e.id === from);
+  current = null;
+  let opt = ui.example.querySelector(`option[value="${SHARED}"]`);
+  if (!opt) {
+    opt = el("option", { value: SHARED, text: "Shared program" });
+    ui.example.prepend(opt);
+  }
+  ui.example.value = SHARED;
+  ui.desc.textContent = ex
+    ? `A shared program, started from the example “${ex.name}”. Pick an example to leave it.`
+    : "A shared program. Pick an example to leave it.";
+  ui.vpl.value = vpl;
+  ui.events.value = events;
+  atStart();
+  ui.reset.hidden = true;
+  renderTries();
+  clearResults();
+}
+
+function renderTries() {
+  ui.triesList.replaceChildren();
+  ui.tries.hidden = !current;
+  if (!current) return;
+  current.controls.forEach((c, i) => {
+    const b = el("button", { class: "btn btn-quiet", type: "button", "data-control": String(i), text: "Try it" });
+    b.setAttribute("aria-label", `Try it: ${c.what}`);
+    b.addEventListener("click", () => applyControl(c));
+    ui.triesList.append(el("li", {}, el("span", { text: `What if ${c.what}?` }), b));
+  });
+}
+
+// A control's edits, applied to the text on screen, then a run.
+function applyControl(c) {
+  const ta = editorOf(c.file);
+  let text = ta.value;
+  for (const e of c.edits) {
+    if (text.split(e.find).length !== 2) {
+      showStopped([{ severity: "error", file: c.file,
+        message: "This change no longer fits the text: it was edited. Press “Restore the example”, then try again." }]);
+      return;
+    }
+    text = text.replace(e.find, () => e.replace);
+  }
+  ta.value = text;
+  showTab(c.file === "events" ? "events" : "program");
+  run();
+}
+
+// ---------------------------------------------------------------- results
+
+function clearResults() {
+  ui.results.dataset.state = "idle";
+  ui.summary.className = "summary";
+  ui.summary.textContent = "Press Run to feed the events to the program.";
+  ui.notes.hidden = true;
+  ui.detections.hidden = true;
+  renderLosses(null);
+}
+
+function renderLosses(losses) {
+  ui.losses.replaceChildren();
+  for (const [key, label] of LOSSES) {
+    const n = losses ? losses[key] : null;
+    const box = el("div", { class: "loss" + (n ? " lost" : ""), "data-loss": key },
+      el("dt", { text: label }), el("dd", { text: n === null ? "–" : String(n) }));
+    ui.losses.append(box);
+  }
+}
+
+function renderNotes(notes) {
+  ui.notes.replaceChildren();
+  ui.notes.hidden = notes.length === 0;
+  for (const n of notes) {
+    const file = n.file === "events" ? "Events" : "Program";
+    const at = n.line ? `${file}, line ${n.line}${n.column ? `, column ${n.column}` : ""}` : file;
+    const kind = n.severity === "warning" ? "Warning" : "Error";
+    const box = el("div", { class: `note ${n.severity}`, "data-line": n.line ? String(n.line) : "", "data-column": n.column ? String(n.column) : "" },
+      el("div", { class: "where", text: `${kind} · ${at}${n.code ? ` · ${n.code}` : ""}` }),
+      el("div", { class: "msg", text: n.message }));
+    if (n.hint) box.append(el("div", { class: "hint", text: n.hint }));
+    if (n.line) {
+      const b = el("button", { type: "button", text: `Show line ${n.line}` });
+      b.addEventListener("click", () => goTo(n.file, n.line, n.column));
+      box.append(b);
+    }
+    ui.notes.append(box);
+  }
+}
+
+function showStopped(notes) {
+  ui.results.dataset.state = "error";
+  const errors = notes.filter((n) => n.severity !== "warning").length;
+  ui.summary.className = "summary error";
+  ui.summary.textContent = `${errors === 1 ? "One error" : `${errors} errors`} stopped the run. Nothing was detected.`;
+  renderNotes(notes);
+  ui.detections.hidden = true;
+}
+
+const fmt = (v) => (v === null ? "null" : typeof v === "object" ? JSON.stringify(v) : String(v));
+
+function renderEmits(emits) {
+  const cols = ["event_type", "timestamp"];
+  for (const e of emits) for (const k of Object.keys(e)) if (!cols.includes(k)) cols.push(k);
+  const head = el("tr", {}, ...cols.map((c) => el("th", { scope: "col", text: c === "event_type" ? "stream" : c })));
+  ui.table.tHead.replaceChildren(head);
+  ui.table.tBodies[0].replaceChildren(...emits.map((e) =>
+    el("tr", {}, ...cols.map((c) => el("td", { class: typeof e[c] === "number" ? "num" : "", text: c in e ? fmt(e[c]) : "" })))));
+  ui.json.textContent = JSON.stringify(emits, null, 2);
+  ui.detections.hidden = emits.length === 0;
+}
+
+function run() {
+  if (ui.run.disabled) return;
+  const t0 = performance.now();
+  let out;
+  try {
+    out = JSON.parse(simulate(ui.vpl.value, ui.events.value));
+  } catch (e) {
+    // A panic in WebAssembly is a trap: the instance may be left half-way,
+    // so it is not run again. Reloading the page starts a fresh one.
+    let why = "";
+    try { why = lastPanic(); } catch { /* the instance is gone */ }
+    showStopped([{ severity: "error", file: "program",
+      message: `The engine stopped on an internal error: ${why || e}.`,
+      hint: "This is a bug in the engine, not in your program. Copy the share link to report it, then reload the page to run again." }]);
+    ui.run.disabled = true;
+    ui.run.textContent = "Reload to run again";
+    return;
+  }
+  const ms = performance.now() - t0;
+  // A run stopped before any event says nothing about losses: "–", not 0.
+  renderLosses(out.ok || out.events_in > 0 ? out.losses : null);
+  if (!out.ok) { showStopped(out.notes); revealResults(); return; }
+  renderNotes(out.notes);
+  renderEmits(out.emits);
+  const n = out.emits.length;
+  const lost = Object.values(out.losses).reduce((a, b) => a + b, 0);
+  ui.summary.className = "summary";
+  ui.summary.replaceChildren(
+    el("strong", { text: n === 0 ? "No detection" : n === 1 ? "1 detection" : `${n} detections` }),
+    ` from ${out.events_in} ${out.events_in === 1 ? "event" : "events"}, in ${ms < 10 ? ms.toFixed(1) : Math.round(ms)} ms.`,
+    lost ? " The engine let something go: see the counters below." : "");
+  ui.results.dataset.state = "done";
+  revealResults();
+}
+
+// ---------------------------------------------------------------- sharing
+// The fragment carries the program and its events, deflated when the browser
+// can, so nothing about them reaches a server.
+
+const b64url = (bytes) => {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+};
+const unb64url = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+const pipe = async (bytes, stream) => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer());
+
+async function shareLink() {
+  const body = new TextEncoder().encode(JSON.stringify({ p: ui.vpl.value, e: ui.events.value, x: current ? current.id : undefined }));
+  const frag = "CompressionStream" in window
+    ? "z=" + b64url(await pipe(body, new CompressionStream("deflate-raw")))
+    : "u=" + b64url(body);
+  return `${location.origin}${location.pathname}#${frag}`;
+}
+
+async function readFragment() {
+  const h = location.hash.slice(1);
+  if (!h) return false;
+  const [k, v] = [h.slice(0, 2), h.slice(2)];
+  if (k === "e=") { loadExample(decodeURIComponent(v)); return true; }
+  try {
+    let bytes;
+    if (k === "z=") bytes = await pipe(unb64url(v), new DecompressionStream("deflate-raw"));
+    else if (k === "u=") bytes = unb64url(v);
+    else return false;
+    const s = JSON.parse(new TextDecoder().decode(bytes));
+    loadShared(String(s.p ?? ""), String(s.e ?? ""), s.x);
+    return true;
+  } catch {
+    loadExample(EXAMPLES[0].id);
+    ui.shareStatus.textContent = "That share link could not be read. The first example is shown instead.";
+    return true;
+  }
+}
+
+ui.share.addEventListener("click", async () => {
+  const url = await shareLink();
+  history.replaceState(null, "", url);
+  try {
+    await navigator.clipboard.writeText(url);
+    ui.shareStatus.textContent = "Link copied. It holds the program and the events.";
+  } catch {
+    ui.shareStatus.textContent = "The link is in the address bar: copy it from there.";
+  }
+});
+
+// ---------------------------------------------------------------- start
+
+ui.example.addEventListener("change", () => {
+  if (ui.example.value === SHARED) return;
+  loadExample(ui.example.value);
+  history.replaceState(null, "", `#e=${encodeURIComponent(ui.example.value)}`);
+});
+ui.reset.addEventListener("click", () => current && loadExample(current.id));
+ui.run.addEventListener("click", run);
+window.addEventListener("hashchange", readFragment);
+
+fillPicker();
+if (!(await readFragment())) loadExample(EXAMPLES[0].id);
+showCaret();
+
+try {
+  await init();
+  ui.run.disabled = false;
+  ui.run.textContent = "Run";
+  ui.run.title = "Run (Ctrl+Enter)";
+  document.body.dataset.ready = "true";
+} catch (e) {
+  ui.run.textContent = "Engine unavailable";
+  ui.summary.className = "summary error";
+  ui.summary.textContent = `The engine could not start in this browser: ${e.message || e}. A recent browser with WebAssembly is needed.`;
+}

@@ -5781,6 +5781,7 @@ dependencies = [
  "serde",
  "serde_json",
  "varpulis-core",
+ "varpulis-engine",
  "varpulis-parser",
  "varpulis-runtime",
  "wasm-bindgen",
