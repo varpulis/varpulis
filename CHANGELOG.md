@@ -44,6 +44,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   past either has no value, as a failed call has: `.where()` counts the
   dropped event in `filters_without_value`. Recursion stays allowed.
 
+### Fixed — a constant too deep to substitute is refused where it is declared
+
+- `const k0 = 1`, `const k1 = [k0]`, ... nests one level per line once the
+  constants are substituted: 4000 of them crashed `Program::check`, and
+  `{a: k}` of a deep one crashed `feed_json`. A constant deeper than 256
+  levels is now refused at its declaration, and an expression that a
+  constant would make deeper than 256 at its statement. Substitution
+  writes at most a million nodes in all, so constants that double at each
+  line (`const k1 = [k0, k0]`) are refused instead of filling memory.
+  Since a deep chain stops at 256, gathering constants is no longer
+  quadratic in their number.
+
 ### Fixed — a keyword is a whole word
 
 - The grammar matched its keywords with no word boundary: `ifc then 1 else 2`

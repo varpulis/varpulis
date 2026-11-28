@@ -204,7 +204,7 @@ const MAX_UNMATCHED_OPEN_BRACKETS: usize = 6;
 /// between 1000 and 3000 levels in a release build. Real programs stay far
 /// below 256: the deepest program under `examples/` counts 31, and a
 /// Sigma-style rule counts one level per `or` alternative.
-const MAX_EXPRESSION_DEPTH: usize = 256;
+pub(crate) const MAX_EXPRESSION_DEPTH: usize = 256;
 
 /// What an `if` counts toward [`MAX_EXPRESSION_DEPTH`].
 ///
@@ -855,9 +855,21 @@ fn parse_inner(source: &str) -> ParseResult<Program> {
     // Fold, put the program's constants where streams read them, fold again
     // (a substituted constant can make an expression constant).
     let program = crate::optimize::fold_program(Program { statements });
-    Ok(crate::optimize::fold_program(crate::constants::propagate(
-        program,
-    )))
+    // Spans are already in the caller's source: no map to go through.
+    let program = crate::constants::propagate(program).map_err(|e| match e {
+        ParseError::InvalidToken { position, message } => {
+            let (line, column) = varpulis_core::validate::diagnostic_position(source, position);
+            ParseError::Located {
+                line,
+                column,
+                position,
+                message,
+                hint: None,
+            }
+        }
+        other => other,
+    })?;
+    Ok(crate::optimize::fold_program(program))
 }
 
 /// Move the position of an error found in the rewritten text to the
