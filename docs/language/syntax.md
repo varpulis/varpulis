@@ -258,6 +258,12 @@ let double = x => x * 2
 let add = (a, b) => a + b
 ```
 
+A function may call itself or another function. Calls nest at most 256
+deep, and less when the function bodies are deep enough to fill the
+evaluator's stack budget (1 MB). A call past the limit has no value, like
+a call that fails: `.emit()` leaves the field out, and `.where()` drops the
+event and counts it in `filters_without_value`.
+
 ## Control Structures
 
 ### Conditions

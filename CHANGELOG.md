@@ -33,6 +33,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `.evt` line whose `@` time does not parse is reported with its line
   number, like every other error in the file.
 
+### Fixed — deep recursion no longer aborts the process
+
+- A user function that recursed deeply overflowed the stack, which aborts
+  the process: `f(1000)` on `fn f(n) = if n <= 0 then 0 else 1 + f(n - 1)`,
+  `return f(n)` on any event, a chain of 2000 functions each calling the
+  one before. Calls now nest at most 256 deep (`MAX_CALL_DEPTH`) and use at
+  most 1 MB of stack (`MAX_CALL_STACK`, 256 KB in the WASM build), which a
+  body holding its call 200 operators deep reaches in six calls. A call
+  past either has no value, as a failed call has: `.where()` counts the
+  dropped event in `filters_without_value`. Recursion stays allowed.
+
 ### Fixed — a keyword is a whole word
 
 - The grammar matched its keywords with no word boundary: `ifc then 1 else 2`

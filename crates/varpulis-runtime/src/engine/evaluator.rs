@@ -400,7 +400,76 @@ pub fn eval_stmt(
     }
 }
 
-/// Execute a user-defined function with proper statement evaluation
+/// The most user-function calls that may be open at once on a thread.
+///
+/// Recursion is part of the language (`fn fib(n)` calls itself), and each
+/// call nests the evaluator once more on the caller's stack: `return f(n)`,
+/// or `f(1000)` on a recursive `f`, overflowed it, which aborts the process.
+/// A call past a limit has no value, like any other failed call: the
+/// `.emit()` leaves its field out, and a `.where()` drops the event and
+/// counts it in `LossCounters::filters_without_value`.
+///
+/// A plain recursive call costs about 3.5 KB of stack in a release build,
+/// so 256 of them take under 1 MB. A body can cost far more: measured, one
+/// that holds its recursive call 200 operators deep takes 170 KB a level.
+/// [`MAX_CALL_STACK`] bounds that case, and debug builds, whose frames are
+/// ten times larger.
+pub const MAX_CALL_DEPTH: usize = 256;
+
+/// The most stack the open user-function calls of a thread may use, from
+/// the frame of the outermost one.
+///
+/// A call that would start past it has no value, as one past
+/// [`MAX_CALL_DEPTH`] has. The last call allowed still evaluates its body:
+/// at most the stack of the deepest expression the parser accepts. 1 MB
+/// leaves room for that and for the host on a 2 MB thread (a tokio
+/// worker's default) in a release build; the WASM build runs on a 1 MB
+/// stack and gets a quarter of it.
+pub const MAX_CALL_STACK: usize = if cfg!(target_arch = "wasm32") {
+    256 << 10
+} else {
+    1 << 20
+};
+
+thread_local! {
+    /// User-function calls open on this thread, and where on the stack the
+    /// outermost one started.
+    static CALLS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// One open user-function call; closing it, even by unwinding, frees its
+/// level.
+struct CallLevel;
+
+impl CallLevel {
+    /// Open a level for a call whose frame is at `frame`, or `None` past
+    /// [`MAX_CALL_DEPTH`] or [`MAX_CALL_STACK`].
+    fn enter(frame: usize) -> Option<Self> {
+        CALLS.with(|calls| {
+            let (open, base) = calls.get();
+            let base = if open == 0 { frame } else { base };
+            if open >= MAX_CALL_DEPTH || base.abs_diff(frame) > MAX_CALL_STACK {
+                return None;
+            }
+            calls.set((open + 1, base));
+            Some(Self)
+        })
+    }
+}
+
+impl Drop for CallLevel {
+    fn drop(&mut self) {
+        CALLS.with(|calls| {
+            let (open, base) = calls.get();
+            calls.set((open - 1, base));
+        });
+    }
+}
+
+/// Execute a user-defined function with proper statement evaluation.
+///
+/// A call deeper than [`MAX_CALL_DEPTH`], or starting past
+/// [`MAX_CALL_STACK`] of stack, has no value.
 pub fn call_user_function(
     func: &UserFunction,
     args: &[Value],
@@ -408,6 +477,16 @@ pub fn call_user_function(
     ctx: &SequenceContext,
     functions: &FxHashMap<String, UserFunction>,
 ) -> Option<Value> {
+    // Where this call's frame is: the address of a local, as a number.
+    let frame_marker = 0u8;
+    let frame = std::ptr::addr_of!(frame_marker) as usize;
+    let Some(_level) = CallLevel::enter(frame) else {
+        debug!(
+            "call to {} not made: past {MAX_CALL_DEPTH} calls or {MAX_CALL_STACK} bytes of stack",
+            func.name
+        );
+        return None;
+    };
     // Bind parameters to argument values (pre-allocate for params + local vars)
     let mut bindings =
         FxHashMap::with_capacity_and_hasher(func.params.len() + 8, Default::default());
