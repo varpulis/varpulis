@@ -1,0 +1,33 @@
+# core-1, two 10 Gb/s uplinks polled every 15 s (sysUpTime in 1/100 s).
+# xe-0/0/1 runs above 90 % in minute 2 and goes down in minute 3: incident.
+# xe-0/0/2 runs at 30 % and flaps once: a link event, not this incident.
+@0s IfCounters { device: "core-1", ifName: "xe-0/0/1", ifInOctets: 0, ifHighSpeed: 10000, sysUpTime: 1000000 }
+@0s IfCounters { device: "core-1", ifName: "xe-0/0/2", ifInOctets: 0, ifHighSpeed: 10000, sysUpTime: 1000000 }
+@15s IfCounters { device: "core-1", ifName: "xe-0/0/1", ifInOctets: 7500000000, ifHighSpeed: 10000, sysUpTime: 1001500 }
+@15s IfCounters { device: "core-1", ifName: "xe-0/0/2", ifInOctets: 5625000000, ifHighSpeed: 10000, sysUpTime: 1001500 }
+@30s IfCounters { device: "core-1", ifName: "xe-0/0/1", ifInOctets: 15000000000, ifHighSpeed: 10000, sysUpTime: 1003000 }
+@30s IfCounters { device: "core-1", ifName: "xe-0/0/2", ifInOctets: 11250000000, ifHighSpeed: 10000, sysUpTime: 1003000 }
+@45s IfCounters { device: "core-1", ifName: "xe-0/0/1", ifInOctets: 22500000000, ifHighSpeed: 10000, sysUpTime: 1004500 }
+@45s IfCounters { device: "core-1", ifName: "xe-0/0/2", ifInOctets: 16875000000, ifHighSpeed: 10000, sysUpTime: 1004500 }
+@60s IfCounters { device: "core-1", ifName: "xe-0/0/1", ifInOctets: 30000000000, ifHighSpeed: 10000, sysUpTime: 1006000 }
+@60s IfCounters { device: "core-1", ifName: "xe-0/0/2", ifInOctets: 22500000000, ifHighSpeed: 10000, sysUpTime: 1006000 }
+@75s IfCounters { device: "core-1", ifName: "xe-0/0/1", ifInOctets: 48000000000, ifHighSpeed: 10000, sysUpTime: 1007500 }
+@75s IfCounters { device: "core-1", ifName: "xe-0/0/2", ifInOctets: 28125000000, ifHighSpeed: 10000, sysUpTime: 1007500 }
+@90s IfCounters { device: "core-1", ifName: "xe-0/0/1", ifInOctets: 66000000000, ifHighSpeed: 10000, sysUpTime: 1009000 }
+@90s IfCounters { device: "core-1", ifName: "xe-0/0/2", ifInOctets: 33750000000, ifHighSpeed: 10000, sysUpTime: 1009000 }
+@105s IfCounters { device: "core-1", ifName: "xe-0/0/1", ifInOctets: 84000000000, ifHighSpeed: 10000, sysUpTime: 1010500 }
+@105s IfCounters { device: "core-1", ifName: "xe-0/0/2", ifInOctets: 39375000000, ifHighSpeed: 10000, sysUpTime: 1010500 }
+@120s IfCounters { device: "core-1", ifName: "xe-0/0/1", ifInOctets: 102000000000, ifHighSpeed: 10000, sysUpTime: 1012000 }
+@120s IfCounters { device: "core-1", ifName: "xe-0/0/2", ifInOctets: 45000000000, ifHighSpeed: 10000, sysUpTime: 1012000 }
+@135s IfCounters { device: "core-1", ifName: "xe-0/0/1", ifInOctets: 120187500000, ifHighSpeed: 10000, sysUpTime: 1013500 }
+@135s IfCounters { device: "core-1", ifName: "xe-0/0/2", ifInOctets: 50625000000, ifHighSpeed: 10000, sysUpTime: 1013500 }
+@150s IfCounters { device: "core-1", ifName: "xe-0/0/1", ifInOctets: 138375000000, ifHighSpeed: 10000, sysUpTime: 1015000 }
+@150s IfCounters { device: "core-1", ifName: "xe-0/0/2", ifInOctets: 56250000000, ifHighSpeed: 10000, sysUpTime: 1015000 }
+@160s LinkDown { device: "core-1", ifName: "xe-0/0/1" }
+@165s IfCounters { device: "core-1", ifName: "xe-0/0/2", ifInOctets: 61875000000, ifHighSpeed: 10000, sysUpTime: 1016500 }
+@180s IfCounters { device: "core-1", ifName: "xe-0/0/2", ifInOctets: 67500000000, ifHighSpeed: 10000, sysUpTime: 1018000 }
+@195s IfCounters { device: "core-1", ifName: "xe-0/0/2", ifInOctets: 73125000000, ifHighSpeed: 10000, sysUpTime: 1019500 }
+@200s LinkDown { device: "core-1", ifName: "xe-0/0/2" }
+@210s IfCounters { device: "core-1", ifName: "xe-0/0/2", ifInOctets: 78750000000, ifHighSpeed: 10000, sysUpTime: 1021000 }
+@225s IfCounters { device: "core-1", ifName: "xe-0/0/2", ifInOctets: 84375000000, ifHighSpeed: 10000, sysUpTime: 1022500 }
+@240s IfCounters { device: "core-1", ifName: "xe-0/0/2", ifInOctets: 90000000000, ifHighSpeed: 10000, sysUpTime: 1024000 }

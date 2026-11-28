@@ -1,0 +1,26 @@
+# Paid orders that miss the carrier pickup
+#
+# The carrier collects every hour. An order paid before a pickup and not
+# shipped by it has missed its delivery promise. The pickup is a timer, the
+# rule is "paid, then no shipment, then the pickup": an absence between two
+# steps, closed by the clock, so the alert comes at the pickup itself and
+# not at some arbitrary timeout after the order.
+# Elsewhere: a scheduled batch query that joins orders against shipments.
+
+event OrderPaid:
+    order_id: str
+    customer: str
+
+event Shipped:
+    order_id: str
+
+stream Pickup = timer(1h)
+
+pattern MissedPickup =
+    OrderPaid as o
+    -> NOT Shipped where order_id == o.order_id
+    -> Pickup as p
+    within 2h
+
+stream Missed = MissedPickup
+    .emit(order: o.order_id, customer: o.customer, pickup: p.timestamp)

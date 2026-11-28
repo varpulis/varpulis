@@ -1,0 +1,45 @@
+# MFA fatigue, then account takeover
+#
+# An attacker with a stolen password floods the user with push requests
+# until one is approved, then locks the account in: a new MFA device or a
+# password reset. A closure over the denials, then the approval, then
+# either of two takeover moves (`or`), all tied to the same user.
+# Elsewhere: a count query, a join to the approval, and a second join per
+# follow-up action.
+
+event MfaPush:
+    user: str
+    result: str
+    ip: str
+
+event MfaDeviceAdded:
+    user: str
+    ip: str
+    device: str
+
+event PasswordReset:
+    user: str
+    ip: str
+    channel: str
+
+pattern Fatigue =
+    MfaPush where result == "denied" as first
+    -> all MfaPush where user == first.user and result == "denied" as denials
+    -> MfaPush where user == first.user and result == "approved" as approved
+    -> (MfaDeviceAdded where user == first.user as lockin
+        or PasswordReset where user == first.user as lockin)
+    within 15m
+    partition by user
+
+stream Takeover = Fatigue
+    .stnm()
+    .longest()
+    .where(count(denials) >= 3)
+    .emit(
+        user: first.user,
+        denied_pushes: count(denials) + 1,
+        approved_from: approved.ip,
+        lockin_from: lockin.ip,
+        new_device: lockin.device,
+        reset_via: lockin.channel
+    )

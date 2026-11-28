@@ -1,0 +1,51 @@
+# Spoofing: a fake order, pulled, then a real trade the other way
+#
+# A trader rests a large order to move the book, cancels it before any of
+# it fills, then trades on the opposite side of the same symbol. The order
+# must not have filled in between (NOT between two steps), the trade must
+# be the opposite side (a comparison against a captured event), and all of
+# it within five seconds.
+# Elsewhere: an order-book replay job that runs after the session.
+
+event Order:
+    order_id: str
+    trader: str
+    symbol: str
+    side: str
+    qty: int
+    price: float
+
+event Fill:
+    order_id: str
+    trader: str
+    qty: int
+
+event Cancel:
+    order_id: str
+    trader: str
+
+event Trade:
+    trader: str
+    symbol: str
+    side: str
+    qty: int
+    price: float
+
+pattern Spoof =
+    Order where qty >= 10000 as bait
+    -> NOT Fill where order_id == bait.order_id
+    -> Cancel where order_id == bait.order_id as pulled
+    -> Trade where symbol == bait.symbol and side != bait.side as real
+    within 5s
+    partition by trader
+
+stream Spoofing = Spoof
+    .emit(
+        trader: bait.trader,
+        symbol: bait.symbol,
+        bait_side: bait.side,
+        bait_qty: bait.qty,
+        real_side: real.side,
+        real_qty: real.qty,
+        real_price: real.price
+    )

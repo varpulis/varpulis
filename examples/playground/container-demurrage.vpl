@@ -1,0 +1,31 @@
+# Containers cleared and discharged, but still on the quay
+#
+# Two independent feeds, the terminal's and customs', describe the same
+# container. A container both discharged and cleared, in whichever order
+# the feeds deliver, must leave through the gate within 3 hours of the
+# first of the two, or demurrage starts. `and` correlates the two feeds on
+# the container number in either order; the absence after it waits for the
+# gate-out, and the alert comes when the 3 hours pass, with no polling.
+# Elsewhere: a stream-stream join, then a timeout table keyed by container.
+
+event Discharged:
+    container: str
+    vessel: str
+
+event CustomsCleared:
+    container: str
+    broker: str
+
+event GateOut:
+    container: str
+    truck: str
+
+pattern StuckOnQuay =
+    (Discharged as d
+        and CustomsCleared where container == d.container as c)
+    -> NOT GateOut where container == d.container
+    within 3h
+    partition by container
+
+stream Demurrage = StuckOnQuay
+    .emit(container: d.container, vessel: d.vessel, broker: c.broker)

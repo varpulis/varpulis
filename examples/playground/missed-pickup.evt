@@ -1,0 +1,12 @@
+# Event time starts at 00:00; the carrier picks up at 01:00, 02:00, ...
+@0s     OrderPaid { order_id: "SO-1001", customer: "acme" }
+@600s   OrderPaid { order_id: "SO-1002", customer: "globex" }
+@1200s  Shipped   { order_id: "SO-1001" }
+@2400s  OrderPaid { order_id: "SO-1003", customer: "initech" }
+@3000s  Shipped   { order_id: "SO-1003" }
+# 01:00 pickup: SO-1002 was paid and never shipped. Alert.
+@3900s  OrderPaid { order_id: "SO-1004", customer: "umbrella" }
+@5400s  Shipped   { order_id: "SO-1004" }
+@6000s  OrderPaid { order_id: "SO-1005", customer: "hooli" }
+# 02:00 pickup: SO-1005 missed it. Alert.
+@7300s  Shipped   { order_id: "SO-1005" }

@@ -1,0 +1,14 @@
+# ws-17: macro shell, discovery then credential dump, nothing blocks, 180 MB out. Alert.
+@0s    ProcessStart { host: "ws-17", parent: "winword.exe", image: "powershell.exe", user: "j.doe" }
+@20s   Discovery { host: "ws-17", command: "net group \"domain admins\" /domain" }
+@45s   ProcessStart { host: "ws-22", parent: "winword.exe", image: "powershell.exe", user: "a.lee" }
+@60s   CredentialAccess { host: "ws-17", target: "lsass.exe" }
+@70s   CredentialAccess { host: "ws-22", target: "lsass.exe" }
+@80s   Discovery { host: "ws-22", command: "nltest /dclist" }
+# ws-22: the same chain, but the endpoint agent kills it. No alert.
+@90s   EdrBlock { host: "ws-22", action: "process-killed" }
+@300s  NetConn { host: "ws-22", dest: "203.0.113.50", bytes: 120000000 }
+# srv-backup: big uploads every night, no shell from a document. No alert.
+@400s  Discovery { host: "srv-backup", command: "net view nas-01" }
+@410s  NetConn { host: "srv-backup", dest: "198.51.100.10", bytes: 900000000 }
+@600s  NetConn { host: "ws-17", dest: "203.0.113.50", bytes: 180000000 }

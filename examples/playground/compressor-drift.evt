@@ -1,0 +1,87 @@
+# Heartbeats every 10 s from C-1, C-2, C-3. C-2's vibration climbs at every
+# sample from 60 s and doubles: drift alert. C-3's last heartbeat is at 90 s:
+# silence alert once the other machines' clock passes 120 s.
+@0s Heartbeat { machine: "C-1" }
+@0s Vibration { machine: "C-1", mm_s: 2.1 }
+@0s Heartbeat { machine: "C-2" }
+@0s Vibration { machine: "C-2", mm_s: 2.0 }
+@0s Heartbeat { machine: "C-3" }
+@0s Vibration { machine: "C-3", mm_s: 2.2 }
+@10s Heartbeat { machine: "C-1" }
+@10s Vibration { machine: "C-1", mm_s: 2.3 }
+@10s Heartbeat { machine: "C-2" }
+@10s Vibration { machine: "C-2", mm_s: 2.1 }
+@10s Heartbeat { machine: "C-3" }
+@10s Vibration { machine: "C-3", mm_s: 2.0 }
+@20s Heartbeat { machine: "C-1" }
+@20s Vibration { machine: "C-1", mm_s: 2.0 }
+@20s Heartbeat { machine: "C-2" }
+@20s Vibration { machine: "C-2", mm_s: 1.9 }
+@20s Heartbeat { machine: "C-3" }
+@20s Vibration { machine: "C-3", mm_s: 2.1 }
+@30s Heartbeat { machine: "C-1" }
+@30s Vibration { machine: "C-1", mm_s: 2.2 }
+@30s Heartbeat { machine: "C-2" }
+@30s Vibration { machine: "C-2", mm_s: 2.0 }
+@30s Heartbeat { machine: "C-3" }
+@30s Vibration { machine: "C-3", mm_s: 2.3 }
+@40s Heartbeat { machine: "C-1" }
+@40s Vibration { machine: "C-1", mm_s: 2.1 }
+@40s Heartbeat { machine: "C-2" }
+@40s Vibration { machine: "C-2", mm_s: 1.9 }
+@40s Heartbeat { machine: "C-3" }
+@40s Vibration { machine: "C-3", mm_s: 2.2 }
+@50s Heartbeat { machine: "C-1" }
+@50s Vibration { machine: "C-1", mm_s: 2.4 }
+@50s Heartbeat { machine: "C-2" }
+@50s Vibration { machine: "C-2", mm_s: 2.0 }
+@50s Heartbeat { machine: "C-3" }
+@50s Vibration { machine: "C-3", mm_s: 2.1 }
+@60s Heartbeat { machine: "C-1" }
+@60s Vibration { machine: "C-1", mm_s: 2.2 }
+@60s Heartbeat { machine: "C-2" }
+@60s Vibration { machine: "C-2", mm_s: 2.6 }
+@60s Heartbeat { machine: "C-3" }
+@60s Vibration { machine: "C-3", mm_s: 2.0 }
+@70s Heartbeat { machine: "C-1" }
+@70s Vibration { machine: "C-1", mm_s: 2.0 }
+@70s Heartbeat { machine: "C-2" }
+@70s Vibration { machine: "C-2", mm_s: 3.1 }
+@70s Heartbeat { machine: "C-3" }
+@70s Vibration { machine: "C-3", mm_s: 2.2 }
+@80s Heartbeat { machine: "C-1" }
+@80s Vibration { machine: "C-1", mm_s: 2.3 }
+@80s Heartbeat { machine: "C-2" }
+@80s Vibration { machine: "C-2", mm_s: 3.9 }
+@80s Heartbeat { machine: "C-3" }
+@80s Vibration { machine: "C-3", mm_s: 2.1 }
+@90s Heartbeat { machine: "C-1" }
+@90s Vibration { machine: "C-1", mm_s: 2.1 }
+@90s Heartbeat { machine: "C-2" }
+@90s Vibration { machine: "C-2", mm_s: 4.8 }
+@90s Heartbeat { machine: "C-3" }
+@90s Vibration { machine: "C-3", mm_s: 2.2 }
+@100s Heartbeat { machine: "C-1" }
+@100s Vibration { machine: "C-1", mm_s: 2.2 }
+@100s Heartbeat { machine: "C-2" }
+@100s Vibration { machine: "C-2", mm_s: 6.2 }
+@110s Heartbeat { machine: "C-1" }
+@110s Vibration { machine: "C-1", mm_s: 2.0 }
+@110s Heartbeat { machine: "C-2" }
+@110s Vibration { machine: "C-2", mm_s: 6.0 }
+@120s Heartbeat { machine: "C-1" }
+@120s Vibration { machine: "C-1", mm_s: 2.1 }
+@120s Heartbeat { machine: "C-2" }
+@120s Vibration { machine: "C-2", mm_s: 5.9 }
+@130s Heartbeat { machine: "C-1" }
+@130s Vibration { machine: "C-1", mm_s: 2.2 }
+@130s Heartbeat { machine: "C-2" }
+@130s Vibration { machine: "C-2", mm_s: 5.8 }
+@140s Heartbeat { machine: "C-1" }
+@140s Vibration { machine: "C-1", mm_s: 2.3 }
+@140s Heartbeat { machine: "C-2" }
+@140s Vibration { machine: "C-2", mm_s: 6.0 }
+@150s Heartbeat { machine: "C-1" }
+@150s Vibration { machine: "C-1", mm_s: 2.1 }
+@150s Heartbeat { machine: "C-2" }
+@150s Vibration { machine: "C-2", mm_s: 5.9 }
