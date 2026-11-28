@@ -96,6 +96,12 @@ const PARSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// stack and a wall-clock timeout to guard against stack overflow and
 /// exponential backtracking on adversarial inputs.
 ///
+/// A stack overflow aborts the process, so the thread is a margin, not the
+/// guard: a pre-scan rejects any input whose tree would be deeper than
+/// `MAX_EXPRESSION_DEPTH` levels before pest runs, which keeps pest, the
+/// AST builder and every later pass over the [`Program`] (validation,
+/// compilation, evaluation, `Drop`) within a 2 MB stack in release builds.
+///
 /// On WASM: calls the parser directly (no threads, no timeout).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn parse(source: &str) -> ParseResult<Program> {
@@ -158,6 +164,265 @@ const MAX_NESTING_DEPTH: usize = 10;
 /// (unmatched brackets are always parse errors anyway).
 const MAX_UNMATCHED_OPEN_BRACKETS: usize = 6;
 
+/// Maximum depth of the tree a statement can build, as the pre-scan bounds
+/// it (see [`DepthBound`]).
+///
+/// Bracket depth and conditional nesting are bounded above to keep pest's
+/// backtracking in check, but a tree also gets deep without either: a chain
+/// `x + x + ...`, `x.a.a...` or `x[0][0]...` is flat in the grammar and
+/// left-deep in the AST, `2 ** 2 ** ...`, `a => a => ...` and
+/// `if c then 1 else if ...` are right-recursive in the grammar itself, and
+/// nested `for`/`while`/`fn` blocks recurse through both. Pest, and every
+/// pass that walks the tree afterwards (folding, validation, compilation,
+/// evaluation, `Display`, `Drop` of the boxed nodes), recurses once per
+/// level or more; the passes after the parse run on the caller's thread.
+/// A deep enough tree overflows a stack, which aborts the process: no
+/// error, no unwinding, nothing a guard thread can catch.
+///
+/// Compiling a chain on a 2 MB thread (a tokio worker's default) overflows
+/// between 1000 and 3000 levels in a release build. Real programs stay far
+/// below 256: the deepest program under `examples/` counts 31, and a
+/// Sigma-style rule counts one level per `or` alternative.
+const MAX_EXPRESSION_DEPTH: usize = 256;
+
+/// What an `if` counts toward [`MAX_EXPRESSION_DEPTH`].
+///
+/// The `else` of an `if` expression is a whole `expr`, so each `else if` of
+/// a chain makes pest descend the full precedence ladder again, some twenty
+/// rules deep: a chain costs pest far more stack per level than any other
+/// construct. In the WASM build, which parses on its 1 MB stack, a chain of
+/// 100 overflowed it where 60 did not. At 8 levels an `if`, a chain stops at
+/// 32 `else if`.
+const IF_EXPRESSION_LEVELS: usize = 8;
+
+/// A level of [`DepthBound`]: the whole source, a bracket, or a block.
+#[derive(Default)]
+struct DepthFrame {
+    /// Levels this frame adds by itself: a block adds one, a bracket none
+    /// (its opening counts as a postfix of the operand it belongs to).
+    weight: usize,
+    /// A bracket frame (closed by `)`, `]` or `}`), not a block.
+    bracket: bool,
+    /// Binary and prefix operators since the last separator.
+    ops: usize,
+    /// Postfix accesses (`.`, `?.`, a call, an index) of the current
+    /// operand.
+    postfix: usize,
+    /// The deepest frame closed in the current operand.
+    child: usize,
+    /// The deepest operand since the last separator.
+    operand: usize,
+    /// The deepest segment between separators before the current one.
+    max: usize,
+}
+
+impl DepthFrame {
+    fn operand_depth(&self) -> usize {
+        self.operand.max(self.postfix + self.child)
+    }
+
+    fn segment_depth(&self) -> usize {
+        self.ops + self.operand_depth()
+    }
+
+    /// What this frame adds to the bound while it is open.
+    fn open_depth(&self) -> usize {
+        self.weight + self.segment_depth()
+    }
+
+    /// How deep the frame is once closed.
+    fn closed_depth(&self) -> usize {
+        self.weight + self.max.max(self.segment_depth())
+    }
+}
+
+/// An upper bound on the depth of the tree pest and the AST builder make
+/// from the text scanned so far, kept in the same O(n) pass.
+///
+/// Between two separators (`,`, `:`, `;`, `=`, `:=`) of one bracket or
+/// block, an expression is a skeleton of binary and prefix operators
+/// (`+`, `or`, `not`, `**`, `=>`, the `if` of an `if` expression, ...)
+/// over operands, and an operand is a primary under a chain of postfix
+/// accesses (`.a`, `?.a`, `(...)`, `[...]`). A path from the root crosses at
+/// most every operator of the skeleton, then one operand: its postfix
+/// accesses and the deepest bracket or block inside it. Siblings across a
+/// separator do not stack, and neither do operands. A newline separates
+/// nothing, since an expression may span lines. Every `-` counts as an
+/// operator and every bracket as an access, so the bound overcounts (a
+/// grouping paren, a comparison inside `or`) and never undercounts: a
+/// program it accepts builds a tree no deeper than the limit.
+struct DepthBound {
+    /// The source's frame first; the innermost open one last.
+    frames: Vec<DepthFrame>,
+    /// The bound at the current point: the sum of the open frames'
+    /// [`DepthFrame::open_depth`].
+    total: usize,
+}
+
+impl DepthBound {
+    fn new() -> Self {
+        Self {
+            frames: vec![DepthFrame::default()],
+            total: 0,
+        }
+    }
+
+    /// Change the innermost frame, keep `total` in step, and check it.
+    fn update(&mut self, position: usize, change: impl FnOnce(&mut DepthFrame)) -> ParseResult<()> {
+        let frame = self
+            .frames
+            .last_mut()
+            .expect("the source's frame is never popped");
+        let before = frame.open_depth();
+        change(frame);
+        self.total = self.total - before + frame.open_depth();
+        if self.total > MAX_EXPRESSION_DEPTH {
+            return Err(ParseError::InvalidToken {
+                position,
+                message: format!(
+                    "Expression nesting exceeds maximum of {MAX_EXPRESSION_DEPTH} levels \
+                     (each operator, access, call and block adds one)"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// A binary or prefix operator worth `levels`: it ends the current
+    /// operand.
+    fn op(&mut self, levels: usize, position: usize) -> ParseResult<()> {
+        self.update(position, |f| {
+            f.operand = f.operand_depth();
+            f.postfix = 0;
+            f.child = 0;
+            f.ops += levels;
+        })
+    }
+
+    /// A postfix access of the current operand.
+    fn postfix(&mut self, position: usize) -> ParseResult<()> {
+        self.update(position, |f| f.postfix += 1)
+    }
+
+    /// A separator: what follows is a sibling of what precedes.
+    fn separator(&mut self, position: usize) -> ParseResult<()> {
+        self.update(position, |f| {
+            f.max = f.max.max(f.segment_depth());
+            f.ops = 0;
+            f.postfix = 0;
+            f.child = 0;
+            f.operand = 0;
+        })
+    }
+
+    fn open(&mut self, bracket: bool, position: usize) -> ParseResult<()> {
+        if bracket {
+            // The bracket is an access of the operand it opens in, or the
+            // operand itself.
+            self.postfix(position)?;
+        }
+        let frame = DepthFrame {
+            weight: usize::from(!bracket),
+            bracket,
+            ..DepthFrame::default()
+        };
+        self.total += frame.open_depth();
+        self.frames.push(frame);
+        self.update(position, |_| {})
+    }
+
+    /// Close the innermost frame of the kind, and any still open inside it.
+    /// A closer with no frame of its kind open is a parse error that pest
+    /// reports; it closes nothing here.
+    fn close(&mut self, bracket: bool, position: usize) -> ParseResult<()> {
+        if !self.frames[1..].iter().any(|f| f.bracket == bracket) {
+            return Ok(());
+        }
+        loop {
+            let frame = self.frames.pop().expect("a frame of the kind is open");
+            self.total -= frame.open_depth();
+            let depth = frame.closed_depth();
+            self.update(position, |parent| parent.child = parent.child.max(depth))?;
+            if frame.bracket == bracket {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// The length of the timestamp literal at the start of `bytes`, as the
+/// grammar's `timestamp` rule reads it: `@YYYY-MM-DD`, optionally
+/// `THH:MM:SS`, optionally `Z` or `+HH:MM`/`-HH:MM`. Zero when none starts
+/// there. Read exactly, since a `-` or `:` it does not take is code.
+fn timestamp_len(bytes: &[u8]) -> usize {
+    fn digits(bytes: &[u8], at: usize, n: usize) -> bool {
+        bytes.len() >= at + n && bytes[at..at + n].iter().all(u8::is_ascii_digit)
+    }
+    let at = |i: usize, b: u8| bytes.get(i) == Some(&b);
+    if !(at(0, b'@')
+        && digits(bytes, 1, 4)
+        && at(5, b'-')
+        && digits(bytes, 6, 2)
+        && at(8, b'-')
+        && digits(bytes, 9, 2))
+    {
+        return 0;
+    }
+    if !(at(11, b'T')
+        && digits(bytes, 12, 2)
+        && at(14, b':')
+        && digits(bytes, 15, 2)
+        && at(17, b':')
+        && digits(bytes, 18, 2))
+    {
+        return 11;
+    }
+    if at(20, b'Z') {
+        return 21;
+    }
+    if (at(20, b'+') || at(20, b'-'))
+        && digits(bytes, 21, 2)
+        && at(23, b':')
+        && digits(bytes, 24, 2)
+    {
+        return 26;
+    }
+    20
+}
+
+/// The length of the number literal at the start of `bytes` (which starts
+/// with a digit), as the grammar reads it: the `.` and the exponent sign of
+/// a float are part of it, as is a duration's unit. Nothing else is: the
+/// grammar's `or` and `and` need no space before them, so `1or` is `1 or`.
+fn number_len(bytes: &[u8]) -> usize {
+    let digits_from = |mut i: usize| {
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        i
+    };
+    let mut i = digits_from(0);
+    if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+        i = digits_from(i + 1);
+        if matches!(bytes.get(i), Some(b'e' | b'E')) {
+            let sign = usize::from(matches!(bytes.get(i + 1), Some(b'+' | b'-')));
+            if bytes.get(i + 1 + sign).is_some_and(u8::is_ascii_digit) {
+                i = digits_from(i + 1 + sign);
+            }
+        }
+    }
+    let rest = &bytes[i..];
+    if ["ns", "us", "ms"]
+        .iter()
+        .any(|unit| rest.starts_with(unit.as_bytes()))
+    {
+        i += 2;
+    } else if matches!(rest.first(), Some(b's' | b'm' | b'h' | b'd')) {
+        i += 1;
+    }
+    i
+}
+
 /// The field name an identifier stands for: a backticked one
 /// (`` `cs-uri-query` ``) without its backticks, any other as written.
 pub(crate) fn identifier_name(text: &str) -> String {
@@ -191,7 +456,8 @@ struct NestingBlock {
 }
 
 /// O(n) pre-scan that rejects inputs with bracket nesting deeper than
-/// `MAX_NESTING_DEPTH` or too many unmatched open brackets. Respects string
+/// `MAX_NESTING_DEPTH`, too many unmatched open brackets, or a tree deeper
+/// than `MAX_EXPRESSION_DEPTH` (see [`DepthBound`]). Respects string
 /// literals and comments so that brackets inside `"..."`, `# ...`, or
 /// `/* ... */` are ignored.
 fn check_nesting_depth(source: &str) -> ParseResult<()> {
@@ -212,6 +478,7 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
     // The depth at an `if` is the conditional blocks around it plus the open
     // `if` expressions plus itself. Blocks of `fn`, `for`, `while` and the
     // like are tracked so their markers pair up, but do not count.
+    let mut bound = DepthBound::new();
     let mut blocks: Vec<NestingBlock> = Vec::new();
     let mut conditional_blocks: usize = 0;
     let mut open_if_exprs: usize = 0;
@@ -254,6 +521,7 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
                 conditional,
                 open_if_exprs,
             });
+            bound.open(false, i)?;
             i += INDENT_MARKER.len();
             continue;
         }
@@ -264,6 +532,7 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
                 // inside it and never closed is a parse error pest reports.
                 open_if_exprs = block.open_if_exprs;
             }
+            bound.close(false, i)?;
             i += DEDENT_MARKER.len();
             continue;
         }
@@ -357,6 +626,17 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
                 i += 1;
             }
             let word = &source[start..i];
+            // The grammar matches these keywords without a word boundary,
+            // so `orx` is `or x` and `ifc then` is `if c then`: a word that
+            // starts with one may be one.
+            if word.starts_with("if") {
+                bound.op(IF_EXPRESSION_LEVELS, start)?;
+            } else if ["and", "or", "xor", "not", "in", "is"]
+                .iter()
+                .any(|keyword| word.starts_with(keyword))
+            {
+                bound.op(1, start)?;
+            }
             if !matches!(word, "if" | "elif" | "else") {
                 continue;
             }
@@ -398,7 +678,57 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
             continue;
         }
 
-        // Track bracket depth
+        // Literals whose `.`, `-`, `+` or `:` are not operators.
+        if b.is_ascii_digit() {
+            i += number_len(&bytes[i..]);
+            continue;
+        }
+        if b == b'@' {
+            i += timestamp_len(&bytes[i..]).max(1);
+            continue;
+        }
+
+        // Operators and separators, longest first.
+        let rest = &bytes[i..];
+        let symbol = if rest.starts_with(b"..=") {
+            3
+        } else if [
+            b"==", b"!=", b"<=", b">=", b"**", b"<<", b">>", b"->", b"=>", b"..", b"?.", b":=",
+        ]
+        .iter()
+        .any(|op| rest.starts_with(*op))
+        {
+            2
+        } else {
+            1
+        };
+        match &rest[..symbol] {
+            b"=" | b":=" | b":" | b"," | b";" => {
+                bound.separator(i)?;
+                i += symbol;
+                continue;
+            }
+            b"." | b"?." => {
+                bound.postfix(i)?;
+                i += symbol;
+                continue;
+            }
+            [b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'|' | b'^' | b'&' | b'~' | b'!'
+            | b'.' | b'?' | b'=', ..] => {
+                bound.op(1, i)?;
+                i += symbol;
+                continue;
+            }
+            _ => {}
+        }
+
+        // Track bracket depth. An opening bracket is also a level of the
+        // expression it opens in: a call or an index nests what precedes.
+        match b {
+            b'(' | b'[' | b'{' => bound.open(true, i)?,
+            b')' | b']' | b'}' => bound.close(true, i)?,
+            _ => {}
+        }
         match b {
             b'(' => {
                 depth += 1;
