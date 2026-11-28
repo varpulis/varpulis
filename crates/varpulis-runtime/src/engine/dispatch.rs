@@ -1163,6 +1163,7 @@ impl Engine {
         if let RuntimeSource::Merge(ref sources) = stream.source {
             let mut passes_filter = false;
             let mut dropped_without_value = false;
+            let cuts = evaluator::calls_cut();
             for ms in sources {
                 if ms.event_type == *event.event_type {
                     if let Some(ref filter) = ms.filter {
@@ -1185,6 +1186,7 @@ impl Engine {
                     }
                 }
             }
+            stream.calls_cut += evaluator::calls_cut() - cuts;
             if !passes_filter {
                 if dropped_without_value {
                     stream.filters_without_value += 1;
@@ -1394,6 +1396,7 @@ impl Engine {
     ) -> Result<StreamProcessResult, super::error::EngineError> {
         if let RuntimeSource::Merge(ref sources) = stream.source {
             let mut without_value = 0u64;
+            let cuts = evaluator::calls_cut();
             events.retain(|event| {
                 let mut dropped_without_value = false;
                 let keep = sources.iter().any(|ms| {
@@ -1417,6 +1420,7 @@ impl Engine {
                 keep
             });
             stream.filters_without_value += without_value;
+            stream.calls_cut += evaluator::calls_cut() - cuts;
             if events.is_empty() {
                 return Ok(StreamProcessResult {
                     emitted_events: vec![],
@@ -1498,6 +1502,7 @@ impl Engine {
             let mut passes_filter = false;
             let mut dropped_without_value = false;
             let mut matched_source_name = None;
+            let cuts = evaluator::calls_cut();
             for ms in sources {
                 if ms.event_type == *event.event_type {
                     if let Some(ref filter) = ms.filter {
@@ -1523,6 +1528,7 @@ impl Engine {
                     }
                 }
             }
+            stream.calls_cut += evaluator::calls_cut() - cuts;
             if !passes_filter {
                 if dropped_without_value {
                     stream.filters_without_value += 1;

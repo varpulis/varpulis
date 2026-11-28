@@ -1566,6 +1566,7 @@ impl Engine {
         let mut c = LossCounters::default();
         for stream in self.streams.values() {
             c.filters_without_value += stream.filters_without_value;
+            c.calls_cut += stream.calls_cut;
             if let Some(sase) = &stream.sase_engine {
                 c.runs_dropped += sase.total_runs_dropped;
                 c.runs_evicted += sase.total_runs_evicted;

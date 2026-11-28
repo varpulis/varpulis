@@ -418,6 +418,7 @@ impl Engine {
                 pst_forecaster,
                 last_raw_event: None,
                 filters_without_value: 0,
+                calls_cut: 0,
                 #[cfg(feature = "async-runtime")]
                 enrichment,
                 #[cfg(feature = "async-runtime")]

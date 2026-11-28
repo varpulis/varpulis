@@ -38,11 +38,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A user function that recursed deeply overflowed the stack, which aborts
   the process: `f(1000)` on `fn f(n) = if n <= 0 then 0 else 1 + f(n - 1)`,
   `return f(n)` on any event, a chain of 2000 functions each calling the
-  one before. Calls now nest at most 256 deep (`MAX_CALL_DEPTH`) and use at
-  most 1 MB of stack (`MAX_CALL_STACK`, 256 KB in the WASM build), which a
-  body holding its call 200 operators deep reaches in six calls. A call
-  past either has no value, as a failed call has: `.where()` counts the
-  dropped event in `filters_without_value`. Recursion stays allowed.
+  one before. Calls now nest at most 256 deep (`MAX_CALL_DEPTH`), the same
+  in debug, release and WASM builds: they run on a stack grown on demand,
+  so the limit is not the stack's size. Recursion stays allowed.
+- A call past the limit is cut, and the cut fails the whole evaluation
+  that made it: no `coalesce`, `is_null` or `??` turns it into a value,
+  and no `:=` keeps an old value in its place. The `.where()` drops its
+  event, the `.emit()` emits nothing, and each cut evaluation counts in a
+  new loss counter, `LossCounters::calls_cut`, which `Program::losses`
+  reports with the others.
 
 ### Fixed — a constant too deep to substitute is refused where it is declared
 

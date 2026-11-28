@@ -305,8 +305,9 @@ impl Program {
 
     /// What the program has let go of without an error: pattern runs not
     /// opened because a pattern held [`Program::max_runs`] runs already,
-    /// events a `.where()` discarded because its predicate had no value, and
-    /// timer periods skipped because the timers' clock jumped past them (see
+    /// events a `.where()` discarded because its predicate had no value,
+    /// evaluations that failed because a user-function call nested past the
+    /// runtime's limit (`calls_cut`), and timer periods skipped because the timers' clock jumped past them (see
     /// [`Program::fire_due`]).
     /// Plain counters, cheap to read on every batch; a host publishes them,
     /// since each one is a detection that may have been missed.
@@ -332,6 +333,11 @@ impl Program {
             self.losses_carried.filters_without_value,
             self.losses_base.filters_without_value,
             now.filters_without_value,
+        );
+        losses.calls_cut = since(
+            self.losses_carried.calls_cut,
+            self.losses_base.calls_cut,
+            now.calls_cut,
         );
         losses.timer_periods_skipped = self.timers.periods_skipped;
         losses

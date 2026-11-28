@@ -78,6 +78,12 @@ pub struct LossCounters {
     /// `varpulis-engine`'s `Program`, which fires the timers; an
     /// [`crate::Engine`] fires none and leaves it at 0.
     pub timer_periods_skipped: u64,
+    /// Evaluations that failed because a user-function call in them nested
+    /// deeper than the runtime's limit (`MAX_CALL_DEPTH`, 256 calls): a
+    /// `.where()` that dropped its event, an `.emit()` that emitted nothing,
+    /// an expression left without a value. The whole evaluation fails, not
+    /// only the call, so no `coalesce` or `is_null` turns it into a value.
+    pub calls_cut: u64,
 }
 
 /// Report from a hot reload operation
@@ -175,6 +181,9 @@ pub struct StreamDefinition {
     /// Events a `.where()` predicate let through as false because it had no
     /// true/false value: a missing field, a type mismatch, a failed call.
     pub filters_without_value: u64,
+    /// Evaluations of this stream in which a user-function call was cut
+    /// (see `evaluator::MAX_CALL_DEPTH`).
+    pub calls_cut: u64,
     /// Enrichment provider + cache (when .enrich() is used, async-runtime only)
     #[cfg(feature = "async-runtime")]
     pub enrichment: Option<(

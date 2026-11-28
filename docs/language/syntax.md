@@ -258,11 +258,15 @@ let double = x => x * 2
 let add = (a, b) => a + b
 ```
 
-A function may call itself or another function. Calls nest at most 256
-deep, and less when the function bodies are deep enough to fill the
-evaluator's stack budget (1 MB). A call past the limit has no value, like
-a call that fails: `.emit()` leaves the field out, and `.where()` drops the
-event and counts it in `filters_without_value`.
+A function may call itself or another function, up to 256 calls deep, the
+same in every build and in WASM. A call nested deeper is cut, and the cut
+fails the whole evaluation that made it, not only that call: no
+`coalesce`, `is_null` or `??` sees it as a value, and no `:=` keeps an old
+value in its place. The `.where()` drops its event, the `.emit()` emits
+nothing, and the evaluation counts in the `calls_cut` loss counter. In
+WASM, the JavaScript engine's own stack, which wasm code cannot grow,
+still bounds a recursion whose body holds its call deep inside a long
+expression: at 256 levels, a body about 50 operators deep exceeds it.
 
 ## Control Structures
 

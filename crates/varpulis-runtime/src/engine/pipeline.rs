@@ -145,6 +145,10 @@ pub async fn execute_pipeline(
             continue;
         }
 
+        // Every op but `.to()` runs without suspending, so on this thread:
+        // count the evaluations it had cut.
+        let counts_cuts = !matches!(op, RuntimeOp::To(_));
+        let cuts = evaluator::calls_cut();
         execute_op(
             op,
             &stream.name_arc,
@@ -162,6 +166,9 @@ pub async fn execute_pipeline(
             &mut stream.filters_without_value,
         )
         .await?;
+        if counts_cuts {
+            stream.calls_cut += evaluator::calls_cut().saturating_sub(cuts);
+        }
 
         // Don't exit early if the Forecast op hasn't run yet — it needs to
         // learn from every event even when Sequence produces no match.
@@ -1055,6 +1062,7 @@ fn execute_op_common(
                         config.fields.len(),
                         event.timestamp,
                     );
+                    let cuts = evaluator::calls_cut();
                     for (out_name, expr) in &config.fields {
                         if let Some(value) = evaluator::eval_expr_with_functions(
                             expr,
@@ -1065,6 +1073,11 @@ fn execute_op_common(
                         ) {
                             new_event.data.insert(Arc::clone(out_name), value);
                         }
+                    }
+                    // A field cut short is an error of the emit, not a
+                    // missing field: emit nothing (counted in `calls_cut`).
+                    if evaluator::calls_cut() != cuts {
+                        continue;
                     }
                     emitted.push(Arc::new(new_event));
                 }
@@ -1558,6 +1571,7 @@ pub fn execute_pipeline_sync(
             continue;
         }
 
+        let cuts = evaluator::calls_cut();
         execute_op_sync(
             op,
             &stream.name_arc,
@@ -1571,6 +1585,7 @@ pub fn execute_pipeline_sync(
             functions,
             &mut stream.filters_without_value,
         )?;
+        stream.calls_cut += evaluator::calls_cut() - cuts;
 
         // Don't exit early if the Forecast op hasn't run yet
         if current_events.is_empty() && !(has_forecast && matches!(op, RuntimeOp::Sequence(_))) {

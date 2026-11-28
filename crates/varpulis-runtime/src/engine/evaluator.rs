@@ -118,8 +118,36 @@ pub enum StmtResult {
 // Statement Evaluation
 // =============================================================================
 
-/// Evaluate a sequence of statements, returning the final value or control flow result
+/// Evaluate a sequence of statements, returning the final value or control
+/// flow result. Statements in which a user-function call was cut give
+/// `(Continue, None)` and count in [`calls_cut`].
 pub fn eval_stmts(
+    stmts: &[Spanned<Stmt>],
+    event: &Event,
+    ctx: &SequenceContext,
+    functions: &FxHashMap<String, UserFunction>,
+    bindings: &mut FxHashMap<String, Value>,
+) -> (StmtResult, Option<Value>) {
+    evaluation((StmtResult::Continue, None), || {
+        eval_stmts_inner(stmts, event, ctx, functions, bindings)
+    })
+}
+
+/// Evaluate a single statement; see [`eval_stmts`] for a cut call.
+pub fn eval_stmt(
+    stmt: &Stmt,
+    event: &Event,
+    ctx: &SequenceContext,
+    functions: &FxHashMap<String, UserFunction>,
+    bindings: &mut FxHashMap<String, Value>,
+) -> (StmtResult, Option<Value>) {
+    evaluation((StmtResult::Continue, None), || {
+        eval_stmt_inner(stmt, event, ctx, functions, bindings)
+    })
+}
+
+/// Evaluate a sequence of statements, returning the final value or control flow result
+fn eval_stmts_inner(
     stmts: &[Spanned<Stmt>],
     event: &Event,
     ctx: &SequenceContext,
@@ -129,7 +157,7 @@ pub fn eval_stmts(
     let mut last_value = None;
 
     for stmt in stmts {
-        let (result, value) = eval_stmt(&stmt.node, event, ctx, functions, bindings);
+        let (result, value) = eval_stmt_inner(&stmt.node, event, ctx, functions, bindings);
         last_value = value;
 
         match result {
@@ -144,7 +172,7 @@ pub fn eval_stmts(
 }
 
 /// Evaluate a single statement
-pub fn eval_stmt(
+fn eval_stmt_inner(
     stmt: &Stmt,
     event: &Event,
     ctx: &SequenceContext,
@@ -154,7 +182,7 @@ pub fn eval_stmt(
     match stmt {
         // Expression statement - evaluate and return value
         Stmt::Expr(expr) => {
-            let value = eval_expr_with_functions(expr, event, ctx, functions, bindings);
+            let value = eval_inner(expr, event, ctx, functions, bindings);
             (StmtResult::Continue, value)
         }
 
@@ -165,7 +193,7 @@ pub fn eval_stmt(
             ty: _,
             value,
         } => {
-            let val = eval_expr_with_functions(value, event, ctx, functions, bindings);
+            let val = eval_inner(value, event, ctx, functions, bindings);
             if let Some(v) = val {
                 bindings.insert(name.clone(), v);
             }
@@ -174,7 +202,7 @@ pub fn eval_stmt(
 
         // Constant declaration (treated as immutable variable)
         Stmt::ConstDecl { name, ty: _, value } => {
-            let val = eval_expr_with_functions(value, event, ctx, functions, bindings);
+            let val = eval_inner(value, event, ctx, functions, bindings);
             if let Some(v) = val {
                 bindings.insert(name.clone(), v);
             }
@@ -183,7 +211,7 @@ pub fn eval_stmt(
 
         // Variable assignment
         Stmt::Assignment { name, value } => {
-            let val = eval_expr_with_functions(value, event, ctx, functions, bindings);
+            let val = eval_inner(value, event, ctx, functions, bindings);
             if let Some(v) = val {
                 if let Some(existing) = bindings.get_mut(name) {
                     *existing = v;
@@ -203,10 +231,8 @@ pub fn eval_stmt(
                 inclusive,
             } = iter
             {
-                let s = eval_expr_with_functions(start, event, ctx, functions, bindings)
-                    .and_then(|v| v.as_int());
-                let e = eval_expr_with_functions(end, event, ctx, functions, bindings)
-                    .and_then(|v| v.as_int());
+                let s = eval_inner(start, event, ctx, functions, bindings).and_then(|v| v.as_int());
+                let e = eval_inner(end, event, ctx, functions, bindings).and_then(|v| v.as_int());
                 if let (Some(s), Some(e)) = (s, e) {
                     if *inclusive {
                         for i in s..=e {
@@ -216,7 +242,8 @@ pub fn eval_stmt(
                                     bindings.insert(var.clone(), Value::Int(i));
                                 }
                             }
-                            let (result, _) = eval_stmts(body, event, ctx, functions, bindings);
+                            let (result, _) =
+                                eval_stmts_inner(body, event, ctx, functions, bindings);
                             match result {
                                 StmtResult::Break => break,
                                 StmtResult::ContinueLoop => continue,
@@ -232,7 +259,8 @@ pub fn eval_stmt(
                                     bindings.insert(var.clone(), Value::Int(i));
                                 }
                             }
-                            let (result, _) = eval_stmts(body, event, ctx, functions, bindings);
+                            let (result, _) =
+                                eval_stmts_inner(body, event, ctx, functions, bindings);
                             match result {
                                 StmtResult::Break => break,
                                 StmtResult::ContinueLoop => continue,
@@ -245,7 +273,7 @@ pub fn eval_stmt(
                 return (StmtResult::Continue, None);
             }
 
-            let iter_val = eval_expr_with_functions(iter, event, ctx, functions, bindings);
+            let iter_val = eval_inner(iter, event, ctx, functions, bindings);
 
             if let Some(Value::Array(items)) = iter_val {
                 for item in items.iter().cloned() {
@@ -255,7 +283,7 @@ pub fn eval_stmt(
                             bindings.insert(var.clone(), item);
                         }
                     }
-                    let (result, _) = eval_stmts(body, event, ctx, functions, bindings);
+                    let (result, _) = eval_stmts_inner(body, event, ctx, functions, bindings);
 
                     match result {
                         StmtResult::Break => break,
@@ -274,7 +302,7 @@ pub fn eval_stmt(
                             bindings.insert(var.clone(), pair);
                         }
                     }
-                    let (result, _) = eval_stmts(body, event, ctx, functions, bindings);
+                    let (result, _) = eval_stmts_inner(body, event, ctx, functions, bindings);
 
                     match result {
                         StmtResult::Break => break,
@@ -293,7 +321,7 @@ pub fn eval_stmt(
                             bindings.insert(var.clone(), Value::Int(i));
                         }
                     }
-                    let (result, _) = eval_stmts(body, event, ctx, functions, bindings);
+                    let (result, _) = eval_stmts_inner(body, event, ctx, functions, bindings);
 
                     match result {
                         StmtResult::Break => break,
@@ -319,12 +347,12 @@ pub fn eval_stmt(
                     break;
                 }
 
-                let cond_val = eval_expr_with_functions(cond, event, ctx, functions, bindings);
+                let cond_val = eval_inner(cond, event, ctx, functions, bindings);
                 if !cond_val.and_then(|v| v.as_bool()).unwrap_or(false) {
                     break;
                 }
 
-                let (result, _) = eval_stmts(body, event, ctx, functions, bindings);
+                let (result, _) = eval_stmts_inner(body, event, ctx, functions, bindings);
 
                 match result {
                     StmtResult::Break => break,
@@ -344,23 +372,23 @@ pub fn eval_stmt(
             elif_branches,
             else_branch,
         } => {
-            let cond_val = eval_expr_with_functions(cond, event, ctx, functions, bindings);
+            let cond_val = eval_inner(cond, event, ctx, functions, bindings);
 
             if cond_val.and_then(|v| v.as_bool()).unwrap_or(false) {
-                return eval_stmts(then_branch, event, ctx, functions, bindings);
+                return eval_stmts_inner(then_branch, event, ctx, functions, bindings);
             }
 
             // Check elif branches
             for (elif_cond, elif_body) in elif_branches {
-                let elif_val = eval_expr_with_functions(elif_cond, event, ctx, functions, bindings);
+                let elif_val = eval_inner(elif_cond, event, ctx, functions, bindings);
                 if elif_val.and_then(|v| v.as_bool()).unwrap_or(false) {
-                    return eval_stmts(elif_body, event, ctx, functions, bindings);
+                    return eval_stmts_inner(elif_body, event, ctx, functions, bindings);
                 }
             }
 
             // Else branch
             if let Some(else_body) = else_branch {
-                return eval_stmts(else_body, event, ctx, functions, bindings);
+                return eval_stmts_inner(else_body, event, ctx, functions, bindings);
             }
 
             (StmtResult::Continue, None)
@@ -376,7 +404,7 @@ pub fn eval_stmt(
         Stmt::Return(expr) => {
             let value = expr
                 .as_ref()
-                .and_then(|e| eval_expr_with_functions(e, event, ctx, functions, bindings));
+                .and_then(|e| eval_inner(e, event, ctx, functions, bindings));
             (StmtResult::Return(value.clone()), value)
         }
 
@@ -385,9 +413,7 @@ pub fn eval_stmt(
             let mut new_event = Event::new(event_type.clone());
             new_event.timestamp = event.timestamp;
             for arg in fields {
-                if let Some(value) =
-                    eval_expr_with_functions(&arg.value, event, ctx, functions, bindings)
-                {
+                if let Some(value) = eval_inner(&arg.value, event, ctx, functions, bindings) {
                     new_event.data.insert(arg.name.clone().into(), value);
                 }
             }
@@ -403,38 +429,121 @@ pub fn eval_stmt(
 /// The most user-function calls that may be open at once on a thread.
 ///
 /// Recursion is part of the language (`fn fib(n)` calls itself), and each
-/// call nests the evaluator once more on the caller's stack: `return f(n)`,
-/// or `f(1000)` on a recursive `f`, overflowed it, which aborts the process.
-/// A call past a limit has no value, like any other failed call: the
-/// `.emit()` leaves its field out, and a `.where()` drops the event and
-/// counts it in `LossCounters::filters_without_value`.
+/// call nests the evaluator once more: `return f(n)`, or `f(1000)` on a
+/// recursive `f`, overflowed the stack, which aborts the process.
 ///
-/// A plain recursive call costs about 3.5 KB of stack in a release build,
-/// so 256 of them take under 1 MB. A body can cost far more: measured, one
-/// that holds its recursive call 200 operators deep takes 170 KB a level.
-/// [`MAX_CALL_STACK`] bounds that case, and debug builds, whose frames are
-/// ten times larger.
+/// A call past the limit is cut, and a cut is an evaluation error of the
+/// whole expression that made the call, not a value of that call: no
+/// `coalesce`, `is_null` or `??` sees it, and no `:=` keeps an old value in
+/// its place. The expression has no value, the `.where()` drops its event,
+/// the `.emit()` emits nothing, and each cut expression counts in
+/// `LossCounters::calls_cut` (see [`calls_cut`]).
+///
+/// The limit is the same in every build: the calls run on a stack grown on
+/// demand, so it is not the stack that decides.
 pub const MAX_CALL_DEPTH: usize = 256;
 
-/// The most stack the open user-function calls of a thread may use, from
-/// the frame of the outermost one.
-///
-/// A call that would start past it has no value, as one past
-/// [`MAX_CALL_DEPTH`] has. The last call allowed still evaluates its body:
-/// at most the stack of the deepest expression the parser accepts. 1 MB
-/// leaves room for that and for the host on a 2 MB thread (a tokio
-/// worker's default) in a release build; the WASM build runs on a 1 MB
-/// stack and gets a quarter of it.
-pub const MAX_CALL_STACK: usize = if cfg!(target_arch = "wasm32") {
-    256 << 10
+/// Stack a call must find free before it runs on the current one. A level
+/// costs about 3.5 KB in a release build and ten times that in a debug one;
+/// a body that holds its recursive call 200 operators deep, the deepest the
+/// parser accepts, about 170 KB in release.
+const RED_ZONE: usize = if cfg!(debug_assertions) {
+    4 << 20
 } else {
     1 << 20
 };
 
+/// Size of each stack segment grown for the calls.
+const SEGMENT: usize = if cfg!(debug_assertions) {
+    32 << 20
+} else {
+    8 << 20
+};
+
+/// Without a known stack limit (wasm32), how much of the stack the calls
+/// may use from the outermost one before growing a segment.
+const UNKNOWN_STACK_BUDGET: usize = 256 << 10;
+
 thread_local! {
-    /// User-function calls open on this thread, and where on the stack the
-    /// outermost one started.
-    static CALLS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// User-function calls open on this thread.
+    static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The evaluation under way had a call cut.
+    static CUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Evaluations open on this thread, one inside another.
+    static EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Evaluations cut on this thread, ever.
+    static CUTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Without a known stack limit: where the current segment starts and
+    /// how much of it the calls may use; 0 when no call is open.
+    static SEGMENT_LEFT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Evaluations cut on this thread since it started.
+///
+/// An evaluation is cut when a user-function call in it went past
+/// [`MAX_CALL_DEPTH`]: an expression, a filter, a call. Monotonic; a
+/// caller counts the difference across the work it attributes.
+pub fn calls_cut() -> u64 {
+    CUTS.with(std::cell::Cell::get)
+}
+
+/// Run one evaluation, `cut` in place of its result if a call in it was cut.
+///
+/// Nested evaluations pass a cut outwards; only the outermost counts it.
+fn evaluation<R>(cut: R, run: impl FnOnce() -> R) -> R {
+    let outer = EVALUATIONS.with(|e| e.replace(e.get() + 1));
+    let earlier = CUT.with(|c| c.replace(false));
+    let result = run();
+    EVALUATIONS.with(|e| e.set(outer));
+    // Inside another evaluation, the cut fails that one too; outermost, it
+    // is counted here and goes no further.
+    let was_cut = CUT.with(|c| c.replace(outer > 0 && (earlier || c.get())));
+    if !was_cut {
+        return result;
+    }
+    if outer == 0 {
+        CUTS.with(|c| c.set(c.get() + 1));
+    }
+    cut
+}
+
+/// The address of a local near the top of the stack, as a number: a
+/// measure of how deep the stack is, to a frame.
+#[inline(never)]
+fn frame_address() -> usize {
+    let marker = 0u8;
+    std::ptr::addr_of!(marker) as usize
+}
+
+/// Run `f` where at least [`RED_ZONE`] of stack is free, on a new segment
+/// of [`SEGMENT`] when the current stack has less.
+fn on_enough_stack<R>(f: impl FnOnce() -> R) -> R {
+    match stacker::remaining_stack() {
+        Some(remaining) if remaining >= RED_ZONE => f(),
+        Some(_) => stacker::grow(SEGMENT, f),
+        // No limit known: measure from where the segment's calls started.
+        None => {
+            let frame = frame_address();
+            let (start, budget) = SEGMENT_LEFT.with(|s| {
+                let (start, budget) = s.get();
+                if start == 0 {
+                    s.set((frame, UNKNOWN_STACK_BUDGET));
+                    (frame, UNKNOWN_STACK_BUDGET)
+                } else {
+                    (start, budget)
+                }
+            });
+            if start.abs_diff(frame) < budget {
+                return f();
+            }
+            stacker::grow(SEGMENT, || {
+                let outer = SEGMENT_LEFT.with(|s| s.replace((frame_address(), SEGMENT - RED_ZONE)));
+                let result = f();
+                SEGMENT_LEFT.with(|s| s.set(outer));
+                result
+            })
+        }
+    }
 }
 
 /// One open user-function call; closing it, even by unwinding, frees its
@@ -442,34 +551,34 @@ thread_local! {
 struct CallLevel;
 
 impl CallLevel {
-    /// Open a level for a call whose frame is at `frame`, or `None` past
-    /// [`MAX_CALL_DEPTH`] or [`MAX_CALL_STACK`].
-    fn enter(frame: usize) -> Option<Self> {
+    /// Open a level, or `None` past [`MAX_CALL_DEPTH`].
+    fn enter() -> Option<Self> {
         CALLS.with(|calls| {
-            let (open, base) = calls.get();
-            let base = if open == 0 { frame } else { base };
-            if open >= MAX_CALL_DEPTH || base.abs_diff(frame) > MAX_CALL_STACK {
-                return None;
-            }
-            calls.set((open + 1, base));
-            Some(Self)
+            let open = calls.get();
+            (open < MAX_CALL_DEPTH).then(|| {
+                calls.set(open + 1);
+                Self
+            })
         })
     }
 }
 
 impl Drop for CallLevel {
     fn drop(&mut self) {
-        CALLS.with(|calls| {
-            let (open, base) = calls.get();
-            calls.set((open - 1, base));
+        let open = CALLS.with(|calls| {
+            calls.set(calls.get() - 1);
+            calls.get()
         });
+        if open == 0 {
+            SEGMENT_LEFT.with(|s| s.set((0, 0)));
+        }
     }
 }
 
 /// Execute a user-defined function with proper statement evaluation.
 ///
-/// A call deeper than [`MAX_CALL_DEPTH`], or starting past
-/// [`MAX_CALL_STACK`] of stack, has no value.
+/// A call nested deeper than [`MAX_CALL_DEPTH`] is cut, and with it this
+/// whole call: it returns `None` and counts in [`calls_cut`].
 pub fn call_user_function(
     func: &UserFunction,
     args: &[Value],
@@ -477,16 +586,40 @@ pub fn call_user_function(
     ctx: &SequenceContext,
     functions: &FxHashMap<String, UserFunction>,
 ) -> Option<Value> {
-    // Where this call's frame is: the address of a local, as a number.
-    let frame_marker = 0u8;
-    let frame = std::ptr::addr_of!(frame_marker) as usize;
-    let Some(_level) = CallLevel::enter(frame) else {
+    evaluation(None, || {
+        call_user_function_inner(func, args, event, ctx, functions)
+    })
+}
+
+fn call_user_function_inner(
+    func: &UserFunction,
+    args: &[Value],
+    event: &Event,
+    ctx: &SequenceContext,
+    functions: &FxHashMap<String, UserFunction>,
+) -> Option<Value> {
+    // Once a call is cut, the evaluation has failed: make no other.
+    if CUT.with(std::cell::Cell::get) {
+        return None;
+    }
+    let Some(_level) = CallLevel::enter() else {
         debug!(
-            "call to {} not made: past {MAX_CALL_DEPTH} calls or {MAX_CALL_STACK} bytes of stack",
+            "call to {} cut: more than {MAX_CALL_DEPTH} calls open",
             func.name
         );
+        CUT.with(|c| c.set(true));
         return None;
     };
+    on_enough_stack(|| call_body(func, args, event, ctx, functions))
+}
+
+fn call_body(
+    func: &UserFunction,
+    args: &[Value],
+    event: &Event,
+    ctx: &SequenceContext,
+    functions: &FxHashMap<String, UserFunction>,
+) -> Option<Value> {
     // Bind parameters to argument values (pre-allocate for params + local vars)
     let mut bindings =
         FxHashMap::with_capacity_and_hasher(func.params.len() + 8, Default::default());
@@ -497,7 +630,7 @@ pub fn call_user_function(
     }
 
     // Execute function body
-    let (result, last_value) = eval_stmts(&func.body, event, ctx, functions, &mut bindings);
+    let (result, last_value) = eval_stmts_inner(&func.body, event, ctx, functions, &mut bindings);
 
     // Return value from explicit return or last expression
     match result {
@@ -527,8 +660,7 @@ pub fn eval_filter_expr(
     }
 
     EMPTY_FUNCTIONS.with(|functions| {
-        EMPTY_BINDINGS
-            .with(|bindings| eval_expr_with_functions(expr, event, ctx, functions, bindings))
+        EMPTY_BINDINGS.with(|bindings| eval_inner(expr, event, ctx, functions, bindings))
     })
 }
 
@@ -953,7 +1085,7 @@ fn eval_args(
             // arguments; as a value it is nothing.
             varpulis_core::ast::Arg::Positional(Expr::Lambda { .. }) => Value::Null,
             varpulis_core::ast::Arg::Positional(e) | varpulis_core::ast::Arg::Named(_, e) => {
-                eval_expr_with_functions(e, event, ctx, functions, bindings).unwrap_or(Value::Null)
+                eval_inner(e, event, ctx, functions, bindings).unwrap_or(Value::Null)
             }
         })
         .collect()
@@ -988,7 +1120,7 @@ fn eval_method_call(
                         .filter(|item| {
                             let mut local = bindings.clone();
                             local.insert(param_name.clone(), item.clone());
-                            eval_expr_with_functions(body, event, ctx, functions, &local)
+                            eval_inner(body, event, ctx, functions, &local)
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false)
                         })
@@ -1010,7 +1142,7 @@ fn eval_method_call(
                         .filter_map(|item| {
                             let mut local = bindings.clone();
                             local.insert(param_name.clone(), item);
-                            eval_expr_with_functions(body, event, ctx, functions, &local)
+                            eval_inner(body, event, ctx, functions, &local)
                         })
                         .collect();
                     return Some(Value::array(mapped));
@@ -1043,6 +1175,19 @@ pub fn eval_expr_with_udfs(
     bindings: &FxHashMap<String, Value>,
     udf_registry: &crate::udf::UdfRegistry,
 ) -> Option<Value> {
+    evaluation(None, || {
+        eval_with_udfs_inner(expr, event, ctx, functions, bindings, udf_registry)
+    })
+}
+
+fn eval_with_udfs_inner(
+    expr: &varpulis_core::ast::Expr,
+    event: &Event,
+    ctx: &SequenceContext,
+    functions: &FxHashMap<String, UserFunction>,
+    bindings: &FxHashMap<String, Value>,
+    udf_registry: &crate::udf::UdfRegistry,
+) -> Option<Value> {
     use varpulis_core::ast::Expr as E;
 
     // For Call expressions, check UDF registry first
@@ -1056,7 +1201,7 @@ pub fn eval_expr_with_udfs(
     }
 
     // Fall through to standard evaluation
-    eval_expr_with_functions(expr, event, ctx, functions, bindings)
+    eval_inner(expr, event, ctx, functions, bindings)
 }
 
 /// A filter's verdict on `event`, and whether a condition with no value
@@ -1069,7 +1214,22 @@ pub fn eval_expr_with_udfs(
 /// have changed it: the event was dropped for want of a value, not because a
 /// condition was false. `total > 250.0 and id != "x"` on an event without
 /// `total` is such a drop. No allocation beyond the evaluation itself.
+///
+/// A filter in which a user-function call was cut is `(false, false)`: the
+/// event is dropped and counts in [`calls_cut`], not as wanting a value.
 pub fn filter_verdict(
+    expr: &varpulis_core::ast::Expr,
+    event: &Event,
+    ctx: &SequenceContext,
+    functions: &FxHashMap<String, UserFunction>,
+    bindings: &FxHashMap<String, Value>,
+) -> (bool, bool) {
+    evaluation((false, false), || {
+        filter_verdict_inner(expr, event, ctx, functions, bindings)
+    })
+}
+
+fn filter_verdict_inner(
     expr: &varpulis_core::ast::Expr,
     event: &Event,
     ctx: &SequenceContext,
@@ -1084,22 +1244,22 @@ pub fn filter_verdict(
             left,
             right,
         } => {
-            let (l, l_no_value) = filter_verdict(left, event, ctx, functions, bindings);
+            let (l, l_no_value) = filter_verdict_inner(left, event, ctx, functions, bindings);
             if !l {
                 return (false, l_no_value);
             }
-            filter_verdict(right, event, ctx, functions, bindings)
+            filter_verdict_inner(right, event, ctx, functions, bindings)
         }
         Expr::Binary {
             op: BinOp::Or,
             left,
             right,
         } => {
-            let (l, l_no_value) = filter_verdict(left, event, ctx, functions, bindings);
+            let (l, l_no_value) = filter_verdict_inner(left, event, ctx, functions, bindings);
             if l {
                 return (true, false);
             }
-            let (r, r_no_value) = filter_verdict(right, event, ctx, functions, bindings);
+            let (r, r_no_value) = filter_verdict_inner(right, event, ctx, functions, bindings);
             (r, !r && (l_no_value || r_no_value))
         }
         Expr::Binary {
@@ -1107,22 +1267,33 @@ pub fn filter_verdict(
             left,
             right,
         } => {
-            let (l, l_no_value) = filter_verdict(left, event, ctx, functions, bindings);
-            let (r, r_no_value) = filter_verdict(right, event, ctx, functions, bindings);
+            let (l, l_no_value) = filter_verdict_inner(left, event, ctx, functions, bindings);
+            let (r, r_no_value) = filter_verdict_inner(right, event, ctx, functions, bindings);
             let v = l ^ r;
             (v, !v && (l_no_value || r_no_value))
         }
-        _ => match eval_expr_with_functions(expr, event, ctx, functions, bindings)
-            .and_then(|v| v.as_bool())
-        {
+        _ => match eval_inner(expr, event, ctx, functions, bindings).and_then(|v| v.as_bool()) {
             Some(v) => (v, false),
             None => (false, true),
         },
     }
 }
 
-/// Evaluate expression with access to user-defined functions
+/// Evaluate expression with access to user-defined functions.
+///
+/// An expression in which a user-function call was cut has no value, and
+/// counts in [`calls_cut`].
 pub fn eval_expr_with_functions(
+    expr: &varpulis_core::ast::Expr,
+    event: &Event,
+    ctx: &SequenceContext,
+    functions: &FxHashMap<String, UserFunction>,
+    bindings: &FxHashMap<String, Value>,
+) -> Option<Value> {
+    evaluation(None, || eval_inner(expr, event, ctx, functions, bindings))
+}
+
+fn eval_inner(
     expr: &varpulis_core::ast::Expr,
     event: &Event,
     ctx: &SequenceContext,
@@ -1150,7 +1321,7 @@ pub fn eval_expr_with_functions(
         Expr::Array(items) => {
             let values: Vec<Value> = items
                 .iter()
-                .filter_map(|e| eval_expr_with_functions(e, event, ctx, functions, bindings))
+                .filter_map(|e| eval_inner(e, event, ctx, functions, bindings))
                 .collect();
             Some(Value::array(values))
         }
@@ -1160,9 +1331,7 @@ pub fn eval_expr_with_functions(
             let mut map: IndexMap<std::sync::Arc<str>, Value, FxBuildHasher> =
                 IndexMap::with_hasher(FxBuildHasher);
             for (key, value_expr) in entries {
-                if let Some(value) =
-                    eval_expr_with_functions(value_expr, event, ctx, functions, bindings)
-                {
+                if let Some(value) = eval_inner(value_expr, event, ctx, functions, bindings) {
                     map.insert(key.clone().into(), value);
                 }
             }
@@ -1180,13 +1349,11 @@ pub fn eval_expr_with_functions(
                 event
                     .get(format!("_events_{alias}").as_str())
                     .cloned()
-                    .or_else(|| {
-                        eval_expr_with_functions(container, event, ctx, functions, bindings)
-                    })?
+                    .or_else(|| eval_inner(container, event, ctx, functions, bindings))?
             } else {
-                eval_expr_with_functions(container, event, ctx, functions, bindings)?
+                eval_inner(container, event, ctx, functions, bindings)?
             };
-            let index_val = eval_expr_with_functions(index, event, ctx, functions, bindings)?;
+            let index_val = eval_inner(index, event, ctx, functions, bindings)?;
 
             match (&container_val, &index_val) {
                 (Value::Array(arr), Value::Int(idx)) => {
@@ -1217,11 +1384,10 @@ pub fn eval_expr_with_functions(
             start,
             end,
         } => {
-            let container_val =
-                eval_expr_with_functions(container, event, ctx, functions, bindings)?;
+            let container_val = eval_inner(container, event, ctx, functions, bindings)?;
             let start_val = start
                 .as_ref()
-                .and_then(|e| eval_expr_with_functions(e, event, ctx, functions, bindings))
+                .and_then(|e| eval_inner(e, event, ctx, functions, bindings))
                 .and_then(|v| v.as_int())
                 .unwrap_or(0) as usize;
 
@@ -1229,7 +1395,7 @@ pub fn eval_expr_with_functions(
                 Value::Array(arr) => {
                     let end_val = end
                         .as_ref()
-                        .and_then(|e| eval_expr_with_functions(e, event, ctx, functions, bindings))
+                        .and_then(|e| eval_inner(e, event, ctx, functions, bindings))
                         .and_then(|v| v.as_int())
                         .unwrap_or(arr.len() as i64) as usize;
                     let end_val = end_val.min(arr.len());
@@ -1243,7 +1409,7 @@ pub fn eval_expr_with_functions(
                     let chars: Vec<char> = s.chars().collect();
                     let end_val = end
                         .as_ref()
-                        .and_then(|e| eval_expr_with_functions(e, event, ctx, functions, bindings))
+                        .and_then(|e| eval_inner(e, event, ctx, functions, bindings))
                         .and_then(|v| v.as_int())
                         .unwrap_or(chars.len() as i64) as usize;
                     let end_val = end_val.min(chars.len());
@@ -1265,10 +1431,10 @@ pub fn eval_expr_with_functions(
             end,
             inclusive,
         } => {
-            let start_val = eval_expr_with_functions(start, event, ctx, functions, bindings)
-                .and_then(|v| v.as_int())?;
-            let end_val = eval_expr_with_functions(end, event, ctx, functions, bindings)
-                .and_then(|v| v.as_int())?;
+            let start_val =
+                eval_inner(start, event, ctx, functions, bindings).and_then(|v| v.as_int())?;
+            let end_val =
+                eval_inner(end, event, ctx, functions, bindings).and_then(|v| v.as_int())?;
 
             let range: Vec<Value> = if *inclusive {
                 (start_val..=end_val).map(Value::Int).collect()
@@ -1280,11 +1446,9 @@ pub fn eval_expr_with_functions(
 
         // Null coalescing: expr ?? default
         Expr::Coalesce { expr: e, default } => {
-            let val = eval_expr_with_functions(e, event, ctx, functions, bindings);
+            let val = eval_inner(e, event, ctx, functions, bindings);
             match val {
-                Some(Value::Null) | None => {
-                    eval_expr_with_functions(default, event, ctx, functions, bindings)
-                }
+                Some(Value::Null) | None => eval_inner(default, event, ctx, functions, bindings),
                 v => v,
             }
         }
@@ -1331,7 +1495,7 @@ pub fn eval_expr_with_functions(
             }
             // General case: evaluate object, extract member from Map
             // Enables first(f).ip, last(f).field, b[0].field patterns
-            let obj_val = eval_expr_with_functions(object, event, ctx, functions, bindings)?;
+            let obj_val = eval_inner(object, event, ctx, functions, bindings)?;
             if let Value::Map(map) = obj_val {
                 return map.get(member.as_str()).cloned();
             }
@@ -1430,7 +1594,7 @@ pub fn eval_expr_with_functions(
 
                 // Check user-defined functions first - use full statement evaluation
                 if let Some(user_fn) = functions.get(func_name) {
-                    return call_user_function(user_fn, &arg_values, event, ctx, functions);
+                    return call_user_function_inner(user_fn, &arg_values, event, ctx, functions);
                 }
 
                 // Delegate to centralized built-in function evaluator
@@ -1444,8 +1608,7 @@ pub fn eval_expr_with_functions(
                 // A receiver the event does not carry is `null`, as a missing
                 // argument is: `b.is_null()` holds for an event without `b`.
                 let receiver_val =
-                    eval_expr_with_functions(receiver, event, ctx, functions, bindings)
-                        .unwrap_or(Value::Null);
+                    eval_inner(receiver, event, ctx, functions, bindings).unwrap_or(Value::Null);
                 let arg_values = eval_args(args, event, ctx, functions, bindings);
                 eval_method_call(
                     member,
@@ -1474,7 +1637,7 @@ pub fn eval_expr_with_functions(
             right,
         } => {
             let holds = |e: &Expr| {
-                eval_expr_with_functions(e, event, ctx, functions, bindings)
+                eval_inner(e, event, ctx, functions, bindings)
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
             };
@@ -1485,8 +1648,8 @@ pub fn eval_expr_with_functions(
             }))
         }
         Expr::Binary { op, left, right } => {
-            let left_val = eval_expr_with_functions(left, event, ctx, functions, bindings)?;
-            let right_val = eval_expr_with_functions(right, event, ctx, functions, bindings)?;
+            let left_val = eval_inner(left, event, ctx, functions, bindings)?;
+            let right_val = eval_inner(right, event, ctx, functions, bindings)?;
 
             match op {
                 BinOp::Add => match (&left_val, &right_val) {
@@ -1618,7 +1781,7 @@ pub fn eval_expr_with_functions(
         Expr::Unary {
             op: varpulis_core::ast::UnaryOp::Not,
             expr: inner,
-        } => match eval_expr_with_functions(inner, event, ctx, functions, bindings) {
+        } => match eval_inner(inner, event, ctx, functions, bindings) {
             Some(Value::Bool(b)) => Some(Value::Bool(!b)),
             None | Some(Value::Null) => Some(Value::Bool(true)),
             Some(_) => None,
@@ -1626,7 +1789,7 @@ pub fn eval_expr_with_functions(
 
         // Unary operations
         Expr::Unary { op, expr: inner } => {
-            let val = eval_expr_with_functions(inner, event, ctx, functions, bindings)?;
+            let val = eval_inner(inner, event, ctx, functions, bindings)?;
             match op {
                 varpulis_core::ast::UnaryOp::Neg => match val {
                     Value::Int(n) => Some(Value::Int(-n)),
@@ -1643,11 +1806,11 @@ pub fn eval_expr_with_functions(
             else_branch,
         } => {
             // Evaluate condition
-            let cond_val = eval_expr_with_functions(cond, event, ctx, functions, bindings)?;
+            let cond_val = eval_inner(cond, event, ctx, functions, bindings)?;
             if cond_val.as_bool().unwrap_or(false) {
-                eval_expr_with_functions(then_branch, event, ctx, functions, bindings)
+                eval_inner(then_branch, event, ctx, functions, bindings)
             } else {
-                eval_expr_with_functions(else_branch, event, ctx, functions, bindings)
+                eval_inner(else_branch, event, ctx, functions, bindings)
             }
         }
         Expr::Timestamp(ns) => Some(Value::Timestamp(*ns)),
@@ -1656,7 +1819,7 @@ pub fn eval_expr_with_functions(
         Expr::OptionalMember {
             expr: object,
             member,
-        } => eval_expr_with_functions(
+        } => eval_inner(
             &Expr::Member {
                 expr: object.clone(),
                 member: member.clone(),
@@ -1669,11 +1832,11 @@ pub fn eval_expr_with_functions(
         Expr::Block { stmts, result } => {
             let mut local = bindings.clone();
             for (name, _ty, value, _mutable) in stmts {
-                if let Some(v) = eval_expr_with_functions(value, event, ctx, functions, &local) {
+                if let Some(v) = eval_inner(value, event, ctx, functions, &local) {
                     local.insert(name.clone(), v);
                 }
             }
-            eval_expr_with_functions(result, event, ctx, functions, &local)
+            eval_inner(result, event, ctx, functions, &local)
         }
         // A lambda is not a value: `filter` and `map` read it from their raw
         // arguments. This match lists every kind of expression and has no
@@ -1694,9 +1857,22 @@ pub fn eval_expr_ctx(expr: &varpulis_core::ast::Expr, ctx: &EvalContext) -> Opti
     eval_expr_with_functions(expr, ctx.event, ctx.seq_ctx, ctx.functions, ctx.bindings)
 }
 
-/// Evaluate a pattern expression
-#[allow(clippy::only_used_in_recursion)]
+/// Evaluate a pattern expression; one in which a user-function call was cut
+/// has no value and counts in [`calls_cut`].
 pub fn eval_pattern_expr(
+    expr: &varpulis_core::ast::Expr,
+    events: &[SharedEvent],
+    ctx: &SequenceContext,
+    functions: &FxHashMap<String, UserFunction>,
+    pattern_vars: &FxHashMap<String, Value>,
+) -> Option<Value> {
+    evaluation(None, || {
+        eval_pattern_inner(expr, events, ctx, functions, pattern_vars)
+    })
+}
+
+#[allow(clippy::only_used_in_recursion)]
+fn eval_pattern_inner(
     expr: &varpulis_core::ast::Expr,
     events: &[SharedEvent],
     ctx: &SequenceContext,
@@ -1709,7 +1885,7 @@ pub fn eval_pattern_expr(
         // Lambda: params => body - evaluate body with params bound
         Expr::Lambda { params: _, body } => {
             // For pattern lambdas, the first param is typically "events"
-            eval_pattern_expr(body, events, ctx, functions, pattern_vars)
+            eval_pattern_inner(body, events, ctx, functions, pattern_vars)
         }
 
         // Block with let bindings
@@ -1717,12 +1893,12 @@ pub fn eval_pattern_expr(
             let mut local_vars = pattern_vars.clone();
             for (name, _ty, value_expr, _mutable) in stmts {
                 if let Some(val) =
-                    eval_pattern_expr(value_expr, events, ctx, functions, &local_vars)
+                    eval_pattern_inner(value_expr, events, ctx, functions, &local_vars)
                 {
                     local_vars.insert(name.clone(), val);
                 }
             }
-            eval_pattern_expr(result, events, ctx, functions, &local_vars)
+            eval_pattern_inner(result, events, ctx, functions, &local_vars)
         }
 
         // Function call - check for builtins
@@ -1732,7 +1908,7 @@ pub fn eval_pattern_expr(
                 if func_name == "len" {
                     if let Some(Arg::Positional(arr_expr)) = args.first() {
                         if let Some(Value::Array(arr)) =
-                            eval_pattern_expr(arr_expr, events, ctx, functions, pattern_vars)
+                            eval_pattern_inner(arr_expr, events, ctx, functions, pattern_vars)
                         {
                             return Some(Value::Int(arr.len() as i64));
                         }
@@ -1743,7 +1919,7 @@ pub fn eval_pattern_expr(
                 if func_name == "first" {
                     if let Some(Arg::Positional(arr_expr)) = args.first() {
                         if let Some(Value::Array(arr)) =
-                            eval_pattern_expr(arr_expr, events, ctx, functions, pattern_vars)
+                            eval_pattern_inner(arr_expr, events, ctx, functions, pattern_vars)
                         {
                             return arr.first().cloned();
                         }
@@ -1754,7 +1930,7 @@ pub fn eval_pattern_expr(
                 if func_name == "last" {
                     if let Some(Arg::Positional(arr_expr)) = args.first() {
                         if let Some(Value::Array(arr)) =
-                            eval_pattern_expr(arr_expr, events, ctx, functions, pattern_vars)
+                            eval_pattern_inner(arr_expr, events, ctx, functions, pattern_vars)
                         {
                             return arr.last().cloned();
                         }
@@ -1765,7 +1941,7 @@ pub fn eval_pattern_expr(
                 if func_name == "avg" {
                     if let Some(Arg::Positional(arr_expr)) = args.first() {
                         if let Some(Value::Array(arr)) =
-                            eval_pattern_expr(arr_expr, events, ctx, functions, pattern_vars)
+                            eval_pattern_inner(arr_expr, events, ctx, functions, pattern_vars)
                         {
                             let nums: Vec<f64> = arr
                                 .iter()
@@ -1788,7 +1964,7 @@ pub fn eval_pattern_expr(
                 if func_name == "variance" {
                     if let Some(Arg::Positional(arr_expr)) = args.first() {
                         if let Some(Value::Array(arr)) =
-                            eval_pattern_expr(arr_expr, events, ctx, functions, pattern_vars)
+                            eval_pattern_inner(arr_expr, events, ctx, functions, pattern_vars)
                         {
                             let nums: Vec<f64> = arr
                                 .iter()
@@ -1813,7 +1989,7 @@ pub fn eval_pattern_expr(
                 if func_name == "sum" {
                     if let Some(Arg::Positional(arr_expr)) = args.first() {
                         if let Some(Value::Array(arr)) =
-                            eval_pattern_expr(arr_expr, events, ctx, functions, pattern_vars)
+                            eval_pattern_inner(arr_expr, events, ctx, functions, pattern_vars)
                         {
                             let sum: f64 = arr
                                 .iter()
@@ -1832,7 +2008,7 @@ pub fn eval_pattern_expr(
                 if func_name == "min" {
                     if let Some(Arg::Positional(arr_expr)) = args.first() {
                         if let Some(Value::Array(arr)) =
-                            eval_pattern_expr(arr_expr, events, ctx, functions, pattern_vars)
+                            eval_pattern_inner(arr_expr, events, ctx, functions, pattern_vars)
                         {
                             let min = arr
                                 .iter()
@@ -1854,7 +2030,7 @@ pub fn eval_pattern_expr(
                 if func_name == "max" {
                     if let Some(Arg::Positional(arr_expr)) = args.first() {
                         if let Some(Value::Array(arr)) =
-                            eval_pattern_expr(arr_expr, events, ctx, functions, pattern_vars)
+                            eval_pattern_inner(arr_expr, events, ctx, functions, pattern_vars)
                         {
                             let max = arr
                                 .iter()
@@ -1880,7 +2056,7 @@ pub fn eval_pattern_expr(
             } = func.as_ref()
             {
                 let receiver_val =
-                    eval_pattern_expr(receiver, events, ctx, functions, pattern_vars)?;
+                    eval_pattern_inner(receiver, events, ctx, functions, pattern_vars)?;
 
                 match member.as_str() {
                     "filter" => {
@@ -1895,7 +2071,7 @@ pub fn eval_pattern_expr(
                                     .filter(|item| {
                                         let mut local = pattern_vars.clone();
                                         local.insert(param_name.clone(), item.clone());
-                                        eval_pattern_expr(body, events, ctx, functions, &local)
+                                        eval_pattern_inner(body, events, ctx, functions, &local)
                                             .and_then(|v| v.as_bool())
                                             .unwrap_or(false)
                                     })
@@ -1938,7 +2114,7 @@ pub fn eval_pattern_expr(
                                             local.insert(param_name, item);
                                         }
 
-                                        eval_pattern_expr(body, events, ctx, functions, &local)
+                                        eval_pattern_inner(body, events, ctx, functions, &local)
                                     })
                                     .collect();
                                 return Some(Value::array(mapped));
@@ -2063,7 +2239,7 @@ pub fn eval_pattern_expr(
             expr: receiver,
             member,
         } => {
-            let recv_val = eval_pattern_expr(receiver, events, ctx, functions, pattern_vars)?;
+            let recv_val = eval_pattern_inner(receiver, events, ctx, functions, pattern_vars)?;
             match recv_val {
                 Value::Map(m) => m.get(member.as_str()).cloned(),
                 _ => None,
@@ -2081,8 +2257,8 @@ pub fn eval_pattern_expr(
 
         // Binary comparison
         Expr::Binary { op, left, right } => {
-            let l = eval_pattern_expr(left, events, ctx, functions, pattern_vars)?;
-            let r = eval_pattern_expr(right, events, ctx, functions, pattern_vars)?;
+            let l = eval_pattern_inner(left, events, ctx, functions, pattern_vars)?;
+            let r = eval_pattern_inner(right, events, ctx, functions, pattern_vars)?;
             eval_binary_op(op, &l, &r)
         }
 
