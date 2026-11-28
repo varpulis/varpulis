@@ -249,3 +249,57 @@ fn source_location_counts_bytes_in_and_characters_out() {
         diagnostic_position(src, loc.position)
     );
 }
+
+/// The text of each top-level statement.
+fn statement_texts(src: &str) -> Vec<&str> {
+    parse(src)
+        .expect("source parses")
+        .statements
+        .iter()
+        .map(|s| &src[s.span.start..s.span.end])
+        .collect()
+}
+
+/// A block statement ends with its last line of code, not with the blank
+/// lines and comments between it and the next statement.
+#[test]
+fn block_spans_end_at_their_last_code() {
+    let src = "event E:\n    a: int\n\n# c\n\nstream S = E\n";
+    assert_eq!(statement_texts(src)[0], "event E:\n    a: int");
+
+    // A comment closing the last line is not part of the code either.
+    let src = "event E:\n    a: int  # the \"a\" field\n    # more\nstream S = E\n";
+    assert_eq!(statement_texts(src)[0], "event E:\n    a: int");
+
+    // Nested blocks closing on the same line, and blocks closed by the end
+    // of the file.
+    let src = "fn f(x: int) -> int:\n    if x > 1:\n        return x\n\n    # done\n\nfn g() -> str:\n    return \"#\" # tail\n\n# end\n";
+    let texts = statement_texts(src);
+    assert_eq!(
+        texts[0],
+        "fn f(x: int) -> int:\n    if x > 1:\n        return x"
+    );
+    assert_eq!(texts[1], "fn g() -> str:\n    return \"#\"");
+}
+
+/// An error found where a block closes is the next statement's: the
+/// marker that closes the block stands before that statement's first token.
+#[test]
+fn parse_error_where_a_block_closes_points_at_the_next_token() {
+    let src = "fn f(x: int) -> int:\n    return x +\n\n# c\n\nstream S = E\n";
+    assert_eq!(parse_error_at(src), find(src, "stream"));
+}
+
+/// Comments that open or close a line around code do not move where a
+/// block's code ends.
+#[test]
+fn block_spans_skip_block_comments() {
+    let src = "event E:\n    a: int /* starts\n    b: int ends */\n\nstream S = E\n";
+    assert_eq!(statement_texts(src)[0], "event E:\n    a: int");
+
+    let src = "fn f() -> int:\n    let y = 1\n    /* c */ return y\n\nstream S = E\n";
+    assert_eq!(
+        statement_texts(src)[0],
+        "fn f() -> int:\n    let y = 1\n    /* c */ return y"
+    );
+}

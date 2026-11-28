@@ -280,3 +280,177 @@ stream S = E
         "identifiers containing `if`/`else` must not count as keywords"
     );
 }
+
+/// `depth` `if` statements, each inside the block of the one before, in a
+/// function. The innermost `if` sits on line `depth + 1`, indented by
+/// `4 * depth` spaces.
+fn nested_if_statements(depth: usize) -> String {
+    let mut src = String::from("fn f(x: int) -> int:\n");
+    for level in 1..=depth {
+        src.push_str(&format!("{}if x > {level}:\n", "    ".repeat(level)));
+    }
+    src.push_str(&format!("{}return 1\n", "    ".repeat(depth + 1)));
+    src.push_str("    return 0\n");
+    src
+}
+
+/// Conditional nesting counts the `if`s around each `if`, not every `if`
+/// in the file: a statement `if` without `else` closes with its block.
+///
+/// Fail-before: each block-form `if` opened a level that only an `else`
+/// closed, so eleven one-`if` functions read as eleven nested levels.
+#[test]
+fn sequential_if_statements_do_not_nest() {
+    let mut flat = String::new();
+    for n in 0..11 {
+        flat.push_str(&format!(
+            "fn f{n}(x: int) -> int:\n    if x > {n}:\n        return 1\n    return 0\n\n"
+        ));
+    }
+    assert!(
+        varpulis_parser::parse(&flat).is_ok(),
+        "{:?}",
+        varpulis_parser::parse(&flat).err()
+    );
+
+    // `elif` chains, `if`s in loops, and `if`s after an `if`/`else` in the
+    // same block are siblings too.
+    let mut siblings = String::from("fn g(x: int) -> int:\n    var n = 0\n");
+    for k in 0..12 {
+        siblings.push_str(&format!(
+            "    if x > {k}:\n        n := n + 1\n    elif x < -{k}:\n        n := n - 1\n    else:\n        n := n\n    for i in 0..2:\n        if i > {k}:\n            n := n + i\n    while n > 100:\n        if n > 1000:\n            n := n - 1000\n        n := n - 1\n"
+        ));
+    }
+    siblings.push_str("    return n\n");
+    assert!(
+        varpulis_parser::parse(&siblings).is_ok(),
+        "{:?}",
+        varpulis_parser::parse(&siblings).err()
+    );
+}
+
+/// The limit still holds where `if`s truly nest: ten levels parse, the
+/// eleventh is refused at its own `if`.
+#[test]
+fn nested_if_statements_are_bounded() {
+    let ten = nested_if_statements(10);
+    assert!(
+        varpulis_parser::parse(&ten).is_ok(),
+        "{:?}",
+        varpulis_parser::parse(&ten).err()
+    );
+
+    let eleven = nested_if_statements(11);
+    match varpulis_parser::parse(&eleven) {
+        Err(varpulis_parser::ParseError::InvalidToken { position, message }) => {
+            assert!(message.contains("Conditional nesting"), "{message}");
+            // The innermost `if`, in the caller's source.
+            assert_eq!(
+                varpulis_core::validate::diagnostic_position(&eleven, position),
+                (12, 45)
+            );
+            assert!(eleven[position..].starts_with("if x > 11:"));
+        }
+        other => panic!("eleven nested `if`s must be refused, got {other:?}"),
+    }
+
+    // Through `else` and `elif` blocks, and with `if` expressions inside
+    // the innermost block, the levels add up the same way.
+    let mut through_else = String::from("fn h(x: int) -> int:\n");
+    for level in 1..=6 {
+        let pad = "    ".repeat(level);
+        through_else.push_str(&format!("{pad}if x > {level}:\n{pad}    return 0\n"));
+        through_else.push_str(&format!(
+            "{pad}{}:\n",
+            if level % 2 == 0 { "else" } else { "elif x < 0" }
+        ));
+    }
+    let pad = "    ".repeat(7);
+    let refused = format!(
+        "{through_else}{pad}return if x > 1 then (if x > 2 then (if x > 3 then (if x > 4 then (if x > 5 then 1 else 2) else 3) else 4) else 5) else 6\n    return 0\n"
+    );
+    let accepted = refused.replace("(if x > 5 then 1 else 2)", "1");
+    assert!(
+        varpulis_parser::parse(&accepted).is_ok(),
+        "{:?}",
+        varpulis_parser::parse(&accepted).err()
+    );
+    let err = varpulis_parser::parse(&refused).expect_err("eleven levels must be refused");
+    assert!(err.to_string().contains("Conditional nesting"), "{err}");
+}
+
+/// An `if` expression on a line that looks like a block header, because a
+/// comment closes the line with a colon, still counts: it gets no block,
+/// so nothing but its `else` closes it.
+///
+/// Fail-before (on the first version of the block-aware scan): such an
+/// `if` was taken for a header and never counted, and ten thousand of them
+/// overflowed the stack.
+#[test]
+fn if_expressions_on_header_like_lines_are_bounded() {
+    let lines = "if c then # :\n".repeat(10_000);
+    let top_level = format!("const x =\n{lines}1\n");
+    let in_fn = format!(
+        "fn f(c: bool) -> int:\n    return 0 +\n{}    1\n",
+        "    if c then # :\n".repeat(10_000)
+    );
+    for src in [top_level, in_fn] {
+        let err = varpulis_parser::parse(&src).expect_err("must be refused");
+        assert!(err.to_string().contains("Conditional nesting"), "{err}");
+    }
+}
+
+/// `else` is also an identifier, so a header `if` may hold one that closes
+/// it before its block opens. The block then takes over the header's level
+/// once, without undercounting.
+///
+/// Fail-before: the block's level was taken back by subtracting, which
+/// underflowed (a debug panic) or wrapped and let deeper nesting through.
+#[test]
+fn header_if_holding_an_else_identifier() {
+    let src = "fn f() -> int:\n    if else:\n        return 1\n    return 0\n";
+    assert!(
+        varpulis_parser::parse(src).is_ok(),
+        "{:?}",
+        varpulis_parser::parse(src).err()
+    );
+
+    let with_else = |src: String| {
+        src.lines()
+            .map(|l| match l.find("if x > ") {
+                Some(at) => format!("{}if else:", &l[..at]),
+                None => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    };
+    let ten = with_else(nested_if_statements(10));
+    assert!(
+        varpulis_parser::parse(&ten).is_ok(),
+        "{:?}",
+        varpulis_parser::parse(&ten).err()
+    );
+    let eleven = with_else(nested_if_statements(11));
+    let err = varpulis_parser::parse(&eleven).expect_err("eleven levels must be refused");
+    assert!(err.to_string().contains("Conditional nesting"), "{err}");
+}
+
+/// A comment after a block header's colon does not hide the colon.
+#[test]
+fn block_header_with_trailing_comment() {
+    for header in ["if x > 1:  # note", "if x > 1: /* note */"] {
+        let src = format!("fn f(x: int) -> int:\n    {header}\n        return 1\n    return 0\n");
+        assert!(
+            varpulis_parser::parse(&src).is_ok(),
+            "{header}: {:?}",
+            varpulis_parser::parse(&src).err()
+        );
+    }
+    let src = "event E:  # fields\n    a: int\n";
+    assert!(
+        varpulis_parser::parse(src).is_ok(),
+        "{:?}",
+        varpulis_parser::parse(src).err()
+    );
+}

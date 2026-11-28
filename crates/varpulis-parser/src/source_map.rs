@@ -25,6 +25,10 @@ struct Run {
     /// inside maps byte for byte. Otherwise the run stands for its input
     /// stretch as a whole: positions inside map to its start.
     exact: bool,
+    /// Where a span ending inside or right after an inexact run ends in the
+    /// input. `src + src_len` except for a block-closing marker, whose
+    /// start is the next line's code and whose end is the closed block's.
+    end: usize,
 }
 
 /// Maps positions in one rewrite's output back to its input.
@@ -59,6 +63,7 @@ impl OffsetMap {
             if last.exact && last.src + last.src_len == src {
                 last.out_len += len;
                 last.src_len += len;
+                last.end += len;
                 self.out_len += len;
                 return;
             }
@@ -69,6 +74,7 @@ impl OffsetMap {
             src,
             src_len: len,
             exact: true,
+            end: src + len,
         });
     }
 
@@ -76,6 +82,23 @@ impl OffsetMap {
     /// `src`: a block marker (`src_len` 0), a substituted loop variable, a
     /// line terminator written differently.
     pub(crate) fn stand_in(&mut self, out_len: usize, src: usize, src_len: usize) {
+        self.stand_in_ending(out_len, src, src_len, src + src_len);
+    }
+
+    /// [`OffsetMap::stand_in`] for text that starts at `src` but closes
+    /// something that ended at `end`: a span reaching past it ends at `end`.
+    ///
+    /// A block-closing marker sits before the first token after the block,
+    /// past any blank and comment lines. An error found at the marker
+    /// belongs to that token; a statement ending with the marker ends where
+    /// the block's code does.
+    pub(crate) fn stand_in_ending(
+        &mut self,
+        out_len: usize,
+        src: usize,
+        src_len: usize,
+        end: usize,
+    ) {
         if out_len == 0 {
             return;
         }
@@ -85,6 +108,7 @@ impl OffsetMap {
             src,
             src_len,
             exact: false,
+            end,
         });
     }
 
@@ -128,7 +152,7 @@ impl OffsetMap {
         if r.exact {
             r.src + (pos - r.out)
         } else {
-            r.src + r.src_len
+            r.end
         }
     }
 }
@@ -229,6 +253,20 @@ mod tests {
         assert_eq!(m.end(5), 4);
         assert_eq!(m.end(6), 6);
         assert_eq!(m.end(3), 2);
+    }
+
+    #[test]
+    fn a_closing_marker_starts_after_and_ends_before_the_gap() {
+        // input:  "  a\n\nb"    output: "a\n\n«D»b"
+        let mut m = OffsetMap::new(6);
+        m.copy(2, 2); // "a\n"
+        m.copy(4, 1); // "\n"
+        m.stand_in_ending(3, 5, 0, 3); // closes the block ending after "a"
+        m.copy(5, 1); // "b"
+                      // An error at the marker is at "b"; a span ending with it ends at "a".
+        assert_eq!(m.start(3), 5);
+        assert_eq!(m.end(6), 3);
+        assert_eq!(m.end(7), 6);
     }
 
     #[test]
