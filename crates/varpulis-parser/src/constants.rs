@@ -24,12 +24,14 @@ use varpulis_core::span::Spanned;
 use crate::error::{ParseError, ParseResult};
 use crate::pest_parser::MAX_EXPRESSION_DEPTH;
 
-/// The most nodes substitution may write into a program.
+/// The most nodes the program's constants may hold together.
 ///
-/// A constant's value is copied wherever it is used, and one constant may
-/// hold two copies of another: `const k1 = [k0, k0]`, `const k2 = [k1, k1]`
-/// doubles at each line. Real programs copy a few thousand nodes.
-const MAX_SUBSTITUTED_NODES: usize = 1_000_000;
+/// One constant may hold two copies of another: `const k1 = [k0, k0]`,
+/// `const k2 = [k1, k1]` doubles at each line, so the values are bounded as
+/// they are built. A use in a stream is not counted: it copies a value the
+/// program already holds, so a list of 10 000 indicators read by 100
+/// streams is fine.
+const MAX_CONSTANT_NODES: usize = 1_000_000;
 
 /// Substitute top-level constants into stream expressions.
 ///
@@ -37,15 +39,17 @@ const MAX_SUBSTITUTED_NODES: usize = 1_000_000;
 /// constant deeper than [`MAX_EXPRESSION_DEPTH`] (`const k1 = [k0]`,
 /// `const k2 = [k1]`, ... nests one level per line, and the passes after the
 /// parse recurse once per level: a deep enough one overflowed the stack), an
-/// expression that a substituted constant makes deeper than that, and more
-/// than [`MAX_SUBSTITUTED_NODES`] written in all.
+/// expression that a substituted constant makes deeper than that, and
+/// constants that hold more than [`MAX_CONSTANT_NODES`] together.
 pub(crate) fn propagate(program: Program) -> ParseResult<Program> {
     let mut substitution = Substitution {
         known: HashMap::new(),
         nodes: Cell::new(0),
+        counting: Cell::new(true),
         overflow: Cell::new(None),
     };
     gather(&program.statements, &mut substitution)?;
+    substitution.counting.set(false);
     if substitution.known.is_empty() {
         return Ok(program);
     }
@@ -72,15 +76,17 @@ struct Constant {
 enum Overflow {
     /// The named constant, substituted where it is used, nests too deep.
     Deep(String),
-    /// More than [`MAX_SUBSTITUTED_NODES`] would be written.
+    /// The constants would hold more than [`MAX_CONSTANT_NODES`].
     Large,
 }
 
 /// The constants known so far, and what substituting them has cost.
 struct Substitution {
     known: HashMap<String, Constant>,
-    /// Nodes written so far.
+    /// Nodes the constants built so far hold.
     nodes: Cell<usize>,
+    /// Building constants, whose copies count in `nodes`.
+    counting: Cell<bool>,
     /// The first limit a substitution would have exceeded; it was not made.
     overflow: Cell<Option<Overflow>>,
 }
@@ -94,7 +100,7 @@ impl Substitution {
         // The value takes the place of the name, at its level.
         let overflow = if depth - 1 + constant.depth > MAX_EXPRESSION_DEPTH {
             Some(Overflow::Deep(name.to_string()))
-        } else if self.nodes.get() + constant.nodes > MAX_SUBSTITUTED_NODES {
+        } else if self.counting.get() && self.nodes.get() + constant.nodes > MAX_CONSTANT_NODES {
             Some(Overflow::Large)
         } else {
             None
@@ -104,7 +110,9 @@ impl Substitution {
             self.overflow.set(Some(first));
             return None;
         }
-        self.nodes.set(self.nodes.get() + constant.nodes);
+        if self.counting.get() {
+            self.nodes.set(self.nodes.get() + constant.nodes);
+        }
         Some(constant.value.clone())
     }
 
@@ -116,9 +124,9 @@ impl Substitution {
                 "Expression nesting exceeds maximum of {MAX_EXPRESSION_DEPTH} levels \
                  once constant `{name}` is substituted"
             ),
-            Some(Overflow::Large) => {
-                format!("Constants expand the program past {MAX_SUBSTITUTED_NODES} nodes")
-            }
+            Some(Overflow::Large) => format!(
+                "The constants declared up to here hold more than {MAX_CONSTANT_NODES} nodes"
+            ),
         };
         Err(ParseError::InvalidToken { position, message })
     }

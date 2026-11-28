@@ -131,7 +131,11 @@ fn constants_that_double_at_each_line_are_refused() {
     let src = format!("{}\nstream R = T\n    .emit(v: k40)\n", chain(40, "[K, K]"));
     let started = std::time::Instant::now();
     let error = Program::check(&src).expect_err("2^40 nodes");
-    assert!(error.to_string().contains("past"), "{error}");
+    let message = error.to_string();
+    assert!(message.contains("hold more than"), "{message}");
+    // At the declaration that crosses the budget, `k18` (line 19), not at
+    // the stream that uses `k40`.
+    assert!(message.contains("Line 19,"), "{message}");
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
 
@@ -149,4 +153,18 @@ fn many_constants_are_gathered_in_linear_time() {
         "{:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn a_large_constant_read_by_many_streams_is_not_refused() {
+    let iocs: Vec<String> = (0..10_000).map(|i| format!("'ioc{i}'")).collect();
+    let mut src = format!("const IOC = [{}]\n\n", iocs.join(", "));
+    for s in 0..100 {
+        src.push_str(&format!(
+            "stream S{s} = T\n    .where(n in IOC)\n    .emit(n: n)\n\n"
+        ));
+    }
+    let mut program = Program::compile(&src).unwrap_or_else(|e| panic!("{e}"));
+    let emits = program.feed_json("T", br#"{"n": "ioc42"}"#).unwrap();
+    assert_eq!(emits.len(), 100);
 }

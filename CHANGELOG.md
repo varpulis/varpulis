@@ -54,9 +54,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   constants are substituted: 4000 of them crashed `Program::check`, and
   `{a: k}` of a deep one crashed `feed_json`. A constant deeper than 256
   levels is now refused at its declaration, and an expression that a
-  constant would make deeper than 256 at its statement. Substitution
-  writes at most a million nodes in all, so constants that double at each
-  line (`const k1 = [k0, k0]`) are refused instead of filling memory.
+  constant would make deeper than 256 at its statement. The constants may
+  hold at most a million nodes together, so constants that double at each
+  line (`const k1 = [k0, k0]`) are refused at the declaration instead of
+  filling memory. A constant's uses in streams are not counted: a list of
+  10 000 indicators read by 100 streams is fine.
   Since a deep chain stops at 256, gathering constants is no longer
   quadratic in their number.
 
