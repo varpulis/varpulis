@@ -215,10 +215,11 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
     let mut blocks: Vec<NestingBlock> = Vec::new();
     let mut conditional_blocks: usize = 0;
     let mut open_if_exprs: usize = 0;
-    // End of an `if`/`elif`/`else` header line whose block has not opened
-    // yet. The preprocessor writes that block's marker before the next code
-    // token, so any other token past the header means it has no block.
-    let mut pending_header: Option<usize> = None;
+    // An `if`/`elif`/`else` header line whose block has not opened yet:
+    // where the line ends, and whether its keyword is an `if`. The
+    // preprocessor writes that block's marker before the next code token, so
+    // any other token past the header means it has no block.
+    let mut pending_header: Option<(usize, bool)> = None;
     // No code token yet on the current line (markers are not code).
     let mut line_start = true;
     let bytes = source.as_bytes();
@@ -238,8 +239,14 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
 
         // Block markers written by the indentation preprocessor.
         if bytes[i..].starts_with(INDENT_MARKER.as_bytes()) {
-            let conditional = pending_header.take().is_some();
+            let header = pending_header.take();
+            let conditional = header.is_some();
             conditional_blocks += usize::from(conditional);
+            // A header `if` was counted as open until now: from here its
+            // block holds the level instead.
+            if header.is_some_and(|(_, is_if)| is_if) {
+                open_if_exprs -= 1;
+            }
             blocks.push(NestingBlock {
                 conditional,
                 open_if_exprs,
@@ -290,7 +297,7 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
             continue;
         }
         // A code token: a header seen earlier gets no block after all.
-        if pending_header.is_some_and(|end| i > end) {
+        if pending_header.is_some_and(|(end, _)| i > end) {
             pending_header = None;
         }
         let first_on_line = std::mem::replace(&mut line_start, false);
@@ -350,29 +357,29 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
             if !matches!(word, "if" | "elif" | "else") {
                 continue;
             }
-            // The test the preprocessor applies to give a line a block: the
-            // keyword starts the line and the line ends with a colon. Only
-            // the first token of a line looks ahead, so the scan stays O(n).
+            // A header: the keyword starts the line and the line's code ends
+            // with a colon. Only the first token of a line looks ahead, so
+            // the scan stays O(n).
             let header = first_on_line && {
                 let line_end = source[start..].find('\n').map_or(len, |n| start + n);
-                let line = source[start..line_end].trim_end();
-                let header = line.ends_with(':')
+                let line = &source[start..line_end];
+                let code = crate::indent::code_end_in(line, &mut false).map_or("", |e| &line[..e]);
+                let header = code.ends_with(':')
                     && (line.starts_with("if ")
                         || line.starts_with("elif ")
                         || line.starts_with("else:"));
                 if header {
-                    pending_header = Some(line_end);
+                    pending_header = Some((line_end, word == "if"));
                 }
                 header
             };
             match word {
                 "if" => {
-                    let depth = if header {
-                        conditional_blocks + open_if_exprs + 1
-                    } else {
-                        open_if_exprs += 1;
-                        conditional_blocks + open_if_exprs
-                    };
+                    // Every `if` counts as open until its `else`, or, for a
+                    // header, until its block opens. A header that gets no
+                    // block (a parse error) stays counted.
+                    open_if_exprs += 1;
+                    let depth = conditional_blocks + open_if_exprs;
                     if depth > MAX_NESTING_DEPTH {
                         return Err(ParseError::InvalidToken {
                             position: start,

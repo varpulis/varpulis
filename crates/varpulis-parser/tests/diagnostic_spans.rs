@@ -289,3 +289,17 @@ fn parse_error_where_a_block_closes_points_at_the_next_token() {
     let src = "fn f(x: int) -> int:\n    return x +\n\n# c\n\nstream S = E\n";
     assert_eq!(parse_error_at(src), find(src, "stream"));
 }
+
+/// Comments that open or close a line around code do not move where a
+/// block's code ends.
+#[test]
+fn block_spans_skip_block_comments() {
+    let src = "event E:\n    a: int /* starts\n    b: int ends */\n\nstream S = E\n";
+    assert_eq!(statement_texts(src)[0], "event E:\n    a: int");
+
+    let src = "fn f() -> int:\n    let y = 1\n    /* c */ return y\n\nstream S = E\n";
+    assert_eq!(
+        statement_texts(src)[0],
+        "fn f() -> int:\n    let y = 1\n    /* c */ return y"
+    );
+}

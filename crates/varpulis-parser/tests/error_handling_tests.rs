@@ -378,3 +378,24 @@ fn nested_if_statements_are_bounded() {
     let err = varpulis_parser::parse(&refused).expect_err("eleven levels must be refused");
     assert!(err.to_string().contains("Conditional nesting"), "{err}");
 }
+
+/// An `if` expression on a line that looks like a block header, because a
+/// comment closes the line with a colon, still counts: it gets no block,
+/// so nothing but its `else` closes it.
+///
+/// Fail-before (on the first version of the block-aware scan): such an
+/// `if` was taken for a header and never counted, and ten thousand of them
+/// overflowed the stack.
+#[test]
+fn if_expressions_on_header_like_lines_are_bounded() {
+    let lines = "if c then # :\n".repeat(10_000);
+    let top_level = format!("const x =\n{lines}1\n");
+    let in_fn = format!(
+        "fn f(c: bool) -> int:\n    return 0 +\n{}    1\n",
+        "    if c then # :\n".repeat(10_000)
+    );
+    for src in [top_level, in_fn] {
+        let err = varpulis_parser::parse(&src).expect_err("must be refused");
+        assert!(err.to_string().contains("Conditional nesting"), "{err}");
+    }
+}
