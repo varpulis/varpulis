@@ -13,7 +13,42 @@ use varpulis_core::types::Type;
 
 use crate::error::{ParseError, ParseResult};
 use crate::helpers::{parse_duration, parse_timestamp};
-use crate::indent::preprocess_indentation;
+use crate::indent::preprocess_indentation_mapped;
+use crate::source_map::SourceMap;
+
+thread_local! {
+    /// The map from the text being parsed back to the source the caller
+    /// passed in, for the parse running on this thread. Set by
+    /// [`parse_inner`] for the duration of one parse.
+    static SOURCE_MAP: std::cell::RefCell<SourceMap> = std::cell::RefCell::default();
+}
+
+/// Installs a [`SourceMap`] for this thread and clears it when dropped, on
+/// error and on unwind alike.
+struct SourceMapGuard;
+
+impl SourceMapGuard {
+    fn install(map: SourceMap) -> Self {
+        SOURCE_MAP.with(|m| *m.borrow_mut() = map);
+        Self
+    }
+}
+
+impl Drop for SourceMapGuard {
+    fn drop(&mut self) {
+        SOURCE_MAP.with(|m| *m.borrow_mut() = SourceMap::default());
+    }
+}
+
+/// The span of `pair` in the caller's source.
+///
+/// Pest spans are offsets in the rewritten text the grammar runs on; every
+/// span the AST carries is made here so that it points at what the user
+/// wrote.
+fn source_span(pair: &pest::iterators::Pair<Rule>) -> Span {
+    let span = Span::new(pair.as_span().start(), pair.as_span().end());
+    SOURCE_MAP.with(|m| m.borrow().span(span))
+}
 
 /// Extension trait for safer iterator extraction
 trait IteratorExt<'a> {
@@ -336,19 +371,26 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
 
 fn parse_inner(source: &str) -> ParseResult<Program> {
     // Expand compile-time declaration loops (top-level for with {var} interpolation)
-    let expanded =
-        crate::expand::expand_declaration_loops(source).map_err(|e| ParseError::InvalidToken {
-            position: 0,
-            message: e,
+    let (expanded, mut map) =
+        crate::expand::expand_declaration_loops_mapped(source).map_err(|e| {
+            ParseError::InvalidToken {
+                position: 0,
+                message: e,
+            }
         })?;
     // Preprocess to add INDENT/DEDENT markers
-    let preprocessed = preprocess_indentation(&expanded);
+    let (preprocessed, indent_map) = preprocess_indentation_mapped(&expanded);
+    map.then(indent_map);
 
     // Reject deeply nested input before pest parsing to prevent stack overflow
-    check_nesting_depth(&preprocessed)?;
+    check_nesting_depth(&preprocessed).map_err(|e| locate_error(e, source, &map))?;
 
-    let pairs = VarpulisParser::parse(Rule::program, &preprocessed).map_err(convert_pest_error)?;
+    let pairs = VarpulisParser::parse(Rule::program, &preprocessed)
+        .map_err(|e| locate_error(convert_pest_error(e), source, &map))?;
 
+    // Spans made while building the AST go through the map; positions in
+    // errors raised while building it come from those spans.
+    let _guard = SourceMapGuard::install(map);
     let mut statements = Vec::new();
 
     for pair in pairs {
@@ -367,6 +409,54 @@ fn parse_inner(source: &str) -> ParseResult<Program> {
     Ok(crate::optimize::fold_program(crate::constants::propagate(
         program,
     )))
+}
+
+/// Move the position of an error found in the rewritten text to the
+/// caller's source, and recount its line and column there.
+fn locate_error(error: ParseError, source: &str, map: &SourceMap) -> ParseError {
+    match error {
+        ParseError::Located {
+            position,
+            message,
+            hint,
+            ..
+        } => {
+            let position = map.position(position);
+            let (line, column) = varpulis_core::validate::diagnostic_position(source, position);
+            ParseError::Located {
+                line,
+                column,
+                position,
+                message,
+                hint,
+            }
+        }
+        ParseError::UnexpectedToken {
+            position,
+            expected,
+            found,
+        } => ParseError::UnexpectedToken {
+            position: map.position(position),
+            expected,
+            found,
+        },
+        ParseError::InvalidToken { position, message } => ParseError::InvalidToken {
+            position: map.position(position),
+            message,
+        },
+        ParseError::UnterminatedString(position) => {
+            ParseError::UnterminatedString(map.position(position))
+        }
+        ParseError::Custom { span, message } => ParseError::Custom {
+            span: map.span(span),
+            message,
+        },
+        e @ (ParseError::UnexpectedEof
+        | ParseError::InvalidNumber(_)
+        | ParseError::InvalidDuration(_)
+        | ParseError::InvalidTimestamp(_)
+        | ParseError::InvalidEscape(_)) => e,
+    }
 }
 
 fn convert_pest_error(e: pest::error::Error<Rule>) -> ParseError {
@@ -505,7 +595,7 @@ fn is_stream_op_error(positives: &[Rule]) -> bool {
 /// excludes `expr_stmt` to prevent silently swallowing orphan tokens after
 /// a malformed declaration.
 fn parse_top_level_statement(pair: pest::iterators::Pair<Rule>) -> ParseResult<Spanned<Stmt>> {
-    let span = Span::new(pair.as_span().start(), pair.as_span().end());
+    let span = source_span(&pair);
     let inner = pair.into_inner().expect_next("statement body")?;
 
     let stmt = match inner.as_rule() {
@@ -539,7 +629,7 @@ fn parse_top_level_statement(pair: pest::iterators::Pair<Rule>) -> ParseResult<S
 }
 
 fn parse_statement(pair: pest::iterators::Pair<Rule>) -> ParseResult<Spanned<Stmt>> {
-    let span = Span::new(pair.as_span().start(), pair.as_span().end());
+    let span = source_span(&pair);
     let inner = pair.into_inner().expect_next("statement body")?;
 
     let stmt = match inner.as_rule() {
@@ -688,8 +778,7 @@ fn parse_stream_expr(
 
     for p in inner {
         if p.as_rule() == Rule::stream_op {
-            let pest_span = p.as_span();
-            let span = varpulis_core::span::Span::new(pest_span.start(), pest_span.end());
+            let span = source_span(&p);
             ops.push(parse_stream_op(p)?);
             op_spans.push(span);
         }

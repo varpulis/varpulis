@@ -1,0 +1,247 @@
+//! Positions in rewritten source, traced back to the text the user wrote.
+//!
+//! Before the grammar runs, the parser rewrites its input twice: top-level
+//! `for` loops are expanded ([`crate::expand`]) and indentation becomes
+//! explicit block markers ([`crate::indent`]). Both rewrites move bytes, so a
+//! position pest reports is a position in the rewritten text. An
+//! [`OffsetMap`] records, for every byte a rewrite writes, where it came from;
+//! a [`SourceMap`] chains the maps of successive rewrites. Every span and
+//! error position goes through one before a caller sees it.
+
+use varpulis_core::Span;
+
+/// One stretch of rewritten text and the stretch of input it stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Run {
+    /// Start in the rewritten text.
+    out: usize,
+    /// Length in the rewritten text.
+    out_len: usize,
+    /// Start in the input.
+    src: usize,
+    /// Length in the input.
+    src_len: usize,
+    /// The bytes are a verbatim copy (`out_len == src_len`): a position
+    /// inside maps byte for byte. Otherwise the run stands for its input
+    /// stretch as a whole: positions inside map to its start.
+    exact: bool,
+}
+
+/// Maps positions in one rewrite's output back to its input.
+///
+/// Built while the output is written: every byte appended to the output is
+/// recorded either as a verbatim copy ([`OffsetMap::copy`]) or as text that
+/// stands for some stretch of the input ([`OffsetMap::stand_in`]), so the
+/// runs cover the output without gaps.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OffsetMap {
+    runs: Vec<Run>,
+    out_len: usize,
+    src_len: usize,
+}
+
+impl OffsetMap {
+    /// An empty map for an input of `src_len` bytes.
+    pub(crate) fn new(src_len: usize) -> Self {
+        Self {
+            runs: Vec::new(),
+            out_len: 0,
+            src_len,
+        }
+    }
+
+    /// `len` bytes of output copied verbatim from the input at `src`.
+    pub(crate) fn copy(&mut self, src: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        if let Some(last) = self.runs.last_mut() {
+            if last.exact && last.src + last.src_len == src {
+                last.out_len += len;
+                last.src_len += len;
+                self.out_len += len;
+                return;
+            }
+        }
+        self.push(Run {
+            out: self.out_len,
+            out_len: len,
+            src,
+            src_len: len,
+            exact: true,
+        });
+    }
+
+    /// `out_len` bytes of output that stand for `src_len` bytes of input at
+    /// `src`: a block marker (`src_len` 0), a substituted loop variable, a
+    /// line terminator written differently.
+    pub(crate) fn stand_in(&mut self, out_len: usize, src: usize, src_len: usize) {
+        if out_len == 0 {
+            return;
+        }
+        self.push(Run {
+            out: self.out_len,
+            out_len,
+            src,
+            src_len,
+            exact: false,
+        });
+    }
+
+    fn push(&mut self, run: Run) {
+        self.out_len += run.out_len;
+        self.runs.push(run);
+    }
+
+    /// Length of the output recorded so far.
+    #[cfg(test)]
+    pub(crate) fn out_len(&self) -> usize {
+        self.out_len
+    }
+
+    /// The input position a position in the output starts at.
+    pub(crate) fn start(&self, pos: usize) -> usize {
+        if pos >= self.out_len {
+            return self.src_len;
+        }
+        // The run holding `pos`: the last one starting at or before it.
+        let i = self.runs.partition_point(|r| r.out <= pos) - 1;
+        let r = self.runs[i];
+        if r.exact {
+            r.src + (pos - r.out)
+        } else {
+            r.src
+        }
+    }
+
+    /// The input position an exclusive end position in the output maps to.
+    pub(crate) fn end(&self, pos: usize) -> usize {
+        if pos == 0 {
+            return self.start(0);
+        }
+        if pos > self.out_len {
+            return self.src_len;
+        }
+        // The run holding the byte just before `pos`.
+        let i = self.runs.partition_point(|r| r.out < pos) - 1;
+        let r = self.runs[i];
+        if r.exact {
+            r.src + (pos - r.out)
+        } else {
+            r.src + r.src_len
+        }
+    }
+}
+
+/// The maps of successive rewrites, the last rewrite first.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SourceMap {
+    stages: Vec<OffsetMap>,
+}
+
+impl SourceMap {
+    /// Add the map of a rewrite applied to the output of the ones already
+    /// here.
+    pub(crate) fn then(&mut self, map: OffsetMap) {
+        self.stages.insert(0, map);
+    }
+
+    /// The position in the original source that a position in the final
+    /// rewritten text starts at.
+    pub(crate) fn position(&self, pos: usize) -> usize {
+        self.stages.iter().fold(pos, |p, m| m.start(p))
+    }
+
+    /// A span of the final rewritten text, as a span of the original source.
+    pub(crate) fn span(&self, span: Span) -> Span {
+        let start = self.position(span.start);
+        if span.end <= span.start {
+            return Span::new(start, start);
+        }
+        let end = self.stages.iter().fold(span.end, |p, m| m.end(p));
+        Span::new(start, end.max(start))
+    }
+}
+
+/// The lines of `source` the way [`str::lines`] splits them, with where each
+/// starts and how many bytes its terminator takes (0 for a last line without
+/// one, 1 for `\n`, 2 for `\r\n`).
+pub(crate) fn lines_with_offsets(source: &str) -> impl Iterator<Item = (usize, &str, usize)> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        if at >= source.len() {
+            return None;
+        }
+        let start = at;
+        let rest = &source[start..];
+        let (line, terminator) = match rest.find('\n') {
+            Some(nl) => match rest[..nl].strip_suffix('\r') {
+                Some(line) => (line, 2),
+                None => (&rest[..nl], 1),
+            },
+            None => (rest, 0),
+        };
+        at = start + line.len() + terminator;
+        Some((start, line, terminator))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_match_str_lines() {
+        for s in [
+            "",
+            "a",
+            "a\n",
+            "a\r\nb",
+            "a\r\n\r\nb\r\n",
+            "\n\n",
+            "a\rb\n",
+            "x\r",
+            "é\n€\r\n💶",
+        ] {
+            let ours: Vec<&str> = lines_with_offsets(s).map(|(_, l, _)| l).collect();
+            let std: Vec<&str> = s.lines().collect();
+            assert_eq!(ours, std, "{s:?}");
+            for (start, line, _) in lines_with_offsets(s) {
+                assert_eq!(&s[start..start + line.len()], line);
+            }
+        }
+    }
+
+    #[test]
+    fn copies_map_byte_for_byte_and_stand_ins_to_their_input() {
+        // input:  "  ab\r\n"    output: "«I»ab\n"
+        let mut m = OffsetMap::new(6);
+        m.stand_in(3, 2, 0); // marker for the indentation
+        m.copy(2, 2); // "ab"
+        m.stand_in(1, 4, 2); // "\n" for "\r\n"
+        assert_eq!(m.out_len(), 6);
+        assert_eq!(m.start(0), 2);
+        assert_eq!(m.start(2), 2);
+        assert_eq!(m.start(3), 2);
+        assert_eq!(m.start(4), 3);
+        assert_eq!(m.start(5), 4);
+        assert_eq!(m.start(6), 6);
+        assert_eq!(m.end(5), 4);
+        assert_eq!(m.end(6), 6);
+        assert_eq!(m.end(3), 2);
+    }
+
+    #[test]
+    fn chained_maps_apply_the_last_rewrite_first() {
+        // first rewrite drops one leading byte, second drops one more
+        let mut a = OffsetMap::new(4);
+        a.copy(1, 3);
+        let mut b = OffsetMap::new(3);
+        b.copy(1, 2);
+        let mut map = SourceMap::default();
+        map.then(a);
+        map.then(b);
+        assert_eq!(map.position(0), 2);
+        assert_eq!(map.span(Span::new(0, 2)), Span::new(2, 4));
+    }
+}

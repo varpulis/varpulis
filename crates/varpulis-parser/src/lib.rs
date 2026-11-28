@@ -97,6 +97,8 @@ pub mod optimizer;
 /// outside this crate uses. [`parse`] is the interface.
 #[allow(missing_docs)]
 mod pest_parser;
+/// Maps from positions in rewritten source back to the user's source.
+mod source_map;
 
 pub use error::{ParseError, RichParseError};
 pub use lexer::Token;

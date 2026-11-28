@@ -1,3 +1,5 @@
+use crate::source_map::{lines_with_offsets, OffsetMap, SourceMap};
+
 /// Maximum number of iterations per for loop to prevent resource exhaustion.
 const MAX_LOOP_ITERATIONS: i64 = 10_000;
 /// Maximum number of expansion passes to prevent infinite expansion.
@@ -11,29 +13,53 @@ const MAX_EXPANSION_PASSES: usize = 10;
 /// Runs iteratively until no top-level for loops remain (handles nesting).
 /// Returns an error if expansion limits are exceeded.
 pub fn expand_declaration_loops(source: &str) -> Result<String, String> {
+    expand_declaration_loops_mapped(source).map(|(expanded, _)| expanded)
+}
+
+/// [`expand_declaration_loops`], with the maps from its output back to
+/// `source`, one per expansion pass that changed the text.
+///
+/// A copied line maps byte for byte; a substituted `{VAR}` stands for the
+/// `{VAR}` it replaced, so a position in an expanded copy of a loop body
+/// lands in the body the user wrote.
+pub(crate) fn expand_declaration_loops_mapped(source: &str) -> Result<(String, SourceMap), String> {
     let mut result = source.to_string();
+    let mut map = SourceMap::default();
     for pass in 0..MAX_EXPANSION_PASSES {
-        let expanded = expand_one_pass(&result)?;
+        let (expanded, pass_map) = expand_one_pass(&result)?;
         if expanded == result {
-            return Ok(result);
+            return Ok((result, map));
         }
         result = expanded;
+        map.then(pass_map);
         if pass == MAX_EXPANSION_PASSES - 1 {
             return Err(format!(
                 "Expansion limit exceeded: more than {MAX_EXPANSION_PASSES} passes required"
             ));
         }
     }
-    Ok(result)
+    Ok((result, map))
 }
 
-fn expand_one_pass(source: &str) -> Result<String, String> {
-    let lines: Vec<&str> = source.lines().collect();
+fn expand_one_pass(source: &str) -> Result<(String, OffsetMap), String> {
+    let lines: Vec<(usize, &str, usize)> = lines_with_offsets(source).collect();
     let mut result = String::new();
+    let mut map = OffsetMap::new(source.len());
     let mut i = 0;
 
+    // Write the `\n` that ends a copied line, standing for the line's own
+    // terminator (`\n`, `\r\n`, or none on the last line).
+    let end_line = |result: &mut String, map: &mut OffsetMap, at: usize, len: usize| {
+        result.push('\n');
+        if len == 1 {
+            map.copy(at, 1);
+        } else {
+            map.stand_in(1, at, len);
+        }
+    };
+
     while i < lines.len() {
-        let line = lines[i];
+        let (line_start, line, terminator) = lines[i];
         let indent = line.len() - line.trim_start().len();
         let trimmed = line.trim();
 
@@ -54,7 +80,7 @@ fn expand_one_pass(source: &str) -> Result<String, String> {
                 let mut body_indent: Option<usize> = None;
 
                 while body_end < lines.len() {
-                    let bl = lines[body_end];
+                    let bl = lines[body_end].1;
                     if bl.trim().is_empty() {
                         body_end += 1;
                         continue;
@@ -73,18 +99,27 @@ fn expand_one_pass(source: &str) -> Result<String, String> {
                 let pattern = format!("{{{var}}}");
 
                 for val in start..end {
-                    for bl in &lines[body_start..body_end] {
+                    let val = val.to_string();
+                    for &(bl_start, bl, bl_terminator) in &lines[body_start..body_end] {
+                        let bl_end = bl_start + bl.len();
                         if bl.trim().is_empty() {
-                            result.push('\n');
+                            end_line(&mut result, &mut map, bl_end, bl_terminator);
                             continue;
                         }
-                        let stripped = if bl.len() >= strip {
-                            &bl[strip..]
-                        } else {
-                            bl.trim_start()
-                        };
-                        result.push_str(&stripped.replace(&pattern, &val.to_string()));
-                        result.push('\n');
+                        let stripped = bl.get(strip..).unwrap_or_else(|| bl.trim_start());
+                        let mut at = bl_end - stripped.len();
+                        // Copy the line, putting the value in for each `{VAR}`.
+                        for (k, piece) in stripped.split(pattern.as_str()).enumerate() {
+                            if k > 0 {
+                                result.push_str(&val);
+                                map.stand_in(val.len(), at, pattern.len());
+                                at += pattern.len();
+                            }
+                            result.push_str(piece);
+                            map.copy(at, piece.len());
+                            at += piece.len();
+                        }
+                        end_line(&mut result, &mut map, bl_end, bl_terminator);
                     }
                 }
 
@@ -94,10 +129,11 @@ fn expand_one_pass(source: &str) -> Result<String, String> {
         }
 
         result.push_str(line);
-        result.push('\n');
+        map.copy(line_start, line.len());
+        end_line(&mut result, &mut map, line_start + line.len(), terminator);
         i += 1;
     }
-    Ok(result)
+    Ok((result, map))
 }
 
 /// Check if a trimmed line looks like a compile-time for loop.

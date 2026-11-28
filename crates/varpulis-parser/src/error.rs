@@ -21,7 +21,9 @@ impl SourceLocation {
         let mut line = 1;
         let mut column = 1;
 
-        for (i, ch) in source.chars().enumerate() {
+        // `position` is a byte offset: compare it with byte offsets, and
+        // count columns in characters.
+        for (i, ch) in source.char_indices() {
             if i >= position {
                 break;
             }
