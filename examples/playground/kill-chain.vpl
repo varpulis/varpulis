@@ -1,0 +1,51 @@
+# Intrusion kill chain on one host
+#
+# A document spawns a shell; the shell dumps credentials and runs discovery,
+# in whichever order; nothing blocks it; then a large upload leaves the
+# host. Four stages: an `and` for the two that come in any order, a NOT
+# between two steps for "and the endpoint agent did not stop it", one
+# `within` for the whole chain, one partition per host.
+# Elsewhere: one rule per stage plus a correlation layer, or a state machine
+# with a branch for each ordering.
+
+event ProcessStart:
+    host: str
+    parent: str
+    image: str
+    user: str
+
+event CredentialAccess:
+    host: str
+    target: str
+
+event Discovery:
+    host: str
+    command: str
+
+event EdrBlock:
+    host: str
+    action: str
+
+event NetConn:
+    host: str
+    dest: str
+    bytes: int
+
+pattern KillChain =
+    ProcessStart where parent == "winword.exe" and image == "powershell.exe" as foothold
+    -> (CredentialAccess where host == foothold.host as cred
+        and Discovery where host == foothold.host as recon)
+    -> NOT EdrBlock where host == foothold.host
+    -> NetConn where host == foothold.host and bytes > 50000000 as exfil
+    within 30m
+    partition by host
+
+stream Intrusion = KillChain
+    .emit(
+        host: foothold.host,
+        user: foothold.user,
+        credentials: cred.target,
+        recon: recon.command,
+        exfil_to: exfil.dest,
+        exfil_mb: exfil.bytes / 1000000
+    )

@@ -1,0 +1,22 @@
+# The same purchase refunded twice, among thousands
+#
+# A refund ties back to its purchase by txn_id; a second refund for the
+# same txn_id within a day is a fraud or a bug paying out twice. 3 000
+# purchases are open at once here. Each refund looks up the runs waiting
+# on its txn_id instead of visiting them all (the engine indexes the
+# `txn_id == r.txn_id` comparison), so the per-event cost stays flat as
+# the number of open purchases grows. Look at the run time.
+# Elsewhere: a nightly self-join on the refunds table.
+
+event Refund:
+    txn_id: str
+    store: str
+    amount: float
+
+pattern DoubleRefund =
+    Refund as first
+    -> Refund where txn_id == first.txn_id as second
+    within 24h
+
+stream DoublePayout = DoubleRefund
+    .emit(txn: first.txn_id, first_store: first.store, second_store: second.store, amount: second.amount)

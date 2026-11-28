@@ -1,0 +1,14 @@
+# Card 4111: four probes at four merchants, then a 1 240.00 purchase. Alert.
+@0s   Auth { card: "4111", merchant: "parking-app", amount: 0.99 }
+@40s  Auth { card: "4111", merchant: "e-books", amount: 1.00 }
+@75s  Auth { card: "4111", merchant: "charity-x", amount: 1.50 }
+@90s  Auth { card: "5500", merchant: "coffee-corner", amount: 1.80 }
+@110s Auth { card: "4111", merchant: "game-credits", amount: 0.50 }
+@150s Auth { card: "4111", merchant: "electro-store", amount: 1240.00 }
+# Card 5500: one small coffee, then a laptop. A normal day, no alert.
+@200s Auth { card: "5500", merchant: "laptop-shop", amount: 899.00 }
+# Card 3782: three probes, but the big purchase comes 20 minutes later. No alert.
+@300s  Auth { card: "3782", merchant: "parking-app", amount: 0.99 }
+@320s  Auth { card: "3782", merchant: "e-books", amount: 1.00 }
+@340s  Auth { card: "3782", merchant: "charity-x", amount: 1.20 }
+@1500s Auth { card: "3782", merchant: "jewellery", amount: 2500.00 }

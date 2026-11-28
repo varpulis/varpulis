@@ -1,0 +1,37 @@
+# Compressor drift, and compressors that go silent
+#
+# Two failure signatures from the same plant floor. Drift: vibration that
+# rises at every sample, at least four times in a row, until it has doubled
+# (a closure whose step compares each event with the one it captured last,
+# under strict contiguity per machine). Silence:
+# a machine that stops sending heartbeats for 30 seconds, judged on event
+# time while the other machines keep talking, with no polling job.
+# Elsewhere: a lag() window function per machine, and a separate watchdog
+# process for the heartbeats.
+
+event Vibration:
+    machine: str
+    mm_s: float
+
+event Heartbeat:
+    machine: str
+
+pattern Rising =
+    Vibration as base
+    -> all Vibration where machine == base.machine and mm_s > rise.mm_s as rise
+    within 10m
+    partition by machine
+
+stream Drift = Rising
+    .strict()
+    .where(count(rise) >= 4 and rise.mm_s > base.mm_s * 2)
+    .emit(machine: base.machine, from_mm_s: base.mm_s, to_mm_s: rise.mm_s, rises: count(rise))
+
+pattern Gone =
+    Heartbeat as h
+    -> NOT Heartbeat where machine == h.machine
+    within 30s
+    partition by machine
+
+stream Silent = Gone
+    .emit(machine: h.machine)

@@ -1,0 +1,13 @@
+# MSKU-100: discharged, then cleared, never gated out. Alert at 3 h.
+@0s     Discharged { container: "MSKU-100", vessel: "NORDIC STAR" }
+@600s   CustomsCleared { container: "TGHU-200", broker: "B-Rotterdam" }
+@900s   Discharged { container: "CMAU-300", vessel: "NORDIC STAR" }
+@1200s  Discharged { container: "TGHU-200", vessel: "NORDIC STAR" }
+@1800s  CustomsCleared { container: "MSKU-100", broker: "B-Antwerp" }
+# MSCU-400: cleared before it was even discharged, then left on the quay. Alert.
+@2000s  CustomsCleared { container: "MSCU-400", broker: "B-Hamburg" }
+@2500s  Discharged { container: "MSCU-400", vessel: "NORDIC STAR" }
+# TGHU-200: cleared first, discharged, collected after 1 h 40. No alert.
+@5000s  GateOut { container: "TGHU-200", truck: "TR-58" }
+# CMAU-300 is never cleared: a customs hold, not demurrage. No alert.
+@14000s GateOut { container: "OOLU-900", truck: "TR-61" }

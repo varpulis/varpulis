@@ -1,0 +1,17 @@
+# T-07: 50 000 bid rests 1.2 s, cancelled unfilled, then sells 2 000. Alert.
+@0ms    Order  { order_id: "O-1", trader: "T-07", symbol: "ACME", side: "buy", qty: 50000, price: 101.20 }
+@500ms  Order  { order_id: "O-2", trader: "T-11", symbol: "ACME", side: "buy", qty: 20000, price: 101.21 }
+@1200ms  Cancel { order_id: "O-1", trader: "T-07" }
+@1400ms  Fill   { order_id: "O-2", trader: "T-11", qty: 5000 }
+@1600ms  Trade  { trader: "T-07", symbol: "ACME", side: "sell", qty: 2000, price: 101.25 }
+# T-11: large bid partly filled before the cancel: a real order. No alert.
+@2000ms  Cancel { order_id: "O-2", trader: "T-11" }
+@2500ms  Trade  { trader: "T-11", symbol: "ACME", side: "sell", qty: 1000, price: 101.24 }
+# T-03: large offer pulled, then buys, but eight seconds later. No alert.
+@10000ms   Order  { order_id: "O-3", trader: "T-03", symbol: "INIT", side: "sell", qty: 30000, price: 55.10 }
+@11000ms   Cancel { order_id: "O-3", trader: "T-03" }
+@18000ms   Trade  { trader: "T-03", symbol: "INIT", side: "buy", qty: 3000, price: 55.02 }
+# T-09: large bid pulled, then buys more on the same side. No alert.
+@20000ms   Order  { order_id: "O-4", trader: "T-09", symbol: "ACME", side: "buy", qty: 15000, price: 101.00 }
+@21000ms   Cancel { order_id: "O-4", trader: "T-09" }
+@22000ms   Trade  { trader: "T-09", symbol: "ACME", side: "buy", qty: 1500, price: 101.30 }

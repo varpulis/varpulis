@@ -1,0 +1,35 @@
+# Card testing, then cash-out
+#
+# A stolen card is first probed with tiny authorisations at several
+# merchants; once one goes through, the fraudster spends big. One pattern
+# holds the whole chain: a closure over every probe, each step tied to the
+# first probe's card, aggregates computed over the closure at the match.
+# Elsewhere: a self-join per probe and a hand-kept state table per card.
+
+event Auth:
+    card: str
+    merchant: str
+    amount: float
+
+pattern CardTesting =
+    Auth where amount < 2.0 as probe
+    -> all Auth where card == probe.card and amount < 2.0 as probes
+    -> Auth where card == probe.card and amount >= 500.0 as cashout
+    within 10m
+    partition by card
+
+# .stnm(): a probe already taken by a run opens no run of its own, so one
+# attack gives one alert. .longest(): the alert carries the whole closure.
+stream CashOut = CardTesting
+    .stnm()
+    .longest()
+    .where(count(probes) >= 2)
+    .emit(
+        card: probe.card,
+        probes: count(probes) + 1,
+        first_probe_at: probe.merchant,
+        then_probed_at: collect(probes.merchant),
+        probed_total: probe.amount + sum(probes.amount),
+        cashout_merchant: cashout.merchant,
+        cashout_amount: cashout.amount
+    )

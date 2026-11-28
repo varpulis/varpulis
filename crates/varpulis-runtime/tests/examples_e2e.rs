@@ -375,6 +375,13 @@ fn collect_vpl_files() -> Vec<PathBuf> {
                 if name == "node_modules" || name == "target" || name == "dist" {
                     continue;
                 }
+                // The playground's examples run on the shipped engine
+                // (`varpulis-engine`'s `Program`, as `varpulis simulate`
+                // does) and are gated there, detection by detection:
+                // crates/varpulis-engine/tests/playground_examples.rs.
+                if rel(&path) == "examples/playground" {
+                    continue;
+                }
                 walk(&path, out);
             } else if path.extension().and_then(|e| e.to_str()) == Some("vpl") {
                 out.push(path);

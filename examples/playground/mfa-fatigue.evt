@@ -1,0 +1,20 @@
+# m.chen: five denied pushes in four minutes, an approval, a new device. Alert.
+@0s   MfaPush { user: "m.chen", result: "denied", ip: "198.51.100.7" }
+@50s  MfaPush { user: "m.chen", result: "denied", ip: "198.51.100.7" }
+@100s MfaPush { user: "m.chen", result: "denied", ip: "198.51.100.7" }
+@130s MfaPush { user: "k.ito", result: "denied", ip: "10.1.4.20" }
+@150s MfaPush { user: "m.chen", result: "denied", ip: "198.51.100.7" }
+@160s MfaPush { user: "k.ito", result: "approved", ip: "10.1.4.20" }
+@200s MfaPush { user: "m.chen", result: "denied", ip: "198.51.100.7" }
+@230s MfaPush { user: "m.chen", result: "approved", ip: "198.51.100.7" }
+@260s MfaDeviceAdded { user: "m.chen", ip: "198.51.100.7", device: "Pixel 8 (unknown)" }
+# k.ito: one fat-fingered denial, then an approval and a password reset. No alert.
+@300s PasswordReset { user: "k.ito", ip: "10.1.4.20", channel: "self-service" }
+# r.diaz: five denials then an approval, and nothing after: the user gave in,
+# but no takeover move followed (yet). No alert.
+@400s MfaPush { user: "r.diaz", result: "denied", ip: "203.0.113.9" }
+@420s MfaPush { user: "r.diaz", result: "denied", ip: "203.0.113.9" }
+@440s MfaPush { user: "r.diaz", result: "denied", ip: "203.0.113.9" }
+@460s MfaPush { user: "r.diaz", result: "denied", ip: "203.0.113.9" }
+@480s MfaPush { user: "r.diaz", result: "denied", ip: "203.0.113.9" }
+@500s MfaPush { user: "r.diaz", result: "approved", ip: "203.0.113.9" }

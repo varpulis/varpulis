@@ -1,0 +1,21 @@
+# Feeder load from meters that report late
+#
+# Smart meters on a cellular backhaul deliver their readings up to 20 s
+# late and out of order. The per-feeder one-minute total must count every
+# reading in the minute it was measured, not the minute it arrived. One
+# line, .watermark(out_of_order: 30s), holds each window open for the late
+# ones; the totals then match what a sorted replay would give.
+# Elsewhere: a staging table, a re-sort job, and a recomputation pass.
+
+event MeterReading:
+    feeder: str
+    meter: str
+    kwh: float
+
+stream FeederLoad = MeterReading
+    .watermark(out_of_order: 30s)
+    .partition_by(feeder)
+    .window(1m)
+    .aggregate(feeder: last(feeder), readings: count(), kwh: sum(kwh))
+    .where(kwh > 10.0)
+    .emit(feeder: feeder, readings: readings, kwh: kwh)

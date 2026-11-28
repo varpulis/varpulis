@@ -1,0 +1,528 @@
+[
+  {
+    "id": "card-testing",
+    "name": "Card testing, then cash-out",
+    "category": "Payments",
+    "description": "Tiny probes at several merchants, then one big purchase on the same card. Kleene closure, aggregates over it, one alert per attack.",
+    "vpl": "card-testing.vpl",
+    "events": "card-testing.evt",
+    "expect": [
+      {
+        "card": "4111",
+        "cashout_amount": 1240.0,
+        "cashout_merchant": "electro-store",
+        "event_type": "CashOut",
+        "first_probe_at": "parking-app",
+        "probed_total": 3.99,
+        "probes": 4,
+        "then_probed_at": [
+          "e-books",
+          "charity-x",
+          "game-credits"
+        ],
+        "timestamp": "1970-01-01T00:02:30Z"
+      }
+    ],
+    "controls": [
+      {
+        "what": "the large purchase never comes",
+        "file": "events",
+        "edits": [
+          {
+            "find": "@150s Auth { card: \"4111\", merchant: \"electro-store\", amount: 1240.00 }\n",
+            "replace": ""
+          }
+        ],
+        "expect": []
+      }
+    ]
+  },
+  {
+    "id": "mfa-fatigue",
+    "name": "MFA fatigue, then takeover",
+    "category": "Security",
+    "description": "A flood of denied push requests, one approval, then a new MFA device or a password reset. Closure, then an either-or step.",
+    "vpl": "mfa-fatigue.vpl",
+    "events": "mfa-fatigue.evt",
+    "expect": [
+      {
+        "approved_from": "198.51.100.7",
+        "denied_pushes": 5,
+        "event_type": "Takeover",
+        "lockin_from": "198.51.100.7",
+        "new_device": "Pixel 8 (unknown)",
+        "timestamp": "1970-01-01T00:04:20Z",
+        "user": "m.chen"
+      }
+    ],
+    "controls": [
+      {
+        "what": "no takeover move after the approval",
+        "file": "events",
+        "edits": [
+          {
+            "find": "@260s MfaDeviceAdded { user: \"m.chen\", ip: \"198.51.100.7\", device: \"Pixel 8 (unknown)\" }\n",
+            "replace": ""
+          }
+        ],
+        "expect": []
+      },
+      {
+        "what": "a password reset instead of a new device",
+        "file": "events",
+        "edits": [
+          {
+            "find": "@260s MfaDeviceAdded { user: \"m.chen\", ip: \"198.51.100.7\", device: \"Pixel 8 (unknown)\" }",
+            "replace": "@260s PasswordReset { user: \"m.chen\", ip: \"198.51.100.7\", channel: \"helpdesk\" }"
+          }
+        ],
+        "expect": [
+          {
+            "approved_from": "198.51.100.7",
+            "denied_pushes": 5,
+            "event_type": "Takeover",
+            "lockin_from": "198.51.100.7",
+            "reset_via": "helpdesk",
+            "timestamp": "1970-01-01T00:04:20Z",
+            "user": "m.chen"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "kill-chain",
+    "name": "Intrusion kill chain",
+    "category": "Security",
+    "description": "Macro shell, then credential dump and discovery in any order, not blocked, then a large upload, on one host within 30 minutes.",
+    "vpl": "kill-chain.vpl",
+    "events": "kill-chain.evt",
+    "expect": [
+      {
+        "credentials": "lsass.exe",
+        "event_type": "Intrusion",
+        "exfil_mb": 180,
+        "exfil_to": "203.0.113.50",
+        "host": "ws-17",
+        "recon": "net group \"domain admins\" /domain",
+        "timestamp": "1970-01-01T00:10:00Z",
+        "user": "j.doe"
+      }
+    ],
+    "controls": [
+      {
+        "what": "the endpoint agent blocks ws-17 too",
+        "file": "events",
+        "edits": [
+          {
+            "find": "@600s  NetConn { host: \"ws-17\"",
+            "replace": "@500s  EdrBlock { host: \"ws-17\", action: \"process-killed\" }\n@600s  NetConn { host: \"ws-17\""
+          }
+        ],
+        "expect": []
+      },
+      {
+        "what": "nothing blocks ws-22 either",
+        "file": "events",
+        "edits": [
+          {
+            "find": "@90s   EdrBlock { host: \"ws-22\", action: \"process-killed\" }\n",
+            "replace": ""
+          }
+        ],
+        "expect": [
+          {
+            "credentials": "lsass.exe",
+            "event_type": "Intrusion",
+            "exfil_mb": 120,
+            "exfil_to": "203.0.113.50",
+            "host": "ws-22",
+            "recon": "nltest /dclist",
+            "timestamp": "1970-01-01T00:05:00Z",
+            "user": "a.lee"
+          },
+          {
+            "credentials": "lsass.exe",
+            "event_type": "Intrusion",
+            "exfil_mb": 180,
+            "exfil_to": "203.0.113.50",
+            "host": "ws-17",
+            "recon": "net group \"domain admins\" /domain",
+            "timestamp": "1970-01-01T00:10:00Z",
+            "user": "j.doe"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "spoofing",
+    "name": "Spoofing",
+    "category": "Trading",
+    "description": "A large order cancelled before any fill, then a trade on the other side of the same symbol, within 5 seconds.",
+    "vpl": "spoofing.vpl",
+    "events": "spoofing.evt",
+    "expect": [
+      {
+        "bait_qty": 50000,
+        "bait_side": "buy",
+        "event_type": "Spoofing",
+        "real_price": 101.25,
+        "real_qty": 2000,
+        "real_side": "sell",
+        "symbol": "ACME",
+        "timestamp": "1970-01-01T00:00:01.600Z",
+        "trader": "T-07"
+      }
+    ],
+    "controls": [
+      {
+        "what": "part of the large order fills before the cancel",
+        "file": "events",
+        "edits": [
+          {
+            "find": "@1200ms  Cancel { order_id: \"O-1\", trader: \"T-07\" }",
+            "replace": "@1000ms  Fill   { order_id: \"O-1\", trader: \"T-07\", qty: 3000 }\n@1200ms  Cancel { order_id: \"O-1\", trader: \"T-07\" }"
+          }
+        ],
+        "expect": []
+      }
+    ]
+  },
+  {
+    "id": "missed-pickup",
+    "name": "Paid orders that miss the pickup",
+    "category": "Logistics",
+    "description": "Paid, then not shipped before the next hourly carrier pickup. A timer closes an absence between two steps.",
+    "vpl": "missed-pickup.vpl",
+    "events": "missed-pickup.evt",
+    "expect": [
+      {
+        "customer": "globex",
+        "event_type": "Missed",
+        "order": "SO-1002",
+        "pickup": 3600000,
+        "timestamp": "1970-01-01T01:00:00Z"
+      },
+      {
+        "customer": "hooli",
+        "event_type": "Missed",
+        "order": "SO-1005",
+        "pickup": 7200000,
+        "timestamp": "1970-01-01T02:00:00Z"
+      }
+    ],
+    "controls": [
+      {
+        "what": "SO-1002 ships before the 01:00 pickup",
+        "file": "events",
+        "edits": [
+          {
+            "find": "@2400s  OrderPaid",
+            "replace": "@2000s  Shipped   { order_id: \"SO-1002\" }\n@2400s  OrderPaid"
+          }
+        ],
+        "expect": [
+          {
+            "customer": "hooli",
+            "event_type": "Missed",
+            "order": "SO-1005",
+            "pickup": 7200000,
+            "timestamp": "1970-01-01T02:00:00Z"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "compressor-drift",
+    "name": "Compressor drift and silence",
+    "category": "Industrial IoT",
+    "description": "Vibration rising at every sample until it doubles, and a machine whose heartbeats stop, judged on the other machines' clock.",
+    "vpl": "compressor-drift.vpl",
+    "events": "compressor-drift.evt",
+    "expect": [
+      {
+        "event_type": "Drift",
+        "from_mm_s": 1.9,
+        "machine": "C-2",
+        "rises": 6,
+        "timestamp": "1970-01-01T00:01:50Z",
+        "to_mm_s": 6.2
+      },
+      {
+        "event_type": "Silent",
+        "machine": "C-3",
+        "timestamp": "1970-01-01T00:02:10Z"
+      }
+    ],
+    "controls": [
+      {
+        "what": "C-2 vibration stays flat",
+        "file": "events",
+        "edits": [
+          {
+            "find": "machine: \"C-2\", mm_s: 2.6 }",
+            "replace": "machine: \"C-2\", mm_s: 2.1 }"
+          },
+          {
+            "find": "machine: \"C-2\", mm_s: 3.1 }",
+            "replace": "machine: \"C-2\", mm_s: 2.0 }"
+          },
+          {
+            "find": "machine: \"C-2\", mm_s: 3.9 }",
+            "replace": "machine: \"C-2\", mm_s: 2.2 }"
+          },
+          {
+            "find": "machine: \"C-2\", mm_s: 4.8 }",
+            "replace": "machine: \"C-2\", mm_s: 2.1 }"
+          },
+          {
+            "find": "machine: \"C-2\", mm_s: 6.2 }",
+            "replace": "machine: \"C-2\", mm_s: 2.0 }"
+          }
+        ],
+        "expect": [
+          {
+            "event_type": "Silent",
+            "machine": "C-3",
+            "timestamp": "1970-01-01T00:02:10Z"
+          }
+        ]
+      },
+      {
+        "what": "C-3 keeps sending heartbeats",
+        "file": "events",
+        "edits": [
+          {
+            "find": "@100s Heartbeat { machine: \"C-1\" }",
+            "replace": "@100s Heartbeat { machine: \"C-3\" }\n@100s Heartbeat { machine: \"C-1\" }"
+          },
+          {
+            "find": "@110s Heartbeat { machine: \"C-1\" }",
+            "replace": "@110s Heartbeat { machine: \"C-3\" }\n@110s Heartbeat { machine: \"C-1\" }"
+          },
+          {
+            "find": "@120s Heartbeat { machine: \"C-1\" }",
+            "replace": "@120s Heartbeat { machine: \"C-3\" }\n@120s Heartbeat { machine: \"C-1\" }"
+          },
+          {
+            "find": "@130s Heartbeat { machine: \"C-1\" }",
+            "replace": "@130s Heartbeat { machine: \"C-3\" }\n@130s Heartbeat { machine: \"C-1\" }"
+          },
+          {
+            "find": "@140s Heartbeat { machine: \"C-1\" }",
+            "replace": "@140s Heartbeat { machine: \"C-3\" }\n@140s Heartbeat { machine: \"C-1\" }"
+          },
+          {
+            "find": "@150s Heartbeat { machine: \"C-1\" }",
+            "replace": "@150s Heartbeat { machine: \"C-3\" }\n@150s Heartbeat { machine: \"C-1\" }"
+          }
+        ],
+        "expect": [
+          {
+            "event_type": "Drift",
+            "from_mm_s": 1.9,
+            "machine": "C-2",
+            "rises": 6,
+            "timestamp": "1970-01-01T00:01:50Z",
+            "to_mm_s": 6.2
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "uplink-saturation",
+    "name": "Uplink saturated, then down",
+    "category": "Network",
+    "description": "SNMP ifInOctets counters turned into a per-interface rate by a window, then a pattern on that derived stream waits for the link to drop.",
+    "vpl": "uplink-saturation.vpl",
+    "events": "uplink-saturation.evt",
+    "expect": [
+      {
+        "device": "core-1",
+        "event_type": "Load",
+        "ifName": "xe-0/0/1",
+        "mbps": 9600.0,
+        "speed_mbps": 10000,
+        "timestamp": "1970-01-01T00:01:45Z"
+      },
+      {
+        "device": "core-1",
+        "event_type": "Outage",
+        "ifName": "xe-0/0/1",
+        "mbps_before": 9600.0,
+        "timestamp": "1970-01-01T00:02:40Z"
+      },
+      {
+        "device": "core-1",
+        "event_type": "Load",
+        "ifName": "xe-0/0/1",
+        "mbps": 9700.0,
+        "speed_mbps": 10000,
+        "timestamp": "1970-01-01T00:02:30Z"
+      }
+    ],
+    "controls": [
+      {
+        "what": "the saturated link stays up",
+        "file": "events",
+        "edits": [
+          {
+            "find": "@160s LinkDown { device: \"core-1\", ifName: \"xe-0/0/1\" }\n",
+            "replace": ""
+          }
+        ],
+        "expect": [
+          {
+            "device": "core-1",
+            "event_type": "Load",
+            "ifName": "xe-0/0/1",
+            "mbps": 9600.0,
+            "speed_mbps": 10000,
+            "timestamp": "1970-01-01T00:01:45Z"
+          },
+          {
+            "device": "core-1",
+            "event_type": "Load",
+            "ifName": "xe-0/0/1",
+            "mbps": 9700.0,
+            "speed_mbps": 10000,
+            "timestamp": "1970-01-01T00:02:30Z"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "late-meter-readings",
+    "name": "Late meter readings",
+    "category": "Energy",
+    "description": "Readings that arrive up to 20 s late and out of order still count in the minute they were measured, thanks to one watermark line.",
+    "vpl": "late-meter-readings.vpl",
+    "events": "late-meter-readings.evt",
+    "expect": [
+      {
+        "event_type": "FeederLoad",
+        "feeder": "F-12",
+        "kwh": 11.8,
+        "readings": 5,
+        "timestamp": "1970-01-01T00:00:55Z"
+      }
+    ],
+    "controls": [
+      {
+        "what": "the same program without its watermark",
+        "file": "vpl",
+        "edits": [
+          {
+            "find": "    .watermark(out_of_order: 30s)\n",
+            "replace": ""
+          }
+        ],
+        "expect": []
+      }
+    ]
+  },
+  {
+    "id": "duplicate-refunds",
+    "name": "Double refunds among thousands",
+    "category": "Payments",
+    "description": "3 000 open purchases, three refunded twice. Each refund looks up only the runs waiting on its txn_id.",
+    "vpl": "duplicate-refunds.vpl",
+    "events": "duplicate-refunds.evt",
+    "expect": [
+      {
+        "amount": 251.0,
+        "event_type": "DoublePayout",
+        "first_store": "S-21",
+        "second_store": "S-99",
+        "timestamp": "1970-01-01T03:51:40Z",
+        "txn": "TX-100412"
+      },
+      {
+        "amount": 224.65,
+        "event_type": "DoublePayout",
+        "first_store": "S-30",
+        "second_store": "S-99",
+        "timestamp": "1970-01-01T14:20:25Z",
+        "txn": "TX-101777"
+      },
+      {
+        "amount": 283.99,
+        "event_type": "DoublePayout",
+        "first_store": "S-07",
+        "second_store": "S-99",
+        "timestamp": "1970-01-01T18:54:10Z",
+        "txn": "TX-102650"
+      }
+    ],
+    "controls": [
+      {
+        "what": "no purchase is refunded twice",
+        "file": "events",
+        "edits": [
+          {
+            "find": "@13900s Refund { txn_id: \"TX-100412\", store: \"S-99\", amount: 251.00 }\n",
+            "replace": ""
+          },
+          {
+            "find": "@51625s Refund { txn_id: \"TX-101777\", store: \"S-99\", amount: 224.65 }\n",
+            "replace": ""
+          },
+          {
+            "find": "@68050s Refund { txn_id: \"TX-102650\", store: \"S-99\", amount: 283.99 }\n",
+            "replace": ""
+          }
+        ],
+        "expect": []
+      }
+    ]
+  },
+  {
+    "id": "container-demurrage",
+    "name": "Containers stuck on the quay",
+    "category": "Logistics",
+    "description": "Discharged and customs-cleared, in either order from two feeds, then no gate-out within 3 hours.",
+    "vpl": "container-demurrage.vpl",
+    "events": "container-demurrage.evt",
+    "expect": [
+      {
+        "broker": "B-Antwerp",
+        "container": "MSKU-100",
+        "event_type": "Demurrage",
+        "timestamp": "1970-01-01T03:53:20Z",
+        "vessel": "NORDIC STAR"
+      },
+      {
+        "broker": "B-Hamburg",
+        "container": "MSCU-400",
+        "event_type": "Demurrage",
+        "timestamp": "1970-01-01T03:53:20Z",
+        "vessel": "NORDIC STAR"
+      }
+    ],
+    "controls": [
+      {
+        "what": "MSKU-100 is collected",
+        "file": "events",
+        "edits": [
+          {
+            "find": "# MSCU-400:",
+            "replace": "@7000s  GateOut { container: \"MSKU-100\", truck: \"TR-60\" }\n# MSCU-400:"
+          }
+        ],
+        "expect": [
+          {
+            "broker": "B-Hamburg",
+            "container": "MSCU-400",
+            "event_type": "Demurrage",
+            "timestamp": "1970-01-01T03:53:20Z",
+            "vessel": "NORDIC STAR"
+          }
+        ]
+      }
+    ]
+  }
+]

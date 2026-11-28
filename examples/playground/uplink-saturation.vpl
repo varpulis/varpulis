@@ -1,0 +1,45 @@
+# Uplink saturated, then the link drops
+#
+# SNMP counters polled every 15 s. A one-minute window per interface turns
+# the raw ifInOctets counter into a rate; a pattern then reads that derived
+# stream like any other and waits for the same interface to go down. One
+# program: polling counters in, an incident with its cause out.
+# Elsewhere: a metrics database for the rate, an alert rule on top of it,
+# and a correlation step between the alert and the trap.
+
+event IfCounters:
+    device: str
+    ifName: str
+    ifInOctets: int
+    ifHighSpeed: int
+    sysUpTime: int
+
+event LinkDown:
+    device: str
+    ifName: str
+
+# The rate over the window: octets counted, times 8, over the hundredths of
+# a second sysUpTime says passed between the first and last poll. A window
+# that holds one poll has no rate: `centis > 0` says so, where a division by
+# zero would leave the filter without a value (the engine counts those, in
+# its loss counters, rather than drop them unseen).
+stream Load = IfCounters
+    .partition_by(ifName)
+    .window(1m)
+    .aggregate(
+        device: last(device),
+        ifName: last(ifName),
+        octets: max(ifInOctets) - min(ifInOctets),
+        centis: max(sysUpTime) - min(sysUpTime),
+        speed_mbps: last(ifHighSpeed)
+    )
+    .where(centis > 0 and octets * 800 / centis / 1000000 > speed_mbps * 0.9)
+    .emit(device: device, ifName: ifName, mbps: octets * 800 / centis / 1000000, speed_mbps: speed_mbps)
+
+pattern CongestionThenDrop =
+    Load as hot
+    -> LinkDown where ifName == hot.ifName as down
+    within 5m
+
+stream Outage = CongestionThenDrop
+    .emit(device: down.device, ifName: down.ifName, mbps_before: hot.mbps)
