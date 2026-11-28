@@ -216,10 +216,11 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
     let mut conditional_blocks: usize = 0;
     let mut open_if_exprs: usize = 0;
     // An `if`/`elif`/`else` header line whose block has not opened yet:
-    // where the line ends, and whether its keyword is an `if`. The
-    // preprocessor writes that block's marker before the next code token, so
-    // any other token past the header means it has no block.
-    let mut pending_header: Option<(usize, bool)> = None;
+    // where the line ends, and for an `if` header the open `if` expressions
+    // before its `if`. The preprocessor writes that block's marker before
+    // the next code token, so any other token past the header means it has
+    // no block.
+    let mut pending_header: Option<(usize, Option<usize>)> = None;
     // No code token yet on the current line (markers are not code).
     let mut line_start = true;
     let bytes = source.as_bytes();
@@ -243,9 +244,11 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
             let conditional = header.is_some();
             conditional_blocks += usize::from(conditional);
             // A header `if` was counted as open until now: from here its
-            // block holds the level instead.
-            if header.is_some_and(|(_, is_if)| is_if) {
-                open_if_exprs -= 1;
+            // block holds the level instead. Restore the count from before
+            // the header rather than subtract, since the header may hold an
+            // `else` (a legal identifier, as in `if else:`) that closed it.
+            if let Some((_, Some(before))) = header {
+                open_if_exprs = before;
             }
             blocks.push(NestingBlock {
                 conditional,
@@ -369,7 +372,7 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
                         || line.starts_with("elif ")
                         || line.starts_with("else:"));
                 if header {
-                    pending_header = Some((line_end, word == "if"));
+                    pending_header = Some((line_end, (word == "if").then_some(open_if_exprs)));
                 }
                 header
             };

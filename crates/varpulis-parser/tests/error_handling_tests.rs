@@ -399,3 +399,58 @@ fn if_expressions_on_header_like_lines_are_bounded() {
         assert!(err.to_string().contains("Conditional nesting"), "{err}");
     }
 }
+
+/// `else` is also an identifier, so a header `if` may hold one that closes
+/// it before its block opens. The block then takes over the header's level
+/// once, without undercounting.
+///
+/// Fail-before: the block's level was taken back by subtracting, which
+/// underflowed (a debug panic) or wrapped and let deeper nesting through.
+#[test]
+fn header_if_holding_an_else_identifier() {
+    let src = "fn f() -> int:\n    if else:\n        return 1\n    return 0\n";
+    assert!(
+        varpulis_parser::parse(src).is_ok(),
+        "{:?}",
+        varpulis_parser::parse(src).err()
+    );
+
+    let with_else = |src: String| {
+        src.lines()
+            .map(|l| match l.find("if x > ") {
+                Some(at) => format!("{}if else:", &l[..at]),
+                None => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    };
+    let ten = with_else(nested_if_statements(10));
+    assert!(
+        varpulis_parser::parse(&ten).is_ok(),
+        "{:?}",
+        varpulis_parser::parse(&ten).err()
+    );
+    let eleven = with_else(nested_if_statements(11));
+    let err = varpulis_parser::parse(&eleven).expect_err("eleven levels must be refused");
+    assert!(err.to_string().contains("Conditional nesting"), "{err}");
+}
+
+/// A comment after a block header's colon does not hide the colon.
+#[test]
+fn block_header_with_trailing_comment() {
+    for header in ["if x > 1:  # note", "if x > 1: /* note */"] {
+        let src = format!("fn f(x: int) -> int:\n    {header}\n        return 1\n    return 0\n");
+        assert!(
+            varpulis_parser::parse(&src).is_ok(),
+            "{header}: {:?}",
+            varpulis_parser::parse(&src).err()
+        );
+    }
+    let src = "event E:  # fields\n    a: int\n";
+    assert!(
+        varpulis_parser::parse(src).is_ok(),
+        "{:?}",
+        varpulis_parser::parse(src).err()
+    );
+}

@@ -15,8 +15,9 @@ const BLOCK_KEYWORDS: &[&str] = &[
 /// Check if a line ends with a block-introducing pattern
 fn is_block_start(line: &str) -> bool {
     let trimmed = line.trim();
-    // Must end with colon
-    if !trimmed.ends_with(':') {
+    // The code must end with a colon; a trailing comment does not count.
+    let code = code_end_in(trimmed, &mut false).map_or("", |e| &trimmed[..e]);
+    if !code.ends_with(':') {
         return false;
     }
     // Must start with a block keyword
