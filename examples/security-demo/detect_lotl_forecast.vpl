@@ -1,13 +1,13 @@
 # Living-off-the-Land 5-Step Chain with Forecasting
 # MITRE ATT&CK: T1105 -> T1218 -> T1053 -> T1016 -> T1041
 #
-# UNIQUE CAPABILITY: 5-step temporal sequence + .forecast().
-# Each tool is legitimate on its own (certutil, rundll32, schtasks,
-# net.exe are built-in Windows tools). Only the ordered combination
-# within 2 hours indicates an attack.
+# Each tool is legitimate on its own (certutil, rundll32, schtasks and
+# net.exe are built-in Windows tools). The rule looks for the five steps
+# in this order within 2 hours.
 #
-# The .forecast() predicts exfiltration after the first 3-4 steps,
-# giving SOC analysts time to intervene before data leaves.
+# While the chain is partly matched, .forecast() estimates the chance
+# that it completes within 1 hour. It learns online from the stream and
+# starts after 10 events.
 #
 # A forecast is emitted when its probability is above 0.3, with that
 # probability and the expected time; above 0.7 it is critical.
