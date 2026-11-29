@@ -46,12 +46,17 @@ pub struct Losses {
     pub runs_dropped: u64,
     /// Open runs closed early to make room for a new one.
     pub runs_evicted: u64,
-    /// Events a `.where()` discarded because its predicate had no value.
+    /// Events discarded because a condition had no value: a `.where()`, a
+    /// `.pattern()` matcher, or a sequence step's condition, once per event
+    /// however many runs waited at the step.
     pub filters_without_value: u64,
     /// Timer periods passed without firing because the clock jumped.
     pub timer_periods_skipped: u64,
-    /// Evaluations that failed because a user-function call nested past
-    /// the limit (64 calls in WebAssembly).
+    /// Events an evaluation failed for because a user-function call nested
+    /// past the limit (64 calls in WebAssembly), once per event per
+    /// operator. This counter and `filters_without_value` count judgments,
+    /// one per event at each operator that judged it, so one event can
+    /// count at several operators.
     pub calls_cut: u64,
 }
 

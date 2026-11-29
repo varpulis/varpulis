@@ -102,6 +102,11 @@ impl<K: Ord> IntervalTree<K> {
         removed
     }
 
+    /// The slot of one interval of the tree, if any.
+    pub(crate) fn any(&self) -> Option<Slot> {
+        (self.root != NIL).then(|| self.nodes[self.root as usize].slot)
+    }
+
     /// Append the slot of every interval holding `x` (`lo <= x <= hi`).
     pub(crate) fn stab(&self, x: &K, out: &mut Vec<Slot>) {
         self.stab_in(self.root, x, out);

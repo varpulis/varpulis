@@ -92,6 +92,47 @@ pub enum Predicate {
     Expr(Box<varpulis_core::ast::Expr>),
 }
 
+/// The name [`Predicate::inherited`] marks a condition with: no identifier
+/// VPL can spell, so no condition a user writes holds it.
+const INHERITED_MARK: &str = "#inherited";
+
+impl Predicate {
+    /// `condition`, the `.where()` of a stream that a step names, as part of
+    /// that step's condition.
+    ///
+    /// The engine takes an event for the step only where `condition` holds,
+    /// reads it on the event alone (no captured event), and counts nothing
+    /// for it: neither an event it could not judge nor a call cut in it. The
+    /// stream itself runs on the same events and counts those once.
+    ///
+    /// The mark is an `and` whose left operand is an expression no VPL can
+    /// spell: code that walks the tree without knowing the mark sees a
+    /// conjunct it cannot plan, followed by the condition.
+    pub fn inherited(condition: Self) -> Self {
+        Self::And(
+            Box::new(Self::Expr(Box::new(varpulis_core::ast::Expr::Ident(
+                INHERITED_MARK.to_string(),
+            )))),
+            Box::new(condition),
+        )
+    }
+
+    /// The condition [`Predicate::inherited`] marked, if this is one.
+    pub(crate) fn as_inherited(&self) -> Option<&Self> {
+        match self {
+            Self::And(mark, condition)
+                if matches!(
+                    mark.as_ref(),
+                    Self::Expr(e) if matches!(e.as_ref(), varpulis_core::ast::Expr::Ident(name) if name == INHERITED_MARK)
+                ) =>
+            {
+                Some(condition)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Comparison operators for predicate evaluation.
 ///
 /// Used in SASE+ predicates to filter events based on field values.

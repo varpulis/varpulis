@@ -229,20 +229,25 @@ pub fn compile_to_sase_pattern_with_resolver(
 ) -> Option<SasePattern> {
     let mut steps: Vec<SasePattern> = Vec::new();
 
+    let aliases = sequence_aliases(source, followed_by_clauses);
+    let is_alias = |name: &str| aliases.contains(&name);
+
     // Handle source
     match source {
         StreamSource::Sequence(decl) => {
             // sequence() construct with explicit steps
             for step in &decl.steps {
-                let pattern = compile_sequence_step_to_sase(step);
+                let pattern = compile_sequence_step_to_sase(step, &is_alias);
                 steps.push(pattern);
             }
         }
         StreamSource::Ident(name) => {
             // Check if this is a derived stream
             let (event_type, predicate) = if let Some(info) = stream_resolver(name) {
-                let pred = info.filter.as_ref().and_then(expr_to_sase_predicate);
-                (info.event_type, pred)
+                (
+                    info.event_type,
+                    info.filter.as_ref().map(inherited_condition),
+                )
             } else {
                 (name.clone(), None)
             };
@@ -255,8 +260,10 @@ pub fn compile_to_sase_pattern_with_resolver(
         StreamSource::IdentWithAlias { name, alias } => {
             // Check if this is a derived stream
             let (event_type, predicate) = if let Some(info) = stream_resolver(name) {
-                let pred = info.filter.as_ref().and_then(expr_to_sase_predicate);
-                (info.event_type, pred)
+                (
+                    info.event_type,
+                    info.filter.as_ref().map(inherited_condition),
+                )
             } else {
                 (name.clone(), None)
             };
@@ -272,22 +279,21 @@ pub fn compile_to_sase_pattern_with_resolver(
             alias,
         } => {
             // Inline filter becomes a SASE predicate
-            let (event_type, mut predicate) = if let Some(info) = stream_resolver(name) {
-                let pred = info.filter.as_ref().and_then(expr_to_sase_predicate);
-                (info.event_type, pred)
+            let (event_type, stream_pred) = if let Some(info) = stream_resolver(name) {
+                (
+                    info.event_type,
+                    info.filter.as_ref().map(inherited_condition),
+                )
             } else {
                 (name.clone(), None)
             };
             // The step's own filter applies on top of the stream's: both hold,
             // as they do for a later step.
-            if let Some(inline_pred) = expr_to_sase_predicate(filter) {
-                predicate = Some(match predicate {
-                    Some(stream_pred) => {
-                        Predicate::And(Box::new(stream_pred), Box::new(inline_pred))
-                    }
-                    None => inline_pred,
-                });
-            }
+            let inline_pred = step_condition(filter, &is_alias);
+            let predicate = Some(match stream_pred {
+                Some(stream_pred) => Predicate::And(Box::new(stream_pred), Box::new(inline_pred)),
+                None => inline_pred,
+            });
             steps.push(SasePattern::Event {
                 event_type,
                 predicate,
@@ -297,8 +303,10 @@ pub fn compile_to_sase_pattern_with_resolver(
         StreamSource::AllWithAlias { name, alias } => {
             // Check if this is a derived stream
             let (event_type, predicate) = if let Some(info) = stream_resolver(name) {
-                let pred = info.filter.as_ref().and_then(expr_to_sase_predicate);
-                (info.event_type, pred)
+                (
+                    info.event_type,
+                    info.filter.as_ref().map(inherited_condition),
+                )
             } else {
                 (name.clone(), None)
             };
@@ -324,8 +332,8 @@ pub fn compile_to_sase_pattern_with_resolver(
             };
 
         // Combine stream filter with clause filter
-        let clause_predicate = clause.filter.as_ref().and_then(expr_to_sase_predicate);
-        let stream_pred = stream_predicate.as_ref().and_then(expr_to_sase_predicate);
+        let clause_predicate = clause.filter.as_ref().map(|f| step_condition(f, &is_alias));
+        let stream_pred = stream_predicate.as_ref().map(inherited_condition);
 
         let mut predicate = match (stream_pred, clause_predicate) {
             (Some(sp), Some(cp)) => Some(Predicate::And(Box::new(sp), Box::new(cp))),
@@ -392,9 +400,63 @@ pub fn compile_to_sase_pattern_with_resolver(
     }
 }
 
+/// The names the steps of a sequence capture their events by, which a
+/// step's condition may read them by.
+pub(crate) fn sequence_aliases<'a>(
+    source: &'a StreamSource,
+    followed_by_clauses: &'a [FollowedByClause],
+) -> Vec<&'a str> {
+    let mut aliases: Vec<&str> = followed_by_clauses
+        .iter()
+        .filter_map(|c| c.alias.as_deref())
+        .collect();
+    match source {
+        StreamSource::Sequence(decl) => aliases.extend(decl.steps.iter().map(|s| s.alias.as_str())),
+        StreamSource::IdentWithAlias { alias, .. } => aliases.push(alias),
+        StreamSource::IdentWithFilterAndAlias { alias, .. }
+        | StreamSource::AllWithAlias { alias, .. } => aliases.extend(alias.as_deref()),
+        _ => {}
+    }
+    aliases
+}
+
+/// The event type and condition of a `.not(X where ...)` clause. A stream
+/// that only filters is read at its source with its `.where()`, as a step
+/// that names it reads it.
+pub(crate) fn negation_condition(
+    clause: &FollowedByClause,
+    is_alias: &dyn Fn(&str) -> bool,
+    stream_resolver: StreamResolver,
+) -> (String, Option<Predicate>) {
+    let (event_type, stream_pred) = match stream_resolver(&clause.event_type) {
+        Some(info) => (
+            info.event_type,
+            info.filter.as_ref().map(inherited_condition),
+        ),
+        None => (clause.event_type.clone(), None),
+    };
+    let own = clause.filter.as_ref().map(|f| step_condition(f, is_alias));
+    let predicate = match (stream_pred, own) {
+        (Some(stream), Some(own)) => Some(Predicate::And(Box::new(stream), Box::new(own))),
+        (stream, own) => stream.or(own),
+    };
+    (event_type, predicate)
+}
+
+/// The names a named pattern's items capture their events by.
+pub(crate) fn pattern_aliases(expr: &varpulis_core::ast::SasePatternExpr) -> Vec<String> {
+    expr.items()
+        .into_iter()
+        .filter_map(|item| item.alias.clone())
+        .collect()
+}
+
 /// Compile a sequence step declaration to a SASE pattern
-fn compile_sequence_step_to_sase(step: &SequenceStepDecl) -> SasePattern {
-    let predicate = step.filter.as_ref().and_then(expr_to_sase_predicate);
+fn compile_sequence_step_to_sase(
+    step: &SequenceStepDecl,
+    is_alias: &dyn Fn(&str) -> bool,
+) -> SasePattern {
+    let predicate = step.filter.as_ref().map(|f| step_condition(f, is_alias));
 
     SasePattern::Event {
         event_type: step.event_type.clone(),
@@ -403,87 +465,167 @@ fn compile_sequence_step_to_sase(step: &SequenceStepDecl) -> SasePattern {
     }
 }
 
-/// Convert a VPL expression to a SASE predicate
+/// Convert a VPL expression to a SASE predicate.
+///
+/// Every expression converts: what the pattern engine cannot compare
+/// itself stays an expression for the evaluator (it used to be dropped,
+/// and with it the whole condition around it). A member access
+/// `name.field` is read as a field of the event `name` captured; a
+/// pattern's own compilation knows its aliases and reads any other `name`
+/// as the event's own field, as a `.where()` does.
 pub fn expr_to_sase_predicate(expr: &varpulis_core::ast::Expr) -> Option<Predicate> {
-    use varpulis_core::ast::{BinOp, Expr, UnaryOp};
+    Some(step_condition(expr, &|_| true))
+}
+
+/// A condition a step takes from the stream it names: the stream's
+/// `.where()`, read on the event alone and counted by the stream, not by
+/// the step (see `Predicate::inherited`).
+fn inherited_condition(filter: &varpulis_core::ast::Expr) -> Predicate {
+    Predicate::inherited(step_condition(filter, &|_| false))
+}
+
+/// A step's condition as the pattern engine holds it. It decides as the same
+/// condition does in a `.where()`.
+///
+/// A comparison of a field with a literal, or with a field of an event a
+/// step captured (`is_alias` says which names those are), becomes one the
+/// engine makes itself, and the predicate index can file runs by; `and`,
+/// `or` and `not` stay structural; anything else stays an expression for
+/// the evaluator. Nothing is dropped.
+///
+/// A part that calls a function stays whole, as one expression, unless it
+/// is an operand of the top-level `and`: a call cut past the call-depth
+/// limit fails the whole expression it is in, which only the evaluator can
+/// tell, and splitting it under an `or` or a `not` would let the other
+/// operand decide instead.
+pub(crate) fn step_condition(
+    expr: &varpulis_core::ast::Expr,
+    is_alias: &dyn Fn(&str) -> bool,
+) -> Predicate {
+    use varpulis_core::ast::{BinOp, Expr};
 
     match expr {
-        // Binary comparison: field == value
-        Expr::Binary { op, left, right } => {
-            let compare_op = match op {
-                BinOp::Eq => Some(CompareOp::Eq),
-                BinOp::NotEq => Some(CompareOp::NotEq),
-                BinOp::Lt => Some(CompareOp::Lt),
-                BinOp::Le => Some(CompareOp::Le),
-                BinOp::Gt => Some(CompareOp::Gt),
-                BinOp::Ge => Some(CompareOp::Ge),
-                BinOp::And => {
-                    let left_pred = expr_to_sase_predicate(left)?;
-                    let right_pred = expr_to_sase_predicate(right)?;
-                    return Some(Predicate::And(Box::new(left_pred), Box::new(right_pred)));
-                }
-                BinOp::Or => {
-                    let left_pred = expr_to_sase_predicate(left)?;
-                    let right_pred = expr_to_sase_predicate(right)?;
-                    return Some(Predicate::Or(Box::new(left_pred), Box::new(right_pred)));
-                }
-                _ => None,
-            }?;
+        Expr::Binary {
+            op: BinOp::And,
+            left,
+            right,
+        } => Predicate::And(
+            Box::new(step_condition(left, is_alias)),
+            Box::new(step_condition(right, is_alias)),
+        ),
+        _ if calls_a_function(expr) => Predicate::Expr(Box::new(expr.clone())),
+        _ => structural_condition(expr, is_alias),
+    }
+}
 
-            // Handle cross-event reference comparisons (e.g., order_id == order.id)
-            // Left: current event field, Right: reference to captured event
-            if let (
-                Expr::Ident(field),
-                Expr::Member {
-                    expr: ref_expr,
-                    member: ref_field,
-                },
-            ) = (left.as_ref(), right.as_ref())
-            {
-                if let Expr::Ident(ref_alias) = ref_expr.as_ref() {
-                    return Some(Predicate::CompareRef {
-                        field: field.clone(),
-                        op: compare_op,
-                        ref_alias: ref_alias.clone(),
-                        ref_field: ref_field.clone(),
-                    });
-                }
-            }
+/// [`step_condition`] for an expression that calls no function.
+fn structural_condition(
+    expr: &varpulis_core::ast::Expr,
+    is_alias: &dyn Fn(&str) -> bool,
+) -> Predicate {
+    use varpulis_core::ast::{BinOp, Expr, UnaryOp};
 
-            // Extract field name from left side for simple comparisons
-            let field = match left.as_ref() {
-                Expr::Ident(name) => name.clone(),
-                _ => {
-                    // Fall back to runtime expression evaluation for complex left-side
-                    return Some(Predicate::Expr(Box::new(expr.clone())));
-                }
-            };
-
-            // Extract value from right side
-            if let Some(value) = expr_to_value(right) {
-                Some(Predicate::Compare {
-                    field,
-                    op: compare_op,
-                    value,
-                })
+    let whole = || Predicate::Expr(Box::new(expr.clone()));
+    match expr {
+        Expr::Binary {
+            op: op @ (BinOp::And | BinOp::Or),
+            left,
+            right,
+        } => {
+            let left = Box::new(structural_condition(left, is_alias));
+            let right = Box::new(structural_condition(right, is_alias));
+            if *op == BinOp::And {
+                Predicate::And(left, right)
             } else {
-                // Right side is complex (e.g., another field or expression)
-                // Fall back to runtime expression evaluation
-                Some(Predicate::Expr(Box::new(expr.clone())))
+                Predicate::Or(left, right)
             }
         }
-
-        // Unary not
+        Expr::Binary { op, left, right } => {
+            let compare_op = match op {
+                BinOp::Eq => CompareOp::Eq,
+                BinOp::NotEq => CompareOp::NotEq,
+                BinOp::Lt => CompareOp::Lt,
+                BinOp::Le => CompareOp::Le,
+                BinOp::Gt => CompareOp::Gt,
+                BinOp::Ge => CompareOp::Ge,
+                _ => return whole(),
+            };
+            let Expr::Ident(field) = left.as_ref() else {
+                return whole();
+            };
+            // `order_id == order.id`: a field of the event against one of a
+            // captured event.
+            if let Expr::Member {
+                expr: object,
+                member,
+            } = right.as_ref()
+            {
+                return match object.as_ref() {
+                    Expr::Ident(alias) if is_alias(alias) => Predicate::CompareRef {
+                        field: field.clone(),
+                        op: compare_op,
+                        ref_alias: alias.clone(),
+                        ref_field: member.clone(),
+                    },
+                    _ => whole(),
+                };
+            }
+            match expr_to_value(right) {
+                Some(value) => Predicate::Compare {
+                    field: field.clone(),
+                    op: compare_op,
+                    value,
+                },
+                None => whole(),
+            }
+        }
         Expr::Unary {
             op: UnaryOp::Not,
             expr: inner,
-        } => {
-            let inner_pred = expr_to_sase_predicate(inner)?;
-            Some(Predicate::Not(Box::new(inner_pred)))
-        }
+        } => Predicate::Not(Box::new(structural_condition(inner, is_alias))),
+        _ => whole(),
+    }
+}
 
-        // Fall back to storing the expression for runtime evaluation
-        _ => Some(Predicate::Expr(Box::new(expr.clone()))),
+/// Whether `expr` calls a function anywhere (a method call is a call).
+fn calls_a_function(expr: &varpulis_core::ast::Expr) -> bool {
+    use varpulis_core::ast::Expr;
+
+    match expr {
+        Expr::Call { .. } => true,
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::Duration(_)
+        | Expr::Timestamp(_)
+        | Expr::Ident(_) => false,
+        Expr::Array(items) => items.iter().any(calls_a_function),
+        Expr::Map(entries) => entries.iter().any(|(_, e)| calls_a_function(e)),
+        Expr::Binary { left, right, .. } => calls_a_function(left) || calls_a_function(right),
+        Expr::Unary { expr, .. }
+        | Expr::Member { expr, .. }
+        | Expr::OptionalMember { expr, .. } => calls_a_function(expr),
+        Expr::Index { expr, index } => calls_a_function(expr) || calls_a_function(index),
+        Expr::Slice { expr, start, end } => {
+            calls_a_function(expr)
+                || start.as_deref().is_some_and(calls_a_function)
+                || end.as_deref().is_some_and(calls_a_function)
+        }
+        Expr::Lambda { body, .. } => calls_a_function(body),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            calls_a_function(cond) || calls_a_function(then_branch) || calls_a_function(else_branch)
+        }
+        Expr::Coalesce { expr, default } => calls_a_function(expr) || calls_a_function(default),
+        Expr::Range { start, end, .. } => calls_a_function(start) || calls_a_function(end),
+        Expr::Block { stmts, result } => {
+            stmts.iter().any(|(_, _, e, _)| calls_a_function(e)) || calls_a_function(result)
+        }
     }
 }
 
@@ -497,7 +639,9 @@ pub fn compile_sase_pattern_expr(
     expr: &varpulis_core::ast::SasePatternExpr,
     within: Option<Duration>,
 ) -> Option<SasePattern> {
-    let pattern = compile_sase_expr(expr)?;
+    let aliases = pattern_aliases(expr);
+    let is_alias = |name: &str| aliases.iter().any(|alias| alias == name);
+    let pattern = compile_sase_expr(expr, &is_alias)?;
 
     // Wrap with Within if specified
     if let Some(duration) = within {
@@ -507,12 +651,18 @@ pub fn compile_sase_pattern_expr(
     }
 }
 
-fn compile_sase_expr(expr: &varpulis_core::ast::SasePatternExpr) -> Option<SasePattern> {
+fn compile_sase_expr(
+    expr: &varpulis_core::ast::SasePatternExpr,
+    is_alias: &dyn Fn(&str) -> bool,
+) -> Option<SasePattern> {
     use varpulis_core::ast::SasePatternExpr;
 
     match expr {
         SasePatternExpr::Seq(items) => {
-            let mut steps: Vec<SasePattern> = items.iter().map(compile_sase_pattern_item).collect();
+            let mut steps: Vec<SasePattern> = items
+                .iter()
+                .map(|item| compile_sase_pattern_item(item, is_alias))
+                .collect();
             Some(if steps.len() == 1 {
                 steps.remove(0)
             } else {
@@ -522,14 +672,14 @@ fn compile_sase_expr(expr: &varpulis_core::ast::SasePatternExpr) -> Option<SaseP
         SasePatternExpr::FollowedBy(parts) => {
             let steps = parts
                 .iter()
-                .map(compile_sase_expr)
+                .map(|part| compile_sase_expr(part, is_alias))
                 .collect::<Option<Vec<_>>>()?;
             Some(SasePattern::Seq(steps))
         }
         SasePatternExpr::Or(parts) => {
             let alternatives = parts
                 .iter()
-                .map(compile_sase_expr)
+                .map(|part| compile_sase_expr(part, is_alias))
                 .collect::<Option<Vec<_>>>()?;
             or_of(alternatives)
         }
@@ -537,7 +687,10 @@ fn compile_sase_expr(expr: &varpulis_core::ast::SasePatternExpr) -> Option<SaseP
             // An `and` joins operands each of which is one event, or an
             // `or` of events: `(A or B) and C` waits for C and for either
             // of A and B, in one state.
-            let operands = parts.iter().map(and_operand).collect::<Option<Vec<_>>>()?;
+            let operands = parts
+                .iter()
+                .map(|part| and_operand(part, is_alias))
+                .collect::<Option<Vec<_>>>()?;
             operands
                 .into_iter()
                 .rev()
@@ -556,29 +709,35 @@ fn or_of(alternatives: Vec<SasePattern>) -> Option<SasePattern> {
 
 /// One operand of an `and`: a single event, a nested `and`, or an `or` of
 /// single events. `None` for anything else.
-fn and_operand(part: &varpulis_core::ast::SasePatternExpr) -> Option<SasePattern> {
+fn and_operand(
+    part: &varpulis_core::ast::SasePatternExpr,
+    is_alias: &dyn Fn(&str) -> bool,
+) -> Option<SasePattern> {
     use varpulis_core::ast::SasePatternExpr;
 
     match part {
-        SasePatternExpr::Seq(_) => single_event(part),
-        SasePatternExpr::And(_) => compile_sase_expr(part),
+        SasePatternExpr::Seq(_) => single_event(part, is_alias),
+        SasePatternExpr::And(_) => compile_sase_expr(part, is_alias),
         SasePatternExpr::Or(alternatives) => or_of(
             alternatives
                 .iter()
-                .map(single_event)
+                .map(|alt| single_event(alt, is_alias))
                 .collect::<Option<Vec<_>>>()?,
         ),
         SasePatternExpr::FollowedBy(_) => None,
     }
 }
 
-fn single_event(part: &varpulis_core::ast::SasePatternExpr) -> Option<SasePattern> {
+fn single_event(
+    part: &varpulis_core::ast::SasePatternExpr,
+    is_alias: &dyn Fn(&str) -> bool,
+) -> Option<SasePattern> {
     use varpulis_core::ast::SasePatternExpr;
 
     match part {
         SasePatternExpr::Seq(items) => match items.as_slice() {
             [item] if item.kleene.is_none() && !item.event_type.starts_with('!') => {
-                Some(compile_sase_pattern_item(item))
+                Some(compile_sase_pattern_item(item, is_alias))
             }
             _ => None,
         },
@@ -586,7 +745,7 @@ fn single_event(part: &varpulis_core::ast::SasePatternExpr) -> Option<SasePatter
         SasePatternExpr::Or(alternatives) => or_of(
             alternatives
                 .iter()
-                .map(single_event)
+                .map(|alt| single_event(alt, is_alias))
                 .collect::<Option<Vec<_>>>()?,
         ),
         _ => None,
@@ -594,8 +753,11 @@ fn single_event(part: &varpulis_core::ast::SasePatternExpr) -> Option<SasePatter
 }
 
 /// Compile a single `SasePatternItem` to a `SasePattern`, handling Kleene operators.
-fn compile_sase_pattern_item(item: &varpulis_core::ast::SasePatternItem) -> SasePattern {
-    let mut predicate = item.filter.as_ref().and_then(expr_to_sase_predicate);
+fn compile_sase_pattern_item(
+    item: &varpulis_core::ast::SasePatternItem,
+    is_alias: &dyn Fn(&str) -> bool,
+) -> SasePattern {
+    let mut predicate = item.filter.as_ref().map(|f| step_condition(f, is_alias));
 
     // Monotonic operators generate self-referencing CompareRef predicates:
     //   .increasing(temp) as r → where temp > r.temp  (Kleene+)

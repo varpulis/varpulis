@@ -304,8 +304,15 @@ mod binary_op_tests {
     // ---- Gt with mismatched types ----
 
     #[test]
-    fn gt_str_str_returns_none() {
-        let r = eval_binary_op(&BinOp::Gt, &Value::Str("a".into()), &Value::Str("b".into()));
+    fn strings_order_by_code_point() {
+        let gt = |a: &str, b: &str| {
+            eval_binary_op(&BinOp::Gt, &Value::Str(a.into()), &Value::Str(b.into()))
+        };
+        assert_eq!(gt("a", "b"), Some(Value::Bool(false)));
+        assert_eq!(gt("b", "a"), Some(Value::Bool(true)));
+        assert_eq!(gt("a", "Z"), Some(Value::Bool(true)));
+        // A string and a number do not compare.
+        let r = eval_binary_op(&BinOp::Gt, &Value::Str("a".into()), &Value::Int(1));
         assert_eq!(r, None);
     }
 
@@ -898,8 +905,7 @@ mod pattern_expr_tests {
 
     #[test]
     fn lambda_evaluates_body() {
-        // Lambda { params: ["events"], body: Int(42) }
-        // The lambda evaluator ignores params and evaluates body in pattern context
+        // Lambda { params: ["events"], body: Int(42) }: the body's value.
         let expr = Expr::Lambda {
             params: vec!["events".to_string()],
             body: Box::new(Expr::Int(42)),
@@ -957,12 +963,27 @@ mod pattern_expr_tests {
         assert_eq!(eval_p(&expr, &FxHashMap::default()), Some(Value::Int(3)));
     }
 
-    // ---- Unknown expression returns None ----
+    // ---- A matcher reads as any expression does: `null` is a value ----
 
     #[test]
-    fn unknown_expr_returns_none() {
+    fn null_is_a_value() {
         let expr = Expr::Null;
-        assert_eq!(eval_p(&expr, &FxHashMap::default()), None);
+        assert_eq!(eval_p(&expr, &FxHashMap::default()), Some(Value::Null));
+    }
+
+    #[test]
+    fn lambda_parameter_is_the_events() {
+        // `evs => len(evs)`: the parameter names the events, whatever its name.
+        let mut vars = FxHashMap::default();
+        vars.insert(
+            "events".to_string(),
+            Value::array(vec![Value::Int(1), Value::Int(2)]),
+        );
+        let expr = Expr::Lambda {
+            params: vec!["evs".to_string()],
+            body: Box::new(call_fn("len", Expr::Ident("evs".to_string()))),
+        };
+        assert_eq!(eval_p(&expr, &vars), Some(Value::Int(2)));
     }
 }
 

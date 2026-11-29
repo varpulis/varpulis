@@ -259,6 +259,17 @@ impl BucketBody {
             && self.text.is_empty()
             && self.text_intervals.is_empty()
     }
+
+    /// One of the runs filed here, if any.
+    fn any(&self) -> Option<Slot> {
+        self.plain
+            .first()
+            .copied()
+            .or_else(|| self.num.first().map(|&(_, slot)| slot))
+            .or_else(|| self.text.first().map(|(_, slot)| *slot))
+            .or_else(|| self.num_intervals.any())
+            .or_else(|| self.text_intervals.any())
+    }
 }
 
 /// The runs of one state that share an equality key. With distinct keys,
@@ -271,6 +282,14 @@ enum Bucket {
 }
 
 impl Bucket {
+    /// One of the runs filed here, if any.
+    fn any(&self) -> Option<Slot> {
+        match self {
+            Self::One(slot) => Some(*slot),
+            Self::Many(body) => body.any(),
+        }
+    }
+
     /// The body, made from a lone run first if needed.
     fn body(&mut self) -> &mut BucketBody {
         if let Self::One(slot) = *self {
@@ -297,6 +316,9 @@ struct Parked {
     /// Position in `BucketBody::plain`, for `RangeKey::None`.
     plain_pos: usize,
 }
+
+/// A state's map of buckets is not shrunk below this many entries' room.
+const MIN_BUCKET_ROOM: usize = 64;
 
 /// Runs filed by the values their next step compares against.
 #[derive(Debug)]
@@ -548,8 +570,18 @@ impl RunIndex {
                     .is_some_and(|value| hash_eq_value(value, &mut hasher))
             });
             // A missing or unhashable field fails its equality conjunct for
-            // every run of this state.
+            // every run of this state. A missing one has no value, which the
+            // condition counts (`SaseEngine::total_events_without_value`):
+            // one run is woken to judge the event and say so, as it would
+            // have without the index. The others would not move either.
             if !hashed {
+                if plan
+                    .eq
+                    .iter()
+                    .any(|term| event.get(&term.event_field).is_none())
+                {
+                    slots.extend(self.buckets[state].values().find_map(Bucket::any));
+                }
                 continue;
             }
             let body = match self.buckets[state].get(&hasher.finish()) {
@@ -566,7 +598,12 @@ impl RunIndex {
                 slots.extend_from_slice(&body.plain);
                 continue;
             };
+            // A missing field, or a value no bound orders, has no value: as
+            // above, one run is woken to judge the event and count it. (A
+            // number against a run filed under a string bound, or the other
+            // way round, has none either; that run stays, uncounted.)
             let Some(value) = event.get(&range.event_field) else {
+                slots.extend(body.any());
                 continue;
             };
             match value {
@@ -577,7 +614,7 @@ impl RunIndex {
                     collect_num(body, range.bounds, x, &mut slots);
                 }
                 Value::Str(x) => collect_text(body, range.bounds, x, &mut slots),
-                _ => {}
+                _ => slots.extend(body.any()),
             }
         }
 
@@ -695,6 +732,14 @@ impl RunIndex {
         };
         if now_empty {
             buckets.remove(&parked.eq_hash);
+            // A map keeps its room when its entries leave. After a burst of
+            // keys it would keep the burst's for good, and the wake scan in
+            // `take_candidates` walks all of it. Shrinking only once it is
+            // an eighth full, to twice the entries left, rehashes fewer
+            // entries than were removed since the map last changed size.
+            if buckets.capacity() > MIN_BUCKET_ROOM && buckets.len() * 8 < buckets.capacity() {
+                buckets.shrink_to(buckets.len() * 2);
+            }
         }
 
         if let Some(deadline) = parked.run.deadline {
@@ -971,9 +1016,15 @@ fn plan_state(nfa: &Nfa, state_id: usize, expressions: bool) -> Option<(String, 
 
 /// The top-level conjuncts of `predicate`: a run that satisfies it satisfies
 /// each of them, so any one can narrow the search.
+///
+/// A condition the step took from the stream it names
+/// ([`Predicate::inherited`]) is one conjunct, never read inside: it reads
+/// the event alone, so its `m.user` is a field of the event's own map `m`,
+/// not of the event a run captured as `m`. Filing runs by it found the
+/// wrong runs, and the event advanced none of those that waited for it.
 fn collect_conjuncts<'p>(predicate: &'p Predicate, out: &mut Vec<&'p Predicate>) {
     match predicate {
-        Predicate::And(left, right) => {
+        Predicate::And(left, right) if predicate.as_inherited().is_none() => {
             collect_conjuncts(left, out);
             collect_conjuncts(right, out);
         }
@@ -1144,10 +1195,13 @@ mod tests {
         assert_eq!(hit.len(), 1);
         assert_eq!(index.len(), 99);
         assert!(candidates(&mut index, &ev("B", &[("key", Value::Int(1000))])).is_empty());
-        // Wrong type, or the field missing: nothing.
+        // Wrong type: nothing.
         assert!(candidates(&mut index, &ev("C", &[("key", Value::Int(7))])).is_empty());
-        assert!(candidates(&mut index, &ev("B", &[])).is_empty());
         assert_eq!(index.len(), 99);
+        // The field missing: one run, whose condition judges the event and
+        // counts it as one it could not judge.
+        assert_eq!(candidates(&mut index, &ev("B", &[])).len(), 1);
+        assert_eq!(index.len(), 98);
     }
 
     #[test]
@@ -1362,6 +1416,63 @@ mod tests {
             candidates(&mut index, &ev("B", &[("key", Value::Int(7))])).len(),
             1
         );
+    }
+
+    #[test]
+    fn a_condition_taken_from_a_stream_is_never_planned() {
+        // `S = T.where(key == a.key)`, named by `A as a -> S`: there `a.key`
+        // is the event's own map, not the run's capture.
+        use varpulis_core::ast::{BinOp, Expr};
+        let own_map = Predicate::Expr(Box::new(Expr::Binary {
+            op: BinOp::Eq,
+            left: Box::new(Expr::Ident("key".into())),
+            right: Box::new(Expr::Member {
+                expr: Box::new(Expr::Ident("a".into())),
+                member: "key".into(),
+            }),
+        }));
+        assert!(RunIndex::new(&seq(Predicate::inherited(own_map.clone())), true).is_none());
+        // Beside a comparison of the step's own, only that one files runs.
+        let nfa = seq(and(
+            Predicate::inherited(own_map),
+            cref("k", CompareOp::Eq, "a", "k"),
+        ));
+        let index = RunIndex::new(&nfa, true).expect("plannable");
+        let fields: Vec<&str> = index
+            .plan
+            .plans
+            .iter()
+            .flatten()
+            .flat_map(|plan| plan.eq.iter().map(|term| term.event_field.as_str()))
+            .collect();
+        assert_eq!(fields, ["k"]);
+    }
+
+    #[test]
+    fn a_burst_of_keys_gives_its_room_back() {
+        let nfa = seq(cref("key", CompareOp::Eq, "a", "key"));
+        let mut index = RunIndex::new(&nfa, true).expect("plannable");
+        let room = |index: &RunIndex| index.buckets.iter().map(FxHashMap::capacity).max();
+        for k in 0..10_000 {
+            park(
+                &mut index,
+                run_after(&nfa, ev("A", &[("key", Value::Int(k))])),
+            );
+        }
+        assert!(room(&index) >= Some(10_000));
+        // The burst's runs end; ten are left.
+        for k in 0..9_990 {
+            let hit = candidates(&mut index, &ev("B", &[("key", Value::Int(k))]));
+            assert_eq!(hit.len(), 1);
+        }
+        assert_eq!(index.len(), 10);
+        assert!(room(&index) <= Some(MIN_BUCKET_ROOM), "{:?}", room(&index));
+        // Those ten are still found, by key and by the wake scan.
+        assert_eq!(candidates(&mut index, &ev("B", &[])).len(), 1);
+        for k in 9_990..10_000 {
+            assert!(candidates(&mut index, &ev("B", &[("key", Value::Int(k))])).len() <= 1);
+        }
+        assert_eq!(index.len(), 0);
     }
 
     #[test]

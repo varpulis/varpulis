@@ -2210,6 +2210,7 @@ fn op_expressions(op: &StreamOp) -> Vec<&Expr> {
             })
             .collect(),
         StreamOp::FollowedBy(clause) | StreamOp::Not(clause) => clause.filter.iter().collect(),
+        StreamOp::Pattern(def) => vec![&def.matcher],
         _ => Vec::new(),
     }
 }
