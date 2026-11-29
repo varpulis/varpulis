@@ -636,6 +636,12 @@ stream S = A
     let out = run(&mut program, "S", &[("A", at(1, r#""k": "x""#))]);
     assert_eq!(out.len(), 1);
     assert_eq!(program.losses().times_unreadable, 0);
+    // A payload field named like the mark does not mark its event.
+    let mut program = compile(vpl);
+    let body = at(2, r##""k": "x", "#time unreadable": true"##);
+    let out = run(&mut program, "S", &[("A", body)]);
+    assert_eq!(out.len(), 1);
+    assert_eq!(program.losses().times_unreadable, 0);
 }
 
 // ---------------------------------------------------------------------------

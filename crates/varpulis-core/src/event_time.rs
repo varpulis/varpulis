@@ -22,8 +22,9 @@ pub const TIME_FIELDS: [&str; 5] = ["@timestamp", "ts", "timestamp", "UtcTime", 
 /// The data key that marks an event whose time fields gave no usable time.
 ///
 /// The event is placed at its arrival time, `timestamp` has no value on
-/// it, and the engine counts it in `times_unreadable`. No identifier VPL
-/// can spell.
+/// it, and the engine counts it in `times_unreadable`. The mark's value is
+/// a [`Value::Duration`], a kind no decoder makes from JSON text, so a
+/// payload field of this name does not mark its event.
 pub const TIME_UNREADABLE: &str = "#time unreadable";
 
 /// A time field's value, as a decoder holds it.
@@ -112,7 +113,9 @@ pub fn stamp(event: &mut Event, time: EventTime) {
         EventTime::At(t) => event.timestamp = t,
         EventTime::Absent => {}
         EventTime::Unreadable => {
-            event.data.insert(TIME_UNREADABLE.into(), Value::Bool(true));
+            event
+                .data
+                .insert(TIME_UNREADABLE.into(), Value::Duration(0));
         }
     }
 }

@@ -38,7 +38,10 @@ impl Event {
     /// Whether the event's time fields gave no time in an accepted form
     /// ([`crate::event_time::TIME_UNREADABLE`]).
     pub fn time_unreadable(&self) -> bool {
-        self.data.contains_key(crate::event_time::TIME_UNREADABLE)
+        matches!(
+            self.data.get(crate::event_time::TIME_UNREADABLE),
+            Some(crate::Value::Duration(_))
+        )
     }
 
     /// The event's time in epoch milliseconds: what `timestamp` reads.
