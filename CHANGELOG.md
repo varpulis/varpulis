@@ -47,7 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   form (no offset, `yesterday`, a month 13, a number in a string, a
   float, nanoseconds) was silently replaced by the arrival time: the event
   is still placed there, but `timestamp` has no value on it, and the new
-  `times_unreadable` loss counter counts it.
+  `times_unreadable` loss counter counts it. An event that takes its time
+  from it (an `.emit()`, a stream that passes events on, a sequence it
+  completes) has no usable time either; no output carries the mark.
 - A closure whose condition reads its own alias in an expression
   (`v > x.v * 1.1`, `v >= abs(x.v)`, `v == x.v + 0.0`) never matched: only
   a plain `v > x.v` counted as a reference to the alias, so the first

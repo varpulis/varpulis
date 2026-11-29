@@ -62,17 +62,23 @@ fn build_events_array(events: &[&Event], cap: usize) -> Vec<Value> {
 /// whatever field of that name it carries.
 fn event_map(ev: &Event, time: bool) -> IndexMap<Arc<str>, Value, FxBuildHasher> {
     let mut map = IndexMap::with_capacity_and_hasher(ev.data.len() + 1, FxBuildHasher);
+    // The mark stays the engine's own: a map can reach an output.
+    let mut unreadable = false;
     for (k, v) in &ev.data {
+        if varpulis_core::event_time::is_mark(k, v) {
+            unreadable = true;
+            continue;
+        }
         map.insert(k.clone(), v.clone());
     }
     if time {
-        match ev.time_millis() {
-            Some(ms) => {
-                map.insert("timestamp".into(), Value::Int(ms));
-            }
-            None => {
-                map.shift_remove("timestamp");
-            }
+        if unreadable {
+            map.shift_remove("timestamp");
+        } else {
+            map.insert(
+                "timestamp".into(),
+                Value::Int(ev.timestamp.timestamp_millis()),
+            );
         }
     }
     map
@@ -305,7 +311,9 @@ async fn execute_op(
                 None | Some(super::types::TopicSpec::Static(_)) => {
                     // Static topic or no topic override — use send_batch (current path)
                     let batch_size = current_events.len() as u64;
-                    if let Err(e) = sink.send_batch(current_events).await {
+                    let unmarked = varpulis_core::event_time::unmarked_batch(current_events);
+                    let batch = unmarked.as_deref().unwrap_or(current_events.as_slice());
+                    if let Err(e) = sink.send_batch(batch).await {
                         warn!(
                             "Failed to send batch to connector '{}': {}",
                             config.connector_name, e
@@ -339,7 +347,10 @@ async fn execute_op(
                             Value::Int(i) => i.to_string(),
                             other => format!("{other}"),
                         };
-                        groups.entry(topic_str).or_default().push(Arc::clone(event));
+                        groups.entry(topic_str).or_default().push(
+                            varpulis_core::event_time::unmarked(event)
+                                .unwrap_or_else(|| Arc::clone(event)),
+                        );
                     }
                     let total = sent;
                     let mut all_ok = true;
@@ -506,7 +517,13 @@ async fn execute_op(
                 }
                 msg
             } else {
-                format!("{:?}", event.data)
+                format!(
+                    "{:?}",
+                    varpulis_core::event_time::unmarked(event)
+                        .as_deref()
+                        .unwrap_or(&**event)
+                        .data
+                )
             };
 
             if let Some(ref url) = config.webhook_url {
@@ -549,14 +566,23 @@ async fn execute_op(
 
 /// The event a completed match becomes, at `timestamp`: the time of the
 /// event that completed it, or the event time that confirmed an absence.
+/// `time_unreadable`: the event that completed it had no usable time, so
+/// the match event has none either.
 pub(super) fn sequence_match_event(
     stream_name: &Arc<str>,
     seq_cfg: &SequenceMatchConfig,
     match_result: &crate::sase::MatchResult,
     timestamp: chrono::DateTime<chrono::Utc>,
+    time_unreadable: bool,
 ) -> SharedEvent {
     let mut seq_event = Event::new("SequenceMatch");
     seq_event.timestamp = timestamp;
+    if time_unreadable {
+        varpulis_core::event_time::stamp(
+            &mut seq_event,
+            varpulis_core::event_time::EventTime::Unreadable,
+        );
+    }
     seq_event
         .data
         .insert("stream".into(), Value::str(stream_name.as_ref()));
@@ -686,7 +712,10 @@ pub(super) fn sequence_match_event(
             // Collect all unique field names across events
             let mut all_fields: Vec<Arc<str>> = Vec::new();
             for ev in events {
-                for (k, _) in &ev.data {
+                for (k, v) in &ev.data {
+                    if varpulis_core::event_time::is_mark(k, v) {
+                        continue;
+                    }
                     if !all_fields.iter().any(|f| f == k) {
                         all_fields.push(k.clone());
                     }
@@ -754,6 +783,9 @@ pub(super) fn sequence_match_event(
     // Flatten captured events (backward-compatible alias_field access)
     for (alias, captured) in &match_result.captured {
         for (k, v) in &captured.data {
+            if varpulis_core::event_time::is_mark(k, v) {
+                continue;
+            }
             seq_event
                 .data
                 .insert(format!("{alias}_{k}").into(), v.clone());
@@ -1029,6 +1061,7 @@ fn execute_op_common(
                         config.fields.len(),
                         event.timestamp,
                     );
+                    varpulis_core::event_time::inherit(&mut new_event, event);
                     let cuts = evaluator::calls_cut();
                     for (out_name, expr) in &config.fields {
                         if let Some(value) = evaluator::eval_expr_with_functions(
@@ -1056,6 +1089,7 @@ fn execute_op_common(
                     config.fields.len(),
                     event.timestamp,
                 );
+                varpulis_core::event_time::inherit(&mut new_event, event);
                 for (out_name, source) in &config.fields {
                     match source {
                         // A literal is a literal. It is never looked up as a
@@ -1106,6 +1140,7 @@ fn execute_op_common(
                         config.fields.len(),
                         event.timestamp,
                     );
+                    varpulis_core::event_time::inherit(&mut new_event, event);
                     for (out_name, expr) in &config.fields {
                         if let varpulis_core::ast::Expr::Ident(field_name) = expr {
                             let value = evaluator::event_time_field(event, field_name)
@@ -1124,6 +1159,7 @@ fn execute_op_common(
                         config.fields.len(),
                         event.timestamp,
                     );
+                    varpulis_core::event_time::inherit(&mut new_event, event);
                     let cuts = evaluator::calls_cut();
                     for (out_name, expr) in &config.fields {
                         if let Some(value) = evaluator::eval_expr_with_functions(
@@ -1181,7 +1217,13 @@ fn execute_op_common(
                 let data = if let Some(ref field) = config.data_field {
                     event.get(field).map(|v| format!("{v}")).unwrap_or_default()
                 } else {
-                    format!("{:?}", event.data)
+                    format!(
+                        "{:?}",
+                        varpulis_core::event_time::unmarked(event)
+                            .as_deref()
+                            .unwrap_or(&**event)
+                            .data
+                    )
                 };
 
                 match config.level.as_str() {
@@ -1221,6 +1263,7 @@ fn execute_op_common(
                             seq_cfg,
                             &match_result,
                             event.timestamp,
+                            event.time_unreadable(),
                         ));
                     }
                 }
@@ -1287,6 +1330,7 @@ fn execute_op_common(
                         }
                         let mut trend_event = Event::new("TrendAggregateResult");
                         trend_event.timestamp = event.timestamp;
+                        varpulis_core::event_time::inherit(&mut trend_event, event);
                         trend_event
                             .data
                             .insert("stream".into(), Value::str(stream_name.as_ref()));
@@ -1544,7 +1588,13 @@ fn execute_op_common(
                         }
                         msg
                     } else {
-                        format!("{:?}", event.data)
+                        format!(
+                            "{:?}",
+                            varpulis_core::event_time::unmarked(event)
+                                .as_deref()
+                                .unwrap_or(&**event)
+                                .data
+                        )
                     };
                     tracing::info!(stream = %stream_name, "Alert: {message}");
                 }
@@ -1573,7 +1623,13 @@ fn execute_op_common(
                     .map(|v| format!("{v}"))
                     .unwrap_or_default()
                 } else {
-                    format!("{:?}", event.data)
+                    format!(
+                        "{:?}",
+                        varpulis_core::event_time::unmarked(event)
+                            .as_deref()
+                            .unwrap_or(&**event)
+                            .data
+                    )
                 };
                 state.seen.insert(key, ()).is_none()
             });

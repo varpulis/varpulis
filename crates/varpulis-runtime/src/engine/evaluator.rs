@@ -2084,6 +2084,7 @@ pub fn pattern_events(events: &[SharedEvent]) -> Value {
                     }
                     None => {
                         map.shift_remove("timestamp");
+                        map.shift_remove(varpulis_core::event_time::TIME_UNREADABLE);
                     }
                 }
                 Value::map(map)

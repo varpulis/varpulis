@@ -4,8 +4,11 @@
 //! The accepted forms are the documented ones and no others: no guess of
 //! seconds or milliseconds, of a timezone, or of a format.
 
+use std::sync::Arc;
+
 use chrono::{DateTime, NaiveDateTime, Utc};
 
+use crate::event::SharedEvent;
 use crate::{Event, Value};
 
 /// The fields an event's time is read from, in order: the first one that
@@ -118,6 +121,51 @@ pub fn stamp(event: &mut Event, time: EventTime) {
                 .insert(TIME_UNREADABLE.into(), Value::Duration(0));
         }
     }
+}
+
+/// Whether a data entry is the mark ([`TIME_UNREADABLE`]). The loops that
+/// copy an event's fields into another event or into a map skip it, so the
+/// mark stays the engine's own.
+#[inline]
+pub fn is_mark(key: &str, value: &Value) -> bool {
+    key == TIME_UNREADABLE && matches!(value, Value::Duration(_))
+}
+
+/// Give `derived`, an event that takes its time from `source`, that time's
+/// state: no usable time when `source` had none. A window's result has a
+/// time of its own and does not take it.
+pub fn inherit(derived: &mut Event, source: &Event) {
+    if source.time_unreadable() {
+        stamp(derived, EventTime::Unreadable);
+    }
+}
+
+/// Remove the mark from an event that leaves the engine: no output ever
+/// carries it.
+pub fn unmark(event: &mut Event) {
+    if event.time_unreadable() {
+        event.data.shift_remove(TIME_UNREADABLE);
+    }
+}
+
+/// A copy of `event` without the mark, for an output; `None` when it has
+/// no mark, and the event itself goes out.
+pub fn unmarked(event: &Event) -> Option<SharedEvent> {
+    event.time_unreadable().then(|| {
+        let mut out = event.clone();
+        out.data.shift_remove(TIME_UNREADABLE);
+        Arc::new(out)
+    })
+}
+
+/// [`unmarked`] for a batch: `None` when no event in it has the mark.
+pub fn unmarked_batch(events: &[SharedEvent]) -> Option<Vec<SharedEvent>> {
+    events.iter().any(|e| e.time_unreadable()).then(|| {
+        events
+            .iter()
+            .map(|e| unmarked(e).unwrap_or_else(|| Arc::clone(e)))
+            .collect()
+    })
 }
 
 /// The event's time of a JSON object's fields.

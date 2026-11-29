@@ -989,7 +989,7 @@ impl Engine {
                 })?;
         let matches = completed
             .iter()
-            .map(|m| pipeline::sequence_match_event(&stream.name_arc, seq_cfg, m, wm))
+            .map(|m| pipeline::sequence_match_event(&stream.name_arc, seq_cfg, m, wm, false))
             .collect();
         Some((sequence_idx, matches))
     }

@@ -146,6 +146,13 @@ on it, and it counts in the `times_unreadable` loss counter. In an event
 file, `@5s` gives the time. Naming the field that holds the time, or its
 format, is not possible yet.
 
+An event that takes its time from such an event has no usable time
+either: the event of an `.emit()`, of a stream that passes events on, of
+a sequence it completes. It does not count again. A window's result keeps
+the window's time. What marks this state stays inside the engine: no
+output, sink or printed event carries it, and an output gives such an
+event's arrival time as its `timestamp`.
+
 A `timestamp` field that differs from the event's time, as epoch seconds
 next to `@timestamp`, is shadowed: `timestamp` reads the event's time, and
 the field cannot be read under that name.

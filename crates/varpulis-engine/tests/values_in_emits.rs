@@ -644,6 +644,103 @@ stream S = A
     assert_eq!(program.losses().times_unreadable, 0);
 }
 
+/// Every output of one JSON event, each checked to carry no mark at any
+/// depth.
+fn outputs(
+    program: &mut Program,
+    event_type: &str,
+    json: &str,
+) -> Vec<(String, serde_json::Value)> {
+    let mut out = Vec::new();
+    for emit in program.feed_json(event_type, json.as_bytes()).unwrap() {
+        let payload = emit.to_json();
+        assert!(
+            !payload.to_string().contains("#time unreadable"),
+            "{payload}"
+        );
+        assert!(
+            !emit
+                .event
+                .data
+                .keys()
+                .any(|k| k.contains("#time unreadable")),
+            "{:?}",
+            emit.event
+        );
+        out.push((emit.stream.clone(), payload));
+    }
+    out
+}
+
+/// An event that takes its time from one without a usable time has none
+/// either: the event of an `.emit()`, of a stream that passes events on, of
+/// a sequence it completes. It counts once in `times_unreadable`, a
+/// downstream read of `timestamp` counts in `filters_without_value`, and no
+/// output carries the mark.
+#[test]
+fn an_event_derived_from_an_unreadable_time_has_none() {
+    let unreadable = |k: &str| format!(r#"{{"k": "{k}", "timestamp": "yesterday"}}"#);
+    for upstream in [
+        // An `.emit()`.
+        "stream E = A\n    .emit(k: k)\n",
+        // A stream that passes events on, to a sink.
+        "stream E = A\n    .where(k == \"x\")\n    .to(Out)\n",
+    ] {
+        let mut program = compile(&format!(
+            "
+connector Out = console()
+
+event A:
+    k: str
+
+{upstream}
+stream F = E
+    .where(timestamp > 0)
+    .emit(k: k)
+
+stream G = E
+    .emit(k: k, t: timestamp)
+"
+        ));
+        // E's event and G's; F's `.where()` has no time to judge.
+        let out = outputs(&mut program, "A", &unreadable("x"));
+        assert_eq!(out.len(), 2, "{upstream}: {out:?}");
+        for (_, payload) in &out {
+            assert_eq!(payload["k"], "x", "{upstream}: {payload}");
+            assert!(payload.get("t").is_none(), "{upstream}: {payload}");
+        }
+        let losses = program.losses();
+        assert_eq!(losses.times_unreadable, 1, "{upstream}");
+        assert_eq!(losses.filters_without_value, 1, "{upstream}");
+    }
+
+    // A sequence the event completes: the match event has no time.
+    let mut program = compile(
+        "
+event A:
+    k: str
+
+event B:
+    k: str
+
+stream E = A as a -> B as b
+    .emit(k: b.k, t: timestamp)
+
+stream F = E
+    .where(timestamp > 0)
+    .emit(k: k)
+",
+    );
+    assert!(outputs(&mut program, "A", &at(1, r#""k": "a""#)).is_empty());
+    let out = outputs(&mut program, "B", &unreadable("b"));
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].1["k"], "b");
+    assert!(out[0].1.get("t").is_none(), "{:?}", out[0].1);
+    let losses = program.losses();
+    assert_eq!(losses.times_unreadable, 1);
+    assert_eq!(losses.filters_without_value, 1);
+}
+
 // ---------------------------------------------------------------------------
 // List built-ins
 // ---------------------------------------------------------------------------
