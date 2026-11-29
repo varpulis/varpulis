@@ -22,7 +22,6 @@ pub_module_level_const_missing = "allow"
 [dependencies]
 varpulis-core = { version = "0.11.0", path = "../varpulis-core" }
 tokio = { workspace = true }
-chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 schemars = { workspace = true }
