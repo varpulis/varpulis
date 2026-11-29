@@ -1316,6 +1316,18 @@ impl Engine {
                     runtime_ops.push(RuntimeOp::WhereExpr(expr.clone()));
                 }
                 StreamOp::Pattern(def) => {
+                    // `.pattern(p: A -> B)` and the `and`/`or`/`not` forms
+                    // over event types parse, and nothing evaluates them:
+                    // they let every event through, then dropped every one.
+                    if !matches!(def.matcher, varpulis_core::ast::Expr::Lambda { .. }) {
+                        return Err(super::error::EngineError::Compilation(format!(
+                            ".pattern({}: ...) takes a condition on the events it sees, \
+                             written `events => condition` (e.g. `events => len(events) > 3`); \
+                             a sequence of event types is written with `->` as a stream \
+                             (`stream S = A as a -> B ...`), not inside .pattern()",
+                            def.name
+                        )));
+                    }
                     runtime_ops.push(RuntimeOp::Pattern(PatternConfig {
                         name: def.name.clone(),
                         matcher: def.matcher.clone(),

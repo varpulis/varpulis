@@ -76,17 +76,31 @@ stream FilteredTrades = Trades
 ### Conditions without a value
 
 A condition decides an event only when it is `true` or `false`. A field the
-event does not carry, `null`, two values that do not compare (`"a" > 1`), a
-call that fails: the condition has no value, and the event is treated as not
-matching. `and` and `or` read an operand without a value as false, and stop
-at the operand that decides; `not` of a condition without a value holds, so
-`selection and not filter` keeps the events that lack the filter's field.
+event does not carry, an order between values that do not compare (`"a" > 1`,
+`n < 3` on a null `n`), a call that fails: the condition has no value, and the
+event is treated as not matching. `null` is a value: `n == null` holds when
+`n` is null, and `==` and `!=` have a value for any two values (see
+[Comparison operators](operators.md#comparison-operators)). `and` and `or`
+read an operand without a value as false, and stop at the operand that
+decides. `not` of a condition without a value holds, so `selection and not
+filter` keeps the events that lack the filter's field; `not` of a value that
+is not a boolean (`not n` on a number) has no value, so the event is dropped
+and counted.
 
 An event dropped for want of a value counts in the `filters_without_value`
 loss counter: each event a `.where()` or a `.pattern()` matcher drops, and
 each event the condition of a sequence step (`-> B where ...`, `-> NOT B
 where ...`, `.not(B where ...)`) cannot judge for a run waiting there, once
-however many runs it is offered to.
+however many runs it is offered to. An evaluation cut by a user-function
+call nested too deep counts in `calls_cut` the same way, once per event at
+each operator. Both count judgments: one event that several operators
+judge (the `.where()` of two streams) can count at each of them.
+
+A `.pattern(name: events => condition)` matcher is such a condition, on the
+events it sees: `events` (or the lambda's own parameter) is a list of maps,
+one per event, with its fields and its `event_type`. Its body decides as a
+`.where()` does: `len(events) > 3 or first(events).severity == "critical"`,
+`not (len(events) > 5)`, `events[0].n == 1`.
 
 A condition decides the same way in a `.where()` and on a step, user
 functions included. A step that names a stream which only filters

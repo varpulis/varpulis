@@ -392,3 +392,141 @@ fn a_pattern_matcher_without_a_value_lets_nothing_through() {
     assert_eq!(out.len(), 1, "{out:?}");
     assert_eq!(program.losses(), LossCounters::default());
 }
+
+/// A step that names a stream whose `.where()` reads a map of the event
+/// itself, `m.user`, in a pattern whose first step is aliased `m` too.
+const OWN_MAP: &str = r"
+event Login:
+    user: str
+
+event T:
+    user: str
+
+stream Own = T
+    .where(user == m.user)
+
+stream R = Login as m
+    -> Own as t
+    .within(1h)
+    .emit(login: m.user, t: t.user)
+";
+
+#[test]
+fn a_where_a_step_takes_reads_the_event_alone_with_the_index_on_and_off() {
+    // The `.where()` reads the event's own map: the `T` passes it, and the
+    // step has no other condition, so every run waiting takes it. With 3
+    // runs waiting, as from INDEX_ON_RUNS on, when the index files them.
+    use varpulis_runtime::sase::INDEX_ON_RUNS;
+    for logins in [3, INDEX_ON_RUNS, 3 * INDEX_ON_RUNS] {
+        let mut program = compile(OWN_MAP);
+        let mut events: Vec<(&str, String)> = (0..logins)
+            .map(|i| ("Login", at(i as u32, &format!(r#""user": "u{i}""#))))
+            .collect();
+        events.push(("T", at(59, r#""user": "u1", "m": {"user": "u1"}"#)));
+        let out = run(&mut program, "R", &events);
+        assert_eq!(out.len(), logins, "{logins} runs waiting: {out:?}");
+        assert_eq!(program.losses(), LossCounters::default());
+    }
+}
+
+#[test]
+fn a_pattern_matcher_decides_as_a_where_does() {
+    // `and` and `or` read an operand without a value as false and stop at
+    // the operand that decides; `not` of false holds (docs/language/syntax.md).
+    for (matcher, passes, without_value) in [
+        ("len(events) > 0", true, 0),
+        (
+            r#"len(events) > 0 or first(events).severity == "critical""#,
+            true,
+            0,
+        ),
+        (
+            r#"first(events).severity == "critical" or len(events) > 0"#,
+            true,
+            0,
+        ),
+        ("nope > 1 or len(events) > 0", true, 0),
+        ("not (len(events) > 5)", true, 0),
+        ("len(events) > 0 and true", true, 0),
+        ("events[0].n == 1", true, 0),
+        ("events[0].n == 2", false, 0),
+        ("events[0].n in [1, 2]", true, 0),
+        (
+            "if len(events) > 1 then false else events[0].n > 0",
+            true,
+            0,
+        ),
+        ("events.filter(e => e.n > 0).len() == 1", true, 0),
+        ("missing > 0", false, 1),
+        (r#"first(events).severity == "critical""#, false, 1),
+        ("not events[0].n", false, 1),
+    ] {
+        let mut program = compile(&format!(
+            "event T:\n    n: int\n\nstream S = T\n    .pattern(p: events => {matcher})\n    .emit(n: n)\n"
+        ));
+        let out = run(&mut program, "S", &[("T", at(0, r#""n": 1"#))]);
+        assert_eq!(out.len(), usize::from(passes), "{matcher}: {out:?}");
+        assert_eq!(
+            program.losses().filters_without_value,
+            without_value,
+            "{matcher}"
+        );
+    }
+}
+
+#[test]
+fn a_pattern_body_that_is_not_a_lambda_is_refused() {
+    // `.pattern(p: A -> B)` parses, and no evaluator ever matched it: it let
+    // every event through, then dropped every one.
+    for body in ["A -> B", "A and B", "A or B", "(A -> B) and not C"] {
+        let vpl = format!(
+            "event A:\n    n: int\n\nstream S = A\n    .pattern(p: {body})\n    .emit(n: n)\n"
+        );
+        let err = Program::compile(&vpl)
+            .err()
+            .unwrap_or_else(|| panic!("{body} loaded"));
+        assert!(err.to_string().contains("=>"), "{body}: {err}");
+    }
+}
+
+#[test]
+fn a_cut_counts_once_per_event_and_site() {
+    // However many runs an event is offered to, whether the index files
+    // them or not, and however many fields of an `.emit()` it cuts.
+    std::thread::Builder::new()
+        .stack_size(4 << 20)
+        .spawn(|| {
+            use varpulis_runtime::sase::INDEX_ON_RUNS;
+            const F: &str = "fn f(n: int) -> int:\n    return if n <= 0 then 0 else 1 + f(n - 1)\n";
+            for runs in [1, 3, INDEX_ON_RUNS, 3 * INDEX_ON_RUNS] {
+                let mut program = compile(&format!(
+                    "event A:\n    k: str\n\nevent B:\n    k: str\n    n: int\n\n{F}\n\
+                     stream S = A as a\n    -> B where k == a.k and f(n) > 0 as b\n    .within(1h)\n    .emit(k: a.k)\n"
+                ));
+                let mut events: Vec<(&str, String)> = (0..runs)
+                    .map(|i| ("A", at(i as u32, r#""k": "1""#)))
+                    .collect();
+                events.push(("B", at(59, r#""k": "1", "n": 100000"#)));
+                assert!(run(&mut program, "S", &events).is_empty());
+                let losses = program.losses();
+                assert_eq!(losses.calls_cut, 1, "{runs} runs: {losses:?}");
+                assert_eq!(losses.filters_without_value, 0, "{runs} runs");
+            }
+
+            let mut program = compile(&format!(
+                "event B:\n    n: int\n\n{F}\nstream E = B\n    .emit(x: f(n), y: f(n))\n"
+            ));
+            assert!(run(&mut program, "E", &[("B", at(0, r#""n": 100000"#))]).is_empty());
+            assert_eq!(program.losses().calls_cut, 1);
+
+            let mut program = compile(&format!(
+                "event B:\n    n: int\n\n{F}\nstream P = B\n    .pattern(p: events => f(events[0].n) > 0)\n    .emit(n: n)\n"
+            ));
+            assert!(run(&mut program, "P", &[("B", at(0, r#""n": 100000"#))]).is_empty());
+            assert_eq!(program.losses().calls_cut, 1);
+            assert_eq!(program.losses().filters_without_value, 0);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

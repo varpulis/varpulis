@@ -988,6 +988,7 @@ fn execute_op_common(
                         config.fields.len(),
                         event.timestamp,
                     );
+                    let cuts = evaluator::calls_cut();
                     for (out_name, expr) in &config.fields {
                         if let Some(value) = evaluator::eval_expr_with_functions(
                             expr,
@@ -999,6 +1000,8 @@ fn execute_op_common(
                             new_event.data.insert(Arc::clone(out_name), value);
                         }
                     }
+                    // An event counts once, however many fields were cut.
+                    evaluator::count_cuts_as(cuts, 1);
                     Arc::new(new_event)
                 })
                 .collect();
@@ -1089,8 +1092,10 @@ fn execute_op_common(
                         }
                     }
                     // A field cut short is an error of the emit, not a
-                    // missing field: emit nothing (counted in `calls_cut`).
+                    // missing field: emit nothing, counted once in
+                    // `calls_cut` however many fields were cut.
                     if evaluator::calls_cut() != cuts {
+                        evaluator::count_cuts_as(cuts, 1);
                         continue;
                     }
                     emitted.push(Arc::new(new_event));
@@ -1159,7 +1164,11 @@ fn execute_op_common(
 
             if let Some(ref mut sase) = sase_engine {
                 for event in current_events.iter() {
+                    // However many runs the event is offered to, a cut
+                    // counts it once, as a condition without a value does.
+                    let cuts = evaluator::calls_cut();
                     let matches = sase.process_shared(Arc::clone(event));
+                    evaluator::count_cuts_as(cuts, 1);
                     for match_result in matches {
                         // Stamped with the event that completed the match.
                         sequence_results.push(sequence_match_event(
@@ -1444,47 +1453,20 @@ fn execute_op_common(
         }
 
         RuntimeOp::Pattern(config) => {
-            let events_value = Value::array(
-                current_events
-                    .iter()
-                    .map(|e| {
-                        let mut map: IndexMap<Arc<str>, Value, FxBuildHasher> =
-                            IndexMap::with_hasher(FxBuildHasher);
-                        map.insert(
-                            "event_type".into(),
-                            Value::Str(e.event_type.to_string().into()),
-                        );
-                        for (k, v) in &e.data {
-                            map.insert(k.clone(), v.clone());
-                        }
-                        Value::map(map)
-                    })
-                    .collect(),
-            );
-
-            let mut pattern_vars = FxHashMap::default();
-            pattern_vars.insert("events".into(), events_value);
-
             // As a `.where()` decides: only `true` lets the events through.
-            // A matcher with no true/false value (a name it does not know, a
-            // type mismatch) drops them and counts them; one whose call was
-            // cut drops them, counted in `calls_cut`.
+            // A matcher with no true/false value (a name it does not bind, a
+            // type mismatch) drops them and counts each; one whose call was
+            // cut drops them, each counted in `calls_cut`.
             let cuts = evaluator::calls_cut();
-            match evaluator::eval_pattern_expr(
-                &config.matcher,
-                current_events,
-                SequenceContext::empty(),
-                functions,
-                &pattern_vars,
-            ) {
-                Some(Value::Bool(true)) => {}
-                Some(Value::Bool(false)) => current_events.clear(),
-                _ => {
-                    if evaluator::calls_cut() == cuts {
-                        *filters_without_value += current_events.len() as u64;
-                    }
-                    current_events.clear();
+            let (keep, without_value) =
+                evaluator::pattern_verdict(&config.matcher, current_events, functions);
+            if !keep {
+                let dropped = current_events.len() as u64;
+                if without_value {
+                    *filters_without_value += dropped;
                 }
+                evaluator::count_cuts_as(cuts, dropped);
+                current_events.clear();
             }
         }
 

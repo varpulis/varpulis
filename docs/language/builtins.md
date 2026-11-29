@@ -140,9 +140,14 @@ Available as both functions and methods: `len(s)` or `s.len()`.
 | `unique(arr)` / `arr.unique()` | Deduplicated copy |
 | `contains(arr, val)` / `arr.contains(val)` | Membership test |
 | `arr.filter(x => cond)` | Filter with lambda |
-| `arr.map(x => expr)` | Transform with lambda |
+| `arr.map(x => expr)` | Transform with lambda; `(a, b) => expr` takes each pair apart |
 | `arr.sum()` | Numeric sum |
 | `arr.avg()` | Numeric average |
+| `arr.min()` / `arr.max()` | Least and greatest number, as a float; no value when there is none |
+| `variance(arr)` / `arr.variance()` | Population variance of the numbers; `0.0` when there is none |
+| `count(arr)` / `arr.count()` | Element count |
+| `flatten(arr)` / `arr.flatten()` | Nested arrays spliced in, one level |
+| `sliding_pairs(arr)` / `arr.sliding_pairs()` | Each element with the next: `[a, b, c]` gives `[[a, b], [b, c]]` |
 
 ### Map/Object Functions (Implemented)
 
@@ -228,8 +233,6 @@ passed to a function is `null` in its own position.
 
 | Function | Description |
 |----------|-------------|
-| `flatten(arr)` / `arr.flatten()` | Flatten nested arrays (exists only inside `.pattern()` lambdas today) |
-| `arr.min()` / `arr.max()` | Smallest and largest element (`min(a, b)` / `max(a, b)` take two values) |
 | `uuid()` | Generate UUID |
 | `random()` | Random number |
 | `year(ts)` / `month(ts)` / `day(ts)` | Date extraction |

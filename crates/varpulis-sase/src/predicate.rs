@@ -314,6 +314,11 @@ pub enum PredicateClass {
 /// A predicate is *inconsistent* if it contains `CompareRef` nodes that
 /// reference the same alias as the Kleene variable (cross-event comparison).
 pub fn classify_predicate(pred: &Predicate, alias: Option<&str>) -> PredicateClass {
+    // A condition taken from a stream reads the event alone: a `name.f` in
+    // it is the event's own field, whatever the step's alias.
+    if pred.as_inherited().is_some() {
+        return PredicateClass::Consistent;
+    }
     match pred {
         Predicate::Compare { .. } => PredicateClass::Consistent,
         Predicate::CompareRef { ref_alias, .. } => {
@@ -349,6 +354,10 @@ pub fn classify_predicate(pred: &Predicate, alias: Option<&str>) -> PredicateCla
 
 /// Check if a predicate references a specific alias (used for Kleene self-reference detection).
 pub fn predicate_references_alias(pred: &Predicate, alias: &str) -> bool {
+    // A condition taken from a stream reads the event alone.
+    if pred.as_inherited().is_some() {
+        return false;
+    }
     match pred {
         Predicate::CompareRef { ref_alias, .. } => ref_alias == alias,
         Predicate::And(l, r) | Predicate::Or(l, r) => {

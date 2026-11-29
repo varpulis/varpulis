@@ -317,6 +317,9 @@ struct Parked {
     plain_pos: usize,
 }
 
+/// A state's map of buckets is not shrunk below this many entries' room.
+const MIN_BUCKET_ROOM: usize = 64;
+
 /// Runs filed by the values their next step compares against.
 #[derive(Debug)]
 pub(crate) struct RunIndex {
@@ -729,6 +732,14 @@ impl RunIndex {
         };
         if now_empty {
             buckets.remove(&parked.eq_hash);
+            // A map keeps its room when its entries leave. After a burst of
+            // keys it would keep the burst's for good, and the wake scan in
+            // `take_candidates` walks all of it. Shrinking only once it is
+            // an eighth full, to twice the entries left, rehashes fewer
+            // entries than were removed since the map last changed size.
+            if buckets.capacity() > MIN_BUCKET_ROOM && buckets.len() * 8 < buckets.capacity() {
+                buckets.shrink_to(buckets.len() * 2);
+            }
         }
 
         if let Some(deadline) = parked.run.deadline {
@@ -1005,9 +1016,15 @@ fn plan_state(nfa: &Nfa, state_id: usize, expressions: bool) -> Option<(String, 
 
 /// The top-level conjuncts of `predicate`: a run that satisfies it satisfies
 /// each of them, so any one can narrow the search.
+///
+/// A condition the step took from the stream it names
+/// ([`Predicate::inherited`]) is one conjunct, never read inside: it reads
+/// the event alone, so its `m.user` is a field of the event's own map `m`,
+/// not of the event a run captured as `m`. Filing runs by it found the
+/// wrong runs, and the event advanced none of those that waited for it.
 fn collect_conjuncts<'p>(predicate: &'p Predicate, out: &mut Vec<&'p Predicate>) {
     match predicate {
-        Predicate::And(left, right) => {
+        Predicate::And(left, right) if predicate.as_inherited().is_none() => {
             collect_conjuncts(left, out);
             collect_conjuncts(right, out);
         }
@@ -1399,6 +1416,63 @@ mod tests {
             candidates(&mut index, &ev("B", &[("key", Value::Int(7))])).len(),
             1
         );
+    }
+
+    #[test]
+    fn a_condition_taken_from_a_stream_is_never_planned() {
+        // `S = T.where(key == a.key)`, named by `A as a -> S`: there `a.key`
+        // is the event's own map, not the run's capture.
+        use varpulis_core::ast::{BinOp, Expr};
+        let own_map = Predicate::Expr(Box::new(Expr::Binary {
+            op: BinOp::Eq,
+            left: Box::new(Expr::Ident("key".into())),
+            right: Box::new(Expr::Member {
+                expr: Box::new(Expr::Ident("a".into())),
+                member: "key".into(),
+            }),
+        }));
+        assert!(RunIndex::new(&seq(Predicate::inherited(own_map.clone())), true).is_none());
+        // Beside a comparison of the step's own, only that one files runs.
+        let nfa = seq(and(
+            Predicate::inherited(own_map),
+            cref("k", CompareOp::Eq, "a", "k"),
+        ));
+        let index = RunIndex::new(&nfa, true).expect("plannable");
+        let fields: Vec<&str> = index
+            .plan
+            .plans
+            .iter()
+            .flatten()
+            .flat_map(|plan| plan.eq.iter().map(|term| term.event_field.as_str()))
+            .collect();
+        assert_eq!(fields, ["k"]);
+    }
+
+    #[test]
+    fn a_burst_of_keys_gives_its_room_back() {
+        let nfa = seq(cref("key", CompareOp::Eq, "a", "key"));
+        let mut index = RunIndex::new(&nfa, true).expect("plannable");
+        let room = |index: &RunIndex| index.buckets.iter().map(FxHashMap::capacity).max();
+        for k in 0..10_000 {
+            park(
+                &mut index,
+                run_after(&nfa, ev("A", &[("key", Value::Int(k))])),
+            );
+        }
+        assert!(room(&index) >= Some(10_000));
+        // The burst's runs end; ten are left.
+        for k in 0..9_990 {
+            let hit = candidates(&mut index, &ev("B", &[("key", Value::Int(k))]));
+            assert_eq!(hit.len(), 1);
+        }
+        assert_eq!(index.len(), 10);
+        assert!(room(&index) <= Some(MIN_BUCKET_ROOM), "{:?}", room(&index));
+        // Those ten are still found, by key and by the wake scan.
+        assert_eq!(candidates(&mut index, &ev("B", &[])).len(), 1);
+        for k in 9_990..10_000 {
+            assert!(candidates(&mut index, &ev("B", &[("key", Value::Int(k))])).len() <= 1);
+        }
+        assert_eq!(index.len(), 0);
     }
 
     #[test]

@@ -1121,119 +1121,31 @@ async fn test_building_metrics_comprehensive() {
 }
 
 // ============================================================================
-// EVENT PATTERN OPERATOR TESTS (->, and, or, not)
+// A `.pattern()` body is a condition on the events, not a sequence
 // ============================================================================
 
-#[tokio::test]
-async fn test_pattern_followed_by_pattern() {
-    // NewsItem -> StockTick (news followed by stock tick)
-    let program = r#"
-        stream NewsStockCorrelation = NewsItem
-            .pattern(news_stock: NewsItem -> StockTick)
-            .emit(
-                alert_type: "news_stock_correlation"
-            )
-    "#;
-
-    let events = r#"
-        NewsItem { subject: "ACME", headline: "Q4 Results" }
-        StockTick { symbol: "ACME", price: 150.0 }
-    "#;
-
-    let results = run_scenario(program, events).await;
-
-    // Pattern should match when NewsItem is followed by StockTick
-    // Note: depends on pattern engine integration
-    assert!(results.len() <= 2); // May emit on each event or just on completion
-}
-
-#[tokio::test]
-async fn test_pattern_and_pattern() {
-    // A and B (both required, any order)
-    let program = r#"
-        stream BothRequired = EventA
-            .pattern(both: EventA and EventB)
-            .emit(
-                alert_type: "both_events"
-            )
-    "#;
-
-    let events = r"
-        EventB { id: 1 }
-        EventA { id: 2 }
-    ";
-
-    let results = run_scenario(program, events).await;
-
-    // Pattern should match when both events arrive (any order)
-    assert!(results.len() <= 2);
-}
-
-#[tokio::test]
-async fn test_pattern_or_pattern() {
-    // A or B (either one)
-    let program = r#"
-        stream EitherOne = EventA
-            .pattern(either: EventA or EventB)
-            .emit(
-                alert_type: "either_event"
-            )
-    "#;
-
-    let events = r"
-        EventB { id: 1 }
-    ";
-
-    let results = run_scenario(program, events).await;
-
-    // Pattern should match when EventB arrives
-    assert!(results.len() <= 1);
-}
-
-#[tokio::test]
-async fn test_pattern_complex_pattern() {
-    // (A -> B) and not C
-    let program = r#"
-        stream ComplexPattern = EventA
-            .pattern(complex: (EventA -> EventB) and not EventC)
-            .emit(
-                alert_type: "complex_match"
-            )
-    "#;
-
-    let events = r"
-        EventA { id: 1 }
-        EventB { id: 2 }
-    ";
-
-    let results = run_scenario(program, events).await;
-
-    // Pattern should match: A followed by B, no C
-    assert!(results.len() <= 2);
-}
-
-#[tokio::test]
-async fn test_pattern_chained_followed_by() {
-    // A -> B -> C -> D
-    let program = r#"
-        stream ChainPattern = EventA
-            .pattern(chain: EventA -> EventB -> EventC -> EventD)
-            .emit(
-                alert_type: "chain_complete"
-            )
-    "#;
-
-    let events = r"
-        EventA { step: 1 }
-        EventB { step: 2 }
-        EventC { step: 3 }
-        EventD { step: 4 }
-    ";
-
-    let results = run_scenario(program, events).await;
-
-    // Pattern should match when all four events arrive in sequence
-    assert!(results.len() <= 4);
+#[test]
+fn test_pattern_sequence_shaped_bodies_are_refused_at_load() {
+    // `.pattern(p: A -> B)` and the `and`/`or`/`not` forms over event types
+    // parse, and nothing evaluates them: they let every event through, then
+    // dropped every one. A sequence is a stream written with `->`.
+    for body in [
+        "NewsItem -> StockTick",
+        "EventA and EventB",
+        "EventA or EventB",
+        "(EventA -> EventB) and not EventC",
+        "EventA -> EventB -> EventC -> EventD",
+    ] {
+        let source =
+            format!("stream S = EventA\n    .pattern(p: {body})\n    .emit(alert_type: \"x\")\n");
+        let program = parse(&source).expect("Failed to parse program");
+        let (tx, _rx) = mpsc::channel::<Event>(1);
+        let mut engine = Engine::new(tx);
+        let err = engine
+            .load(&program)
+            .expect_err("a sequence in .pattern() loads");
+        assert!(err.to_string().contains("=>"), "{body}: {err}");
+    }
 }
 
 // =============================================================================

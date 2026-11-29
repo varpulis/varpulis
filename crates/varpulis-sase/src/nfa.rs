@@ -629,6 +629,10 @@ fn sibling_refs(predicate: Option<&Predicate>, aliases: &[Vec<String>], own: usi
 /// Whether `predicate` reads `alias`, in a comparison or anywhere in an
 /// expression (`abs(x - a.x) < 5`).
 fn predicate_mentions_alias(predicate: &Predicate, alias: &str) -> bool {
+    // A condition taken from a stream reads the event alone.
+    if predicate.as_inherited().is_some() {
+        return false;
+    }
     match predicate {
         Predicate::CompareRef { ref_alias, .. } => ref_alias == alias,
         Predicate::Compare { .. } => false,

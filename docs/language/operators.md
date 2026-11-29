@@ -29,9 +29,14 @@ All six widen `int` to `float` when the two sides differ in numeric type, so
 aggregate returns a `float`. The same rule applies inside a `->` sequence step
 as in `.where()`. Two strings compare in code point order (`"2026-01-15" <
 "2026-02-01"`, and `"Z" < "a"`), two timestamps or two durations in time.
-Any other pair (a string and an int, say) is neither true nor false: the
-predicate has no value, does not match, and counts in `filters_without_value`
-(see [Conditions without a value](syntax.md#conditions-without-a-value)).
+
+`==` and `!=` have a value for any two values: values of different types are
+unequal, so `"5" == 5` is false and `"5" != 5` is true, and `n == null` holds
+when `n` is null. Only `<`, `<=`, `>` and `>=` have no value for a pair of
+different types (a string and an int, say): the predicate is neither true nor
+false, does not match, and counts in `filters_without_value`. A field the event
+does not carry has no value with any of the six (see
+[Conditions without a value](syntax.md#conditions-without-a-value)).
 
 ## Logical Operators
 

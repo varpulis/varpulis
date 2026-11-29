@@ -7,12 +7,17 @@
 //! - the same `S` named by a step, `S as first -> Beat`, where the step is
 //!   compiled onto `T` with `F` as its condition;
 //! - `F` written in the step itself, `T where F as first -> Beat`, for the
-//!   conditions a step's `where` can spell (no list literal there).
+//!   conditions a step's `where` can spell (no list literal there);
+//! - `S` named by a later step, `Beat as m -> S where k == m.k`, with
+//!   three times `INDEX_ON_RUNS` runs waiting at it, so that the predicate
+//!   index files them. The first step is aliased `m`, the name of a map the
+//!   conditions read: the index must leave `S`'s `.where()` whole.
 //!
 //! The step that names `S` does not count `S`'s losses again: `S` runs in
 //! the same program, on the same events, and counts them itself.
 
 use varpulis_engine::{LossCounters, Program};
+use varpulis_runtime::sase::INDEX_ON_RUNS;
 
 const HEAD: &str = r#"
 event T:
@@ -99,6 +104,7 @@ const INLINE_TOO: &[&str] = &[
     r#""country" in m"#,
     r#"m.country == "FR""#,
     "country == m.country",
+    "country >= m.country",
     r#"contains(s, "ph")"#,
     r#"starts_with(s, "al")"#,
     r#"ends_with(s, "ha")"#,
@@ -162,6 +168,43 @@ fn run(vpl: &str, stream: &str) -> (Vec<String>, LossCounters) {
     (passed, program.losses())
 }
 
+/// The `k` of every `T` that `S` let through to a run waiting at the step
+/// that names it, and the program's losses. Three times `INDEX_ON_RUNS`
+/// `Beat`s open as many runs first, one per `k`, so the index files them.
+/// Their `country` is no `T`'s: a plan that read `m.country` in `S`'s
+/// `.where()` as the captured `Beat`'s would look in the wrong bucket.
+fn run_indexed(vpl: &str) -> (Vec<String>, LossCounters) {
+    let mut program = Program::compile(vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+    let runs = 3 * INDEX_ON_RUNS;
+    let mut passed = Vec::new();
+    let beats = (0..runs).map(|i| {
+        (
+            "Beat",
+            format!(
+                r#"{{"@timestamp": "{}", "k": "{i}", "country": "IT"}}"#,
+                at(i as u32)
+            ),
+        )
+    });
+    let ts = EVENTS.iter().enumerate().map(|(i, body)| {
+        (
+            "T",
+            format!(
+                r#"{{"@timestamp": "{}", "k": "{i}", {body}}}"#,
+                at((runs + i) as u32)
+            ),
+        )
+    });
+    for (event_type, json) in beats.chain(ts) {
+        for emit in program.feed_json(event_type, json.as_bytes()).unwrap() {
+            if emit.stream == "R" {
+                passed.push(emit.event.data.get("k").expect("k").to_string());
+            }
+        }
+    }
+    (passed, program.losses())
+}
+
 fn check(condition: &str, inline: bool) -> Vec<String> {
     let mut divergences = Vec::new();
     let alone = run(
@@ -178,6 +221,15 @@ fn check(condition: &str, inline: bool) -> Vec<String> {
     if step != alone {
         divergences.push(format!(
             "{condition}\n    .where():          {alone:?}\n    step names S:      {step:?}"
+        ));
+    }
+    let indexed = run_indexed(&format!(
+        "{HEAD}\nstream S = T\n    .where({condition})\n\n\
+         stream R = Beat as m\n    -> S where k == m.k as s\n    .within(1h)\n    .emit(k: s.k)\n"
+    ));
+    if indexed != alone {
+        divergences.push(format!(
+            "{condition}\n    .where():          {alone:?}\n    indexed step:      {indexed:?}"
         ));
     }
     if inline {

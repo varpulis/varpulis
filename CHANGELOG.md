@@ -26,28 +26,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a step names, had no value: the step never matched and nothing counted
   it. Steps now call the program's functions, cut past `MAX_CALL_DEPTH`
   and counted in `calls_cut` as in a `.where()`.
-- `.pattern(p: events => ...)` let every event through when its matcher
-  had no value (a name it does not know, a type mismatch). Only `true`
-  lets events through now; a matcher without a value drops them and counts
-  them in `filters_without_value`.
 - A step's condition without a value (a missing field, a type mismatch)
   now counts in `filters_without_value`, once per event however many runs
   it was offered to, also when the predicate index skips the runs of an
   event that lacks the field they are filed by. A step that names a
   filtering stream leaves the count of that stream's `.where()` to the
   stream, which judges the same events.
+- `calls_cut` counts an event once per operator, as
+  `filters_without_value` does: a step counted it once per run it was
+  offered to, an `.emit()` or a `.select()` once per field cut.
 - The condition of a step and of a `.where()` read alike where they
-  differed: two strings now compare in order in a `.where()` as they did
-  in a step (`s < "b"` had no value there), two timestamps or two
-  durations in a step as in a `.where()`, `not` of a non-boolean has no
-  value in both, and `m.country` on a step reads the event's map `m`
-  unless `m` names a step.
-- `crates/varpulis-engine/tests/where_as_a_step.rs` checks it: for 79
+  differed: two timestamps or two durations compare in a step as in a
+  `.where()`, `not` of a non-boolean has no value in both, and
+  `m.country` on a step reads the event's map `m` unless `m` names a
+  step, with or without the predicate index.
+- Changed behaviour: in a `.where()`, two strings now compare in code
+  point order, as they did in a step (`s < "b"` had no value there and
+  dropped every event).
+- Changed behaviour: a `.pattern(p: events => ...)` matcher is now read
+  as a `.where()` condition on the events, with `events` and the lambda's
+  parameter bound to them. Its own evaluator let every event through when
+  the matcher had no value (a name it does not bind, a type mismatch);
+  only `true` lets them through now, and a matcher without a value drops
+  them and counts them in `filters_without_value`. That evaluator also
+  lacked `not`, indexing (`events[0].n`), `if`, `null`, list literals and
+  user functions, and an `and` or `or` with one operand without a value
+  had none as a whole. A body that is not a lambda (`.pattern(p: A -> B)`,
+  `A and B`, `A or B`, `not C`), which nothing evaluated, is refused at
+  load. `flatten`, `sliding_pairs`, `variance`, `count` of an array and
+  `min`/`max` of one array, which only that evaluator knew, are built-ins
+  everywhere.
+- `crates/varpulis-engine/tests/where_as_a_step.rs` checks it: for 80
   conditions over a corpus of events (missing fields, nulls, type
   mismatches, `in`, `not`, nested `and`/`or`, user functions, calls cut,
   comparisons between fields), a `.where()`, a step that names the
-  filtering stream and a step's own `where` pass the same events and count
-  the same losses.
+  filtering stream with and without the predicate index, and a step's own
+  `where` pass the same events and count the same losses.
 
 ### Added — the playground runs in the browser
 
@@ -273,6 +287,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ExprEvaluator::indexable_comparisons` (default `false`) tells the index
   whether it may plan comparisons written as expressions; the runtime's
   evaluator says `true`.
+- The index gives back the room of a burst of keys as their runs end. It
+  kept it, and an event that lacks a field the runs are filed by walks
+  that room to find one run to judge it.
 
 ### Changed — with `partition_by`, an event looks up the runs of its partition it can advance
 
