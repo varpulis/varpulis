@@ -94,7 +94,9 @@ where ...`, `.not(B where ...)`) cannot judge for a run waiting there, once
 however many runs it is offered to. An evaluation cut by a user-function
 call nested too deep counts in `calls_cut` the same way, once per event at
 each operator. Both count judgments: one event that several operators
-judge (the `.where()` of two streams) can count at each of them.
+judge (the `.where()` of two streams) can count at each of them. An event
+whose time fields hold no time in an accepted form counts once in
+`times_unreadable` (see [The time of an event](#the-time-of-an-event)).
 
 A `.pattern(name: events => condition)` matcher is such a condition, on the
 events it sees: `events` (or the lambda's own parameter) is a list of maps,
@@ -125,12 +127,28 @@ stream Slow = Request as req
     .emit(id: req.id, ms: resp.timestamp - req.timestamp)
 ```
 
-An event gets its time from `@timestamp` (RFC 3339), else `ts` (epoch
-milliseconds), else `timestamp` (epoch milliseconds or RFC 3339), else the
-host's clock when it arrives; in an event file, from `@5s`. A `timestamp`
-field that differs from the event's time, as epoch seconds next to
-`@timestamp`, is shadowed: `timestamp` reads the event's time, and the
-field cannot be read under that name.
+An event gets its time from the first of these fields that holds one in
+an accepted form, and in no other form:
+
+| Field | Accepted form |
+|-------|---------------|
+| `@timestamp` | RFC 3339, with `Z` or an offset: `2026-11-29T10:00:01Z` |
+| `ts` | an integer, epoch milliseconds |
+| `timestamp` | an integer, epoch milliseconds, or RFC 3339 |
+| `UtcTime` | RFC 3339, or `2026-11-29 10:00:01.000`, which that field gives in UTC |
+| `TimeCreated` | RFC 3339 |
+
+No other form is guessed: not a date without an offset, epoch seconds,
+nanoseconds, a float, or a number in a string. An event with none of these
+fields is placed at its arrival time. An event with one, but none in an
+accepted form, is placed at its arrival time too, `timestamp` has no value
+on it, and it counts in the `times_unreadable` loss counter. In an event
+file, `@5s` gives the time. Naming the field that holds the time, or its
+format, is not possible yet.
+
+A `timestamp` field that differs from the event's time, as epoch seconds
+next to `@timestamp`, is shadowed: `timestamp` reads the event's time, and
+the field cannot be read under that name.
 
 ### Field names that are not identifiers
 

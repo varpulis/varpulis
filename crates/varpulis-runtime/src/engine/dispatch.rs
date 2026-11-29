@@ -45,6 +45,15 @@ pub(crate) struct WindowCloser {
 }
 
 impl Engine {
+    /// Count an event whose time fields gave no usable time
+    /// ([`super::LossCounters::times_unreadable`]).
+    #[inline]
+    fn note_time(&mut self, event: &Event) {
+        if event.time_unreadable() {
+            self.times_unreadable += 1;
+        }
+    }
+
     /// Process an incoming event (async-runtime only).
     #[cfg(feature = "async-runtime")]
     #[tracing::instrument(level = "trace", skip(self))]
@@ -55,6 +64,7 @@ impl Engine {
             return Err(super::error::EngineError::Fenced);
         }
         self.events_processed += 1;
+        self.note_time(&event);
         self.observe_pause_on_ingest(1);
         self.process_inner(Arc::new(event)).await
     }
@@ -72,6 +82,7 @@ impl Engine {
             return Err(super::error::EngineError::Fenced);
         }
         self.events_processed += 1;
+        self.note_time(&event);
         self.observe_pause_on_ingest(1);
         self.process_inner(event).await
     }
@@ -364,6 +375,9 @@ impl Engine {
 
         let batch_size = events.len();
         self.events_processed += batch_size as u64;
+        for event in &events {
+            self.note_time(event);
+        }
         self.observe_pause_on_ingest(batch_size);
 
         // Update Prometheus metrics
@@ -537,6 +551,9 @@ impl Engine {
 
         let batch_size = events.len();
         self.events_processed += batch_size as u64;
+        for event in &events {
+            self.note_time(event);
+        }
         self.observe_pause_on_ingest(batch_size);
 
         // Pre-allocate pending events with capacity for batch + some derived events
@@ -1243,6 +1260,9 @@ impl Engine {
 
         let batch_size = events.len();
         self.events_processed += batch_size as u64;
+        for event in &events {
+            self.note_time(event);
+        }
         self.observe_pause_on_ingest(batch_size);
 
         // Update Prometheus metrics

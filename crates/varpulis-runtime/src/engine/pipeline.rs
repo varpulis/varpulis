@@ -66,10 +66,14 @@ fn event_map(ev: &Event, time: bool) -> IndexMap<Arc<str>, Value, FxBuildHasher>
         map.insert(k.clone(), v.clone());
     }
     if time {
-        map.insert(
-            "timestamp".into(),
-            Value::Int(ev.timestamp.timestamp_millis()),
-        );
+        match ev.time_millis() {
+            Some(ms) => {
+                map.insert("timestamp".into(), Value::Int(ms));
+            }
+            None => {
+                map.shift_remove("timestamp");
+            }
+        }
     }
     map
 }
@@ -726,11 +730,16 @@ pub(super) fn sequence_match_event(
                     Value::Int(distinct.len() as i64),
                 );
             }
-            if wants_time {
-                let times: Vec<i64> = events
-                    .iter()
-                    .map(|ev| ev.timestamp.timestamp_millis())
-                    .collect();
+            // One event without a usable time leaves them without a value.
+            let times = wants_time
+                .then(|| {
+                    events
+                        .iter()
+                        .map(|ev| ev.time_millis())
+                        .collect::<Option<Vec<i64>>>()
+                })
+                .flatten();
+            if let Some(times) = times {
                 let as_floats: Vec<f64> = times.iter().map(|t| *t as f64).collect();
                 insert_number_aggregates(&mut seq_event, alias, "timestamp", &as_floats);
                 let distinct: rustc_hash::FxHashSet<i64> = times.into_iter().collect();
@@ -754,10 +763,15 @@ pub(super) fn sequence_match_event(
         // reads that way, and for every alias when the match event goes on
         // as it is: a string key per alias per match is not free.
         if seq_cfg.all_timestamps || seq_cfg.timestamp_aliases.contains(alias.as_str()) {
-            seq_event.data.insert(
-                format!("{alias}_timestamp").into(),
-                Value::Int(captured.timestamp.timestamp_millis()),
-            );
+            let key: Arc<str> = format!("{alias}_timestamp").into();
+            match captured.time_millis() {
+                Some(ms) => {
+                    seq_event.data.insert(key, Value::Int(ms));
+                }
+                None => {
+                    seq_event.data.shift_remove(&key);
+                }
+            }
         }
     }
     Arc::new(seq_event)
@@ -1057,10 +1071,10 @@ fn execute_op_common(
                         // This now matches `EmitExpr`, which already skipped
                         // fields it could not evaluate.
                         crate::engine::types::EmitSource::Field(name) => {
-                            if let Some(value) = evaluator::event_time_field(event, name) {
+                            let value = evaluator::event_time_field(event, name)
+                                .unwrap_or_else(|| event.get(name).cloned());
+                            if let Some(value) = value {
                                 new_event.data.insert(Arc::clone(out_name), value);
-                            } else if let Some(value) = event.get(name) {
-                                new_event.data.insert(Arc::clone(out_name), value.clone());
                             }
                         }
                     }
@@ -1094,10 +1108,10 @@ fn execute_op_common(
                     );
                     for (out_name, expr) in &config.fields {
                         if let varpulis_core::ast::Expr::Ident(field_name) = expr {
-                            if let Some(value) = evaluator::event_time_field(event, field_name) {
+                            let value = evaluator::event_time_field(event, field_name)
+                                .unwrap_or_else(|| event.get(field_name).cloned());
+                            if let Some(value) = value {
                                 new_event.data.insert(Arc::clone(out_name), value);
-                            } else if let Some(value) = event.get(field_name) {
-                                new_event.data.insert(Arc::clone(out_name), value.clone());
                             }
                         }
                     }

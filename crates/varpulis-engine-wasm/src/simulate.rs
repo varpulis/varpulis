@@ -58,6 +58,9 @@ pub struct Losses {
     /// one per event at each operator that judged it, so one event can
     /// count at several operators.
     pub calls_cut: u64,
+    /// Events whose time fields gave no time in an accepted form: placed at
+    /// their arrival time, with no value for `timestamp`.
+    pub times_unreadable: u64,
 }
 
 /// The result of one run.
@@ -220,6 +223,7 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
         filters_without_value: l.filters_without_value,
         timer_periods_skipped: l.timer_periods_skipped,
         calls_cut: l.calls_cut,
+        times_unreadable: l.times_unreadable,
     };
     let ok = failed.is_none();
     if let Some(e) = failed {

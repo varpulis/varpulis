@@ -763,10 +763,14 @@ pub fn eval_filter_expr(
 /// An event the engine makes up to evaluate an expression that has no event
 /// of its own (a `.pattern()` matcher, a variable's value) has the wall
 /// clock's time, no event's, and gives none.
+///
+/// `Some` when `name` reads the event's time, holding its value: `None`
+/// where the event's time fields gave no usable time. `None` for any other
+/// name, which reads a field.
 #[inline]
-pub(crate) fn event_time_field(event: &Event, name: &str) -> Option<Value> {
+pub(crate) fn event_time_field(event: &Event, name: &str) -> Option<Option<Value>> {
     (name == "timestamp" && !matches!(&*event.event_type, "" | "__init__" | "__assign__"))
-        .then(|| Value::Int(event.timestamp.timestamp_millis()))
+        .then(|| event.time_millis().map(Value::Int))
 }
 
 /// The numbers an array holds, as floats: `None` for anything but an
@@ -1498,11 +1502,9 @@ fn eval_inner(
     match expr {
         Expr::Ident(name) => {
             // Check bindings first, then event, then context
-            bindings
-                .get(name)
-                .cloned()
-                .or_else(|| event_time_field(event, name))
-                .or_else(|| event.get(name).cloned())
+            bindings.get(name).cloned().or_else(|| {
+                event_time_field(event, name).unwrap_or_else(|| event.get(name).cloned())
+            })
         }
         Expr::Null => Some(Value::Null),
         Expr::Int(n) => Some(Value::Int(*n)),
@@ -1664,7 +1666,7 @@ fn eval_inner(
                 // First check sequence context for captured events
                 if let Some(captured) = ctx.get(alias.as_str()) {
                     return event_time_field(captured, member)
-                        .or_else(|| captured.get(member).cloned());
+                        .unwrap_or_else(|| captured.get(member).cloned());
                 }
                 // Check bindings for captured event
                 if let Some(Value::Map(m)) = bindings.get(alias) {
@@ -1685,7 +1687,8 @@ fn eval_inner(
                 }
                 // Also try the member directly if alias matches event type
                 if alias == &*event.event_type {
-                    return event_time_field(event, member).or_else(|| event.get(member).cloned());
+                    return event_time_field(event, member)
+                        .unwrap_or_else(|| event.get(member).cloned());
                 }
             }
             // General case: evaluate object, extract member from Map
@@ -2074,10 +2077,14 @@ pub fn pattern_events(events: &[SharedEvent]) -> Value {
                 }
                 // The event's time (one clock), whatever field of that name
                 // it carries.
-                map.insert(
-                    "timestamp".into(),
-                    Value::Int(e.timestamp.timestamp_millis()),
-                );
+                match e.time_millis() {
+                    Some(ms) => {
+                        map.insert("timestamp".into(), Value::Int(ms));
+                    }
+                    None => {
+                        map.shift_remove("timestamp");
+                    }
+                }
                 Value::map(map)
             })
             .collect(),

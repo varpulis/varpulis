@@ -34,7 +34,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   differs from the event's time is shadowed. The decoder now also takes an
   RFC 3339 `timestamp` string as the event's time, after `@timestamp` and
   `ts`. A sequence stream without `.emit()` passes on match events that
-  carry `alias_timestamp` for each alias.
+  carry `alias_timestamp` for each alias. A `.pattern()` matcher's events,
+  `count(distinct(timestamp))` and `.increasing(timestamp)` read the
+  event's time too.
+- Changed behaviour: every decoder reads an event's time with one
+  function, from `@timestamp`, `ts`, `timestamp`, `UtcTime` and
+  `TimeCreated` in that order, in the documented forms only (RFC 3339 with
+  `Z` or an offset, an integer in epoch milliseconds, and `UtcTime`
+  without an offset as UTC). Event files, which feed `varpulis simulate`
+  and the playground, read `ts` and `timestamp` again, and the JSON
+  decoder reads `UtcTime` and `TimeCreated`. A time field in no accepted
+  form (no offset, `yesterday`, a month 13, a number in a string, a
+  float, nanoseconds) was silently replaced by the arrival time: the event
+  is still placed there, but `timestamp` has no value on it, and the new
+  `times_unreadable` loss counter counts it.
 - A closure whose condition reads its own alias in an expression
   (`v > x.v * 1.1`, `v >= abs(x.v)`, `v == x.v + 0.0`) never matched: only
   a plain `v > x.v` counted as a reference to the alias, so the first
@@ -46,9 +59,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names instead of the closure's. `values_in_emits.rs` checks that six
   conditions written both ways give the same matches. Changed behaviour:
   on the closure's first event, when the step before it has no field to
-  compare with, the parts of an `and` that read the alias hold and the
-  others are judged; the whole condition was skipped, so in
-  `v > x.v and ok == 1` an event with `ok == 0` could open the closure.
+  compare with, a read of the alias is unknown, and `and`, `or` and `not`
+  combine in three-valued logic: the event is taken unless the condition
+  is false whatever the alias holds. The whole condition was skipped, so
+  in `v > x.v and ok == 1` an event with `ok == 0` could open the closure,
+  and a closure that starts the pattern checked only the event's type.
 - Changed behaviour: `sum`, `avg`, `min`, `max` and `variance` of a list
   have no value when the list holds anything but numbers, or a NaN; they
   skipped those elements and computed from the rest. `avg`, `min`, `max`

@@ -605,6 +605,39 @@ stream W = A
     assert_eq!(w[0]["n"], 2, "{w:?}");
 }
 
+/// A time field in no accepted form: the event is placed at its arrival
+/// time, `timestamp` has no value on it, and it is counted.
+#[test]
+fn a_time_in_no_accepted_form_is_counted_and_has_no_value() {
+    let vpl = "
+event A:
+    k: str
+
+stream S = A
+    .where(timestamp > 0)
+    .emit(k: k)
+";
+    for body in [
+        r#"{"k": "x", "timestamp": "2026-11-29T10:00:01"}"#,
+        r#"{"k": "x", "timestamp": "yesterday"}"#,
+        r#"{"k": "x", "@timestamp": "2026-13-29T10:00:01Z"}"#,
+        r#"{"k": "x", "timestamp": "1795946401000"}"#,
+        r#"{"k": "x", "timestamp": 1795946401.5}"#,
+        r#"{"k": "x", "ts": 1795946401000000000}"#,
+    ] {
+        let mut program = compile(vpl);
+        let out = run(&mut program, "S", &[("A", body.to_string())]);
+        assert!(out.is_empty(), "{body}: {out:?}");
+        let losses = program.losses();
+        assert_eq!(losses.times_unreadable, 1, "{body}");
+        assert_eq!(losses.filters_without_value, 1, "{body}");
+    }
+    let mut program = compile(vpl);
+    let out = run(&mut program, "S", &[("A", at(1, r#""k": "x""#))]);
+    assert_eq!(out.len(), 1);
+    assert_eq!(program.losses().times_unreadable, 0);
+}
+
 // ---------------------------------------------------------------------------
 // List built-ins
 // ---------------------------------------------------------------------------

@@ -52,9 +52,10 @@ pub mod decode {
             assert_eq!(new.data, old.data, "data for {payload}");
             // Timestamps only comparable when the payload pins one; otherwise
             // both fall back to (different) Utc::now() readings.
-            if payload.contains("@timestamp")
-                || payload.contains("\"ts\"")
-                || payload.contains("\"timestamp\"")
+            if !new.time_unreadable()
+                && (payload.contains("@timestamp")
+                    || payload.contains("\"ts\"")
+                    || payload.contains("\"timestamp\""))
             {
                 assert_eq!(new.timestamp, old.timestamp, "timestamp for {payload}");
             }
@@ -68,6 +69,11 @@ pub mod decode {
             assert_equivalent(r#"{"event_type": "Tick", "price": 1}"#);
             assert_equivalent(r#"{"@timestamp": "2030-01-01T00:00:00Z", "device_id": "dev_0"}"#);
             assert_equivalent(r#"{"timestamp": "2030-01-01T00:00:00Z", "device_id": "dev_0"}"#);
+            assert_equivalent(r#"{"ts": 1795946401000000000, "timestamp": 1795946402000}"#);
+            assert_equivalent(r#"{"ts": 1795946401000000000, "timestamp": "2030-01-01T00:00:00"}"#);
+            assert_equivalent(r#"{"ts": 1000, "ts": "late", "timestamp": 2000}"#);
+            assert_equivalent(r#"{"timestamp": "yesterday", "timestamp": 3000}"#);
+            assert_equivalent(r#"{"UtcTime": "2020-10-18 07:50:05.917", "k": 1}"#);
             assert_equivalent(
                 r#"{"@timestamp": "2030-01-01T00:00:00Z", "ts": 1775990400000, "device_id": "dev_0"}"#,
             );

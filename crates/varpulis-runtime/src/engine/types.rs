@@ -103,6 +103,10 @@ pub struct LossCounters {
     /// judgments, one per event at each operator that judged it: an event
     /// that the `.where()` of two streams cannot judge counts twice.
     pub calls_cut: u64,
+    /// Events whose time fields (`@timestamp`, `ts`, `timestamp`, `UtcTime`,
+    /// `TimeCreated`) gave no time in an accepted form: each was placed at
+    /// its arrival time, and `timestamp` has no value on it.
+    pub times_unreadable: u64,
 }
 
 /// Report from a hot reload operation
