@@ -1059,9 +1059,21 @@ impl Engine {
                 StreamOp::Aggregate(items) => {
                     let mut aggregator = Aggregator::new();
                     for item in items {
-                        if let Some((func, field)) = compiler::compile_agg_expr(&item.expr) {
-                            aggregator = aggregator.add(item.alias.clone(), func, field);
-                        }
+                        // A field the aggregator cannot compute is an error
+                        // of the program. It used to be left out of every
+                        // result with only a log line, so `.where()` and
+                        // `.emit()` after it read a field that never came.
+                        let Some((func, field)) = compiler::compile_agg_expr(&item.expr) else {
+                            return Err(super::error::EngineError::Compilation(format!(
+                                ".aggregate() cannot compute `{}`: a field there is an \
+                                 aggregate function (count, sum, avg, min, max, first, last, \
+                                 stddev, ema, median, p50, p95, p99, percentile, \
+                                 count_distinct), a literal, or +, -, *, / between \
+                                 aggregates and numbers, as in `(max(x) - min(x)) * 8`",
+                                item.alias
+                            )));
+                        };
+                        aggregator = aggregator.add(item.alias.clone(), func, field);
                     }
 
                     // Phase-2 fusion: if the previously pushed op is a

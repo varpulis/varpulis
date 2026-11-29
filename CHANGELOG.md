@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — values missing from an emit, or computed from part of a list
+
+- An `.aggregate()` field that was a literal (`pipeline_id:
+  "device-stats"` in `examples/iot/device_stats.vpl`) or combined an
+  aggregate with a number (`octets: (max(x) - min(x)) * 8`, `sum(x) + 1`)
+  was left out of every result, with only a log line: the aggregator could
+  not compute a literal. A literal now works there, as a constant. Changed
+  behaviour: any other field the aggregator cannot compute (a function it
+  does not know, `%`, a comparison, a bare field, a string in arithmetic)
+  is a load error naming the field, where it was left out.
+- `timestamp` on an event without a field of that name now reads the
+  event's time, in epoch milliseconds, the type a timer's event and a
+  decoded `timestamp` field carry. On an event stamped any other way
+  (`@timestamp`, `ts`, `@5s` in an event file), `alias.timestamp` had no
+  value in a step's condition and in the `.emit()` after a pattern, and
+  `timestamp` none in a `.where()` or an `.emit()`. An event's own
+  `timestamp` field still wins. A pattern's match event now carries
+  `alias_timestamp` for each captured event, as it carries its fields.
+- A closure whose condition reads its own alias in an expression
+  (`v > x.v * 1.1`, `v >= abs(x.v)`, `v == x.v + 0.0`) never matched: only
+  a plain `v > x.v` counted as a reference to the alias, so the first
+  event was judged with nothing bound to it. Such a condition now compares
+  each event with the last one the closure took, and the first with the
+  step before it, as `v > x.v` does; a closure no longer postpones its
+  condition to the end. The enumeration of a postponed condition, now
+  reached only through the Rust API, bound the first alias the condition
+  names instead of the closure's. `values_in_emits.rs` checks that six
+  conditions written both ways give the same matches.
+- Changed behaviour: `sum`, `avg`, `min`, `max` and `variance` of a list
+  have no value when the list holds anything but numbers, or a NaN; they
+  skipped those elements and computed from the rest. `avg`, `min`, `max`
+  and `variance` of an empty list have no value either (`avg([])` and
+  `variance([])` were `0.0`); `sum([])` is `0.0`. `map` has no value when
+  the result for an element has none, or, with `(a, b) =>`, when an
+  element is not a pair of two, and `filter` when its condition has no
+  value for an element: they left those elements out. A `.where()` that
+  reads such a value drops the event and counts it in
+  `filters_without_value`.
+- The validator flags a `.pattern()` body that is not a lambda
+  (**E014**), which the engine refuses at load, so the editor shows it.
+
 ### Fixed — a sequence step decides as a `.where()` does
 
 - A step that names a stream which only filters (`stream Picked =

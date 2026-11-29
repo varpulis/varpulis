@@ -30,9 +30,18 @@ fn prev_event_has_referenced_fields(
                 && prev_event_has_referenced_fields(r, prev, alias)
         }
         Predicate::Not(inner) => prev_event_has_referenced_fields(inner, prev, alias),
-        // Compare/Expr: assume present (Compare doesn't reference alias;
-        // Expr is too complex to introspect cheaply)
-        _ => true,
+        // Every field the expression reads from the alias; `timestamp` is
+        // always there (the event's time when it has no such field).
+        Predicate::Expr(expr) => {
+            let mut present = true;
+            super::predicate::alias_reads(expr, alias, &mut |field| {
+                if let Some(field) = field {
+                    present &= field == "timestamp" || prev.get(field).is_some();
+                }
+            });
+            present
+        }
+        Predicate::Compare { .. } => true,
     }
 }
 use super::run::{OrFamily, Run};

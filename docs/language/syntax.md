@@ -109,6 +109,22 @@ functions included. A step that names a stream which only filters
 source type, and leaves the count of that `.where()` to the stream, which
 judges the same events.
 
+### The time of an event
+
+`timestamp` reads the event's `timestamp` field when it has one. An event
+stamped any other way (`@timestamp`, `ts`, the host's clock, `@5s` in an
+event file) has no such field, and `timestamp` reads its time instead, in
+epoch milliseconds: the type a timer's event and a decoded `timestamp`
+field carry. `alias.timestamp` reads a captured event the same way, in a
+step's condition and in the `.emit()` after a pattern:
+
+```vpl
+stream Slow = Request as req
+    -> Response where id == req.id and timestamp > req.timestamp + 2000 as resp
+    .within(1m)
+    .emit(id: req.id, ms: resp.timestamp - req.timestamp)
+```
+
 ### Field names that are not identifiers
 
 A field is read by its name, and a name is letters, digits and underscores. Web

@@ -732,6 +732,14 @@ pub(super) fn sequence_match_event(
                 .data
                 .insert(format!("{alias}_{k}").into(), v.clone());
         }
+        // `alias.timestamp` reads the event's time when it has no field of
+        // that name, as `timestamp` does on the event itself.
+        if !captured.data.contains_key("timestamp") {
+            seq_event.data.insert(
+                format!("{alias}_timestamp").into(),
+                Value::Int(captured.timestamp.timestamp_millis()),
+            );
+        }
     }
     Arc::new(seq_event)
 }
@@ -1032,6 +1040,8 @@ fn execute_op_common(
                         crate::engine::types::EmitSource::Field(name) => {
                             if let Some(value) = event.get(name) {
                                 new_event.data.insert(Arc::clone(out_name), value.clone());
+                            } else if let Some(value) = evaluator::event_time_field(event, name) {
+                                new_event.data.insert(Arc::clone(out_name), value);
                             }
                         }
                     }
@@ -1067,6 +1077,10 @@ fn execute_op_common(
                         if let varpulis_core::ast::Expr::Ident(field_name) = expr {
                             if let Some(value) = event.get(field_name) {
                                 new_event.data.insert(Arc::clone(out_name), value.clone());
+                            } else if let Some(value) =
+                                evaluator::event_time_field(event, field_name)
+                            {
+                                new_event.data.insert(Arc::clone(out_name), value);
                             }
                         }
                     }

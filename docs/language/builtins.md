@@ -28,6 +28,13 @@ These functions work within `.aggregate()` blocks on windowed streams.
 | `p95(expr)` | 95th percentile | `p95(latency)` | Implemented |
 | `p99(expr)` | 99th percentile | `p99(latency)` | Implemented |
 
+An aggregate field can also be a literal (`kind: "stats"`), or combine
+aggregates and numbers with `+`, `-`, `*` and `/`:
+`octets: (max(ifInOctets) - min(ifInOctets)) * 8`, `total: sum(x) + 1`.
+Anything else in an `.aggregate()` field (another function, `%`, a
+comparison, a bare field) is refused when the program loads, with the name
+of the field.
+
 ### Aggregation Example
 
 ```varpulis
@@ -141,13 +148,26 @@ Available as both functions and methods: `len(s)` or `s.len()`.
 | `contains(arr, val)` / `arr.contains(val)` | Membership test |
 | `arr.filter(x => cond)` | Filter with lambda |
 | `arr.map(x => expr)` | Transform with lambda; `(a, b) => expr` takes each pair apart |
-| `arr.sum()` | Numeric sum |
+| `arr.sum()` | Numeric sum; `0.0` for an empty list |
 | `arr.avg()` | Numeric average |
-| `arr.min()` / `arr.max()` | Least and greatest number, as a float; no value when there is none |
-| `variance(arr)` / `arr.variance()` | Population variance of the numbers; `0.0` when there is none |
+| `arr.min()` / `arr.max()` | Least and greatest number, as a float |
+| `variance(arr)` / `arr.variance()` | Population variance |
 | `count(arr)` / `arr.count()` | Element count |
 | `flatten(arr)` / `arr.flatten()` | Nested arrays spliced in, one level |
 | `sliding_pairs(arr)` / `arr.sliding_pairs()` | Each element with the next: `[a, b, c]` gives `[[a, b], [b, c]]` |
+
+A list function computes from the whole list or has no value. `sum`, `avg`,
+`min`, `max` and `variance` have none for a list that holds anything but
+numbers (a string, a null, a nested list) or a NaN, and `avg`, `min`, `max`
+and `variance` none for an empty list either: `variance([])`,
+`variance(["a"])`, `variance([1, "x", 3])` and `min([1, "a"])` have no
+value. `map` has none when the result for an element has none, or, with
+`(a, b) => expr`, when an element is not a pair of two; `filter` when its
+condition has no value for an element. Neither leaves an element out in
+silence.
+
+As any expression without a value, it makes a `.where()` drop the event and
+count it in `filters_without_value`, and an `.emit()` leave the field out.
 
 ### Map/Object Functions (Implemented)
 
