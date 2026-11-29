@@ -19,10 +19,11 @@ use crate::{Event, Value};
 /// - `TimeCreated`: RFC 3339.
 pub const TIME_FIELDS: [&str; 5] = ["@timestamp", "ts", "timestamp", "UtcTime", "TimeCreated"];
 
-/// The data key that marks an event whose time fields gave no time in an
-/// accepted form: the event is placed at its arrival time, `timestamp` has
-/// no value on it, and the engine counts it in `times_unreadable`. No
-/// identifier VPL can spell.
+/// The data key that marks an event whose time fields gave no usable time.
+///
+/// The event is placed at its arrival time, `timestamp` has no value on
+/// it, and the engine counts it in `times_unreadable`. No identifier VPL
+/// can spell.
 pub const TIME_UNREADABLE: &str = "#time unreadable";
 
 /// A time field's value, as a decoder holds it.
@@ -122,6 +123,7 @@ pub fn json_event_time(obj: &serde_json::Map<String, serde_json::Value>) -> Even
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 

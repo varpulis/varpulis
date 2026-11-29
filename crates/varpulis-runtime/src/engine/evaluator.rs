@@ -768,6 +768,7 @@ pub fn eval_filter_expr(
 /// where the event's time fields gave no usable time. `None` for any other
 /// name, which reads a field.
 #[inline]
+#[allow(clippy::option_option)] // the time, if any, or a field: two questions
 pub(crate) fn event_time_field(event: &Event, name: &str) -> Option<Option<Value>> {
     (name == "timestamp" && !matches!(&*event.event_type, "" | "__init__" | "__assign__"))
         .then(|| event.time_millis().map(Value::Int))
