@@ -27,7 +27,8 @@ pub const TIME_FIELDS: [&str; 5] = ["@timestamp", "ts", "timestamp", "UtcTime", 
 /// The event is placed at its arrival time, `timestamp` has no value on
 /// it, and the engine counts it in `times_unreadable`. The mark's value is
 /// a [`Value::Duration`], a kind no decoder makes from JSON text, so a
-/// payload field of this name does not mark its event.
+/// payload field of this name does not mark its event. The mark never
+/// leaves the engine: an output carries [`TIME_UNREADABLE_FIELD`] instead.
 pub const TIME_UNREADABLE: &str = "#time unreadable";
 
 /// A time field's value, as a decoder holds it.
@@ -140,30 +141,47 @@ pub fn inherit(derived: &mut Event, source: &Event) {
     }
 }
 
-/// Remove the mark from an event that leaves the engine: no output ever
-/// carries it.
-pub fn unmark(event: &mut Event) {
+/// The field an event leaving the engine carries when its time fields gave
+/// no usable time: `@time_unreadable: true`, present only then. Its
+/// `timestamp` is then its arrival time.
+pub const TIME_UNREADABLE_FIELD: &str = "@time_unreadable";
+
+/// Put an event leaving the engine in its output form: the mark becomes
+/// [`TIME_UNREADABLE_FIELD`], and a field of that name the event carried
+/// in is dropped, so the field says what this engine read.
+pub fn as_output(event: &mut Event) {
     if event.time_unreadable() {
         event.data.shift_remove(TIME_UNREADABLE);
+        event
+            .data
+            .insert(TIME_UNREADABLE_FIELD.into(), Value::Bool(true));
+    } else {
+        event.data.shift_remove(TIME_UNREADABLE_FIELD);
     }
 }
 
-/// A copy of `event` without the mark, for an output; `None` when it has
-/// no mark, and the event itself goes out.
-pub fn unmarked(event: &Event) -> Option<SharedEvent> {
-    event.time_unreadable().then(|| {
+/// Whether [`as_output`] changes `event`.
+fn needs_output_form(event: &Event) -> bool {
+    event.time_unreadable() || event.data.contains_key(TIME_UNREADABLE_FIELD)
+}
+
+/// [`as_output`] on a copy of `event`; `None` when the event is its own
+/// output form.
+pub fn output_copy(event: &Event) -> Option<SharedEvent> {
+    needs_output_form(event).then(|| {
         let mut out = event.clone();
-        out.data.shift_remove(TIME_UNREADABLE);
+        as_output(&mut out);
         Arc::new(out)
     })
 }
 
-/// [`unmarked`] for a batch: `None` when no event in it has the mark.
-pub fn unmarked_batch(events: &[SharedEvent]) -> Option<Vec<SharedEvent>> {
-    events.iter().any(|e| e.time_unreadable()).then(|| {
+/// [`output_copy`] for a batch: `None` when every event is its own output
+/// form.
+pub fn output_batch(events: &[SharedEvent]) -> Option<Vec<SharedEvent>> {
+    events.iter().any(|e| needs_output_form(e)).then(|| {
         events
             .iter()
-            .map(|e| unmarked(e).unwrap_or_else(|| Arc::clone(e)))
+            .map(|e| output_copy(e).unwrap_or_else(|| Arc::clone(e)))
             .collect()
     })
 }

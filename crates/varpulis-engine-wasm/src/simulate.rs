@@ -256,17 +256,21 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_time_counts_and_its_mark_stays_inside() {
+    fn an_unreadable_time_counts_and_shows_in_the_output() {
         let vpl = "event T:\n    x: int\n\nstream S = T .where(x > 10) .emit(x: x, t: timestamp)\n";
         let out = run(
             vpl,
-            "{\"type\": \"T\", \"x\": 42, \"timestamp\": \"yesterday\"}\n",
+            "@1s T { x: 43 }\n{\"type\": \"T\", \"x\": 42, \"timestamp\": \"yesterday\"}\n",
         );
         assert!(out.ok, "{:?}", out.notes);
-        assert_eq!(out.emits.len(), 1);
-        assert_eq!(out.emits[0]["x"], 42);
-        assert!(out.emits[0].get("t").is_none(), "{}", out.emits[0]);
-        let shown = out.emits[0].to_string();
+        assert_eq!(out.emits.len(), 2, "{:?}", out.emits);
+        let (readable, unreadable) = (&out.emits[0], &out.emits[1]);
+        assert_eq!(readable["t"], 1000, "{readable}");
+        assert!(readable.get("@time_unreadable").is_none(), "{readable}");
+        assert_eq!(unreadable["x"], 42, "{unreadable}");
+        assert!(unreadable.get("t").is_none(), "{unreadable}");
+        assert_eq!(unreadable["@time_unreadable"], true, "{unreadable}");
+        let shown = unreadable.to_string();
         assert!(!shown.contains("#time unreadable"), "{shown}");
         assert_eq!(out.losses.times_unreadable, 1);
     }

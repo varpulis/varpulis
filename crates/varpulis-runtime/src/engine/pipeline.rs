@@ -311,8 +311,8 @@ async fn execute_op(
                 None | Some(super::types::TopicSpec::Static(_)) => {
                     // Static topic or no topic override — use send_batch (current path)
                     let batch_size = current_events.len() as u64;
-                    let unmarked = varpulis_core::event_time::unmarked_batch(current_events);
-                    let batch = unmarked.as_deref().unwrap_or(current_events.as_slice());
+                    let output = varpulis_core::event_time::output_batch(current_events);
+                    let batch = output.as_deref().unwrap_or(current_events.as_slice());
                     if let Err(e) = sink.send_batch(batch).await {
                         warn!(
                             "Failed to send batch to connector '{}': {}",
@@ -348,7 +348,7 @@ async fn execute_op(
                             other => format!("{other}"),
                         };
                         groups.entry(topic_str).or_default().push(
-                            varpulis_core::event_time::unmarked(event)
+                            varpulis_core::event_time::output_copy(event)
                                 .unwrap_or_else(|| Arc::clone(event)),
                         );
                     }
@@ -519,7 +519,7 @@ async fn execute_op(
             } else {
                 format!(
                     "{:?}",
-                    varpulis_core::event_time::unmarked(event)
+                    varpulis_core::event_time::output_copy(event)
                         .as_deref()
                         .unwrap_or(&**event)
                         .data
@@ -588,18 +588,24 @@ pub(super) fn sequence_match_event(
         .insert("stream".into(), Value::str(stream_name.as_ref()));
     let match_count = match_result.stack.len() as i64;
 
-    // Compute duration from event timestamps (not wall-clock)
-    let event_duration_ms = if match_result.stack.len() >= 2 {
-        let first_ts = match_result.stack.first().unwrap().event.timestamp;
-        let last_ts = match_result.stack.last().unwrap().event.timestamp;
-        (last_ts - first_ts).num_milliseconds().max(0)
-    } else {
-        0
+    // Compute duration from event timestamps (not wall-clock): none when
+    // either end has no usable time.
+    let event_duration_ms = match (match_result.stack.first(), match_result.stack.last()) {
+        (Some(first), Some(last)) => {
+            (!first.event.time_unreadable() && !last.event.time_unreadable()).then(|| {
+                (last.event.timestamp - first.event.timestamp)
+                    .num_milliseconds()
+                    .max(0)
+            })
+        }
+        _ => Some(0),
     };
 
-    seq_event
-        .data
-        .insert("match_duration_ms".into(), Value::Int(event_duration_ms));
+    if let Some(ms) = event_duration_ms {
+        seq_event
+            .data
+            .insert("match_duration_ms".into(), Value::Int(ms));
+    }
     seq_event
         .data
         .insert("match_count".into(), Value::Int(match_count));
@@ -628,8 +634,9 @@ pub(super) fn sequence_match_event(
             .insert("_enumeration_truncated".into(), Value::Bool(true));
     }
 
-    // match_rate: events per second (based on event timestamps)
-    let duration_secs = event_duration_ms as f64 / 1000.0;
+    // match_rate: events per second (based on event timestamps), none
+    // without a duration
+    let duration_secs = event_duration_ms.map_or(0.0, |ms| ms as f64 / 1000.0);
     if duration_secs > 0.0 {
         seq_event.data.insert(
             "match_rate".into(),
@@ -1219,7 +1226,7 @@ fn execute_op_common(
                 } else {
                     format!(
                         "{:?}",
-                        varpulis_core::event_time::unmarked(event)
+                        varpulis_core::event_time::output_copy(event)
                             .as_deref()
                             .unwrap_or(&**event)
                             .data
@@ -1590,7 +1597,7 @@ fn execute_op_common(
                     } else {
                         format!(
                             "{:?}",
-                            varpulis_core::event_time::unmarked(event)
+                            varpulis_core::event_time::output_copy(event)
                                 .as_deref()
                                 .unwrap_or(&**event)
                                 .data
@@ -1625,7 +1632,7 @@ fn execute_op_common(
                 } else {
                     format!(
                         "{:?}",
-                        varpulis_core::event_time::unmarked(event)
+                        varpulis_core::event_time::output_copy(event)
                             .as_deref()
                             .unwrap_or(&**event)
                             .data

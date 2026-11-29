@@ -111,6 +111,14 @@ functions included. A step that names a stream which only filters
 source type, and leaves the count of that `.where()` to the stream, which
 judges the same events.
 
+On a closure's first event (`all B where v > x.v as x`, when nothing
+before it gives `x` a value), a read of `x` is unknown. `and`, `or`,
+`not` and `if` combine in three-valued logic: an `if` whose condition is
+known takes its branch, and one whose condition is unknown is unknown
+unless both branches agree. The event is taken unless the condition is
+false whatever `x` holds. Any other expression that reads `x`, a
+function call among them, is unknown as a whole.
+
 ### The time of an event
 
 There is one clock: an event's time, the one `.within()`, windows and
@@ -147,11 +155,16 @@ file, `@5s` gives the time. Naming the field that holds the time, or its
 format, is not possible yet.
 
 An event that takes its time from such an event has no usable time
-either: the event of an `.emit()`, of a stream that passes events on, of
-a sequence it completes. It does not count again. A window's result keeps
-the window's time. What marks this state stays inside the engine: no
-output, sink or printed event carries it, and an output gives such an
-event's arrival time as its `timestamp`.
+either: the event of an `.emit()`, an event a `.process()` function
+emits, the event of a stream that passes events on, the match event of a
+sequence it completes. It does not count again, and the match's
+`match_duration_ms` and `match_rate` have no value when either end has
+no usable time. A window's result keeps the window's time.
+
+An event that leaves the engine with no usable time, to an output, a
+sink or a log, carries the field `@time_unreadable: true`, and its
+`timestamp` is its arrival time. The field is present only then: the
+engine writes it, and drops one an input event carries.
 
 A `timestamp` field that differs from the event's time, as epoch seconds
 next to `@timestamp`, is shadowed: `timestamp` reads the event's time, and

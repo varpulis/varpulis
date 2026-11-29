@@ -1,11 +1,13 @@
-//! The mark of an event whose time fields gave no usable time stays inside
-//! the engine: neither the output channel nor a sink ever receives it.
+//! An event leaving the engine says whether its time fields gave a usable
+//! time: the output channel and a sink receive `@time_unreadable: true` for
+//! an event that had none, only then, and never the engine's own mark.
 
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
-use varpulis_core::event_time::{stamp, EventTime, TIME_UNREADABLE};
+use varpulis_core::event_time::{stamp, EventTime, TIME_UNREADABLE, TIME_UNREADABLE_FIELD};
+use varpulis_core::Value;
 use varpulis_parser::parse;
 use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
@@ -35,7 +37,7 @@ impl Sink for Capture {
 }
 
 #[tokio::test]
-async fn the_output_channel_and_a_sink_never_receive_the_mark() {
+async fn the_output_channel_and_a_sink_get_the_output_field() {
     let program = parse(
         "
 connector Out = console()
@@ -55,15 +57,37 @@ stream P = Input
     let sink = Arc::new(Capture::default());
     engine.inject_sink("Out", sink.clone() as Arc<dyn Sink>);
 
-    let mut event = Event::new("Input").with_field("x", 1i64);
-    stamp(&mut event, EventTime::Unreadable);
-    assert!(event.time_unreadable());
-    engine.process(event).await.unwrap();
+    // No usable time; then a usable one, with a field of the output
+    // field's name that the engine does not pass on.
+    let mut unreadable = Event::new("Input").with_field("x", 1i64);
+    stamp(&mut unreadable, EventTime::Unreadable);
+    let readable = Event::new("Input")
+        .with_field("x", 2i64)
+        .with_field(TIME_UNREADABLE_FIELD, true);
+    engine.process(unreadable).await.unwrap();
+    engine.process(readable).await.unwrap();
 
-    let out = rx.try_recv().expect("an output");
-    assert!(!out.data.contains_key(TIME_UNREADABLE), "{out:?}");
-    let sent = sink.0.lock().unwrap();
-    assert_eq!(sent.len(), 1);
-    assert!(!sent[0].data.contains_key(TIME_UNREADABLE), "{:?}", sent[0]);
+    let channel = [
+        rx.try_recv().expect("an output"),
+        rx.try_recv().expect("an output"),
+    ];
+    let sent = sink.0.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    for outputs in [&channel[..], &sent[..]] {
+        for out in outputs {
+            assert!(!out.data.contains_key(TIME_UNREADABLE), "{out:?}");
+        }
+        assert_eq!(
+            outputs[0].data.get(TIME_UNREADABLE_FIELD),
+            Some(&Value::Bool(true)),
+            "{:?}",
+            outputs[0]
+        );
+        assert!(
+            !outputs[1].data.contains_key(TIME_UNREADABLE_FIELD),
+            "{:?}",
+            outputs[1]
+        );
+    }
     assert_eq!(engine.loss_counters().times_unreadable, 1);
 }

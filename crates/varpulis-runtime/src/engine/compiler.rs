@@ -411,33 +411,7 @@ pub fn compile_to_sase_pattern_with_resolver(
                 .as_deref()
                 .unwrap_or(&resolved_event_type)
                 .to_string();
-            let (field, op, bin_op) = match mono {
-                varpulis_core::ast::MonotonicOp::Increasing(f) => {
-                    (f.clone(), CompareOp::Gt, varpulis_core::ast::BinOp::Gt)
-                }
-                varpulis_core::ast::MonotonicOp::Decreasing(f) => {
-                    (f.clone(), CompareOp::Lt, varpulis_core::ast::BinOp::Lt)
-                }
-            };
-            let mono_pred = if field == "timestamp" {
-                // The event's time (one clock), which the evaluator reads.
-                use varpulis_core::ast::Expr;
-                Predicate::Expr(Box::new(Expr::Binary {
-                    op: bin_op,
-                    left: Box::new(Expr::Ident(field)),
-                    right: Box::new(Expr::Member {
-                        expr: Box::new(Expr::Ident(alias)),
-                        member: "timestamp".to_string(),
-                    }),
-                }))
-            } else {
-                Predicate::CompareRef {
-                    field: field.clone(),
-                    op,
-                    ref_alias: alias,
-                    ref_field: field,
-                }
-            };
+            let mono_pred = monotonic_predicate(mono, alias);
             predicate = Some(match predicate {
                 Some(existing) => Predicate::And(Box::new(existing), Box::new(mono_pred)),
                 None => mono_pred,
@@ -839,6 +813,35 @@ fn single_event(
 }
 
 /// Compile a single `SasePatternItem` to a `SasePattern`, handling Kleene operators.
+/// The self-reference `.increasing(field)` or `.decreasing(field)` adds to
+/// a closure taken as `alias`: `field > alias.field`, or `<`. `timestamp`
+/// is the event's time (one clock), which only the evaluator reads, so it
+/// compiles to an expression.
+fn monotonic_predicate(mono: &varpulis_core::ast::MonotonicOp, alias: String) -> Predicate {
+    use varpulis_core::ast::{BinOp, Expr, MonotonicOp};
+    let (field, op, bin_op) = match mono {
+        MonotonicOp::Increasing(f) => (f.clone(), CompareOp::Gt, BinOp::Gt),
+        MonotonicOp::Decreasing(f) => (f.clone(), CompareOp::Lt, BinOp::Lt),
+    };
+    if field == "timestamp" {
+        Predicate::Expr(Box::new(Expr::Binary {
+            op: bin_op,
+            left: Box::new(Expr::Ident(field)),
+            right: Box::new(Expr::Member {
+                expr: Box::new(Expr::Ident(alias)),
+                member: "timestamp".to_string(),
+            }),
+        }))
+    } else {
+        Predicate::CompareRef {
+            field: field.clone(),
+            op,
+            ref_alias: alias,
+            ref_field: field,
+        }
+    }
+}
+
 fn compile_sase_pattern_item(
     item: &varpulis_core::ast::SasePatternItem,
     is_alias: &dyn Fn(&str) -> bool,
@@ -854,16 +857,7 @@ fn compile_sase_pattern_item(
             .as_deref()
             .unwrap_or(&item.event_type)
             .to_string();
-        let (field, op) = match mono {
-            varpulis_core::ast::MonotonicOp::Increasing(f) => (f.clone(), CompareOp::Gt),
-            varpulis_core::ast::MonotonicOp::Decreasing(f) => (f.clone(), CompareOp::Lt),
-        };
-        let mono_pred = Predicate::CompareRef {
-            field: field.clone(),
-            op,
-            ref_alias: alias,
-            ref_field: field,
-        };
+        let mono_pred = monotonic_predicate(mono, alias);
         // Combine with existing predicate if any
         predicate = Some(match predicate {
             Some(existing) => Predicate::And(Box::new(existing), Box::new(mono_pred)),

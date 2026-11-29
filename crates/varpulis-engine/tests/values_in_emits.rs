@@ -559,6 +559,11 @@ stream Out = P
         ),
         ("Start as base -> ", "not (v <= x.v * 1.0 or ok == 0)"),
         ("Start as base -> ", "v > x.v * 1.0 and ok != 0"),
+        ("", "if ok == 1 then v > x.v * 1.0 else false"),
+        (
+            "Start as base -> ",
+            "if ok == 1 then v > x.v * 1.0 else false",
+        ),
     ] {
         let mut program = compile(&vpl(head, cond));
         let out = run(&mut program, "Out", &events(!head.is_empty()));
@@ -636,12 +641,14 @@ stream S = A
     let out = run(&mut program, "S", &[("A", at(1, r#""k": "x""#))]);
     assert_eq!(out.len(), 1);
     assert_eq!(program.losses().times_unreadable, 0);
+    assert!(out[0].get("@time_unreadable").is_none(), "{:?}", out[0]);
     // A payload field named like the mark does not mark its event.
     let mut program = compile(vpl);
     let body = at(2, r##""k": "x", "#time unreadable": true"##);
     let out = run(&mut program, "S", &[("A", body)]);
     assert_eq!(out.len(), 1);
     assert_eq!(program.losses().times_unreadable, 0);
+    assert!(out[0].get("@time_unreadable").is_none(), "{:?}", out[0]);
 }
 
 /// Every output of one JSON event, each checked to carry no mark at any
@@ -708,6 +715,7 @@ stream G = E
         for (_, payload) in &out {
             assert_eq!(payload["k"], "x", "{upstream}: {payload}");
             assert!(payload.get("t").is_none(), "{upstream}: {payload}");
+            assert_eq!(payload["@time_unreadable"], true, "{upstream}: {payload}");
         }
         let losses = program.losses();
         assert_eq!(losses.times_unreadable, 1, "{upstream}");
@@ -724,7 +732,7 @@ event B:
     k: str
 
 stream E = A as a -> B as b
-    .emit(k: b.k, t: timestamp)
+    .emit(k: b.k, t: timestamp, d: match_duration_ms)
 
 stream F = E
     .where(timestamp > 0)
@@ -736,9 +744,92 @@ stream F = E
     assert_eq!(out.len(), 1, "{out:?}");
     assert_eq!(out[0].1["k"], "b");
     assert!(out[0].1.get("t").is_none(), "{:?}", out[0].1);
+    assert!(out[0].1.get("d").is_none(), "{:?}", out[0].1);
+    assert_eq!(out[0].1["@time_unreadable"], true);
     let losses = program.losses();
     assert_eq!(losses.times_unreadable, 1);
     assert_eq!(losses.filters_without_value, 1);
+}
+
+/// The events a `.process()` function emits take the time of the event it
+/// ran for, and its state: none usable when that event had none.
+#[test]
+fn a_process_emit_inherits_an_unreadable_time() {
+    let vpl = "
+event A:
+    k: str
+
+event Out:
+    k: str
+
+fn relay(k: str):
+    emit Out(k: k)
+
+stream P = A
+    .process(relay(k))
+
+stream PT = P
+    .emit(k: k, t: timestamp)
+";
+    let pt = |out: Vec<(String, serde_json::Value)>| -> Vec<serde_json::Value> {
+        out.into_iter()
+            .filter(|(stream, _)| stream == "PT")
+            .map(|(_, payload)| payload)
+            .collect()
+    };
+    let mut program = compile(vpl);
+    let out = pt(outputs(
+        &mut program,
+        "A",
+        r#"{"k": "date", "timestamp": "2026-11-29"}"#,
+    ));
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0]["k"], "date");
+    assert!(out[0].get("t").is_none(), "{}", out[0]);
+    assert_eq!(out[0]["@time_unreadable"], true, "{}", out[0]);
+    let out = pt(outputs(&mut program, "A", &at(1, r#""k": "ok""#)));
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0]["t"], ms(1), "{}", out[0]);
+    assert!(out[0].get("@time_unreadable").is_none(), "{}", out[0]);
+    assert_eq!(program.losses().times_unreadable, 1);
+}
+
+/// `.increasing(timestamp)` in a named pattern compares each event's time
+/// with the closure's last event, as `.increasing(v)` compares `v`.
+#[test]
+fn increasing_timestamp_in_a_pattern_compares_event_times() {
+    let vpl = "
+event A:
+    k: str
+    v: int
+
+event Stop:
+    k: str
+
+pattern P = all A.increasing(timestamp) as r -> Stop as s within 1m
+
+pattern Q = all A.increasing(v) as r -> Stop as s within 1m
+
+stream IncT = P
+    .emit(n: count(r))
+
+stream IncV = Q
+    .emit(n: count(r))
+";
+    let events = [
+        ("A", at(1, r#""k": "a", "v": 1"#)),
+        ("A", at(2, r#""k": "b", "v": 2"#)),
+        ("A", at(3, r#""k": "c", "v": 3"#)),
+        ("Stop", at(4, r#""k": "s""#)),
+    ];
+    let counts = |stream: &str| -> Vec<i64> {
+        let mut program = compile(vpl);
+        let out = run(&mut program, stream, &events);
+        out.iter().filter_map(|o| o["n"].as_i64()).collect()
+    };
+    let (by_time, by_v) = (counts("IncT"), counts("IncV"));
+    assert_eq!(by_time.iter().max(), Some(&3), "{by_time:?}");
+    assert_eq!(by_time, by_v);
 }
 
 // ---------------------------------------------------------------------------

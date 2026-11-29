@@ -2,10 +2,11 @@
 
 use std::process::Command;
 
-/// An event whose time fields hold no time in an accepted form: the mark
-/// that says so stays inside the engine and is never printed.
+/// An event whose time fields hold no time in an accepted form prints with
+/// `@time_unreadable: true`, and only such an event; the engine's own mark
+/// is never printed.
 #[test]
-fn the_unreadable_time_mark_is_not_printed() {
+fn the_output_field_marks_only_an_unreadable_time() {
     let dir = std::env::temp_dir().join(format!("varpulis-cli-mark-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let program = dir.join("p.vpl");
@@ -18,7 +19,7 @@ fn the_unreadable_time_mark_is_not_printed() {
     .unwrap();
     std::fs::write(
         &events,
-        "{\"type\": \"T\", \"x\": 42, \"timestamp\": \"yesterday\"}\n",
+        "@1s T { x: 43 }\n{\"type\": \"T\", \"x\": 42, \"timestamp\": \"yesterday\"}\n",
     )
     .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_varpulis"))
@@ -36,8 +37,27 @@ fn the_unreadable_time_mark_is_not_printed() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    // The pass-through's event and R's, neither with a time to read.
-    assert_eq!(stdout.matches("\"x\":42").count(), 2, "{stdout}");
-    assert!(!stdout.contains("\"t\":"), "{stdout}");
+    let lines = |x: &str| -> Vec<String> {
+        stdout
+            .lines()
+            .filter(|l| l.contains(&format!("\"x\":{x}")))
+            .map(str::to_string)
+            .collect()
+    };
+    // The pass-through's event and R's, for each input.
+    let (unreadable, readable) = (lines("42"), lines("43"));
+    assert_eq!(unreadable.len(), 2, "{stdout}");
+    assert_eq!(readable.len(), 2, "{stdout}");
+    for line in &unreadable {
+        assert!(line.contains("\"@time_unreadable\":true"), "{stdout}");
+        assert!(!line.contains("\"t\":"), "{stdout}");
+    }
+    for line in &readable {
+        assert!(!line.contains("@time_unreadable"), "{stdout}");
+    }
+    assert!(
+        readable.iter().any(|l| l.contains("\"t\":1000")),
+        "{stdout}"
+    );
     assert!(!stdout.contains("#time unreadable"), "{stdout}");
 }

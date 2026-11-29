@@ -445,8 +445,8 @@ impl Engine {
     #[cfg(feature = "async-runtime")]
     #[inline]
     pub(super) fn send_output_shared(&mut self, event: &SharedEvent) {
-        let unmarked = varpulis_core::event_time::unmarked(event);
-        let event = unmarked.as_ref().unwrap_or(event);
+        let output = varpulis_core::event_time::output_copy(event);
+        let event = output.as_ref().unwrap_or(event);
         use tokio::sync::mpsc::error::TrySendError;
         match &self.output_channel {
             Some(OutputChannel::Shared(tx)) => {
@@ -503,8 +503,8 @@ impl Engine {
     #[cfg(feature = "async-runtime")]
     #[inline]
     pub(super) async fn send_output_shared_async(&mut self, event: &SharedEvent) {
-        let unmarked = varpulis_core::event_time::unmarked(event);
-        let event = unmarked.as_ref().unwrap_or(event);
+        let output = varpulis_core::event_time::output_copy(event);
+        let event = output.as_ref().unwrap_or(event);
         use tokio::sync::mpsc::error::TrySendError;
         match &self.output_channel {
             Some(OutputChannel::Shared(tx)) => {
@@ -555,7 +555,7 @@ impl Engine {
     #[cfg(feature = "async-runtime")]
     #[inline]
     pub(super) async fn send_output_async(&mut self, mut event: Event) {
-        varpulis_core::event_time::unmark(&mut event);
+        varpulis_core::event_time::as_output(&mut event);
         use tokio::sync::mpsc::error::TrySendError;
         match &self.output_channel {
             Some(OutputChannel::Shared(tx)) => {
@@ -601,8 +601,8 @@ impl Engine {
     #[cfg(not(feature = "async-runtime"))]
     #[inline]
     pub(super) fn send_output_shared(&mut self, event: &SharedEvent) {
-        let unmarked = varpulis_core::event_time::unmarked(event);
-        let event = unmarked.as_ref().unwrap_or(event);
+        let output = varpulis_core::event_time::output_copy(event);
+        let event = output.as_ref().unwrap_or(event);
         self.collected_outputs.push((**event).clone());
     }
 
@@ -614,7 +614,7 @@ impl Engine {
     #[cfg(feature = "async-runtime")]
     #[inline]
     pub(super) fn send_output(&mut self, mut event: Event) {
-        varpulis_core::event_time::unmark(&mut event);
+        varpulis_core::event_time::as_output(&mut event);
         use tokio::sync::mpsc::error::TrySendError;
         match &self.output_channel {
             Some(OutputChannel::Shared(tx)) => {
@@ -662,7 +662,7 @@ impl Engine {
     #[inline]
     #[allow(dead_code)]
     pub(super) fn send_output(&mut self, mut event: Event) {
-        varpulis_core::event_time::unmark(&mut event);
+        varpulis_core::event_time::as_output(&mut event);
         self.collected_outputs.push(event);
     }
 

@@ -48,8 +48,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   float, nanoseconds) was silently replaced by the arrival time: the event
   is still placed there, but `timestamp` has no value on it, and the new
   `times_unreadable` loss counter counts it. An event that takes its time
-  from it (an `.emit()`, a stream that passes events on, a sequence it
-  completes) has no usable time either; no output carries the mark.
+  from it (an `.emit()`, a `.process()` emit, a stream that passes events
+  on, a sequence it completes) has no usable time either. An event that
+  leaves the engine with no usable time carries `@time_unreadable: true`,
+  present only then.
 - A closure whose condition reads its own alias in an expression
   (`v > x.v * 1.1`, `v >= abs(x.v)`, `v == x.v + 0.0`) never matched: only
   a plain `v > x.v` counted as a reference to the alias, so the first
@@ -61,8 +63,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names instead of the closure's. `values_in_emits.rs` checks that six
   conditions written both ways give the same matches. Changed behaviour:
   on the closure's first event, when the step before it has no field to
-  compare with, a read of the alias is unknown, and `and`, `or` and `not`
-  combine in three-valued logic: the event is taken unless the condition
+  compare with, a read of the alias is unknown, and `and`, `or`, `not`
+  and `if` combine in three-valued logic: the event is taken unless the condition
   is false whatever the alias holds. The whole condition was skipped, so
   in `v > x.v and ok == 1` an event with `ok == 0` could open the closure,
   and a closure that starts the pattern checked only the event's type.

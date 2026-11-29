@@ -424,6 +424,7 @@ fn eval_stmt_inner(
         Stmt::Emit { event_type, fields } => {
             let mut new_event = Event::new(event_type.clone());
             new_event.timestamp = event.timestamp;
+            varpulis_core::event_time::inherit(&mut new_event, event);
             for arg in fields {
                 if let Some(value) = eval_inner(&arg.value, event, ctx, functions, bindings) {
                     new_event.data.insert(arg.name.clone().into(), value);

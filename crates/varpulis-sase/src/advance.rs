@@ -104,6 +104,20 @@ fn first_entry_truth(
                 op: UnaryOp::Not,
                 expr: inner,
             } => sub(inner).map(|b| !b),
+            // A known condition picks its branch; an unknown one gives
+            // unknown, unless both branches agree.
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => match sub(cond) {
+                Some(true) => sub(then_branch),
+                Some(false) => sub(else_branch),
+                None => {
+                    let (then, other) = (sub(then_branch), sub(else_branch));
+                    then.filter(|_| then == other)
+                }
+            },
             _ => None,
         },
         // A comparison that reads the alias.
