@@ -141,8 +141,10 @@ fn real_depths_are_accepted() {
     // costs, not what an `if` does.
     let names = emit(&format!("{}x", "ifX + order_id + ".repeat(100)));
     assert!(parse(&names).is_ok(), "{:?}", parse(&names).err());
-    // Siblings do not stack either: wide is not deep.
-    let wide = emit(&format!("[{}1]", "x + x, ".repeat(100_000)));
+    // Siblings do not stack either: wide is not deep. 20 000 elements: at
+    // 100 000, the parse took 9 of its 10 seconds in a debug build, and
+    // timed out when other tests shared the cores.
+    let wide = emit(&format!("[{}1]", "x + x, ".repeat(20_000)));
     assert!(parse(&wide).is_ok(), "{:?}", parse(&wide).err());
     let mut many = HEAD.to_string();
     for i in 0..10_000 {
