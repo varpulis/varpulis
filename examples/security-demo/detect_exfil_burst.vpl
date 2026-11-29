@@ -1,9 +1,10 @@
-# Exfiltration Burst Detection with Sliding Window Aggregate
+# Exfiltration Burst Detection with a Count Window
 # MITRE ATT&CK: T1041 (Exfiltration Over C2 Channel)
 #
-# UNIQUE CAPABILITY: Sliding window with count() and count_distinct()
-# aggregates over filtered events. Fires as soon as 20+ external
-# connections accumulate from a single host within a 10-minute window.
+# Counts each host's connections to outside addresses with count() and
+# count_distinct(), in windows of 20 events: one alert per 20 such
+# connections from a host. The window has no time bound, so 20
+# connections spread over a week raise an alert too.
 #
 # Port 53 and destinations under 10., 172. and 192.168. are left out.
 # The alert carries the host, the count and the number of distinct destinations.
@@ -17,7 +18,7 @@ event SysmonNetworkConnect:
     Hostname: str
     ProcessId: int
 
-# Count external connections per host in sliding 100-event windows
+# Count external connections per host in windows of 20 events
 stream ExfilBurst = SysmonNetworkConnect
     .where(not (DestinationIp.starts_with("10."))
         and not (DestinationIp.starts_with("192.168."))

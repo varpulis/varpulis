@@ -1,9 +1,10 @@
 # Predictive Kill Chain Detection with PST Forecasting
 # MITRE ATT&CK: T1059 -> T1003 -> T1021 -> T1041
 #
-# UNIQUE CAPABILITY: .forecast() alerts BEFORE the attack completes.
-# After steps 1-3 match, the PST model predicts whether step 4
-# (exfiltration) will follow, with a probability score.
+# The four steps must come in this order within 4 hours. While the chain
+# is partly matched, .forecast() estimates the chance that it completes
+# within 2 hours, so a forecast can come before the exfiltration step.
+# It learns online from the stream and starts after 10 events.
 #
 # A forecast above 0.3 is emitted with its probability and expected time; above 0.8 it is critical.
 
