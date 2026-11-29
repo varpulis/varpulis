@@ -53,14 +53,52 @@ fn build_events_array(events: &[&Event], cap: usize) -> Vec<Value> {
     events
         .iter()
         .take(cap)
-        .map(|ev| {
-            let mut map = IndexMap::with_hasher(FxBuildHasher);
-            for (k, v) in &ev.data {
-                map.insert(k.clone(), v.clone());
-            }
-            Value::Map(Box::new(map))
-        })
+        .map(|ev| Value::Map(Box::new(event_map(ev, true))))
         .collect()
+}
+
+/// A captured event's fields as a map, for `first(alias)`, `last(alias)` and
+/// `alias[i]`; with `time`, its `timestamp` is the event's time (one clock),
+/// whatever field of that name it carries.
+fn event_map(ev: &Event, time: bool) -> IndexMap<Arc<str>, Value, FxBuildHasher> {
+    let mut map = IndexMap::with_capacity_and_hasher(ev.data.len() + 1, FxBuildHasher);
+    // The reserved field stays out (a map can reach an output): with
+    // `time`, an absent `timestamp` says the time is unreadable.
+    for (k, v) in &ev.data {
+        if varpulis_core::event_time::is_reserved(k) {
+            continue;
+        }
+        map.insert(k.clone(), v.clone());
+    }
+    if time {
+        match ev.time_millis() {
+            Some(ms) => {
+                map.insert("timestamp".into(), Value::Int(ms));
+            }
+            None => {
+                map.shift_remove("timestamp");
+            }
+        }
+    }
+    map
+}
+
+/// `sum`, `avg`, `min` and `max` of a field over the events an alias took,
+/// as the match event carries them for `sum(alias.field)` and the others.
+fn insert_number_aggregates(seq_event: &mut Event, alias: &str, field: &str, vals: &[f64]) {
+    if vals.is_empty() {
+        return;
+    }
+    let sum: f64 = vals.iter().sum();
+    let avg = sum / vals.len() as f64;
+    let min = vals.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    for (name, value) in [("sum", sum), ("avg", avg), ("min", min), ("max", max)] {
+        seq_event.data.insert(
+            format!("_agg_{name}_{alias}_{field}").into(),
+            Value::Float(value),
+        );
+    }
 }
 
 /// Flags indicating which operation types to skip during pipeline execution.
@@ -272,7 +310,9 @@ async fn execute_op(
                 None | Some(super::types::TopicSpec::Static(_)) => {
                     // Static topic or no topic override — use send_batch (current path)
                     let batch_size = current_events.len() as u64;
-                    if let Err(e) = sink.send_batch(current_events).await {
+                    let output = varpulis_core::event_time::output_batch(current_events);
+                    let batch = output.as_deref().unwrap_or(current_events.as_slice());
+                    if let Err(e) = sink.send_batch(batch).await {
                         warn!(
                             "Failed to send batch to connector '{}': {}",
                             config.connector_name, e
@@ -306,7 +346,10 @@ async fn execute_op(
                             Value::Int(i) => i.to_string(),
                             other => format!("{other}"),
                         };
-                        groups.entry(topic_str).or_default().push(Arc::clone(event));
+                        groups.entry(topic_str).or_default().push(
+                            varpulis_core::event_time::output_copy(event)
+                                .unwrap_or_else(|| Arc::clone(event)),
+                        );
                     }
                     let total = sent;
                     let mut all_ok = true;
@@ -473,7 +516,13 @@ async fn execute_op(
                 }
                 msg
             } else {
-                format!("{:?}", event.data)
+                format!(
+                    "{:?}",
+                    varpulis_core::event_time::output_copy(event)
+                        .as_deref()
+                        .unwrap_or(&**event)
+                        .data
+                )
             };
 
             if let Some(ref url) = config.webhook_url {
@@ -516,31 +565,46 @@ async fn execute_op(
 
 /// The event a completed match becomes, at `timestamp`: the time of the
 /// event that completed it, or the event time that confirmed an absence.
+/// `time_unreadable`: the event that completed it had no usable time, so
+/// the match event has none either.
 pub(super) fn sequence_match_event(
     stream_name: &Arc<str>,
     seq_cfg: &SequenceMatchConfig,
     match_result: &crate::sase::MatchResult,
     timestamp: chrono::DateTime<chrono::Utc>,
+    time_unreadable: bool,
 ) -> SharedEvent {
     let mut seq_event = Event::new("SequenceMatch");
     seq_event.timestamp = timestamp;
+    if time_unreadable {
+        varpulis_core::event_time::stamp(
+            &mut seq_event,
+            varpulis_core::event_time::EventTime::Unreadable,
+        );
+    }
     seq_event
         .data
         .insert("stream".into(), Value::str(stream_name.as_ref()));
     let match_count = match_result.stack.len() as i64;
 
-    // Compute duration from event timestamps (not wall-clock)
-    let event_duration_ms = if match_result.stack.len() >= 2 {
-        let first_ts = match_result.stack.first().unwrap().event.timestamp;
-        let last_ts = match_result.stack.last().unwrap().event.timestamp;
-        (last_ts - first_ts).num_milliseconds().max(0)
-    } else {
-        0
+    // Compute duration from event timestamps (not wall-clock): none when
+    // either end has no usable time.
+    let event_duration_ms = match (match_result.stack.first(), match_result.stack.last()) {
+        (Some(first), Some(last)) => {
+            (!first.event.time_unreadable() && !last.event.time_unreadable()).then(|| {
+                (last.event.timestamp - first.event.timestamp)
+                    .num_milliseconds()
+                    .max(0)
+            })
+        }
+        _ => Some(0),
     };
 
-    seq_event
-        .data
-        .insert("match_duration_ms".into(), Value::Int(event_duration_ms));
+    if let Some(ms) = event_duration_ms {
+        seq_event
+            .data
+            .insert("match_duration_ms".into(), Value::Int(ms));
+    }
     seq_event
         .data
         .insert("match_count".into(), Value::Int(match_count));
@@ -569,8 +633,9 @@ pub(super) fn sequence_match_event(
             .insert("_enumeration_truncated".into(), Value::Bool(true));
     }
 
-    // match_rate: events per second (based on event timestamps)
-    let duration_secs = event_duration_ms as f64 / 1000.0;
+    // match_rate: events per second (based on event timestamps), none
+    // without a duration
+    let duration_secs = event_duration_ms.map_or(0.0, |ms| ms as f64 / 1000.0);
     if duration_secs > 0.0 {
         seq_event.data.insert(
             "match_rate".into(),
@@ -592,6 +657,8 @@ pub(super) fn sequence_match_event(
     // For each alias group, inject first/last maps and aggregates
     for (alias, events) in &alias_events {
         let count = events.len();
+        // `alias.timestamp` and its kin read the event's time (one clock).
+        let wants_time = seq_cfg.all_timestamps || seq_cfg.timestamp_aliases.contains(*alias);
         seq_event
             .data
             .insert(format!("_count_{alias}").into(), Value::Int(count as i64));
@@ -628,19 +695,13 @@ pub(super) fn sequence_match_event(
         // first(alias) and last(alias) as Value::Map (cheap:
         // one map each) — always built.
         if let Some(first_ev) = events.first() {
-            let mut map = IndexMap::with_hasher(FxBuildHasher);
-            for (k, v) in &first_ev.data {
-                map.insert(k.clone(), v.clone());
-            }
+            let map = event_map(first_ev, wants_time);
             seq_event
                 .data
                 .insert(format!("_first_{alias}").into(), Value::Map(Box::new(map)));
         }
         if let Some(last_ev) = events.last() {
-            let mut map = IndexMap::with_hasher(FxBuildHasher);
-            for (k, v) in &last_ev.data {
-                map.insert(k.clone(), v.clone());
-            }
+            let map = event_map(last_ev, wants_time);
             seq_event
                 .data
                 .insert(format!("_last_{alias}").into(), Value::Map(Box::new(map)));
@@ -658,14 +719,21 @@ pub(super) fn sequence_match_event(
             let mut all_fields: Vec<Arc<str>> = Vec::new();
             for ev in events {
                 for (k, _) in &ev.data {
+                    if varpulis_core::event_time::is_reserved(k) {
+                        continue;
+                    }
                     if !all_fields.iter().any(|f| f == k) {
                         all_fields.push(k.clone());
                     }
                 }
             }
 
-            // Pre-compute aggregates for each field
+            // Pre-compute aggregates for each field. `timestamp` is the
+            // event's time (one clock), computed below.
             for field in &all_fields {
+                if &**field == "timestamp" {
+                    continue;
+                }
                 // Numeric aggregates (sum, avg, min, max)
                 let numeric_vals: Vec<f64> = events
                     .iter()
@@ -677,32 +745,7 @@ pub(super) fn sequence_match_event(
                     })
                     .collect();
 
-                if !numeric_vals.is_empty() {
-                    let sum: f64 = numeric_vals.iter().sum();
-                    let avg = sum / numeric_vals.len() as f64;
-                    let min = numeric_vals.iter().copied().fold(f64::INFINITY, f64::min);
-                    let max = numeric_vals
-                        .iter()
-                        .copied()
-                        .fold(f64::NEG_INFINITY, f64::max);
-
-                    seq_event.data.insert(
-                        format!("_agg_sum_{alias}_{field}").into(),
-                        Value::Float(sum),
-                    );
-                    seq_event.data.insert(
-                        format!("_agg_avg_{alias}_{field}").into(),
-                        Value::Float(avg),
-                    );
-                    seq_event.data.insert(
-                        format!("_agg_min_{alias}_{field}").into(),
-                        Value::Float(min),
-                    );
-                    seq_event.data.insert(
-                        format!("_agg_max_{alias}_{field}").into(),
-                        Value::Float(max),
-                    );
-                }
+                insert_number_aggregates(&mut seq_event, alias, field, &numeric_vals);
 
                 // Distinct count (works for all value types).
                 // `Value` implements a consistent `Hash + Eq`
@@ -722,15 +765,51 @@ pub(super) fn sequence_match_event(
                     Value::Int(distinct.len() as i64),
                 );
             }
+            // One event without a usable time leaves them without a value.
+            let times = wants_time
+                .then(|| {
+                    events
+                        .iter()
+                        .map(|ev| ev.time_millis())
+                        .collect::<Option<Vec<i64>>>()
+                })
+                .flatten();
+            if let Some(times) = times {
+                let as_floats: Vec<f64> = times.iter().map(|t| *t as f64).collect();
+                insert_number_aggregates(&mut seq_event, alias, "timestamp", &as_floats);
+                let distinct: rustc_hash::FxHashSet<i64> = times.into_iter().collect();
+                seq_event.data.insert(
+                    format!("_agg_distinct_{alias}_timestamp").into(),
+                    Value::Int(distinct.len() as i64),
+                );
+            }
         }
     }
 
     // Flatten captured events (backward-compatible alias_field access)
     for (alias, captured) in &match_result.captured {
         for (k, v) in &captured.data {
+            if varpulis_core::event_time::is_reserved(k) {
+                continue;
+            }
             seq_event
                 .data
                 .insert(format!("{alias}_{k}").into(), v.clone());
+        }
+        // `alias.timestamp` is the event's time (one clock), whatever field
+        // of that name the event carries. Built for the aliases the stream
+        // reads that way, and for every alias when the match event goes on
+        // as it is: a string key per alias per match is not free.
+        if seq_cfg.all_timestamps || seq_cfg.timestamp_aliases.contains(alias.as_str()) {
+            let key: Arc<str> = format!("{alias}_timestamp").into();
+            match captured.time_millis() {
+                Some(ms) => {
+                    seq_event.data.insert(key, Value::Int(ms));
+                }
+                None => {
+                    seq_event.data.shift_remove(&key);
+                }
+            }
         }
     }
     Arc::new(seq_event)
@@ -988,6 +1067,7 @@ fn execute_op_common(
                         config.fields.len(),
                         event.timestamp,
                     );
+                    varpulis_core::event_time::inherit(&mut new_event, event);
                     let cuts = evaluator::calls_cut();
                     for (out_name, expr) in &config.fields {
                         if let Some(value) = evaluator::eval_expr_with_functions(
@@ -1015,6 +1095,7 @@ fn execute_op_common(
                     config.fields.len(),
                     event.timestamp,
                 );
+                varpulis_core::event_time::inherit(&mut new_event, event);
                 for (out_name, source) in &config.fields {
                     match source {
                         // A literal is a literal. It is never looked up as a
@@ -1030,8 +1111,10 @@ fn execute_op_common(
                         // This now matches `EmitExpr`, which already skipped
                         // fields it could not evaluate.
                         crate::engine::types::EmitSource::Field(name) => {
-                            if let Some(value) = event.get(name) {
-                                new_event.data.insert(Arc::clone(out_name), value.clone());
+                            let value = evaluator::event_time_field(event, name)
+                                .unwrap_or_else(|| event.get(name).cloned());
+                            if let Some(value) = value {
+                                new_event.data.insert(Arc::clone(out_name), value);
                             }
                         }
                     }
@@ -1063,10 +1146,13 @@ fn execute_op_common(
                         config.fields.len(),
                         event.timestamp,
                     );
+                    varpulis_core::event_time::inherit(&mut new_event, event);
                     for (out_name, expr) in &config.fields {
                         if let varpulis_core::ast::Expr::Ident(field_name) = expr {
-                            if let Some(value) = event.get(field_name) {
-                                new_event.data.insert(Arc::clone(out_name), value.clone());
+                            let value = evaluator::event_time_field(event, field_name)
+                                .unwrap_or_else(|| event.get(field_name).cloned());
+                            if let Some(value) = value {
+                                new_event.data.insert(Arc::clone(out_name), value);
                             }
                         }
                     }
@@ -1079,6 +1165,7 @@ fn execute_op_common(
                         config.fields.len(),
                         event.timestamp,
                     );
+                    varpulis_core::event_time::inherit(&mut new_event, event);
                     let cuts = evaluator::calls_cut();
                     for (out_name, expr) in &config.fields {
                         if let Some(value) = evaluator::eval_expr_with_functions(
@@ -1136,7 +1223,13 @@ fn execute_op_common(
                 let data = if let Some(ref field) = config.data_field {
                     event.get(field).map(|v| format!("{v}")).unwrap_or_default()
                 } else {
-                    format!("{:?}", event.data)
+                    format!(
+                        "{:?}",
+                        varpulis_core::event_time::output_copy(event)
+                            .as_deref()
+                            .unwrap_or(&**event)
+                            .data
+                    )
                 };
 
                 match config.level.as_str() {
@@ -1176,6 +1269,7 @@ fn execute_op_common(
                             seq_cfg,
                             &match_result,
                             event.timestamp,
+                            event.time_unreadable(),
                         ));
                     }
                 }
@@ -1242,6 +1336,7 @@ fn execute_op_common(
                         }
                         let mut trend_event = Event::new("TrendAggregateResult");
                         trend_event.timestamp = event.timestamp;
+                        varpulis_core::event_time::inherit(&mut trend_event, event);
                         trend_event
                             .data
                             .insert("stream".into(), Value::str(stream_name.as_ref()));
@@ -1499,7 +1594,13 @@ fn execute_op_common(
                         }
                         msg
                     } else {
-                        format!("{:?}", event.data)
+                        format!(
+                            "{:?}",
+                            varpulis_core::event_time::output_copy(event)
+                                .as_deref()
+                                .unwrap_or(&**event)
+                                .data
+                        )
                     };
                     tracing::info!(stream = %stream_name, "Alert: {message}");
                 }
@@ -1528,7 +1629,13 @@ fn execute_op_common(
                     .map(|v| format!("{v}"))
                     .unwrap_or_default()
                 } else {
-                    format!("{:?}", event.data)
+                    format!(
+                        "{:?}",
+                        varpulis_core::event_time::output_copy(event)
+                            .as_deref()
+                            .unwrap_or(&**event)
+                            .data
+                    )
                 };
                 state.seen.insert(key, ()).is_none()
             });

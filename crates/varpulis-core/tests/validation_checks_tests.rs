@@ -222,6 +222,33 @@ fn e011_duplicate_aggregate() {
 }
 
 // =============================================================================
+// E014: .pattern() body that is not a condition
+// =============================================================================
+
+#[test]
+fn e014_pattern_body_that_is_a_sequence() {
+    let diags = validate_vpl(
+        r"
+        stream S = Events
+            .pattern(p: A -> B)
+    ",
+    );
+    assert!(has_error(&diags, "E014"), "Expected E014: {diags:?}");
+}
+
+#[test]
+fn e014_not_raised_for_a_condition() {
+    let diags = validate_vpl(
+        r"
+        stream S = Events
+            .window(5)
+            .pattern(p: events => len(events) > 3)
+    ",
+    );
+    assert!(!has_code(&diags, "E014"), "Should have no E014: {diags:?}");
+}
+
+// =============================================================================
 // E012: Duplicate window
 // =============================================================================
 

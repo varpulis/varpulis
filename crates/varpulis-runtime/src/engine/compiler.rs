@@ -18,9 +18,43 @@ use crate::sase::{CompareOp, Predicate, SasePattern};
 pub fn compile_agg_expr(
     expr: &varpulis_core::ast::Expr,
 ) -> Option<(Box<dyn crate::aggregation::AggregateFunc>, Option<String>)> {
-    use varpulis_core::ast::{Arg, BinOp, Expr};
+    use varpulis_core::ast::{Arg, BinOp, Expr, UnaryOp};
 
     match expr {
+        // A literal: `pipeline_id: "device-stats"`, the `8` of
+        // `(max(x) - min(x)) * 8`, the `-1` of `sum(x) * -1`.
+        Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null => {
+            let value = match expr {
+                Expr::Int(n) => varpulis_core::Value::Int(*n),
+                Expr::Float(f) => varpulis_core::Value::Float(*f),
+                Expr::Str(s) => varpulis_core::Value::str(s.as_str()),
+                Expr::Bool(b) => varpulis_core::Value::Bool(*b),
+                _ => varpulis_core::Value::Null,
+            };
+            Some((Box::new(crate::aggregation::ConstantAggregate(value)), None))
+        }
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => match inner.as_ref() {
+            Expr::Int(n) => Some((
+                Box::new(crate::aggregation::ConstantAggregate(
+                    varpulis_core::Value::Int(n.checked_neg()?),
+                )),
+                None,
+            )),
+            Expr::Float(f) => Some((
+                Box::new(crate::aggregation::ConstantAggregate(
+                    varpulis_core::Value::Float(-*f),
+                )),
+                None,
+            )),
+            _ => {
+                warn!("Unsupported aggregate expression: {:?}", expr);
+                None
+            }
+        },
+
         // Simple function call: func(field) or func(field, param)
         Expr::Call { func, args } => {
             let func_name = match func.as_ref() {
@@ -41,6 +75,17 @@ pub fn compile_agg_expr(
                                 Arg::Positional(Expr::Ident(s)) => Some(s.clone()),
                                 _ => None,
                             });
+                            // `timestamp` is the event's time (one clock),
+                            // which the evaluator reads, not a field.
+                            if field.as_deref() == Some("timestamp") {
+                                return Some((
+                                    Box::new(crate::aggregation::ProjectedAggregate::new(
+                                        Box::new(CountDistinct),
+                                        Expr::Ident("timestamp".to_string()),
+                                    )),
+                                    None,
+                                ));
+                            }
                             return Some((Box::new(CountDistinct), field));
                         }
                     }
@@ -62,6 +107,11 @@ pub fn compile_agg_expr(
             // above; anything else with a first positional argument that is not an
             // identifier gets wrapped in a `ProjectedAggregate`.
             let projection: Option<varpulis_core::ast::Expr> = match args.first() {
+                // `timestamp` is the event's time, which the evaluator reads
+                // (one clock), not a field.
+                Some(Arg::Positional(e @ Expr::Ident(name))) if name == "timestamp" => {
+                    Some(e.clone())
+                }
                 Some(Arg::Positional(Expr::Ident(_))) | None => None,
                 Some(Arg::Positional(e)) => Some(e.clone()),
                 Some(Arg::Named(_, _)) => None,
@@ -129,6 +179,18 @@ pub fn compile_agg_expr(
                     return None;
                 }
             };
+            // Arithmetic is on numbers: a string, a bool or null there
+            // would give a field without a value.
+            if [left, right]
+                .iter()
+                .any(|e| matches!(e.as_ref(), Expr::Str(_) | Expr::Bool(_) | Expr::Null))
+            {
+                warn!(
+                    "A literal that is not a number in aggregate arithmetic: {:?}",
+                    expr
+                );
+                return None;
+            }
 
             let (left_func, left_field) = compile_agg_expr(left)?;
             let (right_func, right_field) = compile_agg_expr(right)?;
@@ -349,16 +411,7 @@ pub fn compile_to_sase_pattern_with_resolver(
                 .as_deref()
                 .unwrap_or(&resolved_event_type)
                 .to_string();
-            let (field, op) = match mono {
-                varpulis_core::ast::MonotonicOp::Increasing(f) => (f.clone(), CompareOp::Gt),
-                varpulis_core::ast::MonotonicOp::Decreasing(f) => (f.clone(), CompareOp::Lt),
-            };
-            let mono_pred = Predicate::CompareRef {
-                field: field.clone(),
-                op,
-                ref_alias: alias,
-                ref_field: field,
-            };
+            let mono_pred = monotonic_predicate(mono, alias);
             predicate = Some(match predicate {
                 Some(existing) => Predicate::And(Box::new(existing), Box::new(mono_pred)),
                 None => mono_pred,
@@ -553,6 +606,13 @@ fn structural_condition(
             let Expr::Ident(field) = left.as_ref() else {
                 return whole();
             };
+            // `timestamp` is the event's time when it has no field of that
+            // name, which only the evaluator supplies.
+            if field == "timestamp"
+                || matches!(right.as_ref(), Expr::Member { member, .. } if member == "timestamp")
+            {
+                return whole();
+            }
             // `order_id == order.id`: a field of the event against one of a
             // captured event.
             if let Expr::Member {
@@ -753,6 +813,35 @@ fn single_event(
 }
 
 /// Compile a single `SasePatternItem` to a `SasePattern`, handling Kleene operators.
+/// The self-reference `.increasing(field)` or `.decreasing(field)` adds to
+/// a closure taken as `alias`: `field > alias.field`, or `<`. `timestamp`
+/// is the event's time (one clock), which only the evaluator reads, so it
+/// compiles to an expression.
+fn monotonic_predicate(mono: &varpulis_core::ast::MonotonicOp, alias: String) -> Predicate {
+    use varpulis_core::ast::{BinOp, Expr, MonotonicOp};
+    let (field, op, bin_op) = match mono {
+        MonotonicOp::Increasing(f) => (f.clone(), CompareOp::Gt, BinOp::Gt),
+        MonotonicOp::Decreasing(f) => (f.clone(), CompareOp::Lt, BinOp::Lt),
+    };
+    if field == "timestamp" {
+        Predicate::Expr(Box::new(Expr::Binary {
+            op: bin_op,
+            left: Box::new(Expr::Ident(field)),
+            right: Box::new(Expr::Member {
+                expr: Box::new(Expr::Ident(alias)),
+                member: "timestamp".to_string(),
+            }),
+        }))
+    } else {
+        Predicate::CompareRef {
+            field: field.clone(),
+            op,
+            ref_alias: alias,
+            ref_field: field,
+        }
+    }
+}
+
 fn compile_sase_pattern_item(
     item: &varpulis_core::ast::SasePatternItem,
     is_alias: &dyn Fn(&str) -> bool,
@@ -768,16 +857,7 @@ fn compile_sase_pattern_item(
             .as_deref()
             .unwrap_or(&item.event_type)
             .to_string();
-        let (field, op) = match mono {
-            varpulis_core::ast::MonotonicOp::Increasing(f) => (f.clone(), CompareOp::Gt),
-            varpulis_core::ast::MonotonicOp::Decreasing(f) => (f.clone(), CompareOp::Lt),
-        };
-        let mono_pred = Predicate::CompareRef {
-            field: field.clone(),
-            op,
-            ref_alias: alias,
-            ref_field: field,
-        };
+        let mono_pred = monotonic_predicate(mono, alias);
         // Combine with existing predicate if any
         predicate = Some(match predicate {
             Some(existing) => Predicate::And(Box::new(existing), Box::new(mono_pred)),

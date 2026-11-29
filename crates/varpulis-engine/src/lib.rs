@@ -340,6 +340,11 @@ impl Program {
             self.losses_base.calls_cut,
             now.calls_cut,
         );
+        losses.times_unreadable = since(
+            self.losses_carried.times_unreadable,
+            self.losses_base.times_unreadable,
+            now.times_unreadable,
+        );
         losses.timer_periods_skipped = self.timers.periods_skipped;
         losses
     }

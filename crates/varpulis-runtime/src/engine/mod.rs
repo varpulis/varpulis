@@ -116,6 +116,9 @@ pub struct Engine {
     pub(super) collected_outputs: Vec<Event>,
     /// Metrics
     pub(super) events_processed: u64,
+    /// Events whose time fields gave no usable time
+    /// ([`LossCounters::times_unreadable`]).
+    pub(super) times_unreadable: u64,
     pub(super) output_events_emitted: u64,
     /// Prometheus metrics (async-runtime only)
     #[cfg(feature = "async-runtime")]
@@ -346,6 +349,7 @@ impl Engine {
             dlq: None,
             physical_plan: None,
             udf_registry: UdfRegistry::new(),
+            times_unreadable: 0,
             trace_collector: trace::TraceCollector::new(),
             collected_outputs: Vec::new(),
             source_offsets: std::sync::Arc::new(std::sync::Mutex::new(
@@ -400,6 +404,7 @@ impl Engine {
                 dlq: None,
                 physical_plan: None,
                 udf_registry: UdfRegistry::new(),
+                times_unreadable: 0,
                 trace_collector: trace::TraceCollector::new(),
                 source_offsets: std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::HashMap::new(),
@@ -440,6 +445,8 @@ impl Engine {
     #[cfg(feature = "async-runtime")]
     #[inline]
     pub(super) fn send_output_shared(&mut self, event: &SharedEvent) {
+        let output = varpulis_core::event_time::output_copy(event);
+        let event = output.as_ref().unwrap_or(event);
         use tokio::sync::mpsc::error::TrySendError;
         match &self.output_channel {
             Some(OutputChannel::Shared(tx)) => {
@@ -496,6 +503,8 @@ impl Engine {
     #[cfg(feature = "async-runtime")]
     #[inline]
     pub(super) async fn send_output_shared_async(&mut self, event: &SharedEvent) {
+        let output = varpulis_core::event_time::output_copy(event);
+        let event = output.as_ref().unwrap_or(event);
         use tokio::sync::mpsc::error::TrySendError;
         match &self.output_channel {
             Some(OutputChannel::Shared(tx)) => {
@@ -545,7 +554,8 @@ impl Engine {
     /// backpressure.
     #[cfg(feature = "async-runtime")]
     #[inline]
-    pub(super) async fn send_output_async(&mut self, event: Event) {
+    pub(super) async fn send_output_async(&mut self, mut event: Event) {
+        varpulis_core::event_time::as_output(&mut event);
         use tokio::sync::mpsc::error::TrySendError;
         match &self.output_channel {
             Some(OutputChannel::Shared(tx)) => {
@@ -591,6 +601,8 @@ impl Engine {
     #[cfg(not(feature = "async-runtime"))]
     #[inline]
     pub(super) fn send_output_shared(&mut self, event: &SharedEvent) {
+        let output = varpulis_core::event_time::output_copy(event);
+        let event = output.as_ref().unwrap_or(event);
         self.collected_outputs.push((**event).clone());
     }
 
@@ -601,7 +613,8 @@ impl Engine {
     /// When no channel (benchmark/sync mode), collects into internal buffer.
     #[cfg(feature = "async-runtime")]
     #[inline]
-    pub(super) fn send_output(&mut self, event: Event) {
+    pub(super) fn send_output(&mut self, mut event: Event) {
+        varpulis_core::event_time::as_output(&mut event);
         use tokio::sync::mpsc::error::TrySendError;
         match &self.output_channel {
             Some(OutputChannel::Shared(tx)) => {
@@ -648,7 +661,8 @@ impl Engine {
     #[cfg(not(feature = "async-runtime"))]
     #[inline]
     #[allow(dead_code)]
-    pub(super) fn send_output(&mut self, event: Event) {
+    pub(super) fn send_output(&mut self, mut event: Event) {
+        varpulis_core::event_time::as_output(&mut event);
         self.collected_outputs.push(event);
     }
 
@@ -1570,6 +1584,7 @@ impl Engine {
         for stream in self.streams.values() {
             c.filters_without_value += stream.filters_without_value;
             c.calls_cut += stream.calls_cut;
+            c.times_unreadable = self.times_unreadable;
             if let Some(sase) = &stream.sase_engine {
                 c.runs_dropped += sase.total_runs_dropped;
                 c.runs_evicted += sase.total_runs_evicted;

@@ -7,7 +7,9 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap;
 
-use super::advance::{advance_run_shared, passes_over, OrEffects, OrLeft, RunAdvanceResult};
+use super::advance::{
+    advance_run_shared, holds_on_first_entry, passes_over, OrEffects, OrLeft, RunAdvanceResult,
+};
 use super::backpressure::{
     BackpressureStrategy, ProcessResult, ProcessStats, ProcessWarning, SaseExtendedStats,
 };
@@ -2194,7 +2196,8 @@ impl SaseEngine {
         }
 
         // For Kleene states with self-referencing predicates, the first
-        // event has no previous value to compare against. Match event type only.
+        // event has no previous value to compare against: a read of the alias
+        // is unknown, and the rest of the condition still decides.
         let matches = if next_state.state_type == StateType::Kleene
             && next_state.self_loop
             && next_state.alias.as_ref().is_some_and(|a| {
@@ -2207,6 +2210,15 @@ impl SaseEngine {
                 .event_type
                 .as_ref()
                 .is_none_or(|et| *event.event_type == *et)
+                && next_state.predicate.as_ref().is_none_or(|p| {
+                    holds_on_first_entry(
+                        p,
+                        event,
+                        &EMPTY_CAPTURED,
+                        next_state.alias.as_deref().unwrap_or_default(),
+                        self.evaluator.as_deref(),
+                    )
+                })
         } else {
             event_matches_state(
                 &self.nfa,

@@ -536,9 +536,10 @@ mod pattern_expr_tests {
 
     #[test]
     fn fn_avg_empty() {
+        // The mean of nothing is no number.
         let vars = vars_with_arr(vec![]);
         let expr = call_fn("avg", make_array_expr("arr"));
-        assert_eq!(eval_p(&expr, &vars), Some(Value::Float(0.0)));
+        assert_eq!(eval_p(&expr, &vars), None);
     }
 
     #[test]
@@ -573,7 +574,6 @@ mod pattern_expr_tests {
     fn fn_min_empty_returns_none() {
         let vars = vars_with_arr(vec![]);
         let expr = call_fn("min", make_array_expr("arr"));
-        // min of empty array => f64::INFINITY => returns None
         assert_eq!(eval_p(&expr, &vars), None);
     }
 
@@ -612,7 +612,74 @@ mod pattern_expr_tests {
     fn fn_variance_empty() {
         let vars = vars_with_arr(vec![]);
         let expr = call_fn("variance", make_array_expr("arr"));
-        assert_eq!(eval_p(&expr, &vars), Some(Value::Float(0.0)));
+        assert_eq!(eval_p(&expr, &vars), None);
+    }
+
+    /// A list built-in computes from the whole list or has no value: an
+    /// element that is not a number, or a NaN, is not skipped.
+    #[test]
+    fn list_builtins_have_no_value_on_part_of_their_input() {
+        let lists = [
+            vec![Value::str("a")],
+            vec![Value::Int(1), Value::str("x"), Value::Int(3)],
+            vec![Value::Int(1), Value::Null],
+            vec![Value::Float(1.0), Value::Float(f64::NAN)],
+        ];
+        for list in lists {
+            for func in ["variance", "min", "max", "avg", "sum"] {
+                let vars = vars_with_arr(list.clone());
+                let expr = call_fn(func, make_array_expr("arr"));
+                assert_eq!(eval_p(&expr, &vars), None, "{func}({list:?})");
+            }
+        }
+        // The sum of nothing is 0, not -0; the least of nothing is no number.
+        let vars = vars_with_arr(vec![]);
+        let sum = eval_p(&call_fn("sum", make_array_expr("arr")), &vars);
+        assert!(
+            matches!(sum, Some(Value::Float(f)) if f == 0.0 && f.is_sign_positive()),
+            "{sum:?}"
+        );
+        // An infinity is a number.
+        let vars = vars_with_arr(vec![Value::Float(f64::INFINITY), Value::Int(1)]);
+        assert_eq!(
+            eval_p(&call_fn("max", make_array_expr("arr")), &vars),
+            Some(Value::Float(f64::INFINITY))
+        );
+    }
+
+    #[test]
+    fn sort_orders_numbers_by_value_and_has_no_order_for_mixed_kinds() {
+        let sort = |list: Vec<Value>| {
+            eval_p(
+                &call_fn("sort", make_array_expr("arr")),
+                &vars_with_arr(list),
+            )
+        };
+        assert_eq!(
+            sort(vec![Value::Int(3), Value::Float(1.5), Value::Int(2)]),
+            Some(Value::array(vec![
+                Value::Float(1.5),
+                Value::Int(2),
+                Value::Int(3)
+            ]))
+        );
+        assert_eq!(
+            sort(vec![Value::Int(3), Value::Int(-1)]),
+            Some(Value::array(vec![Value::Int(-1), Value::Int(3)]))
+        );
+        assert_eq!(
+            sort(vec![Value::str("b"), Value::str("a")]),
+            Some(Value::array(vec![Value::str("a"), Value::str("b")]))
+        );
+        assert_eq!(sort(vec![]), Some(Value::array(vec![])));
+        for list in [
+            vec![Value::Int(3), Value::str("a"), Value::Int(2)],
+            vec![Value::Float(1.0), Value::Float(f64::NAN)],
+            vec![Value::Bool(true), Value::Bool(false)],
+            vec![Value::Int(1), Value::Null],
+        ] {
+            assert_eq!(sort(list.clone()), None, "sort({list:?})");
+        }
     }
 
     // ---- Method calls on arrays ----
@@ -764,6 +831,84 @@ mod pattern_expr_tests {
             result,
             Some(Value::array(vec![Value::Int(10), Value::Int(20)]))
         );
+    }
+
+    /// `map` and `filter` on a list with an element they cannot handle have
+    /// no value: they never leave an element out in silence.
+    #[test]
+    fn map_and_filter_have_no_value_when_an_element_has_none() {
+        let method = |name: &str, params: &[&str], body: Expr| Expr::Call {
+            func: Box::new(Expr::Member {
+                expr: Box::new(Expr::Ident("arr".to_string())),
+                member: name.to_string(),
+            }),
+            args: vec![Arg::Positional(Expr::Lambda {
+                params: params.iter().map(|p| p.to_string()).collect(),
+                body: Box::new(body),
+            })],
+        };
+        let times_two = Expr::Binary {
+            op: BinOp::Mul,
+            left: Box::new(Expr::Ident("x".to_string())),
+            right: Box::new(Expr::Int(2)),
+        };
+        let over_one = Expr::Binary {
+            op: BinOp::Gt,
+            left: Box::new(Expr::Ident("x".to_string())),
+            right: Box::new(Expr::Int(1)),
+        };
+        let numbers = vars_with_arr(vec![Value::Int(1), Value::Int(2)]);
+        let mixed = vars_with_arr(vec![Value::Int(1), Value::str("a"), Value::Int(3)]);
+
+        let map = method("map", &["x"], times_two);
+        assert_eq!(
+            eval_p(&map, &numbers),
+            Some(Value::array(vec![Value::Int(2), Value::Int(4)]))
+        );
+        assert_eq!(eval_p(&map, &mixed), None, "\"a\" * 2 has no value");
+
+        let filter = method("filter", &["x"], over_one);
+        assert_eq!(
+            eval_p(&filter, &numbers),
+            Some(Value::array(vec![Value::Int(2)]))
+        );
+        assert_eq!(eval_p(&filter, &mixed), None, "\"a\" > 1 has no value");
+
+        // `(a, b) => ...` on an element that is no pair.
+        let gap = method(
+            "map",
+            &["a", "b"],
+            Expr::Binary {
+                op: BinOp::Sub,
+                left: Box::new(Expr::Ident("b".to_string())),
+                right: Box::new(Expr::Ident("a".to_string())),
+            },
+        );
+        let pairs = vars_with_arr(vec![
+            Value::array(vec![Value::Int(1), Value::Int(4)]),
+            Value::array(vec![Value::Int(4), Value::Int(6)]),
+        ]);
+        assert_eq!(
+            eval_p(&gap, &pairs),
+            Some(Value::array(vec![Value::Int(3), Value::Int(2)]))
+        );
+        for not_pairs in [
+            vec![
+                Value::array(vec![Value::Int(1), Value::Int(4)]),
+                Value::Int(5),
+            ],
+            vec![Value::array(vec![
+                Value::Int(1),
+                Value::Int(2),
+                Value::Int(3),
+            ])],
+        ] {
+            assert_eq!(
+                eval_p(&gap, &vars_with_arr(not_pairs.clone())),
+                None,
+                "{not_pairs:?}"
+            );
+        }
     }
 
     #[test]

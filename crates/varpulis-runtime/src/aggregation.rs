@@ -684,6 +684,38 @@ impl AggregateFunc for ProjectedAggregate {
     }
 }
 
+/// A number written in an aggregate expression, as the `8` of
+/// `(max(x) - min(x)) * 8`: the same value whatever the events.
+#[derive(Debug)]
+pub(crate) struct ConstantAggregate(pub(crate) Value);
+
+impl AggregateFunc for ConstantAggregate {
+    fn name(&self) -> &'static str {
+        "constant"
+    }
+
+    fn apply(&self, _events: &[Event], _field: Option<&str>) -> Value {
+        self.0.clone()
+    }
+
+    fn apply_shared(&self, _events: &[SharedEvent], _field: Option<&str>) -> Value {
+        self.0.clone()
+    }
+
+    fn apply_refs(&self, _events: &[&Event], _field: Option<&str>) -> Value {
+        self.0.clone()
+    }
+
+    fn apply_columnar(&self, _buffer: &mut ColumnarBuffer, _field: Option<&str>) -> Value {
+        self.0.clone()
+    }
+
+    #[cfg(feature = "arrow")]
+    fn apply_arrow(&self, _batch: &arrow_array::RecordBatch, _field: Option<&str>) -> Value {
+        self.0.clone()
+    }
+}
+
 /// Expression-based aggregate that combines two aggregates with an operator
 pub struct ExprAggregate {
     pub left: Box<dyn AggregateFunc>,

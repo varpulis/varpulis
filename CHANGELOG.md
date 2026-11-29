@@ -7,6 +7,84 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — values missing from an emit, or computed from part of a list
+
+- An `.aggregate()` field that was a literal (`pipeline_id:
+  "device-stats"` in `examples/iot/device_stats.vpl`) or combined an
+  aggregate with a number (`octets: (max(x) - min(x)) * 8`, `sum(x) + 1`)
+  was left out of every result, with only a log line: the aggregator could
+  not compute a literal. A literal now works there, as a constant. Changed
+  behaviour: any other field the aggregator cannot compute (a function it
+  does not know, `%`, a comparison, a bare field, a string in arithmetic)
+  is a load error naming the field, where it was left out. The language
+  tutorial's `customer: Customers.name` is now `last(Customers.name)`. An
+  aggregate function registered from Rust (`register_aggregate_udf`) now
+  works in `.aggregate()`, where its field was left out too.
+- Changed behaviour: there is one clock. `timestamp` and `alias.timestamp`
+  are the event's time, in epoch milliseconds: the time `.within()`,
+  windows and timers use. On an event stamped any other way than by a
+  `timestamp` field (`@timestamp`, `ts`, `@5s` in an event file) they had
+  no value, and where a `timestamp` field differed from the event's time
+  (epoch seconds next to `@timestamp`, an RFC 3339 string) they read the
+  field. This holds in a `.where()`, a step's condition, an `.emit()`, an
+  `.aggregate()` (`first(timestamp)`, `min(timestamp)`), a closure's
+  `first(b).timestamp`, `last(b).timestamp`, `b[0].timestamp` and
+  `max(b.timestamp)`, a type name read as an alias (`A.timestamp`), and a
+  stream that reads a pattern's match events. A `timestamp` field that
+  differs from the event's time is shadowed. The decoder now also takes an
+  RFC 3339 `timestamp` string as the event's time, after `@timestamp` and
+  `ts`. A sequence stream without `.emit()` passes on match events that
+  carry `alias_timestamp` for each alias. A `.pattern()` matcher's events,
+  `count(distinct(timestamp))` and `.increasing(timestamp)` read the
+  event's time too.
+- Changed behaviour: every decoder reads an event's time with one
+  function, from `@timestamp`, `ts`, `timestamp`, `UtcTime` and
+  `TimeCreated` in that order, in the documented forms only (RFC 3339 with
+  `Z` or an offset, an integer in epoch milliseconds, and `UtcTime`
+  without an offset as UTC). Event files, which feed `varpulis simulate`
+  and the playground, read `ts` and `timestamp` again, and the JSON
+  decoder reads `UtcTime` and `TimeCreated`. A time field in no accepted
+  form (no offset, `yesterday`, a month 13, a number in a string, a
+  float, nanoseconds) was silently replaced by the arrival time: the event
+  is still placed there, but `timestamp` has no value on it, and the new
+  `times_unreadable` loss counter counts it. An event that takes its time
+  from it (an `.emit()`, a `.process()` emit, a stream that passes events
+  on, a sequence it completes) has no usable time either. An event that
+  leaves the engine with no usable time carries `@time_unreadable: true`,
+  present only then. An input event that carries `@time_unreadable: true`
+  has no usable time either, so engines that read each other's output
+  keep the state; any other value of that field is ignored.
+- A closure whose condition reads its own alias in an expression
+  (`v > x.v * 1.1`, `v >= abs(x.v)`, `v == x.v + 0.0`) never matched: only
+  a plain `v > x.v` counted as a reference to the alias, so the first
+  event was judged with nothing bound to it. Such a condition now compares
+  each event with the last one the closure took, and the first with the
+  step before it, as `v > x.v` does; a closure no longer postpones its
+  condition to the end. The enumeration of a postponed condition, now
+  reached only through the Rust API, bound the first alias the condition
+  names instead of the closure's. `values_in_emits.rs` checks that six
+  conditions written both ways give the same matches. Changed behaviour:
+  on the closure's first event, when the step before it has no field to
+  compare with, a read of the alias is unknown, and `and`, `or`, `not`
+  and `if` combine in three-valued logic: the event is taken unless the condition
+  is false whatever the alias holds. The whole condition was skipped, so
+  in `v > x.v and ok == 1` an event with `ok == 0` could open the closure,
+  and a closure that starts the pattern checked only the event's type.
+- Changed behaviour: `sum`, `avg`, `min`, `max` and `variance` of a list
+  have no value when the list holds anything but numbers, or a NaN; they
+  skipped those elements and computed from the rest. `avg`, `min`, `max`
+  and `variance` of an empty list have no value either (`avg([])` and
+  `variance([])` were `0.0`); `sum([])` is `0.0`. `sort` orders numbers
+  by value, an integer against a float as `<` does, and has no value for a
+  list that mixes kinds or holds a NaN, which it left as it was. `map` has no value when
+  the result for an element has none, or, with `(a, b) =>`, when an
+  element is not a pair of two, and `filter` when its condition has no
+  value for an element: they left those elements out. A `.where()` that
+  reads such a value drops the event and counts it in
+  `filters_without_value`.
+- The validator flags a `.pattern()` body that is not a lambda
+  (**E014**), which the engine refuses at load, so the editor shows it.
+
 ### Fixed — a sequence step decides as a `.where()` does
 
 - A step that names a stream which only filters (`stream Picked =

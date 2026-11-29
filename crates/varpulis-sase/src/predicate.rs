@@ -369,48 +369,130 @@ pub fn predicate_references_alias(pred: &Predicate, alias: &str) -> bool {
     }
 }
 
-/// Check whether an inconsistent predicate truly needs deferred evaluation.
+/// Whether `expr` reads the event captured as `alias`: `alias.field`,
+/// `alias?.field`, `alias[i]`, at any depth.
 ///
-/// `CompareRef` self-references (e.g., `field > alias.field` where alias is
-/// the Kleene variable) can be evaluated eagerly because `captured[alias]`
-/// is updated to the last matched Kleene event by `push_at_kleene()`.
-///
-/// Only `Expr`-based cross-references need deferred evaluation via ZDD
-/// enumeration, since they may reference arbitrary positions in the closure.
-pub fn needs_deferred_evaluation(pred: &Predicate) -> bool {
-    // A condition taken from a stream reads the event alone.
-    if pred.as_inherited().is_some() {
-        return false;
-    }
-    match pred {
-        // CompareRef self-references: eager evaluation works (sliding window)
-        Predicate::Compare { .. } | Predicate::CompareRef { .. } => false,
-        // Expr-based: may reference arbitrary Kleene positions, must defer
-        Predicate::Expr(_) => true,
-        Predicate::And(l, r) | Predicate::Or(l, r) => {
-            needs_deferred_evaluation(l) || needs_deferred_evaluation(r)
-        }
-        Predicate::Not(inner) => needs_deferred_evaluation(inner),
-    }
+/// A bare `alias` is not a read of the alias: inside a step, the evaluator
+/// takes a bare name for a field of the event.
+pub(crate) fn expr_references_alias(expr: &varpulis_core::ast::Expr, alias: &str) -> bool {
+    let mut found = false;
+    alias_reads(expr, alias, &mut |_| found = true);
+    found
 }
 
-/// Check whether a `varpulis_core::ast::Expr` mentions a given alias.
-pub(crate) fn expr_references_alias(expr: &varpulis_core::ast::Expr, alias: &str) -> bool {
-    use varpulis_core::ast::Expr;
+/// Calls `f` with each field `expr` reads from the event captured as
+/// `alias` (`alias.field`, `alias?.field`, the older `alias.field` written
+/// as one name), and with `None` for a read of the alias as a whole
+/// (`alias[0]`).
+pub(crate) fn alias_reads(
+    expr: &varpulis_core::ast::Expr,
+    alias: &str,
+    f: &mut dyn FnMut(Option<&str>),
+) {
+    use varpulis_core::ast::{Arg, Expr};
+
+    let is_alias = |e: &Expr| matches!(e, Expr::Ident(name) if name == alias);
     match expr {
         Expr::Ident(name) => {
-            name.starts_with(alias) && name.as_bytes().get(alias.len()) == Some(&b'.')
+            if let Some(field) = name
+                .strip_prefix(alias)
+                .and_then(|rest| rest.strip_prefix('.'))
+            {
+                f(Some(field));
+            }
+        }
+        Expr::Member {
+            expr: object,
+            member,
+        }
+        | Expr::OptionalMember {
+            expr: object,
+            member,
+        } => {
+            if is_alias(object) {
+                f(Some(member));
+            } else {
+                alias_reads(object, alias, f);
+            }
+        }
+        Expr::Index {
+            expr: object,
+            index,
+        } => {
+            if is_alias(object) {
+                f(None);
+            } else {
+                alias_reads(object, alias, f);
+            }
+            alias_reads(index, alias, f);
+        }
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::Duration(_)
+        | Expr::Timestamp(_) => {}
+        Expr::Array(items) => {
+            for item in items {
+                alias_reads(item, alias, f);
+            }
+        }
+        Expr::Map(entries) => {
+            for (_, value) in entries {
+                alias_reads(value, alias, f);
+            }
         }
         Expr::Binary { left, right, .. } => {
-            expr_references_alias(left, alias) || expr_references_alias(right, alias)
+            alias_reads(left, alias, f);
+            alias_reads(right, alias, f);
         }
-        Expr::Unary { expr: inner, .. } => expr_references_alias(inner, alias),
-        Expr::Call { args, .. } => args.iter().any(|a| match a {
-            varpulis_core::ast::Arg::Positional(e) | varpulis_core::ast::Arg::Named(_, e) => {
-                expr_references_alias(e, alias)
+        Expr::Unary { expr: inner, .. } | Expr::Lambda { body: inner, .. } => {
+            alias_reads(inner, alias, f);
+        }
+        Expr::Slice {
+            expr: object,
+            start,
+            end,
+        } => {
+            alias_reads(object, alias, f);
+            for bound in [start, end].into_iter().flatten() {
+                alias_reads(bound, alias, f);
             }
-        }),
-        _ => false,
+        }
+        Expr::Call { func, args } => {
+            alias_reads(func, alias, f);
+            for arg in args {
+                let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
+                alias_reads(e, alias, f);
+            }
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            alias_reads(cond, alias, f);
+            alias_reads(then_branch, alias, f);
+            alias_reads(else_branch, alias, f);
+        }
+        Expr::Coalesce {
+            expr: inner,
+            default,
+        } => {
+            alias_reads(inner, alias, f);
+            alias_reads(default, alias, f);
+        }
+        Expr::Range { start, end, .. } => {
+            alias_reads(start, alias, f);
+            alias_reads(end, alias, f);
+        }
+        Expr::Block { stmts, result } => {
+            for (_, _, value, _) in stmts {
+                alias_reads(value, alias, f);
+            }
+            alias_reads(result, alias, f);
+        }
     }
 }
 
@@ -704,7 +786,7 @@ mod tests {
             predicate_verdict(&inherited, &without, &captured, None),
             (false, false)
         );
-        assert!(!needs_deferred_evaluation(&inherited));
+        assert!(!predicate_references_alias(&inherited, "a"));
 
         // The step's own condition after it counts.
         let step = Predicate::And(

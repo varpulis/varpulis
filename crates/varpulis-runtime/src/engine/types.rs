@@ -103,6 +103,10 @@ pub struct LossCounters {
     /// judgments, one per event at each operator that judged it: an event
     /// that the `.where()` of two streams cannot judge counts twice.
     pub calls_cut: u64,
+    /// Events whose time fields (`@timestamp`, `ts`, `timestamp`, `UtcTime`,
+    /// `TimeCreated`) gave no time in an accepted form: each was placed at
+    /// its arrival time, and `timestamp` has no value on it.
+    pub times_unreadable: u64,
 }
 
 /// Report from a hot reload operation
@@ -287,6 +291,13 @@ pub struct SequenceMatchConfig {
     /// Aliases read via `sum/avg/min/max/distinct_count(alias.field)`.
     /// These require the per-field numeric/distinct aggregates.
     pub aliases_needing_aggs: FxHashSet<String>,
+    /// Aliases read as `alias.timestamp`, `first(alias).timestamp`,
+    /// `last(alias).timestamp` or `alias[i].timestamp`. The match event then
+    /// carries each captured event's time, in epoch milliseconds.
+    pub timestamp_aliases: FxHashSet<String>,
+    /// The stream has no `.emit()`: its match events go on as they are to
+    /// the streams that read it, which may read any alias's time.
+    pub all_timestamps: bool,
 }
 
 /// Runtime operations that can be applied to a stream

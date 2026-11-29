@@ -35,6 +35,22 @@ pub struct Event {
 }
 
 impl Event {
+    /// Whether the event has no usable time: its time fields gave none in
+    /// an accepted form, or it came in with `@time_unreadable: true`
+    /// ([`crate::event_time::TIME_UNREADABLE_FIELD`]).
+    pub fn time_unreadable(&self) -> bool {
+        matches!(
+            self.data.get(crate::event_time::TIME_UNREADABLE_FIELD),
+            Some(crate::Value::Bool(true))
+        )
+    }
+
+    /// The event's time in epoch milliseconds: what `timestamp` reads.
+    /// `None` where its time fields gave no time in an accepted form.
+    pub fn time_millis(&self) -> Option<i64> {
+        (!self.time_unreadable()).then(|| self.timestamp.timestamp_millis())
+    }
+
     /// Creates a new event with the given type and current timestamp.
     pub fn new(event_type: impl Into<Arc<str>>) -> Self {
         Self {

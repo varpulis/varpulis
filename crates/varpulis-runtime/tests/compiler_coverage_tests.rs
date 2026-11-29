@@ -222,9 +222,25 @@ fn compile_agg_expr_unsupported_binary_op_returns_none() {
 
 #[test]
 fn compile_agg_expr_unsupported_expr_returns_none() {
-    // A literal is not a valid aggregate expression
-    let expr = Expr::Int(42);
-    assert!(compile_agg_expr(&expr).is_none());
+    // A bare field is not an aggregate: which event's value would it be?
+    assert!(compile_agg_expr(&ident("x")).is_none());
+    // Arithmetic is on numbers.
+    let text = binary(
+        BinOp::Add,
+        call_expr("sum", vec![ident("x")]),
+        Expr::Str("a".into()),
+    );
+    assert!(compile_agg_expr(&text).is_none());
+}
+
+#[test]
+fn compile_agg_expr_literal_is_a_constant() {
+    let (func, field) = compile_agg_expr(&Expr::Int(42)).expect("a literal compiles");
+    assert_eq!(func.name(), "constant");
+    assert_eq!(field, None);
+    assert_eq!(func.apply(&[], None), Value::Int(42));
+    let (func, _) = compile_agg_expr(&Expr::Str("device-stats".into())).unwrap();
+    assert_eq!(func.apply(&[], None), Value::str("device-stats"));
 }
 
 // =============================================================================
