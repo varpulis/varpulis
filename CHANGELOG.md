@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   WebAssembly: pick one of the `examples/playground` examples, edit its
   program or its events, press Run. Nothing is sent to a server; the old
   playground's API went with the platform (ADR-008). The results table
-  shows every emit, the four loss counters are shown on every run (zeros
+  shows every emit, the loss counters are shown on every run (zeros
   included, non-zero highlighted), errors point at their line and column,
   and a share link carries the program and events in the URL fragment.
   `make playground` builds it, `make playground-test` runs every example,
@@ -39,14 +39,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the process: `f(1000)` on `fn f(n) = if n <= 0 then 0 else 1 + f(n - 1)`,
   `return f(n)` on any event, a chain of 2000 functions each calling the
   one before. Calls now nest at most 256 deep (`MAX_CALL_DEPTH`), the same
-  in debug, release and WASM builds: they run on a stack grown on demand,
-  so the limit is not the stack's size. Recursion stays allowed.
+  in debug and release builds: they run on a stack grown on demand, so the
+  limit is not the stack's size. Recursion stays allowed. In WebAssembly
+  (the browser playground, any wasm embedder) the limit is 64: the frames
+  also run on the JavaScript engine's stack, which wasm code cannot grow,
+  and 256 levels of a body with its call 20 operators deep ran out of it.
 - A call past the limit is cut, and the cut fails the whole evaluation
   that made it: no `coalesce`, `is_null` or `??` turns it into a value,
   and no `:=` keeps an old value in its place. The `.where()` drops its
-  event, the `.emit()` emits nothing, and each cut evaluation counts in a
-  new loss counter, `LossCounters::calls_cut`, which `Program::losses`
-  reports with the others.
+  event, the `.emit()` emits nothing, a `.process()` call emits none of
+  what it had emitted and an `.enrich(..., key: ...)` looks nothing up. Each cut evaluation counts in
+  a new loss counter, `LossCounters::calls_cut`, which `Program::losses`
+  reports with the others and the playground shows.
 
 ### Fixed — a constant too deep to substitute is refused where it is declared
 

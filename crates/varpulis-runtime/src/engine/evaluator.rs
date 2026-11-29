@@ -74,6 +74,9 @@ thread_local! {
 
 /// Install an emit collector, run `f`, return (result, emitted_events).
 /// Supports nested calls (saves/restores previous collector).
+///
+/// When a user-function call in `f` was cut (see [`calls_cut`]), the
+/// evaluation failed and nothing it emitted is returned.
 pub fn with_emit_collector<F, R>(f: F) -> (R, Vec<Event>)
 where
     F: FnOnce() -> R,
@@ -81,9 +84,13 @@ where
     EMIT_COLLECTOR.with(|c| {
         let prev = c.borrow_mut().take();
         *c.borrow_mut() = Some(Vec::new());
+        let cuts = calls_cut();
         let result = f();
-        let events = c.borrow_mut().take().unwrap_or_default();
+        let mut events = c.borrow_mut().take().unwrap_or_default();
         *c.borrow_mut() = prev;
+        if calls_cut() != cuts {
+            events.clear();
+        }
         (result, events)
     })
 }
@@ -158,6 +165,11 @@ fn eval_stmts_inner(
 
     for stmt in stmts {
         let (result, value) = eval_stmt_inner(&stmt.node, event, ctx, functions, bindings);
+        // A cut call fails the evaluation: run nothing more of it, and
+        // leave every loop and function on the way out.
+        if CUT.with(std::cell::Cell::get) {
+            return (StmtResult::Return(None), None);
+        }
         last_value = value;
 
         match result {
@@ -439,9 +451,17 @@ fn eval_stmt_inner(
 /// the `.emit()` emits nothing, and each cut expression counts in
 /// `LossCounters::calls_cut` (see [`calls_cut`]).
 ///
-/// The limit is the same in every build: the calls run on a stack grown on
-/// demand, so it is not the stack that decides.
-pub const MAX_CALL_DEPTH: usize = 256;
+/// The limit is the same in debug and release builds: the calls run on a
+/// stack grown on demand, so it is not the stack that decides. WebAssembly
+/// (the browser playground, any wasm embedder) gets 64: its frames also run
+/// on the JavaScript engine's own stack, which no wasm code can grow, and
+/// 256 levels of a body that holds its call some 20 operators deep exhaust
+/// it, a `RangeError` that leaves the instance unusable.
+pub const MAX_CALL_DEPTH: usize = if cfg!(target_arch = "wasm32") {
+    64
+} else {
+    256
+};
 
 /// Stack a call must find free before it runs on the current one. A level
 /// costs about 3.5 KB in a release build and ten times that in a debug one;
@@ -478,6 +498,24 @@ thread_local! {
     static SEGMENT_LEFT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
+/// Forget the calls this thread had open.
+///
+/// For an entry point of a wasm instance after a trap (a `RangeError` on
+/// the JavaScript engine's stack, a panic), which unwinds without running
+/// a destructor and would leave the levels it held counted. Never call it
+/// while an evaluation runs.
+pub fn reset_open_calls() {
+    CALLS.with(|c| c.set(0));
+    CUT.with(|c| c.set(false));
+    EVALUATIONS.with(|e| e.set(0));
+    SEGMENT_LEFT.with(|s| s.set((0, 0)));
+    EMIT_COLLECTOR.with(|c| {
+        if let Ok(mut collector) = c.try_borrow_mut() {
+            *collector = None;
+        }
+    });
+}
+
 /// Evaluations cut on this thread since it started.
 ///
 /// An evaluation is cut when a user-function call in it went past
@@ -485,6 +523,30 @@ thread_local! {
 /// caller counts the difference across the work it attributes.
 pub fn calls_cut() -> u64 {
     CUTS.with(std::cell::Cell::get)
+}
+
+/// An evaluation that failed because a user-function call in it was cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallCut;
+
+/// [`eval_expr_with_functions`], or [`CallCut`] when a call in it was cut.
+///
+/// A caller that must not take "no value" for a value (a topic, a lookup
+/// key) tells the two apart, and counts the cut.
+pub fn eval_unless_cut(
+    expr: &varpulis_core::ast::Expr,
+    event: &Event,
+    ctx: &SequenceContext,
+    functions: &FxHashMap<String, UserFunction>,
+    bindings: &FxHashMap<String, Value>,
+) -> Result<Option<Value>, CallCut> {
+    let cuts = calls_cut();
+    let value = eval_expr_with_functions(expr, event, ctx, functions, bindings);
+    if calls_cut() == cuts {
+        Ok(value)
+    } else {
+        Err(CallCut)
+    }
 }
 
 /// Run one evaluation, `cut` in place of its result if a call in it was cut.

@@ -38,7 +38,7 @@ pub struct Note {
     pub hint: Option<String>,
 }
 
-/// What the engine let go of without an error. Always all four, zeros
+/// What the engine let go of without an error. Always all five, zeros
 /// included, so that nothing is lost in silence.
 #[derive(Debug, Default, Serialize, PartialEq, Eq)]
 pub struct Losses {
@@ -50,6 +50,9 @@ pub struct Losses {
     pub filters_without_value: u64,
     /// Timer periods passed without firing because the clock jumped.
     pub timer_periods_skipped: u64,
+    /// Evaluations that failed because a user-function call nested past
+    /// the limit (64 calls in WebAssembly).
+    pub calls_cut: u64,
 }
 
 /// The result of one run.
@@ -211,6 +214,7 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
         runs_evicted: l.runs_evicted,
         filters_without_value: l.filters_without_value,
         timer_periods_skipped: l.timer_periods_skipped,
+        calls_cut: l.calls_cut,
     };
     let ok = failed.is_none();
     if let Some(e) = failed {

@@ -2,8 +2,24 @@
 // page. `simulate(vpl, events)` is the run `varpulis simulate` makes (event
 // time, every event in order, then the end of input); see
 // crates/varpulis-engine-wasm/src/simulate.rs.
-import init, { simulate, lastPanic } from "./pkg/varpulis_engine_wasm.js";
+import * as firstEngine from "./pkg/varpulis_engine_wasm.js";
 import EXAMPLES from "./examples.js";
+
+// The engine's module, and how many instances the page has started. A
+// trap (a panic, a RangeError when the JavaScript stack runs out) leaves an
+// instance unusable; the page then starts a fresh one from a fresh copy of
+// the module, which comes with its own memory.
+let engine = firstEngine;
+let instances = 0;
+async function startEngine() {
+  if (instances > 0) {
+    const url = new URL(import.meta.resolve("./pkg/varpulis_engine_wasm.js"));
+    url.searchParams.set("instance", String(instances));
+    engine = await import(url.href);
+  }
+  instances += 1;
+  await engine.default();
+}
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, attrs = {}, ...kids) => {
@@ -33,6 +49,7 @@ const LOSSES = [
   ["runs_evicted", "Pattern runs evicted early"],
   ["filters_without_value", "Events a filter could not judge"],
   ["timer_periods_skipped", "Timer periods skipped"],
+  ["calls_cut", "Evaluations cut (calls nested past 64)"],
 ];
 const SHARED = "__shared__";
 let current = null; // the example on screen, or null for a shared program
@@ -260,17 +277,26 @@ function run() {
   const t0 = performance.now();
   let out;
   try {
-    out = JSON.parse(simulate(ui.vpl.value, ui.events.value));
+    out = JSON.parse(engine.simulate(ui.vpl.value, ui.events.value));
   } catch (e) {
-    // A panic in WebAssembly is a trap: the instance may be left half-way,
-    // so it is not run again. Reloading the page starts a fresh one.
+    // A trap leaves the instance half-way, so it is not run again: a fresh
+    // one is started, and Run works again once it is up.
     let why = "";
-    try { why = lastPanic(); } catch { /* the instance is gone */ }
+    try { why = engine.lastPanic(); } catch { /* the instance is gone */ }
+    const stack = e instanceof RangeError;
     showStopped([{ severity: "error", file: "program",
-      message: `The engine stopped on an internal error: ${why || e}.`,
-      hint: "This is a bug in the engine, not in your program. Copy the share link to report it, then reload the page to run again." }]);
+      message: stack
+        ? "The program ran out of stack in the browser: a function nests its calls too deep for it."
+        : `The engine stopped on an internal error: ${why || e}.`,
+      hint: stack
+        ? "Calls nest at most 64 deep here; a long expression around a recursive call takes more stack per level. Make the recursion shallower."
+        : "This is a bug in the engine, not in your program. Copy the share link to report it." }]);
     ui.run.disabled = true;
-    ui.run.textContent = "Reload to run again";
+    ui.run.textContent = "Restarting the engine";
+    startEngine().then(() => {
+      ui.run.disabled = false;
+      ui.run.textContent = "Run";
+    }, () => { ui.run.textContent = "Reload to run again"; });
     return;
   }
   const ms = performance.now() - t0;
@@ -357,7 +383,7 @@ if (!(await readFragment())) loadExample(EXAMPLES[0].id);
 showCaret();
 
 try {
-  await init();
+  await startEngine();
   ui.run.disabled = false;
   ui.run.textContent = "Run";
   ui.run.title = "Run (Ctrl+Enter)";

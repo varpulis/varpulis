@@ -79,9 +79,10 @@ pub struct LossCounters {
     /// [`crate::Engine`] fires none and leaves it at 0.
     pub timer_periods_skipped: u64,
     /// Evaluations that failed because a user-function call in them nested
-    /// deeper than the runtime's limit (`MAX_CALL_DEPTH`, 256 calls): a
-    /// `.where()` that dropped its event, an `.emit()` that emitted nothing,
-    /// an expression left without a value. The whole evaluation fails, not
+    /// deeper than the runtime's limit (`MAX_CALL_DEPTH`: 256 calls, 64 in
+    /// WebAssembly): a `.where()` that dropped its event, an `.emit()` or a
+    /// `.process()` that emitted nothing, an `.enrich()` key that looked
+    /// nothing up. The whole evaluation fails, not
     /// only the call, so no `coalesce` or `is_null` turns it into a value.
     pub calls_cut: u64,
 }
