@@ -305,7 +305,8 @@ impl Program {
 
     /// What the program has let go of without an error: pattern runs not
     /// opened because a pattern held [`Program::max_runs`] runs already,
-    /// events a `.where()` discarded because its predicate had no value,
+    /// events a `.where()`, a `.pattern()` matcher or a sequence step
+    /// discarded because a condition had no value,
     /// evaluations that failed because a user-function call nested past the
     /// runtime's limit (`calls_cut`), and timer periods skipped because the timers' clock jumped past them (see
     /// [`Program::fire_due`]).
@@ -850,7 +851,9 @@ mod tests {
             .unwrap();
         let before = program.losses();
         assert_eq!(before.runs_dropped, 3);
-        assert_eq!(before.filters_without_value, 1);
+        // The `B` without `k`: once by `F`'s `.where()`, once by the step
+        // `B where k == a.k` the open run waits at.
+        assert_eq!(before.filters_without_value, 2);
 
         program.restore(&snapshot).unwrap();
         assert_eq!(

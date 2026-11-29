@@ -1139,6 +1139,9 @@ impl Engine {
             }
         }
 
+        // A pattern compiled before a function was declared calls it too.
+        self.install_step_evaluators();
+
         // Build sinks and connectors (async-runtime only — requires tokio for async I/O)
         #[cfg(feature = "async-runtime")]
         {
@@ -1570,9 +1573,23 @@ impl Engine {
             if let Some(sase) = &stream.sase_engine {
                 c.runs_dropped += sase.total_runs_dropped;
                 c.runs_evicted += sase.total_runs_evicted;
+                c.filters_without_value += sase.total_events_without_value;
             }
         }
         c
+    }
+
+    /// Give every pattern the evaluator of the program's step conditions,
+    /// with the functions the program declares now.
+    fn install_step_evaluators(&mut self) {
+        let functions = std::sync::Arc::new(self.functions.clone());
+        for stream in self.streams.values_mut() {
+            if let Some(sase) = &mut stream.sase_engine {
+                sase.set_evaluator(std::sync::Arc::new(evaluator::ProgramExprEvaluator::new(
+                    std::sync::Arc::clone(&functions),
+                )));
+            }
+        }
     }
 
     /// The cap on concurrent runs of the program's patterns: on each
@@ -1856,6 +1873,9 @@ impl Engine {
                     .extend(new_engine.mutable_vars.iter().cloned());
             }
         }
+
+        // A pattern kept across the reload calls the functions as reloaded.
+        self.install_step_evaluators();
 
         info!(
             "Hot reload complete: +{} -{} ~{} streams",

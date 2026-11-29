@@ -27,8 +27,11 @@ All six widen `int` to `float` when the two sides differ in numeric type, so
 `DestinationPort == 445` holds whether the port arrived as `445` or `445.0`, and
 `.having(total == 100)` can be satisfied by an aggregate — every numeric
 aggregate returns a `float`. The same rule applies inside a `->` sequence step
-as in `.where()`. Comparisons between values that are not both numeric (a string
-and an int, say) are neither true nor false: the predicate does not match.
+as in `.where()`. Two strings compare in code point order (`"2026-01-15" <
+"2026-02-01"`, and `"Z" < "a"`), two timestamps or two durations in time.
+Any other pair (a string and an int, say) is neither true nor false: the
+predicate has no value, does not match, and counts in `filters_without_value`
+(see [Conditions without a value](syntax.md#conditions-without-a-value)).
 
 ## Logical Operators
 

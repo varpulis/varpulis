@@ -549,6 +549,16 @@ pub fn eval_unless_cut(
     }
 }
 
+/// Run `f` and forget the cuts in it: for an evaluation that another
+/// operator makes and counts too (a stream's `.where()` that a sequence
+/// step re-reads).
+fn uncounted<R>(f: impl FnOnce() -> R) -> R {
+    let cuts = calls_cut();
+    let result = f();
+    CUTS.with(|c| c.set(cuts));
+    result
+}
+
 /// Run one evaluation, `cut` in place of its result if a call in it was cut.
 ///
 /// Nested evaluations pass a cut outwards; only the outermost counts it.
@@ -1770,6 +1780,7 @@ fn eval_inner(
                     (Value::Float(a), Value::Int(b)) => Some(Value::Bool(*a < *b as f64)),
                     (Value::Timestamp(a), Value::Timestamp(b)) => Some(Value::Bool(a < b)),
                     (Value::Duration(a), Value::Duration(b)) => Some(Value::Bool(a < b)),
+                    (Value::Str(a), Value::Str(b)) => Some(Value::Bool(a < b)),
                     _ => None,
                 },
                 BinOp::Le => match (&left_val, &right_val) {
@@ -1779,6 +1790,7 @@ fn eval_inner(
                     (Value::Float(a), Value::Int(b)) => Some(Value::Bool(*a <= *b as f64)),
                     (Value::Timestamp(a), Value::Timestamp(b)) => Some(Value::Bool(a <= b)),
                     (Value::Duration(a), Value::Duration(b)) => Some(Value::Bool(a <= b)),
+                    (Value::Str(a), Value::Str(b)) => Some(Value::Bool(a <= b)),
                     _ => None,
                 },
                 BinOp::Gt => match (&left_val, &right_val) {
@@ -1788,6 +1800,7 @@ fn eval_inner(
                     (Value::Float(a), Value::Int(b)) => Some(Value::Bool(*a > *b as f64)),
                     (Value::Timestamp(a), Value::Timestamp(b)) => Some(Value::Bool(a > b)),
                     (Value::Duration(a), Value::Duration(b)) => Some(Value::Bool(a > b)),
+                    (Value::Str(a), Value::Str(b)) => Some(Value::Bool(a > b)),
                     _ => None,
                 },
                 BinOp::Ge => match (&left_val, &right_val) {
@@ -1797,6 +1810,7 @@ fn eval_inner(
                     (Value::Float(a), Value::Int(b)) => Some(Value::Bool(*a >= *b as f64)),
                     (Value::Timestamp(a), Value::Timestamp(b)) => Some(Value::Bool(a >= b)),
                     (Value::Duration(a), Value::Duration(b)) => Some(Value::Bool(a >= b)),
+                    (Value::Str(a), Value::Str(b)) => Some(Value::Bool(a >= b)),
                     _ => None,
                 },
                 BinOp::Mod => match (&left_val, &right_val) {
@@ -2344,6 +2358,7 @@ pub fn eval_binary_op(
             (Value::Float(l), Value::Int(r)) => Some(Value::Bool(*l > (*r as f64))),
             (Value::Timestamp(l), Value::Timestamp(r)) => Some(Value::Bool(l > r)),
             (Value::Duration(l), Value::Duration(r)) => Some(Value::Bool(l > r)),
+            (Value::Str(l), Value::Str(r)) => Some(Value::Bool(l > r)),
             _ => None,
         },
         BinOp::Lt => match (left, right) {
@@ -2353,6 +2368,7 @@ pub fn eval_binary_op(
             (Value::Float(l), Value::Int(r)) => Some(Value::Bool(*l < (*r as f64))),
             (Value::Timestamp(l), Value::Timestamp(r)) => Some(Value::Bool(l < r)),
             (Value::Duration(l), Value::Duration(r)) => Some(Value::Bool(l < r)),
+            (Value::Str(l), Value::Str(r)) => Some(Value::Bool(l < r)),
             _ => None,
         },
         BinOp::Ge => match (left, right) {
@@ -2362,6 +2378,7 @@ pub fn eval_binary_op(
             (Value::Float(l), Value::Int(r)) => Some(Value::Bool(*l >= (*r as f64))),
             (Value::Timestamp(l), Value::Timestamp(r)) => Some(Value::Bool(l >= r)),
             (Value::Duration(l), Value::Duration(r)) => Some(Value::Bool(l >= r)),
+            (Value::Str(l), Value::Str(r)) => Some(Value::Bool(l >= r)),
             _ => None,
         },
         BinOp::Le => match (left, right) {
@@ -2371,6 +2388,7 @@ pub fn eval_binary_op(
             (Value::Float(l), Value::Int(r)) => Some(Value::Bool(*l <= (*r as f64))),
             (Value::Timestamp(l), Value::Timestamp(r)) => Some(Value::Bool(l <= r)),
             (Value::Duration(l), Value::Duration(r)) => Some(Value::Bool(l <= r)),
+            (Value::Str(l), Value::Str(r)) => Some(Value::Bool(l <= r)),
             _ => None,
         },
         // See the note on `Value::vpl_eq`: int/float widen, as they do for
@@ -2397,6 +2415,9 @@ pub fn eval_binary_op(
 
 /// Bridge implementation that connects the SASE engine's ExprEvaluator trait
 /// to the runtime's eval_filter_expr function.
+///
+/// It knows no user function: a program's patterns use the evaluator the
+/// engine installs once the program is loaded, which does.
 #[derive(Debug)]
 pub struct RuntimeExprEvaluator;
 
@@ -2424,6 +2445,90 @@ impl varpulis_sase::ExprEvaluator for RuntimeExprEvaluator {
     /// functions. A change to how it reads names, members, arithmetic or
     /// comparisons must be checked against the predicate index
     /// (`varpulis-sase` `run_index.rs`, `CapturedRef::value`).
+    fn indexable_comparisons(&self) -> bool {
+        true
+    }
+}
+
+/// The evaluator of a program's sequence steps: an expression in a step's
+/// condition is read as a `.where()` reads it, with the program's functions
+/// and the events the run captured.
+///
+/// A call cut past [`MAX_CALL_DEPTH`] fails the condition and counts in
+/// [`calls_cut`], as in a `.where()`. A condition the step took from the
+/// stream it names is read on the event alone and counts nothing: the
+/// stream counts it.
+pub(crate) struct ProgramExprEvaluator {
+    functions: std::sync::Arc<FxHashMap<String, UserFunction>>,
+}
+
+impl ProgramExprEvaluator {
+    pub(crate) const fn new(functions: std::sync::Arc<FxHashMap<String, UserFunction>>) -> Self {
+        Self { functions }
+    }
+
+    /// The captured events as the evaluator reads them.
+    fn context(
+        captured: &rustc_hash::FxHashMap<String, varpulis_sase::SharedEvent>,
+    ) -> std::borrow::Cow<'static, SequenceContext> {
+        if captured.is_empty() {
+            return std::borrow::Cow::Borrowed(SequenceContext::empty());
+        }
+        std::borrow::Cow::Owned(SequenceContext {
+            captured: captured
+                .iter()
+                .map(|(k, v)| (k.clone(), (**v).clone()))
+                .collect(),
+            previous: None,
+        })
+    }
+}
+
+impl std::fmt::Debug for ProgramExprEvaluator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProgramExprEvaluator")
+            .field("functions", &self.functions.len())
+            .finish()
+    }
+}
+
+thread_local! {
+    static NO_BINDINGS: FxHashMap<String, Value> = FxHashMap::default();
+}
+
+impl varpulis_sase::ExprEvaluator for ProgramExprEvaluator {
+    fn eval(
+        &self,
+        expr: &varpulis_core::ast::Expr,
+        event: &Event,
+        captured: &rustc_hash::FxHashMap<String, varpulis_sase::SharedEvent>,
+    ) -> Option<Value> {
+        let ctx = Self::context(captured);
+        NO_BINDINGS
+            .with(|bindings| eval_expr_with_functions(expr, event, &ctx, &self.functions, bindings))
+    }
+
+    fn verdict(
+        &self,
+        expr: &varpulis_core::ast::Expr,
+        event: &Event,
+        captured: &rustc_hash::FxHashMap<String, varpulis_sase::SharedEvent>,
+    ) -> (bool, bool) {
+        let ctx = Self::context(captured);
+        NO_BINDINGS.with(|bindings| filter_verdict(expr, event, &ctx, &self.functions, bindings))
+    }
+
+    fn eval_uncounted(
+        &self,
+        expr: &varpulis_core::ast::Expr,
+        event: &Event,
+        captured: &rustc_hash::FxHashMap<String, varpulis_sase::SharedEvent>,
+    ) -> Option<Value> {
+        uncounted(|| self.eval(expr, event, captured))
+    }
+
+    /// As for [`RuntimeExprEvaluator`]: names, members, arithmetic and
+    /// comparisons are `eval_inner`'s, and the index plans no call.
     fn indexable_comparisons(&self) -> bool {
         true
     }

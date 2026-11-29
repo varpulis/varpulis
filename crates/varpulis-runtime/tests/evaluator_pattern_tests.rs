@@ -304,8 +304,15 @@ mod binary_op_tests {
     // ---- Gt with mismatched types ----
 
     #[test]
-    fn gt_str_str_returns_none() {
-        let r = eval_binary_op(&BinOp::Gt, &Value::Str("a".into()), &Value::Str("b".into()));
+    fn strings_order_by_code_point() {
+        let gt = |a: &str, b: &str| {
+            eval_binary_op(&BinOp::Gt, &Value::Str(a.into()), &Value::Str(b.into()))
+        };
+        assert_eq!(gt("a", "b"), Some(Value::Bool(false)));
+        assert_eq!(gt("b", "a"), Some(Value::Bool(true)));
+        assert_eq!(gt("a", "Z"), Some(Value::Bool(true)));
+        // A string and a number do not compare.
+        let r = eval_binary_op(&BinOp::Gt, &Value::Str("a".into()), &Value::Int(1));
         assert_eq!(r, None);
     }
 

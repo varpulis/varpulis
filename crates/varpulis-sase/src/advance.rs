@@ -7,7 +7,7 @@ use super::enumeration::enumerate_with_filter;
 use super::kleene::{KleeneCapture, KleeneLimits};
 use super::negation::NegationConstraint;
 use super::nfa::{Nfa, State, StateType};
-use super::predicate::{eval_predicate, event_matches_state, predicate_references_alias};
+use super::predicate::{eval_predicate, event_matches_state, predicate_references_alias, takes};
 use super::types::{Predicate, StackEntry};
 
 /// Checks whether `prev` carries every field referenced by `alias.X` in `pred`.
@@ -1201,7 +1201,7 @@ pub(crate) fn offer_to_and(
             let pred_matches = option
                 .predicate
                 .as_ref()
-                .is_none_or(|p| eval_predicate(p, event, &run.captured, evaluator));
+                .is_none_or(|p| takes(p, event, &run.captured, evaluator));
             if pred_matches
                 && !refutes_anchor(run, &and_state, config, idx, option, event, evaluator)
                 && admit_event_time(run, event)

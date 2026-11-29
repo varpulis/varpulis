@@ -73,6 +73,28 @@ stream FilteredTrades = Trades
     .where(exchange == "NYSE" or exchange == "NASDAQ")
 ```
 
+### Conditions without a value
+
+A condition decides an event only when it is `true` or `false`. A field the
+event does not carry, `null`, two values that do not compare (`"a" > 1`), a
+call that fails: the condition has no value, and the event is treated as not
+matching. `and` and `or` read an operand without a value as false, and stop
+at the operand that decides; `not` of a condition without a value holds, so
+`selection and not filter` keeps the events that lack the filter's field.
+
+An event dropped for want of a value counts in the `filters_without_value`
+loss counter: each event a `.where()` or a `.pattern()` matcher drops, and
+each event the condition of a sequence step (`-> B where ...`, `-> NOT B
+where ...`, `.not(B where ...)`) cannot judge for a run waiting there, once
+however many runs it is offered to.
+
+A condition decides the same way in a `.where()` and on a step, user
+functions included. A step that names a stream which only filters
+(`stream Failed = Auth.where(status in ["failed", "locked"])`, then
+`Failed as f -> ...`) applies that stream's `.where()` to the events of its
+source type, and leaves the count of that `.where()` to the stream, which
+judges the same events.
+
 ### Field names that are not identifiers
 
 A field is read by its name, and a name is letters, digits and underscores. Web

@@ -1,5 +1,7 @@
 //! Predicate evaluation and classification
 
+use std::cell::Cell;
+
 use rustc_hash::FxHashMap;
 use varpulis_core::{Event, Value};
 
@@ -10,6 +12,24 @@ use crate::ExprEvaluator;
 // ============================================================================
 // PREDICATE EVALUATION
 // ============================================================================
+
+thread_local! {
+    /// Set when a step's condition had no true/false value for the event
+    /// being processed on this thread. The engine reads and clears it once
+    /// per event (`SaseEngine::total_events_without_value`).
+    static WITHOUT_VALUE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A step's condition could not judge the event being processed.
+pub(crate) fn note_without_value() {
+    WITHOUT_VALUE.with(|c| c.set(true));
+}
+
+/// Whether a step's condition could not judge the event since the last
+/// call, and clear it.
+pub(crate) fn take_without_value() -> bool {
+    WITHOUT_VALUE.with(|c| c.replace(false))
+}
 
 pub(crate) fn event_matches_state(
     _nfa: &Nfa,
@@ -24,25 +44,80 @@ pub(crate) fn event_matches_state(
         }
     }
 
-    if let Some(ref predicate) = state.predicate {
-        if !eval_predicate(predicate, event, captured, evaluator) {
-            return false;
-        }
+    match state.predicate {
+        Some(ref predicate) => takes(predicate, event, captured, evaluator),
+        None => true,
     }
-
-    true
 }
 
-pub(crate) fn eval_predicate(
+/// Whether a step's condition holds for `event`; when it does not for want
+/// of a value, the event is noted (see [`note_without_value`]).
+pub(crate) fn takes(
     predicate: &Predicate,
     event: &Event,
     captured: &FxHashMap<String, SharedEvent>,
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> bool {
+    let (holds, without_value) = predicate_verdict(predicate, event, captured, evaluator);
+    if without_value {
+        note_without_value();
+    }
+    holds
+}
+
+/// What a condition is worth, read as the runtime's expression evaluator
+/// reads it: a step and a `.where()` holding the same condition must decide
+/// alike, so every case below is one of the evaluator's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Truth {
+    True,
+    False,
+    /// No value: a field the event does not carry, `null`, two values that
+    /// do not compare (`"a" > 1`).
+    Missing,
+    /// A value that is not a boolean, which `not` cannot negate (`not 5`).
+    NotBool,
+}
+
+impl Truth {
+    const fn of(holds: bool) -> Self {
+        if holds {
+            Self::True
+        } else {
+            Self::False
+        }
+    }
+
+    /// What an expression's value is worth as a condition.
+    fn of_value(value: Option<Value>) -> Self {
+        match value {
+            Some(Value::Bool(b)) => Self::of(b),
+            None | Some(Value::Null) => Self::Missing,
+            Some(_) => Self::NotBool,
+        }
+    }
+}
+
+/// The value of a condition, two-valued for `and`, `or` and `not` as in the
+/// evaluator: an operand without a value counts as false there, and `not`
+/// of a condition without a value holds (`selection and not filter` must
+/// not exclude every event that lacks the filter's field).
+///
+/// `quiet`: the condition is one a step took from the stream it names
+/// ([`Predicate::inherited`]); its expressions are evaluated without
+/// counting anything.
+fn truth(
+    predicate: &Predicate,
+    event: &Event,
+    captured: &FxHashMap<String, SharedEvent>,
+    evaluator: Option<&dyn ExprEvaluator>,
+    quiet: bool,
+) -> Truth {
     match predicate {
-        Predicate::Compare { field, op, value } => event
-            .get(field)
-            .is_some_and(|ev| compare_values(ev, value, *op)),
+        Predicate::Compare { field, op, value } => match event.get(field) {
+            Some(ev) => compare(ev, value, *op),
+            None => Truth::Missing,
+        },
         Predicate::CompareRef {
             field,
             op,
@@ -52,33 +127,116 @@ pub(crate) fn eval_predicate(
             let event_value = event.get(field);
             let ref_value = captured.get(ref_alias).and_then(|e| e.get(ref_field));
             match (event_value, ref_value) {
-                (Some(ev), Some(rv)) => compare_values(ev, rv, *op),
-                _ => false,
+                (Some(ev), Some(rv)) => compare(ev, rv, *op),
+                _ => Truth::Missing,
             }
         }
         Predicate::And(left, right) => {
-            eval_predicate(left, event, captured, evaluator)
-                && eval_predicate(right, event, captured, evaluator)
+            if let Some(condition) = predicate.as_inherited() {
+                return Truth::of(inherited_holds(condition, event, evaluator));
+            }
+            Truth::of(
+                truth(left, event, captured, evaluator, quiet) == Truth::True
+                    && truth(right, event, captured, evaluator, quiet) == Truth::True,
+            )
+        }
+        Predicate::Or(left, right) => Truth::of(
+            truth(left, event, captured, evaluator, quiet) == Truth::True
+                || truth(right, event, captured, evaluator, quiet) == Truth::True,
+        ),
+        Predicate::Not(inner) => match truth(inner, event, captured, evaluator, quiet) {
+            Truth::True => Truth::False,
+            Truth::False | Truth::Missing => Truth::True,
+            Truth::NotBool => Truth::Missing,
+        },
+        Predicate::Expr(expr) => match (expr.as_ref(), evaluator) {
+            // A literal needs no evaluator.
+            (varpulis_core::ast::Expr::Bool(b), _) => Truth::of(*b),
+            (_, Some(eval)) if quiet => Truth::of_value(eval.eval_uncounted(expr, event, captured)),
+            (_, Some(eval)) => Truth::of_value(eval.eval(expr, event, captured)),
+            // Without an evaluator an expression has no value.
+            (_, None) => Truth::Missing,
+        },
+    }
+}
+
+/// Whether a condition a step took from the stream it names holds for
+/// `event`, read on the event alone as the stream's `.where()` reads it.
+fn inherited_holds(
+    condition: &Predicate,
+    event: &Event,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
+    truth(condition, event, &FxHashMap::default(), evaluator, true) == Truth::True
+}
+
+/// Whether `predicate` holds for `event`, and whether a condition without a
+/// true/false value decided that it does not: the verdict a `.where()` gives
+/// (the runtime's `filter_verdict`). `and` and `or` stop at the operand that
+/// decides; an operand that decides against the event for want of a value
+/// makes the event one dropped for want of a value. A condition taken from a
+/// stream ([`Predicate::inherited`]) never does: the stream counts it.
+pub(crate) fn predicate_verdict(
+    predicate: &Predicate,
+    event: &Event,
+    captured: &FxHashMap<String, SharedEvent>,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> (bool, bool) {
+    if let Some(condition) = predicate.as_inherited() {
+        return (inherited_holds(condition, event, evaluator), false);
+    }
+    match predicate {
+        Predicate::And(left, right) => {
+            let (l, l_without_value) = predicate_verdict(left, event, captured, evaluator);
+            if !l {
+                return (false, l_without_value);
+            }
+            predicate_verdict(right, event, captured, evaluator)
         }
         Predicate::Or(left, right) => {
-            eval_predicate(left, event, captured, evaluator)
-                || eval_predicate(right, event, captured, evaluator)
-        }
-        Predicate::Not(inner) => !eval_predicate(inner, event, captured, evaluator),
-        Predicate::Expr(expr) => {
-            // Handle literal booleans directly (no evaluator needed)
-            if let varpulis_core::ast::Expr::Bool(b) = expr.as_ref() {
-                return *b;
+            let (l, l_without_value) = predicate_verdict(left, event, captured, evaluator);
+            if l {
+                return (true, false);
             }
-            if let Some(eval) = evaluator {
-                eval.eval(expr, event, captured)
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-            } else {
-                // No evaluator available — Expr predicates cannot be evaluated
-                false
-            }
+            let (r, r_without_value) = predicate_verdict(right, event, captured, evaluator);
+            (r, !r && (l_without_value || r_without_value))
         }
+        Predicate::Expr(expr) => match (expr.as_ref(), evaluator) {
+            (varpulis_core::ast::Expr::Bool(b), _) => (*b, false),
+            (_, Some(eval)) => eval.verdict(expr, event, captured),
+            (_, None) => (false, true),
+        },
+        _ => match truth(predicate, event, captured, evaluator, false) {
+            Truth::True => (true, false),
+            Truth::False => (false, false),
+            Truth::Missing | Truth::NotBool => (false, true),
+        },
+    }
+}
+
+/// Whether `predicate` holds for `event`.
+pub(crate) fn eval_predicate(
+    predicate: &Predicate,
+    event: &Event,
+    captured: &FxHashMap<String, SharedEvent>,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
+    truth(predicate, event, captured, evaluator, false) == Truth::True
+}
+
+/// A comparison as the evaluator makes it: `==` and `!=` always have a
+/// value (`Value::vpl_eq`), an ordering only between values that compare;
+/// a NaN is a number, and compares false with every number.
+fn compare(left: &Value, right: &Value, op: CompareOp) -> Truth {
+    let number = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
+    match op {
+        CompareOp::Eq => Truth::of(values_equal(left, right)),
+        CompareOp::NotEq => Truth::of(!values_equal(left, right)),
+        _ => match values_compare(left, right) {
+            Some(_) => Truth::of(compare_values(left, right, op)),
+            None if number(left) && number(right) => Truth::False,
+            None => Truth::Missing,
+        },
     }
 }
 
@@ -115,6 +273,10 @@ fn values_equal(left: &Value, right: &Value) -> bool {
     left.vpl_eq(right)
 }
 
+/// The order between two values, for `<`, `<=`, `>` and `>=`: numbers
+/// (integers widened to `f64` against floats), strings, timestamps and
+/// durations, as the expression evaluator orders them. `None` between
+/// values that do not compare, and for a NaN.
 fn values_compare(left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
     match (left, right) {
         (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
@@ -122,6 +284,8 @@ fn values_compare(left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
         (Value::Int(a), Value::Float(b)) => (*a as f64).partial_cmp(b),
         (Value::Float(a), Value::Int(b)) => a.partial_cmp(&(*b as f64)),
         (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
+        (Value::Timestamp(a), Value::Timestamp(b)) => Some(a.cmp(b)),
+        (Value::Duration(a), Value::Duration(b)) => Some(a.cmp(b)),
         _ => None,
     }
 }
@@ -205,6 +369,10 @@ pub fn predicate_references_alias(pred: &Predicate, alias: &str) -> bool {
 /// Only `Expr`-based cross-references need deferred evaluation via ZDD
 /// enumeration, since they may reference arbitrary positions in the closure.
 pub fn needs_deferred_evaluation(pred: &Predicate) -> bool {
+    // A condition taken from a stream reads the event alone.
+    if pred.as_inherited().is_some() {
+        return false;
+    }
     match pred {
         // CompareRef self-references: eager evaluation works (sliding window)
         Predicate::Compare { .. } | Predicate::CompareRef { .. } => false,
@@ -471,6 +639,81 @@ mod tests {
         let state = make_state(None, None);
         let captured = FxHashMap::default();
         assert!(event_matches_state(&nfa, &event, &state, &captured, None));
+    }
+
+    // ======================================================================
+    // predicate_verdict tests
+    // ======================================================================
+
+    #[test]
+    fn a_comparison_without_a_value_is_told_from_a_false_one() {
+        let captured = FxHashMap::default();
+        let gt = |value| Predicate::Compare {
+            field: "x".into(),
+            op: CompareOp::Gt,
+            value,
+        };
+        let b = make_event("A", "x", Value::str("b"));
+        assert_eq!(
+            predicate_verdict(&gt(Value::str("a")), &b, &captured, None),
+            (true, false)
+        );
+        assert_eq!(
+            predicate_verdict(&gt(Value::Int(1)), &b, &captured, None),
+            (false, true)
+        );
+        // `not` of a comparison without a value holds, as in a `.where()`.
+        assert!(eval_predicate(
+            &Predicate::Not(Box::new(gt(Value::Int(1)))),
+            &b,
+            &captured,
+            None
+        ));
+        // A NaN is a number: it compares false, with a value.
+        let nan = make_event("A", "x", Value::Float(f64::NAN));
+        assert_eq!(
+            predicate_verdict(&gt(Value::Int(1)), &nan, &captured, None),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn an_inherited_condition_reads_the_event_alone_and_counts_nothing() {
+        let captured = FxHashMap::default();
+        let inherited = Predicate::inherited(Predicate::Compare {
+            field: "x".into(),
+            op: CompareOp::Gt,
+            value: Value::Int(1),
+        });
+        let with = make_event("A", "x", Value::Int(5));
+        let without = Event::new("A");
+        assert_eq!(
+            predicate_verdict(&inherited, &with, &captured, None),
+            (true, false)
+        );
+        assert_eq!(
+            predicate_verdict(&inherited, &without, &captured, None),
+            (false, false)
+        );
+        assert!(!needs_deferred_evaluation(&inherited));
+
+        // The step's own condition after it counts.
+        let step = Predicate::And(
+            Box::new(inherited),
+            Box::new(Predicate::Compare {
+                field: "y".into(),
+                op: CompareOp::Eq,
+                value: Value::Int(1),
+            }),
+        );
+        assert_eq!(
+            predicate_verdict(&step, &with, &captured, None),
+            (false, true)
+        );
+        assert_eq!(
+            predicate_verdict(&step, &without, &captured, None),
+            (false, false)
+        );
     }
 
     // ======================================================================

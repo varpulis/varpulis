@@ -1465,14 +1465,24 @@ fn execute_op_common(
             let mut pattern_vars = FxHashMap::default();
             pattern_vars.insert("events".into(), events_value);
 
-            if let Some(result) = evaluator::eval_pattern_expr(
+            // As a `.where()` decides: only `true` lets the events through.
+            // A matcher with no true/false value (a name it does not know, a
+            // type mismatch) drops them and counts them; one whose call was
+            // cut drops them, counted in `calls_cut`.
+            let cuts = evaluator::calls_cut();
+            match evaluator::eval_pattern_expr(
                 &config.matcher,
                 current_events,
                 SequenceContext::empty(),
                 functions,
                 &pattern_vars,
             ) {
-                if !result.as_bool().unwrap_or(false) {
+                Some(Value::Bool(true)) => {}
+                Some(Value::Bool(false)) => current_events.clear(),
+                _ => {
+                    if evaluator::calls_cut() == cuts {
+                        *filters_without_value += current_events.len() as u64;
+                    }
                     current_events.clear();
                 }
             }

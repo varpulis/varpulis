@@ -68,9 +68,16 @@ pub struct LossCounters {
     /// Open pattern runs closed early to make room for a new one, under an
     /// eviction backpressure strategy. Not used by the default strategy.
     pub runs_evicted: u64,
-    /// Events a `.where()` filter discarded because its predicate had no
-    /// true/false value: a missing field, a type mismatch, a failed call.
-    /// The event was treated as not matching.
+    /// Events discarded because a condition had no true/false value: a
+    /// missing field, a type mismatch, a failed call. The event was treated
+    /// as not matching.
+    ///
+    /// Counted for each event a `.where()` or a `.pattern()` matcher
+    /// discarded, and for each event a sequence step's condition (a `where`
+    /// on a step, a `-> NOT` step, a `.not()`) could not judge for a run
+    /// waiting there, once however many runs it was offered to. A step that
+    /// names a stream which only filters takes that stream's `.where()` too,
+    /// and leaves its count to the stream, which judges the same events.
     pub filters_without_value: u64,
     /// Periods of a `timer()` that passed without firing because its clock
     /// jumped past more than one deadline at once: the timer fired once, for

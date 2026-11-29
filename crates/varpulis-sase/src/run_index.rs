@@ -259,6 +259,17 @@ impl BucketBody {
             && self.text.is_empty()
             && self.text_intervals.is_empty()
     }
+
+    /// One of the runs filed here, if any.
+    fn any(&self) -> Option<Slot> {
+        self.plain
+            .first()
+            .copied()
+            .or_else(|| self.num.first().map(|&(_, slot)| slot))
+            .or_else(|| self.text.first().map(|(_, slot)| *slot))
+            .or_else(|| self.num_intervals.any())
+            .or_else(|| self.text_intervals.any())
+    }
 }
 
 /// The runs of one state that share an equality key. With distinct keys,
@@ -271,6 +282,14 @@ enum Bucket {
 }
 
 impl Bucket {
+    /// One of the runs filed here, if any.
+    fn any(&self) -> Option<Slot> {
+        match self {
+            Self::One(slot) => Some(*slot),
+            Self::Many(body) => body.any(),
+        }
+    }
+
     /// The body, made from a lone run first if needed.
     fn body(&mut self) -> &mut BucketBody {
         if let Self::One(slot) = *self {
@@ -548,8 +567,18 @@ impl RunIndex {
                     .is_some_and(|value| hash_eq_value(value, &mut hasher))
             });
             // A missing or unhashable field fails its equality conjunct for
-            // every run of this state.
+            // every run of this state. A missing one has no value, which the
+            // condition counts (`SaseEngine::total_events_without_value`):
+            // one run is woken to judge the event and say so, as it would
+            // have without the index. The others would not move either.
             if !hashed {
+                if plan
+                    .eq
+                    .iter()
+                    .any(|term| event.get(&term.event_field).is_none())
+                {
+                    slots.extend(self.buckets[state].values().find_map(Bucket::any));
+                }
                 continue;
             }
             let body = match self.buckets[state].get(&hasher.finish()) {
@@ -566,7 +595,12 @@ impl RunIndex {
                 slots.extend_from_slice(&body.plain);
                 continue;
             };
+            // A missing field, or a value no bound orders, has no value: as
+            // above, one run is woken to judge the event and count it. (A
+            // number against a run filed under a string bound, or the other
+            // way round, has none either; that run stays, uncounted.)
             let Some(value) = event.get(&range.event_field) else {
+                slots.extend(body.any());
                 continue;
             };
             match value {
@@ -577,7 +611,7 @@ impl RunIndex {
                     collect_num(body, range.bounds, x, &mut slots);
                 }
                 Value::Str(x) => collect_text(body, range.bounds, x, &mut slots),
-                _ => {}
+                _ => slots.extend(body.any()),
             }
         }
 
@@ -1144,10 +1178,13 @@ mod tests {
         assert_eq!(hit.len(), 1);
         assert_eq!(index.len(), 99);
         assert!(candidates(&mut index, &ev("B", &[("key", Value::Int(1000))])).is_empty());
-        // Wrong type, or the field missing: nothing.
+        // Wrong type: nothing.
         assert!(candidates(&mut index, &ev("C", &[("key", Value::Int(7))])).is_empty());
-        assert!(candidates(&mut index, &ev("B", &[])).is_empty());
         assert_eq!(index.len(), 99);
+        // The field missing: one run, whose condition judges the event and
+        // counts it as one it could not judge.
+        assert_eq!(candidates(&mut index, &ev("B", &[])).len(), 1);
+        assert_eq!(index.len(), 98);
     }
 
     #[test]

@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a sequence step decides as a `.where()` does
+
+- A step that names a stream which only filters (`stream Picked =
+  A.where(v in ["x", "y"])`, then `Picked as a -> B ...`) dropped the
+  stream's `.where()` whenever it held an operator the step compiler did
+  not translate (`in [...]`, `not in`, arithmetic, a call): the step took
+  every event of the source type, and the pattern alerted on events the
+  stream itself rejects. The same loss struck a step's own `where`
+  (`k == a.k and v in a.allowed` kept no condition at all) and a
+  `-> NOT C where ...` step. Every condition now converts; what the
+  pattern engine cannot compare itself is left to the expression
+  evaluator.
+- `.not(S where ...)` naming a stream which only filters waited for an
+  event of type `S`, which never comes: it cancelled nothing. It now reads
+  the stream's source type and `.where()`, as a step does.
+- A user function in a step's condition, or in the `.where()` of a stream
+  a step names, had no value: the step never matched and nothing counted
+  it. Steps now call the program's functions, cut past `MAX_CALL_DEPTH`
+  and counted in `calls_cut` as in a `.where()`.
+- `.pattern(p: events => ...)` let every event through when its matcher
+  had no value (a name it does not know, a type mismatch). Only `true`
+  lets events through now; a matcher without a value drops them and counts
+  them in `filters_without_value`.
+- A step's condition without a value (a missing field, a type mismatch)
+  now counts in `filters_without_value`, once per event however many runs
+  it was offered to, also when the predicate index skips the runs of an
+  event that lacks the field they are filed by. A step that names a
+  filtering stream leaves the count of that stream's `.where()` to the
+  stream, which judges the same events.
+- The condition of a step and of a `.where()` read alike where they
+  differed: two strings now compare in order in a `.where()` as they did
+  in a step (`s < "b"` had no value there), two timestamps or two
+  durations in a step as in a `.where()`, `not` of a non-boolean has no
+  value in both, and `m.country` on a step reads the event's map `m`
+  unless `m` names a step.
+- `crates/varpulis-engine/tests/where_as_a_step.rs` checks it: for 79
+  conditions over a corpus of events (missing fields, nulls, type
+  mismatches, `in`, `not`, nested `and`/`or`, user functions, calls cut,
+  comparisons between fields), a `.where()`, a step that names the
+  filtering stream and a step's own `where` pass the same events and count
+  the same losses.
+
 ### Added — the playground runs in the browser
 
 - `site/playground/` is a static page that runs the engine compiled to

@@ -1829,6 +1829,35 @@ impl Engine {
         let is_pattern_ref =
             matches!(source, StreamSource::Ident(name) if self.patterns.contains_key(name));
 
+        // Create stream resolver for derived streams
+        let stream_resolver = |name: &str| -> Option<compiler::DerivedStreamInfo> {
+            let stream_def = self.streams.get(name)?;
+            // Only a stream that does nothing but filter can be read at
+            // its source; any other (a window, an aggregate, a second
+            // filter...) is read by what it outputs, under its own name.
+            if !filters_only(stream_def) {
+                return None;
+            }
+
+            // Extract event type from the stream source
+            let event_type = match &stream_def.source {
+                RuntimeSource::EventType(et) => et.clone(),
+                RuntimeSource::Stream(s) => s.clone(),
+                _ => return None, // Join/Merge sources not supported as derived streams
+            };
+
+            // Find the first WhereExpr in operations (the stream's filter)
+            let filter = stream_def.operations.iter().find_map(|op| {
+                if let RuntimeOp::WhereExpr(expr) = op {
+                    Some(expr.clone())
+                } else {
+                    None
+                }
+            });
+
+            Some(compiler::DerivedStreamInfo { event_type, filter })
+        };
+
         if !followed_by_clauses.is_empty() || matches!(source, StreamSource::Sequence(_)) {
             // Add Sequence operation marker at the beginning.
             // `runtime_ops` currently holds exactly the DOWNSTREAM ops (the
@@ -1837,35 +1866,6 @@ impl Engine {
             // expensive per-alias build in pipeline.rs on the result.
             let seq_cfg = super::sequence_analysis::analyze_downstream_alias_needs(runtime_ops);
             runtime_ops.insert(0, RuntimeOp::Sequence(seq_cfg));
-
-            // Create stream resolver for derived streams
-            let stream_resolver = |name: &str| -> Option<compiler::DerivedStreamInfo> {
-                let stream_def = self.streams.get(name)?;
-                // Only a stream that does nothing but filter can be read at
-                // its source; any other (a window, an aggregate, a second
-                // filter...) is read by what it outputs, under its own name.
-                if !filters_only(stream_def) {
-                    return None;
-                }
-
-                // Extract event type from the stream source
-                let event_type = match &stream_def.source {
-                    RuntimeSource::EventType(et) => et.clone(),
-                    RuntimeSource::Stream(s) => s.clone(),
-                    _ => return None, // Join/Merge sources not supported as derived streams
-                };
-
-                // Find the first WhereExpr in operations (the stream's filter)
-                let filter = stream_def.operations.iter().find_map(|op| {
-                    if let RuntimeOp::WhereExpr(expr) = op {
-                        Some(expr.clone())
-                    } else {
-                        None
-                    }
-                });
-
-                Some(compiler::DerivedStreamInfo { event_type, filter })
-            };
 
             // Compile to SASE+ pattern with stream resolution
             if let Some(pattern) = compiler::compile_to_sase_pattern_with_resolver(
@@ -1890,12 +1890,12 @@ impl Engine {
                 engine = apply_sase_modes(engine, selection_mode, emission_mode);
 
                 // Add global negation conditions
+                let aliases = compiler::sequence_aliases(source, followed_by_clauses);
+                let is_alias = |name: &str| aliases.contains(&name);
                 for clause in negation_clauses {
-                    let predicate = clause
-                        .filter
-                        .as_ref()
-                        .and_then(compiler::expr_to_sase_predicate);
-                    engine.add_negation(clause.event_type.clone(), predicate);
+                    let (event_type, predicate) =
+                        compiler::negation_condition(clause, &is_alias, &stream_resolver);
+                    engine.add_negation(event_type, predicate);
                 }
 
                 info!("Created SASE+ engine for sequence pattern");
@@ -1952,12 +1952,12 @@ impl Engine {
 
                 // `.not(C)` on the stream cancels the pattern's runs, as it
                 // does an inline sequence's.
+                let aliases = compiler::pattern_aliases(&named_pattern.expr);
+                let is_alias = |name: &str| aliases.iter().any(|alias| alias == name);
                 for clause in negation_clauses {
-                    let predicate = clause
-                        .filter
-                        .as_ref()
-                        .and_then(compiler::expr_to_sase_predicate);
-                    engine.add_negation(clause.event_type.clone(), predicate);
+                    let (event_type, predicate) =
+                        compiler::negation_condition(clause, &is_alias, &stream_resolver);
+                    engine.add_negation(event_type, predicate);
                 }
 
                 info!("Created SASE+ engine from named pattern '{}'", pattern_name);
