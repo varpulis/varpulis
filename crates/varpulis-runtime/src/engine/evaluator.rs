@@ -753,14 +753,12 @@ pub fn eval_filter_expr(
 // Built-in Functions
 // =============================================================================
 
-/// `timestamp` read on an event that has no field of that name: the event's
-/// time, in epoch milliseconds.
-///
-/// A timer's event carries its deadline in a `timestamp` field in epoch
-/// milliseconds, and a decoded event keeps a `timestamp` field it came with,
-/// which the decoder reads as epoch milliseconds too. An event stamped any
-/// other way (`@timestamp`, `ts`, the host's clock) had no `timestamp` at
-/// all, so `timestamp` and `alias.timestamp` had no value on it.
+/// `timestamp` read on an event: the event's time, in epoch milliseconds,
+/// the clock `.within()`, windows and timers use. One clock: a field of that
+/// name the event carries is shadowed. The decoder takes such a field as the
+/// event's time when no `@timestamp` or `ts` comes before it, and a timer's
+/// event carries its deadline in it, so the two agree but where an event
+/// carries a second time of its own.
 ///
 /// An event the engine makes up to evaluate an expression that has no event
 /// of its own (a `.pattern()` matcher, a variable's value) has the wall
@@ -975,17 +973,38 @@ fn eval_builtin_function(func_name: &str, args: &[Value]) -> Option<Value> {
             Value::Str(s) => Some(Value::Str(s.chars().rev().collect::<String>().into())),
             _ => None,
         }),
+        // Strings in their order, numbers by value (an integer against a
+        // float as `<` compares them). A list that holds anything else,
+        // mixes strings and numbers, or holds a NaN has no order, and no
+        // value: an order made up for it would pass for a sorted list.
         "sort" => args.first().and_then(|v| match v {
             Value::Array(arr) => {
                 let mut arr = arr.clone();
-                arr.sort_by(|a, b| match (a, b) {
-                    (Value::Int(x), Value::Int(y)) => x.cmp(y),
-                    (Value::Float(x), Value::Float(y)) => {
-                        x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal)
+                if arr.iter().all(|x| matches!(x, Value::Str(_))) {
+                    arr.sort_by(|a, b| match (a, b) {
+                        (Value::Str(x), Value::Str(y)) => x.cmp(y),
+                        _ => std::cmp::Ordering::Equal,
+                    });
+                } else if arr.iter().all(|x| matches!(x, Value::Int(_))) {
+                    arr.sort_by_key(|x| match x {
+                        Value::Int(n) => *n,
+                        _ => 0,
+                    });
+                } else {
+                    let number = |x: &Value| match x {
+                        Value::Int(n) => Some(*n as f64),
+                        Value::Float(f) if !f.is_nan() => Some(*f),
+                        _ => None,
+                    };
+                    if !arr.iter().all(|x| number(x).is_some()) {
+                        return None;
                     }
-                    (Value::Str(x), Value::Str(y)) => x.cmp(y),
-                    _ => std::cmp::Ordering::Equal,
-                });
+                    arr.sort_by(|a, b| {
+                        number(a)
+                            .unwrap_or_default()
+                            .total_cmp(&number(b).unwrap_or_default())
+                    });
+                }
                 Some(Value::Array(arr))
             }
             _ => None,
@@ -1042,8 +1061,9 @@ fn eval_builtin_function(func_name: &str, args: &[Value]) -> Option<Value> {
         }
         // The sum of an array of numbers; 0 for an empty list.
         "sum" => {
+            // `fold` from 0.0: `Iterator::sum` of no float is -0.0.
             let nums = array_numbers(args.first()?)?;
-            Some(Value::Float(nums.iter().sum()))
+            Some(Value::Float(nums.iter().fold(0.0, |total, n| total + n)))
         }
         "avg" => {
             let nums = some_array_numbers(args.first()?)?;
@@ -1481,8 +1501,8 @@ fn eval_inner(
             bindings
                 .get(name)
                 .cloned()
-                .or_else(|| event.get(name).cloned())
                 .or_else(|| event_time_field(event, name))
+                .or_else(|| event.get(name).cloned())
         }
         Expr::Null => Some(Value::Null),
         Expr::Int(n) => Some(Value::Int(*n)),
@@ -1643,10 +1663,8 @@ fn eval_inner(
 
                 // First check sequence context for captured events
                 if let Some(captured) = ctx.get(alias.as_str()) {
-                    return captured
-                        .get(member)
-                        .cloned()
-                        .or_else(|| event_time_field(captured, member));
+                    return event_time_field(captured, member)
+                        .or_else(|| captured.get(member).cloned());
                 }
                 // Check bindings for captured event
                 if let Some(Value::Map(m)) = bindings.get(alias) {
@@ -1667,7 +1685,7 @@ fn eval_inner(
                 }
                 // Also try the member directly if alias matches event type
                 if alias == &*event.event_type {
-                    return event.get(member).cloned();
+                    return event_time_field(event, member).or_else(|| event.get(member).cloned());
                 }
             }
             // General case: evaluate object, extract member from Map

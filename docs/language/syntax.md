@@ -111,12 +111,12 @@ judges the same events.
 
 ### The time of an event
 
-`timestamp` reads the event's `timestamp` field when it has one. An event
-stamped any other way (`@timestamp`, `ts`, the host's clock, `@5s` in an
-event file) has no such field, and `timestamp` reads its time instead, in
-epoch milliseconds: the type a timer's event and a decoded `timestamp`
-field carry. `alias.timestamp` reads a captured event the same way, in a
-step's condition and in the `.emit()` after a pattern:
+There is one clock: an event's time, the one `.within()`, windows and
+timers use. `timestamp` reads it, in epoch milliseconds, and
+`alias.timestamp` reads a captured event's, in a `.where()`, a step's
+condition, an `.emit()` and an `.aggregate()` (`first(timestamp)`), as do
+a closure's `first(b).timestamp`, `last(b).timestamp` and
+`b[0].timestamp`:
 
 ```vpl
 stream Slow = Request as req
@@ -124,6 +124,13 @@ stream Slow = Request as req
     .within(1m)
     .emit(id: req.id, ms: resp.timestamp - req.timestamp)
 ```
+
+An event gets its time from `@timestamp` (RFC 3339), else `ts` (epoch
+milliseconds), else `timestamp` (epoch milliseconds or RFC 3339), else the
+host's clock when it arrives; in an event file, from `@5s`. A `timestamp`
+field that differs from the event's time, as epoch seconds next to
+`@timestamp`, is shadowed: `timestamp` reads the event's time, and the
+field cannot be read under that name.
 
 ### Field names that are not identifiers
 

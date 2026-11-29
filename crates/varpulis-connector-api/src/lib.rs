@@ -52,7 +52,10 @@ pub mod decode {
             assert_eq!(new.data, old.data, "data for {payload}");
             // Timestamps only comparable when the payload pins one; otherwise
             // both fall back to (different) Utc::now() readings.
-            if payload.contains("@timestamp") || payload.contains("\"ts\"") {
+            if payload.contains("@timestamp")
+                || payload.contains("\"ts\"")
+                || payload.contains("\"timestamp\"")
+            {
                 assert_eq!(new.timestamp, old.timestamp, "timestamp for {payload}");
             }
         }
@@ -64,6 +67,7 @@ pub mod decode {
             );
             assert_equivalent(r#"{"event_type": "Tick", "price": 1}"#);
             assert_equivalent(r#"{"@timestamp": "2030-01-01T00:00:00Z", "device_id": "dev_0"}"#);
+            assert_equivalent(r#"{"timestamp": "2030-01-01T00:00:00Z", "device_id": "dev_0"}"#);
             assert_equivalent(
                 r#"{"@timestamp": "2030-01-01T00:00:00Z", "ts": 1775990400000, "device_id": "dev_0"}"#,
             );

@@ -50,7 +50,7 @@ Predicates on Kleene events are classified at compile time:
 
 The `classify_predicate` function assigns each predicate to `PredicateClass::Contiguous` or `PredicateClass::Inconsistent`. Postponed predicates are stored in `state.postponed_predicate` on the Kleene NFA state.
 
-*Amended (2026-11-29):* the compiler no longer postpones a closure's condition. Inside a step, the evaluator reads `alias.field` from the last event the closure took (`push_at_kleene()` keeps it in `captured`), so a condition that references the closure's own alias is judged on each event as it arrives, written as a plain comparison (`v > x.v`) or inside an expression (`v > x.v * 1.1`), and both forms give the same matches. The enumeration of `state.postponed_predicate` remains for a condition set there through the Rust API.
+*Amended (2026-11-29):* the compiler no longer postpones a closure's condition. Inside a step, the evaluator reads `alias.field` from the last event the closure took (`push_at_kleene()` keeps it in `captured`), so a condition that references the closure's own alias is judged on each event as it arrives, written as a plain comparison (`v > x.v`) or inside an expression (`v > x.v * 1.1`), and both forms give the same matches. The enumeration of `state.postponed_predicate` remains for a condition set there through the Rust API, and it does not decide as the judgment on each event does: it judges each event of a combination against the one before it in that combination, so never a combination's first event, and it gives a match for every combination of the closure's events that passes, where the judgment on each event gives one.
 
 ### Extension 3: Temporal negation
 

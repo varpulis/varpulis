@@ -1063,7 +1063,9 @@ impl Engine {
                         // of the program. It used to be left out of every
                         // result with only a log line, so `.where()` and
                         // `.emit()` after it read a field that never came.
-                        let Some((func, field)) = compiler::compile_agg_expr(&item.expr) else {
+                        let Some((func, field)) =
+                            compiler::compile_agg_expr_with_udfs(&item.expr, &self.udf_registry)
+                        else {
                             let hint = match item.expr {
                                 varpulis_core::ast::Expr::Ident(_)
                                 | varpulis_core::ast::Expr::Member { .. } => {

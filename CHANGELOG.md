@@ -17,14 +17,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   behaviour: any other field the aggregator cannot compute (a function it
   does not know, `%`, a comparison, a bare field, a string in arithmetic)
   is a load error naming the field, where it was left out. The language
-  tutorial's `customer: Customers.name` is now `last(Customers.name)`.
-- `timestamp` on an event without a field of that name now reads the
-  event's time, in epoch milliseconds, the type a timer's event and a
-  decoded `timestamp` field carry. On an event stamped any other way
-  (`@timestamp`, `ts`, `@5s` in an event file), `alias.timestamp` had no
-  value in a step's condition and in the `.emit()` after a pattern, and
-  `timestamp` none in a `.where()` or an `.emit()`. An event's own
-  `timestamp` field still wins.
+  tutorial's `customer: Customers.name` is now `last(Customers.name)`. An
+  aggregate function registered from Rust (`register_aggregate_udf`) now
+  works in `.aggregate()`, where its field was left out too.
+- Changed behaviour: there is one clock. `timestamp` and `alias.timestamp`
+  are the event's time, in epoch milliseconds: the time `.within()`,
+  windows and timers use. On an event stamped any other way than by a
+  `timestamp` field (`@timestamp`, `ts`, `@5s` in an event file) they had
+  no value, and where a `timestamp` field differed from the event's time
+  (epoch seconds next to `@timestamp`, an RFC 3339 string) they read the
+  field. This holds in a `.where()`, a step's condition, an `.emit()`, an
+  `.aggregate()` (`first(timestamp)`, `min(timestamp)`), a closure's
+  `first(b).timestamp`, `last(b).timestamp`, `b[0].timestamp` and
+  `max(b.timestamp)`, a type name read as an alias (`A.timestamp`), and a
+  stream that reads a pattern's match events. A `timestamp` field that
+  differs from the event's time is shadowed. The decoder now also takes an
+  RFC 3339 `timestamp` string as the event's time, after `@timestamp` and
+  `ts`. A sequence stream without `.emit()` passes on match events that
+  carry `alias_timestamp` for each alias.
 - A closure whose condition reads its own alias in an expression
   (`v > x.v * 1.1`, `v >= abs(x.v)`, `v == x.v + 0.0`) never matched: only
   a plain `v > x.v` counted as a reference to the alias, so the first
@@ -34,12 +44,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   condition to the end. The enumeration of a postponed condition, now
   reached only through the Rust API, bound the first alias the condition
   names instead of the closure's. `values_in_emits.rs` checks that six
-  conditions written both ways give the same matches.
+  conditions written both ways give the same matches. Changed behaviour:
+  on the closure's first event, when the step before it has no field to
+  compare with, the parts of an `and` that read the alias hold and the
+  others are judged; the whole condition was skipped, so in
+  `v > x.v and ok == 1` an event with `ok == 0` could open the closure.
 - Changed behaviour: `sum`, `avg`, `min`, `max` and `variance` of a list
   have no value when the list holds anything but numbers, or a NaN; they
   skipped those elements and computed from the rest. `avg`, `min`, `max`
   and `variance` of an empty list have no value either (`avg([])` and
-  `variance([])` were `0.0`); `sum([])` is `0.0`. `map` has no value when
+  `variance([])` were `0.0`); `sum([])` is `0.0`. `sort` orders numbers
+  by value, an integer against a float as `<` does, and has no value for a
+  list that mixes kinds or holds a NaN, which it left as it was. `map` has no value when
   the result for an element has none, or, with `(a, b) =>`, when an
   element is not a pair of two, and `filter` when its condition has no
   value for an element: they left those elements out. A `.where()` that

@@ -75,6 +75,13 @@ fn extract_event_time(
         }
     }
 
+    // `timestamp` as an RFC3339 string, as many logs write it.
+    if let Some(s) = obj.get("timestamp").and_then(|v| v.as_str()) {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+            return Some(dt.with_timezone(&chrono::Utc));
+        }
+    }
+
     None
 }
 

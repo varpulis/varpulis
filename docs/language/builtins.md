@@ -142,7 +142,7 @@ Available as both functions and methods: `len(s)` or `s.len()`.
 | `len(arr)` / `arr.len()` | Element count |
 | `first(arr)` / `arr.first()` | First element |
 | `last(arr)` / `arr.last()` | Last element |
-| `sort(arr)` / `arr.sort()` | Sorted copy |
+| `sort(arr)` / `arr.sort()` | Sorted copy: strings in order, numbers by value |
 | `reverse(arr)` / `arr.reverse()` | Reversed copy |
 | `unique(arr)` / `arr.unique()` | Deduplicated copy |
 | `contains(arr, val)` / `arr.contains(val)` | Membership test |
@@ -164,7 +164,9 @@ and `variance` none for an empty list either: `variance([])`,
 value. `map` has none when the result for an element has none, or, with
 `(a, b) => expr`, when an element is not a pair of two; `filter` when its
 condition has no value for an element. Neither leaves an element out in
-silence.
+silence. `sort` has none for a list that mixes strings and numbers, holds
+anything else, or a NaN: `sort([3, 1.5, 2])` is `[1.5, 2, 3]`, and
+`sort([3, "a"])` has no value.
 
 As any expression without a value, it makes a `.where()` drop the event and
 count it in `filters_without_value`, and an `.emit()` leave the field out.

@@ -5,7 +5,8 @@
 //!   out of every result, and so was any other aggregate field the engine
 //!   could not compute;
 //! - `alias.timestamp` had no value for an event stamped any other way than
-//!   by a `timestamp` field (a timer's event has one);
+//!   by a `timestamp` field (a timer's event has one), and read such a field
+//!   where it differed from the event's time: there is one clock now;
 //! - a closure's condition that reads its own alias inside an expression
 //!   (`v > x.v * 1.1`) never matched;
 //! - list built-ins skipped what was not a number.
@@ -161,19 +162,197 @@ fn timestamp_is_the_events_time_when_it_has_no_such_field() {
 }
 
 #[test]
-fn a_timestamp_field_wins_over_the_events_time() {
+fn the_events_time_shadows_a_timestamp_field() {
     let mut program = compile(STAMPS);
-    // `ts` stamps the event; its own `timestamp` field is what it reads.
+    // `ts` stamps the event, and `timestamp` reads that time.
     let out = run(
         &mut program,
         "Late",
         &[(
             "A",
-            r#"{"ts": 1795946401000, "timestamp": 1795946409000, "k": "z"}"#.to_string(),
+            r#"{"ts": 1795946405000, "timestamp": 1795946409000, "k": "z"}"#.to_string(),
         )],
     );
     assert_eq!(out.len(), 1, "{out:?}");
-    assert_eq!(out[0]["t"], 1_795_946_409_000_i64);
+    assert_eq!(out[0]["t"], 1_795_946_405_000_i64);
+}
+
+const GAP: &str = "
+event A:
+    k: str
+
+event B:
+    k: str
+
+stream Gap = A as a
+    -> B where k == a.k as b
+    .within(1m)
+    .where(b.timestamp - a.timestamp >= 0)
+    .emit(k: a.k, ta: a.timestamp, tb: b.timestamp, gap: b.timestamp - a.timestamp)
+";
+
+/// One clock: a `timestamp` field of another form than the event's time is
+/// shadowed by it, and an RFC 3339 one alone stamps the event.
+#[test]
+fn a_timestamp_field_of_another_form_reads_the_events_time() {
+    for a in [
+        r#""k": "x", "timestamp": "2026-11-29T10:00:01Z""#,
+        r#""k": "x", "timestamp": 1795946401"#,
+    ] {
+        let mut program = compile(GAP);
+        let out = run(
+            &mut program,
+            "Gap",
+            &[("A", at(1, a)), ("B", at(3, r#""k": "x""#))],
+        );
+        assert_eq!(out.len(), 1, "{a}: {out:?}");
+        assert_eq!(out[0]["ta"], ms(1), "{a}: {out:?}");
+        assert_eq!(out[0]["tb"], ms(3), "{a}: {out:?}");
+        assert_eq!(out[0]["gap"], 2000, "{a}: {out:?}");
+        assert_eq!(program.losses().filters_without_value, 0, "{a}");
+    }
+    let mut program = compile(GAP);
+    let out = run(
+        &mut program,
+        "Gap",
+        &[
+            (
+                "A",
+                r#"{"k": "x", "timestamp": "2020-01-01T00:00:00Z"}"#.to_string(),
+            ),
+            (
+                "B",
+                r#"{"k": "x", "timestamp": "2020-01-01T00:00:02Z"}"#.to_string(),
+            ),
+        ],
+    );
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0]["ta"], 1_577_836_800_000_i64, "{out:?}");
+    assert_eq!(out[0]["gap"], 2000, "{out:?}");
+}
+
+#[test]
+fn an_aggregate_of_timestamp_reads_the_events_time() {
+    let vpl = "
+event A:
+    k: str
+
+stream W = A
+    .window(1m)
+    .aggregate(t0: first(timestamp), t1: last(timestamp), lo: min(timestamp), n: count())
+    .emit(t0: t0, t1: t1, lo: lo, n: n)
+";
+    let mut program = compile(vpl);
+    let out = run(
+        &mut program,
+        "W",
+        &[
+            ("A", at(1, r#""k": "x""#)),
+            ("A", at(2, r#""k": "y", "timestamp": 5"#)),
+            ("A", at(70, r#""k": "z""#)),
+        ],
+    );
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0]["t0"], ms(1), "{out:?}");
+    assert_eq!(out[0]["t1"], ms(2), "{out:?}");
+    assert_eq!(out[0]["lo"], ms(1) as f64, "{out:?}");
+    assert_eq!(out[0]["n"], 2, "{out:?}");
+}
+
+#[test]
+fn a_closures_accessors_read_the_events_time() {
+    let vpl = "
+event A:
+    k: str
+
+event B:
+    k: str
+
+event Stop:
+    k: str
+
+stream S = A as a -> all B as b -> Stop as s
+    .within(1m)
+    .emit(n: count(b), tf: first(b).timestamp, tl: last(b).timestamp, t0: b[0].timestamp,
+          span: max(b.timestamp) - min(b.timestamp))
+";
+    let mut program = compile(vpl);
+    let out = run(
+        &mut program,
+        "S",
+        &[
+            ("A", at(1, r#""k": "x""#)),
+            ("B", at(3, r#""k": "x""#)),
+            ("B", at(4, r#""k": "x", "timestamp": 5"#)),
+            ("Stop", at(5, r#""k": "x""#)),
+        ],
+    );
+    let both = out.iter().find(|o| o["n"] == 2).expect("a match of both B");
+    assert_eq!(both["tf"], ms(3), "{out:?}");
+    assert_eq!(both["tl"], ms(4), "{out:?}");
+    assert_eq!(both["t0"], ms(3), "{out:?}");
+    assert_eq!(both["span"], 1000.0, "{out:?}");
+}
+
+#[test]
+fn a_type_name_on_a_stream_reads_the_events_time() {
+    let vpl = "
+event A:
+    k: str
+
+stream S = A
+    .where(A.timestamp > 0)
+    .emit(k: k, t: A.timestamp, u: timestamp)
+";
+    let mut program = compile(vpl);
+    let out = run(
+        &mut program,
+        "S",
+        &[("A", at(1, r#""k": "x", "timestamp": 5"#))],
+    );
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0]["t"], ms(1), "{out:?}");
+    assert_eq!(out[0]["u"], ms(1), "{out:?}");
+    assert_eq!(program.losses().filters_without_value, 0);
+}
+
+/// A stream without `.emit()` passes its match events on as they are: the
+/// streams that read it read each alias's time.
+#[test]
+fn a_stream_reading_a_pattern_reads_its_aliases_times() {
+    let vpl = "
+event A:
+    k: str
+
+event B:
+    k: str
+
+stream S = A as a -> B where k == a.k as b
+    .within(1m)
+
+stream T = S
+    .where(b.timestamp - a.timestamp >= 1000)
+    .emit(k: a.k, gap: b.timestamp - a.timestamp)
+
+stream U = S
+    .emit(k: a.k, kb: b.k, gap: b.timestamp - a.timestamp)
+";
+    let mut program = compile(vpl);
+    let (mut t, mut u) = (Vec::new(), Vec::new());
+    for (event_type, json) in [("A", at(1, r#""k": "x""#)), ("B", at(3, r#""k": "x""#))] {
+        for emit in program.feed_json(event_type, json.as_bytes()).unwrap() {
+            match emit.stream.as_str() {
+                "T" => t.push(emit.to_json()),
+                "U" => u.push(emit.to_json()),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(t.len(), 1, "{t:?}");
+    assert_eq!(t[0]["gap"], 2000, "{t:?}");
+    assert_eq!(u.len(), 1, "{u:?}");
+    assert_eq!(u[0]["gap"], 2000, "{u:?}");
+    assert_eq!(program.losses().filters_without_value, 0);
 }
 
 #[test]
@@ -285,6 +464,53 @@ fn a_closure_condition_decides_the_same_as_an_expression_or_a_comparison() {
     assert_eq!(closure_emits("v >= x.v", &[1.0, 1.0, 1.0, 2.0])[0]["n"], 4);
     assert_eq!(closure_emits("v == x.v", &[1.0, 1.0, 2.0])[0]["n"], 2);
     assert_eq!(closure_emits("v < x.v", &[0.5, 0.25, 0.75, 0.1])[0]["n"], 3);
+}
+
+/// The closure's first event, after a step without `v`: the conjunct that
+/// reads the alias has nothing to compare with and holds, and `ok == 1`
+/// still decides. `V{v: 5, ok: 0}` is not taken.
+#[test]
+fn a_closures_first_event_is_judged_on_what_does_not_read_its_alias() {
+    let vpl = |cond: &str| {
+        format!(
+            "
+event Start:
+    k: int
+
+event V:
+    v: float
+    ok: int
+
+event Stop:
+    k: int
+
+pattern P = Start as base -> all V where {cond} as x -> Stop as s within 1m
+
+stream Out = P
+    .emit(n: count(x), first: first(x).v, last: x.v)
+"
+        )
+    };
+    let events = [
+        ("Start", at(0, r#""k": 1"#)),
+        ("V", at(1, r#""v": 5.0, "ok": 0"#)),
+        ("V", at(2, r#""v": 6.0, "ok": 1"#)),
+        ("V", at(3, r#""v": 7.0, "ok": 1"#)),
+        ("Stop", at(4, r#""k": 1"#)),
+    ];
+    for cond in [
+        "v > x.v * 1.0 and ok == 1",
+        "v > x.v and ok == 1",
+        "ok == 1 and v > x.v * 1.0",
+    ] {
+        let mut program = compile(&vpl(cond));
+        let out = run(&mut program, "Out", &events);
+        assert!(!out.is_empty(), "`{cond}`");
+        assert!(out.iter().all(|o| o["first"] == 6.0), "`{cond}`: {out:?}");
+        let last = out.last().unwrap();
+        assert_eq!(last["n"], 2, "`{cond}`: {out:?}");
+        assert_eq!(last["last"], 7.0, "`{cond}`: {out:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------

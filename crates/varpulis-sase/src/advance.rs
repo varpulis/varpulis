@@ -44,6 +44,28 @@ fn prev_event_has_referenced_fields(
         Predicate::Compare { .. } => true,
     }
 }
+
+/// A closure's condition on its first event when the alias it reads has
+/// nothing to compare with: a conjunct that reads the closure's alias
+/// holds, and every other conjunct is judged. In `v > x.v * 1.1 and ok == 1`
+/// after a step without `v`, `ok == 1` still decides whether the event is
+/// taken.
+fn holds_on_first_entry(
+    pred: &Predicate,
+    event: &varpulis_core::Event,
+    captured: &rustc_hash::FxHashMap<String, SharedEvent>,
+    alias: &str,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
+    match pred {
+        Predicate::And(left, right) if pred.as_inherited().is_none() => {
+            holds_on_first_entry(left, event, captured, alias, evaluator)
+                && holds_on_first_entry(right, event, captured, alias, evaluator)
+        }
+        _ if predicate_references_alias(pred, alias) => true,
+        _ => eval_predicate(pred, event, captured, evaluator),
+    }
+}
 use super::run::{OrFamily, Run};
 use super::types::{EmissionMode, MatchResult, SelectionStrategy, SharedEvent};
 use crate::clock::Timestamp;
@@ -1045,8 +1067,8 @@ fn enter(ctx: &Step<'_>, run: &mut Run, next_id: usize) -> Option<RunAdvanceResu
             // Try to bind the Kleene alias to the previous step's event
             // and evaluate the predicate. This makes .increasing()/.decreasing()
             // compare against the anchor on the first Kleene entry.
-            // If the previous event doesn't carry the referenced field,
-            // fall back to skipping the predicate (true Kleene-only first entry).
+            // If the previous event doesn't carry the referenced fields, the
+            // conjuncts that read the alias hold and the others are judged.
             let alias = next_state.alias.as_ref().unwrap().clone();
             if let Some(prev) = run.stack.last() {
                 let mut tmp_captured = run.captured.clone();
@@ -1056,7 +1078,7 @@ fn enter(ctx: &Step<'_>, run: &mut Run, next_id: usize) -> Option<RunAdvanceResu
                     // If false but the previous event lacks the referenced
                     // field(s), treat it as "no comparison possible" → skip.
                     if !result && !prev_event_has_referenced_fields(p, &prev.event, &alias) {
-                        true
+                        holds_on_first_entry(p, event, &tmp_captured, &alias, evaluator)
                     } else {
                         result
                     }
@@ -1064,8 +1086,10 @@ fn enter(ctx: &Step<'_>, run: &mut Run, next_id: usize) -> Option<RunAdvanceResu
                     true
                 }
             } else {
-                // No previous event — skip predicate
-                true
+                // No previous event: nothing to compare the alias with.
+                next_state.predicate.as_ref().is_none_or(|p| {
+                    holds_on_first_entry(p, event, &run.captured, &alias, evaluator)
+                })
             }
         }
     } else {

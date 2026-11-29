@@ -22,7 +22,7 @@
 //!   ([`limits::MAX_FIELDS_PER_EVENT`], [`limits::MAX_STRING_VALUE_BYTES`],
 //!   [`limits::MAX_JSON_DEPTH`], [`limits::MAX_ARRAY_ELEMENTS`]), and the
 //!   event-time extraction rules are identical (`@timestamp` RFC3339, then
-//!   `ts`, then `timestamp` as epoch milliseconds).
+//!   `ts`, then `timestamp` as epoch milliseconds or RFC3339).
 //!
 //! The decoder is intentionally `&mut self` and cache-carrying: create one per
 //! connector consume task and reuse it for every record.
@@ -206,6 +206,7 @@ impl<'de> Visitor<'de> for EventSeed<'_, '_> {
         let mut at_timestamp: Option<DateTime<Utc>> = None;
         let mut ts_millis: Option<i64> = None;
         let mut timestamp_millis: Option<i64> = None;
+        let mut timestamp_rfc3339: Option<DateTime<Utc>> = None;
         let mut overflowed = false;
 
         while let Some((key, tag)) = map.next_key_seed(KeySeed {
@@ -256,11 +257,15 @@ impl<'de> Visitor<'de> for EventSeed<'_, '_> {
                         ts_millis = Some(n);
                     }
                 }
-                KeyTag::Timestamp => {
-                    if let Value::Int(n) = value {
-                        timestamp_millis = Some(n);
+                KeyTag::Timestamp => match &value {
+                    Value::Int(n) => timestamp_millis = Some(*n),
+                    Value::Str(s) => {
+                        if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+                            timestamp_rfc3339 = Some(dt.with_timezone(&Utc));
+                        }
                     }
-                }
+                    _ => {}
+                },
                 KeyTag::Plain | KeyTag::EventType => {}
             }
 
@@ -270,11 +275,11 @@ impl<'de> Visitor<'de> for EventSeed<'_, '_> {
         self.decoder.capacity_hint = data.len().clamp(4, limits::MAX_FIELDS_PER_EVENT);
 
         // Event-time priority: @timestamp (RFC3339), then ts, then timestamp
-        // (both epoch millis) — identical to helpers::extract_event_time.
-        let event_time = at_timestamp.or_else(|| {
-            ts_millis
-                .or(timestamp_millis)
-                .and_then(DateTime::<Utc>::from_timestamp_millis)
+        // (both epoch millis, or `timestamp` as RFC3339) — identical to
+        // helpers::extract_event_time.
+        let event_time = at_timestamp.or_else(|| match ts_millis.or(timestamp_millis) {
+            Some(ms) => DateTime::<Utc>::from_timestamp_millis(ms),
+            None => timestamp_rfc3339,
         });
 
         let event_type =
@@ -538,6 +543,11 @@ mod tests {
         );
         let e = decode(r#"{"timestamp": 1000}"#);
         assert_eq!(e.timestamp.timestamp_millis(), 1000);
+        // An RFC 3339 `timestamp`, after `@timestamp` and `ts`.
+        let e = decode(r#"{"timestamp": "2020-01-01T00:00:01Z"}"#);
+        assert_eq!(e.timestamp.timestamp_millis(), 1_577_836_801_000);
+        let e = decode(r#"{"timestamp": "2020-01-01T00:00:01Z", "ts": 2000}"#);
+        assert_eq!(e.timestamp.timestamp_millis(), 2000);
     }
 
     #[test]

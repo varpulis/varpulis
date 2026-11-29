@@ -96,6 +96,11 @@ pub fn compile_agg_expr(
             // above; anything else with a first positional argument that is not an
             // identifier gets wrapped in a `ProjectedAggregate`.
             let projection: Option<varpulis_core::ast::Expr> = match args.first() {
+                // `timestamp` is the event's time, which the evaluator reads
+                // (one clock), not a field.
+                Some(Arg::Positional(e @ Expr::Ident(name))) if name == "timestamp" => {
+                    Some(e.clone())
+                }
                 Some(Arg::Positional(Expr::Ident(_))) | None => None,
                 Some(Arg::Positional(e)) => Some(e.clone()),
                 Some(Arg::Named(_, _)) => None,

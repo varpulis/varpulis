@@ -41,6 +41,9 @@ pub(super) fn analyze_downstream_alias_needs(ops: &[RuntimeOp]) -> SequenceMatch
     for op in ops {
         visit_op(op, &mut cfg);
     }
+    cfg.all_timestamps = !ops
+        .iter()
+        .any(|op| matches!(op, RuntimeOp::Emit(_) | RuntimeOp::EmitExpr(_)));
     cfg
 }
 
@@ -212,9 +215,30 @@ fn visit_expr(expr: &Expr, cfg: &mut SequenceMatchConfig) {
             expr: inner,
             member,
         } => {
+            // `alias.timestamp`, `first(alias).timestamp`,
+            // `last(alias).timestamp` and `alias[i].timestamp` read a
+            // captured event's time, which the match event carries only for
+            // the aliases recorded here.
             if member == "timestamp" {
-                if let Expr::Ident(name) = inner.as_ref() {
-                    cfg.timestamp_aliases.insert(name.clone());
+                match inner.as_ref() {
+                    Expr::Ident(name) => {
+                        cfg.timestamp_aliases.insert(name.clone());
+                    }
+                    Expr::Index {
+                        expr: container, ..
+                    } => {
+                        if let Expr::Ident(name) = container.as_ref() {
+                            cfg.timestamp_aliases.insert(name.clone());
+                        }
+                    }
+                    Expr::Call { args, .. } => {
+                        for arg in args {
+                            if let Expr::Ident(name) = arg_expr(arg) {
+                                cfg.timestamp_aliases.insert(name.clone());
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             visit_expr(inner, cfg);
@@ -317,6 +341,23 @@ mod tests {
         assert!(analyze(&member(ident("a"), "k"))
             .timestamp_aliases
             .is_empty());
+        // first(b).timestamp and b[0].timestamp
+        let cfg = analyze(&member(call("first", ident("b")), "timestamp"));
+        assert!(cfg.timestamp_aliases.contains("b"));
+        let cfg = analyze(&member(
+            Expr::Index {
+                expr: Box::new(ident("c")),
+                index: Box::new(Expr::Int(0)),
+            },
+            "timestamp",
+        ));
+        assert!(cfg.timestamp_aliases.contains("c"));
+    }
+
+    #[test]
+    fn a_stream_without_emit_passes_on_every_time() {
+        // Its match events go on as they are: any alias's time may be read.
+        assert!(analyze_downstream_alias_needs(&[]).all_timestamps);
     }
 
     #[test]

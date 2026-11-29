@@ -53,14 +53,43 @@ fn build_events_array(events: &[&Event], cap: usize) -> Vec<Value> {
     events
         .iter()
         .take(cap)
-        .map(|ev| {
-            let mut map = IndexMap::with_hasher(FxBuildHasher);
-            for (k, v) in &ev.data {
-                map.insert(k.clone(), v.clone());
-            }
-            Value::Map(Box::new(map))
-        })
+        .map(|ev| Value::Map(Box::new(event_map(ev, true))))
         .collect()
+}
+
+/// A captured event's fields as a map, for `first(alias)`, `last(alias)` and
+/// `alias[i]`; with `time`, its `timestamp` is the event's time (one clock),
+/// whatever field of that name it carries.
+fn event_map(ev: &Event, time: bool) -> IndexMap<Arc<str>, Value, FxBuildHasher> {
+    let mut map = IndexMap::with_capacity_and_hasher(ev.data.len() + 1, FxBuildHasher);
+    for (k, v) in &ev.data {
+        map.insert(k.clone(), v.clone());
+    }
+    if time {
+        map.insert(
+            "timestamp".into(),
+            Value::Int(ev.timestamp.timestamp_millis()),
+        );
+    }
+    map
+}
+
+/// `sum`, `avg`, `min` and `max` of a field over the events an alias took,
+/// as the match event carries them for `sum(alias.field)` and the others.
+fn insert_number_aggregates(seq_event: &mut Event, alias: &str, field: &str, vals: &[f64]) {
+    if vals.is_empty() {
+        return;
+    }
+    let sum: f64 = vals.iter().sum();
+    let avg = sum / vals.len() as f64;
+    let min = vals.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    for (name, value) in [("sum", sum), ("avg", avg), ("min", min), ("max", max)] {
+        seq_event.data.insert(
+            format!("_agg_{name}_{alias}_{field}").into(),
+            Value::Float(value),
+        );
+    }
 }
 
 /// Flags indicating which operation types to skip during pipeline execution.
@@ -592,6 +621,8 @@ pub(super) fn sequence_match_event(
     // For each alias group, inject first/last maps and aggregates
     for (alias, events) in &alias_events {
         let count = events.len();
+        // `alias.timestamp` and its kin read the event's time (one clock).
+        let wants_time = seq_cfg.all_timestamps || seq_cfg.timestamp_aliases.contains(*alias);
         seq_event
             .data
             .insert(format!("_count_{alias}").into(), Value::Int(count as i64));
@@ -628,19 +659,13 @@ pub(super) fn sequence_match_event(
         // first(alias) and last(alias) as Value::Map (cheap:
         // one map each) — always built.
         if let Some(first_ev) = events.first() {
-            let mut map = IndexMap::with_hasher(FxBuildHasher);
-            for (k, v) in &first_ev.data {
-                map.insert(k.clone(), v.clone());
-            }
+            let map = event_map(first_ev, wants_time);
             seq_event
                 .data
                 .insert(format!("_first_{alias}").into(), Value::Map(Box::new(map)));
         }
         if let Some(last_ev) = events.last() {
-            let mut map = IndexMap::with_hasher(FxBuildHasher);
-            for (k, v) in &last_ev.data {
-                map.insert(k.clone(), v.clone());
-            }
+            let map = event_map(last_ev, wants_time);
             seq_event
                 .data
                 .insert(format!("_last_{alias}").into(), Value::Map(Box::new(map)));
@@ -664,8 +689,12 @@ pub(super) fn sequence_match_event(
                 }
             }
 
-            // Pre-compute aggregates for each field
+            // Pre-compute aggregates for each field. `timestamp` is the
+            // event's time (one clock), computed below.
             for field in &all_fields {
+                if &**field == "timestamp" {
+                    continue;
+                }
                 // Numeric aggregates (sum, avg, min, max)
                 let numeric_vals: Vec<f64> = events
                     .iter()
@@ -677,32 +706,7 @@ pub(super) fn sequence_match_event(
                     })
                     .collect();
 
-                if !numeric_vals.is_empty() {
-                    let sum: f64 = numeric_vals.iter().sum();
-                    let avg = sum / numeric_vals.len() as f64;
-                    let min = numeric_vals.iter().copied().fold(f64::INFINITY, f64::min);
-                    let max = numeric_vals
-                        .iter()
-                        .copied()
-                        .fold(f64::NEG_INFINITY, f64::max);
-
-                    seq_event.data.insert(
-                        format!("_agg_sum_{alias}_{field}").into(),
-                        Value::Float(sum),
-                    );
-                    seq_event.data.insert(
-                        format!("_agg_avg_{alias}_{field}").into(),
-                        Value::Float(avg),
-                    );
-                    seq_event.data.insert(
-                        format!("_agg_min_{alias}_{field}").into(),
-                        Value::Float(min),
-                    );
-                    seq_event.data.insert(
-                        format!("_agg_max_{alias}_{field}").into(),
-                        Value::Float(max),
-                    );
-                }
+                insert_number_aggregates(&mut seq_event, alias, field, &numeric_vals);
 
                 // Distinct count (works for all value types).
                 // `Value` implements a consistent `Hash + Eq`
@@ -722,6 +726,19 @@ pub(super) fn sequence_match_event(
                     Value::Int(distinct.len() as i64),
                 );
             }
+            if wants_time {
+                let times: Vec<i64> = events
+                    .iter()
+                    .map(|ev| ev.timestamp.timestamp_millis())
+                    .collect();
+                let as_floats: Vec<f64> = times.iter().map(|t| *t as f64).collect();
+                insert_number_aggregates(&mut seq_event, alias, "timestamp", &as_floats);
+                let distinct: rustc_hash::FxHashSet<i64> = times.into_iter().collect();
+                seq_event.data.insert(
+                    format!("_agg_distinct_{alias}_timestamp").into(),
+                    Value::Int(distinct.len() as i64),
+                );
+            }
         }
     }
 
@@ -732,13 +749,11 @@ pub(super) fn sequence_match_event(
                 .data
                 .insert(format!("{alias}_{k}").into(), v.clone());
         }
-        // `alias.timestamp` reads the event's time when it has no field of
-        // that name, as `timestamp` does on the event itself. Built only for
-        // the aliases the stream reads that way: a string key per alias per
-        // match is not free.
-        if seq_cfg.timestamp_aliases.contains(alias.as_str())
-            && !captured.data.contains_key("timestamp")
-        {
+        // `alias.timestamp` is the event's time (one clock), whatever field
+        // of that name the event carries. Built for the aliases the stream
+        // reads that way, and for every alias when the match event goes on
+        // as it is: a string key per alias per match is not free.
+        if seq_cfg.all_timestamps || seq_cfg.timestamp_aliases.contains(alias.as_str()) {
             seq_event.data.insert(
                 format!("{alias}_timestamp").into(),
                 Value::Int(captured.timestamp.timestamp_millis()),
@@ -1042,10 +1057,10 @@ fn execute_op_common(
                         // This now matches `EmitExpr`, which already skipped
                         // fields it could not evaluate.
                         crate::engine::types::EmitSource::Field(name) => {
-                            if let Some(value) = event.get(name) {
-                                new_event.data.insert(Arc::clone(out_name), value.clone());
-                            } else if let Some(value) = evaluator::event_time_field(event, name) {
+                            if let Some(value) = evaluator::event_time_field(event, name) {
                                 new_event.data.insert(Arc::clone(out_name), value);
+                            } else if let Some(value) = event.get(name) {
+                                new_event.data.insert(Arc::clone(out_name), value.clone());
                             }
                         }
                     }
@@ -1079,12 +1094,10 @@ fn execute_op_common(
                     );
                     for (out_name, expr) in &config.fields {
                         if let varpulis_core::ast::Expr::Ident(field_name) = expr {
-                            if let Some(value) = event.get(field_name) {
-                                new_event.data.insert(Arc::clone(out_name), value.clone());
-                            } else if let Some(value) =
-                                evaluator::event_time_field(event, field_name)
-                            {
+                            if let Some(value) = evaluator::event_time_field(event, field_name) {
                                 new_event.data.insert(Arc::clone(out_name), value);
+                            } else if let Some(value) = event.get(field_name) {
+                                new_event.data.insert(Arc::clone(out_name), value.clone());
                             }
                         }
                     }

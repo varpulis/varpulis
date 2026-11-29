@@ -632,11 +632,12 @@ mod pattern_expr_tests {
                 assert_eq!(eval_p(&expr, &vars), None, "{func}({list:?})");
             }
         }
-        // The sum of nothing is 0; the least of nothing is no number.
+        // The sum of nothing is 0, not -0; the least of nothing is no number.
         let vars = vars_with_arr(vec![]);
-        assert_eq!(
-            eval_p(&call_fn("sum", make_array_expr("arr")), &vars),
-            Some(Value::Float(0.0))
+        let sum = eval_p(&call_fn("sum", make_array_expr("arr")), &vars);
+        assert!(
+            matches!(sum, Some(Value::Float(f)) if f == 0.0 && f.is_sign_positive()),
+            "{sum:?}"
         );
         // An infinity is a number.
         let vars = vars_with_arr(vec![Value::Float(f64::INFINITY), Value::Int(1)]);
@@ -644,6 +645,41 @@ mod pattern_expr_tests {
             eval_p(&call_fn("max", make_array_expr("arr")), &vars),
             Some(Value::Float(f64::INFINITY))
         );
+    }
+
+    #[test]
+    fn sort_orders_numbers_by_value_and_has_no_order_for_mixed_kinds() {
+        let sort = |list: Vec<Value>| {
+            eval_p(
+                &call_fn("sort", make_array_expr("arr")),
+                &vars_with_arr(list),
+            )
+        };
+        assert_eq!(
+            sort(vec![Value::Int(3), Value::Float(1.5), Value::Int(2)]),
+            Some(Value::array(vec![
+                Value::Float(1.5),
+                Value::Int(2),
+                Value::Int(3)
+            ]))
+        );
+        assert_eq!(
+            sort(vec![Value::Int(3), Value::Int(-1)]),
+            Some(Value::array(vec![Value::Int(-1), Value::Int(3)]))
+        );
+        assert_eq!(
+            sort(vec![Value::str("b"), Value::str("a")]),
+            Some(Value::array(vec![Value::str("a"), Value::str("b")]))
+        );
+        assert_eq!(sort(vec![]), Some(Value::array(vec![])));
+        for list in [
+            vec![Value::Int(3), Value::str("a"), Value::Int(2)],
+            vec![Value::Float(1.0), Value::Float(f64::NAN)],
+            vec![Value::Bool(true), Value::Bool(false)],
+            vec![Value::Int(1), Value::Null],
+        ] {
+            assert_eq!(sort(list.clone()), None, "sort({list:?})");
+        }
     }
 
     // ---- Method calls on arrays ----
