@@ -4,6 +4,17 @@
 	root * /usr/share/caddy
 	encode gzip
 	try_files {path} {path}.html {path}/index.html
+	# The playground (site/playground/DEPLOY.md): static page, engine in WebAssembly.
+	@playground path /playground /playground/*
+	redir /playground /playground/ 308
+	header @playground {
+		Cache-Control "no-cache"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+	}
+	@wasm path *.wasm
+	header @wasm Content-Type application/wasm
 	file_server
 	handle_errors {
 		@notfound expression {err.status_code} == 404

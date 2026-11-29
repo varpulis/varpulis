@@ -45,10 +45,12 @@ reverse_proxy @landing varpulis-site:80
 reverse_proxy @docs varpulis-site:80
 @seo path /sitemap.xml /robots.txt
 reverse_proxy @seo varpulis-site:80
+@playground path /playground /playground/*
+reverse_proxy @playground varpulis-site:80
 
 @pricing path /pricing /pricing/*
 redir @pricing "/#pricing" 302
-@retired path /landing /playground /playground/* /signup /signup/* /login /verify-email /billing /usage /dashboard /dashboard/* /editor /editor/* /pipelines /pipelines/* /cluster /connectors /metrics /models /monitoring /admin /admin/* /settings /settings/* /changelog /scenarios /scenarios/*
+@retired path /landing /signup /signup/* /login /verify-email /billing /usage /dashboard /dashboard/* /editor /editor/* /pipelines /pipelines/* /cluster /connectors /metrics /models /monitoring /admin /admin/* /settings /settings/* /changelog /scenarios /scenarios/*
 redir @retired / 302
 
 # and the sign-up subdomain
