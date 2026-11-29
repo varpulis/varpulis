@@ -45,25 +45,69 @@ fn prev_event_has_referenced_fields(
     }
 }
 
-/// A closure's condition on its first event when the alias it reads has
-/// nothing to compare with: a conjunct that reads the closure's alias
-/// holds, and every other conjunct is judged. In `v > x.v * 1.1 and ok == 1`
-/// after a step without `v`, `ok == 1` still decides whether the event is
-/// taken.
-fn holds_on_first_entry(
+/// A closure's condition on its first event, when the alias it reads has
+/// nothing to compare with: a read of the alias is unknown, `and`, `or` and
+/// `not` combine in three-valued logic, and the event is taken unless the
+/// condition is false whatever the alias would hold. In
+/// `(v > x.v * 1.1 and ok == 1) or flag == 2`, an event with `ok == 0` and
+/// `flag == 1` is not taken.
+pub(crate) fn holds_on_first_entry(
     pred: &Predicate,
     event: &varpulis_core::Event,
     captured: &rustc_hash::FxHashMap<String, SharedEvent>,
     alias: &str,
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> bool {
+    first_entry_truth(pred, event, captured, alias, evaluator) != Some(false)
+}
+
+/// [`holds_on_first_entry`]'s three-valued judgment: `None` is unknown.
+fn first_entry_truth(
+    pred: &Predicate,
+    event: &varpulis_core::Event,
+    captured: &rustc_hash::FxHashMap<String, SharedEvent>,
+    alias: &str,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> Option<bool> {
+    use varpulis_core::ast::{BinOp, Expr, UnaryOp};
+    if pred.as_inherited().is_some() || !predicate_references_alias(pred, alias) {
+        return Some(eval_predicate(pred, event, captured, evaluator));
+    }
+    let and = |l: Option<bool>, r: Option<bool>| match (l, r) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    };
+    let or = |l: Option<bool>, r: Option<bool>| match (l, r) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    };
+    let part = |p: &Predicate| first_entry_truth(p, event, captured, alias, evaluator);
+    let sub = |e: &Expr| part(&Predicate::Expr(Box::new(e.clone())));
     match pred {
-        Predicate::And(left, right) if pred.as_inherited().is_none() => {
-            holds_on_first_entry(left, event, captured, alias, evaluator)
-                && holds_on_first_entry(right, event, captured, alias, evaluator)
-        }
-        _ if predicate_references_alias(pred, alias) => true,
-        _ => eval_predicate(pred, event, captured, evaluator),
+        Predicate::And(l, r) => and(part(l), part(r)),
+        Predicate::Or(l, r) => or(part(l), part(r)),
+        Predicate::Not(inner) => part(inner).map(|b| !b),
+        Predicate::Expr(expr) => match expr.as_ref() {
+            Expr::Binary {
+                op: BinOp::And,
+                left,
+                right,
+            } => and(sub(left), sub(right)),
+            Expr::Binary {
+                op: BinOp::Or,
+                left,
+                right,
+            } => or(sub(left), sub(right)),
+            Expr::Unary {
+                op: UnaryOp::Not,
+                expr: inner,
+            } => sub(inner).map(|b| !b),
+            _ => None,
+        },
+        // A comparison that reads the alias.
+        _ => None,
     }
 }
 use super::run::{OrFamily, Run};

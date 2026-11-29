@@ -2064,7 +2064,7 @@ pub fn pattern_events(events: &[SharedEvent]) -> Value {
             .iter()
             .map(|e| {
                 let mut map: IndexMap<std::sync::Arc<str>, Value, FxBuildHasher> =
-                    IndexMap::with_capacity_and_hasher(e.data.len() + 1, FxBuildHasher);
+                    IndexMap::with_capacity_and_hasher(e.data.len() + 2, FxBuildHasher);
                 map.insert(
                     "event_type".into(),
                     Value::Str(e.event_type.to_string().into()),
@@ -2072,6 +2072,12 @@ pub fn pattern_events(events: &[SharedEvent]) -> Value {
                 for (k, v) in &e.data {
                     map.insert(k.clone(), v.clone());
                 }
+                // The event's time (one clock), whatever field of that name
+                // it carries.
+                map.insert(
+                    "timestamp".into(),
+                    Value::Int(e.timestamp.timestamp_millis()),
+                );
                 Value::map(map)
             })
             .collect(),

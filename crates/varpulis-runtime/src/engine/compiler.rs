@@ -75,6 +75,17 @@ pub fn compile_agg_expr(
                                 Arg::Positional(Expr::Ident(s)) => Some(s.clone()),
                                 _ => None,
                             });
+                            // `timestamp` is the event's time (one clock),
+                            // which the evaluator reads, not a field.
+                            if field.as_deref() == Some("timestamp") {
+                                return Some((
+                                    Box::new(crate::aggregation::ProjectedAggregate::new(
+                                        Box::new(CountDistinct),
+                                        Expr::Ident("timestamp".to_string()),
+                                    )),
+                                    None,
+                                ));
+                            }
                             return Some((Box::new(CountDistinct), field));
                         }
                     }
@@ -400,15 +411,32 @@ pub fn compile_to_sase_pattern_with_resolver(
                 .as_deref()
                 .unwrap_or(&resolved_event_type)
                 .to_string();
-            let (field, op) = match mono {
-                varpulis_core::ast::MonotonicOp::Increasing(f) => (f.clone(), CompareOp::Gt),
-                varpulis_core::ast::MonotonicOp::Decreasing(f) => (f.clone(), CompareOp::Lt),
+            let (field, op, bin_op) = match mono {
+                varpulis_core::ast::MonotonicOp::Increasing(f) => {
+                    (f.clone(), CompareOp::Gt, varpulis_core::ast::BinOp::Gt)
+                }
+                varpulis_core::ast::MonotonicOp::Decreasing(f) => {
+                    (f.clone(), CompareOp::Lt, varpulis_core::ast::BinOp::Lt)
+                }
             };
-            let mono_pred = Predicate::CompareRef {
-                field: field.clone(),
-                op,
-                ref_alias: alias,
-                ref_field: field,
+            let mono_pred = if field == "timestamp" {
+                // The event's time (one clock), which the evaluator reads.
+                use varpulis_core::ast::Expr;
+                Predicate::Expr(Box::new(Expr::Binary {
+                    op: bin_op,
+                    left: Box::new(Expr::Ident(field)),
+                    right: Box::new(Expr::Member {
+                        expr: Box::new(Expr::Ident(alias)),
+                        member: "timestamp".to_string(),
+                    }),
+                }))
+            } else {
+                Predicate::CompareRef {
+                    field: field.clone(),
+                    op,
+                    ref_alias: alias,
+                    ref_field: field,
+                }
             };
             predicate = Some(match predicate {
                 Some(existing) => Predicate::And(Box::new(existing), Box::new(mono_pred)),

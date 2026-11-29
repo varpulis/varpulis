@@ -513,6 +513,98 @@ stream Out = P
     }
 }
 
+/// A closure that starts the pattern, and conditions with `or` and `not`
+/// around a read of the alias: on the first event that read is unknown,
+/// and the event is taken unless the condition is false whatever it holds.
+#[test]
+fn a_closures_first_event_is_judged_in_three_valued_logic() {
+    let vpl = |head: &str, cond: &str| {
+        format!(
+            "
+event Start:
+    k: int
+
+event V:
+    v: float
+    ok: int
+    flag: int
+
+event Stop:
+    k: int
+
+pattern P = {head}all V where {cond} as x -> Stop as s within 1m
+
+stream Out = P
+    .emit(n: count(x), firstok: first(x).ok, firstflag: first(x).flag)
+"
+        )
+    };
+    let events = |with_start: bool| {
+        let mut events = Vec::new();
+        if with_start {
+            events.push(("Start", at(0, r#""k": 1"#)));
+        }
+        events.push(("V", at(1, r#""v": 5.0, "ok": 0, "flag": 1"#)));
+        events.push(("V", at(2, r#""v": 6.0, "ok": 1, "flag": 1"#)));
+        events.push(("V", at(3, r#""v": 7.0, "ok": 1, "flag": 1"#)));
+        events.push(("Stop", at(4, r#""k": 1"#)));
+        events
+    };
+    for (head, cond) in [
+        ("", "v > x.v and ok == 1"),
+        ("", "v > x.v * 1.0 and ok == 1"),
+        (
+            "Start as base -> ",
+            "(v > x.v * 1.0 and ok == 1) or flag == 2",
+        ),
+        ("Start as base -> ", "not (v <= x.v * 1.0 or ok == 0)"),
+        ("Start as base -> ", "v > x.v * 1.0 and ok != 0"),
+    ] {
+        let mut program = compile(&vpl(head, cond));
+        let out = run(&mut program, "Out", &events(!head.is_empty()));
+        assert!(!out.is_empty(), "`{cond}`");
+        assert!(out.iter().all(|o| o["firstok"] == 1), "`{cond}`: {out:?}");
+        assert_eq!(
+            out.iter().filter_map(|o| o["n"].as_i64()).max(),
+            Some(2),
+            "`{cond}`: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn a_pattern_matcher_and_a_distinct_count_read_the_events_time() {
+    let vpl = "
+event A:
+    k: str
+
+stream S = A
+    .pattern(p: events => first(events).timestamp > 0)
+    .emit(k: k)
+
+stream W = A
+    .window(1m)
+    .aggregate(n: count(distinct(timestamp)))
+    .emit(n: n)
+";
+    let mut program = compile(vpl);
+    let mut s = 0;
+    let mut w = Vec::new();
+    for (second, k) in [(1, "x"), (2, "y"), (70, "z")] {
+        let json = at(second, &format!(r#""k": "{k}", "timestamp": 5"#));
+        for emit in program.feed_json("A", json.as_bytes()).unwrap() {
+            match emit.stream.as_str() {
+                "S" => s += 1,
+                "W" => w.push(emit.to_json()),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(s, 3);
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert_eq!(w[0]["n"], 2, "{w:?}");
+}
+
 // ---------------------------------------------------------------------------
 // List built-ins
 // ---------------------------------------------------------------------------
