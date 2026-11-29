@@ -25,6 +25,44 @@
 
 use serde::Serialize;
 use varpulis_runtime::engine::graph::program_to_graph;
+
+pub mod simulate;
+
+/// Run a VPL program over a `.evt` text the way `varpulis simulate` does:
+/// timers on event time, every event fed in order, then the end of input.
+///
+/// Returns JSON: `{ ok, notes, events_in, emits, losses }`. `notes` are the
+/// errors and warnings, each with its `file` (`"program"` or `"events"`) and,
+/// when it has one, its 1-based `line` and `column`; `losses` always carries
+/// its four counters. See [`simulate::run`].
+#[wasm_bindgen]
+pub fn simulate(vpl: &str, events: &str) -> String {
+    capture_panics();
+    json(&simulate::run(vpl, events))
+}
+
+/// The last panic's message, kept by [`simulate`]'s panic hook: in
+/// WebAssembly a panic aborts as a bare `unreachable` trap, and this is what
+/// the page can say about it instead.
+static LAST_PANIC: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn capture_panics() {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            if let Ok(mut last) = LAST_PANIC.lock() {
+                *last = info.to_string();
+            }
+        }));
+    });
+}
+
+/// The message of the last panic in this instance, empty if none. After a
+/// panic the instance is not to be used again: the page reloads it.
+#[wasm_bindgen(js_name = "lastPanic")]
+pub fn last_panic() -> String {
+    LAST_PANIC.lock().map(|s| s.clone()).unwrap_or_default()
+}
 use varpulis_runtime::Engine;
 use wasm_bindgen::prelude::*;
 

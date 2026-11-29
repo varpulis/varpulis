@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — the playground runs in the browser
+
+- `site/playground/` is a static page that runs the engine compiled to
+  WebAssembly: pick one of the `examples/playground` examples, edit its
+  program or its events, press Run. Nothing is sent to a server; the old
+  playground's API went with the platform (ADR-008). The results table
+  shows every emit, the four loss counters are shown on every run (zeros
+  included, non-zero highlighted), errors point at their line and column,
+  and a share link carries the program and events in the URL fragment.
+  `make playground` builds it, `make playground-test` runs every example,
+  its controls and its share link in a headless Chromium, and the
+  `Playground` workflow does the same on pull requests.
+- `varpulis-engine-wasm` exports `simulate(vpl, events)`: the run
+  `varpulis simulate` makes (check, compile on event time, feed the `.evt`
+  text, end of input), returning the emits, the losses and positioned
+  diagnostics as JSON.
+
+### Fixed — `.watermark()` in WebAssembly
+
+- A stream with `.watermark()` trapped in a WebAssembly build: the
+  per-source watermark tracker stamped each event with the wall clock
+  (`Instant::now()`, which `wasm32-unknown-unknown` does not have) into a
+  field nothing read. The field is gone.
+- A `.evt` line whose `@` time does not parse is reported with its line
+  number, like every other error in the file.
+
 ### Fixed — a `NOT` in the middle of a pattern matches
 
 - `A -> NOT B -> C` compiled, loaded, and never matched. Every negated step

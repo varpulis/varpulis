@@ -1,0 +1,58 @@
+//! The browser playground runs `simulate`; this pins it to the examples'
+//! golden detections and controls, the same ones
+//! `crates/varpulis-engine/tests/playground_examples.rs` pins on the CLI's
+//! run. So the page cannot show something the engine's own test does not.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+use varpulis_engine_wasm::simulate::{run, Losses};
+
+fn dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/playground")
+}
+
+fn read(name: &str) -> String {
+    std::fs::read_to_string(dir().join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+fn check(id: &str, what: &str, vpl: &str, evt: &str, want: &Value) {
+    let out = run(vpl, evt);
+    assert!(out.ok, "{id} ({what}): {:?}", out.notes);
+    assert!(
+        out.notes.iter().all(|n| n.severity != "error"),
+        "{id} ({what}): {:?}",
+        out.notes
+    );
+    assert_eq!(out.losses, Losses::default(), "{id} ({what})");
+    assert_eq!(&Value::Array(out.emits), want, "{id} ({what})");
+}
+
+fn edit(text: &str, edits: &[Value]) -> String {
+    let mut out = text.to_string();
+    for e in edits {
+        let find = e["find"].as_str().unwrap();
+        assert_eq!(out.matches(find).count(), 1, "{find:?}");
+        out = out.replacen(find, e["replace"].as_str().unwrap(), 1);
+    }
+    out
+}
+
+#[test]
+fn simulate_gives_every_example_and_control_its_detections() {
+    let manifest: Vec<Value> = serde_json::from_str(&read("examples.json")).unwrap();
+    for entry in &manifest {
+        let id = entry["id"].as_str().unwrap();
+        let vpl = read(entry["vpl"].as_str().unwrap());
+        let evt = read(entry["events"].as_str().unwrap());
+        check(id, "as shipped", &vpl, &evt, &entry["expect"]);
+        for c in entry["controls"].as_array().unwrap() {
+            let edits = c["edits"].as_array().unwrap();
+            let (v, e) = match c["file"].as_str().unwrap() {
+                "vpl" => (edit(&vpl, edits), evt.clone()),
+                _ => (vpl.clone(), edit(&evt, edits)),
+            };
+            check(id, c["what"].as_str().unwrap(), &v, &e, &c["expect"]);
+        }
+    }
+}

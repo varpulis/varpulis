@@ -4,8 +4,6 @@
 //! watermark as the minimum across all sources. This ensures correct event-time
 //! processing when events arrive from multiple sources with different latencies.
 
-use std::time::Instant;
-
 use chrono::{DateTime, Duration, Utc};
 use rustc_hash::FxHashMap;
 
@@ -26,7 +24,6 @@ struct SourceWatermark {
     watermark: Option<DateTime<Utc>>,
     max_timestamp: Option<DateTime<Utc>>,
     max_out_of_orderness: Duration,
-    last_event_time: Option<Instant>,
 }
 
 impl PerSourceWatermarkTracker {
@@ -46,7 +43,6 @@ impl PerSourceWatermarkTracker {
                 watermark: None,
                 max_timestamp: None,
                 max_out_of_orderness: max_ooo,
-                last_event_time: None,
             },
         );
     }
@@ -54,8 +50,6 @@ impl PerSourceWatermarkTracker {
     /// Observe an event from a source, updating its watermark.
     pub fn observe_event(&mut self, source: &str, event_ts: DateTime<Utc>) {
         if let Some(sw) = self.sources.get_mut(source) {
-            sw.last_event_time = Some(Instant::now());
-
             // Update max timestamp
             let updated = match sw.max_timestamp {
                 Some(max_ts) if event_ts > max_ts => {
@@ -172,7 +166,6 @@ impl PerSourceWatermarkTracker {
                     watermark: None,
                     max_timestamp: None,
                     max_out_of_orderness: Duration::milliseconds(scp.max_out_of_orderness_ms),
-                    last_event_time: None,
                 });
             sw.watermark = scp.watermark_ms.and_then(DateTime::from_timestamp_millis);
             sw.max_timestamp = scp

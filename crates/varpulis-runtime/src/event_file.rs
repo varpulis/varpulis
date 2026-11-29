@@ -122,7 +122,8 @@ impl EventFileParser {
 
             // Check for @Ns timing prefix: @0s EventType { ... }
             let (time_offset, event_line, has_explicit_timing) = if line.starts_with('@') {
-                let (t, e) = Self::parse_timing_prefix(line)?;
+                let (t, e) = Self::parse_timing_prefix(line)
+                    .map_err(|e| format!("Error at line {}: {}", line_num + 1, e))?;
                 (t, e, true)
             } else {
                 (current_batch_time, line, batch_seen)

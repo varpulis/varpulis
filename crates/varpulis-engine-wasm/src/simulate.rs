@@ -1,0 +1,271 @@
+//! `simulate`: one run of a program over a `.evt` text, as `varpulis
+//! simulate` runs it.
+//!
+//! The program is checked as `varpulis check` checks it (parse, semantic
+//! validator, what this engine runs), compiled with timers on event time,
+//! fed every event of the file in order, then closed with `end_of_input`.
+//! Every emit of every stream is returned, in the sink's own JSON encoding,
+//! with the engine's loss counters. This is the run the playground examples'
+//! golden test (`crates/varpulis-engine/tests/playground_examples.rs`) pins,
+//! so the page shows what that test asserts.
+
+use serde::Serialize;
+use varpulis_core::validate::support::{check_engine_support, EngineSupport};
+use varpulis_core::validate::{diagnostic_position, Diagnostic, Severity};
+use varpulis_engine::{CompileOptions, Program, TimerClock};
+use varpulis_runtime::event_file::EventFileParser;
+
+/// One message about the program or the events, with where it points.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct Note {
+    /// `"error"` or `"warning"`.
+    pub severity: &'static str,
+    /// `"program"` or `"events"`: the text the position is in.
+    pub file: &'static str,
+    /// 1-based line, when the message has a position.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    /// 1-based column, when the message has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<usize>,
+    /// The validator's code (`E100`, ...), when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
+    /// What is wrong.
+    pub message: String,
+    /// How to fix it, when the parser or validator says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// What the engine let go of without an error. Always all four, zeros
+/// included, so that nothing is lost in silence.
+#[derive(Debug, Default, Serialize, PartialEq, Eq)]
+pub struct Losses {
+    /// Pattern runs not opened because the pattern held its maximum.
+    pub runs_dropped: u64,
+    /// Open runs closed early to make room for a new one.
+    pub runs_evicted: u64,
+    /// Events a `.where()` discarded because its predicate had no value.
+    pub filters_without_value: u64,
+    /// Timer periods passed without firing because the clock jumped.
+    pub timer_periods_skipped: u64,
+}
+
+/// The result of one run.
+#[derive(Debug, Serialize)]
+pub struct Outcome {
+    /// The run went to the end of the input.
+    pub ok: bool,
+    /// Errors stop the run; warnings do not.
+    pub notes: Vec<Note>,
+    /// Events read from the `.evt` text and fed.
+    pub events_in: usize,
+    /// Every emit, `{"event_type", "timestamp", fields...}`.
+    pub emits: Vec<serde_json::Value>,
+    /// What the engine let go of, zeros included.
+    pub losses: Losses,
+}
+
+impl Outcome {
+    fn stopped(notes: Vec<Note>) -> Self {
+        Self {
+            ok: false,
+            notes,
+            events_in: 0,
+            emits: Vec::new(),
+            losses: Losses::default(),
+        }
+    }
+}
+
+fn error(file: &'static str, message: String) -> Note {
+    Note {
+        severity: "error",
+        file,
+        line: None,
+        column: None,
+        code: None,
+        message,
+        hint: None,
+    }
+}
+
+fn from_diagnostic(vpl: &str, d: &Diagnostic) -> Note {
+    let (line, column) = diagnostic_position(vpl, d.span.start);
+    let mut hint = d.hint.clone();
+    for rel in &d.related {
+        let (rl, rc) = diagnostic_position(vpl, rel.span.start);
+        let extra = format!("{rl}:{rc}: {}", rel.message);
+        hint = Some(match hint {
+            Some(h) => format!("{h}\n{extra}"),
+            None => extra,
+        });
+    }
+    Note {
+        severity: match d.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        },
+        file: "program",
+        line: Some(line),
+        column: Some(column),
+        code: d.code,
+        message: d.message.clone(),
+        hint,
+    }
+}
+
+fn from_parse_error(vpl: &str, e: &varpulis_parser::ParseError) -> Note {
+    let (offset, _) = e.source_span(vpl);
+    let (line, column) = diagnostic_position(vpl, offset);
+    let message = match e {
+        varpulis_parser::ParseError::Located { message, .. } => message.clone(),
+        other => other.to_string(),
+    };
+    Note {
+        severity: "error",
+        file: "program",
+        line: Some(line),
+        column: Some(column),
+        code: None,
+        message,
+        hint: e.hint().map(str::to_string),
+    }
+}
+
+/// `EventFileParser` reports `... line N: ...`; the number is lifted out so
+/// the page can point at the line.
+fn from_events_error(message: String) -> Note {
+    let line = message
+        .find("line ")
+        .map(|i| &message[i + 5..])
+        .and_then(|rest| {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<usize>().ok()
+        });
+    Note {
+        line,
+        ..error("events", message)
+    }
+}
+
+/// Run `vpl` over the `.evt` text `events`. See the module documentation.
+pub fn run(vpl: &str, events: &str) -> Outcome {
+    // The check `varpulis check` makes: parse, validator, engine support.
+    let ast = match varpulis_parser::parse(vpl) {
+        Ok(ast) => ast,
+        Err(e) => return Outcome::stopped(vec![from_parse_error(vpl, &e)]),
+    };
+    let mut notes: Vec<Note> = varpulis_core::validate::validate(vpl, &ast)
+        .diagnostics
+        .iter()
+        .chain(
+            check_engine_support(&ast, EngineSupport::WITH_TIMERS)
+                .diagnostics
+                .iter(),
+        )
+        .map(|d| from_diagnostic(vpl, d))
+        .collect();
+    if notes.iter().any(|n| n.severity == "error") {
+        return Outcome::stopped(notes);
+    }
+
+    // The run `varpulis simulate` makes.
+    let options = CompileOptions::new().timer_clock(TimerClock::EventTime);
+    let mut program = match Program::compile_with(vpl, &options) {
+        Ok(p) => p,
+        Err(e) => {
+            notes.push(error("program", e.to_string()));
+            return Outcome::stopped(notes);
+        }
+    };
+    let timed = match EventFileParser::parse(events) {
+        Ok(t) => t,
+        Err(e) => {
+            notes.push(from_events_error(e));
+            return Outcome::stopped(notes);
+        }
+    };
+    let events_in = timed.len();
+    let mut emits = Vec::new();
+    let mut failed = None;
+    for t in timed {
+        match program.feed(t.event) {
+            Ok(out) => emits.extend(out.iter().map(|e| e.to_json())),
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        }
+    }
+    if failed.is_none() {
+        match program.end_of_input() {
+            Ok(out) => emits.extend(out.iter().map(|e| e.to_json())),
+            Err(e) => failed = Some(e),
+        }
+    }
+    let l = program.losses();
+    let losses = Losses {
+        runs_dropped: l.runs_dropped,
+        runs_evicted: l.runs_evicted,
+        filters_without_value: l.filters_without_value,
+        timer_periods_skipped: l.timer_periods_skipped,
+    };
+    let ok = failed.is_none();
+    if let Some(e) = failed {
+        notes.push(error("events", e.to_string()));
+    }
+    Outcome {
+        ok,
+        notes,
+        events_in,
+        emits,
+        losses,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VPL: &str = "event T:\n    x: int\n\nstream S = T .where(x > 10) .emit(v: x)\n";
+
+    #[test]
+    fn runs_on_event_time() {
+        let out = run(VPL, "@0s T { x: 5 }\n@2s T { x: 42 }\n");
+        assert!(out.ok, "{:?}", out.notes);
+        assert_eq!(out.events_in, 2);
+        assert_eq!(out.emits.len(), 1);
+        assert_eq!(out.emits[0]["v"], 42);
+        assert_eq!(out.emits[0]["timestamp"], "1970-01-01T00:00:02Z");
+        assert_eq!(out.losses, Losses::default());
+    }
+
+    #[test]
+    fn a_parse_error_points_at_its_line() {
+        let out = run("event T:\n    x: int\n\nstream S = T .where(x > \n", "");
+        assert!(!out.ok);
+        let n = &out.notes[0];
+        assert_eq!((n.severity, n.file), ("error", "program"));
+        assert!(n.line.is_some_and(|l| l >= 4), "{n:?}");
+        assert!(n.column.is_some());
+    }
+
+    #[test]
+    fn an_events_error_points_at_its_line() {
+        let out = run(VPL, "@0s T { x: 5 }\n@soon T { x: 1 }\n");
+        assert!(!out.ok);
+        let n = out.notes.last().unwrap();
+        assert_eq!(n.file, "events");
+        assert_eq!(n.line, Some(2), "{n:?}");
+    }
+
+    #[test]
+    fn losses_are_counted() {
+        // A field the event does not carry: the filter has no value.
+        let out = run(VPL, "@0s T { y: 5 }\n");
+        assert!(out.ok, "{:?}", out.notes);
+        assert_eq!(out.losses.filters_without_value, 1);
+    }
+}

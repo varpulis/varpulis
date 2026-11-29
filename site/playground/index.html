@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<title>Varpulis Playground</title>
+<meta name="description" content="Write a VPL program, feed it events, see what it detects. The Varpulis engine runs in your browser; nothing is sent anywhere.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="playground.css?v=@VERSION@">
+<link rel="modulepreload" href="pkg/varpulis_engine_wasm.js?v=@VERSION@">
+</head>
+<body>
+<header class="frame bar">
+  <a class="mark" href="/" aria-label="Varpulis home">
+    <svg width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="6" fill="currentColor"/><path d="M9 8v16M9 12h9M9 20h14" stroke="#C8321E" stroke-width="3" stroke-linecap="round"/></svg>
+    Varpulis
+  </a>
+  <span class="where">Playground</span>
+  <nav aria-label="Main">
+    <a href="/docs/">Docs</a>
+    <a href="https://github.com/varpulis/varpulis">GitHub</a>
+  </nav>
+</header>
+
+<main class="frame">
+  <section class="pick" aria-labelledby="pick-h">
+    <h1 id="pick-h">Try a detection</h1>
+    <p class="lead">Pick an example, change the program or its events, and press Run. The engine runs in this page: nothing you type leaves your browser.</p>
+    <div class="pick-row">
+      <label for="example">Example</label>
+      <select id="example"></select>
+    </div>
+    <p id="example-desc" class="desc" aria-live="polite"></p>
+  </section>
+
+  <section class="work" aria-label="Program and events">
+    <div class="tabs" role="tablist" aria-label="What to edit">
+      <button role="tab" id="tab-program" aria-controls="panel-program" aria-selected="true">Program <span class="ext">.vpl</span></button>
+      <button role="tab" id="tab-events" aria-controls="panel-events" aria-selected="false" tabindex="-1">Events <span class="ext">.evt</span></button>
+      <span class="pos" id="caret-pos" aria-live="off"></span>
+    </div>
+    <div role="tabpanel" id="panel-program" aria-labelledby="tab-program">
+      <label class="sr" for="vpl">Program, in VPL</label>
+      <textarea id="vpl" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea>
+    </div>
+    <div role="tabpanel" id="panel-events" aria-labelledby="tab-events" hidden>
+      <label class="sr" for="events">Events, one per line</label>
+      <textarea id="events" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea>
+    </div>
+
+    <div class="actions">
+      <button id="run" class="btn btn-signal" disabled>Loading the engine…</button>
+      <button id="share" class="btn btn-quiet" type="button">Copy share link</button>
+      <button id="reset" class="btn btn-quiet" type="button">Restore the example</button>
+      <span id="share-status" class="quiet" role="status"></span>
+    </div>
+
+    <div id="tries" class="tries" hidden>
+      <h2 class="small">What changes the result</h2>
+      <ul id="tries-list"></ul>
+    </div>
+  </section>
+
+  <section class="results" aria-labelledby="results-h">
+    <h2 id="results-h">Results</h2>
+    <p id="summary" class="summary" role="status">Press Run to feed the events to the program.</p>
+
+    <div id="notes" class="notes" hidden></div>
+
+    <div id="detections" hidden>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Detections">
+        <table id="emits"><thead></thead><tbody></tbody></table>
+      </div>
+      <details class="raw">
+        <summary>Show as JSON</summary>
+        <pre id="emits-json"></pre>
+      </details>
+    </div>
+
+    <div class="losses" aria-labelledby="losses-h">
+      <h3 id="losses-h" class="small">What the engine let go</h3>
+      <p class="quiet">Each counter is a detection that may have been missed. Zero is the expected value.</p>
+      <dl id="losses"></dl>
+    </div>
+  </section>
+</main>
+
+<footer class="frame foot">
+  <p>Runs the Varpulis engine compiled to WebAssembly, on event time, as <code>varpulis simulate</code> does. <a href="/docs/">Read the language reference</a>.</p>
+</footer>
+<script type="module" src="playground.js?v=@VERSION@"></script>
+</body>
+</html>
