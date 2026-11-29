@@ -28,7 +28,13 @@ from playwright.sync_api import sync_playwright
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 EXAMPLES = os.path.join(ROOT, "examples", "playground", "examples.json")
-LOSSES = ["runs_dropped", "runs_evicted", "filters_without_value", "timer_periods_skipped"]
+LOSSES = [
+    "runs_dropped",
+    "runs_evicted",
+    "filters_without_value",
+    "timer_periods_skipped",
+    "calls_cut",
+]
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -181,7 +187,7 @@ def main():
         # The counters show even at zero, and before a run.
         page.select_option("#example", manifest[1]["id"])
         zeros = [page.text_content(f"[data-loss={k}] dd") for k in LOSSES]
-        if zeros != ["–"] * 4:
+        if zeros != ["–"] * len(LOSSES):
             failures.append(f"loss counters before a run: {zeros}")
         browser.close()
     server.shutdown()

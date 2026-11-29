@@ -34,10 +34,11 @@ pub mod simulate;
 /// Returns JSON: `{ ok, notes, events_in, emits, losses }`. `notes` are the
 /// errors and warnings, each with its `file` (`"program"` or `"events"`) and,
 /// when it has one, its 1-based `line` and `column`; `losses` always carries
-/// its four counters. See [`simulate::run`].
+/// its five counters. See [`simulate::run`].
 #[wasm_bindgen]
 pub fn simulate(vpl: &str, events: &str) -> String {
     capture_panics();
+    after_trap();
     json(&simulate::run(vpl, events))
 }
 
@@ -133,6 +134,7 @@ impl WasmEngine {
     ///
     /// Replaces any previously loaded program.  Call this before processing events.
     pub fn load(&mut self, vpl: &str) -> String {
+        after_trap();
         let program = match varpulis_parser::parse(vpl) {
             Ok(p) => p,
             Err(e) => {
@@ -196,6 +198,7 @@ impl WasmEngine {
     /// ```
     #[wasm_bindgen(js_name = "processEvent")]
     pub fn process_event(&mut self, event_json: &str) -> String {
+        after_trap();
         let event = match parse_event(event_json) {
             Ok(e) => e,
             Err(msg) => {
@@ -227,6 +230,7 @@ impl WasmEngine {
     /// Process a batch of events (JSON array of objects).  Returns JSON: `{ ok, outputs, error? }`.
     #[wasm_bindgen(js_name = "processBatch")]
     pub fn process_batch(&mut self, events_json: &str) -> String {
+        after_trap();
         let events: Vec<serde_json::Value> = match serde_json::from_str(events_json) {
             Ok(v) => v,
             Err(e) => {
@@ -349,6 +353,14 @@ impl WasmEngine {
 // =============================================================================
 // Helpers
 // =============================================================================
+
+/// Each entry point starts from no open call. A trap (a `RangeError` on the
+/// JavaScript engine's stack, a panic) unwinds without running Rust's
+/// destructors, and the call levels it held would stay counted in this
+/// instance, cutting every later recursion short.
+fn after_trap() {
+    varpulis_runtime::engine::evaluator::reset_open_calls();
+}
 
 fn json<T: Serialize>(value: &T) -> String {
     serde_json::to_string(value)

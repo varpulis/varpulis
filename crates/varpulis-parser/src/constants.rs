@@ -15,29 +15,126 @@
 //! the function position of a call. A `var` is never substituted, since its
 //! value can change.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use varpulis_core::ast::*;
 use varpulis_core::span::Spanned;
 
+use crate::error::{ParseError, ParseResult};
+use crate::pest_parser::MAX_EXPRESSION_DEPTH;
+
+/// The most nodes the program's constants may hold together.
+///
+/// One constant may hold two copies of another: `const k1 = [k0, k0]`,
+/// `const k2 = [k1, k1]` doubles at each line, so the values are bounded as
+/// they are built. A use in a stream is not counted: it copies a value the
+/// program already holds, so a list of 10 000 indicators read by 100
+/// streams is fine.
+const MAX_CONSTANT_NODES: usize = 1_000_000;
+
 /// Substitute top-level constants into stream expressions.
-pub(crate) fn propagate(program: Program) -> Program {
-    let known = gather(&program.statements);
-    if known.is_empty() {
-        return program;
+///
+/// Refused, at the declaration or the statement that would hold it: a
+/// constant deeper than [`MAX_EXPRESSION_DEPTH`] (`const k1 = [k0]`,
+/// `const k2 = [k1]`, ... nests one level per line, and the passes after the
+/// parse recurse once per level: a deep enough one overflowed the stack), an
+/// expression that a substituted constant makes deeper than that, and
+/// constants that hold more than [`MAX_CONSTANT_NODES`] together.
+pub(crate) fn propagate(program: Program) -> ParseResult<Program> {
+    let mut substitution = Substitution {
+        known: HashMap::new(),
+        nodes: Cell::new(0),
+        counting: Cell::new(true),
+        overflow: Cell::new(None),
+    };
+    gather(&program.statements, &mut substitution)?;
+    substitution.counting.set(false);
+    if substitution.known.is_empty() {
+        return Ok(program);
     }
-    Program {
-        statements: program
-            .statements
-            .into_iter()
-            .map(|s| Spanned::new(stmt(s.node, &known), s.span))
-            .collect(),
+    let mut statements = Vec::with_capacity(program.statements.len());
+    for s in program.statements {
+        let node = stmt(s.node, &substitution);
+        substitution.check(s.span.start)?;
+        statements.push(Spanned::new(node, s.span));
+    }
+    Ok(Program { statements })
+}
+
+/// A constant's literal value, measured once.
+struct Constant {
+    value: Expr,
+    /// Levels of nesting, the value itself included.
+    depth: usize,
+    /// Nodes it holds.
+    nodes: usize,
+}
+
+/// What a substitution would have exceeded.
+#[derive(Clone)]
+enum Overflow {
+    /// The named constant, substituted where it is used, nests too deep.
+    Deep(String),
+    /// The constants would hold more than [`MAX_CONSTANT_NODES`].
+    Large,
+}
+
+/// The constants known so far, and what substituting them has cost.
+struct Substitution {
+    known: HashMap<String, Constant>,
+    /// Nodes the constants built so far hold.
+    nodes: Cell<usize>,
+    /// Building constants, whose copies count in `nodes`.
+    counting: Cell<bool>,
+    /// The first limit a substitution would have exceeded; it was not made.
+    overflow: Cell<Option<Overflow>>,
+}
+
+impl Substitution {
+    /// The value of the constant `name` for a use `depth` levels deep, or
+    /// `None` when it is not a constant or the copy would exceed a limit
+    /// (recorded in `overflow`).
+    fn value(&self, name: &str, depth: usize) -> Option<Expr> {
+        let constant = self.known.get(name)?;
+        // The value takes the place of the name, at its level.
+        let overflow = if depth - 1 + constant.depth > MAX_EXPRESSION_DEPTH {
+            Some(Overflow::Deep(name.to_string()))
+        } else if self.counting.get() && self.nodes.get() + constant.nodes > MAX_CONSTANT_NODES {
+            Some(Overflow::Large)
+        } else {
+            None
+        };
+        if let Some(overflow) = overflow {
+            let first = self.overflow.take().unwrap_or(overflow);
+            self.overflow.set(Some(first));
+            return None;
+        }
+        if self.counting.get() {
+            self.nodes.set(self.nodes.get() + constant.nodes);
+        }
+        Some(constant.value.clone())
+    }
+
+    /// The error for a limit exceeded by the statement at `position`.
+    fn check(&self, position: usize) -> ParseResult<()> {
+        let message = match self.overflow.take() {
+            None => return Ok(()),
+            Some(Overflow::Deep(name)) => format!(
+                "Expression nesting exceeds maximum of {MAX_EXPRESSION_DEPTH} levels \
+                 once constant `{name}` is substituted"
+            ),
+            Some(Overflow::Large) => format!(
+                "The constants declared up to here hold more than {MAX_CONSTANT_NODES} nodes"
+            ),
+        };
+        Err(ParseError::InvalidToken { position, message })
     }
 }
 
 /// The top-level `let` and `const` values that are literals once the earlier
 /// constants are in. A name declared `var` anywhere is left out.
-fn gather(statements: &[Spanned<Stmt>]) -> HashMap<String, Expr> {
+fn gather(statements: &[Spanned<Stmt>], substitution: &mut Substitution) -> ParseResult<()> {
     let mutable: HashSet<&str> = statements
         .iter()
         .filter_map(|s| match &s.node {
@@ -49,7 +146,6 @@ fn gather(statements: &[Spanned<Stmt>]) -> HashMap<String, Expr> {
             _ => None,
         })
         .collect();
-    let mut known = HashMap::new();
     for s in statements {
         let (name, value) = match &s.node {
             Stmt::VarDecl {
@@ -64,17 +160,45 @@ fn gather(statements: &[Spanned<Stmt>]) -> HashMap<String, Expr> {
         if mutable.contains(name.as_str()) {
             continue;
         }
-        let value = crate::optimize::fold_expr(expr(value.clone(), &known, &HashSet::new()));
-        if is_literal(&value) {
-            known.insert(name.clone(), value);
-        } else {
-            known.remove(name);
+        let value = expr(value.clone(), substitution, &HashSet::new(), 1);
+        substitution.check(s.span.start)?;
+        let value = crate::optimize::fold_expr(value);
+        match measure(&value) {
+            Some((depth, nodes)) => {
+                if depth > MAX_EXPRESSION_DEPTH {
+                    substitution
+                        .overflow
+                        .set(Some(Overflow::Deep(name.clone())));
+                    substitution.check(s.span.start)?;
+                }
+                substitution.known.insert(
+                    name.clone(),
+                    Constant {
+                        value,
+                        depth,
+                        nodes,
+                    },
+                );
+            }
+            None => {
+                substitution.known.remove(name);
+            }
         }
     }
-    known
+    Ok(())
 }
 
-fn is_literal(e: &Expr) -> bool {
+/// The depth and node count of a literal, or `None` for anything else.
+fn measure(e: &Expr) -> Option<(usize, usize)> {
+    let all = |items: &mut dyn Iterator<Item = &Expr>| {
+        let (mut depth, mut nodes) = (0, 1);
+        for item in items {
+            let (d, n) = measure(item)?;
+            depth = depth.max(d);
+            nodes += n;
+        }
+        Some((depth + 1, nodes))
+    };
     match e {
         Expr::Null
         | Expr::Bool(_)
@@ -82,18 +206,18 @@ fn is_literal(e: &Expr) -> bool {
         | Expr::Float(_)
         | Expr::Str(_)
         | Expr::Duration(_)
-        | Expr::Timestamp(_) => true,
+        | Expr::Timestamp(_) => Some((1, 1)),
         Expr::Unary {
             op: UnaryOp::Neg,
             expr,
-        } => matches!(**expr, Expr::Int(_) | Expr::Float(_)),
-        Expr::Array(items) => items.iter().all(is_literal),
-        Expr::Map(entries) => entries.iter().all(|(_, v)| is_literal(v)),
-        _ => false,
+        } if matches!(**expr, Expr::Int(_) | Expr::Float(_)) => Some((2, 2)),
+        Expr::Array(items) => all(&mut items.iter()),
+        Expr::Map(entries) => all(&mut entries.iter().map(|(_, v)| v)),
+        _ => None,
     }
 }
 
-fn stmt(node: Stmt, known: &HashMap<String, Expr>) -> Stmt {
+fn stmt(node: Stmt, sub: &Substitution) -> Stmt {
     match node {
         Stmt::StreamDecl {
             name,
@@ -106,10 +230,10 @@ fn stmt(node: Stmt, known: &HashMap<String, Expr>) -> Stmt {
             Stmt::StreamDecl {
                 name,
                 type_annotation,
-                source: stream_source(source, known, &bound),
+                source: stream_source(source, sub, &bound),
                 ops: ops
                     .into_iter()
-                    .map(|op| stream_op(op, known, &bound))
+                    .map(|op| stream_op(op, sub, &bound))
                     .collect(),
                 op_spans,
             }
@@ -130,9 +254,9 @@ fn stmt(node: Stmt, known: &HashMap<String, Expr>) -> Stmt {
                 .collect();
             Stmt::PatternDecl {
                 name,
-                expr: pattern_expr(pattern, known, &bound),
-                within: within.map(|w| expr(w, known, &bound)),
-                partition_by: partition_by.map(|p| expr(p, known, &bound)),
+                expr: pattern_expr(pattern, sub, &bound),
+                within: within.map(|w| expr(w, sub, &bound, 1)),
+                partition_by: partition_by.map(|p| expr(p, sub, &bound, 1)),
             }
         }
         other => other,
@@ -142,13 +266,13 @@ fn stmt(node: Stmt, known: &HashMap<String, Expr>) -> Stmt {
 /// The steps' filters of a pattern, constants substituted, at every depth.
 fn pattern_expr(
     pattern: SasePatternExpr,
-    known: &HashMap<String, Expr>,
+    sub: &Substitution,
     bound: &HashSet<String>,
 ) -> SasePatternExpr {
     let all = |parts: Vec<SasePatternExpr>| -> Vec<SasePatternExpr> {
         parts
             .into_iter()
-            .map(|p| pattern_expr(p, known, bound))
+            .map(|p| pattern_expr(p, sub, bound))
             .collect()
     };
     match pattern {
@@ -156,7 +280,7 @@ fn pattern_expr(
             items
                 .into_iter()
                 .map(|mut item| {
-                    item.filter = item.filter.take().map(|f| expr(f, known, bound));
+                    item.filter = item.filter.take().map(|f| expr(f, sub, bound, 1));
                     item
                 })
                 .collect(),
@@ -202,7 +326,7 @@ fn bound_by_stream(source: &StreamSource, ops: &[StreamOp]) -> HashSet<String> {
 
 fn stream_source(
     source: StreamSource,
-    known: &HashMap<String, Expr>,
+    sub: &Substitution,
     bound: &HashSet<String>,
 ) -> StreamSource {
     match source {
@@ -212,12 +336,12 @@ fn stream_source(
             alias,
         } => StreamSource::IdentWithFilterAndAlias {
             name,
-            filter: expr(filter, known, bound),
+            filter: expr(filter, sub, bound, 1),
             alias,
         },
         StreamSource::Sequence(mut decl) => {
             for step in &mut decl.steps {
-                step.filter = step.filter.take().map(|f| expr(f, known, bound));
+                step.filter = step.filter.take().map(|f| expr(f, sub, bound, 1));
             }
             StreamSource::Sequence(decl)
         }
@@ -225,13 +349,13 @@ fn stream_source(
     }
 }
 
-fn stream_op(op: StreamOp, known: &HashMap<String, Expr>, bound: &HashSet<String>) -> StreamOp {
-    let e = |x: Expr| expr(x, known, bound);
+fn stream_op(op: StreamOp, sub: &Substitution, bound: &HashSet<String>) -> StreamOp {
+    let e = |x: Expr| expr(x, sub, bound, 1);
     let args = |a: Vec<NamedArg>| {
         a.into_iter()
             .map(|arg| NamedArg {
                 name: arg.name,
-                value: expr(arg.value, known, bound),
+                value: expr(arg.value, sub, bound, 1),
             })
             .collect()
     };
@@ -291,15 +415,15 @@ fn stream_op(op: StreamOp, known: &HashMap<String, Expr>, bound: &HashSet<String
     }
 }
 
-/// Substitute the constants in `known` into `e`, except the names in `bound`.
-fn expr(e: Expr, known: &HashMap<String, Expr>, bound: &HashSet<String>) -> Expr {
-    let go = |x: Expr| expr(x, known, bound);
-    let boxed = |x: Box<Expr>| Box::new(expr(*x, known, bound));
+/// Substitute the constants of `sub` into `e`, except the names in `bound`.
+/// `e` is `depth` levels deep in its statement.
+fn expr(e: Expr, sub: &Substitution, bound: &HashSet<String>, depth: usize) -> Expr {
+    let go = |x: Expr| expr(x, sub, bound, depth + 1);
+    let boxed = |x: Box<Expr>| Box::new(expr(*x, sub, bound, depth + 1));
     match e {
-        Expr::Ident(name) => match known.get(&name) {
-            Some(value) if !bound.contains(&name) => value.clone(),
-            _ => Expr::Ident(name),
-        },
+        Expr::Ident(name) if !bound.contains(&name) => {
+            sub.value(&name, depth).unwrap_or(Expr::Ident(name))
+        }
         Expr::Binary { op, left, right } => Expr::Binary {
             op,
             left: boxed(left),
@@ -382,7 +506,7 @@ fn expr(e: Expr, known: &HashMap<String, Expr>, bound: &HashSet<String>) -> Expr
         Expr::Lambda { params, body } => {
             let mut inner = bound.clone();
             inner.extend(params.iter().cloned());
-            let body = Box::new(expr(*body, known, &inner));
+            let body = Box::new(expr(*body, sub, &inner, depth + 1));
             Expr::Lambda { params, body }
         }
         // So does a block's own `let`, from where it is bound on.
@@ -391,12 +515,12 @@ fn expr(e: Expr, known: &HashMap<String, Expr>, bound: &HashSet<String>) -> Expr
             let stmts = stmts
                 .into_iter()
                 .map(|(name, ty, value, mutable)| {
-                    let value = expr(value, known, &inner);
+                    let value = expr(value, sub, &inner, depth + 1);
                     inner.insert(name.clone());
                     (name, ty, value, mutable)
                 })
                 .collect();
-            let result = Box::new(expr(*result, known, &inner));
+            let result = Box::new(expr(*result, sub, &inner, depth + 1));
             Expr::Block { stmts, result }
         }
         literal => literal,

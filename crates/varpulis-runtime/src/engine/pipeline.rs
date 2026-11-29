@@ -145,6 +145,11 @@ pub async fn execute_pipeline(
             continue;
         }
 
+        // Every op but `.to()` and `.enrich()` runs without suspending, so
+        // on this thread: count the evaluations it had cut. Those two count
+        // their own, around each evaluation, never across an `.await`.
+        let counts_cuts = !matches!(op, RuntimeOp::To(_) | RuntimeOp::Enrich(_));
+        let cuts = evaluator::calls_cut();
         execute_op(
             op,
             &stream.name_arc,
@@ -160,8 +165,12 @@ pub async fn execute_pipeline(
             sinks,
             &mut sink_events_sent,
             &mut stream.filters_without_value,
+            &mut stream.calls_cut,
         )
         .await?;
+        if counts_cuts {
+            stream.calls_cut += evaluator::calls_cut().saturating_sub(cuts);
+        }
 
         // Don't exit early if the Forecast op hasn't run yet — it needs to
         // learn from every event even when Sequence produces no match.
@@ -254,6 +263,7 @@ async fn execute_op(
     sinks: &FxHashMap<String, Arc<dyn crate::sink::Sink>>,
     sink_sent: &mut u64,
     filters_without_value: &mut u64,
+    calls_cut: &mut u64,
 ) -> Result<(), super::error::EngineError> {
     // Handle async-requiring ops here; everything else is sync.
     if let RuntimeOp::To(config) = op {
@@ -275,15 +285,22 @@ async fn execute_op(
                     // Dynamic topic — evaluate expr per event, group by topic, send per-group
                     let mut groups: rustc_hash::FxHashMap<String, Vec<SharedEvent>> =
                         rustc_hash::FxHashMap::default();
+                    let mut sent = 0u64;
                     for event in current_events.iter() {
-                        let topic_val = evaluator::eval_expr_with_functions(
+                        // A topic cut short is no topic: the event is not
+                        // sent, to "null" or anywhere.
+                        let Ok(topic_val) = evaluator::eval_unless_cut(
                             expr,
                             event.as_ref(),
                             SequenceContext::empty(),
                             functions,
                             empty_vars(),
-                        )
-                        .unwrap_or(Value::Null);
+                        ) else {
+                            *calls_cut += 1;
+                            continue;
+                        };
+                        let topic_val = topic_val.unwrap_or(Value::Null);
+                        sent += 1;
                         let topic_str = match topic_val {
                             Value::Str(s) => s.to_string(),
                             Value::Int(i) => i.to_string(),
@@ -291,7 +308,7 @@ async fn execute_op(
                         };
                         groups.entry(topic_str).or_default().push(Arc::clone(event));
                     }
-                    let total = current_events.len() as u64;
+                    let total = sent;
                     let mut all_ok = true;
                     for (topic, events) in &groups {
                         if let Err(e) = sink.send_batch_to_topic(events, topic).await {
@@ -321,15 +338,19 @@ async fn execute_op(
             for event in current_events.drain(..) {
                 let start = std::time::Instant::now();
 
-                // Evaluate key expression
-                let key_value = evaluator::eval_expr_with_functions(
+                // Evaluate key expression. A key cut short is no key: the
+                // event is dropped, not looked up under `null`.
+                let Ok(key_value) = evaluator::eval_unless_cut(
                     &config.key_expr,
                     event.as_ref(),
                     SequenceContext::empty(),
                     functions,
                     empty_vars(),
-                )
-                .unwrap_or(Value::Null);
+                ) else {
+                    *calls_cut += 1;
+                    continue;
+                };
+                let key_value = key_value.unwrap_or(Value::Null);
 
                 let cache_key = format!("{}:{:?}", config.connector_name, key_value);
 
@@ -1055,6 +1076,7 @@ fn execute_op_common(
                         config.fields.len(),
                         event.timestamp,
                     );
+                    let cuts = evaluator::calls_cut();
                     for (out_name, expr) in &config.fields {
                         if let Some(value) = evaluator::eval_expr_with_functions(
                             expr,
@@ -1065,6 +1087,11 @@ fn execute_op_common(
                         ) {
                             new_event.data.insert(Arc::clone(out_name), value);
                         }
+                    }
+                    // A field cut short is an error of the emit, not a
+                    // missing field: emit nothing (counted in `calls_cut`).
+                    if evaluator::calls_cut() != cuts {
+                        continue;
                     }
                     emitted.push(Arc::new(new_event));
                 }
@@ -1558,6 +1585,7 @@ pub fn execute_pipeline_sync(
             continue;
         }
 
+        let cuts = evaluator::calls_cut();
         execute_op_sync(
             op,
             &stream.name_arc,
@@ -1571,6 +1599,7 @@ pub fn execute_pipeline_sync(
             functions,
             &mut stream.filters_without_value,
         )?;
+        stream.calls_cut += evaluator::calls_cut() - cuts;
 
         // Don't exit early if the Forecast op hasn't run yet
         if current_events.is_empty() && !(has_forecast && matches!(op, RuntimeOp::Sequence(_))) {

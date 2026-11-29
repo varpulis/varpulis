@@ -59,3 +59,112 @@ fn a_function_or_a_lambda_parameter_of_the_same_name_is_left_alone() {
     let src = "let lower = 1\nlet v = 99\n\nstream R = T\n    .where(lower(Image) == 'x' and len([1, 2, 3].filter(v => v > lower)) == 2)\n    .emit(i: Image)\n";
     assert!(fires(src, r#"{"type": "T", "Image": "X"}"#));
 }
+
+/// On a tokio worker's stack, 2 MB; a debug build, whose frames are several
+/// times larger, gets 8 MB.
+fn on_worker_stack(run: impl FnOnce() + Send + 'static) {
+    let stack = if cfg!(debug_assertions) { 8 } else { 2 } << 20;
+    std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// `const k0 = 1`, then `n` more, each wrapping the one before with `wrap`.
+fn chain(n: usize, wrap: &str) -> String {
+    let mut src = "const k0 = 1\n".to_string();
+    for i in 1..=n {
+        let previous = format!("k{}", i - 1);
+        src.push_str(&format!("const k{i} = {}\n", wrap.replace('K', &previous)));
+    }
+    src
+}
+
+#[test]
+fn a_constant_nested_past_the_limit_is_refused_where_it_is_declared() {
+    on_worker_stack(|| {
+        // Each `[k]` nests one level more: 4000 overflowed the stack.
+        for n in [300, 4000, 20_000] {
+            let src = format!("{}\nstream R = T\n    .emit(v: k{n})\n", chain(n, "[K]"));
+            let started = std::time::Instant::now();
+            let error = Program::check(&src).expect_err("too deep");
+            let message = error.to_string();
+            assert!(message.contains("nesting exceeds"), "{message}");
+            // `k0` is one level, so `k256`, line 257, is the first past 256.
+            assert!(message.contains("Line 257"), "{message}");
+            assert!(message.contains("`k255`"), "{message}");
+            let checked = started.elapsed();
+            assert!(Program::compile(&src).is_err());
+            // A debug build parses 20 000 lines in about 2 s.
+            assert!(
+                checked < std::time::Duration::from_secs(5),
+                "{n}: {checked:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_constant_that_makes_a_stream_too_deep_is_refused_there() {
+    on_worker_stack(|| {
+        let consts = chain(250, "{a: K}");
+        // 250 fits, alone and in a shallow expression.
+        let src = format!("{consts}\nstream R = T\n    .emit(v: k250)\n");
+        let mut program = Program::compile(&src).unwrap_or_else(|e| panic!("{e}"));
+        let emits = program.feed_json("T", br#"{"x": 1}"#).unwrap();
+        assert_eq!(emits.len(), 1);
+        // Ten levels further down, it does not.
+        let deep = format!("{}k250", "1 ** ".repeat(10));
+        let src = format!("{consts}\nstream R = T\n    .emit(v: {deep})\n");
+        let error = Program::compile(&src).expect_err("too deep once substituted");
+        let message = error.to_string();
+        assert!(message.contains("nesting exceeds"), "{message}");
+        assert!(message.contains("`k250`"), "{message}");
+        assert!(Program::check(&src).is_err());
+    });
+}
+
+#[test]
+fn constants_that_double_at_each_line_are_refused() {
+    let src = format!("{}\nstream R = T\n    .emit(v: k40)\n", chain(40, "[K, K]"));
+    let started = std::time::Instant::now();
+    let error = Program::check(&src).expect_err("2^40 nodes");
+    let message = error.to_string();
+    assert!(message.contains("hold more than"), "{message}");
+    // At the declaration that crosses the budget, `k18` (line 19), not at
+    // the stream that uses `k40`.
+    assert!(message.contains("Line 19,"), "{message}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn many_constants_are_gathered_in_linear_time() {
+    // A constant is measured once, when it is gathered, not at every use.
+    let src = format!(
+        "{}\nstream R = T\n    .where(x == k20000)\n    .emit(x: x)\n",
+        chain(20_000, "K + 1")
+    );
+    let started = std::time::Instant::now();
+    assert!(fires(&src, r#"{"type": "T", "x": 20001}"#));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_large_constant_read_by_many_streams_is_not_refused() {
+    let iocs: Vec<String> = (0..10_000).map(|i| format!("'ioc{i}'")).collect();
+    let mut src = format!("const IOC = [{}]\n\n", iocs.join(", "));
+    for s in 0..100 {
+        src.push_str(&format!(
+            "stream S{s} = T\n    .where(n in IOC)\n    .emit(n: n)\n\n"
+        ));
+    }
+    let mut program = Program::compile(&src).unwrap_or_else(|e| panic!("{e}"));
+    let emits = program.feed_json("T", br#"{"n": "ioc42"}"#).unwrap();
+    assert_eq!(emits.len(), 100);
+}

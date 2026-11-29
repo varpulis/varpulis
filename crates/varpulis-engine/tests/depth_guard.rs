@@ -24,6 +24,7 @@ fn constructs(n: usize) -> Vec<(&'static str, String)> {
         ("**", emit(&format!("{}2", "2 ** ".repeat(n)))),
         ("=>", emit(&format!("{}1", "a => ".repeat(n)))),
         ("+", emit(&format!("{}x", "x + ".repeat(n)))),
+        ("== or", emit(&format!("{}c", "x == 1.0 or ".repeat(n)))),
         ("string +", emit(&format!("\"a\"{}", " + \"a\"".repeat(n)))),
         (".member", emit(&format!("x{}", ".a".repeat(n)))),
         ("call", emit(&format!("x{}", "()".repeat(n)))),

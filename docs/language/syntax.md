@@ -258,6 +258,18 @@ let double = x => x * 2
 let add = (a, b) => a + b
 ```
 
+A function may call itself or another function, up to 256 calls deep, the
+same in every build; 64 in WebAssembly (the browser playground, wasm
+embedders). A call nested deeper is cut, and the cut
+fails the whole evaluation that made it, not only that call: no
+`coalesce`, `is_null` or `??` sees it as a value, and no `:=` keeps an old
+value in its place. The `.where()` drops its event, the `.emit()` emits
+nothing, a `.process()` call emits none of what it had emitted, an
+`.enrich(..., key: ...)` looks nothing up, and the evaluation counts in
+the `calls_cut` loss counter.
+WebAssembly has the lower limit because its frames also run on the
+JavaScript engine's stack, which wasm code cannot grow.
+
 ## Control Structures
 
 ### Conditions

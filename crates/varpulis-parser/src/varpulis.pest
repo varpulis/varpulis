@@ -69,7 +69,7 @@ statement = {
 // ============================================================================
 
 // context ingestion (cores: [0, 1])
-context_decl = { "context" ~ identifier ~ context_params? }
+context_decl = { &kw_context ~ "context" ~ identifier ~ context_params? }
 context_params = { "(" ~ context_param ~ ("," ~ context_param)* ~ ")" }
 context_param = { "cores" ~ ":" ~ "[" ~ integer ~ ("," ~ integer)* ~ "]" }
 
@@ -79,10 +79,10 @@ context_param = { "cores" ~ ":" ~ "[" ~ integer ~ ("," ~ integer)* ~ "]" }
 
 // connector MyMqtt = mqtt (host: "localhost", port: 1883)
 connector_decl = {
-    "connector" ~ identifier ~ "=" ~ connector_type ~ "(" ~ connector_params? ~ ")"
+    &kw_connector ~ "connector" ~ identifier ~ "=" ~ connector_type ~ "(" ~ connector_params? ~ ")"
 }
 
-connector_type = { "mqtt" | "kafka" | "nats" | "http" | "amqp" | "file" | "websocket" | "grpc" | identifier }
+connector_type = { (&kw_mqtt ~ "mqtt") | (&kw_kafka ~ "kafka") | (&kw_nats ~ "nats") | (&kw_http ~ "http") | (&kw_amqp ~ "amqp") | (&kw_file ~ "file") | (&kw_websocket ~ "websocket") | (&kw_grpc ~ "grpc") | identifier }
 
 connector_params = { connector_param ~ ("," ~ connector_param)* }
 connector_param = { identifier ~ ":" ~ config_value }
@@ -92,7 +92,7 @@ connector_param = { identifier ~ ":" ~ config_value }
 // ============================================================================
 
 stream_decl = {
-    "stream" ~ identifier ~ type_annotation? ~ "=" ~ stream_expr
+    &kw_stream ~ "stream" ~ identifier ~ type_annotation? ~ "=" ~ stream_expr
 }
 
 stream_expr = { stream_source ~ stream_op* }
@@ -124,25 +124,25 @@ full_join_source = { "full_join" ~ "(" ~ join_clause_list ~ ")" }
 sequence_source = { "sequence" ~ "(" ~ sequence_decl ~ ")" }
 timer_source = { "timer" ~ "(" ~ timer_args ~ ")" }
 timer_args = { expr ~ ("," ~ named_arg)? }
-all_source = { "all" ~ identifier ~ ("as" ~ identifier)? }
-filtered_source = { identifier ~ "where" ~ filter_expr ~ ("as" ~ identifier)? }
-aliased_source = { identifier ~ "as" ~ identifier }
+all_source = { &kw_all ~ "all" ~ identifier ~ (&kw_as ~ "as" ~ identifier)? }
+filtered_source = { identifier ~ &kw_where ~ "where" ~ filter_expr ~ (&kw_as ~ "as" ~ identifier)? }
+aliased_source = { identifier ~ &kw_as ~ "as" ~ identifier }
 
 inline_stream_list = { inline_stream ~ ("," ~ inline_stream)* }
 inline_stream = {
-    ("stream" ~ identifier ~ "=" ~ identifier ~ ("." ~ "where" ~ "(" ~ expr ~ ")")?)
+    (&kw_stream ~ "stream" ~ identifier ~ "=" ~ identifier ~ ("." ~ "where" ~ "(" ~ expr ~ ")")?)
     | identifier
 }
 
 join_clause_list = { join_clause ~ ("," ~ join_clause)* }
 join_clause = {
-    ("stream" ~ identifier ~ "=" ~ identifier ~ ("." ~ "on" ~ "(" ~ expr ~ ")")?)
+    (&kw_stream ~ "stream" ~ identifier ~ "=" ~ identifier ~ ("." ~ "on" ~ "(" ~ expr ~ ")")?)
     | identifier
 }
 
 sequence_decl = { sequence_step ~ ("," ~ sequence_step)* }
 sequence_step = { 
-    identifier ~ ":" ~ identifier ~ ("where" ~ or_expr)? ~ within_suffix?
+    identifier ~ ":" ~ identifier ~ (&kw_where ~ "where" ~ or_expr)? ~ within_suffix?
 }
 within_suffix = { "." ~ "within" ~ "(" ~ expr ~ ")" }
 
@@ -181,14 +181,14 @@ longest_op = { "longest" ~ "(" ~ ")" }
 subsets_op = { "subsets" ~ "(" ~ ")" }
 
 // followed_by: use filter_expr for filter (stops before stream ops), 'as identifier' handled at end
-match_all_keyword = { "all" }
-followed_by_op = { "->" ~ match_all_keyword? ~ identifier ~ monotonic_op? ~ ("where" ~ filter_expr)? ~ ("as" ~ identifier)? }
+match_all_keyword = { &kw_all ~ "all" }
+followed_by_op = { "->" ~ match_all_keyword? ~ identifier ~ monotonic_op? ~ (&kw_where ~ "where" ~ filter_expr)? ~ (&kw_as ~ "as" ~ identifier)? }
 
 // Filter expression that stops before stream operation keywords
 // This prevents .emit(), .where() etc from being parsed as part of the filter
 filter_expr = { filter_or_expr }
-filter_or_expr = { filter_and_expr ~ ("or" ~ filter_and_expr)* }
-filter_and_expr = { filter_not_expr ~ ("and" ~ filter_not_expr)* }
+filter_or_expr = { filter_and_expr ~ (&kw_or ~ "or" ~ filter_and_expr)* }
+filter_and_expr = { filter_not_expr ~ (&kw_and ~ "and" ~ filter_not_expr)* }
 filter_not_expr = { not_keyword ~ filter_comparison_expr | filter_comparison_expr }
 filter_comparison_expr = { filter_additive_expr ~ (comparison_op ~ filter_additive_expr)? }
 filter_additive_expr = { filter_multiplicative_expr ~ (additive_op ~ filter_multiplicative_expr)* }
@@ -221,8 +221,8 @@ tap_op = { "tap" ~ "(" ~ named_arg_list ~ ")" }
 print_op = { "print" ~ "(" ~ expr_list? ~ ")" }
 log_op = { "log" ~ "(" ~ named_arg_list? ~ ")" }
 // .emit(field1: expr, field2: expr) or .emit as Type (field1: expr)
-emit_op = { "emit" ~ emit_type_cast? ~ "(" ~ named_arg_list? ~ ")" }
-emit_type_cast = { "as" ~ identifier }
+emit_op = { &kw_emit ~ "emit" ~ emit_type_cast? ~ "(" ~ named_arg_list? ~ ")" }
+emit_type_cast = { &kw_as ~ "as" ~ identifier }
 
 // .to(Connector, topic: "...", method: "POST") - inline sink
 to_op = { "to" ~ "(" ~ identifier ~ ("," ~ connector_params)? ~ ")" }
@@ -232,9 +232,9 @@ pattern_op = { "pattern" ~ "(" ~ pattern_def ~ ")" }
 pattern_def = { identifier ~ ":" ~ pattern_body }
 // Pattern body: either a lambda expression OR a pattern sequence/logical expr
 pattern_body = { lambda_expr | pattern_or_expr }
-pattern_or_expr = { pattern_and_expr ~ ("or" ~ pattern_and_expr)* }
-pattern_and_expr = { pattern_xor_expr ~ ("and" ~ pattern_xor_expr)* }
-pattern_xor_expr = { pattern_unary_expr ~ ("xor" ~ pattern_unary_expr)* }
+pattern_or_expr = { pattern_and_expr ~ (&kw_or ~ "or" ~ pattern_and_expr)* }
+pattern_and_expr = { pattern_xor_expr ~ (&kw_and ~ "and" ~ pattern_xor_expr)* }
+pattern_xor_expr = { pattern_unary_expr ~ (&kw_xor ~ "xor" ~ pattern_unary_expr)* }
 pattern_unary_expr = { not_keyword ~ pattern_primary | pattern_primary }
 pattern_primary = { "(" ~ pattern_or_expr ~ ")" | pattern_sequence }
 pattern_sequence = { identifier ~ ("->" ~ identifier)* }
@@ -244,7 +244,7 @@ on_error_op = { "on_error" ~ "(" ~ expr ~ ")" }
 collect_op = { "collect" ~ "(" ~ ")" }
 on_op = { "on" ~ "(" ~ expr ~ ")" }
 within_op = { "within" ~ "(" ~ expr ~ ")" }
-not_op = { "not" ~ "(" ~ identifier ~ ("where" ~ expr)? ~ ")" }
+not_op = { "not" ~ "(" ~ identifier ~ (&kw_where ~ "where" ~ expr)? ~ ")" }
 fork_op = { "fork" ~ "(" ~ fork_path_list ~ ")" }
 any_op = { "any" ~ "(" ~ integer? ~ ")" }
 all_op = { "all" ~ "(" ~ ")" }
@@ -291,7 +291,7 @@ agg_list = { agg_item ~ ("," ~ agg_item)* }
 agg_item = { identifier ~ ":" ~ expr }
 
 order_list = { order_item ~ ("," ~ order_item)* }
-order_item = { expr ~ ("desc" | "asc")? }
+order_item = { expr ~ ((&kw_desc ~ "desc") | (&kw_asc ~ "asc"))? }
 
 fork_path_list = { fork_path ~ ("," ~ fork_path)* }
 fork_path = { identifier ~ ":" ~ stream_op+ }
@@ -311,12 +311,12 @@ expr_list = { expr ~ ("," ~ expr)* }
 //   pattern Name = A as a -> all B where cond as b -> C
 //       within 5m partition by key
 pattern_decl = {
-    "pattern" ~ identifier ~ "=" ~ pattern_arrow_expr ~
+    &kw_pattern ~ "pattern" ~ identifier ~ "=" ~ pattern_arrow_expr ~
     pattern_within_clause? ~ pattern_partition_clause?
 }
 
-pattern_within_clause = { "within" ~ duration }
-pattern_partition_clause = { "partition" ~ "by" ~ identifier }
+pattern_within_clause = { &kw_within ~ "within" ~ duration }
+pattern_partition_clause = { &kw_partition ~ "partition" ~ &kw_by ~ "by" ~ identifier }
 
 // Arrow syntax for patterns: A -> all B where cond as b -> C
 // Allows a single item (no `->`) for trivial patterns; the engine handles
@@ -343,23 +343,23 @@ pattern_arrow_item = {
 // Monotonic operators: .increasing(field) / .decreasing(field)
 // Syntactic sugar for self-referencing Kleene predicates.
 monotonic_op = { "." ~ monotonic_fn ~ "(" ~ identifier ~ ")" }
-monotonic_fn = { "increasing" | "decreasing" }
+monotonic_fn = { (&kw_increasing ~ "increasing") | (&kw_decreasing ~ "decreasing") }
 
-sase_where_clause = { "where" ~ expr }
-sase_alias_clause = { "as" ~ identifier }
+sase_where_clause = { &kw_where ~ "where" ~ expr }
+sase_alias_clause = { &kw_as ~ "as" ~ identifier }
 
 // ============================================================================
 // Event Declaration
 // ============================================================================
 
-event_decl = { "event" ~ identifier ~ ("extends" ~ identifier)? ~ ":" ~ (INDENT ~ field+ ~ DEDENT | field+) }
+event_decl = { &kw_event ~ "event" ~ identifier ~ (&kw_extends ~ "extends" ~ identifier)? ~ ":" ~ (INDENT ~ field+ ~ DEDENT | field+) }
 field = { identifier ~ ":" ~ type_expr ~ "?"? }
 
 // ============================================================================
 // Type Declaration
 // ============================================================================
 
-type_decl = { "type" ~ identifier ~ ("=" ~ type_expr | ":" ~ (INDENT ~ field+ ~ DEDENT | field+)) }
+type_decl = { &kw_type ~ "type" ~ identifier ~ ("=" ~ type_expr | ":" ~ (INDENT ~ field+ ~ DEDENT | field+)) }
 
 type_annotation = { ":" ~ type_expr }
 
@@ -373,7 +373,7 @@ type_expr = {
     | named_type
 }
 
-primitive_type = { "int" | "float" | "bool" | "str" | "timestamp" | "duration" }
+primitive_type = { (&kw_int ~ "int") | (&kw_float ~ "float") | (&kw_bool ~ "bool") | (&kw_str ~ "str") | (&kw_timestamp ~ "timestamp") | (&kw_duration ~ "duration") }
 array_type = { "[" ~ type_expr ~ "]" }
 map_type = { "{" ~ type_expr ~ ":" ~ type_expr ~ "}" }
 tuple_type = { "(" ~ type_expr ~ ("," ~ type_expr)+ ~ ")" }
@@ -386,14 +386,14 @@ named_type = { identifier }
 // ============================================================================
 
 var_decl = { var_keyword ~ identifier ~ type_annotation? ~ "=" ~ expr }
-var_keyword = { "let" | "var" }
-const_decl = { "const" ~ identifier ~ type_annotation? ~ "=" ~ expr }
+var_keyword = { (&kw_let ~ "let") | (&kw_var ~ "var") }
+const_decl = { &kw_const ~ "const" ~ identifier ~ type_annotation? ~ "=" ~ expr }
 
 // ============================================================================
 // Function Declaration
 // ============================================================================
 
-fn_decl = { "fn" ~ identifier ~ "(" ~ param_list? ~ ")" ~ ("->" ~ type_expr)? ~ ":" ~ block }
+fn_decl = { &kw_fn ~ "fn" ~ identifier ~ "(" ~ param_list? ~ ")" ~ ("->" ~ type_expr)? ~ ":" ~ block }
 block = { INDENT ~ statement+ ~ DEDENT }
 param_list = { param ~ ("," ~ param)* }
 param = { identifier ~ ":" ~ type_expr }
@@ -402,16 +402,16 @@ param = { identifier ~ ":" ~ type_expr }
 // Control Flow
 // ============================================================================
 
-if_stmt = { "if" ~ expr ~ ":" ~ block ~ elif_clause* ~ else_clause? }
-elif_clause = { "elif" ~ expr ~ ":" ~ block }
+if_stmt = { &kw_if ~ "if" ~ expr ~ ":" ~ block ~ elif_clause* ~ else_clause? }
+elif_clause = { &kw_elif ~ "elif" ~ expr ~ ":" ~ block }
 else_clause = { "else" ~ ":" ~ block }
 
-for_stmt = { "for" ~ identifier ~ "in" ~ expr ~ ":" ~ block }
-while_stmt = { "while" ~ expr ~ ":" ~ block }
-return_stmt = { "return" ~ expr? }
-break_stmt = { "break" }
-continue_stmt = { "continue" }
-emit_stmt = { "emit" ~ identifier ~ "(" ~ named_arg_list? ~ ")" }
+for_stmt = { &kw_for ~ "for" ~ identifier ~ &kw_in ~ "in" ~ expr ~ ":" ~ block }
+while_stmt = { &kw_while ~ "while" ~ expr ~ ":" ~ block }
+return_stmt = { &kw_return ~ "return" ~ expr? }
+break_stmt = { &kw_break ~ "break" }
+continue_stmt = { &kw_continue ~ "continue" }
+emit_stmt = { &kw_emit ~ "emit" ~ identifier ~ "(" ~ named_arg_list? ~ ")" }
 assignment_stmt = { identifier ~ ":=" ~ expr }
 
 expr_stmt = { expr }
@@ -421,7 +421,7 @@ expr_stmt = { expr }
 // ============================================================================
 
 config_block = { 
-    ("config" ~ identifier ~ "{" ~ config_item* ~ "}")
+    (&kw_config ~ "config" ~ identifier ~ "{" ~ config_item* ~ "}")
     | ("config" ~ ":" ~ INDENT ~ config_item+ ~ DEDENT)
 }
 config_item = { identifier ~ ":" ~ config_value ~ ","? }
@@ -436,8 +436,8 @@ config_array = { "[" ~ (config_value ~ ("," ~ config_value)*)? ~ "]" }
 // ============================================================================
 
 import_stmt = { import_wasm_fn | import_module }
-import_module = { "import" ~ string ~ ("as" ~ identifier)? }
-import_wasm_fn = { "import" ~ "fn" ~ identifier ~ "(" ~ wasm_param_list? ~ ")" ~ ("->" ~ type_expr)? ~ "from" ~ string }
+import_module = { &kw_import ~ "import" ~ string ~ (&kw_as ~ "as" ~ identifier)? }
+import_wasm_fn = { &kw_import ~ "import" ~ &kw_fn ~ "fn" ~ identifier ~ "(" ~ wasm_param_list? ~ ")" ~ ("->" ~ type_expr)? ~ &kw_from ~ "from" ~ string }
 wasm_param_list = { wasm_param ~ ("," ~ wasm_param)* }
 wasm_param = { identifier ~ ":" ~ type_expr }
 
@@ -459,13 +459,13 @@ range_expr = { or_expr ~ (range_op ~ or_expr)? }
 range_op = { "..=" | ".." }
 
 // Logical operators
-or_expr = { and_expr ~ ("or" ~ and_expr)* }
-and_expr = { not_expr ~ ("and" ~ not_expr)* }
+or_expr = { and_expr ~ (&kw_or ~ "or" ~ and_expr)* }
+and_expr = { not_expr ~ (&kw_and ~ "and" ~ not_expr)* }
 not_expr = { not_keyword ~ comparison_expr | comparison_expr }
 
 // Comparison
 comparison_expr = { bitwise_or_expr ~ (comparison_op ~ bitwise_or_expr)? }
-comparison_op = { "==" | "!=" | "<=" | ">=" | "<" | ">" | "in" | "is" | ("not" ~ "in") }
+comparison_op = { "==" | "!=" | "<=" | ">=" | "<" | ">" | (&kw_in ~ "in") | (&kw_is ~ "is") | (&kw_not ~ "not" ~ &kw_in ~ "in") }
 
 // Bitwise operators
 bitwise_or_expr = { bitwise_xor_expr ~ ("|" ~ bitwise_xor_expr)* }
@@ -520,7 +520,7 @@ primary_expr = {
     | "(" ~ expr ~ ")"
 }
 
-if_expr = { "if" ~ expr ~ "then" ~ expr ~ "else" ~ expr }
+if_expr = { &kw_if ~ "if" ~ expr ~ &kw_then ~ "then" ~ expr ~ &kw_else ~ "else" ~ expr }
 
 // ============================================================================
 // Literals
@@ -536,20 +536,22 @@ literal = {
     | null 
 }
 
-integer = @{ ASCII_DIGIT+ }
-float = @{ ASCII_DIGIT+ ~ "." ~ ASCII_DIGIT+ ~ (("e" | "E") ~ ("+" | "-")? ~ ASCII_DIGIT+)? }
+// A number ends its word, like a keyword (see `kw_*` below): `1or 1` is not
+// `1 or 1`, nor `5mins` the duration `5m` followed by `in s`.
+integer = @{ ASCII_DIGIT+ ~ !IDENT_CHAR }
+float = @{ ASCII_DIGIT+ ~ "." ~ ASCII_DIGIT+ ~ (("e" | "E") ~ ("+" | "-")? ~ ASCII_DIGIT+)? ~ !IDENT_CHAR }
 string = @{ "\"" ~ string_content ~ "\"" | "'" ~ raw_string_content ~ "'" }
 string_content = { (!("\"" | "\\") ~ ANY | "\\" ~ ANY)* }
 // Single-quoted strings are raw, as in Sigma's YAML: a backslash is only a
 // backslash, even last ('\Temp\'), and '' stands for one quote.
 raw_string_content = { ("''" | !"'" ~ ANY)* }
 // Duration must match before integer to avoid "5" being parsed as int leaving "s" orphaned
-duration = @{ ASCII_DIGIT+ ~ ("ns" | "us" | "ms" | "s" | "m" | "h" | "d") }
+duration = @{ ASCII_DIGIT+ ~ ("ns" | "us" | "ms" | "s" | "m" | "h" | "d") ~ !IDENT_CHAR }
 timestamp = @{ "@" ~ ASCII_DIGIT{4} ~ "-" ~ ASCII_DIGIT{2} ~ "-" ~ ASCII_DIGIT{2} ~ 
               ("T" ~ ASCII_DIGIT{2} ~ ":" ~ ASCII_DIGIT{2} ~ ":" ~ ASCII_DIGIT{2} ~ 
                ("Z" | ("+" | "-") ~ ASCII_DIGIT{2} ~ ":" ~ ASCII_DIGIT{2})?)? }
-boolean = { "true" | "false" }
-null = { "null" }
+boolean = { (&kw_true ~ "true") | (&kw_false ~ "false") }
+null = { &kw_null ~ "null" }
 
 array_literal = { "[" ~ expr_list? ~ "]" }
 map_literal = { "{" ~ map_entry_list? ~ "}" }
@@ -573,9 +575,9 @@ quoted_identifier = @{ "`" ~ (!("`" | "\n") ~ ANY)+ ~ "`" }
 
 // Context-sensitive words that can be identifiers in some places
 context_keyword = {
-    "all" | "map" | "filter" | "tap" | "print" | "log" | "process" | "on_error"
-    | "collect" | "concurrent" | "fork" | "any" | "first" | "sliding" | "policy"
-    | "desc" | "asc" | "sequence" | "emit"
+    (&kw_all ~ "all") | (&kw_map ~ "map") | (&kw_filter ~ "filter") | (&kw_tap ~ "tap") | (&kw_print ~ "print") | (&kw_log ~ "log") | (&kw_process ~ "process") | (&kw_on_error ~ "on_error")
+    | (&kw_collect ~ "collect") | (&kw_concurrent ~ "concurrent") | (&kw_fork ~ "fork") | (&kw_any ~ "any") | (&kw_first ~ "first") | (&kw_sliding ~ "sliding") | (&kw_policy ~ "policy")
+    | (&kw_desc ~ "desc") | (&kw_asc ~ "asc") | (&kw_sequence ~ "sequence") | (&kw_emit ~ "emit")
 }
 
 // Named rule so pest includes it in into_inner() (anonymous literals are dropped)
@@ -586,4 +588,95 @@ context_keyword = {
 // a different program, accepted silently, computing a different answer.
 // Keywords must not eat the head of an identifier.
 not_keyword = @{ "not" ~ !(ASCII_ALPHANUMERIC | "_") }
-sase_not_keyword = { "NOT" }
+sase_not_keyword = { &kw_NOT ~ "NOT" }
+
+// ============================================================================
+// Keywords
+// ============================================================================
+
+// A keyword is a whole word. A bare literal also matches the head of a
+// longer word: `or` read `order_id` as `or der_id`, `if` read `ifName == 1`
+// as the start of an `if` expression, `ifc then 1 else 2` as `if c then ...`.
+// Besides changing the program, the false starts made pest backtrack
+// exponentially on a chain like `ifName == "a" or ifName == "b" or ...`.
+//
+// So a word literal in a non-atomic rule is written `&kw_w ~ "w"`. The
+// lookahead runs an atomic rule, where no whitespace is skipped between the
+// word and its boundary, and adds no pair to the tree, which the AST builder
+// reads as before. A literal that a punctuation literal must follow
+// (`"where" ~ "("`) needs no guard: the punctuation already ends the word.
+// A test in pest_parser.rs checks that no other bare word literal is left.
+IDENT_CHAR = _{ ASCII_ALPHANUMERIC | "_" }
+kw_NOT = @{ "NOT" ~ !IDENT_CHAR }
+kw_all = @{ "all" ~ !IDENT_CHAR }
+kw_amqp = @{ "amqp" ~ !IDENT_CHAR }
+kw_and = @{ "and" ~ !IDENT_CHAR }
+kw_any = @{ "any" ~ !IDENT_CHAR }
+kw_as = @{ "as" ~ !IDENT_CHAR }
+kw_asc = @{ "asc" ~ !IDENT_CHAR }
+kw_bool = @{ "bool" ~ !IDENT_CHAR }
+kw_break = @{ "break" ~ !IDENT_CHAR }
+kw_by = @{ "by" ~ !IDENT_CHAR }
+kw_collect = @{ "collect" ~ !IDENT_CHAR }
+kw_concurrent = @{ "concurrent" ~ !IDENT_CHAR }
+kw_config = @{ "config" ~ !IDENT_CHAR }
+kw_connector = @{ "connector" ~ !IDENT_CHAR }
+kw_const = @{ "const" ~ !IDENT_CHAR }
+kw_context = @{ "context" ~ !IDENT_CHAR }
+kw_continue = @{ "continue" ~ !IDENT_CHAR }
+kw_decreasing = @{ "decreasing" ~ !IDENT_CHAR }
+kw_desc = @{ "desc" ~ !IDENT_CHAR }
+kw_duration = @{ "duration" ~ !IDENT_CHAR }
+kw_elif = @{ "elif" ~ !IDENT_CHAR }
+kw_else = @{ "else" ~ !IDENT_CHAR }
+kw_emit = @{ "emit" ~ !IDENT_CHAR }
+kw_event = @{ "event" ~ !IDENT_CHAR }
+kw_extends = @{ "extends" ~ !IDENT_CHAR }
+kw_false = @{ "false" ~ !IDENT_CHAR }
+kw_file = @{ "file" ~ !IDENT_CHAR }
+kw_filter = @{ "filter" ~ !IDENT_CHAR }
+kw_first = @{ "first" ~ !IDENT_CHAR }
+kw_float = @{ "float" ~ !IDENT_CHAR }
+kw_fn = @{ "fn" ~ !IDENT_CHAR }
+kw_for = @{ "for" ~ !IDENT_CHAR }
+kw_fork = @{ "fork" ~ !IDENT_CHAR }
+kw_from = @{ "from" ~ !IDENT_CHAR }
+kw_grpc = @{ "grpc" ~ !IDENT_CHAR }
+kw_http = @{ "http" ~ !IDENT_CHAR }
+kw_if = @{ "if" ~ !IDENT_CHAR }
+kw_import = @{ "import" ~ !IDENT_CHAR }
+kw_in = @{ "in" ~ !IDENT_CHAR }
+kw_increasing = @{ "increasing" ~ !IDENT_CHAR }
+kw_int = @{ "int" ~ !IDENT_CHAR }
+kw_is = @{ "is" ~ !IDENT_CHAR }
+kw_kafka = @{ "kafka" ~ !IDENT_CHAR }
+kw_let = @{ "let" ~ !IDENT_CHAR }
+kw_log = @{ "log" ~ !IDENT_CHAR }
+kw_map = @{ "map" ~ !IDENT_CHAR }
+kw_mqtt = @{ "mqtt" ~ !IDENT_CHAR }
+kw_nats = @{ "nats" ~ !IDENT_CHAR }
+kw_not = @{ "not" ~ !IDENT_CHAR }
+kw_null = @{ "null" ~ !IDENT_CHAR }
+kw_on_error = @{ "on_error" ~ !IDENT_CHAR }
+kw_or = @{ "or" ~ !IDENT_CHAR }
+kw_partition = @{ "partition" ~ !IDENT_CHAR }
+kw_pattern = @{ "pattern" ~ !IDENT_CHAR }
+kw_policy = @{ "policy" ~ !IDENT_CHAR }
+kw_print = @{ "print" ~ !IDENT_CHAR }
+kw_process = @{ "process" ~ !IDENT_CHAR }
+kw_return = @{ "return" ~ !IDENT_CHAR }
+kw_sequence = @{ "sequence" ~ !IDENT_CHAR }
+kw_sliding = @{ "sliding" ~ !IDENT_CHAR }
+kw_str = @{ "str" ~ !IDENT_CHAR }
+kw_stream = @{ "stream" ~ !IDENT_CHAR }
+kw_tap = @{ "tap" ~ !IDENT_CHAR }
+kw_then = @{ "then" ~ !IDENT_CHAR }
+kw_timestamp = @{ "timestamp" ~ !IDENT_CHAR }
+kw_true = @{ "true" ~ !IDENT_CHAR }
+kw_type = @{ "type" ~ !IDENT_CHAR }
+kw_var = @{ "var" ~ !IDENT_CHAR }
+kw_websocket = @{ "websocket" ~ !IDENT_CHAR }
+kw_where = @{ "where" ~ !IDENT_CHAR }
+kw_while = @{ "while" ~ !IDENT_CHAR }
+kw_within = @{ "within" ~ !IDENT_CHAR }
+kw_xor = @{ "xor" ~ !IDENT_CHAR }
