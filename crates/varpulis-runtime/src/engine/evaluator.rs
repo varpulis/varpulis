@@ -781,13 +781,15 @@ fn array_numbers(value: &Value) -> Option<Vec<f64>> {
     let Value::Array(arr) = value else {
         return None;
     };
-    arr.iter()
-        .map(|v| match v {
-            Value::Int(n) => Some(*n as f64),
-            Value::Float(f) if !f.is_nan() => Some(*f),
-            _ => None,
-        })
-        .collect()
+    let mut nums = Vec::with_capacity(arr.len());
+    for v in arr.iter() {
+        nums.push(match v {
+            Value::Int(n) => *n as f64,
+            Value::Float(f) if !f.is_nan() => *f,
+            _ => return None,
+        });
+    }
+    Some(nums)
 }
 
 /// [`array_numbers`] of a list that must hold at least one: the least, the
@@ -1297,28 +1299,26 @@ fn eval_method_call(
                     // pair for `(a, b) => ...`, leaves the whole list
                     // without a value: a list with that element left out
                     // would be computed from part of the input.
-                    let mapped: Option<Vec<Value>> = arr
-                        .iter()
-                        .map(|item| {
-                            let mut local = bindings.clone();
-                            // `(a, b) => ...` takes a pair apart
-                            // (`sliding_pairs()`).
-                            if let [first, second, ..] = params.as_slice() {
-                                let Value::Array(pair) = item else {
-                                    return None;
-                                };
-                                let [a, b] = pair.as_slice() else {
-                                    return None;
-                                };
-                                local.insert(first.clone(), a.clone());
-                                local.insert(second.clone(), b.clone());
-                            } else {
-                                local.insert(param_name.clone(), item.clone());
-                            }
-                            eval_inner(body, event, ctx, functions, &local)
-                        })
-                        .collect();
-                    return mapped.map(Value::array);
+                    let mut mapped = Vec::with_capacity(arr.len());
+                    for item in arr.into_iter() {
+                        let mut local = bindings.clone();
+                        // `(a, b) => ...` takes a pair apart
+                        // (`sliding_pairs()`).
+                        if let [first, second, ..] = params.as_slice() {
+                            let Value::Array(pair) = item else {
+                                return None;
+                            };
+                            let [a, b] = pair.as_slice() else {
+                                return None;
+                            };
+                            local.insert(first.clone(), a.clone());
+                            local.insert(second.clone(), b.clone());
+                        } else {
+                            local.insert(param_name.clone(), item);
+                        }
+                        mapped.push(eval_inner(body, event, ctx, functions, &local)?);
+                    }
+                    return Some(Value::array(mapped));
                 }
             }
             None

@@ -733,8 +733,12 @@ pub(super) fn sequence_match_event(
                 .insert(format!("{alias}_{k}").into(), v.clone());
         }
         // `alias.timestamp` reads the event's time when it has no field of
-        // that name, as `timestamp` does on the event itself.
-        if !captured.data.contains_key("timestamp") {
+        // that name, as `timestamp` does on the event itself. Built only for
+        // the aliases the stream reads that way: a string key per alias per
+        // match is not free.
+        if seq_cfg.timestamp_aliases.contains(alias.as_str())
+            && !captured.data.contains_key("timestamp")
+        {
             seq_event.data.insert(
                 format!("{alias}_timestamp").into(),
                 Value::Int(captured.timestamp.timestamp_millis()),

@@ -201,9 +201,24 @@ fn visit_expr(expr: &Expr, cfg: &mut SequenceMatchConfig) {
             visit_expr(left, cfg);
             visit_expr(right, cfg);
         }
-        Expr::Unary { expr: inner, .. }
-        | Expr::Member { expr: inner, .. }
-        | Expr::OptionalMember { expr: inner, .. } => visit_expr(inner, cfg),
+        Expr::Unary { expr: inner, .. } => visit_expr(inner, cfg),
+        // `alias.timestamp` reads the captured event's time, which the match
+        // event carries only for the aliases recorded here.
+        Expr::Member {
+            expr: inner,
+            member,
+        }
+        | Expr::OptionalMember {
+            expr: inner,
+            member,
+        } => {
+            if member == "timestamp" {
+                if let Expr::Ident(name) = inner.as_ref() {
+                    cfg.timestamp_aliases.insert(name.clone());
+                }
+            }
+            visit_expr(inner, cfg);
+        }
         Expr::Slice {
             expr: inner,
             start,
@@ -285,6 +300,23 @@ mod tests {
         let cfg = analyze(&e);
         assert!(cfg.aliases_needing_events.contains("tick"));
         assert!(cfg.aliases_needing_aggs.is_empty());
+    }
+
+    #[test]
+    fn alias_timestamp_marks_time() {
+        // b.timestamp - a.timestamp
+        let cfg = analyze(&Expr::Binary {
+            op: varpulis_core::ast::BinOp::Sub,
+            left: Box::new(member(ident("b"), "timestamp")),
+            right: Box::new(member(ident("a"), "timestamp")),
+        });
+        assert!(cfg.timestamp_aliases.contains("a"));
+        assert!(cfg.timestamp_aliases.contains("b"));
+        assert!(cfg.aliases_needing_events.is_empty());
+        // a.k reads a field the match event always carries.
+        assert!(analyze(&member(ident("a"), "k"))
+            .timestamp_aliases
+            .is_empty());
     }
 
     #[test]

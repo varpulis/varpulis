@@ -103,6 +103,7 @@ fn an_aggregate_field_the_engine_cannot_compute_is_a_load_error() {
             Err(e) => e.to_string(),
         };
         assert!(err.contains("cannot compute `r`"), "{item}: {err}");
+        assert_eq!(err.contains("last(...)"), item == "r: x", "{item}: {err}");
     }
 }
 

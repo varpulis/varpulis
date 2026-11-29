@@ -1064,12 +1064,20 @@ impl Engine {
                         // result with only a log line, so `.where()` and
                         // `.emit()` after it read a field that never came.
                         let Some((func, field)) = compiler::compile_agg_expr(&item.expr) else {
+                            let hint = match item.expr {
+                                varpulis_core::ast::Expr::Ident(_)
+                                | varpulis_core::ast::Expr::Member { .. } => {
+                                    ". A field has a value per event: last(...) or \
+                                     first(...) says which one"
+                                }
+                                _ => "",
+                            };
                             return Err(super::error::EngineError::Compilation(format!(
                                 ".aggregate() cannot compute `{}`: a field there is an \
                                  aggregate function (count, sum, avg, min, max, first, last, \
                                  stddev, ema, median, p50, p95, p99, percentile, \
                                  count_distinct), a literal, or +, -, *, / between \
-                                 aggregates and numbers, as in `(max(x) - min(x)) * 8`",
+                                 aggregates and numbers, as in `(max(x) - min(x)) * 8`{hint}",
                                 item.alias
                             )));
                         };

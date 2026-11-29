@@ -287,6 +287,10 @@ pub struct SequenceMatchConfig {
     /// Aliases read via `sum/avg/min/max/distinct_count(alias.field)`.
     /// These require the per-field numeric/distinct aggregates.
     pub aliases_needing_aggs: FxHashSet<String>,
+    /// Aliases read as `alias.timestamp`. For a captured event without a
+    /// `timestamp` field, the match event then carries `{alias}_timestamp`,
+    /// the event's time in epoch milliseconds.
+    pub timestamp_aliases: FxHashSet<String>,
 }
 
 /// Runtime operations that can be applied to a stream
