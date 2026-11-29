@@ -22,14 +22,20 @@ use crate::{Event, Value};
 /// - `TimeCreated`: RFC 3339.
 pub const TIME_FIELDS: [&str; 5] = ["@timestamp", "ts", "timestamp", "UtcTime", "TimeCreated"];
 
-/// The data key that marks an event whose time fields gave no usable time.
+/// The field that marks an event with no usable time:
+/// `@time_unreadable: true`, present only then.
 ///
-/// The event is placed at its arrival time, `timestamp` has no value on
-/// it, and the engine counts it in `times_unreadable`. The mark's value is
-/// a [`Value::Duration`], a kind no decoder makes from JSON text, so a
-/// payload field of this name does not mark its event. The mark never
-/// leaves the engine: an output carries [`TIME_UNREADABLE_FIELD`] instead.
-pub const TIME_UNREADABLE: &str = "#time unreadable";
+/// A decoder writes it when the event's time fields give no time in an
+/// accepted form. The event is placed at its arrival time, `timestamp` has
+/// no value on it, and the engine counts it in `times_unreadable`. The
+/// field goes out with the event, and on input it is read the same way:
+/// `true` makes the event's time unreadable whatever its time fields hold
+/// ([`flagged`]), so engines that read each other's output keep the
+/// state. An event built in code with the field set to `true` has no
+/// usable time either, and keeps the time it was given for its place. Any
+/// other value of this reserved field marks nothing, and an output drops
+/// it.
+pub const TIME_UNREADABLE_FIELD: &str = "@time_unreadable";
 
 /// A time field's value, as a decoder holds it.
 #[derive(Debug, Clone, Copy)]
@@ -110,8 +116,11 @@ pub fn event_time<'a>(mut field: impl FnMut(usize, &str) -> Option<TimeValue<'a>
     }
 }
 
-/// Give `event` the time its fields gave: [`EventTime::At`] sets it,
-/// [`EventTime::Unreadable`] marks the event with [`TIME_UNREADABLE`].
+/// Give `event` the time its fields gave.
+///
+/// [`EventTime::At`] sets it, [`EventTime::Unreadable`] marks the event
+/// with [`TIME_UNREADABLE_FIELD`]. Decoders call it once the fields are
+/// in, so the mark replaces any value of that field the payload carried.
 pub fn stamp(event: &mut Event, time: EventTime) {
     match time {
         EventTime::At(t) => event.timestamp = t,
@@ -119,17 +128,30 @@ pub fn stamp(event: &mut Event, time: EventTime) {
         EventTime::Unreadable => {
             event
                 .data
-                .insert(TIME_UNREADABLE.into(), Value::Duration(0));
+                .insert(TIME_UNREADABLE_FIELD.into(), Value::Bool(true));
         }
     }
 }
 
-/// Whether a data entry is the mark ([`TIME_UNREADABLE`]). The loops that
-/// copy an event's fields into another event or into a map skip it, so the
-/// mark stays the engine's own.
+/// Whether `key` is [`TIME_UNREADABLE_FIELD`]. The loops that copy an
+/// event's fields into another event or into a map skip it; a derived
+/// event takes the state from its source event through [`inherit`].
 #[inline]
-pub fn is_mark(key: &str, value: &Value) -> bool {
-    key == TIME_UNREADABLE && matches!(value, Value::Duration(_))
+pub fn is_reserved(key: &str) -> bool {
+    key == TIME_UNREADABLE_FIELD
+}
+
+/// The time of an event, given what its time fields gave and `flag`.
+///
+/// `flag` says the payload carries [`TIME_UNREADABLE_FIELD`] as `true`:
+/// the time is then unreadable whatever the time fields gave, as when an
+/// engine reads another one's output. Any other value is ignored.
+pub fn flagged(flag: bool, time: EventTime) -> EventTime {
+    if flag {
+        EventTime::Unreadable
+    } else {
+        time
+    }
 }
 
 /// Give `derived`, an event that takes its time from `source`, that time's
@@ -141,28 +163,21 @@ pub fn inherit(derived: &mut Event, source: &Event) {
     }
 }
 
-/// The field an event leaving the engine carries when its time fields gave
-/// no usable time: `@time_unreadable: true`, present only then. Its
-/// `timestamp` is then its arrival time.
-pub const TIME_UNREADABLE_FIELD: &str = "@time_unreadable";
-
-/// Put an event leaving the engine in its output form: the mark becomes
-/// [`TIME_UNREADABLE_FIELD`], and a field of that name the event carried
-/// in is dropped, so the field says what this engine read.
+/// Put an event leaving the engine in its output form: the field stays
+/// when it says `true`, and any other value of it is dropped.
 pub fn as_output(event: &mut Event) {
-    if event.time_unreadable() {
-        event.data.shift_remove(TIME_UNREADABLE);
-        event
-            .data
-            .insert(TIME_UNREADABLE_FIELD.into(), Value::Bool(true));
-    } else {
+    if needs_output_form(event) {
         event.data.shift_remove(TIME_UNREADABLE_FIELD);
     }
 }
 
-/// Whether [`as_output`] changes `event`.
+/// Whether the event carries the reserved field with a value other than
+/// `true`, which [`as_output`] drops.
 fn needs_output_form(event: &Event) -> bool {
-    event.time_unreadable() || event.data.contains_key(TIME_UNREADABLE_FIELD)
+    event
+        .data
+        .get(TIME_UNREADABLE_FIELD)
+        .is_some_and(|v| !matches!(v, Value::Bool(true)))
 }
 
 /// [`as_output`] on a copy of `event`; `None` when the event is its own
@@ -186,9 +201,17 @@ pub fn output_batch(events: &[SharedEvent]) -> Option<Vec<SharedEvent>> {
     })
 }
 
-/// The event's time of a JSON object's fields.
+/// The event's time of a JSON object's fields: unreadable when the object
+/// carries `@time_unreadable: true` ([`flagged`]).
 pub fn json_event_time(obj: &serde_json::Map<String, serde_json::Value>) -> EventTime {
-    event_time(|_, name| obj.get(name).map(TimeValue::of_json))
+    let flag = matches!(
+        obj.get(TIME_UNREADABLE_FIELD),
+        Some(serde_json::Value::Bool(true))
+    );
+    flagged(
+        flag,
+        event_time(|_, name| obj.get(name).map(TimeValue::of_json)),
+    )
 }
 
 #[cfg(test)]
@@ -231,6 +254,19 @@ mod tests {
             at(2000)
         );
         assert_eq!(time_of(r#"{"k": 1}"#), EventTime::Absent);
+    }
+
+    #[test]
+    fn the_reserved_field_marks_the_time_unreadable() {
+        for json in [
+            r#"{"@timestamp": "2020-01-01T00:00:01Z", "@time_unreadable": true}"#,
+            r#"{"@time_unreadable": true}"#,
+        ] {
+            assert_eq!(time_of(json), EventTime::Unreadable, "{json}");
+        }
+        let at = EventTime::At(DateTime::from_timestamp_millis(1000).unwrap());
+        assert_eq!(time_of(r#"{"ts": 1000, "@time_unreadable": "yes"}"#), at);
+        assert_eq!(time_of(r#"{"ts": 1000, "@time_unreadable": false}"#), at);
     }
 
     #[test]

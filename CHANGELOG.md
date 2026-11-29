@@ -51,7 +51,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from it (an `.emit()`, a `.process()` emit, a stream that passes events
   on, a sequence it completes) has no usable time either. An event that
   leaves the engine with no usable time carries `@time_unreadable: true`,
-  present only then.
+  present only then. An input event that carries `@time_unreadable: true`
+  has no usable time either, so engines that read each other's output
+  keep the state; any other value of that field is ignored.
 - A closure whose condition reads its own alias in an expression
   (`v > x.v * 1.1`, `v >= abs(x.v)`, `v == x.v + 0.0`) never matched: only
   a plain `v > x.v` counted as a reference to the alias, so the first

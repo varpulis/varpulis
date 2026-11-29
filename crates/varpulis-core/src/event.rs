@@ -35,12 +35,13 @@ pub struct Event {
 }
 
 impl Event {
-    /// Whether the event's time fields gave no time in an accepted form
-    /// ([`crate::event_time::TIME_UNREADABLE`]).
+    /// Whether the event has no usable time: its time fields gave none in
+    /// an accepted form, or it came in with `@time_unreadable: true`
+    /// ([`crate::event_time::TIME_UNREADABLE_FIELD`]).
     pub fn time_unreadable(&self) -> bool {
         matches!(
-            self.data.get(crate::event_time::TIME_UNREADABLE),
-            Some(crate::Value::Duration(_))
+            self.data.get(crate::event_time::TIME_UNREADABLE_FIELD),
+            Some(crate::Value::Bool(true))
         )
     }
 

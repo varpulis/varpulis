@@ -278,7 +278,7 @@ impl JoinBuffer {
             match maybe_event {
                 Some(event) => {
                     for (field, value) in &event.data {
-                        if varpulis_core::event_time::is_mark(field, value) {
+                        if varpulis_core::event_time::is_reserved(field) {
                             continue;
                         }
                         let prefixed_key = format!("{source}.{field}");

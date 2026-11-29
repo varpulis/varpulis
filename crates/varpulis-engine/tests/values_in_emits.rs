@@ -642,17 +642,104 @@ stream S = A
     assert_eq!(out.len(), 1);
     assert_eq!(program.losses().times_unreadable, 0);
     assert!(out[0].get("@time_unreadable").is_none(), "{:?}", out[0]);
-    // A payload field named like the mark does not mark its event.
-    let mut program = compile(vpl);
-    let body = at(2, r##""k": "x", "#time unreadable": true"##);
-    let out = run(&mut program, "S", &[("A", body)]);
-    assert_eq!(out.len(), 1);
-    assert_eq!(program.losses().times_unreadable, 0);
-    assert!(out[0].get("@time_unreadable").is_none(), "{:?}", out[0]);
 }
 
-/// Every output of one JSON event, each checked to carry no mark at any
-/// depth.
+/// `@time_unreadable: true` on an input event makes its time unreadable,
+/// whatever its time fields hold: it is placed at its arrival, `timestamp`
+/// has no value on it, it is counted, and its outputs carry the field. Any
+/// other value of the field marks nothing, and an output drops it.
+#[test]
+fn the_reserved_field_on_input_makes_the_time_unreadable() {
+    let vpl = "
+connector Out = console()
+
+event A:
+    k: str
+
+stream S = A
+    .emit(k: k, t: timestamp)
+
+stream P = A
+    .where(k == \"x\")
+    .to(Out)
+";
+    let mut program = compile(vpl);
+    let body = r#"{"k": "x", "@timestamp": "2020-01-01T00:00:01Z", "@time_unreadable": true}"#;
+    let out = outputs(&mut program, "A", body);
+    assert_eq!(out.len(), 2, "{out:?}");
+    for (stream, payload) in &out {
+        assert!(payload.get("t").is_none(), "{stream}: {payload}");
+        assert_eq!(payload["@time_unreadable"], true, "{stream}: {payload}");
+        // At its arrival, not at the time its fields give.
+        let placed = payload["timestamp"].as_str().unwrap();
+        assert!(!placed.starts_with("2020"), "{stream}: {payload}");
+    }
+    assert_eq!(program.losses().times_unreadable, 1);
+
+    for value in ["false", r#""true""#, "1", "null"] {
+        let mut program = compile(vpl);
+        let body = at(2, &format!(r#""k": "x", "@time_unreadable": {value}"#));
+        let out = outputs(&mut program, "A", &body);
+        assert_eq!(out.len(), 2, "{value}: {out:?}");
+        for (stream, payload) in &out {
+            assert!(
+                payload.get("@time_unreadable").is_none(),
+                "{value}, {stream}: {payload}"
+            );
+        }
+        assert!(out.iter().any(|(_, p)| p["t"] == ms(2)), "{value}: {out:?}");
+        assert_eq!(program.losses().times_unreadable, 0, "{value}");
+    }
+}
+
+/// Engines that read each other's output keep the state: an output of one
+/// Program without a usable time, fed to another, has none there either,
+/// it counts there, and the second Program's output carries the field
+/// again. An output with a usable time keeps that time.
+#[test]
+fn a_chained_program_keeps_an_unreadable_time() {
+    let mut first = compile(
+        "
+event A:
+    k: str
+
+stream E = A
+    .emit(k: k, t: timestamp)
+",
+    );
+    let mut second = compile(
+        "
+event E:
+    k: str
+
+stream F = E
+    .emit(k: k, t: timestamp)
+",
+    );
+    let mut out = Vec::new();
+    for body in [
+        at(1, r#""k": "y""#),
+        r#"{"k": "x", "timestamp": "yesterday"}"#.to_string(),
+    ] {
+        for (stream, payload) in outputs(&mut first, "A", &body) {
+            assert_eq!(stream, "E", "{payload}");
+            out.extend(outputs(&mut second, "E", &payload.to_string()));
+        }
+    }
+    assert_eq!(out.len(), 2, "{out:?}");
+    let (readable, unreadable) = (&out[0].1, &out[1].1);
+    assert_eq!(unreadable["k"], "x", "{unreadable}");
+    assert!(unreadable.get("t").is_none(), "{unreadable}");
+    assert_eq!(unreadable["@time_unreadable"], true, "{unreadable}");
+    assert_eq!(readable["k"], "y", "{readable}");
+    assert_eq!(readable["t"], ms(1), "{readable}");
+    assert!(readable.get("@time_unreadable").is_none(), "{readable}");
+    assert_eq!(first.losses().times_unreadable, 1);
+    assert_eq!(second.losses().times_unreadable, 1);
+}
+
+/// Every output of one JSON event, each checked to carry the reserved field
+/// at its top level only, and only as `true`.
 fn outputs(
     program: &mut Program,
     event_type: &str,
@@ -661,19 +748,14 @@ fn outputs(
     let mut out = Vec::new();
     for emit in program.feed_json(event_type, json.as_bytes()).unwrap() {
         let payload = emit.to_json();
-        assert!(
-            !payload.to_string().contains("#time unreadable"),
-            "{payload}"
-        );
-        assert!(
-            !emit
-                .event
-                .data
-                .keys()
-                .any(|k| k.contains("#time unreadable")),
-            "{:?}",
-            emit.event
-        );
+        let mut rest = payload.clone();
+        if let Some(flag) = rest
+            .as_object_mut()
+            .and_then(|fields| fields.remove("@time_unreadable"))
+        {
+            assert_eq!(flag, true, "{payload}");
+        }
+        assert!(!rest.to_string().contains("@time_unreadable"), "{payload}");
         out.push((emit.stream.clone(), payload));
     }
     out

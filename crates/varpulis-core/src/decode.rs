@@ -56,6 +56,7 @@ enum KeyTag {
     Timestamp,
     UtcTime,
     TimeCreated,
+    TimeUnreadable,
 }
 
 impl KeyTag {
@@ -67,7 +68,7 @@ impl KeyTag {
             Self::Timestamp => Some(2),
             Self::UtcTime => Some(3),
             Self::TimeCreated => Some(4),
-            Self::Plain | Self::EventType => None,
+            Self::Plain | Self::EventType | Self::TimeUnreadable => None,
         }
     }
 }
@@ -80,6 +81,7 @@ fn classify_key(key: &str) -> KeyTag {
         "timestamp" => KeyTag::Timestamp,
         "UtcTime" => KeyTag::UtcTime,
         "TimeCreated" => KeyTag::TimeCreated,
+        crate::event_time::TIME_UNREADABLE_FIELD => KeyTag::TimeUnreadable,
         _ => KeyTag::Plain,
     }
 }
@@ -223,6 +225,7 @@ impl<'de> Visitor<'de> for EventSeed<'_, '_> {
         // Where each time field is in `data`: a key given twice keeps its
         // place and takes the last value, as a JSON map reads it.
         let mut time_slots: [Option<usize>; 5] = [None; 5];
+        let mut flag_slot: Option<usize> = None;
         let mut overflowed = false;
 
         while let Some((key, tag)) = map.next_key_seed(KeySeed {
@@ -263,16 +266,25 @@ impl<'de> Visitor<'de> for EventSeed<'_, '_> {
             let (index, _) = data.insert_full(key, value);
             if let Some(slot) = tag.time_slot() {
                 time_slots[slot] = Some(index);
+            } else if matches!(tag, KeyTag::TimeUnreadable) {
+                flag_slot = Some(index);
             }
         }
 
         self.decoder.capacity_hint = data.len().clamp(4, limits::MAX_FIELDS_PER_EVENT);
 
-        // The time fields, read as every decoder reads them.
-        let time = crate::event_time::event_time(|i, _| {
-            let (_, value) = data.get_index(time_slots[i]?)?;
-            Some(crate::event_time::TimeValue::of(value))
-        });
+        // The time fields, read as every decoder reads them, and the field
+        // an engine writes on an event it read no time for.
+        let flag = flag_slot
+            .and_then(|i| data.get_index(i))
+            .is_some_and(|(_, v)| matches!(v, crate::Value::Bool(true)));
+        let time = crate::event_time::flagged(
+            flag,
+            crate::event_time::event_time(|i, _| {
+                let (_, value) = data.get_index(time_slots[i]?)?;
+                Some(crate::event_time::TimeValue::of(value))
+            }),
+        );
 
         let event_type =
             event_type.unwrap_or_else(|| self.decoder.intern_type(self.default_event_type));
@@ -546,6 +558,39 @@ mod tests {
         assert_eq!(e.timestamp.timestamp_millis(), 1_577_836_801_000);
         let e = decode(r#"{"timestamp": "2020-01-01T00:00:01Z", "ts": 2000}"#);
         assert_eq!(e.timestamp.timestamp_millis(), 2000);
+    }
+
+    /// `@time_unreadable: true`, the field an engine writes on an event it
+    /// read no time for, makes the time unreadable whatever the time fields
+    /// hold: the event is placed at its arrival. Any other value marks
+    /// nothing.
+    #[test]
+    fn the_reserved_field_makes_the_time_unreadable() {
+        for payload in [
+            r#"{"@timestamp": "2020-01-01T00:00:01Z", "@time_unreadable": true}"#,
+            r#"{"@time_unreadable": true, "ts": 2000}"#,
+            r#"{"@time_unreadable": true}"#,
+        ] {
+            let e = decode(payload);
+            assert!(e.time_unreadable(), "{payload}");
+            assert!(
+                e.timestamp.timestamp_millis() > 1_577_836_801_000,
+                "{payload}"
+            );
+        }
+        for payload in [
+            r#"{"ts": 2000, "@time_unreadable": "true"}"#,
+            r#"{"ts": 2000, "@time_unreadable": false}"#,
+            r#"{"ts": 2000, "@time_unreadable": true, "@time_unreadable": 1}"#,
+        ] {
+            let e = decode(payload);
+            assert!(!e.time_unreadable(), "{payload}");
+            assert_eq!(e.timestamp.timestamp_millis(), 2000, "{payload}");
+        }
+        // A time no field gives, and a value of the field the payload set:
+        // the event is marked all the same.
+        let e = decode(r#"{"@time_unreadable": "no", "timestamp": "yesterday"}"#);
+        assert!(e.time_unreadable());
     }
 
     #[test]

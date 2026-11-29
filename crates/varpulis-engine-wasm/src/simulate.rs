@@ -270,8 +270,6 @@ mod tests {
         assert_eq!(unreadable["x"], 42, "{unreadable}");
         assert!(unreadable.get("t").is_none(), "{unreadable}");
         assert_eq!(unreadable["@time_unreadable"], true, "{unreadable}");
-        let shown = unreadable.to_string();
-        assert!(!shown.contains("#time unreadable"), "{shown}");
         assert_eq!(out.losses.times_unreadable, 1);
     }
 

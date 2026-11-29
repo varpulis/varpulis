@@ -75,6 +75,12 @@ pub mod decode {
             assert_equivalent(r#"{"timestamp": "yesterday", "timestamp": 3000}"#);
             assert_equivalent(r#"{"UtcTime": "2020-10-18 07:50:05.917", "k": 1}"#);
             assert_equivalent(
+                r#"{"k": 1, "@timestamp": "2030-01-01T00:00:00Z", "@time_unreadable": true}"#,
+            );
+            assert_equivalent(r#"{"k": 1, "ts": 1000, "@time_unreadable": "yes"}"#);
+            assert_equivalent(r#"{"k": 1, "timestamp": "bad", "@time_unreadable": false}"#);
+            assert_equivalent(r#"{"k": 1, "@time_unreadable": true, "@time_unreadable": false}"#);
+            assert_equivalent(
                 r#"{"@timestamp": "2030-01-01T00:00:00Z", "ts": 1775990400000, "device_id": "dev_0"}"#,
             );
             assert_equivalent(r#"{"nested": {"a": 1, "b": [1, 2.5, "x", null, true]}, "ts": 5}"#);

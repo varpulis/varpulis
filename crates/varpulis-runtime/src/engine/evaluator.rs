@@ -2075,7 +2075,9 @@ pub fn pattern_events(events: &[SharedEvent]) -> Value {
                     Value::Str(e.event_type.to_string().into()),
                 );
                 for (k, v) in &e.data {
-                    map.insert(k.clone(), v.clone());
+                    if !varpulis_core::event_time::is_reserved(k) {
+                        map.insert(k.clone(), v.clone());
+                    }
                 }
                 // The event's time (one clock), whatever field of that name
                 // it carries.
@@ -2085,7 +2087,6 @@ pub fn pattern_events(events: &[SharedEvent]) -> Value {
                     }
                     None => {
                         map.shift_remove("timestamp");
-                        map.shift_remove(varpulis_core::event_time::TIME_UNREADABLE);
                     }
                 }
                 Value::map(map)

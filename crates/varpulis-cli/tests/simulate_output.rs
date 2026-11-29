@@ -3,8 +3,8 @@
 use std::process::Command;
 
 /// An event whose time fields hold no time in an accepted form prints with
-/// `@time_unreadable: true`, and only such an event; the engine's own mark
-/// is never printed.
+/// `@time_unreadable: true`, and only such an event. An event that comes in
+/// with that field set to `true` has no usable time either.
 #[test]
 fn the_output_field_marks_only_an_unreadable_time() {
     let dir = std::env::temp_dir().join(format!("varpulis-cli-mark-{}", std::process::id()));
@@ -19,7 +19,8 @@ fn the_output_field_marks_only_an_unreadable_time() {
     .unwrap();
     std::fs::write(
         &events,
-        "@1s T { x: 43 }\n{\"type\": \"T\", \"x\": 42, \"timestamp\": \"yesterday\"}\n",
+        "@1s T { x: 43 }\n{\"type\": \"T\", \"x\": 42, \"timestamp\": \"yesterday\"}\n\
+         {\"type\": \"T\", \"x\": 44, \"timestamp\": 2000, \"@time_unreadable\": true}\n",
     )
     .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_varpulis"))
@@ -45,8 +46,9 @@ fn the_output_field_marks_only_an_unreadable_time() {
             .collect()
     };
     // The pass-through's event and R's, for each input.
-    let (unreadable, readable) = (lines("42"), lines("43"));
-    assert_eq!(unreadable.len(), 2, "{stdout}");
+    let (mut unreadable, readable) = (lines("42"), lines("43"));
+    unreadable.extend(lines("44"));
+    assert_eq!(unreadable.len(), 4, "{stdout}");
     assert_eq!(readable.len(), 2, "{stdout}");
     for line in &unreadable {
         assert!(line.contains("\"@time_unreadable\":true"), "{stdout}");
@@ -59,5 +61,4 @@ fn the_output_field_marks_only_an_unreadable_time() {
         readable.iter().any(|l| l.contains("\"t\":1000")),
         "{stdout}"
     );
-    assert!(!stdout.contains("#time unreadable"), "{stdout}");
 }

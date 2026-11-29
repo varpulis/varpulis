@@ -62,23 +62,22 @@ fn build_events_array(events: &[&Event], cap: usize) -> Vec<Value> {
 /// whatever field of that name it carries.
 fn event_map(ev: &Event, time: bool) -> IndexMap<Arc<str>, Value, FxBuildHasher> {
     let mut map = IndexMap::with_capacity_and_hasher(ev.data.len() + 1, FxBuildHasher);
-    // The mark stays the engine's own: a map can reach an output.
-    let mut unreadable = false;
+    // The reserved field stays out (a map can reach an output): with
+    // `time`, an absent `timestamp` says the time is unreadable.
     for (k, v) in &ev.data {
-        if varpulis_core::event_time::is_mark(k, v) {
-            unreadable = true;
+        if varpulis_core::event_time::is_reserved(k) {
             continue;
         }
         map.insert(k.clone(), v.clone());
     }
     if time {
-        if unreadable {
-            map.shift_remove("timestamp");
-        } else {
-            map.insert(
-                "timestamp".into(),
-                Value::Int(ev.timestamp.timestamp_millis()),
-            );
+        match ev.time_millis() {
+            Some(ms) => {
+                map.insert("timestamp".into(), Value::Int(ms));
+            }
+            None => {
+                map.shift_remove("timestamp");
+            }
         }
     }
     map
@@ -719,8 +718,8 @@ pub(super) fn sequence_match_event(
             // Collect all unique field names across events
             let mut all_fields: Vec<Arc<str>> = Vec::new();
             for ev in events {
-                for (k, v) in &ev.data {
-                    if varpulis_core::event_time::is_mark(k, v) {
+                for (k, _) in &ev.data {
+                    if varpulis_core::event_time::is_reserved(k) {
                         continue;
                     }
                     if !all_fields.iter().any(|f| f == k) {
@@ -790,7 +789,7 @@ pub(super) fn sequence_match_event(
     // Flatten captured events (backward-compatible alias_field access)
     for (alias, captured) in &match_result.captured {
         for (k, v) in &captured.data {
-            if varpulis_core::event_time::is_mark(k, v) {
+            if varpulis_core::event_time::is_reserved(k) {
                 continue;
             }
             seq_event

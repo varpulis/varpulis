@@ -23,8 +23,6 @@ pub fn json_to_event(event_type: &str, json: &serde_json::Value) -> Event {
     // Pre-size the IndexMap to the field count to avoid rehashing.
     let mut event = Event::with_capacity(event_type, obj.len());
 
-    varpulis_core::event_time::stamp(&mut event, varpulis_core::event_time::json_event_time(obj));
-
     let mut field_count = 0;
     for (key, value) in obj {
         if key != "event_type" {
@@ -43,6 +41,8 @@ pub fn json_to_event(event_type: &str, json: &serde_json::Value) -> Event {
         }
     }
 
+    // Once the fields are in, as every decoder does it.
+    varpulis_core::event_time::stamp(&mut event, varpulis_core::event_time::json_event_time(obj));
     event
 }
 

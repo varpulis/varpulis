@@ -163,8 +163,13 @@ no usable time. A window's result keeps the window's time.
 
 An event that leaves the engine with no usable time, to an output, a
 sink or a log, carries the field `@time_unreadable: true`, and its
-`timestamp` is its arrival time. The field is present only then: the
-engine writes it, and drops one an input event carries.
+`timestamp` is its arrival time. The field is present only then.
+
+On input the field is read the same way, so an engine that reads another
+engine's output keeps the state: an event that comes in with
+`@time_unreadable: true` has no usable time, whatever its time fields
+hold, and is treated as an event whose time fields gave none. Any other
+value of this reserved field is ignored, and an output drops it.
 
 A `timestamp` field that differs from the event's time, as epoch seconds
 next to `@timestamp`, is shadowed: `timestamp` reads the event's time, and
