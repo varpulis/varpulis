@@ -644,6 +644,98 @@ stream S = A
     assert!(out[0].get("@time_unreadable").is_none(), "{:?}", out[0]);
 }
 
+/// An event with no usable time is placed at the engine's current event
+/// time, the latest it has read, so it moves no clock. In a replay, the
+/// `.within()` and the time window around it hold, and the event after it
+/// is on time, where its arrival time made that one late.
+#[test]
+fn an_unreadable_time_moves_no_clock() {
+    let mut program = compile(
+        "
+event A:
+    k: str
+
+stream Guard = A
+    .watermark(out_of_order: 0s)
+    .allowed_lateness(0s)
+    .where(k == \"none\")
+
+stream Pair = A as first -> A as second
+    .within(1h)
+    .emit(a: first.k, b: second.k)
+
+stream Count = A
+    .window(1m)
+    .aggregate(n: count())
+    .emit(n: n)
+",
+    );
+    let mut out = outputs(&mut program, "A", &at(1, r#""k": "x""#));
+    let unreadable = outputs(&mut program, "A", r#"{"k": "u", "timestamp": "yesterday"}"#);
+    out.extend(unreadable.iter().cloned());
+    out.extend(outputs(&mut program, "A", &at(3, r#""k": "z""#)));
+    out.extend(
+        program
+            .end_of_input()
+            .unwrap()
+            .iter()
+            .map(|e| (e.stream.clone(), e.to_json())),
+    );
+
+    // Placed at 10:00:01, the latest time read.
+    let (_, pair) = unreadable
+        .iter()
+        .find(|(stream, _)| stream == "Pair")
+        .expect("x then u");
+    assert_eq!(pair["timestamp"], "2026-11-29T10:00:01Z", "{pair}");
+    assert_eq!(pair["@time_unreadable"], true, "{pair}");
+    // z is on time, and the pattern takes it.
+    assert!(
+        out.iter().any(|(s, p)| s == "Pair" && p["b"] == "z"),
+        "{out:?}"
+    );
+    assert!(
+        out.iter().any(|(s, p)| s == "Count" && p["n"] == 3),
+        "{out:?}"
+    );
+    let losses = program.losses();
+    assert_eq!(losses.times_unreadable, 1);
+    assert_eq!(losses.late_events, 0);
+}
+
+/// Before any time has been read, an event with no usable time keeps its
+/// arrival time, and the engine's current time starts there: the next one
+/// is placed at the same time.
+#[test]
+fn a_first_unreadable_time_keeps_its_arrival() {
+    let mut program = compile(
+        "
+event A:
+    k: str
+
+stream S = A
+    .emit(k: k, t: timestamp)
+",
+    );
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let mut placed = Vec::new();
+    for k in ["u", "v"] {
+        let body = format!(r#"{{"k": "{k}", "timestamp": "yesterday"}}"#);
+        let emits = program.feed_json("A", body.as_bytes()).unwrap();
+        assert_eq!(emits.len(), 1, "{k}");
+        let payload = emits[0].to_json();
+        assert!(payload.get("t").is_none(), "{payload}");
+        assert_eq!(payload["@time_unreadable"], true, "{payload}");
+        placed.push(emits[0].event.timestamp);
+    }
+    assert!(placed[0].timestamp_millis() >= before, "{placed:?}");
+    assert_eq!(placed[0], placed[1]);
+    assert_eq!(program.losses().times_unreadable, 2);
+}
+
 /// `@time_unreadable: true` on an input event makes its time unreadable,
 /// whatever its time fields hold: it is placed at its arrival, `timestamp`
 /// has no value on it, it is counted, and its outputs carry the field. Any

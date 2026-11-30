@@ -1853,6 +1853,9 @@ pub struct BinnedSlidingWindow {
     /// C2b: how long bins stay resident past the watermark so
     /// within-lateness events can still be admitted (milliseconds).
     allowed_lateness_ms: i64,
+    /// Watermark mode: events that came after every grid window holding
+    /// them had been finalized, so that no result takes them.
+    late_events: u64,
 }
 
 impl BinnedSlidingWindow {
@@ -1886,7 +1889,15 @@ impl BinnedSlidingWindow {
             window_ms,
             watermark_driven: false,
             allowed_lateness_ms: 0,
+            late_events: 0,
         }
+    }
+
+    /// Watermark mode: events that came after every grid window holding them
+    /// had been finalized. They are kept in their bin, and no result takes
+    /// them (v1: accumulate, emit once).
+    pub const fn late_events(&self) -> u64 {
+        self.late_events
     }
 
     /// Create a binned window in watermark-driven (event-time) mode.
@@ -1925,6 +1936,12 @@ impl BinnedSlidingWindow {
     pub fn add_shared(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
         let event_time_ms = event.timestamp.timestamp_millis();
         let bin_key = self.bin_key(event_time_ms);
+
+        // Watermark mode: the latest grid window holding the event starts at
+        // its bin; when that one is finalized, so are all the others.
+        if self.watermark_driven && self.last_emit_bin.is_some_and(|last| bin_key <= last) {
+            self.late_events += 1;
+        }
 
         // Insert into bin
         let bin = self.bins.entry(bin_key).or_insert_with(WindowBin::new);
@@ -2174,6 +2191,9 @@ pub struct PartitionedBinnedSlidingWindow {
     /// The slide bin of the clock at the last scan: partitions only come due
     /// when the clock enters a later bin.
     last_due_bin: Option<i64>,
+    /// [`BinnedSlidingWindow::late_events`] of every partition, kept here
+    /// since an idle partition's window is dropped.
+    late_events: u64,
 }
 
 impl PartitionedBinnedSlidingWindow {
@@ -2192,7 +2212,13 @@ impl PartitionedBinnedSlidingWindow {
             watermark_driven: false,
             allowed_lateness: Duration::zero(),
             last_due_bin: None,
+            late_events: 0,
         }
+    }
+
+    /// [`BinnedSlidingWindow::late_events`] over all partitions.
+    pub const fn late_events(&self) -> u64 {
+        self.late_events
     }
 
     /// Create a partitioned binned window in watermark-driven (event-time)
@@ -2242,7 +2268,10 @@ impl PartitionedBinnedSlidingWindow {
         );
 
         if let Some(window) = self.windows.get_mut(&key) {
-            return window.add_shared(event);
+            let before = window.late_events();
+            let result = window.add_shared(event);
+            self.late_events += window.late_events() - before;
+            return result;
         }
         let mut window = self.new_inner_window();
         let result = window.add_shared(event);

@@ -126,7 +126,8 @@ would fire it. With `TimerClock::Host`, `Program::next_deadline` says when a
 timer is next due and `Program::fire_due(now)` fires it. With
 `TimerClock::EventTime`, as `varpulis check` and `varpulis simulate` use,
 every event fed also moves the timers' clock to its time when later, and a
-timer due at or before that time fires first. A clock that jumps over
+timer due at or before that time fires first; an event with no usable time
+does not move it. A clock that jumps over
 several periods fires a timer once, for the latest of them, and counts the
 others as skipped. A timer's event is the engine's own: a `.watermark()`
 never judges it late. The period and the `initial_delay` are duration

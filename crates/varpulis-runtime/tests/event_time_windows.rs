@@ -143,6 +143,8 @@ fn beyond_lateness_routed_to_side_output_within_lateness_admitted() {
     );
     assert_eq!(&*side[0].event_type, "LateEvents");
     assert_eq!(num(&side[0], "value"), 77);
+    // Sent to the side output, so not lost.
+    assert_eq!(engine.loss_counters().late_events, 0);
 
     // ts=1.5s ≥ watermark − lateness: within lateness → admitted silently
     // (its window [1s,2s) already graduated → no emission, no side-output).
@@ -153,10 +155,80 @@ fn beyond_lateness_routed_to_side_output_within_lateness_admitted() {
         rx.try_recv().is_err(),
         "within-lateness event must not side-output"
     );
+    // Its window has given its result, so no result takes it: lost.
+    assert_eq!(engine.loss_counters().late_events, 1);
 
     // The final drain shows neither late event contaminated a later window.
     engine.flush_final_watermark_sync().expect("drain");
     assert_eq!(drain_n_s(&mut rx), vec![(1, 2)]);
+}
+
+// =============================================================================
+// (c2) Late drops are counted in `late_events`
+// =============================================================================
+
+/// An event dropped behind the watermark counts once, however many streams
+/// read its type; an event on time does not count.
+#[test]
+fn a_drop_behind_the_watermark_counts_once() {
+    let (mut engine, _rx) = engine_with(
+        r"
+        stream W = SensorEvent
+            .watermark(out_of_order: 0s)
+            .allowed_lateness(0s)
+            .window(1s)
+            .aggregate(n: count(), s: sum(value))
+            .emit(n: n, s: s)
+
+        stream V = SensorEvent
+            .where(value > 0)
+            .emit(v: value)
+        ",
+    );
+    engine
+        .process_batch_sync(vec![ev(0, 1), ev(2_000, 2)])
+        .expect("process");
+    assert_eq!(engine.loss_counters().late_events, 0);
+    // 0.5 s, behind the watermark (2 s), no lateness allowed: dropped.
+    engine
+        .process_batch_sync(vec![ev(500, 3)])
+        .expect("process");
+    assert_eq!(engine.loss_counters().late_events, 1);
+    engine
+        .process_batch_sync(vec![ev(2_500, 4)])
+        .expect("process");
+    assert_eq!(engine.loss_counters().late_events, 1);
+}
+
+/// A `.window().aggregate()` without `.watermark()` drops an event whose
+/// bin it has already given, and counts it; an event for an open bin does
+/// not count. Unpartitioned and partitioned.
+#[test]
+fn a_window_drops_and_counts_an_event_for_a_bin_it_gave() {
+    for partition in ["", ".partition_by(zone)"] {
+        let (mut engine, mut rx) = engine_with(&format!(
+            r"
+            stream W = SensorEvent
+                {partition}
+                .window(1s)
+                .aggregate(n: count(), s: sum(value))
+                .emit(n: n, s: s)
+            "
+        ));
+        let ev = |offset_ms: i64, value: i64| ev(offset_ms, value).with_field("zone", "a");
+        engine
+            .process_batch_sync(vec![ev(0, 1), ev(2_000, 2)])
+            .expect("process");
+        assert_eq!(drain_n_s(&mut rx), vec![(1, 1)], "{partition}");
+        engine
+            .process_batch_sync(vec![ev(500, 3)])
+            .expect("process");
+        assert_eq!(engine.loss_counters().late_events, 1, "{partition}");
+        engine
+            .process_batch_sync(vec![ev(2_500, 4)])
+            .expect("process");
+        assert_eq!(engine.loss_counters().late_events, 1, "{partition}");
+    }
 }
 
 // =============================================================================

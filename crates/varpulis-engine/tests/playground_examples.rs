@@ -118,9 +118,11 @@ fn assert_no_loss(id: &str, what: &str, losses: &LossCounters) {
             losses.runs_dropped,
             losses.runs_evicted,
             losses.filters_without_value,
-            losses.timer_periods_skipped
+            losses.timer_periods_skipped,
+            losses.times_unreadable,
+            losses.late_events
         ),
-        (0, 0, 0, 0),
+        (0, 0, 0, 0, 0, 0),
         "{id} ({what}): the engine let something go: {losses:?}"
     );
 }

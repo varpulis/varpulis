@@ -119,6 +119,12 @@ pub struct Engine {
     /// Events whose time fields gave no usable time
     /// ([`LossCounters::times_unreadable`]).
     pub(super) times_unreadable: u64,
+    /// The engine's current event time: the latest time of an input event,
+    /// where an event with no usable time is placed.
+    pub(super) latest_event_time: Option<DateTime<Utc>>,
+    /// Events dropped behind the watermark ([`LossCounters::late_events`]);
+    /// the windows count their own.
+    pub(super) late_events: u64,
     pub(super) output_events_emitted: u64,
     /// Prometheus metrics (async-runtime only)
     #[cfg(feature = "async-runtime")]
@@ -350,6 +356,8 @@ impl Engine {
             physical_plan: None,
             udf_registry: UdfRegistry::new(),
             times_unreadable: 0,
+            latest_event_time: None,
+            late_events: 0,
             trace_collector: trace::TraceCollector::new(),
             collected_outputs: Vec::new(),
             source_offsets: std::sync::Arc::new(std::sync::Mutex::new(
@@ -405,6 +413,8 @@ impl Engine {
                 physical_plan: None,
                 udf_registry: UdfRegistry::new(),
                 times_unreadable: 0,
+                latest_event_time: None,
+                late_events: 0,
                 trace_collector: trace::TraceCollector::new(),
                 source_offsets: std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::HashMap::new(),
@@ -1580,15 +1590,29 @@ impl Engine {
     /// What the engine has let go of without an error since it was built.
     /// See [`LossCounters`].
     pub fn loss_counters(&self) -> LossCounters {
-        let mut c = LossCounters::default();
+        let mut c = LossCounters {
+            times_unreadable: self.times_unreadable,
+            late_events: self.late_events,
+            ..LossCounters::default()
+        };
         for stream in self.streams.values() {
             c.filters_without_value += stream.filters_without_value;
             c.calls_cut += stream.calls_cut;
-            c.times_unreadable = self.times_unreadable;
             if let Some(sase) = &stream.sase_engine {
                 c.runs_dropped += sase.total_runs_dropped;
                 c.runs_evicted += sase.total_runs_evicted;
                 c.filters_without_value += sase.total_events_without_value;
+            }
+            for op in &stream.operations {
+                c.late_events += match op {
+                    RuntimeOp::Window(WindowType::BinnedSliding(w)) => w.late_events(),
+                    RuntimeOp::Window(WindowType::PartitionedBinnedSliding(w)) => w.late_events(),
+                    #[cfg(feature = "arrow")]
+                    RuntimeOp::WindowedColumnarAggregate(w) => w.late_events(),
+                    #[cfg(feature = "arrow")]
+                    RuntimeOp::PartitionedWindowedColumnarAggregate(w) => w.late_events(),
+                    _ => 0,
+                };
             }
         }
         c
@@ -2318,6 +2342,11 @@ impl Engine {
                 *known = clock;
             }
         }
+        // The event time the snapshot had reached, for an event with no
+        // usable time before the next one read.
+        self.latest_event_time = self
+            .latest_event_time
+            .max(self.source_clocks.values().max().copied());
         self.seed_quiet_sources();
 
         info!(

@@ -97,6 +97,12 @@ each operator. Both count judgments: one event that several operators
 judge (the `.where()` of two streams) can count at each of them. An event
 whose time fields hold no time in an accepted form counts once in
 `times_unreadable` (see [The time of an event](#the-time-of-an-event)).
+An event dropped for coming too late counts in `late_events`: one behind
+the watermark by more than a stream's `.allowed_lateness()` allows,
+dropped before any stream reads it, and one that reaches a time window
+after the window it belongs to has given its result. It counts once per
+event at each place that drops it; a late event sent to a side output
+does not count.
 
 A `.pattern(name: events => condition)` matcher is such a condition, on the
 events it sees: `events` (or the lambda's own parameter) is a list of maps,
@@ -149,9 +155,12 @@ an accepted form, and in no other form:
 No other form is guessed: not a date without an offset, epoch seconds,
 nanoseconds, a float, or a number in a string. An event with none of these
 fields is placed at its arrival time. An event with one, but none in an
-accepted form, is placed at its arrival time too, `timestamp` has no value
-on it, and it counts in the `times_unreadable` loss counter. In an event
-file, `@5s` gives the time. Naming the field that holds the time, or its
+accepted form, is placed at the engine's current event time: the latest
+time of an event it has read, or its arrival time before any. It moves no
+clock, so a replay does not jump to the present, and the `.within()`
+bounds and time windows around it hold. `timestamp` has no value on it,
+and it counts in the `times_unreadable` loss counter. In an event file,
+`@5s` gives the time. Naming the field that holds the time, or its
 format, is not possible yet.
 
 An event that takes its time from such an event has no usable time
@@ -163,7 +172,8 @@ no usable time. A window's result keeps the window's time.
 
 An event that leaves the engine with no usable time, to an output, a
 sink or a log, carries the field `@time_unreadable: true`, and its
-`timestamp` is its arrival time. The field is present only then.
+`timestamp` is the time the engine placed it at. The field is present only
+then.
 
 On input the field is read the same way, so an engine that reads another
 engine's output keeps the state: an event that comes in with

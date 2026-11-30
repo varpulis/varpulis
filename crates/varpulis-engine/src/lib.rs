@@ -308,8 +308,9 @@ impl Program {
     /// events a `.where()`, a `.pattern()` matcher or a sequence step
     /// discarded because a condition had no value,
     /// evaluations that failed because a user-function call nested past the
-    /// runtime's limit (`calls_cut`), and timer periods skipped because the timers' clock jumped past them (see
-    /// [`Program::fire_due`]).
+    /// runtime's limit (`calls_cut`), timer periods skipped because the timers' clock jumped past them (see
+    /// [`Program::fire_due`]), events with no usable time (`times_unreadable`),
+    /// and events dropped for coming too late (`late_events`).
     /// Plain counters, cheap to read on every batch; a host publishes them,
     /// since each one is a detection that may have been missed.
     ///
@@ -345,6 +346,11 @@ impl Program {
             self.losses_base.times_unreadable,
             now.times_unreadable,
         );
+        losses.late_events = since(
+            self.losses_carried.late_events,
+            self.losses_base.late_events,
+            now.late_events,
+        );
         losses.timer_periods_skipped = self.timers.periods_skipped;
         losses
     }
@@ -377,7 +383,7 @@ impl Program {
     /// its time when later, and a timer due at or before that time fires
     /// just before the event, what it emits coming first. An event stamped
     /// outside the range [`Program::fire_due`] accepts (years 1677 to 2262)
-    /// does not move the clock.
+    /// does not move the clock, nor does an event with no usable time.
     pub fn feed_batch(&mut self, events: Vec<Event>) -> Result<Vec<Emit>, Error> {
         if !self.timers.follows_events() {
             let out = self.engine.process_batch_sync_collect(events)?;
@@ -386,7 +392,13 @@ impl Program {
         let mut emits = Vec::new();
         let mut run: Vec<Event> = Vec::with_capacity(events.len());
         for event in events {
-            let fired = self.timers.advance(event.timestamp);
+            // An event with no usable time is placed at the engine's current
+            // event time, so it moves no clock.
+            let fired = if event.time_unreadable() {
+                Vec::new()
+            } else {
+                self.timers.advance(event.timestamp)
+            };
             if !fired.is_empty() {
                 if !run.is_empty() {
                     let out = self

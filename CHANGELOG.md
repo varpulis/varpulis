@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — an event with no usable time moved the clock, late drops went uncounted
+
+- An event whose time fields gave no usable time was placed at its arrival
+  time. In a replay that moved the engine's clock to the present: a
+  `.within()` saw hours go by, a time window closed, and the historical
+  events after it were late. The engine now places such an event at its
+  current event time, the latest time of an event it has read (the arrival
+  time before any), so it moves no clock. Under `TimerClock::EventTime`
+  (`varpulis simulate`, `varpulis check`) it does not move the timers'
+  clock either. `timestamp` still has no value on it, it still counts in
+  `times_unreadable`, and its output still carries `@time_unreadable`.
+- Events dropped for coming too late were counted nowhere. The new
+  `late_events` loss counter counts them, once per event at each place
+  that drops one: behind the watermark by more than a stream's
+  `.allowed_lateness()` allows (before any stream reads it), at a
+  `.window().aggregate()` whose bin for the event was already flushed, and
+  at a `.watermark()` window whose windows for the event had all given
+  their result. `Program::losses`, the playground and its `Losses` show it.
+
 ### Fixed — values missing from an emit, or computed from part of a list
 
 - An `.aggregate()` field that was a literal (`pipeline_id:

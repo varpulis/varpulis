@@ -45,26 +45,59 @@ pub(crate) struct WindowCloser {
 }
 
 impl Engine {
-    /// Count an event whose time fields gave no usable time
-    /// ([`super::LossCounters::times_unreadable`]).
+    /// An input event's time, before anything reads it. An event with no
+    /// usable time is counted ([`super::LossCounters::times_unreadable`])
+    /// and placed at the engine's current event time, the latest it has
+    /// read, so that it moves no clock; before any, it keeps its arrival
+    /// time. Any other event moves the current time on, except a `timer()`
+    /// fire, which the host makes.
+    ///
+    /// Returns where to place the event when that is not its own time.
     #[inline]
-    fn note_time(&mut self, event: &Event) {
+    fn place(&mut self, event: &Event) -> Option<DateTime<Utc>> {
         if event.time_unreadable() {
             self.times_unreadable += 1;
+            if self.latest_event_time.is_none() {
+                self.latest_event_time = Some(event.timestamp);
+            }
+            return self.latest_event_time.filter(|at| *at != event.timestamp);
+        }
+        if self.latest_event_time.is_none_or(|t| event.timestamp > t)
+            && !self.is_timer_event(&event.event_type)
+        {
+            self.latest_event_time = Some(event.timestamp);
+        }
+        None
+    }
+
+    /// [`Self::place`] an owned input event.
+    #[inline]
+    fn note_time(&mut self, event: &mut Event) {
+        if let Some(at) = self.place(event) {
+            event.timestamp = at;
+        }
+    }
+
+    /// [`Self::place`] a shared input event, copied only when it moves.
+    #[cfg(feature = "async-runtime")]
+    #[inline]
+    fn note_time_shared(&mut self, event: &mut SharedEvent) {
+        if let Some(at) = self.place(event) {
+            Arc::make_mut(event).timestamp = at;
         }
     }
 
     /// Process an incoming event (async-runtime only).
     #[cfg(feature = "async-runtime")]
     #[tracing::instrument(level = "trace", skip(self))]
-    pub async fn process(&mut self, event: Event) -> Result<(), super::error::EngineError> {
+    pub async fn process(&mut self, mut event: Event) -> Result<(), super::error::EngineError> {
         // A fenced engine has lost ownership of its partition: refuse before
         // anything is emitted, mutated or acknowledged. See `Engine::fence`.
         if self.is_fenced() {
             return Err(super::error::EngineError::Fenced);
         }
         self.events_processed += 1;
-        self.note_time(&event);
+        self.note_time(&mut event);
         self.observe_pause_on_ingest(1);
         self.process_inner(Arc::new(event)).await
     }
@@ -74,7 +107,7 @@ impl Engine {
     #[tracing::instrument(level = "trace", skip(self))]
     pub async fn process_shared(
         &mut self,
-        event: SharedEvent,
+        mut event: SharedEvent,
     ) -> Result<(), super::error::EngineError> {
         // A fenced engine has lost ownership of its partition: refuse before
         // anything is emitted, mutated or acknowledged. See `Engine::fence`.
@@ -82,7 +115,7 @@ impl Engine {
             return Err(super::error::EngineError::Fenced);
         }
         self.events_processed += 1;
-        self.note_time(&event);
+        self.note_time_shared(&mut event);
         self.observe_pause_on_ingest(1);
         self.process_inner(event).await
     }
@@ -307,6 +340,7 @@ impl Engine {
                                 "Dropping late event type={} ts={} (watermark={})",
                                 event.event_type, event.timestamp, effective_wm
                             );
+                            self.late_events += 1;
                         }
                         return true;
                     }
@@ -362,7 +396,7 @@ impl Engine {
     #[tracing::instrument(level = "trace", skip(self))]
     pub async fn process_batch(
         &mut self,
-        events: Vec<Event>,
+        mut events: Vec<Event>,
     ) -> Result<(), super::error::EngineError> {
         // A fenced engine has lost ownership of its partition: refuse before
         // anything is emitted, mutated or acknowledged. See `Engine::fence`.
@@ -375,7 +409,7 @@ impl Engine {
 
         let batch_size = events.len();
         self.events_processed += batch_size as u64;
-        for event in &events {
+        for event in &mut events {
             self.note_time(event);
         }
         self.observe_pause_on_ingest(batch_size);
@@ -538,7 +572,7 @@ impl Engine {
     /// Avoids async runtime overhead completely.
     pub fn process_batch_sync(
         &mut self,
-        events: Vec<Event>,
+        mut events: Vec<Event>,
     ) -> Result<(), super::error::EngineError> {
         // A fenced engine has lost ownership of its partition: refuse before
         // anything is emitted, mutated or acknowledged. See `Engine::fence`.
@@ -551,7 +585,7 @@ impl Engine {
 
         let batch_size = events.len();
         self.events_processed += batch_size as u64;
-        for event in &events {
+        for event in &mut events {
             self.note_time(event);
         }
         self.observe_pause_on_ingest(batch_size);
@@ -1247,7 +1281,7 @@ impl Engine {
     #[tracing::instrument(level = "trace", skip(self))]
     pub async fn process_batch_shared(
         &mut self,
-        events: Vec<SharedEvent>,
+        mut events: Vec<SharedEvent>,
     ) -> Result<(), super::error::EngineError> {
         // A fenced engine has lost ownership of its partition: refuse before
         // anything is emitted, mutated or acknowledged. See `Engine::fence`.
@@ -1260,8 +1294,8 @@ impl Engine {
 
         let batch_size = events.len();
         self.events_processed += batch_size as u64;
-        for event in &events {
-            self.note_time(event);
+        for event in &mut events {
+            self.note_time_shared(event);
         }
         self.observe_pause_on_ingest(batch_size);
 

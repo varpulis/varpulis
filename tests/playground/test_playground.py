@@ -34,6 +34,8 @@ LOSSES = [
     "filters_without_value",
     "timer_periods_skipped",
     "calls_cut",
+    "times_unreadable",
+    "late_events",
 ]
 
 
