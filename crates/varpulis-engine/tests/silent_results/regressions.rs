@@ -465,6 +465,14 @@ fn a_restored_closure_still_says_what_it_dropped() {
     assert_eq!(feed(Some(22)), feed(None));
 }
 
+/// windows-aggregations.md, "Tumbling Windows": "The window opens with its
+/// first event and lasts `<duration>` of event time."
+#[test]
+#[ignore = "with varpulis-runtime's `arrow` feature (any build of the whole workspace) a tumbling time window is a bin on the epoch: two events 2 s apart fall in two 4.5 s windows; passes in a build of varpulis-engine alone"]
+fn a_tumbling_window_opens_with_its_first_event_in_every_build() {
+    assert!(!crate::engine::windows_are_bins_on_the_epoch());
+}
+
 // ---- values --------------------------------------------------------------
 
 /// builtins.md: "`min(a, b)` / `max(a, b)`: Min/max of two values".

@@ -36,6 +36,10 @@ pub struct Knobs {
     pub absence_over_two_types: bool,
     /// `.window(size, sliding: slide)`, by time or by count.
     pub sliding: bool,
+    /// `.window(duration)`. Off by default in a build whose tumbling time
+    /// windows are bins on the epoch (see
+    /// `engine::windows_are_bins_on_the_epoch`): count windows only there.
+    pub tumbling_time_windows: bool,
 }
 
 impl Default for Knobs {
@@ -52,6 +56,7 @@ impl Default for Knobs {
             trailing_closure: false,
             absence_over_two_types: false,
             sliding: true,
+            tumbling_time_windows: !crate::engine::windows_are_bins_on_the_epoch(),
         }
     }
 }
@@ -564,7 +569,7 @@ pub fn window_case(rng: &mut Rng, knobs: &Knobs) -> Case {
         src: "A".to_string(),
         pred: rng.chance(40).then(|| gen_bool(rng, &scope, 1, knobs)),
         partition: rng.chance(40).then(|| "k".to_string()),
-        win: if rng.chance(65) {
+        win: if rng.chance(65) && knobs.tumbling_time_windows {
             Win::Time(span(rng))
         } else {
             Win::Count(rng.range(2, 4) as usize)

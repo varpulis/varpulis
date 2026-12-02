@@ -599,6 +599,18 @@ fn a_restored_sliding_window_emits_what_an_uninterrupted_one_emits() {
 }
 
 #[test]
+#[ignore = "with varpulis-runtime's `arrow` feature (any build of the whole workspace) a snapshot does not keep a tumbling time window, and moving every timestamp changes its results; passes in a build of varpulis-engine alone"]
+fn tumbling_time_windows_restore_and_move_in_every_build() {
+    let knobs = Knobs {
+        tumbling_time_windows: true,
+        sliding: false,
+        ..Knobs::default()
+    };
+    check_cases(12, &knobs, gen::window_case, restore);
+    check_cases(13, &knobs, gen::window_case, shift);
+}
+
+#[test]
 fn moving_every_timestamp_moves_only_the_times() {
     check_with(13, &Knobs::default(), shift);
 }

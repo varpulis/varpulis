@@ -125,3 +125,29 @@ pub fn run(vpl: &str, events: &[Ev], feeding: Feeding) -> Result<Outcome, String
         losses,
     })
 }
+
+/// Whether this build's tumbling time windows are fixed bins on the epoch
+/// instead of opening with their first event. `varpulis-runtime`'s `arrow`
+/// feature (in its defaults, so in any build of the whole workspace, CI's
+/// included; `varpulis-engine` alone turns it off) swaps in a columnar
+/// aggregator that bins that way. The harness asks, because the same test
+/// binary must be green in both builds; `regressions` pins the difference.
+pub fn windows_are_bins_on_the_epoch() -> bool {
+    static ANSWER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ANSWER.get_or_init(|| {
+        let vpl =
+            "stream S = A\n    .window(4500ms)\n    .aggregate(n: count())\n    .emit(n: n)\n";
+        // 3 s then 5 s after a multiple of 4.5 s: one window by the
+        // documentation, two bins on the epoch.
+        let base = 4500 * 377_777_780_i64;
+        let events: Vec<Ev> = [3000, 5000]
+            .iter()
+            .map(|offset| Ev {
+                ty: "A".to_string(),
+                ts: base + offset,
+                fields: BTreeMap::new(),
+            })
+            .collect();
+        run(vpl, &events, Feeding::OneByOne).is_ok_and(|o| !o.trace[1].is_empty())
+    })
+}
