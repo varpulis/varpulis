@@ -11,49 +11,32 @@ use crate::ExprEvaluator;
 
 /// Evaluate the deferred predicate against a specific combination of Kleene events.
 ///
-/// The predicate is evaluated pairwise: for a `CompareRef` that references the
-/// Kleene alias, we check *consecutive* events in the combination.
+/// The predicate is evaluated pairwise: each event of the combination is
+/// judged with the closure's own `alias` bound to the event before it.
+///
+/// The alias is the closure's, never the first alias the predicate names:
+/// in `k == base.k and v > x.v`, binding `base` to the previous event left
+/// `x` unbound, and only one-event combinations passed.
 pub(crate) fn evaluate_deferred_predicate(
     pred: &Predicate,
     events: &[SharedEvent],
+    alias: Option<&str>,
     captured: &FxHashMap<String, SharedEvent>,
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> bool {
     if events.len() < 2 {
         return true; // single event cannot violate a cross-event predicate
     }
-    // Check consecutive pairs: each event[i] must satisfy the predicate
-    // when event[i-1] is the "reference" event.
+    let mut ctx = captured.clone();
     for pair in events.windows(2) {
-        if !eval_predicate(
-            pred,
-            &pair[1],
-            &{
-                let mut ctx = captured.clone();
-                // Insert the previous event under every alias present in the predicate
-                if let Some(alias) = extract_ref_alias(pred) {
-                    ctx.insert(alias, Arc::clone(&pair[0]));
-                }
-                ctx
-            },
-            evaluator,
-        ) {
+        if let Some(alias) = alias {
+            ctx.insert(alias.to_string(), Arc::clone(&pair[0]));
+        }
+        if !eval_predicate(pred, &pair[1], &ctx, evaluator) {
             return false;
         }
     }
     true
-}
-
-/// Extract the reference alias from a predicate (for CompareRef nodes).
-pub(crate) fn extract_ref_alias(pred: &Predicate) -> Option<String> {
-    match pred {
-        Predicate::CompareRef { ref_alias, .. } => Some(ref_alias.clone()),
-        Predicate::And(l, r) | Predicate::Or(l, r) => {
-            extract_ref_alias(l).or_else(|| extract_ref_alias(r))
-        }
-        Predicate::Not(inner) => extract_ref_alias(inner),
-        _ => None,
-    }
 }
 
 /// Rebuild the run's stack with a specific Kleene combination.
@@ -139,7 +122,8 @@ pub(crate) fn enumerate_with_filter(
             continue;
         }
         let combo_events: Vec<SharedEvent> = combo.iter().map(|e| Arc::clone(&e.event)).collect();
-        if evaluate_deferred_predicate(&pred, &combo_events, &run.captured, evaluator) {
+        let alias = combo.first().and_then(|e| e.alias.as_deref());
+        if evaluate_deferred_predicate(&pred, &combo_events, alias, &run.captured, evaluator) {
             let mut captured = run.captured.clone();
             for entry in &combo {
                 if let Some(ref alias) = entry.alias {
@@ -233,6 +217,55 @@ mod tests {
             results.iter().all(|r| !r.enumeration_truncated),
             "an enumeration that saw every combination is not truncated"
         );
+    }
+
+    /// The closure's own alias is the one bound to the previous event, not
+    /// the first alias the condition names.
+    #[test]
+    fn a_deferred_condition_binds_the_closures_alias() {
+        use crate::types::CompareOp;
+
+        let point = |k: i64, v: i64| -> SharedEvent {
+            Arc::new(
+                Event::new("X")
+                    .with_field("k", Value::Int(k))
+                    .with_field("v", Value::Int(v)),
+            )
+        };
+        // `k == base.k and v > x.v`, base naming an earlier step.
+        let pred = Predicate::And(
+            Box::new(Predicate::CompareRef {
+                field: "k".into(),
+                op: CompareOp::Eq,
+                ref_alias: "base".into(),
+                ref_field: "k".into(),
+            }),
+            Box::new(Predicate::CompareRef {
+                field: "v".into(),
+                op: CompareOp::Gt,
+                ref_alias: "x".into(),
+                ref_field: "v".into(),
+            }),
+        );
+        let mut captured = FxHashMap::default();
+        captured.insert("base".to_string(), point(1, 100));
+
+        let rising = [point(1, 1), point(1, 2), point(1, 3)];
+        assert!(evaluate_deferred_predicate(
+            &pred,
+            &rising,
+            Some("x"),
+            &captured,
+            None
+        ));
+        let falling = [point(1, 3), point(1, 2)];
+        assert!(!evaluate_deferred_predicate(
+            &pred,
+            &falling,
+            Some("x"),
+            &captured,
+            None
+        ));
     }
 
     /// A cap far above the number of combinations is not a truncation either.

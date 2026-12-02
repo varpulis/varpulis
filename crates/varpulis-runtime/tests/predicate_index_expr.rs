@@ -139,8 +139,8 @@ fn patterns() -> Vec<(&'static str, SasePattern)> {
             )),
         ),
         (
-            // Strings never order in an expression: the index may file the
-            // runs, the predicate refuses them all the same.
+            // Strings order in an expression as in a comparison the engine
+            // makes itself: the index files the runs under a string bound.
             "string-order",
             seq_ab(and(
                 expr(bin(BinOp::Eq, member("a", "key"), field("key"))),
@@ -275,11 +275,7 @@ fn expression_steps_match_the_same_with_and_without_the_index() {
                     most_parked = most_parked.max(indexed.parked_run_count());
                 }
             }
-            if name == "string-order" {
-                assert_eq!(matches, 0, "an expression never orders strings");
-            } else {
-                assert!(matches > 0, "{name}: never matched, the test is vacuous");
-            }
+            assert!(matches > 0, "{name}: never matched, the test is vacuous");
             assert!(
                 most_parked > 0,
                 "{name} ({strategy:?}): the index never filed a run"
@@ -296,9 +292,6 @@ fn a_restore_keeps_the_indexed_runs_and_their_order() {
     use varpulis_runtime::sase_persistence::SaseCheckpointExt;
 
     for (name, pattern) in patterns() {
-        if name == "string-order" {
-            continue;
-        }
         let mut original = engine(&pattern, SelectionStrategy::SkipTillAnyMatch, Some(true));
         let mut rng = Rng(0x5EED_0001);
         let mut at = DateTime::from_timestamp(1_700_000_000, 0).expect("valid");
@@ -377,9 +370,7 @@ fn expression_steps_match_the_same_in_partitions() {
                 most_parked = most_parked.max(indexed.parked_run_count());
             }
         }
-        if name != "string-order" {
-            assert!(matches > 0, "{name}: never matched, the test is vacuous");
-        }
+        assert!(matches > 0, "{name}: never matched, the test is vacuous");
         assert!(most_parked > 0, "{name}: no partition index filed a run");
     }
 }
@@ -392,9 +383,6 @@ fn a_restore_keeps_the_partition_indexes_and_their_order() {
     use varpulis_runtime::sase_persistence::SaseCheckpointExt;
 
     for (name, pattern) in patterns() {
-        if name == "string-order" {
-            continue;
-        }
         let mut original = partitioned(&pattern, SelectionStrategy::SkipTillAnyMatch, Some(true));
         let mut rng = Rng(0x5EED_0003);
         let mut at = DateTime::from_timestamp(1_700_000_000, 0).expect("valid");

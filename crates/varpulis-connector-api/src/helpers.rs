@@ -23,10 +23,6 @@ pub fn json_to_event(event_type: &str, json: &serde_json::Value) -> Event {
     // Pre-size the IndexMap to the field count to avoid rehashing.
     let mut event = Event::with_capacity(event_type, obj.len());
 
-    if let Some(ts) = extract_event_time(obj) {
-        event.timestamp = ts;
-    }
-
     let mut field_count = 0;
     for (key, value) in obj {
         if key != "event_type" {
@@ -45,37 +41,9 @@ pub fn json_to_event(event_type: &str, json: &serde_json::Value) -> Event {
         }
     }
 
+    // Once the fields are in, as every decoder does it.
+    varpulis_core::event_time::stamp(&mut event, varpulis_core::event_time::json_event_time(obj));
     event
-}
-
-/// Try to extract an event-time timestamp from a JSON object's well-known
-/// fields. Returns `None` if none of the candidate fields are present or
-/// parseable. Used by [`json_to_event`] to seed `Event::timestamp` so
-/// time-based windows advance.
-fn extract_event_time(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> Option<chrono::DateTime<chrono::Utc>> {
-    // `@timestamp` as RFC3339 / ISO8601 string (Sysmon / Varpulis native).
-    if let Some(s) = obj.get("@timestamp").and_then(|v| v.as_str()) {
-        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-            return Some(dt.with_timezone(&chrono::Utc));
-        }
-    }
-
-    // `ts` or `timestamp` as integer epoch milliseconds. This is what our
-    // benchmark event generators emit and what most internal pipelines
-    // use. We treat the integer as milliseconds because that's the JVM /
-    // JavaScript convention and matches Arroyo's `TO_TIMESTAMP_MILLIS`
-    // default.
-    for key in &["ts", "timestamp"] {
-        if let Some(n) = obj.get(*key).and_then(|v| v.as_i64()) {
-            if let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(n) {
-                return Some(dt);
-            }
-        }
-    }
-
-    None
 }
 
 /// Convert `serde_json::Value` to varpulis `Value` with depth and size limits.

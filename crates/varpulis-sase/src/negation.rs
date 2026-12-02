@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap;
 use varpulis_core::Event;
 
-use super::predicate::eval_predicate;
+use super::predicate::takes;
 use super::types::{Predicate, SharedEvent};
 use crate::clock::Timestamp;
 use crate::ExprEvaluator;
@@ -45,9 +45,10 @@ impl NegationConstraint {
         if *event.event_type != self.forbidden_type {
             return false;
         }
-        // If there's a predicate, check it
+        // If there's a predicate, check it; one that cannot judge the event
+        // counts it (`SaseEngine::total_events_without_value`).
         match &self.predicate {
-            Some(pred) => eval_predicate(pred, event, captured, evaluator),
+            Some(pred) => takes(pred, event, captured, evaluator),
             None => true, // No predicate means any event of this type violates
         }
     }

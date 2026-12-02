@@ -97,6 +97,43 @@ pub trait ExprEvaluator: Send + Sync {
         captured: &FxHashMap<String, SharedEvent>,
     ) -> Option<Value>;
 
+    /// Whether `expr`, a step's condition, holds for `event`, and whether a
+    /// condition without a true/false value decided that it does not (a
+    /// missing field, a type mismatch, a failed call). An event a step
+    /// drops for want of a value is counted
+    /// ([`SaseEngine::total_events_without_value`]).
+    ///
+    /// The default reads [`ExprEvaluator::eval`]: a boolean decides, any
+    /// other outcome is a drop for want of a value. An evaluator whose
+    /// `and` and `or` stop at the operand that decides overrides it, so
+    /// that `a and b` decided by a false `b` is not counted when `a` merely
+    /// had a value.
+    fn verdict(
+        &self,
+        expr: &varpulis_core::ast::Expr,
+        event: &Event,
+        captured: &FxHashMap<String, SharedEvent>,
+    ) -> (bool, bool) {
+        match self.eval(expr, event, captured) {
+            Some(Value::Bool(holds)) => (holds, false),
+            _ => (false, true),
+        }
+    }
+
+    /// [`ExprEvaluator::eval`] for an expression in a condition a step takes
+    /// from the stream it names ([`Predicate::inherited`]), which the stream
+    /// counts the losses of: an implementation that counts what goes wrong
+    /// in an evaluation (a call cut past a depth limit) counts nothing here.
+    /// The default is `eval`.
+    fn eval_uncounted(
+        &self,
+        expr: &varpulis_core::ast::Expr,
+        event: &Event,
+        captured: &FxHashMap<String, SharedEvent>,
+    ) -> Option<Value> {
+        self.eval(expr, event, captured)
+    }
+
     /// Whether this evaluator reads expressions the way the predicate index
     /// assumes: a bare name is a field of the event (missing: no value), and
     /// `alias.f` a field of the captured event (missing: no value);

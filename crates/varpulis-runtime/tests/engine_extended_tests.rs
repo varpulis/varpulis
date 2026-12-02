@@ -158,6 +158,79 @@ async fn first_shorthand_is_limit_one() {
 }
 
 // ===========================================================================
+// An aggregate function registered from Rust
+// ===========================================================================
+
+struct Total(f64);
+
+impl varpulis_runtime::udf::Accumulator for Total {
+    fn update(&mut self, value: &Value) {
+        match value {
+            Value::Int(n) => self.0 += *n as f64,
+            Value::Float(x) => self.0 += x,
+            _ => {}
+        }
+    }
+    fn merge(&mut self, other: &dyn varpulis_runtime::udf::Accumulator) {
+        self.update(&other.finish());
+    }
+    fn finish(&self) -> Value {
+        Value::Float(self.0)
+    }
+    fn reset(&mut self) {
+        self.0 = 0.0;
+    }
+    fn clone_box(&self) -> Box<dyn varpulis_runtime::udf::Accumulator> {
+        Box::new(Self(self.0))
+    }
+}
+
+struct TotalUdf;
+
+impl varpulis_runtime::udf::AggregateUDF for TotalUdf {
+    fn name(&self) -> &'static str {
+        "total"
+    }
+    fn signature(&self) -> varpulis_runtime::udf::Signature {
+        varpulis_runtime::udf::Signature {
+            input_types: vec![varpulis_runtime::udf::TypeConstraint::Numeric],
+            return_type: varpulis_core::Type::Float,
+            variadic: None,
+        }
+    }
+    fn init(&self) -> Box<dyn varpulis_runtime::udf::Accumulator> {
+        Box::new(Total(0.0))
+    }
+}
+
+#[test]
+fn an_aggregate_registered_from_rust_loads_and_computes() {
+    let program = parse(
+        r"
+        stream S = Reading
+            .window(2)
+            .aggregate(t: total(value))
+            .emit(t: t)
+    ",
+    )
+    .expect("parse");
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut engine = Engine::new(tx);
+    engine.register_aggregate_udf(std::sync::Arc::new(TotalUdf));
+    engine
+        .load(&program)
+        .expect("an aggregate registered from Rust loads");
+    engine
+        .process_batch_sync(vec![
+            Event::new("Reading").with_field("value", Value::Int(2)),
+            Event::new("Reading").with_field("value", Value::Float(1.5)),
+        ])
+        .unwrap();
+    let out = rx.try_recv().expect("one result");
+    assert_eq!(out.data.get("t"), Some(&Value::Float(3.5)));
+}
+
+// ===========================================================================
 // 3. Partition_by with count window + aggregate
 // ===========================================================================
 

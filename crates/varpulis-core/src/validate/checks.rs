@@ -996,11 +996,30 @@ fn check_stream_ops(
                 }
             }
 
+            // `.pattern(p: A -> B)` parses, and nothing evaluates it: the
+            // engine refuses it at load, and the editor says so here.
+            StreamOp::Pattern(def) => {
+                if !matches!(def.matcher, Expr::Lambda { .. }) {
+                    v.emit_with_hint(
+                        Severity::Error,
+                        op_span,
+                        "E014",
+                        format!(
+                            ".pattern({}: ...) takes a condition on the events it sees, \
+                             not a sequence of event types",
+                            def.name
+                        ),
+                        "write `events => condition` (e.g. `events => len(events) > 3`); \
+                         a sequence is a stream of its own: `stream S = A as a -> B ...`"
+                            .to_string(),
+                    );
+                }
+            }
+
             // --- Operations that need no extra validation ---
             StreamOp::Tap(_)
             | StreamOp::Print(_)
             | StreamOp::Select(_)
-            | StreamOp::Pattern(_)
             | StreamOp::Process(_)
             | StreamOp::On(_)
             | StreamOp::Score(_)
@@ -2210,6 +2229,7 @@ fn op_expressions(op: &StreamOp) -> Vec<&Expr> {
             })
             .collect(),
         StreamOp::FollowedBy(clause) | StreamOp::Not(clause) => clause.filter.iter().collect(),
+        StreamOp::Pattern(def) => vec![&def.matcher],
         _ => Vec::new(),
     }
 }

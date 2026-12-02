@@ -7,7 +7,9 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap;
 
-use super::advance::{advance_run_shared, passes_over, OrEffects, OrLeft, RunAdvanceResult};
+use super::advance::{
+    advance_run_shared, holds_on_first_entry, passes_over, OrEffects, OrLeft, RunAdvanceResult,
+};
 use super::backpressure::{
     BackpressureStrategy, ProcessResult, ProcessStats, ProcessWarning, SaseExtendedStats,
 };
@@ -17,7 +19,9 @@ use super::kleene::KleeneLimits;
 use super::metrics::SaseMetrics;
 use super::nfa::{Nfa, NfaCompiler, StateType};
 use super::partition::Partition;
-use super::predicate::{eval_predicate, event_matches_state, predicate_references_alias};
+use super::predicate::{
+    event_matches_state, predicate_references_alias, take_without_value, takes,
+};
 use super::run::{OrFamily, Run};
 use super::run_index::{IndexPlan, RunIndex};
 use super::types::{
@@ -84,6 +88,13 @@ pub struct SaseEngine {
     pub total_runs_created: u64,
     /// Cumulative count of runs that completed with a match.
     pub total_runs_completed: u64,
+    /// Cumulative count of events a step's condition could not judge: the
+    /// event was of the step's type, a run waited there (or the step starts
+    /// the pattern), and the condition had no true/false value for it (a
+    /// missing field, a type mismatch, a failed call), so the run did not
+    /// take it. One per event, however many runs or steps it was offered
+    /// to; not kept in a checkpoint.
+    pub total_events_without_value: u64,
     /// Optional expression evaluator for Expr predicates
     evaluator: Option<Arc<dyn ExprEvaluator>>,
     /// IDX-01: Event type index for O(1) state lookup
@@ -192,6 +203,10 @@ impl std::fmt::Debug for SaseEngine {
             .field("total_runs_evicted", &self.total_runs_evicted)
             .field("total_runs_created", &self.total_runs_created)
             .field("total_runs_completed", &self.total_runs_completed)
+            .field(
+                "total_events_without_value",
+                &self.total_events_without_value,
+            )
             .field("instrumentation_enabled", &self.instrumentation_enabled)
             .field("max_kleene_events", &self.max_kleene_events)
             .field("max_enumeration_results", &self.max_enumeration_results)
@@ -465,6 +480,7 @@ impl SaseEngine {
             total_runs_evicted: 0,
             total_runs_created: 0,
             total_runs_completed: 0,
+            total_events_without_value: 0,
             event_type_index,
             event_time_manager: None,
             event_time_config: EventTimeConfig::default(),
@@ -975,12 +991,16 @@ impl SaseEngine {
     /// BP-01: Process an event with detailed results including warnings and stats
     pub fn process_with_result(&mut self, event: &varpulis_core::Event) -> ProcessResult {
         let shared_event = Arc::new(event.clone());
-        self.process_shared_with_result(shared_event)
+        self.counting_without_value(|this| this.process_shared_with_result(shared_event))
     }
 
     /// MET-01: Process an event with full instrumentation and metrics recording
     /// This version records detailed metrics including latency histograms
     pub fn process_instrumented(&mut self, event: &varpulis_core::Event) -> Vec<MatchResult> {
+        self.counting_without_value(|this| this.process_instrumented_inner(event))
+    }
+
+    fn process_instrumented_inner(&mut self, event: &varpulis_core::Event) -> Vec<MatchResult> {
         let start = Timestamp::now();
         let shared_event = Arc::new(event.clone());
 
@@ -1246,6 +1266,22 @@ impl SaseEngine {
 
     /// Process a shared event reference (avoids redundant cloning)
     pub fn process_shared(&mut self, event: SharedEvent) -> Vec<MatchResult> {
+        self.counting_without_value(|this| this.process_shared_inner(event))
+    }
+
+    /// Run `process` for one event, and count the event in
+    /// [`Self::total_events_without_value`] when a step's condition could
+    /// not judge it.
+    fn counting_without_value<R>(&mut self, process: impl FnOnce(&mut Self) -> R) -> R {
+        take_without_value();
+        let result = process(self);
+        if take_without_value() {
+            self.total_events_without_value += 1;
+        }
+        result
+    }
+
+    fn process_shared_inner(&mut self, event: SharedEvent) -> Vec<MatchResult> {
         let mut completed = Vec::with_capacity(8);
 
         // Update watermark tracking for event-time processing
@@ -2160,7 +2196,8 @@ impl SaseEngine {
         }
 
         // For Kleene states with self-referencing predicates, the first
-        // event has no previous value to compare against. Match event type only.
+        // event has no previous value to compare against: a read of the alias
+        // is unknown, and the rest of the condition still decides.
         let matches = if next_state.state_type == StateType::Kleene
             && next_state.self_loop
             && next_state.alias.as_ref().is_some_and(|a| {
@@ -2173,6 +2210,15 @@ impl SaseEngine {
                 .event_type
                 .as_ref()
                 .is_none_or(|et| *event.event_type == *et)
+                && next_state.predicate.as_ref().is_none_or(|p| {
+                    holds_on_first_entry(
+                        p,
+                        event,
+                        &EMPTY_CAPTURED,
+                        next_state.alias.as_deref().unwrap_or_default(),
+                        self.evaluator.as_deref(),
+                    )
+                })
         } else {
             event_matches_state(
                 &self.nfa,
@@ -2512,9 +2558,7 @@ impl SaseEngine {
             // Invalidate runs where the predicate matches (or all runs if no predicate)
             for run in &mut self.runs {
                 let should_invalidate = match &negation.predicate {
-                    Some(pred) => {
-                        eval_predicate(pred, event, &run.captured, self.evaluator.as_deref())
-                    }
+                    Some(pred) => takes(pred, event, &run.captured, self.evaluator.as_deref()),
                     None => true, // No predicate means any event of this type invalidates
                 };
                 if should_invalidate {
@@ -2547,12 +2591,9 @@ impl SaseEngine {
                 if let Some(partition) = self.partitioned_runs.get_mut(&key) {
                     for run in &mut partition.runs {
                         let should_invalidate = match &negation.predicate {
-                            Some(pred) => eval_predicate(
-                                pred,
-                                event,
-                                &run.captured,
-                                self.evaluator.as_deref(),
-                            ),
+                            Some(pred) => {
+                                takes(pred, event, &run.captured, self.evaluator.as_deref())
+                            }
                             None => true,
                         };
                         if should_invalidate {
@@ -2564,12 +2605,9 @@ impl SaseEngine {
                 for partition in self.partitioned_runs.values_mut() {
                     for run in &mut partition.runs {
                         let should_invalidate = match &negation.predicate {
-                            Some(pred) => eval_predicate(
-                                pred,
-                                event,
-                                &run.captured,
-                                self.evaluator.as_deref(),
-                            ),
+                            Some(pred) => {
+                                takes(pred, event, &run.captured, self.evaluator.as_deref())
+                            }
                             None => true,
                         };
                         if should_invalidate {

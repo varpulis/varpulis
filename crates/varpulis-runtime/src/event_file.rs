@@ -478,11 +478,6 @@ impl EventFileParser {
         // 1. Varpulis native format: {"event_type": "X", "data": {...}}
         if let Some(event_type) = json.get("event_type").and_then(|v| v.as_str()) {
             let mut event = Event::new(event_type);
-            // Honor optional top-level @timestamp / UtcTime / TimeCreated so
-            // benchmarks and replays can preserve event-time. Without this,
-            // time-based windows would never advance because every event
-            // would get Utc::now() (cf. backpressure-fix benchmark work).
-            Self::apply_json_timestamp(&json, &mut event);
             if let Some(data) = json.get("data").and_then(|v| v.as_object()) {
                 for (key, value) in data.iter().take(crate::limits::MAX_FIELDS_PER_EVENT) {
                     event
@@ -490,6 +485,11 @@ impl EventFileParser {
                         .insert(key.as_str().into(), Self::json_to_value(value));
                 }
             }
+            // Honor optional top-level @timestamp / UtcTime / TimeCreated so
+            // benchmarks and replays can preserve event-time. Without this,
+            // time-based windows would never advance because every event
+            // would get Utc::now() (cf. backpressure-fix benchmark work).
+            Self::apply_json_timestamp(&json, &mut event);
             return Ok(event);
         }
 
@@ -498,8 +498,8 @@ impl EventFileParser {
         //    type the program reads (`{"type": "WindowsSecurity", "EventID": 4625}`).
         if let Some(event_type) = json.get("type").and_then(|v| v.as_str()) {
             let mut event = Event::new(event_type);
-            Self::apply_json_timestamp(&json, &mut event);
             Self::promote_flat_json_fields(&json, &mut event);
+            Self::apply_json_timestamp(&json, &mut event);
             return Ok(event);
         }
 
@@ -531,12 +531,11 @@ impl EventFileParser {
 
             let mut event = Event::new(&*event_type);
 
-            // Extract timestamp from Sysmon/Windows fields
-            Self::apply_json_timestamp(&json, &mut event);
-
             // Promote all top-level fields except metadata
             Self::promote_flat_json_fields(&json, &mut event);
 
+            // Extract timestamp from Sysmon/Windows fields
+            Self::apply_json_timestamp(&json, &mut event);
             return Ok(event);
         }
 
@@ -546,31 +545,18 @@ impl EventFileParser {
         )
     }
 
-    /// Extract and apply a timestamp from JSON fields.
-    /// Tries `@timestamp` (RFC3339), `UtcTime` (Sysmon), `TimeCreated` in order.
-    /// On success, sets `event.timestamp`; on failure, leaves it unchanged.
+    /// Give `event`, once its fields are in, the time of its JSON fields.
+    ///
+    /// The time is read as every decoder reads it
+    /// ([`varpulis_core::event_time`]). A `@time_unreadable: true` among
+    /// the fields, at the top level or in `data`, makes it unreadable.
     fn apply_json_timestamp(json: &serde_json::Value, event: &mut Event) {
-        let ts_str = json
-            .get("@timestamp")
-            .or_else(|| json.get("UtcTime"))
-            .or_else(|| json.get("TimeCreated"))
-            .and_then(|v| v.as_str());
-
-        if let Some(s) = ts_str {
-            // Try RFC3339 first: "2020-10-18T07:50:05.917Z"
-            if let Ok(ts) = chrono::DateTime::parse_from_rfc3339(s) {
-                event.timestamp = ts.with_timezone(&chrono::Utc);
-                return;
-            }
-            // Try Sysmon format: "2020-10-18 07:50:05.917"
-            if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f") {
-                event.timestamp = naive.and_utc();
-                return;
-            }
-            // Try without fractional seconds: "2020-10-18 07:50:05"
-            if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
-                event.timestamp = naive.and_utc();
-            }
+        if let Some(obj) = json.as_object() {
+            let time = varpulis_core::event_time::json_event_time(obj);
+            varpulis_core::event_time::stamp(
+                event,
+                varpulis_core::event_time::flagged(event.time_unreadable(), time),
+            );
         }
     }
 
@@ -1291,6 +1277,48 @@ mod tests {
         assert_eq!(event.event_type.as_ref(), "WinEvent4624");
         assert_eq!(event.get_int("LogonType"), Some(3));
         assert_eq!(event.get_str("TargetUserName"), Some("admin"));
+    }
+
+    #[test]
+    fn jsonl_reads_the_time_as_every_decoder_does() {
+        let at = |line: &str| {
+            EventFileParser::parse_jsonl_line(line)
+                .unwrap()
+                .timestamp
+                .timestamp_millis()
+        };
+        assert_eq!(
+            at(r#"{"type": "A", "k": "x", "timestamp": "2026-11-29T10:00:01Z"}"#),
+            1_795_946_401_000
+        );
+        assert_eq!(
+            at(r#"{"type": "A", "k": "y", "timestamp": 1795946402000}"#),
+            1_795_946_402_000
+        );
+        assert_eq!(
+            at(r#"{"event_type": "A", "ts": 1795946403000, "data": {"k": "z"}}"#),
+            1_795_946_403_000
+        );
+        let event = EventFileParser::parse_jsonl_line(r#"{"type": "A", "timestamp": "yesterday"}"#)
+            .unwrap();
+        assert!(event.time_unreadable());
+
+        // The field an engine writes on an event it read no time for: the
+        // event is placed at its arrival, whatever its time fields say.
+        for line in [
+            r#"{"type": "A", "timestamp": "2020-01-01T00:00:01Z", "@time_unreadable": true}"#,
+            r#"{"event_type": "A", "ts": 1577836801000, "data": {"@time_unreadable": true}}"#,
+            r#"{"event_type": "A", "ts": 1577836801000, "@time_unreadable": true, "data": {}}"#,
+        ] {
+            let event = EventFileParser::parse_jsonl_line(line).unwrap();
+            assert!(event.time_unreadable(), "{line}");
+            assert!(event.timestamp.year() > 2020, "{line}");
+        }
+        // Any other value of it marks nothing.
+        assert_eq!(
+            at(r#"{"type": "A", "ts": 1577836801000, "@time_unreadable": "yes"}"#),
+            1_577_836_801_000
+        );
     }
 
     #[test]

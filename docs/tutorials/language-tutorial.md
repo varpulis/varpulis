@@ -605,7 +605,7 @@ stream CustomerStats = join(
 )
 .window(1h)
 .aggregate(
-    customer: Customers.name,
+    customer: last(Customers.name),
     order_count: count(),
     total_spent: sum(Orders.amount),
     avg_order: avg(Orders.amount)

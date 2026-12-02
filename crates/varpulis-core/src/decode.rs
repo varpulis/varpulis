@@ -21,8 +21,8 @@
 //! - The same resource limits as `json_to_event` are enforced
 //!   ([`limits::MAX_FIELDS_PER_EVENT`], [`limits::MAX_STRING_VALUE_BYTES`],
 //!   [`limits::MAX_JSON_DEPTH`], [`limits::MAX_ARRAY_ELEMENTS`]), and the
-//!   event-time extraction rules are identical (`@timestamp` RFC3339, then
-//!   `ts`, then `timestamp` as epoch milliseconds).
+//!   event time is read by the same function ([`crate::event_time`]).
+
 //!
 //! The decoder is intentionally `&mut self` and cache-carrying: create one per
 //! connector consume task and reuse it for every record.
@@ -30,7 +30,6 @@
 use std::fmt;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -55,6 +54,23 @@ enum KeyTag {
     AtTimestamp,
     Ts,
     Timestamp,
+    UtcTime,
+    TimeCreated,
+    TimeUnreadable,
+}
+
+impl KeyTag {
+    /// The key's place in [`crate::event_time::TIME_FIELDS`].
+    const fn time_slot(self) -> Option<usize> {
+        match self {
+            Self::AtTimestamp => Some(0),
+            Self::Ts => Some(1),
+            Self::Timestamp => Some(2),
+            Self::UtcTime => Some(3),
+            Self::TimeCreated => Some(4),
+            Self::Plain | Self::EventType | Self::TimeUnreadable => None,
+        }
+    }
 }
 
 fn classify_key(key: &str) -> KeyTag {
@@ -63,6 +79,9 @@ fn classify_key(key: &str) -> KeyTag {
         "@timestamp" => KeyTag::AtTimestamp,
         "ts" => KeyTag::Ts,
         "timestamp" => KeyTag::Timestamp,
+        "UtcTime" => KeyTag::UtcTime,
+        "TimeCreated" => KeyTag::TimeCreated,
+        crate::event_time::TIME_UNREADABLE_FIELD => KeyTag::TimeUnreadable,
         _ => KeyTag::Plain,
     }
 }
@@ -203,9 +222,10 @@ impl<'de> Visitor<'de> for EventSeed<'_, '_> {
         let mut data: IndexMap<Arc<str>, Value, FxBuildHasher> =
             IndexMap::with_capacity_and_hasher(self.decoder.capacity_hint, FxBuildHasher);
         let mut event_type: Option<Arc<str>> = None;
-        let mut at_timestamp: Option<DateTime<Utc>> = None;
-        let mut ts_millis: Option<i64> = None;
-        let mut timestamp_millis: Option<i64> = None;
+        // Where each time field is in `data`: a key given twice keeps its
+        // place and takes the last value, as a JSON map reads it.
+        let mut time_slots: [Option<usize>; 5] = [None; 5];
+        let mut flag_slot: Option<usize> = None;
         let mut overflowed = false;
 
         while let Some((key, tag)) = map.next_key_seed(KeySeed {
@@ -243,46 +263,41 @@ impl<'de> Visitor<'de> for EventSeed<'_, '_> {
                 continue;
             };
 
-            match tag {
-                KeyTag::AtTimestamp => {
-                    if let Value::Str(s) = &value {
-                        if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-                            at_timestamp = Some(dt.with_timezone(&Utc));
-                        }
-                    }
-                }
-                KeyTag::Ts => {
-                    if let Value::Int(n) = value {
-                        ts_millis = Some(n);
-                    }
-                }
-                KeyTag::Timestamp => {
-                    if let Value::Int(n) = value {
-                        timestamp_millis = Some(n);
-                    }
-                }
-                KeyTag::Plain | KeyTag::EventType => {}
+            let (index, _) = data.insert_full(key, value);
+            if let Some(slot) = tag.time_slot() {
+                time_slots[slot] = Some(index);
+            } else if matches!(tag, KeyTag::TimeUnreadable) {
+                flag_slot = Some(index);
             }
-
-            data.insert(key, value);
         }
 
         self.decoder.capacity_hint = data.len().clamp(4, limits::MAX_FIELDS_PER_EVENT);
 
-        // Event-time priority: @timestamp (RFC3339), then ts, then timestamp
-        // (both epoch millis) — identical to helpers::extract_event_time.
-        let event_time = at_timestamp.or_else(|| {
-            ts_millis
-                .or(timestamp_millis)
-                .and_then(DateTime::<Utc>::from_timestamp_millis)
-        });
+        // The time fields, read as every decoder reads them, and the field
+        // an engine writes on an event it read no time for.
+        let flag = flag_slot
+            .and_then(|i| data.get_index(i))
+            .is_some_and(|(_, v)| matches!(v, crate::Value::Bool(true)));
+        let time = crate::event_time::flagged(
+            flag,
+            crate::event_time::event_time(|i, _| {
+                let (_, value) = data.get_index(time_slots[i]?)?;
+                Some(crate::event_time::TimeValue::of(value))
+            }),
+        );
 
         let event_type =
             event_type.unwrap_or_else(|| self.decoder.intern_type(self.default_event_type));
 
-        Ok(match event_time {
-            Some(ts) => Event::from_fields_with_timestamp(event_type, ts, data),
-            None => Event::from_fields(event_type, data),
+        Ok(match time {
+            crate::event_time::EventTime::At(ts) => {
+                Event::from_fields_with_timestamp(event_type, ts, data)
+            }
+            other => {
+                let mut event = Event::from_fields(event_type, data);
+                crate::event_time::stamp(&mut event, other);
+                event
+            }
         })
     }
 }
@@ -538,6 +553,44 @@ mod tests {
         );
         let e = decode(r#"{"timestamp": 1000}"#);
         assert_eq!(e.timestamp.timestamp_millis(), 1000);
+        // An RFC 3339 `timestamp`, after `@timestamp` and `ts`.
+        let e = decode(r#"{"timestamp": "2020-01-01T00:00:01Z"}"#);
+        assert_eq!(e.timestamp.timestamp_millis(), 1_577_836_801_000);
+        let e = decode(r#"{"timestamp": "2020-01-01T00:00:01Z", "ts": 2000}"#);
+        assert_eq!(e.timestamp.timestamp_millis(), 2000);
+    }
+
+    /// `@time_unreadable: true`, the field an engine writes on an event it
+    /// read no time for, makes the time unreadable whatever the time fields
+    /// hold: the event is placed at its arrival. Any other value marks
+    /// nothing.
+    #[test]
+    fn the_reserved_field_makes_the_time_unreadable() {
+        for payload in [
+            r#"{"@timestamp": "2020-01-01T00:00:01Z", "@time_unreadable": true}"#,
+            r#"{"@time_unreadable": true, "ts": 2000}"#,
+            r#"{"@time_unreadable": true}"#,
+        ] {
+            let e = decode(payload);
+            assert!(e.time_unreadable(), "{payload}");
+            assert!(
+                e.timestamp.timestamp_millis() > 1_577_836_801_000,
+                "{payload}"
+            );
+        }
+        for payload in [
+            r#"{"ts": 2000, "@time_unreadable": "true"}"#,
+            r#"{"ts": 2000, "@time_unreadable": false}"#,
+            r#"{"ts": 2000, "@time_unreadable": true, "@time_unreadable": 1}"#,
+        ] {
+            let e = decode(payload);
+            assert!(!e.time_unreadable(), "{payload}");
+            assert_eq!(e.timestamp.timestamp_millis(), 2000, "{payload}");
+        }
+        // A time no field gives, and a value of the field the payload set:
+        // the event is marked all the same.
+        let e = decode(r#"{"@time_unreadable": "no", "timestamp": "yesterday"}"#);
+        assert!(e.time_unreadable());
     }
 
     #[test]

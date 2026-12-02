@@ -424,6 +424,7 @@ fn eval_stmt_inner(
         Stmt::Emit { event_type, fields } => {
             let mut new_event = Event::new(event_type.clone());
             new_event.timestamp = event.timestamp;
+            varpulis_core::event_time::inherit(&mut new_event, event);
             for arg in fields {
                 if let Some(value) = eval_inner(&arg.value, event, ctx, functions, bindings) {
                     new_event.data.insert(arg.name.clone().into(), value);
@@ -525,6 +526,19 @@ pub fn calls_cut() -> u64 {
     CUTS.with(std::cell::Cell::get)
 }
 
+/// Count the evaluations cut since `since` as `n`, when any was.
+///
+/// A site counts each event it judges once, however many evaluations it
+/// made for it: one per run a sequence offered the event to, one per field
+/// of an `.emit()`. `n` is the events the cuts failed.
+pub(crate) fn count_cuts_as(since: u64, n: u64) {
+    CUTS.with(|c| {
+        if c.get() > since {
+            c.set(since + n);
+        }
+    });
+}
+
 /// An evaluation that failed because a user-function call in it was cut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CallCut;
@@ -547,6 +561,16 @@ pub fn eval_unless_cut(
     } else {
         Err(CallCut)
     }
+}
+
+/// Run `f` and forget the cuts in it: for an evaluation that another
+/// operator makes and counts too (a stream's `.where()` that a sequence
+/// step re-reads).
+fn uncounted<R>(f: impl FnOnce() -> R) -> R {
+    let cuts = calls_cut();
+    let result = f();
+    CUTS.with(|c| c.set(cuts));
+    result
 }
 
 /// Run one evaluation, `cut` in place of its result if a call in it was cut.
@@ -730,11 +754,60 @@ pub fn eval_filter_expr(
 // Built-in Functions
 // =============================================================================
 
+/// `timestamp` read on an event: the event's time, in epoch milliseconds,
+/// the clock `.within()`, windows and timers use. One clock: a field of that
+/// name the event carries is shadowed. The decoder takes such a field as the
+/// event's time when no `@timestamp` or `ts` comes before it, and a timer's
+/// event carries its deadline in it, so the two agree but where an event
+/// carries a second time of its own.
+///
+/// An event the engine makes up to evaluate an expression that has no event
+/// of its own (a `.pattern()` matcher, a variable's value) has the wall
+/// clock's time, no event's, and gives none.
+///
+/// `Some` when `name` reads the event's time, holding its value: `None`
+/// where the event's time fields gave no usable time. `None` for any other
+/// name, which reads a field.
+#[inline]
+#[allow(clippy::option_option)] // the time, if any, or a field: two questions
+pub(crate) fn event_time_field(event: &Event, name: &str) -> Option<Option<Value>> {
+    (name == "timestamp" && !matches!(&*event.event_type, "" | "__init__" | "__assign__"))
+        .then(|| event.time_millis().map(Value::Int))
+}
+
+/// The numbers an array holds, as floats: `None` for anything but an
+/// array, and for an array that holds anything but numbers, or a NaN.
+///
+/// A list built-in computes from the whole list or has no value. Skipping
+/// what is not a number gave `min([1, "a"])` a value computed from part of
+/// its input, with nothing to say so.
+fn array_numbers(value: &Value) -> Option<Vec<f64>> {
+    let Value::Array(arr) = value else {
+        return None;
+    };
+    let mut nums = Vec::with_capacity(arr.len());
+    for v in arr.iter() {
+        nums.push(match v {
+            Value::Int(n) => *n as f64,
+            Value::Float(f) if !f.is_nan() => *f,
+            _ => return None,
+        });
+    }
+    Some(nums)
+}
+
+/// [`array_numbers`] of a list that must hold at least one: the least, the
+/// greatest, the mean and the variance of nothing are no number.
+fn some_array_numbers(value: &Value) -> Option<Vec<f64>> {
+    array_numbers(value).filter(|nums| !nums.is_empty())
+}
+
 /// Evaluate a built-in function call.
 ///
 /// This centralizes all built-in function implementations including:
 /// - Math: abs, sqrt, floor, ceil, round, pow, log, log10, exp, sin, cos, tan, min, max
-/// - Array/Collection: len, first, last, push, pop, reverse, sort, contains, keys, values, get, set, range, sum, avg
+/// - Array/Collection: len, first, last, push, pop, reverse, sort, contains, keys, values, get, set, range, sum, avg,
+///   count, variance, flatten, sliding_pairs, min, max
 /// - String: to_string, to_int, to_float, trim, lower, upper, split, join, replace, starts_with, ends_with, substring
 /// - Type checking: type_of, is_null, is_int, is_float, is_string, is_bool, is_array, is_map
 #[inline]
@@ -818,7 +891,56 @@ fn eval_builtin_function(func_name: &str, args: &[Value]) -> Option<Value> {
             _ => None,
         },
 
+        // Of an array of numbers: its least and greatest, as a float; no
+        // value for an empty list or one that holds anything else.
+        "min" if args.len() == 1 => {
+            let min = some_array_numbers(&args[0])?
+                .into_iter()
+                .fold(f64::INFINITY, f64::min);
+            Some(Value::Float(min))
+        }
+        "max" if args.len() == 1 => {
+            let max = some_array_numbers(&args[0])?
+                .into_iter()
+                .fold(f64::NEG_INFINITY, f64::max);
+            Some(Value::Float(max))
+        }
+        // The population variance of an array of numbers.
+        "variance" => {
+            let nums = some_array_numbers(args.first()?)?;
+            let n = nums.len() as f64;
+            let mean = nums.iter().sum::<f64>() / n;
+            Some(Value::Float(
+                nums.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n,
+            ))
+        }
+
         // Array/Collection functions
+        "count" => args.first().and_then(|v| match v {
+            Value::Array(a) => Some(Value::Int(a.len() as i64)),
+            _ => None,
+        }),
+        // One level: `[1, [2, 3]]` is `[1, 2, 3]`.
+        "flatten" => args.first().and_then(|v| match v {
+            Value::Array(arr) => Some(Value::array(
+                arr.iter()
+                    .flat_map(|item| match item {
+                        Value::Array(inner) => inner.as_ref().clone(),
+                        other => vec![other.clone()],
+                    })
+                    .collect(),
+            )),
+            _ => None,
+        }),
+        // Each element with the next: `[a, b, c]` is `[[a, b], [b, c]]`.
+        "sliding_pairs" => args.first().and_then(|v| match v {
+            Value::Array(arr) => Some(Value::array(
+                arr.windows(2)
+                    .map(|pair| Value::array(pair.to_vec()))
+                    .collect(),
+            )),
+            _ => None,
+        }),
         "len" => args.first().and_then(|v| match v {
             Value::Str(s) => Some(Value::Int(s.len() as i64)),
             Value::Array(a) => Some(Value::Int(a.len() as i64)),
@@ -857,17 +979,38 @@ fn eval_builtin_function(func_name: &str, args: &[Value]) -> Option<Value> {
             Value::Str(s) => Some(Value::Str(s.chars().rev().collect::<String>().into())),
             _ => None,
         }),
+        // Strings in their order, numbers by value (an integer against a
+        // float as `<` compares them). A list that holds anything else,
+        // mixes strings and numbers, or holds a NaN has no order, and no
+        // value: an order made up for it would pass for a sorted list.
         "sort" => args.first().and_then(|v| match v {
             Value::Array(arr) => {
                 let mut arr = arr.clone();
-                arr.sort_by(|a, b| match (a, b) {
-                    (Value::Int(x), Value::Int(y)) => x.cmp(y),
-                    (Value::Float(x), Value::Float(y)) => {
-                        x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal)
+                if arr.iter().all(|x| matches!(x, Value::Str(_))) {
+                    arr.sort_by(|a, b| match (a, b) {
+                        (Value::Str(x), Value::Str(y)) => x.cmp(y),
+                        _ => std::cmp::Ordering::Equal,
+                    });
+                } else if arr.iter().all(|x| matches!(x, Value::Int(_))) {
+                    arr.sort_by_key(|x| match x {
+                        Value::Int(n) => *n,
+                        _ => 0,
+                    });
+                } else {
+                    let number = |x: &Value| match x {
+                        Value::Int(n) => Some(*n as f64),
+                        Value::Float(f) if !f.is_nan() => Some(*f),
+                        _ => None,
+                    };
+                    if !arr.iter().all(|x| number(x).is_some()) {
+                        return None;
                     }
-                    (Value::Str(x), Value::Str(y)) => x.cmp(y),
-                    _ => std::cmp::Ordering::Equal,
-                });
+                    arr.sort_by(|a, b| {
+                        number(a)
+                            .unwrap_or_default()
+                            .total_cmp(&number(b).unwrap_or_default())
+                    });
+                }
                 Some(Value::Array(arr))
             }
             _ => None,
@@ -922,38 +1065,16 @@ fn eval_builtin_function(func_name: &str, args: &[Value]) -> Option<Value> {
             };
             Some(Value::array((start..end).map(Value::Int).collect()))
         }
-        "sum" => args.first().and_then(|v| match v {
-            Value::Array(arr) => {
-                let sum: f64 = arr
-                    .iter()
-                    .filter_map(|v| match v {
-                        Value::Int(n) => Some(*n as f64),
-                        Value::Float(f) => Some(*f),
-                        _ => None,
-                    })
-                    .sum();
-                Some(Value::Float(sum))
-            }
-            _ => None,
-        }),
-        "avg" => args.first().and_then(|v| match v {
-            Value::Array(arr) => {
-                let nums: Vec<f64> = arr
-                    .iter()
-                    .filter_map(|v| match v {
-                        Value::Int(n) => Some(*n as f64),
-                        Value::Float(f) => Some(*f),
-                        _ => None,
-                    })
-                    .collect();
-                if nums.is_empty() {
-                    Some(Value::Float(0.0))
-                } else {
-                    Some(Value::Float(nums.iter().sum::<f64>() / nums.len() as f64))
-                }
-            }
-            _ => None,
-        }),
+        // The sum of an array of numbers; 0 for an empty list.
+        "sum" => {
+            // `fold` from 0.0: `Iterator::sum` of no float is -0.0.
+            let nums = array_numbers(args.first()?)?;
+            Some(Value::Float(nums.iter().fold(0.0, |total, n| total + n)))
+        }
+        "avg" => {
+            let nums = some_array_numbers(args.first()?)?;
+            Some(Value::Float(nums.iter().sum::<f64>() / nums.len() as f64))
+        }
 
         // String functions
         "to_string" => args.first().map(|v| Value::Str(format!("{v}").into())),
@@ -1177,16 +1298,18 @@ fn eval_method_call(
                     raw_args.first()
                 {
                     let param_name = params.first().cloned().unwrap_or_else(|| "x".to_string());
-                    let filtered: Vec<Value> = arr
-                        .into_iter()
-                        .filter(|item| {
-                            let mut local = bindings.clone();
-                            local.insert(param_name.clone(), item.clone());
-                            eval_inner(body, event, ctx, functions, &local)
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false)
-                        })
-                        .collect();
+                    // An element the condition cannot judge leaves the
+                    // whole list without a value, as an event a `.where()`
+                    // cannot judge is counted: dropping it in silence gave
+                    // a list computed from part of the input.
+                    let mut filtered = Vec::with_capacity(arr.len());
+                    for item in arr.into_iter() {
+                        let mut local = bindings.clone();
+                        local.insert(param_name.clone(), item.clone());
+                        if eval_inner(body, event, ctx, functions, &local)?.as_bool()? {
+                            filtered.push(item);
+                        }
+                    }
                     return Some(Value::array(filtered));
                 }
             }
@@ -1198,15 +1321,29 @@ fn eval_method_call(
                     raw_args.first()
                 {
                     let param_name = params.first().cloned().unwrap_or_else(|| "x".to_string());
-                    let mapped: Vec<Value> = arr
-                        .iter()
-                        .cloned()
-                        .filter_map(|item| {
-                            let mut local = bindings.clone();
+                    // An element whose result has no value, or that is no
+                    // pair for `(a, b) => ...`, leaves the whole list
+                    // without a value: a list with that element left out
+                    // would be computed from part of the input.
+                    let mut mapped = Vec::with_capacity(arr.len());
+                    for item in arr.into_iter() {
+                        let mut local = bindings.clone();
+                        // `(a, b) => ...` takes a pair apart
+                        // (`sliding_pairs()`).
+                        if let [first, second, ..] = params.as_slice() {
+                            let Value::Array(pair) = item else {
+                                return None;
+                            };
+                            let [a, b] = pair.as_slice() else {
+                                return None;
+                            };
+                            local.insert(first.clone(), a.clone());
+                            local.insert(second.clone(), b.clone());
+                        } else {
                             local.insert(param_name.clone(), item);
-                            eval_inner(body, event, ctx, functions, &local)
-                        })
-                        .collect();
+                        }
+                        mapped.push(eval_inner(body, event, ctx, functions, &local)?);
+                    }
                     return Some(Value::array(mapped));
                 }
             }
@@ -1367,10 +1504,9 @@ fn eval_inner(
     match expr {
         Expr::Ident(name) => {
             // Check bindings first, then event, then context
-            bindings
-                .get(name)
-                .cloned()
-                .or_else(|| event.get(name).cloned())
+            bindings.get(name).cloned().or_else(|| {
+                event_time_field(event, name).unwrap_or_else(|| event.get(name).cloned())
+            })
         }
         Expr::Null => Some(Value::Null),
         Expr::Int(n) => Some(Value::Int(*n)),
@@ -1531,7 +1667,8 @@ fn eval_inner(
 
                 // First check sequence context for captured events
                 if let Some(captured) = ctx.get(alias.as_str()) {
-                    return captured.get(member).cloned();
+                    return event_time_field(captured, member)
+                        .unwrap_or_else(|| captured.get(member).cloned());
                 }
                 // Check bindings for captured event
                 if let Some(Value::Map(m)) = bindings.get(alias) {
@@ -1552,7 +1689,8 @@ fn eval_inner(
                 }
                 // Also try the member directly if alias matches event type
                 if alias == &*event.event_type {
-                    return event.get(member).cloned();
+                    return event_time_field(event, member)
+                        .unwrap_or_else(|| event.get(member).cloned());
                 }
             }
             // General case: evaluate object, extract member from Map
@@ -1770,6 +1908,7 @@ fn eval_inner(
                     (Value::Float(a), Value::Int(b)) => Some(Value::Bool(*a < *b as f64)),
                     (Value::Timestamp(a), Value::Timestamp(b)) => Some(Value::Bool(a < b)),
                     (Value::Duration(a), Value::Duration(b)) => Some(Value::Bool(a < b)),
+                    (Value::Str(a), Value::Str(b)) => Some(Value::Bool(a < b)),
                     _ => None,
                 },
                 BinOp::Le => match (&left_val, &right_val) {
@@ -1779,6 +1918,7 @@ fn eval_inner(
                     (Value::Float(a), Value::Int(b)) => Some(Value::Bool(*a <= *b as f64)),
                     (Value::Timestamp(a), Value::Timestamp(b)) => Some(Value::Bool(a <= b)),
                     (Value::Duration(a), Value::Duration(b)) => Some(Value::Bool(a <= b)),
+                    (Value::Str(a), Value::Str(b)) => Some(Value::Bool(a <= b)),
                     _ => None,
                 },
                 BinOp::Gt => match (&left_val, &right_val) {
@@ -1788,6 +1928,7 @@ fn eval_inner(
                     (Value::Float(a), Value::Int(b)) => Some(Value::Bool(*a > *b as f64)),
                     (Value::Timestamp(a), Value::Timestamp(b)) => Some(Value::Bool(a > b)),
                     (Value::Duration(a), Value::Duration(b)) => Some(Value::Bool(a > b)),
+                    (Value::Str(a), Value::Str(b)) => Some(Value::Bool(a > b)),
                     _ => None,
                 },
                 BinOp::Ge => match (&left_val, &right_val) {
@@ -1797,6 +1938,7 @@ fn eval_inner(
                     (Value::Float(a), Value::Int(b)) => Some(Value::Bool(*a >= *b as f64)),
                     (Value::Timestamp(a), Value::Timestamp(b)) => Some(Value::Bool(a >= b)),
                     (Value::Duration(a), Value::Duration(b)) => Some(Value::Bool(a >= b)),
+                    (Value::Str(a), Value::Str(b)) => Some(Value::Bool(a >= b)),
                     _ => None,
                 },
                 BinOp::Mod => match (&left_val, &right_val) {
@@ -1919,8 +2061,69 @@ pub fn eval_expr_ctx(expr: &varpulis_core::ast::Expr, ctx: &EvalContext) -> Opti
     eval_expr_with_functions(expr, ctx.event, ctx.seq_ctx, ctx.functions, ctx.bindings)
 }
 
-/// Evaluate a pattern expression; one in which a user-function call was cut
-/// has no value and counts in [`calls_cut`].
+/// The events a `.pattern()` matcher sees, as the value its parameter is
+/// bound to: one map per event, its fields and its `event_type`.
+pub fn pattern_events(events: &[SharedEvent]) -> Value {
+    Value::array(
+        events
+            .iter()
+            .map(|e| {
+                let mut map: IndexMap<std::sync::Arc<str>, Value, FxBuildHasher> =
+                    IndexMap::with_capacity_and_hasher(e.data.len() + 2, FxBuildHasher);
+                map.insert(
+                    "event_type".into(),
+                    Value::Str(e.event_type.to_string().into()),
+                );
+                for (k, v) in &e.data {
+                    if !varpulis_core::event_time::is_reserved(k) {
+                        map.insert(k.clone(), v.clone());
+                    }
+                }
+                // The event's time (one clock), whatever field of that name
+                // it carries.
+                match e.time_millis() {
+                    Some(ms) => {
+                        map.insert("timestamp".into(), Value::Int(ms));
+                    }
+                    None => {
+                        map.shift_remove("timestamp");
+                    }
+                }
+                Value::map(map)
+            })
+            .collect(),
+    )
+}
+
+/// What a `.pattern()` matcher reads: `pattern_vars` and the events, under
+/// the name `events` and under the lambda's parameter; and what it
+/// evaluates, the lambda's body (any other expression as it is).
+fn pattern_scope<'m>(
+    matcher: &'m varpulis_core::ast::Expr,
+    events: Value,
+    pattern_vars: &FxHashMap<String, Value>,
+) -> (&'m varpulis_core::ast::Expr, FxHashMap<String, Value>) {
+    let mut bindings = pattern_vars.clone();
+    let body = match matcher {
+        Expr::Lambda { params, body } => {
+            if let Some(param) = params.first() {
+                bindings.insert(param.clone(), events.clone());
+            }
+            body.as_ref()
+        }
+        other => other,
+    };
+    bindings.entry("events".to_string()).or_insert(events);
+    (body, bindings)
+}
+
+/// Evaluate a `.pattern()` matcher on `events`.
+///
+/// The body of `name: events => body` is evaluated as any expression is (a
+/// `.where()`, an `.emit()`), with `events` and the lambda's parameter bound
+/// to the events ([`pattern_events`]) and nothing else: a bare name the
+/// matcher does not bind has no value. One in which a user-function call was
+/// cut has no value and counts in [`calls_cut`].
 pub fn eval_pattern_expr(
     expr: &varpulis_core::ast::Expr,
     events: &[SharedEvent],
@@ -1928,404 +2131,33 @@ pub fn eval_pattern_expr(
     functions: &FxHashMap<String, UserFunction>,
     pattern_vars: &FxHashMap<String, Value>,
 ) -> Option<Value> {
-    evaluation(None, || {
-        eval_pattern_inner(expr, events, ctx, functions, pattern_vars)
-    })
+    let events = pattern_vars
+        .get("events")
+        .cloned()
+        .unwrap_or_else(|| pattern_events(events));
+    let (body, bindings) = pattern_scope(expr, events, pattern_vars);
+    eval_expr_with_functions(body, &Event::new(""), ctx, functions, &bindings)
 }
 
-#[allow(clippy::only_used_in_recursion)]
-fn eval_pattern_inner(
-    expr: &varpulis_core::ast::Expr,
+/// The verdict of a `.pattern()` matcher on `events`.
+///
+/// Whether it lets them through, and whether a condition without a value
+/// decided that it does not: the verdict a `.where()` gives
+/// ([`filter_verdict`]), on the matcher's body with its parameter bound to
+/// the events (see [`eval_pattern_expr`]).
+pub fn pattern_verdict(
+    matcher: &varpulis_core::ast::Expr,
     events: &[SharedEvent],
-    ctx: &SequenceContext,
     functions: &FxHashMap<String, UserFunction>,
-    pattern_vars: &FxHashMap<String, Value>,
-) -> Option<Value> {
-    use varpulis_core::ast::{Arg, Expr};
-
-    match expr {
-        // Lambda: params => body - evaluate body with params bound
-        Expr::Lambda { params: _, body } => {
-            // For pattern lambdas, the first param is typically "events"
-            eval_pattern_inner(body, events, ctx, functions, pattern_vars)
-        }
-
-        // Block with let bindings
-        Expr::Block { stmts, result } => {
-            let mut local_vars = pattern_vars.clone();
-            for (name, _ty, value_expr, _mutable) in stmts {
-                if let Some(val) =
-                    eval_pattern_inner(value_expr, events, ctx, functions, &local_vars)
-                {
-                    local_vars.insert(name.clone(), val);
-                }
-            }
-            eval_pattern_inner(result, events, ctx, functions, &local_vars)
-        }
-
-        // Function call - check for builtins
-        Expr::Call { func, args } => {
-            if let Expr::Ident(func_name) = func.as_ref() {
-                // len() on arrays
-                if func_name == "len" {
-                    if let Some(Arg::Positional(arr_expr)) = args.first() {
-                        if let Some(Value::Array(arr)) =
-                            eval_pattern_inner(arr_expr, events, ctx, functions, pattern_vars)
-                        {
-                            return Some(Value::Int(arr.len() as i64));
-                        }
-                    }
-                }
-
-                // first() - get first element of array
-                if func_name == "first" {
-                    if let Some(Arg::Positional(arr_expr)) = args.first() {
-                        if let Some(Value::Array(arr)) =
-                            eval_pattern_inner(arr_expr, events, ctx, functions, pattern_vars)
-                        {
-                            return arr.first().cloned();
-                        }
-                    }
-                }
-
-                // last() - get last element of array
-                if func_name == "last" {
-                    if let Some(Arg::Positional(arr_expr)) = args.first() {
-                        if let Some(Value::Array(arr)) =
-                            eval_pattern_inner(arr_expr, events, ctx, functions, pattern_vars)
-                        {
-                            return arr.last().cloned();
-                        }
-                    }
-                }
-
-                // avg() - average of array
-                if func_name == "avg" {
-                    if let Some(Arg::Positional(arr_expr)) = args.first() {
-                        if let Some(Value::Array(arr)) =
-                            eval_pattern_inner(arr_expr, events, ctx, functions, pattern_vars)
-                        {
-                            let nums: Vec<f64> = arr
-                                .iter()
-                                .filter_map(|v| match v {
-                                    Value::Int(n) => Some(*n as f64),
-                                    Value::Float(f) => Some(*f),
-                                    _ => None,
-                                })
-                                .collect();
-                            if nums.is_empty() {
-                                return Some(Value::Float(0.0));
-                            }
-                            let avg = nums.iter().sum::<f64>() / nums.len() as f64;
-                            return Some(Value::Float(avg));
-                        }
-                    }
-                }
-
-                // variance() - variance of array
-                if func_name == "variance" {
-                    if let Some(Arg::Positional(arr_expr)) = args.first() {
-                        if let Some(Value::Array(arr)) =
-                            eval_pattern_inner(arr_expr, events, ctx, functions, pattern_vars)
-                        {
-                            let nums: Vec<f64> = arr
-                                .iter()
-                                .filter_map(|v| match v {
-                                    Value::Int(n) => Some(*n as f64),
-                                    Value::Float(f) => Some(*f),
-                                    _ => None,
-                                })
-                                .collect();
-                            if nums.is_empty() {
-                                return Some(Value::Float(0.0));
-                            }
-                            let mean = nums.iter().sum::<f64>() / nums.len() as f64;
-                            let variance = nums.iter().map(|x| (x - mean).powi(2)).sum::<f64>()
-                                / nums.len() as f64;
-                            return Some(Value::Float(variance));
-                        }
-                    }
-                }
-
-                // sum() - sum of array
-                if func_name == "sum" {
-                    if let Some(Arg::Positional(arr_expr)) = args.first() {
-                        if let Some(Value::Array(arr)) =
-                            eval_pattern_inner(arr_expr, events, ctx, functions, pattern_vars)
-                        {
-                            let sum: f64 = arr
-                                .iter()
-                                .filter_map(|v| match v {
-                                    Value::Int(n) => Some(*n as f64),
-                                    Value::Float(f) => Some(*f),
-                                    _ => None,
-                                })
-                                .sum();
-                            return Some(Value::Float(sum));
-                        }
-                    }
-                }
-
-                // min() - minimum of array
-                if func_name == "min" {
-                    if let Some(Arg::Positional(arr_expr)) = args.first() {
-                        if let Some(Value::Array(arr)) =
-                            eval_pattern_inner(arr_expr, events, ctx, functions, pattern_vars)
-                        {
-                            let min = arr
-                                .iter()
-                                .filter_map(|v| match v {
-                                    Value::Int(n) => Some(*n as f64),
-                                    Value::Float(f) => Some(*f),
-                                    _ => None,
-                                })
-                                .fold(f64::INFINITY, f64::min);
-                            if min.is_infinite() {
-                                return None;
-                            }
-                            return Some(Value::Float(min));
-                        }
-                    }
-                }
-
-                // max() - maximum of array
-                if func_name == "max" {
-                    if let Some(Arg::Positional(arr_expr)) = args.first() {
-                        if let Some(Value::Array(arr)) =
-                            eval_pattern_inner(arr_expr, events, ctx, functions, pattern_vars)
-                        {
-                            let max = arr
-                                .iter()
-                                .filter_map(|v| match v {
-                                    Value::Int(n) => Some(*n as f64),
-                                    Value::Float(f) => Some(*f),
-                                    _ => None,
-                                })
-                                .fold(f64::NEG_INFINITY, f64::max);
-                            if max.is_infinite() {
-                                return None;
-                            }
-                            return Some(Value::Float(max));
-                        }
-                    }
-                }
-            }
-
-            // Method calls on arrays: .filter(), .map(), .flatten()
-            if let Expr::Member {
-                expr: receiver,
-                member,
-            } = func.as_ref()
-            {
-                let receiver_val =
-                    eval_pattern_inner(receiver, events, ctx, functions, pattern_vars)?;
-
-                match member.as_str() {
-                    "filter" => {
-                        if let Value::Array(arr) = receiver_val {
-                            if let Some(Arg::Positional(Expr::Lambda { params, body })) =
-                                args.first()
-                            {
-                                let param_name =
-                                    params.first().cloned().unwrap_or_else(|| "x".to_string());
-                                let filtered: Vec<Value> = arr
-                                    .into_iter()
-                                    .filter(|item| {
-                                        let mut local = pattern_vars.clone();
-                                        local.insert(param_name.clone(), item.clone());
-                                        eval_pattern_inner(body, events, ctx, functions, &local)
-                                            .and_then(|v| v.as_bool())
-                                            .unwrap_or(false)
-                                    })
-                                    .collect();
-                                return Some(Value::array(filtered));
-                            }
-                        }
-                    }
-                    "map" => {
-                        if let Value::Array(arr) = receiver_val {
-                            if let Some(Arg::Positional(Expr::Lambda { params, body })) =
-                                args.first()
-                            {
-                                let mapped: Vec<Value> = arr
-                                    .iter()
-                                    .cloned()
-                                    .filter_map(|item| {
-                                        let mut local = pattern_vars.clone();
-
-                                        // Handle multi-param lambdas for sliding_pairs: (e1, e2) => ...
-                                        if params.len() >= 2 {
-                                            if let Value::Array(pair) = &item {
-                                                if pair.len() >= 2 {
-                                                    local
-                                                        .insert(params[0].clone(), pair[0].clone());
-                                                    local
-                                                        .insert(params[1].clone(), pair[1].clone());
-                                                } else {
-                                                    return None;
-                                                }
-                                            } else {
-                                                return None;
-                                            }
-                                        } else {
-                                            // Single param lambda
-                                            let param_name = params
-                                                .first()
-                                                .cloned()
-                                                .unwrap_or_else(|| "x".to_string());
-                                            local.insert(param_name, item);
-                                        }
-
-                                        eval_pattern_inner(body, events, ctx, functions, &local)
-                                    })
-                                    .collect();
-                                return Some(Value::array(mapped));
-                            }
-                        }
-                    }
-                    "flatten" => {
-                        if let Value::Array(arr) = receiver_val {
-                            let flattened: Vec<Value> = arr
-                                .iter()
-                                .cloned()
-                                .flat_map(|item| {
-                                    if let Value::Array(inner) = item {
-                                        (*inner).into_iter()
-                                    } else {
-                                        vec![item].into_iter()
-                                    }
-                                })
-                                .collect();
-                            return Some(Value::array(flattened));
-                        }
-                    }
-                    "len" | "count" => {
-                        if let Value::Array(arr) = receiver_val {
-                            return Some(Value::Int(arr.len() as i64));
-                        }
-                    }
-                    "sliding_pairs" => {
-                        // Generate pairs of consecutive elements: [a, b, c] -> [[a, b], [b, c]]
-                        if let Value::Array(arr) = receiver_val {
-                            if arr.len() < 2 {
-                                return Some(Value::array(vec![]));
-                            }
-                            let pairs: Vec<Value> = arr
-                                .windows(2)
-                                .map(|pair| Value::array(pair.to_vec()))
-                                .collect();
-                            return Some(Value::array(pairs));
-                        }
-                    }
-                    "first" => {
-                        if let Value::Array(arr) = receiver_val {
-                            return arr.first().cloned();
-                        }
-                    }
-                    "last" => {
-                        if let Value::Array(arr) = receiver_val {
-                            return arr.last().cloned();
-                        }
-                    }
-                    "sum" => {
-                        if let Value::Array(arr) = receiver_val {
-                            let sum: f64 = arr
-                                .iter()
-                                .filter_map(|v| match v {
-                                    Value::Int(n) => Some(*n as f64),
-                                    Value::Float(f) => Some(*f),
-                                    _ => None,
-                                })
-                                .sum();
-                            return Some(Value::Float(sum));
-                        }
-                    }
-                    "avg" => {
-                        if let Value::Array(arr) = receiver_val {
-                            let nums: Vec<f64> = arr
-                                .iter()
-                                .filter_map(|v| match v {
-                                    Value::Int(n) => Some(*n as f64),
-                                    Value::Float(f) => Some(*f),
-                                    _ => None,
-                                })
-                                .collect();
-                            if nums.is_empty() {
-                                return Some(Value::Float(0.0));
-                            }
-                            let avg = nums.iter().sum::<f64>() / nums.len() as f64;
-                            return Some(Value::Float(avg));
-                        }
-                    }
-                    "min" => {
-                        if let Value::Array(arr) = receiver_val {
-                            let min = arr
-                                .iter()
-                                .filter_map(|v| match v {
-                                    Value::Int(n) => Some(*n as f64),
-                                    Value::Float(f) => Some(*f),
-                                    _ => None,
-                                })
-                                .fold(f64::INFINITY, f64::min);
-                            if min.is_infinite() {
-                                return None;
-                            }
-                            return Some(Value::Float(min));
-                        }
-                    }
-                    "max" => {
-                        if let Value::Array(arr) = receiver_val {
-                            let max = arr
-                                .iter()
-                                .filter_map(|v| match v {
-                                    Value::Int(n) => Some(*n as f64),
-                                    Value::Float(f) => Some(*f),
-                                    _ => None,
-                                })
-                                .fold(f64::NEG_INFINITY, f64::max);
-                            if max.is_infinite() {
-                                return None;
-                            }
-                            return Some(Value::Float(max));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            None
-        }
-
-        // Member access
-        Expr::Member {
-            expr: receiver,
-            member,
-        } => {
-            let recv_val = eval_pattern_inner(receiver, events, ctx, functions, pattern_vars)?;
-            match recv_val {
-                Value::Map(m) => m.get(member.as_str()).cloned(),
-                _ => None,
-            }
-        }
-
-        // Identifier lookup
-        Expr::Ident(name) => pattern_vars.get(name).cloned(),
-
-        // Literals
-        Expr::Int(n) => Some(Value::Int(*n)),
-        Expr::Float(f) => Some(Value::Float(*f)),
-        Expr::Bool(b) => Some(Value::Bool(*b)),
-        Expr::Str(s) => Some(Value::Str(s.clone().into())),
-
-        // Binary comparison
-        Expr::Binary { op, left, right } => {
-            let l = eval_pattern_inner(left, events, ctx, functions, pattern_vars)?;
-            let r = eval_pattern_inner(right, events, ctx, functions, pattern_vars)?;
-            eval_binary_op(op, &l, &r)
-        }
-
-        _ => None,
-    }
+) -> (bool, bool) {
+    let (body, bindings) = pattern_scope(matcher, pattern_events(events), &FxHashMap::default());
+    filter_verdict(
+        body,
+        &Event::new(""),
+        SequenceContext::empty(),
+        functions,
+        &bindings,
+    )
 }
 
 /// Evaluate a binary operation
@@ -2344,6 +2176,7 @@ pub fn eval_binary_op(
             (Value::Float(l), Value::Int(r)) => Some(Value::Bool(*l > (*r as f64))),
             (Value::Timestamp(l), Value::Timestamp(r)) => Some(Value::Bool(l > r)),
             (Value::Duration(l), Value::Duration(r)) => Some(Value::Bool(l > r)),
+            (Value::Str(l), Value::Str(r)) => Some(Value::Bool(l > r)),
             _ => None,
         },
         BinOp::Lt => match (left, right) {
@@ -2353,6 +2186,7 @@ pub fn eval_binary_op(
             (Value::Float(l), Value::Int(r)) => Some(Value::Bool(*l < (*r as f64))),
             (Value::Timestamp(l), Value::Timestamp(r)) => Some(Value::Bool(l < r)),
             (Value::Duration(l), Value::Duration(r)) => Some(Value::Bool(l < r)),
+            (Value::Str(l), Value::Str(r)) => Some(Value::Bool(l < r)),
             _ => None,
         },
         BinOp::Ge => match (left, right) {
@@ -2362,6 +2196,7 @@ pub fn eval_binary_op(
             (Value::Float(l), Value::Int(r)) => Some(Value::Bool(*l >= (*r as f64))),
             (Value::Timestamp(l), Value::Timestamp(r)) => Some(Value::Bool(l >= r)),
             (Value::Duration(l), Value::Duration(r)) => Some(Value::Bool(l >= r)),
+            (Value::Str(l), Value::Str(r)) => Some(Value::Bool(l >= r)),
             _ => None,
         },
         BinOp::Le => match (left, right) {
@@ -2371,6 +2206,7 @@ pub fn eval_binary_op(
             (Value::Float(l), Value::Int(r)) => Some(Value::Bool(*l <= (*r as f64))),
             (Value::Timestamp(l), Value::Timestamp(r)) => Some(Value::Bool(l <= r)),
             (Value::Duration(l), Value::Duration(r)) => Some(Value::Bool(l <= r)),
+            (Value::Str(l), Value::Str(r)) => Some(Value::Bool(l <= r)),
             _ => None,
         },
         // See the note on `Value::vpl_eq`: int/float widen, as they do for
@@ -2397,6 +2233,9 @@ pub fn eval_binary_op(
 
 /// Bridge implementation that connects the SASE engine's ExprEvaluator trait
 /// to the runtime's eval_filter_expr function.
+///
+/// It knows no user function: a program's patterns use the evaluator the
+/// engine installs once the program is loaded, which does.
 #[derive(Debug)]
 pub struct RuntimeExprEvaluator;
 
@@ -2424,6 +2263,90 @@ impl varpulis_sase::ExprEvaluator for RuntimeExprEvaluator {
     /// functions. A change to how it reads names, members, arithmetic or
     /// comparisons must be checked against the predicate index
     /// (`varpulis-sase` `run_index.rs`, `CapturedRef::value`).
+    fn indexable_comparisons(&self) -> bool {
+        true
+    }
+}
+
+/// The evaluator of a program's sequence steps: an expression in a step's
+/// condition is read as a `.where()` reads it, with the program's functions
+/// and the events the run captured.
+///
+/// A call cut past [`MAX_CALL_DEPTH`] fails the condition and counts in
+/// [`calls_cut`], as in a `.where()`. A condition the step took from the
+/// stream it names is read on the event alone and counts nothing: the
+/// stream counts it.
+pub(crate) struct ProgramExprEvaluator {
+    functions: std::sync::Arc<FxHashMap<String, UserFunction>>,
+}
+
+impl ProgramExprEvaluator {
+    pub(crate) const fn new(functions: std::sync::Arc<FxHashMap<String, UserFunction>>) -> Self {
+        Self { functions }
+    }
+
+    /// The captured events as the evaluator reads them.
+    fn context(
+        captured: &rustc_hash::FxHashMap<String, varpulis_sase::SharedEvent>,
+    ) -> std::borrow::Cow<'static, SequenceContext> {
+        if captured.is_empty() {
+            return std::borrow::Cow::Borrowed(SequenceContext::empty());
+        }
+        std::borrow::Cow::Owned(SequenceContext {
+            captured: captured
+                .iter()
+                .map(|(k, v)| (k.clone(), (**v).clone()))
+                .collect(),
+            previous: None,
+        })
+    }
+}
+
+impl std::fmt::Debug for ProgramExprEvaluator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProgramExprEvaluator")
+            .field("functions", &self.functions.len())
+            .finish()
+    }
+}
+
+thread_local! {
+    static NO_BINDINGS: FxHashMap<String, Value> = FxHashMap::default();
+}
+
+impl varpulis_sase::ExprEvaluator for ProgramExprEvaluator {
+    fn eval(
+        &self,
+        expr: &varpulis_core::ast::Expr,
+        event: &Event,
+        captured: &rustc_hash::FxHashMap<String, varpulis_sase::SharedEvent>,
+    ) -> Option<Value> {
+        let ctx = Self::context(captured);
+        NO_BINDINGS
+            .with(|bindings| eval_expr_with_functions(expr, event, &ctx, &self.functions, bindings))
+    }
+
+    fn verdict(
+        &self,
+        expr: &varpulis_core::ast::Expr,
+        event: &Event,
+        captured: &rustc_hash::FxHashMap<String, varpulis_sase::SharedEvent>,
+    ) -> (bool, bool) {
+        let ctx = Self::context(captured);
+        NO_BINDINGS.with(|bindings| filter_verdict(expr, event, &ctx, &self.functions, bindings))
+    }
+
+    fn eval_uncounted(
+        &self,
+        expr: &varpulis_core::ast::Expr,
+        event: &Event,
+        captured: &rustc_hash::FxHashMap<String, varpulis_sase::SharedEvent>,
+    ) -> Option<Value> {
+        uncounted(|| self.eval(expr, event, captured))
+    }
+
+    /// As for [`RuntimeExprEvaluator`]: names, members, arithmetic and
+    /// comparisons are `eval_inner`'s, and the index plans no call.
     fn indexable_comparisons(&self) -> bool {
         true
     }

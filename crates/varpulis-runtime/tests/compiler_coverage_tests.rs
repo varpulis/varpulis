@@ -222,9 +222,25 @@ fn compile_agg_expr_unsupported_binary_op_returns_none() {
 
 #[test]
 fn compile_agg_expr_unsupported_expr_returns_none() {
-    // A literal is not a valid aggregate expression
-    let expr = Expr::Int(42);
-    assert!(compile_agg_expr(&expr).is_none());
+    // A bare field is not an aggregate: which event's value would it be?
+    assert!(compile_agg_expr(&ident("x")).is_none());
+    // Arithmetic is on numbers.
+    let text = binary(
+        BinOp::Add,
+        call_expr("sum", vec![ident("x")]),
+        Expr::Str("a".into()),
+    );
+    assert!(compile_agg_expr(&text).is_none());
+}
+
+#[test]
+fn compile_agg_expr_literal_is_a_constant() {
+    let (func, field) = compile_agg_expr(&Expr::Int(42)).expect("a literal compiles");
+    assert_eq!(func.name(), "constant");
+    assert_eq!(field, None);
+    assert_eq!(func.apply(&[], None), Value::Int(42));
+    let (func, _) = compile_agg_expr(&Expr::Str("device-stats".into())).unwrap();
+    assert_eq!(func.apply(&[], None), Value::str("device-stats"));
 }
 
 // =============================================================================
@@ -1090,15 +1106,17 @@ fn resolver_with_derived_stream_resolution() {
             ..
         } => {
             assert_eq!(event_type, "Temperature");
-            assert!(predicate.is_some());
-            match predicate.unwrap() {
-                Predicate::Compare { field, op, value } => {
-                    assert_eq!(field, "value");
-                    assert_eq!(op, CompareOp::Gt);
-                    assert_eq!(value, Value::Float(100.0));
-                }
-                other => panic!("Expected Compare predicate, got {other:?}"),
-            }
+            // The stream's `.where()`, taken by the step and counted by the
+            // stream.
+            let expected = Predicate::inherited(Predicate::Compare {
+                field: "value".to_string(),
+                op: CompareOp::Gt,
+                value: Value::Float(100.0),
+            });
+            assert_eq!(
+                format!("{:?}", predicate.expect("the stream's filter")),
+                format!("{expected:?}")
+            );
         }
         _ => panic!("Expected SasePattern::Event with resolved predicate"),
     }

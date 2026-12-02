@@ -226,11 +226,11 @@ emit_type_cast = { &kw_as ~ "as" ~ identifier }
 
 // .to(Connector, topic: "...", method: "POST") - inline sink
 to_op = { "to" ~ "(" ~ identifier ~ ("," ~ connector_params)? ~ ")" }
-// Pattern: supports both lambda expressions and sequence patterns
-// .pattern(name: events => expr) or .pattern(name: A -> B -> C)
+// .pattern(name: events => expr): a condition on the events it sees.
+// A sequence body (.pattern(name: A -> B)) parses, and the validator (E014)
+// and the engine refuse it: a sequence is written as a stream of its own.
 pattern_op = { "pattern" ~ "(" ~ pattern_def ~ ")" }
 pattern_def = { identifier ~ ":" ~ pattern_body }
-// Pattern body: either a lambda expression OR a pattern sequence/logical expr
 pattern_body = { lambda_expr | pattern_or_expr }
 pattern_or_expr = { pattern_and_expr ~ (&kw_or ~ "or" ~ pattern_and_expr)* }
 pattern_and_expr = { pattern_xor_expr ~ (&kw_and ~ "and" ~ pattern_xor_expr)* }

@@ -54,6 +54,9 @@ pub static BUILTIN_FUNCTIONS: &[&str] = &[
     "set",
     "sum",
     "avg",
+    "variance",
+    "flatten",
+    "sliding_pairs",
     // Type conversion and checks
     "to_string",
     "to_int",

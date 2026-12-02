@@ -3,7 +3,6 @@
 use std::time::Duration;
 
 use super::and_op::{AndBranch, AndConfig, AndOption, NegationInfo};
-use super::predicate::{classify_predicate, needs_deferred_evaluation, PredicateClass};
 use super::types::{Predicate, SasePattern};
 
 // ============================================================================
@@ -529,25 +528,20 @@ impl NfaCompiler {
         }
     }
 
-    /// Make `state_id` a Kleene self-loop, postponing its predicate when it
-    /// can only be judged over the whole closure.
+    /// Make `state_id` a Kleene self-loop.
+    ///
+    /// Its condition is judged on each event as it comes, a reference to the
+    /// closure's own alias included: `captured[alias]` is the event the
+    /// closure took last (`push_at_kleene()`), and the evaluator reads
+    /// `alias.field` there in any expression. So `v > x.v` and
+    /// `v > x.v * 1.1` both compare with the last event taken. Postponed to
+    /// the end of the closure, the expression would be judged on its
+    /// combinations instead, and `v > x.v * 1.0` would match otherwise than
+    /// `v > x.v`.
     fn mark_kleene(&mut self, state_id: usize) {
         if let Some(state) = self.nfa.states.get_mut(state_id) {
             state.state_type = StateType::Kleene;
             state.self_loop = true;
-            // SIGMOD 2014 §5.2: Split predicate into eager vs postponed.
-            // Self-referencing CompareRef predicates (e.g., field > alias.field)
-            // are evaluated eagerly: captured[alias] tracks the last Kleene event
-            // via push_at_kleene(), enabling sliding-window comparison.
-            // Only Expr-based cross-references need deferred ZDD evaluation.
-            if let Some(ref pred) = state.predicate {
-                let alias = state.alias.as_deref();
-                if classify_predicate(pred, alias) == PredicateClass::Inconsistent
-                    && needs_deferred_evaluation(pred)
-                {
-                    state.postponed_predicate = state.predicate.take();
-                }
-            }
         }
     }
 }
@@ -629,6 +623,10 @@ fn sibling_refs(predicate: Option<&Predicate>, aliases: &[Vec<String>], own: usi
 /// Whether `predicate` reads `alias`, in a comparison or anywhere in an
 /// expression (`abs(x - a.x) < 5`).
 fn predicate_mentions_alias(predicate: &Predicate, alias: &str) -> bool {
+    // A condition taken from a stream reads the event alone.
+    if predicate.as_inherited().is_some() {
+        return false;
+    }
     match predicate {
         Predicate::CompareRef { ref_alias, .. } => ref_alias == alias,
         Predicate::Compare { .. } => false,

@@ -73,6 +73,108 @@ stream FilteredTrades = Trades
     .where(exchange == "NYSE" or exchange == "NASDAQ")
 ```
 
+### Conditions without a value
+
+A condition decides an event only when it is `true` or `false`. A field the
+event does not carry, an order between values that do not compare (`"a" > 1`,
+`n < 3` on a null `n`), a call that fails: the condition has no value, and the
+event is treated as not matching. `null` is a value: `n == null` holds when
+`n` is null, and `==` and `!=` have a value for any two values (see
+[Comparison operators](operators.md#comparison-operators)). `and` and `or`
+read an operand without a value as false, and stop at the operand that
+decides. `not` of a condition without a value holds, so `selection and not
+filter` keeps the events that lack the filter's field; `not` of a value that
+is not a boolean (`not n` on a number) has no value, so the event is dropped
+and counted.
+
+An event dropped for want of a value counts in the `filters_without_value`
+loss counter: each event a `.where()` or a `.pattern()` matcher drops, and
+each event the condition of a sequence step (`-> B where ...`, `-> NOT B
+where ...`, `.not(B where ...)`) cannot judge for a run waiting there, once
+however many runs it is offered to. An evaluation cut by a user-function
+call nested too deep counts in `calls_cut` the same way, once per event at
+each operator. Both count judgments: one event that several operators
+judge (the `.where()` of two streams) can count at each of them. An event
+whose time fields hold no time in an accepted form counts once in
+`times_unreadable` (see [The time of an event](#the-time-of-an-event)).
+
+A `.pattern(name: events => condition)` matcher is such a condition, on the
+events it sees: `events` (or the lambda's own parameter) is a list of maps,
+one per event, with its fields and its `event_type`. Its body decides as a
+`.where()` does: `len(events) > 3 or first(events).severity == "critical"`,
+`not (len(events) > 5)`, `events[0].n == 1`.
+
+A condition decides the same way in a `.where()` and on a step, user
+functions included. A step that names a stream which only filters
+(`stream Failed = Auth.where(status in ["failed", "locked"])`, then
+`Failed as f -> ...`) applies that stream's `.where()` to the events of its
+source type, and leaves the count of that `.where()` to the stream, which
+judges the same events.
+
+On a closure's first event (`all B where v > x.v as x`, when nothing
+before it gives `x` a value), a read of `x` is unknown. `and`, `or`,
+`not` and `if` combine in three-valued logic: an `if` whose condition is
+known takes its branch, and one whose condition is unknown is unknown
+unless both branches agree. The event is taken unless the condition is
+false whatever `x` holds. Any other expression that reads `x`, a
+function call among them, is unknown as a whole.
+
+### The time of an event
+
+There is one clock: an event's time, the one `.within()`, windows and
+timers use. `timestamp` reads it, in epoch milliseconds, and
+`alias.timestamp` reads a captured event's, in a `.where()`, a step's
+condition, an `.emit()` and an `.aggregate()` (`first(timestamp)`), as do
+a closure's `first(b).timestamp`, `last(b).timestamp` and
+`b[0].timestamp`:
+
+```vpl
+stream Slow = Request as req
+    -> Response where id == req.id and timestamp > req.timestamp + 2000 as resp
+    .within(1m)
+    .emit(id: req.id, ms: resp.timestamp - req.timestamp)
+```
+
+An event gets its time from the first of these fields that holds one in
+an accepted form, and in no other form:
+
+| Field | Accepted form |
+|-------|---------------|
+| `@timestamp` | RFC 3339, with `Z` or an offset: `2026-11-29T10:00:01Z` |
+| `ts` | an integer, epoch milliseconds |
+| `timestamp` | an integer, epoch milliseconds, or RFC 3339 |
+| `UtcTime` | RFC 3339, or `2026-11-29 10:00:01.000`, which that field gives in UTC |
+| `TimeCreated` | RFC 3339 |
+
+No other form is guessed: not a date without an offset, epoch seconds,
+nanoseconds, a float, or a number in a string. An event with none of these
+fields is placed at its arrival time. An event with one, but none in an
+accepted form, is placed at its arrival time too, `timestamp` has no value
+on it, and it counts in the `times_unreadable` loss counter. In an event
+file, `@5s` gives the time. Naming the field that holds the time, or its
+format, is not possible yet.
+
+An event that takes its time from such an event has no usable time
+either: the event of an `.emit()`, an event a `.process()` function
+emits, the event of a stream that passes events on, the match event of a
+sequence it completes. It does not count again, and the match's
+`match_duration_ms` and `match_rate` have no value when either end has
+no usable time. A window's result keeps the window's time.
+
+An event that leaves the engine with no usable time, to an output, a
+sink or a log, carries the field `@time_unreadable: true`, and its
+`timestamp` is its arrival time. The field is present only then.
+
+On input the field is read the same way, so an engine that reads another
+engine's output keeps the state: an event that comes in with
+`@time_unreadable: true` has no usable time, whatever its time fields
+hold, and is treated as an event whose time fields gave none. Any other
+value of this reserved field is ignored, and an output drops it.
+
+A `timestamp` field that differs from the event's time, as epoch seconds
+next to `@timestamp`, is shadowed: `timestamp` reads the event's time, and
+the field cannot be read under that name.
+
 ### Field names that are not identifiers
 
 A field is read by its name, and a name is letters, digits and underscores. Web

@@ -7,7 +7,7 @@ use super::enumeration::enumerate_with_filter;
 use super::kleene::{KleeneCapture, KleeneLimits};
 use super::negation::NegationConstraint;
 use super::nfa::{Nfa, State, StateType};
-use super::predicate::{eval_predicate, event_matches_state, predicate_references_alias};
+use super::predicate::{eval_predicate, event_matches_state, predicate_references_alias, takes};
 use super::types::{Predicate, StackEntry};
 
 /// Checks whether `prev` carries every field referenced by `alias.X` in `pred`.
@@ -30,9 +30,98 @@ fn prev_event_has_referenced_fields(
                 && prev_event_has_referenced_fields(r, prev, alias)
         }
         Predicate::Not(inner) => prev_event_has_referenced_fields(inner, prev, alias),
-        // Compare/Expr: assume present (Compare doesn't reference alias;
-        // Expr is too complex to introspect cheaply)
-        _ => true,
+        // Every field the expression reads from the alias; `timestamp` is
+        // always there (the event's time when it has no such field).
+        Predicate::Expr(expr) => {
+            let mut present = true;
+            super::predicate::alias_reads(expr, alias, &mut |field| {
+                if let Some(field) = field {
+                    present &= field == "timestamp" || prev.get(field).is_some();
+                }
+            });
+            present
+        }
+        Predicate::Compare { .. } => true,
+    }
+}
+
+/// A closure's condition on its first event, when the alias it reads has
+/// nothing to compare with: a read of the alias is unknown, `and`, `or` and
+/// `not` combine in three-valued logic, and the event is taken unless the
+/// condition is false whatever the alias would hold. In
+/// `(v > x.v * 1.1 and ok == 1) or flag == 2`, an event with `ok == 0` and
+/// `flag == 1` is not taken.
+pub(crate) fn holds_on_first_entry(
+    pred: &Predicate,
+    event: &varpulis_core::Event,
+    captured: &rustc_hash::FxHashMap<String, SharedEvent>,
+    alias: &str,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
+    first_entry_truth(pred, event, captured, alias, evaluator) != Some(false)
+}
+
+/// [`holds_on_first_entry`]'s three-valued judgment: `None` is unknown.
+fn first_entry_truth(
+    pred: &Predicate,
+    event: &varpulis_core::Event,
+    captured: &rustc_hash::FxHashMap<String, SharedEvent>,
+    alias: &str,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> Option<bool> {
+    use varpulis_core::ast::{BinOp, Expr, UnaryOp};
+    if pred.as_inherited().is_some() || !predicate_references_alias(pred, alias) {
+        return Some(eval_predicate(pred, event, captured, evaluator));
+    }
+    let and = |l: Option<bool>, r: Option<bool>| match (l, r) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    };
+    let or = |l: Option<bool>, r: Option<bool>| match (l, r) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    };
+    let part = |p: &Predicate| first_entry_truth(p, event, captured, alias, evaluator);
+    let sub = |e: &Expr| part(&Predicate::Expr(Box::new(e.clone())));
+    match pred {
+        Predicate::And(l, r) => and(part(l), part(r)),
+        Predicate::Or(l, r) => or(part(l), part(r)),
+        Predicate::Not(inner) => part(inner).map(|b| !b),
+        Predicate::Expr(expr) => match expr.as_ref() {
+            Expr::Binary {
+                op: BinOp::And,
+                left,
+                right,
+            } => and(sub(left), sub(right)),
+            Expr::Binary {
+                op: BinOp::Or,
+                left,
+                right,
+            } => or(sub(left), sub(right)),
+            Expr::Unary {
+                op: UnaryOp::Not,
+                expr: inner,
+            } => sub(inner).map(|b| !b),
+            // A known condition picks its branch; an unknown one gives
+            // unknown, unless both branches agree.
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => match sub(cond) {
+                Some(true) => sub(then_branch),
+                Some(false) => sub(else_branch),
+                None => {
+                    let (then, other) = (sub(then_branch), sub(else_branch));
+                    then.filter(|_| then == other)
+                }
+            },
+            _ => None,
+        },
+        // A comparison that reads the alias.
+        _ => None,
     }
 }
 use super::run::{OrFamily, Run};
@@ -1036,8 +1125,8 @@ fn enter(ctx: &Step<'_>, run: &mut Run, next_id: usize) -> Option<RunAdvanceResu
             // Try to bind the Kleene alias to the previous step's event
             // and evaluate the predicate. This makes .increasing()/.decreasing()
             // compare against the anchor on the first Kleene entry.
-            // If the previous event doesn't carry the referenced field,
-            // fall back to skipping the predicate (true Kleene-only first entry).
+            // If the previous event doesn't carry the referenced fields, the
+            // conjuncts that read the alias hold and the others are judged.
             let alias = next_state.alias.as_ref().unwrap().clone();
             if let Some(prev) = run.stack.last() {
                 let mut tmp_captured = run.captured.clone();
@@ -1047,7 +1136,7 @@ fn enter(ctx: &Step<'_>, run: &mut Run, next_id: usize) -> Option<RunAdvanceResu
                     // If false but the previous event lacks the referenced
                     // field(s), treat it as "no comparison possible" → skip.
                     if !result && !prev_event_has_referenced_fields(p, &prev.event, &alias) {
-                        true
+                        holds_on_first_entry(p, event, &tmp_captured, &alias, evaluator)
                     } else {
                         result
                     }
@@ -1055,8 +1144,10 @@ fn enter(ctx: &Step<'_>, run: &mut Run, next_id: usize) -> Option<RunAdvanceResu
                     true
                 }
             } else {
-                // No previous event — skip predicate
-                true
+                // No previous event: nothing to compare the alias with.
+                next_state.predicate.as_ref().is_none_or(|p| {
+                    holds_on_first_entry(p, event, &run.captured, &alias, evaluator)
+                })
             }
         }
     } else {
@@ -1201,7 +1292,7 @@ pub(crate) fn offer_to_and(
             let pred_matches = option
                 .predicate
                 .as_ref()
-                .is_none_or(|p| eval_predicate(p, event, &run.captured, evaluator));
+                .is_none_or(|p| takes(p, event, &run.captured, evaluator));
             if pred_matches
                 && !refutes_anchor(run, &and_state, config, idx, option, event, evaluator)
                 && admit_event_time(run, event)

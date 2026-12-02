@@ -68,9 +68,18 @@ pub struct LossCounters {
     /// Open pattern runs closed early to make room for a new one, under an
     /// eviction backpressure strategy. Not used by the default strategy.
     pub runs_evicted: u64,
-    /// Events a `.where()` filter discarded because its predicate had no
-    /// true/false value: a missing field, a type mismatch, a failed call.
-    /// The event was treated as not matching.
+    /// Events discarded because a condition had no true/false value: a
+    /// missing field, a type mismatch, a failed call. The event was treated
+    /// as not matching.
+    ///
+    /// Counted for each event a `.where()` or a `.pattern()` matcher
+    /// discarded, and for each event a sequence step's condition (a `where`
+    /// on a step, a `-> NOT` step, a `.not()`) could not judge for a run
+    /// waiting there, once however many runs it was offered to. A step that
+    /// names a stream which only filters takes that stream's `.where()` too,
+    /// and leaves its count to the stream, which judges the same events.
+    /// As [`LossCounters::calls_cut`], it counts judgments per operator, so
+    /// one event can count at several operators.
     pub filters_without_value: u64,
     /// Periods of a `timer()` that passed without firing because its clock
     /// jumped past more than one deadline at once: the timer fired once, for
@@ -78,13 +87,26 @@ pub struct LossCounters {
     /// `varpulis-engine`'s `Program`, which fires the timers; an
     /// [`crate::Engine`] fires none and leaves it at 0.
     pub timer_periods_skipped: u64,
-    /// Evaluations that failed because a user-function call in them nested
-    /// deeper than the runtime's limit (`MAX_CALL_DEPTH`: 256 calls, 64 in
-    /// WebAssembly): a `.where()` that dropped its event, an `.emit()` or a
-    /// `.process()` that emitted nothing, an `.enrich()` key that looked
-    /// nothing up. The whole evaluation fails, not
-    /// only the call, so no `coalesce` or `is_null` turns it into a value.
+    /// Events an evaluation failed for because a user-function call in it
+    /// nested deeper than the runtime's limit (`MAX_CALL_DEPTH`: 256 calls,
+    /// 64 in WebAssembly): a `.where()` or a `.pattern()` matcher that
+    /// dropped its events, an `.emit()` or a `.process()` that emitted
+    /// nothing, an `.enrich()` key that looked nothing up, a sequence step's
+    /// condition that matched nothing. The whole evaluation fails, not only
+    /// the call, so no `coalesce` or `is_null` turns it into a value.
+    ///
+    /// Counted once per event per operator, however many evaluations the
+    /// operator made for it: one per run a sequence offered the event to,
+    /// one per field of an `.emit()` or a `.select()`.
+    ///
+    /// This counter and [`LossCounters::filters_without_value`] count
+    /// judgments, one per event at each operator that judged it: an event
+    /// that the `.where()` of two streams cannot judge counts twice.
     pub calls_cut: u64,
+    /// Events whose time fields (`@timestamp`, `ts`, `timestamp`, `UtcTime`,
+    /// `TimeCreated`) gave no time in an accepted form: each was placed at
+    /// its arrival time, and `timestamp` has no value on it.
+    pub times_unreadable: u64,
 }
 
 /// Report from a hot reload operation
@@ -269,6 +291,13 @@ pub struct SequenceMatchConfig {
     /// Aliases read via `sum/avg/min/max/distinct_count(alias.field)`.
     /// These require the per-field numeric/distinct aggregates.
     pub aliases_needing_aggs: FxHashSet<String>,
+    /// Aliases read as `alias.timestamp`, `first(alias).timestamp`,
+    /// `last(alias).timestamp` or `alias[i].timestamp`. The match event then
+    /// carries each captured event's time, in epoch milliseconds.
+    pub timestamp_aliases: FxHashSet<String>,
+    /// The stream has no `.emit()`: its match events go on as they are to
+    /// the streams that read it, which may read any alias's time.
+    pub all_timestamps: bool,
 }
 
 /// Runtime operations that can be applied to a stream
