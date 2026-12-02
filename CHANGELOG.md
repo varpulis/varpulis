@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `VARPULIS_SILENT_SEED`). The defects it found on the way are pinned as
   `#[ignore]`d tests, each with its reason, for their fixes to un-ignore;
   the default run stays away from them through `gen::Knobs`.
+
 ### Fixed — values missing from an emit, or computed from part of a list
 
 - An `.aggregate()` field that was a literal (`pipeline_id:
