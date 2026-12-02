@@ -12,22 +12,30 @@
 
 </div>
 
-Varpulis is the engine: a SASE+ pattern matcher with Kleene closures,
-negation, `.within()` judged in **event time**, windows, joins, trend
-aggregation and forecasting, driven by VPL, a small language for saying what
-a sequence of events means. It is a library. It opens no socket, spawns no
-thread and carries no async runtime: `cargo tree -p varpulis-engine` names
-no tokio, no broker client, no HTTP server, and a CI gate keeps it so.
+## Try it in your browser
 
-It runs inside a host that owns the bus. The reference host is
-[Vejas](https://github.com/cpoder/vejas), where a `.vpl` file under
-`detects/` is a unit with a durable JetStream consumer, emit-before-ack,
-snapshots and resume by sequence — the platform that used to live in this
-repository, retired in favour of it ([ADR-008](docs/adr/008-engine-only-platform-retired.md)).
+Open the [playground](https://www.varpulis-cep.com/playground/), pick
+*Intrusion kill chain* and press Run. Three hosts send large uploads, and one
+alert comes out, for ws-17: a Word document started PowerShell, which dumped
+credentials and ran discovery, in either order, and nothing blocked it before
+180 MB left the host. On ws-22 the endpoint agent killed the chain, and
+srv-backup's nightly uploads never followed a shell. Move ws-17's upload to
+`@1900s` and the alert goes: the 30 minutes are judged in the events' own time.
+The engine runs in the page, so nothing you type leaves your browser.
 
-Working on detection for a SOC? [www.varpulis-cep.com](https://www.varpulis-cep.com)
-has a fixed-price proof of concept, and a free first step: send three of your
-correlation rules and get them back ported.
+## Your Sigma rules come with you
+
+```bash
+pip install sigma-cli pysigma-backend-varpulis
+sigma convert -t varpulis rules/     # a VPL program on stdout
+```
+
+Correlation rules convert too: a `temporal_ordered` correlation becomes a
+sequence matched as the events arrive. We converted the Windows rules of the
+SigmaHQ repository, 2,398 of 2,410, and ran them as one program over the
+196,081 events of MITRE's APT29 evaluation. They raised 2,824 alerts from 81
+rules, on exactly the events an independent Sigma engine flags, in 23 seconds
+on one laptop core. [How it was checked, and how to run it yourself](https://github.com/varpulis/pySigma-backend-varpulis/tree/main/bench).
 
 ## Ten lines
 
@@ -60,6 +68,25 @@ Time is the events' own: the same two payloads three minutes apart in
 `snapshot()` its state and `restore()` it into a fresh one; where to keep
 the bytes and which position in the input they stand for is the host's
 contract.
+
+## What it is
+
+Varpulis is the engine: a SASE+ pattern matcher with Kleene closures,
+negation, `.within()` judged in **event time**, windows, joins, trend
+aggregation and forecasting, driven by VPL, a small language for saying what
+a sequence of events means. It is a library. It opens no socket, spawns no
+thread and carries no async runtime: `cargo tree -p varpulis-engine` names
+no tokio, no broker client, no HTTP server, and a CI gate keeps it so.
+
+It runs inside a host that owns the bus. The reference host is
+[Vejas](https://github.com/cpoder/vejas), where a `.vpl` file under
+`detects/` is a unit with a durable JetStream consumer, emit-before-ack,
+snapshots and resume by sequence — the platform that used to live in this
+repository, retired in favour of it ([ADR-008](docs/adr/008-engine-only-platform-retired.md)).
+
+Working on detection for a SOC? [www.varpulis-cep.com](https://www.varpulis-cep.com)
+has a fixed-price proof of concept, and a free first step: send three of your
+correlation rules and get them back ported.
 
 ## The command line
 
