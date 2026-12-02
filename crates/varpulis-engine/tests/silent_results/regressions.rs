@@ -34,12 +34,7 @@ fn run(vpl: &str, events: &[(&str, i64, &str)]) -> (Vec<Vec<serde_json::Value>>,
         out.push(strip(program.feed_json(ty, json.as_bytes()).unwrap()));
     }
     out.push(strip(program.end_of_input().unwrap()));
-    let l = program.losses();
-    let losses = l.runs_dropped
-        + l.runs_evicted
-        + l.filters_without_value
-        + l.timer_periods_skipped
-        + l.calls_cut;
+    let losses = crate::engine::total(&program);
     (out, losses)
 }
 
@@ -197,8 +192,9 @@ fn is_null_holds_for_the_event_without_the_field() {
 
 /// operators.md: "The same rule applies inside a `->` sequence step as in
 /// `.where()`."
+/// Fixed by #320: ordering two strings had no value in `.where()` and a
+/// value in a `->` step.
 #[test]
-#[ignore = "ordering two strings has no value in `.where()` and a value in a `->` step"]
 fn two_strings_compare_the_same_in_a_filter_and_in_a_step() {
     let filter = passing("s < \"q\"", TWO);
     let step: Vec<i64> = all(
@@ -541,4 +537,63 @@ fn an_alias_on_a_plain_stream_reads_the_event() {
         &[("A", 0, r#""x":10"#)],
     );
     assert_eq!(out, vec![serde_json::json!({"x": 10})]);
+}
+
+// ---- in progress in #323 -------------------------------------------------
+
+/// The engine's promise: what it lets go of, it counts. #323 adds the
+/// `late_events` counter.
+#[test]
+#[ignore = "an event dropped for arriving too late is counted nowhere (#323 adds `late_events`)"]
+fn an_event_dropped_for_being_late_is_counted() {
+    let vpl = "stream W = A\n    .watermark(out_of_order: 1s)\n    .allowed_lateness(1s)\n    \
+               .window(5s)\n    .aggregate(n: count())\n    .emit(n: n)\n\
+               stream F = A\n    .where(x > 0)\n    .emit(x: x)\n";
+    let (out, losses) = run(
+        vpl,
+        &[
+            ("A", 10, r#""x":1"#),
+            ("A", 20, r#""x":2"#),
+            ("A", 5, r#""x":3"#),
+        ],
+    );
+    let passed = out
+        .iter()
+        .flatten()
+        .filter(|e| e.get("x").is_some())
+        .count();
+    assert!(
+        passed == 3 || losses > 0,
+        "the event at 5 s reached no stream and no counter: {out:?}"
+    );
+}
+
+/// CHANGELOG (#321): an event whose time cannot be read "is still placed"
+/// at its arrival time; #323 places it at the current event time, so that
+/// a replay does not jump to the present.
+#[test]
+#[ignore = "an event with no readable time is placed at the wall clock: in a replay it ends every open `.within()` (#323)"]
+fn an_event_with_no_readable_time_does_not_end_a_within() {
+    let vpl = "stream S = A as a -> B as b\n    .within(1h)\n    .emit(a: a.x, b: b.x)\n";
+    let mut program = Program::compile(vpl).unwrap();
+    let mut out = Vec::new();
+    for json in [
+        r#"{"event_type":"A","ts":1700000001000,"x":1}"#,
+        r#"{"event_type":"C","ts":"yesterday","x":2}"#,
+        r#"{"event_type":"A","ts":"yesterday","x":3}"#,
+        r#"{"event_type":"B","ts":1700000003000,"x":4}"#,
+    ] {
+        out.extend(program.feed_json("A", json.as_bytes()).unwrap());
+    }
+    let pairs: Vec<(i64, i64)> = out
+        .iter()
+        .map(|e| {
+            let j = e.to_json();
+            (j["a"].as_i64().unwrap_or(0), j["b"].as_i64().unwrap_or(0))
+        })
+        .collect();
+    assert!(
+        pairs.contains(&(1, 4)),
+        "the run opened at 10:00:01 was ended: {pairs:?}"
+    );
 }

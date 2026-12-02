@@ -102,6 +102,7 @@ fn check_from(first: u64, knobs: &Knobs, make: fn(&mut Rng, &Knobs) -> Case) {
     let mut refused: BTreeMap<String, (u64, String)> = BTreeMap::new();
     let mut silent: Vec<String> = Vec::new();
     let mut silent_count = 0u64;
+    let mut counted_sample: Option<String> = None;
     for seed in first..first + total {
         let mut rng = Rng::new(seed);
         let (prog, events) = make(&mut rng, knobs);
@@ -115,7 +116,16 @@ fn check_from(first: u64, knobs: &Knobs, make: fn(&mut Rng, &Knobs) -> Case) {
                     .or_insert_with(|| (0, format!("{e}\n{}", prog.vpl(STREAM))));
                 entry.0 += 1;
             }
-            Verdict::Counted => counted += 1,
+            Verdict::Counted => {
+                counted += 1;
+                if counted_sample.is_none() {
+                    counted_sample = Some(format!(
+                        "seed {seed}\n{}{}",
+                        prog.vpl(STREAM),
+                        evt_text(&events)
+                    ));
+                }
+            }
             Verdict::Silent => {
                 silent_count += 1;
                 if silent.len() < 5 {
@@ -135,6 +145,11 @@ fn check_from(first: u64, knobs: &Knobs, make: fn(&mut Rng, &Knobs) -> Case) {
     }
     for (n, sample) in refused.values() {
         println!("  refused: {n} x {sample}");
+    }
+    // A loss counted in a run does not say the count is about the
+    // difference: one such case is shown, for a reader to judge.
+    if let Some(sample) = counted_sample {
+        println!("  first case that differs with a loss counted: {sample}");
     }
     // A generator that mostly writes programs the engine refuses, or cases
     // the documentation does not decide, tests nothing.

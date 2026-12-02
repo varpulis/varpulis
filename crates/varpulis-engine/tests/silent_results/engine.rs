@@ -63,13 +63,13 @@ fn record(emit: &Emit) -> (Rec, i64) {
     )
 }
 
-fn total(program: &Program) -> u64 {
-    let l = program.losses();
-    l.runs_dropped
-        + l.runs_evicted
-        + l.filters_without_value
-        + l.timer_periods_skipped
-        + l.calls_cut
+/// Every loss counter added up, read from the counters' `Debug` text so
+/// that a counter added later is counted without a change here.
+pub fn total(program: &Program) -> u64 {
+    format!("{:?}", program.losses())
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|n| n.parse::<u64>().ok())
+        .sum()
 }
 
 /// Load `vpl` as a host does. `Err` is a load error: the engine said no.
