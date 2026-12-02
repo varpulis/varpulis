@@ -23,6 +23,8 @@ srv-backup's nightly uploads never followed a shell. Move ws-17's upload to
 `@1900s` and the alert goes: the 30 minutes are judged in the events' own time.
 The engine runs in the page, so nothing you type leaves your browser.
 
+![The kill-chain example in the playground: one alert for ws-17, then none once its upload is late](docs/assets/playground.gif)
+
 ## Your Sigma rules come with you
 
 ```bash
