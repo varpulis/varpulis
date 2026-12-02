@@ -392,8 +392,8 @@ impl Program {
         let mut emits = Vec::new();
         let mut run: Vec<Event> = Vec::with_capacity(events.len());
         for event in events {
-            // An event with no usable time is placed at the engine's current
-            // event time, so it moves no clock.
+            // An event with no usable time moves no clock: the engine places
+            // it at a time it has read, or leaves it at its arrival.
             let fired = if event.time_unreadable() {
                 Vec::new()
             } else {
@@ -533,10 +533,12 @@ impl Program {
 
     /// The program's state as bytes: open sequences with their event-time
     /// deadlines, windows, joins, distinct and limit counters, variables and
-    /// the watermark, and where the timers stand (their clock and each one's
-    /// next deadline). The host keeps it next to whatever names the position
-    /// in its input — a stream sequence, an offset — and gives it to
-    /// [`Program::restore`] on a `Program` compiled from the same source.
+    /// the watermark, where the timers stand (their clock and each one's
+    /// next deadline), and the latest time read of each event type, where an
+    /// event with no usable time goes. The host keeps it next to whatever
+    /// names the position in its input — a stream sequence, an offset — and
+    /// gives it to [`Program::restore`] on a `Program` compiled from the
+    /// same source.
     ///
     /// Not in it: trend aggregates (`.trend_aggregate()`) and forecasts
     /// (`.forecast()`), which start empty after a restore.

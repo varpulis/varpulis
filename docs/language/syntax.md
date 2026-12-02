@@ -155,11 +155,15 @@ an accepted form, and in no other form:
 No other form is guessed: not a date without an offset, epoch seconds,
 nanoseconds, a float, or a number in a string. An event with none of these
 fields is placed at its arrival time. An event with one, but none in an
-accepted form, is placed at the engine's current event time: the latest
-time of an event it has read, or its arrival time before any. It moves no
-clock, so a replay does not jump to the present, and the `.within()`
-bounds and time windows around it hold. `timestamp` has no value on it,
-and it counts in the `times_unreadable` loss counter. In an event file,
+accepted form, is placed at the latest time the engine has read of its
+type, else at the latest time it has read of any type, else at its
+arrival time. It moves no clock, so a replay does not jump to the
+present, and the `.within()` bounds and time windows around it hold. Its
+own type comes first because windows and the watermark go by type: at a
+later time of another type, it would make the next events of its type
+late. Only the event types the program reads count, and a `timer()` fire
+does not. `timestamp` has no value on it, and it counts in the
+`times_unreadable` loss counter. In an event file,
 `@5s` gives the time. Naming the field that holds the time, or its
 format, is not possible yet.
 

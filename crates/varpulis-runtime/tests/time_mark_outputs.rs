@@ -95,3 +95,145 @@ stream P = Input
     }
     assert_eq!(engine.loss_counters().times_unreadable, 2);
 }
+
+/// Two event types, each passed on by a stream of its own.
+const A_AND_B: &str = "
+event A:
+    k: str
+
+event B:
+    k: str
+
+stream SA = A
+    .emit(k: k)
+
+stream SB = B
+    .emit(k: k)
+";
+
+fn at(rfc3339: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(rfc3339)
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+}
+
+fn read(event_type: &str, k: &str, time: &str) -> Event {
+    Event::new(event_type)
+        .with_field("k", k)
+        .with_timestamp(at(time))
+}
+
+fn no_time(event_type: &str, k: &str) -> Event {
+    let mut event = Event::new(event_type).with_field("k", k);
+    stamp(&mut event, EventTime::Unreadable);
+    event
+}
+
+/// The time the output of the input `k` was placed at.
+fn placed(rx: &mut mpsc::Receiver<Event>, k: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let mut found = None;
+    while let Ok(out) = rx.try_recv() {
+        if out.get_str("k") == Some(k) {
+            found = Some(out.timestamp);
+        }
+    }
+    found
+}
+
+/// Every way into the engine places an event with no usable time at the
+/// latest time read of its own type, not at the later time of another.
+#[tokio::test]
+async fn every_way_in_places_an_unreadable_time_at_its_types_time() {
+    let program = parse(A_AND_B).expect("parse");
+    let events = || {
+        vec![
+            read("B", "b", "2026-11-29T10:00:00Z"),
+            read("A", "a", "2026-11-29T12:00:00Z"),
+            no_time("B", "u"),
+        ]
+    };
+    for way in [
+        "process",
+        "process_shared",
+        "process_batch",
+        "process_batch_shared",
+        "process_batch_sync",
+    ] {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut engine = Engine::new(tx);
+        engine.load(&program).expect("load");
+        match way {
+            "process" => {
+                for event in events() {
+                    engine.process(event).await.unwrap();
+                }
+            }
+            "process_shared" => {
+                for event in events() {
+                    engine.process_shared(Arc::new(event)).await.unwrap();
+                }
+            }
+            "process_batch" => engine.process_batch(events()).await.unwrap(),
+            "process_batch_shared" => engine
+                .process_batch_shared(events().into_iter().map(Arc::new).collect())
+                .await
+                .unwrap(),
+            _ => engine.process_batch_sync(events()).unwrap(),
+        }
+        assert_eq!(
+            placed(&mut rx, "u"),
+            Some(at("2026-11-29T10:00:00Z")),
+            "{way}"
+        );
+        assert_eq!(engine.loss_counters().times_unreadable, 1, "{way}");
+    }
+}
+
+/// A type the program no longer reads, after a reload or in a snapshot
+/// taken before one, gives it no time: an event of that type stamped
+/// hours ahead would set where an event with no usable time goes.
+#[test]
+fn a_type_the_program_stops_reading_gives_no_time() {
+    let only_a = "
+event A:
+    k: str
+
+event B:
+    k: str
+
+stream SA = A
+    .emit(k: k)
+";
+    let (tx, mut rx) = mpsc::channel(16);
+    let mut engine = Engine::new(tx);
+    engine.load(&parse(A_AND_B).expect("parse")).expect("load");
+    engine
+        .process_batch_sync(vec![read("B", "b", "2026-11-29T10:00:00Z")])
+        .unwrap();
+    let snapshot = engine.create_checkpoint();
+
+    // Reloaded.
+    engine
+        .reload(&parse(only_a).expect("parse"))
+        .expect("reload");
+    engine
+        .process_batch_sync(vec![
+            read("B", "late", "2026-11-29T23:00:00Z"),
+            no_time("A", "u"),
+        ])
+        .unwrap();
+    assert_eq!(placed(&mut rx, "u"), Some(at("2026-11-29T10:00:00Z")));
+
+    // Restored.
+    let (tx, mut rx) = mpsc::channel(16);
+    let mut engine = Engine::new(tx);
+    engine.load(&parse(only_a).expect("parse")).expect("load");
+    engine.restore_checkpoint(&snapshot).unwrap();
+    engine
+        .process_batch_sync(vec![
+            read("B", "late", "2026-11-29T23:00:00Z"),
+            no_time("A", "u"),
+        ])
+        .unwrap();
+    assert_eq!(placed(&mut rx, "u"), Some(at("2026-11-29T10:00:00Z")));
+}

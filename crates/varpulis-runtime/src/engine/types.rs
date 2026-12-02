@@ -105,9 +105,9 @@ pub struct LossCounters {
     pub calls_cut: u64,
     /// Events whose time fields (`@timestamp`, `ts`, `timestamp`, `UtcTime`,
     /// `TimeCreated`) gave no time in an accepted form, or that came in with
-    /// `@time_unreadable: true`: each was placed at the engine's current
-    /// event time, the latest it had read (its arrival time before any),
-    /// and `timestamp` has no value on it.
+    /// `@time_unreadable: true`: each was placed at the latest time the
+    /// engine had read of its type, else of any type, else left at its
+    /// arrival time, and `timestamp` has no value on it.
     pub times_unreadable: u64,
     /// Events dropped for coming too late: behind the watermark by more
     /// than a stream's `.allowed_lateness()` allows, or after a time

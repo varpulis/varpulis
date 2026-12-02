@@ -59,8 +59,8 @@ pub struct Losses {
     /// count at several operators.
     pub calls_cut: u64,
     /// Events whose time fields gave no time in an accepted form: placed at
-    /// the latest event time read before them, with no value for
-    /// `timestamp`.
+    /// the latest time read of their type, else of any type, else at their
+    /// arrival, with no value for `timestamp`.
     pub times_unreadable: u64,
     /// Events dropped for coming too late: behind the watermark past a
     /// stream's `.allowed_lateness()`, or after their time window had given

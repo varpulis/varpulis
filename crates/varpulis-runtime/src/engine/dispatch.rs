@@ -35,6 +35,16 @@ pub(super) enum CloseAt {
     EndOfInput,
 }
 
+/// What [`Engine::place`] made of an input event's time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placed {
+    /// Its time was usable, and it keeps it.
+    AtItsTime,
+    /// It had no usable time, and goes at this time; at its arrival time
+    /// when `None`.
+    Unreadable(Option<DateTime<Utc>>),
+}
+
 /// A stream holding a time window or an absence, and the input event types
 /// that feed it (through any chain of streams): it closes on their clocks.
 pub(crate) struct WindowCloser {
@@ -47,34 +57,66 @@ pub(crate) struct WindowCloser {
 impl Engine {
     /// An input event's time, before anything reads it. An event with no
     /// usable time is counted ([`super::LossCounters::times_unreadable`])
-    /// and placed at the engine's current event time, the latest it has
-    /// read, so that it moves no clock; before any, it keeps its arrival
-    /// time. Any other event moves the current time on, except a `timer()`
-    /// fire, which the host makes.
+    /// and placed at the latest time read of its own type, else at the
+    /// latest time read of any type, else left at its arrival time. It
+    /// feeds neither time, and it starts or moves no type's clock or
+    /// watermark (see [`Self::process_batch_sync`] and
+    /// [`Self::pre_dispatch_watermark`]): windows and the watermark go by
+    /// type, and at a time its type has not reached, it would make the next
+    /// events of that type late.
     ///
-    /// Returns where to place the event when that is not its own time.
+    /// Only the types the program reads feed these times, so what is kept
+    /// is bounded by the program, not by its input. A `timer()` fire, which
+    /// the host makes, feeds neither.
     #[inline]
-    fn place(&mut self, event: &Event) -> Option<DateTime<Utc>> {
+    fn place(&mut self, event: &Event) -> Placed {
         if event.time_unreadable() {
             self.times_unreadable += 1;
-            if self.latest_event_time.is_none() {
-                self.latest_event_time = Some(event.timestamp);
-            }
-            return self.latest_event_time.filter(|at| *at != event.timestamp);
+            let at = self
+                .latest_event_time_by_type
+                .get(&*event.event_type)
+                .copied()
+                .or(self.latest_event_time);
+            return Placed::Unreadable(at.filter(|at| *at != event.timestamp));
         }
-        if self.latest_event_time.is_none_or(|t| event.timestamp > t)
-            && !self.is_timer_event(&event.event_type)
-        {
+        match self.latest_event_time_by_type.get_mut(&*event.event_type) {
+            Some(latest) => {
+                if event.timestamp > *latest {
+                    *latest = event.timestamp;
+                }
+            }
+            None => {
+                if !self.reads_time_of(&event.event_type) {
+                    return Placed::AtItsTime;
+                }
+                self.latest_event_time_by_type
+                    .insert(Arc::clone(&event.event_type), event.timestamp);
+            }
+        }
+        if self.latest_event_time.is_none_or(|t| event.timestamp > t) {
             self.latest_event_time = Some(event.timestamp);
         }
-        None
+        Placed::AtItsTime
     }
 
-    /// [`Self::place`] an owned input event.
+    /// Whether the events of a type feed the times [`Self::place`] keeps:
+    /// the program reads the type, and it is not a `timer()` fire.
+    pub(super) fn reads_time_of(&self, event_type: &str) -> bool {
+        self.router.get_routes(event_type).is_some() && !self.is_timer_event(event_type)
+    }
+
+    /// [`Self::place`] an owned input event. Returns whether its time was
+    /// usable.
     #[inline]
-    fn note_time(&mut self, event: &mut Event) {
-        if let Some(at) = self.place(event) {
-            event.timestamp = at;
+    fn note_time(&mut self, event: &mut Event) -> bool {
+        match self.place(event) {
+            Placed::AtItsTime => true,
+            Placed::Unreadable(at) => {
+                if let Some(at) = at {
+                    event.timestamp = at;
+                }
+                false
+            }
         }
     }
 
@@ -82,7 +124,7 @@ impl Engine {
     #[cfg(feature = "async-runtime")]
     #[inline]
     fn note_time_shared(&mut self, event: &mut SharedEvent) {
-        if let Some(at) = self.place(event) {
+        if let Placed::Unreadable(Some(at)) = self.place(event) {
             Arc::make_mut(event).timestamp = at;
         }
     }
@@ -350,9 +392,14 @@ impl Engine {
         // 2. Observe the event to advance per-source watermarks. The window
         //    flush itself is a separate concern (event-time close is tracked in
         //    a follow-up); here we only keep the watermark advancing correctly
-        //    across all ingestion paths.
+        //    across all ingestion paths. An event with no usable time is not
+        //    observed: at a time its type has not reached (another type's, or
+        //    its arrival), it would start or move its type's watermark (see
+        //    `place`).
         if let Some(ref mut tracker) = self.watermark_tracker {
-            tracker.observe_event(&event.event_type, event.timestamp);
+            if !event.time_unreadable() {
+                tracker.observe_event(&event.event_type, event.timestamp);
+            }
         }
         false
     }
@@ -572,7 +619,7 @@ impl Engine {
     /// Avoids async runtime overhead completely.
     pub fn process_batch_sync(
         &mut self,
-        mut events: Vec<Event>,
+        events: Vec<Event>,
     ) -> Result<(), super::error::EngineError> {
         // A fenced engine has lost ownership of its partition: refuse before
         // anything is emitted, mutated or acknowledged. See `Engine::fence`.
@@ -585,9 +632,6 @@ impl Engine {
 
         let batch_size = events.len();
         self.events_processed += batch_size as u64;
-        for event in &mut events {
-            self.note_time(event);
-        }
         self.observe_pause_on_ingest(batch_size);
 
         // Pre-allocate pending events with capacity for batch + some derived events
@@ -595,15 +639,20 @@ impl Engine {
         let mut pending_events: VecDeque<(SharedEvent, usize)> =
             VecDeque::with_capacity(batch_size + batch_size / 4);
 
-        // Convert to SharedEvents; drop / side-output late events via the shared
-        // watermark pre-pass (previously only process_inner ran this, so batch
-        // ingestion ignored allowed_lateness / side-outputs entirely).
-        for event in events {
+        // Place each event, then convert it to a SharedEvent; drop /
+        // side-output late events via the shared watermark pre-pass
+        // (previously only process_inner ran this, so batch ingestion
+        // ignored allowed_lateness / side-outputs entirely). An event with
+        // no usable time moves no type's clock (see `place`).
+        for mut event in events {
+            let readable = self.note_time(&mut event);
             let shared = Arc::new(event);
             if self.pre_dispatch_watermark(&shared) {
                 continue;
             }
-            self.observe_source_clock(&shared);
+            if readable {
+                self.observe_source_clock(&shared);
+            }
             pending_events.push_back((shared, 0));
         }
 

@@ -27,16 +27,16 @@ pub const TIME_FIELDS: [&str; 5] = ["@timestamp", "ts", "timestamp", "UtcTime", 
 ///
 /// A decoder writes it when the event's time fields give no time in an
 /// accepted form, and leaves the event at its arrival time. The engine
-/// places it at its current event time, the latest it has read (the
-/// arrival time before any), so that it moves no clock; `timestamp` has no
-/// value on it, and the engine counts it in `times_unreadable`. The
-/// field goes out with the event, and on input it is read the same way:
-/// `true` makes the event's time unreadable whatever its time fields hold
-/// ([`flagged`]), so engines that read each other's output keep the
-/// state. An event built in code with the field set to `true` has no
-/// usable time either, and keeps the time it was given for its place. Any
-/// other value of this reserved field marks nothing, and an output drops
-/// it.
+/// places it at the latest time it has read of the event's type, else of
+/// any type, else leaves it at its arrival, so that it moves no clock;
+/// `timestamp` has no value on it, and the engine counts it in
+/// `times_unreadable`. The field goes out with the event, and on input it
+/// is read the same way: `true` makes the event's time unreadable whatever
+/// its time fields hold ([`flagged`]), so engines that read each other's
+/// output keep the state. An event built in code with the field set to
+/// `true` has no usable time either, and the time it was given stands for
+/// its arrival. Any other value of this reserved field marks nothing, and
+/// an output drops it.
 pub const TIME_UNREADABLE_FIELD: &str = "@time_unreadable";
 
 /// A time field's value, as a decoder holds it.

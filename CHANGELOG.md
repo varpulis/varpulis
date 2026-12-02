@@ -12,11 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An event whose time fields gave no usable time was placed at its arrival
   time. In a replay that moved the engine's clock to the present: a
   `.within()` saw hours go by, a time window closed, and the historical
-  events after it were late. The engine now places such an event at its
-  current event time, the latest time of an event it has read (the arrival
-  time before any), so it moves no clock. Under `TimerClock::EventTime`
-  (`varpulis simulate`, `varpulis check`) it does not move the timers'
-  clock either. `timestamp` still has no value on it, it still counts in
+  events after it were late. The engine now places such an event at the
+  latest time it has read of the event's type, else at the latest time it
+  has read of any type, else at its arrival time. The event moves no
+  clock: it feeds none of these times, and starts or moves no type's clock
+  or watermark. Only the types the program reads feed them, timer fires do
+  not, and a snapshot keeps them. Under `TimerClock::EventTime` (`varpulis
+  simulate`, `varpulis check`) it does not move the timers' clock either.
+  `timestamp` still has no value on it, it still counts in
   `times_unreadable`, and its output still carries `@time_unreadable`.
 - Events dropped for coming too late were counted nowhere. The new
   `late_events` loss counter counts them, once per event at each place

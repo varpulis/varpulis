@@ -119,9 +119,13 @@ pub struct Engine {
     /// Events whose time fields gave no usable time
     /// ([`LossCounters::times_unreadable`]).
     pub(super) times_unreadable: u64,
-    /// The engine's current event time: the latest time of an input event,
-    /// where an event with no usable time is placed.
+    /// The latest time read of an input event of any type the program
+    /// reads, `timer()` fires aside: where an event with no usable time is
+    /// placed when none of its type has been read (see `Engine::place`).
     pub(super) latest_event_time: Option<DateTime<Utc>>,
+    /// The same per type: where an event with no usable time is placed.
+    /// Only the types the program reads have one.
+    pub(super) latest_event_time_by_type: FxHashMap<Arc<str>, DateTime<Utc>>,
     /// Events dropped behind the watermark ([`LossCounters::late_events`]);
     /// the windows count their own.
     pub(super) late_events: u64,
@@ -357,6 +361,7 @@ impl Engine {
             udf_registry: UdfRegistry::new(),
             times_unreadable: 0,
             latest_event_time: None,
+            latest_event_time_by_type: FxHashMap::default(),
             late_events: 0,
             trace_collector: trace::TraceCollector::new(),
             collected_outputs: Vec::new(),
@@ -414,6 +419,7 @@ impl Engine {
                 udf_registry: UdfRegistry::new(),
                 times_unreadable: 0,
                 latest_event_time: None,
+                latest_event_time_by_type: FxHashMap::default(),
                 late_events: 0,
                 trace_collector: trace::TraceCollector::new(),
                 source_offsets: std::sync::Arc::new(std::sync::Mutex::new(
@@ -1896,6 +1902,10 @@ impl Engine {
         self.router = std::mem::take(&mut new_engine.router);
         self.window_out_of_order = std::mem::take(&mut new_engine.window_out_of_order);
         self.window_close_order = None;
+        // A type the program no longer reads feeds no time (see `place`).
+        let mut by_type = std::mem::take(&mut self.latest_event_time_by_type);
+        by_type.retain(|event_type, _| self.reads_time_of(event_type));
+        self.latest_event_time_by_type = by_type;
 
         self.functions = new_engine.functions;
         self.patterns = new_engine.patterns;
@@ -2217,6 +2227,17 @@ impl Engine {
                 })
                 .collect(),
             timers: None,
+            latest_event_time: self
+                .latest_event_time
+                .and_then(|at| at.timestamp_nanos_opt()),
+            latest_event_time_by_type: self
+                .latest_event_time_by_type
+                .iter()
+                .filter_map(|(event_type, at)| {
+                    at.timestamp_nanos_opt()
+                        .map(|ns| (event_type.to_string(), ns))
+                })
+                .collect(),
         }
     }
 
@@ -2342,12 +2363,30 @@ impl Engine {
                 *known = clock;
             }
         }
-        // The event time the snapshot had reached, for an event with no
-        // usable time before the next one read.
+        self.seed_quiet_sources();
+
+        // Where an event with no usable time goes: the times the snapshot
+        // had read, of the types this program reads.
+        for (event_type, ns) in &cp.latest_event_time_by_type {
+            if !self.reads_time_of(event_type) {
+                continue;
+            }
+            let at = DateTime::from_timestamp_nanos(*ns);
+            match self.latest_event_time_by_type.get_mut(event_type.as_str()) {
+                Some(latest) => {
+                    if at > *latest {
+                        *latest = at;
+                    }
+                }
+                None => {
+                    self.latest_event_time_by_type
+                        .insert(Arc::from(event_type.as_str()), at);
+                }
+            }
+        }
         self.latest_event_time = self
             .latest_event_time
-            .max(self.source_clocks.values().max().copied());
-        self.seed_quiet_sources();
+            .max(cp.latest_event_time.map(DateTime::from_timestamp_nanos));
 
         info!(
             "Engine restored: {} events processed, {} streams with state (schema v{})",

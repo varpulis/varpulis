@@ -36,6 +36,8 @@ fn make_engine_checkpoint() -> EngineCheckpoint {
         source_offsets: HashMap::new(),
         source_clocks: Default::default(),
         timers: None,
+        latest_event_time: None,
+        latest_event_time_by_type: Default::default(),
     }
 }
 
