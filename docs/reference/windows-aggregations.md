@@ -261,16 +261,23 @@ stream PerDeviceStats = SensorReading
 
 All aggregations operate on events within a window.
 
-### `count()`
+### `count()` and `count(x)`
 
-Count the number of events in the window.
+`count()` counts the events in the window. `count(x)` counts the events in
+which `x` has a value, as SQL's `COUNT(x)`: an event without the field `x`,
+or with `x` null, is not counted.
 
-**Signature:** `count() -> int`
+**Signature:** `count() -> int`, `count(field | expression) -> int`
 
 **Example:**
 ```vpl
-.aggregate(total_events: count())
+.aggregate(total_events: count(), with_reading: count(value))
 ```
+
+The argument may be an expression, which is counted where it has a value:
+`count(x > 3)` counts the events that carry `x`, whether `x > 3` holds or
+not. To count the events in which it holds, filter first:
+`.where(x > 3)` before the window, then `count()`.
 
 ---
 

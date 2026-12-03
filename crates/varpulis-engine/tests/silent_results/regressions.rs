@@ -341,12 +341,21 @@ fn a_not_on_a_plain_stream_is_refused() {
     );
 }
 
-/// A rule that `check` accepts and that can never fire.
+/// A rule that `check` accepted with no word, and that never fires: no
+/// step is `z`. `z.k` may read the field `k` of a map field `z` the event
+/// carries (types.md, "Nested Field Access"; an event carries fields its
+/// declaration does not list), so it loads. Where B is declared without
+/// `z`, `check` and the load warn (W034).
 #[test]
-#[ignore = "kept for the plan to decide: `z.k` may read the field `k` of a map field `z` the event carries (types.md, Nested Field Access; an event carries fields its declaration does not list), so it loads; `check` warns (W034) where B is declared without `z`"]
-fn an_alias_nothing_binds_is_refused() {
-    let vpl = "stream S = A as a -> B where k == z.k as b\n    .within(10s)\n    .emit(k: a.k)\n";
-    assert!(Program::check(vpl).is_err(), "loads, and never fires");
+fn an_alias_nothing_binds_is_warned_about() {
+    let vpl = "event A:\n    k: str\nevent B:\n    k: str\n\
+               stream S = A as a -> B where k == z.k as b\n    .within(10s)\n    .emit(k: a.k)\n";
+    let warned = Program::check_with_warnings(vpl).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        warned.iter().any(|w| w.starts_with("5:")
+            && w.contains("warning[W034] the `where` of step 'B' reads `z.`")),
+        "{warned:?}"
+    );
 }
 
 /// syntax.md, "Inner Join", wrote `.window(5m, policy: "watermark")`. The

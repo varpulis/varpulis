@@ -76,6 +76,7 @@ stream S = Start as s
     .trend_aggregate(
         event_count: count_events(r)
     )
+    .emit(event_count: event_count)
 ```
 
 ### `sum_trends(alias.field)`

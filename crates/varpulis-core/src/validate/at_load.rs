@@ -9,6 +9,7 @@
 //! the engine refuses the same program with the same message.
 
 use super::args::{self, NotADuration};
+use super::builtins::{AGGREGATE_REQUIRES_FIELD, AGGREGATE_REQUIRES_TWO_ARGS};
 use super::{Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
     AggItem, Arg, EmissionMode, Expr, SelectionMode, Stmt, StreamOp, StreamSource, WindowArgs,
@@ -303,24 +304,12 @@ fn where_before_arrow(
             format!(
                 "`.where()` before `->` filters the step it follows, and `{}` is not a step \
                  that takes a condition",
-                source_text(source)
+                args::source_text(source)
             ),
             "write the condition in the `where` of a step, or in a `.where()` after the last \
              step"
                 .to_string(),
         );
-    }
-}
-
-/// A stream source, shortened for a message.
-fn source_text(source: &StreamSource) -> String {
-    match source {
-        StreamSource::Merge(_) => "merge(...)".to_string(),
-        StreamSource::Join(_) => "join(...)".to_string(),
-        StreamSource::Sequence(_) => "sequence(...)".to_string(),
-        StreamSource::Timer(_) => "timer(...)".to_string(),
-        StreamSource::FromConnector { event_type, .. } => format!("{event_type}.from(...)"),
-        other => source_names(other).join(", "),
     }
 }
 
@@ -453,12 +442,17 @@ fn window(v: &mut Validator, w: &WindowArgs, span: Span) {
         }
         return;
     }
-    if let Expr::Int(_) = &w.duration {
-        // A count window; its size is checked with the other E013s.
-        match &w.sliding {
+    if let Some(Expr::Int(_)) = args::literal(&w.duration) {
+        // A count window (`100`, `5 * 2`); its size is checked with the
+        // other E013s.
+        match w
+            .sliding
+            .as_ref()
+            .map(|slide| (slide, args::literal(slide)))
+        {
             None => {}
-            Some(Expr::Int(n)) if *n > 0 => {}
-            Some(slide) => {
+            Some((_, Some(Expr::Int(n)))) if n > 0 => {}
+            Some((slide, _)) => {
                 v.emit_with_hint(
                     Severity::Error,
                     span,
@@ -514,8 +508,17 @@ fn aggregate_args(v: &mut Validator, items: &[AggItem], span: Span) {
     for item in items {
         let mut calls = Vec::new();
         aggregate_calls(&item.expr, &mut calls);
+        // E071 and E072 speak of an item's call short of its arguments, and
+        // the message below of a named argument: one message each.
+        let item_call = matches!(item.expr, Expr::Call { .. });
         for (name, call_args) in calls {
-            aggregate_arity(v, name, call_args, span);
+            let named = call_args.iter().any(|a| matches!(a, Arg::Named(..)));
+            let short = item_call
+                && ((AGGREGATE_REQUIRES_FIELD.contains(&name) && call_args.is_empty())
+                    || (AGGREGATE_REQUIRES_TWO_ARGS.contains(&name) && call_args.len() < 2));
+            if !named && !short {
+                aggregate_arity(v, name, call_args, span);
+            }
             for arg in call_args {
                 if let Arg::Named(arg_name, _) = arg {
                     v.emit_with_hint(

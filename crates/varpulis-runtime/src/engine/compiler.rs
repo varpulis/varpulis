@@ -109,9 +109,10 @@ pub fn compile_agg_expr(
             // came out `None` and `aggregation.rs` fell back to a field literally
             // named `"value"`, so those aggregates silently returned 0.0.
             //
-            // `count()` takes no argument, and `count(distinct(x))` is handled
-            // above; anything else with a first positional argument that is not an
-            // identifier gets wrapped in a `ProjectedAggregate`.
+            // `count(distinct(x))` is handled above; anything else with a
+            // first positional argument that is not an identifier gets
+            // wrapped in a `ProjectedAggregate`, `count(x > 3)` included: it
+            // counts the events in which the expression has a value.
             let projection: Option<varpulis_core::ast::Expr> = match args.first() {
                 // `timestamp` is the event's time, which the evaluator reads
                 // (one clock), not a field.
@@ -152,7 +153,10 @@ pub fn compile_agg_expr(
             let quantile = second.and_then(number).filter(|q| (0.0..=1.0).contains(q));
 
             let agg_func: Box<dyn crate::aggregation::AggregateFunc> = match func_name.as_str() {
-                "count" => Box::new(Count),
+                "count" if args.is_empty() => Box::new(Count),
+                // `count(x)` counts the events in which `x` has a value
+                // (SQL's `COUNT(x)`); it counted every event.
+                "count" => Box::new(crate::aggregation::CountValues),
                 "sum" => Box::new(Sum),
                 "avg" => Box::new(Avg),
                 "min" => Box::new(Min),
@@ -176,9 +180,6 @@ pub fn compile_agg_expr(
             };
 
             match projection {
-                // `count(<expr>)` counts events, not values — wrapping it would
-                // change nothing, so leave it alone.
-                Some(_) if func_name == "count" => Some((agg_func, field)),
                 Some(expr) => Some((
                     Box::new(crate::aggregation::ProjectedAggregate::new(agg_func, expr)),
                     None,

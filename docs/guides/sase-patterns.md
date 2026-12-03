@@ -298,9 +298,14 @@ Events must occur in the specified order.
 
 ```vpl
 pattern ThreeStep = A -> B -> C within 5m
+```
 
-# Or equivalently in a stream expression:
-stream ThreeStep = A -> B -> C .within(5m)
+Or equivalently in a stream expression, which outputs each match:
+
+```vpl
+stream ThreeStep = A -> B -> C
+    .within(5m)
+    .emit(matched: true)
 ```
 
 **NFA Structure:**

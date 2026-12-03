@@ -212,7 +212,7 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
                 check_stream_source(v, source, span);
                 check_stream_ops(v, ops, op_spans, source, span);
                 super::at_load::check_stream(v, source, ops, op_spans, span);
-                super::names::check_stream(v, source, ops, op_spans, span);
+                super::names::check_stream(v, program, source, ops, op_spans, span);
             }
             Stmt::ConnectorDecl {
                 connector_type,
@@ -272,6 +272,7 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
     super::at_load::check_pattern_partitions(v, program);
     super::names::check_stream_circles(v, program);
     super::names::check_typed_emits(v, program);
+    super::names::check_stream_pattern_names(v, program);
 }
 
 // ---------------------------------------------------------------------------
@@ -735,15 +736,15 @@ fn check_stream_ops(
                 // first run rather than failing to load. The engine rejects it
                 // at compile time; report it here too so `varpulis check`
                 // agrees with what running the program will do.
-                if let Expr::Int(count) = &args.duration {
-                    if *count <= 0 {
+                if let Some(Expr::Int(count)) = super::args::literal(&args.duration) {
+                    if count <= 0 {
                         v.emit(
                             Severity::Error,
                             op_span,
                             "E013",
                             format!("window size must be positive, got {count}"),
                         );
-                    } else if *count as u64 > MAX_COUNT_WINDOW_EVENTS {
+                    } else if count as u64 > MAX_COUNT_WINDOW_EVENTS {
                         v.emit_with_hint(
                             Severity::Error,
                             op_span,
@@ -1762,14 +1763,20 @@ fn check_aggregate_items(v: &mut Validator, items: &[AggItem], span: Span) {
 
                     // Check functions that require two arguments
                     if AGGREGATE_REQUIRES_TWO_ARGS.contains(&func_name.as_str()) && args.len() < 2 {
+                        let (second, usage) = if func_name == "percentile" {
+                            ("a quantile from 0 to 1", "percentile(x, 0.95)")
+                        } else {
+                            ("a period of events", "ema(x, 12)")
+                        };
                         v.emit_with_hint(
                             Severity::Error,
                             span,
                             "E072",
                             format!(
-                                "aggregate function '{func_name}' requires two arguments: field and period"
+                                "aggregate function '{func_name}' requires two arguments: a value \
+                                 and {second}"
                             ),
-                            format!("usage: {func_name}(field_name, period)"),
+                            format!("usage: {usage}"),
                         );
                     }
                 }

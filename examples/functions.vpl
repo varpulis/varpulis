@@ -129,7 +129,8 @@ stream ValidatedOrders = OrderStream as order
 # =============================================================================
 
 # These are built-in and work in aggregate operations:
-# - count(field)   : Count non-null values
+# - count()        : Count events
+# - count(field)   : Count the events in which field has a value (not null)
 # - sum(field)     : Sum of values
 # - avg(field)     : Average value
 # - min(field)     : Minimum value

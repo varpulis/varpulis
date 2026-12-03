@@ -1931,8 +1931,13 @@ impl Engine {
                 info!("Created SASE+ engine for sequence pattern");
                 Ok(Some(engine))
             } else {
-                warn!("Failed to compile SASE+ pattern");
-                Ok(None)
+                // The `->` used to be dropped here, with a log line: the
+                // stream never fired.
+                Err(super::error::EngineError::Compilation(format!(
+                    "the sequence after `{}` cannot be compiled: a sequence starts with an event \
+                     type or a stream",
+                    varpulis_core::validate::args::source_text(source)
+                )))
             }
         } else if is_pattern_ref {
             // Named pattern reference: compile the pattern's SasePatternExpr directly

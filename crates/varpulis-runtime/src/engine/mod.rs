@@ -956,12 +956,31 @@ impl Engine {
 
     fn load_program(&mut self, program: &Program) -> Result<(), error::EngineError> {
         // Streams that read each other in a circle would pass an event round
-        // it for ever: refused, before anything is registered. With no circle, a chain passes its event on
-        // whatever its length (`max_chain_depth`).
+        // it for ever: refused, before anything is registered. With no
+        // circle, a chain passes its event on whatever its length
+        // (`max_chain_depth`).
         if let Some(circle) = varpulis_core::validate::names::stream_circle(program) {
+            return Err(error::EngineError::Compilation(
+                varpulis_core::validate::names::circle_message(program, &circle),
+            ));
+        }
+        // A stream that reads a name declared as a stream and as a pattern
+        // would read one of them.
+        let streams: std::collections::BTreeSet<&str> = program
+            .statements
+            .iter()
+            .filter_map(|s| match &s.node {
+                Stmt::StreamDecl { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        if let Some(name) = program.statements.iter().find_map(|s| match &s.node {
+            Stmt::PatternDecl { name, .. } if streams.contains(name.as_str()) => Some(name),
+            _ => None,
+        }) {
             return Err(error::EngineError::Compilation(format!(
-                "streams read each other in a circle: {}",
-                circle.join(" -> ")
+                "'{name}' is declared as a stream and as a pattern: a stream that reads `{name}` \
+                 reads one of them"
             )));
         }
 

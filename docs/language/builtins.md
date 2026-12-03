@@ -12,7 +12,8 @@ These functions work within `.aggregate()` blocks on windowed streams.
 
 | Function | Description | Example | Status |
 |----------|-------------|---------|--------|
-| `count()` | Number of elements | `count()` | Implemented |
+| `count()` | Number of events | `count()` | Implemented |
+| `count(expr)` | Number of events in which `expr` has a value (not missing, not null) | `count(value)` | Implemented |
 | `sum(expr)` | Sum of values | `sum(price)` | Implemented |
 | `avg(expr)` | Average | `avg(temperature)` | Implemented |
 | `min(expr)` | Minimum value | `min(latency)` | Implemented |

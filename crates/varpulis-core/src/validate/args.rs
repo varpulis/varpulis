@@ -17,7 +17,7 @@
 //! `var`, whose value can change at run time, or an event field), a value
 //! below zero or past what the engine holds, and anything else.
 
-use crate::ast::{BinOp, Expr, UnaryOp};
+use crate::ast::{BinOp, Expr, StreamSource, UnaryOp};
 
 /// The longest duration the engine holds, in nanoseconds: an `i64`, about
 /// 292 years. Several places compute with signed nanoseconds.
@@ -200,6 +200,22 @@ pub fn format_duration(ns: u64) -> String {
         }
     }
     format!("{ns}ns")
+}
+
+/// A stream source, shortened for a message: `merge(...)`, `T.from(...)`,
+/// or the names it reads.
+pub fn source_text(source: &StreamSource) -> String {
+    match source {
+        StreamSource::Merge(_) => "merge(...)".to_string(),
+        StreamSource::Join(_) => "join(...)".to_string(),
+        StreamSource::Sequence(_) => "sequence(...)".to_string(),
+        StreamSource::Timer(_) => "timer(...)".to_string(),
+        StreamSource::FromConnector { event_type, .. } => format!("{event_type}.from(...)"),
+        StreamSource::Ident(name)
+        | StreamSource::IdentWithAlias { name, .. }
+        | StreamSource::IdentWithFilterAndAlias { name, .. }
+        | StreamSource::AllWithAlias { name, .. } => name.clone(),
+    }
 }
 
 /// A short rendering of `expr` for a message: literals, names, and

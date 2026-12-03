@@ -225,6 +225,59 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "1:1:",
         "streams read each other in a circle: S1 -> S2 -> S1",
     ),
+    // M2: a `.not()` clause, and the operators after the steps, read the
+    // steps through their aliases. These read nothing: the `.not()` never
+    // cancelled, the `.where()` never passed, the field was never emitted.
+    (
+        "stream S = A as a\n    -> B where k == a.k as b\n    .not(C where k == A.k)\n    \
+         .within(10s)\n    .emit(ak: a.k)\n",
+        "3:5:",
+        "the `where` of `.not(C)` reads `A.`: `A` is an event type",
+    ),
+    (
+        "stream S = A as a\n    .not(C where k == b.k)\n    -> B as b\n    .within(10s)\n    \
+         .emit(ak: a.k)\n",
+        "2:5:",
+        "the `where` of `.not(C)` reads `b.`: `b` is bound by a later step",
+    ),
+    (
+        "stream S = A as a\n    -> B as b\n    .within(10s)\n    .where(A.x > 1)\n    \
+         .emit(ak: a.k)\n",
+        "4:5:",
+        "`.where()` after the last step reads `A.`: `A` is an event type",
+    ),
+    (
+        "pattern P = A as a -> B as b within 10s\nstream S = P\n    .emit(bx: B.x)\n",
+        "3:5:",
+        "`.emit()` after the last step reads `B.`: `B` is an event type",
+    ),
+    (
+        "stream S = A as a\n    .where(A.x > 1)\n    -> B as b\n    .within(10s)\n    \
+         .emit(ak: a.k)\n",
+        "2:5:",
+        "the `.where()` after step 'A' reads `A.`: `A` is an event type",
+    ),
+    // M5: the sequence compiler takes no `merge()` as a first step, and
+    // dropped the `->`: the stream never fired.
+    (
+        "stream S = merge(A, B)\n    -> C as c\n    .within(10s)\n    .emit(cx: c.x)\n",
+        "1:1:",
+        "`merge(...)` is read as the first step of a sequence here",
+    ),
+    // L2: a stream and a pattern of one name: a reader took the one or the
+    // other.
+    (
+        "stream S = P\n    .emit(x: x)\nstream P = C\n    .where(x > 0)\n\
+         pattern P = A as a -> B as b within 10s\n",
+        "5:1:",
+        "'P' is declared as a stream and as a pattern",
+    ),
+    // A stream named like the type it reads reads its own events.
+    (
+        "stream Login = Login\n    .where(x > 0)\n    .emit(x: x)\n",
+        "1:1:",
+        "stream 'Login' reads its own name",
+    ),
     // M7: a second argument that was not the expected literal fell back,
     // and one too many was dropped.
     (
@@ -575,5 +628,215 @@ fn an_emit_as_a_type_emits_that_type() {
             ("T".to_string(), "T".to_string(), false)
         ],
         "{out:?}"
+    );
+}
+
+/// H2: the search for a circle explores each stream once. In a ladder of
+/// diamonds, each level doubled the paths the search walked: eighteen
+/// levels took a minute to load. This one has twenty-four, so a search
+/// that walks the paths of one start alone takes minutes too. A circle
+/// through the whole ladder is still found.
+#[test]
+fn a_ladder_of_diamonds_loads_at_once() {
+    let ladder = |closed: bool| {
+        let mut vpl = String::from(if closed {
+            "stream S0 = merge(A, Out)\n    .where(x > 0)\n"
+        } else {
+            "stream S0 = A\n    .where(x > 0)\n"
+        });
+        for level in 1..=24 {
+            let below = level - 1;
+            vpl += &format!(
+                "stream L{level} = S{below}\n    .where(x > 1)\nstream R{level} = S{below}\n    \
+                 .where(x < 100)\nstream S{level} = merge(L{level}, R{level})\n"
+            );
+        }
+        vpl + "stream Out = S24\n    .emit(x: x)\n"
+    };
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let check = |vpl: &str| Program::check(vpl).map_err(|e| e.to_string());
+        let _ = sent.send((check(&ladder(false)), check(&ladder(true))));
+    });
+    let (open, closed) = received
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("checking the ladder took more than ten seconds");
+    assert_eq!(open, Ok(()));
+    let closed = closed.unwrap_err();
+    assert!(
+        closed.contains("streams read each other in a circle: ")
+            && closed.contains("S24 -> Out -> S0"),
+        "{closed}"
+    );
+}
+
+/// M2: `q.k` where no step is `q` reads nothing in a `.not()` clause and
+/// after the steps: the match carries no field of its own. Warned about
+/// (W034), as in a step's `where`: `q` may be a map field `C` carries.
+#[test]
+fn a_name_no_step_binds_is_warned_about_in_a_not_and_after_the_steps() {
+    let vpl = "event A:\n    k: str\nevent B:\n    k: str\nevent C:\n    k: str\n\
+               stream S = A as a\n    -> B where k == a.k as b\n    .not(C where k == q.k)\n    \
+               .within(10s)\n    .where(q.x > 1)\n    .emit(ak: a.k, qx: q.x)\n";
+    let program = Program::compile(vpl).unwrap_or_else(|e| panic!("{e}"));
+    let warned = program.warnings();
+    for (at, what) in [
+        (
+            "9:5:",
+            "the `where` of `.not(C)` reads `q.`: no step before it is named `q`",
+        ),
+        (
+            "11:5:",
+            "`.where()` after the last step reads `q.`: no step is named `q`",
+        ),
+        (
+            "12:5:",
+            "`.emit()` after the last step reads `q.`: no step is named `q`",
+        ),
+    ] {
+        assert!(
+            warned
+                .iter()
+                .any(|w| w.starts_with(&format!("{at} warning[W034]")) && w.contains(what)),
+            "{at} {what}\n{warned:?}"
+        );
+    }
+}
+
+/// M3: `count(x)` counts the events in which `x` has a value, as SQL's
+/// `COUNT(x)`; it counted every event. `count()` counts the events, and an
+/// expression is counted where it has a value.
+#[test]
+fn count_of_a_value_counts_the_events_in_which_it_has_one() {
+    let events = [
+        ("A", 0, "\"value\":1"),
+        ("A", 1, "\"other\":2"),
+        ("A", 2, "\"value\":null"),
+        ("A", 3, "\"value\":4"),
+    ];
+    let vpl = "stream S = A\n    .window(1m)\n    \
+               .aggregate(all: count(), n: count(value), big: count(value > 3))\n    \
+               .emit(all: all, n: n, big: big)\n";
+    assert_eq!(
+        emits(vpl, &events),
+        vec![serde_json::json!({"all": 4, "n": 2, "big": 2})]
+    );
+}
+
+/// L1: a stream named like the type it emits is read by that name: its
+/// readers get its events.
+#[test]
+fn a_stream_that_emits_its_own_name_is_read_by_it() {
+    let vpl = "event A:\n    k: str\nevent Alert:\n    k: str\nstream Alert = A\n    \
+               .emit as Alert(k: k)\nstream T = Alert\n    .emit(seen: k)\n";
+    let mut program = Program::compile(vpl).unwrap_or_else(|e| panic!("{e}"));
+    let out = program
+        .feed_json("A", br#"{"ts": 1700000000000, "k": "u"}"#)
+        .unwrap();
+    let streams: Vec<&str> = out.iter().map(|e| e.stream.as_str()).collect();
+    assert_eq!(streams, vec!["Alert", "T"], "{out:?}");
+}
+
+/// M5: a merge read as a stream of its own starts a sequence.
+#[test]
+fn a_merge_starts_a_sequence_through_a_stream_of_its_own() {
+    let vpl = "stream AB = merge(A, B)\nstream S = AB as e\n    -> C as c\n    .within(10s)\n    \
+               .emit(ex: e.x, cx: c.x)\n";
+    let out = emits(
+        vpl,
+        &[
+            ("A", 0, "\"x\":1"),
+            ("B", 1, "\"x\":2"),
+            ("C", 2, "\"x\":3"),
+        ],
+    );
+    assert!(
+        out.contains(&serde_json::json!({"ex": 1, "cx": 3})),
+        "{out:?}"
+    );
+    assert!(
+        out.contains(&serde_json::json!({"ex": 2, "cx": 3})),
+        "{out:?}"
+    );
+}
+
+/// L6: arithmetic on whole numbers is a count window, as `2 * 5s` is a
+/// duration: `.window(5 * 2)` is `.window(10)`.
+#[test]
+fn a_count_window_may_be_arithmetic() {
+    let events: Vec<(&str, i64, String)> =
+        (1..=20).map(|i| ("A", i, format!("\"x\":{i}"))).collect();
+    let events: Vec<(&str, i64, &str)> = events
+        .iter()
+        .map(|(t, s, f)| (*t, *s, f.as_str()))
+        .collect();
+    let count = |size: &str| {
+        emits(
+            &format!(
+                "stream S = A\n    .window({size})\n    .aggregate(n: count())\n    .emit(n: n)\n"
+            ),
+            &events,
+        )
+    };
+    assert_eq!(count("5 * 2"), count("10"));
+    assert_eq!(count("5 * 2").len(), 2);
+}
+
+/// L6: one message for an aggregate short of its arguments, or given a
+/// named one.
+#[test]
+fn an_aggregate_argument_is_refused_once() {
+    for (items, code) in [
+        ("v: sum(field: x)", "E080"),
+        ("v: ema(x)", "E072"),
+        ("v: sum()", "E071"),
+    ] {
+        let vpl =
+            format!("stream S = A\n    .window(5s)\n    .aggregate({items})\n    .emit(v: v)\n");
+        let refused = Program::check(&vpl).unwrap_err().to_string();
+        assert_eq!(refused.matches("error[").count(), 1, "{refused}");
+        assert!(refused.contains(&format!("error[{code}]")), "{refused}");
+    }
+}
+
+/// `.trend_aggregate()` reads a step by its alias or by its event type:
+/// `sum_trends(Reading.value)` sums the `Reading` events. Another name
+/// reads nothing, and the total was left out: warned about.
+#[test]
+fn a_trend_aggregate_reads_a_step_by_its_alias_or_its_type() {
+    let vpl = |qualifier: &str| {
+        format!(
+            "stream S = Start as s\n    -> all Reading as r\n    -> End as e\n    .within(5m)\n    \
+             .trend_aggregate(total: sum_trends({qualifier}.value))\n    .emit(total: total)\n"
+        )
+    };
+    let events = [
+        ("Start", 0, ""),
+        ("Reading", 1, "\"value\":2"),
+        ("Reading", 2, "\"value\":3"),
+        ("End", 3, ""),
+    ];
+    for qualifier in ["r", "Reading"] {
+        let program = Program::compile(&vpl(qualifier)).unwrap_or_else(|e| panic!("{e}"));
+        // W003 speaks of the closure's cap; nothing speaks of the qualifier.
+        assert!(
+            !program.warnings().iter().any(|w| w.contains("W034")),
+            "{:?}",
+            program.warnings()
+        );
+        assert_eq!(
+            emits(&vpl(qualifier), &events),
+            vec![serde_json::json!({"total": 5.0})]
+        );
+    }
+    let program = Program::compile(&vpl("q")).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        program
+            .warnings()
+            .iter()
+            .any(|w| w.starts_with("5:5: warning[W034]")
+                && w.contains("`.trend_aggregate()` after the last step reads `q.`")),
+        "{:?}",
+        program.warnings()
     );
 }

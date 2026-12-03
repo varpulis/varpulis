@@ -68,15 +68,34 @@ at load, with the line, the construct as written and what is accepted.
   event type of the stream (`A -> B where k == A.k`). E039. Any other
   `z.k` still reads the field `k` of a map field `z`, since an event
   carries fields its declaration does not list; where the step's event is
-  declared without `z`, it is warned about (W034).
+  declared without `z`, it is warned about (W034). The same holds for a
+  `.not()` clause, which reads the aliases of the steps written before it
+  (`.not(C where k == A.k)` never cancelled a run), and for a `.where()`
+  written after a step and before the next `->`.
+- An event type read as `A.x` in an operator after the last step:
+  `.where(A.x > 1)` never passed and `.emit(ax: A.x)` emitted no `ax`. The
+  match carries no field of its own, so it reads a step through its
+  alias. E039. In `.trend_aggregate()`, `sum_trends(Reading.value)` reads
+  the `Reading` events and is accepted. Any other name there (`q.x`, no
+  step is `q`) is warned about (W034).
 - A named pattern read other than as the whole source of a stream:
   `P -> C`, `P as p`, `A -> P`, `merge(P, C)`, a pattern inside another.
-  It was taken as an event type that never comes. E041.
+  It was taken as an event type that never comes. E041. So is a sequence
+  whose first step is a `merge()`, a `join()`, a timer or a connector's
+  stream: `merge(A, B) -> C as c` never fired, since the sequence compiler
+  dropped the `->`. Give the merge a stream of its own and start the
+  sequence with it.
 - Streams that read each other in a circle. An event went round until a
-  depth cap of ten dropped it. E042.
+  depth cap of ten dropped it. E042. A stream named like the event type it
+  reads, `stream Login = Login`, reads its own events and is refused: it
+  emitted each output ten times. Give the stream another name.
 - A stream that reads by its name a stream that emits `as T`: its events
   are `T` events now. Two streams that emit `as` one type, and a type that
-  is also a stream's name: an emit is told apart by its type. E043.
+  is also another stream's name: an emit is told apart by its type. E043.
+  A stream that emits `as` its own name is read by that name.
+- A name declared as a stream and as a pattern. On 0.11 a stream that read
+  it read the stream; with patterns read wherever they are declared, it
+  would read the pattern. E044. Give one of them another name.
 - An aggregate argument the function does not read: one too many
   (`sum(x, 5)`, the extra was dropped), no quantile or period
   (`percentile(x)` was the median, `ema(x)` was `ema(x, 12)`), a quantile
@@ -93,6 +112,18 @@ at load, with the line, the construct as written and what is accepted.
 - `count(distinct(x + 1))` counts the values of the expression (it was
   0), `ema(x, 2.0)` is `ema(x, 2)` (it was `ema(x, 12)`) and
   `percentile(x, 1)` is the largest value (it was the median).
+- `count(x)` counts the events in which `x` has a value, as SQL's
+  `COUNT(x)` and as examples/functions.vpl documented: an event without
+  `x`, or with `x` null, is not counted. It counted every event, as
+  `count()` does. An expression is counted where it has a value:
+  `count(x > 3)` counts the events that carry `x`.
+- `.window(5 * 2)` is a count window of ten events, as `.window(2s + 3s)`
+  is a five-second window. It was refused as a duration with no unit.
+- A stream checks in time that grows with the number of streams. The
+  search for a circle walked every path from every stream: a ladder of
+  eighteen diamonds took a minute to load, in `check` and in the engine.
+- An aggregate short of its arguments, or given a named one, gets one
+  message: `ema(x)` gave E072 and E080, `sum(field: x)` two E080.
 - `.emit as Alert(...)` emits `Alert` events, which the streams that read
   `Alert` get. The type was checked, then the stream's name was used. The
   engine API and the playground name such an emit by the stream it came

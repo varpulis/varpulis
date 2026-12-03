@@ -170,6 +170,7 @@ stream EnrichedTrade = left_join(Trades, Quotes)
         bid: Quotes.bid,
         ask: Quotes.ask
     )
+    .emit(symbol: symbol, trade_price: trade_price, bid: bid, ask: ask)
 ```
 
 Both engines handle this, but **Arroyo's documented restriction is that windowed joins require identical window definitions on both sides** — you cannot directly express "the most-recent quote up to and including this trade's timestamp" with a windowed join. The closest workaround is an updating join with a TTL, which produces a changelog stream and has different semantics. Varpulis's `left_join ... within` matches each Trade with the Quote that fell inside the lookback window without forcing both streams into the same tumble.
