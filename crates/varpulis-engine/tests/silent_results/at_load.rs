@@ -444,15 +444,62 @@ fn check_and_load_refuse_the_same_programs_with_the_same_message() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n---\n"));
 }
 
+/// Review R4: every operator of E023's refused arm, written after
+/// `.emit()`, is refused by `check` and the load alike. R5: so is
+/// `.partition_by()` on a stream without a sequence, where it partitioned
+/// nothing.
+#[test]
+fn every_operator_that_computes_is_refused_after_emit() {
+    let options = CompileOptions::new().timer_clock(TimerClock::EventTime);
+    let mut failures = Vec::new();
+    for (op, name) in [
+        (".where(p > 1)", ".where()"),
+        (".select(q: p)", ".select()"),
+        (".window(5)", ".window()"),
+        (".aggregate(n: count())", ".aggregate()"),
+        (".having(p > 1)", ".having()"),
+        (".process(f(p))", ".process()"),
+        (".forecast(confidence: 0.5, horizon: 1m)", ".forecast()"),
+        (".pattern(burst: events => events.len() > 5)", ".pattern()"),
+        (".on(A.x == B.x)", ".on()"),
+        (".partition_by(k)", ".partition_by()"),
+    ] {
+        let vpl = format!("stream S = A\n    .emit(p: x)\n    {op}\n");
+        let said = format!("`{name}` after `.emit()` acts on nothing the stream outputs");
+        let checked = Program::check_with(&vpl, &options)
+            .err()
+            .map(|e| e.to_string());
+        let loaded = Program::compile_with(&vpl, &options)
+            .err()
+            .map(|e| e.to_string());
+        for (who, refusal) in [("`check`", checked), ("the load", loaded)] {
+            match refusal {
+                None => failures.push(format!("{who} accepts:\n{vpl}")),
+                Some(e) if !(e.contains("3:5:") && e.contains(&said)) => {
+                    failures.push(format!("{who} does not say `{said}`:\n{e}\n{vpl}"));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n---\n"));
+}
+
 /// After `.emit()` come what acts on the emitted events, and what the
-/// engine reads once wherever it is written.
+/// engine reads once wherever it is written: `.partition_by()` included in
+/// a sequence, whose runs it partitions.
 #[test]
 fn what_acts_on_the_emitted_events_may_follow_emit() {
     for vpl in [
         "stream S = A\n    .emit(p: x)\n    .print()\n",
         "stream S = A\n    .emit(p: x)\n    .log(level: \"info\", message: \"s\")\n",
+        "stream S = A\n    .emit(p: x)\n    .alert(message: \"p {p}\")\n",
+        "connector Bus = nats (\n    url: \"nats://127.0.0.1:1\"\n)\n\
+         stream S = A\n    .emit(p: x)\n    .print(\"got\", p)\n    .log(level: \"info\")\n    \
+         .to(Bus, topic: \"t\")\n",
         "stream S = A as a -> B as b\n    .emit(x: b.x)\n    .within(5s)\n",
         "stream S = A as a -> B as b\n    .within(5s)\n    .emit(x: b.x)\n    .not(C)\n",
+        "stream S = A as a -> B as b\n    .within(5s)\n    .emit(x: b.x)\n    .partition_by(k)\n",
     ] {
         if let Err(e) = Program::check(vpl) {
             panic!("`check` refuses: {e}\n{vpl}");

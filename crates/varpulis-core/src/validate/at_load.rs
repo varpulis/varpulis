@@ -202,7 +202,7 @@ pub(super) fn check_stream(
             }
         }
         if first_emit.is_some_and(|at| i > at) {
-            after_emit(v, op, op_span);
+            after_emit(v, op, op_span, has_sequence);
         }
         if last_arrow.is_some_and(|last| i < last) {
             if let Some(name) = acts_on_events(op) {
@@ -227,8 +227,10 @@ pub(super) fn check_stream(
 /// sent a second event. What acts on the emitted event as a side effect
 /// (`.to()`, `.print()`, `.log()`, `.alert()`) is accepted, and
 /// so is what the engine reads once wherever it is written (`.within()`,
-/// `.partition_by()`, the modes, `.context()`).
-fn after_emit(v: &mut Validator, op: &StreamOp, span: Span) {
+/// the modes, `.context()`), `.partition_by()` included in a sequence,
+/// whose runs it partitions. Elsewhere `.partition_by()` after `.emit()`
+/// partitions nothing: a window before it counted every key together.
+fn after_emit(v: &mut Validator, op: &StreamOp, span: Span, has_sequence: bool) {
     let name = match op {
         StreamOp::Emit { .. } => {
             v.emit_with_hint(
@@ -252,6 +254,7 @@ fn after_emit(v: &mut Validator, op: &StreamOp, span: Span) {
         | StreamOp::Pattern(_)
         | StreamOp::On(_)
         | StreamOp::Enrich(_) => acts_on_events(op).unwrap_or("this operator"),
+        StreamOp::PartitionBy(_) if !has_sequence => ".partition_by()",
         // `.to()`, `.print()`, `.log()` and `.alert()` act on the emitted
         // events; `.within()`, `.not()`, the modes and the other settings
         // hold wherever they are written; the rest is refused wherever it

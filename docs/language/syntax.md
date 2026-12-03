@@ -294,9 +294,10 @@ stream SlidingMetrics = Trades
 A stream outputs each event its `.emit()` makes, as it makes it. An
 operator that computes, written after `.emit()`, would act on nothing the
 stream outputs: `.where()`, `.select()`, `.window()`, `.aggregate()`,
-`.having()` and a second `.emit()` there are refused (E023). Write them
-before `.emit()`. After it come `.to()`, `.print()`, `.log()` and
-`.alert()`, which act on the emitted events.
+`.having()` and a second `.emit()` there are refused (E023). So is
+`.partition_by()` on a stream without a sequence, where it would partition
+nothing. Write them before `.emit()`. After it come `.to()`, `.print()`,
+`.log()` and `.alert()`, which act on the emitted events.
 
 ## Multi-stream Aggregation
 

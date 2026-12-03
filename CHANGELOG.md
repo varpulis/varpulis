@@ -128,8 +128,11 @@ at load, with the line, the construct as written and what is accepted.
   and the like. The stream outputs each event `.emit()` makes, as it makes
   it, so they acted on nothing it outputs: `A .emit(p: x) .where(p == 999)`
   emitted every event, and `.emit(...) .where(...) .emit(z: p)` output the
-  first emit. E023. After `.emit()` come `.to()`, `.print()`, `.log()` and
-  `.alert()`, which act on the emitted events.
+  first emit. E023. So is `.partition_by()` after `.emit()` on a stream
+  without a sequence: `.window(10s) .aggregate(n: count()) .emit(n: n)
+  .partition_by(k)` counted every key together. After `.emit()` come
+  `.to()`, `.print()`, `.log()` and `.alert()`, which act on the emitted
+  events.
 - `.trend_aggregate()`, until it is rewritten: what it computed was not
   what the trend aggregation tutorial describes. Its count ignored the
   closure's predicate, the stream's start condition and its
