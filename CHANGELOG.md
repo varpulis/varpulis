@@ -32,6 +32,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at a `.watermark()` window whose windows for the event had all given
   their result. `Program::losses`, the playground and its `Losses` show it.
 
+### Added — a harness that looks for silent wrong results
+
+- `crates/varpulis-engine/tests/silent_results/` runs seeded random programs
+  and events two ways. *Differential*: the engine against a small reference
+  evaluator written from `docs/` alone, for filters, sequences (`within`,
+  `partition_by`, `.not()`), closures, `or` alternatives, absences, and
+  tumbling and count windows with their aggregates. *Metamorphic*: the
+  engine against itself, on runs the documentation says give the same
+  result (batches against single events, a snapshot restored after every
+  event, every timestamp moved, events of a type the program does not name,
+  the same program written another way, one partition key, a filter in a
+  stream of its own, a second program in the file). A case differs "in
+  silence" when the output is not the documented one and no load error, run
+  error or loss counter says so; the test prints its seed, its program and
+  its events reduced to the ones that matter.
+- 250 cases per test by default (`VARPULIS_SILENT_CASES`,
+  `VARPULIS_SILENT_SEED`). The defects it found on the way are pinned as
+  `#[ignore]`d tests, each with its reason, for their fixes to un-ignore;
+  the default run stays away from them through `gen::Knobs`.
+
 ### Fixed — values missing from an emit, or computed from part of a list
 
 - An `.aggregate()` field that was a literal (`pipeline_id:
