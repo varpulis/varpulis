@@ -259,6 +259,10 @@ pub struct Tenant {
     pub(crate) ws_broadcast: Option<Arc<tokio::sync::broadcast::Sender<String>>>,
     /// Optional topic prefix for Kafka/MQTT/NATS topic isolation
     pub topic_prefix: Option<String>,
+    /// The pipelines a restore could not load, kept as they were saved: the
+    /// tenant's snapshot writes them back, so a persist loses none, and an
+    /// operator can fix and redeploy each, then remove it.
+    pub(crate) refused_pipelines: Vec<PipelineSnapshot>,
 }
 
 impl Tenant {
@@ -273,6 +277,7 @@ impl Tenant {
             created_at: Instant::now(),
             ws_broadcast: None,
             topic_prefix: None,
+            refused_pipelines: Vec::new(),
         }
     }
 
@@ -293,6 +298,7 @@ impl Tenant {
             created_at: Instant::now(),
             ws_broadcast: None,
             topic_prefix: None,
+            refused_pipelines: Vec::new(),
         }
     }
 
@@ -555,11 +561,23 @@ impl Tenant {
 
     /// Remove a pipeline
     pub fn remove_pipeline(&mut self, pipeline_id: &str) -> Result<(), TenantError> {
-        self.pipelines
-            .remove(pipeline_id)
-            .ok_or_else(|| TenantError::PipelineNotFound(pipeline_id.to_string()))?;
+        if self.pipelines.remove(pipeline_id).is_none() {
+            // A pipeline a restore refused is kept as its snapshot only.
+            let kept = self.refused_pipelines.len();
+            self.refused_pipelines.retain(|p| p.id != pipeline_id);
+            if self.refused_pipelines.len() == kept {
+                return Err(TenantError::PipelineNotFound(pipeline_id.to_string()));
+            }
+        }
         self.usage.active_pipelines = self.pipelines.len();
         Ok(())
+    }
+
+    /// The pipelines the last restore refused to load (a program that no
+    /// longer passes `varpulis check`, say), as they were saved. Each stays
+    /// in the tenant's snapshot until it is removed.
+    pub fn refused_pipelines(&self) -> &[PipelineSnapshot] {
+        &self.refused_pipelines
     }
 
     /// Process an event through a specific pipeline
@@ -1172,9 +1190,11 @@ impl TenantManager {
                 }
                 Err(e) => {
                     warn!(
-                        "Failed to restore pipeline '{}' ({}): {}",
+                        "Failed to restore pipeline '{}' ({}), kept in the tenant's snapshot \
+                         until it is fixed and redeployed, or removed: {}",
                         ps.name, ps.id, e
                     );
+                    tenant.refused_pipelines.push(ps);
                 }
             }
         }
@@ -1295,7 +1315,12 @@ impl Tenant {
             quota: self.quota.clone(),
             events_processed: self.usage.events_processed,
             output_events_emitted: self.usage.output_events_emitted,
-            pipelines: self.pipelines.values().map(|p| p.snapshot()).collect(),
+            pipelines: self
+                .pipelines
+                .values()
+                .map(|p| p.snapshot())
+                .chain(self.refused_pipelines.iter().cloned())
+                .collect(),
             created_at_ms: Some(chrono::Utc::now().timestamp_millis()),
             events_in_window: self.usage.events_in_window,
         }
@@ -1848,6 +1873,76 @@ mod tests {
         assert_eq!(tenant.name, "Bad Corp");
         // The invalid pipeline should have been skipped
         assert_eq!(tenant.pipelines.len(), 0);
+    }
+
+    /// A restore that refuses a pipeline keeps its snapshot: the next
+    /// persist writes it back, and it goes only when it is removed.
+    #[test]
+    fn a_refused_pipeline_survives_the_next_persist() {
+        use crate::persistence::MemoryStore;
+
+        let store: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
+        let pipeline = |id: &str, source: &str| PipelineSnapshot {
+            id: id.into(),
+            name: id.into(),
+            source: source.into(),
+            status: PipelineStatus::Running,
+            global_template_id: None,
+        };
+        let kept = "stream T = A\n    .where(x > 0)\n    .emit(x: x)\n";
+        let refused = crate::engine::REFUSED_BY_CHECK;
+        let snapshot = TenantSnapshot {
+            id: "t".into(),
+            name: "T".into(),
+            api_key_hash: hash_api_key("key"),
+            quota: TenantQuota::default(),
+            events_processed: 0,
+            output_events_emitted: 0,
+            pipelines: vec![pipeline("kept", kept), pipeline("refused", refused)],
+            created_at_ms: None,
+            events_in_window: 0,
+        };
+        store
+            .put("tenant:t", &serde_json::to_vec(&snapshot).unwrap())
+            .unwrap();
+        store
+            .put("tenants:index", &serde_json::to_vec(&vec!["t"]).unwrap())
+            .unwrap();
+
+        let mut mgr = TenantManager::with_store(Arc::clone(&store));
+        assert_eq!(mgr.recover().unwrap(), 1);
+        let tid = TenantId::new("t");
+        let tenant = mgr.get_tenant(&tid).unwrap();
+        assert_eq!(tenant.pipelines.len(), 1);
+        assert_eq!(tenant.refused_pipelines().len(), 1);
+
+        let stored = |store: &Arc<dyn StateStore>| -> Vec<(String, String)> {
+            let data = store.get("tenant:t").unwrap().expect("persisted");
+            let snapshot: TenantSnapshot = serde_json::from_slice(&data).unwrap();
+            let mut pipelines: Vec<_> = snapshot
+                .pipelines
+                .into_iter()
+                .map(|p| (p.id, p.source))
+                .collect();
+            pipelines.sort();
+            pipelines
+        };
+        mgr.persist_if_needed(&tid);
+        assert_eq!(
+            stored(&store),
+            [
+                ("kept".to_string(), kept.to_string()),
+                ("refused".to_string(), refused.to_string())
+            ]
+        );
+
+        // Removed, it is gone from the next persist.
+        mgr.get_tenant_mut(&tid)
+            .unwrap()
+            .remove_pipeline("refused")
+            .unwrap();
+        mgr.persist_if_needed(&tid);
+        assert_eq!(stored(&store), [("kept".to_string(), kept.to_string())]);
     }
 
     #[test]

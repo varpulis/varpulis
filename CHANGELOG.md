@@ -66,18 +66,20 @@ at load, with the line, the construct as written and what is accepted.
   unknown function, `now()` included, had no value). So do the engine's
   own entry points: `Engine::load`, `Engine::reload`, a tenant's deploy,
   reload and restore, each context's engine and `vpl_test`. A tenant
-  snapshot that holds such a program restores without that pipeline, and
-  logs why. Run `varpulis check` on each program before upgrading: what it
-  refuses no longer loads. Through `Engine::load` this closes
-  `.distinct()`, `.limit()` and `.first()`, which `check` refuses as not
-  implemented (E090) and the engine ran; an undeclared connector in `.to()`
-  (E030) or an unknown connector type (E008), which loaded with a warning
-  and sent nothing; and `.watermark()` parameters other than
-  `out_of_order` (E080). An aggregate function registered from Rust
-  (`register_aggregate_udf`) is known to the validator of the engine it
-  is registered on, and a reload keeps it. A scalar one
-  (`register_scalar_udf`) is refused as unknown (E050): no expression
-  called it, so it had no value.
+  snapshot that holds such a program restores without that pipeline, logs
+  why, and keeps its snapshot, which the tenant's next persist writes
+  back: an operator can fix and redeploy it, then remove it with
+  `Tenant::remove_pipeline` (`Tenant::refused_pipelines` lists them). Run
+  `varpulis check` on each program before upgrading: what it refuses no
+  longer loads. Through `Engine::load` this closes `.distinct()`,
+  `.limit()` and `.first()`, which `check` refuses as not implemented
+  (E090) and the engine ran; an undeclared connector in `.to()` (E030) or
+  an unknown connector type (E008), which loaded with a warning and sent
+  nothing; and `.watermark()` parameters other than `out_of_order` (E080).
+  An aggregate function registered from Rust (`register_aggregate_udf`) is
+  known to the validator of the engine it is registered on, and a reload
+  keeps it. A scalar one (`register_scalar_udf`) is refused as unknown
+  (E050): no expression called it, so it had no value.
 - A step's `where` that reads an alias it cannot have, which never passed:
   its own alias outside a closure, an alias a later step binds, or an
   event type of the stream (`A -> B where k == A.k`). E039. Any other
