@@ -1146,6 +1146,33 @@ fn a_window_of_zero_length_is_refused_by_the_engine() {
     }
 }
 
+/// L8: a join without a time window kept its events a minute, whatever the
+/// program said, and read no count, slide or session gap.
+#[test]
+fn a_join_without_a_time_window_is_refused_by_the_engine() {
+    for window in [
+        "",
+        "\n    .window(100)",
+        "\n    .window(5m, sliding: 1m)",
+        "\n    .window(session: 5m)",
+    ] {
+        let program = parse(&format!(
+            "stream S = join(A, B)\n    .on(A.k == B.k){window}\n    .emit(k: A.k)\n"
+        ))
+        .unwrap();
+        let (tx, _rx) = mpsc::channel(10);
+        let err = Engine::new(tx)
+            .load(&program)
+            .err()
+            .unwrap_or_else(|| panic!("loads with {window:?}"))
+            .to_string();
+        assert!(
+            err.contains("a join needs a time window"),
+            "{window:?}: {err}"
+        );
+    }
+}
+
 /// `percentile(x)` was the median, and so was `percentile(x, 95)`.
 #[test]
 fn a_percentile_without_a_quantile_from_zero_to_one_is_refused() {

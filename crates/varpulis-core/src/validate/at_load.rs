@@ -118,6 +118,10 @@ pub(super) fn check_stream(
         .iter()
         .position(|op| matches!(op, StreamOp::Emit { .. }));
 
+    if matches!(source, StreamSource::Join(_)) {
+        join_window(v, ops, op_spans, span);
+    }
+
     if let StreamSource::Sequence(decl) = source {
         for step in &decl.steps {
             if step.timeout.is_some() {
@@ -621,6 +625,38 @@ fn acts_on_events(op: &StreamOp) -> Option<&'static str> {
         StreamOp::Enrich(_) => ".enrich()",
         _ => "this operator",
     })
+}
+
+/// A join keeps each side's events for its window's size, in the time they
+/// carry, and reads nothing else of the window. Without a time window it
+/// kept them a minute, whatever the program said; a count, a session gap
+/// and a slide were not read.
+fn join_window(v: &mut Validator, ops: &[StreamOp], op_spans: &[Span], span: Span) {
+    let window = ops.iter().enumerate().find_map(|(i, op)| match op {
+        StreamOp::Window(w) => Some((op_spans.get(i).copied().unwrap_or(span), w)),
+        _ => None,
+    });
+    let at = match window {
+        None => span,
+        Some((at, w)) => {
+            let by_count = matches!(args::literal(&w.duration), Some(Expr::Int(_)));
+            if w.session_gap.is_none() && w.sliding.is_none() && !by_count {
+                return;
+            }
+            at
+        }
+    };
+    v.emit_with_hint(
+        Severity::Error,
+        at,
+        BAD_WINDOW,
+        "a join needs a time window, `.window(<duration>)`: it keeps each side's events for \
+         that long"
+            .to_string(),
+        "write `.window(5m)` after `join(...)`, with the time a match may span; a join reads \
+         no count, slide or session gap"
+            .to_string(),
+    );
 }
 
 /// A window's size, slide and session gap, which the engine reads at load.

@@ -310,6 +310,10 @@ It is the same window on both execution paths and in every build.
   the windows still open at the end of the input, and none of the others:
   four windows, one result out. Now it sends none, at any close; the
   streams that read it get them all.
+- A join without a time window kept each side's events a minute, whatever
+  the program said, and read no count, slide or session gap. A join now
+  takes `.window(<duration>)` only, and is refused at load without it
+  (E013).
 - `EngineBuilder::plan_checkpointing` does nothing: every window is
   checkpointed.
 

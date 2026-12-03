@@ -152,13 +152,12 @@ Multi-stream joins evaluate pairwise: A matches B, then the result matches C.
 
 ## Window Interaction
 
-Joins require a window to bound the match space:
-
-| Window Type | Behavior |
-|-------------|----------|
-| Tumbling | Events match only within the same window boundary |
-| Sliding | Events match within the sliding window extent |
-| Count | Match against the last N events from each side |
+A join needs a time window, `.window(<duration>)`. When an event comes, it
+is matched with the latest event of each other side that has its key and is
+stamped at most that long before it. A join without a window, or with a
+count, a slide or a session gap, is refused when the program loads (E013).
+Without one it kept its events a minute, whatever the program said, and it
+read no count, slide or gap.
 
 ### Window Time
 

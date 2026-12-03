@@ -361,7 +361,13 @@ impl Engine {
         let join_buffer = if let StreamSource::Join(clauses) = source {
             let join_sources: Vec<String> = clauses.iter().map(|c| c.source.clone()).collect();
             let join_keys = self.extract_join_keys(clauses, ops);
-            let window_duration = self.extract_window_duration(ops);
+            // The validator refuses a join without one (E013).
+            let window_duration = self.extract_window_duration(ops).ok_or_else(|| {
+                super::error::EngineError::Compilation(format!(
+                    "stream '{name}': a join needs a time window, `.window(<duration>)`: it \
+                     keeps each side's events for that long"
+                ))
+            })?;
             let join_type = clauses.first().map(|c| c.join_type).unwrap_or_default();
 
             debug!(
@@ -2146,17 +2152,20 @@ impl Engine {
         None
     }
 
-    /// Extract window duration from operations
-    pub(super) fn extract_window_duration(&self, ops: &[StreamOp]) -> Duration {
-        for op in ops {
-            if let StreamOp::Window(args) = op {
-                if let varpulis_core::ast::Expr::Duration(ns) = &args.duration {
-                    return Duration::nanoseconds(*ns as i64);
-                }
+    /// The size of a join's time window, which is how long it keeps each
+    /// side's events. `None` without a `.window(<duration>)`: a join reads
+    /// no count, slide or session gap.
+    pub(super) fn extract_window_duration(&self, ops: &[StreamOp]) -> Option<Duration> {
+        let window = ops.iter().find_map(|op| match op {
+            StreamOp::Window(args) => Some(args),
+            _ => None,
+        })?;
+        match (&window.duration, &window.sliding, &window.session_gap) {
+            (varpulis_core::ast::Expr::Duration(ns), None, None) => {
+                Some(Duration::nanoseconds(*ns as i64))
             }
+            _ => None,
         }
-        // Default to 1 minute if no window specified
-        Duration::minutes(1)
     }
 }
 

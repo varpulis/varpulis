@@ -746,7 +746,8 @@ mod tests {
     #[test]
     fn a_join_is_an_error_on_its_first_event_rather_than_silence() {
         let mut program = Program::compile(&format!(
-            "{ORDER}stream A = Order\nstream B = Order\nstream J = join(A, B)\n    .on(A.id == B.id)\n"
+            "{ORDER}stream A = Order\nstream B = Order\nstream J = join(A, B)\n    .on(A.id == B.id)\n    \
+             .window(5m)\n"
         ))
         .unwrap();
         let err = program

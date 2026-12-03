@@ -448,6 +448,7 @@ fn get_documentation(word: &str) -> Option<String> {
                 stream a = StreamA.on(key),\n\
                 stream b = StreamB.on(key)\n\
             )\n\
+            .window(5m)\n\
             ```\n\n\
             **Variants:** `left_join`, `right_join`, `full_join`"
         )),
@@ -462,6 +463,7 @@ fn get_documentation(word: &str) -> Option<String> {
                 stream orders = OrderStream.on(order_id),\n\
                 stream payments = PaymentStream.on(order_id)\n\
             )\n\
+            .window(5m)\n\
             ```\n\n\
             Events from the left source always produce output, even\n\
             without a matching right-side event."
@@ -477,6 +479,7 @@ fn get_documentation(word: &str) -> Option<String> {
                 stream a = StreamA.on(key),\n\
                 stream b = StreamB.on(key)\n\
             )\n\
+            .window(5m)\n\
             ```"
         )),
 
@@ -490,6 +493,7 @@ fn get_documentation(word: &str) -> Option<String> {
                 stream a = StreamA.on(key),\n\
                 stream b = StreamB.on(key)\n\
             )\n\
+            .window(5m)\n\
             ```\n\n\
             Both sides produce output independently."
         )),
