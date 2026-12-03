@@ -786,6 +786,32 @@ fn a_leading_unreadable_time_starts_no_clock() {
     assert_eq!(program.losses().times_unreadable, 2);
 }
 
+/// Nor does it start a sequence's own clock. Its watermark went to the
+/// arrival with the first event, and every run of the replay behind it
+/// expired before its next event: after the lead's pair, no pair came.
+#[test]
+fn a_leading_unreadable_time_expires_no_run() {
+    let pairs = "
+event A:
+    k: str
+
+stream Pair = A as first -> A as second
+    .within(1h)
+    .emit(a: first.k, b: second.k)
+";
+    let mut program = compile(pairs);
+    let mut out = placed(&mut program, "A", &no_time("lead"));
+    out.extend(placed(&mut program, "A", &at(1, r#""k": "x""#)));
+    out.extend(placed(&mut program, "A", &no_time("u")));
+    out.extend(placed(&mut program, "A", &at(3, r#""k": "z""#)));
+    let pairs: Vec<(&str, &str)> = out
+        .iter()
+        .filter(|(stream, ..)| stream == "Pair")
+        .map(|(_, _, p)| (p["a"].as_str().unwrap(), p["b"].as_str().unwrap()))
+        .collect();
+    assert_eq!(pairs, [("lead", "x"), ("x", "u"), ("u", "z")], "{out:?}");
+}
+
 /// An event with no usable time goes at the latest time read of its own
 /// type before the latest of any, as windows and the watermark go by type.
 /// At A's later time, an event of B moved B's watermark past the B events

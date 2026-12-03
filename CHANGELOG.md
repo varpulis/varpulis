@@ -16,11 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   latest time it has read of the event's type, else at the latest time it
   has read of any type, else at its arrival time. The event moves no
   clock: it feeds none of these times, and starts or moves no type's clock
-  or watermark. Only the types the program reads feed them, timer fires do
-  not, and a snapshot keeps them. Under `TimerClock::EventTime` (`varpulis
-  simulate`, `varpulis check`) it does not move the timers' clock either.
-  `timestamp` still has no value on it, it still counts in
-  `times_unreadable`, and its output still carries `@time_unreadable`.
+  or watermark, nor a sequence's own watermark. Only the types the program
+  reads feed them, timer fires do not, and a snapshot keeps them. Under
+  `TimerClock::EventTime` (`varpulis simulate`, `varpulis check`) it does
+  not move the timers' clock either. A time window that takes the event
+  still moves its own clock to the time it was placed at, so a first event
+  at its arrival can hold that window at the present. `timestamp` still
+  has no value on it, it still counts in `times_unreadable`, and its
+  output still carries `@time_unreadable`.
 - Events dropped for coming too late were counted nowhere. The new
   `late_events` loss counter counts them, once per event at each place
   that drops one: behind the watermark by more than a stream's
