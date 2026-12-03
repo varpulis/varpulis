@@ -144,6 +144,7 @@ stream EnrichedTrade = left_join(Trades, Quotes)
         bid: Quotes.bid,
         ask: Quotes.ask
     )
+    .emit(symbol: symbol, trade_price: trade_price, bid: bid, ask: ask)
 ```
 
 This is the one workload where **Proton has the ergonomic edge**. Its `ASOF JOIN`, `date_diff_within`, and `LATEST JOIN` primitives — inherited from the ClickHouse heritage — are purpose-built for "enrich A with most-recent-B" patterns. Varpulis can do the join, but the temporal-window-style left join is one operator where Proton's SQL is flat-out cleaner.

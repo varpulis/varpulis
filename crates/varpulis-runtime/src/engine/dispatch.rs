@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::trace::TraceEntry;
 use super::types::{
@@ -200,18 +200,19 @@ impl Engine {
             return Ok(());
         }
 
-        // Process events with depth limit to prevent infinite loops
-        // Each event carries its depth level - use SharedEvent to avoid cloning
+        // Each event carries how many streams it has passed through. A chain
+        // with no circle passes its event on whatever its length; see
+        // `max_chain_depth`. SharedEvent avoids cloning.
         let mut pending_events: VecDeque<(SharedEvent, usize)> =
             VecDeque::from([(event.clone(), 0)]);
-        const MAX_CHAIN_DEPTH: usize = 10;
+        let max_chain_depth = self.max_chain_depth();
 
         // Process events iteratively, feeding output to dependent streams
         while let Some((current_event, depth)) = pending_events.pop_front() {
-            // Prevent infinite loops by limiting chain depth
-            if depth >= MAX_CHAIN_DEPTH {
-                debug!(
-                    "Max chain depth reached for event type: {}",
+            if depth >= max_chain_depth {
+                warn!(
+                    "an event of type {} went round a circle of streams the load could not see \
+                     (a function's `emit`); stopped after {max_chain_depth} streams",
                     current_event.event_type
                 );
                 continue;
@@ -484,16 +485,17 @@ impl Engine {
             pending_events.push_back((shared, 0));
         }
 
-        const MAX_CHAIN_DEPTH: usize = 10;
+        let max_chain_depth = self.max_chain_depth();
 
         // Collect emitted events to send in batch
         let mut emitted_batch: Vec<SharedEvent> = Vec::with_capacity(batch_size / 10);
 
         // Process all events in FIFO order (critical for sequence patterns!)
         while let Some((current_event, depth)) = pending_events.pop_front() {
-            if depth >= MAX_CHAIN_DEPTH {
-                debug!(
-                    "Max chain depth reached for event type: {}",
+            if depth >= max_chain_depth {
+                warn!(
+                    "an event of type {} went round a circle of streams the load could not see \
+                     (a function's `emit`); stopped after {max_chain_depth} streams",
                     current_event.event_type
                 );
                 continue;
@@ -656,16 +658,17 @@ impl Engine {
             pending_events.push_back((shared, 0));
         }
 
-        const MAX_CHAIN_DEPTH: usize = 10;
+        let max_chain_depth = self.max_chain_depth();
 
         // Collect emitted events to send in batch
         let mut emitted_batch: Vec<SharedEvent> = Vec::with_capacity(batch_size / 10);
 
         // Process all events in FIFO order (critical for sequence patterns!)
         while let Some((current_event, depth)) = pending_events.pop_front() {
-            if depth >= MAX_CHAIN_DEPTH {
-                debug!(
-                    "Max chain depth reached for event type: {}",
+            if depth >= max_chain_depth {
+                warn!(
+                    "an event of type {} went round a circle of streams the load could not see \
+                     (a function's `emit`); stopped after {max_chain_depth} streams",
                     current_event.event_type
                 );
                 continue;
@@ -995,11 +998,11 @@ impl Engine {
         at: CloseAt,
         emitted_batch: &mut Vec<SharedEvent>,
     ) -> Result<(), super::error::EngineError> {
-        const MAX_CHAIN_DEPTH: usize = 10;
-        let routed = self.router.get_routes(stream_name).is_some();
+        let max_chain_depth = self.max_chain_depth();
         let Some(stream) = self.streams.get_mut(stream_name) else {
             return Ok(());
         };
+        let routed = output_routed(&self.router, stream_name, stream);
         let forwards = stream
             .operations
             .iter()
@@ -1034,7 +1037,7 @@ impl Engine {
             let mut downstream: VecDeque<(SharedEvent, usize)> =
                 result.output_events.into_iter().map(|e| (e, 1)).collect();
             while let Some((event, depth)) = downstream.pop_front() {
-                if depth >= MAX_CHAIN_DEPTH {
+                if depth >= max_chain_depth {
                     continue;
                 }
                 self.dispatch_sync_event(event, depth, &mut downstream, emitted_batch)?;
@@ -1196,7 +1199,7 @@ impl Engine {
                 // When skipped, output_events keep their original event_type, so
                 // they MUST NOT be queued for downstream routing (they would
                 // loop back to the same streams that just processed them).
-                let skip_rename = self.router.get_routes(stream_name).is_none();
+                let skip_rename = !output_routed(&self.router, stream_name, stream);
                 let result = Self::process_stream_sync(
                     stream,
                     Arc::clone(&current_event),
@@ -1239,7 +1242,7 @@ impl Engine {
                 // Queue output events for downstream routing.
                 // Skip when skip_rename is true: those events still carry the
                 // original event_type and would re-enter the same streams,
-                // causing an infinite loop until MAX_CHAIN_DEPTH.
+                // causing a loop until the chain bound.
                 if !skip_rename {
                     for output_event in result.output_events {
                         pending_events.push_back((output_event, depth + 1));
@@ -1366,15 +1369,16 @@ impl Engine {
             pending_events.push_back((event, 0));
         }
 
-        const MAX_CHAIN_DEPTH: usize = 10;
+        let max_chain_depth = self.max_chain_depth();
 
         let mut emitted_batch: Vec<SharedEvent> = Vec::with_capacity(batch_size / 10);
 
         // Process all events in FIFO order
         while let Some((current_event, depth)) = pending_events.pop_front() {
-            if depth >= MAX_CHAIN_DEPTH {
-                debug!(
-                    "Max chain depth reached for event type: {}",
+            if depth >= max_chain_depth {
+                warn!(
+                    "an event of type {} went round a circle of streams the load could not see \
+                     (a function's `emit`); stopped after {max_chain_depth} streams",
                     current_event.event_type
                 );
                 continue;
@@ -2247,4 +2251,20 @@ impl Engine {
             });
         }
     }
+}
+
+/// Whether a stream's output has readers: the streams that read its name,
+/// or, for `.emit as Alert(...)`, those that read `Alert`.
+fn output_routed(
+    router: &super::router::EventRouter,
+    stream_name: &str,
+    stream: &StreamDefinition,
+) -> bool {
+    let emit_type = stream.operations.iter().find_map(|op| match op {
+        RuntimeOp::Emit(config) => config.event_type.as_deref(),
+        RuntimeOp::EmitExpr(config) => config.event_type.as_deref(),
+        _ => None,
+    });
+    router.get_routes(stream_name).is_some()
+        || emit_type.is_some_and(|t| router.get_routes(t).is_some())
 }

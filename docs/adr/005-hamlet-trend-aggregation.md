@@ -15,10 +15,13 @@ Additionally, in a multi-tenant or multi-stream deployment, multiple VPL streams
 ```vpl
 stream Count1 = Purchase -> all Refund -> Close .within(1h)
     .trend_aggregate(count: count_trends())
-stream Sum1 = Purchase -> all Refund -> Close .within(1h)
+    .emit(count: count)
+stream Sum1 = Purchase -> all Refund as refund -> Close .within(1h)
     .trend_aggregate(total: sum_trends(refund.amount))
+    .emit(total: total)
 stream Count2 = Buy -> all Refund -> Sell .within(2h)
     .trend_aggregate(count: count_trends())
+    .emit(count: count)
 ```
 
 All three streams share the Kleene sub-pattern `all Refund`. Without sharing, processing each stream independently requires O(N^2) work per graphlet per query. With 50 queries sharing a Kleene pattern, the total cost is O(50 * N^2) per burst, which becomes the dominant processing bottleneck.
@@ -74,12 +77,13 @@ The stream definition then holds an `Arc<Mutex<HamletAggregator>>` (shared acros
 ### VPL syntax
 
 ```vpl
-stream TrendCount = Purchase -> all Refund -> Close
+stream TrendCount = Purchase -> all Refund as refund -> Close
     .within(1h)
     .trend_aggregate(
         count: count_trends(),
         total: sum_trends(refund.amount)
     )
+    .emit(count: count, total: total)
 ```
 
 `.trend_aggregate()` and `.forecast()` are mutually exclusive. `.trend_aggregate()` and SASE+ sequence detection (`->` with `.emit()`) are also mutually exclusive: the choice is made at compile time based on which operator appears in the chain.

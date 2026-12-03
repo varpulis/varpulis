@@ -71,22 +71,28 @@ pub fn compile_agg_expr(
                 {
                     if let Expr::Ident(inner_name) = inner_func.as_ref() {
                         if inner_name == "distinct" {
-                            let field = inner_args.first().and_then(|a| match a {
-                                Arg::Positional(Expr::Ident(s)) => Some(s.clone()),
-                                _ => None,
-                            });
-                            // `timestamp` is the event's time (one clock),
-                            // which the evaluator reads, not a field.
-                            if field.as_deref() == Some("timestamp") {
-                                return Some((
+                            // One value per event: a field, or an expression
+                            // (`count(distinct(x + 1))`), which was counted as
+                            // a field named "value" and gave 0.
+                            if args.len() != 1 {
+                                return None;
+                            }
+                            return match inner_args.as_slice() {
+                                // `timestamp` is the event's time (one
+                                // clock), which the evaluator reads, not a
+                                // field.
+                                [Arg::Positional(Expr::Ident(s))] if s != "timestamp" => {
+                                    Some((Box::new(CountDistinct), Some(s.clone())))
+                                }
+                                [Arg::Positional(e)] => Some((
                                     Box::new(crate::aggregation::ProjectedAggregate::new(
                                         Box::new(CountDistinct),
-                                        Expr::Ident("timestamp".to_string()),
+                                        e.clone(),
                                     )),
                                     None,
-                                ));
-                            }
-                            return Some((Box::new(CountDistinct), field));
+                                )),
+                                _ => None,
+                            };
                         }
                     }
                 }
@@ -103,9 +109,10 @@ pub fn compile_agg_expr(
             // came out `None` and `aggregation.rs` fell back to a field literally
             // named `"value"`, so those aggregates silently returned 0.0.
             //
-            // `count()` takes no argument, and `count(distinct(x))` is handled
-            // above; anything else with a first positional argument that is not an
-            // identifier gets wrapped in a `ProjectedAggregate`.
+            // `count(distinct(x))` is handled above; anything else with a
+            // first positional argument that is not an identifier gets
+            // wrapped in a `ProjectedAggregate`, `count(x > 3)` included: it
+            // counts the events in which the expression has a value.
             let projection: Option<varpulis_core::ast::Expr> = match args.first() {
                 // `timestamp` is the event's time, which the evaluator reads
                 // (one clock), not a field.
@@ -117,22 +124,39 @@ pub fn compile_agg_expr(
                 Some(Arg::Named(_, _)) => None,
             };
 
-            // Extract second argument as int (period for EMA) or float (quantile for percentile)
-            let second_int = args
-                .get(1)
-                .and_then(|a| match a {
-                    Arg::Positional(Expr::Int(n)) => Some(*n as usize),
-                    _ => None,
-                })
-                .unwrap_or(12);
-
-            let second_float = args.get(1).and_then(|a| match a {
-                Arg::Positional(Expr::Float(f)) => Some(*f),
+            // The arguments each function reads, and no other: a second
+            // argument that was not the expected literal used to fall back
+            // (`ema(x, 2.0)` was `ema(x, 12)`, `percentile(x, 95)` the
+            // median), and one too many was dropped.
+            if args.iter().any(|a| matches!(a, Arg::Named(..))) {
+                return None;
+            }
+            let second = match (func_name.as_str(), args.as_slice()) {
+                ("ema" | "percentile", [_, Arg::Positional(e)]) => Some(e),
+                ("ema" | "percentile", _) => return None,
+                ("count", [] | [_]) => None,
+                (_, [_]) => None,
+                _ => return None,
+            };
+            let number = |e: &Expr| match e {
+                Expr::Int(n) => Some(*n as f64),
+                Expr::Float(f) => Some(*f),
                 _ => None,
-            });
+            };
+            // `ema(x, N)`: a period of N events, a whole number above zero
+            // (`2.0` is 2).
+            let period = second
+                .and_then(number)
+                .filter(|n| *n >= 1.0 && n.fract() == 0.0 && *n <= usize::MAX as f64)
+                .map(|n| n as usize);
+            // `percentile(x, q)`: q between 0 and 1 (windows-aggregations.md).
+            let quantile = second.and_then(number).filter(|q| (0.0..=1.0).contains(q));
 
             let agg_func: Box<dyn crate::aggregation::AggregateFunc> = match func_name.as_str() {
-                "count" => Box::new(Count),
+                "count" if args.is_empty() => Box::new(Count),
+                // `count(x)` counts the events in which `x` has a value
+                // (SQL's `COUNT(x)`); it counted every event.
+                "count" => Box::new(crate::aggregation::CountValues),
                 "sum" => Box::new(Sum),
                 "avg" => Box::new(Avg),
                 "min" => Box::new(Min),
@@ -140,13 +164,13 @@ pub fn compile_agg_expr(
                 "last" => Box::new(Last),
                 "first" => Box::new(First),
                 "stddev" => Box::new(StdDev),
-                "ema" => Box::new(Ema::new(second_int)),
+                "ema" => Box::new(Ema::new(period?)),
                 "count_distinct" => Box::new(CountDistinct),
                 "median" => Box::new(Median),
                 "p50" => Box::new(P50),
                 "p95" => Box::new(P95),
                 "p99" => Box::new(P99),
-                "percentile" => Box::new(Percentile::new(second_float.unwrap_or(0.5))),
+                "percentile" => Box::new(Percentile::new(quantile?)),
                 other => {
                     // Fallback: check UdfRegistry for custom aggregate UDFs
                     // (checked by compile_agg_expr_with_udfs; standard path logs warning)
@@ -156,9 +180,6 @@ pub fn compile_agg_expr(
             };
 
             match projection {
-                // `count(<expr>)` counts events, not values — wrapping it would
-                // change nothing, so leave it alone.
-                Some(_) if func_name == "count" => Some((agg_func, field)),
                 Some(expr) => Some((
                     Box::new(crate::aggregation::ProjectedAggregate::new(agg_func, expr)),
                     None,

@@ -243,7 +243,6 @@ fn a_where_before_the_arrow_filters_the_first_step() {
 /// above or below its declaration"; streams may read streams declared
 /// below them.
 #[test]
-#[ignore = "a stream that reads a pattern declared below it never fires"]
 fn a_pattern_may_be_declared_below_the_stream_that_reads_it() {
     let events = [("A", 0, r#""k":"u""#), ("B", 1, r#""k":"u","x":3"#)];
     let pattern = "pattern P = A as a -> B where k == a.k as b within 5s\n";
@@ -342,12 +341,21 @@ fn a_not_on_a_plain_stream_is_refused() {
     );
 }
 
-/// A rule that `check` accepts and that can never fire.
+/// A rule that `check` accepted with no word, and that never fires: no
+/// step is `z`. `z.k` may read the field `k` of a map field `z` the event
+/// carries (types.md, "Nested Field Access"; an event carries fields its
+/// declaration does not list), so it loads. Where B is declared without
+/// `z`, `check` and the load warn (W034).
 #[test]
-#[ignore = "a step's `where` may read an alias nothing binds: the rule loads and never fires"]
-fn an_alias_nothing_binds_is_refused() {
-    let vpl = "stream S = A as a -> B where k == z.k as b\n    .within(10s)\n    .emit(k: a.k)\n";
-    assert!(Program::check(vpl).is_err(), "loads, and never fires");
+fn an_alias_nothing_binds_is_warned_about() {
+    let vpl = "event A:\n    k: str\nevent B:\n    k: str\n\
+               stream S = A as a -> B where k == z.k as b\n    .within(10s)\n    .emit(k: a.k)\n";
+    let warned = Program::check_with_warnings(vpl).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        warned.iter().any(|w| w.starts_with("5:")
+            && w.contains("warning[W034] the `where` of step 'B' reads `z.`")),
+        "{warned:?}"
+    );
 }
 
 /// syntax.md, "Inner Join", wrote `.window(5m, policy: "watermark")`. The
@@ -385,7 +393,6 @@ fn a_window_size_that_is_neither_a_duration_nor_a_count_is_refused() {
 
 /// overview.md: a stream reads a stream; nothing bounds how many.
 #[test]
-#[ignore = "an event stops at the tenth stream of a chain: the eleventh receives nothing, with a debug log line only"]
 fn a_chain_of_twelve_streams_passes_its_event_on() {
     use std::fmt::Write as _;
     let mut vpl = "stream S1 = A\n    .where(x > 0)\n".to_string();
@@ -518,7 +525,6 @@ fn integer_overflow_is_not_a_value() {
 /// windows-aggregations.md: `percentile(field, q)`, "q ... between 0.0 and
 /// 1.0"; `count(distinct(field))`.
 #[test]
-#[ignore = "an aggregate argument the compiler does not expect falls back: `percentile(x, 95)` is the median, `count(distinct(x + 1))` is 0"]
 fn an_aggregate_argument_out_of_range_is_refused_or_honoured() {
     let events: Vec<(&str, i64, String)> =
         (1..=5).map(|i| ("A", i, format!("\"x\":{i}"))).collect();

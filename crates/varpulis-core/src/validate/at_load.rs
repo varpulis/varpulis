@@ -9,6 +9,7 @@
 //! the engine refuses the same program with the same message.
 
 use super::args::{self, NotADuration};
+use super::builtins::{AGGREGATE_REQUIRES_FIELD, AGGREGATE_REQUIRES_TWO_ARGS};
 use super::{Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
     AggItem, Arg, EmissionMode, Expr, SelectionMode, Stmt, StreamOp, StreamSource, WindowArgs,
@@ -27,6 +28,8 @@ const NO_SEQUENCE: &str = "E020";
 const BEFORE_ARROW: &str = "E022";
 /// An argument the operator does not read.
 const UNKNOWN_ARG: &str = "E080";
+/// An argument outside the range its operator reads.
+const OUT_OF_RANGE: &str = "E081";
 /// A stream whose results go nowhere.
 const NOT_OUTPUT: &str = "W004";
 
@@ -96,8 +99,8 @@ pub(super) fn check_stream(
     span: Span,
 ) {
     let span_of = |i: usize| op_spans.get(i).copied().unwrap_or(span);
-    let reads_pattern =
-        matches!(source, StreamSource::Ident(name) if v.symbols.patterns.contains_key(name));
+    let reads_pattern = matches!(source, StreamSource::Ident(name) if v.symbols.patterns.contains_key(name))
+        && !ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_)));
     // `all B as b` on its own is a closure, a pattern of one step.
     let has_sequence = matches!(
         source,
@@ -301,24 +304,12 @@ fn where_before_arrow(
             format!(
                 "`.where()` before `->` filters the step it follows, and `{}` is not a step \
                  that takes a condition",
-                source_text(source)
+                args::source_text(source)
             ),
             "write the condition in the `where` of a step, or in a `.where()` after the last \
              step"
                 .to_string(),
         );
-    }
-}
-
-/// A stream source, shortened for a message.
-fn source_text(source: &StreamSource) -> String {
-    match source {
-        StreamSource::Merge(_) => "merge(...)".to_string(),
-        StreamSource::Join(_) => "join(...)".to_string(),
-        StreamSource::Sequence(_) => "sequence(...)".to_string(),
-        StreamSource::Timer(_) => "timer(...)".to_string(),
-        StreamSource::FromConnector { event_type, .. } => format!("{event_type}.from(...)"),
-        other => source_names(other).join(", "),
     }
 }
 
@@ -451,12 +442,17 @@ fn window(v: &mut Validator, w: &WindowArgs, span: Span) {
         }
         return;
     }
-    if let Expr::Int(_) = &w.duration {
-        // A count window; its size is checked with the other E013s.
-        match &w.sliding {
+    if let Some(Expr::Int(_)) = args::literal(&w.duration) {
+        // A count window (`100`, `5 * 2`); its size is checked with the
+        // other E013s.
+        match w
+            .sliding
+            .as_ref()
+            .map(|slide| (slide, args::literal(slide)))
+        {
             None => {}
-            Some(Expr::Int(n)) if *n > 0 => {}
-            Some(slide) => {
+            Some((_, Some(Expr::Int(n)))) if n > 0 => {}
+            Some((slide, _)) => {
                 v.emit_with_hint(
                     Severity::Error,
                     span,
@@ -512,7 +508,17 @@ fn aggregate_args(v: &mut Validator, items: &[AggItem], span: Span) {
     for item in items {
         let mut calls = Vec::new();
         aggregate_calls(&item.expr, &mut calls);
+        // E071 and E072 speak of an item's call short of its arguments, and
+        // the message below of a named argument: one message each.
+        let item_call = matches!(item.expr, Expr::Call { .. });
         for (name, call_args) in calls {
+            let named = call_args.iter().any(|a| matches!(a, Arg::Named(..)));
+            let short = item_call
+                && ((AGGREGATE_REQUIRES_FIELD.contains(&name) && call_args.is_empty())
+                    || (AGGREGATE_REQUIRES_TWO_ARGS.contains(&name) && call_args.len() < 2));
+            if !named && !short {
+                aggregate_arity(v, name, call_args, span);
+            }
             for arg in call_args {
                 if let Arg::Named(arg_name, _) = arg {
                     v.emit_with_hint(
@@ -552,6 +558,97 @@ fn aggregate_calls<'a>(expr: &'a Expr, out: &mut Vec<(&'a str, &'a [Arg])>) {
             aggregate_calls(right, out);
         }
         Expr::Unary { expr, .. } => aggregate_calls(expr, out),
+        _ => {}
+    }
+}
+
+/// How many arguments an aggregate reads, and the range of the second one.
+/// `percentile(x, 95)` was the median, `ema(x, 2.0)` was `ema(x, 12)`, a
+/// third argument was dropped, and `count(distinct(x, y))` counted `x`.
+fn aggregate_arity(v: &mut Validator, name: &str, args: &[Arg], span: Span) {
+    let positional: Vec<&Expr> = args
+        .iter()
+        .filter_map(|a| match a {
+            Arg::Positional(e) => Some(e),
+            Arg::Named(..) => None,
+        })
+        .collect();
+    let written = format!(
+        "{name}({})",
+        positional
+            .iter()
+            .map(|e| args::render(e))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let reads: &[usize] = match name {
+        "count" => &[0, 1],
+        "ema" | "percentile" => &[2],
+        "sum" | "avg" | "min" | "max" | "last" | "first" | "stddev" | "count_distinct"
+        | "median" | "p50" | "p95" | "p99" => &[1],
+        // Not an aggregate this check knows: E070 speaks of it.
+        _ => return,
+    };
+    if !reads.contains(&positional.len()) {
+        let takes = match name {
+            "count" => "`count()` or `count(x)`".to_string(),
+            "ema" => "`ema(x, 12)`: a value and a period".to_string(),
+            "percentile" => "`percentile(x, 0.95)`: a value and a quantile".to_string(),
+            _ => format!("`{name}(x)`: one value"),
+        };
+        v.emit_with_hint(
+            Severity::Error,
+            span,
+            UNKNOWN_ARG,
+            format!(
+                "`{written}` does not take {} argument{}",
+                positional.len(),
+                if positional.len() == 1 { "" } else { "s" }
+            ),
+            format!("it takes {takes}"),
+        );
+        return;
+    }
+    let number = |e: &Expr| match e {
+        Expr::Int(n) => Some(*n as f64),
+        Expr::Float(f) => Some(*f),
+        _ => None,
+    };
+    match (name, positional.as_slice()) {
+        ("percentile", [_, q]) if !number(q).is_some_and(|q| (0.0..=1.0).contains(&q)) => {
+            v.emit_with_hint(
+                Severity::Error,
+                span,
+                OUT_OF_RANGE,
+                format!(
+                    "`{written}`: the quantile is a number from 0 to 1, written as a number or a `const`"
+                ),
+                "write the 95th percentile `percentile(x, 0.95)`".to_string(),
+            );
+        }
+        ("ema", [_, n]) if !number(n).is_some_and(|n| n >= 1.0 && n.fract() == 0.0) => {
+            v.emit_with_hint(
+                Severity::Error,
+                span,
+                OUT_OF_RANGE,
+                format!(
+                    "`{written}`: the period is a whole number of events above zero, written as a number or a `const`"
+                ),
+                "write `ema(x, 12)`".to_string(),
+            );
+        }
+        ("count", [Expr::Call { func, args: inner }])
+            if matches!(func.as_ref(), Expr::Ident(f) if f == "distinct") && inner.len() != 1 =>
+        {
+            v.emit_with_hint(
+                Severity::Error,
+                span,
+                UNKNOWN_ARG,
+                format!("`{written}`: `distinct()` takes one value"),
+                "count the distinct values of one field or expression: `count(distinct(x))`"
+                    .to_string(),
+            );
+        }
         _ => {}
     }
 }
@@ -694,7 +791,7 @@ fn partition_field(key: &Expr) -> String {
 }
 
 /// The names a stream source reads.
-fn source_names(source: &StreamSource) -> Vec<&str> {
+pub(super) fn source_names(source: &StreamSource) -> Vec<&str> {
     match source {
         StreamSource::Ident(name)
         | StreamSource::IdentWithAlias { name, .. }

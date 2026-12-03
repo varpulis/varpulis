@@ -12,7 +12,8 @@ These functions work within `.aggregate()` blocks on windowed streams.
 
 | Function | Description | Example | Status |
 |----------|-------------|---------|--------|
-| `count()` | Number of elements | `count()` | Implemented |
+| `count()` | Number of events | `count()` | Implemented |
+| `count(expr)` | Number of events in which `expr` has a value (not missing, not null) | `count(value)` | Implemented |
 | `sum(expr)` | Sum of values | `sum(price)` | Implemented |
 | `avg(expr)` | Average | `avg(temperature)` | Implemented |
 | `min(expr)` | Minimum value | `min(latency)` | Implemented |
@@ -334,6 +335,15 @@ stream OrderShipped = order as o -> shipment as s .within(24h)
     .not(cancellation)
     .emit(order_id: o.order_id, status: s.status)
 ```
+
+A `where` on the forbidden event reads the aliases a run has bound while
+it waits: `.not(cancellation where order_id == o.order_id)`. The last
+step's alias, `s` here, is bound as the match ends, so a `.not()` never
+reads it, and `varpulis check` refuses one that does. A closure as the
+last step is the exception: its run stays open after its first event. To
+forbid an event after the last step, end a pattern with an absence,
+`-> NOT X where ... within ...` (see
+[Absence](operators.md#absence-not-b)).
 
 ---
 

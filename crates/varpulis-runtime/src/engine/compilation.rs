@@ -1187,10 +1187,13 @@ impl Engine {
                     runtime_ops.push(RuntimeOp::Select(SelectConfig { fields }));
                 }
                 StreamOp::Emit {
-                    output_type: _,
+                    output_type,
                     fields: args,
                     target_context,
                 } => {
+                    // `.emit as Alert(...)` emits `Alert` events: the type
+                    // was checked, then the stream's name was used.
+                    let event_type = output_type.as_deref().map(std::sync::Arc::<str>::from);
                     // Split on what the *fast* op can represent, not on what the
                     // slow one can. `RuntimeOp::Emit` carries literals and field
                     // references as separate, unambiguous things
@@ -1220,6 +1223,7 @@ impl Engine {
                         runtime_ops.push(RuntimeOp::EmitExpr(EmitExprConfig {
                             fields,
                             target_context: target_context.clone(),
+                            event_type,
                         }));
                     } else {
                         // Literals and field references, kept apart.
@@ -1250,6 +1254,7 @@ impl Engine {
                         runtime_ops.push(RuntimeOp::Emit(EmitConfig {
                             fields,
                             target_context: target_context.clone(),
+                            event_type,
                         }));
                     }
                 }
@@ -1926,8 +1931,13 @@ impl Engine {
                 info!("Created SASE+ engine for sequence pattern");
                 Ok(Some(engine))
             } else {
-                warn!("Failed to compile SASE+ pattern");
-                Ok(None)
+                // The `->` used to be dropped here, with a log line: the
+                // stream never fired.
+                Err(super::error::EngineError::Compilation(format!(
+                    "the sequence after `{}` cannot be compiled: a sequence starts with an event \
+                     type or a stream",
+                    varpulis_core::validate::args::source_text(source)
+                )))
             }
         } else if is_pattern_ref {
             // Named pattern reference: compile the pattern's SasePatternExpr directly

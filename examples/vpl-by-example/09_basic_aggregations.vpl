@@ -4,6 +4,7 @@
 #
 # Built-in aggregation functions:
 #   count()         Number of events
+#   count(field)    Number of events in which field has a value
 #   sum(field)      Sum of numeric field
 #   avg(field)      Average (mean)
 #   min(field)      Minimum value
@@ -11,7 +12,7 @@
 #   stddev(field)   Standard deviation
 #   first(field)    First value in window
 #   last(field)     Last value in window
-#   ema(field)      Exponential moving average
+#   ema(field, n)   Exponential moving average over a period of n events
 #
 # Aggregations require a window (time or count based).
 #

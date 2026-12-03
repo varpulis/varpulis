@@ -191,6 +191,35 @@ impl AggregateFunc for Count {
     }
 }
 
+/// `count(x)`: the events in which `x` has a value, as SQL's `COUNT(x)`.
+///
+/// An event without the field, or with it null, is not counted; `count()`
+/// counts the events. `count(x)` used to count every event.
+#[derive(Debug)]
+pub struct CountValues;
+
+impl CountValues {
+    fn has_value(event: &Event, field: &str) -> bool {
+        event.get(field).is_some_and(|v| !matches!(v, Value::Null))
+    }
+}
+
+impl AggregateFunc for CountValues {
+    fn name(&self) -> &'static str {
+        "count_values"
+    }
+
+    fn apply(&self, events: &[Event], field: Option<&str>) -> Value {
+        let field = field.unwrap_or("value");
+        Value::Int(events.iter().filter(|e| Self::has_value(e, field)).count() as i64)
+    }
+
+    fn apply_refs(&self, events: &[&Event], field: Option<&str>) -> Value {
+        let field = field.unwrap_or("value");
+        Value::Int(events.iter().filter(|e| Self::has_value(e, field)).count() as i64)
+    }
+}
+
 /// Sum aggregation (SIMD-optimized)
 #[derive(Debug)]
 pub struct Sum;

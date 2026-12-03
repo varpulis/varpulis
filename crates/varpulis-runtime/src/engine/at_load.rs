@@ -8,7 +8,7 @@
 //! to a default, as five minutes, one minute or zero used to.
 
 use varpulis_core::ast::{BinOp, Expr, NamedArg, StreamOp, StreamSource, WindowArgs};
-use varpulis_core::validate::args::{duration_ns, render};
+use varpulis_core::validate::args::{duration_ns, literal, render, source_text};
 
 use super::error::EngineError;
 
@@ -62,6 +62,17 @@ pub(super) fn resolve(
         });
     }
     step_conditions(stream, &mut source, &mut out)?;
+    // A sequence starts with an event type or a stream: the sequence
+    // compiler takes no other first step, and dropped the `->`.
+    if varpulis_core::validate::names::takes_no_step(&source)
+        && out.iter().any(|op| matches!(op, StreamOp::FollowedBy(_)))
+    {
+        return Err(EngineError::Compilation(format!(
+            "stream '{stream}': `{}` is read as the first step of a sequence: a sequence starts \
+             with an event type or a stream",
+            source_text(&source)
+        )));
+    }
     Ok((source, out))
 }
 
@@ -95,17 +106,28 @@ fn window(
             session_gap: Some(gap),
         });
     }
-    if let Expr::Int(_) = w.duration {
-        // A count window, which slides by a count of events.
-        return match &w.sliding {
-            None => Ok(w.clone()),
-            Some(Expr::Int(n)) if *n > 0 => Ok(w.clone()),
-            Some(slide) => Err(refuse(format!(
-                ".window(N, sliding: {}): a count window slides by a whole number of events \
-                 above zero",
-                render(slide)
-            ))),
+    if let Some(size @ Expr::Int(_)) = literal(&w.duration) {
+        // A count window (`100`, `5 * 2`), which slides by a count of
+        // events.
+        let sliding = match &w.sliding {
+            None => None,
+            Some(slide) => match literal(slide) {
+                Some(n @ Expr::Int(1..)) => Some(n),
+                _ => {
+                    return Err(refuse(format!(
+                        ".window(N, sliding: {}): a count window slides by a whole number of \
+                         events above zero",
+                        render(slide)
+                    )))
+                }
+            },
         };
+        return Ok(WindowArgs {
+            duration: size,
+            sliding,
+            policy: None,
+            session_gap: None,
+        });
     }
     Ok(WindowArgs {
         duration: above_zero(".window({})", "a window", &w.duration)?,
@@ -257,6 +279,22 @@ mod tests {
         let (source, ops) = parse("stream S = A as a -> B as b\n    .within(5)\n    .emit(x: 1)\n");
         let err = resolve("S", &source, &ops).unwrap_err().to_string();
         assert!(err.contains("`.within(5)`"), "{err}");
+    }
+
+    /// A circle among the streams is refused by the engine itself, for a
+    /// host that loads an AST without validating it: with no depth cap, an
+    /// event would go round it for ever.
+    #[test]
+    fn a_circle_of_streams_is_refused_at_load() {
+        let program = varpulis_parser::parse(
+            "stream S1 = S2\n    .where(x > 0)\nstream S2 = S1\n    .where(x > 0)\n",
+        )
+        .unwrap();
+        let err = crate::engine::Engine::new_sync()
+            .load(&program)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("circle: S1 -> S2 -> S1"), "{err}");
     }
 
     #[test]

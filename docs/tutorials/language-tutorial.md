@@ -59,6 +59,7 @@ stream Temperatures = TemperatureReading
 
 # Stream with alias
 stream T = Temperatures
+    .emit(sensor_id: sensor_id, temperature: temperature)
 ```
 
 ### Filtering with `.where()`
@@ -69,18 +70,22 @@ Filter events based on conditions:
 # Single condition
 stream HighTemps = TemperatureReading
     .where(temperature > 100)
+    .emit(sensor_id: sensor_id, temperature: temperature)
 
 # Multiple conditions (AND)
 stream CriticalTemps = TemperatureReading
     .where(temperature > 100 and sensor_id == "critical-zone")
+    .emit(sensor_id: sensor_id, temperature: temperature)
 
 # OR conditions
 stream AlertZones = TemperatureReading
     .where(sensor_id == "zone-1" or sensor_id == "zone-2")
+    .emit(sensor_id: sensor_id, temperature: temperature)
 
 # Compound conditions
 stream Filtered = TemperatureReading
     .where((temperature > 90 and humidity > 80) or emergency == true)
+    .emit(sensor_id: sensor_id, temperature: temperature)
 ```
 
 **Comparison operators**: `==`, `!=`, `<`, `<=`, `>`, `>=`
@@ -98,6 +103,7 @@ stream SimplifiedTemps = TemperatureReading
         temp: temperature,
         is_high: temperature > 80
     )
+    .emit(sensor: sensor, temp: temp, is_high: is_high)
 
 # Computed fields
 stream EnhancedTemps = TemperatureReading
@@ -106,6 +112,7 @@ stream EnhancedTemps = TemperatureReading
         temp_celsius: (temperature - 32) * 5 / 9,
         reading_time: timestamp
     )
+    .emit(sensor_id: sensor_id, temp_celsius: temp_celsius, reading_time: reading_time)
 ```
 
 ### Emitting Alerts and Logs
@@ -586,6 +593,7 @@ stream EnrichedOrders = join(
     customer_name: Customers.name,
     order_total: Orders.total
 )
+.emit(order_id: order_id, customer_name: customer_name, order_total: order_total)
 ```
 
 ### Multi-Stream Join
@@ -604,6 +612,7 @@ stream FullOrderDetails = join(
     product: Products.name,
     in_stock: Inventory.quantity > 0
 )
+.emit(order_id: order_id, customer: customer, product: product, in_stock: in_stock)
 ```
 
 ### Join with Aggregation
@@ -736,6 +745,7 @@ Begin with basic filters before adding windows and patterns:
 # Step 1: Basic filter
 stream HighTemps = TemperatureReading
     .where(temperature > 100)
+    .emit(sensor_id: sensor_id, temperature: temperature)
 
 # Step 2: Add window
 stream HighTempMinutes = TemperatureReading

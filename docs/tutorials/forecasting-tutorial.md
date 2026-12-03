@@ -106,6 +106,7 @@ stream BearingFailurePattern = VibrationReading as vib
     -> TemperatureReading where machine_id == vib.machine_id and value_celsius > 75 as temp
     -> MachineFailure where machine_id == vib.machine_id as failure
     .within(4h)
+    .emit(machine_id: vib.machine_id)
 ```
 
 This matches the full three-step failure cascade within a 4-hour window. Without forecasting, alerts fire only *after* the failure has already occurred.
@@ -118,6 +119,7 @@ stream BearingFailureForecast = VibrationReading as vib
     -> MachineFailure where machine_id == vib.machine_id as failure
     .within(4h)
     .forecast(mode: "accurate")
+    .emit(machine_id: vib.machine_id, probability: forecast_probability)
 ```
 
 Now the engine will:

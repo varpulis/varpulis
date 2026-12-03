@@ -131,12 +131,11 @@ fn compile_agg_expr_ema_with_period() {
 }
 
 #[test]
-fn compile_agg_expr_ema_default_period() {
-    // ema(price) — default period (12)
+fn compile_agg_expr_ema_without_a_period_is_refused() {
+    // ema(price): no period, which was 12. builtins.md writes
+    // `ema(expr, period)`.
     let expr = call_expr("ema", vec![ident("price")]);
-    let (func, field) = compile_agg_expr(&expr).unwrap();
-    assert_eq!(func.name(), "ema");
-    assert_eq!(field.as_deref(), Some("price"));
+    assert!(compile_agg_expr(&expr).is_none());
 }
 
 #[test]

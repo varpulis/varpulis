@@ -1,0 +1,972 @@
+//! The names a program reads: the aliases in a step's `where`, the named
+//! patterns, and the streams that read each other.
+//!
+//! Each of these loaded and never fired, or stopped on its way:
+//! - a step's `where`, a `.not()` clause or an operator after the steps
+//!   that reads an alias it cannot have, which never passes (one that may
+//!   be a field the event carries is warned about);
+//! - a named pattern read as a step, with an alias or beside other
+//!   sources, which was taken as an event type that never comes, and a
+//!   sequence whose first step is a `merge()`, a `join()`, a timer or a
+//!   connector's stream, which the sequence compiler dropped;
+//! - streams that read each other in a circle, whose events went round
+//!   until a depth cap of ten dropped them, and dropped the events of any
+//!   chain longer than ten with them;
+//! - a name declared as a stream and as a pattern, which a reader took for
+//!   the one or the other.
+//!
+//! They are refused here; the load runs this validator first.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::{Diagnostic, RelatedSpan, Severity, Validator};
+use crate::ast::{
+    Arg, Expr, KleeneOp, Program, SasePatternExpr, SasePatternItem, SelectItem, Stmt, StreamOp,
+    StreamSource,
+};
+use crate::span::Span;
+
+/// A step's `where`, a `.not()` clause or an operator after the steps reads
+/// an alias it cannot have.
+const UNBOUND_ALIAS: &str = "E039";
+/// A name read as `z.k` that is neither an alias nor a field its declared
+/// event lists (as `check_expr_field_refs` warns for `alias.field`).
+const UNDECLARED_FIELD: &str = "W034";
+/// A source read as a step where it cannot be one: a named pattern other
+/// than as the whole source of a stream, or a `merge()`, a `join()`, a
+/// timer or a connector's stream before a `->`.
+const SOURCE_AS_STEP: &str = "E041";
+/// Streams that read each other in a circle.
+const STREAM_CIRCLE: &str = "E042";
+/// `.emit as T` where its events cannot be told apart, or read by the
+/// emitting stream's name.
+const TYPED_EMIT: &str = "E043";
+/// A name declared as a stream and as a pattern.
+const STREAM_AND_PATTERN: &str = "E044";
+
+/// One step of a sequence, or a `.not()` clause, in the order written.
+struct Step<'a> {
+    event_type: &'a str,
+    alias: Option<&'a str>,
+    /// A closure (`all B as b`) reads its own alias: the last event it took.
+    closure: bool,
+    /// A `.not()` clause, or a negated item of a pattern: it cancels runs,
+    /// and binds nothing.
+    negated: bool,
+    /// The step whose event ends the match: its alias is bound only as the
+    /// run ends, so a `.not()` clause, which cancels a run in flight, never
+    /// reads it. A closure keeps the run open after its first event, and so
+    /// does an absence after the last step; each branch of a final `or` ends
+    /// it. Set for the steps of a stream only.
+    ends_run: bool,
+    filter: Option<&'a Expr>,
+    /// Each `.where()` written after the step and before the next `->`,
+    /// with its span: the load makes it the step's condition.
+    moved: Vec<(&'a Expr, Span)>,
+    span: Span,
+}
+
+impl Step<'_> {
+    /// Whether the step binds `name` for what reads it.
+    fn binds(&self, name: &str) -> bool {
+        !self.negated && self.alias == Some(name)
+    }
+
+    /// The step as a message names it.
+    fn label(&self) -> String {
+        if self.negated {
+            format!("`.not({})`", self.event_type)
+        } else {
+            format!("step '{}'", self.event_type)
+        }
+    }
+}
+
+/// The steps of a stream, and what the operators after the last step read:
+/// (operator, expression, span).
+#[derive(Default)]
+struct Sequence<'a> {
+    steps: Vec<Step<'a>>,
+    after: Vec<(&'static str, &'a Expr, Span)>,
+}
+
+/// The steps of a stream with a sequence, its source first, or of the
+/// named pattern it reads, with its `.not()` clauses where they are
+/// written. Empty for a stream with neither.
+fn stream_steps<'a>(
+    program: &'a Program,
+    source: &'a StreamSource,
+    ops: &'a [StreamOp],
+    op_spans: &[Span],
+    span: Span,
+) -> Sequence<'a> {
+    let last_arrow = ops
+        .iter()
+        .rposition(|op| matches!(op, StreamOp::FollowedBy(_)));
+    let has_arrow = last_arrow.is_some();
+    let mut steps = Vec::new();
+    // Each step written inline may end the match, unless it is a closure;
+    // only the last one does, which the end of this function settles.
+    let step = |event_type, alias, closure, filter| Step {
+        event_type,
+        alias,
+        closure,
+        negated: false,
+        ends_run: !closure,
+        filter,
+        moved: Vec::new(),
+        span,
+    };
+    let mut reads_pattern = false;
+    match source {
+        StreamSource::Ident(name) if has_arrow => steps.push(step(name, None, false, None)),
+        StreamSource::Ident(name) => {
+            // A stream that reads a named pattern reads its aliases. The
+            // pattern's own conditions are checked with its declaration.
+            if let Some(expr) = pattern_expr(program, name) {
+                reads_pattern = true;
+                let ending = ending_items(expr);
+                for item in expr.items() {
+                    let closure = matches!(item.kleene, Some(KleeneOp::Plus | KleeneOp::Star));
+                    steps.push(Step {
+                        negated: item.event_type.starts_with('!'),
+                        ends_run: ending.iter().any(|e| std::ptr::eq(*e, item)),
+                        ..step(
+                            item.event_type.trim_start_matches('!'),
+                            item.alias.as_deref(),
+                            closure,
+                            None,
+                        )
+                    });
+                }
+            }
+        }
+        StreamSource::IdentWithAlias { name, alias } if has_arrow => {
+            steps.push(step(name, Some(alias), false, None));
+        }
+        StreamSource::IdentWithFilterAndAlias {
+            name,
+            filter,
+            alias,
+        } if has_arrow => steps.push(step(name, alias.as_deref(), false, Some(filter))),
+        StreamSource::AllWithAlias { name, alias } => {
+            steps.push(step(name, alias.as_deref(), true, None));
+        }
+        StreamSource::Sequence(decl) => {
+            for s in &decl.steps {
+                steps.push(step(
+                    &s.event_type,
+                    Some(&s.alias),
+                    false,
+                    s.filter.as_ref(),
+                ));
+            }
+        }
+        _ => {}
+    }
+    if steps.is_empty() && !has_arrow {
+        return Sequence::default();
+    }
+    let mut after = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        let at = op_spans.get(i).copied().unwrap_or(span);
+        match op {
+            StreamOp::FollowedBy(clause) => steps.push(Step {
+                span: at,
+                ends_run: !(clause.match_all || clause.monotonic.is_some()),
+                ..step(
+                    &clause.event_type,
+                    clause.alias.as_deref(),
+                    clause.match_all,
+                    clause.filter.as_ref(),
+                )
+            }),
+            StreamOp::Not(clause) => steps.push(Step {
+                negated: true,
+                ends_run: false,
+                span: at,
+                ..step(
+                    &clause.event_type,
+                    clause.alias.as_deref(),
+                    false,
+                    clause.filter.as_ref(),
+                )
+            }),
+            StreamOp::Where(condition) if last_arrow.is_some_and(|last| i < last) => {
+                if let Some(s) = steps.iter_mut().rev().find(|s| !s.negated) {
+                    s.moved.push((condition, at));
+                }
+            }
+            _ if last_arrow.is_none_or(|last| i > last) => {
+                if let Some((name, exprs)) = op_exprs(op) {
+                    after.extend(exprs.into_iter().map(|e| (name, e, at)));
+                }
+            }
+            _ => {}
+        }
+    }
+    if !reads_pattern {
+        let last = steps.iter().rposition(|s| !s.negated);
+        for (j, s) in steps.iter_mut().enumerate() {
+            s.ends_run &= Some(j) == last;
+        }
+    }
+    Sequence { steps, after }
+}
+
+/// The items of a pattern whose event ends a run: the last step of a
+/// sequence, unless it is a closure or an absence follows it, and each
+/// branch of an `or` that ends the pattern. An `and` ends with whichever
+/// operand comes last, so a run may be in flight after each of them.
+fn ending_items(expr: &SasePatternExpr) -> Vec<&SasePatternItem> {
+    match expr {
+        SasePatternExpr::Seq(items) => items
+            .last()
+            .filter(|i| !i.event_type.starts_with('!') && i.kleene.is_none())
+            .into_iter()
+            .collect(),
+        SasePatternExpr::FollowedBy(parts) => parts.last().map(ending_items).unwrap_or_default(),
+        SasePatternExpr::Or(parts) => parts.iter().flat_map(ending_items).collect(),
+        SasePatternExpr::And(_) => Vec::new(),
+    }
+}
+
+/// The declaration of pattern `name`.
+fn pattern_expr<'a>(program: &'a Program, name: &str) -> Option<&'a SasePatternExpr> {
+    program.statements.iter().find_map(|s| match &s.node {
+        Stmt::PatternDecl { name: n, expr, .. } if n == name => Some(expr),
+        _ => None,
+    })
+}
+
+/// The expressions an operator after the steps reads, with its name for a
+/// message.
+fn op_exprs(op: &StreamOp) -> Option<(&'static str, Vec<&Expr>)> {
+    Some(match op {
+        StreamOp::Where(e) => (".where()", vec![e]),
+        StreamOp::Having(e) => (".having()", vec![e]),
+        StreamOp::PartitionBy(e) => (".partition_by()", vec![e]),
+        StreamOp::Distinct(Some(e)) => (".distinct()", vec![e]),
+        StreamOp::Select(items) => (
+            ".select()",
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    SelectItem::Alias(_, e) => Some(e),
+                    SelectItem::Field(_) => None,
+                })
+                .collect(),
+        ),
+        StreamOp::Emit { fields, .. } => (".emit()", fields.iter().map(|f| &f.value).collect()),
+        StreamOp::Aggregate(items) => (".aggregate()", items.iter().map(|i| &i.expr).collect()),
+        StreamOp::OrderBy(items) => (".order_by()", items.iter().map(|i| &i.expr).collect()),
+        StreamOp::Print(exprs) => (".print()", exprs.iter().collect()),
+        StreamOp::Log(args) => (".log()", args.iter().map(|a| &a.value).collect()),
+        StreamOp::TrendAggregate(items) => (
+            ".trend_aggregate()",
+            items.iter().filter_map(|i| i.arg.as_ref()).collect(),
+        ),
+        _ => return None,
+    })
+}
+
+/// The names whose member `expr` reads, `z` in `z.k`, outside lambdas,
+/// whose parameters are their own.
+fn member_roots<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+    match expr {
+        Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. } => match expr.as_ref() {
+            Expr::Ident(root) => out.push(root),
+            inner => member_roots(inner, out),
+        },
+        Expr::Binary { left, right, .. } => {
+            member_roots(left, out);
+            member_roots(right, out);
+        }
+        Expr::Unary { expr, .. } => member_roots(expr, out),
+        Expr::Index { expr, index } => {
+            member_roots(expr, out);
+            member_roots(index, out);
+        }
+        Expr::Call { func, args } => {
+            member_roots(func, out);
+            for arg in args {
+                let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
+                member_roots(e, out);
+            }
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            member_roots(cond, out);
+            member_roots(then_branch, out);
+            member_roots(else_branch, out);
+        }
+        Expr::Coalesce { expr, default } => {
+            member_roots(expr, out);
+            member_roots(default, out);
+        }
+        Expr::Array(items) => items.iter().for_each(|e| member_roots(e, out)),
+        Expr::Map(entries) => entries.iter().for_each(|(_, e)| member_roots(e, out)),
+        _ => {}
+    }
+}
+
+/// The names `expr` reads a member of, each once, in order.
+fn sorted_roots(expr: &Expr) -> Vec<&str> {
+    let mut roots = Vec::new();
+    member_roots(expr, &mut roots);
+    roots.sort_unstable();
+    roots.dedup();
+    roots
+}
+
+/// The conditions of each step: its `where`, and each `.where()` written
+/// after it and before the next `->`.
+fn check_steps(v: &mut Validator, steps: &[Step<'_>]) {
+    for (i, step) in steps.iter().enumerate() {
+        if let Some(filter) = step.filter {
+            check_condition(v, steps, i, filter, step.span, false);
+        }
+        for &(condition, at) in &step.moved {
+            check_condition(v, steps, i, condition, at, true);
+        }
+    }
+}
+
+/// What a condition of step `i` may read as `z.k`: an alias an earlier step
+/// binds, its own alias in a closure, or a field `z` of its own event.
+/// Refused: the step's own alias elsewhere (never bound while the step is
+/// judged), an alias a later step binds, and an event type of the stream.
+/// A `.not()` clause is judged against the aliases of the steps written
+/// before it, the step that ends the match excepted: it cancels a run in
+/// flight, and that step's alias is bound only as the run ends. Any other
+/// name reads the field `k` of a map field `z` (types.md, "Nested Field
+/// Access"): an event carries fields its declaration does not list, so it
+/// loads as written, with a warning where the event is declared without
+/// `z`.
+///
+/// `moved` is a `.where()` after the step: one that reads an alias is
+/// refused before this (E022).
+fn check_condition(
+    v: &mut Validator,
+    steps: &[Step<'_>],
+    i: usize,
+    condition: &Expr,
+    span: Span,
+    moved: bool,
+) {
+    let step = &steps[i];
+    let fields: Option<Vec<String>> = v
+        .symbols
+        .event_field_names(step.event_type)
+        .map(<[String]>::to_vec);
+    for root in sorted_roots(condition) {
+        let is_field = fields.as_ref().is_some_and(|f| f.iter().any(|f| f == root));
+        let ends_run = |s: &Step<'_>| s.binds(root) && s.ends_run;
+        let bound = |s: &Step<'_>| s.binds(root) && !(step.negated && s.ends_run);
+        if is_field || steps[..i].iter().any(bound) {
+            continue;
+        }
+        if moved && steps.iter().any(|s| s.binds(root)) {
+            continue;
+        }
+        let own = step.alias == Some(root);
+        if own && step.closure {
+            continue;
+        }
+        let (severity, code, why, hint) = if own {
+            (
+                Severity::Error,
+                UNBOUND_ALIAS,
+                format!("`{root}` is its own alias, which is not bound while its event is judged"),
+                format!(
+                    "write the event's fields bare: `k == a.k`, not `{root}.k == a.k`. Only a \
+                     closure (`all B where x > {root}.x as {root}`) reads its own alias: the \
+                     last event it took"
+                ),
+            )
+        } else if step.negated && steps.iter().any(ends_run) {
+            (
+                Severity::Error,
+                UNBOUND_ALIAS,
+                format!(
+                    "`{root}` is bound by the last step, which ends the match: a `.not()` \
+                     cancels a run while it is in flight, before `{root}` is bound"
+                ),
+                last_step_hint(steps, root, step.event_type),
+            )
+        } else if steps[i + 1..].iter().any(|s| s.binds(root)) {
+            (
+                Severity::Error,
+                UNBOUND_ALIAS,
+                format!("`{root}` is bound by a later step"),
+                if step.negated {
+                    "a `.not()` clause reads the aliases of the steps written before it: write \
+                     it after the step that binds the alias"
+                        .to_string()
+                } else {
+                    "a step reads the aliases of the steps before it: compare in the later step"
+                        .to_string()
+                },
+            )
+        } else if steps.iter().any(|s| s.event_type == root) {
+            (
+                Severity::Error,
+                UNBOUND_ALIAS,
+                format!("`{root}` is an event type, and a step is read through its alias"),
+                format!("end that step with `as x` and read `x.field`: `{root} as x`"),
+            )
+        } else if v.symbols.variables.contains_key(root) {
+            continue;
+        } else if fields.is_some() {
+            (
+                Severity::Warning,
+                UNDECLARED_FIELD,
+                format!(
+                    "no step before it is named `{root}`, and '{}' declares no field `{root}`",
+                    step.event_type
+                ),
+                format!(
+                    "if `{root}` is a step, end it with `as {root}`; if it is a field of '{}', \
+                     declare it",
+                    step.event_type
+                ),
+            )
+        } else {
+            continue;
+        };
+        let what = if moved {
+            format!("the `.where()` after {}", step.label())
+        } else {
+            format!("the `where` of {}", step.label())
+        };
+        v.emit_with_hint(
+            severity,
+            span,
+            code,
+            format!("{what} reads `{root}.`: {why}"),
+            hint,
+        );
+    }
+}
+
+/// What a `.not()` that reads the alias of the step that ends the match can
+/// be written as: a comparison with an earlier step's alias, or an absence
+/// at the end of a pattern, which waits after that step.
+fn last_step_hint(steps: &[Step<'_>], root: &str, ty: &str) -> String {
+    let absence = format!(
+        "to forbid a {ty} after that step, end a pattern with an absence, which waits out its \
+         `within`: `-> NOT {ty} where k == {root}.k within 10s`"
+    );
+    let earlier = steps
+        .iter()
+        .find_map(|s| s.alias.filter(|_| !s.negated && !s.ends_run));
+    match earlier {
+        Some(a) => format!(
+            "compare with the alias of an earlier step, as in `.not({ty} where k == {a}.k)`; \
+             {absence}"
+        ),
+        None => absence,
+    }
+}
+
+/// What the operators after the last step read as `z.k`: an alias of a
+/// step. The match carries no field of its own, so `z.k` reads nothing
+/// unless `z` is one. An event type of the stream is refused (`A.x` read
+/// nothing: a step is read through its alias), except in
+/// `.trend_aggregate()`, whose `sum_trends(Reading.value)` reads the
+/// `Reading` events; any other name is warned about.
+fn check_after(v: &mut Validator, sequence: &Sequence<'_>) {
+    let steps = &sequence.steps;
+    let aliases: Vec<String> = steps
+        .iter()
+        .filter(|s| !s.negated)
+        .filter_map(|s| s.alias.map(|a| format!("`{a}`")))
+        .collect();
+    for &(op, expr, span) in &sequence.after {
+        for root in sorted_roots(expr) {
+            let is_type = steps.iter().any(|s| !s.negated && s.event_type == root);
+            if steps.iter().any(|s| s.binds(root))
+                || v.symbols.variables.contains_key(root)
+                || (is_type && op == ".trend_aggregate()")
+            {
+                continue;
+            }
+            let (severity, code, why, hint) = if is_type {
+                (
+                    Severity::Error,
+                    UNBOUND_ALIAS,
+                    format!("`{root}` is an event type, and a step is read through its alias"),
+                    format!("end that step with `as x` and read `x.field`: `{root} as x`"),
+                )
+            } else {
+                (
+                    Severity::Warning,
+                    UNDECLARED_FIELD,
+                    format!("no step is named `{root}`, and the match has no field of its own"),
+                    if aliases.is_empty() {
+                        format!("end the step you mean with `as {root}`")
+                    } else {
+                        format!(
+                            "the steps are read through their aliases: {}",
+                            aliases.join(", ")
+                        )
+                    },
+                )
+            };
+            v.emit_with_hint(
+                severity,
+                span,
+                code,
+                format!("`{op}` after the last step reads `{root}.`: {why}"),
+                hint,
+            );
+        }
+    }
+}
+
+/// The checks of a stream declaration.
+pub(super) fn check_stream(
+    v: &mut Validator,
+    program: &Program,
+    source: &StreamSource,
+    ops: &[StreamOp],
+    op_spans: &[Span],
+    span: Span,
+) {
+    let sequence = stream_steps(program, source, ops, op_spans, span);
+    check_steps(v, &sequence.steps);
+    check_after(v, &sequence);
+    check_pattern_reads(v, source, ops, op_spans, span);
+    check_first_step(v, source, ops, span);
+}
+
+/// A sequence starts with an event type or a stream: the sequence compiler
+/// takes no other first step, and dropped the `->` of `merge(A, B) -> C`,
+/// which never fired.
+fn check_first_step(v: &mut Validator, source: &StreamSource, ops: &[StreamOp], span: Span) {
+    let starts_a_sequence = ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_)));
+    if !starts_a_sequence || !takes_no_step(source) {
+        return;
+    }
+    let written = super::args::source_text(source);
+    v.emit_with_hint(
+        Severity::Error,
+        span,
+        SOURCE_AS_STEP,
+        format!(
+            "`{written}` is read as the first step of a sequence here: a sequence starts with an \
+             event type or a stream"
+        ),
+        format!(
+            "give it a stream of its own and start the sequence with it: `stream In = \
+             {written}`, then `stream S = In as i -> ...`"
+        ),
+    );
+}
+
+/// A source that cannot be the first step of a sequence.
+pub fn takes_no_step(source: &StreamSource) -> bool {
+    matches!(
+        source,
+        StreamSource::Merge(_)
+            | StreamSource::Join(_)
+            | StreamSource::Timer(_)
+            | StreamSource::FromConnector { .. }
+    )
+}
+
+/// A named pattern is read as the whole source of a stream, `stream S = P`,
+/// with operators after it. Read as a step, with an alias or beside other
+/// sources, it was taken as an event type that never comes.
+fn check_pattern_reads(
+    v: &mut Validator,
+    source: &StreamSource,
+    ops: &[StreamOp],
+    op_spans: &[Span],
+    span: Span,
+) {
+    let mut misread: Vec<(&str, Span)> = Vec::new();
+    let is_pattern = |name: &str| v.symbols.patterns.contains_key(name);
+    match source {
+        StreamSource::Ident(name) => {
+            let arrow = ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_)));
+            if arrow && is_pattern(name) {
+                misread.push((name, span));
+            }
+        }
+        other => {
+            for name in super::at_load::source_names(other) {
+                if is_pattern(name) {
+                    misread.push((name, span));
+                }
+            }
+        }
+    }
+    for (i, op) in ops.iter().enumerate() {
+        if let StreamOp::FollowedBy(clause) | StreamOp::Not(clause) = op {
+            if is_pattern(&clause.event_type) {
+                misread.push((&clause.event_type, op_spans.get(i).copied().unwrap_or(span)));
+            }
+        }
+    }
+    for (name, at) in misread {
+        pattern_misread(v, name, at);
+    }
+}
+
+fn pattern_misread(v: &mut Validator, name: &str, span: Span) {
+    v.emit_with_hint(
+        Severity::Error,
+        span,
+        SOURCE_AS_STEP,
+        format!(
+            "pattern '{name}' is read as an event type here: a named pattern is read only as the \
+             whole source of a stream"
+        ),
+        format!(
+            "write `stream S = {name}` and the operators after it; to add a step, add it to \
+             `pattern {name} = ...`"
+        ),
+    );
+}
+
+/// The steps of a pattern declaration: what each `where` reads, and no
+/// step that names a pattern.
+pub(super) fn check_pattern_decl(v: &mut Validator, expr: &SasePatternExpr, span: Span) {
+    let items = expr.items();
+    for item in &items {
+        let name = item.event_type.trim_start_matches('!');
+        if v.symbols.patterns.contains_key(name) {
+            pattern_misread(v, name, span);
+        }
+    }
+    // In order for a sequence only: the branches of an `and` or an `or`
+    // bind no alias for each other.
+    if let SasePatternExpr::FollowedBy(_) | SasePatternExpr::Seq(_) = expr {
+        let steps: Vec<Step<'_>> = items
+            .iter()
+            .map(|i| Step {
+                event_type: i.event_type.trim_start_matches('!'),
+                alias: i.alias.as_deref(),
+                closure: matches!(i.kleene, Some(KleeneOp::Plus | KleeneOp::Star)),
+                negated: i.event_type.starts_with('!'),
+                ends_run: false,
+                filter: i.filter.as_ref(),
+                moved: Vec::new(),
+                span,
+            })
+            .collect();
+        check_steps(v, &steps);
+    }
+}
+
+/// Streams that read each other in a circle would pass an event round it
+/// for ever. Refused, naming the circle.
+pub(super) fn check_stream_circles(v: &mut Validator, program: &Program) {
+    let Some(circle) = stream_circle(program) else {
+        return;
+    };
+    let span = program
+        .statements
+        .iter()
+        .find(|s| matches!(&s.node, Stmt::StreamDecl { name, .. } if *name == circle[0]))
+        .map_or(Span::new(0, 0), |s| s.span);
+    let hint =
+        match circle.as_slice() {
+            [only, _] if emitted_type(program, only).is_none() => format!(
+                "a stream's events are read by its name: to read the `{only}` events, give the \
+             stream another name"
+            ),
+            [_, _] => "an event would go round it for ever: emit another type, or read another"
+                .to_string(),
+            _ => "an event would go round it for ever: one of them must read something else"
+                .to_string(),
+        };
+    v.emit_with_hint(
+        Severity::Error,
+        span,
+        STREAM_CIRCLE,
+        circle_message(program, &circle),
+        hint,
+    );
+}
+
+/// What the validator and the engine say of a circle [`stream_circle`]
+/// found.
+pub fn circle_message(program: &Program, circle: &[String]) -> String {
+    match circle {
+        [only, _] => match emitted_type(program, only) {
+            Some(ty) => format!("stream '{only}' reads `{ty}`, the type it emits: its own events"),
+            None => format!("stream '{only}' reads its own name: its own events"),
+        },
+        _ => format!(
+            "streams read each other in a circle: {}",
+            circle.join(" -> ")
+        ),
+    }
+}
+
+/// The type stream `name` emits with `.emit as T`.
+fn emitted_type<'a>(program: &'a Program, name: &str) -> Option<&'a str> {
+    typed_emits(program)
+        .into_iter()
+        .find_map(|(stream, ty, _)| (stream == name).then_some(ty))
+}
+
+/// A circle of streams, each reading what the one before it outputs, from
+/// a stream back to itself; `None` when there is none.
+///
+/// `[S, S]` is a stream that reads its own events. One depth-first search
+/// over the whole program, which explores each stream once: its time grows
+/// with the streams and what they read. A search from every stream along
+/// every path doubled at each diamond.
+pub fn stream_circle(program: &Program) -> Option<Vec<String>> {
+    let patterns: BTreeMap<&str, &SasePatternExpr> = program
+        .statements
+        .iter()
+        .filter_map(|s| match &s.node {
+            Stmt::PatternDecl { name, expr, .. } => Some((name.as_str(), expr)),
+            _ => None,
+        })
+        .collect();
+    // What each stream reads, and the types its events carry.
+    let mut reads: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut outputs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for stmt in &program.statements {
+        let Stmt::StreamDecl {
+            name, source, ops, ..
+        } = &stmt.node
+        else {
+            continue;
+        };
+        let mut names: Vec<&str> = Vec::new();
+        for read in super::at_load::source_names(source) {
+            match patterns.get(read) {
+                Some(expr) => names.extend(
+                    expr.items()
+                        .iter()
+                        .map(|i| i.event_type.trim_start_matches('!')),
+                ),
+                None => names.push(read),
+            }
+        }
+        let mut out = vec![name.as_str()];
+        for op in ops {
+            match op {
+                StreamOp::FollowedBy(clause) | StreamOp::Not(clause) => {
+                    names.push(&clause.event_type);
+                }
+                StreamOp::Emit {
+                    output_type: Some(t),
+                    ..
+                } => out = vec![t.as_str()],
+                _ => {}
+            }
+        }
+        reads.insert(name, names);
+        outputs.insert(name, out);
+    }
+    // The streams that read each name.
+    let mut readers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (&reader, names) in &reads {
+        for &name in names {
+            readers.entry(name).or_default().insert(reader);
+        }
+    }
+    // The streams that read what `stream` outputs, in name order.
+    let next = |stream: &str| -> std::vec::IntoIter<&str> {
+        let mut targets: BTreeSet<&str> = BTreeSet::new();
+        for out in &outputs[stream] {
+            if let Some(r) = readers.get(out) {
+                targets.extend(r.iter().copied());
+            }
+        }
+        targets.into_iter().collect::<Vec<_>>().into_iter()
+    };
+    // Three colours: a stream on `path` is being explored, one in `done`
+    // was, with no circle through it. An edge back to the path closes a
+    // circle.
+    let mut done: BTreeSet<&str> = BTreeSet::new();
+    for &start in reads.keys() {
+        if done.contains(start) {
+            continue;
+        }
+        let mut path = vec![start];
+        let mut on_path: BTreeSet<&str> = BTreeSet::from([start]);
+        let mut stack = vec![next(start)];
+        while let Some(targets) = stack.last_mut() {
+            match targets.next() {
+                Some(target) if on_path.contains(target) => {
+                    let from = path.iter().position(|s| *s == target).unwrap_or(0);
+                    let mut circle: Vec<String> =
+                        path[from..].iter().map(|s| s.to_string()).collect();
+                    circle.push(target.to_string());
+                    return Some(circle);
+                }
+                Some(target) if !done.contains(target) => {
+                    path.push(target);
+                    on_path.insert(target);
+                    stack.push(next(target));
+                }
+                Some(_) => {}
+                None => {
+                    stack.pop();
+                    if let Some(explored) = path.pop() {
+                        on_path.remove(explored);
+                        done.insert(explored);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The `.emit as T` of each stream, in order: (stream, type, span).
+fn typed_emits(program: &Program) -> Vec<(&str, &str, Span)> {
+    program
+        .statements
+        .iter()
+        .filter_map(|s| match &s.node {
+            Stmt::StreamDecl { name, ops, .. } => ops.iter().find_map(|op| match op {
+                StreamOp::Emit {
+                    output_type: Some(t),
+                    ..
+                } => Some((name.as_str(), t.as_str(), s.span)),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The types `.emit as T` names, each with the stream that emits it.
+///
+/// An emitted event of type `T` came from that stream. The validator
+/// refuses a type two streams emit, and one that is also a stream's name,
+/// so each type has one stream.
+pub fn emitted_types(program: &Program) -> std::collections::BTreeMap<String, String> {
+    typed_emits(program)
+        .into_iter()
+        .map(|(stream, ty, _)| (ty.to_string(), stream.to_string()))
+        .collect()
+}
+
+/// `.emit as Alert(...)` emits `Alert` events: the streams that read
+/// `Alert` get them, and a host is told the stream it came from. Refused:
+/// a type two streams emit, or that is also a stream's name, whose events
+/// cannot be told apart, and a stream that reads the emitting stream by its
+/// name, which would get nothing.
+pub(super) fn check_typed_emits(v: &mut Validator, program: &Program) {
+    let typed = typed_emits(program);
+    if typed.is_empty() {
+        return;
+    }
+    let streams: Vec<&str> = program
+        .statements
+        .iter()
+        .filter_map(|s| match &s.node {
+            Stmt::StreamDecl { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    for (i, (stream, ty, span)) in typed.iter().enumerate() {
+        if let Some((first, _, _)) = typed[..i].iter().find(|(_, t, _)| t == ty) {
+            v.emit_with_hint(
+                Severity::Error,
+                *span,
+                TYPED_EMIT,
+                format!(
+                    "stream '{stream}' emits `as {ty}`, as '{first}' does: an emitted event is \
+                     told apart by its type, so one stream emits a type"
+                ),
+                format!(
+                    "emit `{first}` and `{stream}` with a plain `.emit(...)`, and `as {ty}` from \
+                     one stream that reads both: `merge({first}, {stream})`"
+                ),
+            );
+        }
+        if ty != stream && streams.contains(ty) {
+            v.emit_with_hint(
+                Severity::Error,
+                *span,
+                TYPED_EMIT,
+                format!(
+                    "stream '{stream}' emits `as {ty}`, and '{ty}' is a stream: their events \
+                     cannot be told apart"
+                ),
+                "give the type or the stream another name".to_string(),
+            );
+        }
+    }
+    for stmt in &program.statements {
+        let Stmt::StreamDecl {
+            name: reader,
+            source,
+            ops,
+            ..
+        } = &stmt.node
+        else {
+            continue;
+        };
+        let mut reads = super::at_load::source_names(source);
+        for op in ops {
+            if let StreamOp::FollowedBy(clause) | StreamOp::Not(clause) = op {
+                reads.push(&clause.event_type);
+            }
+        }
+        for (stream, ty, _) in &typed {
+            // `stream Alert = A .emit as Alert(...)`: reading `Alert` gets
+            // its events.
+            if reads.contains(stream) && stream != ty {
+                v.emit_with_hint(
+                    Severity::Error,
+                    stmt.span,
+                    TYPED_EMIT,
+                    format!(
+                        "stream '{reader}' reads '{stream}', whose events are `{ty}` events \
+                         (`.emit as {ty}`)"
+                    ),
+                    format!("read `{ty}`: `stream {reader} = {ty}`"),
+                );
+            }
+        }
+    }
+}
+
+/// A name declared as a stream and as a pattern: a stream that reads it
+/// read the stream on 0.11, and reads the pattern since a pattern declared
+/// below is read (2b). Refused, naming both.
+pub(super) fn check_stream_pattern_names(v: &mut Validator, program: &Program) {
+    let mut streams: BTreeMap<&str, Span> = BTreeMap::new();
+    for stmt in &program.statements {
+        if let Stmt::StreamDecl { name, .. } = &stmt.node {
+            streams.entry(name.as_str()).or_insert(stmt.span);
+        }
+    }
+    for stmt in &program.statements {
+        let Stmt::PatternDecl { name, .. } = &stmt.node else {
+            continue;
+        };
+        let Some(&stream_span) = streams.get(name.as_str()) else {
+            continue;
+        };
+        v.diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            span: stmt.span,
+            message: format!(
+                "'{name}' is declared as a stream and as a pattern: a stream that reads `{name}` \
+                 reads one of them"
+            ),
+            code: Some(STREAM_AND_PATTERN),
+            hint: Some("give the pattern or the stream another name".to_string()),
+            related: vec![RelatedSpan {
+                span: stream_span,
+                message: format!("stream '{name}' is declared here"),
+            }],
+        });
+    }
+}

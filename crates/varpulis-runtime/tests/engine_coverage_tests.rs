@@ -1217,19 +1217,101 @@ async fn aggregate_min_max_last() {
 // EMA aggregate
 // =============================================================================
 
-#[tokio::test]
-async fn aggregate_ema_with_alpha() {
+/// `ema(value, 0.3)`: the second argument is a period of events
+/// (builtins.md, `ema(expr, period)`). 0.3 is none, and was 12.
+#[test]
+fn aggregate_ema_with_a_period_that_is_not_whole_is_refused() {
     let code = r"
         stream S = Reading
             .window(5)
             .aggregate(e: ema(value, 0.3))
     ";
-    // Send 6 events to trigger window flush
-    let events: Vec<Event> = (1..=6)
-        .map(|i| Event::new("Reading").with_field("value", Value::Float(i as f64 * 10.0)))
-        .collect();
-    let out = run_program(code, events).await;
-    let _ = out;
+    let program = parse(code).expect("Failed to parse");
+    let err = Engine::new_sync().load(&program).unwrap_err().to_string();
+    assert!(err.contains("cannot compute `e`"), "{err}");
+}
+
+/// The engine's own guards, for a host that loads a program without the
+/// validator: each refuses what the validator refuses, with the construct.
+fn refused(code: &str) -> String {
+    let program = parse(code).expect("Failed to parse");
+    Engine::new_sync()
+        .load(&program)
+        .err()
+        .unwrap_or_else(|| panic!("loads:\n{code}"))
+        .to_string()
+}
+
+/// `.window(5m, policy: "watermark")`: the engine never read a policy.
+#[test]
+fn a_window_policy_is_refused_by_the_engine() {
+    let err = refused(
+        "stream S = Reading\n    .window(5s, policy: \"watermark\")\n    \
+         .aggregate(n: count())\n    .emit(n: n)\n",
+    );
+    assert!(
+        err.contains("does not read `policy: \"watermark\"`"),
+        "{err}"
+    );
+}
+
+/// A window, a slide or a gap of zero length.
+#[test]
+fn a_window_of_zero_length_is_refused_by_the_engine() {
+    for (window, what) in [
+        ("0s", "`.window(0s)`: a window of zero length"),
+        (
+            "5s, sliding: 0s",
+            "`.window(N, sliding: 0s)`: a slide of zero length",
+        ),
+        (
+            "session: 0s",
+            "`.window(session: 0s)`: a session gap of zero length",
+        ),
+    ] {
+        let err = refused(&format!(
+            "stream S = Reading\n    .window({window})\n    .aggregate(n: count())\n    \
+             .emit(n: n)\n"
+        ));
+        assert!(err.contains(what), "{err}");
+    }
+}
+
+/// `percentile(x)` was the median, and so was `percentile(x, 95)`.
+#[test]
+fn a_percentile_without_a_quantile_from_zero_to_one_is_refused_by_the_engine() {
+    for quantile in ["", ", 95", ", -0.5"] {
+        let err = refused(&format!(
+            "stream S = Reading\n    .window(5)\n    .aggregate(p: percentile(value{quantile}))\n    \
+             .emit(p: p)\n"
+        ));
+        assert!(err.contains("cannot compute `p`"), "{err}");
+    }
+}
+
+/// `merge(A, B) -> C`: the sequence compiler takes no merge as a first
+/// step, and dropped the `->`.
+#[test]
+fn a_sequence_after_a_merge_is_refused_by_the_engine() {
+    let err =
+        refused("stream S = merge(A, B)\n    -> C as c\n    .within(10s)\n    .emit(cx: c.x)\n");
+    assert!(
+        err.contains("`merge(...)` is read as the first step of a sequence"),
+        "{err}"
+    );
+}
+
+/// A stream and a pattern of one name.
+#[test]
+fn a_stream_and_a_pattern_of_one_name_are_refused_by_the_engine() {
+    let err = refused(
+        "stream S = P\n    .emit(x: x)\nstream P = C\n    .where(x > 0)\n\
+         pattern P = A as a -> B as b within 10s\n",
+    );
+    assert!(
+        err.contains("'P' is declared as a stream and as a pattern"),
+        "{err}"
+    );
 }
 
 // =============================================================================
