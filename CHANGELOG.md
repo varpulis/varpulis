@@ -58,7 +58,7 @@ at load, with the line, the construct as written and what is accepted.
   reads an alias is refused (E022), with where to write it, in a step's
   own `where` or in a `.where()` after the last step. Main applied
   `A as a .where(b.x > 5) -> B as b` to the match and it passed; it is
-  refused now, as `-> B where x > 5 as b` says the same.
+  refused now: write `-> B where x > 5 as b`, which says the same.
 - Everything `varpulis check` refused and the load ran: the load now runs
   the validator and refuses what it refuses, with the same message (an
   unknown function, `now()` included, had no value). Run `varpulis check`
@@ -71,7 +71,11 @@ at load, with the line, the construct as written and what is accepted.
   declared without `z`, it is warned about (W034). The same holds for a
   `.not()` clause, which reads the aliases of the steps written before it
   (`.not(C where k == A.k)` never cancelled a run), and for a `.where()`
-  written after a step and before the next `->`.
+  written after a step and before the next `->`. A `.not()` reads no
+  alias of the step that ends the match, which is bound only as the run
+  ends: `A as a -> B as b .not(C where k == b.k)` never cancelled a run
+  either. A closure as the last step, or an absence after it in a
+  pattern, keeps the run open, and a `.not()` reads its alias.
 - An event type read as `A.x` in an operator after the last step:
   `.where(A.x > 1)` never passed and `.emit(ax: A.x)` emitted no `ax`. The
   match carries no field of its own, so it reads a step through its

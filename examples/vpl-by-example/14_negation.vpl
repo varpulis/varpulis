@@ -9,6 +9,10 @@
 #     .within(<duration>)
 #     .not(C where <condition>)
 #
+# The condition of .not() reads the aliases a run has bound while it waits:
+# `a` above. `b` is bound as the match ends, too late for any .not(), and
+# `varpulis check` refuses a .not() that reads it.
+#
 # IMPORTANT — .not() is a CANCELLATION operator, not a timeout operator.
 # It cannot express "A happened and B never did": with no event to trigger it,
 # there is nothing for the engine to emit. In particular, naming the SAME event

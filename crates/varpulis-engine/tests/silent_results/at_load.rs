@@ -235,10 +235,44 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "the `where` of `.not(C)` reads `A.`: `A` is an event type",
     ),
     (
+        "stream S = A as a\n    .not(C where k == b.k)\n    -> B as b\n    -> D as d\n    \
+         .within(10s)\n    .emit(ak: a.k)\n",
+        "2:5:",
+        "the `where` of `.not(C)` reads `b.`: `b` is bound by a later step",
+    ),
+    // N1: a `.not()` cancels a run in flight, and the step that ends the
+    // match binds its alias only as the run ends. A `.not()` that read it
+    // never cancelled a run: inline, through `sequence(...)`, through a
+    // pattern, in a final `or`, and written before that step.
+    (
+        "stream S = A as a -> B where k == a.k as b\n    .not(C where k == b.k)\n    \
+         .within(10s)\n    .emit(ak: a.k)\n",
+        "2:5:",
+        "the `where` of `.not(C)` reads `b.`: `b` is bound by the last step, which ends the match",
+    ),
+    (
+        "stream S = sequence(a: A, b: B where k == a.k)\n    .not(C where k == b.k)\n    \
+         .within(10s)\n    .emit(ak: a.k)\n",
+        "2:5:",
+        "the `where` of `.not(C)` reads `b.`: `b` is bound by the last step, which ends the match",
+    ),
+    (
+        "pattern P = A as a -> B where k == a.k as b within 10s\nstream S = P\n    \
+         .not(C where k == b.k)\n    .emit(ak: a.k)\n",
+        "3:5:",
+        "the `where` of `.not(C)` reads `b.`: `b` is bound by the last step, which ends the match",
+    ),
+    (
+        "pattern P = A as a -> (B as b or E as e) within 10s\nstream S = P\n    \
+         .not(D where k == b.k)\n    .emit(ak: a.k)\n",
+        "3:5:",
+        "the `where` of `.not(D)` reads `b.`: `b` is bound by the last step, which ends the match",
+    ),
+    (
         "stream S = A as a\n    .not(C where k == b.k)\n    -> B as b\n    .within(10s)\n    \
          .emit(ak: a.k)\n",
         "2:5:",
-        "the `where` of `.not(C)` reads `b.`: `b` is bound by a later step",
+        "the `where` of `.not(C)` reads `b.`: `b` is bound by the last step, which ends the match",
     ),
     (
         "stream S = A as a\n    -> B as b\n    .within(10s)\n    .where(A.x > 1)\n    \
@@ -490,6 +524,21 @@ fn a_where_before_an_arrow_filters_the_step_it_follows() {
     let unfiltered = all.replace("    .where(x > 5)\n", "");
     assert_eq!(emits(&unfiltered, events).len(), 2);
     assert_eq!(emits(all, events), vec![serde_json::json!({"cx": 30})]);
+    // With two steps before it, it filters the latest, C: the run whose C
+    // passes emits, the one whose B passes does not.
+    let third = "stream S = A as a -> B as b -> C as c\n    .where(x > 5)\n    -> D as d\n    \
+                 .within(20s)\n    .emit(ak: a.k)\n";
+    let events: &[(&str, i64, &str)] = &[
+        ("A", 0, r#""k":"u","x":1"#),
+        ("B", 1, r#""k":"u","x":1"#),
+        ("C", 2, r#""k":"u","x":10"#),
+        ("D", 3, r#""k":"u","x":1"#),
+        ("A", 10, r#""k":"v","x":1"#),
+        ("B", 11, r#""k":"v","x":10"#),
+        ("C", 12, r#""k":"v","x":1"#),
+        ("D", 13, r#""k":"v","x":1"#),
+    ];
+    assert_eq!(emits(third, events), vec![serde_json::json!({"ak": "u"})]);
 }
 
 /// M4: a stream that reads a partitioned pattern may name the pattern's
@@ -796,6 +845,96 @@ fn an_aggregate_argument_is_refused_once() {
         let refused = Program::check(&vpl).unwrap_err().to_string();
         assert_eq!(refused.matches("error[").count(), 1, "{refused}");
         assert!(refused.contains(&format!("error[{code}]")), "{refused}");
+    }
+}
+
+/// N1: a `.not()` reads an alias bound while the run is in flight. After a
+/// closure that ends the sequence (its run stays open), inline or in a
+/// pattern, after an absence that ends a pattern, between two steps, and
+/// in a final `and`, the alias of the step before it cancels the run as an
+/// earlier alias does.
+/// The refusal of the step that ends the match names the forms that work.
+#[test]
+fn a_not_reads_an_alias_bound_while_the_run_is_in_flight() {
+    let closure =
+        "stream S = A as a -> all B where k == a.k as bs\n    .not(C where k == bs.k)\n    \
+                   .within(10s)\n    .emit(ak: a.k, n: count(bs))\n";
+    let events: &[(&str, i64, &str)] = &[
+        ("A", 0, r#""k":"u""#),
+        ("B", 1, r#""k":"u""#),
+        ("C", 2, r#""k":"u""#),
+        ("B", 3, r#""k":"u""#),
+        ("A", 20, r#""k":"v""#),
+        ("B", 21, r#""k":"v""#),
+        ("B", 23, r#""k":"v""#),
+    ];
+    let cancelled = vec![
+        serde_json::json!({"ak": "u", "n": 1}),
+        serde_json::json!({"ak": "v", "n": 1}),
+        serde_json::json!({"ak": "v", "n": 2}),
+    ];
+    let in_pattern =
+        "pattern P = A as a -> all B where k == a.k as bs within 10s\nstream S = P\n    \
+                      .not(C where k == bs.k)\n    .emit(ak: a.k, n: count(bs))\n";
+    for vpl in [closure, in_pattern] {
+        assert_eq!(emits(vpl, events), cancelled, "{vpl}");
+        assert_eq!(
+            emits(&vpl.replace("bs.k)", "a.k)"), events),
+            cancelled,
+            "{vpl}"
+        );
+    }
+
+    // The absence keeps the run open after B: a D for `b` cancels it.
+    let absence =
+        "pattern P = A as a -> B where k == a.k as b -> NOT C where k == b.k within 10s\n\
+                   stream S = P\n    .not(D where k == b.k)\n    .emit(ak: a.k)\n";
+    let events: &[(&str, i64, &str)] = &[
+        ("A", 0, r#""k":"u""#),
+        ("B", 1, r#""k":"u""#),
+        ("D", 2, r#""k":"u""#),
+        ("A", 3, r#""k":"v""#),
+        ("B", 4, r#""k":"v""#),
+        ("A", 30, r#""k":"w""#),
+    ];
+    assert_eq!(emits(absence, events), vec![serde_json::json!({"ak": "v"})]);
+
+    // Between two steps, and in a final `and`, `b` is read from B on: a D
+    // before B cancels nothing.
+    let between = "stream S = A as a -> B where k == a.k as b\n    .not(D where k == b.k)\n    \
+                   -> C where k == a.k as c\n    .within(10s)\n    .emit(ak: a.k)\n";
+    let and =
+        "pattern P = A as a -> (B where k == a.k as b and C where k == a.k as c) within 10s\n\
+               stream S = P\n    .not(D where k == b.k)\n    .emit(ak: a.k)\n";
+    let events: &[(&str, i64, &str)] = &[
+        ("A", 0, r#""k":"u""#),
+        ("B", 1, r#""k":"u""#),
+        ("D", 2, r#""k":"u""#),
+        ("C", 3, r#""k":"u""#),
+        ("A", 4, r#""k":"v""#),
+        ("D", 5, r#""k":"v""#),
+        ("B", 6, r#""k":"v""#),
+        ("C", 7, r#""k":"v""#),
+    ];
+    for vpl in [between, and] {
+        assert_eq!(
+            emits(vpl, events),
+            vec![serde_json::json!({"ak": "v"})],
+            "{vpl}"
+        );
+    }
+
+    let refused = Program::check(
+        "stream S = A as a -> B where k == a.k as b\n    .not(C where k == b.k)\n    \
+         .within(10s)\n    .emit(ak: a.k)\n",
+    )
+    .unwrap_err()
+    .to_string();
+    for form in [
+        "`.not(C where k == a.k)`",
+        "`-> NOT C where k == b.k within 10s`",
+    ] {
+        assert!(refused.contains(form), "{refused}");
     }
 }
 

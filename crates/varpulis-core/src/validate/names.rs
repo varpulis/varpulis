@@ -21,7 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
-    Arg, Expr, KleeneOp, Program, SasePatternExpr, SelectItem, Stmt, StreamOp, StreamSource,
+    Arg, Expr, KleeneOp, Program, SasePatternExpr, SasePatternItem, SelectItem, Stmt, StreamOp,
+    StreamSource,
 };
 use crate::span::Span;
 
@@ -52,6 +53,12 @@ struct Step<'a> {
     /// A `.not()` clause, or a negated item of a pattern: it cancels runs,
     /// and binds nothing.
     negated: bool,
+    /// The step whose event ends the match: its alias is bound only as the
+    /// run ends, so a `.not()` clause, which cancels a run in flight, never
+    /// reads it. A closure keeps the run open after its first event, and so
+    /// does an absence after the last step; each branch of a final `or` ends
+    /// it. Set for the steps of a stream only.
+    ends_run: bool,
     filter: Option<&'a Expr>,
     /// Each `.where()` written after the step and before the next `->`,
     /// with its span: the load makes it the step's condition.
@@ -98,25 +105,32 @@ fn stream_steps<'a>(
         .rposition(|op| matches!(op, StreamOp::FollowedBy(_)));
     let has_arrow = last_arrow.is_some();
     let mut steps = Vec::new();
+    // Each step written inline may end the match, unless it is a closure;
+    // only the last one does, which the end of this function settles.
     let step = |event_type, alias, closure, filter| Step {
         event_type,
         alias,
         closure,
         negated: false,
+        ends_run: !closure,
         filter,
         moved: Vec::new(),
         span,
     };
+    let mut reads_pattern = false;
     match source {
         StreamSource::Ident(name) if has_arrow => steps.push(step(name, None, false, None)),
         StreamSource::Ident(name) => {
             // A stream that reads a named pattern reads its aliases. The
             // pattern's own conditions are checked with its declaration.
             if let Some(expr) = pattern_expr(program, name) {
+                reads_pattern = true;
+                let ending = ending_items(expr);
                 for item in expr.items() {
                     let closure = matches!(item.kleene, Some(KleeneOp::Plus | KleeneOp::Star));
                     steps.push(Step {
                         negated: item.event_type.starts_with('!'),
+                        ends_run: ending.iter().any(|e| std::ptr::eq(*e, item)),
                         ..step(
                             item.event_type.trim_start_matches('!'),
                             item.alias.as_deref(),
@@ -159,6 +173,7 @@ fn stream_steps<'a>(
         match op {
             StreamOp::FollowedBy(clause) => steps.push(Step {
                 span: at,
+                ends_run: !(clause.match_all || clause.monotonic.is_some()),
                 ..step(
                     &clause.event_type,
                     clause.alias.as_deref(),
@@ -168,6 +183,7 @@ fn stream_steps<'a>(
             }),
             StreamOp::Not(clause) => steps.push(Step {
                 negated: true,
+                ends_run: false,
                 span: at,
                 ..step(
                     &clause.event_type,
@@ -189,7 +205,30 @@ fn stream_steps<'a>(
             _ => {}
         }
     }
+    if !reads_pattern {
+        let last = steps.iter().rposition(|s| !s.negated);
+        for (j, s) in steps.iter_mut().enumerate() {
+            s.ends_run &= Some(j) == last;
+        }
+    }
     Sequence { steps, after }
+}
+
+/// The items of a pattern whose event ends a run: the last step of a
+/// sequence, unless it is a closure or an absence follows it, and each
+/// branch of an `or` that ends the pattern. An `and` ends with whichever
+/// operand comes last, so a run may be in flight after each of them.
+fn ending_items(expr: &SasePatternExpr) -> Vec<&SasePatternItem> {
+    match expr {
+        SasePatternExpr::Seq(items) => items
+            .last()
+            .filter(|i| !i.event_type.starts_with('!') && i.kleene.is_none())
+            .into_iter()
+            .collect(),
+        SasePatternExpr::FollowedBy(parts) => parts.last().map(ending_items).unwrap_or_default(),
+        SasePatternExpr::Or(parts) => parts.iter().flat_map(ending_items).collect(),
+        SasePatternExpr::And(_) => Vec::new(),
+    }
 }
 
 /// The declaration of pattern `name`.
@@ -301,10 +340,12 @@ fn check_steps(v: &mut Validator, steps: &[Step<'_>]) {
 /// Refused: the step's own alias elsewhere (never bound while the step is
 /// judged), an alias a later step binds, and an event type of the stream.
 /// A `.not()` clause is judged against the aliases of the steps written
-/// before it. Any other name reads the field `k` of a map field `z`
-/// (types.md, "Nested Field Access"): an event carries fields its
-/// declaration does not list, so it loads as written, with a warning where
-/// the event is declared without `z`.
+/// before it, the step that ends the match excepted: it cancels a run in
+/// flight, and that step's alias is bound only as the run ends. Any other
+/// name reads the field `k` of a map field `z` (types.md, "Nested Field
+/// Access"): an event carries fields its declaration does not list, so it
+/// loads as written, with a warning where the event is declared without
+/// `z`.
 ///
 /// `moved` is a `.where()` after the step: one that reads an alias is
 /// refused before this (E022).
@@ -323,7 +364,9 @@ fn check_condition(
         .map(<[String]>::to_vec);
     for root in sorted_roots(condition) {
         let is_field = fields.as_ref().is_some_and(|f| f.iter().any(|f| f == root));
-        if is_field || steps[..i].iter().any(|s| s.binds(root)) {
+        let ends_run = |s: &Step<'_>| s.binds(root) && s.ends_run;
+        let bound = |s: &Step<'_>| s.binds(root) && !(step.negated && s.ends_run);
+        if is_field || steps[..i].iter().any(bound) {
             continue;
         }
         if moved && steps.iter().any(|s| s.binds(root)) {
@@ -343,6 +386,16 @@ fn check_condition(
                      closure (`all B where x > {root}.x as {root}`) reads its own alias: the \
                      last event it took"
                 ),
+            )
+        } else if step.negated && steps.iter().any(ends_run) {
+            (
+                Severity::Error,
+                UNBOUND_ALIAS,
+                format!(
+                    "`{root}` is bound by the last step, which ends the match: a `.not()` \
+                     cancels a run while it is in flight, before `{root}` is bound"
+                ),
+                last_step_hint(steps, root, step.event_type),
             )
         } else if steps[i + 1..].iter().any(|s| s.binds(root)) {
             (
@@ -396,6 +449,26 @@ fn check_condition(
             format!("{what} reads `{root}.`: {why}"),
             hint,
         );
+    }
+}
+
+/// What a `.not()` that reads the alias of the step that ends the match can
+/// be written as: a comparison with an earlier step's alias, or an absence
+/// at the end of a pattern, which waits after that step.
+fn last_step_hint(steps: &[Step<'_>], root: &str, ty: &str) -> String {
+    let absence = format!(
+        "to forbid a {ty} after that step, end a pattern with an absence, which waits out its \
+         `within`: `-> NOT {ty} where k == {root}.k within 10s`"
+    );
+    let earlier = steps
+        .iter()
+        .find_map(|s| s.alias.filter(|_| !s.negated && !s.ends_run));
+    match earlier {
+        Some(a) => format!(
+            "compare with the alias of an earlier step, as in `.not({ty} where k == {a}.k)`; \
+             {absence}"
+        ),
+        None => absence,
     }
 }
 
@@ -580,6 +653,7 @@ pub(super) fn check_pattern_decl(v: &mut Validator, expr: &SasePatternExpr, span
                 alias: i.alias.as_deref(),
                 closure: matches!(i.kleene, Some(KleeneOp::Plus | KleeneOp::Star)),
                 negated: i.event_type.starts_with('!'),
+                ends_run: false,
                 filter: i.filter.as_ref(),
                 moved: Vec::new(),
                 span,
