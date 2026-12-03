@@ -235,9 +235,14 @@ What a program gave before, and what it gives now, as the docs say.
   the latest time read of the pattern's types, so an absence or a closure
   whose deadline that time has passed completes. The match is dated at its
   deadline, whichever event or tick passed it. A snapshot keeps the
-  clocks; one written before takes them from its source clocks. A `.not()`
-  event stamped past a run's deadline no longer cancels the run, as a step
-  does not take one: the run may be waiting for those clocks.
+  clocks; one written before takes them from its source clocks. A binary
+  snapshot this version writes cannot be read by an earlier build, so a
+  rollback does not restore it; JSON snapshots, which `varpulis-engine`
+  writes, restore either way. A `.not()` event stamped past a run's
+  deadline no longer cancels the run, as a step does not take one: the run
+  may be waiting for those clocks. So `A -> B .within(10s) .not(C)
+  .watermark(out_of_order: 30s)` over A at 0 s, C at 12 s, then B at 5 s
+  now matches: the C, past the ten seconds, cancels nothing.
 
 Results unchanged, now warned about: a bare name in an operator after the
 last step (`.where(x > 1)`), which reads the match and has no value
