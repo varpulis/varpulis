@@ -502,6 +502,24 @@ fn a_where_after_the_last_step_picks_the_event_that_completes_the_run() {
     assert_eq!(all(on_the_match, &events), Vec::<serde_json::Value>::new());
 }
 
+/// The completing condition moves to a single last step only. After a
+/// closure that ends the pattern, a `.where()` filters the match: the
+/// closure takes every B, and the condition reads the match.
+#[test]
+fn a_where_after_a_closure_that_ends_the_pattern_filters_the_match() {
+    let vpl = "stream S = A as a -> all B as b\n    .within(10s)\n    .longest()\n    \
+               .where(b.x > a.x)\n    .emit(n: count(b))\n";
+    let events = [
+        ("A", 0, r#""x":5"#),
+        ("B", 1, r#""x":9"#),
+        ("B", 2, r#""x":1"#),
+        ("B", 3, r#""x":8"#),
+        // Past the deadline: the closure ends with its three Bs.
+        ("B", 20, r#""x":0"#),
+    ];
+    assert_eq!(all(vpl, &events), vec![serde_json::json!({"n": 3})]);
+}
+
 /// Doc ambiguity 4, read as a reader of "within 5 minutes" reads it: an
 /// event stamped exactly at the bound is inside it.
 #[test]

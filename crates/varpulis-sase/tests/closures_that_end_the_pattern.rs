@@ -257,3 +257,31 @@ fn a_closure_without_an_alias_gives_one_match_per_event() {
     );
     assert_eq!(out[4].len(), 3, "{out:?}");
 }
+
+#[test]
+fn under_processing_time_a_partition_completes_its_closure_past_the_within() {
+    // Partitioned by `k`, in processing time: the next event of the
+    // partition past the run's `within` (1 s) brings the closure's match.
+    let start = time(0);
+    let at = |ms: i64| {
+        varpulis_sase::clock::set_now(Some(start + chrono::TimeDelta::milliseconds(ms)));
+    };
+    let keyed = |event_type: &str, x: i64| ev(event_type, x, 0).with_field("k", Value::Int(1));
+    let mut e = SaseEngine::new(a_then_all_b(None, Some(1)))
+        .with_processing_time()
+        .with_partition_by("k".into())
+        .with_emission_mode(EmissionMode::Longest);
+    let mut out = Vec::new();
+    for (ms, event) in [
+        (0, keyed("A", 1)),
+        (100, keyed("B", 11)),
+        (200, keyed("B", 12)),
+        (5_000, keyed("A", 2)),
+    ] {
+        at(ms);
+        out.push(e.process(&event).iter().map(describe).collect::<Vec<_>>());
+    }
+    varpulis_sase::clock::set_now(None);
+    assert!(out[..3].iter().all(Vec::is_empty), "{out:?}");
+    assert_eq!(out[3], [format!("a={} b=[Int(11),Int(12)]", x(1))]);
+}

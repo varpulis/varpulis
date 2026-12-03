@@ -51,6 +51,19 @@ fn a_number_and_the_string_of_its_digits_are_two_keys() {
 }
 
 #[test]
+fn a_boolean_and_a_number_are_two_keys() {
+    for (flag, number) in [(true, 1), (false, 0)] {
+        let mut e = a_then_b();
+        assert!(e.process(&keyed("A", Value::Bool(flag))).is_empty());
+        assert!(
+            e.process(&keyed("B", Value::Int(number))).is_empty(),
+            "{flag} and {number} are two keys"
+        );
+        assert_eq!(e.process(&keyed("B", Value::Bool(flag))).len(), 1, "{flag}");
+    }
+}
+
+#[test]
 fn an_integral_float_is_the_integer_it_equals() {
     let mut e = a_then_b();
     assert!(e.process(&keyed("A", Value::Int(7))).is_empty());
