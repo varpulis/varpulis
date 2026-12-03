@@ -65,7 +65,16 @@ impl Engine {
     ) -> Result<(), super::error::EngineError> {
         // Every argument read at load evaluated, or the load refused; a
         // `.where()` before the first `->` made the first step's condition.
-        let (source, ops) = super::at_load::resolve(name, source, ops)?;
+        let (source, mut ops) = super::at_load::resolve(name, source, ops)?;
+        // A `.where()` after a named pattern's last step, on that step: the
+        // pattern this stream runs.
+        let completed = match &source {
+            StreamSource::Ident(pattern) => self
+                .patterns
+                .get(pattern)
+                .and_then(|p| super::at_load::completing_pattern(&p.expr, &mut ops)),
+            _ => None,
+        };
         let (source, ops) = (&source, ops.as_slice());
         // Extract context assignments from stream ops
         #[allow(unused_variables)]
@@ -138,7 +147,7 @@ impl Engine {
 
         // Check if we have sequence operations and build SASE+ engine
         let (runtime_ops, sase_engine, sequence_event_types, hamlet_aggregator, pst_forecaster) =
-            self.compile_ops_with_sequences(source, ops)?;
+            self.compile_ops_with_sequences(source, completed.as_ref(), ops)?;
 
         // Mapping from event_type to source name (for join streams)
         let mut event_type_to_source: FxHashMap<String, String> = FxHashMap::default();
@@ -442,6 +451,7 @@ impl Engine {
     pub(super) fn compile_ops_with_sequences(
         &self,
         source: &StreamSource,
+        completed: Option<&varpulis_core::ast::SasePatternExpr>,
         ops: &[StreamOp],
     ) -> Result<
         (
@@ -1535,6 +1545,7 @@ impl Engine {
         // === Detection Mode (SASE) ===
         let sase_engine = self.compile_sase_detection(
             source,
+            completed,
             first_step_condition.as_ref(),
             &followed_by_clauses,
             &negation_clauses,
@@ -1839,6 +1850,7 @@ impl Engine {
     fn compile_sase_detection(
         &self,
         source: &StreamSource,
+        completed: Option<&varpulis_core::ast::SasePatternExpr>,
         first_step_condition: Option<&Expr>,
         followed_by_clauses: &[varpulis_core::ast::FollowedByClause],
         negation_clauses: &[varpulis_core::ast::FollowedByClause],
@@ -1979,10 +1991,11 @@ impl Engine {
             let seq_cfg = super::sequence_analysis::analyze_downstream_alias_needs(runtime_ops);
             runtime_ops.insert(0, RuntimeOp::Sequence(seq_cfg));
 
-            // Compile the named pattern expression to a SASE pattern
-            if let Some(pattern) =
-                compiler::compile_sase_pattern_expr(&named_pattern.expr, within_duration)
-            {
+            // Compile the named pattern expression to a SASE pattern: the
+            // stream's copy when a `.where()` after it completes its last
+            // step (`at_load::completing_pattern`).
+            let expr = completed.unwrap_or(&named_pattern.expr);
+            if let Some(pattern) = compiler::compile_sase_pattern_expr(expr, within_duration) {
                 let mut engine = time_semantics.apply(SaseEngine::new(pattern));
 
                 // Wire up expression evaluator for Predicate::Expr support

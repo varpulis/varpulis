@@ -7,7 +7,10 @@
 //! validator's rule ([`duration_ns`]) or the load is refused. None falls back
 //! to a default, as five minutes, one minute or zero used to.
 
-use varpulis_core::ast::{Arg, BinOp, Expr, NamedArg, StreamOp, StreamSource, WindowArgs};
+use varpulis_core::ast::{
+    Arg, BinOp, Expr, NamedArg, SasePatternExpr, SasePatternItem, StreamOp, StreamSource,
+    WindowArgs,
+};
 use varpulis_core::validate::args::{duration_ns, literal, render, source_text};
 
 use super::error::EngineError;
@@ -266,6 +269,9 @@ fn step_conditions(
 /// them, after a step that takes one event, with no operator that acts on
 /// the match before it. Any other (a bare name, `count(b)`, `match_count`,
 /// a condition after a closure) still filters the match.
+///
+/// A stream that reads a named pattern has its own rule,
+/// [`completing_pattern`].
 fn completing_conditions(source: &StreamSource, ops: &mut Vec<StreamOp>) {
     let Some(last_arrow) = ops
         .iter()
@@ -294,12 +300,70 @@ fn completing_conditions(source: &StreamSource, ops: &mut Vec<StreamOp>) {
             aliases.extend(clause.alias.iter().cloned());
         }
     }
+    let moved = take_completing(ops, last_arrow + 1, &own, &aliases);
+    if let (Some(condition), StreamOp::FollowedBy(last)) = (moved, &mut ops[last_arrow]) {
+        last.filter = Some(and(last.filter.take(), condition));
+    }
+}
+
+/// [`completing_conditions`] for a stream that reads a named pattern: a
+/// `.where()` after the pattern that compares its last step's event with
+/// the steps before it decides which event completes the run, for this
+/// stream. `pattern P = Login as l -> Transfer as t within 1m` read by
+/// `stream S = P .where(t.user == l.user)` lost the user's transfer after
+/// another user's, as an inline sequence did.
+///
+/// The pattern with the condition on its last step, which this stream
+/// compiles in place of the declaration; None when no condition moves. The
+/// last step is an item that takes one event, at the end of a sequence.
+pub(super) fn completing_pattern(
+    pattern: &SasePatternExpr,
+    ops: &mut Vec<StreamOp>,
+) -> Option<SasePatternExpr> {
+    if ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_))) {
+        return None;
+    }
+    let aliases: Vec<String> = pattern
+        .items()
+        .into_iter()
+        .filter_map(|item| item.alias.clone())
+        .collect();
+    let mut pattern = pattern.clone();
+    let last = last_step(&mut pattern)?;
+    let own = last.alias.clone()?;
+    if last.kleene.is_some() || last.monotonic.is_some() || last.event_type.starts_with('!') {
+        return None;
+    }
+    let condition = take_completing(ops, 0, &own, &aliases)?;
+    last.filter = Some(and(last.filter.take(), condition));
+    Some(pattern)
+}
+
+/// The item that ends `pattern`, when a sequence ends it: none after an
+/// `and` or an `or`.
+fn last_step(pattern: &mut SasePatternExpr) -> Option<&mut SasePatternItem> {
+    match pattern {
+        SasePatternExpr::Seq(items) => items.last_mut(),
+        SasePatternExpr::FollowedBy(parts) => last_step(parts.last_mut()?),
+        SasePatternExpr::And(_) | SasePatternExpr::Or(_) => None,
+    }
+}
+
+/// The conditions on `own`'s event that the `.where()`s from `ops[from]` on
+/// write, taken out of `ops`: up to the first operator that acts on the
+/// match, or a condition on `own` the step's event cannot answer.
+fn take_completing(
+    ops: &mut Vec<StreamOp>,
+    from: usize,
+    own: &str,
+    aliases: &[String],
+) -> Option<Expr> {
     let mut moved: Option<Expr> = None;
-    let mut i = last_arrow + 1;
+    let mut i = from;
     while i < ops.len() {
         match &ops[i] {
-            StreamOp::Where(condition) if condition.mentions_name(&own) => {
-                match on_the_step(condition, &own, &aliases) {
+            StreamOp::Where(condition) if condition.mentions_name(own) => {
+                match on_the_step(condition, own, aliases) {
                     Some(on_step) => {
                         moved = Some(and(moved, on_step));
                         ops.remove(i);
@@ -321,9 +385,7 @@ fn completing_conditions(source: &StreamSource, ops: &mut Vec<StreamOp>) {
         }
         i += 1;
     }
-    if let (Some(condition), StreamOp::FollowedBy(last)) = (moved, &mut ops[last_arrow]) {
-        last.filter = Some(and(last.filter.take(), condition));
-    }
+    moved
 }
 
 /// `condition`, read on the event of the step whose alias is `own`: its
@@ -333,9 +395,11 @@ fn on_the_step(condition: &Expr, own: &str, aliases: &[String]) -> Option<Expr> 
     // `alias.member`, which `condition` is.
     let field = |alias: &str, member: &str| -> Option<Expr> {
         if alias == own {
-            // What the match carries of its event and the event itself may
-            // not agree on: left on the match.
-            (!matches!(member, "timestamp" | "event_type")).then(|| Expr::Ident(member.into()))
+            // `timestamp` read bare on the event is the time the engine
+            // placed it at, what the match carries as `own.timestamp`.
+            // What the match carries as `own.event_type` and the event's
+            // field of that name may not agree: left on the match.
+            (member != "event_type").then(|| Expr::Ident(member.into()))
         } else {
             aliases
                 .iter()

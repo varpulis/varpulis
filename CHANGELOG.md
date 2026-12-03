@@ -178,6 +178,23 @@ What a program gave before, and what it gives now, as the docs say.
   run, and when the condition refused it the match was lost. Now the
   condition picks the `B` that completes the run, as a step's `where`
   does, and a later `B` that passes it gives the match.
+- The same `.where()` reading the step's time,
+  `.where(t.timestamp >= l.timestamp + 1500)`, still filtered the match,
+  and lost the later transfer when the first came too early. Now it picks
+  the transfer too, on the time the engine placed the transfer at, which
+  the match carries.
+- The same `.where()` after a named pattern, in the stream that reads it:
+  `pattern P = Login as l -> Transfer as t within 1m` read by
+  `stream S = P .where(t.user == l.user)` lost the user's transfer after
+  another user's. Now the condition picks the transfer, for `S` only. A
+  pattern that ends with an `and` or an `or` has no last step: a
+  `.where()` that reads an event of that group still filters the match,
+  and is warned about (W039).
+- A step's condition on the time, with eight runs or more waiting at the
+  step: the index that finds the runs an event can complete read
+  `timestamp` as a field of that name, where the condition reads the
+  event's time. Ten logins carrying a `timestamp` field gave no match
+  where three gave three. Now the number of runs changes nothing.
 - Under `.subsets()`, every match carried the whole closure: `count(b)`
   and `sum(b.x)` were those of all its events in each match. Now each
   match holds its own subset: `count(b)` is 1 in the match of `{B2}`.

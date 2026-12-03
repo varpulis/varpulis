@@ -43,6 +43,9 @@ const STREAM_CIRCLE: &str = "E042";
 const TYPED_EMIT: &str = "E043";
 /// A name declared as a stream and as a pattern.
 const STREAM_AND_PATTERN: &str = "E044";
+/// A `.where()` after a named pattern that reads an event of the `and` or
+/// `or` that ends it: it filters the match.
+const GROUP_WHERE: &str = "W039";
 
 /// One step of a sequence, or a `.not()` clause, in the order written.
 struct Step<'a> {
@@ -691,6 +694,114 @@ pub(super) fn check_stream(
     check_partition_key(v, program, source, &sequence.steps, ops, op_spans, span);
     check_pattern_reads(v, source, ops, op_spans, span);
     check_first_step(v, source, ops, span);
+    check_group_where(v, program, source, ops, op_spans, span);
+}
+
+/// A `.where()` after a named pattern that compares the last step's event
+/// with the steps before it decides which event completes the run, for
+/// the stream that reads the pattern, as after an inline sequence. A
+/// pattern that ends with an `and` or an `or` has no last step: there the
+/// `.where()` filters the match, and a run ends with the first events that
+/// complete the group, so `pattern P = X as x -> (A as a or B as b)` read
+/// by `stream S = P .where(a.k == x.k)` loses the `A` that passes after one
+/// that fails (W039). An event that starts its run loses nothing: `.where()`
+/// on `A as a or B as b` is not warned about.
+fn check_group_where(
+    v: &mut Validator,
+    program: &Program,
+    source: &StreamSource,
+    ops: &[StreamOp],
+    op_spans: &[Span],
+    span: Span,
+) {
+    let StreamSource::Ident(name) = source else {
+        return;
+    };
+    if ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_))) {
+        return;
+    }
+    let Some((group, preceded)) = pattern_expr(program, name).and_then(ending_group) else {
+        return;
+    };
+    let kind = if matches!(group, SasePatternExpr::And(_)) {
+        "and"
+    } else {
+        "or"
+    };
+    let mut in_flight = Vec::new();
+    items_in_flight(group, preceded, &mut in_flight);
+    for (i, op) in ops.iter().enumerate() {
+        match op {
+            StreamOp::Where(condition) => {
+                let Some(alias) = in_flight
+                    .iter()
+                    .filter_map(|item| item.alias.as_deref())
+                    .find(|alias| condition.mentions_name(alias))
+                else {
+                    continue;
+                };
+                v.emit_with_hint(
+                    Severity::Warning,
+                    op_spans.get(i).copied().unwrap_or(span),
+                    GROUP_WHERE,
+                    format!(
+                        "`.where()` reads `{alias}`, bound in the `{kind}` that ends pattern \
+                         '{name}': it filters the match, and a run ends with the first events \
+                         that complete the `{kind}`, so an event that passes the condition after \
+                         one that fails it gives no match"
+                    ),
+                    "write the condition in that step's `where`, in the pattern: a `.where()` \
+                     after a pattern is read on its last step only when a sequence ends it"
+                        .to_string(),
+                );
+            }
+            StreamOp::Within(_)
+            | StreamOp::PartitionBy(_)
+            | StreamOp::Not(_)
+            | StreamOp::Watermark(_)
+            | StreamOp::AllowedLateness(_)
+            | StreamOp::SelectionMode(_)
+            | StreamOp::EmissionMode(_)
+            | StreamOp::Context(_) => {}
+            _ => break,
+        }
+    }
+}
+
+/// The `and` or the `or` that ends `expr`, and whether a step comes before
+/// it.
+fn ending_group(expr: &SasePatternExpr) -> Option<(&SasePatternExpr, bool)> {
+    match expr {
+        SasePatternExpr::Seq(_) => None,
+        SasePatternExpr::And(_) | SasePatternExpr::Or(_) => Some((expr, false)),
+        SasePatternExpr::FollowedBy(parts) => {
+            let last = parts.last()?;
+            let preceded = parts.len() > 1;
+            ending_group(last).map(|(group, before)| (group, before || preceded))
+        }
+    }
+}
+
+/// The items of `expr` whose event can come while a run is in flight: all
+/// of them after a step, the operands of an `and`, and the steps of a
+/// sequence after its first.
+fn items_in_flight<'a>(
+    expr: &'a SasePatternExpr,
+    preceded: bool,
+    out: &mut Vec<&'a SasePatternItem>,
+) {
+    match expr {
+        SasePatternExpr::Seq(items) => out.extend(items.iter().skip(usize::from(!preceded))),
+        SasePatternExpr::And(_) => out.extend(expr.items()),
+        SasePatternExpr::Or(parts) => parts
+            .iter()
+            .for_each(|part| items_in_flight(part, preceded, out)),
+        SasePatternExpr::FollowedBy(parts) => {
+            for (i, part) in parts.iter().enumerate() {
+                items_in_flight(part, preceded || i > 0, out);
+            }
+        }
+    }
 }
 
 /// `.partition_by(k)`, `.partition_by(a.k)` and a pattern's `partition by k`

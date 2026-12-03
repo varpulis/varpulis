@@ -520,6 +520,65 @@ fn a_where_after_a_closure_that_ends_the_pattern_filters_the_match() {
     assert_eq!(all(vpl, &events), vec![serde_json::json!({"n": 3})]);
 }
 
+/// Doc ambiguity 1 on a stream that reads a named pattern: the `.where()`
+/// after the pattern is read on its last step, for that stream alone. It
+/// filtered the match, and lost the user's transfer after another user's.
+#[test]
+fn a_where_after_a_named_pattern_picks_the_event_that_completes_the_run() {
+    let vpl = "pattern P = Login as l -> Transfer as t within 1m\n\
+               stream S = P\n    .where(t.user == l.user)\n    .emit(s: t.amount)\n\
+               stream T = P\n    .emit(t: t.amount)\n";
+    let events = [
+        ("Login", 0, r#""user":"u""#),
+        ("Transfer", 1, r#""user":"v","amount":1"#),
+        ("Transfer", 2, r#""user":"u","amount":2"#),
+    ];
+    // T reads the pattern as declared: its run closes with the first
+    // transfer.
+    assert_eq!(
+        all(vpl, &events),
+        vec![serde_json::json!({"t": 1}), serde_json::json!({"s": 2})]
+    );
+}
+
+/// The last step's `timestamp` is the time the engine placed its event at,
+/// on the step as on the match: "at least 1.5 s after the login" picks the
+/// transfer that completes the run, where it filtered the match and lost
+/// the later transfer.
+#[test]
+fn a_where_on_the_last_steps_time_picks_the_event_that_completes_the_run() {
+    let vpl = "stream S = Login as l -> Transfer as t\n    .within(1m)\n    \
+               .where(t.timestamp >= l.timestamp + 1500)\n    .emit(n: t.n)\n";
+    let events = [
+        ("Login", 1, r#""n":1"#),
+        ("Transfer", 2, r#""n":2"#),
+        ("Transfer", 3, r#""n":3"#),
+    ];
+    assert_eq!(all(vpl, &events), vec![serde_json::json!({"n": 3})]);
+}
+
+/// With eight runs or more waiting at a step, an index finds the runs an
+/// event can complete. It read a condition on `timestamp` as a field of
+/// that name, where the condition reads the event's time: ten logins
+/// carrying a `timestamp` field gave no match, and three gave three.
+#[test]
+fn a_condition_on_the_time_reads_the_time_with_many_runs_waiting() {
+    let vpl = "stream S = Login as l -> Transfer as t\n    .within(1m)\n    \
+               .where(t.timestamp >= l.timestamp + 1500)\n    .emit(n: l.n)\n";
+    for logins in [3, 10] {
+        let fields: Vec<String> = (0..logins)
+            .map(|n| format!(r#""n":{n},"timestamp":100000"#))
+            .collect();
+        let mut events: Vec<(&str, i64, &str)> = fields
+            .iter()
+            .zip(0..)
+            .map(|(f, s)| ("Login", s, f.as_str()))
+            .collect();
+        events.push(("Transfer", 20, r#""n":99,"timestamp":0"#));
+        assert_eq!(all(vpl, &events).len(), logins as usize, "{logins} logins");
+    }
+}
+
 /// Doc ambiguity 4, read as a reader of "within 5 minutes" reads it: an
 /// event stamped exactly at the bound is inside it.
 #[test]

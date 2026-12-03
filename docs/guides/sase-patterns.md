@@ -62,9 +62,19 @@ that step's event with the steps before it, as `FraudAlert` above does,
 decides which event completes the run, as the step's own `where` would. A
 run closes with the event that completes it, so a filter on the match would
 lose the user's transfer that follows another user's; the condition is
-judged on each transfer instead. A `.where()` that reads anything else (a
-bare name, `count(b)`, `match_count`, or the step's `timestamp`), or that
+judged on each transfer instead. `t.timestamp` there is the time the engine
+placed the transfer at, which the match carries too. A `.where()` that
+reads anything else (a bare name, `count(b)` or `match_count`), or that
 follows a closure or an operator that acts on the match, filters the match.
+
+The same holds after a named pattern, in the stream that reads it:
+`pattern P = Login as l -> Transfer as t within 5m` read by
+`stream S = P .where(t.user_id == l.user_id)` judges the condition on each
+transfer, for `S` only; another stream that reads `P` is not affected. A
+pattern that ends with an `and` or an `or` has no last step. There the
+`.where()` filters the match, and a run ends with the first events that
+complete the group, so `check` warns about one that reads an event of the
+group (W039): write the condition in that step's `where`, in the pattern.
 
 A `.where()`
 written after a step and before the next `->` reads that step's events, and
