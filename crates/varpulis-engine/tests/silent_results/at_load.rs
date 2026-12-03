@@ -406,6 +406,32 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "3:5:",
         "`.window()` after `.emit()`",
     ),
+    // `first(b.x)` on a closure had no value: the field was dropped from
+    // the emit. `first(b).x` reads the field of the closure's first event.
+    (
+        "stream S = A as a -> all B as b\n    .within(10s)\n    .longest()\n    \
+         .emit(n: count(b), f: first(b.x))\n",
+        "4:5:",
+        "reads `first(b.x)`, which has no value",
+    ),
+    (
+        "stream S = A as a -> all B as b\n    .within(10s)\n    .longest()\n    \
+         .where(last(b.x) > 3)\n    .emit(n: count(b))\n",
+        "4:5:",
+        "reads `last(b.x)`, which has no value",
+    ),
+    (
+        "pattern P = A as a -> all B as b within 10s\nstream S = P\n    .longest()\n    \
+         .emit(l: last(b.x) + 1)\n",
+        "4:5:",
+        "hint: read the field of that event: `last(b).x`",
+    ),
+    // The same on a step that takes one event.
+    (
+        "stream S = A as a -> B as b\n    .within(10s)\n    .emit(f: first(b.x))\n",
+        "3:5:",
+        "reads `first(b.x)`, which has no value",
+    ),
     // What `check` refused and the load ran: a function the engine does not
     // know has no value.
     (
@@ -507,6 +533,37 @@ fn what_acts_on_the_emitted_events_may_follow_emit() {
         if let Err(e) = Program::compile(vpl) {
             panic!("the load refuses: {e}\n{vpl}");
         }
+    }
+}
+
+/// E046 refuses `first(b.x)` alone: `first(b).x` reads the field of the
+/// first event `b` took, and a window's `first(x)` over the matches is the
+/// window's own.
+#[test]
+fn first_of_a_step_then_its_field_loads() {
+    let vpl = "stream S = A as a -> all B as b\n    .within(10s)\n    .longest()\n    \
+               .emit(f: first(b).x, l: last(b).x, m: max(b.x))\n";
+    let mut program = Program::compile(vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+    let mut out = Vec::new();
+    for (ty, secs, x) in [("A", 0, 0), ("B", 1, 5), ("B", 2, 7), ("A", 20, 1)] {
+        let json = format!(
+            "{{\"ts\":{},\"x\":{x}}}",
+            1_700_000_000_000_i64 + secs * 1000
+        );
+        out.extend(program.feed_json(ty, json.as_bytes()).unwrap());
+    }
+    out.extend(program.end_of_input().unwrap());
+    let out: Vec<serde_json::Value> = out.iter().map(|e| e.to_json()).collect();
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(
+        (&out[0]["f"], &out[0]["l"]),
+        (&serde_json::json!(5), &serde_json::json!(7)),
+        "{out:?}"
+    );
+    let windowed = "stream M = A as a -> B as b\n    .within(10s)\n    .emit(bx: b.x)\n\
+                    stream S = M\n    .window(1m)\n    .aggregate(f: first(bx))\n    .emit(f: f)\n";
+    if let Err(e) = Program::compile(windowed) {
+        panic!("the load refuses: {e}\n{windowed}");
     }
 }
 

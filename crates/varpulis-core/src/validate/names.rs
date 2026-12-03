@@ -46,6 +46,9 @@ const STREAM_AND_PATTERN: &str = "E044";
 /// A `.where()` after a named pattern that reads an event of the `and` or
 /// `or` that ends it: it filters the match.
 const GROUP_WHERE: &str = "W039";
+/// `first(b.x)` or `last(b.x)` on a step's alias `b`: it has no value,
+/// where `first(b).x` reads the field of the first event `b` took.
+const FIELD_OF_FIRST: &str = "E046";
 
 /// One step of a sequence, or a `.not()` clause, in the order written.
 struct Step<'a> {
@@ -349,6 +352,99 @@ fn member_roots<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
         Expr::Array(items) => items.iter().for_each(|e| member_roots(e, out)),
         Expr::Map(entries) => entries.iter().for_each(|(_, e)| member_roots(e, out)),
         _ => {}
+    }
+}
+
+/// The calls `first(z.k)` and `last(z.k)` in `expr`, as (function, `z`,
+/// `k`), outside lambdas.
+fn firsts_of_fields<'a>(expr: &'a Expr, out: &mut Vec<(&'a str, &'a str, &'a str)>) {
+    match expr {
+        Expr::Call { func, args } => {
+            if let (Expr::Ident(name), [Arg::Positional(Expr::Member { expr: of, member })]) =
+                (func.as_ref(), args.as_slice())
+            {
+                if let (true, Expr::Ident(alias)) =
+                    (matches!(name.as_str(), "first" | "last"), of.as_ref())
+                {
+                    out.push((name, alias, member));
+                }
+            }
+            firsts_of_fields(func, out);
+            for arg in args {
+                let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
+                firsts_of_fields(e, out);
+            }
+        }
+        Expr::Member { expr, .. }
+        | Expr::OptionalMember { expr, .. }
+        | Expr::Unary { expr, .. } => {
+            firsts_of_fields(expr, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            firsts_of_fields(left, out);
+            firsts_of_fields(right, out);
+        }
+        Expr::Index { expr, index } => {
+            firsts_of_fields(expr, out);
+            firsts_of_fields(index, out);
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            firsts_of_fields(cond, out);
+            firsts_of_fields(then_branch, out);
+            firsts_of_fields(else_branch, out);
+        }
+        Expr::Coalesce { expr, default } => {
+            firsts_of_fields(expr, out);
+            firsts_of_fields(default, out);
+        }
+        Expr::Array(items) => items.iter().for_each(|e| firsts_of_fields(e, out)),
+        Expr::Map(entries) => entries.iter().for_each(|(_, e)| firsts_of_fields(e, out)),
+        _ => {}
+    }
+}
+
+/// `first(b.x)` and `last(b.x)` on a step's alias `b`, a closure's
+/// included, have no value: they take an event of `b`, and `first(b).x`
+/// reads that event's field (E046). They are refused rather than read as
+/// `first(b).x`, since `first(x)` over a window skips the events whose `x`
+/// is null, and the two would not mean the same. Read where the operators
+/// after the last step read the match, outside `.aggregate()` and
+/// `.having()`, whose `first(x)` is the window's.
+fn check_first_of_field(v: &mut Validator, sequence: &Sequence<'_>) {
+    let aliases: Vec<&str> = sequence
+        .steps
+        .iter()
+        .filter(|s| !s.negated)
+        .filter_map(|s| s.alias)
+        .collect();
+    if aliases.is_empty() {
+        return;
+    }
+    for &(op, expr, span) in &sequence.reads_match {
+        if matches!(op, ".aggregate()" | ".having()") {
+            continue;
+        }
+        let mut calls = Vec::new();
+        firsts_of_fields(expr, &mut calls);
+        for (func, alias, field) in calls {
+            if !aliases.contains(&alias) {
+                continue;
+            }
+            v.emit_with_hint(
+                Severity::Error,
+                span,
+                FIELD_OF_FIRST,
+                format!(
+                    "`{op}` after the last step reads `{func}({alias}.{field})`, which has no \
+                     value: `{func}()` takes an event of `{alias}`, not one of its fields"
+                ),
+                format!("read the field of that event: `{func}({alias}).{field}`"),
+            );
+        }
     }
 }
 
@@ -691,6 +787,7 @@ pub(super) fn check_stream(
     let sequence = stream_steps(program, source, ops, op_spans, span);
     check_steps(v, &sequence.steps);
     check_after(v, &sequence);
+    check_first_of_field(v, &sequence);
     check_partition_key(v, program, source, &sequence.steps, ops, op_spans, span);
     check_pattern_reads(v, source, ops, op_spans, span);
     check_first_step(v, source, ops, span);

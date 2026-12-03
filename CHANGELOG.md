@@ -133,6 +133,10 @@ at load, with the line, the construct as written and what is accepted.
   .partition_by(k)` counted every key together. After `.emit()` come
   `.to()`, `.print()`, `.log()` and `.alert()`, which act on the emitted
   events.
+- `first(b.x)` and `last(b.x)` after the last step, where `b` is a step's
+  alias, a closure's included: they had no value, so
+  `.emit(f: first(b.x))` output no `f`. E046. Write `first(b).x`, which
+  reads the field of the first event `b` took.
 - `.trend_aggregate()`, until it is rewritten: what it computed was not
   what the trend aggregation tutorial describes. Its count ignored the
   closure's predicate, the stream's start condition and its
