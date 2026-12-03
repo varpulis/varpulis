@@ -206,9 +206,11 @@ stream Count = Log
 }
 
 #[test]
-fn a_sliding_window_fed_by_its_own_stream_emits_as_it_did() {
-    // Guard: for events of the window's own stream, emissions are unchanged —
-    // each includes the event that triggered it.
+fn a_sliding_window_closes_each_window_at_its_end() {
+    // The windows start at the first event, a slide apart, and each closes
+    // once the clock passes its end: none while the events come, all at the
+    // end of the input. They used to close at an event's arrival, with the
+    // events of the size before it.
     let mut program = Program::compile(
         r"
 stream Rate = Log
@@ -218,7 +220,7 @@ stream Rate = Log
 ",
     )
     .unwrap();
-    let counts: Vec<i64> = ["10:00:00", "10:00:30", "10:01:00", "10:01:10", "10:02:05"]
+    let live: Vec<serde_json::Value> = ["10:00:00", "10:00:30", "10:01:00", "10:01:10", "10:02:05"]
         .iter()
         .flat_map(|time| {
             feed(
@@ -227,9 +229,16 @@ stream Rate = Log
                 &format!(r#"{{"@timestamp": "2026-09-23T{time}Z"}}"#),
             )
         })
-        .map(|e| e["n"].as_i64().unwrap())
         .collect();
-    assert_eq!(counts, vec![1, 3, 5]);
+    assert!(live.is_empty(), "{live:?}");
+    // [10:00, 10:05), [10:01, 10:06) and [10:02, 10:07).
+    let counts: Vec<i64> = program
+        .end_of_input()
+        .unwrap()
+        .iter()
+        .map(|e| e.to_json()["n"].as_i64().unwrap())
+        .collect();
+    assert_eq!(counts, vec![5, 3, 1]);
 }
 
 const SESSIONS: &str = r#"

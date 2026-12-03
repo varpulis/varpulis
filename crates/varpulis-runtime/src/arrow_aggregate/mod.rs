@@ -31,9 +31,11 @@
 //! wrapper), resizes each [`accumulator::ColumnarAccumulator`] to the new
 //! group count, and updates them in tight loops over the Arrow arrays.
 //!
-//! Phase 2 will add a streaming driver that keeps accumulator state alive
-//! across arriving batches per `(bin, group_idx)` for the tumbling-window
-//! fused operator. See `docs/development/columnar-aggregation-plan.md`.
+//! The aggregators of the engine's `.aggregate()` hand it a window's events
+//! when there are enough of them to pay for the conversion
+//! (`arrow_bridge::ARROW_BATCH_THRESHOLD`). The window itself is the same
+//! in every build: a fused window-and-aggregate operator that binned
+//! events on the epoch, and whose state no snapshot held, was removed.
 
 #![cfg(feature = "arrow")]
 
@@ -44,7 +46,6 @@ pub(crate) mod group_keys;
 pub(crate) mod grouped;
 pub(crate) mod min_max;
 pub(crate) mod non_partitioned;
-pub(crate) mod streaming;
 pub(crate) mod sum;
 
 pub(crate) use accumulator::make_accumulator_for;

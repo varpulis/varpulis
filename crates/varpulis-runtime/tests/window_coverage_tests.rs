@@ -1,19 +1,22 @@
 //! Additional coverage tests for window.rs
 //!
 //! Targets uncovered paths in:
-//! - PartitionedTumblingWindow: partition key extraction, multiple partitions, watermark
-//! - PartitionedSlidingWindow: overlapping windows, watermark, checkpoint/restore
+//! - PartitionedTumblingWindow: partition key extraction, multiple partitions, the clock
+//! - PartitionedSlidingWindow: overlapping windows, the clock, checkpoint/restore
 //! - PartitionedSessionWindow: session timeout per partition, cleanup, checkpoint/restore
 //! - IncrementalSlidingWindow: incremental aggregation, add/remove, boundary conditions
-//! - DelayBuffer: delay and release events, watermark advance, flush
+//! - DelayBuffer: delay and release events, flush
 //! - PartitionedDelayBuffer: per-partition delay buffers
 //! - PreviousValueTracker: partitioned variant
 //! - SlidingCountWindow: count-based sliding windows
-//! - Edge cases: zero-size windows, single-event, empty partitions, watermark at exact boundary
+//! - Edge cases: single-event windows, empty partitions, the clock at the exact boundary
+//!
+//! Time windows hold their events by event time and close only when told
+//! the clock has passed their end (`close_through`); adding never closes.
 
 use std::sync::Arc;
 
-use chrono::Duration;
+use chrono::{DateTime, Duration, Utc};
 use varpulis_core::Value;
 use varpulis_runtime::event::Event;
 use varpulis_runtime::window::*;
@@ -22,9 +25,16 @@ use varpulis_runtime::window::*;
 // HELPERS
 // ============================================================================
 
+fn base_time() -> DateTime<Utc> {
+    DateTime::from_timestamp(1_700_000_000, 0).unwrap()
+}
+
+fn at(secs: i64) -> DateTime<Utc> {
+    base_time() + Duration::seconds(secs)
+}
+
 fn make_event(event_type: &str, ts_offset_sec: i64, fields: Vec<(&str, Value)>) -> Event {
-    let base_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-    let mut e = Event::new(event_type).with_timestamp(base_time + Duration::seconds(ts_offset_sec));
+    let mut e = Event::new(event_type).with_timestamp(at(ts_offset_sec));
     for (k, v) in fields {
         e = e.with_field(k, v);
     }
@@ -35,95 +45,73 @@ fn shared(event: Event) -> Arc<Event> {
     Arc::new(event)
 }
 
+fn keyed(field: &str, key: &str, ts_offset_sec: i64) -> Arc<Event> {
+    shared(make_event(
+        "T",
+        ts_offset_sec,
+        vec![(field, Value::Str(key.into()))],
+    ))
+}
+
+/// What a close gave, as (key, number of events), sorted by key.
+fn sizes(closed: Vec<(String, Vec<Arc<Event>>)>) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = closed.into_iter().map(|(k, e)| (k, e.len())).collect();
+    out.sort();
+    out
+}
+
+fn end_of_input() -> DateTime<Utc> {
+    DateTime::<Utc>::MAX_UTC
+}
+
 // ============================================================================
 // 1. PartitionedTumblingWindow Tests
 // ============================================================================
 
 #[test]
 fn partitioned_tumbling_multiple_partitions_independent_windows() {
-    // Each partition should maintain its own window start and trigger independently
+    // Each partition opens its window with its own first event.
     let mut w = PartitionedTumblingWindow::new("symbol".to_string(), Duration::seconds(5));
 
-    // Partition "AAPL" at t=0
-    let r = w.add_shared(shared(make_event(
-        "T",
-        0,
-        vec![("symbol", Value::Str("AAPL".into()))],
-    )));
-    assert!(r.is_none());
+    assert!(w.add_shared(keyed("symbol", "AAPL", 0)));
+    assert!(w.add_shared(keyed("symbol", "GOOG", 1)));
+    assert!(w.add_shared(keyed("symbol", "AAPL", 2)));
+    // Adding past the end closes nothing: only the clock does.
+    assert!(w.add_shared(keyed("symbol", "AAPL", 6)));
+    assert!(w.close_through(at(4)).is_empty());
 
-    // Partition "GOOG" at t=1
-    let r = w.add_shared(shared(make_event(
-        "T",
-        1,
-        vec![("symbol", Value::Str("GOOG".into()))],
-    )));
-    assert!(r.is_none());
+    // AAPL's window [0, 5) closes at 5; GOOG's [1, 6) is still open.
+    assert_eq!(sizes(w.close_through(at(5))), vec![("AAPL".to_string(), 2)]);
 
-    // AAPL at t=2
-    let r = w.add_shared(shared(make_event(
-        "T",
-        2,
-        vec![("symbol", Value::Str("AAPL".into()))],
-    )));
-    assert!(r.is_none());
-
-    // AAPL at t=6 triggers AAPL window (5s from t=0)
-    let r = w.add_shared(shared(make_event(
-        "T",
-        6,
-        vec![("symbol", Value::Str("AAPL".into()))],
-    )));
-    assert!(r.is_some());
-    assert_eq!(r.unwrap().len(), 2, "AAPL window should have 2 events");
-
-    // GOOG at t=3 should still be within GOOG window (started at t=1, ends at t=6)
-    let r = w.add_shared(shared(make_event(
-        "T",
-        3,
-        vec![("symbol", Value::Str("GOOG".into()))],
-    )));
-    assert!(r.is_none());
+    // GOOG at t=3 is still within GOOG's window.
+    assert!(w.add_shared(keyed("symbol", "GOOG", 3)));
+    assert_eq!(sizes(w.close_through(at(6))), vec![("GOOG".to_string(), 2)]);
 }
 
 #[test]
 fn partitioned_tumbling_default_partition_key() {
-    // Events without the partition key field go into "default" partition
+    // Events without the partition key field go into the "default" partition.
     let mut w = PartitionedTumblingWindow::new("region".to_string(), Duration::seconds(5));
 
-    let r = w.add_shared(shared(make_event("T", 0, vec![("other", Value::Int(1))])));
-    assert!(r.is_none());
-
-    let r = w.add_shared(shared(make_event("T", 6, vec![("other", Value::Int(2))])));
-    assert!(r.is_some());
-    assert_eq!(r.unwrap().len(), 1);
+    w.add_shared(shared(make_event("T", 0, vec![("other", Value::Int(1))])));
+    w.add_shared(shared(make_event("T", 6, vec![("other", Value::Int(2))])));
+    assert_eq!(
+        sizes(w.close_through(at(6))),
+        vec![("default".to_string(), 1)]
+    );
 }
 
 #[test]
-fn partitioned_tumbling_flush_shared_all_partitions() {
+fn partitioned_tumbling_end_of_input_closes_every_partition() {
     let mut w = PartitionedTumblingWindow::new("region".to_string(), Duration::seconds(10));
 
-    w.add_shared(shared(make_event(
-        "T",
-        0,
-        vec![("region", Value::Str("east".into()))],
-    )));
-    w.add_shared(shared(make_event(
-        "T",
-        1,
-        vec![("region", Value::Str("west".into()))],
-    )));
-    w.add_shared(shared(make_event(
-        "T",
-        2,
-        vec![("region", Value::Str("east".into()))],
-    )));
+    w.add_shared(keyed("region", "east", 0));
+    w.add_shared(keyed("region", "west", 1));
+    w.add_shared(keyed("region", "east", 2));
 
-    let flushed = w.flush_shared();
     assert_eq!(
-        flushed.len(),
-        3,
-        "flush_shared should return all events from all partitions"
+        sizes(w.close_through(end_of_input())),
+        vec![("east".to_string(), 2), ("west".to_string(), 1)]
     );
 }
 
@@ -131,53 +119,33 @@ fn partitioned_tumbling_flush_shared_all_partitions() {
 fn partitioned_tumbling_checkpoint_restore() {
     let mut w = PartitionedTumblingWindow::new("region".to_string(), Duration::seconds(5));
 
-    w.add_shared(shared(make_event(
-        "T",
-        0,
-        vec![("region", Value::Str("east".into()))],
-    )));
-    w.add_shared(shared(make_event(
-        "T",
-        1,
-        vec![("region", Value::Str("west".into()))],
-    )));
+    w.add_shared(keyed("region", "east", 0));
+    w.add_shared(keyed("region", "west", 1));
 
     let cp = w.checkpoint();
 
     let mut restored = PartitionedTumblingWindow::new("region".to_string(), Duration::seconds(5));
     restored.restore(&cp);
 
-    // Trigger east window (t=0 + 5s)
-    let r = restored.add_shared(shared(make_event(
-        "T",
-        6,
-        vec![("region", Value::Str("east".into()))],
-    )));
-    assert!(r.is_some());
-    assert_eq!(r.unwrap().len(), 1);
+    // east's window [0, 5) closes on the clock as it would have.
+    restored.add_shared(keyed("region", "east", 6));
+    assert_eq!(
+        sizes(restored.close_through(at(5))),
+        vec![("east".to_string(), 1)]
+    );
 }
 
 #[test]
-fn partitioned_tumbling_advance_watermark() {
+fn partitioned_tumbling_closes_on_the_clock() {
     let mut w = PartitionedTumblingWindow::new("region".to_string(), Duration::seconds(5));
-    let base_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
 
-    w.add_shared(shared(make_event(
-        "T",
-        0,
-        vec![("region", Value::Str("east".into()))],
-    )));
-    w.add_shared(shared(make_event(
-        "T",
-        1,
-        vec![("region", Value::Str("west".into()))],
-    )));
+    w.add_shared(keyed("region", "east", 0));
+    w.add_shared(keyed("region", "west", 1));
 
-    // Watermark at t=6 should close both windows
-    let expired = w.advance_watermark(base_time + Duration::seconds(6));
-    assert!(
-        !expired.is_empty(),
-        "Watermark should close expired partitions"
+    // The clock at t=6 closes both windows.
+    assert_eq!(
+        sizes(w.close_through(at(6))),
+        vec![("east".to_string(), 1), ("west".to_string(), 1)]
     );
 }
 
@@ -193,60 +161,22 @@ fn partitioned_sliding_overlapping_windows_per_partition() {
         Duration::seconds(3),
     );
 
-    // Add east events
-    let r = w.add_shared(shared(make_event(
-        "T",
-        0,
-        vec![("region", Value::Str("east".into()))],
-    )));
-    assert!(r.is_some(), "First event in partition should emit");
+    w.add_shared(keyed("region", "east", 0));
+    w.add_shared(keyed("region", "east", 1));
+    w.add_shared(keyed("region", "east", 4));
+    // Nothing closes before the first window's end.
+    assert!(w.close_through(at(9)).is_empty());
 
-    let r = w.add_shared(shared(make_event(
-        "T",
-        1,
-        vec![("region", Value::Str("east".into()))],
-    )));
-    assert!(r.is_none(), "Within slide interval");
-
-    let r = w.add_shared(shared(make_event(
-        "T",
-        4,
-        vec![("region", Value::Str("east".into()))],
-    )));
-    assert!(r.is_some(), "After slide interval for east");
-    assert_eq!(r.unwrap().len(), 3, "All 3 east events in window");
-}
-
-#[test]
-fn partitioned_sliding_current_all_shared() {
-    let mut w = PartitionedSlidingWindow::new(
-        "region".to_string(),
-        Duration::seconds(10),
-        Duration::seconds(1),
-    );
-
-    w.add_shared(shared(make_event(
-        "T",
-        0,
-        vec![("region", Value::Str("east".into()))],
-    )));
-    w.add_shared(shared(make_event(
-        "T",
-        1,
-        vec![("region", Value::Str("west".into()))],
-    )));
-    w.add_shared(shared(make_event(
-        "T",
-        2,
-        vec![("region", Value::Str("east".into()))],
-    )));
-
-    let all = w.current_all_shared();
+    // [0, 10) holds all three; [3, 13) holds 4 only.
     assert_eq!(
-        all.len(),
-        3,
-        "current_all_shared should include all partitions"
+        sizes(w.close_through(at(10))),
+        vec![("east".to_string(), 3)]
     );
+    assert_eq!(
+        sizes(w.close_through(at(13))),
+        vec![("east".to_string(), 1)]
+    );
+    assert!(w.close_through(end_of_input()).is_empty());
 }
 
 #[test]
@@ -257,16 +187,8 @@ fn partitioned_sliding_checkpoint_restore() {
         Duration::seconds(2),
     );
 
-    w.add_shared(shared(make_event(
-        "T",
-        0,
-        vec![("region", Value::Str("east".into()))],
-    )));
-    w.add_shared(shared(make_event(
-        "T",
-        1,
-        vec![("region", Value::Str("west".into()))],
-    )));
+    w.add_shared(keyed("region", "east", 0));
+    w.add_shared(keyed("region", "west", 1));
 
     let cp = w.checkpoint();
 
@@ -277,35 +199,27 @@ fn partitioned_sliding_checkpoint_restore() {
     );
     restored.restore(&cp);
 
-    let all = restored.current_all_shared();
-    assert_eq!(all.len(), 2, "Restored should have 2 events");
+    assert_eq!(
+        sizes(restored.close_through(at(11))),
+        vec![("east".to_string(), 1), ("west".to_string(), 1)]
+    );
 }
 
 #[test]
-fn partitioned_sliding_advance_watermark() {
+fn partitioned_sliding_closes_on_the_clock() {
     let mut w = PartitionedSlidingWindow::new(
         "region".to_string(),
         Duration::seconds(5),
         Duration::seconds(2),
     );
-    let base_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
 
-    w.add_shared(shared(make_event(
-        "T",
-        0,
-        vec![("region", Value::Str("east".into()))],
-    )));
-    w.add_shared(shared(make_event(
-        "T",
-        1,
-        vec![("region", Value::Str("west".into()))],
-    )));
+    w.add_shared(keyed("region", "east", 0));
+    w.add_shared(keyed("region", "west", 1));
 
-    // Advance watermark past slide interval
-    let results = w.advance_watermark(base_time + Duration::seconds(3));
-    // Should emit for partitions where slide interval passed
-    // (east last_emit=t0, wm=t3 >= t0+2; west last_emit=t1, wm=t3 >= t1+2)
-    assert!(!results.is_empty());
+    // A window closes at its end, not after its slide.
+    assert!(w.close_through(at(3)).is_empty());
+    assert_eq!(sizes(w.close_through(at(5))), vec![("east".to_string(), 1)]);
+    assert_eq!(sizes(w.close_through(at(6))), vec![("west".to_string(), 1)]);
 }
 
 // ============================================================================
@@ -315,123 +229,75 @@ fn partitioned_sliding_advance_watermark() {
 #[test]
 fn partitioned_session_independent_timeouts() {
     let mut w = PartitionedSessionWindow::new("user".to_string(), Duration::seconds(5));
-    let base_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
 
-    // User A at t=0
-    w.add_shared(shared(make_event(
-        "T",
-        0,
-        vec![("user", Value::Str("A".into()))],
-    )));
-    // User B at t=3
-    w.add_shared(shared(make_event(
-        "T",
-        3,
-        vec![("user", Value::Str("B".into()))],
-    )));
+    w.add_shared(keyed("user", "A", 0));
+    w.add_shared(keyed("user", "B", 3));
 
-    // At t=6: user A expired (last=0, gap=5), user B still active (last=3, gap=5 -> 8)
-    let expired = w.check_expired(base_time + Duration::seconds(6));
-    assert_eq!(expired.len(), 1, "Only user A should be expired");
+    // At t=6: A's session (last at 0, gap 5) is over; B's (last at 3) is not.
+    let expired = w.check_expired(at(6));
+    assert_eq!(sizes(expired), vec![("A".to_string(), 1)]);
 }
 
 #[test]
-fn partitioned_session_flush_shared_all() {
+fn partitioned_session_end_of_input_closes_every_session() {
     let mut w = PartitionedSessionWindow::new("user".to_string(), Duration::seconds(10));
 
-    w.add_shared(shared(make_event(
-        "T",
-        0,
-        vec![("user", Value::Str("A".into()))],
-    )));
-    w.add_shared(shared(make_event(
-        "T",
-        1,
-        vec![("user", Value::Str("B".into()))],
-    )));
-    w.add_shared(shared(make_event(
-        "T",
-        2,
-        vec![("user", Value::Str("A".into()))],
-    )));
+    w.add_shared(keyed("user", "A", 0));
+    w.add_shared(keyed("user", "B", 1));
+    w.add_shared(keyed("user", "A", 2));
 
-    let flushed = w.flush_shared();
-    assert_eq!(flushed.len(), 3, "flush_shared should return all events");
+    assert_eq!(
+        sizes(w.close_through(end_of_input())),
+        vec![("A".to_string(), 2), ("B".to_string(), 1)]
+    );
 }
 
 #[test]
 fn partitioned_session_checkpoint_restore() {
     let mut w = PartitionedSessionWindow::new("user".to_string(), Duration::seconds(5));
 
-    w.add_shared(shared(make_event(
-        "T",
-        0,
-        vec![("user", Value::Str("A".into()))],
-    )));
-    w.add_shared(shared(make_event(
-        "T",
-        1,
-        vec![("user", Value::Str("B".into()))],
-    )));
+    w.add_shared(keyed("user", "A", 0));
+    w.add_shared(keyed("user", "B", 1));
 
     let cp = w.checkpoint();
 
     let mut restored = PartitionedSessionWindow::new("user".to_string(), Duration::seconds(5));
     restored.restore(&cp);
 
-    // Trigger session close for A by adding event with gap > 5s
-    let r = restored.add_shared(shared(make_event(
-        "T",
-        7,
-        vec![("user", Value::Str("A".into()))],
-    )));
-    assert!(r.is_some(), "Should close restored session for A");
-    assert_eq!(r.unwrap().len(), 1);
+    // A's next event comes after the gap: A's first session closes on the
+    // clock, the new event opens a second one.
+    restored.add_shared(keyed("user", "A", 7));
+    assert_eq!(
+        sizes(restored.close_through(at(5) + Duration::milliseconds(1))),
+        vec![("A".to_string(), 1)]
+    );
 }
 
 #[test]
-fn partitioned_session_advance_watermark() {
+fn partitioned_session_closes_on_the_clock() {
     let mut w = PartitionedSessionWindow::new("user".to_string(), Duration::seconds(3));
-    let base_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
 
-    w.add_shared(shared(make_event(
-        "T",
-        0,
-        vec![("user", Value::Str("A".into()))],
-    )));
-    w.add_shared(shared(make_event(
-        "T",
-        1,
-        vec![("user", Value::Str("B".into()))],
-    )));
+    w.add_shared(keyed("user", "A", 0));
+    w.add_shared(keyed("user", "B", 1));
 
-    // Advance watermark to t=5 -> both sessions should expire (gap=3)
-    let expired = w.advance_watermark(base_time + Duration::seconds(5));
+    // The clock at t=5 is past both gaps (3 and 4).
     assert_eq!(
-        expired.len(),
-        2,
-        "Both sessions should expire at watermark t=5"
+        sizes(w.close_through(at(5))),
+        vec![("A".to_string(), 1), ("B".to_string(), 1)]
     );
 }
 
 #[test]
 fn partitioned_session_check_expired_removes_partitions() {
     let mut w = PartitionedSessionWindow::new("user".to_string(), Duration::seconds(3));
-    let base_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
 
-    w.add_shared(shared(make_event(
-        "T",
-        0,
-        vec![("user", Value::Str("A".into()))],
-    )));
+    w.add_shared(keyed("user", "A", 0));
 
-    // Expire all
-    let expired = w.check_expired(base_time + Duration::seconds(5));
+    let expired = w.check_expired(at(5));
     assert_eq!(expired.len(), 1);
 
-    // After expiry, should be empty
-    let expired2 = w.check_expired(base_time + Duration::seconds(10));
-    assert_eq!(expired2.len(), 0);
+    // Nothing left to expire.
+    assert!(w.check_expired(at(10)).is_empty());
 }
 
 // ============================================================================
@@ -781,10 +647,10 @@ fn sliding_count_window_current_count() {
 }
 
 #[test]
-fn sliding_count_window_checkpoint_restore_resets_events_since_emit() {
+fn sliding_count_window_checkpoint_restore_keeps_its_count() {
     let mut w = SlidingCountWindow::new(4, 2);
 
-    // Add 3 events
+    // Add 3 events: the window is not yet full.
     for i in 0..3 {
         w.add(Event::new("T").with_field("v", i as i64));
     }
@@ -794,13 +660,15 @@ fn sliding_count_window_checkpoint_restore_resets_events_since_emit() {
     let mut restored = SlidingCountWindow::new(4, 2);
     restored.restore(&cp);
 
-    // events_since_emit is reset to 0 by restore
-    // Need to fill window (4) and reach slide (2)
+    // The fourth event fills the window and, three events after the start,
+    // is past the slide of 2: it emits as it would have without a restore.
     let r = restored.add(Event::new("T").with_field("v", 3i64));
-    assert!(r.is_none()); // window full (4) but events_since_emit = 1 < 2
+    assert_eq!(r.map(|e| e.len()), Some(4));
 
     let r = restored.add(Event::new("T").with_field("v", 4i64));
-    assert!(r.is_some()); // events_since_emit = 2 == slide_size
+    assert!(r.is_none());
+    let r = restored.add(Event::new("T").with_field("v", 5i64));
+    assert_eq!(r.map(|e| e.len()), Some(4));
 }
 
 // ============================================================================
@@ -808,47 +676,44 @@ fn sliding_count_window_checkpoint_restore_resets_events_since_emit() {
 // ============================================================================
 
 #[test]
-fn tumbling_window_single_event_then_trigger() {
+fn tumbling_window_single_event_then_clock() {
     let mut w = TumblingWindow::new(Duration::seconds(1));
-    let base_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
 
-    let e = Event::new("T").with_timestamp(base_time);
-    assert!(w.add(e).is_none());
+    assert!(w.add(Event::new("T").with_timestamp(at(0))));
     assert_eq!(w.len(), 1);
     assert!(!w.is_empty());
 
-    // Next window
-    let e = Event::new("T").with_timestamp(base_time + Duration::seconds(2));
-    let r = w.add(e);
-    assert!(r.is_some());
-    assert_eq!(r.unwrap().len(), 1);
+    assert!(w.add(Event::new("T").with_timestamp(at(2))));
+    let closed = w.close_through(at(2));
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].len(), 1);
+    assert_eq!(w.len(), 1, "the event at t=2 waits for its own window");
 }
 
 #[test]
-fn tumbling_window_flush_columnar() {
+fn tumbling_window_end_of_input_closes_what_is_open() {
     let mut w = TumblingWindow::new(Duration::seconds(10));
-    let base_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
 
-    w.add(Event::new("T").with_timestamp(base_time));
-    w.add(Event::new("T").with_timestamp(base_time + Duration::seconds(1)));
+    w.add(Event::new("T").with_timestamp(at(0)));
+    w.add(Event::new("T").with_timestamp(at(1)));
 
-    let buf = w.flush_columnar();
-    assert_eq!(buf.len(), 2);
+    let closed = w.close_through(end_of_input());
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].len(), 2);
     assert!(w.is_empty());
 }
 
 #[test]
-fn session_window_flush_columnar() {
+fn session_window_end_of_input_closes_what_is_open() {
     let mut w = SessionWindow::new(Duration::seconds(5));
-    let base_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
 
-    w.add(Event::new("T").with_timestamp(base_time));
-    w.add(Event::new("T").with_timestamp(base_time + Duration::seconds(1)));
+    w.add(Event::new("T").with_timestamp(at(0)));
+    w.add(Event::new("T").with_timestamp(at(1)));
 
-    let buf = w.flush_columnar();
-    assert_eq!(buf.len(), 2);
-    // After flush_columnar, session should be empty
+    assert_eq!(w.flush_shared().len(), 2);
+    // After the flush, nothing is left.
     assert_eq!(w.flush_shared().len(), 0);
+    assert!(!w.has_open_sessions());
 }
 
 #[test]
@@ -865,108 +730,95 @@ fn count_window_flush_columnar() {
 #[test]
 fn sliding_window_checkpoint_restore() {
     let mut w = SlidingWindow::new(Duration::seconds(10), Duration::seconds(2));
-    let base_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
 
-    w.add(Event::new("T").with_timestamp(base_time));
-    w.add(Event::new("T").with_timestamp(base_time + Duration::seconds(1)));
+    w.add(Event::new("T").with_timestamp(at(0)));
+    w.add(Event::new("T").with_timestamp(at(1)));
 
     let cp = w.checkpoint();
 
     let mut restored = SlidingWindow::new(Duration::seconds(10), Duration::seconds(2));
     restored.restore(&cp);
 
-    let current = restored.current();
-    assert_eq!(current.len(), 2);
+    assert_eq!(restored.current_shared().len(), 2);
 }
 
 #[test]
-fn sliding_window_advance_watermark_no_events() {
+fn sliding_window_clock_with_no_events() {
     let mut w = SlidingWindow::new(Duration::seconds(5), Duration::seconds(1));
-    let base_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-
-    let r = w.advance_watermark(base_time);
-    assert!(r.is_none(), "Empty window should not emit on watermark");
+    assert!(
+        w.close_through(at(0)).is_empty(),
+        "an empty window gives nothing"
+    );
 }
 
 #[test]
-fn sliding_window_advance_watermark_with_events() {
+fn sliding_window_clock_with_events() {
     let mut w = SlidingWindow::new(Duration::seconds(5), Duration::seconds(2));
-    let base_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
 
-    w.add(Event::new("T").with_timestamp(base_time));
-    w.add(Event::new("T").with_timestamp(base_time + Duration::seconds(1)));
+    w.add(Event::new("T").with_timestamp(at(0)));
+    w.add(Event::new("T").with_timestamp(at(1)));
 
-    // Watermark at t=3 should trigger emit (last_emit was t=1 from second add, slide=2, 3 >= 1+2)
-    let r = w.advance_watermark(base_time + Duration::seconds(3));
-    assert!(r.is_some());
+    // The slide alone does not close a window: its end does.
+    assert!(w.close_through(at(3)).is_empty());
+    let closed = w.close_through(at(5));
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].len(), 2);
 }
 
 #[test]
-fn tumbling_window_advance_watermark_empty() {
+fn tumbling_window_clock_with_no_events() {
     let mut w = TumblingWindow::new(Duration::seconds(5));
-    let base_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-
-    // No events, no window_start
-    let r = w.advance_watermark(base_time + Duration::seconds(10));
-    assert!(r.is_none());
+    assert!(w.close_through(at(10)).is_empty());
 }
 
 #[test]
-fn tumbling_window_advance_watermark_not_yet() {
+fn tumbling_window_clock_not_yet_at_the_end() {
     let mut w = TumblingWindow::new(Duration::seconds(5));
-    let base_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-
-    w.add(Event::new("T").with_timestamp(base_time));
-
-    // Watermark before window end
-    let r = w.advance_watermark(base_time + Duration::seconds(3));
-    assert!(r.is_none(), "Watermark before window end should not emit");
+    w.add(Event::new("T").with_timestamp(at(0)));
+    assert!(
+        w.close_through(at(3)).is_empty(),
+        "a clock before the window's end closes nothing"
+    );
+    assert!(
+        w.close_through(at(5) - Duration::milliseconds(1))
+            .is_empty(),
+        "nor a millisecond before"
+    );
+    assert_eq!(w.close_through(at(5)).len(), 1, "the end itself closes it");
 }
 
 #[test]
-fn session_window_advance_watermark_empty() {
+fn session_window_clock_with_no_events() {
     let mut w = SessionWindow::new(Duration::seconds(5));
-    let base_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-
-    let r = w.advance_watermark(base_time);
-    assert!(r.is_none(), "Empty session should not emit on watermark");
+    assert!(w.close_through(at(0)).is_empty());
 }
 
 #[test]
-fn session_window_advance_watermark_not_yet() {
+fn session_window_clock_within_the_gap() {
     let mut w = SessionWindow::new(Duration::seconds(5));
-    let base_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-
-    w.add(Event::new("T").with_timestamp(base_time));
-
-    // Watermark within gap
-    let r = w.advance_watermark(base_time + Duration::seconds(3));
-    assert!(r.is_none());
+    w.add(Event::new("T").with_timestamp(at(0)));
+    assert!(w.close_through(at(3)).is_empty());
+    assert!(
+        w.close_through(at(5)).is_empty(),
+        "an event exactly one gap later would still join the session"
+    );
+    assert_eq!(w.close_through(at(5) + Duration::milliseconds(1)).len(), 1);
 }
 
 #[test]
-fn partitioned_session_advance_watermark_partial() {
-    // Only some partitions should expire
+fn partitioned_session_clock_closes_only_the_quiet_partitions() {
     let mut w = PartitionedSessionWindow::new("user".to_string(), Duration::seconds(5));
-    let base_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
 
-    w.add_shared(shared(make_event(
-        "T",
-        0,
-        vec![("user", Value::Str("A".into()))],
-    )));
-    w.add_shared(shared(make_event(
-        "T",
-        4,
-        vec![("user", Value::Str("B".into()))],
-    )));
+    w.add_shared(keyed("user", "A", 0));
+    w.add_shared(keyed("user", "B", 4));
 
-    // At t=6: A expired (0+5=5, wm=6>=5), B not expired (4+5=9, wm=6<9)
-    let expired = w.advance_watermark(base_time + Duration::seconds(6));
-    assert_eq!(expired.len(), 1);
-    // B should still be accessible
-    let all = w.flush_shared();
-    assert_eq!(all.len(), 1, "B should still be in window");
+    // At t=6, A's session (0 + 5) is over and B's (4 + 5) is not.
+    assert_eq!(sizes(w.close_through(at(6))), vec![("A".to_string(), 1)]);
+    assert_eq!(
+        sizes(w.close_through(end_of_input())),
+        vec![("B".to_string(), 1)],
+        "B is still open"
+    );
 }
 
 #[test]
@@ -987,12 +839,11 @@ fn count_window_single_event_window() {
 // ============================================================================
 
 /// A high-cardinality `partition_by` (user id / IP / session) must not grow the
-/// per-partition window map without bound: once a partition's window has fired
-/// past the watermark and is empty, the entry is evicted. Fail-before: without
-/// the `retain` in `advance_watermark`, `partition_count()` stays at 100.
+/// per-partition window map without bound: once a partition's window has
+/// closed, is empty and can no longer tell a late event from an early one,
+/// the entry is dropped.
 #[test]
-fn partitioned_tumbling_evicts_empty_partitions_on_watermark() {
-    let base = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+fn partitioned_tumbling_evicts_empty_partitions_on_the_clock() {
     let mut w = PartitionedTumblingWindow::new("key".to_string(), Duration::seconds(5));
 
     for i in 0..100 {
@@ -1004,21 +855,20 @@ fn partitioned_tumbling_evicts_empty_partitions_on_watermark() {
         "100 distinct keys → 100 live partitions"
     );
 
-    // Advance far past every 5s window — they all fire and empty.
-    w.advance_watermark(base + Duration::seconds(100));
+    // Far past every 5s window: they all close and empty.
+    w.close_through(at(100));
 
     assert_eq!(
         w.partition_count(),
         0,
-        "empty (fired) partition windows must be evicted on watermark advance"
+        "empty, closed partition windows must be dropped as the clock moves"
     );
 }
 
 /// Same guard for the partitioned sliding window: once every event has slid out
-/// of a partition's window it must be evicted, not retained forever.
+/// of a partition's window it must be dropped, not retained forever.
 #[test]
-fn partitioned_sliding_evicts_empty_partitions_on_watermark() {
-    let base = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+fn partitioned_sliding_evicts_empty_partitions_on_the_clock() {
     let mut w = PartitionedSlidingWindow::new(
         "key".to_string(),
         Duration::seconds(5),
@@ -1030,12 +880,26 @@ fn partitioned_sliding_evicts_empty_partitions_on_watermark() {
     }
     assert_eq!(w.partition_count(), 100);
 
-    // Advance far past window_size after the last event so every window empties.
-    w.advance_watermark(base + Duration::seconds(100));
+    w.close_through(at(100));
 
     assert_eq!(
         w.partition_count(),
         0,
-        "fully-slid-out partition windows must be evicted on watermark advance"
+        "fully slid-out partition windows must be dropped as the clock moves"
     );
+}
+
+/// And the session one.
+#[test]
+fn partitioned_session_evicts_empty_partitions_on_the_clock() {
+    let mut w = PartitionedSessionWindow::new("key".to_string(), Duration::seconds(5));
+
+    for i in 0..100 {
+        w.add_shared(shared(make_event("E", 0, vec![("key", Value::Int(i))])));
+    }
+    assert_eq!(w.partition_count(), 100);
+
+    w.close_through(at(100));
+
+    assert_eq!(w.partition_count(), 0);
 }

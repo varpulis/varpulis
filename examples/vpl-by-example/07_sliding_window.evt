@@ -2,6 +2,7 @@
 # Window [0s-10s]: 20, 22, 25, 30 → avg 24.25
 # Window [5s-15s]: 25, 30, 18 → avg 24.33
 # Window [10s-20s]: 18, 35 → avg 26.5
+# Window [15s-25s]: 35 → avg 35 (the input ends: every window closes)
 
 @0s SensorReading { temperature: 20.0 }
 @3s SensorReading { temperature: 22.0 }

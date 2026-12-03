@@ -421,7 +421,10 @@
             "replace": ""
           }
         ],
-        "expect": []
+        "expect": [],
+        "losses": {
+          "late_events": 2
+        }
       }
     ]
   },

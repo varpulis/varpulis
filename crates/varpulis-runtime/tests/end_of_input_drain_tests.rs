@@ -83,11 +83,12 @@ stream AvgTemperature = SensorReading
     );
 }
 
-/// The drain must still deliver a terminal aggregate that has no `.emit()`,
-/// which is the case it was added for: there `emitted_events` is empty and
-/// `output_events` carries the result.
+/// A stream with no `.emit()`, `.to()` or `.process()` outputs nothing,
+/// whatever closes its window: the clock or the end of the input. Its
+/// results still reach the streams that read it, at the end of the input
+/// too.
 #[tokio::test]
-async fn a_terminal_aggregate_without_emit_still_reaches_the_channel() {
+async fn a_terminal_aggregate_without_emit_outputs_nothing_at_the_end_either() {
     let program = varpulis_parser::parse(
         r"event E:
     v: int
@@ -95,6 +96,9 @@ async fn a_terminal_aggregate_without_emit_still_reaches_the_channel() {
 stream W = E
     .window(10s)
     .aggregate(n: count(), s: sum(v))
+
+stream R = W
+    .emit(n: n)
 ",
     )
     .expect("program must parse");
@@ -124,6 +128,7 @@ stream W = E
         out.push(e);
     }
 
-    assert_eq!(out.len(), 1, "one open window, drained once; got {out:?}");
+    assert_eq!(out.len(), 1, "R's emit only; got {out:?}");
+    assert_eq!(&*out[0].event_type, "R");
     assert_eq!(out[0].data.get("n"), Some(&Value::Int(3)));
 }

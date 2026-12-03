@@ -129,11 +129,18 @@ impl Engine {
     }
 
     /// [`Self::place`] a shared input event, copied only when it moves.
+    /// Returns whether its time was usable.
     #[cfg(feature = "async-runtime")]
     #[inline]
-    fn note_time_shared(&mut self, event: &mut SharedEvent) {
-        if let Placed::Unreadable(Some(at)) = self.place(event) {
-            Arc::make_mut(event).timestamp = at;
+    fn note_time_shared(&mut self, event: &mut SharedEvent) -> bool {
+        match self.place(event) {
+            Placed::AtItsTime => true,
+            Placed::Unreadable(at) => {
+                if let Some(at) = at {
+                    Arc::make_mut(event).timestamp = at;
+                }
+                false
+            }
         }
     }
 
@@ -147,9 +154,9 @@ impl Engine {
             return Err(super::error::EngineError::Fenced);
         }
         self.events_processed += 1;
-        self.note_time(&mut event);
+        let readable = self.note_time(&mut event);
         self.observe_pause_on_ingest(1);
-        self.process_inner(Arc::new(event)).await
+        self.process_inner(Arc::new(event), readable).await
     }
 
     /// Process a pre-wrapped SharedEvent (async-runtime only).
@@ -165,9 +172,9 @@ impl Engine {
             return Err(super::error::EngineError::Fenced);
         }
         self.events_processed += 1;
-        self.note_time_shared(&mut event);
+        let readable = self.note_time_shared(&mut event);
         self.observe_pause_on_ingest(1);
-        self.process_inner(event).await
+        self.process_inner(event, readable).await
     }
 
     /// Hot-path check for the source pause flag.
@@ -195,7 +202,11 @@ impl Engine {
     /// Internal processing logic shared by process() and process_shared() (async-runtime only).
     #[cfg(feature = "async-runtime")]
     #[tracing::instrument(level = "trace", skip(self))]
-    async fn process_inner(&mut self, event: SharedEvent) -> Result<(), super::error::EngineError> {
+    async fn process_inner(
+        &mut self,
+        event: SharedEvent,
+        readable: bool,
+    ) -> Result<(), super::error::EngineError> {
         // Record incoming event in Prometheus
         if let Some(ref m) = self.metrics {
             m.record_event(&event.event_type);
@@ -207,12 +218,34 @@ impl Engine {
         if self.pre_dispatch_watermark(&event) {
             return Ok(());
         }
+        // An event with no usable time moves no type's clock (see `place`).
+        if readable {
+            self.observe_source_clock(&event);
+        }
 
-        // Each event carries how many streams it has passed through. A chain
-        // with no circle passes its event on whatever its length; see
-        // `max_chain_depth`. SharedEvent avoids cloning.
-        let mut pending_events: VecDeque<(SharedEvent, usize)> =
-            VecDeque::from([(event.clone(), 0)]);
+        self.run_async_chain(VecDeque::from([(event, 0)])).await?;
+
+        // Then the windows the event moved the clocks past close.
+        self.flush_watermark().await?;
+
+        // Update active streams gauge
+        if let Some(ref m) = self.metrics {
+            m.set_stream_count(self.streams.len());
+        }
+
+        Ok(())
+    }
+
+    /// Run events through the streams that read their type, and what those
+    /// streams output through the streams below, in order (async-runtime
+    /// only). Each event carries how many streams it has passed through.
+    #[cfg(feature = "async-runtime")]
+    async fn run_async_chain(
+        &mut self,
+        mut pending_events: VecDeque<(SharedEvent, usize)>,
+    ) -> Result<(), super::error::EngineError> {
+        // A chain with no circle passes its event on whatever its length;
+        // see `max_chain_depth`. SharedEvent avoids cloning.
         let max_chain_depth = self.max_chain_depth();
 
         // Process events iteratively, feeding output to dependent streams
@@ -318,16 +351,6 @@ impl Engine {
                 }
             }
         }
-
-        // C2b: graduate any event-time windows the watermark passed while
-        // observing this event. No-op unless watermark tracking is enabled.
-        self.flush_watermark().await?;
-
-        // Update active streams gauge
-        if let Some(ref m) = self.metrics {
-            m.set_stream_count(self.streams.len());
-        }
-
         Ok(())
     }
 
@@ -465,9 +488,10 @@ impl Engine {
 
         let batch_size = events.len();
         self.events_processed += batch_size as u64;
-        for event in &mut events {
-            self.note_time(event);
-        }
+        let readable: Vec<bool> = events
+            .iter_mut()
+            .map(|event| self.note_time(event))
+            .collect();
         self.observe_pause_on_ingest(batch_size);
 
         // Update Prometheus metrics
@@ -485,10 +509,13 @@ impl Engine {
         // Convert to SharedEvents; drop / side-output late events via the shared
         // watermark pre-pass (previously only process_inner ran this, so batch
         // ingestion ignored allowed_lateness / side-outputs entirely).
-        for event in events {
+        for (event, readable) in events.into_iter().zip(readable) {
             let shared = Arc::new(event);
             if self.pre_dispatch_watermark(&shared) {
                 continue;
+            }
+            if readable {
+                self.observe_source_clock(&shared);
             }
             pending_events.push_back((shared, 0));
         }
@@ -616,9 +643,7 @@ impl Engine {
             m.set_stream_count(self.streams.len());
         }
 
-        // C2b: graduate any event-time windows the watermark passed during
-        // this batch. Once per batch — the watermark only advances from the
-        // observe calls made above. No-op unless watermark tracking is on.
+        // Then the windows the batch moved the clocks past close.
         self.flush_watermark().await?;
 
         Ok(())
@@ -779,7 +804,7 @@ impl Engine {
 
     /// Move the clock of every type that has been quiet past the grace to
     /// its latest event time plus the silence beyond the grace, as of `now`.
-    fn advance_quiet_sources(&mut self, now: std::time::Instant) {
+    pub(super) fn advance_quiet_sources(&mut self, now: std::time::Instant) {
         let Some(grace) = self.idle_grace else {
             return;
         };
@@ -917,15 +942,11 @@ impl Engine {
 
     /// Whether an op holds events for a span of event time.
     fn is_time_window(op: &RuntimeOp) -> bool {
-        match op {
-            RuntimeOp::Window(w) => {
-                !matches!(w, WindowType::Count(_) | WindowType::SlidingCount(_))
-            }
-            #[cfg(feature = "arrow")]
-            RuntimeOp::WindowedColumnarAggregate(_)
-            | RuntimeOp::PartitionedWindowedColumnarAggregate(_) => true,
-            _ => false,
-        }
+        matches!(
+            op,
+            RuntimeOp::Window(w)
+                if !matches!(w, WindowType::Count(_) | WindowType::SlidingCount(_))
+        )
     }
 
     /// Close the windows `at` calls for, send what they emit, and pass what
@@ -951,63 +972,20 @@ impl Engine {
     ) -> Result<(), super::error::EngineError> {
         let order = self.window_close_order();
         for closer in order.iter() {
-            // The clocks of the sources feeding it; one never seen does not
-            // hold it back.
-            let clocks = || {
-                closer
-                    .sources
-                    .iter()
-                    .filter_map(|source| self.source_clocks.get(source.as_str()).copied())
-            };
-            // The end of the input releases the quiet ones to the latest.
-            let latest = clocks().max();
-            let out_of_order = self.window_out_of_order.get(&closer.stream).copied();
-            let tolerated = |clock: DateTime<Utc>| match out_of_order {
-                Some(out_of_order) => clock - out_of_order,
-                None => clock,
-            };
-            let wm = match at {
-                CloseAt::EndOfInput => DateTime::<Utc>::MAX_UTC,
-                CloseAt::Clock => {
-                    // The slowest of them.
-                    let Some(clock) = clocks().min() else {
-                        continue;
-                    };
-                    tolerated(clock)
-                }
-            };
-            let unread_clock = self.unread_clock;
-            let stream_name = &closer.stream;
-            let Some(stream) = self.streams.get_mut(stream_name) else {
+            let Some((wm, absences_at)) = self.close_times(closer, at) else {
                 continue;
             };
-            // Only event time confirms an absence: the clocks, or the end of
-            // the input, which releases the quiet types to the latest time
-            // read of the types feeding the stream. A type that can cancel
-            // or extend a run and has not been read holds them all: live,
-            // until it has been quiet past the idle grace since the first
-            // event read; in a replay, until the end of the input.
-            let absences_at = match at {
-                CloseAt::Clock
-                    if closer.absences
-                        && stream
-                            .sase_engine
-                            .as_mut()
-                            .is_some_and(|sase| sase.awaits_an_unread_type()) =>
-                {
-                    unread_clock.map(|clock| tolerated(clock).min(wm))
-                }
-                CloseAt::Clock => Some(wm),
-                CloseAt::EndOfInput => latest,
-            };
-            if let Some(absences_at) = absences_at.filter(|_| closer.absences) {
+            let stream_name = &closer.stream;
+            if let Some(absences_at) = absences_at {
+                let Some(stream) = self.streams.get_mut(stream_name) else {
+                    continue;
+                };
                 if let Some((sequence_idx, matches)) = Self::collect_absences(stream, absences_at) {
                     self.run_closed(
                         stream_name,
                         matches,
                         sequence_idx + 1,
                         pipeline::SkipFlags::none(),
-                        at,
                         emitted_batch,
                     )?;
                 }
@@ -1024,12 +1002,161 @@ impl Engine {
                     expired,
                     window_idx + 1,
                     pipeline::SkipFlags::for_post_window(),
-                    at,
                     emitted_batch,
                 )?;
             }
         }
         Ok(())
+    }
+
+    /// When `at` closes a stream: the event time its windows close at, and
+    /// the time its absences complete at, if it holds any and any is due.
+    /// `None` when none of the types feeding it has been read.
+    fn close_times(
+        &mut self,
+        closer: &WindowCloser,
+        at: CloseAt,
+    ) -> Option<(DateTime<Utc>, Option<DateTime<Utc>>)> {
+        // The clocks of the sources feeding it; one never seen does not hold
+        // it back.
+        let clocks = || {
+            closer
+                .sources
+                .iter()
+                .filter_map(|source| self.source_clocks.get(source.as_str()).copied())
+        };
+        // The end of the input releases the quiet ones to the latest.
+        let latest = clocks().max();
+        let out_of_order = self.window_out_of_order.get(&closer.stream).copied();
+        let tolerated = |clock: DateTime<Utc>| match out_of_order {
+            Some(out_of_order) => clock - out_of_order,
+            None => clock,
+        };
+        let wm = match at {
+            CloseAt::EndOfInput => DateTime::<Utc>::MAX_UTC,
+            // The slowest of them.
+            CloseAt::Clock => tolerated(clocks().min()?),
+        };
+        if !closer.absences {
+            return Some((wm, None));
+        }
+        let unread_clock = self.unread_clock;
+        let stream = self.streams.get_mut(&closer.stream)?;
+        // Only event time confirms an absence: the clocks, or the end of the
+        // input, which releases the quiet types to the latest time read of
+        // the types feeding the stream. A type that can cancel or extend a
+        // run and has not been read holds them all: live, until it has been
+        // quiet past the idle grace since the first event read; in a replay,
+        // until the end of the input.
+        let absences_at = match at {
+            CloseAt::Clock
+                if stream
+                    .sase_engine
+                    .as_mut()
+                    .is_some_and(|sase| sase.awaits_an_unread_type()) =>
+            {
+                unread_clock.map(|clock| tolerated(clock).min(wm))
+            }
+            CloseAt::Clock => Some(wm),
+            CloseAt::EndOfInput => latest,
+        };
+        Some((wm, absences_at))
+    }
+
+    /// [`Self::close_windows_into`] on the async runtime: what a close takes
+    /// runs through the rest of its stream's pipeline with its `.to()` and
+    /// `.enrich()`, and on through the streams below (async-runtime only).
+    #[cfg(feature = "async-runtime")]
+    pub(super) async fn close_windows_async(
+        &mut self,
+        at: CloseAt,
+    ) -> Result<(), super::error::EngineError> {
+        let order = self.window_close_order();
+        for closer in order.iter() {
+            let Some((wm, absences_at)) = self.close_times(closer, at) else {
+                continue;
+            };
+            let stream_name = &closer.stream;
+            if let Some(absences_at) = absences_at {
+                let Some(stream) = self.streams.get_mut(stream_name) else {
+                    continue;
+                };
+                if let Some((sequence_idx, matches)) = Self::collect_absences(stream, absences_at) {
+                    self.run_closed_async(
+                        stream_name,
+                        matches,
+                        sequence_idx + 1,
+                        pipeline::SkipFlags::none(),
+                    )
+                    .await?;
+                }
+            }
+            let Some(stream) = self.streams.get_mut(stream_name) else {
+                continue;
+            };
+            let Some((window_idx, emissions)) = Self::collect_clock_closes(stream, wm) else {
+                continue;
+            };
+            for expired in emissions {
+                self.run_closed_async(
+                    stream_name,
+                    expired,
+                    window_idx + 1,
+                    pipeline::SkipFlags::for_post_window(),
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::run_closed`] on the async runtime.
+    #[cfg(feature = "async-runtime")]
+    async fn run_closed_async(
+        &mut self,
+        stream_name: &str,
+        events: Vec<SharedEvent>,
+        start_idx: usize,
+        skip_flags: pipeline::SkipFlags,
+    ) -> Result<(), super::error::EngineError> {
+        let Some(stream) = self.streams.get_mut(stream_name) else {
+            return Ok(());
+        };
+        let forwards = Self::forwards_outputs(stream);
+        let result = pipeline::execute_pipeline(
+            stream,
+            events,
+            start_idx,
+            skip_flags,
+            &self.functions,
+            self.sinks.cache(),
+        )
+        .await?;
+        let forward_outputs = result.emitted_events.is_empty() && forwards;
+        for emitted in &result.emitted_events {
+            self.output_events_emitted += 1;
+            self.send_output_shared_async(emitted).await;
+        }
+        if forward_outputs {
+            for output in &result.output_events {
+                self.output_events_emitted += 1;
+                self.send_output_shared_async(output).await;
+            }
+        } else {
+            self.output_events_emitted += result.sink_events_sent;
+        }
+        let downstream: VecDeque<(SharedEvent, usize)> =
+            result.output_events.into_iter().map(|e| (e, 1)).collect();
+        self.run_async_chain(downstream).await
+    }
+
+    /// Whether a stream's outputs reach the output channel when it emits
+    /// nothing: a `.process()` or `.to()` stream.
+    fn forwards_outputs(stream: &StreamDefinition) -> bool {
+        stream
+            .operations
+            .iter()
+            .any(|op| matches!(op, RuntimeOp::Process(_) | RuntimeOp::To(_)))
     }
 
     /// Run what a close took from a stream through the rest of its pipeline,
@@ -1041,7 +1168,6 @@ impl Engine {
         events: Vec<SharedEvent>,
         start_idx: usize,
         skip_flags: pipeline::SkipFlags,
-        at: CloseAt,
         emitted_batch: &mut Vec<SharedEvent>,
     ) -> Result<(), super::error::EngineError> {
         let max_chain_depth = self.max_chain_depth();
@@ -1049,10 +1175,7 @@ impl Engine {
             return Ok(());
         };
         let routed = output_routed(&self.router, stream_name, stream);
-        let forwards = stream
-            .operations
-            .iter()
-            .any(|op| matches!(op, RuntimeOp::Process(_) | RuntimeOp::To(_)));
+        let forwards = Self::forwards_outputs(stream);
         let result = pipeline::execute_pipeline_sync(
             stream,
             events,
@@ -1064,15 +1187,10 @@ impl Engine {
         self.output_events_emitted += result.emitted_events.len() as u64;
         let has_emitted = !result.emitted_events.is_empty();
         emitted_batch.extend(result.emitted_events);
-        // Outputs reach the output channel as on the dispatch path
-        // (`.process()` / `.to()` streams without an `.emit()`), and, at
-        // the end of the input, from any stream that emits nothing, as
-        // the end-of-input drain always sent them.
-        let forward_outputs = !has_emitted
-            && match at {
-                CloseAt::EndOfInput => !forwards,
-                CloseAt::Clock => forwards,
-            };
+        // Outputs reach the output channel as on the dispatch path: from a
+        // `.process()` or `.to()` stream without an `.emit()`. A stream with
+        // none of the three outputs nothing, whatever closes its window.
+        let forward_outputs = !has_emitted && forwards;
         if forward_outputs {
             self.output_events_emitted += result.output_events.len() as u64;
             emitted_batch.extend(result.output_events.iter().map(Arc::clone));
@@ -1128,87 +1246,26 @@ impl Engine {
     }
 
     /// Take from a stream's first time window what event time `wm` has closed:
-    /// one emission per window and partition, and the index of the window op.
-    /// A window closes as an event of its own arriving at `wm` would close it;
-    /// a sliding window emits at each slide `wm` reaches.
+    /// one emission per window and partition, earliest end first, and the
+    /// index of the window op.
     fn collect_clock_closes(
         stream: &mut StreamDefinition,
         wm: DateTime<Utc>,
     ) -> Option<(usize, Vec<Vec<SharedEvent>>)> {
-        let wm_ms = wm.timestamp_millis();
         let unkeyed = |closed: Vec<(String, Vec<SharedEvent>)>| -> Vec<Vec<SharedEvent>> {
             closed.into_iter().map(|(_, events)| events).collect()
         };
         for (idx, op) in stream.operations.iter_mut().enumerate() {
             let emissions: Vec<Vec<SharedEvent>> = match op {
                 RuntimeOp::Window(window) => match window {
-                    WindowType::Tumbling(w) => w.close_through(wm).into_iter().collect(),
+                    WindowType::Tumbling(w) => w.close_through(wm),
+                    WindowType::Sliding(w) => w.close_through(wm),
+                    WindowType::Session(w) => w.close_through(wm),
                     WindowType::PartitionedTumbling(w) => unkeyed(w.close_through(wm)),
-                    WindowType::Session(w) if w.is_watermark_driven() => w
-                        .drain_watermark(wm)
-                        .into_iter()
-                        .map(|(_, events)| events)
-                        .collect(),
-                    WindowType::Session(w) => w.close_past(wm).into_iter().collect(),
-                    WindowType::PartitionedSession(w) if w.is_watermark_driven() => w
-                        .drain_watermark(wm)
-                        .into_iter()
-                        .map(|(_, _, events)| events)
-                        .collect(),
-                    WindowType::PartitionedSession(w) => unkeyed(w.close_past(wm)),
-                    WindowType::BinnedSliding(w) if w.is_watermark_driven() => w
-                        .drain_watermark(wm_ms)
-                        .into_iter()
-                        .map(|(_, events)| events)
-                        .collect(),
-                    WindowType::BinnedSliding(w) if w.slide_due(wm) => {
-                        w.advance_watermark(wm).into_iter().collect()
-                    }
-                    WindowType::PartitionedBinnedSliding(w) if w.is_watermark_driven() => w
-                        .drain_watermark(wm_ms)
-                        .into_iter()
-                        .map(|(_, _, events)| events)
-                        .collect(),
-                    WindowType::PartitionedBinnedSliding(w) => unkeyed(w.advance_due(wm)),
-                    WindowType::Sliding(w) if w.slide_due(wm) => {
-                        w.advance_watermark(wm).into_iter().collect()
-                    }
-                    WindowType::PartitionedSliding(w) => unkeyed(w.advance_due(wm)),
-                    _ => Vec::new(),
+                    WindowType::PartitionedSliding(w) => unkeyed(w.close_through(wm)),
+                    WindowType::PartitionedSession(w) => unkeyed(w.close_through(wm)),
+                    WindowType::Count(_) | WindowType::SlidingCount(_) => continue,
                 },
-                #[cfg(feature = "arrow")]
-                RuntimeOp::WindowedColumnarAggregate(state) => {
-                    let bin_ms = state.bin_duration_ms;
-                    state
-                        .flush_through(wm_ms)
-                        .into_iter()
-                        .map(|(bin_start_ms, result)| {
-                            vec![Self::aggregation_result_event(
-                                bin_start_ms + bin_ms,
-                                result,
-                            )]
-                        })
-                        .collect()
-                }
-                #[cfg(feature = "arrow")]
-                RuntimeOp::PartitionedWindowedColumnarAggregate(state) => {
-                    let bin_ms = state.bin_duration_ms;
-                    let partition_key = state.partition_key.clone();
-                    state
-                        .flush_through(wm_ms)
-                        .into_iter()
-                        .map(|(bin_start_ms, key, mut result)| {
-                            result.insert(
-                                partition_key.clone(),
-                                varpulis_core::Value::Str(key.into()),
-                            );
-                            vec![Self::aggregation_result_event(
-                                bin_start_ms + bin_ms,
-                                result,
-                            )]
-                        })
-                        .collect()
-                }
                 _ => continue,
             };
             return (!emissions.is_empty()).then_some((idx, emissions));
@@ -1393,9 +1450,10 @@ impl Engine {
 
         let batch_size = events.len();
         self.events_processed += batch_size as u64;
-        for event in &mut events {
-            self.note_time_shared(event);
-        }
+        let readable: Vec<bool> = events
+            .iter_mut()
+            .map(|event| self.note_time_shared(event))
+            .collect();
         self.observe_pause_on_ingest(batch_size);
 
         // Update Prometheus metrics
@@ -1409,9 +1467,12 @@ impl Engine {
         let mut pending_events: VecDeque<(SharedEvent, usize)> =
             VecDeque::with_capacity(batch_size + batch_size / 4);
 
-        for event in events {
+        for (event, readable) in events.into_iter().zip(readable) {
             if self.pre_dispatch_watermark(&event) {
                 continue;
+            }
+            if readable {
+                self.observe_source_clock(&event);
             }
             pending_events.push_back((event, 0));
         }
@@ -1493,8 +1554,7 @@ impl Engine {
             m.set_stream_count(self.streams.len());
         }
 
-        // C2b: graduate any event-time windows the watermark passed during
-        // this batch.
+        // Then the windows the batch moved the clocks past close.
         self.flush_watermark().await?;
 
         Ok(())
@@ -1880,335 +1940,6 @@ impl Engine {
             sinks,
         )
         .await
-    }
-
-    /// Collect graduated-window emissions for the first `Window` op of a
-    /// stream at watermark `wm`.
-    ///
-    /// Each inner `Vec` is ONE window emission and runs through the
-    /// post-window pipeline separately, so a multi-window graduation (e.g.
-    /// the end-of-input drain) produces one aggregate per window instead of
-    /// merging them. Arrival-driven windows keep the pre-C2b single-shot
-    /// `advance_watermark` behavior verbatim (0 or 1 emission, partitioned
-    /// variants flattened into one).
-    ///
-    /// `only_watermark_driven` restricts the pass to C2b watermark-driven
-    /// windows — used by the final end-of-input drain, which must not close
-    /// arrival-driven windows (their partial buffers are dropped at EOF
-    /// today, and the drain must not change no-watermark behavior).
-    fn collect_watermark_emissions(
-        stream: &mut StreamDefinition,
-        wm: chrono::DateTime<chrono::Utc>,
-        only_watermark_driven: bool,
-    ) -> Option<(usize, Vec<Vec<SharedEvent>>)> {
-        let wm_ms = wm.timestamp_millis();
-        for (idx, op) in stream.operations.iter_mut().enumerate() {
-            if let RuntimeOp::Window(window) = op {
-                let emissions: Vec<Vec<SharedEvent>> = match window {
-                    // C2b event-time windows: drain every graduated window,
-                    // one emission per (window, partition).
-                    WindowType::BinnedSliding(w) if w.is_watermark_driven() => w
-                        .drain_watermark(wm_ms)
-                        .into_iter()
-                        .map(|(_, events)| events)
-                        .collect(),
-                    WindowType::PartitionedBinnedSliding(w) if w.is_watermark_driven() => w
-                        .drain_watermark(wm_ms)
-                        .into_iter()
-                        .map(|(_, _, events)| events)
-                        .collect(),
-                    WindowType::Session(w) if w.is_watermark_driven() => w
-                        .drain_watermark(wm)
-                        .into_iter()
-                        .map(|(_, events)| events)
-                        .collect(),
-                    WindowType::PartitionedSession(w) if w.is_watermark_driven() => w
-                        .drain_watermark(wm)
-                        .into_iter()
-                        .map(|(_, _, events)| events)
-                        .collect(),
-                    _ if only_watermark_driven => Vec::new(),
-                    // Arrival-driven windows: pre-C2b behavior, one flattened
-                    // emission (external-heartbeat path).
-                    WindowType::Tumbling(w) => w.advance_watermark(wm).into_iter().collect(),
-                    WindowType::Sliding(w) => w.advance_watermark(wm).into_iter().collect(),
-                    WindowType::Session(w) => w.advance_watermark(wm).into_iter().collect(),
-                    WindowType::PartitionedTumbling(w) => {
-                        let all: Vec<_> = w
-                            .advance_watermark(wm)
-                            .into_iter()
-                            .flat_map(|(_, e)| e)
-                            .collect();
-                        if all.is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![all]
-                        }
-                    }
-                    WindowType::PartitionedSliding(w) => {
-                        let all: Vec<_> = w
-                            .advance_watermark(wm)
-                            .into_iter()
-                            .flat_map(|(_, e)| e)
-                            .collect();
-                        if all.is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![all]
-                        }
-                    }
-                    WindowType::PartitionedSession(w) => {
-                        let all: Vec<_> = w
-                            .advance_watermark(wm)
-                            .into_iter()
-                            .flat_map(|(_, e)| e)
-                            .collect();
-                        if all.is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![all]
-                        }
-                    }
-                    WindowType::BinnedSliding(w) => w.advance_watermark(wm).into_iter().collect(),
-                    WindowType::PartitionedBinnedSliding(w) => {
-                        let all: Vec<_> = w
-                            .advance_watermark(wm)
-                            .into_iter()
-                            .flat_map(|(_, e)| e)
-                            .collect();
-                        if all.is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![all]
-                        }
-                    }
-                    _ => Vec::new(), // Count-based windows don't use watermarks
-                };
-
-                return (!emissions.is_empty()).then_some((idx, emissions));
-            }
-
-            // Fused columnar aggregates hold their own bins, so they are not
-            // `RuntimeOp::Window` and the loop above never sees them. Their
-            // `flush_all` has carried a comment claiming it is "wired into the
-            // engine teardown path" since it was written; it was not, so a
-            // `.window(...).aggregate(...)` — the most ordinary shape there is
-            // — silently lost its last window at end of input. Only drain them
-            // at a genuine end of input, never on a routine watermark advance.
-            #[cfg(feature = "arrow")]
-            if !only_watermark_driven {
-                match op {
-                    RuntimeOp::WindowedColumnarAggregate(state) => {
-                        let bin_ms = state.bin_duration_ms;
-                        let emissions: Vec<Vec<SharedEvent>> = state
-                            .flush_all()
-                            .into_iter()
-                            .map(|(bin_start_ms, result)| {
-                                vec![Self::aggregation_result_event(
-                                    bin_start_ms + bin_ms,
-                                    result,
-                                )]
-                            })
-                            .collect();
-                        return (!emissions.is_empty()).then_some((idx, emissions));
-                    }
-                    RuntimeOp::PartitionedWindowedColumnarAggregate(state) => {
-                        let bin_ms = state.bin_duration_ms;
-                        let partition_key = state.partition_key.clone();
-                        let emissions: Vec<Vec<SharedEvent>> = state
-                            .flush_all()
-                            .into_iter()
-                            .map(|(bin_start_ms, key, mut result)| {
-                                result.insert(
-                                    partition_key.clone(),
-                                    varpulis_core::Value::Str(key.into()),
-                                );
-                                vec![Self::aggregation_result_event(
-                                    bin_start_ms + bin_ms,
-                                    result,
-                                )]
-                            })
-                            .collect();
-                        return (!emissions.is_empty()).then_some((idx, emissions));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        None
-    }
-
-    /// Whether a stream's `output_events` should also reach the output channel.
-    ///
-    /// A terminal stream — one with no `.to()` sink and no `.process()` — has
-    /// nothing downstream to consume it, so its pipeline result IS the output.
-    /// The steady-state dispatch loop has always done this; the watermark and
-    /// end-of-input paths did not, so a stream whose last operator is a fused
-    /// columnar aggregate produced its final bin and then dropped it on the
-    /// floor.
-    fn stream_emits_its_own_output(stream: &StreamDefinition) -> bool {
-        !stream
-            .operations
-            .iter()
-            .any(|op| matches!(op, RuntimeOp::Process(_) | RuntimeOp::To(_)))
-    }
-
-    /// Build the `AggregationResult` event a fused columnar bin flushes to,
-    /// timestamped at the bin end — the same shape `ingest_and_flush` produces
-    /// on the steady-state path in `pipeline.rs`.
-    #[cfg(feature = "arrow")]
-    fn aggregation_result_event(
-        bin_end_ms: i64,
-        result: indexmap::IndexMap<String, varpulis_core::Value>,
-    ) -> SharedEvent {
-        let ts = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(bin_end_ms)
-            .unwrap_or_else(chrono::Utc::now);
-        let mut agg_event = crate::event::Event::with_capacity_at(
-            super::pipeline::AGGREGATION_RESULT_TYPE.clone(),
-            result.len(),
-            ts,
-        );
-        for (key, value) in result {
-            agg_event.data.insert(key.into(), value);
-        }
-        std::sync::Arc::new(agg_event)
-    }
-
-    /// Apply a watermark advance to all windows (async-runtime only).
-    #[cfg(feature = "async-runtime")]
-    #[tracing::instrument(skip(self))]
-    pub(super) async fn apply_watermark_to_windows(
-        &mut self,
-        wm: DateTime<Utc>,
-    ) -> Result<(), super::error::EngineError> {
-        self.apply_watermark_to_windows_inner(wm, false, false)
-            .await
-    }
-
-    /// Watermark advance across all streams; each graduated window's events
-    /// run through the post-window pipeline as their own pass (async-runtime
-    /// only). See [`Self::collect_watermark_emissions`] for
-    /// `only_watermark_driven`.
-    #[cfg(feature = "async-runtime")]
-    pub(super) async fn apply_watermark_to_windows_inner(
-        &mut self,
-        wm: DateTime<Utc>,
-        only_watermark_driven: bool,
-        end_of_input: bool,
-    ) -> Result<(), super::error::EngineError> {
-        let stream_names: Vec<String> = self.streams.keys().cloned().collect();
-
-        for stream_name in stream_names {
-            let (collected, send_outputs) = {
-                let stream = self.streams.get_mut(&stream_name).unwrap();
-                // Only on a genuine end-of-input drain. A routine watermark
-                // advance must keep its existing behaviour, which the
-                // event-time golden tests pin. `only_watermark_driven` does
-                // NOT distinguish the two — the routine path passes false too.
-                let send_outputs = end_of_input && Self::stream_emits_its_own_output(stream);
-                (
-                    Self::collect_watermark_emissions(stream, wm, only_watermark_driven),
-                    send_outputs,
-                )
-            };
-            let Some((window_idx, emissions)) = collected else {
-                continue;
-            };
-
-            for expired in emissions {
-                let result = Self::process_post_window(
-                    self.streams.get_mut(&stream_name).unwrap(),
-                    expired,
-                    window_idx,
-                    &self.functions,
-                    self.sinks.cache(),
-                )
-                .await?;
-
-                // `execute_pipeline` documents that `output_events` is a
-                // pass-through duplicate whenever `emitted_events` is non-empty,
-                // and the steady-state dispatch loop ignores it in that case.
-                // Sending both here double-emitted every window that has an
-                // `.emit()` after its aggregate.
-                if send_outputs && result.emitted_events.is_empty() {
-                    for output in &result.output_events {
-                        self.output_events_emitted += 1;
-                        let owned = (**output).clone();
-                        self.send_output_async(owned).await;
-                    }
-                }
-                for emitted in &result.emitted_events {
-                    self.output_events_emitted += 1;
-                    let owned = (**emitted).clone();
-                    self.send_output_async(owned).await;
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Sync sibling of [`Self::apply_watermark_to_windows_inner`] for the
-    /// sync dispatch path (`process_batch_sync` and sync hosts). Runs the
-    /// post-window pipeline through `execute_pipeline_sync`, which skips
-    /// async-only ops (`.to()` / `.enrich()`) exactly like the rest of the
-    /// sync path.
-    pub(super) fn apply_watermark_to_windows_sync_inner(
-        &mut self,
-        wm: chrono::DateTime<chrono::Utc>,
-        only_watermark_driven: bool,
-        end_of_input: bool,
-    ) -> Result<(), super::error::EngineError> {
-        let stream_names: Vec<String> = self.streams.keys().cloned().collect();
-
-        for stream_name in stream_names {
-            let (collected, send_outputs) = {
-                let stream = self.streams.get_mut(&stream_name).unwrap();
-                // Only on a genuine end-of-input drain. A routine watermark
-                // advance must keep its existing behaviour, which the
-                // event-time golden tests pin. `only_watermark_driven` does
-                // NOT distinguish the two — the routine path passes false too.
-                let send_outputs = end_of_input && Self::stream_emits_its_own_output(stream);
-                (
-                    Self::collect_watermark_emissions(stream, wm, only_watermark_driven),
-                    send_outputs,
-                )
-            };
-            let Some((window_idx, emissions)) = collected else {
-                continue;
-            };
-
-            for expired in emissions {
-                let result = pipeline::execute_pipeline_sync(
-                    self.streams.get_mut(&stream_name).unwrap(),
-                    expired,
-                    window_idx + 1,
-                    pipeline::SkipFlags::for_post_window(),
-                    &self.functions,
-                    false,
-                )?;
-
-                // `execute_pipeline` documents that `output_events` is a
-                // pass-through duplicate whenever `emitted_events` is non-empty,
-                // and the steady-state dispatch loop ignores it in that case.
-                // Sending both here double-emitted every window that has an
-                // `.emit()` after its aggregate.
-                if send_outputs && result.emitted_events.is_empty() {
-                    for output in &result.output_events {
-                        self.output_events_emitted += 1;
-                        let owned = (**output).clone();
-                        self.send_output(owned);
-                    }
-                }
-                for emitted in &result.emitted_events {
-                    self.output_events_emitted += 1;
-                    let owned = (**emitted).clone();
-                    self.send_output(owned);
-                }
-            }
-        }
-
-        Ok(())
     }
 
     /// Record trace entries for a pipeline result.

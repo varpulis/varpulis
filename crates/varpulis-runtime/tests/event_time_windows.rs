@@ -146,8 +146,9 @@ fn beyond_lateness_routed_to_side_output_within_lateness_admitted() {
     // Sent to the side output, so not lost.
     assert_eq!(engine.loss_counters().late_events, 0);
 
-    // ts=1.5s ≥ watermark − lateness: within lateness → admitted silently
-    // (its window [1s,2s) already graduated → no emission, no side-output).
+    // ts=1.5s ≥ watermark − lateness: within lateness → admitted. No window
+    // that has given its result holds it, and the clock (2 s) has not passed
+    // the end of the window it opens, [1.5 s, 2.5 s), with the event at 2 s.
     engine
         .process_batch_sync(vec![ev(1_500, 3)])
         .expect("process");
@@ -155,12 +156,11 @@ fn beyond_lateness_routed_to_side_output_within_lateness_admitted() {
         rx.try_recv().is_err(),
         "within-lateness event must not side-output"
     );
-    // Its window has given its result, so no result takes it: lost.
-    assert_eq!(engine.loss_counters().late_events, 1);
+    assert_eq!(engine.loss_counters().late_events, 0);
 
-    // The final drain shows neither late event contaminated a later window.
+    // The final drain shows the side-output event contaminated no window.
     engine.flush_final_watermark_sync().expect("drain");
-    assert_eq!(drain_n_s(&mut rx), vec![(1, 2)]);
+    assert_eq!(drain_n_s(&mut rx), vec![(2, 5)]);
 }
 
 // =============================================================================
@@ -232,7 +232,7 @@ fn a_window_drops_and_counts_an_event_for_a_bin_it_gave() {
 }
 
 /// A partitioned `.watermark()` window counts, over its keys, an event
-/// within the lateness whose windows have all given their result.
+/// within the lateness whose window has given its result.
 #[test]
 fn a_partitioned_watermark_window_counts_a_late_event_it_keeps() {
     let (mut engine, mut rx) = engine_with(
@@ -240,7 +240,7 @@ fn a_partitioned_watermark_window_counts_a_late_event_it_keeps() {
         stream W = SensorEvent
             .watermark(out_of_order: 0s)
             .partition_by(zone)
-            .allowed_lateness(1s)
+            .allowed_lateness(2s)
             .window(1s)
             .aggregate(n: count(), s: sum(value))
             .emit(n: n, s: s)
@@ -252,9 +252,9 @@ fn a_partitioned_watermark_window_counts_a_late_event_it_keeps() {
         .expect("process");
     assert_eq!(drain_n_s(&mut rx), vec![(1, 1)]);
     assert_eq!(engine.loss_counters().late_events, 0);
-    // 1.5 s: within the lateness, its window [1 s, 2 s) already given.
+    // 0.5 s: within the lateness, its window [0 s, 1 s) already given.
     engine
-        .process_batch_sync(vec![ev(1_500, 3)])
+        .process_batch_sync(vec![ev(500, 3)])
         .expect("process");
     assert_eq!(engine.loss_counters().late_events, 1);
 }
@@ -531,8 +531,7 @@ fn checkpoint_restore_mid_window_preserves_event_time_state() {
 // Sliding / session / partitioned event-time variants
 // =============================================================================
 
-/// Low-ratio sliding (redirected to the binned implementation when
-/// watermark-driven): overlapping 2s windows on a 1s grid.
+/// Overlapping 2s windows a slide of 1s apart, from the first event.
 #[test]
 fn sliding_event_time_windows_overlap_correctly() {
     let (mut engine, mut rx) = engine_with(
@@ -547,12 +546,13 @@ fn sliding_event_time_windows_overlap_correctly() {
     engine
         .process_batch_sync(vec![ev(500, 1), ev(1_500, 2), ev(3_500, 3)])
         .expect("process");
-    // wm=3.5s → windows [-1s,1s), [0s,2s), [1s,3s) graduate.
-    assert_eq!(drain_n_s(&mut rx), vec![(1, 1), (2, 3), (1, 2)]);
+    // wm=3.5s → [0.5s,2.5s) and [1.5s,3.5s) close. The event at 3.5s is
+    // after both: it opens a new series.
+    assert_eq!(drain_n_s(&mut rx), vec![(2, 3), (1, 2)]);
 
     engine.flush_final_watermark_sync().expect("drain");
-    // [2s,4s) and [3s,5s) both hold the ts=3.5s event.
-    assert_eq!(drain_n_s(&mut rx), vec![(1, 3), (1, 3)]);
+    // [3.5s,5.5s) holds it; the next window, [4.5s,6.5s), holds nothing.
+    assert_eq!(drain_n_s(&mut rx), vec![(1, 3)]);
 }
 
 /// Event-time sessions: out-of-order arrivals build the correct session set
@@ -696,13 +696,14 @@ fn partitioned_event_time_sessions() {
     engine.flush_final_watermark_sync().expect("drain");
     assert_eq!(
         drain_n_s(&mut rx),
-        vec![(2, 5), (1, 2), (1, 3)],
-        "sessions ordered by (session start, key): a@0s, b@0.2s, a@3s"
+        vec![(1, 2), (2, 5), (1, 3)],
+        "sessions in the order they close: b@0.2s+1s, a@0.5s+1s, a@3s+1s"
     );
 }
 
-/// High-ratio sliding (≥10, the shape that already compiled to the binned
-/// window): in watermark mode it emits grid windows, gated by the watermark.
+/// High-ratio sliding (≥10 slides per window): the windows start at the
+/// first event, a slide apart, and only those that hold an event give a
+/// result.
 #[test]
 fn high_ratio_sliding_event_time_grid() {
     let (mut engine, mut rx) = engine_with(
@@ -717,18 +718,15 @@ fn high_ratio_sliding_event_time_grid() {
     engine
         .process_batch_sync(vec![ev(1_000, 1), ev(21_000, 2)])
         .expect("process");
-    // wm=21s → the 10 grid windows [-18s,2s)…[0s,20s) (all containing ts=1s)
-    // graduate; every one holds exactly the ts=1s event.
-    let first = drain_n_s(&mut rx);
-    assert_eq!(first.len(), 10);
-    assert!(first.iter().all(|&e| e == (1, 1)));
+    // wm=21s → [1s,21s) closes with the event at 1s. The next window,
+    // [3s,23s), would hold only the event at 21s, after every window given:
+    // that event opens a new series.
+    assert_eq!(drain_n_s(&mut rx), vec![(1, 1)]);
 
     engine.flush_final_watermark_sync().expect("drain");
-    // The 10 grid windows [2s,22s)…[20s,40s) hold only ts=21s (the events
-    // are exactly 20s apart, so no half-open 20s window contains both).
-    let rest = drain_n_s(&mut rx);
-    assert_eq!(rest.len(), 10);
-    assert!(rest.iter().all(|&e| e == (1, 2)));
+    // [21s,41s) holds it (the events are exactly 20s apart, so no half-open
+    // 20s window holds both).
+    assert_eq!(drain_n_s(&mut rx), vec![(1, 2)]);
 }
 
 // =============================================================================

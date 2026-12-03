@@ -16,7 +16,8 @@ fn read(name: &str) -> String {
     std::fs::read_to_string(dir().join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
-fn check(id: &str, what: &str, vpl: &str, evt: &str, want: &Value) {
+fn check(id: &str, what: &str, vpl: &str, evt: &str, entry: &Value) {
+    let want = &entry["expect"];
     let out = run(vpl, evt);
     assert!(out.ok, "{id} ({what}): {:?}", out.notes);
     assert!(
@@ -24,7 +25,18 @@ fn check(id: &str, what: &str, vpl: &str, evt: &str, want: &Value) {
         "{id} ({what}): {:?}",
         out.notes
     );
-    assert_eq!(out.losses, Losses::default(), "{id} ({what})");
+    // The counters the entry lists, the others at 0.
+    let listed = |key: &str| entry["losses"][key].as_u64().unwrap_or(0);
+    let losses = Losses {
+        runs_dropped: listed("runs_dropped"),
+        runs_evicted: listed("runs_evicted"),
+        filters_without_value: listed("filters_without_value"),
+        timer_periods_skipped: listed("timer_periods_skipped"),
+        calls_cut: listed("calls_cut"),
+        times_unreadable: listed("times_unreadable"),
+        late_events: listed("late_events"),
+    };
+    assert_eq!(out.losses, losses, "{id} ({what})");
     assert_eq!(&Value::Array(out.emits), want, "{id} ({what})");
 }
 
@@ -45,14 +57,14 @@ fn simulate_gives_every_example_and_control_its_detections() {
         let id = entry["id"].as_str().unwrap();
         let vpl = read(entry["vpl"].as_str().unwrap());
         let evt = read(entry["events"].as_str().unwrap());
-        check(id, "as shipped", &vpl, &evt, &entry["expect"]);
+        check(id, "as shipped", &vpl, &evt, entry);
         for c in entry["controls"].as_array().unwrap() {
             let edits = c["edits"].as_array().unwrap();
             let (v, e) = match c["file"].as_str().unwrap() {
                 "vpl" => (edit(&vpl, edits), evt.clone()),
                 _ => (vpl.clone(), edit(&evt, edits)),
             };
-            check(id, c["what"].as_str().unwrap(), &v, &e, &c["expect"]);
+            check(id, c["what"].as_str().unwrap(), &v, &e, c);
         }
     }
 }

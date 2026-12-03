@@ -282,7 +282,7 @@ Session windows (`.window(session: <gap>)`) group events separated by periods of
 
 ### Event-Driven Gap Detection (Hot Path)
 
-When a new event arrives and the time since the last event exceeds the configured gap, the current session closes immediately and the new event starts a fresh session. This is the primary closure mechanism and operates per-event with no timer overhead.
+A session closes once its stream's clock is more than the gap past its last event (see [When windows close](../reference/windows-aggregations.md#when-windows-close)): an event that moves the clock that far closes it, after it is filed. This is the primary closure mechanism and runs after each event with no timer overhead.
 
 ### Periodic Sweep (Background)
 
@@ -304,7 +304,7 @@ When a context shuts down (via the shutdown signal), all remaining session windo
 
 ### Batch/Simulation Mode
 
-In simulation mode (no contexts), `flush_expired_sessions()` is called once after all events have been processed. This closes any trailing sessions that would otherwise remain open because no subsequent event triggered the gap detection.
+At the end of a bounded input (`varpulis simulate`), every session closes, as every window does.
 
 ---
 

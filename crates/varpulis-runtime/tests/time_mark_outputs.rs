@@ -189,6 +189,80 @@ async fn every_way_in_places_an_unreadable_time_at_its_types_time() {
     }
 }
 
+/// An event with no usable time moves no clock, on every way in. Placed at
+/// another type's later time, it would close its own type's windows there,
+/// and its type's next events would come too late for theirs.
+#[tokio::test]
+async fn every_way_in_files_an_unreadable_time_without_moving_a_clock() {
+    let program = parse(
+        "
+event A:
+    k: str
+
+event B:
+    k: str
+
+stream SA = A
+    .emit(k: k)
+
+stream WB = B
+    .window(1m)
+    .aggregate(n: count())
+    .emit(n: n)
+",
+    )
+    .expect("parse");
+    let events = || {
+        vec![
+            read("A", "a", "2026-11-29T12:00:00Z"),
+            // No B read yet: placed at A's 12:00.
+            no_time("B", "u"),
+            read("B", "b1", "2026-11-29T10:00:00Z"),
+            read("B", "b2", "2026-11-29T10:00:30Z"),
+            read("B", "b3", "2026-11-29T10:02:00Z"),
+        ]
+    };
+    for way in [
+        "process",
+        "process_shared",
+        "process_batch",
+        "process_batch_shared",
+        "process_batch_sync",
+    ] {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut engine = Engine::new(tx);
+        engine.load(&program).expect("load");
+        match way {
+            "process" => {
+                for event in events() {
+                    engine.process(event).await.unwrap();
+                }
+            }
+            "process_shared" => {
+                for event in events() {
+                    engine.process_shared(Arc::new(event)).await.unwrap();
+                }
+            }
+            "process_batch" => engine.process_batch(events()).await.unwrap(),
+            "process_batch_shared" => engine
+                .process_batch_shared(events().into_iter().map(Arc::new).collect())
+                .await
+                .unwrap(),
+            _ => engine.process_batch_sync(events()).unwrap(),
+        }
+        // B's clock reached 10:02: the minute from 10:00 gave its two
+        // events. The B at 12:00 waits for B's clock.
+        let mut counts = Vec::new();
+        while let Ok(out) = rx.try_recv() {
+            if let Some(n) = out.get("n").and_then(Value::as_int) {
+                counts.push(n);
+            }
+        }
+        assert_eq!(counts, vec![2], "{way}");
+        assert_eq!(engine.loss_counters().late_events, 0, "{way}");
+    }
+}
+
 /// A type the program no longer reads, after a reload or in a snapshot
 /// taken before one, gives it no time: an event of that type stamped
 /// hours ahead would set where an event with no usable time goes.

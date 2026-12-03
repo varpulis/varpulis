@@ -261,6 +261,58 @@ last step (`.where(x > 1)`), which reads the match and has no value
 events no run takes (W035). `.partition_by(a.user)` reads `user` on every
 step's event, as documented.
 
+### Changed (breaking): results that change, in windows
+
+What a program gave before, and what it gives now, as the docs say. Every
+time window, tumbling, sliding or session, partitioned or not, holds its
+events in time order and closes once its stream's clock reaches its end.
+It is the same window on both execution paths and in every build.
+
+- A sliding time window gave a result when one of its events arrived, from
+  the events of the size before it, and skipped the slides no event
+  reached: `.window(5s, sliding: 2s)` over events at 0, 2.5, 3, 3.5 and
+  4 s gave 1 and 2, never the five together. Now its windows start at the
+  first event, a slide apart, and each gives its result once the clock
+  passes its end: 5, 4, then 1. A batch gave other results than its
+  events one by one; now the same when they come in time order. The
+  by-example program `07_sliding_window` gives four windows: the last
+  closes at the end of the input.
+- A window over two types closed on the next event it received:
+  `merge(A, B).window(5s)` over B at 0 s, A at 1 s, A at 6 s, B at 3 s,
+  A at 7 s and B at 8 s gave 2 and 4. Now it waits for the slower type's
+  clock: 3 and 3.
+- A late event went into the window open when it came (a tumbling window
+  without `.watermark()`), into the open session, whose next gap it
+  measured (a session window without it), or into a session of its own (a
+  `.watermark()` session window). Now every time window files an event
+  where its time puts it, and drops one that comes after its window has
+  given its result, counted in `late_events`. An event that bridges the
+  gap of two sessions joins them.
+- With `.watermark()`, the tumbling window after one the watermark closed
+  started at the watermark's time. Now it starts at its earliest event,
+  as without.
+- With `varpulis-runtime`'s `arrow` feature (in its defaults, so on in any
+  build of the whole workspace), a tumbling time window was a bin on the
+  epoch, and a snapshot did not keep it: `.window(4500ms)` over events 3 s
+  and 5 s after a multiple of 4.5 s gave two results. The columnar window
+  is gone, with `WindowedColumnarAggregateState`: every build gives the
+  documented window, one result here, at the same times. The columnar
+  aggregate functions stay.
+- A snapshot did not keep a sliding window: restored, a count window never
+  emitted and a time window lost what it held. Now it keeps them, and each
+  time window's clock.
+- The asynchronous path closed a window when one of its own events
+  arrived, or on `.watermark()`. Now it closes windows on the clocks after
+  each event and each batch, as the synchronous path does.
+  `Engine::advance_external_watermark` moves the clock of the type it
+  names, when the program reads that type.
+- A stream with no `.emit()`, `.to()` or `.process()` sent to the output
+  the windows still open at the end of the input, and none of the others:
+  four windows, one result out. Now it sends none, at any close; the
+  streams that read it get them all.
+- `EngineBuilder::plan_checkpointing` does nothing: every window is
+  checkpointed.
+
 ### Fixed: names, chains and arguments read as written
 
 - A stream reads a named pattern declared below it, as one declared above
@@ -295,8 +347,7 @@ step's event, as documented.
 
 - A stream with no `.emit()`, no `.to()` (nor `.print()`, `.log()`,
   `.tap()`, `.alert()`, `.process()`) that no other stream reads outputs
-  nothing, except a window still open when the input ends, which the
-  end-of-input flush sends. `varpulis check` and the load warn (W004):
+  nothing, at the end of the input too. `varpulis check` and the load warn (W004):
   `Program::warnings()` gives the load's warnings, `varpulis simulate`
   prints them before it runs, the WASM build's `load()` returns them in
   `warnings`, and `check` gives a refused program's warnings with its
@@ -346,18 +397,11 @@ step's event, as documented.
 - Events dropped for coming too late were counted nowhere. The new
   `late_events` loss counter counts them, once per event at each place
   that drops one: behind the watermark by more than a stream's
-  `.allowed_lateness()` allows (before any stream reads it), at a
-  `.watermark()` tumbling or sliding window whose windows for the event
-  had all given their result, and, in `varpulis-runtime` built with its
-  `arrow` feature, at the columnar `.window().aggregate()` whose bin for
-  the event was already flushed. `Program::losses`, the playground and its
-  `Losses` show it. The other windows count no late event. Without
-  `.watermark()`, a tumbling window puts it in the window open when it
-  comes (in `varpulis-engine`), a sliding one keeps it only while it is
-  within its span of the latest event, and a session one puts it in the
-  open session and measures the next gap from its time. A `.watermark()`
-  session window puts it in another session once it has given the
-  event's.
+  `.allowed_lateness()` allows (before any stream reads it), and at a
+  time window, after its window for the event has given its result (see
+  the windows above). `Program::losses`, the playground and its `Losses`
+  show it. The playground's example of late meter readings shows two,
+  without its watermark.
 
 ### Added — a harness that looks for silent wrong results
 

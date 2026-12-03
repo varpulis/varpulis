@@ -47,8 +47,6 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 // Re-export NamedPattern from types
 pub use types::NamedPattern;
-#[cfg(feature = "arrow")]
-pub use types::WindowedColumnarAggregateState;
 pub use types::{
     AggregatorState, EngineConfig, EngineMetrics, LossCounters, PartitionedAggregatorState,
     ReloadReport, SinkBinding, SourceBinding, UserFunction,
@@ -141,8 +139,6 @@ pub struct Engine {
     pub(super) context_map: ContextMap,
     /// Per-source watermark tracker for event-time processing
     pub(super) watermark_tracker: Option<PerSourceWatermarkTracker>,
-    /// Last applied watermark (for detecting advances)
-    pub(super) last_applied_watermark: Option<DateTime<Utc>>,
     /// Each input event type's clock: the latest timestamp read of that type.
     /// A time window closes once the clocks of the types feeding it have
     /// passed its end (plus the out-of-orderness its stream declares), on any
@@ -199,12 +195,6 @@ pub struct Engine {
     /// the fused columnar ops carry state that checkpoint/restore does not
     /// capture, silently breaking exactly-once on the default (arrow) build.
     ///
-    /// Every read of this flag sits behind `#[cfg(feature = "arrow")]`, so
-    /// without `arrow` it is genuinely write-only — the allow is scoped to
-    /// exactly that configuration so the warning still fires if the reads
-    /// ever disappear from an arrow build.
-    #[cfg_attr(not(feature = "arrow"), allow(dead_code))]
-    pub(super) checkpoint_planned: bool,
     /// Async checkpoint manager for non-blocking persistence (Chandy-Lamport mode)
     #[cfg(feature = "async-runtime")]
     pub(super) async_checkpoint_manager: Option<crate::persistence::AsyncCheckpointManager>,
@@ -350,7 +340,6 @@ impl Engine {
             metrics: None,
             context_map: ContextMap::new(),
             watermark_tracker: None,
-            last_applied_watermark: None,
             source_clocks: FxHashMap::default(),
             idle_grace: None,
             source_seen: FxHashMap::default(),
@@ -364,7 +353,6 @@ impl Engine {
             transactional_id_prefix: None,
             shared_hamlet_aggregators: Vec::new(),
             checkpoint_manager: None,
-            checkpoint_planned: false,
             #[cfg(feature = "async-runtime")]
             async_checkpoint_manager: None,
             credentials_store: None,
@@ -413,7 +401,6 @@ impl Engine {
                 events_processed: 0,
                 output_events_emitted: 0,
                 watermark_tracker: None,
-                last_applied_watermark: None,
                 source_clocks: FxHashMap::default(),
                 idle_grace: None,
                 source_seen: FxHashMap::default(),
@@ -427,7 +414,6 @@ impl Engine {
                 transactional_id_prefix: None,
                 shared_hamlet_aggregators: Vec::new(),
                 checkpoint_manager: None,
-                checkpoint_planned: false,
                 dlq_path: None,
                 dlq_config: crate::dead_letter::DlqConfig::default(),
                 dlq: None,
@@ -1747,12 +1733,12 @@ impl Engine {
             }
             for op in &stream.operations {
                 c.late_events += match op {
-                    RuntimeOp::Window(WindowType::BinnedSliding(w)) => w.late_events(),
-                    RuntimeOp::Window(WindowType::PartitionedBinnedSliding(w)) => w.late_events(),
-                    #[cfg(feature = "arrow")]
-                    RuntimeOp::WindowedColumnarAggregate(w) => w.late_events(),
-                    #[cfg(feature = "arrow")]
-                    RuntimeOp::PartitionedWindowedColumnarAggregate(w) => w.late_events(),
+                    RuntimeOp::Window(WindowType::Tumbling(w)) => w.late_events(),
+                    RuntimeOp::Window(WindowType::Sliding(w)) => w.late_events(),
+                    RuntimeOp::Window(WindowType::Session(w)) => w.late_events(),
+                    RuntimeOp::Window(WindowType::PartitionedTumbling(w)) => w.late_events(),
+                    RuntimeOp::Window(WindowType::PartitionedSliding(w)) => w.late_events(),
+                    RuntimeOp::Window(WindowType::PartitionedSession(w)) => w.late_events(),
                     _ => 0,
                 };
             }
@@ -2259,8 +2245,6 @@ impl Engine {
                             WindowType::PartitionedSession(w) => w.checkpoint(),
                             WindowType::PartitionedTumbling(w) => w.checkpoint(),
                             WindowType::PartitionedSliding(w) => w.checkpoint(),
-                            WindowType::BinnedSliding(w) => w.checkpoint(),
-                            WindowType::PartitionedBinnedSliding(w) => w.checkpoint(),
                         };
                         window_states.insert(name.clone(), cp);
                     }
@@ -2273,25 +2257,21 @@ impl Engine {
                                 crate::persistence::PartitionedWindowCheckpoint {
                                     events: sub_cp.events,
                                     window_start_ms: sub_cp.window_start_ms,
+                                    ..Default::default()
                                 },
                             );
                         }
                         window_states.insert(
                             name.clone(),
                             WindowCheckpoint {
-                                events: Vec::new(),
-                                window_start_ms: None,
-                                last_emit_ms: None,
                                 partitions,
+                                ..WindowCheckpoint::default()
                             },
                         );
                     }
                     RuntimeOp::PartitionedSlidingCountWindow(pw) => {
-                        // Per-partition sliding-count buffers hold live events;
-                        // snapshot each like PartitionedWindow. (The
-                        // `events_since_emit` slide counter is intentionally
-                        // reset to 0 on restore — a fidelity quirk shared with
-                        // the non-partitioned `SlidingCount` arm above.)
+                        // Per-partition sliding-count buffers hold live events,
+                        // with the count since each one's last result.
                         let mut partitions = std::collections::HashMap::new();
                         for (key, scw) in &pw.windows {
                             let sub_cp = scw.checkpoint();
@@ -2300,16 +2280,16 @@ impl Engine {
                                 crate::persistence::PartitionedWindowCheckpoint {
                                     events: sub_cp.events,
                                     window_start_ms: sub_cp.window_start_ms,
+                                    since_emit: sub_cp.since_emit,
+                                    ..Default::default()
                                 },
                             );
                         }
                         window_states.insert(
                             name.clone(),
                             WindowCheckpoint {
-                                events: Vec::new(),
-                                window_start_ms: None,
-                                last_emit_ms: None,
                                 partitions,
+                                ..WindowCheckpoint::default()
                             },
                         );
                     }
@@ -2416,16 +2396,13 @@ impl Engine {
                             WindowType::PartitionedSession(w) => w.restore(wcp),
                             WindowType::PartitionedTumbling(w) => w.restore(wcp),
                             WindowType::PartitionedSliding(w) => w.restore(wcp),
-                            WindowType::BinnedSliding(w) => w.restore(wcp),
-                            WindowType::PartitionedBinnedSliding(w) => w.restore(wcp),
                         },
                         RuntimeOp::PartitionedWindow(pw) => {
                             for (key, pcp) in &wcp.partitions {
                                 let sub_wcp = crate::persistence::WindowCheckpoint {
                                     events: pcp.events.clone(),
                                     window_start_ms: pcp.window_start_ms,
-                                    last_emit_ms: None,
-                                    partitions: std::collections::HashMap::new(),
+                                    ..Default::default()
                                 };
                                 let window = pw
                                     .windows
@@ -2439,8 +2416,8 @@ impl Engine {
                                 let sub_wcp = crate::persistence::WindowCheckpoint {
                                     events: pcp.events.clone(),
                                     window_start_ms: pcp.window_start_ms,
-                                    last_emit_ms: None,
-                                    partitions: std::collections::HashMap::new(),
+                                    since_emit: pcp.since_emit,
+                                    ..Default::default()
                                 };
                                 let window = pw.windows.entry(key.clone()).or_insert_with(|| {
                                     SlidingCountWindow::new(pw.window_size, pw.slide_size)
@@ -2482,9 +2459,6 @@ impl Engine {
             }
             if let Some(ref mut tracker) = self.watermark_tracker {
                 tracker.restore(wcp);
-                self.last_applied_watermark = wcp
-                    .effective_watermark_ms
-                    .and_then(DateTime::from_timestamp_millis);
             }
         }
 
@@ -2548,32 +2522,6 @@ impl Engine {
         store: std::sync::Arc<dyn crate::persistence::StateStore>,
         config: crate::persistence::CheckpointConfig,
     ) -> Result<(), crate::persistence::StoreError> {
-        // Fusion happens during load(); if the engine was loaded without
-        // declaring checkpoint intent (EngineBuilder::plan_checkpointing), any
-        // fused columnar-aggregate ops are already compiled and their per-bin
-        // window state is NOT captured by checkpoint/restore. Warn loudly
-        // rather than lose that state silently on recovery.
-        #[cfg(feature = "arrow")]
-        if !self.checkpoint_planned {
-            let has_fused = self.streams.values().any(|s| {
-                s.operations.iter().any(|op| {
-                    matches!(
-                        op,
-                        RuntimeOp::WindowedColumnarAggregate(_)
-                            | RuntimeOp::PartitionedWindowedColumnarAggregate(_)
-                    )
-                })
-            });
-            if has_fused {
-                warn!(
-                    "enable_checkpointing: pipeline contains fused columnar-aggregate \
-                     ops whose windowed state is NOT checkpointed — restore will lose it. \
-                     Build the engine with EngineBuilder::plan_checkpointing(true) before \
-                     load() so the checkpointable classic Window+Aggregate path is used."
-                );
-            }
-        }
-
         let manager = crate::persistence::CheckpointManager::new(store, config)?;
 
         if let Some(cp) = manager.recover()? {
@@ -2703,7 +2651,12 @@ impl Engine {
         }
     }
 
-    /// Advance the watermark from an external source (async-runtime only).
+    /// Advance the watermark from an external source (async-runtime only):
+    /// no event of `source_context` earlier than `watermark_ms` is to come.
+    /// The watermark decides which events are dropped as late before any
+    /// stream reads them. When `source_context` is an event type the
+    /// program reads, its clock moves there too, as an event of that type
+    /// at that time would move it, and the windows it has passed close.
     #[cfg(feature = "async-runtime")]
     #[tracing::instrument(skip(self))]
     pub async fn advance_external_watermark(
@@ -2711,109 +2664,77 @@ impl Engine {
         source_context: &str,
         watermark_ms: i64,
     ) -> Result<(), error::EngineError> {
-        if let Some(ref mut tracker) = self.watermark_tracker {
-            if let Some(wm) = DateTime::from_timestamp_millis(watermark_ms) {
+        if let Some(wm) = DateTime::from_timestamp_millis(watermark_ms) {
+            if let Some(ref mut tracker) = self.watermark_tracker {
                 tracker.advance_source_watermark(source_context, wm);
-
-                if let Some(new_wm) = tracker.effective_watermark() {
-                    if self.last_applied_watermark.is_none_or(|last| new_wm > last) {
-                        self.apply_watermark_to_windows(new_wm).await?;
-                        self.last_applied_watermark = Some(new_wm);
-                    }
+            }
+            if self.reads_time_of(source_context) {
+                let clock = self
+                    .source_clocks
+                    .entry(source_context.to_string())
+                    .or_insert(wm);
+                if wm > *clock {
+                    *clock = wm;
                 }
             }
         }
-        Ok(())
+        self.flush_watermark().await
     }
 
-    /// Graduate any windows the current event-derived watermark has passed
-    /// (C2b). Called at the tail of every async dispatch path; shares the
-    /// monotonic `last_applied_watermark` gate with
-    /// [`Self::advance_external_watermark`] so the two drivers compose
-    /// without double-firing. No-op when watermark tracking is off.
+    /// Close every window and absence the clocks of the event types feeding
+    /// it have passed (async-runtime only), as the sync path does after each
+    /// batch: with an idle grace set, a quiet type's clock has moved on too.
+    /// Every async dispatch path calls it after its event or batch.
     #[cfg(feature = "async-runtime")]
     pub async fn flush_watermark(&mut self) -> Result<(), error::EngineError> {
-        let Some(wm) = self.effective_watermark() else {
-            return Ok(());
-        };
-        if self.last_applied_watermark.is_none_or(|last| wm > last) {
-            self.apply_watermark_to_windows(wm).await?;
-            self.last_applied_watermark = Some(wm);
+        if self.idle_grace.is_some() {
+            self.advance_quiet_sources(std::time::Instant::now());
         }
-        Ok(())
+        self.close_windows_async(dispatch::CloseAt::Clock).await
     }
 
-    /// Sync sibling of [`Self::flush_watermark`] for the sync dispatch path.
+    /// Sync sibling of [`Self::flush_watermark`].
     pub fn flush_watermark_sync(&mut self) -> Result<(), error::EngineError> {
-        let Some(wm) = self.effective_watermark() else {
-            return Ok(());
-        };
-        if self.last_applied_watermark.is_none_or(|last| wm > last) {
-            self.apply_watermark_to_windows_sync_inner(wm, false, false)?;
-            self.last_applied_watermark = Some(wm);
+        if self.idle_grace.is_some() {
+            self.advance_quiet_sources(std::time::Instant::now());
         }
-        Ok(())
+        self.close_windows_sync(dispatch::CloseAt::Clock)
     }
 
-    /// Final end-of-input drain (C2b): graduate ALL remaining watermark-driven
-    /// windows as if the watermark had advanced past every buffered event.
-    ///
-    /// Only C2b event-time windows are drained — arrival-driven windows keep
-    /// today's EOF behavior (partial buffers dropped). Neither the tracker
-    /// nor `last_applied_watermark` is advanced; this is issued exactly once
-    /// at end-of-input / shutdown, never mid-stream. No-op when watermark
-    /// tracking is off.
+    /// The same as [`Self::flush_end_of_input`], kept for hosts that call
+    /// it at the end of their input or at shutdown.
     #[cfg(feature = "async-runtime")]
     pub async fn flush_final_watermark(&mut self) -> Result<(), error::EngineError> {
-        if self.watermark_tracker.is_none() {
-            return Ok(());
-        }
-        self.apply_watermark_to_windows_inner(DateTime::<Utc>::MAX_UTC, true, false)
-            .await
+        self.flush_end_of_input().await
     }
 
     /// Drain every still-open window at the end of a bounded input.
     ///
-    /// [`Self::flush_final_watermark`] graduates only watermark-driven windows,
-    /// and returns immediately when the program declares no `.watermark()`. For
-    /// a bounded source — an event file under `simulate`, a log under `detect`
-    /// — there is by definition no more data, so an arrival-driven window that
-    /// has not reached its boundary never will. Dropping its contents means the
-    /// final burst in a log produces no alert, which for a detection product is
+    /// For a bounded source — an event file under `simulate`, a log under
+    /// `detect` — there is by definition no more data, so a window that has
+    /// not reached its end never will. Dropping its contents means the final
+    /// burst in a log produces no alert, which for a detection product is
     /// precisely the burst that matters.
     ///
-    /// Unbounded runs (`varpulis run`) must NOT call this: there, a window that
-    /// has not closed is simply still filling.
+    /// Every time window closes, upstream first, and what it emits reaches
+    /// the streams below before their own windows close, as on the event
+    /// clock. Unbounded runs (`varpulis run`) must NOT call this: there, a
+    /// window that has not closed is simply still filling.
     #[cfg(feature = "async-runtime")]
     pub async fn flush_end_of_input(&mut self) -> Result<(), error::EngineError> {
-        self.apply_watermark_to_windows_inner(DateTime::<Utc>::MAX_UTC, false, true)
+        self.close_windows_async(dispatch::CloseAt::EndOfInput)
             .await
     }
 
-    /// Sync sibling of [`Self::flush_final_watermark`] for sync hosts.
+    /// Sync sibling of [`Self::flush_final_watermark`].
     pub fn flush_final_watermark_sync(&mut self) -> Result<(), error::EngineError> {
-        if self.watermark_tracker.is_none() {
-            return Ok(());
-        }
-        self.apply_watermark_to_windows_sync_inner(
-            chrono::DateTime::<chrono::Utc>::MAX_UTC,
-            true,
-            false,
-        )
+        self.flush_end_of_input_sync()
     }
 
     /// Sync sibling of [`Self::flush_end_of_input`], for the synchronous
     /// dispatch path that `simulate`, `detect` and `analyze` take by default.
-    ///
-    /// Every time window closes, upstream first, and what it emits reaches the
-    /// streams below before their own windows close, as on the event clock.
     pub fn flush_end_of_input_sync(&mut self) -> Result<(), error::EngineError> {
-        self.close_windows_sync(dispatch::CloseAt::EndOfInput)?;
-        self.apply_watermark_to_windows_sync_inner(
-            chrono::DateTime::<chrono::Utc>::MAX_UTC,
-            false,
-            true,
-        )
+        self.close_windows_sync(dispatch::CloseAt::EndOfInput)
     }
 
     /// Set the side-output stream for a stream's late-data config.

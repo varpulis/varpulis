@@ -857,9 +857,8 @@ fn aggregate_arity(v: &mut Validator, name: &str, args: &[Arg], span: Span) {
 }
 
 /// A stream with no `.emit()` and no `.to()` that no other stream reads:
-/// what it computes is not output, except a window still open when the
-/// input ends, which the end-of-input flush sends. A warning, since it
-/// loads and runs.
+/// what it computes is not output, whatever closes its windows. A warning,
+/// since it loads and runs.
 pub(super) fn check_unread_streams(v: &mut Validator, program: &crate::ast::Program) {
     let mut read: Vec<&str> = Vec::new();
     for stmt in &program.statements {
@@ -911,7 +910,7 @@ pub(super) fn check_unread_streams(v: &mut Validator, program: &crate::ast::Prog
                 NOT_OUTPUT,
                 format!(
                     "stream '{name}' has no `.emit()` and no `.to()`, and no stream reads it: \
-                     its results are not output, except a window still open when the input ends"
+                     its results are not output"
                 ),
                 "end it with `.emit(...)` to name what it outputs, or `.to(...)` to send it"
                     .to_string(),

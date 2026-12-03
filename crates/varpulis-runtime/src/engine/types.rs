@@ -15,9 +15,8 @@ use crate::event::SharedEvent;
 use crate::join::JoinBuffer;
 use crate::sase::SaseEngine;
 use crate::window::{
-    BinnedSlidingWindow, CountWindow, PartitionedBinnedSlidingWindow, PartitionedSessionWindow,
-    PartitionedSlidingWindow, PartitionedTumblingWindow, SessionWindow, SlidingCountWindow,
-    SlidingWindow, TumblingWindow,
+    CountWindow, PartitionedSessionWindow, PartitionedSlidingWindow, PartitionedTumblingWindow,
+    SessionWindow, SlidingCountWindow, SlidingWindow, TumblingWindow,
 };
 
 // =============================================================================
@@ -110,16 +109,12 @@ pub struct LossCounters {
     /// arrival time, and `timestamp` has no value on it.
     pub times_unreadable: u64,
     /// Events dropped for coming too late: behind the watermark by more
-    /// than a stream's `.allowed_lateness()` allows; within it, at a
-    /// `.watermark()` tumbling or sliding window whose windows for the event
-    /// had all given their result; or, with the `arrow` feature, at the
-    /// columnar `.window().aggregate()` that had already flushed the
-    /// event's bin. The other windows count no late event. Without
-    /// `.watermark()`, a tumbling window takes it into the window open when
-    /// it comes, a sliding one keeps it only while it is within its span of
-    /// the latest event, and a session one takes it into the open session
-    /// and measures the next gap from its time. A `.watermark()` session
-    /// window puts it in another session once it has given the event's.
+    /// than a stream's `.allowed_lateness()` allows, before any stream
+    /// reads them; or at a time window (tumbling, sliding or session,
+    /// partitioned or not), stamped before the end of a window it belongs
+    /// to that has given its result, or opening a window whose end the
+    /// clock had already passed. No window takes such an event. A count
+    /// window takes every event.
     ///
     /// Counted once per event at each place that drops it: before any
     /// stream (the watermark), or at a window. An event that the windows of
@@ -338,27 +333,6 @@ pub enum RuntimeOp {
     Aggregate(AggregatorState),
     /// Partitioned aggregate - maintains separate aggregators per partition key
     PartitionedAggregate(PartitionedAggregatorState),
-    /// Phase-2 fused operator: tumbling window + partitioned aggregate, with
-    /// columnar streaming accumulator state living per `(bin, group_idx)`
-    /// across arriving event batches. The compiler emits this in place of
-    /// `Window(PartitionedTumbling) → PartitionedAggregate` whenever the
-    /// `arrow` feature is enabled and the aggregator only uses
-    /// columnar-supported functions (sum/avg/min/max/count).
-    ///
-    /// Semantics differ from `PartitionedTumbling` in that bins are
-    /// **absolutely aligned** (`bin_start = floor(ts / bin_ms) * bin_ms`)
-    /// rather than per-partition-origin. This matches Flink/Arroyo and
-    /// most user expectations of "tumble every N seconds of wall clock".
-    #[cfg(feature = "arrow")]
-    PartitionedWindowedColumnarAggregate(PartitionedWindowedColumnarAggregateState),
-    /// Phase-3b fused operator: tumbling window + non-partitioned columnar
-    /// aggregate. Non-partitioned mirror of
-    /// [`Self::PartitionedWindowedColumnarAggregate`] emitted by the
-    /// compiler in place of `Window(Tumbling) → Aggregate` when no
-    /// `.partition_by(...)` is present and the aggregator uses only
-    /// columnar-supported functions (sum/avg/min/max/count).
-    #[cfg(feature = "arrow")]
-    WindowedColumnarAggregate(WindowedColumnarAggregateState),
     /// Having filter - filter aggregation results (post-aggregate filtering)
     Having(varpulis_core::ast::Expr),
     /// Select/projection with computed fields
@@ -409,10 +383,6 @@ impl RuntimeOp {
             Self::PartitionedSlidingCountWindow(_) => "PartitionedSlidingCountWindow",
             Self::Aggregate(_) => "Aggregate",
             Self::PartitionedAggregate(_) => "PartitionedAggregate",
-            #[cfg(feature = "arrow")]
-            Self::PartitionedWindowedColumnarAggregate(_) => "PartitionedWindowedColumnarAggregate",
-            #[cfg(feature = "arrow")]
-            Self::WindowedColumnarAggregate(_) => "WindowedColumnarAggregate",
             Self::Having(_) => "Having",
             Self::Select(_) => "Select",
             Self::Emit(_) => "Emit",
@@ -843,166 +813,6 @@ impl PartitionedAggregatorState {
     }
 }
 
-/// Phase-3b fused tumbling-window + non-partitioned columnar aggregate.
-///
-/// Non-partitioned analog of `PartitionedWindowedColumnarAggregateState`.
-/// Wraps a `crate::arrow_aggregate::streaming::StreamingWindow`
-/// (bin-keyed single-group streaming aggregator) plus the per-bin
-/// duration.
-///
-/// Emitted by `engine::compilation` when `Window(Tumbling) → Aggregate`
-/// is seen without a preceding `.partition_by(...)` and every
-/// aggregation function is in the columnar-supported set.
-#[cfg(feature = "arrow")]
-pub struct WindowedColumnarAggregateState {
-    pub bin_duration_ms: i64,
-    pub(crate) inner: crate::arrow_aggregate::streaming::StreamingWindow,
-}
-
-#[cfg(feature = "arrow")]
-impl std::fmt::Debug for WindowedColumnarAggregateState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WindowedColumnarAggregateState")
-            .field("bin_duration_ms", &self.bin_duration_ms)
-            .field("inner", &self.inner)
-            .finish()
-    }
-}
-
-#[cfg(feature = "arrow")]
-impl WindowedColumnarAggregateState {
-    /// Build the fused operator from a bin duration and a phase-1
-    /// [`crate::aggregation::Aggregator`]. Returns `None` if the
-    /// aggregator uses any function the columnar path doesn't support.
-    /// Callers must gate with `Aggregator::supported_for_columnar()`
-    /// first; this is a defensive double-check.
-    pub fn try_new(
-        bin_duration_ms: i64,
-        aggregator: &crate::aggregation::Aggregator,
-    ) -> Option<Self> {
-        let template =
-            crate::arrow_aggregate::streaming::StreamingNonPartitionedTemplate::from_aggregator(
-                aggregator,
-            )?;
-        let inner =
-            crate::arrow_aggregate::streaming::StreamingWindow::new(template, bin_duration_ms);
-        Some(Self {
-            bin_duration_ms,
-            inner,
-        })
-    }
-
-    /// Ingest a batch, flush any bins whose end is at or below the
-    /// watermark. Returns `(bin_start_ms, per-alias results)` for each
-    /// flushed bin.
-    pub fn ingest_and_flush(
-        &mut self,
-        events: &[SharedEvent],
-    ) -> Vec<(i64, IndexMap<String, Value>)> {
-        self.inner.ingest_and_flush(events)
-    }
-
-    /// Force-flush all remaining bins (engine shutdown / end-of-stream).
-    #[allow(dead_code)]
-    pub fn flush_all(&mut self) -> Vec<(i64, IndexMap<String, Value>)> {
-        self.inner.flush_all()
-    }
-
-    /// Flush the bins the event clock `wm_ms` has closed.
-    pub fn flush_through(&mut self, wm_ms: i64) -> Vec<(i64, IndexMap<String, Value>)> {
-        self.inner.flush_through(wm_ms)
-    }
-
-    /// Events dropped because their bin had already been flushed
-    /// ([`LossCounters::late_events`]).
-    pub fn late_events(&self) -> u64 {
-        self.inner.late_dropped()
-    }
-}
-
-/// State for the phase-2 fused tumbling-window + partitioned columnar
-/// aggregate operator. Lives behind the `arrow` feature flag.
-///
-/// Wraps a [`crate::arrow_aggregate::streaming::StreamingPartitionedWindow`]
-/// (the bin-keyed streaming aggregator) plus the per-bin duration. The
-/// pipeline dispatcher hands incoming events to `ingest_and_flush` and
-/// converts the row-shaped output back to `AggregationResult` events.
-#[cfg(feature = "arrow")]
-pub struct PartitionedWindowedColumnarAggregateState {
-    pub partition_key: String,
-    pub bin_duration_ms: i64,
-    pub(crate) inner: crate::arrow_aggregate::streaming::StreamingPartitionedWindow,
-}
-
-#[cfg(feature = "arrow")]
-impl std::fmt::Debug for PartitionedWindowedColumnarAggregateState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PartitionedWindowedColumnarAggregateState")
-            .field("partition_key", &self.partition_key)
-            .field("bin_duration_ms", &self.bin_duration_ms)
-            .field("inner", &self.inner)
-            .finish()
-    }
-}
-
-#[cfg(feature = "arrow")]
-impl PartitionedWindowedColumnarAggregateState {
-    /// Build the fused operator from a partition key, bin duration, and
-    /// a phase-1 [`crate::aggregation::Aggregator`]. Returns `None` if
-    /// the aggregator uses any function the columnar path doesn't
-    /// support — callers must gate with `Aggregator::supported_for_columnar()`
-    /// first; this is a defensive double-check.
-    pub fn try_new(
-        partition_key: String,
-        bin_duration_ms: i64,
-        aggregator: &crate::aggregation::Aggregator,
-    ) -> Option<Self> {
-        let template =
-            crate::arrow_aggregate::streaming::StreamingAggregatorTemplate::from_aggregator(
-                partition_key.clone(),
-                aggregator,
-            )?;
-        let inner = crate::arrow_aggregate::streaming::StreamingPartitionedWindow::new(
-            template,
-            bin_duration_ms,
-        );
-        Some(Self {
-            partition_key,
-            bin_duration_ms,
-            inner,
-        })
-    }
-
-    /// Hand a batch of events to the streaming aggregator, drain any
-    /// bins flushed by the watermark advance, and return them in
-    /// `(bin_start_ms, partition_key, agg_results)` form.
-    pub fn ingest_and_flush(
-        &mut self,
-        events: &[SharedEvent],
-    ) -> Vec<(i64, String, IndexMap<String, Value>)> {
-        self.inner.ingest_and_flush(events)
-    }
-
-    /// Force-flush all remaining bins (engine shutdown / end-of-stream).
-    /// Wired into the engine teardown path so the final partial windows
-    /// aren't lost. Currently unused on the steady-state hot path.
-    #[allow(dead_code)]
-    pub fn flush_all(&mut self) -> Vec<(i64, String, IndexMap<String, Value>)> {
-        self.inner.flush_all()
-    }
-
-    /// Flush the bins the event clock `wm_ms` has closed.
-    pub fn flush_through(&mut self, wm_ms: i64) -> Vec<(i64, String, IndexMap<String, Value>)> {
-        self.inner.flush_through(wm_ms)
-    }
-
-    /// Events dropped because their bin had already been flushed
-    /// ([`LossCounters::late_events`]).
-    pub fn late_events(&self) -> u64 {
-        self.inner.late_dropped()
-    }
-}
-
 /// Configuration for pattern matching
 #[allow(dead_code)]
 pub struct PatternConfig {
@@ -1032,8 +842,6 @@ pub enum WindowType {
     PartitionedSliding(PartitionedSlidingWindow),
     Session(SessionWindow),
     PartitionedSession(PartitionedSessionWindow),
-    BinnedSliding(BinnedSlidingWindow),
-    PartitionedBinnedSliding(PartitionedBinnedSlidingWindow),
 }
 
 /// Where one `.emit()` item's value comes from.

@@ -157,36 +157,6 @@ fn feed() -> Vec<(&'static str, String)> {
 
 type Out = Vec<(String, String, serde_json::Value)>;
 
-/// The streams of the programs that hold a tumbling time window.
-const WINDOWS: [&str; 3] = ["WB", "WA", "PW"];
-
-/// Whether a snapshot keeps the events of a tumbling time window. With
-/// `varpulis-runtime`'s `arrow` feature (in its defaults, so on in any build
-/// of the whole workspace, CI's included; `varpulis-engine` alone turns it
-/// off), the columnar window keeps none, and a restore loses what it held
-/// whatever the placement times: the audit's H26. The test asks, as the
-/// harness does, because the same test binary must be green in both builds.
-fn snapshots_keep_windows() -> bool {
-    let source = "
-event B:
-    k: str
-
-stream WB = B
-    .window(1m)
-    .aggregate(n: count())
-    .emit(n: n)
-";
-    let mut before = compile(source, false);
-    before.feed_json("B", at(10, 0, 0, "p").as_bytes()).unwrap();
-    let mut after = compile(source, false);
-    after.restore(&before.snapshot().unwrap()).unwrap();
-    // Past the end of the minute: the window gives the event it kept.
-    !after
-        .feed_json("B", at(10, 2, 0, "q").as_bytes())
-        .unwrap()
-        .is_empty()
-}
-
 /// What `events` give, one list per event, then the end of the input.
 fn run(program: &mut Program, events: &[(&str, String)]) -> Vec<Out> {
     let out = |emits: Vec<varpulis_engine::Emit>| -> Out {
@@ -220,24 +190,13 @@ fn run(program: &mut Program, events: &[(&str, String)]) -> Vec<Out> {
 /// B's next event with no usable time then goes at A's 12:00, where the
 /// run that never stopped put it at B's 10:00:30 and dropped it as late.
 ///
-/// In a build where a snapshot keeps no window ([`snapshots_keep_windows`]),
-/// the window streams are left out of the comparison.
+/// The window streams are compared in every build: with `varpulis-runtime`'s
+/// `arrow` feature a snapshot kept no tumbling window (the audit's H26), and
+/// they were left out there.
 #[test]
 fn a_snapshot_written_before_resumes_as_the_run_that_never_stopped() {
     let fixture = include_str!("fixtures/snapshots_without_placement_times.txt");
     let events = feed();
-    let windows_kept = snapshots_keep_windows();
-    let compared = |lists: &[Out]| -> Vec<Out> {
-        lists
-            .iter()
-            .map(|out| {
-                out.iter()
-                    .filter(|(stream, ..)| windows_kept || !WINDOWS.contains(&stream.as_str()))
-                    .cloned()
-                    .collect()
-            })
-            .collect()
-    };
     let mut restored_count = 0;
     let mut differ = Vec::new();
     for line in fixture
@@ -253,10 +212,10 @@ fn a_snapshot_written_before_resumes_as_the_run_that_never_stopped() {
             .find(|(program, ..)| *program == name)
             .unwrap_or_else(|| panic!("no program {name}"));
 
-        let whole = compared(&run(&mut compile(source, *event_time), &events));
+        let whole = run(&mut compile(source, *event_time), &events);
         let mut restored = compile(source, *event_time);
         restored.restore(snapshot.as_bytes()).unwrap();
-        let mut resumed = compared(&run(&mut restored, &events[cut..]));
+        let mut resumed = run(&mut restored, &events[cut..]);
         if (name, cut) == ("watermark", 4) {
             assert!(whole[cut].is_empty(), "{:?}", whole[cut]);
             let g = resumed[0]

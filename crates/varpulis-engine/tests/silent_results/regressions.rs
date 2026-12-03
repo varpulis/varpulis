@@ -685,7 +685,6 @@ fn a_chain_of_twelve_streams_passes_its_event_on() {
 /// slowest of them, so a source that delivers late does not see its
 /// windows closed by a faster one."
 #[test]
-#[ignore = "a tumbling window over `merge(A, B)` is closed by the next event it receives, whatever the other type's clock"]
 fn a_window_over_two_types_waits_for_the_slowest() {
     let out = all(
         "stream S = merge(A, B)\n    .window(5s)\n    .aggregate(n: count())\n    .emit(n: n)\n",
@@ -752,9 +751,16 @@ fn a_restored_closure_still_says_what_it_dropped() {
 /// windows-aggregations.md, "Tumbling Windows": "The window opens with its
 /// first event and lasts `<duration>` of event time."
 #[test]
-#[ignore = "with varpulis-runtime's `arrow` feature (any build of the whole workspace) a tumbling time window is a bin on the epoch: two events 2 s apart fall in two 4.5 s windows; passes in a build of varpulis-engine alone"]
 fn a_tumbling_window_opens_with_its_first_event_in_every_build() {
-    assert!(!crate::engine::windows_are_bins_on_the_epoch());
+    // 3 s then 5 s after a multiple of 4.5 s (1 700 000 010 000 ms): one
+    // window by the documentation, two bins on the epoch. With
+    // varpulis-runtime's `arrow` feature (any build of the whole workspace)
+    // the window was such a bin.
+    let out = all(
+        "stream S = A\n    .window(4500ms)\n    .aggregate(n: count())\n    .emit(n: n)\n",
+        &[("A", 13, ""), ("A", 15, "")],
+    );
+    assert_eq!(out, vec![serde_json::json!({"n": 2})]);
 }
 
 /// Doc ambiguity 1, read as the rule means it: sase-patterns.md writes the
