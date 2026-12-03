@@ -349,20 +349,6 @@ fn get_stream_operation_completions() -> Vec<CompletionItem> {
             Some("full_join(stream a = A.on(id), stream b = B.on(id))"),
         ),
         completion_item(
-            "distinct",
-            CompletionItemKind::METHOD,
-            "Remove duplicates",
-            "distinct()",
-            Some(".distinct()"),
-        ),
-        completion_item(
-            "limit",
-            CompletionItemKind::METHOD,
-            "Limit number of events",
-            "limit($1)",
-            Some(".limit(n)"),
-        ),
-        completion_item(
             "order_by",
             CompletionItemKind::METHOD,
             "Order events by field",
@@ -389,13 +375,6 @@ fn get_stream_operation_completions() -> Vec<CompletionItem> {
             "Enrich events from external connector",
             "enrich(${1:Connector}, key: ${2:expr}, fields: [${3:field}], cache_ttl: ${4:5m})",
             Some(".enrich(Connector, key: e.id, fields: [name, category], cache_ttl: 5m)"),
-        ),
-        completion_item(
-            "trend_aggregate",
-            CompletionItemKind::METHOD,
-            "Hamlet-based trend aggregation over patterns",
-            "trend_aggregate(${1:field}: ${2:sum(value)})",
-            Some(".trend_aggregate(total: sum(value))"),
         ),
         completion_item(
             "merge",

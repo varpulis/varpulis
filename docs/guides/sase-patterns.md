@@ -1023,7 +1023,7 @@ Varpulis uses Zero-suppressed Decision Diagrams (ZDD) to represent Kleene captur
 
 See `varpulis-zdd` crate for ZDD data structures and `sase.rs` for integration with the pattern matcher.
 
-> **Note**: ZDD is used for **pattern matching** (Kleene captures). For **trend aggregation** over patterns, Varpulis uses the Hamlet engine — see [trend aggregation](../architecture/trend-aggregation.md).
+> **Note**: ZDD is used for **pattern matching** (Kleene captures). For **trend aggregation** over patterns, Varpulis uses the Hamlet engine, which the load refuses until it is rewritten (E090): see [trend aggregation](../architecture/trend-aggregation.md).
 
 ---
 

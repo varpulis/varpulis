@@ -145,7 +145,9 @@ at load, with the line, the construct as written and what is accepted.
   header; the first never matched either (W035). For a count or a sum over
   one run, emit the match under `.longest()`: `count(r)`, `sum(r.x)`. The
   `varpulis simulate` example of the README and the CLI reference runs
-  `examples/playground/kill-chain.vpl`.
+  `examples/playground/kill-chain.vpl`. The pages that said trend
+  aggregation works say it is refused, and the editor's completion and
+  hover no longer offer `.trend_aggregate()`, `.distinct()` or `.limit()`.
 - The engine code of `.distinct()`, `.limit()` and `.first()`, which
   `check` and the load refuse (E090), is gone: `Engine::load_unchecked`
   refuses them too. A snapshot keeps the two fields it had for them,

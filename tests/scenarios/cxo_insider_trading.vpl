@@ -1,5 +1,5 @@
 # CxO Scenario: Insider Trading Surveillance
-# Demonstrates: Hamlet trend_aggregate for multi-symbol monitoring, Kleene+ accumulation
+# Demonstrates: Kleene+ accumulation of a trader's orders
 # Industry: Capital Markets / Regulatory Compliance
 
 # =============================================================================

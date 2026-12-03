@@ -93,10 +93,11 @@ These demonstrate capabilities EventFlux explicitly lacks.
 |---|---|---|
 | **PST single prediction** | **51 ns** | No capability |
 | **PST full distribution** | **105 ns** | No capability |
-| **Hamlet 1 query** | **6.9M evt/s** | No capability |
-| **Hamlet 10 queries** | **2.1M evt/s** (17x vs naive) | No capability |
-| **Hamlet 50 queries** | **950K evt/s** (100x vs naive) | No capability |
 | **PMC forecast** | **93K evt/s** | No capability |
+
+The Hamlet rows are withdrawn: they timed the `varpulis-hamlet` crate alone,
+which VPL cannot reach until `.trend_aggregate()` is rewritten (E090), without
+checking what it computed.
 
 ### Key Takeaways — Tier 2
 
@@ -105,8 +106,6 @@ These demonstrate capabilities EventFlux explicitly lacks.
 2. **Negation patterns run at 2.2M evt/s** — the fastest of all benchmarks. EventFlux deferred NOT patterns to a future milestone.
 
 3. **PST forecasting predicts pattern completion in 51 nanoseconds**. No other CEP engine in the market has this capability.
-
-4. **Hamlet optimization delivers 100x speedup** for 50 concurrent Kleene queries. Without Hamlet, 50 queries at 9K evt/s each; with Hamlet, 950K evt/s total.
 
 ---
 
@@ -123,7 +122,6 @@ These demonstrate capabilities EventFlux explicitly lacks.
 | **Kleene+ (exhaustive)** | 1.5M evt/s | **Cannot do** | -- |
 | **Negation (NOT)** | 2.2M evt/s | **Cannot do** | -- |
 | **Pattern forecasting** | 51ns/prediction | **Cannot do** | -- |
-| **Multi-query (50q)** | 950K evt/s | **Cannot do** | -- |
 | **Memory** | ~50MB | ~50-100MB | Comparable |
 
 ### Verdict

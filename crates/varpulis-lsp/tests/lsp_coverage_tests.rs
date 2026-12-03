@@ -179,6 +179,19 @@ fn hover_stream_ops_partition_by() {
     assert!(h.contains("Partitions"));
 }
 
+/// The load refuses `.trend_aggregate()` (E090), and `.distinct()`,
+/// `.limit()` and `.first()` are gone: no hover documents them as working.
+#[test]
+fn hover_documents_no_refused_operator() {
+    assert!(hover_text("trend_aggregate x", 0, 0).is_none());
+    let h = hover_text("distinct x", 0, 0).unwrap_or_default();
+    assert!(!h.contains(".distinct()"), "{h}");
+    for name in ["limit", "first"] {
+        let h = hover_text(&format!("{name} x"), 0, 0).unwrap_or_default();
+        assert!(!h.contains(&format!(".{name}(")), "{h}");
+    }
+}
+
 #[test]
 fn hover_stream_ops_join() {
     let text = "join other";
@@ -840,13 +853,15 @@ fn completion_after_dot() {
     assert!(labels.contains(&"emit"));
     assert!(labels.contains(&"to"));
     assert!(labels.contains(&"join"));
-    assert!(labels.contains(&"distinct"));
-    assert!(labels.contains(&"limit"));
     assert!(labels.contains(&"order_by"));
     assert!(labels.contains(&"tap"));
     assert!(labels.contains(&"partition_by"));
     assert!(labels.contains(&"forecast"));
     assert!(labels.contains(&"enrich"));
+    // The load refuses these (E090): the editor does not offer them.
+    for refused in ["distinct", "limit", "first", "trend_aggregate"] {
+        assert!(!labels.contains(&refused), "offers `.{refused}()`");
+    }
 }
 
 #[test]
