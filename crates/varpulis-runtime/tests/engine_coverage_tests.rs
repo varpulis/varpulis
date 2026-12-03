@@ -1146,6 +1146,27 @@ fn a_window_of_zero_length_is_refused_by_the_engine() {
     }
 }
 
+/// A slide longer than its window left the events between two windows out
+/// of every one.
+#[test]
+fn a_slide_longer_than_its_window_is_refused_by_the_engine() {
+    let err = refused(
+        "stream S = Reading\n    .window(2s, sliding: 5s)\n    .aggregate(n: count())\n    \
+         .emit(n: n)\n",
+    );
+    assert!(
+        err.contains("`.window(2s, sliding: 5s)`: a slide longer than the window"),
+        "{err}"
+    );
+    // A slide as long as the window loads: back-to-back windows.
+    let program = parse(
+        "stream S = Reading\n    .window(5s, sliding: 5s)\n    .aggregate(n: count())\n    \
+         .emit(n: n)\n",
+    )
+    .unwrap();
+    Engine::new_sync().load(&program).unwrap();
+}
+
 /// L8: a join without a time window kept its events a minute, whatever the
 /// program said, and read no count, slide or session gap.
 #[test]

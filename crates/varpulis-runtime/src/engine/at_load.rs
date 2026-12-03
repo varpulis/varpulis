@@ -133,13 +133,27 @@ fn window(
             session_gap: None,
         });
     }
+    let duration = above_zero(".window({})", "a window", &w.duration)?;
+    let sliding = w
+        .sliding
+        .as_ref()
+        .map(|s| above_zero(".window(N, sliding: {})", "a slide", s))
+        .transpose()?;
+    if let (Expr::Duration(size), Some(Expr::Duration(step)), Some(slide)) =
+        (&duration, &sliding, &w.sliding)
+    {
+        if step > size {
+            return Err(refuse(format!(
+                "`.window({}, sliding: {})`: a slide longer than the window would leave the \
+                 events between two windows out of every one",
+                render(&w.duration),
+                render(slide)
+            )));
+        }
+    }
     Ok(WindowArgs {
-        duration: above_zero(".window({})", "a window", &w.duration)?,
-        sliding: w
-            .sliding
-            .as_ref()
-            .map(|s| above_zero(".window(N, sliding: {})", "a slide", s))
-            .transpose()?,
+        duration,
+        sliding,
         policy: None,
         session_gap: None,
     })

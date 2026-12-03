@@ -721,8 +721,27 @@ fn window(v: &mut Validator, w: &WindowArgs, span: Span) {
         zero(v, ".window({})", &w.duration, "a window", span);
     }
     if let Some(slide) = &w.sliding {
-        if duration(v, slide, ".window(N, sliding: {})", span) == Some(0) {
+        let step = duration(v, slide, ".window(N, sliding: {})", span);
+        if step == Some(0) {
             zero(v, ".window(N, sliding: {})", slide, "a slide", span);
+        }
+        if let (Some(size), Some(step)) = (size, step) {
+            if step > size {
+                v.emit_with_hint(
+                    Severity::Error,
+                    span,
+                    BAD_WINDOW,
+                    format!(
+                        "`.window({}, sliding: {})`: a slide longer than the window would \
+                         leave the events between two windows out of every one",
+                        args::render(&w.duration),
+                        args::render(slide)
+                    ),
+                    "make the slide at most the window's size; a slide equal to it gives \
+                     back-to-back windows, as `.window(5s)` does"
+                        .to_string(),
+                );
+            }
         }
     }
 }

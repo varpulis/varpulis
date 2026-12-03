@@ -136,7 +136,9 @@ stream Name = EventType
 
 **Parameters:**
 - `<size>`: Window size (e.g., `5m`)
-- `<slide>`: Slide interval (e.g., `1m`)
+- `<slide>`: Slide interval (e.g., `1m`), at most `<size>`: a longer slide
+  would leave the events between two windows out of every one, and is
+  refused when the program loads (E013)
 
 **Behavior:**
 - The first window opens at the time of the earliest event and lasts

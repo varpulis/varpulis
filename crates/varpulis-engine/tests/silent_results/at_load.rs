@@ -62,6 +62,13 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "3:5:",
         "`.window(session: 5)`",
     ),
+    // A slide longer than its window left the events between two windows
+    // out of every one.
+    (
+        "stream S = A\n    .window(2s, sliding: 5s)\n    .aggregate(n: count())\n    .emit(n: n)\n",
+        "2:5:",
+        "`.window(2s, sliding: 5s)`: a slide longer than the window",
+    ),
     // L8: a join without a time window kept its events a minute, whatever
     // the program said, and read no count, slide or session gap.
     (

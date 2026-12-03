@@ -604,7 +604,9 @@ pub fn sliding_case(rng: &mut Rng, knobs: &Knobs) -> Case {
     let (mut prog, events) = window_case(rng, knobs);
     if let Prog::Window { win, .. } = &mut prog {
         *win = if rng.chance(60) {
-            Win::SlidingTime(span(rng), *rng.pick(&[1000, 2000]))
+            // A slide longer than the window is refused (E013).
+            let size = span(rng);
+            Win::SlidingTime(size, (*rng.pick(&[1000, 2000])).min(size))
         } else {
             let size = rng.range(2, 4) as usize;
             Win::SlidingCount(size, rng.range(1, size as i64) as usize)

@@ -277,6 +277,8 @@ It is the same window on both execution paths and in every build.
   events one by one; now the same when they come in time order. The
   by-example program `07_sliding_window` gives four windows: the last
   closes at the end of the input.
+- A slide longer than its window is refused at load (E013): the events
+  between two windows were in none.
 - A window over two types closed on the next event it received:
   `merge(A, B).window(5s)` over B at 0 s, A at 1 s, A at 6 s, B at 3 s,
   A at 7 s and B at 8 s gave 2 and 4. Now it waits for the slower type's
