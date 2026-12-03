@@ -114,6 +114,27 @@ fn a_late_cancellation_inside_the_deadline_still_cancels() {
     assert!(program.end_of_input().unwrap().is_empty());
 }
 
+/// The same on a stream without `partition_by`: a C stamped after the
+/// `within`, arriving before a late B stamped inside it, cancels nothing,
+/// and the B completes the run.
+#[test]
+fn a_cancellation_past_the_deadline_cancels_nothing_without_a_partition() {
+    let vpl = "stream S = A as a -> B as b\n    .within(10s)\n    .not(C)\n    \
+               .watermark(out_of_order: 30s)\n    .emit(k: a.k)\n";
+    let mut program = Program::compile(vpl).unwrap();
+    let mut out = Vec::new();
+    for (event_type, secs) in [("A", 0), ("C", 12), ("B", 5)] {
+        let json = format!(
+            r#"{{"ts": {}, "k": 1}}"#,
+            1_700_000_000_000_i64 + secs * 1000
+        );
+        out.extend(feed(&mut program, event_type, &json));
+    }
+    out.extend(program.end_of_input().unwrap().iter().map(|e| e.to_json()));
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0]["k"], 1, "{out:?}");
+}
+
 /// A cancellation stamped after the deadline comes too late, even when the
 /// absence is still waiting for the clock of an acknowledgement.
 #[test]
