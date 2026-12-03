@@ -149,7 +149,9 @@ What a program gave before, and what it gives now, as the docs say.
 - A closure with no alias, `A as a -> all B -> C as c` under `.each()`:
   one match. Now one per `B`, as with an alias.
 - A match was dated when it completed, which could be before the latest
-  event it holds. Now it is dated at the later of the two.
+  event it holds. Now it is dated at the later of the two. A stream that
+  reads a pattern stream sees the match at its new time, in its windows
+  and in a `.within()` that starts from it.
 - A match or an absence that holds an event whose time was guessed carried
   no `@time_unreadable`. Now it does. A window result still does not.
 - Pattern partition keys (`partition by`, `.partition_by()` on a sequence)
@@ -169,10 +171,6 @@ What a program gave before, and what it gives now, as the docs say.
   run, and when the condition refused it the match was lost. Now the
   condition picks the `B` that completes the run, as a step's `where`
   does, and a later `B` that passes it gives the match.
-- `first(x)` and `last(x)` in `.aggregate()` read the first or last event
-  of the window, and gave null when that event had no `x` or a null one.
-  Now they skip such events, as `count(x)` does, and give null only when
-  no event has a value.
 
 Results unchanged, now warned about: a bare name in an operator after the
 last step (`.where(x > 1)`), which reads the match and has no value
@@ -194,6 +192,10 @@ step's event, as documented.
   `x`, or with `x` null, is not counted. It counted every event, as
   `count()` does. An expression is counted where it has a value:
   `count(x > 3)` counts the events that carry `x`.
+- `first(x)` and `last(x)` in `.aggregate()` read the first or last event
+  of the window, and gave null when that event had no `x` or a null one.
+  Now they skip such events, as `count(x)` does, and give null only when
+  no event has a value.
 - `.window(5 * 2)` is a count window of ten events, as `.window(2s + 3s)`
   is a five-second window. It was refused as a duration with no unit.
 - A stream checks in time that grows with the number of streams. The

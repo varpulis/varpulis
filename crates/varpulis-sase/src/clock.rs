@@ -4,11 +4,13 @@
 //! This module provides a drop-in replacement using `chrono::Utc::now()` which
 //! works everywhere (uses `Date.now()` in WASM via js-sys).
 
+#[cfg(any(test, feature = "test-clock"))]
 use std::cell::Cell;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
+#[cfg(any(test, feature = "test-clock"))]
 thread_local! {
     /// The time [`Timestamp::now`] reads on this thread, when set.
     static SET_NOW: Cell<Option<DateTime<Utc>>> = const { Cell::new(None) };
@@ -16,9 +18,11 @@ thread_local! {
 
 /// Make [`Timestamp::now`] read `at` on this thread.
 ///
-/// `None` gives the wall clock back. A test of processing time, or a replay
-/// that drives it, gives every engine on the thread the same instant for an
-/// event.
+/// `None` gives the wall clock back. A test of processing time gives every
+/// engine on the thread the same instant for an event. Only with the
+/// `test-clock` feature, which this crate's tests turn on: a build that
+/// serves events reads the wall clock.
+#[cfg(any(test, feature = "test-clock"))]
 pub fn set_now(at: Option<DateTime<Utc>>) {
     SET_NOW.with(|c| c.set(at));
 }
@@ -31,10 +35,14 @@ pub fn set_now(at: Option<DateTime<Utc>>) {
 pub struct Timestamp(DateTime<Utc>);
 
 impl Timestamp {
-    /// Capture the current time: the wall clock, or the time [`set_now`]
-    /// set on this thread.
+    /// Capture the current time: the wall clock, or, with the `test-clock`
+    /// feature, the time `set_now` set on this thread.
     pub fn now() -> Self {
-        Self(SET_NOW.with(Cell::get).unwrap_or_else(Utc::now))
+        #[cfg(any(test, feature = "test-clock"))]
+        if let Some(at) = SET_NOW.with(Cell::get) {
+            return Self(at);
+        }
+        Self(Utc::now())
     }
 
     /// Returns the duration elapsed since this timestamp was created.

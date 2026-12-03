@@ -21,9 +21,14 @@ tracing = { workspace = true }
 
 [features]
 iai-bench = []
+# `clock::set_now`, which makes the clock of processing time read a set
+# instant on a thread. For tests only: the dev-dependency below turns it on
+# for this crate's own tests, and nothing else should.
+test-clock = []
 
 [dev-dependencies]
 iai-callgrind.workspace = true
+varpulis-sase = { path = ".", features = ["test-clock"] }
 
 [[bench]]
 name = "iai_sase"
