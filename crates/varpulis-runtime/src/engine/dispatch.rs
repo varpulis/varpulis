@@ -1463,7 +1463,7 @@ impl Engine {
     ///
     /// True only when every operator treats a batch exactly like a sequence
     /// of single events: filters (`retain`), projections (per-event map),
-    /// sinks, logging, `distinct`, and `limit`. Stateful operators whose
+    /// sinks and logging. Stateful operators whose
     /// output depends on call granularity (aggregations fire once per call,
     /// `Pattern` matches over the current set, `Forecast` samples the first
     /// event of the call, windows/sequences interleave with derived events)
@@ -1488,8 +1488,6 @@ impl Engine {
                     | RuntimeOp::Print(_)
                     | RuntimeOp::Log(_)
                     | RuntimeOp::Alert(_)
-                    | RuntimeOp::Distinct(_)
-                    | RuntimeOp::Limit(_)
             )
         })
     }

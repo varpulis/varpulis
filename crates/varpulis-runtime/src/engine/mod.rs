@@ -2230,8 +2230,6 @@ impl Engine {
         let mut window_states = std::collections::HashMap::new();
         let mut sase_states = std::collections::HashMap::new();
         let mut join_states = std::collections::HashMap::new();
-        let mut distinct_states = std::collections::HashMap::new();
-        let mut limit_states = std::collections::HashMap::new();
 
         for (name, stream) in &self.streams {
             for op in &stream.operations {
@@ -2306,23 +2304,6 @@ impl Engine {
                     // this stays a deliberate decision — not a silent catch-all
                     // miss that drops fused-vs-classic state on restore (C1).
                     RuntimeOp::Aggregate(_) | RuntimeOp::PartitionedAggregate(_) => {}
-                    RuntimeOp::Distinct(state) => {
-                        let keys: Vec<String> =
-                            state.seen.iter().rev().map(|(k, ())| k.clone()).collect();
-                        distinct_states.insert(
-                            name.clone(),
-                            crate::persistence::DistinctCheckpoint { keys },
-                        );
-                    }
-                    RuntimeOp::Limit(state) => {
-                        limit_states.insert(
-                            name.clone(),
-                            crate::persistence::LimitCheckpoint {
-                                max: state.max,
-                                count: state.count,
-                            },
-                        );
-                    }
                     _ => {}
                 }
             }
@@ -2359,8 +2340,11 @@ impl Engine {
             events_processed: self.events_processed,
             output_events_emitted: self.output_events_emitted,
             watermark_state,
-            distinct_states,
-            limit_states,
+            // No operator keeps either since `.distinct()` and `.limit()`
+            // were removed; a binary snapshot is positional, so the fields
+            // stay.
+            distinct_states: std::collections::HashMap::new(),
+            limit_states: std::collections::HashMap::new(),
             source_offsets,
             source_clocks: self
                 .source_clocks
@@ -2466,25 +2450,6 @@ impl Engine {
                 }
             }
 
-            if let Some(dcp) = cp.distinct_states.get(name) {
-                for op in &mut stream.operations {
-                    if let RuntimeOp::Distinct(state) = op {
-                        state.seen.clear();
-                        for key in dcp.keys.iter().rev() {
-                            state.seen.insert(key.clone(), ());
-                        }
-                    }
-                }
-            }
-
-            if let Some(lcp) = cp.limit_states.get(name) {
-                for op in &mut stream.operations {
-                    if let RuntimeOp::Limit(state) = op {
-                        state.max = lcp.max;
-                        state.count = lcp.count;
-                    }
-                }
-            }
         }
 
         if let Some(ref wcp) = cp.watermark_state {

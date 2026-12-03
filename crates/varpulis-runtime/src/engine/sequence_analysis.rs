@@ -82,11 +82,6 @@ fn visit_op(op: &RuntimeOp, cfg: &mut SequenceMatchConfig) {
         }
         RuntimeOp::Pattern(config) => visit_expr(&config.matcher, cfg),
         RuntimeOp::Enrich(config) => visit_expr(&config.key_expr, cfg),
-        RuntimeOp::Distinct(state) => {
-            if let Some(expr) = &state.expr {
-                visit_expr(expr, cfg);
-            }
-        }
         RuntimeOp::To(config) => {
             if let Some(TopicSpec::Dynamic(expr)) = &config.topic {
                 visit_expr(expr, cfg);
@@ -110,8 +105,7 @@ fn visit_op(op: &RuntimeOp, cfg: &mut SequenceMatchConfig) {
         | RuntimeOp::TrendAggregate(_)
         | RuntimeOp::Score(_)
         | RuntimeOp::Forecast(_)
-        | RuntimeOp::Alert(_)
-        | RuntimeOp::Limit(_) => {}
+        | RuntimeOp::Alert(_) => {}
 
         #[cfg(feature = "arrow")]
         RuntimeOp::PartitionedWindowedColumnarAggregate(_)

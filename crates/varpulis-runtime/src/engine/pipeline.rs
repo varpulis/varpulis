@@ -1645,37 +1645,6 @@ fn execute_op_common(
         RuntimeOp::Enrich(_) => {
             // No-op in common path; handled by async execute_op only.
         }
-
-        RuntimeOp::Distinct(state) => {
-            current_events.retain(|event| {
-                let key = if let Some(ref expr) = state.expr {
-                    evaluator::eval_expr_with_functions(
-                        expr,
-                        event.as_ref(),
-                        SequenceContext::empty(),
-                        functions,
-                        empty_vars(),
-                    )
-                    .map(|v| format!("{v}"))
-                    .unwrap_or_default()
-                } else {
-                    format!(
-                        "{:?}",
-                        varpulis_core::event_time::output_copy(event)
-                            .as_deref()
-                            .unwrap_or(&**event)
-                            .data
-                    )
-                };
-                state.seen.insert(key, ()).is_none()
-            });
-        }
-
-        RuntimeOp::Limit(state) => {
-            let remaining = state.max.saturating_sub(state.count);
-            current_events.truncate(remaining);
-            state.count += current_events.len();
-        }
     }
 
     Ok(())

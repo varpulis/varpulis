@@ -13,11 +13,11 @@ use tracing::{debug, info, warn};
 use varpulis_core::ast::{Expr, StreamOp, StreamSource};
 
 use super::types::{
-    AlertConfig, DistinctState, EmitConfig, EmitExprConfig, EmitSource, EnrichConfig,
-    FieldAggregateInfo, ForecastConfig, LimitState, LogConfig, MergeSource,
-    PartitionedAggregatorState, PartitionedSlidingCountWindowState, PartitionedWindowState,
-    PatternConfig, PrintConfig, RuntimeOp, RuntimeSource, SelectConfig, SourceBinding,
-    StreamDefinition, TimerConfig, ToConfig, TrendAggregateConfig, WindowType,
+    AlertConfig, EmitConfig, EmitExprConfig, EmitSource, EnrichConfig, FieldAggregateInfo,
+    ForecastConfig, LogConfig, MergeSource, PartitionedAggregatorState,
+    PartitionedSlidingCountWindowState, PartitionedWindowState, PatternConfig, PrintConfig,
+    RuntimeOp, RuntimeSource, SelectConfig, SourceBinding, StreamDefinition, TimerConfig, ToConfig,
+    TrendAggregateConfig, WindowType,
 };
 use super::{compiler, pattern_analyzer, Engine};
 use crate::aggregation::Aggregator;
@@ -1439,26 +1439,16 @@ impl Engine {
                         .into(),
                     ));
                 }
-                StreamOp::Distinct(expr) => {
-                    runtime_ops.push(RuntimeOp::Distinct(DistinctState {
-                        expr: expr.clone(),
-                        seen: hashlink::LruCache::new(super::types::DISTINCT_LRU_CAPACITY),
-                    }));
-                }
-                StreamOp::Limit(expr) => {
-                    let max = match expr {
-                        varpulis_core::ast::Expr::Int(n) => *n as usize,
-                        _ => {
-                            return Err(super::error::EngineError::Compilation(
-                                ".limit() requires an integer argument (e.g., .limit(100))".into(),
-                            ));
-                        }
-                    };
-                    runtime_ops.push(RuntimeOp::Limit(LimitState { max, count: 0 }));
-                }
-                StreamOp::First => {
-                    // .first() is shorthand for .limit(1)
-                    runtime_ops.push(RuntimeOp::Limit(LimitState { max: 1, count: 0 }));
+                // Refused at check (E090). `.limit(n)` passed the stream's
+                // first n events since the load and nothing after, a restart
+                // started the count again, and `.distinct()` kept the
+                // 100 000 keys seen last: neither is what the names promise
+                // over an unbounded stream.
+                StreamOp::Distinct(_) | StreamOp::Limit(_) | StreamOp::First => {
+                    return Err(super::error::EngineError::Compilation(format!(
+                        "{} is not yet implemented",
+                        stream_op_name(op)
+                    )));
                 }
                 StreamOp::Map(_) => {
                     return Err(super::error::EngineError::Compilation(

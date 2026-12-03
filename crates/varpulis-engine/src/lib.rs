@@ -556,7 +556,7 @@ impl Program {
     }
 
     /// The program's state as bytes: open sequences with their event-time
-    /// deadlines, windows, joins, distinct and limit counters, variables and
+    /// deadlines, windows, joins, variables and
     /// the watermark, where the timers stand (their clock and each one's
     /// next deadline), and the latest time read of each event type, where an
     /// event with no usable time goes. The host keeps it next to whatever

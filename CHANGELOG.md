@@ -130,6 +130,10 @@ at load, with the line, the construct as written and what is accepted.
   emitted every event, and `.emit(...) .where(...) .emit(z: p)` output the
   first emit. E023. After `.emit()` come `.to()`, `.print()`, `.log()` and
   `.alert()`, which act on the emitted events.
+- The engine code of `.distinct()`, `.limit()` and `.first()`, which
+  `check` and the load refuse (E090), is gone: `Engine::load_unchecked`
+  refuses them too. A snapshot keeps the two fields it had for them,
+  empty, so the binary snapshots of earlier versions restore.
 
 ### Changed (breaking): results that change, in patterns
 

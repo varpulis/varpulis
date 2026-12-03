@@ -1269,10 +1269,14 @@ pub struct EngineCheckpoint {
     /// Watermark tracker state
     #[serde(default)]
     pub watermark_state: Option<WatermarkCheckpoint>,
-    /// Distinct operator states by stream name (LRU keys snapshot)
+    /// The keys `.distinct()` had seen, by stream name. No operator writes
+    /// it since `.distinct()` was removed, and a restore reads none. It
+    /// stays because a binary snapshot (`binary-codec`) writes the fields
+    /// in order: removing it would break every older snapshot.
     #[serde(default)]
     pub distinct_states: HashMap<String, DistinctCheckpoint>,
-    /// Limit operator states by stream name (counter snapshot)
+    /// The count of `.limit(n)`, by stream name: kept for the same reason
+    /// as `distinct_states`.
     #[serde(default)]
     pub limit_states: HashMap<String, LimitCheckpoint>,
     /// Source offsets per connector, partition → last-consumed offset.
