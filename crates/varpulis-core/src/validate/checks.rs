@@ -271,7 +271,7 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
     super::at_load::check_unread_streams(v, program);
     super::at_load::check_pattern_partitions(v, program);
     super::names::check_stream_circles(v, program);
-    super::names::check_typed_emit_readers(v, program);
+    super::names::check_typed_emits(v, program);
 }
 
 // ---------------------------------------------------------------------------

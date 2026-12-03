@@ -25,8 +25,9 @@ const UNDECLARED_FIELD: &str = "W034";
 const PATTERN_READ: &str = "E041";
 /// Streams that read each other in a circle.
 const STREAM_CIRCLE: &str = "E042";
-/// A stream read by its name when its events carry another type.
-const TYPED_EMIT_READ: &str = "E043";
+/// `.emit as T` where its events cannot be told apart, or read by the
+/// emitting stream's name.
+const TYPED_EMIT: &str = "E043";
 
 /// One step of a sequence, in order.
 struct Step<'a> {
@@ -426,11 +427,9 @@ pub fn stream_circle(program: &Program) -> Option<Vec<String>> {
     None
 }
 
-/// `.emit as Alert(...)` emits `Alert` events: the streams that read
-/// `Alert` get them. One that reads the emitting stream by its name would
-/// get nothing, and is refused.
-pub(super) fn check_typed_emit_readers(v: &mut Validator, program: &Program) {
-    let typed: Vec<(&str, &str)> = program
+/// The `.emit as T` of each stream, in order: (stream, type, span).
+fn typed_emits(program: &Program) -> Vec<(&str, &str, Span)> {
+    program
         .statements
         .iter()
         .filter_map(|s| match &s.node {
@@ -438,14 +437,72 @@ pub(super) fn check_typed_emit_readers(v: &mut Validator, program: &Program) {
                 StreamOp::Emit {
                     output_type: Some(t),
                     ..
-                } => Some((name.as_str(), t.as_str())),
+                } => Some((name.as_str(), t.as_str(), s.span)),
                 _ => None,
             }),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+/// The types `.emit as T` names, each with the stream that emits it.
+///
+/// An emitted event of type `T` came from that stream. The validator
+/// refuses a type two streams emit, and one that is also a stream's name,
+/// so each type has one stream.
+pub fn emitted_types(program: &Program) -> std::collections::BTreeMap<String, String> {
+    typed_emits(program)
+        .into_iter()
+        .map(|(stream, ty, _)| (ty.to_string(), stream.to_string()))
+        .collect()
+}
+
+/// `.emit as Alert(...)` emits `Alert` events: the streams that read
+/// `Alert` get them, and a host is told the stream it came from. Refused:
+/// a type two streams emit, or that is also a stream's name, whose events
+/// cannot be told apart, and a stream that reads the emitting stream by its
+/// name, which would get nothing.
+pub(super) fn check_typed_emits(v: &mut Validator, program: &Program) {
+    let typed = typed_emits(program);
     if typed.is_empty() {
         return;
+    }
+    let streams: Vec<&str> = program
+        .statements
+        .iter()
+        .filter_map(|s| match &s.node {
+            Stmt::StreamDecl { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    for (i, (stream, ty, span)) in typed.iter().enumerate() {
+        if let Some((first, _, _)) = typed[..i].iter().find(|(_, t, _)| t == ty) {
+            v.emit_with_hint(
+                Severity::Error,
+                *span,
+                TYPED_EMIT,
+                format!(
+                    "stream '{stream}' emits `as {ty}`, as '{first}' does: an emitted event is \
+                     told apart by its type, so one stream emits a type"
+                ),
+                format!(
+                    "emit `{first}` and `{stream}` with a plain `.emit(...)`, and `as {ty}` from \
+                     one stream that reads both: `merge({first}, {stream})`"
+                ),
+            );
+        }
+        if ty != stream && streams.contains(ty) {
+            v.emit_with_hint(
+                Severity::Error,
+                *span,
+                TYPED_EMIT,
+                format!(
+                    "stream '{stream}' emits `as {ty}`, and '{ty}' is a stream: their events \
+                     cannot be told apart"
+                ),
+                "give the type or the stream another name".to_string(),
+            );
+        }
     }
     for stmt in &program.statements {
         let Stmt::StreamDecl {
@@ -463,12 +520,12 @@ pub(super) fn check_typed_emit_readers(v: &mut Validator, program: &Program) {
                 reads.push(&clause.event_type);
             }
         }
-        for (stream, ty) in &typed {
+        for (stream, ty, _) in &typed {
             if reads.contains(stream) {
                 v.emit_with_hint(
                     Severity::Error,
                     stmt.span,
-                    TYPED_EMIT_READ,
+                    TYPED_EMIT,
                     format!(
                         "stream '{reader}' reads '{stream}', whose events are `{ty}` events \
                          (`.emit as {ty}`)"

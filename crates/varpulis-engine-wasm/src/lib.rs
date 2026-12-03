@@ -76,6 +76,8 @@ pub struct WasmEngine {
     engine: Engine,
     program_source: String,
     program_loaded: bool,
+    /// The type each `.emit as T` names, and the stream that emits it.
+    emitted_types: std::collections::BTreeMap<String, String>,
 }
 
 impl std::fmt::Debug for WasmEngine {
@@ -92,6 +94,7 @@ impl Default for WasmEngine {
             engine: Engine::new_sync(),
             program_source: String::new(),
             program_loaded: false,
+            emitted_types: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -193,6 +196,7 @@ impl WasmEngine {
             Ok(()) => {
                 self.program_source = vpl.to_string();
                 self.program_loaded = true;
+                self.emitted_types = varpulis_core::validate::names::emitted_types(&program);
                 let streams = self
                     .engine
                     .stream_names()
@@ -239,7 +243,10 @@ impl WasmEngine {
 
         match self.engine.process_batch_sync_collect(vec![event]) {
             Ok(outputs) => {
-                let output_events = outputs.into_iter().map(event_to_output).collect();
+                let output_events = outputs
+                    .into_iter()
+                    .map(|e| event_to_output(e, &self.emitted_types))
+                    .collect();
                 json(&ProcessResult {
                     ok: true,
                     outputs: output_events,
@@ -290,7 +297,10 @@ impl WasmEngine {
 
         match self.engine.process_batch_sync_collect(events) {
             Ok(outputs) => {
-                let output_events = outputs.into_iter().map(event_to_output).collect();
+                let output_events = outputs
+                    .into_iter()
+                    .map(|e| event_to_output(e, &self.emitted_types))
+                    .collect();
                 json(&ProcessResult {
                     ok: true,
                     outputs: output_events,
@@ -432,13 +442,21 @@ fn json_value_to_core_value(v: &serde_json::Value) -> Option<varpulis_core::Valu
     }
 }
 
-fn event_to_output(event: varpulis_core::Event) -> OutputEvent {
+/// An output, named by its stream: the event's type, or the stream whose
+/// `.emit as T` names it.
+fn event_to_output(
+    event: varpulis_core::Event,
+    emitted_types: &std::collections::BTreeMap<String, String>,
+) -> OutputEvent {
     let mut fields = serde_json::Map::new();
     for (key, value) in &event.data {
         fields.insert(key.to_string(), core_value_to_json(value));
     }
     OutputEvent {
-        stream: event.event_type.to_string(),
+        stream: emitted_types
+            .get(event.event_type.as_ref())
+            .cloned()
+            .unwrap_or_else(|| event.event_type.to_string()),
         event: serde_json::Value::Object(fields),
         timestamp: event.timestamp.to_rfc3339(),
     }
@@ -524,6 +542,20 @@ mod tests {
         let result = engine.load("stream S = A\n    .emit(x: x)\n");
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
         assert!(json.get("warnings").is_none(), "{result}");
+    }
+
+    #[test]
+    fn test_an_emit_as_a_type_is_named_by_its_stream() {
+        let mut engine = WasmEngine::new();
+        let loaded = engine.load(
+            "event A:\n    k: str\nevent Alert:\n    k: str\nstream S = A\n    .emit as Alert(k: k)\n",
+        );
+        assert!(loaded.contains("\"ok\":true"), "{loaded}");
+        let result = engine.process_event(r#"{"event_type":"A","k":"u"}"#);
+        let json: serde_json::Value = serde_json::from_str(&result).unwrap();
+        let outputs = json["outputs"].as_array().unwrap();
+        assert_eq!(outputs.len(), 1, "{result}");
+        assert_eq!(outputs[0]["stream"], "S");
     }
 
     #[test]

@@ -158,6 +158,8 @@ pub struct Program {
     timer_clock: Option<TimerClock>,
     /// The validator's warnings, formatted (see [`Program::warnings`]).
     warnings: Vec<String>,
+    /// The type each `.emit as T` names, and the stream that emits it.
+    emitted_types: std::collections::BTreeMap<String, String>,
 }
 
 impl std::fmt::Debug for Program {
@@ -178,7 +180,8 @@ pub struct Emit {
     /// The `.to()` binding of that stream, when it has one. A stream without
     /// one is an intermediate result the host may log, forward, or drop.
     pub sink: Option<SinkBinding>,
-    /// The event itself. Its `event_type` is the stream name.
+    /// The event itself. Its `event_type` is the stream name, or the type
+    /// the stream's `.emit as T` names.
     pub event: Event,
 }
 
@@ -273,6 +276,7 @@ impl Program {
             timers,
             timer_clock: options.timer_clock,
             warnings,
+            emitted_types: varpulis_core::validate::names::emitted_types(&program),
         })
     }
 
@@ -603,7 +607,13 @@ impl Program {
         events
             .into_iter()
             .map(|event| {
-                let stream = event.event_type.to_string();
+                // An event's type is its stream's name, or the type the
+                // stream's `.emit as T` names.
+                let stream = self
+                    .emitted_types
+                    .get(event.event_type.as_ref())
+                    .cloned()
+                    .unwrap_or_else(|| event.event_type.to_string());
                 let sink = self.sinks.iter().find(|s| s.stream == stream).cloned();
                 Emit {
                     stream,

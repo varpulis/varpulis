@@ -75,7 +75,8 @@ at load, with the line, the construct as written and what is accepted.
 - Streams that read each other in a circle. An event went round until a
   depth cap of ten dropped it. E042.
 - A stream that reads by its name a stream that emits `as T`: its events
-  are `T` events now. E043.
+  are `T` events now. Two streams that emit `as` one type, and a type that
+  is also a stream's name: an emit is told apart by its type. E043.
 - An aggregate argument the function does not read: one too many
   (`sum(x, 5)`, the extra was dropped), no quantile or period
   (`percentile(x)` was the median, `ema(x)` was `ema(x, 12)`), a quantile
@@ -93,7 +94,9 @@ at load, with the line, the construct as written and what is accepted.
   0), `ema(x, 2.0)` is `ema(x, 2)` (it was `ema(x, 12)`) and
   `percentile(x, 1)` is the largest value (it was the median).
 - `.emit as Alert(...)` emits `Alert` events, which the streams that read
-  `Alert` get. The type was checked, then the stream's name was used.
+  `Alert` get. The type was checked, then the stream's name was used. The
+  engine API and the playground name such an emit by the stream it came
+  from, with that stream's `.to()`.
 
 ### Added: a warning for a stream whose results go nowhere
 

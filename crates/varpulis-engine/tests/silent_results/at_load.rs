@@ -249,6 +249,19 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "7:1:",
         "stream 'T' reads 'S', whose events are `Alert` events",
     ),
+    // M12: an emitted type a host could not tell the stream of.
+    (
+        "event A:\n    k: str\nevent Alert:\n    k: str\nstream S1 = A\n    .emit as Alert(k: k)\n\
+         stream S2 = A\n    .emit as Alert(k: k)\n",
+        "7:1:",
+        "stream 'S2' emits `as Alert`, as 'S1' does",
+    ),
+    (
+        "event A:\n    k: str\nstream Alert = A\n    .emit(k: k)\nstream S = A\n    \
+         .emit as Alert(k: k)\n",
+        "5:1:",
+        "stream 'S' emits `as Alert`, and 'Alert' is a stream",
+    ),
     // What `check` refused and the load ran: a function the engine does not
     // know has no value.
     (
@@ -534,15 +547,33 @@ fn aggregate_arguments_are_read_as_written() {
 }
 
 /// M12: `.emit as Alert(...)` emits `Alert` events, which a stream that
-/// reads `Alert` receives.
+/// reads `Alert` receives. The host is told the stream they came from, and
+/// that stream's `.to()`.
 #[test]
 fn an_emit_as_a_type_emits_that_type() {
-    let vpl = "event A:\n    k: str\nevent Alert:\n    k: str\nstream S = A\n    \
-               .emit as Alert(k: k)\nstream T = Alert\n    .emit(seen: k)\n";
+    let vpl = "connector Out = console()\nevent A:\n    k: str\nevent Alert:\n    k: str\n\
+               stream S = A\n    .emit as Alert(k: k)\n    .to(Out)\n\
+               stream T = Alert\n    .emit(seen: k)\n";
     let mut program = Program::compile(vpl).unwrap_or_else(|e| panic!("{e}"));
     let out = program
         .feed_json("A", br#"{"ts": 1700000000000, "k": "u"}"#)
         .unwrap();
-    let types: Vec<String> = out.iter().map(|e| e.event.event_type.to_string()).collect();
-    assert_eq!(types, vec!["Alert".to_string(), "T".to_string()], "{out:?}");
+    let seen: Vec<(String, String, bool)> = out
+        .iter()
+        .map(|e| {
+            (
+                e.stream.clone(),
+                e.event.event_type.to_string(),
+                e.sink.is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            ("S".to_string(), "Alert".to_string(), true),
+            ("T".to_string(), "T".to_string(), false)
+        ],
+        "{out:?}"
+    );
 }
