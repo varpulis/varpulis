@@ -80,6 +80,10 @@ impl RunCheckpointExt for Run {
                     rank: m.rank,
                 })
                 .collect(),
+            kleene_truncated: self
+                .kleene_capture
+                .as_ref()
+                .map_or(0, KleeneCapture::truncated),
         }
     }
 
@@ -109,7 +113,7 @@ impl RunCheckpointExt for Run {
                 let event = Arc::new(Event::from(se.clone()));
                 kc.extend(event, None);
             }
-            kc
+            kc.with_truncated(rc.kleene_truncated)
         });
 
         Self {
@@ -233,12 +237,35 @@ impl SaseCheckpointExt for SaseEngine {
         self.discard_parked_runs();
         self.runs = cp.active_runs.iter().map(Run::from_checkpoint).collect();
 
-        self.partitioned_runs = cp
-            .partitioned_runs
-            .iter()
-            .map(|(k, runs)| {
-                let restored_runs: Vec<Run> = runs.iter().map(Run::from_checkpoint).collect();
-                (k.clone(), restored_runs.into())
+        // Each run goes back to the partition of the key on the event that
+        // opened it. A snapshot taken before keys had a type gave a number
+        // and a string of the same text one partition, and an event without
+        // the key the partition "": the first two part, and a run an event
+        // without the key opened is in no partition now, so it is dropped.
+        let field = self.partition_by().map(str::to_string);
+        let mut partitions: rustc_hash::FxHashMap<String, Vec<Run>> =
+            rustc_hash::FxHashMap::default();
+        for (k, runs) in &cp.partitioned_runs {
+            for run in runs.iter().map(Run::from_checkpoint) {
+                let opened_by = run.stack.first().map(|entry| Arc::clone(&entry.event));
+                let key = match (&field, opened_by) {
+                    (Some(field), Some(event)) => match event.get(field) {
+                        Some(value) => varpulis_sase::partition_key(value).into_owned(),
+                        None => {
+                            self.total_runs_dropped += 1;
+                            continue;
+                        }
+                    },
+                    _ => k.clone(),
+                };
+                partitions.entry(key).or_default().push(run);
+            }
+        }
+        self.partitioned_runs = partitions
+            .into_iter()
+            .map(|(k, mut runs)| {
+                runs.sort_by_key(|r| r.seq);
+                (k, runs.into())
             })
             .collect();
 

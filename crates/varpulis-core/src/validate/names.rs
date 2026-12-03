@@ -88,6 +88,13 @@ impl Step<'_> {
 struct Sequence<'a> {
     steps: Vec<Step<'a>>,
     after: Vec<(&'static str, &'a Expr, Span)>,
+    /// The expressions after the last step that read the match event,
+    /// where a bare name is one of its fields: up to the operator that
+    /// makes another event of it (`.emit()`, `.aggregate()`, `.select()`,
+    /// its own expressions included) or adds fields to it (`.enrich()`,
+    /// `.forecast()`, `.process()`...), and not `.partition_by()`, which
+    /// reads each incoming event.
+    reads_match: Vec<(&'static str, &'a Expr, Span)>,
 }
 
 /// The steps of a stream with a sequence, its source first, or of the
@@ -168,6 +175,8 @@ fn stream_steps<'a>(
         return Sequence::default();
     }
     let mut after = Vec::new();
+    let mut reads_match = Vec::new();
+    let mut is_match = true;
     for (i, op) in ops.iter().enumerate() {
         let at = op_spans.get(i).copied().unwrap_or(span);
         match op {
@@ -198,8 +207,31 @@ fn stream_steps<'a>(
                 }
             }
             _ if last_arrow.is_none_or(|last| i > last) => {
+                if matches!(
+                    op,
+                    StreamOp::Map(_)
+                        | StreamOp::Process(_)
+                        | StreamOp::TrendAggregate(_)
+                        | StreamOp::Score(_)
+                        | StreamOp::Forecast(_)
+                        | StreamOp::Enrich(_)
+                        | StreamOp::Fork(_)
+                        | StreamOp::Collect
+                        | StreamOp::Pattern(_)
+                ) {
+                    is_match = false;
+                }
                 if let Some((name, exprs)) = op_exprs(op) {
+                    if is_match && !matches!(op, StreamOp::PartitionBy(_)) {
+                        reads_match.extend(exprs.iter().map(|e| (name, *e, at)));
+                    }
                     after.extend(exprs.into_iter().map(|e| (name, e, at)));
+                }
+                if matches!(
+                    op,
+                    StreamOp::Emit { .. } | StreamOp::Aggregate(_) | StreamOp::Select(_)
+                ) {
+                    is_match = false;
                 }
             }
             _ => {}
@@ -211,7 +243,11 @@ fn stream_steps<'a>(
             s.ends_run &= Some(j) == last;
         }
     }
-    Sequence { steps, after }
+    Sequence {
+        steps,
+        after,
+        reads_match,
+    }
 }
 
 /// The items of a pattern whose event ends a run: the last step of a
@@ -472,12 +508,75 @@ fn last_step_hint(steps: &[Step<'_>], root: &str, ty: &str) -> String {
     }
 }
 
+/// The fields a match event carries of its own, which a bare name after the
+/// last step reads; the others are `{alias}_{field}` and those that start
+/// with one of [`MATCH_FIELD_PREFIXES`].
+const MATCH_FIELDS: [&str; 8] = [
+    "match_count",
+    "match_duration_ms",
+    "match_rate",
+    "stream",
+    "timestamp",
+    "event_type",
+    "_kleene_truncated",
+    "_enumeration_truncated",
+];
+const MATCH_FIELD_PREFIXES: [&str; 5] = ["_count_", "_events_", "_first_", "_last_", "_agg_"];
+
+/// The bare names `expr` reads, each once, in order: not a member's root,
+/// a function's name or a lambda's parameter.
+fn bare_names<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+    match expr {
+        Expr::Ident(name) => out.push(name),
+        // A member of a bare name reads the name's field, not the name; it
+        // goes to the last arm.
+        Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. }
+            if !matches!(expr.as_ref(), Expr::Ident(_)) =>
+        {
+            bare_names(expr, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            bare_names(left, out);
+            bare_names(right, out);
+        }
+        Expr::Unary { expr, .. } => bare_names(expr, out),
+        Expr::Index { expr, index } => {
+            bare_names(expr, out);
+            bare_names(index, out);
+        }
+        Expr::Call { args, .. } => {
+            for arg in args {
+                let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
+                bare_names(e, out);
+            }
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            bare_names(cond, out);
+            bare_names(then_branch, out);
+            bare_names(else_branch, out);
+        }
+        Expr::Coalesce { expr, default } => {
+            bare_names(expr, out);
+            bare_names(default, out);
+        }
+        Expr::Array(items) => items.iter().for_each(|e| bare_names(e, out)),
+        Expr::Map(entries) => entries.iter().for_each(|(_, e)| bare_names(e, out)),
+        _ => {}
+    }
+}
+
 /// What the operators after the last step read as `z.k`: an alias of a
 /// step. The match carries no field of its own, so `z.k` reads nothing
 /// unless `z` is one. An event type of the stream is refused (`A.x` read
 /// nothing: a step is read through its alias), except in
 /// `.trend_aggregate()`, whose `sum_trends(Reading.value)` reads the
-/// `Reading` events; any other name is warned about.
+/// `Reading` events; any other name is warned about. So is a bare name the
+/// match does not carry, `.where(x > 5)` for `.where(b.x > 5)`, up to the
+/// operator that makes another event of the match.
 fn check_after(v: &mut Validator, sequence: &Sequence<'_>) {
     let steps = &sequence.steps;
     let aliases: Vec<String> = steps
@@ -525,6 +624,56 @@ fn check_after(v: &mut Validator, sequence: &Sequence<'_>) {
             );
         }
     }
+    check_bare_after(v, sequence, &aliases);
+}
+
+/// A bare name after the last step reads the match event's field of that
+/// name, and the match carries few (W034).
+fn check_bare_after(v: &mut Validator, sequence: &Sequence<'_>, aliases: &[String]) {
+    let steps = &sequence.steps;
+    for &(op, expr, span) in &sequence.reads_match {
+        let mut names = Vec::new();
+        bare_names(expr, &mut names);
+        names.sort_unstable();
+        names.dedup();
+        for name in names {
+            let carried = MATCH_FIELDS.contains(&name)
+                || MATCH_FIELD_PREFIXES.iter().any(|p| name.starts_with(p))
+                || steps.iter().any(|s| {
+                    s.binds(name)
+                        || s.alias.is_some_and(|a| {
+                            name.strip_prefix(a).is_some_and(|f| f.starts_with('_'))
+                        })
+                });
+            if carried
+                || v.symbols.variables.contains_key(name)
+                || matches!(name, "true" | "false" | "null")
+            {
+                continue;
+            }
+            let hint = match steps
+                .iter()
+                .rev()
+                .find_map(|s| s.alias.filter(|_| !s.negated))
+            {
+                Some(a) => format!(
+                    "a step's field is read through its alias, `{a}.{name}`; the steps are {}",
+                    aliases.join(", ")
+                ),
+                None => format!("end the step you mean with `as x` and read `x.{name}`"),
+            };
+            v.emit_with_hint(
+                Severity::Warning,
+                span,
+                UNDECLARED_FIELD,
+                format!(
+                    "`{op}` after the last step reads `{name}`, which the match does not carry: \
+                     it has no value"
+                ),
+                hint,
+            );
+        }
+    }
 }
 
 /// The checks of a stream declaration.
@@ -539,8 +688,79 @@ pub(super) fn check_stream(
     let sequence = stream_steps(program, source, ops, op_spans, span);
     check_steps(v, &sequence.steps);
     check_after(v, &sequence);
+    check_partition_key(v, program, source, &sequence.steps, ops, op_spans, span);
     check_pattern_reads(v, source, ops, op_spans, span);
     check_first_step(v, source, ops, span);
+}
+
+/// `.partition_by(k)`, `.partition_by(a.k)` and a pattern's `partition by k`
+/// read `k` on each event of every step: the alias only names the step the
+/// reader should think of. A step whose declared event has no field `k`
+/// joins no partition, so no run takes its events (W035).
+fn check_partition_key(
+    v: &mut Validator,
+    program: &Program,
+    source: &StreamSource,
+    steps: &[Step<'_>],
+    ops: &[StreamOp],
+    op_spans: &[Span],
+    span: Span,
+) {
+    let from_pattern = match source {
+        StreamSource::Ident(name) => program.statements.iter().find_map(|s| match &s.node {
+            Stmt::PatternDecl {
+                name: n,
+                partition_by: Some(key),
+                ..
+            } if n == name => Some((key, span)),
+            _ => None,
+        }),
+        _ => None,
+    };
+    let keys = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| match op {
+            StreamOp::PartitionBy(key) => Some((key, op_spans.get(i).copied().unwrap_or(span))),
+            _ => None,
+        })
+        .chain(from_pattern);
+    for (key, at) in keys {
+        let (written, field) = match key {
+            Expr::Ident(f) => (f.clone(), f.as_str()),
+            Expr::Member { expr, member } => match expr.as_ref() {
+                Expr::Ident(a) => (format!("{a}.{member}"), member.as_str()),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        let mut warned: Vec<&str> = Vec::new();
+        for step in steps {
+            let event_type = step.event_type.trim_start_matches('!');
+            let lacks = v
+                .symbols
+                .event_field_names(event_type)
+                .is_some_and(|fields| !fields.iter().any(|f| f == field));
+            if !lacks || warned.contains(&event_type) {
+                continue;
+            }
+            warned.push(event_type);
+            v.emit_with_hint(
+                Severity::Warning,
+                at,
+                "W035",
+                format!(
+                    "the partition key `{written}` is read as `{field}` on the events of every \
+                     step, and event '{event_type}' has no field `{field}`: its events join no \
+                     partition, so no run takes them"
+                ),
+                format!(
+                    "an alias in the key only names the step to think of. Give '{event_type}' the \
+                     field, or drop the key and correlate in the step's `where`"
+                ),
+            );
+        }
+    }
 }
 
 /// A sequence starts with an event type or a stream: the sequence compiler

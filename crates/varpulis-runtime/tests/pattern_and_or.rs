@@ -92,7 +92,7 @@ stream S = P
     let err = engine
         .load(&program)
         .expect_err("an uncompilable pattern fails the load");
-    assert!(err.to_string().contains("pattern 'P'"), "{err}");
+    assert!(err.to_string().contains("E035"), "{err}");
 }
 
 #[test]

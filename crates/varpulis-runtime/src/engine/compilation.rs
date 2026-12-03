@@ -1927,6 +1927,7 @@ impl Engine {
                         compiler::negation_condition(clause, &is_alias, &stream_resolver);
                     engine.add_negation(event_type, predicate);
                 }
+                refuse_never_ending(&engine)?;
 
                 info!("Created SASE+ engine for sequence pattern");
                 Ok(Some(engine))
@@ -2003,6 +2004,7 @@ impl Engine {
                         compiler::negation_condition(clause, &is_alias, &stream_resolver);
                     engine.add_negation(event_type, predicate);
                 }
+                refuse_never_ending(&engine)?;
 
                 info!("Created SASE+ engine from named pattern '{}'", pattern_name);
                 Ok(Some(engine))
@@ -2432,6 +2434,22 @@ impl SaseTimeSemantics {
             engine.with_max_out_of_orderness(self.max_out_of_orderness)
         }
     }
+}
+
+/// Refuse a closure that ends the pattern and that nothing ends: no
+/// `within`, not a trend, and under `.strict()` no event it refuses (the
+/// validator's E045). Under `.longest()` or `.subsets()` the stream would
+/// never emit; under `.each()` its runs would never close.
+fn refuse_never_ending(engine: &SaseEngine) -> Result<(), super::error::EngineError> {
+    if engine.closure_never_ends() {
+        return Err(super::error::EngineError::Compilation(
+            "a closure that ends the pattern, with no `.within()`: nothing ends it, so under \
+             `.longest()` or `.subsets()` the stream never emits, and under `.each()` its runs \
+             never close. Add `.within(...)`"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Apply user-specified SASE+ selection and emission modes to a freshly-built

@@ -316,118 +316,6 @@ fn is_stateless_false_with_window() {
 // ===========================================================================
 
 #[tokio::test]
-async fn checkpoint_preserves_distinct_state() {
-    let code = r"
-        stream S = Tick
-            .distinct(id)
-            .emit(id: id)
-    ";
-    let program = parse(code).expect("parse");
-
-    // Phase 1: process events, checkpoint
-    let (tx1, mut rx1) = mpsc::channel(100);
-    let mut engine1 = Engine::new(tx1);
-    engine1.load(&program).expect("load");
-
-    engine1
-        .process(Event::new("Tick").with_field("id", Value::Int(1)))
-        .await
-        .unwrap();
-    engine1
-        .process(Event::new("Tick").with_field("id", Value::Int(2)))
-        .await
-        .unwrap();
-
-    let cp = engine1.create_checkpoint();
-    assert_eq!(cp.events_processed, 2);
-
-    let mut phase1_out = Vec::new();
-    while let Ok(e) = rx1.try_recv() {
-        phase1_out.push(e);
-    }
-    assert_eq!(phase1_out.len(), 2);
-
-    // Phase 2: restore, duplicates should still be filtered
-    let (tx2, mut rx2) = mpsc::channel(100);
-    let mut engine2 = Engine::new(tx2);
-    engine2.load(&program).expect("load");
-    engine2.restore_checkpoint(&cp).unwrap();
-
-    engine2
-        .process(Event::new("Tick").with_field("id", Value::Int(1)))
-        .await
-        .unwrap(); // duplicate — should be filtered
-    engine2
-        .process(Event::new("Tick").with_field("id", Value::Int(3)))
-        .await
-        .unwrap(); // new — should pass
-
-    let mut phase2_out = Vec::new();
-    while let Ok(e) = rx2.try_recv() {
-        phase2_out.push(e);
-    }
-    assert_eq!(
-        phase2_out.len(),
-        1,
-        "Duplicate id=1 should be filtered after restore"
-    );
-    assert_eq!(phase2_out[0].get("id"), Some(&Value::Int(3)));
-}
-
-#[tokio::test]
-async fn checkpoint_preserves_limit_state() {
-    let code = r"
-        stream S = Tick
-            .limit(3)
-            .emit(x: x)
-    ";
-    let program = parse(code).expect("parse");
-
-    // Phase 1: process 2 events
-    let (tx1, mut rx1) = mpsc::channel(100);
-    let mut engine1 = Engine::new(tx1);
-    engine1.load(&program).expect("load");
-
-    for i in 1..=2 {
-        engine1
-            .process(Event::new("Tick").with_field("x", Value::Int(i)))
-            .await
-            .unwrap();
-    }
-
-    let cp = engine1.create_checkpoint();
-    let mut out1 = Vec::new();
-    while let Ok(e) = rx1.try_recv() {
-        out1.push(e);
-    }
-    assert_eq!(out1.len(), 2);
-
-    // Phase 2: restore, only 1 more should pass (limit=3, already counted 2)
-    let (tx2, mut rx2) = mpsc::channel(100);
-    let mut engine2 = Engine::new(tx2);
-    engine2.load(&program).expect("load");
-    engine2.restore_checkpoint(&cp).unwrap();
-
-    for i in 3..=5 {
-        engine2
-            .process(Event::new("Tick").with_field("x", Value::Int(i)))
-            .await
-            .unwrap();
-    }
-
-    let mut out2 = Vec::new();
-    while let Ok(e) = rx2.try_recv() {
-        out2.push(e);
-    }
-    assert_eq!(
-        out2.len(),
-        1,
-        "Only 1 more event should pass after limit restore"
-    );
-    assert_eq!(out2[0].get("x"), Some(&Value::Int(3)));
-}
-
-#[tokio::test]
 async fn checkpoint_preserves_variables() {
     let code = r"
         var counter = 0
@@ -778,86 +666,6 @@ async fn partition_by_sliding_count_window() {
         "Sliding count window should produce outputs: got {}",
         out.len()
     );
-}
-
-// ===========================================================================
-// 16. Limit exact boundary — limit(N) with exactly N events
-// ===========================================================================
-
-#[tokio::test]
-async fn limit_exact_boundary() {
-    let code = r"
-        stream S = Tick
-            .limit(3)
-            .emit(x: x)
-    ";
-    let events: Vec<Event> = (1..=3)
-        .map(|i| Event::new("Tick").with_field("x", Value::Int(i)))
-        .collect();
-    let out = run(code, events).await;
-    assert_eq!(out.len(), 3, "Exactly 3 events should pass limit(3)");
-}
-
-#[tokio::test]
-async fn limit_zero_after_exhaustion() {
-    let code = r"
-        stream S = Tick
-            .limit(2)
-            .emit(x: x)
-    ";
-    let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
-    engine.load(&program).expect("load");
-
-    for i in 1..=5 {
-        engine
-            .process(Event::new("Tick").with_field("x", Value::Int(i)))
-            .await
-            .unwrap();
-    }
-
-    let mut out = Vec::new();
-    while let Ok(e) = rx.try_recv() {
-        out.push(e);
-    }
-    assert_eq!(
-        out.len(),
-        2,
-        "Only 2 events should pass after limit exhaustion"
-    );
-}
-
-// ===========================================================================
-// 17. Distinct with expression-based field
-// ===========================================================================
-
-#[tokio::test]
-async fn distinct_with_expression_field() {
-    let code = r"
-        stream S = Tick
-            .distinct(category)
-            .emit(cat: category, val: value)
-    ";
-    let events = vec![
-        Event::new("Tick")
-            .with_field("category", Value::Str("A".into()))
-            .with_field("value", Value::Int(1)),
-        Event::new("Tick")
-            .with_field("category", Value::Str("B".into()))
-            .with_field("value", Value::Int(2)),
-        Event::new("Tick")
-            .with_field("category", Value::Str("A".into()))
-            .with_field("value", Value::Int(3)),
-        Event::new("Tick")
-            .with_field("category", Value::Str("C".into()))
-            .with_field("value", Value::Int(4)),
-        Event::new("Tick")
-            .with_field("category", Value::Str("B".into()))
-            .with_field("value", Value::Int(5)),
-    ];
-    let out = run(code, events).await;
-    assert_eq!(out.len(), 3, "Only first A, B, C should pass distinct");
 }
 
 // ===========================================================================
@@ -1354,44 +1162,6 @@ fn sync_having_filter() {
 }
 
 // ===========================================================================
-// 35. Sync pipeline — distinct
-// ===========================================================================
-
-#[test]
-fn sync_distinct_field() {
-    let code = r"
-        stream S = Tick
-            .distinct(tag)
-            .emit(tag: tag)
-    ";
-    let events = vec![
-        Event::new("Tick").with_field("tag", Value::Str("A".into())),
-        Event::new("Tick").with_field("tag", Value::Str("B".into())),
-        Event::new("Tick").with_field("tag", Value::Str("A".into())),
-    ];
-    let out = run_sync(code, events);
-    assert_eq!(out.len(), 2);
-}
-
-// ===========================================================================
-// 36. Sync pipeline — limit
-// ===========================================================================
-
-#[test]
-fn sync_limit_truncates() {
-    let code = r"
-        stream S = Tick
-            .limit(2)
-            .emit(x: x)
-    ";
-    let events: Vec<Event> = (1..=5)
-        .map(|i| Event::new("Tick").with_field("x", Value::Int(i)))
-        .collect();
-    let out = run_sync(code, events);
-    assert_eq!(out.len(), 2);
-}
-
-// ===========================================================================
 // 37. set_context_name
 // ===========================================================================
 
@@ -1602,27 +1372,6 @@ async fn filter_is_refused_and_where_is_the_spelling_that_works() {
     .await;
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].get("x"), Some(&Value::Int(10)));
-}
-
-// ===========================================================================
-// 45. .first() shorthand for .limit(1)
-// ===========================================================================
-
-#[tokio::test]
-async fn first_shorthand() {
-    let code = r"
-        stream S = Tick
-            .first()
-            .emit(x: x)
-    ";
-    let events = vec![
-        Event::new("Tick").with_field("x", Value::Int(1)),
-        Event::new("Tick").with_field("x", Value::Int(2)),
-        Event::new("Tick").with_field("x", Value::Int(3)),
-    ];
-    let out = run(code, events).await;
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].get("x"), Some(&Value::Int(1)));
 }
 
 // ===========================================================================
@@ -1916,29 +1665,5 @@ async fn partitioned_session_window_processing() {
     assert!(
         !out.is_empty(),
         "Partitioned session flush should produce output"
-    );
-}
-
-// ===========================================================================
-// 56. Whole-event distinct (no field specified) via sync path
-// ===========================================================================
-
-#[test]
-fn sync_distinct_whole_event() {
-    let code = r"
-        stream S = Tick
-            .distinct()
-            .emit(x: x)
-    ";
-    let events = vec![
-        Event::new("Tick").with_field("x", Value::Int(1)),
-        Event::new("Tick").with_field("x", Value::Int(1)), // duplicate
-        Event::new("Tick").with_field("x", Value::Int(2)),
-    ];
-    let out = run_sync(code, events);
-    assert_eq!(
-        out.len(),
-        2,
-        "Second identical event should be deduplicated"
     );
 }

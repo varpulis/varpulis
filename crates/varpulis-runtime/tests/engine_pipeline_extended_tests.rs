@@ -391,46 +391,6 @@ async fn having_passes_all_when_condition_always_true() {
 }
 
 // ===========================================================================
-// 10. Distinct — whole-event dedup via sync path
-// ===========================================================================
-
-#[tokio::test]
-async fn distinct_sync_deduplication() {
-    let code = r"
-        stream S = Tick
-            .distinct(id)
-            .emit(id: id)
-    ";
-    let events = vec![
-        Event::new("Tick").with_field("id", Value::Int(1)),
-        Event::new("Tick").with_field("id", Value::Int(1)),
-        Event::new("Tick").with_field("id", Value::Int(2)),
-        Event::new("Tick").with_field("id", Value::Int(2)),
-        Event::new("Tick").with_field("id", Value::Int(3)),
-    ];
-    let out = run_sync(code, events);
-    assert_eq!(out.len(), 3, "Distinct should dedup in sync path too");
-}
-
-// ===========================================================================
-// 11. Limit in sync pipeline
-// ===========================================================================
-
-#[tokio::test]
-async fn limit_sync_processing() {
-    let code = r"
-        stream S = Tick
-            .limit(3)
-            .emit(val: x)
-    ";
-    let events: Vec<Event> = (1..=10)
-        .map(|i| Event::new("Tick").with_field("x", Value::Int(i)))
-        .collect();
-    let out = run_sync(code, events);
-    assert_eq!(out.len(), 3, "Limit should cap at 3 in sync path");
-}
-
-// ===========================================================================
 // 12. Count window + aggregate in sync pipeline
 // ===========================================================================
 
@@ -1430,25 +1390,6 @@ async fn flush_expired_sessions_no_sessions() {
 // ===========================================================================
 // 50. First shorthand in sync path
 // ===========================================================================
-
-#[tokio::test]
-async fn sync_first_shorthand() {
-    let code = r"
-        stream S = Tick
-            .first()
-            .emit(val: x)
-    ";
-    let events: Vec<Event> = (1..=10)
-        .map(|i| Event::new("Tick").with_field("x", Value::Int(i)))
-        .collect();
-    let out = run_sync(code, events);
-    assert_eq!(
-        out.len(),
-        1,
-        ".first() should emit only 1 event in sync path"
-    );
-    assert_eq!(out[0].data.get("val"), Some(&Value::Int(1)));
-}
 
 // ---------------------------------------------------------------------------
 // Run-grouping must preserve cross-stream FIFO interleave (audit Phase 1)

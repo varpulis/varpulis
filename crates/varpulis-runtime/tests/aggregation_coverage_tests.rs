@@ -545,15 +545,17 @@ fn max_with_null_values() {
     assert_eq!(Max.apply(&events, Some("value")), Value::Float(25.0));
 }
 
+/// `first(x)` and `last(x)` skip an event without a value, as `count(x)`
+/// does (builtins.md): a null is no value.
 #[test]
 fn first_with_null_value() {
-    // First event has the field set to Null
     let events = vec![
         Event::new("Test").with_field("value", Value::Null),
         Event::new("Test").with_field("value", 10.0),
     ];
-    // First.apply returns whatever is at index 0's "value" field
-    assert_eq!(First.apply(&events, Some("value")), Value::Null);
+    assert_eq!(First.apply(&events, Some("value")), Value::Float(10.0));
+    let none = vec![Event::new("Test").with_field("value", Value::Null)];
+    assert_eq!(First.apply(&none, Some("value")), Value::Null);
 }
 
 #[test]
@@ -562,7 +564,7 @@ fn last_with_null_value() {
         Event::new("Test").with_field("value", 10.0),
         Event::new("Test").with_field("value", Value::Null),
     ];
-    assert_eq!(Last.apply(&events, Some("value")), Value::Null);
+    assert_eq!(Last.apply(&events, Some("value")), Value::Float(10.0));
 }
 
 // ==========================================================================

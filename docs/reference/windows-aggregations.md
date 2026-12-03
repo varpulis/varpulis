@@ -207,6 +207,17 @@ In a pattern, the key may be written with the step alias that binds it —
 any alias is bound, so the alias is documentation for the reader. The alias must
 name a step of that pattern.
 
+Two events share a pattern's partition when their keys are equal as `==`
+compares them: `7` and `"7"` are two keys, as are `true` and `"true"`, and `7`
+and `7.0` are one. An event that does not carry the key joins no partition:
+no run takes it and it opens none, a `.not()` event without it cancels
+nothing, and it counts in `filters_without_value`, as a condition on a field
+the event does not carry has no value. So every step's event must carry the
+key: in `A as a -> B where uid == a.user as b .partition_by(a.user)`, a `B`
+without `user` is never taken. `varpulis check` warns about a step whose event
+is declared without the key (W035); correlate such a step in its `where`
+instead.
+
 A computed key (`.partition_by(a + b)`, `.partition_by(lower(host))`) is
 **refused at compile time**. It used to be dropped on the floor, leaving a global
 window and an unpartitioned pattern engine. Derive the value into a field with

@@ -212,6 +212,7 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
                 check_stream_source(v, source, span);
                 check_stream_ops(v, ops, op_spans, source, span);
                 super::at_load::check_stream(v, source, ops, op_spans, span);
+                super::at_load::check_closure_end(v, program, source, ops, op_spans, span);
                 super::names::check_stream(v, program, source, ops, op_spans, span);
             }
             Stmt::ConnectorDecl {
@@ -1731,7 +1732,9 @@ fn check_aggregate_items(v: &mut Validator, items: &[AggItem], span: Span) {
         match &item.expr {
             Expr::Call { func, args } => {
                 if let Some(func_name) = extract_ident(func) {
-                    if !builtins::is_aggregate_function(&func_name) {
+                    if !builtins::is_aggregate_function(&func_name)
+                        && !v.host.knows_aggregate(&func_name)
+                    {
                         let suggestion = did_you_mean(&func_name, AGGREGATE_FUNCTIONS);
                         v.emit_with_hint(
                             Severity::Error,

@@ -137,3 +137,22 @@ fn a_restored_program_knows_where_its_sources_were() {
     assert_eq!(out.len(), 1, "{out:?}");
     assert_eq!(out[0]["n"], 3);
 }
+
+/// A closure that ends the pattern under `.longest()` gives its match when
+/// its `within` passes. On a quiet feed, the grace moves event time on with
+/// the wall clock, and the match comes out with no event at all.
+#[test]
+fn a_quiet_source_completes_a_closure_that_ends_the_pattern() {
+    let vpl = "stream S = A as a -> all B as b\n    .within(10s)\n    .longest()\n    \
+               .emit(n: count(b))\n";
+    let mut program = Program::compile(vpl).unwrap();
+    program.set_idle_grace(Some(Duration::from_secs(1)));
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    for (event_type, secs) in [("A", 0), ("B", 1), ("B", 2)] {
+        let json = format!(r#"{{"ts": {}}}"#, now_ms + secs * 1000);
+        assert!(feed(&mut program, event_type, &json).is_empty());
+    }
+    let out = tick_at(&mut program, Instant::now() + Duration::from_secs(30));
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0]["n"], 2);
+}

@@ -67,6 +67,19 @@ impl KleeneCapture {
         }
     }
 
+    /// How many events the closure dropped past its cap, which the match
+    /// carries as `_kleene_truncated`.
+    pub fn truncated(&self) -> u32 {
+        self.truncated
+    }
+
+    /// The capture with `n` events dropped past its cap, as a checkpoint kept
+    /// it.
+    pub fn with_truncated(mut self, n: u32) -> Self {
+        self.truncated = n;
+        self
+    }
+
     /// Extend with a new optional event.
     /// Each existing combination can now include or exclude this event.
     /// Complexity: O(|ZDD nodes|) instead of O(2^n) for naive approach.

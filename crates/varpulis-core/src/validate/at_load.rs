@@ -32,6 +32,8 @@ const UNKNOWN_ARG: &str = "E080";
 const OUT_OF_RANGE: &str = "E081";
 /// A stream whose results go nowhere.
 const NOT_OUTPUT: &str = "W004";
+/// A closure whose match nothing brings.
+const NEVER_ENDS: &str = "E045";
 
 /// What a duration argument accepts, for a hint.
 const DURATION_FORMS: &str =
@@ -211,14 +213,163 @@ pub(super) fn check_stream(
     }
 }
 
+/// A closure that ends the pattern (`A -> all B as b`) ends when its
+/// `within` passes; under `.strict()` at the first event it refuses; and
+/// for a trend (`.increasing()`, `.decreasing()`, a `where` that reads its
+/// own alias) at the first event of its type that breaks it. With none of
+/// these nothing ends it (E045): under `.longest()` or `.subsets()` the
+/// stream never emits, and under `.each()` every run stays open, so once
+/// the engine holds as many as it may, it drops each new start. A
+/// `.strict()` closure refuses nothing when it has no condition and the
+/// pattern reads no type but its own: every event is one it takes.
+pub(super) fn check_closure_end(
+    v: &mut Validator,
+    program: &crate::ast::Program,
+    source: &StreamSource,
+    ops: &[StreamOp],
+    op_spans: &[Span],
+    span: Span,
+) {
+    if ops.iter().any(|op| matches!(op, StreamOp::Within(_))) {
+        return;
+    }
+    let reads_itself = |filter: Option<&Expr>, alias: Option<&str>| {
+        filter.zip(alias).is_some_and(|(f, a)| f.mentions_name(a))
+    };
+    let last_arrow = ops
+        .iter()
+        .rposition(|op| matches!(op, StreamOp::FollowedBy(_)));
+    // The closure's type, whether it has a condition, and the types the
+    // pattern reads (`None`: a source whose type this check cannot name).
+    let mut read: Vec<Option<&str>> = ops
+        .iter()
+        .filter_map(|op| match op {
+            StreamOp::Not(clause) => Some(Some(clause.event_type.trim_start_matches('!'))),
+            _ => None,
+        })
+        .collect();
+    let closure = match (last_arrow.map(|at| &ops[at]), source) {
+        (Some(StreamOp::FollowedBy(clause)), _) => {
+            read.push(match source {
+                StreamSource::Ident(name)
+                | StreamSource::IdentWithAlias { name, .. }
+                | StreamSource::IdentWithFilterAndAlias { name, .. }
+                | StreamSource::AllWithAlias { name, .. } => Some(name.as_str()),
+                _ => None,
+            });
+            read.extend(ops.iter().filter_map(|op| match op {
+                StreamOp::FollowedBy(step) => Some(Some(step.event_type.trim_start_matches('!'))),
+                _ => None,
+            }));
+            (clause.match_all
+                && clause.monotonic.is_none()
+                && !reads_itself(clause.filter.as_ref(), clause.alias.as_deref()))
+            .then_some((clause.event_type.as_str(), clause.filter.is_some()))
+        }
+        (None, StreamSource::Ident(name)) => {
+            program.statements.iter().find_map(|s| match &s.node {
+                Stmt::PatternDecl {
+                    name: n,
+                    expr,
+                    within: None,
+                    ..
+                } if n == name => {
+                    read.extend(
+                        expr.items()
+                            .into_iter()
+                            .map(|item| Some(item.event_type.trim_start_matches('!'))),
+                    );
+                    last_step(expr)
+                        .filter(|item| {
+                            item.kleene.is_some()
+                                && item.monotonic.is_none()
+                                && !reads_itself(item.filter.as_ref(), item.alias.as_deref())
+                        })
+                        .map(|item| (item.event_type.as_str(), item.filter.is_some()))
+                }
+                _ => None,
+            })
+        }
+        _ => None,
+    };
+    let Some((event_type, has_condition)) = closure else {
+        return;
+    };
+    let strict = ops
+        .iter()
+        .position(|op| matches!(op, StreamOp::SelectionMode(SelectionMode::Strict)));
+    // An event the closure refuses: one its condition refuses, or one of
+    // another type the pattern reads.
+    let refuses_some = has_condition || read.iter().any(|t| t.is_none_or(|t| t != event_type));
+    if strict.is_some() && refuses_some {
+        return;
+    }
+    let mode = ops
+        .iter()
+        .position(|op| matches!(op, StreamOp::EmissionMode(_)));
+    let emits_at_end = mode.is_some_and(|at| {
+        matches!(
+            ops[at],
+            StreamOp::EmissionMode(EmissionMode::Longest | EmissionMode::Subsets)
+        )
+    });
+    let written = mode
+        .or(strict)
+        .and_then(|at| read_once(&ops[at]))
+        .map(|(_, n)| format!("`{n}` on `all {event_type}`"))
+        .unwrap_or_else(|| format!("`all {event_type}`"));
+    let at = mode.or(strict).or(last_arrow);
+    let why = if strict.is_some() {
+        format!(
+            "under `.strict()` the closure ends at the first event it refuses, and it refuses \
+             none: it has no condition and the pattern reads no type but `{event_type}`"
+        )
+    } else {
+        "nothing ends the closure".to_string()
+    };
+    let result = if emits_at_end {
+        "so the stream never emits"
+    } else {
+        "so its runs never close: once the engine holds as many as it may, it drops each new \
+         start"
+    };
+    v.emit_with_hint(
+        Severity::Error,
+        at.and_then(|at| op_spans.get(at)).copied().unwrap_or(span),
+        NEVER_ENDS,
+        format!("{written}, which ends the pattern, with no `.within()`: {why}, {result}"),
+        if emits_at_end {
+            "the match comes out when the closure's `within` passes: add `.within(...)`. Or use \
+             `.each()`, which emits one match each time the closure takes an event, with a \
+             `.within()` too"
+        } else {
+            "add `.within(...)`: each run ends when it passes"
+        }
+        .to_string(),
+    );
+}
+
+/// The last step of a pattern, when it is a single item.
+fn last_step(expr: &crate::ast::SasePatternExpr) -> Option<&crate::ast::SasePatternItem> {
+    use crate::ast::SasePatternExpr;
+    match expr {
+        SasePatternExpr::Seq(items) => items.last(),
+        SasePatternExpr::FollowedBy(parts) => parts.last().and_then(|part| match part {
+            SasePatternExpr::Seq(items) if items.len() == 1 => items.first(),
+            _ => None,
+        }),
+        SasePatternExpr::And(_) | SasePatternExpr::Or(_) => None,
+    }
+}
+
 /// A `.where()` written before a `->`, at `ops[i]`, reads the events of
 /// the step it follows: it is that step's condition, as in
 /// `A where x > 5 -> B` and `-> B where x > 5 as b`, and reads that step's
-/// fields. One that reads an alias is refused: the step is judged before a
-/// later step's event is bound, and before its own event is bound to its
-/// alias; an earlier alias is read in the step's own `where`. So is one
-/// after a source that is not a step taking a condition (`merge(...)`,
-/// `sequence(...)`).
+/// fields and the aliases of the steps before it. One that reads the step's
+/// own alias or a later one is refused: the step is judged before its own
+/// event is bound to its alias, and before a later step's event is bound.
+/// So is one after a source that is not a step taking a condition
+/// (`merge(...)`, `sequence(...)`).
 fn where_before_arrow(
     v: &mut Validator,
     source: &StreamSource,
@@ -254,16 +405,15 @@ fn where_before_arrow(
         .iter()
         .filter(|op| matches!(op, StreamOp::FollowedBy(_)))
         .count();
-    let (event_type, own) = steps[at];
-    let step_where = |event_type: &str, alias: Option<&str>| {
-        format!(
-            "`-> {event_type} where ...{}`",
-            alias.map(|a| format!(" as {a}")).unwrap_or_default()
-        )
-    };
-    if let Some(&(alias, bound_at)) = aliases.iter().find(|(a, _)| condition.mentions_name(a)) {
-        let (message, hint) = match bound_at.cmp(&at) {
-            std::cmp::Ordering::Equal => (
+    let event_type = steps[at].0;
+    // An alias bound before the step is read as the step's own `where`
+    // reads it.
+    if let Some(&(alias, bound_at)) = aliases
+        .iter()
+        .find(|(a, bound_at)| *bound_at >= at && condition.mentions_name(a))
+    {
+        let (message, hint) = if bound_at == at {
+            (
                 format!(
                     "`.where()` before `->` filters step '{event_type}' and reads `{alias}`, \
                      that step's own alias"
@@ -271,29 +421,20 @@ fn where_before_arrow(
                 "the step's event is not bound to its alias while it is judged: write its \
                  fields bare, `.where(x > 5)`"
                     .to_string(),
-            ),
-            std::cmp::Ordering::Greater => (
+            )
+        } else {
+            (
                 format!(
                     "`.where()` before `->` filters step '{event_type}' and reads `{alias}`, \
                      which a later step binds"
                 ),
                 format!(
                     "`{alias}` is not bound while '{event_type}' is judged: write the condition \
-                     in the `where` of its step, {}, or in a `.where()` after the last step",
-                    step_where(steps[bound_at].0, Some(alias))
+                     in the `where` of its step, `-> {} where ... as {alias}`, or in a \
+                     `.where()` after the last step",
+                    steps[bound_at].0
                 ),
-            ),
-            std::cmp::Ordering::Less => (
-                format!(
-                    "`.where()` before `->` filters step '{event_type}' and reads `{alias}`: it \
-                     reads the fields of that step only"
-                ),
-                format!(
-                    "write the condition in the step's own `where`, which reads the aliases \
-                     bound before it, {}, or in a `.where()` after the last step",
-                    step_where(event_type, own)
-                ),
-            ),
+            )
         };
         v.emit_with_hint(Severity::Error, span, BEFORE_ARROW, message, hint);
     } else if at == 0 && source_step.is_none() {

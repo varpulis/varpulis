@@ -81,6 +81,24 @@ impl ValidationResult {
             .any(|d| d.severity == Severity::Error)
     }
 
+    /// [`ValidationResult::format`], for a program whose source text is
+    /// not at hand: each diagnostic without its line and column.
+    pub fn format_unplaced(&self) -> String {
+        let mut out = String::new();
+        for d in &self.diagnostics {
+            let prefix = match d.severity {
+                Severity::Error => "error",
+                Severity::Warning => "warning",
+            };
+            let code_str = d.code.map(|c| format!("[{c}] ")).unwrap_or_default();
+            out.push_str(&format!("{prefix}{code_str}{}\n", d.message));
+            if let Some(ref hint) = d.hint {
+                out.push_str(&format!("  hint: {hint}\n"));
+            }
+        }
+        out
+    }
+
     /// Format all diagnostics into a human-readable string.
     pub fn format(&self, source: &str) -> String {
         let mut out = String::new();
@@ -237,19 +255,35 @@ fn position_to_line_col(source: &str, position: usize) -> (usize, usize) {
     (line, col)
 }
 
+/// Functions the host that runs a program registered from Rust, and
+/// computes. The validator takes calls to them as known.
+#[derive(Debug, Clone, Default)]
+pub struct HostFunctions {
+    /// Aggregate functions, computed in `.aggregate()`.
+    pub aggregates: Vec<String>,
+}
+
+impl HostFunctions {
+    fn knows_aggregate(&self, name: &str) -> bool {
+        self.aggregates.iter().any(|f| f == name)
+    }
+}
+
 /// Internal validator state.
 struct Validator {
     source: String,
     symbols: SymbolTable,
     diagnostics: Vec<Diagnostic>,
+    host: HostFunctions,
 }
 
 impl Validator {
-    fn new(source: &str) -> Self {
+    fn new(source: &str, host: &HostFunctions) -> Self {
         Self {
             source: source.to_string(),
             symbols: SymbolTable::new(),
             diagnostics: Vec::new(),
+            host: host.clone(),
         }
     }
 
@@ -311,7 +345,12 @@ impl Validator {
 /// `source` is the original source text (used for formatting diagnostics).
 /// `program` is the parsed AST.
 pub fn validate(source: &str, program: &Program) -> ValidationResult {
-    let (diagnostics, _symbols) = validate_inner(source, program);
+    validate_hosted(source, program, &HostFunctions::default())
+}
+
+/// [`validate`], for a host that registered functions of its own.
+pub fn validate_hosted(source: &str, program: &Program, host: &HostFunctions) -> ValidationResult {
+    let (diagnostics, _symbols) = validate_inner(source, program, host);
     ValidationResult { diagnostics }
 }
 
@@ -322,12 +361,16 @@ pub fn validate_with_symbols(
     source: &str,
     program: &Program,
 ) -> (ValidationResult, scope::SymbolTable) {
-    let (diagnostics, symbols) = validate_inner(source, program);
+    let (diagnostics, symbols) = validate_inner(source, program, &HostFunctions::default());
     (ValidationResult { diagnostics }, symbols)
 }
 
-fn validate_inner(source: &str, program: &Program) -> (Vec<Diagnostic>, scope::SymbolTable) {
-    let mut v = Validator::new(source);
+fn validate_inner(
+    source: &str,
+    program: &Program,
+    host: &HostFunctions,
+) -> (Vec<Diagnostic>, scope::SymbolTable) {
+    let mut v = Validator::new(source, host);
 
     // Pass 1: collect declarations and detect duplicates
     checks::pass1_declarations(&mut v, program);

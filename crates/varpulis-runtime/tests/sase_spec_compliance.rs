@@ -144,49 +144,52 @@ fn test_longest_emits_once_at_terminator() {
 }
 
 #[test]
-fn test_longest_kleene_final_emits_on_break() {
-    // Pattern: A -> B+ (Kleene-final) under Longest mode.
-    // Bs accumulate; when a non-B arrives, emit one match.
-    let pattern = PatternBuilder::seq(vec![
-        PatternBuilder::event("A"),
-        SasePattern::KleenePlus(Box::new(SasePattern::Event {
-            event_type: "B".to_string(),
-            predicate: None,
-            alias: Some("b".to_string()),
-        })),
-    ]);
-    let mut engine = SaseEngine::new(pattern).with_emission_mode(EmissionMode::Longest);
+fn test_longest_kleene_final_emits_when_it_ends() {
+    // Pattern: A -> B+ (Kleene-final) under Longest mode. Bs accumulate; the
+    // match comes out when something ends the closure: under strict
+    // contiguity, the first event it refuses; otherwise its `within`.
+    let closure = || {
+        PatternBuilder::seq(vec![
+            PatternBuilder::event("A"),
+            SasePattern::KleenePlus(Box::new(SasePattern::Event {
+                event_type: "B".to_string(),
+                predicate: None,
+                alias: Some("b".to_string()),
+            })),
+        ])
+    };
+    let at = |event_type: &str, n: i64, secs: i64| {
+        let mut e = make_event(event_type, vec![("n", Value::Int(n))]);
+        e.timestamp = chrono::DateTime::from_timestamp(1_700_000_000 + secs, 0).unwrap();
+        e
+    };
+    let feed = |engine: &mut SaseEngine| {
+        engine.process(&at("A", 0, 0));
+        for n in 1..=3 {
+            assert!(engine.process(&at("B", n, n)).is_empty());
+        }
+        engine.process(&at("X", 0, 4))
+    };
+    let last_b = |r: &[MatchResult]| r[0].captured["b"].get("n").cloned();
 
-    engine.process(&make_event("A", vec![]));
-    assert_eq!(
-        engine
-            .process(&make_event("B", vec![("n", Value::Int(1))]))
-            .len(),
-        0
-    );
-    assert_eq!(
-        engine
-            .process(&make_event("B", vec![("n", Value::Int(2))]))
-            .len(),
-        0
-    );
-    assert_eq!(
-        engine
-            .process(&make_event("B", vec![("n", Value::Int(3))]))
-            .len(),
-        0
-    );
+    let mut strict = SaseEngine::new(closure())
+        .with_emission_mode(EmissionMode::Longest)
+        .with_strategy(SelectionStrategy::StrictContiguous);
+    let r = feed(&mut strict);
+    assert_eq!(r.len(), 1, "under strict contiguity X ends the closure");
+    assert_eq!(last_b(&r), Some(Value::Int(3)), "Last captured B is B3");
 
-    // Non-B event triggers Kleene break → emit
-    let r = engine.process(&make_event("X", vec![]));
-    assert_eq!(r.len(), 1, "Kleene break emits one match");
-
-    let b_event = r[0].captured.get("b").expect("b alias bound");
-    assert_eq!(
-        b_event.get("n"),
-        Some(&Value::Int(3)),
-        "Last captured B is B3"
-    );
+    let mut skipping = SaseEngine::new(SasePattern::Within(
+        Box::new(closure()),
+        std::time::Duration::from_secs(10),
+    ))
+    .with_emission_mode(EmissionMode::Longest)
+    .with_event_time();
+    assert!(feed(&mut skipping).is_empty(), "X is skipped");
+    let deadline = chrono::DateTime::from_timestamp(1_700_000_011, 0).unwrap();
+    let r = skipping.advance_watermark(deadline);
+    assert_eq!(r.len(), 1, "the within ends the closure");
+    assert_eq!(last_b(&r), Some(Value::Int(3)), "Last captured B is B3");
 }
 
 // =============================================================================

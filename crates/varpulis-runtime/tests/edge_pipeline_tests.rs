@@ -66,34 +66,6 @@ async fn sequence_then_emit_with_expressions() {
 }
 
 #[tokio::test]
-async fn where_then_distinct() {
-    // .where(v > 50).distinct(id) — filter then deduplicate
-    let program = r"
-        stream FilterDistinct = Reading
-            .where(value > 50.0)
-            .distinct(sensor_id)
-            .emit(sensor: sensor_id, value: value)
-    ";
-
-    let events = r#"
-        Reading { sensor_id: "S1", value: 80.0 }
-        Reading { sensor_id: "S2", value: 30.0 }
-        Reading { sensor_id: "S1", value: 90.0 }
-        Reading { sensor_id: "S3", value: 70.0 }
-        Reading { sensor_id: "S3", value: 60.0 }
-    "#;
-
-    let results = run_scenario(program, events).await;
-    // S2 filtered out (30 < 50). S1 appears twice but distinct → 1. S3 appears twice → 1.
-    // Total: S1 + S3 = 2 unique sensors that pass the filter
-    assert_eq!(
-        results.len(),
-        2,
-        "Should have 2 distinct sensors passing filter (S1, S3)"
-    );
-}
-
-#[tokio::test]
 async fn select_then_aggregate() {
     // .select(norm: value / 100.0).window(3).aggregate(avg: avg(norm))
     let program = r"

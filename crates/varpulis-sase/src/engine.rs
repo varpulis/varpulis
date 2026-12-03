@@ -8,7 +8,8 @@ use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap;
 
 use super::advance::{
-    advance_run_shared, holds_on_first_entry, passes_over, OrEffects, OrLeft, RunAdvanceResult,
+    advance_run_shared, complete_at_deadline, holds_on_first_entry, passes_over, OrEffects, OrLeft,
+    RunAdvanceResult,
 };
 use super::backpressure::{
     BackpressureStrategy, ProcessResult, ProcessStats, ProcessWarning, SaseExtendedStats,
@@ -441,6 +442,31 @@ fn in_creation_order(mut keyed: Vec<(u64, MatchResult)>) -> Vec<MatchResult> {
     keyed.into_iter().map(|(_, m)| m).collect()
 }
 
+/// What a watermark completes as it ends runs: an absence whose deadline it
+/// passed, and a closure that ends the pattern, whose `within` it passed.
+struct Ending<'a> {
+    nfa: &'a Nfa,
+    watermark: DateTime<Utc>,
+    limits: KleeneLimits,
+    evaluator: Option<&'a dyn ExprEvaluator>,
+    mode: EmissionMode,
+}
+
+impl Ending<'_> {
+    /// Add to `keyed` the matches the watermark completes on `run`.
+    fn end(&self, run: &mut Run, keyed: &mut Vec<(u64, MatchResult)>) {
+        if let Some(m) =
+            SaseEngine::confirm_run_negations_event_time_static(run, self.nfa, self.watermark)
+        {
+            keyed.push((run.seq, m));
+        }
+        if run.is_timed_out_event_time(self.watermark) {
+            let done = complete_at_deadline(self.nfa, run, self.limits, self.evaluator, self.mode);
+            keyed.extend(done.into_iter().map(|m| (run.seq, m)));
+        }
+    }
+}
+
 fn match_from_completed_run(run: &mut Run) -> MatchResult {
     MatchResult {
         captured: std::mem::take(&mut run.captured),
@@ -639,6 +665,46 @@ impl SaseEngine {
         self
     }
 
+    /// Whether time alone completes some of this pattern's matches: an
+    /// absence (`-> NOT B`) whose deadline passes, or a closure that ends the
+    /// pattern under `.longest()` or `.subsets()`, whose `within` ends it.
+    pub fn completes_on_time(&self) -> bool {
+        self.nfa.has_negation()
+            || (self.nfa.has_final_kleene() && self.resolved_emission_mode() != EmissionMode::Each)
+    }
+
+    /// Whether a closure ends this pattern that nothing ends: no `within`,
+    /// not a trend, and not under `.strict()` with an event it refuses.
+    /// Under `.longest()` or `.subsets()` its match would never come out;
+    /// under `.each()` its runs would never close, and once the engine held
+    /// as many as it may, it would drop each new start.
+    ///
+    /// Under `.strict()` the closure ends at the first event it refuses: one
+    /// its condition refuses, or one of another type the pattern reads (a
+    /// step's, or a `.not()`'s). With no condition and no other type, it
+    /// refuses none.
+    pub fn closure_never_ends(&self) -> bool {
+        if self.nfa.states.iter().any(|s| s.timeout.is_some()) {
+            return false;
+        }
+        let read = || {
+            self.nfa
+                .states
+                .iter()
+                .filter_map(|s| s.event_type.as_deref())
+                .chain(self.global_negations.iter().map(|n| n.event_type.as_str()))
+        };
+        self.nfa.states.iter().any(|s| {
+            s.state_type == StateType::Kleene
+                && s.self_loop
+                && s.has_epsilon_to_accept
+                && !s.is_greedy
+                && (self.strategy != SelectionStrategy::StrictContiguous
+                    || (s.predicate.is_none()
+                        && read().all(|t| Some(t) == s.event_type.as_deref())))
+        })
+    }
+
     /// Resolve the active emission mode for this engine, taking the user
     /// override if set, otherwise auto-detecting from NFA shape.
     pub fn resolved_emission_mode(&self) -> EmissionMode {
@@ -778,8 +844,10 @@ impl SaseEngine {
     ///
     /// A negated step finishes when its deadline passes without the forbidden
     /// event, so the only thing that can deliver such a match is time moving —
-    /// there is no event to hang it off. This used to return `()`, which left
-    /// the completion with nowhere to go.
+    /// there is no event to hang it off. A closure that ends the pattern under
+    /// `.longest()` or `.subsets()` finishes the same way, when its `within`
+    /// passes. This used to return `()`, which left the completion with
+    /// nowhere to go.
     #[must_use = "advancing the watermark can complete a negated pattern; \
                   dropping the result loses those matches"]
     pub fn advance_watermark(&mut self, new_watermark: DateTime<Utc>) -> Vec<MatchResult> {
@@ -1058,10 +1126,11 @@ impl SaseEngine {
 
         // Process runs
         if let Some(ref partition_field) = self.partition_by.clone() {
-            let partition_key = shared_event
-                .get(partition_field)
-                .map(|v| v.to_partition_key().into_owned())
-                .unwrap_or_default();
+            let Some(partition_key) = partition_of(&shared_event, partition_field) else {
+                self.total_runs_completed += completed.len() as u64;
+                self.metrics.record_event_latency(start.elapsed());
+                return completed;
+            };
 
             let (advanced, consumed) =
                 self.process_partition_shared(&partition_key, Arc::clone(&shared_event));
@@ -1157,10 +1226,16 @@ impl SaseEngine {
 
         // PERF(Opt7): Borrow partition_by instead of cloning per event
         if let Some(ref partition_field) = self.partition_by {
-            let partition_key = event
-                .get(partition_field.as_str())
-                .map(|v| v.to_partition_key().into_owned())
-                .unwrap_or_default();
+            let Some(partition_key) = partition_of(&event, partition_field) else {
+                stats.runs_completed = completed.len();
+                self.total_runs_completed += completed.len() as u64;
+                stats.active_runs = self.total_run_count();
+                return ProcessResult {
+                    matches: completed,
+                    warnings,
+                    stats,
+                };
+            };
 
             let (advanced, consumed) =
                 self.process_partition_shared(&partition_key, Arc::clone(&event));
@@ -1311,10 +1386,10 @@ impl SaseEngine {
 
         // PERF(Opt7): Borrow partition_by instead of cloning per event
         if let Some(ref partition_field) = self.partition_by {
-            let partition_key = event
-                .get(partition_field.as_str())
-                .map(|v| v.to_partition_key().into_owned())
-                .unwrap_or_default();
+            let Some(partition_key) = partition_of(&event, partition_field) else {
+                self.total_runs_completed += completed.len() as u64;
+                return completed;
+            };
 
             // Process partitioned runs
             let (advanced, consumed) =
@@ -1687,6 +1762,16 @@ impl SaseEngine {
                 }
                 index.take_candidates(&event, &mut woken);
             }
+            // A closure that ends the pattern gives its match as its `within`
+            // ends it, before the pass below drops it (the index parks no
+            // run with a closure).
+            if processing_time {
+                for run in partition.runs.iter_mut().filter(|r| r.is_timed_out()) {
+                    let done = complete_at_deadline(nfa, run, limits, evaluator, mode);
+                    completed_seq.resize(completed_seq.len() + done.len(), run.seq);
+                    completed.extend(done);
+                }
+            }
 
             // Advance one run; `true` if it lives on.
             let mut advance = |run: &mut Run, pass: &mut OrPass| -> bool {
@@ -1927,7 +2012,20 @@ impl SaseEngine {
         let mut i = 0;
         while i < self.runs.len() {
             if self.runs[i].is_timed_out() || self.runs[i].invalidated {
-                self.runs.swap_remove(i);
+                // A closure that ends the pattern gives its match as its
+                // `within` ends it (the index parks no run with a closure).
+                let mut run = self.runs.swap_remove(i);
+                if run.is_timed_out() {
+                    let done = complete_at_deadline(
+                        &self.nfa,
+                        &mut run,
+                        limits,
+                        self.evaluator.as_deref(),
+                        mode,
+                    );
+                    completed_seq.resize(completed_seq.len() + done.len(), run.seq);
+                    completed.extend(done);
+                }
                 continue;
             }
 
@@ -2372,13 +2470,24 @@ impl SaseEngine {
         }
     }
 
-    /// NEG-01: Confirm negations based on processing time (deadline passed)
+    /// NEG-01: Confirm negations based on processing time (deadline passed),
+    /// and complete the closures that end the pattern whose `within` passed.
     fn confirm_negations_processing_time(&mut self) -> Vec<MatchResult> {
-        let mut keyed = Vec::new();
-        for run in &mut self.runs {
-            if let Some(m) = Self::confirm_run_negations_processing_time_static(run, &self.nfa) {
+        let (limits, mode) = (self.kleene_limits(), self.resolved_emission_mode());
+        let nfa = &self.nfa;
+        let evaluator = self.evaluator.as_deref();
+        let end = |run: &mut Run, keyed: &mut Vec<(u64, MatchResult)>| {
+            if let Some(m) = Self::confirm_run_negations_processing_time_static(run, nfa) {
                 keyed.push((run.seq, m));
             }
+            if run.is_timed_out() {
+                let done = complete_at_deadline(nfa, run, limits, evaluator, mode);
+                keyed.extend(done.into_iter().map(|m| (run.seq, m)));
+            }
+        };
+        let mut keyed = Vec::new();
+        for run in &mut self.runs {
+            end(run, &mut keyed);
         }
         let mut out = in_creation_order(keyed);
         // Each partition's in creation order too: its visited runs are in
@@ -2386,10 +2495,7 @@ impl SaseEngine {
         for partition in self.partitioned_runs.values_mut() {
             let mut keyed = Vec::new();
             for run in &mut partition.runs {
-                if let Some(m) = Self::confirm_run_negations_processing_time_static(run, &self.nfa)
-                {
-                    keyed.push((run.seq, m));
-                }
+                end(run, &mut keyed);
             }
             out.extend(in_creation_order(keyed));
         }
@@ -2432,14 +2538,19 @@ impl SaseEngine {
         // Collected before the retain below, which drops every run whose
         // deadline has passed. A run completed by that same deadline is
         // exactly such a run, so confirming and then discarding would
-        // throw away the match the confirmation just produced.
+        // throw away the match the confirmation just produced. The same
+        // holds for a closure that ends the pattern, which the deadline
+        // completes under `.longest()` and `.subsets()`.
+        let ending = Ending {
+            nfa: &self.nfa,
+            watermark,
+            limits: self.kleene_limits(),
+            evaluator: self.evaluator.as_deref(),
+            mode: self.resolved_emission_mode(),
+        };
         let mut keyed = Vec::new();
         for run in &mut self.runs {
-            if let Some(m) =
-                Self::confirm_run_negations_event_time_static(run, &self.nfa, watermark)
-            {
-                keyed.push((run.seq, m));
-            }
+            ending.end(run, &mut keyed);
         }
         let mut completed = in_creation_order(keyed);
         self.runs
@@ -2466,11 +2577,7 @@ impl SaseEngine {
             };
             let mut keyed = Vec::new();
             for run in &mut partition.runs {
-                if let Some(m) =
-                    Self::confirm_run_negations_event_time_static(run, &self.nfa, watermark)
-                {
-                    keyed.push((run.seq, m));
-                }
+                ending.end(run, &mut keyed);
             }
             completed.extend(in_creation_order(keyed));
             partition
@@ -2590,10 +2697,13 @@ impl SaseEngine {
             // the partition field, so a negation event lands in the same
             // partition an ordinary event of that shape would.
             if let Some(ref partition_field) = self.partition_by {
-                let key = event
+                // An event without the key is in no partition: it cancels none.
+                let Some(key) = event
                     .get(partition_field.as_str())
-                    .map(|v| v.to_partition_key().into_owned())
-                    .unwrap_or_default();
+                    .map(|v| crate::partition::partition_key(v).into_owned())
+                else {
+                    continue;
+                };
                 // IDX-03: global negations keep every index off, so no run
                 // of the partition is parked.
                 if let Some(partition) = self.partitioned_runs.get_mut(&key) {
@@ -2658,6 +2768,21 @@ impl SaseEngine {
             utilization,
         }
     }
+}
+
+/// The partition `event` belongs to under `partition by field`, or none when
+/// it does not carry the key: as in a condition, a field the event does not
+/// carry has no value, so the event joins no partition. It opens no run and
+/// no run takes it, and it counts among the events a condition could not
+/// judge ([`SaseEngine::total_events_without_value`]).
+fn partition_of(event: &varpulis_core::Event, field: &str) -> Option<String> {
+    let key = event
+        .get(field)
+        .map(|v| crate::partition::partition_key(v).into_owned());
+    if key.is_none() {
+        crate::predicate::note_without_value();
+    }
+    key
 }
 
 #[cfg(test)]

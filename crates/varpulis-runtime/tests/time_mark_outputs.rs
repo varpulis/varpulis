@@ -237,3 +237,88 @@ stream SA = A
         .unwrap();
     assert_eq!(placed(&mut rx, "u"), Some(at("2026-11-29T10:00:00Z")));
 }
+
+/// The outputs of `program` over `events`, fed one batch each.
+fn outputs(program: &str, events: Vec<Event>) -> Vec<Event> {
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut engine = Engine::new(tx);
+    engine.load(&parse(program).expect("parse")).expect("load");
+    for event in events {
+        engine.process_batch_sync(vec![event]).unwrap();
+    }
+    let mut out = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        out.push(event);
+    }
+    out
+}
+
+fn marked(event: &Event) -> bool {
+    event.data.get(TIME_UNREADABLE_FIELD) == Some(&Value::Bool(true))
+}
+
+/// A match is at the latest of the time that completed it and its events'
+/// times, so never before an event it holds. A B with no usable time goes
+/// at B's time, 10:00, behind the A at 10:00:30 it completes: the match is
+/// at 10:00:30, and marked, for its `within` judged the B on a guess.
+#[test]
+fn a_match_is_never_dated_before_its_events_and_says_it_holds_a_guess() {
+    let out = outputs(
+        "
+event A:
+    k: str
+
+event B:
+    k: str
+
+stream Pair = A as a -> B as b
+    .within(1h)
+    .emit(a: a.k, b: b.k)
+",
+        vec![
+            read("B", "b0", "2026-11-29T10:00:00Z"),
+            read("A", "x", "2026-11-29T10:00:30Z"),
+            no_time("B", "u"),
+        ],
+    );
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].timestamp, at("2026-11-29T10:00:30Z"), "{out:?}");
+    assert!(marked(&out[0]), "{out:?}");
+}
+
+/// An absence started by an event with no usable time is judged on the
+/// time that event was given: the alert says so.
+#[test]
+fn an_absence_on_a_guessed_time_is_marked() {
+    let program = "
+event A:
+    k: str
+
+event B:
+    k: str
+
+pattern Unanswered =
+    A as a
+    -> NOT B where k == a.k
+    within 30m
+    partition by k
+
+stream Alerts = Unanswered
+    .emit(a: a.k)
+";
+    let events = |first: Event| {
+        vec![
+            read("B", "p", "2026-11-29T10:00:00Z"),
+            read("A", "a0", "2026-11-29T10:01:00Z"),
+            first,
+            read("B", "q", "2026-11-29T10:45:00Z"),
+            read("A", "a1", "2026-11-29T10:45:00Z"),
+        ]
+    };
+    let out = outputs(program, events(no_time("A", "au")));
+    let alert = |out: &[Event], k: &str| out.iter().find(|e| e.get_str("a") == Some(k)).cloned();
+    let guessed = alert(&out, "au").expect("the absence of the unreadable A");
+    assert!(marked(&guessed), "{out:?}");
+    let read_one = alert(&out, "a0").expect("the absence of the A at 10:01");
+    assert!(!marked(&read_one), "{out:?}");
+}

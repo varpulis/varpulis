@@ -1230,27 +1230,24 @@ async fn test_to_file_connector_basic() {
     }
 }
 
+/// `.to()` with an undeclared connector: `varpulis check` refuses it
+/// (E030), and so does the engine; it loaded, and sent nothing there.
 #[tokio::test]
 async fn test_to_connector_not_found() {
-    // .to() with an undeclared connector should not crash, just warn
-    let program = r#"
+    let program = parse(
+        r#"
         stream Output = SensorReading
             .where(temperature > 30.0)
             .emit(status: "hot")
             .to(NonExistentConnector)
-    "#;
-
-    let events = r"
-        SensorReading { temperature: 35.0 }
-    ";
-
-    let results = run_scenario(program, events).await;
-
-    // Event should still be emitted to the output channel even if .to() fails
-    assert_eq!(results.len(), 1, "Output event should still be produced");
-    assert_eq!(
-        results[0].data.get("status"),
-        Some(&varpulis_core::Value::Str("hot".into()))
+    "#,
+    )
+    .expect("parse");
+    let (tx, _rx) = mpsc::channel(8);
+    let err = Engine::new(tx).load(&program).unwrap_err().to_string();
+    assert!(
+        err.contains("E030") && err.contains("NonExistentConnector"),
+        "{err}"
     );
 }
 

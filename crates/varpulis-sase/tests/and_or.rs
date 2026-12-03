@@ -917,8 +917,14 @@ fn a_tie_goes_to_the_leftmost_alternative() {
             "index {index}"
         );
     }
+    // Partitioned, every event carries the key: one without it joins no
+    // partition.
     let mut e = engine(p()).with_partition_by("key".into());
-    let mut got = run(&mut e, &events);
+    let keyed: Vec<Event> = events
+        .iter()
+        .map(|e| e.clone().with_field("key", Value::Int(0)))
+        .collect();
+    let mut got = run(&mut e, &keyed);
     got.sort();
     assert_eq!(got, ["a=3,b=4,x=1", "a=3,b=4,x=2"]);
 }

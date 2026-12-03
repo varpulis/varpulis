@@ -53,82 +53,6 @@ async fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
 }
 
 // =============================================================================
-// Distinct with LRU boundary
-// =============================================================================
-
-#[tokio::test]
-async fn distinct_deduplicates_by_field() {
-    let program = r"
-        stream S = Reading
-            .distinct(sensor_id)
-            .emit(id: sensor_id, val: value)
-    ";
-    let events = r#"
-        Reading { sensor_id: "S1", value: 10.0 }
-        Reading { sensor_id: "S2", value: 20.0 }
-        Reading { sensor_id: "S1", value: 30.0 }
-        Reading { sensor_id: "S3", value: 40.0 }
-        Reading { sensor_id: "S2", value: 50.0 }
-    "#;
-    let results = run_scenario(program, events).await;
-    // Only first occurrence of each sensor_id
-    assert_eq!(results.len(), 3, "Should deduplicate to 3 unique sensors");
-}
-
-#[tokio::test]
-async fn distinct_deduplicates_by_expression() {
-    let program = r"
-        stream S = Tick
-            .distinct(x)
-            .emit(val: x)
-    ";
-    let events = r"
-        Tick { x: 1 }
-        Tick { x: 1 }
-        Tick { x: 2 }
-    ";
-    let results = run_scenario(program, events).await;
-    assert_eq!(results.len(), 2, "Duplicate events should be filtered");
-}
-
-// =============================================================================
-// Limit exact boundary
-// =============================================================================
-
-#[tokio::test]
-async fn limit_stops_at_boundary() {
-    let program = r"
-        stream S = Tick
-            .limit(3)
-            .emit(val: x)
-    ";
-    let events = r"
-        Tick { x: 1 }
-        Tick { x: 2 }
-        Tick { x: 3 }
-        Tick { x: 4 }
-        Tick { x: 5 }
-    ";
-    let results = run_scenario(program, events).await;
-    assert_eq!(results.len(), 3, "Limit should stop at exactly 3");
-}
-
-#[tokio::test]
-async fn limit_one_event() {
-    let code = r"
-        stream S = Tick
-            .limit(1)
-            .emit(val: x)
-    ";
-    let events = vec![
-        Event::new("Tick").with_field("x", Value::Int(1)),
-        Event::new("Tick").with_field("x", Value::Int(2)),
-    ];
-    let out = run_program(code, events).await;
-    assert_eq!(out.len(), 1);
-}
-
-// =============================================================================
 // Partitioned aggregation with multiple keys
 // =============================================================================
 
@@ -1085,61 +1009,6 @@ async fn partitioned_aggregate_multi_key() {
 }
 
 // =============================================================================
-// Distinct with expression-based dedup
-// =============================================================================
-
-#[tokio::test]
-async fn distinct_by_expression() {
-    let code = r"
-        stream S = Reading
-            .distinct(region)
-            .emit(region: region, value: value)
-    ";
-    let events = vec![
-        Event::new("Reading")
-            .with_field("region", Value::str("east"))
-            .with_field("value", Value::Int(1)),
-        Event::new("Reading")
-            .with_field("region", Value::str("east"))
-            .with_field("value", Value::Int(2)),
-        Event::new("Reading")
-            .with_field("region", Value::str("west"))
-            .with_field("value", Value::Int(3)),
-        Event::new("Reading")
-            .with_field("region", Value::str("east"))
-            .with_field("value", Value::Int(4)),
-        Event::new("Reading")
-            .with_field("region", Value::str("west"))
-            .with_field("value", Value::Int(5)),
-    ];
-    let out = run_program(code, events).await;
-    // Only first occurrence of each region should pass through
-    assert!(
-        out.len() <= 2,
-        "Distinct should limit by region, got {} events",
-        out.len()
-    );
-}
-
-// =============================================================================
-// Limit with exact boundary
-// =============================================================================
-
-#[tokio::test]
-async fn limit_exact_boundary() {
-    let code = r"
-        stream S = Reading
-            .limit(3)
-            .emit(val: value)
-    ";
-    let events: Vec<Event> = (1..=10)
-        .map(|i| Event::new("Reading").with_field("value", Value::Int(i)))
-        .collect();
-    let out = run_program(code, events).await;
-    assert_eq!(out.len(), 3, "Limit should cap at 3, got {}", out.len());
-}
-
-// =============================================================================
 // Process with function call
 // =============================================================================
 
@@ -1228,7 +1097,7 @@ fn aggregate_ema_with_a_period_that_is_not_whole_is_refused() {
     ";
     let program = parse(code).expect("Failed to parse");
     let err = Engine::new_sync().load(&program).unwrap_err().to_string();
-    assert!(err.contains("cannot compute `e`"), "{err}");
+    assert!(err.contains("E081") && err.contains("period"), "{err}");
 }
 
 /// The engine's own guards, for a host that loads a program without the
@@ -1279,13 +1148,16 @@ fn a_window_of_zero_length_is_refused_by_the_engine() {
 
 /// `percentile(x)` was the median, and so was `percentile(x, 95)`.
 #[test]
-fn a_percentile_without_a_quantile_from_zero_to_one_is_refused_by_the_engine() {
+fn a_percentile_without_a_quantile_from_zero_to_one_is_refused() {
     for quantile in ["", ", 95", ", -0.5"] {
         let err = refused(&format!(
             "stream S = Reading\n    .window(5)\n    .aggregate(p: percentile(value{quantile}))\n    \
              .emit(p: p)\n"
         ));
-        assert!(err.contains("cannot compute `p`"), "{err}");
+        assert!(
+            err.contains("quantile") && err.contains("from 0 to 1"),
+            "{err}"
+        );
     }
 }
 
@@ -1423,7 +1295,7 @@ async fn engine_metrics_tracking() {
 async fn watermark_basic() {
     let code = r"
         stream S = Reading
-            .watermark(value: timestamp, delay: 2s)
+            .watermark(out_of_order: 2s)
             .emit(val: value)
     ";
     let events = vec![
@@ -1522,7 +1394,7 @@ async fn engine_reload_with_new_program() {
 async fn allowed_lateness_setting() {
     let code = r"
         stream S = Reading
-            .watermark(value: timestamp, delay: 1s)
+            .watermark(out_of_order: 1s)
             .allowed_lateness(5s)
             .emit(val: value)
     ";

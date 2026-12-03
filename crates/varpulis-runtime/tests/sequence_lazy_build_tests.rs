@@ -12,10 +12,9 @@
 //! Observation strategy: a stream whose only terminal op is `.to(<connector>)`
 //! (with no `.emit()`) forwards the *raw* `SequenceMatch` event — internal
 //! `_count_`/`_events_`/`_agg_` keys intact — to the output channel. The
-//! connector is intentionally unregistered: `.to()` warns at runtime and leaves
-//! the event untouched, which is exactly what we want to inspect. (`.emit(...)`
-//! would rebuild a fresh event containing only the emitted fields, hiding the
-//! internal keys.)
+//! connector is a console: `.to()` leaves the event untouched, which is
+//! exactly what we want to inspect. (`.emit(...)` would rebuild a fresh event
+//! containing only the emitted fields, hiding the internal keys.)
 #![allow(clippy::needless_raw_string_hashes)]
 
 use tokio::sync::mpsc;
@@ -27,7 +26,7 @@ use varpulis_runtime::event::Event;
 /// Load `code`, feed `events` one at a time through the async engine, and
 /// return everything that reached the output channel.
 async fn run(code: &str, events: Vec<Event>) -> Vec<Event> {
-    let program = parse(code).expect("parse");
+    let program = parse(&format!("connector NullSink = console()\n{code}")).expect("parse");
     let (tx, mut rx) = mpsc::channel(16_384);
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
@@ -62,7 +61,7 @@ fn key_names(e: &Event) -> Vec<String> {
 #[tokio::test]
 async fn lazy_skips_events_array_when_unreferenced() {
     let code = r#"
-        stream S = News as news -> all Tick as tick .to(NullSink)
+        stream S = News as news -> all Tick as tick .within(1m) .to(NullSink)
     "#;
     let out = run(code, vec![news(1), tick(100.0), tick(101.0), tick(102.0)]).await;
     assert!(
@@ -93,6 +92,7 @@ async fn lazy_skips_events_array_when_unreferenced() {
 async fn referenced_alias_still_builds_events_array() {
     let code = r#"
         stream S = News as news -> all Tick as tick
+            .within(1m)
             .where(tick[0].price >= 0.0)
             .to(NullSink)
     "#;

@@ -189,11 +189,13 @@ stream HighFrequencyTrader = Transactions
 
 # =============================================================================
 # PATTERN 10: Simple Match-All Sequence
-# Match all transactions after login
+# Match all transactions in the hour after a login. The `.within()` ends
+# each login's run: with none, every run would stay open.
 # =============================================================================
 
 stream AllTransactionsAfterLogin = Logins as login
     -> all Transactions where user_id == login.user_id as tx
+    .within(1h)
     .emit(
         alert_type: "transaction_logged",
         amount: tx.amount

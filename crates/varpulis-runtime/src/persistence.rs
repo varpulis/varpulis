@@ -1430,6 +1430,11 @@ pub struct RunCheckpoint {
     /// Absent from older checkpoints, which fall back to `started_at_ms`.
     #[serde(default)]
     pub started_at_ns: Option<i64>,
+    /// How many events the run's closure dropped past its cap, which its
+    /// match carries as `_kleene_truncated`. Absent from older checkpoints,
+    /// which restore with none dropped.
+    #[serde(default)]
+    pub kleene_truncated: u32,
 }
 
 /// A run's membership of an `or` family, in a [`RunCheckpoint`].

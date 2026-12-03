@@ -638,6 +638,44 @@ fn matches_of_a_partition_come_out_in_creation_order() {
 const PT_WINDOW: Duration = Duration::from_millis(40);
 const PT_PAUSE: Duration = Duration::from_millis(60);
 
+/// The clock the engines read, the test's own: each event comes
+/// [`PT_STEP`] after the one before, a pause lasts [`PT_PAUSE`], and the
+/// three engines read the same instant for an event however long the
+/// machine takes to run them. On the wall clock, a loaded machine let a
+/// window pass between one engine and the next.
+struct TestClock(DateTime<Utc>);
+
+/// The time between two events of a burst: a burst of 61 events lasts
+/// about 6 ms, well inside [`PT_WINDOW`].
+const PT_STEP: Duration = Duration::from_micros(100);
+
+impl TestClock {
+    fn start() -> Self {
+        Self(Utc::now())
+    }
+
+    fn advance(&mut self, by: Duration) {
+        self.0 += chrono::TimeDelta::from_std(by).expect("a short duration");
+        varpulis_sase::clock::set_now(Some(self.0));
+    }
+
+    /// The time of the next event, which the engines read as now.
+    fn tick(&mut self) -> DateTime<Utc> {
+        self.advance(PT_STEP);
+        self.0
+    }
+
+    fn pause(&mut self) {
+        self.advance(PT_PAUSE);
+    }
+}
+
+impl Drop for TestClock {
+    fn drop(&mut self) {
+        varpulis_sase::clock::set_now(None);
+    }
+}
+
 fn within_pt_window(pattern: SasePattern) -> SasePattern {
     match pattern {
         SasePattern::Within(inner, _) => SasePattern::Within(inner, PT_WINDOW),
@@ -663,12 +701,13 @@ fn compare_processing_time(
         most_parked: 0,
         losses: 0,
     };
+    let mut clock = TestClock::start();
     for burst in 0..bursts {
         if burst > 0 {
-            std::thread::sleep(PT_PAUSE);
+            clock.pause();
         }
         for _ in 0..=rng.below(60) {
-            let event = random_event(&mut rng, id, Utc::now(), setup.partitions);
+            let event = random_event(&mut rng, id, clock.tick(), setup.partitions);
             let expected: Vec<String> = plain.process(&event).iter().map(describe).collect();
             let actual: Vec<String> = indexed.process(&event).iter().map(describe).collect();
             let automatic: Vec<String> = auto.process(&event).iter().map(describe).collect();
@@ -760,6 +799,8 @@ fn expired_parked_runs_do_not_hold_a_partition_under_processing_time() {
         BackpressureStrategy::EvictOldest,
     ] {
         let outcome = |index: bool| {
+            let mut clock = TestClock::start();
+            clock.tick();
             let mut engine = SaseEngine::new(pattern.clone())
                 .with_processing_time()
                 .with_max_runs(4)
@@ -770,7 +811,7 @@ fn expired_parked_runs_do_not_hold_a_partition_under_processing_time() {
                 let _ = engine.process(&ev("A", k));
             }
             // Past the window, short of the cleanup interval.
-            std::thread::sleep(Duration::from_millis(60));
+            clock.pause();
             let _ = engine.process(&ev("A", 9));
             let matches = engine.process(&ev("B", 9)).len();
             (

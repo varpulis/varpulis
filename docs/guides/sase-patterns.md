@@ -56,16 +56,29 @@ stream BruteForce = LoginFailed as f
     .emit(failures: count(fails) + 1)
 ```
 
-The operators written after the steps act on the match. A `.where()`
+The operators written after the steps act on the match, with one case
+read as the rule means it: a `.where()` after the last step that compares
+that step's event with the steps before it, as `FraudAlert` above does,
+decides which event completes the run, as the step's own `where` would. A
+run closes with the event that completes it, so a filter on the match would
+lose the user's transfer that follows another user's; the condition is
+judged on each transfer instead. A `.where()` that reads anything else (a
+bare name, `count(b)`, `match_count`, or the step's `timestamp`), or that
+follows a closure or an operator that acts on the match, filters the match.
+
+A `.where()`
 written after a step and before the next `->` reads that step's events, and
 filters it: `Login.where(country != "FR") -> Transfer as t` is
 `Login where country != "FR" -> Transfer as t`, and
 `-> Transfer as t .where(amount > 5000) -> Logout` is
 `-> Transfer where amount > 5000 as t -> Logout`. It reads the step's own
-fields. One that reads an alias is refused (E022): the step is judged
-before a later step binds its event. A condition on several steps goes in
-the `where` of the later one (`-> Transfer where user_id == l.user_id as t`)
-or in a `.where()` after the last step. Any other operator that acts on
+fields bare, and the aliases of the steps before it, as the step's own
+`where` does: `Login as l -> Transfer as t .where(user_id == l.user_id)` is
+`Login as l -> Transfer where user_id == l.user_id as t`. One that reads the
+step's own alias, or a later step's, is refused (E022): the step is judged
+before its event is bound to its alias, and before a later step binds its
+event. A condition on a later step goes in that step's `where` or in a
+`.where()` after the last step. Any other operator that acts on
 events (`.emit()`, `.select()`, `.window()`, `.print()`, ...) written before
 a `->` is refused (E022): it would act on the match. A stream takes one
 `.within()`, one `.partition_by()`, one selection mode and one emission
@@ -170,11 +183,11 @@ stream FailedAttempts = LoginFailed as first
     .emit(alert: "Login failed", user: fail.user_id)
 ```
 
-For `Start -> all B as b -> End` with 5 Bs, `.each()` emits **5 matches** when `End` arrives, one per B: each binds `b` to its own B and holds the closure as it stood at that B. If `End` never arrives, there is no match. A closure that ends the pattern (`Start -> all B as b`, no step after it) is the case that emits as it grows: one match each time it takes a B.
+For `Start -> all B as b -> End` with 5 Bs, `.each()` emits **5 matches** when `End` arrives, one per B: each binds `b` to its own B and holds the closure as it stood at that B. If `End` never arrives, there is no match. A closure that ends the pattern (`Start -> all B as b`, no step after it) is the case that emits as it grows: one match each time it takes a B. Like any step, it skips the Bs its condition refuses and the events of other types, a new `Start` included, so the run goes on until its `within` passes; under `.strict()` the first event it refuses ends it. Without a `.within()` such a run would never close, and past the run cap each new `Start` would be dropped: a program that writes one is refused at load (E045), in every emission mode, unless something else ends the closure (below, under `.longest()`). A closure written without an alias (`A -> all B -> C`) gives the same matches as one with an alias.
 
 #### `.longest()` — Emit Once at Completion
 
-Emit **one consolidated match** when the pattern completes (terminator arrives or Kleene self-loop breaks). The match contains the longest captured sequence; the alias is bound to the **last** captured event of that sequence.
+Emit **one consolidated match** when the pattern completes: when the step after the closure arrives, or, for a closure that ends the pattern, when the closure ends (below). The match contains the longest captured sequence; the alias is bound to the **last** captured event of that sequence.
 
 ```vpl
 # Brute force: alerts when the login finally succeeds, with the failure history
@@ -189,6 +202,19 @@ stream Alert = BruteForce
 ```
 
 For `Start -> all B as b -> End` with 5 Bs, `.longest()` emits **1 match** at `End` with `b` bound to B5. That is one match per run: in `BruteForce` every failure can start a run (skip-till-any-match, the default), so three failures then a success give two alerts at the success, with `num_fails` 3 and 2, and failures with no success give none. Add `.stnm()` for one alert per attack: a failure that a run takes then opens no run of its own (see [Selection Strategies](#selection-strategies)).
+
+A closure that ends the pattern has no step to complete it:
+
+```vpl
+# One alert per login, with the transfers of the ten minutes after it
+stream Transfers = Login as l
+    -> all Transfer where user_id == l.user_id as t
+    .within(10m)
+    .longest()
+    .emit(user: l.user_id, transfers: count(t))
+```
+
+Its match comes out when the `within` passes, holding every transfer the run took. The `within` passes in event time: in a replay, with the first event of the pattern's types stamped past the deadline. The end of the input completes no run, as it confirms no absence. Under `.strict()` the match also comes out at the first event the closure refuses, and with `.increasing()` or `.decreasing()` at the first event of its type that breaks the trend. With none of the three nothing would ever end the closure, so a program that writes one is refused at load (E045). So is a `.strict()` closure that can refuse nothing: one with no condition, in a pattern that reads no other type than the closure's (`B as first -> all B as b`).
 
 > **Auto-resolved for monotonic patterns**: `.increasing()` and `.decreasing()` automatically use `.longest()` because users want one "rising sequence ended" alert, not one per data point. Override with `.increasing(temp).each()`.
 
@@ -276,6 +302,14 @@ For pattern `Start -> all B as b -> End` with 9 Bs and an `End` terminator:
 | `.each()` | 9 |
 | `.longest()` | 1 |
 | `.subsets()` | 511 |
+
+For pattern `A -> all B as b .within(1m)`, which the closure ends, with events `A, B1, B2, B3`:
+
+| Mode | # matches | When |
+|---|---|---|
+| `.each()` | **3** | one as each B arrives |
+| `.longest()` | **1** | when the minute has passed |
+| `.subsets()` | **7** | when the minute has passed |
 
 ### Choosing the Right Mode
 
@@ -633,12 +667,22 @@ counted from its first event. In `MustBeQuick` above, Start at 10:00, Middle at
 10:04 and End at 10:06 do not match; the same three steps at 10:10, 10:12 and
 10:14:30 do.
 
+The bound is inclusive: an event stamped exactly `within` after the first one
+is inside it, and End at 10:15 still matches the Start at 10:10. The run ends
+once event time passes that instant.
+
 ### Timeout Handling
 
-When a pattern times out:
-1. Partial matches are discarded
-2. Resources are freed
-3. No match is emitted
+When a pattern's `within` passes before its last step, the run is dropped
+and emits nothing. Two runs are matches then:
+
+- a run in a closure that ends the pattern. Under `.each()` it has already
+  emitted one match per event it took; under `.longest()` and `.subsets()`
+  its match comes out now (see [`.longest()`](#longest--emit-once-at-completion));
+- a run waiting out an absence (`-> NOT B`), which the deadline completes.
+
+The deadline is judged in event time, as an absence's is (see
+[Absence](../language/operators.md#absence-not-b)).
 
 ---
 

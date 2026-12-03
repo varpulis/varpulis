@@ -219,7 +219,6 @@ fn filters_with_an_inequality_between_a_string_and_a_number() {
 }
 
 #[test]
-#[ignore = "a closure that ends a pattern stops at the first event it does not take"]
 fn closures_that_end_the_pattern() {
     let knobs = Knobs {
         trailing_closure: true,
@@ -229,7 +228,7 @@ fn closures_that_end_the_pattern() {
 }
 
 #[test]
-#[ignore = "an absence is confirmed by the first of its types to pass the deadline, not the slowest"]
+#[ignore = "an absence is confirmed by the first of its types to pass the deadline, not the slowest. The docs disagree (windows-aggregations.md against operators.md and examples/playground/container-demurrage.vpl): the fix waits for a decision"]
 fn absences_over_two_event_types() {
     let knobs = Knobs {
         absence_over_two_types: true,
@@ -239,7 +238,6 @@ fn absences_over_two_event_types() {
 }
 
 #[test]
-#[ignore = "in the emit of a sequence, `min(a, b)` and `max(a, b)` return their first argument"]
 fn sequences_that_emit_a_min_or_max_of_two_values() {
     let knobs = Knobs {
         min_max_in_sequence_emit: true,

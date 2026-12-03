@@ -30,9 +30,10 @@ pub const TIME_FIELDS: [&str; 5] = ["@timestamp", "ts", "timestamp", "UtcTime", 
 /// places it at the latest time it has read of the event's type, else of
 /// any type, else leaves it at its arrival, so that it moves no type's
 /// clock or watermark; `timestamp` has no value on it, and the engine
-/// counts it in `times_unreadable`. The field goes out with the event and
-/// on the emit it triggers, not on a match it opens, a window result that
-/// counts it or an absence it starts. On input it is read the same way:
+/// counts it in `times_unreadable`. The field goes out with the event, on
+/// the emit it triggers and on every match that holds it (one it opens, an
+/// absence it starts), not on a window result that counts it. On input it
+/// is read the same way:
 /// `true` makes the event's time unreadable whatever
 /// its time fields hold ([`flagged`]), so engines that read each other's
 /// output keep the state. An event built in code with the field set to

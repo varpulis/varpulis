@@ -111,9 +111,9 @@ See [SASE+ Patterns Guide](../guides/sase-patterns.md#selection-and-emission-mod
 
 | Operator | Description | Example |
 |----------|-------------|---------|
-| `.each()` | Emit one match per Kleene event extension (**default**) | `stream X = all B as b .each().emit(...)` |
-| `.longest()` | Emit one consolidated match at terminator/break | `stream X = all B as b .longest().emit(...)` |
-| `.subsets()` | Emit 2^N − 1 matches (paper-correct STAM verbose, expert mode) | `stream X = all B as b .subsets().emit(...)` |
+| `.each()` | Emit one match per Kleene event extension (**default**) | `stream X = A as a -> all B as b .each().emit(...)` |
+| `.longest()` | Emit one consolidated match when the closure ends | `stream X = A as a -> all B as b .within(5m).longest().emit(...)` |
+| `.subsets()` | Emit 2^N − 1 matches (paper-correct STAM verbose, expert mode) | `stream X = A as a -> all B as b .within(5m).subsets().emit(...)` |
 
 ### The Kleene event cap
 

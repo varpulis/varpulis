@@ -136,9 +136,9 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "`.emit()` is written before `->`",
     ),
     // A `.where()` before a `->` is the condition of the step it follows,
-    // and reads that step's fields. Reading an alias it never passed (its
-    // own), or it stopped firing (a later one, which main read on the
-    // match), with `check` saying ok.
+    // and reads that step's fields and the aliases of the steps before it.
+    // Reading an alias it never passed (its own), or it stopped firing (a
+    // later one, which main read on the match), with `check` saying ok.
     (
         "stream S = A as a\n    .where(a.x > 5)\n    -> B as b\n    .within(10s)\n    \
          .emit(x: b.x)\n",
@@ -150,12 +150,6 @@ const REFUSED: &[(&str, &str, &str)] = &[
          .emit(ak: a.k, bx: b.x)\n",
         "2:5:",
         "reads `b`, which a later step binds",
-    ),
-    (
-        "stream S = A as a -> B as b\n    .where(a.k == k)\n    -> C as c\n    \
-         .within(10s)\n    .emit(cx: c.x)\n",
-        "2:5:",
-        "filters step 'B' and reads `a`: it reads the fields of that step only",
     ),
     (
         "stream S = merge(A, B)\n    .where(x > 5)\n    -> C as c\n    .within(10s)\n    \
@@ -349,6 +343,45 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "5:1:",
         "stream 'S' emits `as Alert`, and 'Alert' is a stream",
     ),
+    // M15: a closure that ends the pattern, under `.longest()` or
+    // `.subsets()`, gives its match when its `within` passes. With none,
+    // nothing ends it: the stream never emitted.
+    (
+        "stream S = A as a -> all B as b\n    .longest()\n    .emit(n: count(b))\n",
+        "2:5:",
+        "`.longest()` on `all B`, which ends the pattern, with no `.within()`",
+    ),
+    (
+        "pattern P = A as a -> all B as b\nstream S = P\n    .subsets()\n    .emit(x: a.x)\n",
+        "3:5:",
+        "`.subsets()` on `all B`, which ends the pattern, with no `.within()`",
+    ),
+    // The same closure under `.each()` or `.stnm()`: its runs never closed,
+    // and past the run cap every new start was dropped.
+    (
+        "stream S = A as a\n    -> all B as b\n    .emit(n: count(b))\n",
+        "2:5:",
+        "`all B`, which ends the pattern, with no `.within()`: nothing ends the closure, so \
+         its runs never close",
+    ),
+    (
+        "stream S = A as a\n    -> all B as b\n    .stnm()\n    .emit(n: count(b))\n",
+        "2:5:",
+        "`all B`, which ends the pattern, with no `.within()`",
+    ),
+    (
+        "pattern P = A as a -> all B as b\nstream S = P\n    .emit(x: a.x)\n",
+        "2:1:",
+        "`all B`, which ends the pattern, with no `.within()`",
+    ),
+    // Under `.strict()` a closure ends at the first event it refuses, and
+    // refuses none with no condition when the pattern reads only its type.
+    (
+        "stream S = B as first -> all B as b\n    .strict()\n    .longest()\n    \
+         .emit(n: count(b))\n",
+        "3:5:",
+        "it has no condition and the pattern reads no type but `B`",
+    ),
     // What `check` refused and the load ran: a function the engine does not
     // know has no value.
     (
@@ -385,6 +418,61 @@ fn check_and_load_refuse_the_same_programs_with_the_same_message() {
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n---\n"));
+}
+
+/// A closure that ends the pattern loads when something ends it: a
+/// `.within()`, a trend, or under `.strict()` an event it refuses.
+#[test]
+fn a_closure_that_ends_the_pattern_loads_when_something_ends_it() {
+    for vpl in [
+        "stream S = A as a -> all B as b\n    .within(1s)\n    .emit(n: count(b))\n",
+        "stream S = A as a -> all B.increasing(x) as b\n    .emit(n: count(b))\n",
+        "stream S = A as a -> all B as b\n    .strict()\n    .emit(n: count(b))\n",
+        "stream S = B as first -> all B where x > 0 as b\n    .strict()\n    \
+         .emit(n: count(b))\n",
+        "stream S = B as first -> all B as b\n    .strict()\n    .not(C)\n    \
+         .emit(n: count(b))\n",
+        "pattern P = A as a -> all B as b within 1s\nstream S = P\n    .emit(x: a.x)\n",
+    ] {
+        if let Err(e) = Program::check(vpl) {
+            panic!("`check` refuses: {e}\n{vpl}");
+        }
+        if let Err(e) = Program::compile(vpl) {
+            panic!("the load refuses: {e}\n{vpl}");
+        }
+    }
+    // Under `.strict()` the next A ends the closure, with its two Bs.
+    let strict = "stream S = A as a -> all B as b\n    .strict()\n    .longest()\n    \
+                  .emit(ax: a.x, n: count(b))\n";
+    let events = [
+        ("A", 0, r#""x":1"#),
+        ("B", 1, r#""x":5"#),
+        ("B", 2, r#""x":6"#),
+        ("A", 5, r#""x":2"#),
+    ];
+    assert_eq!(
+        emits(strict, &events),
+        vec![serde_json::json!({"ax": 1, "n": 2})]
+    );
+    // With a `.within()`, one match per pair: each run ends before the next.
+    let bounded = "stream S = A as a -> all B as b\n    .within(1s)\n    \
+                   .emit(ax: a.x, n: count(b))\n";
+    let pairs: Vec<(&str, i64, String)> = (0..300_i64)
+        .flat_map(|i| {
+            [
+                ("A", 2 * i, format!(r#""x":{i}"#)),
+                ("B", 2 * i + 1, format!(r#""x":{i}"#)),
+            ]
+        })
+        .collect();
+    let events: Vec<(&str, i64, &str)> =
+        pairs.iter().map(|(t, s, f)| (*t, *s, f.as_str())).collect();
+    let out = emits(bounded, &events);
+    assert_eq!(out.len(), 300);
+    assert!(out
+        .iter()
+        .enumerate()
+        .all(|(i, m)| *m == serde_json::json!({"ax": i, "n": 1})));
 }
 
 /// What the program emits over `events` (`(type, seconds, fields)`).
@@ -539,6 +627,65 @@ fn a_where_before_an_arrow_filters_the_step_it_follows() {
         ("D", 13, r#""k":"v","x":1"#),
     ];
     assert_eq!(emits(third, events), vec![serde_json::json!({"ak": "u"})]);
+}
+
+/// N2: a `.where()` before a `->` reads the aliases of the steps before
+/// the step it follows, as that step's own `where` does.
+#[test]
+fn a_where_before_an_arrow_reads_the_aliases_of_earlier_steps() {
+    let events: &[(&str, i64, &str)] = &[
+        ("A", 0, r#""k":"u","x":1"#),
+        ("B", 1, r#""k":"v","x":2"#),
+        ("B", 2, r#""k":"u","x":3"#),
+        ("C", 3, r#""k":"u","x":4"#),
+    ];
+    let moved = "stream S = A as a -> B as b\n    .where(k == a.k)\n    -> C as c\n    \
+                 .within(10s)\n    .emit(bx: b.x)\n";
+    let written = "stream S = A as a -> B where k == a.k as b -> C as c\n    .within(10s)\n    \
+                   .emit(bx: b.x)\n";
+    assert_eq!(emits(moved, events), vec![serde_json::json!({"bx": 3})]);
+    assert_eq!(emits(moved, events), emits(written, events));
+}
+
+/// H14: a partition key written with an alias is read on every step's
+/// event (windows-aggregations.md, "Partition By"): a step whose declared
+/// event has no such field joins no partition, and is warned about (W035).
+#[test]
+fn a_step_whose_event_lacks_the_partition_key_is_warned_about() {
+    let vpl = "event A:\n    user: str\nevent B:\n    uid: str\nstream S = A as a\n    \
+               -> B where uid == a.user as b\n    .within(10s)\n    .partition_by(a.user)\n    \
+               .emit(u: a.user)\n";
+    let program = Program::compile(vpl).unwrap_or_else(|e| panic!("{e}"));
+    let warned = program.warnings();
+    assert!(
+        warned.iter().any(|w| w.starts_with("8:5: warning[W035]")
+            && w.contains("event 'B' has no field `user`: its events join no partition")),
+        "{warned:?}"
+    );
+    let both = vpl.replace("    uid: str", "    uid: str\n    user: str");
+    assert!(Program::compile(&both).unwrap().warnings().is_empty());
+}
+
+/// N4: after the last step, a bare name reads the match, which carries no
+/// field of an event: warned about (W034), as `q.x` is.
+#[test]
+fn a_bare_name_after_the_steps_is_warned_about() {
+    let vpl = "stream S = A as a -> B as b\n    .within(10s)\n    .where(x > 1)\n    \
+               .emit(ax: a.x, n: match_count)\n";
+    let program = Program::compile(vpl).unwrap_or_else(|e| panic!("{e}"));
+    let warned = program.warnings();
+    assert!(
+        warned.iter().any(|w| w.starts_with("3:5: warning[W034]")
+            && w.contains(
+                "`.where()` after the last step reads `x`, which the match does not carry"
+            )),
+        "{warned:?}"
+    );
+    assert_eq!(
+        warned.iter().filter(|w| w.contains("warning[")).count(),
+        1,
+        "match_count is the match's own: {warned:?}"
+    );
 }
 
 /// M4: a stream that reads a partitioned pattern may name the pattern's

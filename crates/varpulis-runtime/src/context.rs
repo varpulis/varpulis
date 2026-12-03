@@ -804,6 +804,9 @@ impl ContextOrchestrator {
         checkpoint_config: Option<(CheckpointConfig, Arc<dyn crate::persistence::StateStore>)>,
         recovery_checkpoint: Option<&crate::persistence::Checkpoint>,
     ) -> Result<Self, String> {
+        // Each context loads its part of the program, which alone may read
+        // what another part declares: the program is validated whole, here.
+        Engine::validate(None, program).map_err(|e| e.to_string())?;
         let mut context_txs: FxHashMap<String, mpsc::Sender<ContextMessage>> = FxHashMap::default();
         let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
 
@@ -943,7 +946,7 @@ impl ContextOrchestrator {
                         let (engine_output_tx, engine_output_rx) = mpsc::channel(1000);
                         let mut engine = Engine::new(engine_output_tx);
                         engine.set_context_name(&ctx_name_clone);
-                        if let Err(e) = engine.load(&filtered_program) {
+                        if let Err(e) = engine.load_unchecked(&filtered_program) {
                             error!(
                                 "Failed to load program for context '{}': {}",
                                 ctx_name_clone, e
@@ -1468,5 +1471,22 @@ mod tests {
         assert!(cores.is_some(), "Should be able to read CPU affinity");
         let cores = cores.unwrap();
         assert!(!cores.is_empty(), "Should have at least one allowed core");
+    }
+
+    /// Each context loads its part of the program unvalidated: the program
+    /// is validated whole, and what `varpulis check` refuses builds nothing.
+    #[test]
+    fn contexts_refuse_what_check_refuses() {
+        let program = varpulis_parser::parse(crate::engine::REFUSED_BY_CHECK).unwrap();
+        let mut context_map = ContextMap::new();
+        context_map.register_context(ContextConfig {
+            name: "only".to_string(),
+            cores: None,
+        });
+        let (output_tx, _rx) = mpsc::channel(8);
+        let Err(err) = ContextOrchestrator::build(&context_map, &program, output_tx, 8) else {
+            panic!("contexts were built for a program check refuses");
+        };
+        assert!(err.contains("error[E020]"), "{err}");
     }
 }

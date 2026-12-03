@@ -483,12 +483,15 @@ pub fn kleene_case(rng: &mut Rng, knobs: &Knobs) -> Case {
         })
         .collect();
     let partition = rng.chance(25).then(|| "k".to_string());
+    // A closure that ends the pattern always gets a `within`: with none,
+    // nothing ends it, and the program is refused (E045).
+    let within = (rng.chance(40) || last.is_none()).then(|| span(rng));
     let prog = Prog::Kleene {
         first,
         all,
         last,
         mode,
-        within: rng.chance(40).then(|| span(rng)),
+        within,
         partition: partition.clone(),
         emit,
     };

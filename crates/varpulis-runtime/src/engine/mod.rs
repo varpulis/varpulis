@@ -881,15 +881,67 @@ impl Engine {
         }
     }
 
-    /// Load a program into the engine with semantic validation.
+    /// Load a program into the engine, validated as `varpulis check`
+    /// validates it: what the validator refuses is refused here, with the
+    /// line and column of each error in `source`.
     pub fn load_with_source(
         &mut self,
         source: &str,
         program: &Program,
     ) -> Result<(), error::EngineError> {
-        let validation = varpulis_core::validate::validate(source, program);
+        self.check(Some(source), program)?;
+        self.load_program(program)
+    }
+
+    /// Load a program into the engine, validated as `varpulis check`
+    /// validates it. With no source text, an error names no position:
+    /// [`Engine::load_with_source`] gives them.
+    pub fn load(&mut self, program: &Program) -> Result<(), error::EngineError> {
+        self.check(None, program)?;
+        self.load_program(program)
+    }
+
+    /// Load without validating: a part of a program the validator passed
+    /// whole (the streams of one context, which alone may read what another
+    /// part declares); and, in this crate's tests, a program that reaches
+    /// the engine's own guards.
+    #[cfg(any(test, feature = "async-runtime"))]
+    pub(crate) fn load_unchecked(&mut self, program: &Program) -> Result<(), error::EngineError> {
+        self.load_program(program)
+    }
+
+    /// Refuse `program` when the validator refuses it, as `varpulis check`
+    /// does, and log its warnings. Every load and reload runs it: what
+    /// `check` refuses loads nowhere.
+    pub fn validate(source: Option<&str>, program: &Program) -> Result<(), error::EngineError> {
+        Self::validate_hosted(
+            source,
+            program,
+            &varpulis_core::validate::HostFunctions::default(),
+        )
+    }
+
+    /// [`Self::validate`], with the aggregate functions registered on this
+    /// engine from Rust taken as known.
+    fn check(&self, source: Option<&str>, program: &Program) -> Result<(), error::EngineError> {
+        Self::validate_hosted(source, program, &self.udf_registry.host_functions())
+    }
+
+    fn validate_hosted(
+        source: Option<&str>,
+        program: &Program,
+        host: &varpulis_core::validate::HostFunctions,
+    ) -> Result<(), error::EngineError> {
+        let validation =
+            varpulis_core::validate::validate_hosted(source.unwrap_or_default(), program, host);
         if validation.has_errors() {
-            return Err(error::EngineError::Compilation(validation.format(source)));
+            let refused = match source {
+                Some(source) => validation.format(source),
+                None => validation.format_unplaced(),
+            };
+            return Err(error::EngineError::Compilation(
+                refused.trim_end().to_string(),
+            ));
         }
         for warning in validation
             .diagnostics
@@ -898,12 +950,7 @@ impl Engine {
         {
             warn!("{}", warning.message);
         }
-        self.load_program(program)
-    }
-
-    /// Load a program into the engine (no semantic validation).
-    pub fn load(&mut self, program: &Program) -> Result<(), error::EngineError> {
-        self.load_program(program)
+        Ok(())
     }
 
     /// A named pattern, its `within` read once, here: one the engine cannot
@@ -1911,16 +1958,38 @@ impl Engine {
     // Hot Reload
     // =========================================================================
 
-    /// Reload program without losing state where possible (async-runtime only).
+    /// Reload program without losing state where possible (async-runtime
+    /// only). The program is validated as [`Engine::load`] validates it.
     #[cfg(feature = "async-runtime")]
     pub fn reload(&mut self, program: &Program) -> Result<ReloadReport, error::EngineError> {
+        self.reload_checked(None, program)
+    }
+
+    /// [`Engine::reload`], with the source text the errors are placed in.
+    #[cfg(feature = "async-runtime")]
+    pub fn reload_with_source(
+        &mut self,
+        source: &str,
+        program: &Program,
+    ) -> Result<ReloadReport, error::EngineError> {
+        self.reload_checked(Some(source), program)
+    }
+
+    #[cfg(feature = "async-runtime")]
+    fn reload_checked(
+        &mut self,
+        source: Option<&str>,
+        program: &Program,
+    ) -> Result<ReloadReport, error::EngineError> {
+        self.check(source, program)?;
         let mut report = ReloadReport::default();
 
         let old_streams: FxHashSet<String> = self.streams.keys().cloned().collect();
 
         let mut new_engine = Self::new_internal(self.clone_output_channel());
         new_engine.credentials_store = self.credentials_store.clone();
-        new_engine.load(program)?;
+        new_engine.udf_registry = self.udf_registry.clone();
+        new_engine.load_program(program)?;
 
         let new_streams: FxHashSet<String> = new_engine.streams.keys().cloned().collect();
 
@@ -2789,3 +2858,9 @@ impl Engine {
         }
     }
 }
+
+/// A program the validator refuses (E020: `.not()` on a stream with no
+/// sequence) and the engine's own load would take: each load path's test
+/// shows it refused.
+#[cfg(test)]
+pub(crate) const REFUSED_BY_CHECK: &str = "stream S = A\n    .not(B)\n    .emit(x: x)\n";
