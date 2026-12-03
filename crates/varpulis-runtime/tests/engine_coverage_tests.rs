@@ -1217,19 +1217,18 @@ async fn aggregate_min_max_last() {
 // EMA aggregate
 // =============================================================================
 
-#[tokio::test]
-async fn aggregate_ema_with_alpha() {
+/// `ema(value, 0.3)`: the second argument is a period of events
+/// (builtins.md, `ema(expr, period)`). 0.3 is none, and was 12.
+#[test]
+fn aggregate_ema_with_a_period_that_is_not_whole_is_refused() {
     let code = r"
         stream S = Reading
             .window(5)
             .aggregate(e: ema(value, 0.3))
     ";
-    // Send 6 events to trigger window flush
-    let events: Vec<Event> = (1..=6)
-        .map(|i| Event::new("Reading").with_field("value", Value::Float(i as f64 * 10.0)))
-        .collect();
-    let out = run_program(code, events).await;
-    let _ = out;
+    let program = parse(code).expect("Failed to parse");
+    let err = Engine::new_sync().load(&program).unwrap_err().to_string();
+    assert!(err.contains("cannot compute `e`"), "{err}");
 }
 
 // =============================================================================

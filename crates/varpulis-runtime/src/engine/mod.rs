@@ -906,7 +906,79 @@ impl Engine {
         self.load_program(program)
     }
 
+    /// A named pattern, its `within` read once, here: one the engine cannot
+    /// read is refused, where it used to leave the pattern unbounded.
+    fn register_pattern(
+        &mut self,
+        name: &str,
+        expr: &varpulis_core::ast::SasePatternExpr,
+        within: Option<&varpulis_core::ast::Expr>,
+        partition_by: Option<&varpulis_core::ast::Expr>,
+    ) -> Result<(), error::EngineError> {
+        let within = within
+            .map(|w| {
+                varpulis_core::validate::args::duration_ns(w)
+                    .map(varpulis_core::ast::Expr::Duration)
+                    .map_err(|why| {
+                        error::EngineError::Compilation(format!(
+                            "pattern '{name}': within `{}`: {why}",
+                            varpulis_core::validate::args::render(w)
+                        ))
+                    })
+            })
+            .transpose()?;
+        info!(
+            "Registered SASE+ pattern: {} (within: {}, partition: {})",
+            name,
+            within.is_some(),
+            partition_by.is_some()
+        );
+        self.patterns.insert(
+            name.to_string(),
+            NamedPattern {
+                name: name.to_string(),
+                expr: expr.clone(),
+                within,
+                partition_by: partition_by.cloned(),
+            },
+        );
+        Ok(())
+    }
+
+    /// How many streams one event may pass through. A circle among the
+    /// streams is refused at load, so a chain passes no stream twice and is
+    /// never longer than the number of streams: the bound stops only a
+    /// circle the load cannot see, through a function that `emit`s a type
+    /// a stream before it reads.
+    pub(crate) fn max_chain_depth(&self) -> usize {
+        self.streams.len() + 1
+    }
+
     fn load_program(&mut self, program: &Program) -> Result<(), error::EngineError> {
+        // Streams that read each other in a circle would pass an event round
+        // it for ever: refused, before anything is registered. With no circle, a chain passes its event on
+        // whatever its length (`max_chain_depth`).
+        if let Some(circle) = varpulis_core::validate::names::stream_circle(program) {
+            return Err(error::EngineError::Compilation(format!(
+                "streams read each other in a circle: {}",
+                circle.join(" -> ")
+            )));
+        }
+
+        // Patterns first: a stream reads a pattern declared above or below
+        // it, as it reads a stream (syntax.md). Read in order, a pattern
+        // declared below was taken as an event type that never comes.
+        for stmt in &program.statements {
+            if let Stmt::PatternDecl {
+                name,
+                expr,
+                within,
+                partition_by,
+            } = &stmt.node
+            {
+                self.register_pattern(name, expr, within.as_ref(), partition_by.as_ref())?;
+            }
+        }
         for stmt in &program.statements {
             match &stmt.node {
                 Stmt::StreamDecl {
@@ -969,41 +1041,8 @@ impl Engine {
                         },
                     );
                 }
-                Stmt::PatternDecl {
-                    name,
-                    expr,
-                    within,
-                    partition_by,
-                } => {
-                    // Read once, here: a `within` the engine cannot read is
-                    // refused, where it used to leave the pattern unbounded.
-                    let within = within
-                        .as_ref()
-                        .map(|w| {
-                            varpulis_core::validate::args::duration_ns(w)
-                                .map(varpulis_core::ast::Expr::Duration)
-                                .map_err(|why| {
-                                    error::EngineError::Compilation(format!(
-                                        "pattern '{name}': within `{}`: {why}",
-                                        varpulis_core::validate::args::render(w)
-                                    ))
-                                })
-                        })
-                        .transpose()?;
-                    let named_pattern = NamedPattern {
-                        name: name.clone(),
-                        expr: expr.clone(),
-                        within: within.clone(),
-                        partition_by: partition_by.clone(),
-                    };
-                    info!(
-                        "Registered SASE+ pattern: {} (within: {}, partition: {})",
-                        name,
-                        within.is_some(),
-                        partition_by.is_some()
-                    );
-                    self.patterns.insert(name.clone(), named_pattern);
-                }
+                // Registered before the streams, above.
+                Stmt::PatternDecl { .. } => {}
                 Stmt::Import { path, alias } => {
                     warn!(
                         "Unresolved import '{}' (alias: {:?}) — imports must be resolved before engine.load()",

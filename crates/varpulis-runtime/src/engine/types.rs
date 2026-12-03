@@ -1082,6 +1082,9 @@ pub struct EmitConfig {
     /// for every emitted event.
     pub fields: Vec<(std::sync::Arc<str>, EmitSource)>,
     pub target_context: Option<String>,
+    /// `.emit as Alert(...)`: the type of the emitted events; the stream's
+    /// name when `None`.
+    pub event_type: Option<std::sync::Arc<str>>,
 }
 
 /// Configuration for emit with expressions
@@ -1090,6 +1093,9 @@ pub struct EmitExprConfig {
     /// (output_name, expression) with pre-interned output names.
     pub fields: Vec<(std::sync::Arc<str>, varpulis_core::ast::Expr)>,
     pub target_context: Option<String>,
+    /// `.emit as Alert(...)`: the type of the emitted events; the stream's
+    /// name when `None`.
+    pub event_type: Option<std::sync::Arc<str>>,
 }
 
 /// Configuration for late data handling in watermark-based windowing.

@@ -212,6 +212,7 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
                 check_stream_source(v, source, span);
                 check_stream_ops(v, ops, op_spans, source, span);
                 super::at_load::check_stream(v, source, ops, op_spans, span);
+                super::names::check_stream(v, source, ops, op_spans, span);
             }
             Stmt::ConnectorDecl {
                 connector_type,
@@ -247,6 +248,7 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
                 name, expr, within, ..
             } => {
                 check_sase_pattern_refs(v, expr, span);
+                super::names::check_pattern_decl(v, expr, span);
                 if let Some(within) = within {
                     super::at_load::duration(
                         v,
@@ -268,6 +270,8 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
     }
     super::at_load::check_unread_streams(v, program);
     super::at_load::check_pattern_partitions(v, program);
+    super::names::check_stream_circles(v, program);
+    super::names::check_typed_emit_readers(v, program);
 }
 
 // ---------------------------------------------------------------------------

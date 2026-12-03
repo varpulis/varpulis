@@ -1091,7 +1091,10 @@ fn execute_op_common(
             let mut emitted: Vec<SharedEvent> = Vec::with_capacity(current_events.len());
             for event in current_events.iter() {
                 let mut new_event = Event::with_capacity_at(
-                    Arc::clone(stream_name),
+                    config
+                        .event_type
+                        .as_ref()
+                        .map_or_else(|| Arc::clone(stream_name), Arc::clone),
                     config.fields.len(),
                     event.timestamp,
                 );
@@ -1142,7 +1145,10 @@ fn execute_op_common(
             if all_ident {
                 for event in current_events.iter() {
                     let mut new_event = Event::with_capacity_at(
-                        Arc::clone(stream_name),
+                        config
+                            .event_type
+                            .as_ref()
+                            .map_or_else(|| Arc::clone(stream_name), Arc::clone),
                         config.fields.len(),
                         event.timestamp,
                     );
@@ -1161,7 +1167,10 @@ fn execute_op_common(
             } else {
                 for event in current_events.iter() {
                     let mut new_event = Event::with_capacity_at(
-                        Arc::clone(stream_name),
+                        config
+                            .event_type
+                            .as_ref()
+                            .map_or_else(|| Arc::clone(stream_name), Arc::clone),
                         config.fields.len(),
                         event.timestamp,
                     );

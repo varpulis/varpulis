@@ -63,6 +63,37 @@ at load, with the line, the construct as written and what is accepted.
   the validator and refuses what it refuses, with the same message (an
   unknown function, `now()` included, had no value). Run `varpulis check`
   on each program before upgrading: what it refuses no longer loads.
+- A step's `where` that reads an alias it cannot have, which never passed:
+  its own alias outside a closure, an alias a later step binds, or an
+  event type of the stream (`A -> B where k == A.k`). E039. Any other
+  `z.k` still reads the field `k` of a map field `z`, since an event
+  carries fields its declaration does not list; where the step's event is
+  declared without `z`, it is warned about (W034).
+- A named pattern read other than as the whole source of a stream:
+  `P -> C`, `P as p`, `A -> P`, `merge(P, C)`, a pattern inside another.
+  It was taken as an event type that never comes. E041.
+- Streams that read each other in a circle. An event went round until a
+  depth cap of ten dropped it. E042.
+- A stream that reads by its name a stream that emits `as T`: its events
+  are `T` events now. E043.
+- An aggregate argument the function does not read: one too many
+  (`sum(x, 5)`, the extra was dropped), no quantile or period
+  (`percentile(x)` was the median, `ema(x)` was `ema(x, 12)`), a quantile
+  outside 0 to 1 (`percentile(x, 95)` was the median), a period that is
+  not a whole number above zero (`ema(x, 2.5)` was `ema(x, 12)`), and
+  `count(distinct(x, y))`. E080, E081.
+
+### Fixed: names, chains and arguments read as written
+
+- A stream reads a named pattern declared below it, as one declared above
+  (it never fired).
+- A chain of streams passes its event on whatever its length: the
+  eleventh stream of a chain received nothing.
+- `count(distinct(x + 1))` counts the values of the expression (it was
+  0), `ema(x, 2.0)` is `ema(x, 2)` (it was `ema(x, 12)`) and
+  `percentile(x, 1)` is the largest value (it was the median).
+- `.emit as Alert(...)` emits `Alert` events, which the streams that read
+  `Alert` get. The type was checked, then the stream's name was used.
 
 ### Added: a warning for a stream whose results go nowhere
 

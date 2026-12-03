@@ -259,6 +259,22 @@ mod tests {
         assert!(err.contains("`.within(5)`"), "{err}");
     }
 
+    /// A circle among the streams is refused by the engine itself, for a
+    /// host that loads an AST without validating it: with no depth cap, an
+    /// event would go round it for ever.
+    #[test]
+    fn a_circle_of_streams_is_refused_at_load() {
+        let program = varpulis_parser::parse(
+            "stream S1 = S2\n    .where(x > 0)\nstream S2 = S1\n    .where(x > 0)\n",
+        )
+        .unwrap();
+        let err = crate::engine::Engine::new_sync()
+            .load(&program)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("circle: S1 -> S2 -> S1"), "{err}");
+    }
+
     #[test]
     fn a_where_before_the_arrow_becomes_the_first_step_condition() {
         let (source, ops) = parse("stream S = A.where(x > 5) -> B as b\n    .emit(x: b.x)\n");

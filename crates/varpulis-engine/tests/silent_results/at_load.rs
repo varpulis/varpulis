@@ -178,6 +178,77 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "`.partition_by(account)` on a stream that reads pattern 'P', which is partitioned by \
          `user`",
     ),
+    // H13: a named pattern read as a step, with an alias or beside another
+    // source was taken as an event type that never comes.
+    (
+        "pattern P = A as a -> B as b within 5s\nstream S = P -> C as c\n    .emit(x: c.x)\n",
+        "2:1:",
+        "pattern 'P' is read as an event type here",
+    ),
+    (
+        "pattern P = A as a -> B as b within 5s\nstream S = P as p\n    .emit(x: 1)\n",
+        "2:1:",
+        "pattern 'P' is read as an event type here",
+    ),
+    (
+        "pattern P = A as a -> B as b within 5s\nstream S = C as c\n    -> P\n    .within(5s)\n    \
+         .emit(x: c.x)\n",
+        "3:5:",
+        "pattern 'P' is read as an event type here",
+    ),
+    (
+        "pattern P = A as a -> B as b within 5s\nstream S = merge(P, C)\n    .emit(x: 1)\n",
+        "2:1:",
+        "pattern 'P' is read as an event type here",
+    ),
+    // H19: a step's `where` that reads an alias it cannot have never
+    // passed.
+    (
+        "stream S = A as a\n    -> B where k == b.k as b\n    .within(10s)\n    .emit(k: a.k)\n",
+        "2:5:",
+        "reads `b.`: `b` is its own alias",
+    ),
+    (
+        "stream S = A where k == b.k as a\n    -> B as b\n    .within(10s)\n    .emit(k: a.k)\n",
+        "1:1:",
+        "reads `b.`: `b` is bound by a later step",
+    ),
+    (
+        "stream S = A\n    -> B where k == A.k as b\n    .within(10s)\n    .emit(k: b.k)\n",
+        "2:5:",
+        "reads `A.`: `A` is an event type",
+    ),
+    // H9: streams that read each other went round until a cap of ten.
+    (
+        "stream S1 = S2\n    .where(x > 0)\nstream S2 = S1\n    .where(x > 0)\nstream Out = A\n    \
+         .emit(x: x)\n",
+        "1:1:",
+        "streams read each other in a circle: S1 -> S2 -> S1",
+    ),
+    // M7: a second argument that was not the expected literal fell back,
+    // and one too many was dropped.
+    (
+        "stream S = A\n    .window(5s)\n    .aggregate(p: percentile(x, 95))\n    .emit(p: p)\n",
+        "3:5:",
+        "`percentile(x, 95)`: the quantile is a number from 0 to 1",
+    ),
+    (
+        "stream S = A\n    .window(5s)\n    .aggregate(e: ema(x, 2.5))\n    .emit(e: e)\n",
+        "3:5:",
+        "`ema(x, 2.5)`: the period is a whole number of events above zero",
+    ),
+    (
+        "stream S = A\n    .window(5s)\n    .aggregate(s: sum(x, 5))\n    .emit(s: s)\n",
+        "3:5:",
+        "`sum(x, 5)` does not take 2 arguments",
+    ),
+    // M12: a stream that reads S when S's events are `Alert` events.
+    (
+        "event A:\n    k: str\nevent Alert:\n    k: str\nstream S = A\n    .emit as Alert(k: k)\n\
+         stream T = S\n    .emit(k: k)\n",
+        "7:1:",
+        "stream 'T' reads 'S', whose events are `Alert` events",
+    ),
     // What `check` refused and the load ran: a function the engine does not
     // know has no value.
     (
@@ -413,4 +484,65 @@ fn a_stream_whose_results_go_nowhere_is_warned_about() {
         Program::check_with_warnings(ingest).unwrap(),
         Vec::<String>::new()
     );
+}
+
+/// H19: a step's `where` that reads `z.k`, where `z` is no alias and the
+/// step's event is declared without `z`, loads with a warning: an event
+/// carries fields its declaration does not list, and `z` may be a map.
+#[test]
+fn a_name_that_may_be_an_undeclared_field_is_warned_about() {
+    let vpl = "event A:\n    k: str\nevent B:\n    k: str\nstream S = A as a\n    \
+               -> B where k == z.k as b\n    .within(10s)\n    .emit(k: a.k)\n";
+    let program = Program::compile(vpl).unwrap_or_else(|e| panic!("{e}"));
+    let warned = program.warnings();
+    assert!(
+        warned.iter().any(|w| w.starts_with("6:5: warning[W034]")
+            && w.contains(
+                "reads `z.`: no step before it is named `z`, and 'B' declares no field `z`"
+            )),
+        "{warned:?}"
+    );
+    // Not declared, `B` says nothing of its fields.
+    let open =
+        "stream S = A as a\n    -> B where k == z.k as b\n    .within(10s)\n    .emit(k: a.k)\n";
+    assert!(Program::compile(open).unwrap().warnings().is_empty());
+}
+
+/// M7: `percentile(x, 1)` is the largest value, `ema(x, 2.0)` is
+/// `ema(x, 2)`, and `count(distinct(x + 1))` counts the values of `x + 1`.
+#[test]
+fn aggregate_arguments_are_read_as_written() {
+    let events: Vec<(&str, i64, String)> = (1..=5)
+        .map(|i| ("A", i, format!("\"x\":{}", i % 3)))
+        .collect();
+    let events: Vec<(&str, i64, &str)> = events
+        .iter()
+        .map(|(t, s, f)| (*t, *s, f.as_str()))
+        .collect();
+    let agg = |items: &str| {
+        let vpl =
+            format!("stream S = A\n    .window(1m)\n    .aggregate({items})\n    .emit(v: v)\n");
+        emits(&vpl, &events)
+    };
+    assert_eq!(agg("v: percentile(x, 1)"), agg("v: max(x)"));
+    assert_eq!(agg("v: ema(x, 2.0)"), agg("v: ema(x, 2)"));
+    // x is 1, 2, 0, 1, 2: x + 1 takes 3 values.
+    assert_eq!(
+        agg("v: count(distinct(x + 1))"),
+        vec![serde_json::json!({"v": 3})]
+    );
+}
+
+/// M12: `.emit as Alert(...)` emits `Alert` events, which a stream that
+/// reads `Alert` receives.
+#[test]
+fn an_emit_as_a_type_emits_that_type() {
+    let vpl = "event A:\n    k: str\nevent Alert:\n    k: str\nstream S = A\n    \
+               .emit as Alert(k: k)\nstream T = Alert\n    .emit(seen: k)\n";
+    let mut program = Program::compile(vpl).unwrap_or_else(|e| panic!("{e}"));
+    let out = program
+        .feed_json("A", br#"{"ts": 1700000000000, "k": "u"}"#)
+        .unwrap();
+    let types: Vec<String> = out.iter().map(|e| e.event.event_type.to_string()).collect();
+    assert_eq!(types, vec!["Alert".to_string(), "T".to_string()], "{out:?}");
 }
