@@ -487,6 +487,12 @@ impl Engine {
             .unwrap_or_else(Duration::zero);
 
         // For SASE+ pattern compilation
+        // The condition of an `all` first step: a `.where()` before the
+        // first `->`, which `at_load::resolve` leaves there only for an
+        // `all` source, whose syntax has no place for one.
+        let mut first_step_condition: Option<Expr> = None;
+        let mut seen_arrow = false;
+        let has_arrow = ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_)));
         let mut followed_by_clauses: Vec<varpulis_core::ast::FollowedByClause> = Vec::new();
         let mut negation_clauses: Vec<varpulis_core::ast::FollowedByClause> = Vec::new();
         let mut global_within: Option<std::time::Duration> = None;
@@ -626,7 +632,15 @@ impl Engine {
 
         for op in ops {
             match op {
+                StreamOp::Where(condition) if has_arrow && !seen_arrow => {
+                    first_step_condition = Some(super::at_load::and(
+                        first_step_condition.take(),
+                        condition.clone(),
+                    ));
+                    continue;
+                }
                 StreamOp::FollowedBy(clause) => {
+                    seen_arrow = true;
                     // Store raw clause for SASE+ compilation
                     followed_by_clauses.push(clause.clone());
                     // Resolve event type for routing registration
@@ -1516,6 +1530,7 @@ impl Engine {
         // === Detection Mode (SASE) ===
         let sase_engine = self.compile_sase_detection(
             source,
+            first_step_condition.as_ref(),
             &followed_by_clauses,
             &negation_clauses,
             global_within,
@@ -1819,6 +1834,7 @@ impl Engine {
     fn compile_sase_detection(
         &self,
         source: &StreamSource,
+        first_step_condition: Option<&Expr>,
         followed_by_clauses: &[varpulis_core::ast::FollowedByClause],
         negation_clauses: &[varpulis_core::ast::FollowedByClause],
         global_within: Option<std::time::Duration>,
@@ -1870,6 +1886,8 @@ impl Engine {
             runtime_ops.insert(0, RuntimeOp::Sequence(seq_cfg));
 
             // Compile to SASE+ pattern with stream resolution
+            let aliases = compiler::sequence_aliases(source, followed_by_clauses);
+            let is_alias = |name: &str| aliases.contains(&name);
             if let Some(pattern) = compiler::compile_to_sase_pattern_with_resolver(
                 source,
                 followed_by_clauses,
@@ -1877,6 +1895,13 @@ impl Engine {
                 global_within,
                 &stream_resolver,
             ) {
+                let pattern = match first_step_condition {
+                    Some(condition) => compiler::with_first_step_condition(
+                        pattern,
+                        compiler::step_condition(condition, &is_alias),
+                    ),
+                    None => pattern,
+                };
                 let mut engine = time_semantics.apply(SaseEngine::new(pattern));
 
                 // Wire up expression evaluator for Predicate::Expr support
@@ -1892,8 +1917,6 @@ impl Engine {
                 engine = apply_sase_modes(engine, selection_mode, emission_mode);
 
                 // Add global negation conditions
-                let aliases = compiler::sequence_aliases(source, followed_by_clauses);
-                let is_alias = |name: &str| aliases.contains(&name);
                 for clause in negation_clauses {
                     let (event_type, predicate) =
                         compiler::negation_condition(clause, &is_alias, &stream_resolver);
@@ -1923,10 +1946,19 @@ impl Engine {
                 }
             });
 
-            // Extract partition key from the pattern declaration
+            // Extract partition key from the pattern declaration. A stream
+            // that partitions by another key is refused (the validator's
+            // E015): the pattern's key used to replace it with no word.
             if let Some(varpulis_core::ast::Expr::Ident(field)) =
                 named_pattern.partition_by.as_ref()
             {
+                if let Some(key) = partition_key.as_ref().filter(|key| *key != field) {
+                    return Err(super::error::EngineError::Compilation(format!(
+                        "`.partition_by({key})` on a stream that reads pattern \
+                         '{pattern_name}', which is partitioned by `{field}`: the engine runs \
+                         one key"
+                    )));
+                }
                 *partition_key = Some(field.clone());
             }
 

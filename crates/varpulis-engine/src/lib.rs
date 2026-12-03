@@ -233,14 +233,13 @@ impl Program {
         let unsupported = check_engine_support(&program, support);
         if validation.has_errors() {
             // What the validator refuses, the engine would run otherwise
-            // than written, or not at all: refused, with what it says and
-            // what this engine does not run.
+            // than written, or not at all: refused, with what it says (its
+            // warnings too) and what this engine does not run.
             let refused = varpulis_core::validate::ValidationResult {
                 diagnostics: validation
                     .diagnostics
                     .iter()
                     .chain(&unsupported.diagnostics)
-                    .filter(|d| d.severity == varpulis_core::validate::Severity::Error)
                     .cloned()
                     .collect(),
             };

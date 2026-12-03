@@ -52,20 +52,38 @@ fn refuse_unless_duration(
         Err(why) => why,
     };
     let what = written.replace("{}", "...");
-    let hint = match &why {
-        NotADuration::Name(name) => format!(
-            "`{what}` is read once, when the program loads; it takes {accepts}. \
-             If `{name}` is a `var`, declare it with `const {name} = ...`"
+    let written = written.replace("{}", &args::render(expr));
+    let (message, hint) = match &why {
+        NotADuration::Name(name) => match v.symbols.variables.get(name).map(|var| var.mutable) {
+            Some(true) => (
+                format!("`{written}`: `{name}` is a `var`, whose value can change"),
+                format!(
+                    "`{what}` is read once, when the program loads: declare `{name}` with \
+                     `const {name} = ...`"
+                ),
+            ),
+            // The parser put the value of a constant that holds a literal,
+            // or arithmetic on literals, in place of its name.
+            Some(false) => (
+                format!(
+                    "`{written}`: the value of `{name}` is not one the engine can read at load"
+                ),
+                format!(
+                    "`{what}` takes {accepts}; a constant read here holds one of these, not a \
+                     call, a `var` or a duration below zero"
+                ),
+            ),
+            None => (
+                format!("`{written}`: `{name}` is not a constant: a field has a value per event"),
+                format!("`{what}` is read once, when the program loads; it takes {accepts}"),
+            ),
+        },
+        _ => (
+            format!("`{written}`: {why}"),
+            format!("`{what}` takes {accepts}"),
         ),
-        _ => format!("`{what}` takes {accepts}"),
     };
-    v.emit_with_hint(
-        Severity::Error,
-        span,
-        NOT_A_DURATION,
-        format!("`{}`: {why}", written.replace("{}", &args::render(expr))),
-        hint,
-    );
+    v.emit_with_hint(Severity::Error, span, NOT_A_DURATION, message, hint);
     None
 }
 
@@ -168,27 +186,9 @@ pub(super) fn check_stream(
             }
             _ => {}
         }
-        let first_arrow = ops
-            .iter()
-            .position(|op| matches!(op, StreamOp::FollowedBy(_)));
-        if let (StreamOp::Where(condition), Some(first)) = (op, first_arrow) {
-            let alias = match source {
-                StreamSource::IdentWithAlias { alias, .. } => Some(alias),
-                StreamSource::IdentWithFilterAndAlias { alias, .. } => alias.as_ref(),
-                _ => None,
-            };
-            if let Some(alias) = alias.filter(|a| i < first && condition.mentions_name(a)) {
-                v.emit_with_hint(
-                    Severity::Error,
-                    op_span,
-                    BEFORE_ARROW,
-                    format!(
-                        "`.where()` before `->` reads `{alias}`, the alias of the step it filters"
-                    ),
-                    "the step's event is not bound to its alias while it is judged: write its \
-                     fields bare, `.where(x > 5)`"
-                        .to_string(),
-                );
+        if let StreamOp::Where(condition) = op {
+            if last_arrow.is_some_and(|last| i < last) {
+                where_before_arrow(v, source, ops, i, condition, op_span);
             }
         }
         if last_arrow.is_some_and(|last| i < last) {
@@ -199,12 +199,126 @@ pub(super) fn check_stream(
                     BEFORE_ARROW,
                     format!("`{name}` is written before `->`: it would act on the match"),
                     "the operators of a sequence stream act on the match, after its last \
-                     step: write it after the last step. To filter a step, `.where()` before \
-                     the first `->` or `A where x > 5 -> B` does"
+                     step: write it after the last step. To filter a step, write `.where()` \
+                     right after it, or `A where x > 5 -> B`"
                         .to_string(),
                 );
             }
         }
+    }
+}
+
+/// A `.where()` written before a `->`, at `ops[i]`, reads the events of
+/// the step it follows: it is that step's condition, as in
+/// `A where x > 5 -> B` and `-> B where x > 5 as b`, and reads that step's
+/// fields. One that reads an alias is refused: the step is judged before a
+/// later step's event is bound, and before its own event is bound to its
+/// alias; an earlier alias is read in the step's own `where`. So is one
+/// after a source that is not a step taking a condition (`merge(...)`,
+/// `sequence(...)`).
+fn where_before_arrow(
+    v: &mut Validator,
+    source: &StreamSource,
+    ops: &[StreamOp],
+    i: usize,
+    condition: &Expr,
+    span: Span,
+) {
+    // The steps in order, by event type and alias; the source is step 0.
+    let source_step: Option<(&str, Option<&str>)> = match source {
+        StreamSource::Ident(name) => Some((name.as_str(), None)),
+        StreamSource::IdentWithAlias { name, alias } => Some((name.as_str(), Some(alias.as_str()))),
+        StreamSource::IdentWithFilterAndAlias { name, alias, .. }
+        | StreamSource::AllWithAlias { name, alias } => Some((name.as_str(), alias.as_deref())),
+        _ => None,
+    };
+    let mut steps = vec![source_step.unwrap_or(("", None))];
+    let mut aliases: Vec<(&str, usize)> = match source {
+        StreamSource::Sequence(decl) => decl.steps.iter().map(|s| (s.alias.as_str(), 0)).collect(),
+        _ => source_step
+            .and_then(|(_, a)| a)
+            .map(|a| (a, 0))
+            .into_iter()
+            .collect(),
+    };
+    for op in ops {
+        if let StreamOp::FollowedBy(clause) = op {
+            aliases.extend(clause.alias.as_deref().map(|a| (a, steps.len())));
+            steps.push((&clause.event_type, clause.alias.as_deref()));
+        }
+    }
+    let at = ops[..i]
+        .iter()
+        .filter(|op| matches!(op, StreamOp::FollowedBy(_)))
+        .count();
+    let (event_type, own) = steps[at];
+    let step_where = |event_type: &str, alias: Option<&str>| {
+        format!(
+            "`-> {event_type} where ...{}`",
+            alias.map(|a| format!(" as {a}")).unwrap_or_default()
+        )
+    };
+    if let Some(&(alias, bound_at)) = aliases.iter().find(|(a, _)| condition.mentions_name(a)) {
+        let (message, hint) = match bound_at.cmp(&at) {
+            std::cmp::Ordering::Equal => (
+                format!(
+                    "`.where()` before `->` filters step '{event_type}' and reads `{alias}`, \
+                     that step's own alias"
+                ),
+                "the step's event is not bound to its alias while it is judged: write its \
+                 fields bare, `.where(x > 5)`"
+                    .to_string(),
+            ),
+            std::cmp::Ordering::Greater => (
+                format!(
+                    "`.where()` before `->` filters step '{event_type}' and reads `{alias}`, \
+                     which a later step binds"
+                ),
+                format!(
+                    "`{alias}` is not bound while '{event_type}' is judged: write the condition \
+                     in the `where` of its step, {}, or in a `.where()` after the last step",
+                    step_where(steps[bound_at].0, Some(alias))
+                ),
+            ),
+            std::cmp::Ordering::Less => (
+                format!(
+                    "`.where()` before `->` filters step '{event_type}' and reads `{alias}`: it \
+                     reads the fields of that step only"
+                ),
+                format!(
+                    "write the condition in the step's own `where`, which reads the aliases \
+                     bound before it, {}, or in a `.where()` after the last step",
+                    step_where(event_type, own)
+                ),
+            ),
+        };
+        v.emit_with_hint(Severity::Error, span, BEFORE_ARROW, message, hint);
+    } else if at == 0 && source_step.is_none() {
+        v.emit_with_hint(
+            Severity::Error,
+            span,
+            BEFORE_ARROW,
+            format!(
+                "`.where()` before `->` filters the step it follows, and `{}` is not a step \
+                 that takes a condition",
+                source_text(source)
+            ),
+            "write the condition in the `where` of a step, or in a `.where()` after the last \
+             step"
+                .to_string(),
+        );
+    }
+}
+
+/// A stream source, shortened for a message.
+fn source_text(source: &StreamSource) -> String {
+    match source {
+        StreamSource::Merge(_) => "merge(...)".to_string(),
+        StreamSource::Join(_) => "join(...)".to_string(),
+        StreamSource::Sequence(_) => "sequence(...)".to_string(),
+        StreamSource::Timer(_) => "timer(...)".to_string(),
+        StreamSource::FromConnector { event_type, .. } => format!("{event_type}.from(...)"),
+        other => source_names(other).join(", "),
     }
 }
 
@@ -280,8 +394,8 @@ fn written_twice(
 
 /// The name of an operator that acts on the events that reach it, or
 /// `None` for one that sets how the stream runs (`.within()`, a mode, a
-/// partition), and for `.where()`, which before the first `->` filters the
-/// first step.
+/// partition), and for `.where()`, which before a `->` filters the step it
+/// follows.
 fn acts_on_events(op: &StreamOp) -> Option<&'static str> {
     Some(match op {
         StreamOp::Where(_)
@@ -503,6 +617,79 @@ pub(super) fn check_unread_streams(v: &mut Validator, program: &crate::ast::Prog
                     .to_string(),
             );
         }
+    }
+}
+
+/// A stream that reads a named pattern partitioned by one key
+/// (`pattern P = ... partition by user`) and partitions by another
+/// (`.partition_by(account)`): the engine runs one key, and the pattern's
+/// replaced the stream's with no word. Refused (E015) unless the two are the
+/// same key.
+pub(super) fn check_pattern_partitions(v: &mut Validator, program: &crate::ast::Program) {
+    let keys: Vec<(&str, &Expr, Span)> = program
+        .statements
+        .iter()
+        .filter_map(|stmt| match &stmt.node {
+            Stmt::PatternDecl {
+                name,
+                partition_by: Some(key),
+                ..
+            } => Some((name.as_str(), key, stmt.span)),
+            _ => None,
+        })
+        .collect();
+    for stmt in &program.statements {
+        let Stmt::StreamDecl {
+            source: StreamSource::Ident(read),
+            ops,
+            op_spans,
+            ..
+        } = &stmt.node
+        else {
+            continue;
+        };
+        let Some(&(pattern, pattern_key, pattern_span)) =
+            keys.iter().find(|(name, ..)| name == read)
+        else {
+            continue;
+        };
+        for (i, op) in ops.iter().enumerate() {
+            let StreamOp::PartitionBy(key) = op else {
+                continue;
+            };
+            if partition_field(key) == partition_field(pattern_key) {
+                continue;
+            }
+            v.diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                span: op_spans.get(i).copied().unwrap_or(stmt.span),
+                message: format!(
+                    "`.partition_by({})` on a stream that reads pattern '{pattern}', which is \
+                     partitioned by `{}`: the engine runs one key",
+                    args::render(key),
+                    args::render(pattern_key)
+                ),
+                code: Some(WRITTEN_TWICE),
+                hint: Some(format!(
+                    "keep one: the pattern's `partition by {}`, or this `.partition_by()` with \
+                     the pattern's removed",
+                    args::render(pattern_key)
+                )),
+                related: vec![RelatedSpan {
+                    span: pattern_span,
+                    message: format!("pattern '{pattern}' is declared here"),
+                }],
+            });
+        }
+    }
+}
+
+/// The field a partition key reads: `user` for `user` and for `a.user`,
+/// which the engine reads as the same field of every event.
+fn partition_field(key: &Expr) -> String {
+    match key {
+        Expr::Member { expr, member } if matches!(expr.as_ref(), Expr::Ident(_)) => member.clone(),
+        other => args::render(other),
     }
 }
 

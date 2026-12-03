@@ -62,3 +62,48 @@ fn the_output_field_marks_only_an_unreadable_time() {
         "{stdout}"
     );
 }
+
+/// What `check` warns about, `simulate` says too, on its error stream
+/// before the count; and `check` gives a refused program's warnings with
+/// its errors.
+#[test]
+fn the_run_and_a_refusal_print_the_warnings() {
+    let dir = std::env::temp_dir().join(format!("varpulis-cli-warn-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = dir.join("p.vpl");
+    let events = dir.join("e.evt");
+    std::fs::write(
+        &program,
+        "stream S = A\n    .window(5s)\n    .aggregate(n: count())\n",
+    )
+    .unwrap();
+    std::fs::write(&events, "@1s A { x: 1 }\n").unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_varpulis"))
+        .arg("simulate")
+        .arg("--program")
+        .arg(&program)
+        .arg("--events")
+        .arg(&events)
+        .output()
+        .unwrap();
+    let refused = dir.join("r.vpl");
+    std::fs::write(
+        &refused,
+        "stream S = A as a\n    -> all B where k == a.k as b\n    -> C as c\n    \
+         .within(10s)\n    .emit(n: nosuchfn(a.k))\n",
+    )
+    .unwrap();
+    let check = Command::new(env!("CARGO_BIN_EXE_varpulis"))
+        .arg("check")
+        .arg(&refused)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{stderr}");
+    assert!(stderr.contains("1:1: warning[W004]"), "{stderr}");
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(!check.status.success(), "{stderr}");
+    assert!(stderr.contains("warning[W003]"), "{stderr}");
+    assert!(stderr.contains("error[E050]"), "{stderr}");
+}

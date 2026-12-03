@@ -57,14 +57,21 @@ stream BruteForce = LoginFailed as f
 ```
 
 The operators written after the steps act on the match. A `.where()`
-written before the first `->` reads the first step's events, and filters
-that step: `Login.where(country != "FR") -> Transfer as t` is
-`Login where country != "FR" -> Transfer as t`. Any other operator that acts
-on events (`.emit()`, `.select()`, `.window()`, `.print()`, ...) written
-before a `->` is refused (E022): it would act on the match. A stream takes
-one `.within()`, one `.partition_by()`, one selection mode and one emission
-mode; a second is refused (E015). `.not()` and the modes have no meaning on
-a stream with no sequence, and are refused there (E020).
+written after a step and before the next `->` reads that step's events, and
+filters it: `Login.where(country != "FR") -> Transfer as t` is
+`Login where country != "FR" -> Transfer as t`, and
+`-> Transfer as t .where(amount > 5000) -> Logout` is
+`-> Transfer where amount > 5000 as t -> Logout`. It reads the step's own
+fields. One that reads an alias is refused (E022): the step is judged
+before a later step binds its event. A condition on several steps goes in
+the `where` of the later one (`-> Transfer where user_id == l.user_id as t`)
+or in a `.where()` after the last step. Any other operator that acts on
+events (`.emit()`, `.select()`, `.window()`, `.print()`, ...) written before
+a `->` is refused (E022): it would act on the match. A stream takes one
+`.within()`, one `.partition_by()`, one selection mode and one emission
+mode; a second is refused (E015), and so is a `.partition_by()` on a stream
+that reads a pattern with another `partition by`. `.not()` and the modes
+have no meaning on a stream with no sequence, and are refused there (E020).
 
 ### When to Use Which
 

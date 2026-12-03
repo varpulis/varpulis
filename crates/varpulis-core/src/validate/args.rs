@@ -48,8 +48,8 @@ impl std::fmt::Display for NotADuration {
             Self::NoUnit => write!(f, "a number with no unit is not a duration"),
             Self::Name(name) => write!(
                 f,
-                "`{name}` is not a constant the engine can read at load (a `var`, \
-                 whose value can change, or a field, which has a value per event)"
+                "`{name}` has no value at load: a `var` can change, a field has a value \
+                 per event, and a constant read here holds a duration or arithmetic on one"
             ),
             Self::Negative => write!(f, "a duration cannot be below zero"),
             Self::TooLarge => write!(
@@ -76,6 +76,27 @@ pub fn duration_ns(expr: &Expr) -> Result<u64, NotADuration> {
             .filter(|ns| *ns <= MAX_DURATION_NS)
             .ok_or(NotADuration::TooLarge),
         Quantity::Int(_) | Quantity::Float(_) => Err(NotADuration::NoUnit),
+    }
+}
+
+/// The literal a constant expression evaluates to, as a duration argument
+/// is read.
+///
+/// A duration when one takes part (`2 * 5s` is `10s`), a number otherwise
+/// (`95 / 100.0` is `0.95`). The parser puts it in place of a constant's
+/// name, as it does a literal's.
+///
+/// `None` for what load cannot evaluate, and for a duration below zero or
+/// past what the engine holds: the argument that reads the constant then
+/// refuses it, with why.
+pub fn literal(expr: &Expr) -> Option<Expr> {
+    match eval(expr).ok()? {
+        Quantity::Duration(ns) => u64::try_from(ns)
+            .ok()
+            .filter(|ns| *ns <= MAX_DURATION_NS)
+            .map(Expr::Duration),
+        Quantity::Int(n) => i64::try_from(n).ok().map(Expr::Int),
+        Quantity::Float(f) => f.is_finite().then_some(Expr::Float(f)),
     }
 }
 
@@ -251,6 +272,22 @@ mod tests {
         );
         let huge = bin(BinOp::Mul, Expr::Duration(MAX_DURATION_NS), Expr::Int(2));
         assert_eq!(duration_ns(&huge), Err(NotADuration::TooLarge));
+    }
+
+    #[test]
+    fn a_constant_expression_is_a_literal() {
+        let ten = bin(BinOp::Mul, Expr::Int(2), Expr::Duration(5 * S));
+        assert_eq!(literal(&ten), Some(Expr::Duration(10 * S)));
+        let quantile = bin(BinOp::Div, Expr::Int(95), Expr::Float(100.0));
+        assert_eq!(literal(&quantile), Some(Expr::Float(0.95)));
+        let below = bin(BinOp::Sub, Expr::Duration(S), Expr::Duration(5 * S));
+        assert_eq!(literal(&below), None);
+        assert_eq!(literal(&Expr::Ident("w".into())), None);
+        let call = Expr::Call {
+            func: Box::new(Expr::Ident("now".into())),
+            args: Vec::new(),
+        };
+        assert_eq!(literal(&bin(BinOp::Mul, Expr::Int(2), call)), None);
     }
 
     #[test]

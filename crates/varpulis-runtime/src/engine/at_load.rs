@@ -12,9 +12,9 @@ use varpulis_core::validate::args::{duration_ns, render};
 
 use super::error::EngineError;
 
-/// `source` and `ops` with every duration argument evaluated, and the
-/// `.where()`s written before the first `->` made the first step's
-/// condition.
+/// `source` and `ops` with every duration argument evaluated, and each
+/// `.where()` written before a `->` made the condition of the step it
+/// follows.
 pub(super) fn resolve(
     stream: &str,
     source: &StreamSource,
@@ -61,7 +61,7 @@ pub(super) fn resolve(
             other => other.clone(),
         });
     }
-    first_step_where(&mut source, &mut out);
+    step_conditions(stream, &mut source, &mut out)?;
     Ok((source, out))
 }
 
@@ -119,56 +119,114 @@ fn window(
     })
 }
 
-/// `A.where(x > 5) -> B`: the `.where()` reads A's events, so it is the
-/// first step's condition, as in `A where x > 5 -> B`. Applied after the
-/// match, as it was, it read fields the match does not have and never
-/// passed.
-fn first_step_where(source: &mut StreamSource, ops: &mut Vec<StreamOp>) {
-    let Some(first_arrow) = ops
+/// A `.where()` written before a `->` reads the events of the step it
+/// follows, so it is that step's condition: `A.where(x > 5) -> B` is
+/// `A where x > 5 -> B`, and `-> B as b .where(x > 5) -> C` is
+/// `-> B where x > 5 as b -> C`. Applied after the match, as it was, it read
+/// fields the match does not have and never passed.
+///
+/// One that reads an alias of the sequence is refused, as the validator
+/// refuses it (E022): the step is judged before a later step's event is
+/// bound, and an earlier alias is read in the step's own `where`. So is one
+/// after a source that takes no condition (`merge(...)`). An `all` first
+/// step has no place for a condition in the syntax tree: its `.where()`
+/// stays before the first `->`, and the sequence compiler gives it to the
+/// step.
+fn step_conditions(
+    stream: &str,
+    source: &mut StreamSource,
+    ops: &mut Vec<StreamOp>,
+) -> Result<(), EngineError> {
+    let Some(last_arrow) = ops
         .iter()
-        .position(|op| matches!(op, StreamOp::FollowedBy(_)))
+        .rposition(|op| matches!(op, StreamOp::FollowedBy(_)))
     else {
-        return;
+        return Ok(());
     };
-    if !ops[..first_arrow]
-        .iter()
-        .any(|op| matches!(op, StreamOp::Where(_)))
-    {
-        return;
+    let mut aliases: Vec<String> = match &*source {
+        StreamSource::IdentWithAlias { alias, .. } => vec![alias.clone()],
+        StreamSource::IdentWithFilterAndAlias { alias, .. }
+        | StreamSource::AllWithAlias { alias, .. } => alias.iter().cloned().collect(),
+        StreamSource::Sequence(decl) => decl.steps.iter().map(|s| s.alias.clone()).collect(),
+        _ => Vec::new(),
+    };
+    for op in ops.iter() {
+        if let StreamOp::FollowedBy(clause) = op {
+            aliases.extend(clause.alias.iter().cloned());
+        }
     }
-    let (name, mut filter, alias) = match source {
-        StreamSource::Ident(name) => (name.clone(), None, None),
-        StreamSource::IdentWithAlias { name, alias } => (name.clone(), None, Some(alias.clone())),
-        StreamSource::IdentWithFilterAndAlias {
-            name,
-            filter,
-            alias,
-        } => (name.clone(), Some(filter.clone()), alias.clone()),
-        _ => return,
+    let refuse = |why: String| {
+        EngineError::Compilation(format!("stream '{stream}': `.where()` before `->` {why}"))
     };
-    let mut kept = Vec::with_capacity(ops.len());
-    for (i, op) in ops.drain(..).enumerate() {
-        match op {
-            StreamOp::Where(condition) if i < first_arrow => {
-                filter = Some(match filter {
-                    None => condition,
-                    Some(earlier) => Expr::Binary {
-                        op: BinOp::And,
-                        left: Box::new(earlier),
-                        right: Box::new(condition),
-                    },
-                });
+    let mut kept: Vec<StreamOp> = Vec::with_capacity(ops.len());
+    // The index in `kept` of the `->` step the next operator follows, if
+    // it follows one.
+    let mut step: Option<usize> = None;
+    for (i, op) in std::mem::take(ops).into_iter().enumerate() {
+        let condition = match op {
+            StreamOp::Where(condition) if i < last_arrow => condition,
+            StreamOp::FollowedBy(_) => {
+                kept.push(op);
+                step = Some(kept.len() - 1);
+                continue;
             }
-            other => kept.push(other),
+            other => {
+                kept.push(other);
+                continue;
+            }
+        };
+        if let Some(alias) = aliases.iter().find(|a| condition.mentions_name(a)) {
+            return Err(refuse(format!(
+                "filters the step it follows and reads `{alias}`, an alias of the sequence: \
+                 write the condition in a step's `where`, or after the last step"
+            )));
+        }
+        if let Some(StreamOp::FollowedBy(clause)) = step.and_then(|k| kept.get_mut(k)) {
+            clause.filter = Some(and(clause.filter.take(), condition));
+            continue;
+        }
+        match source {
+            StreamSource::Ident(name) => {
+                *source = StreamSource::IdentWithFilterAndAlias {
+                    name: std::mem::take(name),
+                    filter: condition,
+                    alias: None,
+                };
+            }
+            StreamSource::IdentWithAlias { name, alias } => {
+                *source = StreamSource::IdentWithFilterAndAlias {
+                    name: std::mem::take(name),
+                    filter: condition,
+                    alias: Some(std::mem::take(alias)),
+                };
+            }
+            StreamSource::IdentWithFilterAndAlias { filter, .. } => {
+                *filter = and(Some(std::mem::replace(filter, Expr::Null)), condition);
+            }
+            StreamSource::AllWithAlias { .. } => kept.push(StreamOp::Where(condition)),
+            _ => {
+                return Err(refuse(
+                    "filters the step it follows, and the stream's source is not a step that \
+                     takes a condition: write the condition in a step's `where`, or after the \
+                     last step"
+                        .to_string(),
+                ))
+            }
         }
     }
     *ops = kept;
-    if let Some(filter) = filter {
-        *source = StreamSource::IdentWithFilterAndAlias {
-            name,
-            filter,
-            alias,
-        };
+    Ok(())
+}
+
+/// `earlier and condition`, or `condition` alone.
+pub(super) fn and(earlier: Option<Expr>, condition: Expr) -> Expr {
+    match earlier {
+        None => condition,
+        Some(earlier) => Expr::Binary {
+            op: BinOp::And,
+            left: Box::new(earlier),
+            right: Box::new(condition),
+        },
     }
 }
 
@@ -210,5 +268,66 @@ mod tests {
             "{source:?}"
         );
         assert!(!ops.iter().any(|op| matches!(op, StreamOp::Where(_))));
+    }
+
+    #[test]
+    fn a_where_before_a_later_arrow_becomes_that_step_condition() {
+        let (source, ops) = parse(
+            "stream S = A as a -> B as b\n    .where(x > 5)\n    -> C as c\n    .emit(x: c.x)\n",
+        );
+        let (_, ops) = resolve("S", &source, &ops).unwrap();
+        let steps: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                StreamOp::FollowedBy(clause) => Some((clause.event_type.as_str(), &clause.filter)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            matches!(steps.as_slice(), [("B", Some(_)), ("C", None)]),
+            "{steps:?}"
+        );
+        assert!(!ops.iter().any(|op| matches!(op, StreamOp::Where(_))));
+    }
+
+    #[test]
+    fn an_all_first_step_keeps_its_where_for_the_sequence_compiler() {
+        let (source, ops) =
+            parse("stream S = all A as a\n    .where(x > 5)\n    -> C as c\n    .emit(x: c.x)\n");
+        let (source, ops) = resolve("S", &source, &ops).unwrap();
+        assert!(
+            matches!(source, StreamSource::AllWithAlias { .. }),
+            "{source:?}"
+        );
+        assert!(matches!(ops.first(), Some(StreamOp::Where(_))), "{ops:?}");
+    }
+
+    #[test]
+    fn a_pattern_stream_with_another_key_is_refused_at_load() {
+        // The engine's own guard, for a host that loads without validating:
+        // the pattern's key replaced the stream's.
+        let program = varpulis_parser::parse(
+            "pattern P = A as a -> B as b within 10s partition by user\nstream S = P\n    \
+             .partition_by(account)\n    .emit(x: b.x)\n",
+        )
+        .unwrap();
+        let err = crate::Engine::new_sync()
+            .load(&program)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`.partition_by(account)`"), "{err}");
+    }
+
+    #[test]
+    fn a_where_before_an_arrow_that_reads_an_alias_is_refused() {
+        for vpl in [
+            "stream S = A as a\n    .where(b.x > 5)\n    -> B as b\n    .emit(x: b.x)\n",
+            "stream S = A as a\n    .where(a.x > 5)\n    -> B as b\n    .emit(x: b.x)\n",
+            "stream S = merge(A, B)\n    .where(x > 5)\n    -> C as c\n    .emit(x: c.x)\n",
+        ] {
+            let (source, ops) = parse(vpl);
+            let err = resolve("S", &source, &ops).unwrap_err().to_string();
+            assert!(err.contains("`.where()` before `->`"), "{err}");
+        }
     }
 }

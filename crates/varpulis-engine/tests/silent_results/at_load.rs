@@ -135,11 +135,33 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "2:5:",
         "`.emit()` is written before `->`",
     ),
+    // A `.where()` before a `->` is the condition of the step it follows,
+    // and reads that step's fields. Reading an alias it never passed (its
+    // own), or it stopped firing (a later one, which main read on the
+    // match), with `check` saying ok.
     (
         "stream S = A as a\n    .where(a.x > 5)\n    -> B as b\n    .within(10s)\n    \
          .emit(x: b.x)\n",
         "2:5:",
-        "reads `a`, the alias of the step it filters",
+        "reads `a`, that step's own alias",
+    ),
+    (
+        "stream S = A as a\n    .where(b.x > 5)\n    -> B as b\n    .within(10s)\n    \
+         .emit(ak: a.k, bx: b.x)\n",
+        "2:5:",
+        "reads `b`, which a later step binds",
+    ),
+    (
+        "stream S = A as a -> B as b\n    .where(a.k == k)\n    -> C as c\n    \
+         .within(10s)\n    .emit(cx: c.x)\n",
+        "2:5:",
+        "filters step 'B' and reads `a`: it reads the fields of that step only",
+    ),
+    (
+        "stream S = merge(A, B)\n    .where(x > 5)\n    -> C as c\n    .within(10s)\n    \
+         .emit(cx: c.x)\n",
+        "2:5:",
+        "`merge(...)` is not a step that takes a condition",
     ),
     // A pattern's stream reads the pattern's `within`, not its own.
     (
@@ -147,6 +169,14 @@ const REFUSED: &[(&str, &str, &str)] = &[
          .emit(x: b.x)\n",
         "3:5:",
         "reads pattern 'P'",
+    ),
+    // M4: the pattern's key replaced the stream's, with no word.
+    (
+        "pattern P = A as a -> B as b within 10s partition by user\nstream S = P\n    \
+         .partition_by(account)\n    .emit(ak: a.k)\n",
+        "3:5:",
+        "`.partition_by(account)` on a stream that reads pattern 'P', which is partitioned by \
+         `user`",
     ),
     // What `check` refused and the load ran: a function the engine does not
     // know has no value.
@@ -247,6 +277,106 @@ fn a_pattern_within_may_be_a_constant() {
         ],
     );
     assert_eq!(out, vec![serde_json::json!({"x": 1})]);
+}
+
+/// A pattern's `within` that is an expression is evaluated at load, as a
+/// stream's is: `2 * 5s` bounds the pattern at ten seconds.
+#[test]
+fn a_pattern_within_expression_is_evaluated() {
+    let vpl = "pattern P = A as a -> B as b within 2 * 5s\nstream S = P\n    .emit(x: b.x)\n";
+    let out = emits(
+        vpl,
+        &[
+            ("A", 0, ""),
+            ("B", 9, r#""x":1"#),
+            ("A", 100, ""),
+            ("B", 111, r#""x":2"#),
+        ],
+    );
+    assert_eq!(out, vec![serde_json::json!({"x": 1})]);
+}
+
+/// M6: a constant that holds a duration expression, or arithmetic on
+/// another constant, is that duration; it was refused as if it were a
+/// `var`, and main ran it with a default.
+#[test]
+fn a_constant_that_holds_a_duration_expression_is_honoured() {
+    for consts in ["const W = 2 * 5s", "const V = 5s\nconst W = V * 2"] {
+        let vpl = format!(
+            "{consts}\nstream S = A as a -> B where k == a.k as b\n    .within(W)\n    \
+             .emit(x: b.x)\n"
+        );
+        let out = emits(
+            &vpl,
+            &[
+                ("A", 0, r#""k":"u""#),
+                ("B", 8, r#""k":"u","x":1"#),
+                ("A", 100, r#""k":"w""#),
+                ("B", 111, r#""k":"w","x":2"#),
+            ],
+        );
+        assert_eq!(out, vec![serde_json::json!({"x": 1})], "{consts}");
+    }
+    // A constant whose value load cannot compute is named as one.
+    let err = Program::check(
+        "const W = now() * 2\nstream S = A as a -> B as b\n    \
+                              .within(W)\n    .emit(x: b.x)\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("`.within(W)`: the value of `W` is not one the engine can read at load"),
+        "{err}"
+    );
+}
+
+/// M1: a `.where()` written after a step and before the next `->` is that
+/// step's condition, the `all` first step's included. Both never passed.
+#[test]
+fn a_where_before_an_arrow_filters_the_step_it_follows() {
+    let events: &[(&str, i64, &str)] = &[
+        ("A", 0, r#""k":"u","x":10"#),
+        ("B", 1, r#""k":"u","x":20"#),
+        ("C", 2, r#""k":"u","x":30"#),
+        ("A", 3, r#""k":"v","x":1"#),
+        ("B", 4, r#""k":"v","x":2"#),
+        ("C", 5, r#""k":"v","x":3"#),
+    ];
+    let later = "stream S = A as a -> B as b\n    .where(x > 5)\n    -> C as c\n    \
+                 .within(10s)\n    .emit(ak: a.k, cx: c.x)\n";
+    assert_eq!(
+        emits(later, events),
+        vec![serde_json::json!({"ak": "u", "cx": 30})]
+    );
+    let all = "stream S = all A as a\n    .where(x > 5)\n    -> C as c\n    .within(10s)\n    \
+               .emit(cx: c.x)\n";
+    let unfiltered = all.replace("    .where(x > 5)\n", "");
+    assert_eq!(emits(&unfiltered, events).len(), 2);
+    assert_eq!(emits(all, events), vec![serde_json::json!({"cx": 30})]);
+}
+
+/// M4: a stream that reads a partitioned pattern may name the pattern's
+/// key again, as `user` or as `a.user`.
+#[test]
+fn a_pattern_stream_may_repeat_the_pattern_key() {
+    for key in ["user", "a.user"] {
+        let vpl = format!(
+            "pattern P = A as a -> B as b within 10s partition by user\nstream S = P\n    \
+             .partition_by({key})\n    .emit(ak: a.k)\n"
+        );
+        Program::compile(&vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+    }
+}
+
+/// L3: `check` gives the warnings of a program it refuses, next to its
+/// errors.
+#[test]
+fn a_refusal_keeps_the_warnings() {
+    let vpl = "stream S = A as a\n    -> all B where k == a.k as b\n    -> C as c\n    \
+               .within(10s)\n    .emit(n: nosuchfn(a.k))\n";
+    let err = Program::check(vpl).unwrap_err().to_string();
+    assert!(err.contains("warning[W003]"), "{err}");
+    assert!(err.contains("error[E050]"), "{err}");
 }
 
 /// A timer's period may be a constant.

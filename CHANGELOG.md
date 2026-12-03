@@ -15,7 +15,7 @@ for the value, the last of two operators won, or the operator was dropped.
 at load, with the line, the construct as written and what is accepted.
 
 - A duration argument that is not a duration literal, a `const` that holds
-  one, or arithmetic on them (`2 * W`): `.within(5)` (was five minutes),
+  one, or arithmetic on them (`2 * W`, `const W = 2 * 5s`): `.within(5)` (was five minutes),
   `.within(w)` with `var w` (five minutes), `.watermark(out_of_order: 3)`
   (zero), `.allowed_lateness(2)` (zero), `.window(2.5)` (five minutes),
   `.window(5s, sliding: 2)` (a one-minute slide), `.window(session: 5)`
@@ -23,7 +23,10 @@ at load, with the line, the construct as written and what is accepted.
   (did not parse). E061, E102 for a timer. `.within(2 * 5s)`,
   `.window(2s + 3s)` and a `const` in a pattern's `within`, a timer's period
   or `.watermark(out_of_order: ...)` are now read as written (a `const` in
-  `.watermark()` was zero).
+  `.watermark()` was zero). A `const` that holds arithmetic on durations or
+  numbers (`const W = 2 * 5s`, `const Q = 95 / 100.0`) is that value
+  wherever it is read; it was not substituted, and `.within(W)` ran with a
+  default.
 - A window of zero length (it closed on every event), a slide or session
   gap of zero, and a count window whose slide is not a count
   (`.window(2, sliding: 1s)`, was a slide of one event). E013.
@@ -35,7 +38,10 @@ at load, with the line, the construct as written and what is accepted.
   `.within()`, two `.partition_by()`, two `.watermark()`, two
   `.allowed_lateness()`, two selection modes (`.strict().stam()`) or two
   emission modes. The last one won. E015. The repository's examples that
-  wrote a `.within()` after each step now write one, the one that ran.
+  wrote a `.within()` after each step now write one, the one that ran. A
+  `.partition_by()` on a stream that reads a pattern with its own
+  `partition by` is refused too, unless it names the same key: the
+  pattern's key replaced the stream's.
 - An operator with no meaning where it is written: `.not(B)` on a stream
   with no sequence (it emitted the B events as the stream's own), a
   selection or emission mode on a stream with no sequence (dropped), the
@@ -44,20 +50,30 @@ at load, with the line, the construct as written and what is accepted.
   ran). E020.
 - An operator that acts on events written before a `->`: `A.emit(k: k) ->
   B` emitted events with no fields; `.print()` and `.log()` printed the
-  match. E022. A `.where()` before the first `->` now filters the first
-  step, as `A where x > 5 -> B` does; it was applied to the match and never
-  passed. One that reads the step's own alias is refused (E022).
+  match. E022.
+- A `.where()` written after a step and before the next `->` now filters
+  that step, as `A where x > 5 -> B` and `-> B where x > 5 as b` do, an
+  `all` first step's included. It was applied to the match, which holds no
+  such fields, and never passed. It reads the step's own fields: one that
+  reads an alias is refused (E022), with where to write it, in a step's
+  own `where` or in a `.where()` after the last step. Main applied
+  `A as a .where(b.x > 5) -> B as b` to the match and it passed; it is
+  refused now, as `-> B where x > 5 as b` says the same.
 - Everything `varpulis check` refused and the load ran: the load now runs
   the validator and refuses what it refuses, with the same message (an
-  unknown function, `now()` included, had no value).
+  unknown function, `now()` included, had no value). Run `varpulis check`
+  on each program before upgrading: what it refuses no longer loads.
 
 ### Added: a warning for a stream whose results go nowhere
 
 - A stream with no `.emit()`, no `.to()` (nor `.print()`, `.log()`,
   `.tap()`, `.alert()`, `.process()`) that no other stream reads outputs
   nothing, except a window still open when the input ends, which the
-  end-of-input flush sends. `varpulis check` and the load warn (W004);
-  `Program::warnings()` gives the load's warnings. A stream that brings a
+  end-of-input flush sends. `varpulis check` and the load warn (W004):
+  `Program::warnings()` gives the load's warnings, `varpulis simulate`
+  prints them before it runs, the WASM build's `load()` returns them in
+  `warnings`, and `check` gives a refused program's warnings with its
+  errors. A stream that brings a
   connector's events in (`Order.from(Bus, ...)`) is not warned about: the
   streams that read `Order` get them. The documentation's examples that
   ended at `.aggregate()` end with `.emit()`.
