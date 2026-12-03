@@ -25,6 +25,8 @@ mod sink_factory;
 pub mod topology;
 pub mod topology_builder;
 pub mod trace;
+#[cfg(all(test, feature = "async-runtime"))]
+mod trend_aggregate_tests;
 mod types;
 
 // Re-export public types
@@ -152,6 +154,15 @@ pub struct Engine {
     /// Per input event type, the latest event time read and the wall-clock
     /// instant it was read at; kept only while an idle grace is set.
     pub(super) source_seen: FxHashMap<String, (DateTime<Utc>, std::time::Instant)>,
+    /// The time of the first input event read, and the wall-clock instant
+    /// it was read at (after a restore, the latest time the snapshot had
+    /// read, at the restore); kept only while an idle grace is set. A type
+    /// that can cancel an absence and has not been read is quiet from then.
+    pub(super) first_read: Option<(DateTime<Utc>, std::time::Instant)>,
+    /// The clock of a type not read yet, once it has been quiet past the
+    /// idle grace since [`Self::first_read`]: it releases the absences that
+    /// type would hold back. None while it holds them.
+    pub(super) unread_clock: Option<DateTime<Utc>>,
     /// The streams holding a time window, upstream first, with the types
     /// feeding them; `None` once the streams have changed.
     pub(super) window_close_order: Option<Arc<[dispatch::WindowCloser]>>,
@@ -343,6 +354,8 @@ impl Engine {
             source_clocks: FxHashMap::default(),
             idle_grace: None,
             source_seen: FxHashMap::default(),
+            first_read: None,
+            unread_clock: None,
             window_close_order: None,
             window_out_of_order: FxHashMap::default(),
             late_data_configs: FxHashMap::default(),
@@ -404,6 +417,8 @@ impl Engine {
                 source_clocks: FxHashMap::default(),
                 idle_grace: None,
                 source_seen: FxHashMap::default(),
+                first_read: None,
+                unread_clock: None,
                 window_close_order: None,
                 window_out_of_order: FxHashMap::default(),
                 late_data_configs: FxHashMap::default(),
@@ -2230,8 +2245,6 @@ impl Engine {
         let mut window_states = std::collections::HashMap::new();
         let mut sase_states = std::collections::HashMap::new();
         let mut join_states = std::collections::HashMap::new();
-        let mut distinct_states = std::collections::HashMap::new();
-        let mut limit_states = std::collections::HashMap::new();
 
         for (name, stream) in &self.streams {
             for op in &stream.operations {
@@ -2306,23 +2319,6 @@ impl Engine {
                     // this stays a deliberate decision — not a silent catch-all
                     // miss that drops fused-vs-classic state on restore (C1).
                     RuntimeOp::Aggregate(_) | RuntimeOp::PartitionedAggregate(_) => {}
-                    RuntimeOp::Distinct(state) => {
-                        let keys: Vec<String> =
-                            state.seen.iter().rev().map(|(k, ())| k.clone()).collect();
-                        distinct_states.insert(
-                            name.clone(),
-                            crate::persistence::DistinctCheckpoint { keys },
-                        );
-                    }
-                    RuntimeOp::Limit(state) => {
-                        limit_states.insert(
-                            name.clone(),
-                            crate::persistence::LimitCheckpoint {
-                                max: state.max,
-                                count: state.count,
-                            },
-                        );
-                    }
                     _ => {}
                 }
             }
@@ -2359,8 +2355,11 @@ impl Engine {
             events_processed: self.events_processed,
             output_events_emitted: self.output_events_emitted,
             watermark_state,
-            distinct_states,
-            limit_states,
+            // No operator keeps either since `.distinct()` and `.limit()`
+            // were removed; a binary snapshot is positional, so the fields
+            // stay.
+            distinct_states: std::collections::HashMap::new(),
+            limit_states: std::collections::HashMap::new(),
             source_offsets,
             source_clocks: self
                 .source_clocks
@@ -2457,32 +2456,22 @@ impl Engine {
             if let Some(scp) = cp.sase_states.get(name) {
                 if let Some(ref mut sase) = stream.sase_engine {
                     sase.restore(scp);
+                    // Written before the pattern kept the clocks of the
+                    // types that hold its deadlines back: the latest time
+                    // the program read of each stands in for it.
+                    if scp.type_clocks_ms.is_none() {
+                        sase.seed_type_clocks(|ty| {
+                            cp.source_clocks
+                                .get(ty)
+                                .map(|ns| DateTime::from_timestamp_nanos(*ns))
+                        });
+                    }
                 }
             }
 
             if let Some(jcp) = cp.join_states.get(name) {
                 if let Some(ref mut jb) = stream.join_buffer {
                     jb.restore(jcp);
-                }
-            }
-
-            if let Some(dcp) = cp.distinct_states.get(name) {
-                for op in &mut stream.operations {
-                    if let RuntimeOp::Distinct(state) = op {
-                        state.seen.clear();
-                        for key in dcp.keys.iter().rev() {
-                            state.seen.insert(key.clone(), ());
-                        }
-                    }
-                }
-            }
-
-            if let Some(lcp) = cp.limit_states.get(name) {
-                for op in &mut stream.operations {
-                    if let RuntimeOp::Limit(state) = op {
-                        state.max = lcp.max;
-                        state.count = lcp.count;
-                    }
                 }
             }
         }

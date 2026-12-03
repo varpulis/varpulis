@@ -62,9 +62,19 @@ that step's event with the steps before it, as `FraudAlert` above does,
 decides which event completes the run, as the step's own `where` would. A
 run closes with the event that completes it, so a filter on the match would
 lose the user's transfer that follows another user's; the condition is
-judged on each transfer instead. A `.where()` that reads anything else (a
-bare name, `count(b)`, `match_count`, or the step's `timestamp`), or that
+judged on each transfer instead. `t.timestamp` there is the time the engine
+placed the transfer at, which the match carries too. A `.where()` that
+reads anything else (a bare name, `count(b)` or `match_count`), or that
 follows a closure or an operator that acts on the match, filters the match.
+
+The same holds after a named pattern, in the stream that reads it:
+`pattern P = Login as l -> Transfer as t within 5m` read by
+`stream S = P .where(t.user_id == l.user_id)` judges the condition on each
+transfer, for `S` only; another stream that reads `P` is not affected. A
+pattern that ends with an `and` or an `or` has no last step. There the
+`.where()` filters the match, and a run ends with the first events that
+complete the group, so `check` warns about one that reads an event of the
+group (W039): write the condition in that step's `where`, in the pattern.
 
 A `.where()`
 written after a step and before the next `->` reads that step's events, and
@@ -214,7 +224,7 @@ stream Transfers = Login as l
     .emit(user: l.user_id, transfers: count(t))
 ```
 
-Its match comes out when the `within` passes, holding every transfer the run took. The `within` passes in event time: in a replay, with the first event of the pattern's types stamped past the deadline. The end of the input completes no run, as it confirms no absence. Under `.strict()` the match also comes out at the first event the closure refuses, and with `.increasing()` or `.decreasing()` at the first event of its type that breaks the trend. With none of the three nothing would ever end the closure, so a program that writes one is refused at load (E045). So is a `.strict()` closure that can refuse nothing: one with no condition, in a pattern that reads no other type than the closure's (`B as first -> all B as b`).
+Its match comes out when the `within` passes, holding every transfer the run took, dated at the deadline. The `within` passes in event time, on the clock of the closure's type, since a transfer that comes late but stamped inside the `within` still extends the run: in a replay, with the first transfer stamped past the deadline. The end of the input releases the quiet types to the latest time read of the pattern's types, as for an absence: a run whose deadline that time has passed completes, and one whose deadline is later does not. Under `.strict()` the match also comes out at the first event the closure refuses, and with `.increasing()` or `.decreasing()` at the first event of its type that breaks the trend. With none of the three nothing would ever end the closure, so a program that writes one is refused at load (E045). So is a `.strict()` closure that can refuse nothing: one with no condition, in a pattern that reads no other type than the closure's (`B as first -> all B as b`).
 
 > **Auto-resolved for monotonic patterns**: `.increasing()` and `.decreasing()` automatically use `.longest()` because users want one "rising sequence ended" alert, not one per data point. Override with `.increasing(temp).each()`.
 
@@ -234,9 +244,9 @@ For `A -> all B -> C` with 3 Bs, `.subsets()` produces **2³ − 1 = 7 matches**
 - `{B1, B2}`, `{B1, B3}`, `{B2, B3}`
 - `{B1, B2, B3}`
 
-In the engine today the seven matches do not carry their subsets: each one
-binds all three Bs (`count(bs)` is 3 and `collect(bs.k)` lists all three in
-every match). The number of matches is right; what each contains is not.
+Each match holds its own subset: `count(b)` is 1 in the match of `{B2}`
+and 3 in the match of `{B1, B2, B3}`, and `sum(b.x)` adds the subset's
+values.
 
 **Cost**: exponential in the number of Kleene events. Capped at `MAX_ENUMERATION_RESULTS = 10_000` to prevent memory blowup. Use only when you specifically need formal SASE+ verbose semantics or to feed downstream consumers expecting subset enumeration.
 
@@ -281,7 +291,7 @@ stream X = Start -> all Reading as b -> End
 | `sum(b.field)`, `avg(b.field)`, `min(b.field)`, `max(b.field)` | Numeric aggregates over the captured Bs |
 | `distinct_count(b.field)` | Number of distinct values for `field` |
 
-**Note**: `b.field` (without `.LEN` or indexing) returns the **last** captured event's field. This is a Varpulis-specific ergonomic shortcut. To get a specific element, use `b[i].field`. To get a list, use `collect(b.field)`.
+**Note**: `b.field` (without `.LEN` or indexing) returns the **last** captured event's field. This is a Varpulis-specific ergonomic shortcut. To get a specific element, use `b[i].field`. To get a list, use `collect(b.field)`. `first()` and `last()` take the closure, not one of its fields: `first(b.field)` is refused (E046), write `first(b).field`.
 
 > **Paper reference**: SASE+ (SIGMOD 2008) Query 3 uses `a.LEN` for sequence length and `a[a.LEN]` for the last element. Varpulis uses zero-indexing (`b[0]`, `b[b.LEN - 1]`) following common programming conventions.
 
@@ -761,11 +771,12 @@ stream EscalationAlert = Escalation
 
 When you need **statistics** (count, average) over rising trends rather than individual matches, use `.trend_aggregate()` with the Hamlet engine for O(n) performance:
 
-> The counts `.trend_aggregate()` produces today are wrong: they ignore the
-> closure's predicate and the partition. See the
-> [trend aggregation tutorial](../tutorials/trend-aggregation-tutorial.md)
-> before relying on one.
+> `varpulis check` and the load refuse `.trend_aggregate()` (E090) until it
+> is rewritten: the counts it gave ignored the closure's predicate and the
+> partition. See the
+> [trend aggregation tutorial](../tutorials/trend-aggregation-tutorial.md).
 
+<!-- engine-refuses: E090 -->
 ```vpl
 stream TrendStats = StockTick as first
     -> all StockTick where price > first.price as rising
@@ -1012,7 +1023,7 @@ Varpulis uses Zero-suppressed Decision Diagrams (ZDD) to represent Kleene captur
 
 See `varpulis-zdd` crate for ZDD data structures and `sase.rs` for integration with the pattern matcher.
 
-> **Note**: ZDD is used for **pattern matching** (Kleene captures). For **trend aggregation** over patterns, Varpulis uses the Hamlet engine — see [trend aggregation](../architecture/trend-aggregation.md).
+> **Note**: ZDD is used for **pattern matching** (Kleene captures). For **trend aggregation** over patterns, Varpulis uses the Hamlet engine, which the load refuses until it is rewritten (E090): see [trend aggregation](../architecture/trend-aggregation.md).
 
 ---
 
@@ -1064,10 +1075,10 @@ stream OfflineAlerts = DeviceOffline
 
 For patterns where you need **statistics over trends** (COUNT, SUM, AVG) rather than individual matches, use `.trend_aggregate()` instead of the default detection mode:
 
-> The counts `.trend_aggregate()` produces today are wrong: they ignore the
-> closure's predicate and the partition. See the
-> [trend aggregation tutorial](../tutorials/trend-aggregation-tutorial.md)
-> before relying on one.
+> `varpulis check` and the load refuse `.trend_aggregate()` (E090) until it
+> is rewritten: the counts it gave ignored the closure's predicate and the
+> partition. See the
+> [trend aggregation tutorial](../tutorials/trend-aggregation-tutorial.md).
 
 ```vpl
 # Instead of detecting each rising price pattern individually...

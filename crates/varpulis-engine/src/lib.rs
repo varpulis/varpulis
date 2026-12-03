@@ -521,6 +521,9 @@ impl Program {
     /// grace, so the windows it feeds close even when it has nothing more to
     /// say. A brute force on a sparse source is then raised about a grace
     /// after its window ends, instead of whenever the source speaks again.
+    /// A type not read yet that can cancel an absence is quiet from the
+    /// first event the program read: where it never comes, the absence is
+    /// raised about a grace after its deadline.
     ///
     /// `None`, the default, judges the program in event time alone, as a
     /// replay needs: the same events give the same alerts however fast they
@@ -556,7 +559,7 @@ impl Program {
     }
 
     /// The program's state as bytes: open sequences with their event-time
-    /// deadlines, windows, joins, distinct and limit counters, variables and
+    /// deadlines, windows, joins, variables and
     /// the watermark, where the timers stand (their clock and each one's
     /// next deadline), and the latest time read of each event type, where an
     /// event with no usable time goes. The host keeps it next to whatever

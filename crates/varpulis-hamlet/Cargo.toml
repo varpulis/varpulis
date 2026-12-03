@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 documentation.workspace = true
-description = "Shared online trend aggregation for streaming event detection — SIGMOD 2021 graphlet-sharing algorithm. Part of the Varpulis stream processing engine."
+description = "Shared online trend aggregation for streaming event detection — SIGMOD 2021 graphlet-sharing algorithm. Part of the Varpulis stream processing engine. Not reachable from VPL until rewritten."
 keywords = ["streaming", "aggregation", "analytics", "real-time", "detection"]
 categories = ["science", "algorithms", "data-structures"]
 

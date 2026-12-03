@@ -69,7 +69,6 @@ EventFlux's ROADMAP.md confirms A+/A* unbounded quantifiers are
 | S12 | Kleene* (zero-or-more) | `A -> B* -> C` | 10K, 50K |
 | S13 | Negation (NOT) | `Login -> NOT(Error) -> Logout` | 50K |
 | S14 | PST forecasting | Predict pattern completion | 50K |
-| S15 | Hamlet multi-query | 10/50 concurrent Kleene queries | 10K |
 | S16 | Nested Kleene+OR | `(A -> B+) OR (C -> D*)` | 10K |
 
 ---
@@ -250,21 +249,11 @@ stream FraudForecast = Login as l
 
 **EventFlux**: No forecasting capability exists.
 
-### S15: Hamlet Multi-Query (Varpulis only)
+### S15: withdrawn
 
-**Varpulis (VPL)**
-```vpl
-# 10-50 concurrent Kleene queries optimized via Hamlet shared graphlets
-for i in 1..=50:
-    stream TrendQuery_{i} = StockTick
-        .partition_by(symbol)
-        .pattern(rising: (e) => e.price > 100.0 + i)
-        .detect(all rising)
-        .trend_aggregate(count: count())
-        .emit(event_type: "Trend", query_id: i, count: count)
-```
-
-**EventFlux**: No multi-query optimization. Each query would run independently.
+S15 is withdrawn: `.trend_aggregate()` is refused at load (E090) until it is
+rewritten, and its numbers timed the `varpulis-hamlet` crate alone, without
+checking what it computed.
 
 ---
 
@@ -333,7 +322,6 @@ See [BENCHMARK_RESULTS.md](BENCHMARK_RESULTS.md) for measured results from both 
 | S11 Kleene+ (ZDD) | 1.5M evt/s | **Cannot express** |
 | S13 Negation | 2.2M evt/s | **Not implemented** |
 | S14 PST Forecast | 51ns/prediction | **No capability** |
-| S15 Hamlet 50q | 950K evt/s | **No capability** |
 
 ---
 

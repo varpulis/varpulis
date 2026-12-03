@@ -1,5 +1,12 @@
 # Trend Aggregation Subsystem
 
+> **`varpulis check` and the load refuse `.trend_aggregate()` (E090) until
+> it is rewritten.** What it computed was not what the
+> [reference](../reference/trend-aggregation.md) describes: the count
+> ignored the closure's predicate, the stream's start condition and its
+> `partition_by`. Detection mode, without `.trend_aggregate()`, is not
+> affected.
+
 ## Overview
 
 The Varpulis CEP engine supports two mutually exclusive processing modes for temporal event patterns:

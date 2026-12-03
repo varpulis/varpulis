@@ -10,4 +10,5 @@
 # TGHU-200: cleared first, discharged, collected after 1 h 40. No alert.
 @5000s  GateOut { container: "TGHU-200", truck: "TR-58" }
 # CMAU-300 is never cleared: a customs hold, not demurrage. No alert.
+# Another container leaves: the gate feed's time passes both deadlines.
 @14000s GateOut { container: "OOLU-900", truck: "TR-61" }

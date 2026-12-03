@@ -134,11 +134,6 @@ fn field<'a>(e: &'a Event, name: &str) -> Option<&'a Value> {
 /// is exactly the failure this file exists to prevent.
 const EXAMPLE_CASES: &[(&str, &str, usize)] = &[
     (
-        "examples/transaction_monitoring.vpl",
-        "examples/transaction_monitoring.evt",
-        5,
-    ),
-    (
         "examples/vpl-by-example/19_join.vpl",
         "examples/vpl-by-example/19_join.evt",
         4,
@@ -262,11 +257,6 @@ const EXAMPLE_CASES: &[(&str, &str, usize)] = &[
         6,
     ),
     (
-        "examples/vpl-by-example/24_trend_aggregation.vpl",
-        "examples/vpl-by-example/24_trend_aggregation.evt",
-        1,
-    ),
-    (
         "examples/vpl-by-example/25_watermarks.vpl",
         "examples/vpl-by-example/25_watermarks.evt",
         1,
@@ -318,6 +308,39 @@ const KNOWN_FAILING_EXAMPLES: &[(&str, &str, usize, usize, &str)] = &[
     // event this table exists to force: the guard below went red, and the entry
     // moved into `EXAMPLE_CASES` with its intended count of 4.
 ];
+
+/// Examples the load refuses, each with the code its header names
+/// (`# engine-refuses:`). `(vpl, evt, code)`. Each keeps its `.evt` for the
+/// day it loads again, when it moves into [`EXAMPLE_CASES`].
+const REFUSED_EXAMPLES: &[(&str, &str, &str)] = &[
+    // `.trend_aggregate()` is refused until it is rewritten from the
+    // tutorial's definitions.
+    (
+        "examples/transaction_monitoring.vpl",
+        "examples/transaction_monitoring.evt",
+        "E090",
+    ),
+    (
+        "examples/vpl-by-example/24_trend_aggregation.vpl",
+        "examples/vpl-by-example/24_trend_aggregation.evt",
+        "E090",
+    ),
+];
+
+#[test]
+fn refused_examples_are_refused_with_their_code() {
+    for (vpl, _, code) in REFUSED_EXAMPLES {
+        let source = load_file(vpl);
+        assert!(
+            source.contains(&format!("# engine-refuses: {code}")),
+            "{vpl}: its header does not say `# engine-refuses: {code}`"
+        );
+        let program = parse(&source).unwrap_or_else(|e| panic!("{vpl}: parse failed: {e:?}"));
+        let (tx, _rx) = mpsc::channel(16);
+        let err = Engine::new(tx).load(&program).expect_err(vpl).to_string();
+        assert!(err.contains(&format!("error[{code}]")), "{vpl}: {err}");
+    }
+}
 
 #[tokio::test]
 async fn known_failing_examples_still_fail() {
@@ -410,6 +433,7 @@ fn every_vpl_evt_pair_is_covered() {
         .iter()
         .map(|(vpl, _, _)| *vpl)
         .chain(KNOWN_FAILING_EXAMPLES.iter().map(|(vpl, _, _, _, _)| *vpl))
+        .chain(REFUSED_EXAMPLES.iter().map(|(vpl, _, _)| *vpl))
         .collect();
 
     let mut uncovered = Vec::new();
@@ -438,7 +462,8 @@ fn every_vpl_evt_pair_is_covered() {
             KNOWN_FAILING_EXAMPLES
                 .iter()
                 .map(|(vpl, evt, _, _, _)| (*vpl, *evt)),
-        );
+        )
+        .chain(REFUSED_EXAMPLES.iter().map(|(vpl, evt, _)| (*vpl, *evt)));
     for (vpl, evt) in listed {
         assert!(
             workspace_root().join(vpl).exists(),

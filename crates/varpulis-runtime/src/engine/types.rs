@@ -314,8 +314,11 @@ pub struct SequenceMatchConfig {
     /// `last(alias).timestamp` or `alias[i].timestamp`. The match event then
     /// carries each captured event's time, in epoch milliseconds.
     pub timestamp_aliases: FxHashSet<String>,
+    /// Aliases read as `alias.event_type` and its kin. The match event then
+    /// carries each captured event's type.
+    pub event_type_aliases: FxHashSet<String>,
     /// The stream has no `.emit()`: its match events go on as they are to
-    /// the streams that read it, which may read any alias's time.
+    /// the streams that read it, which may read any alias's time or type.
     pub all_timestamps: bool,
 }
 
@@ -391,10 +394,6 @@ pub enum RuntimeOp {
     Enrich(EnrichConfig),
     /// Alert notification: send webhook with event data as side-effect
     Alert(AlertConfig),
-    /// Deduplicate events by expression value (or entire event if None)
-    Distinct(DistinctState),
-    /// Pass at most N events, then stop the stream
-    Limit(LimitState),
 }
 
 impl RuntimeOp {
@@ -429,8 +428,6 @@ impl RuntimeOp {
             Self::Forecast(_) => "Forecast",
             Self::Enrich(_) => "Enrich",
             Self::Alert(_) => "Alert",
-            Self::Distinct(_) => "Distinct",
-            Self::Limit(_) => "Limit",
         }
     }
 }
@@ -538,23 +535,6 @@ pub struct ToConfig {
     /// Extra parameters from .to() (e.g., client_id, qos) — excludes topic
     #[allow(dead_code)]
     pub extra_params: HashMap<String, String>,
-}
-
-/// Default capacity for distinct state LRU cache
-pub const DISTINCT_LRU_CAPACITY: usize = 100_000;
-
-/// State for .distinct() — tracks seen values to deduplicate events
-pub struct DistinctState {
-    /// Optional expression to evaluate for distinct key; None = entire event
-    pub expr: Option<varpulis_core::ast::Expr>,
-    /// LRU cache of seen value representations (bounded to prevent unbounded growth)
-    pub seen: hashlink::LruCache<String, ()>,
-}
-
-/// State for .limit(n) — passes at most `max` events
-pub struct LimitState {
-    pub max: usize,
-    pub count: usize,
 }
 
 /// Configuration for select/projection operation

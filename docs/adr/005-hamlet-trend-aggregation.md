@@ -1,6 +1,9 @@
 # ADR-005: Hamlet for Multi-Query Trend Aggregation
 
-**Status:** Accepted
+**Status:** Accepted. Since 2026-12, `varpulis check` and the load refuse
+`.trend_aggregate()` (E090) until it is rewritten: what it computed was not
+what the [tutorial](../tutorials/trend-aggregation-tutorial.md) describes.
+The programs below are refused.
 **Date:** 2026-02-17
 **Authors:** Varpulis Team
 
@@ -12,6 +15,7 @@ A common class of CEP queries does not require the individual matched event sequ
 
 Additionally, in a multi-tenant or multi-stream deployment, multiple VPL streams often share sub-patterns. For example:
 
+<!-- engine-refuses: E090 -->
 ```vpl
 stream Count1 = Purchase -> all Refund -> Close .within(1h)
     .trend_aggregate(count: count_trends())
@@ -76,6 +80,7 @@ The stream definition then holds an `Arc<Mutex<HamletAggregator>>` (shared acros
 
 ### VPL syntax
 
+<!-- engine-refuses: E090 -->
 ```vpl
 stream TrendCount = Purchase -> all Refund as refund -> Close
     .within(1h)

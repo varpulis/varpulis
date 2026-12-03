@@ -1,6 +1,6 @@
 # Heartbeats every 10 s from C-1, C-2, C-3. C-2's vibration climbs at every
 # sample from 60 s and doubles: drift alert. C-3's last heartbeat is at 90 s:
-# silence alert once the other machines' clock passes 120 s.
+# silence alert once the other machines' clock passes 120 s, dated at 120 s.
 @0s Heartbeat { machine: "C-1" }
 @0s Vibration { machine: "C-1", mm_s: 2.1 }
 @0s Heartbeat { machine: "C-2" }

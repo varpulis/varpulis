@@ -48,7 +48,8 @@ const nodeCategories: { title: string; items: SidebarItem[] }[] = [
     title: 'Advanced',
     items: [
       { type: 'stream', subtype: 'forecast', label: 'Forecast', icon: '🔮', description: 'Predictive pattern forecasting' },
-      { type: 'stream', subtype: 'trend_aggregate', label: 'Trend Agg', icon: '📈', description: 'Hamlet trend aggregation' },
+      // No trend aggregation: `.trend_aggregate()` is refused at load
+      // (E090) until it is rewritten.
     ],
   },
 ];

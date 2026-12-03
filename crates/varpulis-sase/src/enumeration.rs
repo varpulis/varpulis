@@ -39,23 +39,57 @@ pub(crate) fn evaluate_deferred_predicate(
     true
 }
 
-/// Rebuild the run's stack with a specific Kleene combination.
-fn rebuild_stack_with_combination(
-    original_stack: &[StackEntry],
-    _combination: &[StackEntry],
+/// The run's stack with the closure holding one combination of its events:
+/// the closure's other events leave it, and every other entry stays where
+/// it is. A subset's match then reads its own events (`count(b)`,
+/// `sum(b.x)`), where each one read the whole closure.
+///
+/// The stack and the capture hold the same `Arc` for a closure event, in a
+/// live run and in a restored one.
+fn stack_of_combination(
+    stack: &[StackEntry],
+    closure: &[SharedEvent],
+    combination: &[StackEntry],
 ) -> Vec<StackEntry> {
-    // The original stack has all events including Kleene-captured ones.
-    // We replace the Kleene portion with the specific combination.
-    // For simplicity, we keep non-Kleene entries and append the combination.
-    let mut stack = Vec::with_capacity(original_stack.len());
-    // Keep events that are NOT part of the Kleene capture
-    // (they were pushed before the Kleene state was entered)
-    // Heuristic: Kleene events are at the end of the stack
-    stack.extend_from_slice(original_stack);
     stack
+        .iter()
+        .filter(|entry| {
+            !closure.iter().any(|e| Arc::ptr_eq(e, &entry.event))
+                || combination
+                    .iter()
+                    .any(|c| Arc::ptr_eq(&c.event, &entry.event))
+        })
+        .cloned()
+        .collect()
+}
+
+/// The closures of a capture, by the alias of their events, in the order
+/// they took their first event. A run of `A -> all B -> all C` keeps the
+/// events of both closures in one capture.
+fn closures_of(aliases: &[Option<String>]) -> Vec<Option<&str>> {
+    let mut closures: Vec<Option<&str>> = Vec::new();
+    for alias in aliases {
+        if !closures.contains(&alias.as_deref()) {
+            closures.push(alias.as_deref());
+        }
+    }
+    closures
+}
+
+/// Whether `combination` is a match: a non-empty subset of each closure's
+/// events. A subset of the capture that takes nothing from one closure
+/// does not match `all B -> all C`, which takes one event or more of each.
+fn takes_from_each(combination: &[StackEntry], closures: &[Option<&str>]) -> bool {
+    !combination.is_empty()
+        && closures
+            .iter()
+            .all(|closure| combination.iter().any(|e| e.alias.as_deref() == *closure))
 }
 
 /// Enumerate all valid Kleene combinations, filtering by the deferred predicate.
+///
+/// Each combination takes a non-empty subset of each closure's events: with
+/// two closures, the matches are the product of their subsets.
 ///
 /// Returns one `MatchResult` per valid combination (may be empty if all filtered).
 pub(crate) fn enumerate_with_filter(
@@ -71,6 +105,7 @@ pub(crate) fn enumerate_with_filter(
     // Every enumerated subset comes out of the same (possibly truncated)
     // capture, so they all carry the same truncation count.
     let truncated = kc.truncated;
+    let closures = closures_of(kc.aliases());
 
     let pred = match &kc.deferred_predicate {
         Some(p) => p.clone(),
@@ -79,7 +114,7 @@ pub(crate) fn enumerate_with_filter(
             let mut combos = kc.iter_combinations();
             let mut stopped_early = false;
             while let Some(combo) = combos.next() {
-                if combo.is_empty() {
+                if !takes_from_each(&combo, &closures) {
                     continue;
                 }
                 let mut captured = run.captured.clone();
@@ -88,8 +123,9 @@ pub(crate) fn enumerate_with_filter(
                         captured.insert(alias.clone(), Arc::clone(&entry.event));
                     }
                 }
-                let stack = rebuild_stack_with_combination(&run.stack, &combo);
+                let stack = stack_of_combination(&run.stack, &kc.events, &combo);
                 results.push(MatchResult {
+                    completed_at: None,
                     captured,
                     stack,
                     duration: run.started_at.elapsed(),
@@ -101,7 +137,7 @@ pub(crate) fn enumerate_with_filter(
                     // was left unexplored. Hitting it on the last combination
                     // dropped nothing, and saying otherwise would put a
                     // warning on a complete answer.
-                    stopped_early = combos.next().is_some();
+                    stopped_early = combos.any(|combo| takes_from_each(&combo, &closures));
                     break;
                 }
             }
@@ -118,11 +154,17 @@ pub(crate) fn enumerate_with_filter(
     let mut combos = kc.iter_combinations();
     let mut stopped_early = false;
     while let Some(combo) = combos.next() {
-        if combo.is_empty() {
+        if !takes_from_each(&combo, &closures) {
             continue;
         }
-        let combo_events: Vec<SharedEvent> = combo.iter().map(|e| Arc::clone(&e.event)).collect();
-        let alias = combo.first().and_then(|e| e.alias.as_deref());
+        // The predicate is the first closure's, which made the capture: it
+        // judges that closure's events, one after the other.
+        let alias = closures.first().copied().flatten();
+        let combo_events: Vec<SharedEvent> = combo
+            .iter()
+            .filter(|e| e.alias.as_deref() == alias)
+            .map(|e| Arc::clone(&e.event))
+            .collect();
         if evaluate_deferred_predicate(&pred, &combo_events, alias, &run.captured, evaluator) {
             let mut captured = run.captured.clone();
             for entry in &combo {
@@ -130,8 +172,9 @@ pub(crate) fn enumerate_with_filter(
                     captured.insert(alias.clone(), Arc::clone(&entry.event));
                 }
             }
-            let stack = rebuild_stack_with_combination(&run.stack, &combo);
+            let stack = stack_of_combination(&run.stack, &kc.events, &combo);
             results.push(MatchResult {
+                completed_at: None,
                 captured,
                 stack,
                 duration: run.started_at.elapsed(),
@@ -144,7 +187,7 @@ pub(crate) fn enumerate_with_filter(
                 // predicate is exactly the thing that is now unknown, which is
                 // why the flag reports "we stopped looking" rather than a
                 // count of what was missed.
-                stopped_early = combos.next().is_some();
+                stopped_early = combos.any(|combo| takes_from_each(&combo, &closures));
                 break;
             }
         }
@@ -183,6 +226,91 @@ mod tests {
         let mut run = Run::new(0);
         run.kleene_capture = Some(kc);
         run
+    }
+
+    /// Each subset's match holds the steps around the closure and its own
+    /// closure events, in order: what `count(b)` and `sum(b.x)` read.
+    #[test]
+    fn each_subset_holds_its_own_closure_events() {
+        let (a, c) = (ev(100), ev(200));
+        let bs = [ev(1), ev(2)];
+        let mut run = Run::new(0);
+        run.push(Arc::clone(&a), Some("a".into()));
+        let mut kc = KleeneCapture::new();
+        for b in &bs {
+            run.push(Arc::clone(b), Some("b".into()));
+            kc.extend(Arc::clone(b), Some("b".into()));
+        }
+        run.push(Arc::clone(&c), Some("c".into()));
+        run.kleene_capture = Some(kc);
+        let mut held: Vec<Vec<i64>> = enumerate_with_filter(&mut run, 10, None)
+            .iter()
+            .map(|m| {
+                m.stack
+                    .iter()
+                    .filter_map(|entry| entry.event.get("i").and_then(Value::as_int))
+                    .collect()
+            })
+            .collect();
+        held.sort();
+        assert_eq!(
+            held,
+            [vec![100, 1, 2, 200], vec![100, 1, 200], vec![100, 2, 200]]
+        );
+    }
+
+    /// With two closures, `A -> all B -> all C`, a match takes a non-empty
+    /// subset of each: the matches are the product of their subsets. A
+    /// subset of the capture that takes nothing from one closure is none.
+    #[test]
+    fn a_match_takes_a_subset_of_each_closure() {
+        let a = ev(100);
+        let (bs, cs) = ([ev(1), ev(2)], [ev(11), ev(12)]);
+        let mut run = Run::new(0);
+        run.push(Arc::clone(&a), Some("a".into()));
+        let mut kc = KleeneCapture::new();
+        for (events, alias) in [(&bs, "b"), (&cs, "c")] {
+            for e in events {
+                run.push(Arc::clone(e), Some(alias.into()));
+                kc.extend(Arc::clone(e), Some(alias.into()));
+            }
+        }
+        run.kleene_capture = Some(kc);
+        let mut held: Vec<Vec<i64>> = enumerate_with_filter(&mut run, 100, None)
+            .iter()
+            .map(|m| {
+                m.stack
+                    .iter()
+                    .filter_map(|entry| entry.event.get("i").and_then(Value::as_int))
+                    .collect()
+            })
+            .collect();
+        held.sort();
+        let mut expected = Vec::new();
+        for b in [vec![1], vec![1, 2], vec![2]] {
+            for c in [vec![11], vec![11, 12], vec![12]] {
+                expected.push([vec![100], b.clone(), c].concat());
+            }
+        }
+        expected.sort();
+        assert_eq!(held, expected);
+    }
+
+    /// Stopping at the cap with only subsets that miss a closure left is no
+    /// truncation: none of them is a match.
+    #[test]
+    fn a_cap_reached_on_the_last_match_of_two_closures_is_no_truncation() {
+        let mut run = Run::new(0);
+        let mut kc = KleeneCapture::new();
+        for (i, alias) in [(1, "b"), (11, "c")] {
+            let e = ev(i);
+            run.push(Arc::clone(&e), Some(alias.into()));
+            kc.extend(e, Some(alias.into()));
+        }
+        run.kleene_capture = Some(kc);
+        let results = enumerate_with_filter(&mut run, 1, None);
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].enumeration_truncated);
     }
 
     /// The cap on the *result set* used to be applied in silence.

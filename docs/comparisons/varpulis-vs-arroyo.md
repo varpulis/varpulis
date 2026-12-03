@@ -203,16 +203,13 @@ stream SuspiciousSession = Login as login
     -> all Transfer where user_id == login.user_id as txs
     -> Logout where user_id == login.user_id
     .within(5m)
-    .partition_by(login.user_id)
-    .trend_aggregate(
-        total: sum_trends(txs.amount),
-        count: count_events(txs)
-    )
-    .where(count >= 3 and total > 10000)
+    .partition_by(user_id)
+    .longest()
+    .where(count(txs) >= 3 and sum(txs.amount) > 10000)
     .emit(
         user_id: login.user_id,
-        total: total,
-        transfer_count: count
+        total: sum(txs.amount),
+        transfer_count: count(txs)
     )
 ```
 
@@ -269,7 +266,7 @@ For a security team maintaining a catalog of MITRE ATT&CK detection rules, **the
 ### Varpulis
 
 - **Single Rust binary, ~15 MB.** No JVM, no Postgres, no external metadata store. Run from a laptop or as a container, scale out via the built-in Coordinator/Workers cluster mode.
-- **SASE+ NFA pattern engine.** Sequences, Kleene closures, negation, partition_by, and temporal windows are first-class. Multi-query optimisation via Hamlet graphlet sharing (SIGMOD 2021) when running many concurrent patterns.
+- **SASE+ NFA pattern engine.** Sequences, Kleene closures, negation, partition_by, and temporal windows are first-class.
 - **Forecasting built in.** `.forecast()` uses Probabilistic Suffix Trees + Hawkes process intensity to predict pattern completion before the final event arrives.
 - **Hybrid row/columnar execution.** Apache Arrow for vectorised aggregation paths, row-oriented for SASE+ pattern matching. The engine picks per operator based on batch size.
 - **State backends**: in-memory, RocksDB, S3 (object-storage checkpoints with optional zstd compression).
@@ -296,7 +293,6 @@ For a security team maintaining a catalog of MITRE ATT&CK detection rules, **the
 | **Pattern forecasting** | `.forecast()` built-in | Not available |
 | **Cross-event correlation (`B.x == A.y`)** | Native (`as` aliases) | Multi-stage SQL or UDAF |
 | **Per-key pattern partitioning** | `partition_by` operator | Rust UDAF |
-| **Multi-query optimisation** | Hamlet graphlet sharing | None |
 | **Tumbling / hopping / session windows** | Yes | Yes |
 | **First-class watermark DDL** | Via `.watermark()` operator | **Yes (`WATERMARK FOR ...`)** |
 | **Stream-stream windowed joins** | Yes | Yes (identical windows required) |
@@ -427,7 +423,6 @@ Varpulis adopted the **same incremental binned-window approach** in the recent e
 Published Varpulis numbers:
 - 1.5M events/sec for SASE+ pattern matching on a single core
 - 410K events/sec for a full filter+aggregate+emit pipeline
-- 950K events/sec for 50 concurrent Hamlet-shared patterns
 - 51 ns per PST single-symbol forecast prediction
 - ~50 MB memory baseline
 
@@ -451,7 +446,6 @@ For workloads only one engine can express — sequence detection, Kleene closure
 - You need **Kleene closure** with exhaustive matching — capture *every* matching event in a window, not just the longest run.
 - You need **per-key partitioning of patterns** with shared state across the matched events.
 - You need **forecasting** — predict that a pattern is about to complete before the final event arrives.
-- You need **multi-query optimisation** when running many concurrent patterns over the same stream (Hamlet graphlet sharing).
 - You are doing **detection engineering** — Sigma rules, MITRE ATT&CK kill chains, fraud playbooks, behavioural rules — and you want a DSL designed for that.
 - You want a streaming engine **without an external Postgres dependency** — single binary, embedded state, no extra infra.
 - You want a streaming engine whose **roadmap is governed entirely in the open** with no commercial managed-service overlay.

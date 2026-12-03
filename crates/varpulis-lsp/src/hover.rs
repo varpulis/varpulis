@@ -664,15 +664,11 @@ fn get_documentation(word: &str) -> Option<String> {
         )),
 
         "distinct" => Some(format!(
-            "## distinct(expr) / .distinct()\n\n\
-            Returns distinct values or removes duplicates from a stream.\n\n\
+            "## distinct(expr)\n\n\
+            Returns distinct values.\n\n\
             **As aggregation:**\n\
             ```vpl\n\
             .aggregate({{ unique: distinct(category) }})\n\
-            ```\n\n\
-            **As stream operation:**\n\
-            ```vpl\n\
-            stream.distinct()\n\
             ```"
         )),
 
@@ -954,27 +950,6 @@ fn get_documentation(word: &str) -> Option<String> {
                 .within(30m)\n\
                 .where(pc.user_id == login.user_id)\n\
             ```"
-        )),
-
-        "trend_aggregate" => Some(format!(
-            "## .trend_aggregate()\n\n\
-            Hamlet-based trend aggregation over sequence patterns.\n\
-            Computes aggregates over all Kleene matches efficiently.\n\n\
-            **Parameters:**\n\
-            Named aggregation expressions (same as `.aggregate()`).\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            stream TrendStats = SensorReading as r+\n\
-                .within(10m)\n\
-                .trend_aggregate(\n\
-                    total: sum(r.value),\n\
-                    avg_val: avg(r.value),\n\
-                    count: count()\n\
-                )\n\
-                .emit()\n\
-            ```\n\n\
-            **Note:** Mutually exclusive with `.forecast()`. \
-            Uses Hamlet optimizer for multi-query sharing."
         )),
 
         // Forecast built-in variables

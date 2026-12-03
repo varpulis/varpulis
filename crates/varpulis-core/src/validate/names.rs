@@ -43,6 +43,12 @@ const STREAM_CIRCLE: &str = "E042";
 const TYPED_EMIT: &str = "E043";
 /// A name declared as a stream and as a pattern.
 const STREAM_AND_PATTERN: &str = "E044";
+/// A `.where()` after a named pattern that reads an event of the `and` or
+/// `or` that ends it: it filters the match.
+const GROUP_WHERE: &str = "W039";
+/// `first(b.x)` or `last(b.x)` on a step's alias `b`: it has no value,
+/// where `first(b).x` reads the field of the first event `b` took.
+const FIELD_OF_FIRST: &str = "E046";
 
 /// One step of a sequence, or a `.not()` clause, in the order written.
 struct Step<'a> {
@@ -346,6 +352,99 @@ fn member_roots<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
         Expr::Array(items) => items.iter().for_each(|e| member_roots(e, out)),
         Expr::Map(entries) => entries.iter().for_each(|(_, e)| member_roots(e, out)),
         _ => {}
+    }
+}
+
+/// The calls `first(z.k)` and `last(z.k)` in `expr`, as (function, `z`,
+/// `k`), outside lambdas.
+fn firsts_of_fields<'a>(expr: &'a Expr, out: &mut Vec<(&'a str, &'a str, &'a str)>) {
+    match expr {
+        Expr::Call { func, args } => {
+            if let (Expr::Ident(name), [Arg::Positional(Expr::Member { expr: of, member })]) =
+                (func.as_ref(), args.as_slice())
+            {
+                if let (true, Expr::Ident(alias)) =
+                    (matches!(name.as_str(), "first" | "last"), of.as_ref())
+                {
+                    out.push((name, alias, member));
+                }
+            }
+            firsts_of_fields(func, out);
+            for arg in args {
+                let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
+                firsts_of_fields(e, out);
+            }
+        }
+        Expr::Member { expr, .. }
+        | Expr::OptionalMember { expr, .. }
+        | Expr::Unary { expr, .. } => {
+            firsts_of_fields(expr, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            firsts_of_fields(left, out);
+            firsts_of_fields(right, out);
+        }
+        Expr::Index { expr, index } => {
+            firsts_of_fields(expr, out);
+            firsts_of_fields(index, out);
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            firsts_of_fields(cond, out);
+            firsts_of_fields(then_branch, out);
+            firsts_of_fields(else_branch, out);
+        }
+        Expr::Coalesce { expr, default } => {
+            firsts_of_fields(expr, out);
+            firsts_of_fields(default, out);
+        }
+        Expr::Array(items) => items.iter().for_each(|e| firsts_of_fields(e, out)),
+        Expr::Map(entries) => entries.iter().for_each(|(_, e)| firsts_of_fields(e, out)),
+        _ => {}
+    }
+}
+
+/// `first(b.x)` and `last(b.x)` on a step's alias `b`, a closure's
+/// included, have no value: they take an event of `b`, and `first(b).x`
+/// reads that event's field (E046). They are refused rather than read as
+/// `first(b).x`, since `first(x)` over a window skips the events whose `x`
+/// is null, and the two would not mean the same. Read where the operators
+/// after the last step read the match, outside `.aggregate()` and
+/// `.having()`, whose `first(x)` is the window's.
+fn check_first_of_field(v: &mut Validator, sequence: &Sequence<'_>) {
+    let aliases: Vec<&str> = sequence
+        .steps
+        .iter()
+        .filter(|s| !s.negated)
+        .filter_map(|s| s.alias)
+        .collect();
+    if aliases.is_empty() {
+        return;
+    }
+    for &(op, expr, span) in &sequence.reads_match {
+        if matches!(op, ".aggregate()" | ".having()") {
+            continue;
+        }
+        let mut calls = Vec::new();
+        firsts_of_fields(expr, &mut calls);
+        for (func, alias, field) in calls {
+            if !aliases.contains(&alias) {
+                continue;
+            }
+            v.emit_with_hint(
+                Severity::Error,
+                span,
+                FIELD_OF_FIRST,
+                format!(
+                    "`{op}` after the last step reads `{func}({alias}.{field})`, which has no \
+                     value: `{func}()` takes an event of `{alias}`, not one of its fields"
+                ),
+                format!("read the field of that event: `{func}({alias}).{field}`"),
+            );
+        }
     }
 }
 
@@ -688,9 +787,118 @@ pub(super) fn check_stream(
     let sequence = stream_steps(program, source, ops, op_spans, span);
     check_steps(v, &sequence.steps);
     check_after(v, &sequence);
+    check_first_of_field(v, &sequence);
     check_partition_key(v, program, source, &sequence.steps, ops, op_spans, span);
     check_pattern_reads(v, source, ops, op_spans, span);
     check_first_step(v, source, ops, span);
+    check_group_where(v, program, source, ops, op_spans, span);
+}
+
+/// A `.where()` after a named pattern that compares the last step's event
+/// with the steps before it decides which event completes the run, for
+/// the stream that reads the pattern, as after an inline sequence. A
+/// pattern that ends with an `and` or an `or` has no last step: there the
+/// `.where()` filters the match, and a run ends with the first events that
+/// complete the group, so `pattern P = X as x -> (A as a or B as b)` read
+/// by `stream S = P .where(a.k == x.k)` loses the `A` that passes after one
+/// that fails (W039). An event that starts its run loses nothing: `.where()`
+/// on `A as a or B as b` is not warned about.
+fn check_group_where(
+    v: &mut Validator,
+    program: &Program,
+    source: &StreamSource,
+    ops: &[StreamOp],
+    op_spans: &[Span],
+    span: Span,
+) {
+    let StreamSource::Ident(name) = source else {
+        return;
+    };
+    if ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_))) {
+        return;
+    }
+    let Some((group, preceded)) = pattern_expr(program, name).and_then(ending_group) else {
+        return;
+    };
+    let kind = if matches!(group, SasePatternExpr::And(_)) {
+        "and"
+    } else {
+        "or"
+    };
+    let mut in_flight = Vec::new();
+    items_in_flight(group, preceded, &mut in_flight);
+    for (i, op) in ops.iter().enumerate() {
+        match op {
+            StreamOp::Where(condition) => {
+                let Some(alias) = in_flight
+                    .iter()
+                    .filter_map(|item| item.alias.as_deref())
+                    .find(|alias| condition.mentions_name(alias))
+                else {
+                    continue;
+                };
+                v.emit_with_hint(
+                    Severity::Warning,
+                    op_spans.get(i).copied().unwrap_or(span),
+                    GROUP_WHERE,
+                    format!(
+                        "`.where()` reads `{alias}`, bound in the `{kind}` that ends pattern \
+                         '{name}': it filters the match, and a run ends with the first events \
+                         that complete the `{kind}`, so an event that passes the condition after \
+                         one that fails it gives no match"
+                    ),
+                    "write the condition in that step's `where`, in the pattern: a `.where()` \
+                     after a pattern is read on its last step only when a sequence ends it"
+                        .to_string(),
+                );
+            }
+            StreamOp::Within(_)
+            | StreamOp::PartitionBy(_)
+            | StreamOp::Not(_)
+            | StreamOp::Watermark(_)
+            | StreamOp::AllowedLateness(_)
+            | StreamOp::SelectionMode(_)
+            | StreamOp::EmissionMode(_)
+            | StreamOp::Context(_) => {}
+            _ => break,
+        }
+    }
+}
+
+/// The `and` or the `or` that ends `expr`, and whether a step comes before
+/// it.
+fn ending_group(expr: &SasePatternExpr) -> Option<(&SasePatternExpr, bool)> {
+    match expr {
+        SasePatternExpr::Seq(_) => None,
+        SasePatternExpr::And(_) | SasePatternExpr::Or(_) => Some((expr, false)),
+        SasePatternExpr::FollowedBy(parts) => {
+            let last = parts.last()?;
+            let preceded = parts.len() > 1;
+            ending_group(last).map(|(group, before)| (group, before || preceded))
+        }
+    }
+}
+
+/// The items of `expr` whose event can come while a run is in flight: all
+/// of them after a step, the operands of an `and`, and the steps of a
+/// sequence after its first.
+fn items_in_flight<'a>(
+    expr: &'a SasePatternExpr,
+    preceded: bool,
+    out: &mut Vec<&'a SasePatternItem>,
+) {
+    match expr {
+        SasePatternExpr::Seq(items) => out.extend(items.iter().skip(usize::from(!preceded))),
+        SasePatternExpr::And(_) => out.extend(expr.items()),
+        SasePatternExpr::Or(parts) => parts
+            .iter()
+            .for_each(|part| items_in_flight(part, preceded, out)),
+        SasePatternExpr::FollowedBy(parts) => {
+            for (i, part) in parts.iter().enumerate() {
+                items_in_flight(part, preceded || i > 0, out);
+            }
+        }
+    }
 }
 
 /// `.partition_by(k)`, `.partition_by(a.k)` and a pattern's `partition by k`

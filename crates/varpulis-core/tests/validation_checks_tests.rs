@@ -1671,3 +1671,42 @@ fn w038_a_where_that_swallowed_the_next_step() {
     let diags = validate_pattern("pattern P = A where id > 1 as a and B");
     assert!(!has_warning(&diags, "W038"), "{diags:?}");
 }
+
+/// A `.where()` after a pattern that ends with an `and` or an `or` filters
+/// the match: a run in flight ends with the first events that complete the
+/// group. After a sequence it picks the event of the last step, and an event
+/// that starts its run loses nothing.
+#[test]
+fn w039_a_where_on_the_group_that_ends_a_pattern() {
+    let stream = |pattern: &str, condition: &str| {
+        validate_pattern(&format!(
+            "{pattern} within 1m\nstream S = P\n    .where({condition})\n    .emit(n: 1)"
+        ))
+    };
+    for (pattern, condition) in [
+        ("pattern P = D as d -> (A as a or B as b)", "a.id == d.id"),
+        ("pattern P = D as d -> (A as a or B as b)", "a.id > 1"),
+        ("pattern P = A as a and B as b", "b.id == a.id"),
+        ("pattern P = (A as a -> B as b) or C as c", "b.id == a.id"),
+        ("pattern P = D as d -> (A as a and B as b)", "a.id == d.id"),
+    ] {
+        let diags = stream(pattern, condition);
+        assert!(
+            has_warning(&diags, "W039"),
+            "{pattern} .where({condition}): {diags:?}"
+        );
+    }
+    for (pattern, condition) in [
+        ("pattern P = D as d -> A as a", "a.id == d.id"),
+        ("pattern P = (A as a or B as b) -> D as d", "d.id == a.id"),
+        ("pattern P = A as a or B as b", "a.id > 1"),
+        ("pattern P = (A as a -> B as b) or C as c", "a.id > 1"),
+        ("pattern P = D as d -> (A as a or B as b)", "d.id > 1"),
+    ] {
+        let diags = stream(pattern, condition);
+        assert!(
+            !has_code(&diags, "W039"),
+            "{pattern} .where({condition}): {diags:?}"
+        );
+    }
+}

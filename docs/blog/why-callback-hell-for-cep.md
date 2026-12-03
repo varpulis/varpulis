@@ -2,6 +2,12 @@
 
 Complex Event Processing has a dirty secret: detecting a simple sequence like "transaction opens, processes through multiple steps, then closes" requires absurd amounts of boilerplate in most engines. Let's compare.
 
+> **Note:** `varpulis check` and the load refuse `.trend_aggregate()` (E090)
+> until it is rewritten: what it computed was not what this post describes.
+> The `TransactionStats` example below does not run, and the aggregation
+> mode the post describes cannot be reached from VPL until then. See the
+> [trend aggregation reference](../reference/trend-aggregation.md).
+
 ## The problem: match `A → B+ → C` and compute aggregates over the run
 
 A common pattern in transaction monitoring: detect a transaction that opens, goes through one or more processing steps, and closes — then compute statistics across those steps.
@@ -72,7 +78,8 @@ The fluent API is verbose but readable. The real cost is the `PatternSelectFunct
 
 ## Varpulis
 
-```python
+<!-- engine-refuses: E090 -->
+```vpl
 stream TransactionStats = TransactionOpen as open
     -> all ProcessingStep as steps
     -> TransactionClose as close
@@ -94,7 +101,7 @@ stream TransactionStats = TransactionOpen as open
     )
 ```
 
-The pattern is the query. `->` is sequence. `all` is the Kleene closure — one or more repetitions of `ProcessingStep`. The VPL compiler translates this into a SASE+ automaton with Kleene closure states, and `.trend_aggregate()` computes statistics directly over all matching trends using the Hamlet algorithm — O(n) per event instead of enumerating every possible subsequence.
+The pattern is the query. `->` is sequence. `all` is the Kleene closure — one or more repetitions of `ProcessingStep`. The VPL compiler translates this into a SASE+ automaton with Kleene closure states. `.trend_aggregate()` was to compute statistics directly over all matching trends using the Hamlet algorithm, O(n) per event instead of enumerating every possible subsequence; the load refuses it until it is rewritten (see the note above).
 
 No callbacks. No manual accumulation. No type casting. The engine handles partitioning, windowing, and aggregation as part of the pattern itself.
 
@@ -129,16 +136,15 @@ Varpulis tackles this at the engine level with two complementary approaches, cho
 
 **Detection mode (SASE+ with ZDD)** — When you need the actual matches, like in the `SlowTransactionStep` example, the engine uses Zero-suppressed Decision Diagrams (ZDD) to represent all 2^n match combinations as a compact boolean function. The full match space is encoded in O(poly(n)) nodes through structure sharing, rather than allocating memory for each combination individually.
 
-**Aggregation mode (Hamlet)** — When you only need statistics over the matches, like in `TransactionStats`, the engine doesn't enumerate trends at all. Hamlet computes aggregates — count, sum, avg, max, min — directly in O(n) per event using propagation coefficients. It answers "what's the average duration across all possible trends?" without ever building the match set.
+**Aggregation mode (Hamlet), refused at load until it is rewritten (E090)**: when you only need statistics over the matches, like in `TransactionStats`, the engine doesn't enumerate trends at all. Hamlet computes aggregates — count, sum, avg, max, min — directly in O(n) per event using propagation coefficients. It answers "what's the average duration across all possible trends?" without ever building the match set.
 
-The engine picks the right strategy automatically. If your query has `.trend_aggregate()`, it uses Hamlet. If not, it uses SASE+ with ZDD. Same `-> all` Kleene pattern, different execution path — zero configuration from the developer.
+If your query has `.trend_aggregate()`, the load refuses it until it is rewritten. If not, it uses SASE+ with ZDD.
 
 | Mode | Engine | What it does | Complexity |
 |------|--------|-------------|-----------|
 | Detection | SASE+ with ZDD | Represents all Kleene matches compactly | 2^n matches in O(poly(n)) memory |
-| Aggregation | Hamlet | Computes aggregates without enumerating | O(n) per event — skips the match set entirely |
 
-This is the kind of optimization that's invisible in the query language but makes the difference between "works on a demo" and "works on a million events per second." A transaction with 50 processing steps produces 2^50 — over a quadrillion — possible trends. Hamlet computes the aggregate in 50 operations.
+This is the kind of optimization that's invisible in the query language but makes the difference between "works on a demo" and "works on a million events per second." A transaction with 50 processing steps produces 2^50 — over a quadrillion — possible trends.
 
 ## Beyond detection: forecasting
 
@@ -167,7 +173,7 @@ CEP is not a new problem. SASE was published in 2006. Kleene closures over event
 
 Worse, most engines split event processing into two disconnected worlds: stream queries for windowed aggregation, and pattern listeners for sequence detection. In Flink, stream processing and CEP are separate APIs. This means developers end up stitching two paradigms together for problems that are fundamentally one thing.
 
-Varpulis doesn't make that distinction. Sequential patterns, Kleene closures, trend aggregations, joins (`join`, `left_join`, `right_join`, `full_join`, `merge`) — it's all the same `stream` construct. The pattern is the query. The engine picks the execution strategy.
+Varpulis doesn't make that distinction. Sequential patterns, Kleene closures, joins (`join`, `left_join`, `right_join`, `full_join`, `merge`) — it's all the same `stream` construct. The pattern is the query. The engine picks the execution strategy.
 
 Varpulis is open-source, built in Rust, and early-stage — but the pattern language is stable.
 

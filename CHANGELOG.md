@@ -123,6 +123,35 @@ at load, with the line, the construct as written and what is accepted.
   outside 0 to 1 (`percentile(x, 95)` was the median), a period that is
   not a whole number above zero (`ema(x, 2.5)` was `ema(x, 12)`), and
   `count(distinct(x, y))`. E080, E081.
+- An operator that computes, written after `.emit()`: `.where()`,
+  `.select()`, `.window()`, `.aggregate()`, `.having()`, a second `.emit()`
+  and the like. The stream outputs each event `.emit()` makes, as it makes
+  it, so they acted on nothing it outputs: `A .emit(p: x) .where(p == 999)`
+  emitted every event, and `.emit(...) .where(...) .emit(z: p)` output the
+  first emit. E023. So is `.partition_by()` after `.emit()` on a stream
+  without a sequence: `.window(10s) .aggregate(n: count()) .emit(n: n)
+  .partition_by(k)` counted every key together. After `.emit()` come
+  `.to()`, `.print()`, `.log()` and `.alert()`, which act on the emitted
+  events.
+- `first(b.x)` and `last(b.x)` after the last step, where `b` is a step's
+  alias, a closure's included: they had no value, so
+  `.emit(f: first(b.x))` output no `f`. E046. Write `first(b).x`, which
+  reads the field of the first event `b` took.
+- `.trend_aggregate()`, until it is rewritten: what it computed was not
+  what the trend aggregation tutorial describes. Its count ignored the
+  closure's predicate, the stream's start condition and its
+  `partition_by`. E090. `examples/transaction_monitoring.vpl` and
+  `examples/vpl-by-example/24_trend_aggregation.vpl` say so in their
+  header; the first never matched either (W035). For a count or a sum over
+  one run, emit the match under `.longest()`: `count(r)`, `sum(r.x)`. The
+  `varpulis simulate` example of the README and the CLI reference runs
+  `examples/playground/kill-chain.vpl`. The pages that said trend
+  aggregation works say it is refused, and the editor's completion and
+  hover no longer offer `.trend_aggregate()`, `.distinct()` or `.limit()`.
+- The engine code of `.distinct()`, `.limit()` and `.first()`, which
+  `check` and the load refuse (E090), is gone: `Engine::load_unchecked`
+  refuses them too. A snapshot keeps the two fields it had for them,
+  empty, so the binary snapshots of earlier versions restore.
 
 ### Changed (breaking): results that change, in patterns
 
@@ -136,8 +165,8 @@ What a program gave before, and what it gives now, as the docs say.
   its own alias) ends at the first event of its type that breaks it.
 - The same closure under `.longest()` or `.subsets()`: its match came out
   when an event ended it, and never when its `within` passed first. Now it
-  comes out when its `within` passes, and the end of the input completes
-  none. With no `.within()` nothing ends it, and it is refused (E045).
+  comes out when its `within` passes, as an absence completes (below). With
+  no `.within()` nothing ends it, and it is refused (E045).
 - The same closure with no `.within()` under `.each()` or `.stnm()`,
   `A as a -> all B as b`: the next `A` ended each run. Now nothing would:
   every run would stay open, and past the run cap each new `A` would be
@@ -171,6 +200,60 @@ What a program gave before, and what it gives now, as the docs say.
   run, and when the condition refused it the match was lost. Now the
   condition picks the `B` that completes the run, as a step's `where`
   does, and a later `B` that passes it gives the match.
+- The same `.where()` reading the step's time,
+  `.where(t.timestamp >= l.timestamp + 1500)`, still filtered the match,
+  and lost the later transfer when the first came too early. Now it picks
+  the transfer too, on the time the engine placed the transfer at, which
+  the match carries.
+- The same `.where()` after a named pattern, in the stream that reads it:
+  `pattern P = Login as l -> Transfer as t within 1m` read by
+  `stream S = P .where(t.user == l.user)` lost the user's transfer after
+  another user's. Now the condition picks the transfer, for `S` only. A
+  pattern that ends with an `and` or an `or` has no last step: a
+  `.where()` that reads an event of that group still filters the match,
+  and is warned about (W039).
+- `t.event_type` after the last step read nothing: `.where(t.event_type ==
+  "Transfer")` dropped every match, and `.emit(ty: t.event_type)` output
+  no `ty`. Now it reads the type of the step's events, on the match and in
+  a condition moved onto the step, and `first(b).event_type` and
+  `last(b).event_type` read a closure's.
+- A step's condition on the time, with eight runs or more waiting at the
+  step: the index that finds the runs an event can complete read
+  `timestamp` as a field of that name, where the condition reads the
+  event's time. Ten logins carrying a `timestamp` field gave no match
+  where three gave three. Now the number of runs changes nothing.
+- Under `.subsets()`, every match carried the whole closure: `count(b)`
+  and `sum(b.x)` were those of all its events in each match. Now each
+  match holds its own subset: `count(b)` is 1 in the match of `{B2}`.
+- A `.subsets()` closure restored from a snapshot lost matches, and its
+  restored events had no alias: over A, B1, B2, B3, restored after B2, it
+  gave 3 matches that all bound B3, where 7 come uninterrupted. Now it
+  gives the matches it gives without the restore.
+- An absence (`A -> NOT B within X`), or a closure that ends the pattern
+  under `.longest()` or `.subsets()`, completed on the first clock of the
+  pattern's types to pass its deadline. A B stamped inside the `within`
+  but delivered after a faster A passed the deadline came too late: the
+  absence was raised although B cancelled it, and the closure's match
+  missed it. Now each waits for the clock of the type that can cancel or
+  extend it, and of the type of each `.not()` clause, every negated step
+  of `A -> NOT B -> NOT C` included. A type not read yet holds them as
+  well: an `Ack` listed after the orders it answers raised a false alert.
+  The idle grace releases it live, a grace after each deadline where it
+  never comes; a replay releases it at the end of the input, and keeps the
+  runs it holds until then. A type's clock covers all keys: where keys lag
+  differently, `.watermark(out_of_order: X)` holds each deadline X longer.
+  The end of the input completed none: it now releases the quiet types to
+  the latest time read of the pattern's types, so an absence or a closure
+  whose deadline that time has passed completes. The match is dated at its
+  deadline, whichever event or tick passed it. A snapshot keeps the
+  clocks; one written before takes them from its source clocks. A binary
+  snapshot this version writes cannot be read by an earlier build, so a
+  rollback does not restore it; JSON snapshots, which `varpulis-engine`
+  writes, restore either way. A `.not()` event stamped past a run's
+  deadline no longer cancels the run, as a step does not take one: the run
+  may be waiting for those clocks. So `A -> B .within(10s) .not(C)
+  .watermark(out_of_order: 30s)` over A at 0 s, C at 12 s, then B at 5 s
+  now matches: the C, past the ten seconds, cancels nothing.
 
 Results unchanged, now warned about: a bare name in an operator after the
 last step (`.where(x > 1)`), which reads the match and has no value
@@ -725,11 +808,11 @@ step's event, as documented.
   which nothing else moved. On a live stream that went quiet after the
   trigger ("no acknowledgement within 4h", "no heartbeat within 5 minutes")
   the alert never came, and a pattern that read a derived stream never saw
-  the events that stream filtered out. An absence now completes on the clocks
-  of the types feeding the pattern, as a window closes: after any batch that
-  takes them past its deadline, and with an idle grace on a quiet source too.
-  The end of the input confirms none. The completed match is stamped with
-  the event time that confirmed it.
+  the events that stream filtered out. An absence now completes on the clock
+  of the type that can cancel it: after any batch that takes that clock past
+  its deadline, and with an idle grace on a quiet source too. The end of the
+  input completes those whose deadline the latest time read of the
+  pattern's types has passed. The completed match is dated at its deadline.
 - A restored program lost every absence it was waiting out: a snapshot keeps
   the run and the state it is in, not the constraint that entering the
   negated step attached to it, and the run came back without one. The

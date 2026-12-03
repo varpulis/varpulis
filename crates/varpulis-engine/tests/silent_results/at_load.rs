@@ -382,6 +382,56 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "3:5:",
         "it has no condition and the pattern reads no type but `B`",
     ),
+    // H28: the stream outputs each event `.emit()` makes, as it makes it.
+    // What came after acted on nothing it output: `.where(p == 999)` let
+    // every event through, and a second `.emit()` output a second event.
+    (
+        "stream S = A\n    .emit(p: x)\n    .where(p == 999)\n",
+        "3:5:",
+        "`.where()` after `.emit()` acts on nothing the stream outputs",
+    ),
+    (
+        "stream S = A as a -> B as b\n    .within(1m)\n    .emit(p: a.x, q: b.x)\n    \
+         .where(p == q)\n",
+        "4:5:",
+        "`.where()` after `.emit()`",
+    ),
+    (
+        "stream S = A\n    .emit(p: x)\n    .emit(q: x)\n",
+        "3:5:",
+        "`.emit()` is written twice",
+    ),
+    (
+        "stream S = A\n    .emit(p: x)\n    .window(5)\n    .aggregate(n: count())\n",
+        "3:5:",
+        "`.window()` after `.emit()`",
+    ),
+    // `first(b.x)` on a closure had no value: the field was dropped from
+    // the emit. `first(b).x` reads the field of the closure's first event.
+    (
+        "stream S = A as a -> all B as b\n    .within(10s)\n    .longest()\n    \
+         .emit(n: count(b), f: first(b.x))\n",
+        "4:5:",
+        "reads `first(b.x)`, which has no value",
+    ),
+    (
+        "stream S = A as a -> all B as b\n    .within(10s)\n    .longest()\n    \
+         .where(last(b.x) > 3)\n    .emit(n: count(b))\n",
+        "4:5:",
+        "reads `last(b.x)`, which has no value",
+    ),
+    (
+        "pattern P = A as a -> all B as b within 10s\nstream S = P\n    .longest()\n    \
+         .emit(l: last(b.x) + 1)\n",
+        "4:5:",
+        "hint: read the field of that event: `last(b).x`",
+    ),
+    // The same on a step that takes one event.
+    (
+        "stream S = A as a -> B as b\n    .within(10s)\n    .emit(f: first(b.x))\n",
+        "3:5:",
+        "reads `first(b.x)`, which has no value",
+    ),
     // What `check` refused and the load ran: a function the engine does not
     // know has no value.
     (
@@ -418,6 +468,103 @@ fn check_and_load_refuse_the_same_programs_with_the_same_message() {
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n---\n"));
+}
+
+/// Review R4: every operator of E023's refused arm, written after
+/// `.emit()`, is refused by `check` and the load alike. R5: so is
+/// `.partition_by()` on a stream without a sequence, where it partitioned
+/// nothing.
+#[test]
+fn every_operator_that_computes_is_refused_after_emit() {
+    let options = CompileOptions::new().timer_clock(TimerClock::EventTime);
+    let mut failures = Vec::new();
+    for (op, name) in [
+        (".where(p > 1)", ".where()"),
+        (".select(q: p)", ".select()"),
+        (".window(5)", ".window()"),
+        (".aggregate(n: count())", ".aggregate()"),
+        (".having(p > 1)", ".having()"),
+        (".process(f(p))", ".process()"),
+        (".forecast(confidence: 0.5, horizon: 1m)", ".forecast()"),
+        (".pattern(burst: events => events.len() > 5)", ".pattern()"),
+        (".on(A.x == B.x)", ".on()"),
+        (".partition_by(k)", ".partition_by()"),
+    ] {
+        let vpl = format!("stream S = A\n    .emit(p: x)\n    {op}\n");
+        let said = format!("`{name}` after `.emit()` acts on nothing the stream outputs");
+        let checked = Program::check_with(&vpl, &options)
+            .err()
+            .map(|e| e.to_string());
+        let loaded = Program::compile_with(&vpl, &options)
+            .err()
+            .map(|e| e.to_string());
+        for (who, refusal) in [("`check`", checked), ("the load", loaded)] {
+            match refusal {
+                None => failures.push(format!("{who} accepts:\n{vpl}")),
+                Some(e) if !(e.contains("3:5:") && e.contains(&said)) => {
+                    failures.push(format!("{who} does not say `{said}`:\n{e}\n{vpl}"));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n---\n"));
+}
+
+/// After `.emit()` come what acts on the emitted events, and what the
+/// engine reads once wherever it is written: `.partition_by()` included in
+/// a sequence, whose runs it partitions.
+#[test]
+fn what_acts_on_the_emitted_events_may_follow_emit() {
+    for vpl in [
+        "stream S = A\n    .emit(p: x)\n    .print()\n",
+        "stream S = A\n    .emit(p: x)\n    .log(level: \"info\", message: \"s\")\n",
+        "stream S = A\n    .emit(p: x)\n    .alert(message: \"p {p}\")\n",
+        "connector Bus = nats (\n    url: \"nats://127.0.0.1:1\"\n)\n\
+         stream S = A\n    .emit(p: x)\n    .print(\"got\", p)\n    .log(level: \"info\")\n    \
+         .to(Bus, topic: \"t\")\n",
+        "stream S = A as a -> B as b\n    .emit(x: b.x)\n    .within(5s)\n",
+        "stream S = A as a -> B as b\n    .within(5s)\n    .emit(x: b.x)\n    .not(C)\n",
+        "stream S = A as a -> B as b\n    .within(5s)\n    .emit(x: b.x)\n    .partition_by(k)\n",
+    ] {
+        if let Err(e) = Program::check(vpl) {
+            panic!("`check` refuses: {e}\n{vpl}");
+        }
+        if let Err(e) = Program::compile(vpl) {
+            panic!("the load refuses: {e}\n{vpl}");
+        }
+    }
+}
+
+/// E046 refuses `first(b.x)` alone: `first(b).x` reads the field of the
+/// first event `b` took, and a window's `first(x)` over the matches is the
+/// window's own.
+#[test]
+fn first_of_a_step_then_its_field_loads() {
+    let vpl = "stream S = A as a -> all B as b\n    .within(10s)\n    .longest()\n    \
+               .emit(f: first(b).x, l: last(b).x, m: max(b.x))\n";
+    let mut program = Program::compile(vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+    let mut out = Vec::new();
+    for (ty, secs, x) in [("A", 0, 0), ("B", 1, 5), ("B", 2, 7), ("A", 20, 1)] {
+        let json = format!(
+            "{{\"ts\":{},\"x\":{x}}}",
+            1_700_000_000_000_i64 + secs * 1000
+        );
+        out.extend(program.feed_json(ty, json.as_bytes()).unwrap());
+    }
+    out.extend(program.end_of_input().unwrap());
+    let out: Vec<serde_json::Value> = out.iter().map(|e| e.to_json()).collect();
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(
+        (&out[0]["f"], &out[0]["l"]),
+        (&serde_json::json!(5), &serde_json::json!(7)),
+        "{out:?}"
+    );
+    let windowed = "stream M = A as a -> B as b\n    .within(10s)\n    .emit(bx: b.x)\n\
+                    stream S = M\n    .window(1m)\n    .aggregate(f: first(bx))\n    .emit(f: f)\n";
+    if let Err(e) = Program::compile(windowed) {
+        panic!("the load refuses: {e}\n{windowed}");
+    }
 }
 
 /// A closure that ends the pattern loads when something ends it: a
@@ -1085,44 +1232,28 @@ fn a_not_reads_an_alias_bound_while_the_run_is_in_flight() {
     }
 }
 
-/// `.trend_aggregate()` reads a step by its alias or by its event type:
-/// `sum_trends(Reading.value)` sums the `Reading` events. Another name
-/// reads nothing, and the total was left out: warned about.
+/// H27: `.trend_aggregate()` is refused until it is rewritten (E090): what
+/// it computed is not what trend-aggregation.md describes. The check still
+/// says what it reads: a step by its alias or by its event type, and
+/// another name reads nothing (W034).
 #[test]
-fn a_trend_aggregate_reads_a_step_by_its_alias_or_its_type() {
+fn a_trend_aggregate_is_refused_and_still_reads_a_step_by_its_alias_or_type() {
     let vpl = |qualifier: &str| {
         format!(
             "stream S = Start as s\n    -> all Reading as r\n    -> End as e\n    .within(5m)\n    \
              .trend_aggregate(total: sum_trends({qualifier}.value))\n    .emit(total: total)\n"
         )
     };
-    let events = [
-        ("Start", 0, ""),
-        ("Reading", 1, "\"value\":2"),
-        ("Reading", 2, "\"value\":3"),
-        ("End", 3, ""),
-    ];
-    for qualifier in ["r", "Reading"] {
-        let program = Program::compile(&vpl(qualifier)).unwrap_or_else(|e| panic!("{e}"));
-        // W003 speaks of the closure's cap; nothing speaks of the qualifier.
+    for qualifier in ["r", "Reading", "q"] {
+        let err = Program::check(&vpl(qualifier)).unwrap_err().to_string();
         assert!(
-            !program.warnings().iter().any(|w| w.contains("W034")),
-            "{:?}",
-            program.warnings()
+            err.contains("5:5: error[E090] .trend_aggregate() is refused"),
+            "{err}"
         );
         assert_eq!(
-            emits(&vpl(qualifier), &events),
-            vec![serde_json::json!({"total": 5.0})]
+            err.contains("`.trend_aggregate()` after the last step reads `q.`"),
+            qualifier == "q",
+            "{err}"
         );
     }
-    let program = Program::compile(&vpl("q")).unwrap_or_else(|e| panic!("{e}"));
-    assert!(
-        program
-            .warnings()
-            .iter()
-            .any(|w| w.starts_with("5:5: warning[W034]")
-                && w.contains("`.trend_aggregate()` after the last step reads `q.`")),
-        "{:?}",
-        program.warnings()
-    );
 }

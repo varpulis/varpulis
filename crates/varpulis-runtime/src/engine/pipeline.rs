@@ -49,19 +49,20 @@ fn empty_vars() -> &'static FxHashMap<String, Value> {
 /// `crate::limits::MAX_ARRAY_ELEMENTS`, so the truncation cannot be exercised
 /// end-to-end through the normal VPL path. The cap is a defensive backstop for
 /// any code path that groups more entries under one alias.
-fn build_events_array(events: &[&Event], cap: usize) -> Vec<Value> {
+fn build_events_array(events: &[&Event], cap: usize, wants_type: bool) -> Vec<Value> {
     events
         .iter()
         .take(cap)
-        .map(|ev| Value::Map(Box::new(event_map(ev, true))))
+        .map(|ev| Value::Map(Box::new(event_map(ev, true, wants_type))))
         .collect()
 }
 
 /// A captured event's fields as a map, for `first(alias)`, `last(alias)` and
 /// `alias[i]`; with `time`, its `timestamp` is the event's time (one clock),
-/// whatever field of that name it carries.
-fn event_map(ev: &Event, time: bool) -> IndexMap<Arc<str>, Value, FxBuildHasher> {
-    let mut map = IndexMap::with_capacity_and_hasher(ev.data.len() + 1, FxBuildHasher);
+/// whatever field of that name it carries, and with `ty` its `event_type`
+/// the event's type.
+fn event_map(ev: &Event, time: bool, ty: bool) -> IndexMap<Arc<str>, Value, FxBuildHasher> {
+    let mut map = IndexMap::with_capacity_and_hasher(ev.data.len() + 2, FxBuildHasher);
     // The reserved field stays out (a map can reach an output): with
     // `time`, an absent `timestamp` says the time is unreadable.
     for (k, v) in &ev.data {
@@ -79,6 +80,9 @@ fn event_map(ev: &Event, time: bool) -> IndexMap<Arc<str>, Value, FxBuildHasher>
                 map.shift_remove("timestamp");
             }
         }
+    }
+    if ty {
+        map.insert("event_type".into(), Value::str(&ev.event_type));
     }
     map
 }
@@ -563,11 +567,12 @@ async fn execute_op(
     )
 }
 
-/// The event a completed match becomes. `timestamp` is the time that
-/// completed it: the time of the event that did, or the event time that
-/// confirmed an absence or ended a closure's `within`. The match is at the
-/// latest of that time and its events' times, so it is never dated before
-/// an event it holds, which an event that arrives late can be.
+/// The event a completed match becomes. `timestamp` is the time of the
+/// event that completed it. A match that time completed (an absence whose
+/// deadline passed, a closure whose `within` ended it) is dated at that
+/// deadline instead, whichever clock passed it and however late. The match
+/// is at the latest of that time and its events' times, so it is never
+/// dated before an event it holds, which an event that arrives late can be.
 /// `time_unreadable`: the event that completed it had no usable time. The
 /// match event has none either then, nor when one of its events has none:
 /// the `within` judged that event on the time it was given, a guess.
@@ -579,6 +584,10 @@ pub(super) fn sequence_match_event(
     time_unreadable: bool,
 ) -> SharedEvent {
     let mut seq_event = Event::new("SequenceMatch");
+    let (timestamp, time_unreadable) = match match_result.completed_at {
+        Some(deadline) => (deadline, false),
+        None => (timestamp, time_unreadable),
+    };
     seq_event.timestamp = match_result
         .stack
         .iter()
@@ -677,6 +686,8 @@ pub(super) fn sequence_match_event(
         let count = events.len();
         // `alias.timestamp` and its kin read the event's time (one clock).
         let wants_time = seq_cfg.all_timestamps || seq_cfg.timestamp_aliases.contains(*alias);
+        // `alias.event_type` and its kin read the event's type.
+        let wants_type = seq_cfg.all_timestamps || seq_cfg.event_type_aliases.contains(*alias);
         seq_event
             .data
             .insert(format!("_count_{alias}").into(), Value::Int(count as i64));
@@ -706,20 +717,20 @@ pub(super) fn sequence_match_event(
             }
             seq_event.data.insert(
                 format!("_events_{alias}").into(),
-                Value::array(build_events_array(events, cap)),
+                Value::array(build_events_array(events, cap, wants_type)),
             );
         }
 
         // first(alias) and last(alias) as Value::Map (cheap:
         // one map each) — always built.
         if let Some(first_ev) = events.first() {
-            let map = event_map(first_ev, wants_time);
+            let map = event_map(first_ev, wants_time, wants_type);
             seq_event
                 .data
                 .insert(format!("_first_{alias}").into(), Value::Map(Box::new(map)));
         }
         if let Some(last_ev) = events.last() {
-            let map = event_map(last_ev, wants_time);
+            let map = event_map(last_ev, wants_time, wants_type);
             seq_event
                 .data
                 .insert(format!("_last_{alias}").into(), Value::Map(Box::new(map)));
@@ -831,6 +842,14 @@ pub(super) fn sequence_match_event(
                     seq_event.data.shift_remove(&key);
                 }
             }
+        }
+        // `alias.event_type` is the event's type, whatever field of that
+        // name it carries.
+        if seq_cfg.all_timestamps || seq_cfg.event_type_aliases.contains(alias.as_str()) {
+            seq_event.data.insert(
+                format!("{alias}_event_type").into(),
+                Value::str(&captured.event_type),
+            );
         }
     }
     Arc::new(seq_event)
@@ -1645,37 +1664,6 @@ fn execute_op_common(
         RuntimeOp::Enrich(_) => {
             // No-op in common path; handled by async execute_op only.
         }
-
-        RuntimeOp::Distinct(state) => {
-            current_events.retain(|event| {
-                let key = if let Some(ref expr) = state.expr {
-                    evaluator::eval_expr_with_functions(
-                        expr,
-                        event.as_ref(),
-                        SequenceContext::empty(),
-                        functions,
-                        empty_vars(),
-                    )
-                    .map(|v| format!("{v}"))
-                    .unwrap_or_default()
-                } else {
-                    format!(
-                        "{:?}",
-                        varpulis_core::event_time::output_copy(event)
-                            .as_deref()
-                            .unwrap_or(&**event)
-                            .data
-                    )
-                };
-                state.seen.insert(key, ()).is_none()
-            });
-        }
-
-        RuntimeOp::Limit(state) => {
-            let remaining = state.max.saturating_sub(state.count);
-            current_events.truncate(remaining);
-            state.count += current_events.len();
-        }
     }
 
     Ok(())
@@ -1818,7 +1806,7 @@ mod tests {
         let cap = crate::limits::MAX_ARRAY_ELEMENTS;
         let evs: Vec<Event> = (0..(cap + 5)).map(|i| tick(i as f64)).collect();
         let refs: Vec<&Event> = evs.iter().collect();
-        let arr = build_events_array(&refs, cap);
+        let arr = build_events_array(&refs, cap, false);
         assert_eq!(arr.len(), cap, "array must be capped at MAX_ARRAY_ELEMENTS");
         // Truncation keeps the FIRST `cap` events so positional access (alias[i]
         // for small i) stays valid.
@@ -1833,7 +1821,7 @@ mod tests {
     fn build_events_array_keeps_all_under_cap() {
         let evs: Vec<Event> = (0..5).map(|i| tick(i as f64)).collect();
         let refs: Vec<&Event> = evs.iter().collect();
-        let arr = build_events_array(&refs, crate::limits::MAX_ARRAY_ELEMENTS);
+        let arr = build_events_array(&refs, crate::limits::MAX_ARRAY_ELEMENTS, false);
         assert_eq!(arr.len(), 5);
     }
 }

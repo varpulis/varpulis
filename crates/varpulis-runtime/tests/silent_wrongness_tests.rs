@@ -739,64 +739,6 @@ fn concurrent_is_refused_with_the_alternative_named() {
     );
 }
 
-// ===========================================================================
-// 9. Found while fixing case 4: an unresolvable trend aggregate was dropped
-// ===========================================================================
-
-#[test]
-fn a_bare_field_trend_aggregate_is_refused() {
-    // `sum_trends(price)` used to be dropped by a `filter_map`, producing no
-    // output field at all — and `.emit(sum: total)` then fabricated the literal
-    // string "total" for it, which is how the engine's own test suite came to
-    // assert that `sum_trends` "worked". The documented signature, and the one
-    // every shipped example uses, is `sum_trends(alias.field)`.
-    let err = load_error(
-        r"
-        event StockTick:
-            symbol: str
-            price: float
-
-        stream DualTrend = StockTick as first
-            -> all StockTick as rising
-            .within(60s)
-            .trend_aggregate(
-                cnt: count_trends(),
-                total: sum_trends(price)
-            )
-            .emit(count: cnt, sum: total)
-        ",
-    )
-    .expect("sum_trends(price) must not compile");
-    assert!(
-        err.contains("sum_trends") && err.contains("alias"),
-        "error must name the operator and the alias-qualified form, got: {err}"
-    );
-}
-
-#[test]
-fn an_alias_qualified_trend_aggregate_still_compiles() {
-    assert_eq!(
-        load_error(
-            r"
-        event StockTick:
-            symbol: str
-            price: float
-
-        stream DualTrend = StockTick as first
-            -> all StockTick as rising
-            .within(60s)
-            .trend_aggregate(
-                cnt: count_trends(),
-                total: sum_trends(rising.price)
-            )
-            .emit(count: cnt, sum: total)
-        "
-        ),
-        None,
-        "the documented form must still compile"
-    );
-}
-
 /// The engine refuses `.filter()`, agreeing with `varpulis check`.
 ///
 /// It used to compile `.filter(expr)` as an alias for `.where(expr)` while the

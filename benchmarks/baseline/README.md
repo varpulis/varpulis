@@ -18,7 +18,7 @@ Benchmark baselines are tracked automatically via the `benchmark-action/github-a
 | `kleene_benchmark` | `benches/kleene_benchmark.rs` | Kleene closure performance |
 | `comparison_benchmark` | `benches/comparison_benchmark.rs` | Cross-engine comparison |
 | `context_benchmark` | `benches/context_benchmark.rs` | Context/enrichment joins |
-| `hamlet_zdd_benchmark` | `benches/hamlet_zdd_benchmark.rs` | Hamlet vs ZDD trend aggregation |
+| `hamlet_zdd_benchmark` | `benches/hamlet_zdd_benchmark.rs` | Hamlet vs ZDD trend aggregation (the `varpulis-hamlet` crate alone, not reachable from VPL until rewritten) |
 | `pst_forecast_benchmark` | `benches/pst_forecast_benchmark.rs` | PST prediction and PMC forecast |
 
 ## Reference Baselines (v0.3.0)
@@ -30,12 +30,16 @@ Benchmark baselines are tracked automatically via the `benchmark-action/github-a
 | Kleene+ matching | 97K events/sec | GitHub Actions runner |
 | PST prediction (depth 5) | 51 ns | GitHub Actions runner |
 | PST full distribution | 105 ns | GitHub Actions runner |
-| Hamlet single query | 6.9M events/sec | GitHub Actions runner |
-| Hamlet 10 queries | 2.1M events/sec | GitHub Actions runner |
+| Hamlet single query (crate alone, see below) | 6.9M events/sec | GitHub Actions runner |
+| Hamlet 10 queries (crate alone, see below) | 2.1M events/sec | GitHub Actions runner |
 | PMC forecast (1 active run) | 93K events/sec | GitHub Actions runner |
 
 > Note: CI runners have variable performance. Baselines are stored per-commit
 > to account for hardware differences. The 10% threshold accommodates normal variance.
+
+The Hamlet rows time the `varpulis-hamlet` crate alone, without checking what
+it computes. VPL cannot reach it until `.trend_aggregate()` is rewritten: the
+load refuses it (E090).
 
 ## Updating Baselines
 

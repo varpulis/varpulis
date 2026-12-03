@@ -842,14 +842,17 @@ fn comparison<'p>(
                 BinOp::Ge => CompareOp::Ge,
                 _ => return None,
             };
-            // The evaluator reads a bare name as a field of the event.
+            // The evaluator reads a bare name as a field of the event, but
+            // `timestamp` as the event's time, which the index has no key
+            // for: a field of that name would file and find the runs by
+            // another value than the condition compares.
             match (left.as_ref(), right.as_ref()) {
-                (Expr::Ident(field), other) => Some(Comparison {
+                (Expr::Ident(field), other) if field != "timestamp" => Some(Comparison {
                     field,
                     op,
                     captured: captured_term(other, step_alias)?,
                 }),
-                (other, Expr::Ident(field)) => Some(Comparison {
+                (other, Expr::Ident(field)) if field != "timestamp" => Some(Comparison {
                     field,
                     op: flip(op),
                     captured: captured_term(other, step_alias)?,
@@ -872,8 +875,13 @@ fn captured_term(expr: &Expr, step_alias: Option<&str>) -> Option<CapturedRef> {
             return None;
         };
         // `alias.LEN` reads a Kleene count from the event, `$` the previous
-        // event: neither is a captured field.
-        if member == "LEN" || alias == "$" || step_alias == Some(alias.as_str()) {
+        // event, `alias.timestamp` the captured event's time: none is a
+        // captured field.
+        if member == "LEN"
+            || member == "timestamp"
+            || alias == "$"
+            || step_alias == Some(alias.as_str())
+        {
             return None;
         }
         Some((alias.clone(), member.clone()))
@@ -1168,6 +1176,28 @@ mod tests {
             candidates(&mut index, &ev("B", &[("key", Value::Int(4))])).len(),
             1
         );
+    }
+
+    /// The evaluator reads `timestamp` as the event's time, which the index
+    /// has no key for: a comparison with it is judged run by run.
+    #[test]
+    fn a_comparison_with_the_time_is_not_planned() {
+        use varpulis_core::ast::{BinOp, Expr};
+        let of_a = |member: &str| Expr::Member {
+            expr: Box::new(Expr::Ident("a".into())),
+            member: member.into(),
+        };
+        for (left, right) in [
+            (Expr::Ident("timestamp".into()), of_a("key")),
+            (Expr::Ident("key".into()), of_a("timestamp")),
+        ] {
+            let nfa = seq(Predicate::Expr(Box::new(Expr::Binary {
+                op: BinOp::Ge,
+                left: Box::new(left),
+                right: Box::new(right),
+            })));
+            assert!(RunIndex::new(&nfa, true).is_none());
+        }
     }
 
     fn park(index: &mut RunIndex, run: Run) {

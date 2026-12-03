@@ -23,15 +23,22 @@ use crate::sequence::SequenceContext;
 /// when a later event reached it; now it closes once the clock of the event
 /// types feeding it has passed its end, on any event of those types. An
 /// absence (`-> NOT B within X`) completes the same way, once that clock has
-/// passed its deadline.
+/// passed its deadline; the pattern's own engine completes it sooner when
+/// the clocks of the types that can cancel it have passed it (see
+/// `SaseEngine::holding_types`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CloseAt {
     /// After a batch of input: every window the clocks of its sources have
     /// passed, with the stream's declared out-of-orderness, and every absence
     /// whose deadline they have passed.
     Clock,
-    /// The end of a bounded input: every window, as far as it goes. No
-    /// absence: where a log stops says nothing about the time after it.
+    /// The end of a bounded input: every window, as far as it goes. The
+    /// quiet types are released to the latest time read of the types
+    /// feeding the stream: every absence, and every closure that ends its
+    /// pattern under `.longest()` or `.subsets()`, whose deadline that time
+    /// has passed completes, dated at its deadline. One whose deadline is
+    /// later stays open: where a log stops says nothing about the time
+    /// after it.
     EndOfInput,
 }
 
@@ -714,6 +721,7 @@ impl Engine {
         }
         if self.idle_grace.is_some() {
             let now = std::time::Instant::now();
+            self.first_read.get_or_insert((event.timestamp, now));
             match self.source_seen.get_mut(&*event.event_type) {
                 Some((latest, seen_at)) => {
                     if event.timestamp > *latest {
@@ -743,13 +751,15 @@ impl Engine {
         self.idle_grace = grace;
         if grace.is_none() {
             self.source_seen.clear();
+            self.first_read = None;
+            self.unread_clock = None;
         }
         self.seed_quiet_sources();
     }
 
     /// Start counting silence from now for every type whose clock is known
     /// but that has not been read since (a restored snapshot, a grace just
-    /// set).
+    /// set), and for the types not read yet, from the latest time read.
     pub(super) fn seed_quiet_sources(&mut self) {
         if self.idle_grace.is_none() {
             return;
@@ -759,6 +769,11 @@ impl Engine {
             self.source_seen
                 .entry(source.clone())
                 .or_insert((*clock, now));
+        }
+        if self.first_read.is_none() {
+            if let Some(latest) = self.source_clocks.values().max() {
+                self.first_read = Some((*latest, now));
+            }
         }
     }
 
@@ -788,6 +803,11 @@ impl Engine {
                 }
             }
         }
+        // A type not read yet has been quiet since the first event read.
+        self.unread_clock = self.first_read.and_then(|(first, read_at)| {
+            let beyond = now.saturating_duration_since(read_at).checked_sub(grace)?;
+            Some(first + chrono::Duration::from_std(beyond).ok()?)
+        });
     }
 
     /// Close, as of `now`, the windows that time has closed while nothing
@@ -931,34 +951,57 @@ impl Engine {
     ) -> Result<(), super::error::EngineError> {
         let order = self.window_close_order();
         for closer in order.iter() {
+            // The clocks of the sources feeding it; one never seen does not
+            // hold it back.
+            let clocks = || {
+                closer
+                    .sources
+                    .iter()
+                    .filter_map(|source| self.source_clocks.get(source.as_str()).copied())
+            };
+            // The end of the input releases the quiet ones to the latest.
+            let latest = clocks().max();
+            let out_of_order = self.window_out_of_order.get(&closer.stream).copied();
+            let tolerated = |clock: DateTime<Utc>| match out_of_order {
+                Some(out_of_order) => clock - out_of_order,
+                None => clock,
+            };
             let wm = match at {
                 CloseAt::EndOfInput => DateTime::<Utc>::MAX_UTC,
                 CloseAt::Clock => {
-                    // The slowest of the sources feeding it; one never seen
-                    // does not hold it back.
-                    let Some(clock) = closer
-                        .sources
-                        .iter()
-                        .filter_map(|source| self.source_clocks.get(source.as_str()))
-                        .min()
-                        .copied()
-                    else {
+                    // The slowest of them.
+                    let Some(clock) = clocks().min() else {
                         continue;
                     };
-                    match self.window_out_of_order.get(&closer.stream) {
-                        Some(out_of_order) => clock - *out_of_order,
-                        None => clock,
-                    }
+                    tolerated(clock)
                 }
             };
+            let unread_clock = self.unread_clock;
             let stream_name = &closer.stream;
             let Some(stream) = self.streams.get_mut(stream_name) else {
                 continue;
             };
-            // Only event time confirms an absence; the end of the input
-            // confirms none.
-            if closer.absences && at == CloseAt::Clock {
-                if let Some((sequence_idx, matches)) = Self::collect_absences(stream, wm) {
+            // Only event time confirms an absence: the clocks, or the end of
+            // the input, which releases the quiet types to the latest time
+            // read of the types feeding the stream. A type that can cancel
+            // or extend a run and has not been read holds them all: live,
+            // until it has been quiet past the idle grace since the first
+            // event read; in a replay, until the end of the input.
+            let absences_at = match at {
+                CloseAt::Clock
+                    if closer.absences
+                        && stream
+                            .sase_engine
+                            .as_mut()
+                            .is_some_and(|sase| sase.awaits_an_unread_type()) =>
+                {
+                    unread_clock.map(|clock| tolerated(clock).min(wm))
+                }
+                CloseAt::Clock => Some(wm),
+                CloseAt::EndOfInput => latest,
+            };
+            if let Some(absences_at) = absences_at.filter(|_| closer.absences) {
+                if let Some((sequence_idx, matches)) = Self::collect_absences(stream, absences_at) {
                     self.run_closed(
                         stream_name,
                         matches,
@@ -1463,7 +1506,7 @@ impl Engine {
     ///
     /// True only when every operator treats a batch exactly like a sequence
     /// of single events: filters (`retain`), projections (per-event map),
-    /// sinks, logging, `distinct`, and `limit`. Stateful operators whose
+    /// sinks and logging. Stateful operators whose
     /// output depends on call granularity (aggregations fire once per call,
     /// `Pattern` matches over the current set, `Forecast` samples the first
     /// event of the call, windows/sequences interleave with derived events)
@@ -1488,8 +1531,6 @@ impl Engine {
                     | RuntimeOp::Print(_)
                     | RuntimeOp::Log(_)
                     | RuntimeOp::Alert(_)
-                    | RuntimeOp::Distinct(_)
-                    | RuntimeOp::Limit(_)
             )
         })
     }

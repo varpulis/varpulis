@@ -228,7 +228,6 @@ fn closures_that_end_the_pattern() {
 }
 
 #[test]
-#[ignore = "an absence is confirmed by the first of its types to pass the deadline, not the slowest. The docs disagree (windows-aggregations.md against operators.md and examples/playground/container-demurrage.vpl): the fix waits for a decision"]
 fn absences_over_two_event_types() {
     let knobs = Knobs {
         absence_over_two_types: true,

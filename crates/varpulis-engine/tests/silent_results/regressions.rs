@@ -115,13 +115,43 @@ fn a_new_start_does_not_end_the_run_in_the_last_closure() {
     );
 }
 
-/// windows-aggregations.md: "An absence ... completes on the same clocks,
-/// once they pass its deadline", and what several types feed "waits for the
-/// slowest of them, so a source that delivers late does not see its windows
-/// closed by a faster one".
+/// [`run`], each emit with its time in milliseconds after the events' zero.
+fn dated(vpl: &str, events: &[(&str, i64, &str)]) -> Vec<Vec<(i64, serde_json::Value)>> {
+    let mut program = Program::compile(vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+    let strip = |emits: Vec<varpulis_engine::Emit>| -> Vec<(i64, serde_json::Value)> {
+        emits
+            .iter()
+            .map(|e| {
+                let mut json = e.to_json();
+                if let Some(map) = json.as_object_mut() {
+                    map.remove("timestamp");
+                    map.remove("event_type");
+                }
+                (
+                    e.event.timestamp.timestamp_millis() - 1_700_000_000_000,
+                    json,
+                )
+            })
+            .collect()
+    };
+    let mut out = Vec::new();
+    for (ty, secs, fields) in events {
+        let sep = if fields.is_empty() { "" } else { "," };
+        let json = format!(
+            "{{\"ts\":{}{sep}{fields}}}",
+            1_700_000_000_000 + secs * 1000
+        );
+        out.push(strip(program.feed_json(ty, json.as_bytes()).unwrap()));
+    }
+    out.push(strip(program.end_of_input().unwrap()));
+    out
+}
+
+/// operators.md, "Absence": "It waits for the clock of the type that can
+/// cancel it ... A faster type does not decide it, so an `Ack` that comes
+/// late, but stamped inside the `within`, still cancels the run."
 #[test]
-#[ignore = "an absence is confirmed by the first of its types to pass the deadline, not the slowest. The docs disagree (windows-aggregations.md against operators.md and examples/playground/container-demurrage.vpl): the fix waits for a decision"]
-fn an_absence_waits_for_the_slowest_of_its_types() {
+fn an_absence_waits_for_the_clock_of_the_type_that_can_cancel_it() {
     let vpl = "pattern P =\n    A as a\n    -> NOT C where k == a.k\n    within 4500ms\n\n\
                stream S = P\n    .emit(x: a.x)\n";
     let (out, losses) = run(
@@ -142,6 +172,253 @@ fn an_absence_waits_for_the_slowest_of_its_types() {
         !out.iter().flatten().any(|e| e["x"] == 8),
         "the first A was answered by the C at 17 s: {out:?}"
     );
+}
+
+/// sase-patterns.md, a closure that ends the pattern under `.longest()`:
+/// "Its match comes out when the `within` passes, holding every transfer
+/// the run took, dated at the deadline. The `within` passes in event time,
+/// on the clock of the closure's type, since a transfer that comes late but
+/// stamped inside the `within` still extends the run". A's clock past the
+/// deadline completed the run, and the late B was lost.
+#[test]
+fn a_closure_that_ends_the_pattern_waits_for_the_clock_of_its_type() {
+    let vpl = "stream S = A where x > 0 as a\n    -> all B as b\n    .within(10s)\n    \
+               .longest()\n    .emit(n: count(b), last: b.x)\n";
+    let out = dated(
+        vpl,
+        &[
+            ("B", 0, r#""x":0"#),
+            ("A", 1, r#""x":1"#),
+            ("B", 2, r#""x":2"#),
+            // Opens no run, and takes A's clock past the deadline.
+            ("A", 20, r#""x":-1"#),
+            // Late, stamped inside the 10 s: the run takes it.
+            ("B", 5, r#""x":5"#),
+            ("B", 30, r#""x":30"#),
+        ],
+    );
+    assert!(out[3].is_empty(), "A's clock completed the run: {out:?}");
+    assert_eq!(
+        out[5],
+        vec![(11_000, serde_json::json!({"n": 2, "last": 5}))],
+        "{out:?}"
+    );
+    assert!(out[6].is_empty(), "{out:?}");
+}
+
+/// operators.md, "Absence": "The end of a replayed file releases the quiet
+/// types to the latest time read of the types feeding the pattern: an
+/// absence whose deadline that time has passed is raised, one whose
+/// deadline is later is not." sase-patterns.md: a closure that ends the
+/// pattern is released the same way. Each is dated at its deadline. The
+/// end of the input released neither.
+#[test]
+fn the_end_of_the_input_releases_what_its_last_time_has_passed() {
+    let absence = "pattern P =\n    A as a\n    -> NOT C where k == a.k\n    within 4500ms\n\n\
+                   stream S = P\n    .emit(x: a.x)\n";
+    let out = dated(
+        absence,
+        &[
+            ("C", 0, r#""k":"z""#),
+            ("A", 10, r#""k":"w","x":1"#),
+            ("A", 20, r#""k":"u","x":2"#),
+        ],
+    );
+    assert!(out[2].is_empty(), "raised before C's clock passed: {out:?}");
+    assert_eq!(
+        out[3],
+        vec![(14_500, serde_json::json!({"x": 1}))],
+        "{out:?}"
+    );
+
+    let closure = "stream S = A as a\n    -> all B as b\n    .within(10s)\n    \
+                   .longest()\n    .emit(a: a.x, n: count(b))\n";
+    let out = dated(
+        closure,
+        &[
+            ("B", 0, ""),
+            ("A", 1, r#""x":1"#),
+            ("B", 3, ""),
+            ("A", 20, r#""x":2"#),
+        ],
+    );
+    assert!(out[3].is_empty(), "raised before B's clock passed: {out:?}");
+    assert_eq!(
+        out[4],
+        vec![(11_000, serde_json::json!({"a": 1, "n": 1}))],
+        "{out:?}"
+    );
+}
+
+/// windows-aggregations.md: "The idle grace releases a quiet type live."
+/// A closure that ends the pattern under `.longest()` on a feed that goes
+/// quiet completes a grace after its deadline, dated at the deadline.
+#[test]
+fn the_idle_grace_completes_a_closure_on_a_quiet_feed() {
+    let vpl = "stream S = A as a\n    -> all B as b\n    .within(10s)\n    \
+               .longest()\n    .emit(n: count(b))\n";
+    let mut program = Program::compile(vpl).unwrap();
+    program.set_idle_grace(Some(std::time::Duration::from_secs(1)));
+    let start = chrono::Utc::now().timestamp_millis();
+    for (ty, secs) in [("A", 0), ("B", 1), ("B", 2)] {
+        let json = format!("{{\"ts\":{}}}", start + secs * 1000);
+        assert!(program.feed_json(ty, json.as_bytes()).unwrap().is_empty());
+    }
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let ticked = program.tick_at(later).unwrap();
+    assert_eq!(ticked.len(), 1, "the grace completes the closure");
+    assert_eq!(ticked[0].to_json()["n"], 2);
+    assert_eq!(ticked[0].event.timestamp.timestamp_millis(), start + 10_000);
+}
+
+/// Review R3: a type that can cancel an absence and has not been read yet
+/// holds it as well. Its first event, late but stamped inside the
+/// `within`, still cancels: an `Ack` listed after the orders it answers
+/// raised a false alert. A replay releases the rest at the end of the
+/// input, dated at their deadlines; a `.not()` type not read yet holds them
+/// the same way.
+#[test]
+fn an_absence_waits_for_a_type_not_read_yet() {
+    let vpl = "pattern P = Order as o -> NOT Ack where id == o.id within 5s\n\
+               stream S = P\n    .emit(order: o.id)\n";
+    let late_ack = [
+        ("Order", 0, r#""id":"o1""#),
+        ("Order", 10, r#""id":"o2""#),
+        ("Ack", 3, r#""id":"o1""#),
+    ];
+    let out = dated(vpl, &late_ack);
+    assert!(out.iter().all(Vec::is_empty), "{out:?}");
+    let out = dated(vpl, &late_ack[..2]);
+    assert!(out[..2].iter().all(Vec::is_empty), "{out:?}");
+    assert_eq!(
+        out[2],
+        vec![(5_000, serde_json::json!({"order": "o1"}))],
+        "{out:?}"
+    );
+
+    let unless = "pattern P = Order as o -> NOT Ack where id == o.id within 5s\n\
+                  stream S = P\n    .not(Cancel where id == o.id)\n    .emit(order: o.id)\n";
+    let out = dated(
+        unless,
+        &[
+            ("Order", 0, r#""id":"o1""#),
+            ("Ack", 20, r#""id":"o9""#),
+            ("Order", 21, r#""id":"o2""#),
+            // The first Cancel, late, stamped inside o1's five seconds.
+            ("Cancel", 2, r#""id":"o1""#),
+        ],
+    );
+    assert!(out.iter().all(Vec::is_empty), "{out:?}");
+}
+
+/// R3, live: a type not read yet is quiet from the first event the program
+/// read. Once the idle grace has passed, it releases the absences it held,
+/// each dated at its deadline.
+#[test]
+fn the_idle_grace_releases_an_absence_whose_cancelling_type_never_came() {
+    use std::time::{Duration, Instant};
+    let vpl = "pattern P = Order as o -> NOT Ack where id == o.id within 5s\n\
+               stream S = P\n    .emit(order: o.id)\n";
+    let mut program = Program::compile(vpl).unwrap();
+    program.set_idle_grace(Some(Duration::from_secs(1)));
+    let start = chrono::Utc::now().timestamp_millis();
+    for (id, secs) in [("o1", 0), ("o2", 10)] {
+        let json = format!(r#"{{"ts":{},"id":"{id}"}}"#, start + secs * 1000);
+        assert!(program
+            .feed_json("Order", json.as_bytes())
+            .unwrap()
+            .is_empty());
+    }
+    let within_the_grace = Instant::now() + Duration::from_millis(500);
+    assert!(program.tick_at(within_the_grace).unwrap().is_empty());
+    let later = Instant::now() + Duration::from_secs(30);
+    let ticked = program.tick_at(later).unwrap();
+    let mut raised: Vec<(i64, serde_json::Value)> = ticked
+        .iter()
+        .map(|e| {
+            (
+                e.event.timestamp.timestamp_millis() - start,
+                e.to_json()["order"].clone(),
+            )
+        })
+        .collect();
+    raised.sort_by_key(|(t, _)| *t);
+    assert_eq!(
+        raised,
+        vec![
+            (5_000, serde_json::json!("o1")),
+            (15_000, serde_json::json!("o2"))
+        ]
+    );
+}
+
+/// R3: `A -> NOT B -> NOT C` waits for the clocks of B and C. B cancels the
+/// run until the deadline, as C does, so B's clock holds the deadline too.
+#[test]
+fn two_absences_in_a_row_wait_for_both_clocks() {
+    let vpl = "pattern P = A as a -> NOT B where x == a.x -> NOT C where x == a.x within 10s\n\
+               stream S = P\n    .emit(ax: a.x)\n";
+    let out = dated(
+        vpl,
+        &[
+            ("A", 0, r#""x":1"#),
+            ("B", 1, r#""x":9"#),
+            ("C", 1, r#""x":9"#),
+            // C's clock passes the deadline; B's is still at 1.
+            ("C", 20, r#""x":9"#),
+            // B delivers late, inside the ten seconds.
+            ("B", 5, r#""x":1"#),
+        ],
+    );
+    assert!(out.iter().all(Vec::is_empty), "{out:?}");
+}
+
+/// R3, a limit the docs state: a type's clock is the type's across all
+/// keys, so a key whose events lag behind another's lose its late event
+/// unless the stream tolerates the lag. `.watermark(out_of_order: 30s)`
+/// does: o1's own late ack cancels it, and only o2 is raised, at the end
+/// of the input.
+#[test]
+fn a_lag_between_keys_needs_an_out_of_order_tolerance() {
+    let vpl = "pattern P = Order as o -> NOT Ack where id == o.id within 5s partition by id\n\
+               stream S = P\n    .watermark(out_of_order: 30s)\n    .emit(order: o.id)\n";
+    let out = dated(
+        vpl,
+        &[
+            ("Order", 0, r#""id":"o1""#),
+            ("Order", 0, r#""id":"o2""#),
+            ("Ack", 15, r#""id":"o2""#),
+            ("Ack", 3, r#""id":"o1""#),
+        ],
+    );
+    assert!(out[..4].iter().all(Vec::is_empty), "{out:?}");
+    assert_eq!(
+        out[4],
+        vec![(5_000, serde_json::json!({"order": "o2"}))],
+        "{out:?}"
+    );
+}
+
+/// A program restored from its snapshot keeps the clock of the type that
+/// can cancel an absence. Without it, the next A, of a faster type, raised
+/// the absence that a late C still cancelled in the run that never stopped.
+#[test]
+fn a_restored_absence_keeps_the_clock_of_the_type_that_can_cancel_it() {
+    let vpl = "pattern P =\n    A as a\n    -> NOT C where k == a.k\n    within 4500ms\n\n\
+               stream S = P\n    .emit(x: a.x)\n";
+    let events = [
+        ("C", 0, r#""k":"z""#),
+        ("A", 16, r#""k":"w","x":8"#),
+        ("A", 22, r#""k":"u","x":10"#),
+        ("C", 17, r#""k":"w""#),
+        ("C", 40, r#""k":"w""#),
+    ];
+    let straight = restoring(vpl, &events, None);
+    assert_eq!(
+        straight,
+        vec![serde_json::json!({"event_type": "S", "x": 10})]
+    );
+    assert_eq!(restoring(vpl, &events, Some(1)), straight);
 }
 
 /// builtins.md, "Fields the event does not carry": "A condition on a field
@@ -520,6 +797,65 @@ fn a_where_after_a_closure_that_ends_the_pattern_filters_the_match() {
     assert_eq!(all(vpl, &events), vec![serde_json::json!({"n": 3})]);
 }
 
+/// Doc ambiguity 1 on a stream that reads a named pattern: the `.where()`
+/// after the pattern is read on its last step, for that stream alone. It
+/// filtered the match, and lost the user's transfer after another user's.
+#[test]
+fn a_where_after_a_named_pattern_picks_the_event_that_completes_the_run() {
+    let vpl = "pattern P = Login as l -> Transfer as t within 1m\n\
+               stream S = P\n    .where(t.user == l.user)\n    .emit(s: t.amount)\n\
+               stream T = P\n    .emit(t: t.amount)\n";
+    let events = [
+        ("Login", 0, r#""user":"u""#),
+        ("Transfer", 1, r#""user":"v","amount":1"#),
+        ("Transfer", 2, r#""user":"u","amount":2"#),
+    ];
+    // T reads the pattern as declared: its run closes with the first
+    // transfer.
+    assert_eq!(
+        all(vpl, &events),
+        vec![serde_json::json!({"t": 1}), serde_json::json!({"s": 2})]
+    );
+}
+
+/// The last step's `timestamp` is the time the engine placed its event at,
+/// on the step as on the match: "at least 1.5 s after the login" picks the
+/// transfer that completes the run, where it filtered the match and lost
+/// the later transfer.
+#[test]
+fn a_where_on_the_last_steps_time_picks_the_event_that_completes_the_run() {
+    let vpl = "stream S = Login as l -> Transfer as t\n    .within(1m)\n    \
+               .where(t.timestamp >= l.timestamp + 1500)\n    .emit(n: t.n)\n";
+    let events = [
+        ("Login", 1, r#""n":1"#),
+        ("Transfer", 2, r#""n":2"#),
+        ("Transfer", 3, r#""n":3"#),
+    ];
+    assert_eq!(all(vpl, &events), vec![serde_json::json!({"n": 3})]);
+}
+
+/// With eight runs or more waiting at a step, an index finds the runs an
+/// event can complete. It read a condition on `timestamp` as a field of
+/// that name, where the condition reads the event's time: ten logins
+/// carrying a `timestamp` field gave no match, and three gave three.
+#[test]
+fn a_condition_on_the_time_reads_the_time_with_many_runs_waiting() {
+    let vpl = "stream S = Login as l -> Transfer as t\n    .within(1m)\n    \
+               .where(t.timestamp >= l.timestamp + 1500)\n    .emit(n: l.n)\n";
+    for logins in [3, 10] {
+        let fields: Vec<String> = (0..logins)
+            .map(|n| format!(r#""n":{n},"timestamp":100000"#))
+            .collect();
+        let mut events: Vec<(&str, i64, &str)> = fields
+            .iter()
+            .zip(0..)
+            .map(|(f, s)| ("Login", s, f.as_str()))
+            .collect();
+        events.push(("Transfer", 20, r#""n":99,"timestamp":0"#));
+        assert_eq!(all(vpl, &events).len(), logins as usize, "{logins} logins");
+    }
+}
+
 /// Doc ambiguity 4, read as a reader of "within 5 minutes" reads it: an
 /// event stamped exactly at the bound is inside it.
 #[test]
@@ -532,6 +868,209 @@ fn a_within_takes_an_event_at_its_bound() {
         ("B", 16, r#""x":2"#),
     ];
     assert_eq!(all(vpl, &events), vec![serde_json::json!({"x": 1})]);
+}
+
+/// sase-patterns.md, `.subsets()`: one match per non-empty subset of the
+/// closure's events, each holding its subset. Each held the whole closure:
+/// `count(b)` was 2 and `sum(b.x)` 12 in all three.
+#[test]
+fn each_subset_match_reads_its_own_events() {
+    let vpl = "stream S = A as a -> all B as b -> C as c\n    .within(10s)\n    .subsets()\n    \
+               .emit(n: count(b), s: sum(b.x))\n";
+    let events = [
+        ("A", 0, ""),
+        ("B", 1, r#""x":5"#),
+        ("B", 2, r#""x":7"#),
+        ("C", 3, ""),
+    ];
+    let mut out = all(vpl, &events);
+    out.sort_by_key(|m| m.to_string());
+    assert_eq!(
+        out,
+        vec![
+            serde_json::json!({"n": 1, "s": 5.0}),
+            serde_json::json!({"n": 1, "s": 7.0}),
+            serde_json::json!({"n": 2, "s": 12.0}),
+        ]
+    );
+}
+
+/// Review R1: under `.subsets()`, a match of `A -> all B -> all C` takes a
+/// non-empty subset of each closure. The subsets of both closures' events
+/// together gave matches with no `B` or no `C`: 15 matches over one B and
+/// three Cs, 8 of which did not match the pattern. Restored or not.
+#[test]
+fn a_subsets_match_takes_a_subset_of_each_closure() {
+    let vpl = "stream S = A as a -> all B as b -> all C as c\n    .within(10s)\n    \
+               .subsets()\n    .emit(nb: count(b), nc: count(c), sc: sum(c.x))\n";
+    let one_b = [
+        ("A", 0, r#""x":0"#),
+        ("B", 1, r#""x":1"#),
+        ("C", 2, r#""x":2"#),
+        ("C", 3, r#""x":3"#),
+        ("C", 4, r#""x":4"#),
+        ("A", 20, r#""x":9"#),
+    ];
+    let mut expected: Vec<serde_json::Value> = [
+        (1, 2.0),
+        (1, 3.0),
+        (1, 4.0),
+        (2, 5.0),
+        (2, 6.0),
+        (2, 7.0),
+        (3, 9.0),
+    ]
+    .iter()
+    .map(|(nc, sc)| serde_json::json!({"event_type": "S", "nb": 1, "nc": nc, "sc": sc}))
+    .collect();
+    expected.sort_by_key(|m| m.to_string());
+    for restore_at in [None, Some(2)] {
+        assert_eq!(
+            restoring(vpl, &one_b, restore_at),
+            expected,
+            "{restore_at:?}"
+        );
+    }
+    // Two Bs and two Cs: 3 subsets of each, 9 matches.
+    let two_each = [
+        ("A", 0, r#""x":0"#),
+        ("B", 1, r#""x":1"#),
+        ("B", 2, r#""x":2"#),
+        ("C", 3, r#""x":3"#),
+        ("C", 4, r#""x":4"#),
+        ("A", 20, r#""x":9"#),
+    ];
+    let out = restoring(vpl, &two_each, None);
+    assert_eq!(out.len(), 9, "{out:?}");
+    assert!(
+        out.iter()
+            .all(|m| m["nb"].as_i64() >= Some(1) && m["nc"].as_i64() >= Some(1)),
+        "{out:?}"
+    );
+}
+
+/// Review R7: `t.event_type` after a sequence read nothing. A `.where()`
+/// that used it dropped every match, and `.emit(ty: t.event_type)` output
+/// no `ty`. It reads the type of the step's events, in a condition moved
+/// onto the step as on the match.
+#[test]
+fn an_alias_event_type_reads_the_type_of_its_step() {
+    let events = [
+        ("Login", 0, r#""user":"u1","amount":10"#),
+        ("Transfer", 1, r#""user":"u2","amount":5"#),
+        ("Transfer", 2, r#""user":"u1","amount":50"#),
+    ];
+    let u1 = serde_json::json!({"event_type": "S", "u": "u1", "amt": 50});
+    // Moved onto the last step with the condition on the users: the u1
+    // transfer completes the run.
+    let named = "pattern P = Login as l -> Transfer as t within 1m\nstream S = P\n    \
+                 .where(t.event_type == \"Transfer\" and t.user == l.user)\n    \
+                 .emit(u: l.user, amt: t.amount)\n";
+    assert_eq!(restoring(named, &events, None), vec![u1.clone()]);
+    let inline = "stream S = Login as l -> Transfer as t\n    .within(1m)\n    \
+                  .where(l.event_type == \"Login\" and t.user == l.user)\n    \
+                  .emit(u: l.user, amt: t.amount)\n";
+    assert_eq!(restoring(inline, &events, None), vec![u1]);
+    // Read on the match, and emitted.
+    let emitted = "pattern P = Login as l -> Transfer as t within 1m\nstream S = P\n    \
+                   .emit(u: l.user, ty: t.event_type, first: l.event_type)\n";
+    let out = restoring(emitted, &events, None);
+    assert!(!out.is_empty(), "{out:?}");
+    for m in &out {
+        assert_eq!(
+            (&m["ty"], &m["first"]),
+            (&serde_json::json!("Transfer"), &serde_json::json!("Login")),
+            "{out:?}"
+        );
+    }
+    // A closure's type, through `last(b)`, on the match. The transfer at
+    // 120 s takes the transfers' clock past the minute.
+    let closure =
+        "stream S = Login as l -> all Transfer as b\n    .within(1m)\n    .longest()\n    \
+                   .where(last(b).event_type == \"Transfer\")\n    .emit(n: count(b))\n";
+    let mut later = events.to_vec();
+    later.push(("Transfer", 120, r#""user":"u3","amount":1"#));
+    assert_eq!(
+        restoring(closure, &later, None),
+        vec![serde_json::json!({"event_type": "S", "n": 2})]
+    );
+}
+
+/// What `vpl` emits over `events`, sorted, with a snapshot and a restore
+/// into a new program after the event at `restore_at`.
+fn restoring(
+    vpl: &str,
+    events: &[(&str, i64, &str)],
+    restore_at: Option<usize>,
+) -> Vec<serde_json::Value> {
+    let mut program = Program::compile(vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+    let mut out = Vec::new();
+    for (i, (ty, secs, fields)) in events.iter().enumerate() {
+        let sep = if fields.is_empty() { "" } else { "," };
+        let json = format!(
+            "{{\"ts\":{}{sep}{fields}}}",
+            1_700_000_000_000 + secs * 1000
+        );
+        out.extend(program.feed_json(ty, json.as_bytes()).unwrap());
+        if restore_at == Some(i) {
+            let snapshot = program.snapshot().unwrap();
+            program = Program::compile(vpl).unwrap();
+            program.restore(&snapshot).unwrap();
+        }
+    }
+    out.extend(program.end_of_input().unwrap());
+    let mut out: Vec<serde_json::Value> = out
+        .iter()
+        .map(|e| {
+            let mut json = e.to_json();
+            json.as_object_mut().map(|m| m.remove("timestamp"));
+            json
+        })
+        .collect();
+    out.sort_by_key(|m| m.to_string());
+    out
+}
+
+/// A closure restored between its events and its deadline gives the
+/// matches it gives without the restore. The capture rebuilt from the
+/// checkpoint gave its events no alias and, under `.subsets()`, enumerated
+/// none of the events taken after the restore: 3 matches of 7.
+#[test]
+fn a_restored_closure_gives_the_matches_it_gives_without_the_restore() {
+    let events = [
+        ("A", 0, r#""x":0"#),
+        ("B", 1, r#""x":1"#),
+        ("B", 2, r#""x":2"#),
+        ("B", 3, r#""x":3"#),
+        ("C", 4, ""),
+        ("A", 20, r#""x":9"#),
+    ];
+    for (vpl, matches) in [
+        (
+            "stream S = A as a -> all B as b -> C as c\n    .within(10s)\n    .subsets()\n    \
+             .emit(n: count(b), s: sum(b.x), bx: b.x)\n",
+            7,
+        ),
+        (
+            "stream S = A as a -> all B as b\n    .within(10s)\n    .subsets()\n    \
+             .emit(n: count(b), s: sum(b.x), bx: b.x)\n",
+            7,
+        ),
+        (
+            "stream S = A as a -> all B as b\n    .within(10s)\n    .longest()\n    \
+             .emit(n: count(b), s: sum(b.x), bx: b.x)\n",
+            1,
+        ),
+        (
+            "stream S = A as a -> all B as b\n    .within(10s)\n    \
+             .emit(n: count(b), s: sum(b.x), bx: b.x)\n",
+            3,
+        ),
+    ] {
+        let straight = restoring(vpl, &events, None);
+        assert_eq!(straight.len(), matches, "{vpl}");
+        assert_eq!(restoring(vpl, &events, Some(2)), straight, "{vpl}");
+    }
 }
 
 // ---- values --------------------------------------------------------------

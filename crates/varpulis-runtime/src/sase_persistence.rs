@@ -227,6 +227,12 @@ impl SaseCheckpointExt for SaseEngine {
             total_runs_completed: self.total_runs_completed,
             total_runs_dropped: self.total_runs_dropped,
             total_runs_evicted: self.total_runs_evicted,
+            type_clocks_ms: Some(
+                self.type_clocks
+                    .iter()
+                    .map(|(ty, clock)| (ty.to_string(), clock.timestamp_millis()))
+                    .collect(),
+            ),
         }
     }
 
@@ -277,6 +283,15 @@ impl SaseCheckpointExt for SaseEngine {
         self.total_runs_completed = cp.total_runs_completed;
         self.total_runs_dropped = cp.total_runs_dropped;
         self.total_runs_evicted = cp.total_runs_evicted;
+        // `None` from a snapshot written before: the program seeds them.
+        self.type_clocks = cp
+            .type_clocks_ms
+            .iter()
+            .flatten()
+            .filter_map(|(ty, ms)| {
+                DateTime::from_timestamp_millis(*ms).map(|clock| (Arc::from(ty.as_str()), clock))
+            })
+            .collect();
         // Not in the checkpoint: rebuilt from the runs.
         self.resume_after_restore();
     }

@@ -82,11 +82,6 @@ fn visit_op(op: &RuntimeOp, cfg: &mut SequenceMatchConfig) {
         }
         RuntimeOp::Pattern(config) => visit_expr(&config.matcher, cfg),
         RuntimeOp::Enrich(config) => visit_expr(&config.key_expr, cfg),
-        RuntimeOp::Distinct(state) => {
-            if let Some(expr) = &state.expr {
-                visit_expr(expr, cfg);
-            }
-        }
         RuntimeOp::To(config) => {
             if let Some(TopicSpec::Dynamic(expr)) = &config.topic {
                 visit_expr(expr, cfg);
@@ -110,8 +105,7 @@ fn visit_op(op: &RuntimeOp, cfg: &mut SequenceMatchConfig) {
         | RuntimeOp::TrendAggregate(_)
         | RuntimeOp::Score(_)
         | RuntimeOp::Forecast(_)
-        | RuntimeOp::Alert(_)
-        | RuntimeOp::Limit(_) => {}
+        | RuntimeOp::Alert(_) => {}
 
         #[cfg(feature = "arrow")]
         RuntimeOp::PartitionedWindowedColumnarAggregate(_)
@@ -218,23 +212,28 @@ fn visit_expr(expr: &Expr, cfg: &mut SequenceMatchConfig) {
             // `alias.timestamp`, `first(alias).timestamp`,
             // `last(alias).timestamp` and `alias[i].timestamp` read a
             // captured event's time, which the match event carries only for
-            // the aliases recorded here.
-            if member == "timestamp" {
+            // the aliases recorded here; and `.event_type` its type.
+            let aliases = match member.as_str() {
+                "timestamp" => Some(&mut cfg.timestamp_aliases),
+                "event_type" => Some(&mut cfg.event_type_aliases),
+                _ => None,
+            };
+            if let Some(aliases) = aliases {
                 match inner.as_ref() {
                     Expr::Ident(name) => {
-                        cfg.timestamp_aliases.insert(name.clone());
+                        aliases.insert(name.clone());
                     }
                     Expr::Index {
                         expr: container, ..
                     } => {
                         if let Expr::Ident(name) = container.as_ref() {
-                            cfg.timestamp_aliases.insert(name.clone());
+                            aliases.insert(name.clone());
                         }
                     }
                     Expr::Call { args, .. } => {
                         for arg in args {
                             if let Expr::Ident(name) = arg_expr(arg) {
-                                cfg.timestamp_aliases.insert(name.clone());
+                                aliases.insert(name.clone());
                             }
                         }
                     }
@@ -352,6 +351,15 @@ mod tests {
             "timestamp",
         ));
         assert!(cfg.timestamp_aliases.contains("c"));
+    }
+
+    #[test]
+    fn alias_event_type_marks_the_type() {
+        let cfg = analyze(&member(ident("t"), "event_type"));
+        assert!(cfg.event_type_aliases.contains("t"));
+        assert!(cfg.timestamp_aliases.is_empty());
+        let cfg = analyze(&member(call("last", ident("b")), "event_type"));
+        assert!(cfg.event_type_aliases.contains("b"));
     }
 
     #[test]

@@ -95,7 +95,7 @@ correlation rules and get them back ported.
 ```bash
 cargo install --path crates/varpulis-cli
 varpulis check examples/security-demo/detect_lateral_movement.vpl
-varpulis simulate -p examples/transaction_monitoring.vpl -e examples/transaction_monitoring.evt
+varpulis simulate -p examples/playground/kill-chain.vpl -e examples/playground/kill-chain.evt
 ```
 
 `check` loads the program into the engine and says `ok` or why not;
@@ -109,7 +109,7 @@ There is no `run`: a program runs on a bus as a Vejas detect unit.
 | `varpulis-engine` | the engine as a library: `Program::compile / feed / feed_json / snapshot / restore` |
 | `varpulis-core`, `varpulis-parser` | the language: AST, values, events, the parser, the payload decoder |
 | `varpulis-runtime` | execution: SASE+, windows, joins, checkpoints — built without its `async-runtime` feature by the engine |
-| `varpulis-sase`, `varpulis-zdd`, `varpulis-pst`, `varpulis-hamlet`, `varpulis-simd` | pattern matching, Kleene closures, forecasting, trend aggregation, SIMD kernels |
+| `varpulis-sase`, `varpulis-zdd`, `varpulis-pst`, `varpulis-hamlet`, `varpulis-simd` | pattern matching, Kleene closures, forecasting, trend aggregation (not reachable from VPL until rewritten), SIMD kernels |
 | `varpulis-lsp`, `varpulis-wasm`, `varpulis-engine-wasm` | the language server, the parser and the engine for WebAssembly |
 | `varpulis-cli` | `varpulis check`, `parse`, `simulate` |
 

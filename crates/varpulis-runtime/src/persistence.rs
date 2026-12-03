@@ -1269,10 +1269,14 @@ pub struct EngineCheckpoint {
     /// Watermark tracker state
     #[serde(default)]
     pub watermark_state: Option<WatermarkCheckpoint>,
-    /// Distinct operator states by stream name (LRU keys snapshot)
+    /// The keys `.distinct()` had seen, by stream name. No operator writes
+    /// it since `.distinct()` was removed, and a restore reads none. It
+    /// stays because a binary snapshot (`binary-codec`) writes the fields
+    /// in order: removing it would break every older snapshot.
     #[serde(default)]
     pub distinct_states: HashMap<String, DistinctCheckpoint>,
-    /// Limit operator states by stream name (counter snapshot)
+    /// The count of `.limit(n)`, by stream name: kept for the same reason
+    /// as `distinct_states`.
     #[serde(default)]
     pub limit_states: HashMap<String, LimitCheckpoint>,
     /// Source offsets per connector, partition → last-consumed offset.
@@ -1362,6 +1366,12 @@ pub struct SaseCheckpoint {
     pub total_runs_dropped: u64,
     /// Cumulative runs evicted
     pub total_runs_evicted: u64,
+    /// The latest time read of each type whose clock holds back the
+    /// deadlines time completes (ms since epoch). Last, since a binary
+    /// snapshot is positional, and `None` in a snapshot written before it
+    /// was kept: the program's source clocks then stand in for it.
+    #[serde(default)]
+    pub type_clocks_ms: Option<HashMap<String, i64>>,
 }
 
 /// Checkpoint for a single SASE+ run (partial match).
