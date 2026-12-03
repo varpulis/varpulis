@@ -240,6 +240,11 @@ pub struct MatchResult {
     /// No count, deliberately. Knowing how many were dropped would mean
     /// enumerating them, which is the work the cap exists to avoid.
     pub enumeration_truncated: bool,
+    /// The event time that completed the match when time did, not an
+    /// event: the deadline of its absence, or of the `within` that ended
+    /// its closure. The match is dated there, whichever clock passed the
+    /// deadline and however late. None for a match an event completed.
+    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// SASE+ Pattern Matching Engine

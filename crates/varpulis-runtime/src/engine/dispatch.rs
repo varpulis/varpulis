@@ -23,15 +23,22 @@ use crate::sequence::SequenceContext;
 /// when a later event reached it; now it closes once the clock of the event
 /// types feeding it has passed its end, on any event of those types. An
 /// absence (`-> NOT B within X`) completes the same way, once that clock has
-/// passed its deadline.
+/// passed its deadline; the pattern's own engine completes it sooner when
+/// the clocks of the types that can cancel it have passed it (see
+/// `SaseEngine::holding_types`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CloseAt {
     /// After a batch of input: every window the clocks of its sources have
     /// passed, with the stream's declared out-of-orderness, and every absence
     /// whose deadline they have passed.
     Clock,
-    /// The end of a bounded input: every window, as far as it goes. No
-    /// absence: where a log stops says nothing about the time after it.
+    /// The end of a bounded input: every window, as far as it goes. The
+    /// quiet types are released to the latest time read of the types
+    /// feeding the stream: every absence, and every closure that ends its
+    /// pattern under `.longest()` or `.subsets()`, whose deadline that time
+    /// has passed completes, dated at its deadline. One whose deadline is
+    /// later stays open: where a log stops says nothing about the time
+    /// after it.
     EndOfInput,
 }
 
@@ -931,18 +938,21 @@ impl Engine {
     ) -> Result<(), super::error::EngineError> {
         let order = self.window_close_order();
         for closer in order.iter() {
+            // The clocks of the sources feeding it; one never seen does not
+            // hold it back.
+            let clocks = || {
+                closer
+                    .sources
+                    .iter()
+                    .filter_map(|source| self.source_clocks.get(source.as_str()).copied())
+            };
+            // The end of the input releases the quiet ones to the latest.
+            let latest = clocks().max();
             let wm = match at {
                 CloseAt::EndOfInput => DateTime::<Utc>::MAX_UTC,
                 CloseAt::Clock => {
-                    // The slowest of the sources feeding it; one never seen
-                    // does not hold it back.
-                    let Some(clock) = closer
-                        .sources
-                        .iter()
-                        .filter_map(|source| self.source_clocks.get(source.as_str()))
-                        .min()
-                        .copied()
-                    else {
+                    // The slowest of them.
+                    let Some(clock) = clocks().min() else {
                         continue;
                     };
                     match self.window_out_of_order.get(&closer.stream) {
@@ -955,10 +965,15 @@ impl Engine {
             let Some(stream) = self.streams.get_mut(stream_name) else {
                 continue;
             };
-            // Only event time confirms an absence; the end of the input
-            // confirms none.
-            if closer.absences && at == CloseAt::Clock {
-                if let Some((sequence_idx, matches)) = Self::collect_absences(stream, wm) {
+            // Only event time confirms an absence: the clocks, or the end of
+            // the input, which releases the quiet types to the latest time
+            // read of the types feeding the stream.
+            let absences_at = match at {
+                CloseAt::Clock => Some(wm),
+                CloseAt::EndOfInput => latest,
+            };
+            if let Some(absences_at) = absences_at.filter(|_| closer.absences) {
+                if let Some((sequence_idx, matches)) = Self::collect_absences(stream, absences_at) {
                     self.run_closed(
                         stream_name,
                         matches,

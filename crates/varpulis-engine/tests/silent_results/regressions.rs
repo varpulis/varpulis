@@ -115,13 +115,43 @@ fn a_new_start_does_not_end_the_run_in_the_last_closure() {
     );
 }
 
-/// windows-aggregations.md: "An absence ... completes on the same clocks,
-/// once they pass its deadline", and what several types feed "waits for the
-/// slowest of them, so a source that delivers late does not see its windows
-/// closed by a faster one".
+/// [`run`], each emit with its time in milliseconds after the events' zero.
+fn dated(vpl: &str, events: &[(&str, i64, &str)]) -> Vec<Vec<(i64, serde_json::Value)>> {
+    let mut program = Program::compile(vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+    let strip = |emits: Vec<varpulis_engine::Emit>| -> Vec<(i64, serde_json::Value)> {
+        emits
+            .iter()
+            .map(|e| {
+                let mut json = e.to_json();
+                if let Some(map) = json.as_object_mut() {
+                    map.remove("timestamp");
+                    map.remove("event_type");
+                }
+                (
+                    e.event.timestamp.timestamp_millis() - 1_700_000_000_000,
+                    json,
+                )
+            })
+            .collect()
+    };
+    let mut out = Vec::new();
+    for (ty, secs, fields) in events {
+        let sep = if fields.is_empty() { "" } else { "," };
+        let json = format!(
+            "{{\"ts\":{}{sep}{fields}}}",
+            1_700_000_000_000 + secs * 1000
+        );
+        out.push(strip(program.feed_json(ty, json.as_bytes()).unwrap()));
+    }
+    out.push(strip(program.end_of_input().unwrap()));
+    out
+}
+
+/// operators.md, "Absence": "It waits for the clock of the type that can
+/// cancel it ... A faster type does not decide it, so an `Ack` that comes
+/// late, but stamped inside the `within`, still cancels the run."
 #[test]
-#[ignore = "an absence is confirmed by the first of its types to pass the deadline, not the slowest. The docs disagree (windows-aggregations.md against operators.md and examples/playground/container-demurrage.vpl): the fix waits for a decision"]
-fn an_absence_waits_for_the_slowest_of_its_types() {
+fn an_absence_waits_for_the_clock_of_the_type_that_can_cancel_it() {
     let vpl = "pattern P =\n    A as a\n    -> NOT C where k == a.k\n    within 4500ms\n\n\
                stream S = P\n    .emit(x: a.x)\n";
     let (out, losses) = run(
@@ -142,6 +172,125 @@ fn an_absence_waits_for_the_slowest_of_its_types() {
         !out.iter().flatten().any(|e| e["x"] == 8),
         "the first A was answered by the C at 17 s: {out:?}"
     );
+}
+
+/// sase-patterns.md, a closure that ends the pattern under `.longest()`:
+/// "Its match comes out when the `within` passes, holding every transfer
+/// the run took, dated at the deadline. The `within` passes in event time,
+/// on the clock of the closure's type, since a transfer that comes late but
+/// stamped inside the `within` still extends the run". A's clock past the
+/// deadline completed the run, and the late B was lost.
+#[test]
+fn a_closure_that_ends_the_pattern_waits_for_the_clock_of_its_type() {
+    let vpl = "stream S = A where x > 0 as a\n    -> all B as b\n    .within(10s)\n    \
+               .longest()\n    .emit(n: count(b), last: b.x)\n";
+    let out = dated(
+        vpl,
+        &[
+            ("B", 0, r#""x":0"#),
+            ("A", 1, r#""x":1"#),
+            ("B", 2, r#""x":2"#),
+            // Opens no run, and takes A's clock past the deadline.
+            ("A", 20, r#""x":-1"#),
+            // Late, stamped inside the 10 s: the run takes it.
+            ("B", 5, r#""x":5"#),
+            ("B", 30, r#""x":30"#),
+        ],
+    );
+    assert!(out[3].is_empty(), "A's clock completed the run: {out:?}");
+    assert_eq!(
+        out[5],
+        vec![(11_000, serde_json::json!({"n": 2, "last": 5}))],
+        "{out:?}"
+    );
+    assert!(out[6].is_empty(), "{out:?}");
+}
+
+/// operators.md, "Absence": "The end of a replayed file releases the quiet
+/// types to the latest time read of the types feeding the pattern: an
+/// absence whose deadline that time has passed is raised, one whose
+/// deadline is later is not." sase-patterns.md: a closure that ends the
+/// pattern is released the same way. Each is dated at its deadline. The
+/// end of the input released neither.
+#[test]
+fn the_end_of_the_input_releases_what_its_last_time_has_passed() {
+    let absence = "pattern P =\n    A as a\n    -> NOT C where k == a.k\n    within 4500ms\n\n\
+                   stream S = P\n    .emit(x: a.x)\n";
+    let out = dated(
+        absence,
+        &[
+            ("C", 0, r#""k":"z""#),
+            ("A", 10, r#""k":"w","x":1"#),
+            ("A", 20, r#""k":"u","x":2"#),
+        ],
+    );
+    assert!(out[2].is_empty(), "raised before C's clock passed: {out:?}");
+    assert_eq!(
+        out[3],
+        vec![(14_500, serde_json::json!({"x": 1}))],
+        "{out:?}"
+    );
+
+    let closure = "stream S = A as a\n    -> all B as b\n    .within(10s)\n    \
+                   .longest()\n    .emit(a: a.x, n: count(b))\n";
+    let out = dated(
+        closure,
+        &[
+            ("B", 0, ""),
+            ("A", 1, r#""x":1"#),
+            ("B", 3, ""),
+            ("A", 20, r#""x":2"#),
+        ],
+    );
+    assert!(out[3].is_empty(), "raised before B's clock passed: {out:?}");
+    assert_eq!(
+        out[4],
+        vec![(11_000, serde_json::json!({"a": 1, "n": 1}))],
+        "{out:?}"
+    );
+}
+
+/// windows-aggregations.md: "The idle grace releases a quiet type live."
+/// A closure that ends the pattern under `.longest()` on a feed that goes
+/// quiet completes a grace after its deadline, dated at the deadline.
+#[test]
+fn the_idle_grace_completes_a_closure_on_a_quiet_feed() {
+    let vpl = "stream S = A as a\n    -> all B as b\n    .within(10s)\n    \
+               .longest()\n    .emit(n: count(b))\n";
+    let mut program = Program::compile(vpl).unwrap();
+    program.set_idle_grace(Some(std::time::Duration::from_secs(1)));
+    let start = chrono::Utc::now().timestamp_millis();
+    for (ty, secs) in [("A", 0), ("B", 1), ("B", 2)] {
+        let json = format!("{{\"ts\":{}}}", start + secs * 1000);
+        assert!(program.feed_json(ty, json.as_bytes()).unwrap().is_empty());
+    }
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let ticked = program.tick_at(later).unwrap();
+    assert_eq!(ticked.len(), 1, "the grace completes the closure");
+    assert_eq!(ticked[0].to_json()["n"], 2);
+    assert_eq!(ticked[0].event.timestamp.timestamp_millis(), start + 10_000);
+}
+
+/// A program restored from its snapshot keeps the clock of the type that
+/// can cancel an absence. Without it, the next A, of a faster type, raised
+/// the absence that a late C still cancelled in the run that never stopped.
+#[test]
+fn a_restored_absence_keeps_the_clock_of_the_type_that_can_cancel_it() {
+    let vpl = "pattern P =\n    A as a\n    -> NOT C where k == a.k\n    within 4500ms\n\n\
+               stream S = P\n    .emit(x: a.x)\n";
+    let events = [
+        ("C", 0, r#""k":"z""#),
+        ("A", 16, r#""k":"w","x":8"#),
+        ("A", 22, r#""k":"u","x":10"#),
+        ("C", 17, r#""k":"w""#),
+        ("C", 40, r#""k":"w""#),
+    ];
+    let straight = restoring(vpl, &events, None);
+    assert_eq!(
+        straight,
+        vec![serde_json::json!({"event_type": "S", "x": 10})]
+    );
+    assert_eq!(restoring(vpl, &events, Some(1)), straight);
 }
 
 /// builtins.md, "Fields the event does not carry": "A condition on a field

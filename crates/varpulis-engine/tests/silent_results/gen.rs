@@ -448,9 +448,9 @@ pub fn kleene_case(rng: &mut Rng, knobs: &Knobs) -> Case {
         pred: step_pred(rng, &["a".to_string(), "b".to_string()], knobs),
         alias: "c".to_string(),
     });
-    let mode = match (rng.below(3), last.is_some()) {
-        (0, true) => Emission::Longest,
-        (1, _) => Emission::Each,
+    let mode = match rng.below(3) {
+        0 => Emission::Longest,
+        1 => Emission::Each,
         _ => Emission::Default,
     };
     let mut aliases = vec!["a".to_string(), "b".to_string()];

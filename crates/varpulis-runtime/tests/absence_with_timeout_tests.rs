@@ -108,6 +108,9 @@ async fn an_acknowledgement_for_a_different_order_does_not_count() {
         at("Order", "mine", 0),
         at("Ack", "someone-elses", 60_000),
         at("Order", "later", 600_000),
+        // The absence waits for the acknowledgements' clock: this one takes
+        // it past the deadline, so no ack for `mine` can still come in time.
+        at("Ack", "another", 600_000),
     ])
     .await;
     assert!(

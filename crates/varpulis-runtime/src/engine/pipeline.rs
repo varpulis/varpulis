@@ -563,11 +563,12 @@ async fn execute_op(
     )
 }
 
-/// The event a completed match becomes. `timestamp` is the time that
-/// completed it: the time of the event that did, or the event time that
-/// confirmed an absence or ended a closure's `within`. The match is at the
-/// latest of that time and its events' times, so it is never dated before
-/// an event it holds, which an event that arrives late can be.
+/// The event a completed match becomes. `timestamp` is the time of the
+/// event that completed it. A match that time completed (an absence whose
+/// deadline passed, a closure whose `within` ended it) is dated at that
+/// deadline instead, whichever clock passed it and however late. The match
+/// is at the latest of that time and its events' times, so it is never
+/// dated before an event it holds, which an event that arrives late can be.
 /// `time_unreadable`: the event that completed it had no usable time. The
 /// match event has none either then, nor when one of its events has none:
 /// the `within` judged that event on the time it was given, a guess.
@@ -579,6 +580,10 @@ pub(super) fn sequence_match_event(
     time_unreadable: bool,
 ) -> SharedEvent {
     let mut seq_event = Event::new("SequenceMatch");
+    let (timestamp, time_unreadable) = match match_result.completed_at {
+        Some(deadline) => (deadline, false),
+        None => (timestamp, time_unreadable),
+    };
     seq_event.timestamp = match_result
         .stack
         .iter()

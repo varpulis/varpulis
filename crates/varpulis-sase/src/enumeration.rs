@@ -98,6 +98,7 @@ pub(crate) fn enumerate_with_filter(
                 }
                 let stack = stack_of_combination(&run.stack, &kc.events, &combo);
                 results.push(MatchResult {
+                    completed_at: None,
                     captured,
                     stack,
                     duration: run.started_at.elapsed(),
@@ -140,6 +141,7 @@ pub(crate) fn enumerate_with_filter(
             }
             let stack = stack_of_combination(&run.stack, &kc.events, &combo);
             results.push(MatchResult {
+                completed_at: None,
                 captured,
                 stack,
                 duration: run.started_at.elapsed(),

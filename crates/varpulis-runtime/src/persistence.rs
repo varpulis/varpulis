@@ -1366,6 +1366,12 @@ pub struct SaseCheckpoint {
     pub total_runs_dropped: u64,
     /// Cumulative runs evicted
     pub total_runs_evicted: u64,
+    /// The latest time read of each type whose clock holds back the
+    /// deadlines time completes (ms since epoch). Last, since a binary
+    /// snapshot is positional, and `None` in a snapshot written before it
+    /// was kept: the program's source clocks then stand in for it.
+    #[serde(default)]
+    pub type_clocks_ms: Option<HashMap<String, i64>>,
 }
 
 /// Checkpoint for a single SASE+ run (partial match).

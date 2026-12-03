@@ -211,9 +211,15 @@ partition only (a `Cancel` for `o-1` leaves `o-2` open).
 
 **The deadline is judged in event time**, the time the events carry, as a
 window's end is (see [When windows close](../reference/windows-aggregations.md#when-windows-close)).
-The alert comes with the first event that takes the event time of the types
-feeding the pattern past the deadline: an event of any of those types, even
-one the pattern never reads because a stream in between filtered it out.
+It waits for the clock of the type that can cancel it, `Ack` in the
+example: the alert comes with the first event that takes that type's event
+time past the deadline. A faster type does not decide it, so an `Ack` that
+comes late, but stamped inside the `within`, still cancels the run. A type
+that never arrived holds nothing back: until an `Ack` comes, the deadline is
+judged on the latest time the pattern's types have read. A `.not()` clause
+holds the deadline the same way, on the clock of the type it reads, and an
+event of that type stamped past the deadline cancels nothing. The alert is
+dated at the deadline, whichever event moved the clock past it.
 
 - On a live stream that goes silent after the trigger, the alert comes all
   the same where the host sets an idle grace (a Vejas detect unit does, 60
@@ -221,9 +227,12 @@ one the pattern never reads because a stream in between filtered it out.
   clock, less the grace, and "no acknowledgement within 4h" is raised about a
   grace after the four hours, with nothing arriving at all. Without a grace
   (`varpulis simulate`, a replay) only events move time.
-- The end of a replayed file confirms no absence. Where a log stops says
-  nothing about what came after, so an order placed in the file's last four
-  hours raises no alert.
+- The end of a replayed file releases the quiet types to the latest time
+  read of the types feeding the pattern: an absence whose deadline that
+  time has passed is raised, one whose deadline is later is not. Where a
+  log stops says nothing about what came after, so an order placed in the
+  file's last four hours raises no alert, and one placed earlier is raised
+  even when no acknowledgement came after its four hours.
 - A program restored from its snapshot keeps the absences it was waiting
   out: its acknowledgement still cancels one, its deadline still raises it.
 

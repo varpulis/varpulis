@@ -602,6 +602,13 @@ fn kleene_fields(
 /// as it grows: one match each time it takes a B." `b.field` is "the
 /// **last** captured B" ("Kleene-bound Variables as Arrays").
 ///
+/// Under `.longest()`, a closure that ends the pattern gives "its match ...
+/// when the `within` passes, holding every transfer the run took", "on the
+/// clock of the closure's type": B's latest time, or, before any B, the
+/// latest time of the pattern's types. "The end of the input releases the
+/// quiet types to the latest time read of the pattern's types": a run whose
+/// deadline that time has passed completes.
+///
 /// The three steps are of three different types here, so no event can both
 /// extend a run and open one.
 #[allow(clippy::too_many_arguments)]
@@ -615,6 +622,14 @@ fn kleene(
     emit: &[(String, KEmit)],
     events: &[Ev],
 ) -> R<Vec<Vec<Fields>>> {
+    // A closure that ends the pattern under `.longest()`: time completes it.
+    let on_time = last.is_none() && mode == Emission::Longest;
+    let on_time_within = match (on_time, within) {
+        (false, _) => None,
+        (true, Some(w)) => Some(w),
+        (true, None) => return Err(Ambiguous("a closure that nothing ends")),
+    };
+    let mut clocks: BTreeMap<String, i64> = BTreeMap::new();
     let mut runs: Vec<KleeneRun> = Vec::new();
     let mut trace = Vec::new();
     for ev in events {
@@ -632,6 +647,11 @@ fn kleene(
                 continue;
             }
             if within.is_some_and(|w| ev.ts - run.start > w) {
+                // Past its deadline the run does not see the event; time
+                // completes a closure that ends the pattern, below.
+                if on_time {
+                    kept.push(run);
+                }
                 continue;
             }
             let mut bound = Bound::new();
@@ -665,12 +685,7 @@ fn kleene(
                         return Err(Ambiguous("a closure past the 20-event cap"));
                     }
                     run.taken.push(ev.clone());
-                    if last.is_none() {
-                        if mode == Emission::Longest {
-                            return Err(Ambiguous(
-                                "`.longest()` on a closure that ends the pattern",
-                            ));
-                        }
+                    if last.is_none() && !on_time {
                         bound.insert(all.alias.clone(), ev.clone());
                         out.push(kleene_fields(emit, &bound, &all.alias, &run.taken)?);
                     }
@@ -687,9 +702,50 @@ fn kleene(
                 key,
             });
         }
+        if let Some(w) = on_time_within {
+            let clock = clocks.entry(ev.ty.clone()).or_insert(ev.ts);
+            *clock = (*clock).max(ev.ts);
+            let latest = clocks.values().copied().max().unwrap_or(ev.ts);
+            let held = clocks.get(&all.ty).copied().unwrap_or(latest);
+            out.extend(closures_ended(&mut runs, held, w, first, all, emit)?);
+        }
         trace.push(out);
     }
+    // The end of the input: the quiet types go to the latest time read.
+    let end = match (on_time_within, clocks.values().max()) {
+        (Some(w), Some(&latest)) => closures_ended(&mut runs, latest, w, first, all, emit)?,
+        _ => Vec::new(),
+    };
+    trace.push(end);
     Ok(trace)
+}
+
+/// The matches of the runs whose `within` the clock `held` has passed,
+/// taken out of `runs`: one per run that took a B, holding them all.
+fn closures_ended(
+    runs: &mut Vec<KleeneRun>,
+    held: i64,
+    within: i64,
+    first: &Step,
+    all: &Step,
+    emit: &[(String, KEmit)],
+) -> R<Vec<Fields>> {
+    let mut out = Vec::new();
+    let mut kept = Vec::new();
+    for run in std::mem::take(runs) {
+        if held <= run.start + within {
+            kept.push(run);
+            continue;
+        }
+        if let Some(b) = run.taken.last() {
+            let mut bound = Bound::new();
+            bound.insert(first.alias.clone(), run.first.clone());
+            bound.insert(all.alias.clone(), b.clone());
+            out.push(kleene_fields(emit, &bound, &all.alias, &run.taken)?);
+        }
+    }
+    *runs = kept;
+    Ok(out)
 }
 
 /// windows-aggregations.md, `percentile(field, q)`: "Sort-based with linear
@@ -883,12 +939,14 @@ struct AbsenceRun {
 
 /// operators.md, "Absence: `-> NOT B`". Trailing: "A negated step matches
 /// when its event does **not** arrive before the pattern's `within`
-/// deadline." "The alert comes with the first event that takes the event
-/// time of the types feeding the pattern past the deadline: an event of any
-/// of those types." The clocks are the windows' (windows-aggregations.md):
-/// one per input type, and what is fed by several types "waits for the
-/// slowest of them", while "a type that never arrived does not hold
-/// anything back". "The end of a replayed file confirms no absence."
+/// deadline." "It waits for the clock of the type that can cancel it ...
+/// the alert comes with the first event that takes that type's event time
+/// past the deadline." "A type that never arrived holds nothing back: until
+/// an `Ack` comes, the deadline is judged on the latest time the pattern's
+/// types have read." "The end of a replayed file releases the quiet types
+/// to the latest time read of the types feeding the pattern: an absence
+/// whose deadline that time has passed is raised, one whose deadline is
+/// later is not."
 ///
 /// Between two steps: "A B that matches its `where` and arrives after A and
 /// before the run takes C invalidates the run; C completes it at once,
@@ -949,10 +1007,11 @@ fn absence(
         }
         let clock = clocks.entry(ev.ty.clone()).or_insert(ev.ts);
         *clock = (*clock).max(ev.ts);
-        let slowest = clocks.values().copied().min().unwrap_or(ev.ts);
+        let latest = clocks.values().copied().max().unwrap_or(ev.ts);
+        let held = clocks.get(&not.ty).copied().unwrap_or(latest);
         let mut kept = Vec::new();
         for run in std::mem::take(&mut runs) {
-            if slowest > run.deadline {
+            if held > run.deadline {
                 if then.is_none() {
                     out.push(emit_fields(emit, None, &run.bound)?);
                 }
@@ -965,5 +1024,15 @@ fn absence(
         runs = kept;
         trace.push(out);
     }
+    // The end of the input: the quiet types go to the latest time read.
+    let mut end = Vec::new();
+    if let (None, Some(&present)) = (then, clocks.values().max()) {
+        for run in &runs {
+            if present > run.deadline {
+                end.push(emit_fields(emit, None, &run.bound)?);
+            }
+        }
+    }
+    trace.push(end);
     Ok(trace)
 }

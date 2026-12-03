@@ -79,6 +79,13 @@ pub struct SaseEngine {
     max_out_of_orderness: Duration,
     /// Maximum observed event timestamp (for watermark generation)
     pub max_timestamp: Option<DateTime<Utc>>,
+    /// The latest time read of each type whose clock holds back the
+    /// deadlines time completes: an absence's, a final closure's under
+    /// `.longest()` or `.subsets()`, a `.not()` clause's. Those deadlines
+    /// wait for the slowest of them.
+    pub type_clocks: FxHashMap<Arc<str>, DateTime<Utc>>,
+    /// [`Self::holding_types`], worked out on the first event.
+    holding: Option<Box<[Arc<str>]>>,
     /// BP-01: Backpressure strategy
     backpressure: BackpressureStrategy,
     /// Cumulative count of runs dropped due to backpressure.
@@ -453,7 +460,8 @@ struct Ending<'a> {
 }
 
 impl Ending<'_> {
-    /// Add to `keyed` the matches the watermark completes on `run`.
+    /// Add to `keyed` the matches the watermark completes on `run`, each
+    /// dated at the deadline that completed it.
     fn end(&self, run: &mut Run, keyed: &mut Vec<(u64, MatchResult)>) {
         if let Some(m) =
             SaseEngine::confirm_run_negations_event_time_static(run, self.nfa, self.watermark)
@@ -461,14 +469,19 @@ impl Ending<'_> {
             keyed.push((run.seq, m));
         }
         if run.is_timed_out_event_time(self.watermark) {
+            let deadline = run.event_time_deadline;
             let done = complete_at_deadline(self.nfa, run, self.limits, self.evaluator, self.mode);
-            keyed.extend(done.into_iter().map(|m| (run.seq, m)));
+            keyed.extend(done.into_iter().map(|mut m| {
+                m.completed_at = deadline;
+                (run.seq, m)
+            }));
         }
     }
 }
 
 fn match_from_completed_run(run: &mut Run) -> MatchResult {
     MatchResult {
+        completed_at: None,
         captured: std::mem::take(&mut run.captured),
         stack: std::mem::take(&mut run.stack),
         duration: run.started_at.elapsed(),
@@ -501,6 +514,8 @@ impl SaseEngine {
             watermark: None,
             max_out_of_orderness: Duration::from_secs(0),
             max_timestamp: None,
+            type_clocks: FxHashMap::default(),
+            holding: None,
             backpressure: BackpressureStrategy::default(),
             total_runs_dropped: 0,
             total_runs_evicted: 0,
@@ -662,6 +677,7 @@ impl SaseEngine {
     /// use `Longest`, all others use `Each` (one emit per Kleene event).
     pub fn with_emission_mode(mut self, mode: EmissionMode) -> Self {
         self.emission_mode_override = Some(mode);
+        self.holding = None;
         self
     }
 
@@ -671,6 +687,78 @@ impl SaseEngine {
     pub fn completes_on_time(&self) -> bool {
         self.nfa.has_negation()
             || (self.nfa.has_final_kleene() && self.resolved_emission_mode() != EmissionMode::Each)
+    }
+
+    /// The event types whose clock holds back the deadlines time completes:
+    /// the type an absence waits not to see, the type of a closure that ends
+    /// the pattern under `.longest()` or `.subsets()`, and the types of the
+    /// `.not()` clauses. An event of one of them that comes late, but inside
+    /// a run's `within`, cancels or extends the run; so a run that time
+    /// completes is complete once each of their clocks has passed its
+    /// deadline, and a faster type, the one that opened the run say, does
+    /// not decide it. Empty when time completes nothing.
+    fn holding_types(&self) -> Box<[Arc<str>]> {
+        let closure_extends = self.resolved_emission_mode() != EmissionMode::Each;
+        // A negated step in the middle of the pattern completes nothing: the
+        // step after it does, and the run has passed it by then.
+        let ending: Vec<&str> = self
+            .nfa
+            .states
+            .iter()
+            .filter_map(|state| match (&state.state_type, &state.negation_info) {
+                (StateType::Negation, Some(info))
+                    if !super::advance::negation_in_middle(&self.nfa, info) =>
+                {
+                    Some(info.forbidden_type.as_str())
+                }
+                (StateType::Kleene, _)
+                    if closure_extends && state.self_loop && state.has_epsilon_to_accept =>
+                {
+                    state.event_type.as_deref()
+                }
+                _ => None,
+            })
+            .collect();
+        if ending.is_empty() {
+            return Box::new([]);
+        }
+        let negations = self.global_negations.iter().map(|n| n.event_type.as_str());
+        let mut types: Vec<Arc<str>> = Vec::new();
+        for ty in ending.into_iter().chain(negations) {
+            if !types.iter().any(|known| &**known == ty) {
+                types.push(Arc::from(ty));
+            }
+        }
+        types.into_boxed_slice()
+    }
+
+    /// Give each type that holds the deadlines back and has no clock yet
+    /// the time `clock_of` says the program read of it last: for a snapshot
+    /// written before the engine kept those clocks.
+    pub fn seed_type_clocks(&mut self, clock_of: impl Fn(&str) -> Option<DateTime<Utc>>) {
+        if self.holding.is_none() {
+            self.holding = Some(self.holding_types());
+        }
+        for ty in self.holding.iter().flatten() {
+            if self.type_clocks.contains_key(ty) {
+                continue;
+            }
+            if let Some(clock) = clock_of(ty) {
+                self.type_clocks.insert(Arc::clone(ty), clock);
+            }
+        }
+    }
+
+    /// The slowest clock of the types that hold back the deadlines time
+    /// completes, among those read. None when no such type has been read,
+    /// and then none holds anything back: a type that never came does not
+    /// keep an absence open, as it does not keep a window open.
+    fn held_clock(&self) -> Option<DateTime<Utc>> {
+        self.holding
+            .iter()
+            .flatten()
+            .filter_map(|ty| self.type_clocks.get(ty).copied())
+            .min()
     }
 
     /// Whether a closure ends this pattern that nothing ends: no `within`,
@@ -1002,6 +1090,7 @@ impl SaseEngine {
             event_type,
             predicate,
         });
+        self.holding = None;
     }
 
     /// Builder method to add a global negation
@@ -1392,6 +1481,7 @@ impl SaseEngine {
         // closure ends the pattern
         if mode == EmissionMode::Each && state.has_epsilon_to_accept {
             return Some(MatchResult {
+                completed_at: None,
                 captured: run.captured.clone(),
                 stack: run.stack.clone(),
                 duration: run.started_at.elapsed(),
@@ -2666,12 +2756,12 @@ impl SaseEngine {
         let mut confirmed_indices = Vec::new();
         for (idx, neg) in run.pending_negations.iter().enumerate() {
             if neg.is_confirmed_event_time(watermark) {
-                confirmed_indices.push((idx, neg.next_state));
+                confirmed_indices.push((idx, neg.next_state, neg.event_time_deadline));
             }
         }
 
         let mut completed = None;
-        for (idx, next_state) in confirmed_indices.into_iter().rev() {
+        for (idx, next_state, deadline) in confirmed_indices.into_iter().rev() {
             run.pending_negations.remove(idx);
             run.current_state = next_state;
 
@@ -2684,7 +2774,10 @@ impl SaseEngine {
             // event, and an absence produces none. The match was built, moved
             // to Accept, and dropped by the retain that follows.
             if nfa.states[next_state].state_type == StateType::Accept {
-                completed = Some(match_from_completed_run(run));
+                completed = Some(MatchResult {
+                    completed_at: deadline,
+                    ..match_from_completed_run(run)
+                });
             }
         }
         completed
@@ -2713,10 +2806,38 @@ impl SaseEngine {
             _ => {}
         }
 
-        // Update watermark: max_timestamp - max_out_of_orderness
+        // The clock of a type that holds back the deadlines time completes.
+        // The types are worked out once: they read the pattern and its
+        // modes, which no event changes.
+        if self.holding.is_none() {
+            self.holding = Some(self.holding_types());
+        }
+        if self
+            .holding
+            .iter()
+            .flatten()
+            .any(|ty| **ty == *event.event_type)
+        {
+            match self.type_clocks.get_mut(&*event.event_type) {
+                Some(clock) => {
+                    if event_ts > *clock {
+                        *clock = event_ts;
+                    }
+                }
+                None => {
+                    self.type_clocks
+                        .insert(Arc::clone(&event.event_type), event_ts);
+                }
+            }
+        }
+
+        // Update watermark: max_timestamp - max_out_of_orderness, held back
+        // to the slowest clock of the types that can still cancel or extend
+        // a run that time completes.
         if let Some(max_ts) = self.max_timestamp {
+            let clock = self.held_clock().unwrap_or(max_ts);
             let new_watermark =
-                max_ts - chrono::Duration::from_std(self.max_out_of_orderness).unwrap_or_default();
+                clock - chrono::Duration::from_std(self.max_out_of_orderness).unwrap_or_default();
             self.watermark = Some(new_watermark);
         }
     }
@@ -2733,8 +2854,14 @@ impl SaseEngine {
                 continue;
             }
 
-            // Invalidate runs where the predicate matches (or all runs if no predicate)
+            // Invalidate runs where the predicate matches (or all runs if no
+            // predicate). An event stamped past a run's deadline is not
+            // inside the run, as for its steps: it may arrive while the run
+            // waits for the clocks of the types that can cancel it.
             for run in &mut self.runs {
+                if run.event_time_excludes(event.timestamp) {
+                    continue;
+                }
                 let should_invalidate = match &negation.predicate {
                     Some(pred) => takes(pred, event, &run.captured, self.evaluator.as_deref()),
                     None => true, // No predicate means any event of this type invalidates
@@ -2771,6 +2898,9 @@ impl SaseEngine {
                 // of the partition is parked.
                 if let Some(partition) = self.partitioned_runs.get_mut(&key) {
                     for run in &mut partition.runs {
+                        if run.event_time_excludes(event.timestamp) {
+                            continue;
+                        }
                         let should_invalidate = match &negation.predicate {
                             Some(pred) => {
                                 takes(pred, event, &run.captured, self.evaluator.as_deref())
@@ -2785,6 +2915,9 @@ impl SaseEngine {
             } else {
                 for partition in self.partitioned_runs.values_mut() {
                     for run in &mut partition.runs {
+                        if run.event_time_excludes(event.timestamp) {
+                            continue;
+                        }
                         let should_invalidate = match &negation.predicate {
                             Some(pred) => {
                                 takes(pred, event, &run.captured, self.evaluator.as_deref())

@@ -2443,6 +2443,16 @@ impl Engine {
             if let Some(scp) = cp.sase_states.get(name) {
                 if let Some(ref mut sase) = stream.sase_engine {
                     sase.restore(scp);
+                    // Written before the pattern kept the clocks of the
+                    // types that hold its deadlines back: the latest time
+                    // the program read of each stands in for it.
+                    if scp.type_clocks_ms.is_none() {
+                        sase.seed_type_clocks(|ty| {
+                            cp.source_clocks
+                                .get(ty)
+                                .map(|ns| DateTime::from_timestamp_nanos(*ns))
+                        });
+                    }
                 }
             }
 
@@ -2451,7 +2461,6 @@ impl Engine {
                     jb.restore(jcp);
                 }
             }
-
         }
 
         if let Some(ref wcp) = cp.watermark_state {

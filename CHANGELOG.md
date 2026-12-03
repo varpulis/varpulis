@@ -156,8 +156,8 @@ What a program gave before, and what it gives now, as the docs say.
   its own alias) ends at the first event of its type that breaks it.
 - The same closure under `.longest()` or `.subsets()`: its match came out
   when an event ended it, and never when its `within` passed first. Now it
-  comes out when its `within` passes, and the end of the input completes
-  none. With no `.within()` nothing ends it, and it is refused (E045).
+  comes out when its `within` passes, as an absence completes (below). With
+  no `.within()` nothing ends it, and it is refused (E045).
 - The same closure with no `.within()` under `.each()` or `.stnm()`,
   `A as a -> all B as b`: the next `A` ended each run. Now nothing would:
   every run would stay open, and past the run cap each new `A` would be
@@ -215,6 +215,21 @@ What a program gave before, and what it gives now, as the docs say.
   restored events had no alias: over A, B1, B2, B3, restored after B2, it
   gave 3 matches that all bound B3, where 7 come uninterrupted. Now it
   gives the matches it gives without the restore.
+- An absence (`A -> NOT B within X`), or a closure that ends the pattern
+  under `.longest()` or `.subsets()`, completed on the first clock of the
+  pattern's types to pass its deadline. A B stamped inside the `within`
+  but delivered after a faster A passed the deadline came too late: the
+  absence was raised although B cancelled it, and the closure's match
+  missed it. Now each waits for the clock of the type that can cancel or
+  extend it, and of the type of each `.not()` clause; a type never seen
+  holds nothing back. The end of the input completed none: it now releases
+  the quiet types to the latest time read of the pattern's types, so an
+  absence or a closure whose deadline that time has passed completes. The
+  match is dated at its deadline, whichever event or tick passed it. A
+  snapshot keeps the clocks; one written before takes them from its
+  source clocks. A `.not()` event stamped past a run's deadline no longer
+  cancels the run, as a step does not take one: the run may be waiting
+  for those clocks.
 
 Results unchanged, now warned about: a bare name in an operator after the
 last step (`.where(x > 1)`), which reads the match and has no value
@@ -769,11 +784,11 @@ step's event, as documented.
   which nothing else moved. On a live stream that went quiet after the
   trigger ("no acknowledgement within 4h", "no heartbeat within 5 minutes")
   the alert never came, and a pattern that read a derived stream never saw
-  the events that stream filtered out. An absence now completes on the clocks
-  of the types feeding the pattern, as a window closes: after any batch that
-  takes them past its deadline, and with an idle grace on a quiet source too.
-  The end of the input confirms none. The completed match is stamped with
-  the event time that confirmed it.
+  the events that stream filtered out. An absence now completes on the clock
+  of the type that can cancel it: after any batch that takes that clock past
+  its deadline, and with an idle grace on a quiet source too. The end of the
+  input completes those whose deadline the latest time read of the
+  pattern's types has passed. The completed match is dated at its deadline.
 - A restored program lost every absence it was waiting out: a snapshot keeps
   the run and the state it is in, not the constraint that entering the
   negated step attached to it, and the run came back without one. The

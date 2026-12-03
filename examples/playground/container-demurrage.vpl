@@ -5,7 +5,8 @@
 # the feeds deliver, must leave through the gate within 3 hours of the
 # first of the two, or demurrage starts. `and` correlates the two feeds on
 # the container number in either order; the absence after it waits for the
-# gate-out, and the alert comes when the 3 hours pass, with no polling.
+# gate-out. The alert comes once the gate feed's time passes the 3 hours,
+# dated at the deadline, with no polling.
 # Elsewhere: a stream-stream join, then a timeout table keyed by container.
 
 event Discharged:

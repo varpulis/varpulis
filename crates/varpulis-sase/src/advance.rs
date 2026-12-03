@@ -367,6 +367,7 @@ fn complete_run(
             RunAdvanceResult::CompleteMulti(each_closure_event(run, nfa.followed_closure_alias()))
         }
         EmissionMode::Each => RunAdvanceResult::Complete(MatchResult {
+            completed_at: None,
             kleene_truncated: kleene_truncated_count(run),
             enumeration_truncated: false,
             captured: std::mem::take(&mut run.captured),
@@ -379,6 +380,7 @@ fn complete_run(
             enumerate_with_filter(run, limits.max_results, evaluator),
         ),
         EmissionMode::Subsets => RunAdvanceResult::Complete(MatchResult {
+            completed_at: None,
             kleene_truncated: kleene_truncated_count(run),
             enumeration_truncated: false,
             captured: std::mem::take(&mut run.captured),
@@ -387,6 +389,7 @@ fn complete_run(
         }),
         // Longest mode: single emit with the last/longest captured sequence.
         EmissionMode::Longest => RunAdvanceResult::Complete(MatchResult {
+            completed_at: None,
             kleene_truncated: kleene_truncated_count(run),
             enumeration_truncated: false,
             captured: std::mem::take(&mut run.captured),
@@ -447,6 +450,7 @@ fn each_closure_event(run: &mut Run, closure_alias: Option<&str>) -> Vec<MatchRe
     };
     let (Some(alias), false) = (alias, closure.is_empty()) else {
         return vec![MatchResult {
+            completed_at: None,
             kleene_truncated,
             enumeration_truncated: false,
             captured,
@@ -466,6 +470,7 @@ fn each_closure_event(run: &mut Run, closure_alias: Option<&str>) -> Vec<MatchRe
             let mut captured_upto = captured.clone();
             captured_upto.insert(alias.clone(), Arc::clone(&stack[upto].event));
             MatchResult {
+                completed_at: None,
                 kleene_truncated,
                 enumeration_truncated: false,
                 captured: captured_upto,
@@ -706,6 +711,7 @@ fn advance_inner(
         match mode {
             EmissionMode::Each if current_state.has_epsilon_to_accept => {
                 return RunAdvanceResult::CompleteAndContinue(MatchResult {
+                    completed_at: None,
                     kleene_truncated: kleene_truncated_count(run),
                     enumeration_truncated: false,
                     captured: run.captured.clone(),
@@ -1243,6 +1249,7 @@ fn enter(ctx: &Step<'_>, run: &mut Run, next_id: usize) -> Option<RunAdvanceResu
         return Some(match mode {
             EmissionMode::Each if next_state.has_epsilon_to_accept => {
                 RunAdvanceResult::CompleteAndContinue(MatchResult {
+                    completed_at: None,
                     kleene_truncated: kleene_truncated_count(run),
                     enumeration_truncated: false,
                     captured: run.captured.clone(),
