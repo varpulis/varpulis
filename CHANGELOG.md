@@ -178,6 +178,13 @@ What a program gave before, and what it gives now, as the docs say.
   run, and when the condition refused it the match was lost. Now the
   condition picks the `B` that completes the run, as a step's `where`
   does, and a later `B` that passes it gives the match.
+- Under `.subsets()`, every match carried the whole closure: `count(b)`
+  and `sum(b.x)` were those of all its events in each match. Now each
+  match holds its own subset: `count(b)` is 1 in the match of `{B2}`.
+- A `.subsets()` closure restored from a snapshot lost matches, and its
+  restored events had no alias: over A, B1, B2, B3, restored after B2, it
+  gave 3 matches that all bound B3, where 7 come uninterrupted. Now it
+  gives the matches it gives without the restore.
 
 Results unchanged, now warned about: a bare name in an operator after the
 last step (`.where(x > 1)`), which reads the match and has no value

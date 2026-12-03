@@ -39,20 +39,28 @@ pub(crate) fn evaluate_deferred_predicate(
     true
 }
 
-/// Rebuild the run's stack with a specific Kleene combination.
-fn rebuild_stack_with_combination(
-    original_stack: &[StackEntry],
-    _combination: &[StackEntry],
+/// The run's stack with the closure holding one combination of its events:
+/// the closure's other events leave it, and every other entry stays where
+/// it is. A subset's match then reads its own events (`count(b)`,
+/// `sum(b.x)`), where each one read the whole closure.
+///
+/// The stack and the capture hold the same `Arc` for a closure event, in a
+/// live run and in a restored one.
+fn stack_of_combination(
+    stack: &[StackEntry],
+    closure: &[SharedEvent],
+    combination: &[StackEntry],
 ) -> Vec<StackEntry> {
-    // The original stack has all events including Kleene-captured ones.
-    // We replace the Kleene portion with the specific combination.
-    // For simplicity, we keep non-Kleene entries and append the combination.
-    let mut stack = Vec::with_capacity(original_stack.len());
-    // Keep events that are NOT part of the Kleene capture
-    // (they were pushed before the Kleene state was entered)
-    // Heuristic: Kleene events are at the end of the stack
-    stack.extend_from_slice(original_stack);
     stack
+        .iter()
+        .filter(|entry| {
+            !closure.iter().any(|e| Arc::ptr_eq(e, &entry.event))
+                || combination
+                    .iter()
+                    .any(|c| Arc::ptr_eq(&c.event, &entry.event))
+        })
+        .cloned()
+        .collect()
 }
 
 /// Enumerate all valid Kleene combinations, filtering by the deferred predicate.
@@ -88,7 +96,7 @@ pub(crate) fn enumerate_with_filter(
                         captured.insert(alias.clone(), Arc::clone(&entry.event));
                     }
                 }
-                let stack = rebuild_stack_with_combination(&run.stack, &combo);
+                let stack = stack_of_combination(&run.stack, &kc.events, &combo);
                 results.push(MatchResult {
                     captured,
                     stack,
@@ -130,7 +138,7 @@ pub(crate) fn enumerate_with_filter(
                     captured.insert(alias.clone(), Arc::clone(&entry.event));
                 }
             }
-            let stack = rebuild_stack_with_combination(&run.stack, &combo);
+            let stack = stack_of_combination(&run.stack, &kc.events, &combo);
             results.push(MatchResult {
                 captured,
                 stack,
@@ -183,6 +191,37 @@ mod tests {
         let mut run = Run::new(0);
         run.kleene_capture = Some(kc);
         run
+    }
+
+    /// Each subset's match holds the steps around the closure and its own
+    /// closure events, in order: what `count(b)` and `sum(b.x)` read.
+    #[test]
+    fn each_subset_holds_its_own_closure_events() {
+        let (a, c) = (ev(100), ev(200));
+        let bs = [ev(1), ev(2)];
+        let mut run = Run::new(0);
+        run.push(Arc::clone(&a), Some("a".into()));
+        let mut kc = KleeneCapture::new();
+        for b in &bs {
+            run.push(Arc::clone(b), Some("b".into()));
+            kc.extend(Arc::clone(b), Some("b".into()));
+        }
+        run.push(Arc::clone(&c), Some("c".into()));
+        run.kleene_capture = Some(kc);
+        let mut held: Vec<Vec<i64>> = enumerate_with_filter(&mut run, 10, None)
+            .iter()
+            .map(|m| {
+                m.stack
+                    .iter()
+                    .filter_map(|entry| entry.event.get("i").and_then(Value::as_int))
+                    .collect()
+            })
+            .collect();
+        held.sort();
+        assert_eq!(
+            held,
+            [vec![100, 1, 2, 200], vec![100, 1, 200], vec![100, 2, 200]]
+        );
     }
 
     /// The cap on the *result set* used to be applied in silence.

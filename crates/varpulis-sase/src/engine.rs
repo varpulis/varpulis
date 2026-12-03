@@ -16,7 +16,7 @@ use super::backpressure::{
 };
 use super::event_index::EventTypeIndex;
 use super::event_time::{EventTimeConfig, EventTimeManager, EventTimeResult};
-use super::kleene::KleeneLimits;
+use super::kleene::{KleeneCapture, KleeneLimits};
 use super::metrics::SaseMetrics;
 use super::nfa::{Nfa, NfaCompiler, StateType};
 use super::partition::Partition;
@@ -858,11 +858,74 @@ impl SaseEngine {
     }
 
     /// Rebuild what a checkpoint does not keep, after its runs were put back:
-    /// the constraint of each run waiting out a negated step, and the order
-    /// of the partitioned runs' deadlines.
+    /// the constraint of each run waiting out a negated step, each closure's
+    /// capture as the run took it, and the order of the partitioned runs'
+    /// deadlines.
     pub fn resume_after_restore(&mut self) {
         self.restore_pending_negations();
+        self.restore_closures();
         self.rebuild_partition_deadlines();
+    }
+
+    /// Give each restored run's closure the capture the run took: the
+    /// events of the stack the closures bound, with their aliases and the
+    /// same `Arc` as the stack, and under `.subsets()` every combination of
+    /// them. A checkpoint keeps a closure's events without their aliases,
+    /// and the capture rebuilt from them alone enumerated no event taken
+    /// after the restore: a `.subsets()` closure restored between its events
+    /// and its deadline lost matches, and the others read no alias.
+    ///
+    /// A run whose stack does not hold as many closure events as its capture
+    /// keeps the capture it has.
+    fn restore_closures(&mut self) {
+        let closures: FxHashMap<&str, Option<&Predicate>> = self
+            .nfa
+            .states
+            .iter()
+            .filter(|state| state.state_type == StateType::Kleene)
+            .filter_map(|state| {
+                let alias = state.alias.as_deref()?;
+                Some((alias, state.postponed_predicate.as_ref()))
+            })
+            .collect();
+        if closures.is_empty() {
+            return;
+        }
+        let subsets = self.resolved_emission_mode() == EmissionMode::Subsets;
+        for run in self.runs.iter_mut().chain(
+            self.partitioned_runs
+                .values_mut()
+                .flat_map(|partition| partition.runs.iter_mut()),
+        ) {
+            let Some(kept) = run.kleene_capture.as_ref() else {
+                continue;
+            };
+            let entries: Vec<_> = run
+                .stack
+                .iter()
+                .filter_map(|entry| {
+                    let postponed = closures.get(entry.alias.as_deref()?)?;
+                    Some((entry, *postponed))
+                })
+                .collect();
+            if entries.len() != kept.event_count() {
+                continue;
+            }
+            let mut kc = KleeneCapture::new().with_truncated(kept.truncated());
+            if let Some(postponed) = entries.first().and_then(|(_, postponed)| *postponed) {
+                kc.deferred_predicate = Some(postponed.clone());
+                kc.needs_zdd = true;
+            }
+            kc.needs_zdd |= subsets;
+            for (entry, _) in entries {
+                if kc.needs_zdd {
+                    kc.extend(Arc::clone(&entry.event), entry.alias.clone());
+                } else {
+                    kc.extend_simple(Arc::clone(&entry.event), entry.alias.clone());
+                }
+            }
+            run.kleene_capture = Some(kc);
+        }
     }
 
     /// Drop the entries whose run is gone: completed or cancelled before its

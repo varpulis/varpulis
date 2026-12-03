@@ -234,9 +234,9 @@ For `A -> all B -> C` with 3 Bs, `.subsets()` produces **2³ − 1 = 7 matches**
 - `{B1, B2}`, `{B1, B3}`, `{B2, B3}`
 - `{B1, B2, B3}`
 
-In the engine today the seven matches do not carry their subsets: each one
-binds all three Bs (`count(bs)` is 3 and `collect(bs.k)` lists all three in
-every match). The number of matches is right; what each contains is not.
+Each match holds its own subset: `count(b)` is 1 in the match of `{B2}`
+and 3 in the match of `{B1, B2, B3}`, and `sum(b.x)` adds the subset's
+values.
 
 **Cost**: exponential in the number of Kleene events. Capped at `MAX_ENUMERATION_RESULTS = 10_000` to prevent memory blowup. Use only when you specifically need formal SASE+ verbose semantics or to feed downstream consumers expecting subset enumeration.
 

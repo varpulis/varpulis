@@ -534,6 +534,108 @@ fn a_within_takes_an_event_at_its_bound() {
     assert_eq!(all(vpl, &events), vec![serde_json::json!({"x": 1})]);
 }
 
+/// sase-patterns.md, `.subsets()`: one match per non-empty subset of the
+/// closure's events, each holding its subset. Each held the whole closure:
+/// `count(b)` was 2 and `sum(b.x)` 12 in all three.
+#[test]
+fn each_subset_match_reads_its_own_events() {
+    let vpl = "stream S = A as a -> all B as b -> C as c\n    .within(10s)\n    .subsets()\n    \
+               .emit(n: count(b), s: sum(b.x))\n";
+    let events = [
+        ("A", 0, ""),
+        ("B", 1, r#""x":5"#),
+        ("B", 2, r#""x":7"#),
+        ("C", 3, ""),
+    ];
+    let mut out = all(vpl, &events);
+    out.sort_by_key(|m| m.to_string());
+    assert_eq!(
+        out,
+        vec![
+            serde_json::json!({"n": 1, "s": 5.0}),
+            serde_json::json!({"n": 1, "s": 7.0}),
+            serde_json::json!({"n": 2, "s": 12.0}),
+        ]
+    );
+}
+
+/// What `vpl` emits over `events`, sorted, with a snapshot and a restore
+/// into a new program after the event at `restore_at`.
+fn restoring(
+    vpl: &str,
+    events: &[(&str, i64, &str)],
+    restore_at: Option<usize>,
+) -> Vec<serde_json::Value> {
+    let mut program = Program::compile(vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+    let mut out = Vec::new();
+    for (i, (ty, secs, fields)) in events.iter().enumerate() {
+        let sep = if fields.is_empty() { "" } else { "," };
+        let json = format!(
+            "{{\"ts\":{}{sep}{fields}}}",
+            1_700_000_000_000 + secs * 1000
+        );
+        out.extend(program.feed_json(ty, json.as_bytes()).unwrap());
+        if restore_at == Some(i) {
+            let snapshot = program.snapshot().unwrap();
+            program = Program::compile(vpl).unwrap();
+            program.restore(&snapshot).unwrap();
+        }
+    }
+    out.extend(program.end_of_input().unwrap());
+    let mut out: Vec<serde_json::Value> = out
+        .iter()
+        .map(|e| {
+            let mut json = e.to_json();
+            json.as_object_mut().map(|m| m.remove("timestamp"));
+            json
+        })
+        .collect();
+    out.sort_by_key(|m| m.to_string());
+    out
+}
+
+/// A closure restored between its events and its deadline gives the
+/// matches it gives without the restore. The capture rebuilt from the
+/// checkpoint gave its events no alias and, under `.subsets()`, enumerated
+/// none of the events taken after the restore: 3 matches of 7.
+#[test]
+fn a_restored_closure_gives_the_matches_it_gives_without_the_restore() {
+    let events = [
+        ("A", 0, r#""x":0"#),
+        ("B", 1, r#""x":1"#),
+        ("B", 2, r#""x":2"#),
+        ("B", 3, r#""x":3"#),
+        ("C", 4, ""),
+        ("A", 20, r#""x":9"#),
+    ];
+    for (vpl, matches) in [
+        (
+            "stream S = A as a -> all B as b -> C as c\n    .within(10s)\n    .subsets()\n    \
+             .emit(n: count(b), s: sum(b.x), bx: b.x)\n",
+            7,
+        ),
+        (
+            "stream S = A as a -> all B as b\n    .within(10s)\n    .subsets()\n    \
+             .emit(n: count(b), s: sum(b.x), bx: b.x)\n",
+            7,
+        ),
+        (
+            "stream S = A as a -> all B as b\n    .within(10s)\n    .longest()\n    \
+             .emit(n: count(b), s: sum(b.x), bx: b.x)\n",
+            1,
+        ),
+        (
+            "stream S = A as a -> all B as b\n    .within(10s)\n    \
+             .emit(n: count(b), s: sum(b.x), bx: b.x)\n",
+            3,
+        ),
+    ] {
+        let straight = restoring(vpl, &events, None);
+        assert_eq!(straight.len(), matches, "{vpl}");
+        assert_eq!(restoring(vpl, &events, Some(2)), straight, "{vpl}");
+    }
+}
+
 // ---- values --------------------------------------------------------------
 
 /// Doc ambiguity 14, read as `count(x)` reads it: `first(x)` and `last(x)`
