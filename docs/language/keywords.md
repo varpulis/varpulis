@@ -130,8 +130,9 @@ timer due at or before that time fires first; an event with no usable time
 does not move it. A clock that jumps over
 several periods fires a timer once, for the latest of them, and counts the
 others as skipped. A timer's event is the engine's own: a `.watermark()`
-never judges it late. The period and the `initial_delay` are duration
-literals:
+never judges it late. The period and the `initial_delay` are durations: a
+literal, a `const` that holds one, or arithmetic on them. `timer()` reads no
+other argument; `timer(10s, delay: 25s)` does not parse:
 
 ```vpl
 stream Beat = timer(1m, initial_delay: 10s)
@@ -144,9 +145,10 @@ once: the timers fire once for that time, and then fire no more until the
 data's time catches up with it. An event stamped outside the years 1677 to
 2262 does not move the clock; `fire_due` refuses such a time with an error.
 
-A period or delay that is not a duration literal, or a period of zero, is
-refused (E102) whatever the clock: an expression used to become one second,
-and a zero period would fire without end.
+A period or delay that is not a duration the engine reads at load (a number
+with no unit, a `var`), or a period of zero, is refused (E102) whatever the
+clock: such a period used to become one second, and a zero period would fire
+without end.
 
 <!-- engine-refuses: E102 -->
 ```vpl

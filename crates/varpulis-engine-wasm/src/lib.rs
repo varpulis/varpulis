@@ -103,6 +103,10 @@ struct LoadResult {
     streams: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// The validator's warnings on a program that loads, formatted as
+    /// `varpulis check` prints them: what runs, and likely not as meant.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
 /// JSON result for event processing.
@@ -130,7 +134,8 @@ impl WasmEngine {
         Self::default()
     }
 
-    /// Load a VPL program.  Returns JSON: `{ ok, streams, error? }`.
+    /// Load a VPL program.  Returns JSON: `{ ok, streams, error?, warnings? }`,
+    /// `warnings` being the validator's, as `varpulis check` prints them.
     ///
     /// Replaces any previously loaded program.  Call this before processing events.
     pub fn load(&mut self, vpl: &str) -> String {
@@ -142,6 +147,7 @@ impl WasmEngine {
                     ok: false,
                     streams: vec![],
                     error: Some(format!("Parse error: {e}")),
+                    warnings: vec![],
                 });
             }
         };
@@ -152,6 +158,24 @@ impl WasmEngine {
             &program,
             varpulis_core::validate::support::EngineSupport::WITHOUT_TIMERS,
         );
+        // What the validator refuses is refused here too, as by
+        // `varpulis check` and `Program::compile`.
+        let validation = varpulis_core::validate::validate(vpl, &program);
+        if validation.has_errors() {
+            let refused = varpulis_core::validate::ValidationResult {
+                diagnostics: validation
+                    .diagnostics
+                    .into_iter()
+                    .chain(unsupported.diagnostics)
+                    .collect(),
+            };
+            return json(&LoadResult {
+                ok: false,
+                streams: vec![],
+                error: Some(format!("Load error: {}", refused.format(vpl).trim_end())),
+                warnings: vec![],
+            });
+        }
         if unsupported.has_errors() {
             let mut error = format!("Load error: {}", unsupported.format(vpl).trim_end());
             if let Err(e) = Engine::new_sync().load(&program) {
@@ -161,6 +185,7 @@ impl WasmEngine {
                 ok: false,
                 streams: vec![],
                 error: Some(error),
+                warnings: vec![],
             });
         }
 
@@ -178,12 +203,14 @@ impl WasmEngine {
                     ok: true,
                     streams,
                     error: None,
+                    warnings: validation.format(vpl).lines().map(str::to_string).collect(),
                 })
             }
             Err(e) => json(&LoadResult {
                 ok: false,
                 streams: vec![],
                 error: Some(format!("Load error: {e}")),
+                warnings: vec![],
             }),
         }
     }
@@ -463,6 +490,40 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
         assert_eq!(json["ok"], false);
         assert!(json["error"].as_str().unwrap().contains("Parse error"));
+    }
+
+    #[test]
+    fn test_load_refuses_what_check_refuses() {
+        // `.not(B)` with no sequence: the engine alone loaded it and emitted
+        // the B events as the stream's own.
+        let mut engine = WasmEngine::new();
+        let result = engine.load("stream S = A\n    .not(B)\n    .emit(x: x)\n");
+        let json: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(json["ok"], false);
+        let error = json["error"].as_str().unwrap();
+        assert!(error.contains("2:5: error[E020] `.not(B)`"), "{error}");
+        assert!(!engine.is_loaded());
+    }
+
+    #[test]
+    fn test_load_gives_the_warnings() {
+        // A stream whose results go nowhere loads, with the warning
+        // `varpulis check` gives.
+        let mut engine = WasmEngine::new();
+        let result = engine.load("stream S = A\n    .window(5s)\n    .aggregate(n: count())\n");
+        let json: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(json["ok"], true);
+        let warnings = json["warnings"].as_array().unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.as_str().unwrap().contains("1:1: warning[W004]")),
+            "{result}"
+        );
+        // A program with none has no `warnings` field.
+        let result = engine.load("stream S = A\n    .emit(x: x)\n");
+        let json: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert!(json.get("warnings").is_none(), "{result}");
     }
 
     #[test]

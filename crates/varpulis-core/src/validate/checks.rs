@@ -211,6 +211,7 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
             } => {
                 check_stream_source(v, source, span);
                 check_stream_ops(v, ops, op_spans, source, span);
+                super::at_load::check_stream(v, source, ops, op_spans, span);
             }
             Stmt::ConnectorDecl {
                 connector_type,
@@ -242,8 +243,18 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
                     );
                 }
             }
-            Stmt::PatternDecl { expr, .. } => {
+            Stmt::PatternDecl {
+                name, expr, within, ..
+            } => {
                 check_sase_pattern_refs(v, expr, span);
+                if let Some(within) = within {
+                    super::at_load::duration(
+                        v,
+                        within,
+                        &format!("pattern {name} = ... within {{}}"),
+                        span,
+                    );
+                }
             }
             Stmt::Assignment { name, value } => {
                 check_assignment(v, name, span);
@@ -255,6 +266,8 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
             _ => {}
         }
     }
+    super::at_load::check_unread_streams(v, program);
+    super::at_load::check_pattern_partitions(v, program);
 }
 
 // ---------------------------------------------------------------------------
@@ -788,7 +801,24 @@ fn check_stream_ops(
                 );
             }
             StreamOp::Within(expr) => {
-                if !in_sequence {
+                if let StreamSource::Ident(pattern) = source {
+                    if v.symbols.patterns.contains_key(pattern) {
+                        v.emit_with_hint(
+                            Severity::Error,
+                            op_span,
+                            "E020",
+                            format!(
+                                "`.within()` on a stream that reads pattern '{pattern}' is \
+                                 not read"
+                            ),
+                            format!(
+                                "the pattern's own `within` bounds it: write `within ...` in \
+                                 `pattern {pattern} = ...`"
+                            ),
+                        );
+                    }
+                }
+                if !in_sequence && !matches!(source, StreamSource::Ident(p) if v.symbols.patterns.contains_key(p)) {
                     v.emit_with_hint(
                         Severity::Error,
                         op_span,
@@ -798,7 +828,7 @@ fn check_stream_ops(
                             .to_string(),
                     );
                 }
-                check_duration_expr(v, expr, ".within()", op_span);
+                super::at_load::duration(v, expr, ".within({})", op_span);
             }
 
             // --- Sequence tracking ---
@@ -913,7 +943,7 @@ fn check_stream_ops(
                 );
             }
             StreamOp::AllowedLateness(expr) => {
-                check_duration_expr(v, expr, ".allowed_lateness()", op_span);
+                super::at_load::duration(v, expr, ".allowed_lateness({})", op_span);
             }
 
             // --- Emit field validation ---
@@ -1521,27 +1551,6 @@ fn check_boolean_expr(v: &mut Validator, expr: &Expr, context: &str, span: Span)
             );
         }
         _ => {} // Bool literal, comparison, logical, call — all ok
-    }
-}
-
-fn check_duration_expr(v: &mut Validator, expr: &Expr, context: &str, span: Span) {
-    match expr {
-        Expr::Duration(_) | Expr::Ident(_) | Expr::Member { .. } | Expr::Call { .. } => {}
-        Expr::Int(_) => {} // count-based is allowed
-        Expr::Str(_) | Expr::Bool(_) | Expr::Float(_) | Expr::Array(_) | Expr::Null => {
-            v.emit_with_hint(
-                Severity::Error,
-                span,
-                "E061",
-                format!(
-                    "{} must be a duration, got {} literal",
-                    context,
-                    literal_type_name(expr)
-                ),
-                "use a duration like 5s, 1m, 1h".to_string(),
-            );
-        }
-        _ => {} // expressions are ok
     }
 }
 

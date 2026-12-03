@@ -37,6 +37,5 @@ stream PageViewsByCategory = PageView
         view_count: view_count,
         unique_users: unique_users,
         avg_duration_ms: avg_duration,
-        total_duration_ms: total_duration,
-        window_end: now()
+        total_duration_ms: total_duration
     )

@@ -885,7 +885,8 @@ fn parse_inner(source: &str) -> ParseResult<Program> {
         if pair.as_rule() == Rule::program {
             for inner in pair.into_inner() {
                 if inner.as_rule() == Rule::top_level_statement {
-                    statements.push(parse_top_level_statement(inner)?);
+                    statements
+                        .push(parse_top_level_statement(inner).map_err(|e| line_of(e, source))?);
                 }
             }
         }
@@ -909,6 +910,30 @@ fn parse_inner(source: &str) -> ParseResult<Program> {
         other => other,
     })?;
     Ok(crate::optimize::fold_program(program))
+}
+
+/// The line and column of an error raised while building the AST at a
+/// position already in the caller's source (see [`source_span`]).
+fn line_of(error: ParseError, source: &str) -> ParseError {
+    match error {
+        ParseError::Located {
+            line: 0,
+            position,
+            message,
+            hint,
+            ..
+        } if position > 0 => {
+            let (line, column) = varpulis_core::validate::diagnostic_position(source, position);
+            ParseError::Located {
+                line,
+                column,
+                position,
+                message,
+                hint,
+            }
+        }
+        other => other,
+    }
 }
 
 /// Move the position of an error found in the rewritten text to the
@@ -1315,9 +1340,7 @@ fn parse_pattern_decl(pair: pest::iterators::Pair<Rule>) -> ParseResult<Stmt> {
             }
             Rule::pattern_within_clause => {
                 let dur_pair = p.into_inner().expect_next("within duration")?;
-                within = Some(Expr::Duration(
-                    parse_duration(dur_pair.as_str()).map_err(ParseError::InvalidDuration)?,
-                ));
+                within = Some(parse_expr(dur_pair)?);
             }
             Rule::pattern_partition_clause => {
                 let key = p
@@ -1691,14 +1714,30 @@ fn parse_timer_decl(pair: pest::iterators::Pair<Rule>) -> ParseResult<TimerDecl>
     // First argument is the interval (duration expression)
     let interval = parse_expr(inner.expect_next("timer interval")?)?;
 
-    // Optional second argument is initial_delay (named argument)
+    // Optional second argument is initial_delay (named argument). Any
+    // other name used to be dropped, and the timer fired with no delay.
     let mut initial_delay = None;
     for p in inner {
         if p.as_rule() == Rule::named_arg {
+            let position = source_span(&p).start;
             let arg = parse_named_arg(p)?;
-            if arg.name == "initial_delay" {
-                initial_delay = Some(Box::new(arg.value));
+            if arg.name != "initial_delay" {
+                return Err(ParseError::Located {
+                    line: 0,
+                    column: 0,
+                    position,
+                    message: format!(
+                        "timer() does not read `{}:`; it reads its period and `initial_delay:`",
+                        arg.name
+                    ),
+                    hint: Some(
+                        "timer() reads its period and `initial_delay:`: \
+                         timer(10s, initial_delay: 25s)"
+                            .to_string(),
+                    ),
+                });
             }
+            initial_delay = Some(Box::new(arg.value));
         }
     }
 
@@ -2288,13 +2327,14 @@ fn parse_window_args(pair: pest::iterators::Pair<Rule>) -> ParseResult<WindowArg
     let mut policy = None;
 
     for p in inner {
-        if p.as_rule() == Rule::expr {
-            // Need to determine if it's sliding or policy based on context
-            if sliding.is_none() {
-                sliding = Some(parse_expr(p)?);
-            } else {
-                policy = Some(parse_expr(p)?);
+        match p.as_rule() {
+            Rule::window_slide => {
+                sliding = Some(parse_expr(p.into_inner().expect_next("slide")?)?);
             }
+            Rule::window_policy => {
+                policy = Some(parse_expr(p.into_inner().expect_next("policy")?)?);
+            }
+            _ => {}
         }
     }
 

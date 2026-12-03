@@ -63,13 +63,10 @@ event Transaction:
 stream FraudPattern = Login as login
     -> Transaction where user_id == login.user_id
                      and amount < 100 and type == "purchase" as small1
-    .within(1h)
     -> Transaction where user_id == login.user_id
                      and amount < 100 and type == "purchase" as small2
-    .within(30m)
     -> Transaction where user_id == login.user_id
                      and amount < 100 and type == "purchase" as small3
-    .within(30m)
     -> Transaction where user_id == login.user_id
                      and type == "withdrawal" and amount > 1000 as withdrawal
     .within(2h)

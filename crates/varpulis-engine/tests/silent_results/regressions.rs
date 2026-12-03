@@ -226,7 +226,6 @@ fn membership_widens_like_equality() {
 
 /// overview.md: stream operations chain in the order written.
 #[test]
-#[ignore = "a `.where()` written before `->` is applied to the match, where its fields have no value"]
 fn a_where_before_the_arrow_filters_the_first_step() {
     let out = all(
         "stream S = A.where(x > 5) -> B as b\n    .within(10s)\n    .emit(bx: b.x)\n",
@@ -291,7 +290,6 @@ fn a_constant_is_read_in_a_merge_branch_and_in_a_function() {
 /// holds its windows 30 seconds longer"; syntax.md: a `const` is read
 /// anywhere.
 #[test]
-#[ignore = "`.watermark(out_of_order: X)` is zero unless X is a duration literal, a `const` included"]
 fn a_watermark_tolerance_may_be_a_constant() {
     let events = [
         ("A", 1, r#""x":1"#),
@@ -315,28 +313,33 @@ fn a_watermark_tolerance_may_be_a_constant() {
 
 /// sase-patterns.md, "Temporal Constraints": the `within` bounds the run;
 /// a bound that is not a duration is not one the documentation defines.
+/// A number has no unit and is refused; `2 * 5s` is ten seconds
+/// (`at_load::a_constant_duration_expression_is_honoured`).
 #[test]
-#[ignore = "`.within(X)` is five minutes when X is not a duration literal, with no error"]
 fn a_within_that_is_not_a_duration_is_refused() {
-    for bound in ["5", "2 * 5s"] {
-        let vpl = format!("stream S = A as a -> B as b\n    .within({bound})\n    .emit(x: b.x)\n");
-        assert!(
-            Program::check(&vpl).is_err(),
-            "`.within({bound})` loads, and bounds the run to five minutes"
-        );
-    }
+    let vpl = |bound: &str| {
+        format!("stream S = A as a -> B as b\n    .within({bound})\n    .emit(x: b.x)\n")
+    };
+    let refused = Program::compile(&vpl("5")).unwrap_err().to_string();
+    assert!(
+        refused.contains("2:5:") && refused.contains("`.within(5)`"),
+        "{refused}"
+    );
+    Program::compile(&vpl("2 * 5s")).unwrap();
 }
 
 /// builtins.md: `.not(T)` "invalidates active pattern runs if the forbidden
-/// event arrives"; it adds no event to a stream.
+/// event arrives"; on a stream with no run it has no meaning, and it used
+/// to emit the B events as the stream's own. Refused.
 #[test]
-#[ignore = "`.not(B)` on a stream with no sequence emits the B events as the stream's own"]
-fn a_not_on_a_plain_stream_adds_no_event() {
-    let out = all(
-        "stream S = A\n    .not(B)\n    .emit(x: x)\n",
-        &[("A", 0, r#""x":1"#), ("B", 1, r#""x":2"#)],
+fn a_not_on_a_plain_stream_is_refused() {
+    let refused = Program::compile("stream S = A\n    .not(B)\n    .emit(x: x)\n")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("2:5:") && refused.contains("`.not(B)`"),
+        "{refused}"
     );
-    assert_eq!(out, vec![serde_json::json!({"x": 1})]);
 }
 
 /// A rule that `check` accepts and that can never fire.
@@ -347,38 +350,37 @@ fn an_alias_nothing_binds_is_refused() {
     assert!(Program::check(vpl).is_err(), "loads, and never fires");
 }
 
-/// syntax.md, "Inner Join", writes `.window(5m, policy: "watermark")`.
+/// syntax.md, "Inner Join", wrote `.window(5m, policy: "watermark")`. The
+/// engine never read a policy: it was a sliding window with a one-minute
+/// slide. Refused, and gone from the docs.
 #[test]
-#[ignore = "`.window(5s, policy: ...)` is read as a sliding window with a one-minute slide"]
-fn a_window_policy_is_not_a_slide() {
-    let events: Vec<(&str, i64, &str)> = (0..5).map(|i| ("A", i, r#""x":1"#)).collect();
-    let tail = ".aggregate(n: count())\n    .emit(n: n)\n";
-    let plain = all(
-        &format!("stream S = A\n    .window(5s)\n    {tail}"),
-        &events,
+fn a_window_policy_is_refused() {
+    let refused = Program::compile(
+        "stream S = A\n    .window(5s, policy: \"watermark\")\n    .aggregate(n: count())\n    \
+         .emit(n: n)\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        refused.contains("2:5:") && refused.contains("`policy:"),
+        "{refused}"
     );
-    let policy = all(
-        &format!("stream S = A\n    .window(5s, policy: \"watermark\")\n    {tail}"),
-        &events,
-    );
-    assert_eq!(plain, vec![serde_json::json!({"n": 5})]);
-    assert_eq!(policy, plain);
 }
 
 /// windows-aggregations.md, "Window Types": a size is a duration or a
-/// count.
+/// count. `2.5` is neither, and is refused; `2s + 3s` is five seconds.
 #[test]
-#[ignore = "`.window(2.5)` and `.window(2s + 3s)` load as five-minute windows"]
 fn a_window_size_that_is_neither_a_duration_nor_a_count_is_refused() {
-    for size in ["2.5", "2s + 3s"] {
-        let vpl = format!(
-            "stream S = A\n    .window({size})\n    .aggregate(n: count())\n    .emit(n: n)\n"
-        );
-        assert!(
-            Program::check(&vpl).is_err(),
-            "`.window({size})` loads as a five-minute window"
-        );
-    }
+    let vpl = |size: &str| {
+        format!("stream S = A\n    .window({size})\n    .aggregate(n: count())\n    .emit(n: n)\n")
+    };
+    let refused = Program::compile(&vpl("2.5")).unwrap_err().to_string();
+    assert!(
+        refused.contains("2:5:") && refused.contains("`.window(2.5)`"),
+        "{refused}"
+    );
+    let events: Vec<(&str, i64, &str)> = (0..12).map(|i| ("A", i, r#""x":1"#)).collect();
+    assert_eq!(all(&vpl("2s + 3s"), &events), all(&vpl("5s"), &events));
 }
 
 /// overview.md: a stream reads a stream; nothing bounds how many.

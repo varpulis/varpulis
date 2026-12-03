@@ -189,11 +189,13 @@ stream MinuteStats = TemperatureReading
         max_temp: max(temperature),
         count: count()
     )
+    .emit(avg_temp: avg_temp, max_temp: max_temp, count: count)
 
 # 5-second window
 stream RapidStats = SensorReading
     .window(5s)
     .aggregate(readings: count())
+    .emit(readings: readings)
 
 # 1-hour window
 stream HourlyReport = Transaction
@@ -202,6 +204,7 @@ stream HourlyReport = Transaction
         total: sum(amount),
         avg_amount: avg(amount)
     )
+    .emit(total: total, avg_amount: avg_amount)
 ```
 
 **Duration units**: `s` (seconds), `m` (minutes), `h` (hours), `d` (days)
@@ -217,6 +220,7 @@ stream SlidingAvg = TemperatureReading
     .aggregate(
         rolling_avg: avg(temperature)
     )
+    .emit(rolling_avg: rolling_avg)
 
 # 10-second window, slides every 2 seconds
 stream RecentTrend = SensorReading
@@ -225,6 +229,7 @@ stream RecentTrend = SensorReading
         recent_max: max(value),
         recent_min: min(value)
     )
+    .emit(recent_max: recent_max, recent_min: recent_min)
 ```
 
 ### Count-Based Windows
@@ -239,11 +244,13 @@ stream BatchStats = Transaction
         batch_total: sum(amount),
         batch_avg: avg(amount)
     )
+    .emit(batch_total: batch_total, batch_avg: batch_avg)
 
 # Sliding count window: 50 events, slide by 10
 stream RollingBatch = Reading
     .window(50, sliding: 10)
     .aggregate(rolling_sum: sum(value))
+    .emit(rolling_sum: rolling_sum)
 ```
 
 ### Aggregation Functions
@@ -279,6 +286,7 @@ stream PerSensorStats = TemperatureReading
         avg_temp: avg(temperature),
         readings: count()
     )
+    .emit(sensor: sensor, avg_temp: avg_temp, readings: readings)
 
 # Per-customer totals
 stream CustomerTotals = Transaction
@@ -288,6 +296,7 @@ stream CustomerTotals = Transaction
         customer: last(customer_id),
         hourly_spend: sum(amount)
     )
+    .emit(customer: customer, hourly_spend: hourly_spend)
 ```
 
 ### Percentile Aggregations
@@ -305,6 +314,7 @@ stream LatencyStats = RequestEvent
         p99: p99(latency_ms),
         p999: percentile(latency_ms, 0.999)
     )
+    .emit(median_ms: median_ms, p50: p50, p95: p95, p99: p99, p999: p999)
 ```
 
 The `percentile(field, q)` function takes a quantile between 0.0 and 1.0. The `median`, `p50`, `p95`, and `p99` functions are convenient shorthands.
@@ -610,6 +620,12 @@ stream CustomerStats = join(
     total_spent: sum(Orders.amount),
     avg_order: avg(Orders.amount)
 )
+.emit(
+    customer: customer,
+    order_count: order_count,
+    total_spent: total_spent,
+    avg_order: avg_order
+)
 ```
 
 ### Merge Streams
@@ -627,6 +643,7 @@ stream AllSensors = merge(
     total_sensors: count(),
     avg_value: avg(value)
 )
+.emit(total_sensors: total_sensors, avg_value: avg_value)
 ```
 
 ---
@@ -673,6 +690,7 @@ stream HeavyAnalytics = SensorReading
     .context(slow)
     .window(5m)
     .aggregate(avg: avg(value), stddev: stddev(value))
+    .emit(avg: avg, stddev: stddev)
 ```
 
 ### Cross-Context Communication
@@ -695,6 +713,7 @@ stream Stats = Filtered
     .context(analyze)
     .window(1m)
     .aggregate(count: count(), avg_priority: avg(priority))
+    .emit(count: count, avg_priority: avg_priority)
 ```
 
 Cross-context events are delivered via bounded `mpsc` channels.
@@ -723,6 +742,7 @@ stream HighTempMinutes = TemperatureReading
     .where(temperature > 100)
     .window(1m)
     .aggregate(count: count())
+    .emit(count: count)
 
 # Step 3: Add alert
 stream HighTempAlerts = TemperatureReading
@@ -742,6 +762,7 @@ stream DeviceAlerts = SensorReading
     .window(1m)
     .aggregate(avg_val: avg(value))
     .having(avg_val > 100)
+    .emit(avg_val: avg_val)
 ```
 
 ### 3. Set Appropriate Timeouts

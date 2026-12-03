@@ -489,8 +489,8 @@ stream NewsDrivenMove = NewsEvent as news
 # Detect rapid price increase followed by volume spike and then price drop
 stream PumpAndDump = MarketTick as pump_start
     -> MarketTick where symbol == pump_start.symbol and price >= pump_start.price * 1.10 as peak
-    .within(30m)
     -> MarketTick where symbol == pump_start.symbol and price <= peak.price * 0.85 as dump
+    # One bound for the whole sequence, counted from its first event.
     .within(1h)
     .emit(
         signal_type: "PUMP_AND_DUMP",
@@ -504,7 +504,6 @@ stream PumpAndDump = MarketTick as pump_start
 # Order Fill Sequence (for execution quality analysis)
 stream OrderExecution = OrderSubmit as order
     -> OrderAck where order_id == order.id as ack
-    .within(100ms)
     -> OrderFill where order_id == order.id as fill
     .within(1s)
     .emit(
@@ -520,7 +519,6 @@ stream OrderExecution = OrderSubmit as order
 # Detect rapid drop followed by recovery (V-shaped pattern)
 stream FlashCrashRecovery = MarketTick as pre_crash
     -> MarketTick where symbol == pre_crash.symbol and price <= pre_crash.price * 0.95 as bottom
-    .within(5m)
     -> MarketTick where symbol == pre_crash.symbol and price >= pre_crash.price * 0.98 as recovery
     .within(10m)
     .emit(
@@ -576,7 +574,6 @@ stream SpreadWidening = NormalSpreadTicks as normal_spread
 # Three consecutive higher closes
 stream MomentumUp = DailyCandles as day1
     -> OHLCV where symbol == day1.symbol and timeframe == "1d" and close > day1.close as day2
-    .within(2d)
     -> OHLCV where symbol == day1.symbol and timeframe == "1d" and close > day2.close as day3
     .within(2d)
     .emit(

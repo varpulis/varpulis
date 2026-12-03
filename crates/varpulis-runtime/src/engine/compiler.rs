@@ -453,6 +453,41 @@ pub fn compile_to_sase_pattern_with_resolver(
     }
 }
 
+/// `pattern` with `condition` added to its first step's, for an `all` first
+/// step whose `.where()` the syntax tree has no place for
+/// (`all A as a .where(x > 5) -> B`).
+pub(crate) fn with_first_step_condition(pattern: SasePattern, condition: Predicate) -> SasePattern {
+    match pattern {
+        SasePattern::Within(inner, bound) => SasePattern::Within(
+            Box::new(with_first_step_condition(*inner, condition)),
+            bound,
+        ),
+        SasePattern::Seq(mut steps) => {
+            if let Some(first) = steps.first_mut() {
+                let step = std::mem::replace(first, SasePattern::Seq(Vec::new()));
+                *first = with_first_step_condition(step, condition);
+            }
+            SasePattern::Seq(steps)
+        }
+        SasePattern::KleenePlus(inner) => {
+            SasePattern::KleenePlus(Box::new(with_first_step_condition(*inner, condition)))
+        }
+        SasePattern::Event {
+            event_type,
+            predicate,
+            alias,
+        } => SasePattern::Event {
+            event_type,
+            predicate: Some(match predicate {
+                Some(earlier) => Predicate::And(Box::new(earlier), Box::new(condition)),
+                None => condition,
+            }),
+            alias,
+        },
+        other => other,
+    }
+}
+
 /// The names the steps of a sequence capture their events by, which a
 /// step's condition may read them by.
 pub(crate) fn sequence_aliases<'a>(

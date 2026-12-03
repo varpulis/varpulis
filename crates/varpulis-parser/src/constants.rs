@@ -8,7 +8,9 @@
 //! checked "ok" and never did what it said.
 //!
 //! A top-level `let` or `const` whose value folds to a literal now replaces
-//! the name wherever a stream evaluates an expression. Constants are gathered
+//! the name wherever a stream evaluates an expression. Arithmetic on
+//! durations and numbers folds too (`const W = 2 * 5s` is `10s`), so a
+//! constant reads the same in `.within(W)` as in `.within(2 * 5s)`. Constants are gathered
 //! first, in order (one may use an earlier one), so a stream can use a
 //! constant declared below it. The name is left alone where something closer
 //! binds it: a sequence alias, a lambda parameter, a block's own `let`, and
@@ -163,6 +165,13 @@ fn gather(statements: &[Spanned<Stmt>], substitution: &mut Substitution) -> Pars
         let value = expr(value.clone(), substitution, &HashSet::new(), 1);
         substitution.check(s.span.start)?;
         let value = crate::optimize::fold_expr(value);
+        // Arithmetic on a duration, or on an integer and a float, which the
+        // optimizer leaves as written, is evaluated by the rule a duration
+        // argument is read with: `const W = 2 * 5s` holds `10s`.
+        let value = match measure(&value) {
+            Some(_) => value,
+            None => varpulis_core::validate::args::literal(&value).unwrap_or(value),
+        };
         match measure(&value) {
             Some((depth, nodes)) => {
                 if depth > MAX_EXPRESSION_DEPTH {
@@ -345,6 +354,12 @@ fn stream_source(
             }
             StreamSource::Sequence(decl)
         }
+        StreamSource::Timer(decl) => StreamSource::Timer(TimerDecl {
+            interval: expr(decl.interval, sub, bound, 1),
+            initial_delay: decl
+                .initial_delay
+                .map(|d| Box::new(expr(*d, sub, bound, 1))),
+        }),
         other => other,
     }
 }
@@ -377,6 +392,7 @@ fn stream_op(op: StreamOp, sub: &Substitution, bound: &HashSet<String>) -> Strea
             target_context,
         },
         StreamOp::Tap(a) => StreamOp::Tap(args(a)),
+        StreamOp::Watermark(a) => StreamOp::Watermark(args(a)),
         StreamOp::Log(a) => StreamOp::Log(args(a)),
         StreamOp::Print(xs) => StreamOp::Print(xs.into_iter().map(e).collect()),
         StreamOp::Select(items) => StreamOp::Select(

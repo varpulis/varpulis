@@ -108,6 +108,10 @@ fn run() -> Result<(), String> {
             let src = read(&program)?;
             let mut program =
                 Program::compile_with(&src, &replay_options()).map_err(|e| e.to_string())?;
+            // What `check` warns about, the run says too, before its results.
+            for warning in program.warnings() {
+                eprintln!("{warning}");
+            }
             let file = EventFileParser::parse_file(&events)?;
             let stdout = std::io::stdout();
             let mut out = stdout.lock();

@@ -156,6 +156,8 @@ pub struct Program {
     timers: timers::Timers,
     /// What [`CompileOptions::timer_clock`] said.
     timer_clock: Option<TimerClock>,
+    /// The validator's warnings, formatted (see [`Program::warnings`]).
+    warnings: Vec<String>,
 }
 
 impl std::fmt::Debug for Program {
@@ -199,11 +201,12 @@ impl Emit {
 }
 
 impl Program {
-    /// Parse and load a VPL program.
+    /// Parse, validate and load a VPL program.
     ///
     /// Everything that can be rejected is rejected here — syntax, unknown
-    /// event types, a `.filter()` the engine refuses — so a host can `check`
-    /// a file before it is deployed and get the same verdict.
+    /// event types, a `.filter()` the engine refuses, an argument the engine
+    /// cannot read at load such as `.within(5)` — with the message
+    /// `varpulis check` gives, since [`Program::check`] is this same call.
     ///
     /// So is every construct the language has and this engine does not run:
     /// `import`, `context`, `.enrich()` and `.alert(webhook: ...)` are
@@ -226,7 +229,22 @@ impl Program {
         } else {
             EngineSupport::WITHOUT_TIMER_CLOCK
         };
+        let validation = varpulis_core::validate::validate(vpl, &program);
         let unsupported = check_engine_support(&program, support);
+        if validation.has_errors() {
+            // What the validator refuses, the engine would run otherwise
+            // than written, or not at all: refused, with what it says (its
+            // warnings too) and what this engine does not run.
+            let refused = varpulis_core::validate::ValidationResult {
+                diagnostics: validation
+                    .diagnostics
+                    .iter()
+                    .chain(&unsupported.diagnostics)
+                    .cloned()
+                    .collect(),
+            };
+            return Err(Error::Invalid(refused.format(vpl).trim_end().to_string()));
+        }
         let mut engine = Engine::new_sync();
         let loaded = engine.load(&program);
         if unsupported.has_errors() {
@@ -239,6 +257,7 @@ impl Program {
             return Err(Error::Invalid(msg));
         }
         loaded?;
+        let warnings = validation.format(vpl).lines().map(str::to_string).collect();
         let sources = engine.source_bindings().to_vec();
         let sinks = engine.sink_bindings();
         let timers =
@@ -253,7 +272,16 @@ impl Program {
             losses_base: LossCounters::default(),
             timers,
             timer_clock: options.timer_clock,
+            warnings,
         })
+    }
+
+    /// The validator's warnings on this program, formatted as
+    /// [`Program::check_with_warnings`] gives them: what loads and runs, and
+    /// likely not as meant (a stream whose results go nowhere, an unbounded
+    /// closure).
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     /// [`Program::compile`] without keeping the result. Same verdict.
@@ -264,15 +292,7 @@ impl Program {
     /// [`Program::check_with_warnings`] for a program to be compiled with
     /// `options`: the verdict of [`Program::compile_with`].
     pub fn check_with(vpl: &str, options: &CompileOptions) -> Result<Vec<String>, Error> {
-        let program = varpulis_parser::parse(vpl).map_err(|e| Error::Parse(e.to_string()))?;
-        let validation = varpulis_core::validate::validate(vpl, &program);
-        if validation.has_errors() {
-            return Err(Error::Invalid(
-                validation.format(vpl).trim_end().to_string(),
-            ));
-        }
-        Self::compile_with(vpl, options)?;
-        Ok(validation.format(vpl).lines().map(str::to_string).collect())
+        Self::compile_with(vpl, options).map(|program| program.warnings)
     }
 
     /// [`Program::check`], returning the validator's warnings as formatted
@@ -280,9 +300,8 @@ impl Program {
     ///
     /// A check is the parse, the semantic validator (unknown event types when
     /// the program declares its events, unbounded closures, regular
-    /// expressions that do not compile, ...) and a load into the engine.
-    /// [`Program::compile`] skips the validator: a host decides whether to
-    /// check first.
+    /// expressions that do not compile, ...) and a load into the engine:
+    /// [`Program::compile`], whose verdict and message it gives.
     pub fn check_with_warnings(vpl: &str) -> Result<Vec<String>, Error> {
         Self::check_with(vpl, &CompileOptions::default())
     }

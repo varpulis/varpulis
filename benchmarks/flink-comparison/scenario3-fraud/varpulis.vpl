@@ -35,12 +35,10 @@ stream LargeWithdrawals = Transaction
 # Pattern de fraude: Transaction suspecte → 3+ petites transactions → Gros retrait
 stream FraudPattern = SuspiciousTransactions as suspicious
     -> SmallTransactions where user_id == suspicious.user_id as small1
-    .within(1h)
     -> SmallTransactions where user_id == suspicious.user_id as small2
-    .within(30m)
     -> SmallTransactions where user_id == suspicious.user_id as small3
-    .within(30m)
     -> LargeWithdrawals where user_id == suspicious.user_id as withdrawal
+    # One bound for the whole sequence, counted from its first event.
     .within(2h)
     .emit(
         alert_type: "FRAUD_PATTERN_DETECTED",

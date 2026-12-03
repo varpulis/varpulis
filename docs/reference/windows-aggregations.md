@@ -78,6 +78,12 @@ stream MinuteStats = SensorReading
         min_value: min(value),
         count: count()
     )
+    .emit(
+        avg_value: avg_value,
+        max_value: max_value,
+        min_value: min_value,
+        count: count
+    )
 ```
 
 **Implementation:** `TumblingWindow` struct in `varpulis-runtime/src/window.rs:15`
@@ -113,6 +119,7 @@ stream RollingAverage = TemperatureReading
         rolling_avg: avg(temperature),
         recent_max: max(temperature)
     )
+    .emit(rolling_avg: rolling_avg, recent_max: recent_max)
 ```
 
 **Implementation:** `SlidingWindow` struct in `varpulis-runtime/src/window.rs:77`
@@ -146,6 +153,7 @@ stream BatchProcessor = Transaction
         batch_total: sum(amount),
         batch_count: count()
     )
+    .emit(batch_total: batch_total, batch_count: batch_count)
 ```
 
 **Implementation:** `CountWindow` struct in `varpulis-runtime/src/window.rs:146`
@@ -174,6 +182,7 @@ stream RollingBatch = Reading
     .aggregate(
         rolling_sum: sum(value)
     )
+    .emit(rolling_sum: rolling_sum)
 ```
 
 **Implementation:** `SlidingCountWindow` struct in `varpulis-runtime/src/window.rs:194`
@@ -218,6 +227,7 @@ stream PerDeviceStats = SensorReading
         avg_reading: avg(value),
         readings: count()
     )
+    .emit(device: device, avg_reading: avg_reading, readings: readings)
 ```
 
 **Implementations:**
@@ -582,6 +592,7 @@ stream RollingStats = MarketData
         low: min(price),
         volatility: stddev(price)
     )
+    .emit(vwap: vwap, high: high, low: low, volatility: volatility)
 ```
 
 ### Batch Processing
@@ -596,6 +607,12 @@ stream BatchReport = Transaction
         unique_customers: count(distinct(customer_id))
     )
     .print("Processed batch:", batch_num, "txns,", total_value, "total")
+    .emit(
+        batch_num: batch_num,
+        total_value: total_value,
+        avg_value: avg_value,
+        unique_customers: unique_customers
+    )
 ```
 
 ### Latency Percentiles
@@ -632,6 +649,7 @@ stream DeviceMinutes = SensorReading
         device: last(device_id),
         minute_avg: avg(value)
     )
+    .emit(device: device, minute_avg: minute_avg)
 
 # Second level: all-device hour stats
 stream HourlyOverview = DeviceMinutes
@@ -640,6 +658,11 @@ stream HourlyOverview = DeviceMinutes
         active_devices: count(distinct(device)),
         overall_avg: avg(minute_avg),
         hottest_device: max(minute_avg)
+    )
+    .emit(
+        active_devices: active_devices,
+        overall_avg: overall_avg,
+        hottest_device: hottest_device
     )
 ```
 

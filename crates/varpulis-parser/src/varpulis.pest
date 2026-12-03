@@ -285,7 +285,10 @@ trend_agg_func = { identifier ~ "(" ~ expr? ~ ")" }
 select_list = { select_item ~ ("," ~ select_item)* }
 select_item = { (identifier ~ ":" ~ expr) | identifier }
 
-window_args = { "session" ~ ":" ~ expr | expr ~ ("," ~ "sliding" ~ ":" ~ expr)? ~ ("," ~ "policy" ~ ":" ~ expr)? }
+window_args = { "session" ~ ":" ~ expr | expr ~ window_slide? ~ window_policy? }
+window_slide = { "," ~ "sliding" ~ ":" ~ expr }
+// Parsed so that `varpulis check` can say the engine does not read it.
+window_policy = { "," ~ "policy" ~ ":" ~ expr }
 
 agg_list = { agg_item ~ ("," ~ agg_item)* }
 agg_item = { identifier ~ ":" ~ expr }
@@ -315,7 +318,9 @@ pattern_decl = {
     pattern_within_clause? ~ pattern_partition_clause?
 }
 
-pattern_within_clause = { &kw_within ~ "within" ~ duration }
+// A duration the engine reads at load: a literal, a `const`, or arithmetic
+// on them; the validator refuses anything else.
+pattern_within_clause = { &kw_within ~ "within" ~ expr }
 pattern_partition_clause = { &kw_partition ~ "partition" ~ &kw_by ~ "by" ~ identifier }
 
 // Arrow syntax for patterns: A -> all B where cond as b -> C

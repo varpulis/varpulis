@@ -49,6 +49,16 @@ block's own `let`; and `lower(x)` stays a call to `lower` even next to a
 `let lower`. A `var` is not visible to streams: its value can change, and a
 stream reads the event's field of that name instead.
 
+Some arguments are read once, when the program loads: a `.within()`, a
+window's size, slide and session gap, `.watermark(out_of_order: ...)`,
+`.allowed_lateness()`, a pattern's `within`, and the period and
+`initial_delay` of a `timer()`. Each is a duration literal, a `const` that
+holds one, or arithmetic on them (`2 * W`, `1h / 4`). A number with no unit
+(`.within(5)`), a `var` and a field are refused (E061, E102 for a timer):
+they used to become five minutes, one minute, one second or zero. A window's
+size may also be a whole number of events (`.window(100)`), and a count
+window slides by a count (`.window(100, sliding: 10)`).
+
 ## Stream Declaration
 
 ### Simple Stream
@@ -265,11 +275,13 @@ stream WindowedTrades = Trades
         count: count(),
         avg_price: avg(price)
     )
+    .emit(count: count, avg_price: avg_price)
 
 # Sliding window (5 min, slide 1 min)
 stream SlidingMetrics = Trades
     .window(5m, sliding: 1m)
-    .aggregate(sum(volume))
+    .aggregate(volume: sum(volume))
+    .emit(volume: volume)
 ```
 
 ## Multi-stream Aggregation
@@ -287,6 +299,12 @@ stream BuildingMetrics = merge(
     max_temp: max(temperature),
     sensor_count: count(distinct(sensor_id))
 )
+.emit(
+    avg_temp: avg_temp,
+    min_temp: min_temp,
+    max_temp: max_temp,
+    sensor_count: sensor_count
+)
 ```
 
 ## Joins
@@ -301,7 +319,7 @@ stream EnrichedOrders = join(
     stream Inventory = InventoryEvent
         on Orders.product_id == Inventory.product_id
 )
-.window(5m, policy: "watermark")
+.window(5m)
 .emit(
     order_id: Orders.id,
     customer_name: Customers.name,

@@ -3,6 +3,7 @@
 //! This module provides the core engine that processes events and executes
 //! stream definitions written in VPL.
 
+mod at_load;
 #[cfg(feature = "async-runtime")]
 mod barrier;
 #[cfg(feature = "async-runtime")]
@@ -974,6 +975,21 @@ impl Engine {
                     within,
                     partition_by,
                 } => {
+                    // Read once, here: a `within` the engine cannot read is
+                    // refused, where it used to leave the pattern unbounded.
+                    let within = within
+                        .as_ref()
+                        .map(|w| {
+                            varpulis_core::validate::args::duration_ns(w)
+                                .map(varpulis_core::ast::Expr::Duration)
+                                .map_err(|why| {
+                                    error::EngineError::Compilation(format!(
+                                        "pattern '{name}': within `{}`: {why}",
+                                        varpulis_core::validate::args::render(w)
+                                    ))
+                                })
+                        })
+                        .transpose()?;
                     let named_pattern = NamedPattern {
                         name: name.clone(),
                         expr: expr.clone(),

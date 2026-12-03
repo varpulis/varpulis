@@ -46,6 +46,16 @@ fn filters_only(stream: &StreamDefinition) -> bool {
     matches!(stream.operations.as_slice(), [] | [RuntimeOp::WhereExpr(_)])
 }
 
+/// An argument `at_load::resolve` leaves as a literal that is not one: a
+/// host that built the operators itself. Refused, where a default used to
+/// stand in for it.
+fn not_read(what: &str, expr: &Expr) -> super::error::EngineError {
+    super::error::EngineError::Compilation(format!(
+        "{what} `{}` is not a value the engine reads at load",
+        varpulis_core::validate::args::render(expr)
+    ))
+}
+
 impl Engine {
     pub(super) fn register_stream(
         &mut self,
@@ -53,6 +63,10 @@ impl Engine {
         source: &StreamSource,
         ops: &[StreamOp],
     ) -> Result<(), super::error::EngineError> {
+        // Every argument read at load evaluated, or the load refused; a
+        // `.where()` before the first `->` made the first step's condition.
+        let (source, ops) = super::at_load::resolve(name, source, ops)?;
+        let (source, ops) = (&source, ops.as_slice());
         // Extract context assignments from stream ops
         #[allow(unused_variables)]
         for (emit_idx, op) in ops.iter().enumerate() {
@@ -290,22 +304,16 @@ impl Engine {
             }
             StreamSource::Timer(decl) => {
                 // Extract interval from duration expression
-                let interval_ns = match &decl.interval {
-                    varpulis_core::ast::Expr::Duration(ns) => *ns,
-                    _ => {
-                        warn!("Timer interval must be a duration, defaulting to 1s");
-                        1_000_000_000u64 // 1 second default
-                    }
+                let varpulis_core::ast::Expr::Duration(interval_ns) = decl.interval else {
+                    return Err(not_read("the period of timer()", &decl.interval));
                 };
 
                 // Extract optional initial delay
-                let initial_delay_ns =
-                    decl.initial_delay
-                        .as_ref()
-                        .and_then(|expr| match expr.as_ref() {
-                            varpulis_core::ast::Expr::Duration(ns) => Some(*ns),
-                            _ => None,
-                        });
+                let initial_delay_ns = match decl.initial_delay.as_deref() {
+                    None => None,
+                    Some(varpulis_core::ast::Expr::Duration(ns)) => Some(*ns),
+                    Some(other) => return Err(not_read("the initial_delay of timer()", other)),
+                };
 
                 // Create timer event type based on stream name
                 let timer_event_type = format!("Timer_{name}");
@@ -479,6 +487,12 @@ impl Engine {
             .unwrap_or_else(Duration::zero);
 
         // For SASE+ pattern compilation
+        // The condition of an `all` first step: a `.where()` before the
+        // first `->`, which `at_load::resolve` leaves there only for an
+        // `all` source, whose syntax has no place for one.
+        let mut first_step_condition: Option<Expr> = None;
+        let mut seen_arrow = false;
+        let has_arrow = ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_)));
         let mut followed_by_clauses: Vec<varpulis_core::ast::FollowedByClause> = Vec::new();
         let mut negation_clauses: Vec<varpulis_core::ast::FollowedByClause> = Vec::new();
         let mut global_within: Option<std::time::Duration> = None;
@@ -618,7 +632,15 @@ impl Engine {
 
         for op in ops {
             match op {
+                StreamOp::Where(condition) if has_arrow && !seen_arrow => {
+                    first_step_condition = Some(super::at_load::and(
+                        first_step_condition.take(),
+                        condition.clone(),
+                    ));
+                    continue;
+                }
                 StreamOp::FollowedBy(clause) => {
+                    seen_arrow = true;
                     // Store raw clause for SASE+ compilation
                     followed_by_clauses.push(clause.clone());
                     // Resolve event type for routing registration
@@ -629,10 +651,9 @@ impl Engine {
                     continue;
                 }
                 StreamOp::Within(expr) => {
-                    // Parse duration from expression
-                    let duration_ns = match expr {
-                        varpulis_core::ast::Expr::Duration(ns) => *ns,
-                        _ => 300_000_000_000u64, // 5 minutes default
+                    // A literal by now: `at_load::resolve` evaluated it.
+                    let varpulis_core::ast::Expr::Duration(duration_ns) = *expr else {
+                        return Err(not_read(".within()", expr));
                     };
                     global_within = Some(std::time::Duration::from_nanos(duration_ns));
                     within_expr_for_hamlet = Some(expr.clone());
@@ -767,9 +788,8 @@ impl Engine {
                 StreamOp::Window(args) => {
                     // Check for session window first
                     if let Some(ref gap_expr) = args.session_gap {
-                        let gap_ns = match gap_expr {
-                            varpulis_core::ast::Expr::Duration(ns) => *ns,
-                            _ => 300_000_000_000, // 5 minute default
+                        let varpulis_core::ast::Expr::Duration(gap_ns) = *gap_expr else {
+                            return Err(not_read(".window(session: ...)", gap_expr));
                         };
                         let gap = Duration::nanoseconds(gap_ns as i64);
                         if let Some(ref key) = partition_key {
@@ -819,10 +839,15 @@ impl Engine {
                                 let count = *count as usize;
 
                                 // Get slide amount if specified (default to window size for tumbling)
-                                let slide = args.sliding.as_ref().map(|s| match s {
-                                    varpulis_core::ast::Expr::Int(n) => *n as usize,
-                                    _ => 1,
-                                });
+                                let slide = match args.sliding.as_ref() {
+                                    None => None,
+                                    Some(varpulis_core::ast::Expr::Int(n)) if *n > 0 => {
+                                        Some(*n as usize)
+                                    }
+                                    Some(other) => {
+                                        return Err(not_read(".window(N, sliding: ...)", other))
+                                    }
+                                };
 
                                 // If we have a partition key, use partitioned window
                                 if let Some(ref key) = partition_key {
@@ -854,18 +879,21 @@ impl Engine {
                             varpulis_core::ast::Expr::Duration(ns) => {
                                 // Time-based window
                                 let duration = Duration::nanoseconds(*ns as i64);
+                                let sliding = match args.sliding.as_ref() {
+                                    None => None,
+                                    Some(varpulis_core::ast::Expr::Duration(ns)) => {
+                                        Some(Duration::nanoseconds(*ns as i64))
+                                    }
+                                    Some(other) => {
+                                        return Err(not_read(".window(sliding: ...)", other))
+                                    }
+                                };
                                 if watermark_driven {
                                     // C2b: every time window on a watermark
                                     // stream uses the binned event-time
                                     // implementation (tumbling = slide ==
                                     // window), regardless of the ratio gate.
-                                    let slide =
-                                        args.sliding.as_ref().map_or(duration, |s| match s {
-                                            varpulis_core::ast::Expr::Duration(ns) => {
-                                                Duration::nanoseconds(*ns as i64)
-                                            }
-                                            _ => Duration::nanoseconds(60_000_000_000),
-                                        });
+                                    let slide = sliding.unwrap_or(duration);
                                     let wt = if let Some(ref key) = partition_key {
                                         WindowType::PartitionedBinnedSliding(
                                             PartitionedBinnedSlidingWindow::new_watermark_driven(
@@ -889,12 +917,7 @@ impl Engine {
                                     runtime_ops.push(RuntimeOp::Window(wt));
                                 } else if let Some(ref key) = partition_key {
                                     // Partitioned time-based window
-                                    if let Some(sliding) = &args.sliding {
-                                        let slide_ns = match sliding {
-                                            varpulis_core::ast::Expr::Duration(ns) => *ns,
-                                            _ => 60_000_000_000, // 1 minute default
-                                        };
-                                        let slide = Duration::nanoseconds(slide_ns as i64);
+                                    if let Some(slide) = sliding {
                                         let ratio = duration
                                             .num_milliseconds()
                                             .checked_div(slide.num_milliseconds().max(1))
@@ -931,12 +954,7 @@ impl Engine {
                                             ),
                                         ));
                                     }
-                                } else if let Some(sliding) = &args.sliding {
-                                    let slide_ns = match sliding {
-                                        varpulis_core::ast::Expr::Duration(ns) => *ns,
-                                        _ => 60_000_000_000, // 1 minute default
-                                    };
-                                    let slide = Duration::nanoseconds(slide_ns as i64);
+                                } else if let Some(slide) = sliding {
                                     let ratio = duration
                                         .num_milliseconds()
                                         .checked_div(slide.num_milliseconds().max(1))
@@ -960,43 +978,7 @@ impl Engine {
                                     )));
                                 }
                             }
-                            _ => {
-                                // Default to 5 minute tumbling window
-                                let duration = Duration::nanoseconds(300_000_000_000);
-                                if watermark_driven {
-                                    let wt = if let Some(ref key) = partition_key {
-                                        WindowType::PartitionedBinnedSliding(
-                                            PartitionedBinnedSlidingWindow::new_watermark_driven(
-                                                key.clone(),
-                                                duration,
-                                                duration,
-                                                Vec::new(),
-                                                allowed_lateness,
-                                            ),
-                                        )
-                                    } else {
-                                        WindowType::BinnedSliding(
-                                            BinnedSlidingWindow::new_watermark_driven(
-                                                duration,
-                                                duration,
-                                                Vec::new(),
-                                                allowed_lateness,
-                                            ),
-                                        )
-                                    };
-                                    runtime_ops.push(RuntimeOp::Window(wt));
-                                } else if let Some(ref key) = partition_key {
-                                    runtime_ops.push(RuntimeOp::Window(
-                                        WindowType::PartitionedTumbling(
-                                            PartitionedTumblingWindow::new(key.clone(), duration),
-                                        ),
-                                    ));
-                                } else {
-                                    runtime_ops.push(RuntimeOp::Window(WindowType::Tumbling(
-                                        TumblingWindow::new(duration),
-                                    )));
-                                }
-                            }
+                            other => return Err(not_read(".window()", other)),
                         }
                     } // close else (non-session)
                 }
@@ -1548,6 +1530,7 @@ impl Engine {
         // === Detection Mode (SASE) ===
         let sase_engine = self.compile_sase_detection(
             source,
+            first_step_condition.as_ref(),
             &followed_by_clauses,
             &negation_clauses,
             global_within,
@@ -1851,6 +1834,7 @@ impl Engine {
     fn compile_sase_detection(
         &self,
         source: &StreamSource,
+        first_step_condition: Option<&Expr>,
         followed_by_clauses: &[varpulis_core::ast::FollowedByClause],
         negation_clauses: &[varpulis_core::ast::FollowedByClause],
         global_within: Option<std::time::Duration>,
@@ -1902,6 +1886,8 @@ impl Engine {
             runtime_ops.insert(0, RuntimeOp::Sequence(seq_cfg));
 
             // Compile to SASE+ pattern with stream resolution
+            let aliases = compiler::sequence_aliases(source, followed_by_clauses);
+            let is_alias = |name: &str| aliases.contains(&name);
             if let Some(pattern) = compiler::compile_to_sase_pattern_with_resolver(
                 source,
                 followed_by_clauses,
@@ -1909,6 +1895,13 @@ impl Engine {
                 global_within,
                 &stream_resolver,
             ) {
+                let pattern = match first_step_condition {
+                    Some(condition) => compiler::with_first_step_condition(
+                        pattern,
+                        compiler::step_condition(condition, &is_alias),
+                    ),
+                    None => pattern,
+                };
                 let mut engine = time_semantics.apply(SaseEngine::new(pattern));
 
                 // Wire up expression evaluator for Predicate::Expr support
@@ -1924,8 +1917,6 @@ impl Engine {
                 engine = apply_sase_modes(engine, selection_mode, emission_mode);
 
                 // Add global negation conditions
-                let aliases = compiler::sequence_aliases(source, followed_by_clauses);
-                let is_alias = |name: &str| aliases.contains(&name);
                 for clause in negation_clauses {
                     let (event_type, predicate) =
                         compiler::negation_condition(clause, &is_alias, &stream_resolver);
@@ -1955,10 +1946,19 @@ impl Engine {
                 }
             });
 
-            // Extract partition key from the pattern declaration
+            // Extract partition key from the pattern declaration. A stream
+            // that partitions by another key is refused (the validator's
+            // E015): the pattern's key used to replace it with no word.
             if let Some(varpulis_core::ast::Expr::Ident(field)) =
                 named_pattern.partition_by.as_ref()
             {
+                if let Some(key) = partition_key.as_ref().filter(|key| *key != field) {
+                    return Err(super::error::EngineError::Compilation(format!(
+                        "`.partition_by({key})` on a stream that reads pattern \
+                         '{pattern_name}', which is partitioned by `{field}`: the engine runs \
+                         one key"
+                    )));
+                }
                 *partition_key = Some(field.clone());
             }
 

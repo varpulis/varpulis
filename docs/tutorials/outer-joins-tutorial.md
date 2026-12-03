@@ -229,16 +229,19 @@ stream MatchedPerWindow = Reconciliation
     .where(match_status == "matched")
     .window(10m)
     .aggregate(matched: count())
+    .emit(matched: matched)
 
 stream UnmatchedOrdersPerWindow = Reconciliation
     .where(match_status == "order_no_payment")
     .window(10m)
     .aggregate(unmatched_orders: count())
+    .emit(unmatched_orders: unmatched_orders)
 
 stream OrphanPaymentsPerWindow = Reconciliation
     .where(match_status == "payment_no_order")
     .window(10m)
     .aggregate(orphan_payments: count())
+    .emit(orphan_payments: orphan_payments)
 ```
 
 ---

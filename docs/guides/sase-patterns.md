@@ -56,6 +56,23 @@ stream BruteForce = LoginFailed as f
     .emit(failures: count(fails) + 1)
 ```
 
+The operators written after the steps act on the match. A `.where()`
+written after a step and before the next `->` reads that step's events, and
+filters it: `Login.where(country != "FR") -> Transfer as t` is
+`Login where country != "FR" -> Transfer as t`, and
+`-> Transfer as t .where(amount > 5000) -> Logout` is
+`-> Transfer where amount > 5000 as t -> Logout`. It reads the step's own
+fields. One that reads an alias is refused (E022): the step is judged
+before a later step binds its event. A condition on several steps goes in
+the `where` of the later one (`-> Transfer where user_id == l.user_id as t`)
+or in a `.where()` after the last step. Any other operator that acts on
+events (`.emit()`, `.select()`, `.window()`, `.print()`, ...) written before
+a `->` is refused (E022): it would act on the match. A stream takes one
+`.within()`, one `.partition_by()`, one selection mode and one emission
+mode; a second is refused (E015), and so is a `.partition_by()` on a stream
+that reads a pattern with another `partition by`. `.not()` and the modes
+have no meaning on a stream with no sequence, and are refused there (E020).
+
 ### When to Use Which
 
 | | Named pattern | Inline stream expression |
@@ -145,8 +162,10 @@ Emission controls **how many `MatchResult`s a completed run produces**. This is 
 Emit **one match per Kleene event extension**. Linear in the size of the Kleene closure. Most ergonomic for "for each B captured, do something" patterns.
 
 ```vpl
-# Each fail event triggers one alert
-stream FailedAttempt = LoginFailed as fail
+# One alert each time the closure takes a failure
+stream FailedAttempts = LoginFailed as first
+    -> all LoginFailed where user_id == first.user_id as fail
+    .within(5m)
     .each()    # default — can be omitted
     .emit(alert: "Login failed", user: fail.user_id)
 ```

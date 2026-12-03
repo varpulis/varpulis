@@ -92,6 +92,7 @@ stream Stats = SensorReading
     .context(analytics)
     .window(1m)
     .aggregate(avg_value: avg(value), count: count())
+    .emit(avg_value: avg_value, count: count)
 ```
 
 Streams without `.context()` run in the default single-threaded engine (backward compatible).
