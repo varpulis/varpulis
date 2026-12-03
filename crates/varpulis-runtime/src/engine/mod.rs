@@ -2366,12 +2366,26 @@ impl Engine {
         self.seed_quiet_sources();
 
         // Where an event with no usable time goes: the times the snapshot
-        // had read, of the types this program reads.
-        for (event_type, ns) in &cp.latest_event_time_by_type {
+        // had read, of the types this program reads. A snapshot written
+        // before it kept them has neither; its source clocks stand in for
+        // them: the latest time of each type on the sync path, of the
+        // events the watermark let through.
+        let written_before =
+            cp.latest_event_time.is_none() && cp.latest_event_time_by_type.is_empty();
+        let times = if written_before {
+            &cp.source_clocks
+        } else {
+            &cp.latest_event_time_by_type
+        };
+        let mut latest_of_any = cp.latest_event_time.map(DateTime::from_timestamp_nanos);
+        for (event_type, ns) in times {
             if !self.reads_time_of(event_type) {
                 continue;
             }
             let at = DateTime::from_timestamp_nanos(*ns);
+            if written_before {
+                latest_of_any = latest_of_any.max(Some(at));
+            }
             match self.latest_event_time_by_type.get_mut(event_type.as_str()) {
                 Some(latest) => {
                     if at > *latest {
@@ -2384,9 +2398,7 @@ impl Engine {
                 }
             }
         }
-        self.latest_event_time = self
-            .latest_event_time
-            .max(cp.latest_event_time.map(DateTime::from_timestamp_nanos));
+        self.latest_event_time = self.latest_event_time.max(latest_of_any);
 
         info!(
             "Engine restored: {} events processed, {} streams with state (schema v{})",

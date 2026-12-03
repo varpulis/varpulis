@@ -886,6 +886,32 @@ stream SA = A
     assert_eq!(program.losses().late_events, 0);
 }
 
+/// The time of its type is the latest one read, not the last: after b2,
+/// late and dropped, an event with no usable time goes at b1's time and is
+/// kept. At b2's it would be dropped too.
+#[test]
+fn an_unreadable_time_takes_the_latest_time_read_not_the_last() {
+    let behind_a_watermark = "
+event B:
+    k: str
+
+stream G = B
+    .watermark(out_of_order: 0s)
+    .allowed_lateness(0s)
+    .emit(k: k)
+";
+    let mut program = compile(behind_a_watermark);
+    let mut out = placed(&mut program, "B", &at(30, r#""k": "b1""#));
+    out.extend(placed(&mut program, "B", &at(25, r#""k": "b2""#)));
+    out.extend(placed(&mut program, "B", &no_time("u")));
+    let g: Vec<(&str, DateTime<Utc>)> = out
+        .iter()
+        .map(|(_, at, p)| (p["k"].as_str().unwrap(), *at))
+        .collect();
+    assert_eq!(g, vec![("b1", time(30)), ("u", time(30))], "{out:?}");
+    assert_eq!(program.losses().late_events, 1);
+}
+
 /// Only the event types the program reads give it a time: an event of a
 /// type it does not read, stamped hours ahead, would otherwise set where an
 /// event with no usable time and no time of its own type goes.
@@ -1013,6 +1039,54 @@ fn a_snapshot_keeps_where_an_unreadable_time_goes() {
         time_in(&b, "T").to_rfc3339(),
         "2026-11-29T11:00:00+00:00",
         "{b:?}"
+    );
+}
+
+/// Restored into a program that has read further, a snapshot leaves it the
+/// later time of each type, and of any, as it leaves each type the later
+/// of its two clocks.
+#[test]
+fn a_restore_keeps_the_later_of_two_times() {
+    let three = "
+event A:
+    k: str
+
+event B:
+    k: str
+
+event C:
+    k: str
+
+stream S = A
+    .emit(k: k)
+
+stream T = B
+    .emit(k: k)
+
+stream U = C
+    .emit(k: k)
+";
+    let mut earlier = compile(three);
+    placed(&mut earlier, "A", &at(1, r#""k": "x""#));
+    placed(&mut earlier, "B", &at(2, r#""k": "y""#));
+    let snapshot = earlier.snapshot().unwrap();
+
+    let mut program = compile(three);
+    placed(&mut program, "A", &at_hour(12, r#""k": "a""#));
+    program.restore(&snapshot).unwrap();
+    // A: 12:00 here, 10:00:01 in the snapshot.
+    let u = placed(&mut program, "A", &no_time("u"));
+    assert_eq!(
+        time_in(&u, "S").to_rfc3339(),
+        "2026-11-29T12:00:00+00:00",
+        "{u:?}"
+    );
+    // No C read: the latest time of any type, 12:00 here, 10:00:02 there.
+    let v = placed(&mut program, "C", &no_time("v"));
+    assert_eq!(
+        time_in(&v, "U").to_rfc3339(),
+        "2026-11-29T12:00:00+00:00",
+        "{v:?}"
     );
 }
 

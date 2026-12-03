@@ -110,9 +110,14 @@ pub struct LossCounters {
     /// arrival time, and `timestamp` has no value on it.
     pub times_unreadable: u64,
     /// Events dropped for coming too late: behind the watermark by more
-    /// than a stream's `.allowed_lateness()` allows, or after a time
-    /// window's time had passed the end of the window they belong to, so
-    /// that the window had already given its result.
+    /// than a stream's `.allowed_lateness()` allows; within it, at a
+    /// `.watermark()` tumbling or sliding window whose windows for the event
+    /// had all given their result; or, with the `arrow` feature, at the
+    /// columnar `.window().aggregate()` that had already flushed the
+    /// event's bin. Other windows drop no late event and count none: a
+    /// tumbling window without `.watermark()` takes it into the window open
+    /// when it comes, and a `.watermark()` session window gives it a session
+    /// of its own.
     ///
     /// Counted once per event at each place that drops it: before any
     /// stream (the watermark), or at a window. An event that the windows of

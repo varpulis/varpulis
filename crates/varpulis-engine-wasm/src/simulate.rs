@@ -63,8 +63,12 @@ pub struct Losses {
     /// arrival, with no value for `timestamp`.
     pub times_unreadable: u64,
     /// Events dropped for coming too late: behind the watermark past a
-    /// stream's `.allowed_lateness()`, or after their time window had given
-    /// its result. Once per event at each place that drops it.
+    /// stream's `.allowed_lateness()`, or kept by a `.watermark()` tumbling
+    /// or sliding window after all their windows had given their result.
+    /// Once per event at each place that drops it. A tumbling window
+    /// without `.watermark()` takes a late event into the window open when
+    /// it comes, and a `.watermark()` session window gives it a session of
+    /// its own; neither counts it.
     pub late_events: u64,
 }
 

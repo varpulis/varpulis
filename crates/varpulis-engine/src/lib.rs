@@ -392,8 +392,9 @@ impl Program {
         let mut emits = Vec::new();
         let mut run: Vec<Event> = Vec::with_capacity(events.len());
         for event in events {
-            // An event with no usable time moves no clock: the engine places
-            // it at a time it has read, or leaves it at its arrival.
+            // An event with no usable time does not move the timers' clock:
+            // the engine places it at a time it has read, or leaves it at its
+            // arrival.
             let fired = if event.time_unreadable() {
                 Vec::new()
             } else {

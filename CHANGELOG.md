@@ -14,23 +14,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.within()` saw hours go by, a time window closed, and the historical
   events after it were late. The engine now places such an event at the
   latest time it has read of the event's type, else at the latest time it
-  has read of any type, else at its arrival time. The event moves no
-  clock: it feeds none of these times, and starts or moves no type's clock
-  or watermark, nor a sequence's own watermark. Only the types the program
-  reads feed them, timer fires do not, and a snapshot keeps them. Under
-  `TimerClock::EventTime` (`varpulis simulate`, `varpulis check`) it does
-  not move the timers' clock either. A time window that takes the event
-  still moves its own clock to the time it was placed at, so a first event
-  at its arrival can hold that window at the present. `timestamp` still
-  has no value on it, it still counts in `times_unreadable`, and its
-  output still carries `@time_unreadable`.
+  has read of any type, else at its arrival time. It feeds none of these
+  times, and starts or moves no type's clock, no watermark and no
+  sequence's watermark. Only the types the program reads feed them, timer
+  fires do not, and a snapshot keeps them. Under `TimerClock::EventTime`
+  (`varpulis simulate`, `varpulis check`) it does not move the timers'
+  clock either.
+- The time it is given is a guess, and the runs and windows it joins judge
+  it on that time. A time window or a join that takes the event moves its
+  own clock there. At its arrival (no time read yet) or at another type's
+  time (none of its own type read yet), that time can be ahead of the
+  window's: a tumbling window then gives one result at the end, a sliding
+  window stops giving results, a session window puts it into the next
+  session, the columnar window drops the older events after it as late,
+  and a join evicts the events it holds that the time puts outside its
+  window.
+- `timestamp` still has no value on it, and it still counts in
+  `times_unreadable`. The emit it triggers still carries
+  `@time_unreadable`. A match it opens and another event completes, a
+  window result that counts it and an absence it starts carry no mark.
+- A snapshot written by an earlier version has no placement times. The
+  restore takes them from its source clocks, which a snapshot from the
+  sync path keeps (`Program`, `varpulis simulate`). A source clock keeps
+  only the events the watermark let through: for a type whose events all
+  came too late before the snapshot, the next event with no usable time
+  goes at the latest time of any type. A snapshot from the async paths has
+  no source clocks: after it, until a type is read again, an event of that
+  type with no usable time goes at the latest time read since the restore,
+  else at its arrival.
 - Events dropped for coming too late were counted nowhere. The new
   `late_events` loss counter counts them, once per event at each place
   that drops one: behind the watermark by more than a stream's
   `.allowed_lateness()` allows (before any stream reads it), at a
-  `.window().aggregate()` whose bin for the event was already flushed, and
-  at a `.watermark()` window whose windows for the event had all given
-  their result. `Program::losses`, the playground and its `Losses` show it.
+  `.watermark()` tumbling or sliding window whose windows for the event
+  had all given their result, and, in `varpulis-runtime` built with its
+  `arrow` feature, at the columnar `.window().aggregate()` whose bin for
+  the event was already flushed. The other windows drop no late event and
+  count none: a tumbling `.window()` without `.watermark()`, in
+  `varpulis-engine`, puts it in the window open when it comes, and a
+  `.watermark()` session window gives it a session of its own. `Program::losses`, the playground
+  and its `Losses` show it.
 
 ### Added — a harness that looks for silent wrong results
 

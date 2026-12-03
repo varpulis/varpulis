@@ -231,6 +231,53 @@ fn a_window_drops_and_counts_an_event_for_a_bin_it_gave() {
     }
 }
 
+/// A partitioned `.watermark()` window counts, over its keys, an event
+/// within the lateness whose windows have all given their result.
+#[test]
+fn a_partitioned_watermark_window_counts_a_late_event_it_keeps() {
+    let (mut engine, mut rx) = engine_with(
+        r"
+        stream W = SensorEvent
+            .watermark(out_of_order: 0s)
+            .partition_by(zone)
+            .allowed_lateness(1s)
+            .window(1s)
+            .aggregate(n: count(), s: sum(value))
+            .emit(n: n, s: s)
+        ",
+    );
+    let ev = |offset_ms: i64, value: i64| ev(offset_ms, value).with_field("zone", "a");
+    engine
+        .process_batch_sync(vec![ev(0, 1), ev(2_000, 2)])
+        .expect("process");
+    assert_eq!(drain_n_s(&mut rx), vec![(1, 1)]);
+    assert_eq!(engine.loss_counters().late_events, 0);
+    // 1.5 s: within the lateness, its window [1 s, 2 s) already given.
+    engine
+        .process_batch_sync(vec![ev(1_500, 3)])
+        .expect("process");
+    assert_eq!(engine.loss_counters().late_events, 1);
+}
+
+/// A sliding window of ten slides or more without `.watermark()` keeps
+/// every event, two in one slide included, and counts none as late.
+#[test]
+fn a_sliding_window_without_watermark_counts_no_late_event() {
+    let (mut engine, _rx) = engine_with(
+        r"
+        stream W = SensorEvent
+            .window(10s, sliding: 1s)
+            .aggregate(n: count(), s: sum(value))
+            .emit(n: n, s: s)
+        ",
+    );
+    let events = (0..6)
+        .flat_map(|i| [ev(i * 1_000, 1), ev(i * 1_000 + 500, 1)])
+        .collect();
+    engine.process_batch_sync(events).expect("process");
+    assert_eq!(engine.loss_counters().late_events, 0);
+}
+
 // =============================================================================
 // (f) Bounded-stream drain and idle-source heartbeat
 // =============================================================================
