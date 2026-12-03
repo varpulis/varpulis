@@ -220,9 +220,14 @@ no usable time. A window's result keeps the window's time.
 An event that leaves the engine with no usable time, to an output, a
 sink or a log, carries the field `@time_unreadable: true`, and its
 `timestamp` is the time the engine placed it at. The field is present only
-then. It marks only the emit the event itself triggers: a match the event
-opens and another event completes, a window result that counts it and an
-absence it starts carry no mark, even when they rest on its guessed time.
+then. It marks the emit the event triggers, and every match that holds the
+event: a match it opens and another event completes, and an absence it
+starts, rest on its guessed time, since their `within` judged it there. A
+window result that counts it carries no mark.
+
+A match event is at the latest of the time that completed it and the times
+of the events it holds: an event placed at its type's time can be behind
+an event of another type that the match took before it.
 
 On input the field is read the same way, so an engine that reads another
 engine's output keeps the state: an event that comes in with

@@ -125,142 +125,6 @@ async fn select_sync_projects_fields() {
 }
 
 // ===========================================================================
-// 3. Distinct with expression-based dedup
-// ===========================================================================
-
-#[tokio::test]
-async fn distinct_by_expression_deduplicates() {
-    let code = r"
-        stream S = Tick
-            .distinct(category)
-            .emit(id: id, category: category)
-    ";
-    let events = vec![
-        Event::new("Tick")
-            .with_field("id", Value::Int(1))
-            .with_field("category", Value::str("A")),
-        Event::new("Tick")
-            .with_field("id", Value::Int(2))
-            .with_field("category", Value::str("A")), // duplicate category
-        Event::new("Tick")
-            .with_field("id", Value::Int(3))
-            .with_field("category", Value::str("B")),
-        Event::new("Tick")
-            .with_field("id", Value::Int(4))
-            .with_field("category", Value::str("B")), // duplicate category
-        Event::new("Tick")
-            .with_field("id", Value::Int(5))
-            .with_field("category", Value::str("C")),
-    ];
-    let out = run(code, events).await;
-    assert_eq!(out.len(), 3, "Should keep one event per unique category");
-}
-
-#[tokio::test]
-async fn distinct_without_expr_deduplicates_whole_event() {
-    let code = r"
-        stream S = Tick
-            .distinct()
-            .emit(val: x)
-    ";
-    // Create events with identical data — should be deduped
-    let events = vec![
-        Event::new("Tick").with_field("x", Value::Int(1)),
-        Event::new("Tick").with_field("x", Value::Int(1)), // same data
-        Event::new("Tick").with_field("x", Value::Int(2)),
-    ];
-    let out = run(code, events).await;
-    // Whole-event dedup hashes all fields; identical events dedup
-    assert!(out.len() <= 3);
-}
-
-// ===========================================================================
-// 4. Distinct in sync pipeline
-// ===========================================================================
-
-#[tokio::test]
-async fn distinct_sync_with_expression() {
-    let code = r"
-        stream S = Tick
-            .distinct(region)
-            .emit(region: region)
-    ";
-    let events = vec![
-        Event::new("Tick").with_field("region", Value::str("US")),
-        Event::new("Tick").with_field("region", Value::str("EU")),
-        Event::new("Tick").with_field("region", Value::str("US")), // dup
-        Event::new("Tick").with_field("region", Value::str("EU")), // dup
-        Event::new("Tick").with_field("region", Value::str("AP")),
-    ];
-    let out = run_sync(code, events);
-    assert_eq!(out.len(), 3, "Distinct sync should keep US, EU, AP");
-}
-
-// ===========================================================================
-// 5. Limit operation
-// ===========================================================================
-
-#[tokio::test]
-async fn limit_caps_output_count() {
-    let code = r"
-        stream S = Tick
-            .limit(5)
-            .emit(val: x)
-    ";
-    let events: Vec<Event> = (1..=20)
-        .map(|i| Event::new("Tick").with_field("x", Value::Int(i)))
-        .collect();
-    let out = run(code, events).await;
-    assert_eq!(out.len(), 5, "Limit should cap at 5 events");
-}
-
-#[tokio::test]
-async fn limit_with_fewer_events_than_limit() {
-    let code = r"
-        stream S = Tick
-            .limit(100)
-            .emit(val: x)
-    ";
-    let events: Vec<Event> = (1..=3)
-        .map(|i| Event::new("Tick").with_field("x", Value::Int(i)))
-        .collect();
-    let out = run(code, events).await;
-    assert_eq!(out.len(), 3, "Limit should pass all when fewer than limit");
-}
-
-#[tokio::test]
-async fn limit_zero_blocks_all() {
-    let code = r"
-        stream S = Tick
-            .limit(0)
-            .emit(val: x)
-    ";
-    let events: Vec<Event> = (1..=5)
-        .map(|i| Event::new("Tick").with_field("x", Value::Int(i)))
-        .collect();
-    let out = run(code, events).await;
-    assert_eq!(out.len(), 0, "Limit(0) should block all events");
-}
-
-// ===========================================================================
-// 6. Limit in sync pipeline
-// ===========================================================================
-
-#[tokio::test]
-async fn limit_sync_caps_output() {
-    let code = r"
-        stream S = Tick
-            .limit(2)
-            .emit(val: x)
-    ";
-    let events: Vec<Event> = (1..=10)
-        .map(|i| Event::new("Tick").with_field("x", Value::Int(i)))
-        .collect();
-    let out = run_sync(code, events);
-    assert_eq!(out.len(), 2, "Limit(2) should cap at 2 in sync path");
-}
-
-// ===========================================================================
 // 7. Having post-aggregation filter
 // ===========================================================================
 
@@ -660,86 +524,6 @@ async fn sequence_sync_a_then_b() {
 }
 
 // ===========================================================================
-// 20. Limit across multiple batches accumulates count
-// ===========================================================================
-
-#[tokio::test]
-async fn limit_accumulates_across_process_calls() {
-    let code = r"
-        stream S = Tick
-            .limit(3)
-            .emit(val: x)
-    ";
-    let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(4096);
-    let mut engine = Engine::new(tx);
-    engine.load(&program).expect("load");
-
-    // First batch: 2 events
-    for i in 1..=2 {
-        engine
-            .process(Event::new("Tick").with_field("x", Value::Int(i)))
-            .await
-            .unwrap();
-    }
-    // Second batch: 3 more events (but limit should only allow 1 more)
-    for i in 3..=5 {
-        engine
-            .process(Event::new("Tick").with_field("x", Value::Int(i)))
-            .await
-            .unwrap();
-    }
-
-    let mut out = Vec::new();
-    while let Ok(e) = rx.try_recv() {
-        out.push(e);
-    }
-    assert_eq!(out.len(), 3, "Limit(3) should cap total across batches");
-}
-
-// ===========================================================================
-// 21. Distinct accumulates state across batches
-// ===========================================================================
-
-#[tokio::test]
-async fn distinct_remembers_across_process_calls() {
-    let code = r"
-        stream S = Tick
-            .distinct(id)
-            .emit(id: id)
-    ";
-    let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(4096);
-    let mut engine = Engine::new(tx);
-    engine.load(&program).expect("load");
-
-    // Batch 1
-    engine
-        .process(Event::new("Tick").with_field("id", Value::Int(1)))
-        .await
-        .unwrap();
-    engine
-        .process(Event::new("Tick").with_field("id", Value::Int(2)))
-        .await
-        .unwrap();
-    // Batch 2 with duplicates from batch 1
-    engine
-        .process(Event::new("Tick").with_field("id", Value::Int(1)))
-        .await
-        .unwrap();
-    engine
-        .process(Event::new("Tick").with_field("id", Value::Int(3)))
-        .await
-        .unwrap();
-
-    let mut out = Vec::new();
-    while let Ok(e) = rx.try_recv() {
-        out.push(e);
-    }
-    assert_eq!(out.len(), 3, "Distinct should remember id=1 from batch 1");
-}
-
-// ===========================================================================
 // 22. Select + Where chained
 // ===========================================================================
 
@@ -761,27 +545,23 @@ async fn select_then_where_filters_on_projected_field() {
 }
 
 // ===========================================================================
-// 23. Multiple operations chained: where + select + limit + emit
+// 23. Multiple operations chained: where + select + emit
 // ===========================================================================
 
 #[tokio::test]
-async fn complex_chain_where_select_limit_emit() {
+async fn complex_chain_where_select_emit() {
     let code = r"
         stream S = Data
             .where(x > 0)
             .select(doubled: x * 2)
-            .limit(3)
             .emit(doubled: doubled)
     ";
     let events: Vec<Event> = (-5..=10)
         .map(|i| Event::new("Data").with_field("x", Value::Int(i)))
         .collect();
     let out = run(code, events).await;
-    assert_eq!(
-        out.len(),
-        3,
-        "Only first 3 positive x events should make it through"
-    );
+    assert_eq!(out.len(), 10, "the 10 positive x events make it through");
+    assert_eq!(out[0].get("doubled"), Some(&Value::Int(2)));
 }
 
 // ===========================================================================
@@ -812,7 +592,6 @@ async fn pattern_analyzer_ident_source() {
 async fn pattern_analyzer_all_with_alias_source() {
     let code = r#"
         stream S = all SensorReading as readings
-            .within(60s)
             .emit(matched: "yes")
     "#;
     let program = parse(code).expect("parse");
@@ -882,7 +661,7 @@ async fn sink_factory_file_sink() {
 }
 
 // ===========================================================================
-// 29. Sink factory: unknown connector type returns None
+// 29. Sink factory: an unknown connector type is refused at load
 // ===========================================================================
 
 #[tokio::test]
@@ -896,8 +675,10 @@ async fn sink_factory_unknown_type() {
     let program = parse(code).expect("parse");
     let (tx, _rx) = mpsc::channel(100);
     let mut engine = Engine::new(tx);
-    // Unknown connector type should not crash, just warn
-    engine.load(&program).expect("load");
+    // `varpulis check` refuses an unknown connector type (E008), and so does
+    // the engine; it loaded, with a warning, and sent nothing there.
+    let err = engine.load(&program).unwrap_err().to_string();
+    assert!(err.contains("E008") && err.contains("'grpc'"), "{err}");
 }
 
 // ===========================================================================
@@ -1209,22 +990,4 @@ async fn select_multiple_events_preserves_event_type() {
             i + 1
         );
     }
-}
-
-// ===========================================================================
-// 45. Distinct with large LRU doesn't crash
-// ===========================================================================
-
-#[tokio::test]
-async fn distinct_large_batch_no_crash() {
-    let code = r"
-        stream S = Tick
-            .distinct(id)
-            .emit(id: id)
-    ";
-    let events: Vec<Event> = (1..=500)
-        .map(|i| Event::new("Tick").with_field("id", Value::Int(i % 100)))
-        .collect();
-    let out = run_sync(code, events);
-    assert_eq!(out.len(), 100, "100 unique ids from 500 events");
 }

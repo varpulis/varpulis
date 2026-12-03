@@ -563,10 +563,14 @@ async fn execute_op(
     )
 }
 
-/// The event a completed match becomes, at `timestamp`: the time of the
-/// event that completed it, or the event time that confirmed an absence.
-/// `time_unreadable`: the event that completed it had no usable time, so
-/// the match event has none either.
+/// The event a completed match becomes. `timestamp` is the time that
+/// completed it: the time of the event that did, or the event time that
+/// confirmed an absence or ended a closure's `within`. The match is at the
+/// latest of that time and its events' times, so it is never dated before
+/// an event it holds, which an event that arrives late can be.
+/// `time_unreadable`: the event that completed it had no usable time. The
+/// match event has none either then, nor when one of its events has none:
+/// the `within` judged that event on the time it was given, a guess.
 pub(super) fn sequence_match_event(
     stream_name: &Arc<str>,
     seq_cfg: &SequenceMatchConfig,
@@ -575,7 +579,16 @@ pub(super) fn sequence_match_event(
     time_unreadable: bool,
 ) -> SharedEvent {
     let mut seq_event = Event::new("SequenceMatch");
-    seq_event.timestamp = timestamp;
+    seq_event.timestamp = match_result
+        .stack
+        .iter()
+        .map(|entry| entry.event.timestamp)
+        .fold(timestamp, std::cmp::max);
+    let time_unreadable = time_unreadable
+        || match_result
+            .stack
+            .iter()
+            .any(|entry| entry.event.time_unreadable());
     if time_unreadable {
         varpulis_core::event_time::stamp(
             &mut seq_event,
@@ -643,12 +656,17 @@ pub(super) fn sequence_match_event(
         );
     }
 
-    // Group stack entries by alias for Kleene aggregates
+    // Group stack entries by alias for Kleene aggregates. A closure written
+    // without an alias has one only inside the engine, which no program reads.
     let mut alias_events: FxHashMap<&str, Vec<&Event>> = FxHashMap::default();
     for entry in &match_result.stack {
-        if let Some(ref alias) = entry.alias {
+        if let Some(alias) = entry
+            .alias
+            .as_deref()
+            .filter(|a| !crate::sase::is_unnamed_closure(a))
+        {
             alias_events
-                .entry(alias.as_str())
+                .entry(alias)
                 .or_default()
                 .push(entry.event.as_ref());
         }
@@ -788,6 +806,9 @@ pub(super) fn sequence_match_event(
 
     // Flatten captured events (backward-compatible alias_field access)
     for (alias, captured) in &match_result.captured {
+        if crate::sase::is_unnamed_closure(alias) {
+            continue;
+        }
         for (k, v) in &captured.data {
             if varpulis_core::event_time::is_reserved(k) {
                 continue;

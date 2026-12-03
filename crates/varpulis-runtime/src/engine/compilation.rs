@@ -1920,6 +1920,7 @@ impl Engine {
 
                 // Apply explicit selection / emission mode operators
                 engine = apply_sase_modes(engine, selection_mode, emission_mode);
+                refuse_never_ending(&engine)?;
 
                 // Add global negation conditions
                 for clause in negation_clauses {
@@ -1993,6 +1994,7 @@ impl Engine {
 
                 // Apply explicit selection / emission mode operators
                 engine = apply_sase_modes(engine, selection_mode, emission_mode);
+                refuse_never_ending(&engine)?;
 
                 // `.not(C)` on the stream cancels the pattern's runs, as it
                 // does an inline sequence's.
@@ -2436,6 +2438,22 @@ impl SaseTimeSemantics {
 
 /// Apply user-specified SASE+ selection and emission modes to a freshly-built
 /// engine. AST-level enums are mapped to runtime-level enums.
+/// A closure that ends the pattern under `.longest()` or `.subsets()`
+/// emits when something ends it; with no `within`, no `.strict()` and no
+/// trend nothing does, and the stream would never emit (the validator's
+/// E045).
+fn refuse_never_ending(engine: &SaseEngine) -> Result<(), super::error::EngineError> {
+    if engine.closure_never_ends() {
+        return Err(super::error::EngineError::Compilation(
+            "a closure that ends the pattern, under `.longest()` or `.subsets()`, with no \
+             `.within()`: nothing ends it, so the stream never emits. Add `.within(...)`, or \
+             use `.each()`"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn apply_sase_modes(
     mut engine: SaseEngine,
     selection: Option<varpulis_core::ast::SelectionMode>,

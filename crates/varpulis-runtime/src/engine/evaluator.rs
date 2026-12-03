@@ -1704,8 +1704,11 @@ fn eval_inner(
         Expr::Call { func, args } => {
             if let Expr::Ident(func_name) = func.as_ref() {
                 // Kleene aggregate functions: sum(f.field), avg(f.field), etc.
-                // These are pre-computed in pipeline.rs and stored as _agg_{func}_{alias}_{field}
-                if let Some(first_arg) = args.first() {
+                // These are pre-computed in pipeline.rs and stored as _agg_{func}_{alias}_{field}.
+                // One argument only: `min(a.x, b.x)` and `max(a.x, 100)` are
+                // the minimum and maximum of two values, not an aggregate of
+                // their first argument.
+                if let [first_arg] = args.as_slice() {
                     let arg_expr = match first_arg {
                         varpulis_core::ast::Arg::Positional(e) => e,
                         varpulis_core::ast::Arg::Named(_, e) => e,

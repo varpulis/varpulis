@@ -412,7 +412,7 @@ pub fn run_fixture(fixture: &VplTestFixture) -> VplTestResult {
     let (engine, output_events) = {
         let (tx, mut rx) = tokio::sync::mpsc::channel(10_000);
         let mut engine = Engine::new(tx);
-        if let Err(e) = engine.load(&program) {
+        if let Err(e) = engine.load_with_source(&fixture.vpl, &program) {
             return VplTestResult {
                 name,
                 passed: false,
@@ -463,7 +463,7 @@ pub fn run_fixture(fixture: &VplTestFixture) -> VplTestResult {
     #[allow(unused_variables, unused_mut)]
     let (mut engine, output_events) = {
         let mut engine = Engine::new_benchmark();
-        if let Err(e) = engine.load(&program) {
+        if let Err(e) = engine.load_with_source(&fixture.vpl, &program) {
             return VplTestResult {
                 name,
                 passed: false,
@@ -620,7 +620,7 @@ fn run_error_fixture(fixture: &VplTestFixture, expected_error: &str) -> VplTestR
     };
     #[cfg(not(feature = "async-runtime"))]
     let mut engine = Engine::new_benchmark();
-    match engine.load(&program) {
+    match engine.load_with_source(&fixture.vpl, &program) {
         Ok(()) => VplTestResult {
             name,
             passed: false,
@@ -1106,5 +1106,25 @@ expected
 "#;
         let assertions = parse_field_assertions(source).unwrap();
         assert_eq!(assertions.len(), 3);
+    }
+
+    /// A fixture loads as `varpulis check` validates it.
+    #[test]
+    fn a_fixture_refuses_what_check_refuses() {
+        let content = format!(
+            "=== VPL ===\n{}\n=== INPUT ===\nA {{ x: 1 }}\n\n=== EXPECT ===\n",
+            crate::engine::REFUSED_BY_CHECK
+        );
+        let fixture = parse_fixture_str(&content, &PathBuf::from("refused.vpl.test")).unwrap();
+        let result = run_fixture(&fixture);
+        let failure = result.failure.expect("refused");
+        assert!(failure.contains("2:5: error[E020]"), "{failure}");
+
+        let expected = format!(
+            "=== VPL ===\n{}\n=== EXPECT_ERROR ===\nE020\n",
+            crate::engine::REFUSED_BY_CHECK
+        );
+        let fixture = parse_fixture_str(&expected, &PathBuf::from("refused.vpl.test")).unwrap();
+        assert!(run_fixture(&fixture).passed);
     }
 }

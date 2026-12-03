@@ -50,114 +50,6 @@ fn run_sync(code: &str, events: Vec<Event>) -> Vec<Event> {
 }
 
 // ===========================================================================
-// 1. Distinct operation — various scenarios
-// ===========================================================================
-
-#[tokio::test]
-async fn distinct_whole_event_dedup() {
-    // When no field is specified the entire event data is hashed for dedup.
-    let code = r"
-        stream S = Tick
-            .distinct()
-            .emit(x: x, y: y)
-    ";
-    let events = vec![
-        Event::new("Tick")
-            .with_field("x", Value::Int(1))
-            .with_field("y", Value::Int(2)),
-        Event::new("Tick")
-            .with_field("x", Value::Int(1))
-            .with_field("y", Value::Int(2)),
-        Event::new("Tick")
-            .with_field("x", Value::Int(1))
-            .with_field("y", Value::Int(3)),
-    ];
-    let out = run(code, events).await;
-    assert_eq!(out.len(), 2, "Second duplicate should be dropped");
-}
-
-#[tokio::test]
-async fn distinct_field_across_batches() {
-    // Distinct state persists across individual process() calls.
-    let code = r"
-        stream S = Tick
-            .distinct(id)
-            .emit(id: id)
-    ";
-    let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
-    engine.load(&program).expect("load");
-
-    engine
-        .process(Event::new("Tick").with_field("id", Value::Int(1)))
-        .await
-        .unwrap();
-    engine
-        .process(Event::new("Tick").with_field("id", Value::Int(1)))
-        .await
-        .unwrap();
-    engine
-        .process(Event::new("Tick").with_field("id", Value::Int(2)))
-        .await
-        .unwrap();
-
-    let mut out = Vec::new();
-    while let Ok(e) = rx.try_recv() {
-        out.push(e);
-    }
-    assert_eq!(out.len(), 2, "Only first of each id should pass");
-}
-
-// ===========================================================================
-// 2. Limit operation — edge cases
-// ===========================================================================
-
-#[tokio::test]
-async fn limit_zero_blocks_all() {
-    let code = r"
-        stream S = Tick
-            .limit(0)
-            .emit(val: x)
-    ";
-    let events = vec![
-        Event::new("Tick").with_field("x", Value::Int(1)),
-        Event::new("Tick").with_field("x", Value::Int(2)),
-    ];
-    let out = run(code, events).await;
-    assert_eq!(out.len(), 0, "Limit 0 should block everything");
-}
-
-#[tokio::test]
-async fn limit_larger_than_input() {
-    let code = r"
-        stream S = Tick
-            .limit(100)
-            .emit(val: x)
-    ";
-    let events: Vec<Event> = (1..=5)
-        .map(|i| Event::new("Tick").with_field("x", Value::Int(i)))
-        .collect();
-    let out = run(code, events).await;
-    assert_eq!(out.len(), 5, "Limit > input count should pass all");
-}
-
-#[tokio::test]
-async fn first_shorthand_is_limit_one() {
-    let code = r"
-        stream S = Tick
-            .first()
-            .emit(val: x)
-    ";
-    let events: Vec<Event> = (1..=5)
-        .map(|i| Event::new("Tick").with_field("x", Value::Int(i)))
-        .collect();
-    let out = run(code, events).await;
-    assert_eq!(out.len(), 1, ".first() should emit exactly 1 event");
-    assert_eq!(out[0].data.get("val"), Some(&Value::Int(1)));
-}
-
-// ===========================================================================
 // An aggregate function registered from Rust
 // ===========================================================================
 
@@ -228,6 +120,65 @@ fn an_aggregate_registered_from_rust_loads_and_computes() {
         .unwrap();
     let out = rx.try_recv().expect("one result");
     assert_eq!(out.data.get("t"), Some(&Value::Float(3.5)));
+
+    // A reload keeps the function: the validator and the new streams know it.
+    let program = parse(
+        r"
+        stream T = Reading
+            .window(3)
+            .aggregate(t: total(value))
+            .emit(t: t)
+    ",
+    )
+    .expect("parse");
+    engine
+        .reload(&program)
+        .expect("a reload keeps the functions registered from Rust");
+    engine
+        .process_batch_sync(
+            [1, 2, 3]
+                .into_iter()
+                .map(|v| Event::new("Reading").with_field("value", Value::Int(v)))
+                .collect(),
+        )
+        .unwrap();
+    let out = rx.try_recv().expect("one result after the reload");
+    assert_eq!(out.data.get("t"), Some(&Value::Float(6.0)));
+}
+
+struct Twice;
+
+impl varpulis_runtime::udf::ScalarUDF for Twice {
+    fn name(&self) -> &'static str {
+        "twice"
+    }
+    fn signature(&self) -> varpulis_runtime::udf::Signature {
+        varpulis_runtime::udf::Signature {
+            input_types: vec![varpulis_runtime::udf::TypeConstraint::Numeric],
+            return_type: varpulis_core::Type::Int,
+            variadic: None,
+        }
+    }
+    fn evaluate(&self, args: &[Value]) -> Option<Value> {
+        match args {
+            [Value::Int(n)] => Some(Value::Int(n * 2)),
+            _ => None,
+        }
+    }
+}
+
+/// No expression calls a scalar function registered from Rust: the
+/// validator, which every load runs, refuses it as unknown (E050). It
+/// loaded, and had no value, so `.where(twice(value) > 2)` never passed.
+#[test]
+fn a_scalar_function_registered_from_rust_is_refused() {
+    let program = parse("stream S = Reading\n    .where(twice(value) > 2)\n    .emit(v: value)\n")
+        .expect("parse");
+    let (tx, _rx) = mpsc::channel(8);
+    let mut engine = Engine::new(tx);
+    engine.register_scalar_udf(std::sync::Arc::new(Twice));
+    let err = engine.load(&program).unwrap_err().to_string();
+    assert!(err.contains("E050") && err.contains("'twice'"), "{err}");
 }
 
 // ===========================================================================
@@ -421,11 +372,11 @@ async fn reload_updates_stream_with_structural_change() {
             .where(x > 10)
             .emit(val: x)
     ";
-    // v2 adds a .distinct() operation — structural change (3 ops vs 2)
+    // v2 adds an operation: structural change (3 ops vs 2)
     let code_v2 = r"
         stream S = Tick
             .where(x > 50)
-            .distinct(x)
+            .where(x < 1000)
             .emit(val: x)
     ";
 
@@ -572,29 +523,6 @@ async fn process_batch_sync_with_sequence() {
     assert!(
         !out.is_empty(),
         "Sync batch should handle sequence patterns"
-    );
-}
-
-#[tokio::test]
-async fn process_batch_sync_with_distinct_and_limit() {
-    let code = r"
-        stream S = Tick
-            .distinct(id)
-            .limit(2)
-            .emit(id: id)
-    ";
-    let events = vec![
-        Event::new("Tick").with_field("id", Value::Int(1)),
-        Event::new("Tick").with_field("id", Value::Int(1)),
-        Event::new("Tick").with_field("id", Value::Int(2)),
-        Event::new("Tick").with_field("id", Value::Int(3)),
-        Event::new("Tick").with_field("id", Value::Int(4)),
-    ];
-    let out = run_sync(code, events);
-    assert_eq!(
-        out.len(),
-        2,
-        "distinct dedup + limit 2 should produce exactly 2"
     );
 }
 

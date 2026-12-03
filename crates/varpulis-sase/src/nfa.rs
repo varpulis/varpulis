@@ -9,6 +9,20 @@ use super::types::{Predicate, SasePattern};
 // NFA STATE MACHINE
 // ============================================================================
 
+/// The start of the alias of a closure written without one.
+///
+/// The engine gives `A -> all B -> C` this alias followed by its state's
+/// number: `.each()` tells the closure's events apart by their alias, to give
+/// one match per event. It is not an identifier, so no program reads it, and
+/// a match event leaves it out ([`is_unnamed_closure`]).
+pub const UNNAMED_CLOSURE: &str = "#closure";
+
+/// Whether `alias` is the one the engine gave a closure written without
+/// one.
+pub fn is_unnamed_closure(alias: &str) -> bool {
+    alias.starts_with(UNNAMED_CLOSURE)
+}
+
 /// NFA state types
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StateType {
@@ -542,6 +556,9 @@ impl NfaCompiler {
         if let Some(state) = self.nfa.states.get_mut(state_id) {
             state.state_type = StateType::Kleene;
             state.self_loop = true;
+            if state.alias.is_none() {
+                state.alias = Some(format!("{UNNAMED_CLOSURE}{state_id}"));
+            }
         }
     }
 }

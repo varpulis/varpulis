@@ -72,7 +72,6 @@ const TWO: &[(&str, i64, &str)] = &[
 /// emits "one match each time it takes a B"; under the default
 /// skip-till-any-match "a step skips whatever comes before its event".
 #[test]
-#[ignore = "a closure that ends a pattern stops for good at the first event its filter refuses"]
 fn a_closure_that_ends_a_pattern_skips_an_event_its_filter_refuses() {
     let vpl = "stream S = A as a\n    -> all B where x > 0 as b\n    .emit(n: count(b))\n";
     let (out, _) = run(
@@ -91,7 +90,6 @@ fn a_closure_that_ends_a_pattern_skips_an_event_its_filter_refuses() {
 /// sase-patterns.md, "Skip-Till-Any-Match (Default)": "Every event that can
 /// start the pattern opens a run"; the runs already open go on.
 #[test]
-#[ignore = "an event of the first step's type ends the run that is in the pattern's last closure"]
 fn a_new_start_does_not_end_the_run_in_the_last_closure() {
     let vpl = "stream S = A as a\n    -> all B as b\n    .emit(a: a.x, n: count(b))\n";
     let (out, _) = run(
@@ -120,7 +118,7 @@ fn a_new_start_does_not_end_the_run_in_the_last_closure() {
 /// slowest of them, so a source that delivers late does not see its windows
 /// closed by a faster one".
 #[test]
-#[ignore = "an absence is confirmed by the first of its types to pass the deadline, not the slowest"]
+#[ignore = "an absence is confirmed by the first of its types to pass the deadline, not the slowest. The docs disagree (windows-aggregations.md against operators.md and examples/playground/container-demurrage.vpl): the fix waits for a decision"]
 fn an_absence_waits_for_the_slowest_of_its_types() {
     let vpl = "pattern P =\n    A as a\n    -> NOT C where k == a.k\n    within 4500ms\n\n\
                stream S = P\n    .emit(x: a.x)\n";
@@ -257,7 +255,7 @@ fn a_pattern_may_be_declared_below_the_stream_that_reads_it() {
 /// (`.partition_by(login.user_id)`); the same rule without `.partition_by`
 /// matches.
 #[test]
-#[ignore = "`.partition_by(a.user)` reads `user` on every step's event: a step whose event names the key otherwise never matches"]
+#[ignore = "windows-aggregations.md (Partition By) says `.partition_by(a.user)` is `.partition_by(user)`, read on every step's event: a B without `user` joins no partition. Warned at load (W035); reading the key on one step only is a product decision"]
 fn a_partition_key_written_with_its_alias_is_read_on_that_step() {
     let out = all(
         "stream S = A as a -> B where uid == a.user as b\n    .within(10s)\n    \
@@ -431,7 +429,6 @@ fn a_window_over_two_types_waits_for_the_slowest() {
 /// operators.md: values of different types do not match; builtins.md: a
 /// condition on a missing field is false.
 #[test]
-#[ignore = "partition keys are compared as text: 7 and \"7\" share a partition, and an event without the key shares one with the key \"\""]
 fn a_number_and_a_string_are_two_partition_keys() {
     let out = all(
         "stream S = A as a -> B as b\n    .within(10s)\n    .partition_by(k)\n    .emit(x: b.x)\n",
@@ -448,7 +445,6 @@ fn a_number_and_a_string_are_two_partition_keys() {
 /// operators.md, "The Kleene event cap": under `.longest()` "the match
 /// itself carries `_kleene_truncated`: the number of events dropped".
 #[test]
-#[ignore = "a snapshot does not keep how many events a closure dropped: restored, the match has no `_kleene_truncated`"]
 fn a_restored_closure_still_says_what_it_dropped() {
     let vpl = "stream S = A as a -> all B as b -> C as c\n    .longest()\n    .emit(n: count(b), dropped: _kleene_truncated)\n";
     let feed = |restore_at: Option<usize>| -> Vec<serde_json::Value> {
@@ -482,11 +478,65 @@ fn a_tumbling_window_opens_with_its_first_event_in_every_build() {
     assert!(!crate::engine::windows_are_bins_on_the_epoch());
 }
 
+/// Doc ambiguity 1, read as the rule means it: sase-patterns.md writes the
+/// correlation after the steps (`FraudAlert`). A run closes with the event
+/// that completes it, so a filter on the match lost the user's transfer
+/// that follows another user's.
+#[test]
+fn a_where_after_the_last_step_picks_the_event_that_completes_the_run() {
+    let fraud = "stream S = Login as l -> Transfer as t\n    .within(5m)\n    \
+                 .where(l.user == t.user and t.amount > 5000)\n    .emit(amt: t.amount)\n";
+    let events = [
+        ("Login", 0, r#""user":"u""#),
+        ("Transfer", 1, r#""user":"v","amount":9000"#),
+        ("Transfer", 2, r#""user":"u","amount":100"#),
+        ("Transfer", 3, r#""user":"u","amount":7000"#),
+    ];
+    assert_eq!(all(fraud, &events), vec![serde_json::json!({"amt": 7000})]);
+    // A condition on the match itself still filters the match: the run
+    // closes with the first transfer.
+    let on_the_match = "stream S = Login as l -> Transfer as t\n    .within(5m)\n    \
+                        .where(match_duration_ms >= 2000)\n    .emit(amt: t.amount)\n";
+    assert_eq!(all(on_the_match, &events), Vec::<serde_json::Value>::new());
+}
+
+/// Doc ambiguity 4, read as a reader of "within 5 minutes" reads it: an
+/// event stamped exactly at the bound is inside it.
+#[test]
+fn a_within_takes_an_event_at_its_bound() {
+    let vpl = "stream S = A as a -> B as b\n    .within(5s)\n    .emit(x: b.x)\n";
+    let events = [
+        ("A", 0, ""),
+        ("B", 5, r#""x":1"#),
+        ("A", 10, ""),
+        ("B", 16, r#""x":2"#),
+    ];
+    assert_eq!(all(vpl, &events), vec![serde_json::json!({"x": 1})]);
+}
+
 // ---- values --------------------------------------------------------------
+
+/// Doc ambiguity 14, read as `count(x)` reads it: `first(x)` and `last(x)`
+/// are the values of the first and last events that have one, where the
+/// window's first or last event without `x` made them null.
+#[test]
+fn first_and_last_skip_an_event_without_the_value() {
+    let vpl = "stream S = A\n    .window(4)\n    \
+               .aggregate(f: first(x), l: last(x), n: count())\n    .emit(f: f, l: l, n: n)\n";
+    let events = [
+        ("A", 0, r#""y":1"#),
+        ("A", 1, r#""x":2"#),
+        ("A", 2, r#""x":3"#),
+        ("A", 3, r#""x":null"#),
+    ];
+    assert_eq!(
+        all(vpl, &events),
+        vec![serde_json::json!({"f": 2, "l": 3, "n": 4})]
+    );
+}
 
 /// builtins.md: "`min(a, b)` / `max(a, b)`: Min/max of two values".
 #[test]
-#[ignore = "in the emit of a sequence, `min(a.x, b.x)` and `max(a.x, 100)` return their first argument"]
 fn min_and_max_of_two_values_after_a_sequence() {
     let out = all(
         "stream S = A as a -> B as b\n    .emit(lo: min(a.x, b.x), hi: max(a.x, 100))\n",

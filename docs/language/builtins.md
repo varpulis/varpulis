@@ -18,8 +18,8 @@ These functions work within `.aggregate()` blocks on windowed streams.
 | `avg(expr)` | Average | `avg(temperature)` | Implemented |
 | `min(expr)` | Minimum value | `min(latency)` | Implemented |
 | `max(expr)` | Maximum value | `max(latency)` | Implemented |
-| `first(expr)` | First element in window | `first(timestamp)` | Implemented |
-| `last(expr)` | Last element in window | `last(value)` | Implemented |
+| `first(expr)` | Value of `expr` in the first event of the window that has one | `first(timestamp)` | Implemented |
+| `last(expr)` | Value of `expr` in the last event of the window that has one | `last(value)` | Implemented |
 | `stddev(expr)` | Standard deviation | `stddev(values)` | Implemented |
 | `count_distinct(expr)` | Count of distinct values | `count_distinct(user_id)` | Implemented |
 | `ema(expr, period)` | Exponential moving average | `ema(price, 12)` | Implemented |
@@ -266,6 +266,9 @@ passed to a function is `null` in its own position.
 ## Sequence Pattern Built-in Variables (Implemented)
 
 These variables are available in `.where()` and `.emit()` after a sequence pattern match (`->` or `all` Kleene).
+They are the match's own fields: an event's field is read through its step's
+alias (`s.user_id`). A bare name the match does not carry, `.where(x > 1)`,
+has no value, and `varpulis check` warns about it (W034).
 
 | Variable | Type | Description |
 |----------|------|-------------|

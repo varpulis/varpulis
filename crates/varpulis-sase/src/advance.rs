@@ -396,6 +396,31 @@ fn complete_run(
     }
 }
 
+/// The matches a run gives when its `within` elapses. A closure that ends
+/// the pattern (`A -> all B`) has then taken every event it will, so its run
+/// is a match, not a partial one: under `.each()` it emitted one match per
+/// event as it took them, and under `.longest()` and `.subsets()` its match
+/// comes out now. Any other run that time ends gives none.
+pub(crate) fn complete_at_deadline(
+    nfa: &Nfa,
+    run: &mut Run,
+    limits: KleeneLimits,
+    evaluator: Option<&dyn ExprEvaluator>,
+    mode: EmissionMode,
+) -> Vec<MatchResult> {
+    let state = &nfa.states[run.current_state];
+    let final_closure =
+        state.state_type == StateType::Kleene && state.self_loop && state.has_epsilon_to_accept;
+    if mode == EmissionMode::Each || run.invalidated || !final_closure {
+        return Vec::new();
+    }
+    match complete_run(run, limits, evaluator, mode, nfa) {
+        RunAdvanceResult::Complete(m) => vec![m],
+        RunAdvanceResult::CompleteMulti(ms) => ms,
+        _ => Vec::new(),
+    }
+}
+
 /// `.each()` for a closure followed by another step (`A -> all B -> C`): one
 /// match per closure event, emitted when the pattern completes, each with the
 /// closure as it stood at that event (so `count(b)` is 1, 2, ... n) and every
@@ -694,16 +719,26 @@ fn advance_inner(
         }
     }
 
-    // Kleene break: when the self-loop predicate fails for a Kleene-final
-    // pattern (epsilon to Accept), emit the accumulated match. For Each mode
-    // matches were already emitted; complete_run will Drain. For Longest we
-    // emit one final consolidated match here; for Subsets we enumerate.
+    // A closure that ends the pattern (`A -> all B`) and did not take the
+    // event. Under skip-till-any-match and skip-till-next-match a step skips
+    // whatever comes before its event, a B its filter refuses and a new A
+    // included, so the run stays open until its `within` elapses
+    // (`complete_at_deadline`). It ends here, with its match (under `.each()`
+    // already emitted: `complete_run` drains), in two cases: under strict
+    // contiguity, where the event breaks it; and for a trend (`.increasing()`,
+    // `.decreasing()`, a `where` that reads the closure's own alias), which
+    // an event of its own type that does not continue it ends.
     if current_state.state_type == StateType::Kleene
         && current_state.self_loop
         && current_state.has_epsilon_to_accept
-        && !run.captured.is_empty()
     {
-        return complete_run(run, limits, evaluator, mode, nfa);
+        let ends = strategy == SelectionStrategy::StrictContiguous
+            || (current_state.is_greedy && !other_type(current_state, &event));
+        return if ends {
+            complete_run(run, limits, evaluator, mode, nfa)
+        } else {
+            RunAdvanceResult::NoMatch
+        };
     }
 
     // Check transitions

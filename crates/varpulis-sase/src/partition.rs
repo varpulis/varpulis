@@ -8,8 +8,39 @@
 //! non-partitioned one, counted on the partition's runs: a partition of two
 //! runs never builds one, a partition of a thousand does.
 
+use std::borrow::Cow;
+
+use varpulis_core::Value;
+
 use crate::run::Run;
 use crate::run_index::RunIndex;
+
+/// Put before the key of a value that is not a string, which says its
+/// type; and before a string that starts with it, which says it is one.
+const TYPED: char = '\u{1}';
+
+/// The partition a key's value puts an event in.
+///
+/// Two events share one when their keys are equal as `==` compares them:
+/// `7` and `"7"` are two keys, as are `true` and `"true"`, or `null` and
+/// `"null"`, and `7` and `7.0` are one. A string is its own text, as it
+/// always was, so the partitions of a snapshot taken before keep their names.
+pub fn partition_key(value: &Value) -> Cow<'_, str> {
+    match value {
+        Value::Str(s) if !s.starts_with(TYPED) => Cow::Borrowed(&**s),
+        Value::Str(s) => Cow::Owned(format!("{TYPED}s{s}")),
+        Value::Int(n) => Cow::Owned(format!("{TYPED}n{n}")),
+        // An integral float is the integer it equals; past 2^53 a float is
+        // integral anyway, and keeps its own rendering.
+        Value::Float(f) if f.fract() == 0.0 && f.abs() < 9.0e15 => {
+            Cow::Owned(format!("{TYPED}n{}", *f as i64))
+        }
+        Value::Float(f) => Cow::Owned(format!("{TYPED}n{f}")),
+        Value::Bool(b) => Cow::Owned(format!("{TYPED}b{b}")),
+        Value::Null => Cow::Owned(format!("{TYPED}z")),
+        other => Cow::Owned(format!("{TYPED}v{other}")),
+    }
+}
 
 /// The runs of one partition: those every event of the partition visits,
 /// and those its predicate index holds.

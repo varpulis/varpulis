@@ -1809,7 +1809,8 @@ fn partition_with_missing_field() {
         .with_emission_mode(EmissionMode::Longest)
         .with_partition_by("region".to_string());
 
-    // Event without the partition field -- should use default partition
+    // An event without the partition field joins no partition: it opens
+    // no run, and counts among the events a condition could not judge.
     engine.process(&make_event("A", vec![]));
 
     // Event with partition field
@@ -1818,7 +1819,8 @@ fn partition_with_missing_field() {
         vec![("region", Value::Str("east".into()))],
     ));
 
-    assert_eq!(engine.stats().partitions, 2);
+    assert_eq!(engine.stats().partitions, 1);
+    assert_eq!(engine.total_events_without_value, 1);
 }
 
 // ===========================================================================

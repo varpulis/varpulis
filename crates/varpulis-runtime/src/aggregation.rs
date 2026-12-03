@@ -501,7 +501,17 @@ impl AggregateFunc for StdDev {
     }
 }
 
-/// First value aggregation
+/// `event`'s value of `field`, when it has one: an event without the
+/// field, or with it null, has none, as for [`CountValues`].
+fn value_of<'e>(event: &'e Event, field: &str) -> Option<&'e Value> {
+    event.get(field).filter(|v| !matches!(v, Value::Null))
+}
+
+/// `first(x)`: the value of `x` in the first event that has one.
+///
+/// An event without `x`, or with it null, is skipped, as `count(x)` skips it;
+/// it used to make the result null whenever the window's first event lacked
+/// `x`.
 #[derive(Debug)]
 pub struct First;
 
@@ -513,8 +523,8 @@ impl AggregateFunc for First {
     fn apply(&self, events: &[Event], field: Option<&str>) -> Value {
         let field = field.unwrap_or("value");
         events
-            .first()
-            .and_then(|e| e.get(field))
+            .iter()
+            .find_map(|e| value_of(e, field))
             .cloned()
             .unwrap_or(Value::Null)
     }
@@ -522,14 +532,15 @@ impl AggregateFunc for First {
     fn apply_refs(&self, events: &[&Event], field: Option<&str>) -> Value {
         let field = field.unwrap_or("value");
         events
-            .first()
-            .and_then(|e| e.get(field))
+            .iter()
+            .find_map(|e| value_of(e, field))
             .cloned()
             .unwrap_or(Value::Null)
     }
 }
 
-/// Last value aggregation
+/// `last(x)`: the value of `x` in the last event that has one, as
+/// [`First`] reads the first.
 #[derive(Debug)]
 pub struct Last;
 
@@ -541,8 +552,9 @@ impl AggregateFunc for Last {
     fn apply(&self, events: &[Event], field: Option<&str>) -> Value {
         let field = field.unwrap_or("value");
         events
-            .last()
-            .and_then(|e| e.get(field))
+            .iter()
+            .rev()
+            .find_map(|e| value_of(e, field))
             .cloned()
             .unwrap_or(Value::Null)
     }
@@ -550,8 +562,9 @@ impl AggregateFunc for Last {
     fn apply_refs(&self, events: &[&Event], field: Option<&str>) -> Value {
         let field = field.unwrap_or("value");
         events
-            .last()
-            .and_then(|e| e.get(field))
+            .iter()
+            .rev()
+            .find_map(|e| value_of(e, field))
             .cloned()
             .unwrap_or(Value::Null)
     }

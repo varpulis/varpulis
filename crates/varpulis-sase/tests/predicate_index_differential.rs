@@ -527,18 +527,56 @@ fn automatic_mode_switches_with_the_number_of_runs() {
 //
 // Under processing time a listed run whose deadline has passed leaves when an
 // event's pass reaches it; a parked run must leave at the same point, not when
-// the throttled cleanup next runs. The engine reads the wall clock, so these
-// tests sleep. The events come in bursts much shorter than the window,
+// the throttled cleanup next runs. The engines read the test's clock
+// ([`TestClock`]). The events come in bursts much shorter than the window,
 // separated by pauses longer than it: no deadline falls inside a burst, and
 // every run of a burst has expired when the next one starts. The three engines
-// see each event one after the other, so they agree on what has expired. The
-// pauses are shorter than the cleanup interval (100 ms) more often than not,
-// which leaves the expiry to the pass itself.
+// read the same instant for each event, so they agree on what has expired. The
+// pauses are shorter than the cleanup interval (100 ms), which leaves the
+// expiry to the pass itself.
 
 /// Window of the processing-time patterns.
 const PT_WINDOW: Duration = Duration::from_millis(40);
 /// Pause between two bursts.
 const PT_PAUSE: Duration = Duration::from_millis(60);
+
+/// The clock the engines read, the test's own: each event comes
+/// [`PT_STEP`] after the one before, a pause lasts [`PT_PAUSE`], and the
+/// three engines read the same instant for an event however long the
+/// machine takes to run them. On the wall clock, a loaded machine let a
+/// window pass between one engine and the next.
+struct TestClock(DateTime<Utc>);
+
+/// The time between two events of a burst: a burst of 61 events lasts
+/// about 6 ms, well inside [`PT_WINDOW`].
+const PT_STEP: Duration = Duration::from_micros(100);
+
+impl TestClock {
+    fn start() -> Self {
+        Self(Utc::now())
+    }
+
+    fn advance(&mut self, by: Duration) {
+        self.0 += chrono::TimeDelta::from_std(by).expect("a short duration");
+        varpulis_sase::clock::set_now(Some(self.0));
+    }
+
+    /// The time of the next event, which the engines read as now.
+    fn tick(&mut self) -> DateTime<Utc> {
+        self.advance(PT_STEP);
+        self.0
+    }
+
+    fn pause(&mut self) {
+        self.advance(PT_PAUSE);
+    }
+}
+
+impl Drop for TestClock {
+    fn drop(&mut self) {
+        varpulis_sase::clock::set_now(None);
+    }
+}
 
 fn processing_time_engine(
     pattern: &SasePattern,
@@ -578,12 +616,13 @@ fn compare_processing_time(
     let mut matches = 0;
     let mut most_parked = 0;
 
+    let mut clock = TestClock::start();
     for burst in 0..bursts {
         if burst > 0 {
-            std::thread::sleep(PT_PAUSE);
+            clock.pause();
         }
         for _ in 0..=rng.below(60) {
-            let event = random_event(&mut rng, id, Utc::now());
+            let event = random_event(&mut rng, id, clock.tick());
             let expected: Vec<String> = plain.process(&event).iter().map(describe).collect();
             let actual: Vec<String> = indexed.process(&event).iter().map(describe).collect();
             let automatic: Vec<String> = auto.process(&event).iter().map(describe).collect();
@@ -625,7 +664,7 @@ fn compare_processing_time(
 
 #[test]
 fn index_never_changes_matches_under_processing_time() {
-    // One thread per pattern: the tests mostly sleep.
+    // One thread per pattern, each with its own clock.
     std::thread::scope(|scope| {
         for (name, pattern, must_engage) in patterns() {
             let pattern = within_pt_window(pattern);
@@ -703,6 +742,8 @@ fn expired_parked_runs_do_not_hold_capacity_under_processing_time() {
         BackpressureStrategy::EvictOldest,
     ] {
         let outcome = |index: bool| {
+            let mut clock = TestClock::start();
+            clock.tick();
             let mut engine = SaseEngine::new(pattern.clone())
                 .with_processing_time()
                 .with_max_runs(4)
@@ -712,7 +753,7 @@ fn expired_parked_runs_do_not_hold_capacity_under_processing_time() {
                 let _ = engine.process(&a(k));
             }
             // Past the window, short of the cleanup interval.
-            std::thread::sleep(Duration::from_millis(60));
+            clock.pause();
             let _ = engine.process(&a(9));
             let matches = engine.process(&b(9)).len();
             (

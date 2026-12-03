@@ -7,7 +7,7 @@
 //! validator's rule ([`duration_ns`]) or the load is refused. None falls back
 //! to a default, as five minutes, one minute or zero used to.
 
-use varpulis_core::ast::{BinOp, Expr, NamedArg, StreamOp, StreamSource, WindowArgs};
+use varpulis_core::ast::{Arg, BinOp, Expr, NamedArg, StreamOp, StreamSource, WindowArgs};
 use varpulis_core::validate::args::{duration_ns, literal, render, source_text};
 
 use super::error::EngineError;
@@ -62,6 +62,7 @@ pub(super) fn resolve(
         });
     }
     step_conditions(stream, &mut source, &mut out)?;
+    completing_conditions(&source, &mut out);
     // A sequence starts with an event type or a stream: the sequence
     // compiler takes no other first step, and dropped the `->`.
     if varpulis_core::validate::names::takes_no_step(&source)
@@ -147,10 +148,11 @@ fn window(
 /// `-> B where x > 5 as b -> C`. Applied after the match, as it was, it read
 /// fields the match does not have and never passed.
 ///
-/// One that reads an alias of the sequence is refused, as the validator
-/// refuses it (E022): the step is judged before a later step's event is
-/// bound, and an earlier alias is read in the step's own `where`. So is one
-/// after a source that takes no condition (`merge(...)`). An `all` first
+/// It reads the aliases of the steps before it, as the step's own `where`
+/// does. One that reads the step's own alias or a later one is refused, as
+/// the validator refuses it (E022): the step is judged before its event, or
+/// a later step's, is bound. So is one after a source that takes no
+/// condition (`merge(...)`). An `all` first
 /// step has no place for a condition in the syntax tree: its `.where()`
 /// stays before the first `->`, and the sequence compiler gives it to the
 /// step.
@@ -165,13 +167,15 @@ fn step_conditions(
     else {
         return Ok(());
     };
-    let mut aliases: Vec<String> = match &*source {
+    // The aliases the source binds: those of the steps before the first `->`.
+    let bound_first: Vec<String> = match &*source {
         StreamSource::IdentWithAlias { alias, .. } => vec![alias.clone()],
         StreamSource::IdentWithFilterAndAlias { alias, .. }
         | StreamSource::AllWithAlias { alias, .. } => alias.iter().cloned().collect(),
         StreamSource::Sequence(decl) => decl.steps.iter().map(|s| s.alias.clone()).collect(),
         _ => Vec::new(),
     };
+    let mut aliases = bound_first.clone();
     for op in ops.iter() {
         if let StreamOp::FollowedBy(clause) = op {
             aliases.extend(clause.alias.iter().cloned());
@@ -184,11 +188,17 @@ fn step_conditions(
     // The index in `kept` of the `->` step the next operator follows, if
     // it follows one.
     let mut step: Option<usize> = None;
+    // The aliases of the steps before the one the next `.where()` follows,
+    // which it reads as that step's own `where` does; and that step's.
+    let mut earlier: Vec<String> = Vec::new();
+    let mut own: Vec<String> = bound_first;
     for (i, op) in std::mem::take(ops).into_iter().enumerate() {
         let condition = match op {
             StreamOp::Where(condition) if i < last_arrow => condition,
-            StreamOp::FollowedBy(_) => {
-                kept.push(op);
+            StreamOp::FollowedBy(clause) => {
+                earlier.append(&mut own);
+                own.extend(clause.alias.iter().cloned());
+                kept.push(StreamOp::FollowedBy(clause));
                 step = Some(kept.len() - 1);
                 continue;
             }
@@ -197,10 +207,14 @@ fn step_conditions(
                 continue;
             }
         };
-        if let Some(alias) = aliases.iter().find(|a| condition.mentions_name(a)) {
+        if let Some(alias) = aliases
+            .iter()
+            .find(|a| condition.mentions_name(a) && !earlier.contains(a))
+        {
             return Err(refuse(format!(
-                "filters the step it follows and reads `{alias}`, an alias of the sequence: \
-                 write the condition in a step's `where`, or after the last step"
+                "filters the step it follows and reads `{alias}`, which that step or a later \
+                 one binds: write the condition in the later step's `where`, or after the last \
+                 step"
             )));
         }
         if let Some(StreamOp::FollowedBy(clause)) = step.and_then(|k| kept.get_mut(k)) {
@@ -239,6 +253,189 @@ fn step_conditions(
     *ops = kept;
     Ok(())
 }
+
+/// A `.where()` after the last step that compares the last step's event
+/// with the steps before it decides which event completes the run, as that
+/// step's own `where` does. Applied to the match, it came too late: a run
+/// closes with the event that completes it, so
+/// `Login as l -> Transfer as t .where(t.user == l.user)` lost the user's
+/// transfer after another user's.
+///
+/// Only a condition the step's event can answer moves: one that reads the
+/// last step's alias, the aliases of the steps, literals and functions of
+/// them, after a step that takes one event, with no operator that acts on
+/// the match before it. Any other (a bare name, `count(b)`, `match_count`,
+/// a condition after a closure) still filters the match.
+fn completing_conditions(source: &StreamSource, ops: &mut Vec<StreamOp>) {
+    let Some(last_arrow) = ops
+        .iter()
+        .rposition(|op| matches!(op, StreamOp::FollowedBy(_)))
+    else {
+        return;
+    };
+    let StreamOp::FollowedBy(last) = &ops[last_arrow] else {
+        return;
+    };
+    let Some(own) = last.alias.clone() else {
+        return;
+    };
+    if last.match_all || last.monotonic.is_some() || last.event_type.starts_with('!') {
+        return;
+    }
+    let mut aliases: Vec<String> = match source {
+        StreamSource::IdentWithAlias { alias, .. } => vec![alias.clone()],
+        StreamSource::IdentWithFilterAndAlias { alias, .. }
+        | StreamSource::AllWithAlias { alias, .. } => alias.iter().cloned().collect(),
+        StreamSource::Sequence(decl) => decl.steps.iter().map(|s| s.alias.clone()).collect(),
+        _ => Vec::new(),
+    };
+    for op in ops.iter() {
+        if let StreamOp::FollowedBy(clause) = op {
+            aliases.extend(clause.alias.iter().cloned());
+        }
+    }
+    let mut moved: Option<Expr> = None;
+    let mut i = last_arrow + 1;
+    while i < ops.len() {
+        match &ops[i] {
+            StreamOp::Where(condition) if condition.mentions_name(&own) => {
+                match on_the_step(condition, &own, &aliases) {
+                    Some(on_step) => {
+                        moved = Some(and(moved, on_step));
+                        ops.remove(i);
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            StreamOp::Where(_)
+            | StreamOp::Within(_)
+            | StreamOp::PartitionBy(_)
+            | StreamOp::Not(_)
+            | StreamOp::Watermark(_)
+            | StreamOp::AllowedLateness(_)
+            | StreamOp::SelectionMode(_)
+            | StreamOp::EmissionMode(_)
+            | StreamOp::Context(_) => {}
+            _ => break,
+        }
+        i += 1;
+    }
+    if let (Some(condition), StreamOp::FollowedBy(last)) = (moved, &mut ops[last_arrow]) {
+        last.filter = Some(and(last.filter.take(), condition));
+    }
+}
+
+/// `condition`, read on the event of the step whose alias is `own`: its
+/// `own.k` the event's field `k`. None when it reads anything else than
+/// the steps' aliases, literals and functions of them.
+fn on_the_step(condition: &Expr, own: &str, aliases: &[String]) -> Option<Expr> {
+    // `alias.member`, which `condition` is.
+    let field = |alias: &str, member: &str| -> Option<Expr> {
+        if alias == own {
+            // What the match carries of its event and the event itself may
+            // not agree on: left on the match.
+            (!matches!(member, "timestamp" | "event_type")).then(|| Expr::Ident(member.into()))
+        } else {
+            aliases
+                .iter()
+                .any(|a| a == alias)
+                .then(|| condition.clone())
+        }
+    };
+    let on = |e: &Expr| on_the_step(e, own, aliases).map(Box::new);
+    Some(match condition {
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::Duration(_)
+        | Expr::Timestamp(_) => condition.clone(),
+        Expr::Ident(name) => {
+            let (alias, member) = name.split_once('.')?;
+            if member.contains('.') {
+                return None;
+            }
+            field(alias, member)?
+        }
+        Expr::Member { expr, member } => match expr.as_ref() {
+            Expr::Ident(alias) if !alias.contains('.') => field(alias, member)?,
+            _ => return None,
+        },
+        Expr::Binary { op, left, right } => Expr::Binary {
+            op: *op,
+            left: on(left)?,
+            right: on(right)?,
+        },
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: on(expr)?,
+        },
+        Expr::Array(items) => Expr::Array(
+            items
+                .iter()
+                .map(|item| on_the_step(item, own, aliases))
+                .collect::<Option<_>>()?,
+        ),
+        Expr::Call { func, args } => {
+            let Expr::Ident(name) = func.as_ref() else {
+                return None;
+            };
+            // A function of one value; `min` and `max` of one are aggregates.
+            let of_values = SCALAR_FUNCTIONS.contains(&name.as_str())
+                || (matches!(name.as_str(), "min" | "max") && args.len() > 1);
+            if !of_values {
+                return None;
+            }
+            Expr::Call {
+                func: func.clone(),
+                args: args
+                    .iter()
+                    .map(|arg| match arg {
+                        Arg::Positional(value) => {
+                            on_the_step(value, own, aliases).map(Arg::Positional)
+                        }
+                        Arg::Named(..) => None,
+                    })
+                    .collect::<Option<_>>()?,
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// The functions a moved condition may call: of the values they are given,
+/// whatever the event or the match.
+const SCALAR_FUNCTIONS: &[&str] = &[
+    "abs",
+    "sqrt",
+    "floor",
+    "ceil",
+    "round",
+    "log",
+    "log10",
+    "exp",
+    "pow",
+    "clamp",
+    "len",
+    "trim",
+    "lower",
+    "lowercase",
+    "upper",
+    "uppercase",
+    "contains",
+    "starts_with",
+    "ends_with",
+    "regex_match",
+    "replace",
+    "substring",
+    "to_string",
+    "to_int",
+    "to_float",
+    "is_null",
+    "coalesce",
+];
 
 /// `earlier and condition`, or `condition` alone.
 pub(super) fn and(earlier: Option<Expr>, condition: Expr) -> Expr {
@@ -281,9 +478,9 @@ mod tests {
         assert!(err.contains("`.within(5)`"), "{err}");
     }
 
-    /// A circle among the streams is refused by the engine itself, for a
-    /// host that loads an AST without validating it: with no depth cap, an
-    /// event would go round it for ever.
+    /// A circle among the streams is refused by the engine itself, behind
+    /// the validator, which refuses it first: with no depth cap, an event
+    /// would go round it for ever.
     #[test]
     fn a_circle_of_streams_is_refused_at_load() {
         let program = varpulis_parser::parse(
@@ -291,10 +488,103 @@ mod tests {
         )
         .unwrap();
         let err = crate::engine::Engine::new_sync()
-            .load(&program)
+            .load_unchecked(&program)
             .unwrap_err()
             .to_string();
         assert!(err.contains("circle: S1 -> S2 -> S1"), "{err}");
+    }
+
+    /// The engine's own guards, behind the validator, which refuses each
+    /// program first (E081, E072, E035).
+    #[test]
+    fn the_engine_refuses_what_it_cannot_compute_behind_the_validator() {
+        for (vpl, refused) in [
+            (
+                "stream S = Reading\n    .window(5)\n    .aggregate(p: percentile(value, 95))\n",
+                "cannot compute `p`",
+            ),
+            (
+                "stream S = Reading\n    .window(5)\n    .aggregate(p: percentile(value))\n",
+                "cannot compute `p`",
+            ),
+            (
+                "stream S = Reading\n    .window(5)\n    .aggregate(e: ema(value, 0.3))\n",
+                "cannot compute `e`",
+            ),
+            (
+                "event A:\n    id: int\nevent B:\n    id: int\nevent C:\n    id: int\nevent D:\n    \
+                 id: int\npattern P = ((A as a -> B as b) or C as c) and D as d within 1m\n\
+                 stream S = P\n    .emit(d: d.id)\n",
+                "pattern 'P'",
+            ),
+        ] {
+            let program = varpulis_parser::parse(vpl).unwrap();
+            assert!(crate::engine::Engine::validate(None, &program).is_err(), "{vpl}");
+            let err = crate::engine::Engine::new_sync()
+                .load_unchecked(&program)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(refused), "{vpl}: {err}");
+        }
+    }
+
+    /// The engine's own guard, behind the validator (E045): a closure that
+    /// ends the pattern under `.longest()` with no `.within()` never emits.
+    #[test]
+    fn a_closure_nothing_ends_is_refused_by_the_engine_too() {
+        let program = varpulis_parser::parse(
+            "stream S = A as a -> all B as b\n    .longest()\n    .emit(n: count(b))\n",
+        )
+        .unwrap();
+        let err = crate::engine::Engine::new_sync()
+            .load_unchecked(&program)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("nothing ends it"), "{err}");
+        let bounded = varpulis_parser::parse(
+            "stream S = A as a -> all B as b\n    .within(5s)\n    .longest()\n    \
+             .emit(n: count(b))\n",
+        )
+        .unwrap();
+        assert!(crate::engine::Engine::new_sync()
+            .load_unchecked(&bounded)
+            .is_ok());
+    }
+
+    #[test]
+    fn a_load_refuses_what_check_refuses() {
+        let program = varpulis_parser::parse(crate::engine::REFUSED_BY_CHECK).unwrap();
+        let engine = || crate::engine::Engine::new_sync();
+        assert!(
+            engine().load_unchecked(&program).is_ok(),
+            "the engine alone takes it"
+        );
+        let err = engine().load(&program).unwrap_err().to_string();
+        assert!(err.contains("error[E020]"), "{err}");
+        let err = engine()
+            .load_with_source(crate::engine::REFUSED_BY_CHECK, &program)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("2:5: error[E020]"), "{err}");
+    }
+
+    #[cfg(feature = "async-runtime")]
+    #[tokio::test]
+    async fn a_reload_refuses_what_check_refuses_and_keeps_the_program() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let mut engine = crate::engine::Engine::new(tx);
+        let kept =
+            varpulis_parser::parse("stream T = A\n    .where(x > 0)\n    .emit(x: x)\n").unwrap();
+        engine.load(&kept).unwrap();
+        let refused = varpulis_parser::parse(crate::engine::REFUSED_BY_CHECK).unwrap();
+        let err = engine.reload(&refused).unwrap_err().to_string();
+        assert!(err.contains("error[E020]"), "{err}");
+        let err = engine
+            .reload_with_source(crate::engine::REFUSED_BY_CHECK, &refused)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("2:5: error[E020]"), "{err}");
+        assert_eq!(engine.stream_names(), ["T"]);
     }
 
     #[test]
@@ -342,18 +632,35 @@ mod tests {
 
     #[test]
     fn a_pattern_stream_with_another_key_is_refused_at_load() {
-        // The engine's own guard, for a host that loads without validating:
-        // the pattern's key replaced the stream's.
+        // The engine's own guard, behind the validator: the pattern's key
+        // replaced the stream's.
         let program = varpulis_parser::parse(
             "pattern P = A as a -> B as b within 10s partition by user\nstream S = P\n    \
              .partition_by(account)\n    .emit(x: b.x)\n",
         )
         .unwrap();
         let err = crate::Engine::new_sync()
-            .load(&program)
+            .load_unchecked(&program)
             .unwrap_err()
             .to_string();
         assert!(err.contains("`.partition_by(account)`"), "{err}");
+    }
+
+    #[test]
+    fn a_where_before_an_arrow_reads_the_aliases_of_earlier_steps() {
+        let (source, ops) = parse(
+            "stream S = A as a -> B as b\n    .where(x > a.x)\n    -> C as c\n    .emit(x: c.x)\n",
+        );
+        let (_, ops) = resolve("S", &source, &ops).unwrap();
+        let filter = ops.iter().find_map(|op| match op {
+            StreamOp::FollowedBy(clause) if clause.event_type == "B" => clause.filter.as_ref(),
+            _ => None,
+        });
+        assert!(filter.is_some_and(|f| f.mentions_name("a")), "{ops:?}");
+        assert!(
+            !ops.iter().any(|op| matches!(op, StreamOp::Where(_))),
+            "{ops:?}"
+        );
     }
 
     #[test]
@@ -361,6 +668,7 @@ mod tests {
         for vpl in [
             "stream S = A as a\n    .where(b.x > 5)\n    -> B as b\n    .emit(x: b.x)\n",
             "stream S = A as a\n    .where(a.x > 5)\n    -> B as b\n    .emit(x: b.x)\n",
+            "stream S = A as a -> B as b\n    .where(b.x > 5)\n    -> C as c\n    .emit(x: c.x)\n",
             "stream S = merge(A, B)\n    .where(x > 5)\n    -> C as c\n    .emit(x: c.x)\n",
         ] {
             let (source, ops) = parse(vpl);

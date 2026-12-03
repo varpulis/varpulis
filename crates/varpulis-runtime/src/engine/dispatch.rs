@@ -50,7 +50,8 @@ enum Placed {
 pub(crate) struct WindowCloser {
     stream: String,
     sources: Box<[String]>,
-    /// Its pattern has a negated step, which time alone completes.
+    /// Time alone completes some of its pattern's matches: a negated step,
+    /// or a closure that ends the pattern under `.longest()` or `.subsets()`.
     absences: bool,
 }
 
@@ -870,9 +871,11 @@ impl Engine {
             .rev()
             .filter_map(|name| {
                 let stream = self.streams.get(name)?;
+                // An absence, or a closure that ends its pattern under
+                // `.longest()` or `.subsets()`: time completes their matches.
                 let absences = stream.sase_engine.as_ref().is_some_and(|sase| {
                     sase.time_semantics() == crate::sase::TimeSemantics::EventTime
-                        && sase.nfa().has_negation()
+                        && sase.completes_on_time()
                 });
                 (absences || stream.operations.iter().any(Self::is_time_window))
                     .then_some((name, absences))
@@ -1047,9 +1050,10 @@ impl Engine {
     }
 
     /// What event time `wm` has completed in a stream's pattern: each run
-    /// whose negated step saw no forbidden event before its deadline, as the
-    /// event the pattern emits for it, stamped `wm`, and the index of the
-    /// pattern's op.
+    /// whose negated step saw no forbidden event before its deadline, and
+    /// each closure that ends the pattern whose `within` has passed (under
+    /// `.longest()` or `.subsets()`), as the event the pattern emits for it,
+    /// and the index of the pattern's op.
     fn collect_absences(
         stream: &mut StreamDefinition,
         wm: DateTime<Utc>,

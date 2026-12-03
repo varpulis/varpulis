@@ -122,6 +122,7 @@ pub trait Accumulator: Send + Sync {
 ///
 /// The engine checks this registry before falling through to VPL-interpreted
 /// user functions, allowing native Rust implementations to take priority.
+#[derive(Clone)]
 pub struct UdfRegistry {
     scalar_udfs: FxHashMap<String, Arc<dyn ScalarUDF>>,
     aggregate_udfs: FxHashMap<String, Arc<dyn AggregateUDF>>,
@@ -182,6 +183,15 @@ impl UdfRegistry {
             return Ok(sig.return_type);
         }
         Err(format!("unknown UDF: {name}"))
+    }
+
+    /// The functions registered here that the engine computes, which the
+    /// validator takes as known: the aggregates, in `.aggregate()`. No
+    /// expression calls a scalar one, so the validator refuses it (E050).
+    pub fn host_functions(&self) -> varpulis_core::validate::HostFunctions {
+        varpulis_core::validate::HostFunctions {
+            aggregates: self.aggregate_udfs.keys().cloned().collect(),
+        }
     }
 
     /// Returns true if the registry has no registered UDFs.

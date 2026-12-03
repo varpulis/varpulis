@@ -54,15 +54,30 @@ at load, with the line, the construct as written and what is accepted.
 - A `.where()` written after a step and before the next `->` now filters
   that step, as `A where x > 5 -> B` and `-> B where x > 5 as b` do, an
   `all` first step's included. It was applied to the match, which holds no
-  such fields, and never passed. It reads the step's own fields: one that
-  reads an alias is refused (E022), with where to write it, in a step's
-  own `where` or in a `.where()` after the last step. Main applied
-  `A as a .where(b.x > 5) -> B as b` to the match and it passed; it is
-  refused now: write `-> B where x > 5 as b`, which says the same.
+  such fields, and never passed. It reads the step's own fields and the
+  aliases of the steps before it, as the step's own `where` does: one
+  that reads the step's own alias or a later one is refused (E022), with
+  where to write it, in a later step's `where` or in a `.where()` after
+  the last step. Main applied `A as a .where(b.x > 5) -> B as b` to the
+  match and it passed; it is refused now: write `-> B where x > 5 as b`,
+  which says the same.
 - Everything `varpulis check` refused and the load ran: the load now runs
   the validator and refuses what it refuses, with the same message (an
-  unknown function, `now()` included, had no value). Run `varpulis check`
-  on each program before upgrading: what it refuses no longer loads.
+  unknown function, `now()` included, had no value). So do the engine's
+  own entry points: `Engine::load`, `Engine::reload`, a tenant's deploy,
+  reload and restore, each context's engine and `vpl_test`. A tenant
+  snapshot that holds such a program restores without that pipeline, and
+  logs why. Run `varpulis check` on each program before upgrading: what it
+  refuses no longer loads. Through `Engine::load` this closes
+  `.distinct()`, `.limit()` and `.first()`, which `check` refuses as not
+  implemented (E090) and the engine ran; an undeclared connector in `.to()`
+  (E030) or an unknown connector type (E008), which loaded with a warning
+  and sent nothing; and `.watermark()` parameters other than
+  `out_of_order` (E080). An aggregate function registered from Rust
+  (`register_aggregate_udf`) is known to the validator of the engine it
+  is registered on, and a reload keeps it. A scalar one
+  (`register_scalar_udf`) is refused as unknown (E050): no expression
+  called it, so it had no value.
 - A step's `where` that reads an alias it cannot have, which never passed:
   its own alias outside a closure, an alias a later step binds, or an
   event type of the stream (`A -> B where k == A.k`). E039. Any other
@@ -106,6 +121,54 @@ at load, with the line, the construct as written and what is accepted.
   outside 0 to 1 (`percentile(x, 95)` was the median), a period that is
   not a whole number above zero (`ema(x, 2.5)` was `ema(x, 12)`), and
   `count(distinct(x, y))`. E080, E081.
+
+### Changed (breaking): results that change, in patterns
+
+What a program gave before, and what it gives now, as the docs say.
+
+- A closure that ends the pattern, `A as a -> all B where x > 0 as b`,
+  under the default selection or `.stnm()`: a `B` its `where` refused, an
+  event of another type or a new `A` ended it, and the `B`s after gave no
+  match. Now it skips them, as the selection says. Under `.strict()` the
+  first event it refuses ends it; a trend (`.increasing()`, a `where` on
+  its own alias) ends at the first event of its type that breaks it.
+- The same closure under `.longest()` or `.subsets()`: its match came out
+  when an event ended it, and never when its `within` passed first. Now it
+  comes out when its `within` passes, and the end of the input completes
+  none. With no `.within()` nothing ends it, and it is refused (E045).
+- A closure with no alias, `A as a -> all B -> C as c` under `.each()`:
+  one match. Now one per `B`, as with an alias.
+- A match was dated when it completed, which could be before the latest
+  event it holds. Now it is dated at the later of the two.
+- A match or an absence that holds an event whose time was guessed carried
+  no `@time_unreadable`. Now it does. A window result still does not.
+- Pattern partition keys (`partition by`, `.partition_by()` on a sequence)
+  were compared as text: `7` and `"7"`, `true` and `"true"`, `null` and
+  `"null"` shared a partition, and an event without the key shared the
+  partition `""`. Now two events share one when their keys are equal as
+  `==` says (`7` and `7.0` do), and an event without the key joins none:
+  it opens no run, no run takes it, and it counts in
+  `filters_without_value`. A snapshot's runs go back to the partition of
+  their key on restore. Windows keep the old rule for now.
+- `min(a, b)` and `max(a, b)` after a sequence returned `a`. Now the
+  smaller or the larger of the two.
+- A closure restored from a snapshot lost the count of events it had
+  dropped: no `_kleene_truncated`. Now the match carries it.
+- A `.where()` after the last step that reads that step's alias,
+  `A as a -> B as b .where(b.amount > a.amount)`: the first `B` closed the
+  run, and when the condition refused it the match was lost. Now the
+  condition picks the `B` that completes the run, as a step's `where`
+  does, and a later `B` that passes it gives the match.
+- `first(x)` and `last(x)` in `.aggregate()` read the first or last event
+  of the window, and gave null when that event had no `x` or a null one.
+  Now they skip such events, as `count(x)` does, and give null only when
+  no event has a value.
+
+Results unchanged, now warned about: a bare name in an operator after the
+last step (`.where(x > 1)`), which reads the match and has no value
+(W034); and a step whose declared event lacks the partition key, whose
+events no run takes (W035). `.partition_by(a.user)` reads `user` on every
+step's event, as documented.
 
 ### Fixed: names, chains and arguments read as written
 

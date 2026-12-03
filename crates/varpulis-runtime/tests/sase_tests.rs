@@ -1641,7 +1641,8 @@ fn test_partition_with_missing_field() {
         .with_emission_mode(EmissionMode::Longest)
         .with_partition_by("region".to_string());
 
-    // Event without the partition field - should use default partition
+    // An event without the partition field joins no partition: it opens
+    // no run, and counts among the events a condition could not judge.
     engine.process(&make_event("A", vec![]));
 
     // Event with partition field
@@ -1650,8 +1651,8 @@ fn test_partition_with_missing_field() {
         vec![("region", Value::Str("east".into()))],
     ));
 
-    // Should have 2 partitions (one default, one "east")
-    assert_eq!(engine.stats().partitions, 2);
+    assert_eq!(engine.stats().partitions, 1);
+    assert_eq!(engine.total_events_without_value, 1);
 }
 
 #[test]
@@ -1863,6 +1864,71 @@ fn test_sase_engine_checkpoint_restore() {
         !results.is_empty(),
         "B on restored engine should complete the SEQ(A, B) match"
     );
+}
+
+/// A snapshot taken before partition keys had a type filed a run opened by
+/// `k: 7` under "7", the partition of `k: "7"` too. Restored, the run goes
+/// back to the partition of the number.
+#[test]
+fn a_run_restored_from_an_untyped_snapshot_keeps_the_partition_of_its_key() {
+    let pattern =
+        || PatternBuilder::seq(vec![PatternBuilder::event("A"), PatternBuilder::event("B")]);
+    let keyed = |ty: &str, k: Value| make_event(ty, vec![("k", k)]);
+    let mut engine = SaseEngine::new(pattern()).with_partition_by("k".to_string());
+    assert!(engine.process(&keyed("A", Value::Int(7))).is_empty());
+    let mut cp = engine.checkpoint();
+    let runs: Vec<_> = cp
+        .partitioned_runs
+        .drain()
+        .flat_map(|(_, runs)| runs)
+        .collect();
+    assert_eq!(runs.len(), 1);
+    cp.partitioned_runs.insert("7".to_string(), runs);
+
+    let restore = || {
+        let mut fresh = SaseEngine::new(pattern()).with_partition_by("k".to_string());
+        fresh.restore(&cp);
+        fresh
+    };
+    let mut fresh = restore();
+    assert!(fresh
+        .process(&keyed("B", Value::Str("7".into())))
+        .is_empty());
+    assert_eq!(fresh.process(&keyed("B", Value::Int(7))).len(), 1);
+
+    // A run an event without the key opened, under the old partition "",
+    // is in no partition now.
+    let mut cp_none = cp.clone();
+    let runs = cp_none.partitioned_runs.remove("7").expect("the run");
+    let runs = serde_json::to_value(&runs).expect("serializes");
+    let runs = serde_json::from_value(strip_field(runs, "k")).expect("deserializes");
+    cp_none.partitioned_runs.insert(String::new(), runs);
+    let mut fresh = SaseEngine::new(pattern()).with_partition_by("k".to_string());
+    fresh.restore(&cp_none);
+    let restored: usize = fresh
+        .checkpoint()
+        .partitioned_runs
+        .values()
+        .map(Vec::len)
+        .sum();
+    assert_eq!(restored, 0);
+    assert!(fresh.process(&make_event("B", vec![])).is_empty());
+}
+
+/// `value` with every object member `field` removed, at any depth.
+fn strip_field(value: serde_json::Value, field: &str) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.into_iter()
+                .filter(|(k, _)| k != field)
+                .map(|(k, v)| (k, strip_field(v, field)))
+                .collect(),
+        ),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(|v| strip_field(v, field)).collect())
+        }
+        other => other,
+    }
 }
 
 #[test]

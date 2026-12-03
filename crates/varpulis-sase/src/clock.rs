@@ -4,9 +4,24 @@
 //! This module provides a drop-in replacement using `chrono::Utc::now()` which
 //! works everywhere (uses `Date.now()` in WASM via js-sys).
 
+use std::cell::Cell;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+
+thread_local! {
+    /// The time [`Timestamp::now`] reads on this thread, when set.
+    static SET_NOW: Cell<Option<DateTime<Utc>>> = const { Cell::new(None) };
+}
+
+/// Make [`Timestamp::now`] read `at` on this thread.
+///
+/// `None` gives the wall clock back. A test of processing time, or a replay
+/// that drives it, gives every engine on the thread the same instant for an
+/// event.
+pub fn set_now(at: Option<DateTime<Utc>>) {
+    SET_NOW.with(|c| c.set(at));
+}
 
 /// A portable timestamp that works in both native and WASM.
 ///
@@ -16,14 +31,15 @@ use chrono::{DateTime, Utc};
 pub struct Timestamp(DateTime<Utc>);
 
 impl Timestamp {
-    /// Capture the current time.
+    /// Capture the current time: the wall clock, or the time [`set_now`]
+    /// set on this thread.
     pub fn now() -> Self {
-        Self(Utc::now())
+        Self(SET_NOW.with(Cell::get).unwrap_or_else(Utc::now))
     }
 
     /// Returns the duration elapsed since this timestamp was created.
     pub fn elapsed(&self) -> Duration {
-        let elapsed = Utc::now() - self.0;
+        let elapsed = Self::now().0 - self.0;
         elapsed.to_std().unwrap_or(Duration::ZERO)
     }
 
@@ -65,5 +81,27 @@ impl std::ops::Sub<Timestamp> for Timestamp {
 
     fn sub(self, rhs: Timestamp) -> Duration {
         self.duration_since(rhs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_reads_the_time_it_set() {
+        let at = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).expect("a time");
+        set_now(Some(at));
+        let then = Timestamp::now();
+        assert_eq!(then.as_datetime(), at);
+        set_now(Some(at + chrono::TimeDelta::seconds(3)));
+        assert_eq!(then.elapsed(), Duration::from_secs(3));
+        // Another thread reads the wall clock.
+        let elsewhere = std::thread::spawn(|| Timestamp::now().as_datetime())
+            .join()
+            .expect("a thread");
+        assert!(elsewhere > at + chrono::TimeDelta::days(365));
+        set_now(None);
+        assert!(Timestamp::now().as_datetime() > at + chrono::TimeDelta::days(365));
     }
 }

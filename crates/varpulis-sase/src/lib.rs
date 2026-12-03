@@ -55,8 +55,8 @@ pub use event_time::{EventTimeConfig, EventTimeManager, EventTimeResult};
 pub use kleene::KleeneCapture;
 pub use metrics::{LatencyHistogram, MetricsSummary, SaseMetrics};
 pub use negation::NegationConstraint;
-pub use nfa::{Nfa, NfaCompiler, OrGroup, State, StateType};
-pub use partition::Partition;
+pub use nfa::{is_unnamed_closure, Nfa, NfaCompiler, OrGroup, State, StateType, UNNAMED_CLOSURE};
+pub use partition::{partition_key, Partition};
 pub use predicate::{classify_predicate, PredicateClass};
 pub use run::{OrFamily, Run};
 // ---------------------------------------------------------------------------

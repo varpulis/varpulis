@@ -345,7 +345,7 @@ impl Tenant {
         if let Some(ref prefix) = self.topic_prefix {
             engine.set_topic_prefix(prefix);
         }
-        engine.load(&program)?;
+        engine.load_with_source(&source, &program)?;
 
         // Build context orchestrator if the program declares contexts
         let orchestrator = if engine.has_contexts() {
@@ -683,7 +683,11 @@ impl Tenant {
             .get_mut(pipeline_id)
             .ok_or_else(|| TenantError::PipelineNotFound(pipeline_id.to_string()))?;
 
-        pipeline.engine.lock().await.reload(&program)?;
+        pipeline
+            .engine
+            .lock()
+            .await
+            .reload_with_source(&source, &program)?;
         pipeline.source = source;
 
         Ok(())
@@ -1184,7 +1188,7 @@ impl TenantManager {
 
         let (output_tx, output_rx) = mpsc::channel(1000);
         let mut engine = Engine::new(output_tx);
-        engine.load(&program)?;
+        engine.load_with_source(&snapshot.source, &program)?;
 
         let (log_tx, _) = tokio::sync::broadcast::channel(256);
         Ok(Pipeline {
@@ -2103,5 +2107,45 @@ mod tests {
 
         let metrics = mgr.collect_pipeline_metrics().await;
         assert_eq!(metrics[0].1, 5, "Should have processed 5 events");
+    }
+
+    /// What `varpulis check` refuses is refused on deploy, on reload, and
+    /// when a snapshot is restored.
+    #[tokio::test]
+    async fn a_tenant_refuses_what_check_refuses() {
+        let refused = crate::engine::REFUSED_BY_CHECK;
+        let mut mgr = TenantManager::new();
+        let id = mgr
+            .create_tenant("Test".into(), "key-1".into(), TenantQuota::default())
+            .unwrap();
+        let tenant = mgr.get_tenant_mut(&id).unwrap();
+        let err = tenant
+            .deploy_pipeline("P".into(), refused.into())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("2:5: error[E020]"), "{err}");
+        assert!(tenant.pipelines.is_empty());
+
+        let kept = "stream T = A\n    .where(x > 0)\n    .emit(x: x)\n";
+        let pipeline_id = tenant
+            .deploy_pipeline("P".into(), kept.into())
+            .await
+            .unwrap();
+        let err = tenant
+            .reload_pipeline(&pipeline_id, refused.into())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("2:5: error[E020]"), "{err}");
+        assert_eq!(tenant.pipelines[&pipeline_id].source, kept);
+
+        let mut snapshot = tenant.pipelines[&pipeline_id].snapshot();
+        snapshot.source = refused.into();
+        let Err(err) = TenantManager::restore_pipeline_from_snapshot(snapshot) else {
+            panic!("a snapshot of a program check refuses was restored");
+        };
+        let err = err.to_string();
+        assert!(err.contains("2:5: error[E020]"), "{err}");
     }
 }
