@@ -206,6 +206,11 @@ What a program gave before, and what it gives now, as the docs say.
   pattern that ends with an `and` or an `or` has no last step: a
   `.where()` that reads an event of that group still filters the match,
   and is warned about (W039).
+- `t.event_type` after the last step read nothing: `.where(t.event_type ==
+  "Transfer")` dropped every match, and `.emit(ty: t.event_type)` output
+  no `ty`. Now it reads the type of the step's events, on the match and in
+  a condition moved onto the step, and `first(b).event_type` and
+  `last(b).event_type` read a closure's.
 - A step's condition on the time, with eight runs or more waiting at the
   step: the index that finds the runs an event can complete read
   `timestamp` as a field of that name, where the condition reads the

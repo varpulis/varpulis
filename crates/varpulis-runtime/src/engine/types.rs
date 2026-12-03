@@ -314,8 +314,11 @@ pub struct SequenceMatchConfig {
     /// `last(alias).timestamp` or `alias[i].timestamp`. The match event then
     /// carries each captured event's time, in epoch milliseconds.
     pub timestamp_aliases: FxHashSet<String>,
+    /// Aliases read as `alias.event_type` and its kin. The match event then
+    /// carries each captured event's type.
+    pub event_type_aliases: FxHashSet<String>,
     /// The stream has no `.emit()`: its match events go on as they are to
-    /// the streams that read it, which may read any alias's time.
+    /// the streams that read it, which may read any alias's time or type.
     pub all_timestamps: bool,
 }
 

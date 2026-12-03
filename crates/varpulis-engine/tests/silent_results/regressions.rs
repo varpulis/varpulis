@@ -949,6 +949,53 @@ fn a_subsets_match_takes_a_subset_of_each_closure() {
     );
 }
 
+/// Review R7: `t.event_type` after a sequence read nothing. A `.where()`
+/// that used it dropped every match, and `.emit(ty: t.event_type)` output
+/// no `ty`. It reads the type of the step's events, in a condition moved
+/// onto the step as on the match.
+#[test]
+fn an_alias_event_type_reads_the_type_of_its_step() {
+    let events = [
+        ("Login", 0, r#""user":"u1","amount":10"#),
+        ("Transfer", 1, r#""user":"u2","amount":5"#),
+        ("Transfer", 2, r#""user":"u1","amount":50"#),
+    ];
+    let u1 = serde_json::json!({"event_type": "S", "u": "u1", "amt": 50});
+    // Moved onto the last step with the condition on the users: the u1
+    // transfer completes the run.
+    let named = "pattern P = Login as l -> Transfer as t within 1m\nstream S = P\n    \
+                 .where(t.event_type == \"Transfer\" and t.user == l.user)\n    \
+                 .emit(u: l.user, amt: t.amount)\n";
+    assert_eq!(restoring(named, &events, None), vec![u1.clone()]);
+    let inline = "stream S = Login as l -> Transfer as t\n    .within(1m)\n    \
+                  .where(l.event_type == \"Login\" and t.user == l.user)\n    \
+                  .emit(u: l.user, amt: t.amount)\n";
+    assert_eq!(restoring(inline, &events, None), vec![u1]);
+    // Read on the match, and emitted.
+    let emitted = "pattern P = Login as l -> Transfer as t within 1m\nstream S = P\n    \
+                   .emit(u: l.user, ty: t.event_type, first: l.event_type)\n";
+    let out = restoring(emitted, &events, None);
+    assert!(!out.is_empty(), "{out:?}");
+    for m in &out {
+        assert_eq!(
+            (&m["ty"], &m["first"]),
+            (&serde_json::json!("Transfer"), &serde_json::json!("Login")),
+            "{out:?}"
+        );
+    }
+    // A closure's type, through `last(b)`, on the match. The transfer at
+    // 120 s takes the transfers' clock past the minute.
+    let closure =
+        "stream S = Login as l -> all Transfer as b\n    .within(1m)\n    .longest()\n    \
+                   .where(last(b).event_type == \"Transfer\")\n    .emit(n: count(b))\n";
+    let mut later = events.to_vec();
+    later.push(("Transfer", 120, r#""user":"u3","amount":1"#));
+    assert_eq!(
+        restoring(closure, &later, None),
+        vec![serde_json::json!({"event_type": "S", "n": 2})]
+    );
+}
+
 /// What `vpl` emits over `events`, sorted, with a snapshot and a restore
 /// into a new program after the event at `restore_at`.
 fn restoring(

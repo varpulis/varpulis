@@ -288,16 +288,28 @@ fn completing_conditions(source: &StreamSource, ops: &mut Vec<StreamOp>) {
     if last.match_all || last.monotonic.is_some() || last.event_type.starts_with('!') {
         return;
     }
-    let mut aliases: Vec<String> = match source {
-        StreamSource::IdentWithAlias { alias, .. } => vec![alias.clone()],
-        StreamSource::IdentWithFilterAndAlias { alias, .. }
-        | StreamSource::AllWithAlias { alias, .. } => alias.iter().cloned().collect(),
-        StreamSource::Sequence(decl) => decl.steps.iter().map(|s| s.alias.clone()).collect(),
+    // Each step's alias, with the type of the events it takes.
+    let mut aliases: Vec<(String, String)> = match source {
+        StreamSource::IdentWithAlias { name, alias } => vec![(alias.clone(), name.clone())],
+        StreamSource::IdentWithFilterAndAlias { name, alias, .. }
+        | StreamSource::AllWithAlias { name, alias } => {
+            alias.iter().map(|a| (a.clone(), name.clone())).collect()
+        }
+        StreamSource::Sequence(decl) => decl
+            .steps
+            .iter()
+            .map(|s| (s.alias.clone(), s.event_type.clone()))
+            .collect(),
         _ => Vec::new(),
     };
     for op in ops.iter() {
         if let StreamOp::FollowedBy(clause) = op {
-            aliases.extend(clause.alias.iter().cloned());
+            aliases.extend(
+                clause
+                    .alias
+                    .iter()
+                    .map(|a| (a.clone(), clause.event_type.clone())),
+            );
         }
     }
     let moved = take_completing(ops, last_arrow + 1, &own, &aliases);
@@ -323,10 +335,10 @@ pub(super) fn completing_pattern(
     if ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_))) {
         return None;
     }
-    let aliases: Vec<String> = pattern
+    let aliases: Vec<(String, String)> = pattern
         .items()
         .into_iter()
-        .filter_map(|item| item.alias.clone())
+        .filter_map(|item| Some((item.alias.clone()?, item.event_type.clone())))
         .collect();
     let mut pattern = pattern.clone();
     let last = last_step(&mut pattern)?;
@@ -351,12 +363,13 @@ fn last_step(pattern: &mut SasePatternExpr) -> Option<&mut SasePatternItem> {
 
 /// The conditions on `own`'s event that the `.where()`s from `ops[from]` on
 /// write, taken out of `ops`: up to the first operator that acts on the
-/// match, or a condition on `own` the step's event cannot answer.
+/// match, or a condition on `own` the step's event cannot answer. `aliases`
+/// are the steps' aliases, each with the type of the events it takes.
 fn take_completing(
     ops: &mut Vec<StreamOp>,
     from: usize,
     own: &str,
-    aliases: &[String],
+    aliases: &[(String, String)],
 ) -> Option<Expr> {
     let mut moved: Option<Expr> = None;
     let mut i = from;
@@ -390,22 +403,20 @@ fn take_completing(
 
 /// `condition`, read on the event of the step whose alias is `own`: its
 /// `own.k` the event's field `k`. None when it reads anything else than
-/// the steps' aliases, literals and functions of them.
-fn on_the_step(condition: &Expr, own: &str, aliases: &[String]) -> Option<Expr> {
+/// the steps' `aliases`, literals and functions of them.
+fn on_the_step(condition: &Expr, own: &str, aliases: &[(String, String)]) -> Option<Expr> {
     // `alias.member`, which `condition` is.
     let field = |alias: &str, member: &str| -> Option<Expr> {
-        if alias == own {
+        let (_, ty) = aliases.iter().find(|(a, _)| a == alias)?;
+        Some(match member {
+            // A step's events are of its type, whatever field of that name
+            // they carry: what the match carries as `alias.event_type`.
+            "event_type" => Expr::Str(ty.clone()),
             // `timestamp` read bare on the event is the time the engine
             // placed it at, what the match carries as `own.timestamp`.
-            // What the match carries as `own.event_type` and the event's
-            // field of that name may not agree: left on the match.
-            (member != "event_type").then(|| Expr::Ident(member.into()))
-        } else {
-            aliases
-                .iter()
-                .any(|a| a == alias)
-                .then(|| condition.clone())
-        }
+            _ if alias == own => Expr::Ident(member.into()),
+            _ => condition.clone(),
+        })
     };
     let on = |e: &Expr| on_the_step(e, own, aliases).map(Box::new);
     Some(match condition {
