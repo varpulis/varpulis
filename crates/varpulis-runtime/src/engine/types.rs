@@ -114,10 +114,12 @@ pub struct LossCounters {
     /// `.watermark()` tumbling or sliding window whose windows for the event
     /// had all given their result; or, with the `arrow` feature, at the
     /// columnar `.window().aggregate()` that had already flushed the
-    /// event's bin. Other windows drop no late event and count none: a
-    /// tumbling window without `.watermark()` takes it into the window open
-    /// when it comes, and a `.watermark()` session window gives it a session
-    /// of its own.
+    /// event's bin. The other windows count no late event. Without
+    /// `.watermark()`, a tumbling window takes it into the window open when
+    /// it comes, a sliding one keeps it only while it is within its span of
+    /// the latest event, and a session one takes it into the open session
+    /// and measures the next gap from its time. A `.watermark()` session
+    /// window puts it in another session once it has given the event's.
     ///
     /// Counted once per event at each place that drops it: before any
     /// stream (the watermark), or at a window. An event that the windows of

@@ -646,9 +646,9 @@ stream S = A
 }
 
 /// An event with no usable time is placed at the latest time read of its
-/// type, so it moves no clock. In a replay, the `.within()` and the time
-/// window around it hold, and the event after it is on time, where its
-/// arrival time made that one late.
+/// type, and moves no type's clock or watermark. In this replay, the
+/// `.within()` and the time window around it hold, and the event after it
+/// is on time, where its arrival time made that one late.
 #[test]
 fn an_unreadable_time_moves_no_clock() {
     let mut program = compile(

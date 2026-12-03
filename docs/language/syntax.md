@@ -110,10 +110,21 @@ places count one:
   bin.
 
 It counts once per event at each place that drops it; a late event sent
-to a side output does not count. The other windows drop no late event and
-count none: a tumbling `.window()` without `.watermark()`, in
-`varpulis-engine`, puts it in the window open when it comes, and a
-`.watermark()` session window gives it a session of its own.
+to a side output does not count. The other windows count no late event,
+and each does something else with it:
+
+- a tumbling `.window()` without `.watermark()`, in `varpulis-engine`,
+  puts it in the window open when it comes, or opens a window at its time
+  when none is open;
+- a sliding `.window()` without `.watermark()` keeps it only while it is
+  within the window's span of the latest event, so one older than that is
+  in no result;
+- a session `.window()` without `.watermark()` puts it in the open session
+  and measures the next gap from its time, which can close that session
+  early;
+- a `.watermark()` session window puts it in another session once it has
+  given the session the event belongs to;
+- a count window takes it as any other event.
 
 A `.pattern(name: events => condition)` matcher is such a condition, on the
 events it sees: `events` (or the lambda's own parameter) is a list of maps,

@@ -38,7 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sync path keeps (`Program`, `varpulis simulate`). A source clock keeps
   only the events the watermark let through: for a type whose events all
   came too late before the snapshot, the next event with no usable time
-  goes at the latest time of any type. A snapshot from the async paths has
+  goes at the latest time of any type. The earlier version also moved a
+  type's source clock to the arrival time of its event with no usable
+  time: a snapshot it wrote after one holds that arrival, and the restore
+  takes it as that type's latest time. A snapshot from the async paths has
   no source clocks: after it, until a type is read again, an event of that
   type with no usable time goes at the latest time read since the restore,
   else at its arrival.
@@ -49,11 +52,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.watermark()` tumbling or sliding window whose windows for the event
   had all given their result, and, in `varpulis-runtime` built with its
   `arrow` feature, at the columnar `.window().aggregate()` whose bin for
-  the event was already flushed. The other windows drop no late event and
-  count none: a tumbling `.window()` without `.watermark()`, in
-  `varpulis-engine`, puts it in the window open when it comes, and a
-  `.watermark()` session window gives it a session of its own. `Program::losses`, the playground
-  and its `Losses` show it.
+  the event was already flushed. `Program::losses`, the playground and its
+  `Losses` show it. The other windows count no late event. Without
+  `.watermark()`, a tumbling window puts it in the window open when it
+  comes (in `varpulis-engine`), a sliding one keeps it only while it is
+  within its span of the latest event, and a session one puts it in the
+  open session and measures the next gap from its time. A `.watermark()`
+  session window puts it in another session once it has given the
+  event's.
 
 ### Added — a harness that looks for silent wrong results
 
