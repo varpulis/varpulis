@@ -382,6 +382,30 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "3:5:",
         "it has no condition and the pattern reads no type but `B`",
     ),
+    // H28: the stream outputs each event `.emit()` makes, as it makes it.
+    // What came after acted on nothing it output: `.where(p == 999)` let
+    // every event through, and a second `.emit()` output a second event.
+    (
+        "stream S = A\n    .emit(p: x)\n    .where(p == 999)\n",
+        "3:5:",
+        "`.where()` after `.emit()` acts on nothing the stream outputs",
+    ),
+    (
+        "stream S = A as a -> B as b\n    .within(1m)\n    .emit(p: a.x, q: b.x)\n    \
+         .where(p == q)\n",
+        "4:5:",
+        "`.where()` after `.emit()`",
+    ),
+    (
+        "stream S = A\n    .emit(p: x)\n    .emit(q: x)\n",
+        "3:5:",
+        "`.emit()` is written twice",
+    ),
+    (
+        "stream S = A\n    .emit(p: x)\n    .window(5)\n    .aggregate(n: count())\n",
+        "3:5:",
+        "`.window()` after `.emit()`",
+    ),
     // What `check` refused and the load ran: a function the engine does not
     // know has no value.
     (
@@ -418,6 +442,25 @@ fn check_and_load_refuse_the_same_programs_with_the_same_message() {
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n---\n"));
+}
+
+/// After `.emit()` come what acts on the emitted events, and what the
+/// engine reads once wherever it is written.
+#[test]
+fn what_acts_on_the_emitted_events_may_follow_emit() {
+    for vpl in [
+        "stream S = A\n    .emit(p: x)\n    .print()\n",
+        "stream S = A\n    .emit(p: x)\n    .log(level: \"info\", message: \"s\")\n",
+        "stream S = A as a -> B as b\n    .emit(x: b.x)\n    .within(5s)\n",
+        "stream S = A as a -> B as b\n    .within(5s)\n    .emit(x: b.x)\n    .not(C)\n",
+    ] {
+        if let Err(e) = Program::check(vpl) {
+            panic!("`check` refuses: {e}\n{vpl}");
+        }
+        if let Err(e) = Program::compile(vpl) {
+            panic!("the load refuses: {e}\n{vpl}");
+        }
+    }
 }
 
 /// A closure that ends the pattern loads when something ends it: a

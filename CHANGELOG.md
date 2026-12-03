@@ -123,6 +123,13 @@ at load, with the line, the construct as written and what is accepted.
   outside 0 to 1 (`percentile(x, 95)` was the median), a period that is
   not a whole number above zero (`ema(x, 2.5)` was `ema(x, 12)`), and
   `count(distinct(x, y))`. E080, E081.
+- An operator that computes, written after `.emit()`: `.where()`,
+  `.select()`, `.window()`, `.aggregate()`, `.having()`, a second `.emit()`
+  and the like. The stream outputs each event `.emit()` makes, as it makes
+  it, so they acted on nothing it outputs: `A .emit(p: x) .where(p == 999)`
+  emitted every event, and `.emit(...) .where(...) .emit(z: p)` output the
+  first emit. E023. After `.emit()` come `.to()`, `.print()`, `.log()` and
+  `.alert()`, which act on the emitted events.
 
 ### Changed (breaking): results that change, in patterns
 

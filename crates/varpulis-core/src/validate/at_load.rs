@@ -26,6 +26,8 @@ const WRITTEN_TWICE: &str = "E015";
 const NO_SEQUENCE: &str = "E020";
 /// An operator written before `->` that would act on the match.
 const BEFORE_ARROW: &str = "E022";
+/// An operator written after `.emit()`, which acts on nothing it outputs.
+const AFTER_EMIT: &str = "E023";
 /// An argument the operator does not read.
 const UNKNOWN_ARG: &str = "E080";
 /// An argument outside the range its operator reads.
@@ -112,6 +114,9 @@ pub(super) fn check_stream(
     let last_arrow = ops
         .iter()
         .rposition(|op| matches!(op, StreamOp::FollowedBy(_)));
+    let first_emit = ops
+        .iter()
+        .position(|op| matches!(op, StreamOp::Emit { .. }));
 
     if let StreamSource::Sequence(decl) = source {
         for step in &decl.steps {
@@ -196,6 +201,9 @@ pub(super) fn check_stream(
                 where_before_arrow(v, source, ops, i, condition, op_span);
             }
         }
+        if first_emit.is_some_and(|at| i > at) {
+            after_emit(v, op, op_span);
+        }
         if last_arrow.is_some_and(|last| i < last) {
             if let Some(name) = acts_on_events(op) {
                 v.emit_with_hint(
@@ -211,6 +219,57 @@ pub(super) fn check_stream(
             }
         }
     }
+}
+
+/// An operator after `.emit()`. The stream outputs each event `.emit()`
+/// makes as it makes it, so what follows acts on nothing the stream
+/// outputs: a `.where()` there filtered nothing, and a second `.emit()`
+/// sent a second event. What acts on the emitted event as a side effect
+/// (`.to()`, `.print()`, `.log()`, `.alert()`) is accepted, and
+/// so is what the engine reads once wherever it is written (`.within()`,
+/// `.partition_by()`, the modes, `.context()`).
+fn after_emit(v: &mut Validator, op: &StreamOp, span: Span) {
+    let name = match op {
+        StreamOp::Emit { .. } => {
+            v.emit_with_hint(
+                Severity::Error,
+                span,
+                AFTER_EMIT,
+                "`.emit()` is written twice: the stream would output the event of each".to_string(),
+                "keep one `.emit()`, after the operators that compute what it emits".to_string(),
+            );
+            return;
+        }
+        StreamOp::Where(_) => ".where()",
+        StreamOp::Select(_)
+        | StreamOp::Window(_)
+        | StreamOp::Aggregate(_)
+        | StreamOp::Having(_)
+        | StreamOp::Process(_)
+        | StreamOp::Score(_)
+        | StreamOp::Forecast(_)
+        | StreamOp::TrendAggregate(_)
+        | StreamOp::Pattern(_)
+        | StreamOp::On(_)
+        | StreamOp::Enrich(_) => acts_on_events(op).unwrap_or("this operator"),
+        // `.to()`, `.print()`, `.log()` and `.alert()` act on the emitted
+        // events; `.within()`, `.not()`, the modes and the other settings
+        // hold wherever they are written; the rest is refused wherever it
+        // is (E090).
+        _ => return,
+    };
+    v.emit_with_hint(
+        Severity::Error,
+        span,
+        AFTER_EMIT,
+        format!(
+            "`{name}` after `.emit()` acts on nothing the stream outputs: the stream outputs \
+             each event `.emit()` makes, as it makes it"
+        ),
+        "write it before `.emit()`. After `.emit()` come `.to()`, `.print()`, `.log()` \
+         and `.alert()`, which act on the emitted events"
+            .to_string(),
+    );
 }
 
 /// A closure that ends the pattern (`A -> all B as b`) ends when its
