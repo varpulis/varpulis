@@ -192,9 +192,11 @@ const SourceEditor: React.FC<{
 // Stream Editor
 // ============================================
 
+// The operations the editor offers to add. `.order_by()`, `.limit()`,
+// `.distinct()` and `.trend_aggregate()` are refused at load (E090), so a
+// program built with them would not run; one read from a file keeps them.
 const opTypes: OperationType[] = [
-  'where', 'window', 'aggregate', 'partition_by', 'select',
-  'order_by', 'limit', 'distinct', 'forecast', 'trend_aggregate',
+  'where', 'window', 'aggregate', 'partition_by', 'select', 'forecast',
 ];
 
 const StreamEditor: React.FC<{

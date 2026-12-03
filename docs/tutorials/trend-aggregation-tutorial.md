@@ -2,8 +2,14 @@
 
 Learn how to compute statistics over event trends without enumerating every matching sequence. This tutorial walks you through detection mode, aggregation mode, multiple aggregate functions, and multi-query sharing.
 
-> **What `.trend_aggregate()` computes today is not what this tutorial
-> describes.** Running its examples on the engine (September 2026) showed that
+> **`varpulis check` and the load refuse `.trend_aggregate()` (E090) until
+> it is rewritten to compute what this tutorial describes.** The programs
+> below show what the definitions mean; none of them runs today. For a count
+> or a sum over one run, emit the match: `count(rising)`, `sum(rising.price)`
+> and the other aggregates of a closure read it.
+>
+> Why: what `.trend_aggregate()` computed was not what this tutorial
+> describes. Running its examples on the engine (September 2026) showed that
 > the count ignores the closure's predicate, the stream's start condition and
 > its `partition_by`. On four falling prices, where `price > first.price` never
 > holds, `count_trends()` still reaches 7; two streams that differ only in their
@@ -11,9 +17,8 @@ Learn how to compute statistics over event trends without enumerating every matc
 > second symbol continues the first one's count. The count comes out after
 > every event as a running total, `min(field)` and `max(field)` return the trend
 > count, `count_events()` returns the number of events, and the emitted event
-> carries no `symbol`. The walk-through below gives what the definitions
-> compute. Until the engine agrees with it, do not act on a `.trend_aggregate()`
-> number; detection mode, without `.trend_aggregate()`, is not affected.
+> carries no `symbol`. Detection mode, without `.trend_aggregate()`, is not
+> affected.
 
 ## Table of Contents
 
@@ -121,6 +126,7 @@ Aggregation mode computes statistics over the set of matching trends without con
 
 Create a file called `rising_prices_count.vpl`:
 
+<!-- engine-refuses: E090 -->
 ```vpl
 # rising_prices_count.vpl
 # Count rising price trends without enumerating them
@@ -206,6 +212,7 @@ You can compute more than one aggregate in a single pass. The engine computes al
 
 Create a file called `rising_prices_stats.vpl`:
 
+<!-- engine-refuses: E090 -->
 ```vpl
 # rising_prices_stats.vpl
 # Compute multiple trend statistics simultaneously
@@ -249,6 +256,7 @@ When you have multiple streams with overlapping Kleene patterns, Varpulis automa
 
 You have two analytics streams monitoring the same stock ticks, each with a different starting condition but the same Kleene body:
 
+<!-- engine-refuses: E090 -->
 ```vpl
 # multi_query_trends.vpl
 # Two streams sharing the rising-price Kleene sub-pattern
@@ -337,6 +345,7 @@ You need **statistics over trends** without caring about individual matches:
 - **Anomaly detection**: "Alert when the number of rising trends exceeds a threshold."
 - **Kleene patterns with high cardinality**: Any pattern with `all` over a busy event stream.
 
+<!-- engine-refuses: E090 -->
 ```vpl
 # Good use of aggregation mode: exponential matches, only count needed
 stream TrendDashboard = StockTick as first

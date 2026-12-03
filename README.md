@@ -95,7 +95,7 @@ correlation rules and get them back ported.
 ```bash
 cargo install --path crates/varpulis-cli
 varpulis check examples/security-demo/detect_lateral_movement.vpl
-varpulis simulate -p examples/transaction_monitoring.vpl -e examples/transaction_monitoring.evt
+varpulis simulate -p examples/playground/kill-chain.vpl -e examples/playground/kill-chain.evt
 ```
 
 `check` loads the program into the engine and says `ok` or why not;

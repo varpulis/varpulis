@@ -1,4 +1,8 @@
 # VPL by Example: 24 — Trend Aggregation (Hamlet Engine)
+# engine-refuses: E090
+#   `varpulis check` and the load refuse .trend_aggregate() until it is
+#   rewritten: what it computed was not what
+#   docs/tutorials/trend-aggregation-tutorial.md describes.
 #
 # .trend_aggregate() computes aggregate statistics over all matching
 # event trends using the Hamlet engine — without enumerating every

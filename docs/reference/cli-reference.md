@@ -34,8 +34,8 @@ object per line on stdout; a count of events in and emits out goes to
 stderr. `-v` prints each input event on stderr as it is fed.
 
 ```bash
-varpulis simulate -p examples/transaction_monitoring.vpl -e examples/transaction_monitoring.evt
-varpulis simulate -p examples/hvac_quickstart.vpl -e examples/hvac_quickstart.evt -v
+varpulis simulate -p examples/playground/kill-chain.vpl -e examples/playground/kill-chain.evt
+varpulis simulate -p examples/playground/missed-pickup.vpl -e examples/playground/missed-pickup.evt -v
 ```
 
 An `.evt` file is one event per line — `Type { field: value, ... }` — with

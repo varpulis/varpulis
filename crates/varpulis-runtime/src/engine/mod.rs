@@ -25,6 +25,8 @@ mod sink_factory;
 pub mod topology;
 pub mod topology_builder;
 pub mod trace;
+#[cfg(all(test, feature = "async-runtime"))]
+mod trend_aggregate_tests;
 mod types;
 
 // Re-export public types

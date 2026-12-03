@@ -1128,44 +1128,28 @@ fn a_not_reads_an_alias_bound_while_the_run_is_in_flight() {
     }
 }
 
-/// `.trend_aggregate()` reads a step by its alias or by its event type:
-/// `sum_trends(Reading.value)` sums the `Reading` events. Another name
-/// reads nothing, and the total was left out: warned about.
+/// H27: `.trend_aggregate()` is refused until it is rewritten (E090): what
+/// it computed is not what trend-aggregation.md describes. The check still
+/// says what it reads: a step by its alias or by its event type, and
+/// another name reads nothing (W034).
 #[test]
-fn a_trend_aggregate_reads_a_step_by_its_alias_or_its_type() {
+fn a_trend_aggregate_is_refused_and_still_reads_a_step_by_its_alias_or_type() {
     let vpl = |qualifier: &str| {
         format!(
             "stream S = Start as s\n    -> all Reading as r\n    -> End as e\n    .within(5m)\n    \
              .trend_aggregate(total: sum_trends({qualifier}.value))\n    .emit(total: total)\n"
         )
     };
-    let events = [
-        ("Start", 0, ""),
-        ("Reading", 1, "\"value\":2"),
-        ("Reading", 2, "\"value\":3"),
-        ("End", 3, ""),
-    ];
-    for qualifier in ["r", "Reading"] {
-        let program = Program::compile(&vpl(qualifier)).unwrap_or_else(|e| panic!("{e}"));
-        // W003 speaks of the closure's cap; nothing speaks of the qualifier.
+    for qualifier in ["r", "Reading", "q"] {
+        let err = Program::check(&vpl(qualifier)).unwrap_err().to_string();
         assert!(
-            !program.warnings().iter().any(|w| w.contains("W034")),
-            "{:?}",
-            program.warnings()
+            err.contains("5:5: error[E090] .trend_aggregate() is refused"),
+            "{err}"
         );
         assert_eq!(
-            emits(&vpl(qualifier), &events),
-            vec![serde_json::json!({"total": 5.0})]
+            err.contains("`.trend_aggregate()` after the last step reads `q.`"),
+            qualifier == "q",
+            "{err}"
         );
     }
-    let program = Program::compile(&vpl("q")).unwrap_or_else(|e| panic!("{e}"));
-    assert!(
-        program
-            .warnings()
-            .iter()
-            .any(|w| w.starts_with("5:5: warning[W034]")
-                && w.contains("`.trend_aggregate()` after the last step reads `q.`")),
-        "{:?}",
-        program.warnings()
-    );
 }

@@ -1024,6 +1024,22 @@ fn check_stream_ops(
             }
 
             StreamOp::TrendAggregate(items) => {
+                // What it computes is not what trend-aggregation.md
+                // describes: the count ignores the closure's condition, the
+                // start condition and `partition_by`, and comes out after
+                // every event. Refused until it is rewritten from the
+                // tutorial's definitions.
+                v.emit_with_hint(
+                    Severity::Error,
+                    op_span,
+                    "E090",
+                    ".trend_aggregate() is refused until it is rewritten: what it computes is \
+                     not what the trend aggregation tutorial describes"
+                        .to_string(),
+                    "emit each match instead: `count(r)`, `sum(r.x)` and the other aggregates \
+                     of a closure read the match"
+                        .to_string(),
+                );
                 // Trend aggregate output fields become available to downstream ops
                 for item in items {
                     if !bare_fields.contains(&item.alias) {

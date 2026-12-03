@@ -183,20 +183,17 @@ stream SuspiciousSession = Login as login
     -> all Transfer where user_id == login.user_id as txs
     -> Logout where user_id == login.user_id
     .within(5m)
-    .partition_by(login.user_id)
-    .trend_aggregate(
-        total: sum_trends(txs.amount),
-        count: count_events(txs)
-    )
-    .where(count >= 3 and total > 10000)
+    .partition_by(user_id)
+    .longest()
+    .where(count(txs) >= 3 and sum(txs.amount) > 10000)
     .emit(
         user_id: login.user_id,
-        total: total,
-        transfer_count: count
+        total: sum(txs.amount),
+        transfer_count: count(txs)
     )
 ```
 
-**Twenty-eight lines.** The `->` operator expresses the ordered sequence, `all Transfer` is a Kleene plus that captures every matching transfer (not just one), `partition_by` keeps state isolated per user, `within(5m)` bounds the entire pattern, and `trend_aggregate` runs the sum across all matched transfers in O(n) using Hamlet shared-state.
+**Twenty-seven lines.** The `->` operator expresses the ordered sequence, `all Transfer` is a Kleene plus that captures every matching transfer (not just one), `partition_by` keeps state isolated per user, `within(5m)` bounds the entire pattern, and `.longest()` makes one match per session that holds every transfer, which `count(txs)` and `sum(txs.amount)` read.
 
 **Timeplus Proton — JavaScript UDAF (the official recipe)**
 

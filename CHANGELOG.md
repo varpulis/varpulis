@@ -130,6 +130,15 @@ at load, with the line, the construct as written and what is accepted.
   emitted every event, and `.emit(...) .where(...) .emit(z: p)` output the
   first emit. E023. After `.emit()` come `.to()`, `.print()`, `.log()` and
   `.alert()`, which act on the emitted events.
+- `.trend_aggregate()`, until it is rewritten: what it computed was not
+  what the trend aggregation tutorial describes. Its count ignored the
+  closure's predicate, the stream's start condition and its
+  `partition_by`. E090. `examples/transaction_monitoring.vpl` and
+  `examples/vpl-by-example/24_trend_aggregation.vpl` say so in their
+  header; the first never matched either (W035). For a count or a sum over
+  one run, emit the match under `.longest()`: `count(r)`, `sum(r.x)`. The
+  `varpulis simulate` example of the README and the CLI reference runs
+  `examples/playground/kill-chain.vpl`.
 - The engine code of `.distinct()`, `.limit()` and `.first()`, which
   `check` and the load refuse (E090), is gone: `Engine::load_unchecked`
   refuses them too. A snapshot keeps the two fields it had for them,

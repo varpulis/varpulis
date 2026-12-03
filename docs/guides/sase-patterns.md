@@ -771,11 +771,12 @@ stream EscalationAlert = Escalation
 
 When you need **statistics** (count, average) over rising trends rather than individual matches, use `.trend_aggregate()` with the Hamlet engine for O(n) performance:
 
-> The counts `.trend_aggregate()` produces today are wrong: they ignore the
-> closure's predicate and the partition. See the
-> [trend aggregation tutorial](../tutorials/trend-aggregation-tutorial.md)
-> before relying on one.
+> `varpulis check` and the load refuse `.trend_aggregate()` (E090) until it
+> is rewritten: the counts it gave ignored the closure's predicate and the
+> partition. See the
+> [trend aggregation tutorial](../tutorials/trend-aggregation-tutorial.md).
 
+<!-- engine-refuses: E090 -->
 ```vpl
 stream TrendStats = StockTick as first
     -> all StockTick where price > first.price as rising
@@ -1074,10 +1075,10 @@ stream OfflineAlerts = DeviceOffline
 
 For patterns where you need **statistics over trends** (COUNT, SUM, AVG) rather than individual matches, use `.trend_aggregate()` instead of the default detection mode:
 
-> The counts `.trend_aggregate()` produces today are wrong: they ignore the
-> closure's predicate and the partition. See the
-> [trend aggregation tutorial](../tutorials/trend-aggregation-tutorial.md)
-> before relying on one.
+> `varpulis check` and the load refuse `.trend_aggregate()` (E090) until it
+> is rewritten: the counts it gave ignored the closure's predicate and the
+> partition. See the
+> [trend aggregation tutorial](../tutorials/trend-aggregation-tutorial.md).
 
 ```vpl
 # Instead of detecting each rising price pattern individually...

@@ -203,16 +203,13 @@ stream SuspiciousSession = Login as login
     -> all Transfer where user_id == login.user_id as txs
     -> Logout where user_id == login.user_id
     .within(5m)
-    .partition_by(login.user_id)
-    .trend_aggregate(
-        total: sum_trends(txs.amount),
-        count: count_events(txs)
-    )
-    .where(count >= 3 and total > 10000)
+    .partition_by(user_id)
+    .longest()
+    .where(count(txs) >= 3 and sum(txs.amount) > 10000)
     .emit(
         user_id: login.user_id,
-        total: total,
-        transfer_count: count
+        total: sum(txs.amount),
+        transfer_count: count(txs)
     )
 ```
 

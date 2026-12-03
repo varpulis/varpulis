@@ -1,4 +1,10 @@
 # Transaction Monitoring with Kleene Closure + Trend Aggregation
+# engine-refuses: E090
+#   `varpulis check` and the load refuse .trend_aggregate() until it is
+#   rewritten: what it computed was not what
+#   docs/tutorials/trend-aggregation-tutorial.md describes. ChannelStats
+#   never matched either: its partition key `channel` is on no step but the
+#   first (W035).
 #
 # Demonstrates monitoring multi-step transactions where:
 # - TransactionOpen starts a transaction

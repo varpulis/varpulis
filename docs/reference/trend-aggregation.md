@@ -2,10 +2,11 @@
 
 Reference for `.trend_aggregate()`, the stream operation that computes aggregations over matching event trends without constructing them individually.
 
-> **What `.trend_aggregate()` computes today is not what this page
-> describes.** The count ignores the closure's predicate, the stream's start
-> condition and its `partition_by`, and it comes out after every event as a
-> running total; `min`/`max` return the trend count. See the
+> **`varpulis check` and the load refuse `.trend_aggregate()` (E090) until
+> it is rewritten to compute what this page describes.** What it computed
+> was not: the count ignored the closure's predicate, the stream's start
+> condition and its `partition_by`, and came out after every event as a
+> running total; `min`/`max` returned the trend count. See the
 > [tutorial's warning](../tutorials/trend-aggregation-tutorial.md) for the
 > cases that show it. Detection mode, without `.trend_aggregate()`, is not
 > affected.
@@ -68,6 +69,7 @@ Number of events of a specific type participating in trends.
 
 **Signature:** `count_events(alias: string) -> int`
 
+<!-- engine-refuses: E090 -->
 ```vpl
 stream S = Start as s
     -> all Reading where value > threshold as r
@@ -147,6 +149,7 @@ This is appropriate when you need the actual matched events, but if the Kleene c
 
 With `.trend_aggregate()`, the engine uses Hamlet to compute results without constructing trends.
 
+<!-- engine-refuses: E090 -->
 ```vpl
 # Aggregation mode: emits a single summary per window
 stream BruteForceStats = LoginFailed as f
@@ -200,6 +203,7 @@ Sharing is beneficial when `ks > sp` and graphlets are large. The optimizer re-e
 
 ### Example: Shared Kleene Patterns
 
+<!-- engine-refuses: E090 -->
 ```vpl
 # Query 1: Count all rising price trends
 stream RisingTrends = StockTick as start
@@ -240,6 +244,7 @@ The speedup grows with the number of sharing queries because the shared propagat
 
 ## Complete Example: Stock Tick Price Trends
 
+<!-- engine-refuses: E090 -->
 ```vpl
 event StockTick:
     symbol: str
