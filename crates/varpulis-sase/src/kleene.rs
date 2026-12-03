@@ -109,6 +109,13 @@ impl KleeneCapture {
         self.arena.count(self.handle)
     }
 
+    /// The alias of each captured event, in the order of [`Self::events`]:
+    /// the closure that took it. Every closure has one, its own or the one
+    /// the engine gives a closure written without.
+    pub(crate) fn aliases(&self) -> &[Option<String>] {
+        &self.aliases
+    }
+
     /// Number of events captured
     pub fn event_count(&self) -> usize {
         self.events.len()

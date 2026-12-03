@@ -63,7 +63,33 @@ fn stack_of_combination(
         .collect()
 }
 
+/// The closures of a capture, by the alias of their events, in the order
+/// they took their first event. A run of `A -> all B -> all C` keeps the
+/// events of both closures in one capture.
+fn closures_of(aliases: &[Option<String>]) -> Vec<Option<&str>> {
+    let mut closures: Vec<Option<&str>> = Vec::new();
+    for alias in aliases {
+        if !closures.contains(&alias.as_deref()) {
+            closures.push(alias.as_deref());
+        }
+    }
+    closures
+}
+
+/// Whether `combination` is a match: a non-empty subset of each closure's
+/// events. A subset of the capture that takes nothing from one closure
+/// does not match `all B -> all C`, which takes one event or more of each.
+fn takes_from_each(combination: &[StackEntry], closures: &[Option<&str>]) -> bool {
+    !combination.is_empty()
+        && closures
+            .iter()
+            .all(|closure| combination.iter().any(|e| e.alias.as_deref() == *closure))
+}
+
 /// Enumerate all valid Kleene combinations, filtering by the deferred predicate.
+///
+/// Each combination takes a non-empty subset of each closure's events: with
+/// two closures, the matches are the product of their subsets.
 ///
 /// Returns one `MatchResult` per valid combination (may be empty if all filtered).
 pub(crate) fn enumerate_with_filter(
@@ -79,6 +105,7 @@ pub(crate) fn enumerate_with_filter(
     // Every enumerated subset comes out of the same (possibly truncated)
     // capture, so they all carry the same truncation count.
     let truncated = kc.truncated;
+    let closures = closures_of(kc.aliases());
 
     let pred = match &kc.deferred_predicate {
         Some(p) => p.clone(),
@@ -87,7 +114,7 @@ pub(crate) fn enumerate_with_filter(
             let mut combos = kc.iter_combinations();
             let mut stopped_early = false;
             while let Some(combo) = combos.next() {
-                if combo.is_empty() {
+                if !takes_from_each(&combo, &closures) {
                     continue;
                 }
                 let mut captured = run.captured.clone();
@@ -110,7 +137,7 @@ pub(crate) fn enumerate_with_filter(
                     // was left unexplored. Hitting it on the last combination
                     // dropped nothing, and saying otherwise would put a
                     // warning on a complete answer.
-                    stopped_early = combos.next().is_some();
+                    stopped_early = combos.any(|combo| takes_from_each(&combo, &closures));
                     break;
                 }
             }
@@ -127,11 +154,17 @@ pub(crate) fn enumerate_with_filter(
     let mut combos = kc.iter_combinations();
     let mut stopped_early = false;
     while let Some(combo) = combos.next() {
-        if combo.is_empty() {
+        if !takes_from_each(&combo, &closures) {
             continue;
         }
-        let combo_events: Vec<SharedEvent> = combo.iter().map(|e| Arc::clone(&e.event)).collect();
-        let alias = combo.first().and_then(|e| e.alias.as_deref());
+        // The predicate is the first closure's, which made the capture: it
+        // judges that closure's events, one after the other.
+        let alias = closures.first().copied().flatten();
+        let combo_events: Vec<SharedEvent> = combo
+            .iter()
+            .filter(|e| e.alias.as_deref() == alias)
+            .map(|e| Arc::clone(&e.event))
+            .collect();
         if evaluate_deferred_predicate(&pred, &combo_events, alias, &run.captured, evaluator) {
             let mut captured = run.captured.clone();
             for entry in &combo {
@@ -154,7 +187,7 @@ pub(crate) fn enumerate_with_filter(
                 // predicate is exactly the thing that is now unknown, which is
                 // why the flag reports "we stopped looking" rather than a
                 // count of what was missed.
-                stopped_early = combos.next().is_some();
+                stopped_early = combos.any(|combo| takes_from_each(&combo, &closures));
                 break;
             }
         }
@@ -224,6 +257,60 @@ mod tests {
             held,
             [vec![100, 1, 2, 200], vec![100, 1, 200], vec![100, 2, 200]]
         );
+    }
+
+    /// With two closures, `A -> all B -> all C`, a match takes a non-empty
+    /// subset of each: the matches are the product of their subsets. A
+    /// subset of the capture that takes nothing from one closure is none.
+    #[test]
+    fn a_match_takes_a_subset_of_each_closure() {
+        let a = ev(100);
+        let (bs, cs) = ([ev(1), ev(2)], [ev(11), ev(12)]);
+        let mut run = Run::new(0);
+        run.push(Arc::clone(&a), Some("a".into()));
+        let mut kc = KleeneCapture::new();
+        for (events, alias) in [(&bs, "b"), (&cs, "c")] {
+            for e in events {
+                run.push(Arc::clone(e), Some(alias.into()));
+                kc.extend(Arc::clone(e), Some(alias.into()));
+            }
+        }
+        run.kleene_capture = Some(kc);
+        let mut held: Vec<Vec<i64>> = enumerate_with_filter(&mut run, 100, None)
+            .iter()
+            .map(|m| {
+                m.stack
+                    .iter()
+                    .filter_map(|entry| entry.event.get("i").and_then(Value::as_int))
+                    .collect()
+            })
+            .collect();
+        held.sort();
+        let mut expected = Vec::new();
+        for b in [vec![1], vec![1, 2], vec![2]] {
+            for c in [vec![11], vec![11, 12], vec![12]] {
+                expected.push([vec![100], b.clone(), c].concat());
+            }
+        }
+        expected.sort();
+        assert_eq!(held, expected);
+    }
+
+    /// Stopping at the cap with only subsets that miss a closure left is no
+    /// truncation: none of them is a match.
+    #[test]
+    fn a_cap_reached_on_the_last_match_of_two_closures_is_no_truncation() {
+        let mut run = Run::new(0);
+        let mut kc = KleeneCapture::new();
+        for (i, alias) in [(1, "b"), (11, "c")] {
+            let e = ev(i);
+            run.push(Arc::clone(&e), Some(alias.into()));
+            kc.extend(e, Some(alias.into()));
+        }
+        run.kleene_capture = Some(kc);
+        let results = enumerate_with_filter(&mut run, 1, None);
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].enumeration_truncated);
     }
 
     /// The cap on the *result set* used to be applied in silence.

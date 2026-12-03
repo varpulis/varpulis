@@ -767,6 +767,60 @@ fn each_subset_match_reads_its_own_events() {
     );
 }
 
+/// Review R1: under `.subsets()`, a match of `A -> all B -> all C` takes a
+/// non-empty subset of each closure. The subsets of both closures' events
+/// together gave matches with no `B` or no `C`: 15 matches over one B and
+/// three Cs, 8 of which did not match the pattern. Restored or not.
+#[test]
+fn a_subsets_match_takes_a_subset_of_each_closure() {
+    let vpl = "stream S = A as a -> all B as b -> all C as c\n    .within(10s)\n    \
+               .subsets()\n    .emit(nb: count(b), nc: count(c), sc: sum(c.x))\n";
+    let one_b = [
+        ("A", 0, r#""x":0"#),
+        ("B", 1, r#""x":1"#),
+        ("C", 2, r#""x":2"#),
+        ("C", 3, r#""x":3"#),
+        ("C", 4, r#""x":4"#),
+        ("A", 20, r#""x":9"#),
+    ];
+    let mut expected: Vec<serde_json::Value> = [
+        (1, 2.0),
+        (1, 3.0),
+        (1, 4.0),
+        (2, 5.0),
+        (2, 6.0),
+        (2, 7.0),
+        (3, 9.0),
+    ]
+    .iter()
+    .map(|(nc, sc)| serde_json::json!({"event_type": "S", "nb": 1, "nc": nc, "sc": sc}))
+    .collect();
+    expected.sort_by_key(|m| m.to_string());
+    for restore_at in [None, Some(2)] {
+        assert_eq!(
+            restoring(vpl, &one_b, restore_at),
+            expected,
+            "{restore_at:?}"
+        );
+    }
+    // Two Bs and two Cs: 3 subsets of each, 9 matches.
+    let two_each = [
+        ("A", 0, r#""x":0"#),
+        ("B", 1, r#""x":1"#),
+        ("B", 2, r#""x":2"#),
+        ("C", 3, r#""x":3"#),
+        ("C", 4, r#""x":4"#),
+        ("A", 20, r#""x":9"#),
+    ];
+    let out = restoring(vpl, &two_each, None);
+    assert_eq!(out.len(), 9, "{out:?}");
+    assert!(
+        out.iter()
+            .all(|m| m["nb"].as_i64() >= Some(1) && m["nc"].as_i64() >= Some(1)),
+        "{out:?}"
+    );
+}
+
 /// What `vpl` emits over `events`, sorted, with a snapshot and a restore
 /// into a new program after the event at `restore_at`.
 fn restoring(
