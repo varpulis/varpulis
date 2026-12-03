@@ -186,6 +186,29 @@ fn under_event_time_the_events_move_the_timers_and_a_timer_fires_first() {
     assert_eq!(when(&program.fire_due(at(40)).unwrap()), vec![beat(40)]);
 }
 
+/// An event with no usable time is placed at the program's current event
+/// time, so it moves no timer: its arrival time would have fired a beat
+/// and skipped every period up to the present.
+#[test]
+fn under_event_time_an_unreadable_time_moves_no_timer() {
+    let mut program = event_time(ORDERS_AND_BEAT);
+    assert_eq!(
+        when(&program.feed(order(0, "a")).unwrap()),
+        vec![("Seen".to_string(), 0)]
+    );
+    let unreadable =
+        varpulis_engine::event_from_json("Order", br#"{"id": "u", "@timestamp": "yesterday"}"#)
+            .unwrap();
+    assert_eq!(
+        when(&program.feed(unreadable).unwrap()),
+        vec![("Seen".to_string(), 0)]
+    );
+    assert_eq!(program.next_deadline(), Some(at(10)));
+    let losses = program.losses();
+    assert_eq!(losses.timer_periods_skipped, 0);
+    assert_eq!(losses.times_unreadable, 1);
+}
+
 #[test]
 fn under_event_time_one_batch_gives_what_the_same_events_one_by_one_give() {
     let events = || {

@@ -38,7 +38,7 @@ pub struct Note {
     pub hint: Option<String>,
 }
 
-/// What the engine let go of without an error. Always all five, zeros
+/// What the engine let go of without an error. Always all of them, zeros
 /// included, so that nothing is lost in silence.
 #[derive(Debug, Default, Serialize, PartialEq, Eq)]
 pub struct Losses {
@@ -59,8 +59,15 @@ pub struct Losses {
     /// count at several operators.
     pub calls_cut: u64,
     /// Events whose time fields gave no time in an accepted form: placed at
-    /// their arrival time, with no value for `timestamp`.
+    /// the latest time read of their type, else of any type, else at their
+    /// arrival, with no value for `timestamp`.
     pub times_unreadable: u64,
+    /// Events dropped for coming too late: behind the watermark past a
+    /// stream's `.allowed_lateness()`, or kept by a `.watermark()` tumbling
+    /// or sliding window after all their windows had given their result.
+    /// Once per event at each place that drops it. The other windows count
+    /// no late event, whatever they do with it.
+    pub late_events: u64,
 }
 
 /// The result of one run.
@@ -224,6 +231,7 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
         timer_periods_skipped: l.timer_periods_skipped,
         calls_cut: l.calls_cut,
         times_unreadable: l.times_unreadable,
+        late_events: l.late_events,
     };
     let ok = failed.is_none();
     if let Some(e) = failed {

@@ -1294,6 +1294,17 @@ pub struct EngineCheckpoint {
     /// [`crate::Engine`] neither writes nor reads it.
     #[serde(default)]
     pub timers: Option<TimerCheckpoint>,
+    /// The latest time read of an input event of any type the program
+    /// reads, `timer()` fires aside (nanoseconds since the epoch). An event
+    /// with no usable time is placed there when none of its type has been
+    /// read.
+    #[serde(default)]
+    pub latest_event_time: Option<i64>,
+    /// The same per input event type the program reads (nanoseconds since
+    /// the epoch): where an event of that type with no usable time is
+    /// placed.
+    #[serde(default)]
+    pub latest_event_time_by_type: HashMap<String, i64>,
 }
 
 /// Where a program's `timer()` sources stand: the clock they were last

@@ -50,6 +50,8 @@ const LOSSES = [
   ["filters_without_value", "Events a filter could not judge"],
   ["timer_periods_skipped", "Timer periods skipped"],
   ["calls_cut", "Evaluations cut (calls nested past 64)"],
+  ["times_unreadable", "Events with no usable time"],
+  ["late_events", "Late events dropped"],
 ];
 const SHARED = "__shared__";
 let current = null; // the example on screen, or null for a shared program

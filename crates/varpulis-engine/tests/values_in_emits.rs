@@ -11,6 +11,7 @@
 //!   (`v > x.v * 1.1`) never matched;
 //! - list built-ins skipped what was not a number.
 
+use chrono::{DateTime, Utc};
 use varpulis_engine::{CompileOptions, Program, TimerClock};
 
 fn compile(vpl: &str) -> Program {
@@ -642,6 +643,451 @@ stream S = A
     assert_eq!(out.len(), 1);
     assert_eq!(program.losses().times_unreadable, 0);
     assert!(out[0].get("@time_unreadable").is_none(), "{:?}", out[0]);
+}
+
+/// An event with no usable time is placed at the latest time read of its
+/// type, and moves no type's clock or watermark. In this replay, the
+/// `.within()` and the time window around it hold, and the event after it
+/// is on time, where its arrival time made that one late.
+#[test]
+fn an_unreadable_time_moves_no_clock() {
+    let mut program = compile(
+        "
+event A:
+    k: str
+
+stream Guard = A
+    .watermark(out_of_order: 0s)
+    .allowed_lateness(0s)
+    .where(k == \"none\")
+
+stream Pair = A as first -> A as second
+    .within(1h)
+    .emit(a: first.k, b: second.k)
+
+stream Count = A
+    .window(1m)
+    .aggregate(n: count())
+    .emit(n: n)
+",
+    );
+    let mut out = outputs(&mut program, "A", &at(1, r#""k": "x""#));
+    let unreadable = outputs(&mut program, "A", r#"{"k": "u", "timestamp": "yesterday"}"#);
+    out.extend(unreadable.iter().cloned());
+    out.extend(outputs(&mut program, "A", &at(3, r#""k": "z""#)));
+    out.extend(
+        program
+            .end_of_input()
+            .unwrap()
+            .iter()
+            .map(|e| (e.stream.clone(), e.to_json())),
+    );
+
+    // Placed at 10:00:01, the latest time read.
+    let (_, pair) = unreadable
+        .iter()
+        .find(|(stream, _)| stream == "Pair")
+        .expect("x then u");
+    assert_eq!(pair["timestamp"], "2026-11-29T10:00:01Z", "{pair}");
+    assert_eq!(pair["@time_unreadable"], true, "{pair}");
+    // z is on time, and the pattern takes it.
+    assert!(
+        out.iter().any(|(s, p)| s == "Pair" && p["b"] == "z"),
+        "{out:?}"
+    );
+    assert!(
+        out.iter().any(|(s, p)| s == "Count" && p["n"] == 3),
+        "{out:?}"
+    );
+    let losses = program.losses();
+    assert_eq!(losses.times_unreadable, 1);
+    assert_eq!(losses.late_events, 0);
+}
+
+/// The outputs of one JSON event: the stream, the time the engine placed
+/// it at, and the payload.
+fn placed(
+    program: &mut Program,
+    event_type: &str,
+    json: &str,
+) -> Vec<(String, DateTime<Utc>, serde_json::Value)> {
+    program
+        .feed_json(event_type, json.as_bytes())
+        .unwrap()
+        .into_iter()
+        .map(|emit| (emit.stream.clone(), emit.event.timestamp, emit.to_json()))
+        .collect()
+}
+
+/// The time `stream`'s output was placed at.
+fn time_in(out: &[(String, DateTime<Utc>, serde_json::Value)], stream: &str) -> DateTime<Utc> {
+    out.iter()
+        .find(|(s, ..)| s == stream)
+        .map(|(_, at, _)| *at)
+        .unwrap_or_else(|| panic!("no {stream} in {out:?}"))
+}
+
+/// `second` past 10:00:00 on 2026-11-29.
+fn time(second: u32) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(ms(second)).unwrap()
+}
+
+/// An event at `hour`:00:00 on 2026-11-29.
+fn at_hour(hour: u32, body: &str) -> String {
+    format!(r#"{{"@timestamp": "2026-11-29T{hour:02}:00:00Z", {body}}}"#)
+}
+
+/// An event whose time field holds no usable time.
+fn no_time(k: &str) -> String {
+    format!(r#"{{"k": "{k}", "timestamp": "yesterday"}}"#)
+}
+
+/// Two event types, each passed on by a stream of its own.
+const A_AND_B: &str = "
+event A:
+    k: str
+
+event B:
+    k: str
+
+stream S = A
+    .emit(k: k, t: timestamp)
+
+stream T = B
+    .emit(k: k)
+";
+
+/// Before any time has been read, an event with no usable time keeps its
+/// arrival time, and it starts no clock: the engine's times start at the
+/// first usable one. Started at the arrival, a clock stayed there through a
+/// replay, whose events are older, and the next event with no usable time
+/// went to the present too.
+#[test]
+fn a_leading_unreadable_time_starts_no_clock() {
+    let before = Utc::now();
+
+    // Of its own type: u goes at x's time.
+    let mut program = compile(A_AND_B);
+    let lead = placed(&mut program, "A", &no_time("lead"));
+    assert!(time_in(&lead, "S") >= before, "{lead:?}");
+    let (_, _, s) = &lead[0];
+    assert!(s.get("t").is_none(), "{s}");
+    assert_eq!(s["@time_unreadable"], true, "{s}");
+    placed(&mut program, "A", &at(1, r#""k": "x""#));
+    let u = placed(&mut program, "A", &no_time("u"));
+    assert_eq!(time_in(&u, "S"), time(1), "{u:?}");
+
+    // Of a type with no time yet: u goes at the latest time read, y's.
+    let mut program = compile(A_AND_B);
+    placed(&mut program, "A", &no_time("lead"));
+    placed(&mut program, "B", &at(1, r#""k": "y""#));
+    let u = placed(&mut program, "A", &no_time("u"));
+    assert_eq!(time_in(&u, "S"), time(1), "{u:?}");
+    assert_eq!(program.losses().times_unreadable, 2);
+}
+
+/// Nor does it start a sequence's own clock. Its watermark went to the
+/// arrival with the first event, and every run of the replay behind it
+/// expired before its next event: after the lead's pair, no pair came.
+#[test]
+fn a_leading_unreadable_time_expires_no_run() {
+    let pairs = "
+event A:
+    k: str
+
+stream Pair = A as first -> A as second
+    .within(1h)
+    .emit(a: first.k, b: second.k)
+";
+    let mut program = compile(pairs);
+    let mut out = placed(&mut program, "A", &no_time("lead"));
+    out.extend(placed(&mut program, "A", &at(1, r#""k": "x""#)));
+    out.extend(placed(&mut program, "A", &no_time("u")));
+    out.extend(placed(&mut program, "A", &at(3, r#""k": "z""#)));
+    let pairs: Vec<(&str, &str)> = out
+        .iter()
+        .filter(|(stream, ..)| stream == "Pair")
+        .map(|(_, _, p)| (p["a"].as_str().unwrap(), p["b"].as_str().unwrap()))
+        .collect();
+    assert_eq!(pairs, [("lead", "x"), ("x", "u"), ("u", "z")], "{out:?}");
+}
+
+/// An event with no usable time goes at the latest time read of its own
+/// type before the latest of any, as windows and the watermark go by type.
+/// At A's later time, an event of B moved B's watermark past the B events
+/// still to come, and one was dropped; it closed B's window early, which
+/// gave two results for one minute.
+#[test]
+fn an_unreadable_time_takes_its_own_types_time() {
+    let behind_a_watermark = "
+event A:
+    k: str
+
+event B:
+    k: str
+
+stream G = B
+    .watermark(out_of_order: 0s)
+    .allowed_lateness(0s)
+    .emit(k: k)
+
+stream SA = A
+    .emit(k: k)
+";
+    let mut program = compile(behind_a_watermark);
+    let mut out = placed(&mut program, "B", &at(0, r#""k": "b1""#));
+    out.extend(placed(&mut program, "A", &at_hour(12, r#""k": "a""#)));
+    out.extend(placed(&mut program, "B", &no_time("bu")));
+    out.extend(placed(&mut program, "B", &at(30, r#""k": "b2""#)));
+    let g: Vec<(String, DateTime<Utc>)> = out
+        .iter()
+        .filter(|(stream, ..)| stream == "G")
+        .map(|(_, at, p)| (p["k"].as_str().unwrap().to_string(), *at))
+        .collect();
+    assert_eq!(
+        g,
+        vec![
+            ("b1".to_string(), time(0)),
+            ("bu".to_string(), time(0)),
+            ("b2".to_string(), time(30)),
+        ]
+    );
+    assert_eq!(program.losses().late_events, 0);
+
+    let in_a_window = "
+event A:
+    k: str
+
+event B:
+    k: str
+
+stream WB = B
+    .window(1m)
+    .aggregate(n: count())
+    .emit(n: n)
+
+stream SA = A
+    .emit(k: k)
+";
+    let mut program = compile(in_a_window);
+    let mut out = placed(&mut program, "B", &at(0, r#""k": "b1""#));
+    out.extend(placed(&mut program, "A", &at_hour(12, r#""k": "a""#)));
+    out.extend(placed(&mut program, "B", &no_time("bu")));
+    out.extend(placed(&mut program, "B", &at(30, r#""k": "b2""#)));
+    for emit in program.end_of_input().unwrap() {
+        out.push((emit.stream.clone(), emit.event.timestamp, emit.to_json()));
+    }
+    let counts: Vec<&serde_json::Value> = out
+        .iter()
+        .filter(|(stream, ..)| stream == "WB")
+        .map(|(_, _, p)| &p["n"])
+        .collect();
+    assert_eq!(counts, vec![3], "{out:?}");
+    assert_eq!(program.losses().late_events, 0);
+}
+
+/// The time of its type is the latest one read, not the last: after b2,
+/// late and dropped, an event with no usable time goes at b1's time and is
+/// kept. At b2's it would be dropped too.
+#[test]
+fn an_unreadable_time_takes_the_latest_time_read_not_the_last() {
+    let behind_a_watermark = "
+event B:
+    k: str
+
+stream G = B
+    .watermark(out_of_order: 0s)
+    .allowed_lateness(0s)
+    .emit(k: k)
+";
+    let mut program = compile(behind_a_watermark);
+    let mut out = placed(&mut program, "B", &at(30, r#""k": "b1""#));
+    out.extend(placed(&mut program, "B", &at(25, r#""k": "b2""#)));
+    out.extend(placed(&mut program, "B", &no_time("u")));
+    let g: Vec<(&str, DateTime<Utc>)> = out
+        .iter()
+        .map(|(_, at, p)| (p["k"].as_str().unwrap(), *at))
+        .collect();
+    assert_eq!(g, vec![("b1", time(30)), ("u", time(30))], "{out:?}");
+    assert_eq!(program.losses().late_events, 1);
+}
+
+/// Only the event types the program reads give it a time: an event of a
+/// type it does not read, stamped hours ahead, would otherwise set where an
+/// event with no usable time and no time of its own type goes.
+#[test]
+fn a_type_the_program_does_not_read_gives_no_time() {
+    let mut program = compile(A_AND_B);
+    placed(&mut program, "B", &at(1, r#""k": "b""#));
+    assert!(placed(&mut program, "H", &at_hour(23, r#""k": "h""#)).is_empty());
+    let u = placed(&mut program, "A", &no_time("u"));
+    assert_eq!(time_in(&u, "S"), time(1), "{u:?}");
+}
+
+/// An event with no usable time starts no clock or watermark of its type.
+/// Placed at its arrival before any time was read, it started its type's
+/// watermark at the present, and every event of the replay read after it
+/// was dropped as late. It started its type's clock there too, which closed
+/// the window of each event read after it as soon as that event came,
+/// though the event with no usable time never reached the window.
+#[test]
+fn an_unreadable_time_starts_no_clock_of_its_type() {
+    let watermark = "
+event B:
+    k: str
+
+stream G = B
+    .watermark(out_of_order: 0s)
+    .allowed_lateness(0s)
+    .emit(k: k)
+";
+    let mut program = compile(watermark);
+    let mut out = placed(&mut program, "B", &no_time("lead"));
+    out.extend(placed(&mut program, "B", &at(0, r#""k": "b1""#)));
+    out.extend(placed(&mut program, "B", &at(30, r#""k": "b2""#)));
+    let read: Vec<(&str, DateTime<Utc>)> = out
+        .iter()
+        .filter(|(_, _, p)| p["k"] != "lead")
+        .map(|(_, at, p)| (p["k"].as_str().unwrap(), *at))
+        .collect();
+    assert_eq!(read, vec![("b1", time(0)), ("b2", time(30))], "{out:?}");
+    assert_eq!(program.losses().late_events, 0);
+
+    let clock = "
+event B:
+    k: str
+
+stream WB = B
+    .where(k != \"u\")
+    .window(1m)
+    .aggregate(n: count())
+    .emit(n: n)
+";
+    let mut program = compile(clock);
+    let mut out = placed(&mut program, "B", &no_time("u"));
+    out.extend(placed(&mut program, "B", &at(30, r#""k": "x""#)));
+    out.extend(placed(&mut program, "B", &at(40, r#""k": "y""#)));
+    for emit in program.end_of_input().unwrap() {
+        out.push((emit.stream.clone(), emit.event.timestamp, emit.to_json()));
+    }
+    let counts: Vec<&serde_json::Value> = out.iter().map(|(_, _, p)| &p["n"]).collect();
+    assert_eq!(counts, vec![2], "{out:?}");
+    assert_eq!(program.losses().late_events, 0);
+}
+
+/// A program of [`A_AND_B`] with a heartbeat, whose timer the host fires.
+fn with_a_beat() -> Program {
+    let vpl = format!(
+        "{A_AND_B}
+event C:
+    k: str
+
+stream U = C
+    .emit(k: k)
+
+stream Beat = timer(10s)
+    .emit(kind: \"beat\")
+"
+    );
+    Program::compile_with(&vpl, &CompileOptions::new().timer_clock(TimerClock::Host))
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The host's clock, a day after the replay: the heartbeat fires at
+/// 02:00:10 on 2026-11-30.
+fn host_clock(program: &mut Program) {
+    let wall = DateTime::parse_from_rfc3339("2026-11-30T02:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let beat_at = wall + chrono::Duration::seconds(10);
+    program.fire_due(wall).unwrap();
+    let beat = program.fire_due(beat_at).unwrap();
+    assert_eq!(beat.len(), 1, "{beat:?}");
+    assert_eq!(beat[0].event.timestamp, beat_at);
+}
+
+/// A `timer()` fire is the host's, not the data's: it gives the program no
+/// time, and a host clock a day ahead of a replay does not draw an event
+/// with no usable time there.
+#[test]
+fn a_timer_gives_no_time() {
+    let mut program = with_a_beat();
+    host_clock(&mut program);
+    placed(&mut program, "A", &at(1, r#""k": "x""#));
+    let u = placed(&mut program, "B", &no_time("u"));
+    assert_eq!(time_in(&u, "T"), time(1), "{u:?}");
+}
+
+/// A snapshot keeps where an event with no usable time goes: the latest
+/// time read of each type, and of any. Restored, that time came from the
+/// clocks of the types, the timers' among them, and an event with no usable
+/// time went to the host's clock.
+#[test]
+fn a_snapshot_keeps_where_an_unreadable_time_goes() {
+    let mut program = with_a_beat();
+    host_clock(&mut program);
+    placed(&mut program, "C", &at_hour(11, r#""k": "c""#));
+    placed(&mut program, "A", &at(1, r#""k": "x""#));
+    let snapshot = program.snapshot().unwrap();
+
+    let mut restored = with_a_beat();
+    restored.restore(&snapshot).unwrap();
+    let a = placed(&mut restored, "A", &no_time("u"));
+    assert_eq!(time_in(&a, "S"), time(1), "{a:?}");
+    let b = placed(&mut restored, "B", &no_time("v"));
+    assert_eq!(
+        time_in(&b, "T").to_rfc3339(),
+        "2026-11-29T11:00:00+00:00",
+        "{b:?}"
+    );
+}
+
+/// Restored into a program that has read further, a snapshot leaves it the
+/// later time of each type, and of any, as it leaves each type the later
+/// of its two clocks.
+#[test]
+fn a_restore_keeps_the_later_of_two_times() {
+    let three = "
+event A:
+    k: str
+
+event B:
+    k: str
+
+event C:
+    k: str
+
+stream S = A
+    .emit(k: k)
+
+stream T = B
+    .emit(k: k)
+
+stream U = C
+    .emit(k: k)
+";
+    let mut earlier = compile(three);
+    placed(&mut earlier, "A", &at(1, r#""k": "x""#));
+    placed(&mut earlier, "B", &at(2, r#""k": "y""#));
+    let snapshot = earlier.snapshot().unwrap();
+
+    let mut program = compile(three);
+    placed(&mut program, "A", &at_hour(12, r#""k": "a""#));
+    program.restore(&snapshot).unwrap();
+    // A: 12:00 here, 10:00:01 in the snapshot.
+    let u = placed(&mut program, "A", &no_time("u"));
+    assert_eq!(
+        time_in(&u, "S").to_rfc3339(),
+        "2026-11-29T12:00:00+00:00",
+        "{u:?}"
+    );
+    // No C read: the latest time of any type, 12:00 here, 10:00:02 there.
+    let v = placed(&mut program, "C", &no_time("v"));
+    assert_eq!(
+        time_in(&v, "U").to_rfc3339(),
+        "2026-11-29T12:00:00+00:00",
+        "{v:?}"
+    );
 }
 
 /// `@time_unreadable: true` on an input event makes its time unreadable,

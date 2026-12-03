@@ -46,6 +46,13 @@ categories = ["science", "development-tools", "data-structures"]
 #       and was marked `#[non_exhaustive]` in the same change. The engine
 #       builds it from the pattern; nothing outside it had a reason to.
 #
+#   constructible_struct_adds_field
+#       `persistence::EngineCheckpoint` gained `source_clocks`, `timers`,
+#       `latest_event_time` and `latest_event_time_by_type`, each
+#       `#[serde(default)]` so that an older snapshot still loads. The engine
+#       builds it (`Engine::create_checkpoint`); code that builds one by hand
+#       names the new fields.
+#
 # `semver_exceptions_expire_with_their_baseline` in src/engine/error.rs turns
 # red the moment the version moves past 0.11.x, which is when this whole
 # block must be deleted.

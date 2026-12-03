@@ -547,12 +547,11 @@ fn an_alias_on_a_plain_stream_reads_the_event() {
     assert_eq!(out, vec![serde_json::json!({"x": 10})]);
 }
 
-// ---- in progress in #323 -------------------------------------------------
+// ---- time, fixed in #323 -------------------------------------------------
 
-/// The engine's promise: what it lets go of, it counts. #323 adds the
-/// `late_events` counter.
+/// The engine's promise: what it lets go of, it counts. An event dropped
+/// for coming too late counts in `late_events`.
 #[test]
-#[ignore = "an event dropped for arriving too late is counted nowhere (#323 adds `late_events`)"]
 fn an_event_dropped_for_being_late_is_counted() {
     let vpl = "stream W = A\n    .watermark(out_of_order: 1s)\n    .allowed_lateness(1s)\n    \
                .window(5s)\n    .aggregate(n: count())\n    .emit(n: n)\n\
@@ -576,11 +575,10 @@ fn an_event_dropped_for_being_late_is_counted() {
     );
 }
 
-/// CHANGELOG (#321): an event whose time cannot be read "is still placed"
-/// at its arrival time; #323 places it at the current event time, so that
-/// a replay does not jump to the present.
+/// An event whose time cannot be read was placed at its arrival time, and
+/// a replay jumped to the present. It is placed at a time the engine has
+/// read, and the runs open before it keep their `.within()`.
 #[test]
-#[ignore = "an event with no readable time is placed at the wall clock: in a replay it ends every open `.within()` (#323)"]
 fn an_event_with_no_readable_time_does_not_end_a_within() {
     let vpl = "stream S = A as a -> B as b\n    .within(1h)\n    .emit(a: a.x, b: b.x)\n";
     let mut program = Program::compile(vpl).unwrap();

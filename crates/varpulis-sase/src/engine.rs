@@ -2520,8 +2520,16 @@ impl SaseEngine {
         completed
     }
 
-    /// Update watermark based on incoming event timestamp
+    /// Update watermark based on incoming event timestamp.
+    ///
+    /// An event with no usable time ([`varpulis_core::Event::time_unreadable`])
+    /// moves nothing: its time was given to it, a time already read or its
+    /// arrival, and a first one at its arrival would expire every run of a
+    /// replay behind it.
     fn update_watermark(&mut self, event: &varpulis_core::Event) {
+        if event.time_unreadable() {
+            return;
+        }
         let event_ts = event.timestamp;
 
         // Track maximum observed timestamp
@@ -2739,6 +2747,23 @@ mod tests {
             Duration::from_mins(1),
         ))
         .with_partition_by("k".to_string())
+    }
+
+    #[test]
+    fn a_time_it_could_not_read_moves_no_watermark() {
+        // A first event with no usable time is left at its arrival, here a
+        // day after the replay. Were the watermark to follow it, x's run
+        // would expire before its B.
+        let mut engine = a_then_b_within_a_minute();
+        let mut lead = keyed("A", "lead", 86_400);
+        lead.data.insert(
+            Arc::from(varpulis_core::event_time::TIME_UNREADABLE_FIELD),
+            varpulis_core::Value::Bool(true),
+        );
+        assert!(engine.process(&lead).is_empty());
+        assert_eq!(engine.watermark(), None);
+        assert!(engine.process(&keyed("A", "x", 0)).is_empty());
+        assert_eq!(engine.process(&keyed("B", "x", 30)).len(), 1);
     }
 
     #[test]

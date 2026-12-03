@@ -119,6 +119,16 @@ pub struct Engine {
     /// Events whose time fields gave no usable time
     /// ([`LossCounters::times_unreadable`]).
     pub(super) times_unreadable: u64,
+    /// The latest time read of an input event of any type the program
+    /// reads, `timer()` fires aside: where an event with no usable time is
+    /// placed when none of its type has been read (see `Engine::place`).
+    pub(super) latest_event_time: Option<DateTime<Utc>>,
+    /// The same per type: where an event with no usable time is placed.
+    /// Only the types the program reads have one.
+    pub(super) latest_event_time_by_type: FxHashMap<Arc<str>, DateTime<Utc>>,
+    /// Events dropped behind the watermark ([`LossCounters::late_events`]);
+    /// the windows count their own.
+    pub(super) late_events: u64,
     pub(super) output_events_emitted: u64,
     /// Prometheus metrics (async-runtime only)
     #[cfg(feature = "async-runtime")]
@@ -350,6 +360,9 @@ impl Engine {
             physical_plan: None,
             udf_registry: UdfRegistry::new(),
             times_unreadable: 0,
+            latest_event_time: None,
+            latest_event_time_by_type: FxHashMap::default(),
+            late_events: 0,
             trace_collector: trace::TraceCollector::new(),
             collected_outputs: Vec::new(),
             source_offsets: std::sync::Arc::new(std::sync::Mutex::new(
@@ -405,6 +418,9 @@ impl Engine {
                 physical_plan: None,
                 udf_registry: UdfRegistry::new(),
                 times_unreadable: 0,
+                latest_event_time: None,
+                latest_event_time_by_type: FxHashMap::default(),
+                late_events: 0,
                 trace_collector: trace::TraceCollector::new(),
                 source_offsets: std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::HashMap::new(),
@@ -1580,15 +1596,29 @@ impl Engine {
     /// What the engine has let go of without an error since it was built.
     /// See [`LossCounters`].
     pub fn loss_counters(&self) -> LossCounters {
-        let mut c = LossCounters::default();
+        let mut c = LossCounters {
+            times_unreadable: self.times_unreadable,
+            late_events: self.late_events,
+            ..LossCounters::default()
+        };
         for stream in self.streams.values() {
             c.filters_without_value += stream.filters_without_value;
             c.calls_cut += stream.calls_cut;
-            c.times_unreadable = self.times_unreadable;
             if let Some(sase) = &stream.sase_engine {
                 c.runs_dropped += sase.total_runs_dropped;
                 c.runs_evicted += sase.total_runs_evicted;
                 c.filters_without_value += sase.total_events_without_value;
+            }
+            for op in &stream.operations {
+                c.late_events += match op {
+                    RuntimeOp::Window(WindowType::BinnedSliding(w)) => w.late_events(),
+                    RuntimeOp::Window(WindowType::PartitionedBinnedSliding(w)) => w.late_events(),
+                    #[cfg(feature = "arrow")]
+                    RuntimeOp::WindowedColumnarAggregate(w) => w.late_events(),
+                    #[cfg(feature = "arrow")]
+                    RuntimeOp::PartitionedWindowedColumnarAggregate(w) => w.late_events(),
+                    _ => 0,
+                };
             }
         }
         c
@@ -1872,6 +1902,10 @@ impl Engine {
         self.router = std::mem::take(&mut new_engine.router);
         self.window_out_of_order = std::mem::take(&mut new_engine.window_out_of_order);
         self.window_close_order = None;
+        // A type the program no longer reads feeds no time (see `place`).
+        let mut by_type = std::mem::take(&mut self.latest_event_time_by_type);
+        by_type.retain(|event_type, _| self.reads_time_of(event_type));
+        self.latest_event_time_by_type = by_type;
 
         self.functions = new_engine.functions;
         self.patterns = new_engine.patterns;
@@ -2193,6 +2227,17 @@ impl Engine {
                 })
                 .collect(),
             timers: None,
+            latest_event_time: self
+                .latest_event_time
+                .and_then(|at| at.timestamp_nanos_opt()),
+            latest_event_time_by_type: self
+                .latest_event_time_by_type
+                .iter()
+                .filter_map(|(event_type, at)| {
+                    at.timestamp_nanos_opt()
+                        .map(|ns| (event_type.to_string(), ns))
+                })
+                .collect(),
         }
     }
 
@@ -2319,6 +2364,41 @@ impl Engine {
             }
         }
         self.seed_quiet_sources();
+
+        // Where an event with no usable time goes: the times the snapshot
+        // had read, of the types this program reads. A snapshot written
+        // before it kept them has neither; its source clocks stand in for
+        // them: the latest time of each type on the sync path, of the
+        // events the watermark let through.
+        let written_before =
+            cp.latest_event_time.is_none() && cp.latest_event_time_by_type.is_empty();
+        let times = if written_before {
+            &cp.source_clocks
+        } else {
+            &cp.latest_event_time_by_type
+        };
+        let mut latest_of_any = cp.latest_event_time.map(DateTime::from_timestamp_nanos);
+        for (event_type, ns) in times {
+            if !self.reads_time_of(event_type) {
+                continue;
+            }
+            let at = DateTime::from_timestamp_nanos(*ns);
+            if written_before {
+                latest_of_any = latest_of_any.max(Some(at));
+            }
+            match self.latest_event_time_by_type.get_mut(event_type.as_str()) {
+                Some(latest) => {
+                    if at > *latest {
+                        *latest = at;
+                    }
+                }
+                None => {
+                    self.latest_event_time_by_type
+                        .insert(Arc::from(event_type.as_str()), at);
+                }
+            }
+        }
+        self.latest_event_time = self.latest_event_time.max(latest_of_any);
 
         info!(
             "Engine restored: {} events processed, {} streams with state (schema v{})",

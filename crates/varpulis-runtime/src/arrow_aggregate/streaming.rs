@@ -124,6 +124,8 @@ pub(crate) struct StreamingPartitionedWindow {
     /// Remembered group count from previous drained bins so new bins
     /// can pre-size their `fast_group_map` and skip rehash doublings.
     group_count_hint: usize,
+    /// Events dropped because their bin had already been flushed.
+    late_dropped: u64,
 }
 
 impl std::fmt::Debug for StreamingPartitionedWindow {
@@ -147,7 +149,14 @@ impl StreamingPartitionedWindow {
             key_field: None,
             max_ts_ms: None,
             group_count_hint: 0,
+            late_dropped: 0,
         }
+    }
+
+    /// Events dropped so far because their bin had already been flushed:
+    /// they came after the window's time had passed the bin's end.
+    pub(crate) const fn late_dropped(&self) -> u64 {
+        self.late_dropped
     }
 
     /// One bin's worth of flushed results, in the row-shaped layout the
@@ -213,6 +222,7 @@ impl StreamingPartitionedWindow {
             // order beyond the watermark). For now we drop them; a
             // future enhancement could route them to a side output.
             if bin_start + self.bin_duration_ms <= max_ts && !self.bins.contains_key(&bin_start) {
+                self.late_dropped += bin_events.len() as u64;
                 continue;
             }
 
@@ -283,6 +293,7 @@ impl StreamingPartitionedWindow {
 
         // Skip late events whose bin has already been flushed.
         if bin_start + self.bin_duration_ms <= new_max && !self.bins.contains_key(&bin_start) {
+            self.late_dropped += 1;
             return Vec::new();
         }
 
@@ -464,6 +475,8 @@ pub(crate) struct StreamingWindow {
     template: StreamingNonPartitionedTemplate,
     /// Watermark = running max of all event timestamps seen so far.
     max_ts_ms: Option<i64>,
+    /// Events dropped because their bin had already been flushed.
+    late_dropped: u64,
 }
 
 impl std::fmt::Debug for StreamingWindow {
@@ -483,7 +496,14 @@ impl StreamingWindow {
             bins: BTreeMap::new(),
             template,
             max_ts_ms: None,
+            late_dropped: 0,
         }
+    }
+
+    /// Events dropped so far because their bin had already been flushed:
+    /// they came after the window's time had passed the bin's end.
+    pub(crate) const fn late_dropped(&self) -> u64 {
+        self.late_dropped
     }
 
     /// Ingest a batch of events one-at-a-time through the per-event
@@ -512,6 +532,7 @@ impl StreamingWindow {
 
             // Drop late events whose bin has already been flushed.
             if bin_start + self.bin_duration_ms <= new_max && !self.bins.contains_key(&bin_start) {
+                self.late_dropped += 1;
                 continue;
             }
 

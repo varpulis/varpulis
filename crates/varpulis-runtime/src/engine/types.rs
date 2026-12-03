@@ -104,9 +104,28 @@ pub struct LossCounters {
     /// that the `.where()` of two streams cannot judge counts twice.
     pub calls_cut: u64,
     /// Events whose time fields (`@timestamp`, `ts`, `timestamp`, `UtcTime`,
-    /// `TimeCreated`) gave no time in an accepted form: each was placed at
-    /// its arrival time, and `timestamp` has no value on it.
+    /// `TimeCreated`) gave no time in an accepted form, or that came in with
+    /// `@time_unreadable: true`: each was placed at the latest time the
+    /// engine had read of its type, else of any type, else left at its
+    /// arrival time, and `timestamp` has no value on it.
     pub times_unreadable: u64,
+    /// Events dropped for coming too late: behind the watermark by more
+    /// than a stream's `.allowed_lateness()` allows; within it, at a
+    /// `.watermark()` tumbling or sliding window whose windows for the event
+    /// had all given their result; or, with the `arrow` feature, at the
+    /// columnar `.window().aggregate()` that had already flushed the
+    /// event's bin. The other windows count no late event. Without
+    /// `.watermark()`, a tumbling window takes it into the window open when
+    /// it comes, a sliding one keeps it only while it is within its span of
+    /// the latest event, and a session one takes it into the open session
+    /// and measures the next gap from its time. A `.watermark()` session
+    /// window puts it in another session once it has given the event's.
+    ///
+    /// Counted once per event at each place that drops it: before any
+    /// stream (the watermark), or at a window. An event that the windows of
+    /// two streams let go of counts at each of them. A late event routed to
+    /// a side output is not counted.
+    pub late_events: u64,
 }
 
 /// Report from a hot reload operation
@@ -913,6 +932,12 @@ impl WindowedColumnarAggregateState {
     pub fn flush_through(&mut self, wm_ms: i64) -> Vec<(i64, IndexMap<String, Value>)> {
         self.inner.flush_through(wm_ms)
     }
+
+    /// Events dropped because their bin had already been flushed
+    /// ([`LossCounters::late_events`]).
+    pub fn late_events(&self) -> u64 {
+        self.inner.late_dropped()
+    }
 }
 
 /// State for the phase-2 fused tumbling-window + partitioned columnar
@@ -989,6 +1014,12 @@ impl PartitionedWindowedColumnarAggregateState {
     /// Flush the bins the event clock `wm_ms` has closed.
     pub fn flush_through(&mut self, wm_ms: i64) -> Vec<(i64, String, IndexMap<String, Value>)> {
         self.inner.flush_through(wm_ms)
+    }
+
+    /// Events dropped because their bin had already been flushed
+    /// ([`LossCounters::late_events`]).
+    pub fn late_events(&self) -> u64 {
+        self.inner.late_dropped()
     }
 }
 

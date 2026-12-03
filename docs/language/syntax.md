@@ -97,6 +97,34 @@ each operator. Both count judgments: one event that several operators
 judge (the `.where()` of two streams) can count at each of them. An event
 whose time fields hold no time in an accepted form counts once in
 `times_unreadable` (see [The time of an event](#the-time-of-an-event)).
+An event dropped for coming too late counts in `late_events`. Three
+places count one:
+
+- behind the watermark by more than a stream's `.allowed_lateness()`
+  allows, the event is dropped before any stream reads it;
+- within that lateness, a `.watermark()` tumbling or sliding window keeps
+  it, but its windows for the event have all given their result, so no
+  result takes it;
+- in `varpulis-runtime` built with its `arrow` feature, the columnar
+  `.window().aggregate()` drops it when it has already given the event's
+  bin.
+
+It counts once per event at each place that drops it; a late event sent
+to a side output does not count. The other windows count no late event,
+and each does something else with it:
+
+- a tumbling `.window()` without `.watermark()`, in `varpulis-engine`,
+  puts it in the window open when it comes, or opens a window at its time
+  when none is open;
+- a sliding `.window()` without `.watermark()` keeps it only while it is
+  within the window's span of the latest event, so one older than that is
+  in no result;
+- a session `.window()` without `.watermark()` puts it in the open session
+  and measures the next gap from its time, which can close that session
+  early;
+- a `.watermark()` session window puts it in another session once it has
+  given the session the event belongs to;
+- a count window takes it as any other event.
 
 A `.pattern(name: events => condition)` matcher is such a condition, on the
 events it sees: `events` (or the lambda's own parameter) is a list of maps,
@@ -149,10 +177,28 @@ an accepted form, and in no other form:
 No other form is guessed: not a date without an offset, epoch seconds,
 nanoseconds, a float, or a number in a string. An event with none of these
 fields is placed at its arrival time. An event with one, but none in an
-accepted form, is placed at its arrival time too, `timestamp` has no value
-on it, and it counts in the `times_unreadable` loss counter. In an event
-file, `@5s` gives the time. Naming the field that holds the time, or its
+accepted form, is placed at the latest time the engine has read of its
+type, else at the latest time it has read of any type, else at its
+arrival time. Its own type comes first because windows and the
+watermark go by type: at a later time of another type, it would make the
+next events of its type late. Only the event types the program reads
+count, and a `timer()` fire does not. `timestamp` has no value on it, and
+it counts in the `times_unreadable` loss counter. In an event file,
+`@5s` gives the time. Naming the field that holds the time, or its
 format, is not possible yet.
+
+The event moves no type's clock, no watermark and no sequence's
+watermark, so a replay does not jump to the present, and the runs and
+windows it does not join keep their times. The ones it joins go by the
+time it was given, which is a guess. At another type's time, or at its
+arrival when nothing has been read yet, it can be hours off, and a
+`.within()`, an absence or a window judges the event on it. A time window
+or a join that takes the event moves its own clock to that time. When the
+time is ahead of the window's, a tumbling window gives one result at the
+end, a sliding window stops giving results, a session window puts it
+into the next session, the columnar window drops the older events after
+it as late, and a join evicts the events it holds that the time puts
+outside its window.
 
 An event that takes its time from such an event has no usable time
 either: the event of an `.emit()`, an event a `.process()` function
@@ -163,7 +209,10 @@ no usable time. A window's result keeps the window's time.
 
 An event that leaves the engine with no usable time, to an output, a
 sink or a log, carries the field `@time_unreadable: true`, and its
-`timestamp` is its arrival time. The field is present only then.
+`timestamp` is the time the engine placed it at. The field is present only
+then. It marks only the emit the event itself triggers: a match the event
+opens and another event completes, a window result that counts it and an
+absence it starts carry no mark, even when they rest on its guessed time.
 
 On input the field is read the same way, so an engine that reads another
 engine's output keeps the state: an event that comes in with

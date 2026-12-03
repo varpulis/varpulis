@@ -89,6 +89,10 @@ jobs:
       - uses: taiki-e/install-action@nextest
       - run: cargo nextest run --workspace --profile ci
       - run: cargo test --workspace --doc
+      # A workspace build turns on varpulis-runtime's `arrow` feature, where a
+      # snapshot keeps no tumbling time window, so older_snapshots leaves the
+      # window streams out there. varpulis-engine alone compares them.
+      - run: cargo test -p varpulis-engine --test older_snapshots
 
   cross-platform:
     name: ${{ matrix.os }}

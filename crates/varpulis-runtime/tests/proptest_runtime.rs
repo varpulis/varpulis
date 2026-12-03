@@ -105,6 +105,8 @@ proptest! {
             source_offsets: Default::default(),
             source_clocks: Default::default(),
             timers: None,
+            latest_event_time: None,
+            latest_event_time_by_type: Default::default(),
         };
 
         let json = serde_json::to_string(&cp).expect("checkpoint should serialize");
@@ -133,6 +135,8 @@ proptest! {
             source_offsets: Default::default(),
             source_clocks: Default::default(),
             timers: None,
+            latest_event_time: None,
+            latest_event_time_by_type: Default::default(),
         };
 
         let result = cp.validate_and_migrate();
@@ -161,6 +165,8 @@ proptest! {
             source_offsets: Default::default(),
             source_clocks: Default::default(),
             timers: None,
+            latest_event_time: None,
+            latest_event_time_by_type: Default::default(),
         };
 
         let result = cp.validate_and_migrate();

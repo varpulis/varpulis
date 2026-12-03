@@ -108,6 +108,8 @@ mod tests {
             source_offsets: Default::default(),
             source_clocks: Default::default(),
             timers: None,
+            latest_event_time: None,
+            latest_event_time_by_type: Default::default(),
         };
 
         let data = serialize(&cp, CheckpointFormat::Json).unwrap();
@@ -136,6 +138,8 @@ mod tests {
             source_offsets: Default::default(),
             source_clocks: Default::default(),
             timers: None,
+            latest_event_time: None,
+            latest_event_time_by_type: Default::default(),
         };
 
         let data = serialize(&cp, CheckpointFormat::MessagePack).unwrap();
@@ -196,6 +200,8 @@ mod tests {
             source_offsets: Default::default(),
             source_clocks: Default::default(),
             timers: None,
+            latest_event_time: None,
+            latest_event_time_by_type: Default::default(),
         };
 
         let json_data = serialize(&cp, CheckpointFormat::Json).unwrap();
