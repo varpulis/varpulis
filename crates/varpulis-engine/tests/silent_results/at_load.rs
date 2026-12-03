@@ -356,6 +356,32 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "3:5:",
         "`.subsets()` on `all B`, which ends the pattern, with no `.within()`",
     ),
+    // The same closure under `.each()` or `.stnm()`: its runs never closed,
+    // and past the run cap every new start was dropped.
+    (
+        "stream S = A as a\n    -> all B as b\n    .emit(n: count(b))\n",
+        "2:5:",
+        "`all B`, which ends the pattern, with no `.within()`: nothing ends the closure, so \
+         its runs never close",
+    ),
+    (
+        "stream S = A as a\n    -> all B as b\n    .stnm()\n    .emit(n: count(b))\n",
+        "2:5:",
+        "`all B`, which ends the pattern, with no `.within()`",
+    ),
+    (
+        "pattern P = A as a -> all B as b\nstream S = P\n    .emit(x: a.x)\n",
+        "2:1:",
+        "`all B`, which ends the pattern, with no `.within()`",
+    ),
+    // Under `.strict()` a closure ends at the first event it refuses, and
+    // refuses none with no condition when the pattern reads only its type.
+    (
+        "stream S = B as first -> all B as b\n    .strict()\n    .longest()\n    \
+         .emit(n: count(b))\n",
+        "3:5:",
+        "it has no condition and the pattern reads no type but `B`",
+    ),
     // What `check` refused and the load ran: a function the engine does not
     // know has no value.
     (
@@ -392,6 +418,61 @@ fn check_and_load_refuse_the_same_programs_with_the_same_message() {
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n---\n"));
+}
+
+/// A closure that ends the pattern loads when something ends it: a
+/// `.within()`, a trend, or under `.strict()` an event it refuses.
+#[test]
+fn a_closure_that_ends_the_pattern_loads_when_something_ends_it() {
+    for vpl in [
+        "stream S = A as a -> all B as b\n    .within(1s)\n    .emit(n: count(b))\n",
+        "stream S = A as a -> all B.increasing(x) as b\n    .emit(n: count(b))\n",
+        "stream S = A as a -> all B as b\n    .strict()\n    .emit(n: count(b))\n",
+        "stream S = B as first -> all B where x > 0 as b\n    .strict()\n    \
+         .emit(n: count(b))\n",
+        "stream S = B as first -> all B as b\n    .strict()\n    .not(C)\n    \
+         .emit(n: count(b))\n",
+        "pattern P = A as a -> all B as b within 1s\nstream S = P\n    .emit(x: a.x)\n",
+    ] {
+        if let Err(e) = Program::check(vpl) {
+            panic!("`check` refuses: {e}\n{vpl}");
+        }
+        if let Err(e) = Program::compile(vpl) {
+            panic!("the load refuses: {e}\n{vpl}");
+        }
+    }
+    // Under `.strict()` the next A ends the closure, with its two Bs.
+    let strict = "stream S = A as a -> all B as b\n    .strict()\n    .longest()\n    \
+                  .emit(ax: a.x, n: count(b))\n";
+    let events = [
+        ("A", 0, r#""x":1"#),
+        ("B", 1, r#""x":5"#),
+        ("B", 2, r#""x":6"#),
+        ("A", 5, r#""x":2"#),
+    ];
+    assert_eq!(
+        emits(strict, &events),
+        vec![serde_json::json!({"ax": 1, "n": 2})]
+    );
+    // With a `.within()`, one match per pair: each run ends before the next.
+    let bounded = "stream S = A as a -> all B as b\n    .within(1s)\n    \
+                   .emit(ax: a.x, n: count(b))\n";
+    let pairs: Vec<(&str, i64, String)> = (0..300_i64)
+        .flat_map(|i| {
+            [
+                ("A", 2 * i, format!(r#""x":{i}"#)),
+                ("B", 2 * i + 1, format!(r#""x":{i}"#)),
+            ]
+        })
+        .collect();
+    let events: Vec<(&str, i64, &str)> =
+        pairs.iter().map(|(t, s, f)| (*t, *s, f.as_str())).collect();
+    let out = emits(bounded, &events);
+    assert_eq!(out.len(), 300);
+    assert!(out
+        .iter()
+        .enumerate()
+        .all(|(i, m)| *m == serde_json::json!({"ax": i, "n": 1})));
 }
 
 /// What the program emits over `events` (`(type, seconds, fields)`).

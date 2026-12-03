@@ -73,7 +73,8 @@ const TWO: &[(&str, i64, &str)] = &[
 /// skip-till-any-match "a step skips whatever comes before its event".
 #[test]
 fn a_closure_that_ends_a_pattern_skips_an_event_its_filter_refuses() {
-    let vpl = "stream S = A as a\n    -> all B where x > 0 as b\n    .emit(n: count(b))\n";
+    let vpl = "stream S = A as a\n    -> all B where x > 0 as b\n    .within(10s)\n    \
+               .emit(n: count(b))\n";
     let (out, _) = run(
         vpl,
         &[
@@ -91,7 +92,8 @@ fn a_closure_that_ends_a_pattern_skips_an_event_its_filter_refuses() {
 /// start the pattern opens a run"; the runs already open go on.
 #[test]
 fn a_new_start_does_not_end_the_run_in_the_last_closure() {
-    let vpl = "stream S = A as a\n    -> all B as b\n    .emit(a: a.x, n: count(b))\n";
+    let vpl = "stream S = A as a\n    -> all B as b\n    .within(10s)\n    \
+               .emit(a: a.x, n: count(b))\n";
     let (out, _) = run(
         vpl,
         &[

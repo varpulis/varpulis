@@ -136,6 +136,14 @@ What a program gave before, and what it gives now, as the docs say.
   when an event ended it, and never when its `within` passed first. Now it
   comes out when its `within` passes, and the end of the input completes
   none. With no `.within()` nothing ends it, and it is refused (E045).
+- The same closure with no `.within()` under `.each()` or `.stnm()`,
+  `A as a -> all B as b`: the next `A` ended each run. Now nothing would:
+  every run would stay open, and past the run cap each new `A` would be
+  dropped, counted only in `runs_dropped`. It is refused at load (E045);
+  add `.within(...)`. A trend still loads, and so does a `.strict()`
+  closure that can refuse an event: one with a condition, or in a pattern
+  that reads another type. One with neither, `B as first -> all B as b`,
+  is refused too.
 - A closure with no alias, `A as a -> all B -> C as c` under `.each()`:
   one match. Now one per `B`, as with an alias.
 - A match was dated when it completed, which could be before the latest

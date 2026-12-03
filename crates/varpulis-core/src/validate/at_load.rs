@@ -213,12 +213,15 @@ pub(super) fn check_stream(
     }
 }
 
-/// A closure that ends the pattern (`A -> all B as b`), under `.longest()`
-/// or `.subsets()`, gives its match when something ends it: its `within`
-/// passing; under `.strict()` the first event it refuses; for a trend
-/// (`.increasing()`, `.decreasing()`, a `where` that reads its own alias)
-/// the first event of its type that breaks it. With none of these the
-/// stream never emits (E045).
+/// A closure that ends the pattern (`A -> all B as b`) ends when its
+/// `within` passes; under `.strict()` at the first event it refuses; and
+/// for a trend (`.increasing()`, `.decreasing()`, a `where` that reads its
+/// own alias) at the first event of its type that breaks it. With none of
+/// these nothing ends it (E045): under `.longest()` or `.subsets()` the
+/// stream never emits, and under `.each()` every run stays open, so once
+/// the engine holds as many as it may, it drops each new start. A
+/// `.strict()` closure refuses nothing when it has no condition and the
+/// pattern reads no type but its own: every event is one it takes.
 pub(super) fn check_closure_end(
     v: &mut Validator,
     program: &crate::ast::Program,
@@ -227,34 +230,42 @@ pub(super) fn check_closure_end(
     op_spans: &[Span],
     span: Span,
 ) {
-    let Some(at) = ops.iter().position(|op| {
-        matches!(
-            op,
-            StreamOp::EmissionMode(EmissionMode::Longest | EmissionMode::Subsets)
-        )
-    }) else {
-        return;
-    };
-    if ops.iter().any(|op| {
-        matches!(
-            op,
-            StreamOp::Within(_) | StreamOp::SelectionMode(SelectionMode::Strict)
-        )
-    }) {
+    if ops.iter().any(|op| matches!(op, StreamOp::Within(_))) {
         return;
     }
     let reads_itself = |filter: Option<&Expr>, alias: Option<&str>| {
         filter.zip(alias).is_some_and(|(f, a)| f.mentions_name(a))
     };
-    let last_arrow = ops.iter().rev().find_map(|op| match op {
-        StreamOp::FollowedBy(clause) => Some(clause),
-        _ => None,
-    });
-    let closure = match (last_arrow, source) {
-        (Some(clause), _) => (clause.match_all
-            && clause.monotonic.is_none()
-            && !reads_itself(clause.filter.as_ref(), clause.alias.as_deref()))
-        .then_some(clause.event_type.as_str()),
+    let last_arrow = ops
+        .iter()
+        .rposition(|op| matches!(op, StreamOp::FollowedBy(_)));
+    // The closure's type, whether it has a condition, and the types the
+    // pattern reads (`None`: a source whose type this check cannot name).
+    let mut read: Vec<Option<&str>> = ops
+        .iter()
+        .filter_map(|op| match op {
+            StreamOp::Not(clause) => Some(Some(clause.event_type.trim_start_matches('!'))),
+            _ => None,
+        })
+        .collect();
+    let closure = match (last_arrow.map(|at| &ops[at]), source) {
+        (Some(StreamOp::FollowedBy(clause)), _) => {
+            read.push(match source {
+                StreamSource::Ident(name)
+                | StreamSource::IdentWithAlias { name, .. }
+                | StreamSource::IdentWithFilterAndAlias { name, .. }
+                | StreamSource::AllWithAlias { name, .. } => Some(name.as_str()),
+                _ => None,
+            });
+            read.extend(ops.iter().filter_map(|op| match op {
+                StreamOp::FollowedBy(step) => Some(Some(step.event_type.trim_start_matches('!'))),
+                _ => None,
+            }));
+            (clause.match_all
+                && clause.monotonic.is_none()
+                && !reads_itself(clause.filter.as_ref(), clause.alias.as_deref()))
+            .then_some((clause.event_type.as_str(), clause.filter.is_some()))
+        }
         (None, StreamSource::Ident(name)) => {
             program.statements.iter().find_map(|s| match &s.node {
                 Stmt::PatternDecl {
@@ -262,33 +273,79 @@ pub(super) fn check_closure_end(
                     expr,
                     within: None,
                     ..
-                } if n == name => last_step(expr)
-                    .filter(|item| {
-                        item.kleene.is_some()
-                            && item.monotonic.is_none()
-                            && !reads_itself(item.filter.as_ref(), item.alias.as_deref())
-                    })
-                    .map(|item| item.event_type.as_str()),
+                } if n == name => {
+                    read.extend(
+                        expr.items()
+                            .into_iter()
+                            .map(|item| Some(item.event_type.trim_start_matches('!'))),
+                    );
+                    last_step(expr)
+                        .filter(|item| {
+                            item.kleene.is_some()
+                                && item.monotonic.is_none()
+                                && !reads_itself(item.filter.as_ref(), item.alias.as_deref())
+                        })
+                        .map(|item| (item.event_type.as_str(), item.filter.is_some()))
+                }
                 _ => None,
             })
         }
         _ => None,
     };
-    let Some(event_type) = closure else {
+    let Some((event_type, has_condition)) = closure else {
         return;
     };
-    let mode = read_once(&ops[at]).map(|(_, n)| n).unwrap_or_default();
+    let strict = ops
+        .iter()
+        .position(|op| matches!(op, StreamOp::SelectionMode(SelectionMode::Strict)));
+    // An event the closure refuses: one its condition refuses, or one of
+    // another type the pattern reads.
+    let refuses_some = has_condition || read.iter().any(|t| t.is_none_or(|t| t != event_type));
+    if strict.is_some() && refuses_some {
+        return;
+    }
+    let mode = ops
+        .iter()
+        .position(|op| matches!(op, StreamOp::EmissionMode(_)));
+    let emits_at_end = mode.is_some_and(|at| {
+        matches!(
+            ops[at],
+            StreamOp::EmissionMode(EmissionMode::Longest | EmissionMode::Subsets)
+        )
+    });
+    let written = mode
+        .or(strict)
+        .and_then(|at| read_once(&ops[at]))
+        .map(|(_, n)| format!("`{n}` on `all {event_type}`"))
+        .unwrap_or_else(|| format!("`all {event_type}`"));
+    let at = mode.or(strict).or(last_arrow);
+    let why = if strict.is_some() {
+        format!(
+            "under `.strict()` the closure ends at the first event it refuses, and it refuses \
+             none: it has no condition and the pattern reads no type but `{event_type}`"
+        )
+    } else {
+        "nothing ends the closure".to_string()
+    };
+    let result = if emits_at_end {
+        "so the stream never emits"
+    } else {
+        "so its runs never close: once the engine holds as many as it may, it drops each new \
+         start"
+    };
     v.emit_with_hint(
         Severity::Error,
-        op_spans.get(at).copied().unwrap_or(span),
+        at.and_then(|at| op_spans.get(at)).copied().unwrap_or(span),
         NEVER_ENDS,
-        format!(
-            "`{mode}` on `all {event_type}`, which ends the pattern, with no `.within()`: \
-             nothing ends the closure, so the stream never emits"
-        ),
-        "the match comes out when the closure's `within` passes: add `.within(...)`. Or use \
-         `.each()`, which emits one match each time the closure takes an event"
-            .to_string(),
+        format!("{written}, which ends the pattern, with no `.within()`: {why}, {result}"),
+        if emits_at_end {
+            "the match comes out when the closure's `within` passes: add `.within(...)`. Or use \
+             `.each()`, which emits one match each time the closure takes an event, with a \
+             `.within()` too"
+        } else {
+            "add `.within(...)`: each run ends when it passes"
+        }
+        .to_string(),
     );
 }
 

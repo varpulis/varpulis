@@ -1920,7 +1920,6 @@ impl Engine {
 
                 // Apply explicit selection / emission mode operators
                 engine = apply_sase_modes(engine, selection_mode, emission_mode);
-                refuse_never_ending(&engine)?;
 
                 // Add global negation conditions
                 for clause in negation_clauses {
@@ -1928,6 +1927,7 @@ impl Engine {
                         compiler::negation_condition(clause, &is_alias, &stream_resolver);
                     engine.add_negation(event_type, predicate);
                 }
+                refuse_never_ending(&engine)?;
 
                 info!("Created SASE+ engine for sequence pattern");
                 Ok(Some(engine))
@@ -1994,7 +1994,6 @@ impl Engine {
 
                 // Apply explicit selection / emission mode operators
                 engine = apply_sase_modes(engine, selection_mode, emission_mode);
-                refuse_never_ending(&engine)?;
 
                 // `.not(C)` on the stream cancels the pattern's runs, as it
                 // does an inline sequence's.
@@ -2005,6 +2004,7 @@ impl Engine {
                         compiler::negation_condition(clause, &is_alias, &stream_resolver);
                     engine.add_negation(event_type, predicate);
                 }
+                refuse_never_ending(&engine)?;
 
                 info!("Created SASE+ engine from named pattern '{}'", pattern_name);
                 Ok(Some(engine))
@@ -2436,24 +2436,24 @@ impl SaseTimeSemantics {
     }
 }
 
-/// Apply user-specified SASE+ selection and emission modes to a freshly-built
-/// engine. AST-level enums are mapped to runtime-level enums.
-/// A closure that ends the pattern under `.longest()` or `.subsets()`
-/// emits when something ends it; with no `within`, no `.strict()` and no
-/// trend nothing does, and the stream would never emit (the validator's
-/// E045).
+/// Refuse a closure that ends the pattern and that nothing ends: no
+/// `within`, not a trend, and under `.strict()` no event it refuses (the
+/// validator's E045). Under `.longest()` or `.subsets()` the stream would
+/// never emit; under `.each()` its runs would never close.
 fn refuse_never_ending(engine: &SaseEngine) -> Result<(), super::error::EngineError> {
     if engine.closure_never_ends() {
         return Err(super::error::EngineError::Compilation(
-            "a closure that ends the pattern, under `.longest()` or `.subsets()`, with no \
-             `.within()`: nothing ends it, so the stream never emits. Add `.within(...)`, or \
-             use `.each()`"
+            "a closure that ends the pattern, with no `.within()`: nothing ends it, so under \
+             `.longest()` or `.subsets()` the stream never emits, and under `.each()` its runs \
+             never close. Add `.within(...)`"
                 .to_string(),
         ));
     }
     Ok(())
 }
 
+/// Apply user-specified SASE+ selection and emission modes to a freshly-built
+/// engine. AST-level enums are mapped to runtime-level enums.
 fn apply_sase_modes(
     mut engine: SaseEngine,
     selection: Option<varpulis_core::ast::SelectionMode>,

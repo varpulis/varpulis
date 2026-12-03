@@ -673,20 +673,36 @@ impl SaseEngine {
             || (self.nfa.has_final_kleene() && self.resolved_emission_mode() != EmissionMode::Each)
     }
 
-    /// Whether a closure ends this pattern whose match nothing brings: under
-    /// `.longest()` or `.subsets()` its match comes out when the closure
-    /// ends, and with no `within`, not under `.strict()` and not a trend,
-    /// nothing ends it.
+    /// Whether a closure ends this pattern that nothing ends: no `within`,
+    /// not a trend, and not under `.strict()` with an event it refuses.
+    /// Under `.longest()` or `.subsets()` its match would never come out;
+    /// under `.each()` its runs would never close, and once the engine held
+    /// as many as it may, it would drop each new start.
+    ///
+    /// Under `.strict()` the closure ends at the first event it refuses: one
+    /// its condition refuses, or one of another type the pattern reads (a
+    /// step's, or a `.not()`'s). With no condition and no other type, it
+    /// refuses none.
     pub fn closure_never_ends(&self) -> bool {
-        self.resolved_emission_mode() != EmissionMode::Each
-            && self.strategy != SelectionStrategy::StrictContiguous
-            && self.nfa.states.iter().all(|s| s.timeout.is_none())
-            && self.nfa.states.iter().any(|s| {
-                s.state_type == StateType::Kleene
-                    && s.self_loop
-                    && s.has_epsilon_to_accept
-                    && !s.is_greedy
-            })
+        if self.nfa.states.iter().any(|s| s.timeout.is_some()) {
+            return false;
+        }
+        let read = || {
+            self.nfa
+                .states
+                .iter()
+                .filter_map(|s| s.event_type.as_deref())
+                .chain(self.global_negations.iter().map(|n| n.event_type.as_str()))
+        };
+        self.nfa.states.iter().any(|s| {
+            s.state_type == StateType::Kleene
+                && s.self_loop
+                && s.has_epsilon_to_accept
+                && !s.is_greedy
+                && (self.strategy != SelectionStrategy::StrictContiguous
+                    || (s.predicate.is_none()
+                        && read().all(|t| Some(t) == s.event_type.as_deref())))
+        })
     }
 
     /// Resolve the active emission mode for this engine, taking the user

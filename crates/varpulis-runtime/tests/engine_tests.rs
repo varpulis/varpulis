@@ -288,6 +288,7 @@ async fn test_engine_match_all_sequence() {
     let source = r#"
         stream AllTicks = News as news
             -> all Tick as tick
+            .within(1m)
             .emit(matched: "yes")
     "#;
 

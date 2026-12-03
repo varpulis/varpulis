@@ -296,6 +296,7 @@ async fn kleene_simple_two_step() {
     let program = r#"
         stream SimpleKleene = A as a
             -> all B as b
+            .within(1m)
             .emit(status: "accumulated")
     "#;
 

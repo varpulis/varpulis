@@ -532,23 +532,37 @@ mod tests {
     /// ends the pattern under `.longest()` with no `.within()` never emits.
     #[test]
     fn a_closure_nothing_ends_is_refused_by_the_engine_too() {
-        let program = varpulis_parser::parse(
+        let load = |vpl: &str| {
+            let program = varpulis_parser::parse(vpl).unwrap();
+            crate::engine::Engine::new_sync()
+                .load_unchecked(&program)
+                .map_err(|e| e.to_string())
+        };
+        for vpl in [
             "stream S = A as a -> all B as b\n    .longest()\n    .emit(n: count(b))\n",
-        )
-        .unwrap();
-        let err = crate::engine::Engine::new_sync()
-            .load_unchecked(&program)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("nothing ends it"), "{err}");
-        let bounded = varpulis_parser::parse(
+            "stream S = A as a -> all B as b\n    .emit(n: count(b))\n",
+            "stream S = A as a -> all B as b\n    .stnm()\n    .emit(n: count(b))\n",
+            "stream S = B as first -> all B as b\n    .strict()\n    .emit(n: count(b))\n",
+            "pattern P = A as a -> all B as b\nstream S = P\n    .emit(x: a.x)\n",
+        ] {
+            let err = load(vpl).expect_err(vpl);
+            assert!(err.contains("nothing ends it"), "{err}\n{vpl}");
+        }
+        for vpl in [
             "stream S = A as a -> all B as b\n    .within(5s)\n    .longest()\n    \
              .emit(n: count(b))\n",
-        )
-        .unwrap();
-        assert!(crate::engine::Engine::new_sync()
-            .load_unchecked(&bounded)
-            .is_ok());
+            "stream S = A as a -> all B as b\n    .strict()\n    .longest()\n    \
+             .emit(n: count(b))\n",
+            "stream S = B as first -> all B where x > 0 as b\n    .strict()\n    \
+             .emit(n: count(b))\n",
+            "stream S = B as first -> all B as b\n    .strict()\n    .not(C)\n    \
+             .emit(n: count(b))\n",
+            "stream S = A as a -> all B.increasing(x) as b\n    .emit(n: count(b))\n",
+        ] {
+            if let Err(e) = load(vpl) {
+                panic!("{e}\n{vpl}");
+            }
+        }
     }
 
     #[test]

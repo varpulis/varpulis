@@ -61,7 +61,7 @@ fn key_names(e: &Event) -> Vec<String> {
 #[tokio::test]
 async fn lazy_skips_events_array_when_unreferenced() {
     let code = r#"
-        stream S = News as news -> all Tick as tick .to(NullSink)
+        stream S = News as news -> all Tick as tick .within(1m) .to(NullSink)
     "#;
     let out = run(code, vec![news(1), tick(100.0), tick(101.0), tick(102.0)]).await;
     assert!(
@@ -92,6 +92,7 @@ async fn lazy_skips_events_array_when_unreferenced() {
 async fn referenced_alias_still_builds_events_array() {
     let code = r#"
         stream S = News as news -> all Tick as tick
+            .within(1m)
             .where(tick[0].price >= 0.0)
             .to(NullSink)
     "#;

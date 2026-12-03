@@ -183,11 +183,11 @@ stream FailedAttempts = LoginFailed as first
     .emit(alert: "Login failed", user: fail.user_id)
 ```
 
-For `Start -> all B as b -> End` with 5 Bs, `.each()` emits **5 matches** when `End` arrives, one per B: each binds `b` to its own B and holds the closure as it stood at that B. If `End` never arrives, there is no match. A closure that ends the pattern (`Start -> all B as b`, no step after it) is the case that emits as it grows: one match each time it takes a B. Like any step, it skips the Bs its condition refuses and the events of other types, a new `Start` included, so the run goes on until its `within` passes; under `.strict()` the first event it refuses ends it. A closure written without an alias (`A -> all B -> C`) gives the same matches as one with an alias.
+For `Start -> all B as b -> End` with 5 Bs, `.each()` emits **5 matches** when `End` arrives, one per B: each binds `b` to its own B and holds the closure as it stood at that B. If `End` never arrives, there is no match. A closure that ends the pattern (`Start -> all B as b`, no step after it) is the case that emits as it grows: one match each time it takes a B. Like any step, it skips the Bs its condition refuses and the events of other types, a new `Start` included, so the run goes on until its `within` passes; under `.strict()` the first event it refuses ends it. Without a `.within()` such a run would never close, and past the run cap each new `Start` would be dropped: a program that writes one is refused at load (E045), in every emission mode, unless something else ends the closure (below, under `.longest()`). A closure written without an alias (`A -> all B -> C`) gives the same matches as one with an alias.
 
 #### `.longest()` — Emit Once at Completion
 
-Emit **one consolidated match** when the pattern completes (terminator arrives or Kleene self-loop breaks). The match contains the longest captured sequence; the alias is bound to the **last** captured event of that sequence.
+Emit **one consolidated match** when the pattern completes: when the step after the closure arrives, or, for a closure that ends the pattern, when the closure ends (below). The match contains the longest captured sequence; the alias is bound to the **last** captured event of that sequence.
 
 ```vpl
 # Brute force: alerts when the login finally succeeds, with the failure history
@@ -214,7 +214,7 @@ stream Transfers = Login as l
     .emit(user: l.user_id, transfers: count(t))
 ```
 
-Its match comes out when the `within` passes, holding every transfer the run took. The `within` passes in event time: in a replay, with the first event of the pattern's types stamped past the deadline. The end of the input completes no run, as it confirms no absence. Under `.strict()` the match also comes out at the first event the closure refuses, and with `.increasing()` or `.decreasing()` at the first event of its type that breaks the trend. With none of the three nothing would ever end the closure, so a program that writes one is refused at load (E045).
+Its match comes out when the `within` passes, holding every transfer the run took. The `within` passes in event time: in a replay, with the first event of the pattern's types stamped past the deadline. The end of the input completes no run, as it confirms no absence. Under `.strict()` the match also comes out at the first event the closure refuses, and with `.increasing()` or `.decreasing()` at the first event of its type that breaks the trend. With none of the three nothing would ever end the closure, so a program that writes one is refused at load (E045). So is a `.strict()` closure that can refuse nothing: one with no condition, in a pattern that reads no other type than the closure's (`B as first -> all B as b`).
 
 > **Auto-resolved for monotonic patterns**: `.increasing()` and `.decreasing()` automatically use `.longest()` because users want one "rising sequence ended" alert, not one per data point. Override with `.increasing(temp).each()`.
 
