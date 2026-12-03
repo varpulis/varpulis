@@ -4,6 +4,8 @@
 //! - **Pass 1**: Build symbol table from declarations, detect duplicates.
 //! - **Pass 2**: Validate references, operation ordering, parameters, expressions, aggregates.
 
+pub mod args;
+mod at_load;
 pub mod builtins;
 mod checks;
 pub mod scope;

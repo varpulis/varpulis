@@ -92,20 +92,26 @@ fn an_aggregate_combined_with_a_number_is_emitted() {
 
 #[test]
 fn an_aggregate_field_the_engine_cannot_compute_is_a_load_error() {
-    for item in [
-        "r: max(x) % 2",
-        "r: nope(x)",
-        "r: x",
-        "r: max(x) > 1",
-        "r: max(x) + \"a\"",
+    // The validator, which the load runs first, refuses two of them with
+    // its line; the engine refuses the others.
+    for (item, expected) in [
+        ("r: max(x) % 2", "cannot compute `r`"),
+        (
+            "r: nope(x)",
+            "6:5: error[E070] unknown aggregate function 'nope'",
+        ),
+        ("r: x", "6:5: error[E073] bare field reference 'x'"),
+        ("r: max(x) > 1", "cannot compute `r`"),
+        ("r: max(x) + \"a\"", "cannot compute `r`"),
     ] {
         let vpl = format!("event M:\n    x: int\n\nstream S = M\n    .window(1m)\n    .aggregate(top: max(x), {item})\n");
         let err = match Program::compile(&vpl) {
             Ok(_) => panic!("`{item}` loaded, and its field would never be emitted"),
             Err(e) => e.to_string(),
         };
-        assert!(err.contains("cannot compute `r`"), "{item}: {err}");
-        assert_eq!(err.contains("last(...)"), item == "r: x", "{item}: {err}");
+        assert!(err.contains(expected), "{item}: {err}");
+        // A bare field is told how to keep it.
+        assert_eq!(err.contains("last(x)"), item == "r: x", "{item}: {err}");
     }
 }
 

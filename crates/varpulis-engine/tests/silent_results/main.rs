@@ -21,6 +21,7 @@
 //! about two minutes for the whole file in CI), `VARPULIS_SILENT_SEED` the
 //! first seed.
 
+mod at_load;
 mod differential;
 mod engine;
 mod gen;

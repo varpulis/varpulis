@@ -30,9 +30,13 @@ event Payment:
 # Main Stream with Logging and Debugging
 # =============================================================================
 
-stream OrderPaymentMatch = Order as order
+# The operators of a sequence act on the match: what is logged for each
+# order is a stream of its own.
+stream OrderReceived = Order
     .print("New order received:", id, "amount:", amount)
     .log(level: "info", message: "Order processing started")
+
+stream OrderPaymentMatch = Order as order
     -> Payment where order_id == order.id as payment
     .print("Payment matched for order:", order_id, "amount:", amount)
     .log(level: "info", message: "Payment matched successfully")
@@ -64,7 +68,6 @@ stream PriorityOrders = Order as order
 # =============================================================================
 
 stream UnpaidOrders = Order as order
-    .log(level: "debug", message: "Tracking order for payment")
     -> Payment where order_id == order.id
     .within(10m)
     .not(Payment where order_id == order.id)

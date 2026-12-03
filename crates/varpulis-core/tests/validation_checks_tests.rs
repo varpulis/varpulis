@@ -520,10 +520,18 @@ fn e061_within_with_duration_ok() {
 }
 
 #[test]
-fn e061_within_with_integer_ok() {
-    // Integer is allowed as count-based
+fn e061_within_with_integer() {
+    // A number has no unit: the engine read it as five minutes.
     let diags = validate_vpl(
         "event A: x: int\nevent B: y: int\nstream S = A as a\n    -> B as b\n    .within(5)",
+    );
+    assert!(has_error(&diags, "E061"), "Expected E061: {diags:?}");
+}
+
+#[test]
+fn e061_within_with_constant_arithmetic_ok() {
+    let diags = validate_vpl(
+        "const W = 5s\nevent A: x: int\nevent B: y: int\nstream S = A as a\n    -> B as b\n    .within(2 * W)",
     );
     assert!(!has_code(&diags, "E061"), "Should have no E061: {diags:?}");
 }

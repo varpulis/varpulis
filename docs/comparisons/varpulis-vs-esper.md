@@ -131,6 +131,12 @@ stream PageStats = PageView
         unique_users: count_distinct(user_id),
         avg_duration: avg(duration_ms)
     )
+    .emit(
+        category: category,
+        view_count: view_count,
+        unique_users: unique_users,
+        avg_duration: avg_duration
+    )
 ```
 
 **EPL (Esper)**

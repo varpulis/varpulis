@@ -117,10 +117,13 @@ stream DebugLog = Orders
 # COMBINING DEBUG WITH PIPELINES
 # =============================================================================
 
-# Full debug pipeline example
-stream FullDebugPipeline = Orders as order
+# Full debug pipeline example. The operators of a sequence act on the
+# match, so what is logged for each order is a stream of its own.
+stream OrderReceived = Orders
     .log(level: "debug", message: "Order received")
     .print("Processing order:", order_id)
+
+stream FullDebugPipeline = Orders as order
     -> Payments where order_id == order.order_id as payment
     .log(level: "info", message: "Payment matched")
     .print("Order", order_id, "paid:", amount)

@@ -18,7 +18,7 @@
 //! to run these constructs does not call it.
 
 use super::{Diagnostic, Severity, ValidationResult};
-use crate::ast::{Expr, Program, Stmt, StreamOp, StreamSource, TimerDecl};
+use crate::ast::{Program, Stmt, StreamOp, StreamSource, TimerDecl};
 use crate::span::Span;
 
 /// `import "file.vpl"`: imports are not resolved.
@@ -26,7 +26,8 @@ pub const IMPORT_UNRESOLVED: &str = "E100";
 /// `context name` or `.context(name)`: contexts are not run.
 pub const CONTEXT_UNSUPPORTED: &str = "E101";
 /// `timer(5s)`: timers do not fire in this engine, or this one cannot be
-/// fired as written (its period is not a duration literal, or is zero).
+/// fired as written (its period is not a duration the engine reads at load,
+/// or is zero).
 pub const TIMER_UNSUPPORTED: &str = "E102";
 /// `.enrich(...)`: the lookup is not performed.
 pub const ENRICH_UNSUPPORTED: &str = "E103";
@@ -143,32 +144,37 @@ pub fn check_engine_support(program: &Program, support: EngineSupport) -> Valida
     ValidationResult { diagnostics }
 }
 
-/// A timer the engine fires has a period and a first delay it can read
-/// without evaluating anything: a duration literal. Anything else used to be
-/// replaced by one second, or dropped, with a log line.
+/// A timer's period and first delay are read once, at load: a duration
+/// literal, a `const` that holds one, or arithmetic on them. Anything else
+/// used to be replaced by one second, or dropped, with a log line.
 fn check_timer(decl: &TimerDecl, span: Span, out: &mut Vec<Diagnostic>) {
-    match decl.interval {
-        Expr::Duration(0) => out.push(error(
+    const FORMS: &str =
+        "a duration literal (`5s`, `1m`), a `const` that holds one, or arithmetic on them";
+    match super::args::duration_ns(&decl.interval) {
+        Ok(0) => out.push(error(
             span,
             TIMER_UNSUPPORTED,
             "timer() has a period of zero: it would fire without end".to_string(),
             "give it a period above zero, such as timer(5s)",
         )),
-        Expr::Duration(_) => {}
-        _ => out.push(error(
+        Ok(_) => {}
+        Err(why) => out.push(error(
             span,
             TIMER_UNSUPPORTED,
-            "timer() takes its period as a duration literal; this one is an expression the engine does not evaluate".to_string(),
-            "write the period as a literal, such as timer(5s) or timer(1m)",
+            format!("`timer({})`: {why}", super::args::render(&decl.interval)),
+            &format!("timer() takes its period as {FORMS}: timer(5s)"),
         )),
     }
     if let Some(delay) = &decl.initial_delay {
-        if !matches!(delay.as_ref(), Expr::Duration(_)) {
+        if let Err(why) = super::args::duration_ns(delay) {
             out.push(error(
                 span,
                 TIMER_UNSUPPORTED,
-                "timer() takes its initial_delay as a duration literal; this one is an expression the engine does not evaluate".to_string(),
-                "write the delay as a literal, such as initial_delay: 30s",
+                format!(
+                    "`timer(..., initial_delay: {})`: {why}",
+                    super::args::render(delay)
+                ),
+                &format!("timer() takes its initial_delay as {FORMS}: initial_delay: 30s"),
             ));
         }
     }

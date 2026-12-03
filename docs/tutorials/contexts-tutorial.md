@@ -323,6 +323,13 @@ stream ZoneAStats = SensorReading
         stddev_value: stddev(value),
         reading_count: count()
     )
+    .emit(
+        sensor_id: sensor_id,
+        avg_value: avg_value,
+        max_value: max_value,
+        stddev_value: stddev_value,
+        reading_count: reading_count
+    )
 
 # Zone B analytics on its own thread
 stream ZoneBStats = SensorReading
@@ -336,6 +343,13 @@ stream ZoneBStats = SensorReading
         max_value: max(value),
         stddev_value: stddev(value),
         reading_count: count()
+    )
+    .emit(
+        sensor_id: sensor_id,
+        avg_value: avg_value,
+        max_value: max_value,
+        stddev_value: stddev_value,
+        reading_count: reading_count
     )
 ```
 
@@ -400,6 +414,13 @@ stream ZoneAStats = SensorReading
         stddev_value: stddev(value),
         reading_count: count()
     )
+    .emit(
+        sensor_id: sensor_id,
+        avg_value: avg_value,
+        max_value: max_value,
+        stddev_value: stddev_value,
+        reading_count: reading_count
+    )
 
 stream ZoneBStats = SensorReading
     .where(zone == "B")
@@ -411,6 +432,13 @@ stream ZoneBStats = SensorReading
         max_value: max(value),
         stddev_value: stddev(value),
         reading_count: count()
+    )
+    .emit(
+        sensor_id: sensor_id,
+        avg_value: avg_value,
+        max_value: max_value,
+        stddev_value: stddev_value,
+        reading_count: reading_count
     )
 ```
 
@@ -446,6 +474,12 @@ stream UserSessions = UserActivity
         event_count: count(),
         first_action: first(action),
         last_action: last(action)
+    )
+    .emit(
+        user_id: user_id,
+        event_count: event_count,
+        first_action: first_action,
+        last_action: last_action
     )
 ```
 
@@ -540,6 +574,12 @@ stream UserSessions = ValidActivity
         event_count: count(),
         first_action: first(action),
         last_action: last(action)
+    )
+    .emit(
+        user_id: user_id,
+        event_count: event_count,
+        first_action: first_action,
+        last_action: last_action
     )
 ```
 

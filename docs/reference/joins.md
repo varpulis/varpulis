@@ -160,16 +160,11 @@ Joins require a window to bound the match space:
 | Sliding | Events match within the sliding window extent |
 | Count | Match against the last N events from each side |
 
-### Window Policy
+### Window Time
 
-```vpl
-.window(5m, policy: "watermark")
-```
-
-| Policy | Description |
-|--------|-------------|
-| `"time"` (default) | Window based on wall clock |
-| `"watermark"` | Window advances with watermark (for out-of-order events) |
+A join's window, like every window, closes on the time its events carry.
+`.window()` reads a size and `sliding:`, and nothing else: a `policy:`
+argument was read as a one-minute slide, and is now refused (E080).
 
 ---
 

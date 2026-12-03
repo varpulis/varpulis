@@ -345,6 +345,12 @@ fn stream_source(
             }
             StreamSource::Sequence(decl)
         }
+        StreamSource::Timer(decl) => StreamSource::Timer(TimerDecl {
+            interval: expr(decl.interval, sub, bound, 1),
+            initial_delay: decl
+                .initial_delay
+                .map(|d| Box::new(expr(*d, sub, bound, 1))),
+        }),
         other => other,
     }
 }
@@ -377,6 +383,7 @@ fn stream_op(op: StreamOp, sub: &Substitution, bound: &HashSet<String>) -> Strea
             target_context,
         },
         StreamOp::Tap(a) => StreamOp::Tap(args(a)),
+        StreamOp::Watermark(a) => StreamOp::Watermark(args(a)),
         StreamOp::Log(a) => StreamOp::Log(args(a)),
         StreamOp::Print(xs) => StreamOp::Print(xs.into_iter().map(e).collect()),
         StreamOp::Select(items) => StreamOp::Select(

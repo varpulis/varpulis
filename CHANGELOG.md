@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): what is read at load is honoured as written or refused
+
+Each of these loaded, and ran otherwise than written: a default stood in
+for the value, the last of two operators won, or the operator was dropped.
+`Program::compile`, `varpulis simulate` and the WASM build now refuse them
+at load, with the line, the construct as written and what is accepted.
+
+- A duration argument that is not a duration literal, a `const` that holds
+  one, or arithmetic on them (`2 * W`): `.within(5)` (was five minutes),
+  `.within(w)` with `var w` (five minutes), `.watermark(out_of_order: 3)`
+  (zero), `.allowed_lateness(2)` (zero), `.window(2.5)` (five minutes),
+  `.window(5s, sliding: 2)` (a one-minute slide), `.window(session: 5)`
+  (a five-minute gap), `timer(5)` (one second), a pattern's `within 5`
+  (did not parse). E061, E102 for a timer. `.within(2 * 5s)`,
+  `.window(2s + 3s)` and a `const` in a pattern's `within`, a timer's period
+  or `.watermark(out_of_order: ...)` are now read as written (a `const` in
+  `.watermark()` was zero).
+- A window of zero length (it closed on every event), a slide or session
+  gap of zero, and a count window whose slide is not a count
+  (`.window(2, sliding: 1s)`, was a slide of one event). E013.
+- An argument the operator does not read: `.window(5s, policy: ...)` (was a
+  one-minute slide), `timer(10s, delay: 25s)` (`delay:` was dropped; it is
+  a parse error now), a named argument in an aggregate, `sum(field: x)`
+  (was 0), and one `.watermark()` argument given twice. E080.
+- An operator written twice on one stream where one is read: two
+  `.within()`, two `.partition_by()`, two `.watermark()`, two
+  `.allowed_lateness()`, two selection modes (`.strict().stam()`) or two
+  emission modes. The last one won. E015. The repository's examples that
+  wrote a `.within()` after each step now write one, the one that ran.
+- An operator with no meaning where it is written: `.not(B)` on a stream
+  with no sequence (it emitted the B events as the stream's own), a
+  selection or emission mode on a stream with no sequence (dropped), the
+  `.within()` of a step inside `sequence(...)` (never read), and a
+  `.within()` on a stream that reads a named pattern (the pattern's bound
+  ran). E020.
+- An operator that acts on events written before a `->`: `A.emit(k: k) ->
+  B` emitted events with no fields; `.print()` and `.log()` printed the
+  match. E022. A `.where()` before the first `->` now filters the first
+  step, as `A where x > 5 -> B` does; it was applied to the match and never
+  passed. One that reads the step's own alias is refused (E022).
+- Everything `varpulis check` refused and the load ran: the load now runs
+  the validator and refuses what it refuses, with the same message (an
+  unknown function, `now()` included, had no value).
+
+### Added: a warning for a stream whose results go nowhere
+
+- A stream with no `.emit()`, no `.to()` (nor `.print()`, `.log()`,
+  `.tap()`, `.alert()`, `.process()`) that no other stream reads outputs
+  nothing, except a window still open when the input ends, which the
+  end-of-input flush sends. `varpulis check` and the load warn (W004);
+  `Program::warnings()` gives the load's warnings. A stream that brings a
+  connector's events in (`Order.from(Bus, ...)`) is not warned about: the
+  streams that read `Order` get them. The documentation's examples that
+  ended at `.aggregate()` end with `.emit()`.
+
 ### Fixed — an event with no usable time moved the clock, late drops went uncounted
 
 - An event whose time fields gave no usable time was placed at its arrival

@@ -23,6 +23,7 @@ stream HighValueTrades = Trades
         total: sum(price),
         count: count()
     )
+    .emit(total: total, count: count)
 
 # SASE+ pattern detection
 stream FraudAlert = Trades

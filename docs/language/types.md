@@ -127,6 +127,7 @@ stream Summary = Trades
         avg_price: avg(price),
         total_volume: sum(volume)
     )  # Stream<{avg_price: float, total_volume: int}>
+    .emit(avg_price: avg_price, total_volume: total_volume)
 ```
 
 ## Type Inference
