@@ -39,6 +39,16 @@ const MIN_DEADLINES_COMPACT_AT: usize = 1024;
 /// PERF: Static empty captured map to avoid allocations in try_start_run
 static EMPTY_CAPTURED: LazyLock<FxHashMap<String, SharedEvent>> = LazyLock::new(FxHashMap::default);
 
+/// What holds back the deadlines time completes ([`SaseEngine::held_clock`]).
+enum Held {
+    /// No type holds them: the latest time read passes them.
+    Nothing,
+    /// The slowest clock of the types that hold them.
+    At(DateTime<Utc>),
+    /// A type that holds them has not been read.
+    Unread,
+}
+
 /// The SASE+ pattern matching engine.
 ///
 /// Compiles a [`SasePattern`] into an NFA and maintains active partial-match
@@ -699,15 +709,17 @@ impl SaseEngine {
     /// not decide it. Empty when time completes nothing.
     fn holding_types(&self) -> Box<[Arc<str>]> {
         let closure_extends = self.resolved_emission_mode() != EmissionMode::Each;
-        // A negated step in the middle of the pattern completes nothing: the
-        // step after it does, and the run has passed it by then.
+        // A negated step with a step after it completes nothing: that step
+        // does, and the run has passed the negated one by then. Negated
+        // steps that only negated steps follow, `A -> NOT B -> NOT C`, are
+        // all waited out until the deadline.
         let ending: Vec<&str> = self
             .nfa
             .states
             .iter()
             .filter_map(|state| match (&state.state_type, &state.negation_info) {
                 (StateType::Negation, Some(info))
-                    if !super::advance::negation_in_middle(&self.nfa, info) =>
+                    if super::advance::negation_ends_pattern(&self.nfa, info) =>
                 {
                     Some(info.forbidden_type.as_str())
                 }
@@ -749,16 +761,30 @@ impl SaseEngine {
         }
     }
 
-    /// The slowest clock of the types that hold back the deadlines time
-    /// completes, among those read. None when no such type has been read,
-    /// and then none holds anything back: a type that never came does not
-    /// keep an absence open, as it does not keep a window open.
-    fn held_clock(&self) -> Option<DateTime<Utc>> {
-        self.holding
-            .iter()
-            .flatten()
-            .filter_map(|ty| self.type_clocks.get(ty).copied())
-            .min()
+    /// What holds back the deadlines time completes: the slowest clock of
+    /// the types that hold them. A type of them not read yet holds them all:
+    /// its first event may still cancel or extend a run. The host releases
+    /// them then, through [`Self::advance_watermark`]: live once a grace has
+    /// passed with nothing of that type, in a replay at the end of the
+    /// input.
+    fn held_clock(&self) -> Held {
+        let mut slowest: Option<DateTime<Utc>> = None;
+        for ty in self.holding.iter().flatten() {
+            match self.type_clocks.get(ty) {
+                Some(&clock) => slowest = Some(slowest.map_or(clock, |s| s.min(clock))),
+                None => return Held::Unread,
+            }
+        }
+        slowest.map_or(Held::Nothing, Held::At)
+    }
+
+    /// Whether a type that holds back the deadlines time completes has not
+    /// been read: until it is, only the host releases them.
+    pub fn awaits_an_unread_type(&mut self) -> bool {
+        if self.holding.is_none() {
+            self.holding = Some(self.holding_types());
+        }
+        matches!(self.held_clock(), Held::Unread)
     }
 
     /// Whether a closure ends this pattern that nothing ends: no `within`,
@@ -2833,9 +2859,14 @@ impl SaseEngine {
 
         // Update watermark: max_timestamp - max_out_of_orderness, held back
         // to the slowest clock of the types that can still cancel or extend
-        // a run that time completes.
+        // a run that time completes. While one of them has not been read,
+        // the events move it no further.
         if let Some(max_ts) = self.max_timestamp {
-            let clock = self.held_clock().unwrap_or(max_ts);
+            let clock = match self.held_clock() {
+                Held::Nothing => max_ts,
+                Held::At(clock) => clock,
+                Held::Unread => return,
+            };
             let new_watermark =
                 clock - chrono::Duration::from_std(self.max_out_of_orderness).unwrap_or_default();
             self.watermark = Some(new_watermark);

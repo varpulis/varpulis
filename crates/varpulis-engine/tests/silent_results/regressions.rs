@@ -271,6 +271,134 @@ fn the_idle_grace_completes_a_closure_on_a_quiet_feed() {
     assert_eq!(ticked[0].event.timestamp.timestamp_millis(), start + 10_000);
 }
 
+/// Review R3: a type that can cancel an absence and has not been read yet
+/// holds it as well. Its first event, late but stamped inside the
+/// `within`, still cancels: an `Ack` listed after the orders it answers
+/// raised a false alert. A replay releases the rest at the end of the
+/// input, dated at their deadlines; a `.not()` type not read yet holds them
+/// the same way.
+#[test]
+fn an_absence_waits_for_a_type_not_read_yet() {
+    let vpl = "pattern P = Order as o -> NOT Ack where id == o.id within 5s\n\
+               stream S = P\n    .emit(order: o.id)\n";
+    let late_ack = [
+        ("Order", 0, r#""id":"o1""#),
+        ("Order", 10, r#""id":"o2""#),
+        ("Ack", 3, r#""id":"o1""#),
+    ];
+    let out = dated(vpl, &late_ack);
+    assert!(out.iter().all(Vec::is_empty), "{out:?}");
+    let out = dated(vpl, &late_ack[..2]);
+    assert!(out[..2].iter().all(Vec::is_empty), "{out:?}");
+    assert_eq!(
+        out[2],
+        vec![(5_000, serde_json::json!({"order": "o1"}))],
+        "{out:?}"
+    );
+
+    let unless = "pattern P = Order as o -> NOT Ack where id == o.id within 5s\n\
+                  stream S = P\n    .not(Cancel where id == o.id)\n    .emit(order: o.id)\n";
+    let out = dated(
+        unless,
+        &[
+            ("Order", 0, r#""id":"o1""#),
+            ("Ack", 20, r#""id":"o9""#),
+            ("Order", 21, r#""id":"o2""#),
+            // The first Cancel, late, stamped inside o1's five seconds.
+            ("Cancel", 2, r#""id":"o1""#),
+        ],
+    );
+    assert!(out.iter().all(Vec::is_empty), "{out:?}");
+}
+
+/// R3, live: a type not read yet is quiet from the first event the program
+/// read. Once the idle grace has passed, it releases the absences it held,
+/// each dated at its deadline.
+#[test]
+fn the_idle_grace_releases_an_absence_whose_cancelling_type_never_came() {
+    use std::time::{Duration, Instant};
+    let vpl = "pattern P = Order as o -> NOT Ack where id == o.id within 5s\n\
+               stream S = P\n    .emit(order: o.id)\n";
+    let mut program = Program::compile(vpl).unwrap();
+    program.set_idle_grace(Some(Duration::from_secs(1)));
+    let start = chrono::Utc::now().timestamp_millis();
+    for (id, secs) in [("o1", 0), ("o2", 10)] {
+        let json = format!(r#"{{"ts":{},"id":"{id}"}}"#, start + secs * 1000);
+        assert!(program
+            .feed_json("Order", json.as_bytes())
+            .unwrap()
+            .is_empty());
+    }
+    let within_the_grace = Instant::now() + Duration::from_millis(500);
+    assert!(program.tick_at(within_the_grace).unwrap().is_empty());
+    let later = Instant::now() + Duration::from_secs(30);
+    let ticked = program.tick_at(later).unwrap();
+    let mut raised: Vec<(i64, serde_json::Value)> = ticked
+        .iter()
+        .map(|e| {
+            (
+                e.event.timestamp.timestamp_millis() - start,
+                e.to_json()["order"].clone(),
+            )
+        })
+        .collect();
+    raised.sort_by_key(|(t, _)| *t);
+    assert_eq!(
+        raised,
+        vec![
+            (5_000, serde_json::json!("o1")),
+            (15_000, serde_json::json!("o2"))
+        ]
+    );
+}
+
+/// R3: `A -> NOT B -> NOT C` waits for the clocks of B and C. B cancels the
+/// run until the deadline, as C does, so B's clock holds the deadline too.
+#[test]
+fn two_absences_in_a_row_wait_for_both_clocks() {
+    let vpl = "pattern P = A as a -> NOT B where x == a.x -> NOT C where x == a.x within 10s\n\
+               stream S = P\n    .emit(ax: a.x)\n";
+    let out = dated(
+        vpl,
+        &[
+            ("A", 0, r#""x":1"#),
+            ("B", 1, r#""x":9"#),
+            ("C", 1, r#""x":9"#),
+            // C's clock passes the deadline; B's is still at 1.
+            ("C", 20, r#""x":9"#),
+            // B delivers late, inside the ten seconds.
+            ("B", 5, r#""x":1"#),
+        ],
+    );
+    assert!(out.iter().all(Vec::is_empty), "{out:?}");
+}
+
+/// R3, a limit the docs state: a type's clock is the type's across all
+/// keys, so a key whose events lag behind another's lose its late event
+/// unless the stream tolerates the lag. `.watermark(out_of_order: 30s)`
+/// does: o1's own late ack cancels it, and only o2 is raised, at the end
+/// of the input.
+#[test]
+fn a_lag_between_keys_needs_an_out_of_order_tolerance() {
+    let vpl = "pattern P = Order as o -> NOT Ack where id == o.id within 5s partition by id\n\
+               stream S = P\n    .watermark(out_of_order: 30s)\n    .emit(order: o.id)\n";
+    let out = dated(
+        vpl,
+        &[
+            ("Order", 0, r#""id":"o1""#),
+            ("Order", 0, r#""id":"o2""#),
+            ("Ack", 15, r#""id":"o2""#),
+            ("Ack", 3, r#""id":"o1""#),
+        ],
+    );
+    assert!(out[..4].iter().all(Vec::is_empty), "{out:?}");
+    assert_eq!(
+        out[4],
+        vec![(5_000, serde_json::json!({"order": "o2"}))],
+        "{out:?}"
+    );
+}
+
 /// A program restored from its snapshot keeps the clock of the type that
 /// can cancel an absence. Without it, the next A, of a faster type, raised
 /// the absence that a late C still cancelled in the run that never stopped.

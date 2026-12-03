@@ -82,10 +82,30 @@ fn an_absence_whose_event_came_does_not_fire() {
 
 #[test]
 fn an_absence_still_fires_with_the_next_event_past_its_deadline() {
-    // Guard: the arrival path, unchanged.
+    // Guard: the arrival path. The absence waits for the clock of `Ack`,
+    // which can cancel it: an order past the deadline does not decide it
+    // while no acknowledgement has been read, the next one past it does.
     let mut program = Program::compile(UNACKED).unwrap();
     order(&mut program, "Order", "10:00:00", "o-1");
-    let out = order(&mut program, "Order", "14:00:01", "o-2");
+    assert!(order(&mut program, "Order", "14:00:01", "o-2").is_empty());
+    let out = order(&mut program, "Ack", "14:00:02", "o-9");
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0]["order"], "o-1");
+}
+
+#[test]
+fn the_end_of_the_input_releases_an_absence_no_acknowledgement_could_answer() {
+    // No `Ack` was read: the replay holds the absence until its end, which
+    // releases it to the latest time read.
+    let mut program = Program::compile(UNACKED).unwrap();
+    order(&mut program, "Order", "10:00:00", "o-1");
+    assert!(order(&mut program, "Order", "14:00:01", "o-2").is_empty());
+    let out: Vec<serde_json::Value> = program
+        .end_of_input()
+        .unwrap()
+        .iter()
+        .map(|emit| emit.to_json())
+        .collect();
     assert_eq!(out.len(), 1, "{out:?}");
     assert_eq!(out[0]["order"], "o-1");
 }
@@ -157,6 +177,11 @@ stream Alerts = Unanswered
     for time in ["10:06:00", "10:12:00", "10:17:00"] {
         out.extend(security(&mut program, time, 4624, "10.0.0.7"));
     }
+    // No `Lockout` was read, and one may still come: the absence waits for
+    // the end of the replay, which releases it to the time the logons
+    // moved.
+    assert!(out.iter().all(|e| e.get("unanswered").is_none()), "{out:?}");
+    out.extend(program.end_of_input().unwrap().iter().map(|e| e.to_json()));
     let alerts: Vec<_> = out
         .iter()
         .filter(|e| e.get("unanswered").is_some())
@@ -181,7 +206,8 @@ fn a_restored_absence_fires_with_the_next_event_past_its_deadline() {
     // The snapshot kept the run but not what its negated step waits for, so
     // at the deadline the run was dropped instead of completing.
     let mut restored = restored_after_an_order();
-    let out = order(&mut restored, "Order", "14:00:01", "o-2");
+    assert!(order(&mut restored, "Order", "14:00:01", "o-2").is_empty());
+    let out = order(&mut restored, "Ack", "14:00:02", "o-9");
     assert_eq!(out.len(), 1, "{out:?}");
     assert_eq!(out[0]["order"], "o-1");
 }
@@ -191,7 +217,8 @@ fn a_restored_absence_is_still_cancelled_by_its_event() {
     // Guard: the rebuilt step still knows what it forbids.
     let mut restored = restored_after_an_order();
     assert!(order(&mut restored, "Ack", "10:30:00", "o-1").is_empty());
-    let out = order(&mut restored, "Order", "14:00:01", "o-2");
+    assert!(order(&mut restored, "Order", "14:00:01", "o-2").is_empty());
+    let out = order(&mut restored, "Ack", "14:00:02", "o-9");
     assert!(out.is_empty(), "{out:?}");
 }
 

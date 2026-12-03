@@ -43,11 +43,16 @@ comes late, but stamped inside the four hours, still cancels the run,
 however far the other types' clocks have gone. A closure that ends its
 pattern under `.longest()` or `.subsets()` waits likewise for the clock of
 its own type, whose late events still extend it, and both wait for the type
-of each `.not()` clause. A type that never arrived holds nothing back. The
-idle grace releases a quiet type live. The end of the input releases the
-quiet types to the latest time read of the types feeding the pattern: an
-absence or a closure whose deadline that time has passed completes, and one
-whose deadline is later does not. Each is dated at its deadline.
+of each `.not()` clause. A type not read yet holds them too, since its first
+event may still come stamped before a deadline. A type's clock is the latest
+time read of it across all keys: where keys lag differently,
+`.watermark(out_of_order: 30s)` holds each deadline 30 seconds longer. The
+idle grace releases a quiet type live, and a type not read yet from the
+first event the program read. The end of the input releases the quiet types,
+and those not read yet, to the latest time read of the types feeding the
+pattern: an absence or a closure whose deadline that time has passed
+completes, and one whose deadline is later does not. Each is dated at its
+deadline.
 
 This is the synchronous engine, the one `varpulis simulate` and a Vejas
 detect unit run. The legacy asynchronous runtime still closes a window when

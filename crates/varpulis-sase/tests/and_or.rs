@@ -268,10 +268,12 @@ fn an_absence_after_an_and_starts_when_the_and_completes() {
             10,
         )
     };
+    // A C past the deadline cancels nothing and moves C's clock, which
+    // holds the absence until then.
     let mut e = engine(p()).with_event_time();
     let got = run(
         &mut e,
-        &[at(ev("B", 1), 0), at(ev("A", 2), 3), at(ev("Z", 3), 30)],
+        &[at(ev("B", 1), 0), at(ev("A", 2), 3), at(ev("C", 3), 30)],
     );
     assert_eq!(got, ["a=2,b=1"]);
 
@@ -291,7 +293,8 @@ fn an_absence_after_an_and_starts_when_the_and_completes() {
 #[test]
 fn an_absence_after_an_and_in_a_partition_fires_on_the_moved_window() {
     // B@20 then A@12 move the run's window to [12, 22]; the absence must be
-    // confirmed once the watermark passes 22, not 30.
+    // confirmed once the watermark passes 22, not 30. The C of another key
+    // moves C's clock, which holds the absence until then.
     let p = within(
         SasePattern::Seq(vec![
             and(step("A", "a"), step("B", "b")),
@@ -310,7 +313,7 @@ fn an_absence_after_an_and_in_a_partition_fires_on_the_moved_window() {
         &[
             at(keyed("B", 1, 1), 20),
             at(keyed("A", 2, 1), 12),
-            at(keyed("Z", 3, 2), 25),
+            at(keyed("C", 3, 2), 25),
         ],
     );
     assert_eq!(got, ["a=2,b=1"]);
@@ -548,7 +551,8 @@ fn an_absence_after_a_closure_completes_when_its_window_ends() {
         at(ev("B", 2), 1),
         at(ev("Z", 3), 2),
         at(ev("B", 4), 3),
-        at(ev("Z", 5), 30),
+        // Past the deadline: it cancels nothing and moves C's clock.
+        at(ev("C", 5), 30),
     ]
     .iter()
     .flat_map(|x| e.process(x))
@@ -809,6 +813,8 @@ fn a_fork_past_the_run_cap_keeps_its_deadline_in_a_partition() {
     // moves the window to [5, 15]; B@12 completes the `and` in the copy that
     // replaces its parent at the cap. The absence must be confirmed once the
     // watermark passes 15, which only a filed deadline makes the sweep visit.
+    // The F of another key moves F's clock, which holds the absence until
+    // then.
     let p = within(
         SasePattern::Seq(vec![
             step("A", "a"),
@@ -827,7 +833,7 @@ fn a_fork_past_the_run_cap_keeps_its_deadline_in_a_partition() {
             at(keyed("A", 1, 1), 10),
             at(keyed("C", 2, 1), 5),
             at(keyed("B", 3, 1), 12),
-            at(keyed("Z", 4, 2), 17),
+            at(keyed("F", 4, 2), 17),
         ],
     );
     assert_eq!(got, ["a=1,b=3,c=2"]);

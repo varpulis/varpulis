@@ -154,6 +154,15 @@ pub struct Engine {
     /// Per input event type, the latest event time read and the wall-clock
     /// instant it was read at; kept only while an idle grace is set.
     pub(super) source_seen: FxHashMap<String, (DateTime<Utc>, std::time::Instant)>,
+    /// The time of the first input event read, and the wall-clock instant
+    /// it was read at (after a restore, the latest time the snapshot had
+    /// read, at the restore); kept only while an idle grace is set. A type
+    /// that can cancel an absence and has not been read is quiet from then.
+    pub(super) first_read: Option<(DateTime<Utc>, std::time::Instant)>,
+    /// The clock of a type not read yet, once it has been quiet past the
+    /// idle grace since [`Self::first_read`]: it releases the absences that
+    /// type would hold back. None while it holds them.
+    pub(super) unread_clock: Option<DateTime<Utc>>,
     /// The streams holding a time window, upstream first, with the types
     /// feeding them; `None` once the streams have changed.
     pub(super) window_close_order: Option<Arc<[dispatch::WindowCloser]>>,
@@ -345,6 +354,8 @@ impl Engine {
             source_clocks: FxHashMap::default(),
             idle_grace: None,
             source_seen: FxHashMap::default(),
+            first_read: None,
+            unread_clock: None,
             window_close_order: None,
             window_out_of_order: FxHashMap::default(),
             late_data_configs: FxHashMap::default(),
@@ -406,6 +417,8 @@ impl Engine {
                 source_clocks: FxHashMap::default(),
                 idle_grace: None,
                 source_seen: FxHashMap::default(),
+                first_read: None,
+                unread_clock: None,
                 window_close_order: None,
                 window_out_of_order: FxHashMap::default(),
                 late_data_configs: FxHashMap::default(),

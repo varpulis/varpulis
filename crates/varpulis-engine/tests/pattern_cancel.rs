@@ -83,11 +83,13 @@ fn a_cancelled_order_raises_no_absence_and_the_others_still_do() {
     order(&mut program, "Order", "10:00:00", "o-1");
     order(&mut program, "Order", "10:00:00", "o-2");
     assert!(order(&mut program, "Cancel", "13:00:00", "o-1").is_empty());
-    // The absence waits for the clock of `Cancel`, which can cancel it: a
-    // cancellation of o-2 stamped before 14:00 may still come. An order
-    // past the deadline does not decide it.
+    // The absence waits for the clocks of `Ack` and `Cancel`, which can
+    // cancel it: an acknowledgement or a cancellation of o-2 stamped
+    // before 14:00 may still come. An order past the deadline does not
+    // decide it, nor one of the two types alone.
     assert!(order(&mut program, "Order", "14:00:01", "o-3").is_empty());
-    let out = order(&mut program, "Cancel", "14:00:02", "o-9");
+    assert!(order(&mut program, "Ack", "14:00:02", "o-9").is_empty());
+    let out = order(&mut program, "Cancel", "14:00:03", "o-9");
     let orders: Vec<_> = out.iter().map(|e| e["order"].clone()).collect();
     assert_eq!(orders, vec![serde_json::json!("o-2")], "{out:?}");
     // Dated at its deadline, four hours after the order.
@@ -103,6 +105,9 @@ fn a_late_cancellation_inside_the_deadline_still_cancels() {
     order(&mut program, "Cancel", "09:00:00", "o-0");
     order(&mut program, "Order", "10:00:00", "o-1");
     assert!(order(&mut program, "Order", "14:30:00", "o-3").is_empty());
+    // The acknowledgements' clock passes o-1's deadline; the
+    // cancellations' is still at 09:00.
+    assert!(order(&mut program, "Ack", "14:30:00", "o-9").is_empty());
     assert!(order(&mut program, "Cancel", "13:00:00", "o-1").is_empty());
     assert!(order(&mut program, "Cancel", "18:00:00", "o-9").is_empty());
     // o-3's deadline, 18:30, is past the end of the input: not raised.

@@ -70,11 +70,14 @@ async fn run(events: Vec<Event>) -> Vec<String> {
 /// The whole point: an order whose acknowledgement never came.
 #[tokio::test]
 async fn an_order_with_no_acknowledgement_alerts_once_the_deadline_passes() {
-    // order-1 at t=0, deadline t=5m. The event at t=10m carries the watermark
-    // past it.
+    // order-1 at t=0, deadline t=5m. The absence waits for the clock of
+    // the acknowledgements, which can cancel it; while none has been read,
+    // the first may still come stamped inside the five minutes. The ack at
+    // t=10m, for another order, carries that clock past the deadline.
     let alerts = run(vec![
         at("Order", "order-1", 0),
         at("Order", "order-2", 600_000),
+        at("Ack", "another", 600_000),
     ])
     .await;
     assert_eq!(

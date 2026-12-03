@@ -221,15 +221,20 @@ What a program gave before, and what it gives now, as the docs say.
   but delivered after a faster A passed the deadline came too late: the
   absence was raised although B cancelled it, and the closure's match
   missed it. Now each waits for the clock of the type that can cancel or
-  extend it, and of the type of each `.not()` clause; a type never seen
-  holds nothing back. The end of the input completed none: it now releases
-  the quiet types to the latest time read of the pattern's types, so an
-  absence or a closure whose deadline that time has passed completes. The
-  match is dated at its deadline, whichever event or tick passed it. A
-  snapshot keeps the clocks; one written before takes them from its
-  source clocks. A `.not()` event stamped past a run's deadline no longer
-  cancels the run, as a step does not take one: the run may be waiting
-  for those clocks.
+  extend it, and of the type of each `.not()` clause, every negated step
+  of `A -> NOT B -> NOT C` included. A type not read yet holds them as
+  well: an `Ack` listed after the orders it answers raised a false alert.
+  The idle grace releases it live, a grace after each deadline where it
+  never comes; a replay releases it at the end of the input, and keeps the
+  runs it holds until then. A type's clock covers all keys: where keys lag
+  differently, `.watermark(out_of_order: X)` holds each deadline X longer.
+  The end of the input completed none: it now releases the quiet types to
+  the latest time read of the pattern's types, so an absence or a closure
+  whose deadline that time has passed completes. The match is dated at its
+  deadline, whichever event or tick passed it. A snapshot keeps the
+  clocks; one written before takes them from its source clocks. A `.not()`
+  event stamped past a run's deadline no longer cancels the run, as a step
+  does not take one: the run may be waiting for those clocks.
 
 Results unchanged, now warned about: a bare name in an operator after the
 last step (`.where(x > 1)`), which reads the match and has no value

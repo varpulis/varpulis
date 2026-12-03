@@ -189,6 +189,24 @@ pub(crate) fn negation_in_middle(nfa: &Nfa, info: &NegationInfo) -> bool {
     nfa.states[info.continue_state].state_type != StateType::Accept
 }
 
+/// Whether only negated steps follow the negated step `info` to the end of
+/// the pattern: `A -> NOT B`, and `A -> NOT B -> NOT C`, where B cancels the
+/// run until the deadline that completes it, as C does.
+pub(crate) fn negation_ends_pattern(nfa: &Nfa, info: &NegationInfo) -> bool {
+    let next = &nfa.states[info.continue_state];
+    if next.state_type == StateType::Accept {
+        return true;
+    }
+    next.epsilon_transitions.is_empty()
+        && !next.transitions.is_empty()
+        && next.transitions.iter().all(|&t| {
+            nfa.states[t]
+                .negation_info
+                .as_ref()
+                .is_some_and(|info| negation_ends_pattern(nfa, info))
+        })
+}
+
 /// The constraint a run watches for the negated step `info`.
 ///
 /// A negated step in the middle of the pattern holds until the run takes

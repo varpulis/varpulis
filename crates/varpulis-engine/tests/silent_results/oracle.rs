@@ -604,10 +604,10 @@ fn kleene_fields(
 ///
 /// Under `.longest()`, a closure that ends the pattern gives "its match ...
 /// when the `within` passes, holding every transfer the run took", "on the
-/// clock of the closure's type": B's latest time, or, before any B, the
-/// latest time of the pattern's types. "The end of the input releases the
-/// quiet types to the latest time read of the pattern's types": a run whose
-/// deadline that time has passed completes.
+/// clock of the closure's type": B's latest time; before any B, nothing
+/// passes it. "The end of the input releases the quiet types to the latest
+/// time read of the pattern's types": a run whose deadline that time has
+/// passed completes.
 ///
 /// The three steps are of three different types here, so no event can both
 /// extend a run and open one.
@@ -705,9 +705,9 @@ fn kleene(
         if let Some(w) = on_time_within {
             let clock = clocks.entry(ev.ty.clone()).or_insert(ev.ts);
             *clock = (*clock).max(ev.ts);
-            let latest = clocks.values().copied().max().unwrap_or(ev.ts);
-            let held = clocks.get(&all.ty).copied().unwrap_or(latest);
-            out.extend(closures_ended(&mut runs, held, w, first, all, emit)?);
+            if let Some(&held) = clocks.get(&all.ty) {
+                out.extend(closures_ended(&mut runs, held, w, first, all, emit)?);
+            }
         }
         trace.push(out);
     }
@@ -941,12 +941,11 @@ struct AbsenceRun {
 /// when its event does **not** arrive before the pattern's `within`
 /// deadline." "It waits for the clock of the type that can cancel it ...
 /// the alert comes with the first event that takes that type's event time
-/// past the deadline." "A type that never arrived holds nothing back: until
-/// an `Ack` comes, the deadline is judged on the latest time the pattern's
-/// types have read." "The end of a replayed file releases the quiet types
-/// to the latest time read of the types feeding the pattern: an absence
-/// whose deadline that time has passed is raised, one whose deadline is
-/// later is not."
+/// past the deadline." "A type that has not been read yet holds it back
+/// too ... a replay, at the end of the input." "The end of a replayed file
+/// releases the quiet types to the latest time read of the types feeding
+/// the pattern: an absence whose deadline that time has passed is raised,
+/// one whose deadline is later is not."
 ///
 /// Between two steps: "A B that matches its `where` and arrives after A and
 /// before the run takes C invalidates the run; C completes it at once,
@@ -1008,10 +1007,16 @@ fn absence(
         let clock = clocks.entry(ev.ty.clone()).or_insert(ev.ts);
         *clock = (*clock).max(ev.ts);
         let latest = clocks.values().copied().max().unwrap_or(ev.ts);
-        let held = clocks.get(&not.ty).copied().unwrap_or(latest);
+        // A trailing absence waits for B's clock, B not read yet included;
+        // between two steps, the latest time read drops a run past its
+        // deadline.
+        let held = match (then, clocks.get(&not.ty)) {
+            (None, held) => held.copied(),
+            (Some(_), held) => Some(held.copied().unwrap_or(latest)),
+        };
         let mut kept = Vec::new();
         for run in std::mem::take(&mut runs) {
-            if held > run.deadline {
+            if held.is_some_and(|held| held > run.deadline) {
                 if then.is_none() {
                     out.push(emit_fields(emit, None, &run.bound)?);
                 }
