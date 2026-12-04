@@ -207,9 +207,10 @@ and_expr        ::= not_expr ('and' not_expr)*
 not_expr        ::= 'not' not_expr
                   | comparison
 
-comparison      ::= bitwise_or (comp_op bitwise_or)*
+comparison      ::= bitwise_or (comp_op bitwise_or)?
 
-comp_op         ::= '==' | '!=' | '<' | '<=' | '>' | '>=' | 'in' | 'not' 'in' | 'is'
+comp_op         ::= '==' | '!=' | '<' | '<=' | '>' | '>=' | 'in' | 'not' 'in'
+                  | 'is' 'not' | 'is'
 
 bitwise_or      ::= bitwise_xor ('|' bitwise_xor)*
 
@@ -221,12 +222,12 @@ shift           ::= additive (('<<' | '>>') additive)*
 
 additive        ::= multiplicative (('+' | '-') multiplicative)*
 
-multiplicative  ::= power (('*' | '/' | '%') power)*
-
-power           ::= unary ('**' power)?
+multiplicative  ::= unary (('*' | '/' | '%') unary)*
 
 unary           ::= ('-' | '~') unary
-                  | postfix
+                  | power
+
+power           ::= postfix ('**' unary)?
 
 postfix         ::= primary (postfix_op)*
 

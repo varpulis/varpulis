@@ -12,6 +12,29 @@
 | `**` | Power | `a ** b` |
 | `-` (unary) | Negation | `-a` |
 
+Two integers give an integer, and it is exact: `+`, `-`, `*` and `**` have
+no value past the 64-bit integers. On literals they used to wrap
+(`9223372036854775807 + 1` was negative, `2 ** 70` was 0), and on a field
+`**` stopped at the largest integer (`x ** 53` was 9223372036854775807 for
+an `x` of 3). `/` truncates
+toward zero (`-7 / 2` is -3), `%` takes the sign of its left side (`-7 % 3`
+is -1), and both have no value when they divide by zero. `a ** b` of two
+integers is an integer when `b` is 0 or more and a float when `b` is below
+zero (`2 ** -1` is 0.5). An integer and a float give a float. `-` and
+`abs()` of the least integer have no value. `+` also joins two strings.
+
+Durations add to durations and subtract from them (`1s + 500ms`), and
+multiply or divide by a number (`2 * 5s`, `10s / 4`); a duration divided by
+a duration is a float. A duration below zero or past 292 years has no
+value.
+
+An operation on literals that has no value is refused when the program
+loads (E062), with why: `9223372036854775807 + 1`, `1 / 0`, `1 << 64`,
+`5s + 1`. The check reads the operators, not the calls: `pow(2, 70)` and
+`abs(-9223372036854775807 - 1)` load, and have no value on any event. On a
+field an operation has no value on the events where it has none, as any
+expression (see [Conditions without a value](syntax.md#conditions-without-a-value)).
+
 ## Comparison Operators
 
 | Operator | Description | Example |
@@ -22,6 +45,8 @@
 | `<=` | Less than or equal | `a <= b` |
 | `>` | Greater than | `a > b` |
 | `>=` | Greater than or equal | `a >= b` |
+| `is null` | Null test: holds when the value is null or the event does not carry it | `a is null` |
+| `is not null` | Holds when the value is not null and the event carries it | `a is not null` |
 
 All six widen `int` to `float` when the two sides differ in numeric type, so
 `DestinationPort == 445` holds whether the port arrived as `445` or `445.0`, and
@@ -37,6 +62,10 @@ different types (a string and an int, say): the predicate is neither true nor
 false, does not match, and counts in `filters_without_value`. A field the event
 does not carry has no value with any of the six (see
 [Conditions without a value](syntax.md#conditions-without-a-value)).
+
+`is` always has a value: `y is null` holds for an event without `y`, where
+`y == null` has none. It takes `null` on its right and nothing else (E063):
+to compare two values, use `==`.
 
 ## Logical Operators
 
@@ -56,6 +85,12 @@ does not carry has no value with any of the six (see
 | `~` | Bitwise NOT | `~a` |
 | `<<` | Left shift | `a << 2` |
 | `>>` | Right shift | `a >> 2` |
+
+They take integers and give one. `>>` keeps the sign (`-8 >> 1` is -4).
+`a << b` is `a * 2 ** b`, exact as `*` is: it has no value when a bit
+would pass the top (`3 << 62`, `1 << 63`). A
+shift by a count outside 0 to 63, or an operand that is not an integer,
+has no value.
 
 ## Assignment Operators
 
@@ -79,6 +114,9 @@ does not carry has no value with any of the six (see
 | `[:]` | Slice | `array[1:3]` |
 | `in` | Membership | `x in list` |
 | `not in` | Non-membership | `x not in list` |
+
+`in` and `not in` compare as `==` does: `x in [3.0]` holds for `x = 3`, as
+`x == 3.0` does.
 
 ## Range Operators
 
@@ -349,7 +387,8 @@ In expressions (`where`, `.where()`, `.emit()`, ...). Between the steps of a
 [Both and either](#both-and-either-and-or).
 
 1. `()`, `[]`, `.`, `?.`
-2. `**`
+2. `**`, which groups to the right (`2 ** 3 ** 2` is `2 ** 9`); its right
+   side may be negative (`2 ** -1`), and `-x ** 2` is `-(x ** 2)`
 3. `-` (unary), `not`, `~`
 4. `*`, `/`, `%`
 5. `+`, `-`
@@ -357,7 +396,7 @@ In expressions (`where`, `.where()`, `.emit()`, ...). Between the steps of a
 7. `&`
 8. `^`
 9. `|`
-10. `<`, `<=`, `>`, `>=`, `==`, `!=`, `in`, `not in`
+10. `<`, `<=`, `>`, `>=`, `==`, `!=`, `in`, `not in`, `is`, `is not`
 11. `and`
 12. `or`
 13. `??`

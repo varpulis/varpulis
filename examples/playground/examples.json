@@ -55,6 +55,9 @@
         "user": "m.chen"
       }
     ],
+    "losses": {
+      "values_left_out": 1
+    },
     "controls": [
       {
         "what": "no takeover move after the approval",
@@ -86,7 +89,10 @@
             "timestamp": "1970-01-01T00:04:20Z",
             "user": "m.chen"
           }
-        ]
+        ],
+        "losses": {
+          "values_left_out": 1
+        }
       }
     ]
   },

@@ -470,24 +470,26 @@ not_expr = { not_keyword ~ comparison_expr | comparison_expr }
 
 // Comparison
 comparison_expr = { bitwise_or_expr ~ (comparison_op ~ bitwise_or_expr)? }
-comparison_op = { "==" | "!=" | "<=" | ">=" | "<" | ">" | (&kw_in ~ "in") | (&kw_is ~ "is") | (&kw_not ~ "not" ~ &kw_in ~ "in") }
+comparison_op = { "==" | "!=" | "<=" | ">=" | "<" | ">" | (&kw_in ~ "in") | (&kw_is ~ "is" ~ &kw_not ~ "not") | (&kw_is ~ "is") | (&kw_not ~ "not" ~ &kw_in ~ "in") }
 
 // Bitwise operators
 bitwise_or_expr = { bitwise_xor_expr ~ ("|" ~ bitwise_xor_expr)* }
 bitwise_xor_expr = { bitwise_and_expr ~ ("^" ~ bitwise_and_expr)* }
 bitwise_and_expr = { shift_expr ~ ("&" ~ shift_expr)* }
-shift_expr = { additive_expr ~ (("<<" | ">>") ~ additive_expr)* }
+shift_op = { "<<" | ">>" }
+shift_expr = { additive_expr ~ (shift_op ~ additive_expr)* }
 
 // Arithmetic - explicit operator rules so they appear in parse tree
 additive_op = { "+" | "-" }
 additive_expr = { multiplicative_expr ~ (additive_op ~ multiplicative_expr)* }
 multiplicative_op = { "*" | "/" | "%" }
-multiplicative_expr = { power_expr ~ (multiplicative_op ~ power_expr)* }
-power_expr = { unary_expr ~ ("**" ~ power_expr)? }
+multiplicative_expr = { unary_expr ~ (multiplicative_op ~ unary_expr)* }
 
-// Unary
+// Unary, below `**`: `-x ** 2` is `-(x ** 2)`, and `2 ** -1` reads its
+// exponent as a unary expression.
 unary_op = { "-" | "~" }
-unary_expr = { unary_op? ~ postfix_expr }
+unary_expr = { unary_op ~ unary_expr | power_expr }
+power_expr = { postfix_expr ~ ("**" ~ unary_expr)? }
 
 // Postfix: member access, indexing, calls
 postfix_expr = { primary_expr ~ postfix_suffix* }

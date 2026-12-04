@@ -21,7 +21,9 @@ fn constructs(n: usize) -> Vec<(&'static str, String)> {
             "else if",
             emit(&format!("{}1", "if c then 1 else ".repeat(n / 8))),
         ),
-        ("**", emit(&format!("{}2", "2 ** ".repeat(n)))),
+        // `1 ** 1 ** ... ** 2` has a value at every depth; with 2s, the
+        // tower is past the 64-bit integers and refused (E062).
+        ("**", emit(&format!("{}2", "1 ** ".repeat(n)))),
         ("=>", emit(&format!("{}1", "a => ".repeat(n)))),
         ("+", emit(&format!("{}x", "x + ".repeat(n)))),
         ("== or", emit(&format!("{}c", "x == 1.0 or ".repeat(n)))),

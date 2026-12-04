@@ -6,6 +6,7 @@
 
 use varpulis_core::ast::*;
 use varpulis_core::span::Spanned;
+use varpulis_core::Value;
 
 /// Fold constants in an entire program.
 pub fn fold_program(program: Program) -> Program {
@@ -244,21 +245,29 @@ fn fold_arg(arg: Arg) -> Arg {
 fn fold_binary(op: BinOp, left: Expr, right: Expr) -> Expr {
     // First: try full constant folding (both operands are literals)
     match (&op, &left, &right) {
-        // Int OP Int
-        (BinOp::Add, Expr::Int(a), Expr::Int(b)) => return Expr::Int(a.wrapping_add(*b)),
-        (BinOp::Sub, Expr::Int(a), Expr::Int(b)) => return Expr::Int(a.wrapping_sub(*b)),
-        (BinOp::Mul, Expr::Int(a), Expr::Int(b)) => return Expr::Int(a.wrapping_mul(*b)),
-        // Left as written when it has no value, as at run time: by zero, and
-        // the one quotient past the ints, `i64::MIN / -1`.
-        (BinOp::Div, Expr::Int(a), Expr::Int(b)) if a.checked_div(*b).is_some() => {
-            return Expr::Int(a / b);
-        }
-        (BinOp::Mod, Expr::Int(a), Expr::Int(b)) if a.checked_rem(*b).is_some() => {
-            return Expr::Int(a % b);
-        }
-        (BinOp::Pow, Expr::Int(a), Expr::Int(b)) if *b >= 0 => {
-            return Expr::Int(a.wrapping_pow(*b as u32));
-        }
+        // Int OP Int, as at run time (`varpulis_core::arith`). Left as
+        // written when it has no value: past 64 bits (it used to wrap), by
+        // zero, a shift by 64 or more. The validator refuses it at load.
+        (
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Mod
+            | BinOp::Pow
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr,
+            Expr::Int(a),
+            Expr::Int(b),
+        ) => match varpulis_core::arith::binary(op, &Value::Int(*a), &Value::Int(*b)) {
+            Some(Value::Int(n)) => return Expr::Int(n),
+            // `2 ** -1` is 0.5.
+            Some(Value::Float(f)) => return Expr::Float(f),
+            _ => {}
+        },
 
         // Float OP Float
         (BinOp::Add, Expr::Float(a), Expr::Float(b)) => return Expr::Float(a + b),
@@ -285,10 +294,15 @@ fn fold_binary(op: BinOp, left: Expr, right: Expr) -> Expr {
 }
 
 /// Try to fold a unary operation on a constant operand.
+///
+/// The least integer has no negation: `-(-9223372036854775807 - 1)` is left
+/// as written, for the validator to refuse, where it used to panic the
+/// folder in a debug build.
 fn fold_unary(op: UnaryOp, inner: Expr) -> Expr {
     match (&op, &inner) {
-        (UnaryOp::Neg, Expr::Int(a)) => Expr::Int(-a),
+        (UnaryOp::Neg, Expr::Int(a)) if a.checked_neg().is_some() => Expr::Int(-a),
         (UnaryOp::Neg, Expr::Float(a)) => Expr::Float(-a),
+        (UnaryOp::BitNot, Expr::Int(a)) => Expr::Int(!a),
         _ => Expr::Unary {
             op,
             expr: Box::new(inner),
@@ -436,5 +450,63 @@ mod tests {
             let expr = bin(op, left, right);
             assert_eq!(fold_expr(expr.clone()), expr);
         }
+    }
+
+    /// M3 and L4: integer literals wrapped past 64 bits
+    /// (`9223372036854775807 + 1` was negative, `2 ** 70` was 0), and the
+    /// negation of the least integer panicked the folder in a debug build,
+    /// which `check` then reported as a stack overflow. What has no value is
+    /// left as written, for the validator to refuse at load.
+    #[test]
+    fn integer_literals_past_64_bits_are_not_folded() {
+        for (op, a, b) in [
+            (BinOp::Add, i64::MAX, 1),
+            (BinOp::Sub, i64::MIN, 1),
+            (BinOp::Mul, i64::MAX, 2),
+            (BinOp::Pow, 2, 70),
+            (BinOp::Pow, 2, 4_294_967_297),
+            (BinOp::Shl, 1, 64),
+        ] {
+            let expr = bin(op, Expr::Int(a), Expr::Int(b));
+            assert_eq!(fold_expr(expr.clone()), expr, "{op:?}");
+        }
+        let least = bin(
+            BinOp::Sub,
+            unary(UnaryOp::Neg, Expr::Int(i64::MAX)),
+            Expr::Int(1),
+        );
+        assert_eq!(fold_expr(least.clone()), Expr::Int(i64::MIN));
+        let negated = unary(UnaryOp::Neg, least);
+        assert_eq!(fold_expr(negated), unary(UnaryOp::Neg, Expr::Int(i64::MIN)));
+    }
+
+    /// H20: the bit operators fold on integers, so a constant that holds
+    /// one is a constant (`const MASK = 1 << 4`).
+    #[test]
+    fn bits_and_powers_fold_as_at_run_time() {
+        let shifted = bin(BinOp::Shl, Expr::Int(1), Expr::Int(4));
+        assert_eq!(fold_expr(shifted), Expr::Int(16));
+        let shifted = bin(BinOp::Shr, Expr::Int(-8), Expr::Int(1));
+        assert_eq!(fold_expr(shifted), Expr::Int(-4));
+        assert_eq!(
+            fold_expr(bin(BinOp::BitAnd, Expr::Int(6), Expr::Int(3))),
+            Expr::Int(2)
+        );
+        assert_eq!(
+            fold_expr(bin(BinOp::BitOr, Expr::Int(6), Expr::Int(3))),
+            Expr::Int(7)
+        );
+        assert_eq!(
+            fold_expr(bin(BinOp::BitXor, Expr::Int(6), Expr::Int(3))),
+            Expr::Int(5)
+        );
+        assert_eq!(
+            fold_expr(unary(UnaryOp::BitNot, Expr::Int(0))),
+            Expr::Int(-1)
+        );
+        assert_eq!(
+            fold_expr(bin(BinOp::Pow, Expr::Int(2), Expr::Int(-1))),
+            Expr::Float(0.5)
+        );
     }
 }

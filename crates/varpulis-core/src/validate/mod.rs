@@ -12,6 +12,7 @@ pub mod names;
 pub mod scope;
 mod suggest;
 pub mod support;
+mod values;
 
 use miette::NamedSource;
 use scope::SymbolTable;
@@ -377,6 +378,7 @@ fn validate_inner(
 
     // Pass 2: semantic checks
     checks::pass2_semantic(&mut v, program);
+    values::check_program(&mut v, program);
 
     (v.diagnostics, v.symbols)
 }

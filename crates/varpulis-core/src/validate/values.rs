@@ -1,0 +1,317 @@
+//! Expressions whose value is known at load to be none.
+//!
+//! An operation on two literals that has no value has none on every event:
+//! `9223372036854775807 + 1` is past the 64-bit integers, `1 / 0` divides by
+//! zero, `1 << 64` shifts out every bit, `5s + 1` adds a number to a
+//! duration. The constant folder leaves it as written, and at run time it
+//! drops every event in a `.where()` and leaves its field out of every
+//! `.emit()`. It is refused here (E062), with why.
+//!
+//! `is` compares with `null` and nothing else (E063): `x is null` holds when
+//! `x` is null or the event does not carry it.
+
+use super::{args, Severity, Validator};
+use crate::ast::{BinOp, Expr, Program, Stmt, UnaryOp};
+use crate::span::Span;
+use crate::{arith, Value};
+
+/// An operation on literals that has no value.
+const NO_VALUE: &str = "E062";
+/// `is` with anything but `null` on its right.
+const IS_TAKES_NULL: &str = "E063";
+
+/// The checks of every expression of `program`.
+pub(super) fn check_program(v: &mut Validator, program: &Program) {
+    for stmt in &program.statements {
+        statement(v, &stmt.node, stmt.span);
+    }
+}
+
+fn statement(v: &mut Validator, stmt: &Stmt, span: Span) {
+    match stmt {
+        Stmt::VarDecl { value, .. }
+        | Stmt::ConstDecl { value, .. }
+        | Stmt::Assignment { value, .. }
+        | Stmt::Expr(value)
+        | Stmt::Return(Some(value)) => expr(v, value, span),
+        Stmt::FnDecl { body, .. } => block(v, body),
+        Stmt::While { cond, body } => {
+            expr(v, cond, span);
+            block(v, body);
+        }
+        Stmt::For { iter, body, .. } => {
+            expr(v, iter, span);
+            block(v, body);
+        }
+        Stmt::If {
+            cond,
+            then_branch,
+            elif_branches,
+            else_branch,
+        } => {
+            expr(v, cond, span);
+            for (c, _) in elif_branches {
+                expr(v, c, span);
+            }
+            block(v, then_branch);
+            for (_, branch) in elif_branches {
+                block(v, branch);
+            }
+            if let Some(branch) = else_branch {
+                block(v, branch);
+            }
+        }
+        Stmt::Emit { fields, .. } => {
+            for field in fields {
+                expr(v, &field.value, span);
+            }
+        }
+        Stmt::StreamDecl {
+            source,
+            ops,
+            op_spans,
+            ..
+        } => {
+            for e in source.expressions() {
+                expr(v, e, span);
+            }
+            for (i, op) in ops.iter().enumerate() {
+                let op_span = op_spans.get(i).copied().unwrap_or(span);
+                for e in op.expressions() {
+                    expr(v, e, op_span);
+                }
+            }
+        }
+        Stmt::PatternDecl {
+            expr: pattern,
+            within,
+            partition_by,
+            ..
+        } => {
+            for item in pattern.items() {
+                if let Some(filter) = &item.filter {
+                    expr(v, filter, span);
+                }
+            }
+            for e in within.iter().chain(partition_by.iter()) {
+                expr(v, e, span);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn block(v: &mut Validator, body: &[crate::span::Spanned<Stmt>]) {
+    for s in body {
+        statement(v, &s.node, s.span);
+    }
+}
+
+/// A literal's value, for an operation on literals.
+fn literal(e: &Expr) -> Option<Value> {
+    Some(match e {
+        Expr::Int(n) => Value::Int(*n),
+        Expr::Float(f) => Value::Float(*f),
+        Expr::Str(s) => Value::Str(s.as_str().into()),
+        Expr::Bool(b) => Value::Bool(*b),
+        Expr::Null => Value::Null,
+        Expr::Duration(ns) => Value::Duration(*ns),
+        Expr::Timestamp(ns) => Value::Timestamp(*ns),
+        _ => return None,
+    })
+}
+
+const fn is_arithmetic(op: BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Mod
+            | BinOp::Pow
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr
+    )
+}
+
+/// Why `left op right`, two literals, has no value.
+fn why(op: BinOp, left: &Value, right: &Value) -> &'static str {
+    match (op, left, right) {
+        (BinOp::Div | BinOp::Mod, _, Value::Int(0)) => "a division by zero has no value",
+        (BinOp::Div | BinOp::Mod, _, Value::Float(f)) if *f == 0.0 => {
+            "a division by zero has no value"
+        }
+        (BinOp::Div | BinOp::Mod, _, Value::Duration(0)) => "a division by zero has no value",
+        (BinOp::Shl | BinOp::Shr, Value::Int(_), Value::Int(by)) if !(0..64).contains(by) => {
+            "an integer shifts by 0 to 63 places"
+        }
+        (BinOp::Pow, Value::Int(0), Value::Int(exponent)) if *exponent < 0 => {
+            "zero to a power below zero has no value"
+        }
+        (_, Value::Int(_), Value::Int(_)) => "the result is past the 64-bit integers",
+        (BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr, _, _) => {
+            "the bit operators take two integers"
+        }
+        (_, Value::Timestamp(_), _) | (_, _, Value::Timestamp(_)) => {
+            "a timestamp takes no arithmetic: compare it with another"
+        }
+        (_, Value::Duration(_), _) | (_, _, Value::Duration(_)) => {
+            "a duration adds to a duration, and multiplies or divides by a number; the \
+             result is not below zero nor past 292 years"
+        }
+        (BinOp::Add, _, _) => "`+` takes two numbers, two durations or two strings",
+        _ => "the operator takes two numbers",
+    }
+}
+
+/// E063 on `e`, an `is` or an `is not` with something but `null` on its
+/// right.
+fn is_takes_null(v: &mut Validator, e: &Expr, span: Span) {
+    v.emit_with_hint(
+        Severity::Error,
+        span,
+        IS_TAKES_NULL,
+        format!("`{}`: `is` compares with `null` only", args::render(e)),
+        "write `x is null` or `x is not null`; to compare two values, use `==`".to_string(),
+    );
+}
+
+fn expr(v: &mut Validator, e: &Expr, span: Span) {
+    match e {
+        Expr::Binary { op, left, right } => {
+            if is_arithmetic(*op) {
+                if let (Some(l), Some(r)) = (literal(left), literal(right)) {
+                    if arith::binary(*op, &l, &r).is_none() {
+                        v.emit_with_hint(
+                            Severity::Error,
+                            span,
+                            NO_VALUE,
+                            format!("`{}` has no value: {}", args::render(e), why(*op, &l, &r)),
+                            "an expression with no value drops every event in a `.where()` \
+                             and leaves its field out of every `.emit()`"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            if *op == BinOp::Is && !matches!(**right, Expr::Null) {
+                is_takes_null(v, e, span);
+            }
+            expr(v, left, span);
+            expr(v, right, span);
+        }
+        // `x is not 3` is `not (x is 3)`: quoted as written.
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr: inner,
+        } if matches!(&**inner, Expr::Binary { op: BinOp::Is, right, .. } if !matches!(**right, Expr::Null)) =>
+        {
+            is_takes_null(v, e, span);
+            if let Expr::Binary { left, right, .. } = &**inner {
+                expr(v, left, span);
+                expr(v, right, span);
+            }
+        }
+        Expr::Unary { op, expr: inner } => {
+            let none = match (op, literal(inner)) {
+                (UnaryOp::Neg, Some(value)) => arith::negate(&value).is_none(),
+                (UnaryOp::BitNot, Some(value)) => arith::bit_not(&value).is_none(),
+                _ => false,
+            };
+            if none {
+                let what = match op {
+                    UnaryOp::Neg => {
+                        "`-` negates an integer or a float, and the least integer has no negation"
+                    }
+                    _ => "`~` takes an integer",
+                };
+                v.emit_with_hint(
+                    Severity::Error,
+                    span,
+                    NO_VALUE,
+                    format!("`{}` has no value: {what}", args::render(e)),
+                    "an expression with no value drops every event in a `.where()` and \
+                     leaves its field out of every `.emit()`"
+                        .to_string(),
+                );
+            }
+            expr(v, inner, span);
+        }
+        Expr::Call { func, args } => {
+            expr(v, func, span);
+            for arg in args {
+                match arg {
+                    crate::ast::Arg::Positional(a) | crate::ast::Arg::Named(_, a) => {
+                        expr(v, a, span);
+                    }
+                }
+            }
+        }
+        Expr::Member { expr: inner, .. } | Expr::OptionalMember { expr: inner, .. } => {
+            expr(v, inner, span);
+        }
+        Expr::Index { expr: inner, index } => {
+            expr(v, inner, span);
+            expr(v, index, span);
+        }
+        Expr::Slice {
+            expr: inner,
+            start,
+            end,
+        } => {
+            expr(v, inner, span);
+            for bound in start.iter().chain(end.iter()) {
+                expr(v, bound, span);
+            }
+        }
+        Expr::Array(items) => {
+            for item in items {
+                expr(v, item, span);
+            }
+        }
+        Expr::Map(entries) => {
+            for (_, value) in entries {
+                expr(v, value, span);
+            }
+        }
+        Expr::Lambda { body, .. } => expr(v, body, span),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr(v, cond, span);
+            expr(v, then_branch, span);
+            expr(v, else_branch, span);
+        }
+        Expr::Coalesce {
+            expr: inner,
+            default,
+        } => {
+            expr(v, inner, span);
+            expr(v, default, span);
+        }
+        Expr::Range { start, end, .. } => {
+            expr(v, start, span);
+            expr(v, end, span);
+        }
+        Expr::Block { stmts, result } => {
+            for (_, _, value, _) in stmts {
+                expr(v, value, span);
+            }
+            expr(v, result, span);
+        }
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::Duration(_)
+        | Expr::Timestamp(_)
+        | Expr::Ident(_) => {}
+    }
+}

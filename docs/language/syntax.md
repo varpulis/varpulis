@@ -49,6 +49,11 @@ block's own `let`; and `lower(x)` stays a call to `lower` even next to a
 `let lower`. A `var` is not visible to streams: its value can change, and a
 stream reads the event's field of that name instead.
 
+A function's body, the branches of a `merge(...)` and every operator read
+it too: they read a field of that name before, which had no value. A
+function's parameters, and the names its body assigns, are its own and
+hide a constant of the same name.
+
 Some arguments are read once, when the program loads: a `.within()`, a
 window's size, slide and session gap, `.watermark(out_of_order: ...)`,
 `.allowed_lateness()`, a pattern's `within`, and the period and
@@ -87,8 +92,11 @@ stream FilteredTrades = Trades
 
 A condition decides an event only when it is `true` or `false`. A field the
 event does not carry, an order between values that do not compare (`"a" > 1`,
-`n < 3` on a null `n`), a call that fails: the condition has no value, and the
-event is treated as not matching. `null` is a value: `n == null` holds when
+`n < 3` on a null `n`), a division by zero, an integer past the 64-bit
+integers (`x ** 2` on a large `x`), a call that fails: the expression has no
+value, nor has the condition that reads it, and the event is treated as not
+matching. `errors * 100 / total > 5` has none for a `total` of 0. `null` is
+a value: `n == null` holds when
 `n` is null, and `==` and `!=` have a value for any two values (see
 [Comparison operators](operators.md#comparison-operators)). `and` and `or`
 read an operand without a value as false, and stop at the operand that
@@ -127,6 +135,16 @@ It counts once per event at each place that drops it, each stream and
 each window; a late event sent to a side output does not count. A count
 window takes every event, late or not. See
 [When windows close](../reference/windows-aggregations.md#when-windows-close).
+
+An expression without a value outside a condition leaves its value out,
+and counts in `values_left_out`: each field an `.emit()`, a `.select()` or
+an `emit` statement leaves out, a field the event does not carry
+included, and each event an aggregate skips because the expression it
+aggregates has no value there (`max(x ** 2)` skips an `x` whose square is
+past the integers, and says so). An aggregate of a bare field (`sum(x)`)
+reads the events that carry it and counts none. A value counts at each
+operator that leaves it out: a `.select()` field that a later `.emit()`
+reads again counts at both.
 
 A `.pattern(name: events => condition)` matcher is such a condition, on the
 events it sees: `events` (or the lambda's own parameter) is a list of maps,
@@ -459,6 +477,21 @@ else:
 # Ternary expression
 let status = if active then "enabled" else "disabled"
 ```
+
+When the condition of `if ... then ... else` is not `true` or `false` (it
+has no value, for one of the causes in
+[Conditions without a value](#conditions-without-a-value), or it is another
+value, such as `null` or a number), the `if` has no value: it takes neither
+branch. In an `.emit()` the field is left out and counted in
+`values_left_out`; in a `.where()` the event is dropped and counted in
+`filters_without_value`. So `if errors * 100 / total > 5 then "alert" else
+"ok"` gives neither word for a `total` of 0. To decide such an event, test
+the cause first: `if total == 0 then "no traffic" else if errors * 100 /
+total > 5 then "alert" else "ok"`.
+
+The `if` statement of a function body is not an expression: on such a
+condition it takes its `else` block (or the next `elif` whose condition is
+`true`), and a `while` loop stops. Neither is counted.
 
 ### Loops
 

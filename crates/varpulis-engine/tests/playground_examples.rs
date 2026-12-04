@@ -112,12 +112,13 @@ fn show(emits: &[Value]) -> String {
         .join("\n")
 }
 
-const LOSSES: [&str; 7] = [
+const LOSSES: [&str; 8] = [
     "runs_dropped",
     "runs_evicted",
     "filters_without_value",
     "timer_periods_skipped",
     "calls_cut",
+    "values_left_out",
     "times_unreadable",
     "late_events",
 ];
@@ -125,7 +126,7 @@ const LOSSES: [&str; 7] = [
 /// What a run may let go: the entry's `losses`, each counter 0 when not
 /// listed. A control that removes what the example depends on can show a
 /// loss (without its watermark, late readings are dropped and counted).
-fn want_losses(id: &str, entry: &Value) -> [u64; 7] {
+fn want_losses(id: &str, entry: &Value) -> [u64; 8] {
     if let Some(listed) = entry.get("losses") {
         let listed = listed
             .as_object()
@@ -140,7 +141,7 @@ fn want_losses(id: &str, entry: &Value) -> [u64; 7] {
     LOSSES.map(|key| entry["losses"][key].as_u64().unwrap_or(0))
 }
 
-fn assert_losses(id: &str, what: &str, losses: &LossCounters, want: [u64; 7]) {
+fn assert_losses(id: &str, what: &str, losses: &LossCounters, want: [u64; 8]) {
     assert_eq!(
         [
             losses.runs_dropped,
@@ -148,6 +149,7 @@ fn assert_losses(id: &str, what: &str, losses: &LossCounters, want: [u64; 7]) {
             losses.filters_without_value,
             losses.timer_periods_skipped,
             losses.calls_cut,
+            losses.values_left_out,
             losses.times_unreadable,
             losses.late_events
         ],

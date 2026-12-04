@@ -3866,3 +3866,100 @@ stream Out = Input.to(Broker, topic: "tenant." + tenant_id + "." + category)"#,
         panic!("Expected StreamDecl");
     }
 }
+
+// ============================================================================
+// Operators (PR 5)
+// ============================================================================
+
+/// The value of `v` in `stream S = A .emit(v: <expr>)`, as parsed.
+fn emitted(expr: &str) -> Expr {
+    let source = format!("stream S = A\n    .emit(v: {expr})\n");
+    match parse_first_stmt(&source) {
+        Stmt::StreamDecl { ops, .. } => match ops.last() {
+            Some(StreamOp::Emit { fields, .. }) => fields[0].value.clone(),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `>>` was read as `<<` (H20).
+#[test]
+fn a_right_shift_is_a_right_shift() {
+    assert!(matches!(
+        emitted("x >> 1"),
+        Expr::Binary { op: BinOp::Shr, .. }
+    ));
+    assert!(matches!(
+        emitted("x << 1"),
+        Expr::Binary { op: BinOp::Shl, .. }
+    ));
+}
+
+/// `**` binds tighter than unary `-` (M1), and its exponent may be negative.
+#[test]
+fn power_binds_tighter_than_unary_minus() {
+    match emitted("-x ** 2") {
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => assert!(matches!(*expr, Expr::Binary { op: BinOp::Pow, .. })),
+        other => panic!("{other:?}"),
+    }
+    match emitted("x ** -1") {
+        Expr::Binary {
+            op: BinOp::Pow,
+            right,
+            ..
+        } => assert!(matches!(*right, Expr::Int(-1))),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `x is not null` is `not (x is null)`; `not in` is one operator.
+#[test]
+fn is_not_and_not_in_parse() {
+    match emitted("x is not null") {
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } => assert!(matches!(*expr, Expr::Binary { op: BinOp::Is, .. })),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        emitted("x is null"),
+        Expr::Binary { op: BinOp::Is, .. }
+    ));
+    assert!(matches!(
+        emitted("x not in [1]"),
+        Expr::Binary {
+            op: BinOp::NotIn,
+            ..
+        }
+    ));
+    let step = parse("stream S = A as a -> B where y is not null as b\n    .emit(v: b.y)\n");
+    assert!(step.is_ok(), "{step:?}");
+}
+
+/// A constant is read in a join's `.on()` (H15): it read a field of that
+/// name, which had no value.
+#[test]
+fn a_constant_is_read_in_a_join_on() {
+    let program = parse(
+        "const K = 1\nstream J = join(L, R)\n    .on(L.n == R.n + K)\n    .window(1m)\n    \
+         .emit(n: L.n)\n",
+    )
+    .expect("parse");
+    let on = program
+        .statements
+        .iter()
+        .find_map(|s| match &s.node {
+            Stmt::StreamDecl { ops, .. } => ops.iter().find_map(|op| match op {
+                StreamOp::On(e) => Some(format!("{e:?}")),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("the join's .on()");
+    assert!(on.contains("Int(1)") && !on.contains("\"K\""), "{on}");
+}

@@ -538,21 +538,25 @@ async fn map_keys_values_len() {
 
 #[tokio::test]
 async fn division_by_zero_returns_null() {
+    // A division by zero has no value, so the field is left out. On two
+    // literals, `10 / 0`, it is refused when the program loads (E062).
     let code = r"
         fn gen():
-            emit R(val: 10 / 0)
+            var zero = 0
+            emit R(val: 10 / zero, rest: 10 % zero, ok: 1)
 
         stream S = Trigger
             .process(gen())
     ";
     let out = run(code, Event::new("Trigger")).await;
     assert_eq!(out.len(), 1);
-    // Division by zero may return null or skip
-    let val = out[0].data.get("val");
-    if let Some(v) = val {
-        // Either Null or it might not be set
-        assert!(matches!(v, Value::Null | Value::Int(0)));
-    }
+    assert_eq!(out[0].data.get("val"), None);
+    assert_eq!(out[0].data.get("rest"), None);
+    assert_eq!(out[0].data.get("ok"), Some(&Value::Int(1)));
+    let refused = parse("stream S = Trigger\n    .emit(val: 10 / 0)\n").expect("parse");
+    let (tx, _rx) = mpsc::channel(10);
+    let error = Engine::new(tx).load(&refused).expect_err("E062");
+    assert!(error.to_string().contains("E062"), "{error}");
 }
 
 // =============================================================================
@@ -1297,15 +1301,16 @@ async fn not_operator() {
 async fn float_division_by_zero() {
     let code = r"
         fn gen():
-            emit R(val: 10.0 / 0.0)
+            var zero = 0.0
+            emit R(val: 10.0 / zero, ok: 1)
 
         stream S = Trigger
             .process(gen())
     ";
     let out = run(code, Event::new("Trigger")).await;
     assert_eq!(out.len(), 1);
-    // Float div by zero may return None (null) — that's acceptable
-    let _ = out[0].data.get("val");
+    assert_eq!(out[0].data.get("val"), None);
+    assert_eq!(out[0].data.get("ok"), Some(&Value::Int(1)));
 }
 
 // =============================================================================

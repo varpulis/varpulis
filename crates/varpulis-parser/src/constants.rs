@@ -16,6 +16,14 @@
 //! binds it: a sequence alias, a lambda parameter, a block's own `let`, and
 //! the function position of a call. A `var` is never substituted, since its
 //! value can change.
+//!
+//! The same holds in a function's body, in the branches of a merge, in a
+//! join's `on`, and in every operator (`.select()`, `.pattern()`, `.fork()`
+//! paths, `.forecast()`, ...). A function's parameters and the names its body
+//! assigns are its own; a merge branch's and a join source's name are the
+//! stream's. These read the constant's name as a field before, so
+//! `fn f(v) return v + T` had no value, and a merge branch `.where(x > T)`
+//! dropped every event.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -268,6 +276,134 @@ fn stmt(node: Stmt, sub: &Substitution) -> Stmt {
                 partition_by: partition_by.map(|p| expr(p, sub, &bound, 1)),
             }
         }
+        // A function a stream calls reads the constants too. Its parameters
+        // and its own variables win over a constant of the same name, in
+        // the whole body: they share one scope at run time.
+        Stmt::FnDecl {
+            name,
+            params,
+            ret,
+            body,
+        } => {
+            let mut bound: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
+            locals(&body, &mut bound);
+            Stmt::FnDecl {
+                name,
+                params,
+                ret,
+                body: block(body, sub, &bound, 1),
+            }
+        }
+        other => other,
+    }
+}
+
+/// The names a function body binds: its variables, its loop variables, and
+/// what it assigns to.
+fn locals(body: &[Spanned<Stmt>], bound: &mut HashSet<String>) {
+    for s in body {
+        match &s.node {
+            Stmt::VarDecl { name, .. }
+            | Stmt::ConstDecl { name, .. }
+            | Stmt::Assignment { name, .. } => {
+                bound.insert(name.clone());
+            }
+            Stmt::For { var, body, .. } => {
+                bound.insert(var.clone());
+                locals(body, bound);
+            }
+            Stmt::While { body, .. } => locals(body, bound),
+            Stmt::If {
+                then_branch,
+                elif_branches,
+                else_branch,
+                ..
+            } => {
+                locals(then_branch, bound);
+                for (_, branch) in elif_branches {
+                    locals(branch, bound);
+                }
+                if let Some(branch) = else_branch {
+                    locals(branch, bound);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The statements of a function body, constants substituted. `depth` is
+/// how deep the block sits in its declaration.
+fn block(
+    body: Vec<Spanned<Stmt>>,
+    sub: &Substitution,
+    bound: &HashSet<String>,
+    depth: usize,
+) -> Vec<Spanned<Stmt>> {
+    body.into_iter()
+        .map(|s| Spanned::new(body_stmt(s.node, sub, bound, depth), s.span))
+        .collect()
+}
+
+fn body_stmt(node: Stmt, sub: &Substitution, bound: &HashSet<String>, depth: usize) -> Stmt {
+    let e = |x: Expr| expr(x, sub, bound, depth);
+    let inner = |b: Vec<Spanned<Stmt>>| block(b, sub, bound, depth + 1);
+    match node {
+        Stmt::Expr(x) => Stmt::Expr(e(x)),
+        Stmt::VarDecl {
+            mutable,
+            name,
+            ty,
+            value,
+        } => Stmt::VarDecl {
+            mutable,
+            name,
+            ty,
+            value: e(value),
+        },
+        Stmt::ConstDecl { name, ty, value } => Stmt::ConstDecl {
+            name,
+            ty,
+            value: e(value),
+        },
+        Stmt::Assignment { name, value } => Stmt::Assignment {
+            name,
+            value: e(value),
+        },
+        Stmt::Return(value) => Stmt::Return(value.map(e)),
+        Stmt::Emit { event_type, fields } => Stmt::Emit {
+            event_type,
+            fields: fields
+                .into_iter()
+                .map(|f| NamedArg {
+                    name: f.name,
+                    value: e(f.value),
+                })
+                .collect(),
+        },
+        Stmt::If {
+            cond,
+            then_branch,
+            elif_branches,
+            else_branch,
+        } => Stmt::If {
+            cond: e(cond),
+            then_branch: inner(then_branch),
+            elif_branches: elif_branches
+                .into_iter()
+                .map(|(c, b)| (e(c), inner(b)))
+                .collect(),
+            else_branch: else_branch.map(inner),
+        },
+        Stmt::For { var, iter, body } => Stmt::For {
+            var,
+            iter: e(iter),
+            body: inner(body),
+        },
+        Stmt::While { cond, body } => Stmt::While {
+            cond: e(cond),
+            body: inner(body),
+        },
         other => other,
     }
 }
@@ -322,6 +458,20 @@ fn bound_by_stream(source: &StreamSource, ops: &[StreamOp]) -> HashSet<String> {
                 bound.insert(step.event_type.clone());
             }
         }
+        // A branch and a joined stream are read by their names
+        // (`A.symbol == B.symbol`).
+        StreamSource::Merge(decls) => {
+            for decl in decls {
+                bound.insert(decl.name.clone());
+                bound.insert(decl.source.clone());
+            }
+        }
+        StreamSource::Join(clauses) => {
+            for clause in clauses {
+                bound.insert(clause.name.clone());
+                bound.insert(clause.source.clone());
+            }
+        }
         _ => {}
     }
     for op in ops {
@@ -360,6 +510,24 @@ fn stream_source(
                 .initial_delay
                 .map(|d| Box::new(expr(*d, sub, bound, 1))),
         }),
+        StreamSource::Merge(decls) => StreamSource::Merge(
+            decls
+                .into_iter()
+                .map(|mut decl| {
+                    decl.filter = decl.filter.take().map(|f| expr(f, sub, bound, 1));
+                    decl
+                })
+                .collect(),
+        ),
+        StreamSource::Join(clauses) => StreamSource::Join(
+            clauses
+                .into_iter()
+                .map(|mut clause| {
+                    clause.on = clause.on.take().map(|on| expr(on, sub, bound, 1));
+                    clause
+                })
+                .collect(),
+        ),
         other => other,
     }
 }
@@ -427,7 +595,78 @@ fn stream_op(op: StreamOp, sub: &Substitution, bound: &HashSet<String>) -> Strea
             clause.filter = clause.filter.take().map(e);
             StreamOp::Not(clause)
         }
-        other => other,
+        StreamOp::Process(x) => StreamOp::Process(e(x)),
+        StreamOp::On(x) => StreamOp::On(e(x)),
+        StreamOp::Map(x) => StreamOp::Map(e(x)),
+        StreamOp::OnError(x) => StreamOp::OnError(e(x)),
+        StreamOp::ToExpr(x) => StreamOp::ToExpr(e(x)),
+        StreamOp::Distinct(x) => StreamOp::Distinct(x.map(e)),
+        StreamOp::OrderBy(items) => StreamOp::OrderBy(
+            items
+                .into_iter()
+                .map(|item| OrderItem {
+                    expr: e(item.expr),
+                    descending: item.descending,
+                })
+                .collect(),
+        ),
+        StreamOp::Pattern(def) => StreamOp::Pattern(PatternDef {
+            name: def.name,
+            matcher: e(def.matcher),
+        }),
+        StreamOp::Concurrent(a) => StreamOp::Concurrent(args(a)),
+        StreamOp::Alert(a) => StreamOp::Alert(args(a)),
+        StreamOp::Fork(paths) => StreamOp::Fork(
+            paths
+                .into_iter()
+                .map(|path| ForkPath {
+                    name: path.name,
+                    ops: path
+                        .ops
+                        .into_iter()
+                        .map(|op| stream_op(op, sub, bound))
+                        .collect(),
+                })
+                .collect(),
+        ),
+        StreamOp::TrendAggregate(items) => StreamOp::TrendAggregate(
+            items
+                .into_iter()
+                .map(|item| TrendAggItem {
+                    alias: item.alias,
+                    func: item.func,
+                    arg: item.arg.map(e),
+                })
+                .collect(),
+        ),
+        StreamOp::Forecast(spec) => StreamOp::Forecast(ForecastSpec {
+            confidence: spec.confidence.map(e),
+            horizon: spec.horizon.map(e),
+            warmup: spec.warmup.map(e),
+            max_depth: spec.max_depth.map(e),
+            hawkes: spec.hawkes.map(e),
+            conformal: spec.conformal.map(e),
+            mode: spec.mode.map(e),
+        }),
+        StreamOp::Enrich(spec) => StreamOp::Enrich(EnrichSpec {
+            connector_name: spec.connector_name,
+            key_expr: Box::new(e(*spec.key_expr)),
+            fields: spec.fields,
+            cache_ttl: spec.cache_ttl.map(e),
+            timeout: spec.timeout.map(e),
+            fallback: spec.fallback.map(e),
+        }),
+        // No expression: `.to()` names a connector and literal parameters,
+        // the others are settings.
+        other @ (StreamOp::To { .. }
+        | StreamOp::Collect
+        | StreamOp::Any(_)
+        | StreamOp::All
+        | StreamOp::First
+        | StreamOp::Context(_)
+        | StreamOp::Score(_)
+        | StreamOp::SelectionMode(_)
+        | StreamOp::EmissionMode(_)) => other,
     }
 }
 

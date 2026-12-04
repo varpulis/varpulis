@@ -43,6 +43,36 @@ fn all(vpl: &str, events: &[(&str, i64, &str)]) -> Vec<serde_json::Value> {
     run(vpl, events).0.into_iter().flatten().collect()
 }
 
+/// Every emit of the run, in order, and the loss counters.
+fn counted(
+    vpl: &str,
+    events: &[(&str, i64, &str)],
+) -> (Vec<serde_json::Value>, varpulis_engine::LossCounters) {
+    let mut program = Program::compile(vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+    let mut out = Vec::new();
+    for (ty, secs, fields) in events {
+        let sep = if fields.is_empty() { "" } else { "," };
+        let json = format!(
+            "{{\"ts\":{}{sep}{fields}}}",
+            1_700_000_000_000 + secs * 1000
+        );
+        out.extend(program.feed_json(ty, json.as_bytes()).unwrap());
+    }
+    out.extend(program.end_of_input().unwrap());
+    let emits = out
+        .iter()
+        .map(|e| {
+            let mut json = e.to_json();
+            if let Some(map) = json.as_object_mut() {
+                map.remove("timestamp");
+                map.remove("event_type");
+            }
+            json
+        })
+        .collect();
+    (emits, program.losses())
+}
+
 /// The value `expr` has in an emit, on one event `A { x: 3, y: 1.5, s: "p" }`.
 fn value(expr: &str) -> serde_json::Value {
     let vpl = format!("stream S = A\n    .emit(v: {expr})\n");
@@ -50,6 +80,14 @@ fn value(expr: &str) -> serde_json::Value {
     out.first()
         .and_then(|e| e.get("v").cloned())
         .unwrap_or(serde_json::Value::Null)
+}
+
+/// Whether `expr` has a value in an emit, on the event of [`value`]: a
+/// field with no value is left out, where a null one is written.
+fn has_value(expr: &str) -> bool {
+    let vpl = format!("stream S = A\n    .emit(v: {expr})\n");
+    let out = all(&vpl, &[("A", 0, r#""x":3,"y":1.5,"s":"p""#)]);
+    out.first().is_some_and(|e| e.get("v").is_some())
 }
 
 /// The `x` of the events of `events` that pass `.where(pred)`.
@@ -447,19 +485,31 @@ fn an_inequality_between_a_string_and_a_number_holds() {
 }
 
 /// operators.md lists `&`, `|`, `^`, `~`, `<<`, `>>`; `check` accepts them.
+/// Fixed in PR 5 (H20): they had no value, and `>>` was read as `<<`.
 #[test]
-#[ignore = "bitwise operators have no value: a filter that uses one never passes"]
 fn bitwise_operators_have_a_value() {
     assert_eq!(passing("(x & 1) == 1", TWO), vec![3, -7]);
     assert_eq!(value("x | 4"), serde_json::json!(7));
+    assert_eq!(value("x ^ 1"), serde_json::json!(2));
+    assert_eq!(value("~x"), serde_json::json!(-4));
     assert_eq!(value("x << 2"), serde_json::json!(12));
+    assert_eq!(value("x >> 1"), serde_json::json!(1));
+    // `>>` keeps the sign.
+    assert_eq!(passing("x >> 1 == -4", TWO), vec![-7]);
+    // A shift by 64 places or more, or a bit operator on a float, has none.
+    assert!(!has_value("x << 64"));
+    assert!(!has_value("y & 1"));
 }
 
 /// grammar.md: `comp_op ::= ... | 'is'`; `check` accepts `y is null`.
+/// Fixed in PR 5 (H21): `is` had no value in `.where()`, and since #320 in
+/// a `->` step.
 #[test]
-#[ignore = "`is` has no value in `.where()` and is always true in a `->` step"]
 fn is_null_holds_for_the_event_without_the_field() {
     assert_eq!(passing("y is null", TWO), vec![-7]);
+    assert_eq!(passing("y is not null", TWO), vec![3]);
+    assert_eq!(passing("not (y is null)", TWO), vec![3]);
+    assert_eq!(value("zz is null"), serde_json::json!(true));
     let step = all(
         "stream S = T as t -> A where y is null as a\n    .emit(x: a.x)\n",
         &[
@@ -498,11 +548,13 @@ fn two_strings_compare_the_same_in_a_filter_and_in_a_step() {
 /// operators.md: comparisons "widen `int` to `float` when the two sides
 /// differ in numeric type", so `x == 3.0` holds for 3; `in` is listed with
 /// them.
+/// Fixed in PR 5 (M4).
 #[test]
-#[ignore = "`in` does not widen: `x in [3.0]` is false for x = 3"]
 fn membership_widens_like_equality() {
     assert_eq!(passing("x == 3.0", TWO), vec![3]);
     assert_eq!(passing("x in [3.0]", TWO), vec![3]);
+    assert_eq!(passing("x not in [3.0]", TWO), vec![-7]);
+    assert_eq!(passing("contains([3.0, 4.0], x)", TWO), vec![3]);
 }
 
 /// overview.md: stream operations chain in the order written.
@@ -549,9 +601,8 @@ fn a_partition_key_written_with_its_alias_is_read_on_that_step() {
 }
 
 /// syntax.md: a top-level `const` "is what a stream reads under that name,
-/// anywhere in the program".
+/// anywhere in the program". Fixed in PR 5 (H15).
 #[test]
-#[ignore = "a constant is not substituted in a `merge(...)` branch nor in a function body (counted in filters_without_value)"]
 fn a_constant_is_read_in_a_merge_branch_and_in_a_function() {
     let events = [("A", 0, r#""x":10"#), ("A", 1, r#""x":1"#)];
     let merged = all(
@@ -564,6 +615,23 @@ fn a_constant_is_read_in_a_merge_branch_and_in_a_function() {
         &events,
     );
     assert_eq!(function, vec![serde_json::json!({"x": 10})]);
+    // A parameter or a name the body assigns is the function's own.
+    let shadowed = all(
+        "const T = 5\nfn f(T: int) -> int:\n    return T\n\n\
+         fn g(v: int) -> int:\n    let T = 100\n    return v + T\n\n\
+         stream S = A\n    .emit(a: f(x), b: g(x))\n",
+        &events[..1],
+    );
+    assert_eq!(shadowed, vec![serde_json::json!({"a": 10, "b": 110})]);
+    // So does a loop variable.
+    let looped = all(
+        "const T = 5\nfn f(v: int) -> int:\n    var s := 0\n    for T in [1, 2]:\n        \
+         s := s + T\n    return s + v\n\nstream S = A\n    .emit(fx: f(x))\n",
+        &events[..1],
+    );
+    assert_eq!(looped, vec![serde_json::json!({"fx": 13})]);
+    // A join's `.on()` reads it too: `Program` runs no join, so that one is
+    // `a_constant_is_read_in_a_join_on` in varpulis-parser.
 }
 
 /// windows-aggregations.md: "`.watermark(out_of_order: 30s)` on a stream
@@ -1269,28 +1337,89 @@ fn min_and_max_of_two_values_after_a_sequence() {
 }
 
 /// operators.md, "Operator Precedence": `**` binds tighter than unary `-`.
+/// Fixed in PR 5 (M1).
 #[test]
-#[ignore = "`-x ** 2` is `(-x) ** 2`"]
 fn power_binds_tighter_than_negation() {
-    assert_eq!(value("-x ** 2").as_f64(), Some(-9.0));
+    assert_eq!(value("-x ** 2"), serde_json::json!(-9));
+    assert_eq!(value("(-x) ** 2"), serde_json::json!(9));
+    // Two integers give an integer, exact past 2 ** 53; a negative exponent
+    // a float.
+    assert_eq!(
+        value("x ** 39"),
+        serde_json::json!(4_052_555_153_018_976_267_i64)
+    );
+    assert_eq!(value("2 ** -1"), serde_json::json!(0.5));
+    assert!(!has_value("x ** 40"));
+    // `pow(a, b)` is `a ** b`: it went through a float.
+    assert_eq!(
+        value("pow(x, 39)"),
+        serde_json::json!(4_052_555_153_018_976_267_i64)
+    );
+    assert!(!has_value("pow(x, 40)"));
 }
 
-/// builtins.md: `round(x, n?)`.
+/// builtins.md: `round(x, n?)`. Fixed in PR 5 (M2).
 #[test]
-#[ignore = "`round(x, n)` ignores `n`"]
 fn round_keeps_the_decimals_asked_for() {
     assert_eq!(value("round(2.345, 2)").as_f64(), Some(2.35));
+    // builtins.md: the product `x * 10^n` is rounded, as a float computes
+    // it: 2.675 * 100 is 267.5 there, and 1.005 * 100 a little below 100.5.
+    assert_eq!(value("round(2.675, 2)").as_f64(), Some(2.68));
+    assert_eq!(value("round(1.005, 2)").as_f64(), Some(1.0));
     assert_eq!(value("round(y, 1)").as_f64(), Some(1.5));
+    assert_eq!(value("round(y)"), serde_json::json!(2));
+    assert_eq!(value("round(x, 2)").as_f64(), Some(3.0));
+    // `n` is a whole number of decimals from 0 to 15.
+    assert!(!has_value("round(y, 16)"));
+    assert!(!has_value("round(y, -1)"));
 }
 
-/// types.md: `int` is a signed 64-bit integer; an addition that leaves it
-/// has no int to give.
+/// builtins.md: `floor`, `ceil` and `round` give an integer, as `to_int`
+/// does. A NaN, an infinity and a float past the integers have none: the
+/// cast made a NaN 0 and the others the nearest end. Fixed in PR 5.
 #[test]
-#[ignore = "integer arithmetic on literals wraps: `9223372036854775807 + 1` is negative, `2 ** 70` is 0"]
+fn a_float_with_no_integer_is_not_rounded_to_one() {
+    for f in ["floor", "ceil", "round", "to_int"] {
+        for arg in [
+            "sqrt(-1.0)",
+            "10.0 ** 400",
+            "y * 10.0 ** 300",
+            "-y * 10.0 ** 300",
+        ] {
+            assert!(!has_value(&format!("{f}({arg})")), "{f}({arg})");
+        }
+    }
+    assert_eq!(value("floor(y)"), serde_json::json!(1));
+    assert_eq!(value("ceil(y)"), serde_json::json!(2));
+    assert_eq!(value("round(-y)"), serde_json::json!(-2));
+    assert_eq!(value("to_int(-y)"), serde_json::json!(-1));
+}
+
+/// types.md: `int` is a signed 64-bit integer; an operation that leaves it
+/// has no int to give. Fixed in PR 5 (M3, L4): on literals it wrapped, and
+/// the constant folder panicked on `-(-9223372036854775807 - 1)` in a debug
+/// build. It is refused when the program loads (E062); on a field, it has
+/// no value.
+#[test]
 fn integer_overflow_is_not_a_value() {
-    let wrapped = value("9223372036854775807 + 1");
-    assert!(wrapped.as_i64().is_none_or(|v| v > 0), "{wrapped}");
-    assert_ne!(value("2 ** 70"), serde_json::json!(0));
+    for literal in [
+        "9223372036854775807 + 1",
+        "2 ** 70",
+        "-(-9223372036854775807 - 1)",
+        "1 << 64",
+        "7 / 0",
+        "5s + 1",
+    ] {
+        let vpl = format!("stream S = A\n    .emit(v: {literal})\n");
+        let refused = Program::check(&vpl).expect_err(literal).to_string();
+        assert!(refused.contains("E062"), "{literal}: {refused}");
+    }
+    assert!(!has_value("x * 9223372036854775807"));
+    assert!(!has_value("abs(x - 9223372036854775807 - 4)"));
+    assert!(!has_value("-(x - 9223372036854775807 - 4)"));
+    assert!(!has_value("x / 0"));
+    assert_eq!(value("-7 / 2"), serde_json::json!(-3));
+    assert_eq!(value("-7 % 3"), serde_json::json!(-1));
 }
 
 /// windows-aggregations.md: `percentile(field, q)`, "q ... between 0.0 and
@@ -1315,15 +1444,262 @@ fn an_aggregate_argument_out_of_range_is_refused_or_honoured() {
 }
 
 /// types.md, "Nested Field Access", reads a plain stream's event through
-/// its alias (`Order as o .where(o.total > 1000)`).
+/// its alias (`Order as o .where(o.total > 1000)`). Fixed in PR 5 (M9).
 #[test]
-#[ignore = "an alias on a stream with no `->` has no value: `A as a .where(a.x > 5)` never passes"]
 fn an_alias_on_a_plain_stream_reads_the_event() {
     let out = all(
         "stream S = A as a\n    .where(a.x > 5)\n    .emit(x: a.x)\n",
-        &[("A", 0, r#""x":10"#)],
+        &[("A", 0, r#""x":10"#), ("A", 1, r#""x":1"#)],
     );
     assert_eq!(out, vec![serde_json::json!({"x": 10})]);
+    // A filter on the source reads it too, and so does a field of the
+    // event that is not under the alias.
+    let filtered = all(
+        "stream S = A where a.x > 5 as a\n    .emit(x: a.x, y: y)\n",
+        &[("A", 0, r#""x":10,"y":2"#), ("A", 1, r#""x":1,"y":2"#)],
+    );
+    assert_eq!(filtered, vec![serde_json::json!({"x": 10, "y": 2})]);
+    // A lambda parameter named like the alias binds its own `a`; one
+    // named like a field read through the alias does not take that read
+    // (the review of #332, A9: `a.x` had no value there).
+    let lambdas = all(
+        "stream S = A as a\n    .emit(i: [1, 2].map(i => a.x + i), x: [1, 2].map(x => a.x + x), \
+         a: [{\"x\": 1}].map(a => a.x), n: [1].map(x => [5].map(x => a.x + x)), \
+         inner: [1].map(x => [a.x + x, [7].map(x => x)]))\n",
+        &[("A", 0, r#""x":10"#)],
+    );
+    let want = serde_json::json!({
+        "i": [11, 12],
+        "x": [11, 12],
+        "a": [1],
+        "n": [[15]],
+        "inner": [[11, [7]]]
+    });
+    // Field by field, so each wrong one is named.
+    let wrong: Vec<_> = want
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(k, v)| lambdas.first().and_then(|o| o.get(k.as_str())) != Some(*v))
+        .map(|(k, _)| k.as_str())
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:?} differ in {lambdas:?}");
+    assert_eq!(lambdas.len(), 1, "{lambdas:?}");
+}
+
+/// syntax.md: an `if` whose condition is not `true` or `false` has no
+/// value. An `.emit()` leaves its field out and counts it in
+/// `values_left_out`; a `.where()` drops the event and counts it in
+/// `filters_without_value` alone. Taking `else` (as #332 first did) made
+/// an alert say "ok" for a ratio with no denominator (A1 of its review).
+#[test]
+fn an_if_without_a_true_or_false_condition_has_no_value() {
+    let events = [
+        ("A", 0, r#""errors":3,"total":0,"n":null"#),
+        ("A", 1, r#""errors":30,"total":100,"n":true"#),
+    ];
+    let (out, losses) = counted(
+        "stream S = A\n    .emit(level: if errors * 100 / total > 5 then \"alert\" else \"ok\", \
+         missing: if zz > 1 then 1 else 2, flag: if n then 1 else 2, \
+         chained: if total == 0 then \"none\" else if errors * 100 / total > 5 then \"alert\" \
+         else \"ok\")\n",
+        &events,
+    );
+    assert_eq!(
+        out,
+        vec![
+            serde_json::json!({"chained": "none"}),
+            serde_json::json!({"level": "alert", "flag": 1, "chained": "alert"}),
+        ]
+    );
+    // `level`, `missing` and `flag` on the first event, `missing` on the
+    // second.
+    assert_eq!(losses.values_left_out, 4, "{losses:?}");
+    assert_eq!(losses.filters_without_value, 0, "{losses:?}");
+    assert_eq!(value("if x > 1 then 1 else 2"), serde_json::json!(1));
+
+    // In a `.where()`, the event is dropped and counted once, as a
+    // condition without a value.
+    let (out, losses) = counted(
+        "stream S = A\n    .where(if errors * 100 / total > 5 then true else false)\n    \
+         .emit(e: errors)\n",
+        &events,
+    );
+    assert_eq!(out, vec![serde_json::json!({"e": 30})]);
+    assert_eq!(losses.filters_without_value, 1, "{losses:?}");
+    assert_eq!(losses.values_left_out, 0, "{losses:?}");
+}
+
+/// syntax.md, `values_left_out`: each field an `.emit()`, a `.select()` or
+/// an `emit` statement leaves out, whatever the cause, and each event an
+/// aggregate skips because its expression has no value there. They were
+/// left out in silence (A1 and A2 of the review of #332).
+#[test]
+fn a_value_left_out_is_counted_whatever_the_cause() {
+    use serde_json::json;
+    // `k: x - 2` is computed, so the `.emit()` goes through the evaluator;
+    // `.emit(v: zz, k: x)` names fields alone and copies them.
+    let emit = |expr: &str| format!("stream S = A\n    .emit(v: {expr}, k: x - 2)\n");
+    let k = || vec![json!({"k": 1})];
+    let cases: Vec<(&str, String, &str, Vec<serde_json::Value>, u64)> = vec![
+        (
+            "a field the event does not carry",
+            emit("zz"),
+            r#""x":3"#,
+            k(),
+            1,
+        ),
+        (
+            "a field the event does not carry, copied",
+            "stream S = A\n    .emit(v: zz, k: x)\n".into(),
+            r#""x":3"#,
+            vec![json!({"k": 3})],
+            1,
+        ),
+        (
+            "an integer past 64 bits",
+            emit("x ** 53"),
+            r#""x":3"#,
+            k(),
+            1,
+        ),
+        (
+            "a division by zero",
+            emit("x / zero"),
+            r#""x":3,"zero":0"#,
+            k(),
+            1,
+        ),
+        // N9: `round(y, 15)` past the floats.
+        (
+            "round past the floats",
+            emit("round(y, 15)"),
+            r#""x":3,"y":1e294"#,
+            k(),
+            1,
+        ),
+        (
+            "min of a NaN",
+            emit("min(sqrt(y - 10.0), 1.0)"),
+            r#""x":3,"y":1.0"#,
+            k(),
+            1,
+        ),
+        (
+            "a .select(), which outputs to the streams that read it",
+            "stream S = A\n    .select(v: x / zero, k: 1)\nstream T = S\n    .emit(k: k)\n".into(),
+            r#""x":3,"zero":0"#,
+            k(),
+            1,
+        ),
+        (
+            "an emit statement of a .process() function",
+            "event A:\n    x: int\n\nevent Out:\n    v: int\n    k: int\n\n\
+             fn relay(x: int):\n    emit Out(v: x / 0, k: 1)\n\n\
+             stream P = A\n    .process(relay(x))\n"
+                .into(),
+            r#""x":3"#,
+            k(),
+            1,
+        ),
+        (
+            "a field that has a value",
+            "stream S = A\n    .emit(v: x * 2)\n".into(),
+            r#""x":3"#,
+            vec![json!({"v": 6})],
+            0,
+        ),
+    ];
+    // Every case runs, and every failing one is listed.
+    let mut failures = Vec::new();
+    for (case, vpl, fields, want, left_out) in &cases {
+        let (out, losses) = counted(vpl, &[("A", 0, fields)]);
+        if out != *want || losses.values_left_out != *left_out {
+            failures.push(format!("{case}: {out:?}, {losses:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The review of #332, A1: `max(x ** 2)` over 3, 5000000000 and 4 gives
+/// 16, and counts the input it skipped. An aggregate of a bare field reads
+/// the events that carry it and counts none.
+#[test]
+fn an_aggregate_counts_the_inputs_it_skips() {
+    let events = [
+        ("A", 0, r#""x":3"#),
+        ("A", 1, r#""x":5000000000"#),
+        ("A", 2, r#""x":4"#),
+        ("A", 20, r#""x":1"#),
+    ];
+    let (out, losses) = counted(
+        "stream S = A\n    .window(10s)\n    .aggregate(n: count(), m: max(x ** 2))\n    \
+         .emit(n: n, m: m)\n",
+        &events,
+    );
+    assert_eq!(out[0], serde_json::json!({"n": 3, "m": 16.0}));
+    assert_eq!(losses.values_left_out, 1, "{losses:?}");
+    let (_, losses) = counted(
+        "stream S = A\n    .window(10s)\n    .aggregate(s: sum(x))\n    .emit(s: s)\n",
+        &[
+            ("A", 0, r#""x":3"#),
+            ("A", 1, r#""y":1"#),
+            ("A", 20, r#""x":1"#),
+        ],
+    );
+    assert_eq!(losses.values_left_out, 0, "{losses:?}");
+}
+
+/// builtins.md: `to_string(x)` is `x` as text, `join(list, sep)` joins the
+/// items' text, and `len` and `substring` count characters. Fixed in PR 5
+/// (M17): strings came out quoted, `len("hé")` was 3, and `substring`
+/// failed on a character past one byte.
+#[test]
+fn text_functions_count_characters_and_do_not_quote() {
+    assert_eq!(value("to_string(s)"), serde_json::json!("p"));
+    assert_eq!(value("to_string(1s + 500ms)"), serde_json::json!("1500ms"));
+    assert_eq!(
+        value("join([s, \"b\", x], \"-\")"),
+        serde_json::json!("p-b-3")
+    );
+    assert_eq!(value("len(\"hé\")"), serde_json::json!(2));
+    assert_eq!(value("substring(\"héllo\", 1, 3)"), serde_json::json!("él"));
+    assert_eq!(value("substring(\"héllo\", 3)"), serde_json::json!("lo"));
+}
+
+/// An array literal with an element that has no value has none: it used to
+/// drop the element (M23, on the PR D list), so `[zz, 1]` had one item.
+#[test]
+fn an_array_with_an_element_without_value_has_none() {
+    assert!(!has_value("[zz, 1]"));
+    assert!(!has_value("len([zz, 1])"));
+    assert_eq!(value("len([x, 1])"), serde_json::json!(2));
+}
+
+/// builtins.md: `min(a, b)` / `max(a, b)`. Two integers give an integer;
+/// a NaN has no order, so no value (on the PR D list with H22).
+#[test]
+fn min_and_max_of_a_nan_have_no_value() {
+    assert_eq!(value("max(x, 2)"), serde_json::json!(3));
+    assert_eq!(value("min(x, 2.5)").as_f64(), Some(2.5));
+    assert!(!has_value("max(x, sqrt(-1.0))"));
+    assert!(!has_value("min(sqrt(-1.0), y)"));
+}
+
+/// operators.md: a duration adds to a duration. Fixed in PR 5 (L5):
+/// `1s + 500ms` in an emit had no value.
+#[test]
+fn durations_add_in_an_emit() {
+    // On two literals it is computed when the program loads, and on a
+    // duration computed per event by the evaluator.
+    let d = "(if x > 0 then 1s else 2s)";
+    assert!(has_value("1s + 500ms"));
+    assert_eq!(value("1s + 500ms"), value("1500ms"));
+    assert_eq!(value(&format!("{d} + 500ms")), value("1500ms"));
+    assert_eq!(value(&format!("2 * {d}")), value("2s"));
+    assert_eq!(value(&format!("{d} * 3 / 2")), value("1500ms"));
+    // Below zero, it has none; on literals, `1s - 2s` is refused (E062).
+    assert!(!has_value(&format!("{d} - 2s")));
 }
 
 // ---- time, fixed in #323 -------------------------------------------------

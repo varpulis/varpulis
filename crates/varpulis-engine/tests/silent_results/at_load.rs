@@ -473,6 +473,39 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "2:5:",
         "unknown function 'now'",
     ),
+    // M3, L4: an operation on literals that has no value wrapped, or made
+    // the constant folder panic in a debug build (E062).
+    (
+        "stream S = A\n    .emit(v: 9223372036854775807 + 1)\n",
+        "2:5:",
+        "`9223372036854775807 + 1` has no value: the result is past the 64-bit integers",
+    ),
+    (
+        "stream S = A\n    .where(x > 2 ** 70)\n    .emit(x: x)\n",
+        "2:5:",
+        "`2 ** 70` has no value",
+    ),
+    (
+        "stream S = A\n    .where(x > -(-9223372036854775807 - 1))\n    .emit(x: x)\n",
+        "2:5:",
+        "has no value: `-` negates an integer or a float",
+    ),
+    (
+        "stream S = A\n    .emit(v: x + (1 << 64))\n",
+        "2:5:",
+        "`1 << 64` has no value: an integer shifts by 0 to 63 places",
+    ),
+    (
+        "const D = 5s + 1\nstream S = A\n    .emit(v: D)\n",
+        "1:1:",
+        "`5s + 1` has no value",
+    ),
+    // H21: `is` compares with `null`, and nothing else (E063).
+    (
+        "stream S = A\n    .where(x is 3)\n    .emit(x: x)\n",
+        "2:5:",
+        "`x is 3`: `is` compares with `null` only",
+    ),
 ];
 
 #[test]
@@ -502,6 +535,23 @@ fn check_and_load_refuse_the_same_programs_with_the_same_message() {
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n---\n"));
+}
+
+/// What the checks of PR 5 refuse, written so that it has a value or a
+/// meaning, loads.
+#[test]
+fn the_working_forms_of_what_pr_5_refuses_load() {
+    let options = CompileOptions::new().timer_clock(TimerClock::EventTime);
+    for vpl in [
+        // An operation on a field has no value on an event, and is not
+        // refused (E062 is for literals).
+        "stream S = A\n    .emit(v: x + 9223372036854775807, w: x << 64, z: 7 / x)\n",
+        "stream S = A\n    .where(x is not null and y is null)\n    .emit(x: x)\n",
+    ] {
+        if let Err(e) = Program::compile_with(vpl, &options) {
+            panic!("{e}\n{vpl}");
+        }
+    }
 }
 
 /// Review R4: every operator of E023's refused arm, written after

@@ -123,7 +123,7 @@ Available as both functions and methods: `len(s)` or `s.len()`.
 
 | Function / Method | Description |
 |----------|-------------|
-| `len(s)` / `s.len()` | String length |
+| `len(s)` / `s.len()` | Number of characters (`len("hé")` is 2) |
 | `upper(s)` / `s.upper()` | Convert to uppercase |
 | `lower(s)` / `s.lower()` | Convert to lowercase |
 | `trim(s)` / `s.trim()` | Remove leading/trailing whitespace |
@@ -131,9 +131,9 @@ Available as both functions and methods: `len(s)` or `s.len()`.
 | `starts_with(s, pre)` / `s.starts_with(pre)` | Prefix check |
 | `ends_with(s, suf)` / `s.ends_with(suf)` | Suffix check |
 | `split(s, sep)` / `s.split(sep)` | Split into array |
-| `join(arr, sep)` / `arr.join(sep)` | Join array into string |
+| `join(arr, sep)` / `arr.join(sep)` | The items' text joined by `sep`: a string as it is, a duration as `5s` |
 | `replace(s, old, new)` / `s.replace(old, new)` | String replacement |
-| `substring(s, start, end?)` / `s.substring(start, end?)` | Extract substring |
+| `substring(s, start, end?)` / `s.substring(start, end?)` | Characters from `start` up to `end`, not included, counted in characters |
 | `reverse(s)` / `s.reverse()` | Reverse string |
 | `regex_match(s, pattern)` / `s.regex_match(pattern)` | Whether `pattern` matches anywhere in `s` (see below) |
 
@@ -147,7 +147,7 @@ Available as both functions and methods: `len(s)` or `s.len()`.
 | `sort(arr)` / `arr.sort()` | Sorted copy: strings in order, numbers by value |
 | `reverse(arr)` / `arr.reverse()` | Reversed copy |
 | `unique(arr)` / `arr.unique()` | Deduplicated copy |
-| `contains(arr, val)` / `arr.contains(val)` | Membership test |
+| `contains(arr, val)` / `arr.contains(val)` | Membership test, compared as `==` does (`contains([3.0], 3)` holds) |
 | `arr.filter(x => cond)` | Filter with lambda |
 | `arr.map(x => expr)` | Transform with lambda; `(a, b) => expr` takes each pair apart |
 | `arr.sum()` | Numeric sum; `0.0` for an empty list |
@@ -171,7 +171,8 @@ anything else, or a NaN: `sort([3, 1.5, 2])` is `[1.5, 2, 3]`, and
 `sort([3, "a"])` has no value.
 
 As any expression without a value, it makes a `.where()` drop the event and
-count it in `filters_without_value`, and an `.emit()` leave the field out.
+count it in `filters_without_value`, and an `.emit()` leave the field out
+and count it in `values_left_out`.
 
 ### Map/Object Functions (Implemented)
 
@@ -186,18 +187,30 @@ count it in `filters_without_value`, and an `.emit()` leave the field out.
 | Function | Description |
 |----------|-------------|
 | `abs(x)` | Absolute value |
-| `round(x, n?)` / `floor(x)` / `ceil(x)` | Rounding |
+| `round(x)` / `floor(x)` / `ceil(x)` | To an integer: nearest, down, up |
+| `round(x, n)` | To `n` decimals, `n` from 0 to 15, as a float |
 | `sqrt(x)` / `pow(x, y)` | Power functions |
 | `log(x)` / `exp(x)` | Logarithm/exponential |
-| `min(a, b)` / `max(a, b)` | Min/max of two values |
+| `min(a, b)` / `max(a, b)` | Min/max of two values: an integer for two integers, a float otherwise |
 | `clamp(x, lo, hi)` | Clamp to range |
+
+`round(x)`, `floor(x)`, `ceil(x)` and `to_int(x)` have no value for a NaN,
+an infinity or a float past the 64-bit integers, which they used to make 0
+or the nearest end. `round(x, n)` computes `x` times 10 to the `n` as a
+float, rounds that half away from zero, and divides back. A float holds
+most decimals approximately, and so does the product, so the result
+follows neither the decimals as written nor the float exactly:
+`round(2.675, 2)` is 2.68, as 2.675 times 100 comes to 267.5 exactly, and
+`round(1.005, 2)` is 1.0. `round(x, n)` has no value when the product is
+past the floats (`round(1e300, 15)`). `min` and `max` have no value when
+one side is a NaN, and `abs` none for the least integer.
 
 ### Type Functions (Implemented)
 
 | Function | Description |
 |----------|-------------|
 | `type_of(x)` | Type name as string |
-| `to_string(x)` / `to_int(x)` / `to_float(x)` | Type conversions |
+| `to_string(x)` / `to_int(x)` / `to_float(x)` | Type conversions; `to_string` writes a string as it is and a duration as `5s` |
 | `is_null(x)` / `is_int(x)` / `is_float(x)` | Type checks |
 | `is_string(x)` / `is_bool(x)` / `is_array(x)` / `is_map(x)` | Type checks |
 

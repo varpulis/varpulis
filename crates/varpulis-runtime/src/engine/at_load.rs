@@ -66,6 +66,7 @@ pub(super) fn resolve(
     }
     step_conditions(stream, &mut source, &mut out)?;
     completing_conditions(&source, &mut out);
+    plain_alias(&mut source, &mut out);
     // A sequence starts with an event type or a stream: the sequence
     // compiler takes no other first step, and dropped the `->`.
     if varpulis_core::validate::names::takes_no_step(&source)
@@ -78,6 +79,326 @@ pub(super) fn resolve(
         )));
     }
     Ok((source, out))
+}
+
+/// On a stream with no `->`, the alias of its source names the event the
+/// stream reads: `A as a .where(a.x > 5)` reads the event's `x`. It read
+/// nothing before: the evaluator looks an alias up in a match, and a plain
+/// stream has none, so the `.where()` never passed and the `.emit()` left
+/// the field out.
+fn plain_alias(source: &mut StreamSource, ops: &mut [StreamOp]) {
+    if ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_))) {
+        return;
+    }
+    let alias = match source {
+        StreamSource::IdentWithAlias { alias, .. }
+        | StreamSource::IdentWithFilterAndAlias {
+            alias: Some(alias), ..
+        } => alias.clone(),
+        _ => return,
+    };
+    if let StreamSource::IdentWithFilterAndAlias { filter, .. } = source {
+        read_alias_as_event(filter, &alias);
+    }
+    for op in ops.iter_mut() {
+        for e in op.expressions_mut() {
+            read_alias_as_event(e, &alias);
+        }
+    }
+}
+
+/// The fields `e` reads as `alias.f`.
+fn alias_fields(e: &Expr, alias: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_alias_fields(e, alias, &mut out);
+    out
+}
+
+fn collect_alias_fields(e: &Expr, alias: &str, out: &mut Vec<String>) {
+    match e {
+        Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
+            if matches!(&**expr, Expr::Ident(a) if a == alias) {
+                out.push(member.clone());
+            } else {
+                collect_alias_fields(expr, alias, out);
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_alias_fields(left, alias, out);
+            collect_alias_fields(right, alias, out);
+        }
+        Expr::Unary { expr, .. } => collect_alias_fields(expr, alias, out),
+        Expr::Call { func, args } => {
+            collect_alias_fields(func, alias, out);
+            for arg in args {
+                match arg {
+                    Arg::Positional(x) | Arg::Named(_, x) => collect_alias_fields(x, alias, out),
+                }
+            }
+        }
+        Expr::Index { expr, index } => {
+            collect_alias_fields(expr, alias, out);
+            collect_alias_fields(index, alias, out);
+        }
+        Expr::Slice { expr, start, end } => {
+            collect_alias_fields(expr, alias, out);
+            for bound in [start, end].into_iter().flatten() {
+                collect_alias_fields(bound, alias, out);
+            }
+        }
+        Expr::Array(items) => items
+            .iter()
+            .for_each(|x| collect_alias_fields(x, alias, out)),
+        Expr::Map(entries) => entries
+            .iter()
+            .for_each(|(_, x)| collect_alias_fields(x, alias, out)),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_alias_fields(cond, alias, out);
+            collect_alias_fields(then_branch, alias, out);
+            collect_alias_fields(else_branch, alias, out);
+        }
+        Expr::Coalesce { expr, default } => {
+            collect_alias_fields(expr, alias, out);
+            collect_alias_fields(default, alias, out);
+        }
+        Expr::Range { start, end, .. } => {
+            collect_alias_fields(start, alias, out);
+            collect_alias_fields(end, alias, out);
+        }
+        Expr::Lambda { body, .. } => collect_alias_fields(body, alias, out),
+        Expr::Block { stmts, result } => {
+            for (_, _, value, _) in stmts {
+                collect_alias_fields(value, alias, out);
+            }
+            collect_alias_fields(result, alias, out);
+        }
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::Duration(_)
+        | Expr::Timestamp(_)
+        | Expr::Ident(_) => {}
+    }
+}
+
+/// `alias.f` in `e` made `f`, the field of the event.
+///
+/// Not where a lambda parameter or a block's `let` takes the alias's name:
+/// there `alias` names it. One that takes the name of a field read through
+/// the alias (`x => a.x + x`) would take that read once it is `x`: it is
+/// renamed first, with its uses, to a name no program can write. The
+/// rewrite skipped such a lambda, so `a.x` had no value in it.
+fn read_alias_as_event(e: &mut Expr, alias: &str) {
+    let field = match e {
+        Expr::Member { expr, member } | Expr::OptionalMember { expr, member } if matches!(&**expr, Expr::Ident(a) if a == alias) => {
+            Some(member.clone())
+        }
+        _ => None,
+    };
+    if let Some(field) = field {
+        *e = Expr::Ident(field);
+        return;
+    }
+    let go = |x: &mut Expr| read_alias_as_event(x, alias);
+    match e {
+        Expr::Binary { left, right, .. } => {
+            go(left);
+            go(right);
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Member { expr, .. }
+        | Expr::OptionalMember { expr, .. } => go(expr),
+        Expr::Call { func, args } => {
+            go(func);
+            for arg in args {
+                match arg {
+                    Arg::Positional(x) | Arg::Named(_, x) => go(x),
+                }
+            }
+        }
+        Expr::Index { expr, index } => {
+            go(expr);
+            go(index);
+        }
+        Expr::Slice { expr, start, end } => {
+            go(expr);
+            for bound in [start, end].into_iter().flatten() {
+                go(bound);
+            }
+        }
+        Expr::Array(items) => items.iter_mut().for_each(go),
+        Expr::Map(entries) => entries.iter_mut().for_each(|(_, x)| go(x)),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            go(cond);
+            go(then_branch);
+            go(else_branch);
+        }
+        Expr::Coalesce { expr, default } => {
+            go(expr);
+            go(default);
+        }
+        Expr::Range { start, end, .. } => {
+            go(start);
+            go(end);
+        }
+        Expr::Lambda { params, body } => {
+            if params.iter().any(|p| p == alias) {
+                return;
+            }
+            let fields = alias_fields(body, alias);
+            for p in params.iter_mut() {
+                if fields.contains(p) {
+                    let fresh = unwritable(p);
+                    rename_free(body, p, &fresh);
+                    *p = fresh;
+                }
+            }
+            go(body);
+        }
+        Expr::Block { stmts, result } => {
+            let mut fields = alias_fields(result, alias);
+            for (_, _, value, _) in stmts.iter() {
+                fields.extend(alias_fields(value, alias));
+            }
+            for i in 0..stmts.len() {
+                // A `let`'s value reads what is bound before it.
+                go(&mut stmts[i].2);
+                let name = stmts[i].0.clone();
+                if name == alias {
+                    // From here on `alias` names the `let`.
+                    return;
+                }
+                if fields.contains(&name) {
+                    let fresh = unwritable(&name);
+                    rename_in_tail(&mut stmts[i + 1..], result, &name, &fresh);
+                    stmts[i].0 = fresh;
+                }
+            }
+            go(result);
+        }
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::Duration(_)
+        | Expr::Timestamp(_)
+        | Expr::Ident(_) => {}
+    }
+}
+
+/// A name for `name` that no program can write, so no field and no other
+/// name takes it.
+fn unwritable(name: &str) -> String {
+    format!("{name}'")
+}
+
+/// `from` made `to` in the statements of a block after the `let` that
+/// binds `from`, and in its result, up to a `let` that binds `from` again.
+fn rename_in_tail(
+    stmts: &mut [(String, Option<varpulis_core::Type>, Expr, bool)],
+    result: &mut Expr,
+    from: &str,
+    to: &str,
+) {
+    for (name, _, value, _) in stmts.iter_mut() {
+        rename_free(value, from, to);
+        if name.as_str() == from {
+            return;
+        }
+    }
+    rename_free(result, from, to);
+}
+
+/// The reads of the name `from` in `e` made reads of `to`: not inside a
+/// lambda that binds `from` again, nor after a block's `let` that does,
+/// nor the name of a function a call makes.
+fn rename_free(e: &mut Expr, from: &str, to: &str) {
+    let go = |x: &mut Expr| rename_free(x, from, to);
+    match e {
+        Expr::Ident(name) => {
+            if name.as_str() == from {
+                *name = to.to_string();
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            go(left);
+            go(right);
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Member { expr, .. }
+        | Expr::OptionalMember { expr, .. } => go(expr),
+        Expr::Call { func, args } => {
+            if !matches!(**func, Expr::Ident(_)) {
+                go(func);
+            }
+            for arg in args {
+                match arg {
+                    Arg::Positional(x) | Arg::Named(_, x) => go(x),
+                }
+            }
+        }
+        Expr::Index { expr, index } => {
+            go(expr);
+            go(index);
+        }
+        Expr::Slice { expr, start, end } => {
+            go(expr);
+            for bound in [start, end].into_iter().flatten() {
+                go(bound);
+            }
+        }
+        Expr::Array(items) => items.iter_mut().for_each(go),
+        Expr::Map(entries) => entries.iter_mut().for_each(|(_, x)| go(x)),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            go(cond);
+            go(then_branch);
+            go(else_branch);
+        }
+        Expr::Coalesce { expr, default } => {
+            go(expr);
+            go(default);
+        }
+        Expr::Range { start, end, .. } => {
+            go(start);
+            go(end);
+        }
+        Expr::Lambda { params, body } => {
+            if !params.iter().any(|p| p == from) {
+                go(body);
+            }
+        }
+        Expr::Block { stmts, result } => {
+            for (name, _, value, _) in stmts.iter_mut() {
+                go(value);
+                if name.as_str() == from {
+                    return;
+                }
+            }
+            go(result);
+        }
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::Duration(_)
+        | Expr::Timestamp(_) => {}
+    }
 }
 
 fn window(

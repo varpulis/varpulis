@@ -99,7 +99,7 @@ within the pattern's `within`; `A or B` matches either. They bind tighter than
 `-> NOT B` (uppercase, a step of its own). See
 [SASE+ patterns](../guides/sase-patterns.md#both-in-any-order-and).
 | `in` | Membership |
-| `is` | Type/identity test |
+| `is` | Null test: `x is null`, `x is not null`. Anything but `null` on its right is refused (E063) |
 
 ## Other
 

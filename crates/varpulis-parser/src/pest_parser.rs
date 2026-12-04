@@ -3019,6 +3019,46 @@ fn parse_filter_and_expr(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr>
     Ok(left)
 }
 
+/// A comparison operator as written, and whether it is negated: `is not`
+/// is `not (... is ...)`, and `not in` its own operator.
+///
+/// The two-word forms may hold a comment between their words, so they are
+/// told apart by their first and last words.
+fn comparison_op(text: &str) -> (BinOp, bool) {
+    let first = text.split_whitespace().next().unwrap_or(text);
+    let last = text.split_whitespace().next_back().unwrap_or(text);
+    match (first, last) {
+        ("is", "not") => (BinOp::Is, true),
+        ("is", _) => (BinOp::Is, false),
+        ("not", _) => (BinOp::NotIn, false),
+        ("in", _) => (BinOp::In, false),
+        ("!=", _) => (BinOp::NotEq, false),
+        ("<", _) => (BinOp::Lt, false),
+        ("<=", _) => (BinOp::Le, false),
+        (">", _) => (BinOp::Gt, false),
+        (">=", _) => (BinOp::Ge, false),
+        // `==`, the one left in the grammar's `comparison_op`.
+        _ => (BinOp::Eq, false),
+    }
+}
+
+/// `left op right`, under a `not` when the operator was `is not`.
+fn comparison(op: BinOp, negated: bool, left: Expr, right: Expr) -> Expr {
+    let compared = Expr::Binary {
+        op,
+        left: Box::new(left),
+        right: Box::new(right),
+    };
+    if negated {
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr: Box::new(compared),
+        }
+    } else {
+        compared
+    }
+}
+
 fn parse_filter_not_expr(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr> {
     let mut inner = pair.into_inner();
     let first = inner.expect_next("not or expression")?;
@@ -3039,24 +3079,9 @@ fn parse_filter_comparison_expr(pair: pest::iterators::Pair<Rule>) -> ParseResul
     let left = parse_filter_additive_expr(inner.expect_next("comparison left operand")?)?;
 
     if let Some(op_pair) = inner.next() {
-        let op = match op_pair.as_str() {
-            "==" => BinOp::Eq,
-            "!=" => BinOp::NotEq,
-            "<" => BinOp::Lt,
-            "<=" => BinOp::Le,
-            ">" => BinOp::Gt,
-            ">=" => BinOp::Ge,
-            "in" => BinOp::In,
-            "is" => BinOp::Is,
-            s if s.contains("not") && s.contains("in") => BinOp::NotIn,
-            _ => BinOp::Eq,
-        };
+        let (op, negated) = comparison_op(op_pair.as_str());
         let right = parse_filter_additive_expr(inner.expect_next("comparison right operand")?)?;
-        Ok(Expr::Binary {
-            op,
-            left: Box::new(left),
-            right: Box::new(right),
-        })
+        Ok(comparison(op, negated, left, right))
     } else {
         Ok(left)
     }
@@ -3269,25 +3294,9 @@ fn parse_comparison_expr(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr>
     let left = parse_expr_inner(inner.expect_next("comparison left operand")?)?;
 
     if let Some(op_pair) = inner.next() {
-        let op_str = op_pair.as_str();
-        let op = match op_str {
-            "==" => BinOp::Eq,
-            "!=" => BinOp::NotEq,
-            "<" => BinOp::Lt,
-            "<=" => BinOp::Le,
-            ">" => BinOp::Gt,
-            ">=" => BinOp::Ge,
-            "in" => BinOp::In,
-            "is" => BinOp::Is,
-            s if s.contains("not") && s.contains("in") => BinOp::NotIn,
-            _ => BinOp::Eq,
-        };
+        let (op, negated) = comparison_op(op_pair.as_str());
         let right = parse_expr_inner(inner.expect_next("comparison right operand")?)?;
-        Ok(Expr::Binary {
-            op,
-            left: Box::new(left),
-            right: Box::new(right),
-        })
+        Ok(comparison(op, negated, left, right))
     } else {
         Ok(left)
     }
@@ -3305,32 +3314,24 @@ fn parse_bitwise_and_expr(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr
     parse_binary_chain(pair, BinOp::BitAnd)
 }
 
+/// `a << b >> c`: the grammar's `shift_op` names each operator. It used to
+/// be silent, so every shift was read as `<<`.
 fn parse_shift_expr(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr> {
     let mut inner = pair.into_inner();
     let mut left = parse_expr_inner(inner.expect_next("shift expression operand")?)?;
 
-    while let Some(op_or_expr) = inner.next() {
-        let op = match op_or_expr.as_str() {
-            "<<" => BinOp::Shl,
-            ">>" => BinOp::Shr,
-            _ => {
-                let right = parse_expr_inner(op_or_expr)?;
-                left = Expr::Binary {
-                    op: BinOp::Shl,
-                    left: Box::new(left),
-                    right: Box::new(right),
-                };
-                continue;
-            }
+    while let Some(op_pair) = inner.next() {
+        let op = if op_pair.as_str() == ">>" {
+            BinOp::Shr
+        } else {
+            BinOp::Shl
         };
-        if let Some(right_pair) = inner.next() {
-            let right = parse_expr_inner(right_pair)?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
+        let right = parse_expr_inner(inner.expect_next("shift expression operand")?)?;
+        left = Expr::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+        };
     }
 
     Ok(left)
