@@ -120,6 +120,7 @@ ASOF LEFT JOIN quotes AS q
 
 **Varpulis — left join with temporal correlation**
 
+<!-- engine-refuses: E105 -->
 ```vpl
 event Trade:
     symbol: str
@@ -146,6 +147,14 @@ stream EnrichedTrade = left_join(Trades, Quotes)
     )
     .emit(symbol: symbol, trade_price: trade_price, bid: bid, ask: ask)
 ```
+
+Joins run on the asynchronous engine only: the synchronous path (`Program`,
+`varpulis check`, `varpulis simulate`) refuses them at load (E105). Each Trade
+comes out at once, with the latest Quote of its symbol from the 5 seconds
+before it when there is one. A Quote is matched with the latest Trade of its
+symbol alone, so a Trade comes out again with each Quote of its symbol in the
+5 seconds after it only while it is the latest Trade of its symbol: with
+Trades at 2 s and 4 s, a Quote at 5 s comes out with the Trade at 4 s.
 
 This is the one workload where **Proton has the ergonomic edge**. Its `ASOF JOIN`, `date_diff_within`, and `LATEST JOIN` primitives — inherited from the ClickHouse heritage — are purpose-built for "enrich A with most-recent-B" patterns. Varpulis can do the join, but the temporal-window-style left join is one operator where Proton's SQL is flat-out cleaner.
 

@@ -1,6 +1,6 @@
 # 19 — Join: Temperature + Humidity by zone
-# Expected: 4 comfort rows. Each new reading joins against everything already
-# buffered for the same zone inside the 1m window:
+# Expected: 4 comfort rows. Each new reading joins with the latest reading of
+# the other type for the same zone inside the 1m window:
 #   office      22.0 x 45.0
 #   server_room 19.0 x 40.0
 #   office      23.0 x 45.0

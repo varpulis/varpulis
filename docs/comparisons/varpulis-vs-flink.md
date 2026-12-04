@@ -171,7 +171,7 @@ The memory difference comes from the runtime: Flink runs on the JVM with JIT com
 | Kleene closures (A+, A*) | Native SASE+ with ZDD storage | Supported via `oneOrMore()` |
 | Negation (NOT B) | Native `NOT` pattern | `notFollowedBy()` |
 | Windowed aggregation | `.window()` + `.aggregate()` | Window API + ProcessFunction |
-| Stream joins | Declarative `.join()` | `CoProcessFunction` or interval join |
+| Stream joins | `join(A, B).on(A.k == B.k)`, on the asynchronous engine | `CoProcessFunction` or interval join |
 | Pattern forecasting | Built-in PST engine (51 ns/prediction) | Not available |
 | Exactly-once semantics | At-least-once | Exactly-once with checkpointing |
 | Horizontal scaling | Cluster mode (coordinator + workers) | Full distributed (100s of nodes) |

@@ -204,11 +204,7 @@ impl<'a> Graph<'a> {
         self.outputs.insert(name, None);
         let mut output = Upstream::default();
         if let Some(stream) = self.streams.get(name) {
-            let span = stream
-                .operations
-                .iter()
-                .find_map(Engine::time_span)
-                .unwrap_or_default();
+            let span = Engine::window_span(stream).unwrap_or_default();
             let out_of_order = self.out_of_order.get(name).copied().unwrap_or_default();
             let input = self.input_of(name);
             output.add(&input, out_of_order + span);
@@ -1139,6 +1135,21 @@ impl Engine {
     /// Whether an op holds events for a span of event time.
     fn is_time_window(op: &RuntimeOp) -> bool {
         Self::time_span(op).is_some()
+    }
+
+    /// How far behind its stream's clock a stream dates what it gives: the
+    /// span of its time window (see [`Self::time_span`]). A join's
+    /// `.window()` is how long it keeps each source's events to match
+    /// them, and it dates each result at the latest event of the pair,
+    /// which its sources' clocks have reached. Read as a time window, it
+    /// held every time window below the join back by its span: such a
+    /// window emitted a span late, and on an input shorter than that, only
+    /// at its end.
+    fn window_span(stream: &StreamDefinition) -> Option<Duration> {
+        if stream.join_buffer.is_some() {
+            return None;
+        }
+        stream.operations.iter().find_map(Self::time_span)
     }
 
     /// The span of event time a time window holds: its size, or a session

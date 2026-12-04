@@ -569,73 +569,58 @@ stream UserAttacks = UserFailures
 
 ## Part 5: Joins
 
-Join multiple event streams based on conditions.
+Join multiple event streams on a key.
 
-> **Joins do not run in the engine as it ships.** They parse and pass
-> `varpulis check`, but `varpulis simulate` and a Vejas detect unit run the
-> engine's synchronous path, which refuses a join when it loads the program:
-> `stream 'X' is a join, which the synchronous execution path does not
-> implement`. No shipped command runs the asynchronous path since the platform
-> was retired ([ADR-008](../adr/008-engine-only-platform-retired.md)). To correlate two event types today, use a
-> sequence, which runs everywhere: `A as a -> B where key == a.key as b` with
-> `.within(5m)`.
+> **Joins run on the asynchronous engine only**, `varpulis-runtime`'s
+> `Engine`. The synchronous path, which `Program`, `varpulis check`,
+> `varpulis simulate` and a Vejas detect unit use, refuses a join when it
+> loads the program (E105). No shipped command runs the asynchronous path since the
+> platform was retired ([ADR-008](../adr/008-engine-only-platform-retired.md)).
+> To correlate two event types on the synchronous path, use a sequence:
+> `A as a -> B as b .where(b.key == a.key).within(5m)`.
 
 ### Basic Join
 
+A join names its sources, event types or streams declared above it, then the
+field of each that is its key in `.on()`. The result gives each field under
+its source:
+
+<!-- engine-refuses: E105 -->
 ```vpl
-stream EnrichedOrders = join(
-    stream Orders = OrderEvent,
-    stream Customers = CustomerEvent.on(Orders.customer_id == Customers.id)
-)
-.window(5m)
-.select(
-    order_id: Orders.id,
-    customer_name: Customers.name,
-    order_total: Orders.total
-)
-.emit(order_id: order_id, customer_name: customer_name, order_total: order_total)
+stream EnrichedOrders = join(OrderEvent, CustomerEvent)
+    .on(OrderEvent.customer_id == CustomerEvent.id)
+    .window(5m)
+    .select(
+        order_id: OrderEvent.id,
+        customer_name: CustomerEvent.name,
+        order_total: OrderEvent.total
+    )
+    .emit(order_id: order_id, customer_name: customer_name, order_total: order_total)
 ```
 
 ### Multi-Stream Join
 
+Each source has one key, and the equalities link every source:
+
+<!-- engine-refuses: E105 -->
 ```vpl
-stream FullOrderDetails = join(
-    stream Orders = OrderEvent,
-    stream Customers = CustomerEvent.on(Orders.customer_id == Customers.id),
-    stream Products = ProductEvent.on(Orders.product_id == Products.id),
-    stream Inventory = InventoryEvent.on(Orders.product_id == Inventory.product_id)
-)
-.window(10m)
-.select(
-    order_id: Orders.id,
-    customer: Customers.name,
-    product: Products.name,
-    in_stock: Inventory.quantity > 0
-)
-.emit(order_id: order_id, customer: customer, product: product, in_stock: in_stock)
+stream FullOrderDetails = join(OrderEvent, ShipmentEvent, InvoiceEvent)
+    .on(OrderEvent.order_id == ShipmentEvent.order_id
+        and ShipmentEvent.order_id == InvoiceEvent.order_id)
+    .window(10m)
+    .emit(
+        order_id: OrderEvent.order_id,
+        carrier: ShipmentEvent.carrier,
+        total: InvoiceEvent.total
+    )
 ```
 
-### Join with Aggregation
-
-```vpl
-stream CustomerStats = join(
-    stream Orders = OrderEvent,
-    stream Customers = CustomerEvent.on(Orders.customer_id == Customers.id)
-)
-.window(1h)
-.aggregate(
-    customer: last(Customers.name),
-    order_count: count(),
-    total_spent: sum(Orders.amount),
-    avg_order: avg(Orders.amount)
-)
-.emit(
-    customer: customer,
-    order_count: order_count,
-    total_spent: total_spent,
-    avg_order: avg_order
-)
-```
+A join runs `.where()`, `.select()`, `.emit()` and `.to()` on each match. It
+takes no `.aggregate()` (E016): it aggregated each match alone. To aggregate
+the matches, read the join from a stream with a time window, as in
+[Aggregating Matches](../reference/joins.md#aggregating-matches). The
+[Joins Reference](../reference/joins.md#what-a-join-refuses) lists what a join
+refuses, and what to write instead.
 
 ### Merge Streams
 

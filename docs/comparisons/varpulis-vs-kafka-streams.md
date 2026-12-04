@@ -173,7 +173,7 @@ The key insight: for simple operations (filter, aggregate, join), Kafka Streams 
 |---------|----------|--------------|--------|
 | Event filtering | `.where()` | `filter()` | `WHERE` |
 | Windowed aggregation | `.window().aggregate()` | `windowedBy()` | `WINDOW TUMBLING/HOPPING` |
-| Stream joins | `.join()` | `join()` / `leftJoin()` | `JOIN ... WITHIN` |
+| Stream joins | `join(A, B).on(A.k == B.k)`, on the asynchronous engine | `join()` / `leftJoin()` | `JOIN ... WITHIN` |
 | **Temporal sequences** | **Native `->` operator** | Custom transformer | Not expressible |
 | **Kleene closures** | **Native `A+`, `A*`** | Not supported | Not supported |
 | **Negation patterns** | **Native `NOT`** | Not supported | Not supported |

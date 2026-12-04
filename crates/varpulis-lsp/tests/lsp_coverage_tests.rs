@@ -198,6 +198,22 @@ fn hover_stream_ops_join() {
     assert!(h.contains("Inner join"));
 }
 
+/// A join's hover says what runs on the shipped engine, which refuses a
+/// join (E105): a sequence. It named an engine a host such as Vejas cannot
+/// pick.
+#[test]
+fn a_join_hover_gives_the_sequence_the_shipped_engine_runs() {
+    for join in ["join", "left_join", "right_join", "full_join"] {
+        let h = hover_text(&format!("{join} other"), 0, 0).unwrap();
+        assert!(h.contains("refuses them (E105)"), "{join}: {h}");
+        assert!(
+            h.contains("write a sequence: `Order as o -> Payment as p"),
+            "{join}: {h}"
+        );
+        assert!(!h.contains("varpulis-runtime"), "{join}: {h}");
+    }
+}
+
 #[test]
 fn hover_sase_not() {
     let text = "NOT(EventB)";
@@ -905,12 +921,14 @@ fn with_defaults(snippet: &str) -> String {
     out
 }
 
-/// What the editor offers for a window, an aggregate and a join, inserted
-/// with its defaults, is what `check` accepts: no error in the editor's own
+/// What the editor offers for a window and an aggregate, inserted with its
+/// defaults, is what `check` accepts: no error in the editor's own
 /// diagnostics. It offered `.window(tumbling(5m))`, `.aggregate({ ... })`
-/// and joins with no time window, all refused.
+/// and joins with no time window, all refused. It offers no join: the
+/// shipped engine refuses one (E105), and the join it offered named its
+/// clauses inline, a name the engine did not read (H34).
 #[test]
-fn the_window_aggregate_and_join_completions_check() {
+fn the_window_and_aggregate_completions_check_and_no_join_is_offered() {
     const EVENTS: &str =
         "event Y:\n    x: int\nevent EventA:\n    id: str\nevent EventB:\n    id: str\n";
     let inserted =
@@ -942,11 +960,11 @@ fn the_window_aggregate_and_join_completions_check() {
         ));
     }
     let top = get_completions("", pos(0, 0));
-    let join = top
-        .iter()
-        .find(|i| i.label == "stream (join)")
-        .expect("a join");
-    programs.push(format!("{EVENTS}{}\n", inserted(join)));
+    assert!(
+        !top.iter()
+            .any(|i| i.insert_text.as_deref().unwrap_or("").contains("join(")),
+        "a join is offered"
+    );
     for program in programs {
         assert_eq!(errors(&program), Vec::<String>::new(), "{program}");
     }

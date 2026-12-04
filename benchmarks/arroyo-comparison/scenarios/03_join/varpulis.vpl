@@ -1,4 +1,8 @@
 # Scenario 3 (Arroyo bench): Stream-stream window join
+# engine-refuses: E105
+#   Joins run on the asynchronous engine, varpulis-runtime's Engine: the
+#   varpulis CLI, the varpulis-engine library and the WASM build refuse them
+#   at load.
 # Join Trade events with Quote events on the same symbol within a 5-second window.
 
 event Trade:

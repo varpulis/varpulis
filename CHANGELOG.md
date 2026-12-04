@@ -342,7 +342,9 @@ It is the same window on both execution paths and in every build.
   each result, however the input is cut, and gives its own up to a window
   of the stream above later: a count per 5 minutes over a count per hour,
   up to an hour later. Below a pattern whose absences wait for a type not
-  read yet, a window waits for the pattern's earliest open deadline.
+  read yet, a window waits for the pattern's earliest open deadline. Below
+  a join, it closes on the clocks of the join's sources (see the joins
+  below).
 - A late event went into the window open when it came (a tumbling window
   without `.watermark()`), into the open session, whose next gap it
   measured (a session window without it), or into a session of its own (a
@@ -503,6 +505,80 @@ It is the same window on both execution paths and in every build.
   every event. A function's parameter, or a name its body assigns, hides
   the constant.
 
+### Changed (breaking): joins are read as the engine runs them, or refused
+
+Joins run on the asynchronous engine, `varpulis-runtime`'s `Engine`. The
+synchronous path (`Program`, `varpulis check` and `simulate`, the WASM build,
+the editor) refuses a join at load (E105). It used to load the join, and
+then each event that reached it was an error: a host that dead-letters such
+events lost every one. The hint gives the form that runs there, a sequence:
+`A as a -> B as b .where(a.k == b.k).within(5m)`.
+
+What a join reads, the validator and the engine now read alike, and each
+form below is refused at load (E016), with the form that works:
+
+- **The documented inline form**, `join(stream Left = LeftEvent, stream
+  Right = RightEvent.on(Left.key == Right.key))`, gave nothing: the engine
+  never read the name `Left`, so `Left.key` keyed nothing and `Left.n` had
+  no value; a clause's own `.on()` was read for one side at most, and
+  `RightEvent.on(order_id)` not at all. Write
+  `join(LeftEvent, RightEvent).on(LeftEvent.key == RightEvent.key)`, or
+  declare `stream Left = LeftEvent` above the join and write
+  `join(Left, Right).on(Left.key == Right.key)`. The result gives each field
+  under its source: `LeftEvent.n`.
+- **`.on()` is equalities between a field of two sources**, joined by `and`,
+  each source with one field and every source linked:
+  `.on(A.k == B.k and B.k == C.k)`. The engine kept the last field written
+  for a source (`.on(A.a == B.a and A.b == B.b)` joined on `b` alone),
+  dropped every other term (`or`, `A.n > B.n`, `A.n == B.n + 1`, a
+  constant), matched two unlinked groups on one value, and keyed a join
+  with no `.on()` by a field named `symbol`. A condition on a match goes in
+  a `.where()` after the join.
+- **A source with no key** joined on the first of `symbol`, `key`, `id`,
+  `user_id` and `order_id` its event carried. Every source now has the key
+  `.on()` names, and nothing is guessed.
+- **Two sources that read one event type with no operator**,
+  `join(A, B)` over `stream A = Login` and `stream B = Login`, or
+  `join(Login, Login)`, never matched: the engine gave each `Login` to one
+  source only. To correlate two logins, write a sequence:
+  `Login as a -> Login as b .where(a.user == b.user).within(10m)`.
+- **On a join, `.aggregate()`** aggregated each match alone: the join's
+  `.window()` keeps the sources' events for matching, and no window
+  gathered the matches. `.print()`, `.log()`, `.pattern()` and
+  `.forecast()` were skipped, and `.partition_by()` turned the join's
+  `.window()` into a window that gathered its matches by partition. To
+  aggregate the matches, read the join from a stream with a time window:
+  `stream Totals = Matches.window(5m).aggregate(n: count())`.
+- **`.on()` on a stream that is no join** was dropped.
+
+A time window that reads a join's results closes once the clocks of the
+join's sources pass its end. Since the windows change above (#330, on main
+since ae0300c) it also waited for the join's own `.window()`, read as a time
+window: with `join(...).window(1m)`, a window below it closed a minute late,
+and on an input shorter than that, only at its end. Before it, such a window
+closed only when a later match reached it. A join dates each match at the
+latest event of its pair, and its `.window()`, how long it keeps the sources'
+events, now holds nothing back.
+
+`x == null`, `null == x` and `x != null` are refused (E064). For an event
+that does not carry `x` they have no value, and a `.where()` dropped the
+event: an outer join leaves out every field of an unmatched side but its
+key, so `.where(Payment.status == null)` kept no unpaid order. Rewrite
+`x == null` as `x is null`, and `x != null` as `x is not null`.
+
+A source that `.on()` names by the event type its stream reads is read by
+that name in the result too. With `stream Payments = Payment.where(...)` and
+`.on(Order.id == Payment.order_id)`, `Payment.amount` gave nothing, since
+the stream's results reach the join under its name; it now gives what
+`Payments.amount` gives. An outer join's unmatched side has its key `null`
+under both names. A source takes that name where `.on()` takes it for that
+source alone: when no source is named so and no other source reads the type.
+
+The join pages describe what the engine does: an outer join emits an
+unmatched event at once, with the other side's key `null` and none of its
+other fields, and again when its match arrives; the events no other event
+follows are an absence, `A as a -> NOT B where k == a.k within 5m`.
+
 ### Added: a count of the values left out
 
 - `LossCounters::values_left_out`, which `Program::losses` reports with
@@ -523,8 +599,9 @@ It is the same window on both execution paths and in every build.
   `.window(tumbling(5m))`, `sliding(...)` and `session_window(...)` (E061),
   `.aggregate({ ... })` (did not parse), or a join as a method (did not
   parse) or without a time window (E013). It offers `.window(5m)`,
-  `10m, sliding: 1m` and `session: 30s` in a window,
-  `.aggregate(n: count())`, and a `stream (join)` with its `.window()`.
+  `10m, sliding: 1m` and `session: 30s` in a window, and
+  `.aggregate(n: count())`. It offers no join, which the shipped engine
+  refuses (E105), and its hovers say so.
 - Nor `.select({ ... })`, `.tap(|e| => ...)`, `.merge(a, b)`, `match`, a
   function whose body is in braces (they do not parse), `.alert(webhook:
   ...)` (E104), `.enrich(...)` (E103), `context` (E101), `now()`, `map()`,

@@ -3967,14 +3967,21 @@ fn a_timestamp_literal_that_is_no_time_is_refused() {
 }
 
 /// A constant is read in a join's `.on()` (H15): it read a field of that
-/// name, which had no value.
+/// name, which had no value. The join it keys is refused all the same
+/// (E016): the engine keys a join by fields alone, and dropped the rest of
+/// the condition (H33).
 #[test]
-fn a_constant_is_read_in_a_join_on() {
-    let program = parse(
-        "const K = 1\nstream J = join(L, R)\n    .on(L.n == R.n + K)\n    .window(1m)\n    \
-         .emit(n: L.n)\n",
-    )
-    .expect("parse");
+fn a_constant_is_read_in_a_join_on_and_the_join_refused() {
+    let vpl = "const K = 1\nstream J = join(L, R)\n    .on(L.n == R.n + K)\n    .window(1m)\n    \
+               .emit(n: L.n)\n";
+    let program = parse(vpl).expect("parse");
+    let refused = varpulis_core::validate::validate(vpl, &program);
+    assert!(
+        refused.diagnostics.iter().any(|d| d.code == Some("E016")
+            && d.message
+                .contains("`L.n == R.n + 1` in `.on()` is not an equality")),
+        "{refused:?}"
+    );
     let on = program
         .statements
         .iter()

@@ -88,6 +88,9 @@ varpulis simulate -p examples/hvac_demo.vpl -e examples/hvac_demo.evt
 # On a bus, the program is a Vejas detect unit: put it under detects/
 ```
 
+Both commands refuse this program as it ships (E105): its `ComfortIndex`
+stream is a join, and joins run on the asynchronous engine only.
+
 ## Metrics Exposed
 
 | Metric | Description |

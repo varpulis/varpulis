@@ -1973,3 +1973,327 @@ fn lateness_is_refused_on_a_stream_that_reads_what_a_stream_emits() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// H33, H34, H35: a join is keyed as the engine reads it, or refused
+/// (E016). The engine kept one field per source, the last one written,
+/// dropped every other term of `.on()`, keyed a join with no `.on()` by
+/// `symbol`, guessed a key for a source with none, never read the name of
+/// an inline clause, and gave the events of one type to one source only.
+#[test]
+fn a_join_is_keyed_as_the_engine_reads_it_or_refused() {
+    const STREAMS: &str = "stream L = LeftEvent\nstream R = RightEvent\nstream C = ThirdEvent\n\
+                           stream D = FourthEvent\n";
+    let join = |sources: &str, on: &str| {
+        format!("{STREAMS}stream J = join({sources})\n{on}    .window(1m)\n    .emit(n: L.n)\n")
+    };
+    let refused = [
+        // H33's four probes.
+        (
+            join("L, R", "    .on(L.symbol == R.symbol and L.n > R.n)\n"),
+            "`L.n > R.n` in `.on()` is not an equality between a field of two sources",
+        ),
+        (
+            join("L, R", "    .on(L.n == R.n + 1)\n"),
+            "`L.n == R.n + 1` in `.on()` is not an equality",
+        ),
+        (
+            join("L, R", "    .on(L.a == R.a and L.b == R.b)\n"),
+            "`L` is keyed by two fields, `a` and `b`",
+        ),
+        (
+            join("L, R", "    .on(L.a == R.a or L.b == R.b)\n"),
+            "in `.on()` is not an equality",
+        ),
+        // H15: a constant.
+        (
+            join("L, R", "    .on(L.k == \"x\")\n"),
+            "`L.k == \"x\"` in `.on()` is not an equality",
+        ),
+        (join("L, R", ""), "a join with no `.on()`"),
+        (
+            join("L, R", "    .on(L.k == Q.k)\n"),
+            "`Q` in `.on()` is not a source of this join",
+        ),
+        (
+            join("L, R", "    .on(L.k == L.j)\n"),
+            "both sides are fields of `L`",
+        ),
+        (join("L, R, C", "    .on(L.k == R.k)\n"), "`C` has no key"),
+        (
+            join("L, R, C, D", "    .on(L.k == R.k and C.k == D.k)\n"),
+            "links `L`, `R` on one side and `C`, `D` on the other",
+        ),
+        // H34: an inline clause's name, a clause's own `.on()`, a bare field.
+        (
+            "stream J = join(\n    stream Left = LeftEvent,\n    \
+             stream Right = RightEvent.on(Left.key == Right.key)\n)\n    .window(1m)\n"
+                .to_string(),
+            "`stream Left = LeftEvent` inside a join",
+        ),
+        (
+            "stream J = join(\n    LeftEvent,\n    \
+             stream RightEvent = RightEvent.on(LeftEvent.key == RightEvent.key)\n)\n    \
+             .window(1m)\n"
+                .to_string(),
+            "the engine does not read a join clause's own `.on()`",
+        ),
+        (
+            "stream J = join(\n    stream LeftEvent = LeftEvent.on(order_id),\n    \
+             stream RightEvent = RightEvent.on(order_id)\n)\n    .window(1m)\n"
+                .to_string(),
+            "a join clause's own `.on()`",
+        ),
+        // H35: two plain sources of one type.
+        (
+            "stream A = Order\nstream B = Order\nstream J = join(A, B)\n    .on(A.id == B.id)\n    \
+             .window(1m)\n"
+                .to_string(),
+            "`A` and `B` both read `Order` events with no operator",
+        ),
+        (
+            "stream A = Order\nstream J = join(A, Order)\n    .on(A.id == Order.id)\n    \
+             .window(1m)\n"
+                .to_string(),
+            "`A` and `Order` both read `Order` events",
+        ),
+        // Two sources read `Order`: which one `Order.id` keys is not said.
+        (
+            "stream A = Order.where(x > 0)\nstream B = Order.where(x < 0)\nstream J = join(A, B)\n    \
+             .on(Order.id == B.id)\n    .window(1m)\n"
+                .to_string(),
+            "`Order` in `.on()` could be `A` or `B`",
+        ),
+        // The event type of a stream declared below: the engine has not
+        // loaded it when it loads the join.
+        (
+            "stream J = join(L, R)\n    .on(LeftEvent.k == R.k)\n    .window(1m)\n\
+             stream L = LeftEvent\nstream R = RightEvent\n"
+                .to_string(),
+            "`LeftEvent` in `.on()` is not a source of this join",
+        ),
+        // `.on()` keys nothing outside a join.
+        (
+            "stream S = LeftEvent\n    .on(LeftEvent.k == RightEvent.k)\n    .emit(x: 1)\n"
+                .to_string(),
+            "`.on()` keys a join, and this stream reads none",
+        ),
+        // H36: what the engine skipped after a join, or ran on each match
+        // alone.
+        (
+            join("L, R", "    .on(L.k == R.k)\n    .aggregate(n: count())\n")
+                .replace(".emit(n: L.n)", ".emit(n: n)"),
+            "`.aggregate()` on a join: it aggregates each match alone",
+        ),
+        (
+            join("L, R", "    .on(L.k == R.k)\n    .print(L.n)\n"),
+            "`.print()` on a join: the engine skips it after a join",
+        ),
+        (
+            join("L, R", "    .on(L.k == R.k)\n    .log(message: \"x\")\n"),
+            "`.log()` on a join",
+        ),
+        (
+            join("L, R", "    .on(L.k == R.k)\n    .partition_by(k)\n"),
+            "`.partition_by()` on a join",
+        ),
+        (
+            join("L, R", "    .on(L.k == R.k)\n    .forecast(confidence: 0.5)\n"),
+            "`.forecast()` on a join",
+        ),
+        (
+            join(
+                "L, R",
+                "    .on(L.k == R.k)\n    .pattern(p: events => len(events) > 1)\n",
+            ),
+            "`.pattern()` on a join",
+        ),
+    ];
+    // Every case is checked, and the failures listed together.
+    let mut failures = Vec::new();
+    for (vpl, says) in &refused {
+        let d = validate_vpl(vpl);
+        if !d.iter().any(|(severity, code, message)| {
+            *severity == Severity::Error && *code == Some("E016") && message.contains(says)
+        }) {
+            failures.push(format!("{vpl}\nshould say: {says}\n{d:#?}"));
+        }
+    }
+    // The hint of a refusal, as `check` gives it.
+    let hint_of = |program: &str| {
+        let parsed = varpulis_parser::parse(program).unwrap();
+        varpulis_core::validate::validate(program, &parsed)
+            .diagnostics
+            .iter()
+            .find(|d| d.code == Some("E016"))
+            .map(|d| (d.message.clone(), d.hint.clone().unwrap_or_default()))
+            .unwrap_or_default()
+    };
+    // The hint of H35 names the sequence that correlates two events of one
+    // type, and it is a program the validator accepts.
+    let (message, hint) =
+        hint_of("stream J = join(Order, Order)\n    .on(Order.id == Order.id)\n    .window(1m)\n");
+    if !message.contains("`Order` is joined with itself")
+        || !hint.contains("`Order as a -> Order as b .where(a.k == b.k).within(10m)`")
+    {
+        failures.push(format!("join(Order, Order): {message}; {hint}"));
+    }
+    let sequence = "stream S = Order as a -> Order as b .where(a.k == b.k).within(10m)\n    \
+                    .emit(k: a.k)\n";
+    if !has_no_errors(&validate_vpl(sequence)) {
+        failures.push(format!("{sequence}\nshould be accepted"));
+    }
+    // The hint of `.aggregate()` on a join reads the join from a window,
+    // which the validator accepts.
+    let (message, hint) = hint_of(
+        "stream Matches = join(Order, Payment)\n    .on(Order.id == Payment.id)\n    \
+         .window(1m)\n    .aggregate(n: count())\n    .emit(n: n)\n",
+    );
+    if !hint.contains("`stream Totals = Matches.window(5m).aggregate(n: count())`") {
+        failures.push(format!("aggregate on a join: {message}; {hint}"));
+    }
+    let windowed = "stream Matches = join(Order, Payment)\n    .on(Order.id == Payment.id)\n    \
+                    .window(1m)\n    .emit(id: Order.id)\n\
+                    stream Totals = Matches.window(5m).aggregate(n: count())\n    .emit(n: n)\n";
+    if has_code(&validate_vpl(windowed), "E016") {
+        failures.push(format!("{windowed}\nshould be accepted"));
+    }
+    let accepted = [
+        join("L, R", "    .on(L.k == R.k)\n"),
+        join("L, R", "    .on(R.k == L.k)\n"),
+        join("L, R", "    .on(L.k == R.zone)\n"),
+        // The event types the streams read, as the engine maps them.
+        join("L, R", "    .on(LeftEvent.k == RightEvent.k)\n"),
+        join("L, R", "    .on(L.k == R.k and R.k == L.k)\n"),
+        join("L, R", "    .on(L.k == R.k)\n    .on(LeftEvent.k == R.k)\n"),
+        join("L, R, C", "    .on(L.k == R.k and R.k == C.k)\n"),
+        join(
+            "L, R, C, D",
+            "    .on(L.k == R.k and C.k == D.k and R.k == D.k)\n",
+        ),
+        "stream J = join(LeftEvent, RightEvent)\n    .on(LeftEvent.k == RightEvent.k)\n    \
+         .window(1m)\n    .emit(n: LeftEvent.n)\n"
+            .to_string(),
+        // A stream declared below, named as `join(...)` names it.
+        "stream J = join(L, R)\n    .on(L.k == R.k)\n    .window(1m)\n    .emit(n: L.n)\n\
+         stream L = LeftEvent\nstream R = RightEvent\n"
+            .to_string(),
+        // Two sources of one type through operators: routed by their names.
+        "stream A = Order.where(x > 0)\nstream B = Order.where(x < 0)\nstream J = join(A, B)\n    \
+         .on(A.id == B.id)\n    .window(1m)\n    .emit(n: A.x)\n"
+            .to_string(),
+        "stream A = Order where x > 0\nstream B = Order where x < 0\nstream J = join(A, B)\n    \
+         .on(A.id == B.id)\n    .window(1m)\n    .emit(n: A.x)\n"
+            .to_string(),
+    ];
+    for vpl in &accepted {
+        let d = validate_vpl(vpl);
+        if has_code(&d, "E016") {
+            failures.push(format!("{vpl}\nshould be accepted\n{d:#?}"));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n---\n"));
+}
+
+/// `x == null`, `null == x` and `x != null` are refused (E064): for an
+/// event that does not carry `x` they have no value, and a `.where()`
+/// dropped it. `is null` holds for it.
+#[test]
+fn comparing_with_null_is_refused() {
+    for (vpl, hint) in [
+        (
+            "stream S = A\n    .where(x == null)\n    .emit(x: x)\n",
+            "write `x is null`",
+        ),
+        (
+            "stream S = A\n    .where(null == x)\n    .emit(x: x)\n",
+            "write `x is null`",
+        ),
+        (
+            "stream S = A\n    .where(x != null)\n    .emit(x: x)\n",
+            "write `x is not null`",
+        ),
+        (
+            "stream S = A\n    .emit(missing: a.b == null)\n",
+            "write `a.b is null`",
+        ),
+        (
+            "stream S = A\n    .emit(v: if x != null then x else 0)\n",
+            "write `x is not null`",
+        ),
+        (
+            "fn f(x: int) -> bool:\n    return x == null\n",
+            "write `x is null`",
+        ),
+    ] {
+        let program = parse(vpl).unwrap_or_else(|e| panic!("{vpl}: {e}"));
+        let result = validate(vpl, &program);
+        let refused = result.diagnostics.iter().find(|d| d.code == Some("E064"));
+        assert!(
+            refused.is_some_and(|d| d.severity == Severity::Error
+                && d.hint.as_deref().is_some_and(|h| h.contains(hint))),
+            "{vpl}\n{:#?}",
+            result.diagnostics
+        );
+    }
+    for vpl in [
+        "stream S = A\n    .where(x is null or y is not null)\n    .emit(x: x)\n",
+        "stream S = A\n    .where(x == 0 and y != \"null\")\n    .emit(x: x)\n",
+    ] {
+        assert!(!has_code(&validate_vpl(vpl), "E064"), "{vpl}");
+    }
+}
+
+/// The second name of a join's source, which the result reads as its own,
+/// is the event type or stream its stream reads, where `.on()` takes that
+/// name for this source alone (J1).
+#[test]
+fn a_join_source_has_a_second_name_where_on_takes_it_for_it_alone() {
+    use varpulis_core::ast::{Stmt, StreamSource};
+    use varpulis_core::validate::join::{declared_read, second_names};
+    let names = |vpl: &str| -> Vec<Option<String>> {
+        let program = parse(vpl).expect(vpl);
+        let (join, above) = program.statements.split_last().expect(vpl);
+        let Stmt::StreamDecl {
+            source: StreamSource::Join(clauses),
+            ..
+        } = &join.node
+        else {
+            panic!("no join last: {vpl}");
+        };
+        second_names(clauses, &|name| declared_read(above, name, &|_| false))
+    };
+    let some = |name: &str| Some(name.to_string());
+    for (vpl, expected) in [
+        (
+            "stream Payments = Payment.where(amount > 0)\n\
+             stream J = join(Order, Payments)\n    .on(Order.id == Payment.order_id)\n    \
+             .window(1m)\n",
+            vec![None, some("Payment")],
+        ),
+        (
+            "stream Trades = Trade\nstream Quotes = Quote.where(bid > 0)\n\
+             stream J = join(Trades, Quotes)\n    .on(Trades.s == Quotes.s)\n    .window(1m)\n",
+            vec![some("Trade"), some("Quote")],
+        ),
+        (
+            "stream P1 = Payment.where(amount > 0)\nstream P2 = P1.where(amount < 9)\n\
+             stream J = join(Order, P2)\n    .on(Order.id == P2.order_id)\n    .window(1m)\n",
+            vec![None, some("P1")],
+        ),
+        // Two sources read `Order`: `Order.id` in `.on()` could be either.
+        (
+            "stream Buy = Order.where(side == \"buy\")\n\
+             stream Sell = Order.where(side == \"sell\")\n\
+             stream J = join(Buy, Sell)\n    .on(Buy.id == Sell.id)\n    .window(1m)\n",
+            vec![None, None],
+        ),
+        // `Payment` is the first source's own name.
+        (
+            "stream Big = Payment.where(amount > 5)\n\
+             stream J = join(Payment, Big)\n    .on(Payment.id == Big.id)\n    .window(1m)\n",
+            vec![None, None],
+        ),
+    ] {
+        assert_eq!(names(vpl), expected, "{vpl}");
+    }
+}

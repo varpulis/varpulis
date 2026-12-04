@@ -1,4 +1,8 @@
 # VPL by Example: 19 — Stream Joins
+# engine-refuses: E105
+#   Joins run on the asynchronous engine, varpulis-runtime's Engine: the
+#   varpulis CLI, the varpulis-engine library and the WASM build refuse them
+#   at load.
 #
 # join() correlates events from two or more streams by a shared key.
 #
@@ -10,7 +14,8 @@
 #       .emit(field1: field1, field2: field2)
 #
 # The join buffers events from each side for the given window. When a new event
-# matches a buffered one on the join key, the combined row is produced.
+# comes, it is matched with the latest buffered event of the other side that
+# has its key, and the combined row is produced.
 #
 # TWO THINGS THE JOIN NEEDS, both easy to forget:
 #

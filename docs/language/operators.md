@@ -56,16 +56,18 @@ as in `.where()`. Two strings compare in code point order (`"2026-01-15" <
 "2026-02-01"`, and `"Z" < "a"`), two timestamps or two durations in time.
 
 `==` and `!=` have a value for any two values: values of different types are
-unequal, so `"5" == 5` is false and `"5" != 5` is true, and `n == null` holds
-when `n` is null. Only `<`, `<=`, `>` and `>=` have no value for a pair of
+unequal, so `"5" == 5` is false and `"5" != 5` is true. Only `<`, `<=`, `>`
+and `>=` have no value for a pair of
 different types (a string and an int, say): the predicate is neither true nor
 false, does not match, and counts in `filters_without_value`. A field the event
 does not carry has no value with any of the six (see
 [Conditions without a value](syntax.md#conditions-without-a-value)).
 
-`is` always has a value: `y is null` holds for an event without `y`, where
-`y == null` has none. It takes `null` on its right and nothing else (E063):
-to compare two values, use `==`.
+`is` always has a value: `y is null` holds for an event without `y`, and for
+a `y` that is null. It takes `null` on its right and nothing else (E063): to
+compare two values, use `==`. `y == null`, `null == y` and `y != null` are
+refused (E064): for an event without `y` they had no value, and a `.where()`
+dropped the event. Write `y is null` and `y is not null`.
 
 ## Logical Operators
 

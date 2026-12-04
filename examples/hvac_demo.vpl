@@ -1,4 +1,8 @@
 # Varpulis HVAC Building Demo
+# engine-refuses: E105
+#   Joins run on the asynchronous engine, varpulis-runtime's Engine: the
+#   varpulis CLI, the varpulis-engine library and the WASM build refuse them
+#   at load.
 # Smart Building Supervision with Threshold-based Degradation Detection
 #
 # This example demonstrates:

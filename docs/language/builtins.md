@@ -65,35 +65,39 @@ Windows are specified as stream operators, not functions.
 
 ---
 
-## Join Operations (Implemented)
+## Join Operations
 
-| Function | Description | Example | Status |
-|----------|-------------|---------|--------|
-| `join(stream1, stream2, ...)` | Inner join streams | `join(EMA12, EMA26)` | Implemented |
-| `left_join(stream1, stream2, ...)` | Left outer join | `left_join(Orders, Payments)` | Implemented |
-| `right_join(stream1, stream2, ...)` | Right outer join | `right_join(Orders, Payments)` | Implemented |
-| `full_join(stream1, stream2, ...)` | Full outer join | `full_join(Orders, Payments)` | Implemented |
-| `.on(condition)` | Join condition | `.on(A.symbol == B.symbol)` | Implemented |
+Joins run on the asynchronous engine, `varpulis-runtime`'s `Engine`. The
+synchronous path (`Program`, `varpulis check`, `varpulis simulate`, a Vejas
+detect unit) refuses them at load (E105). See the
+[Joins Reference](../reference/joins.md) for what a join takes and refuses.
+
+| Function | Description | Example |
+|----------|-------------|---------|
+| `join(source1, source2, ...)` | Inner join | `join(EMA12, EMA26)` |
+| `left_join(source1, source2, ...)` | Left outer join | `left_join(Order, Payment)` |
+| `right_join(source1, source2, ...)` | Right outer join | `right_join(Order, Payment)` |
+| `full_join(source1, source2, ...)` | Full outer join | `full_join(Order, Payment)` |
+| `.on(condition)` | The key of each source: equalities between a field of two sources, joined by `and` | `.on(A.symbol == B.symbol)` |
 
 ### Join Example
 
-```varpulis
+<!-- engine-refuses: E105 -->
+```vpl
+stream EMA12 = Ema12Event
+stream EMA26 = Ema26Event
+
 # Inner join (default)
 stream MACD = join(EMA12, EMA26)
     .on(EMA12.symbol == EMA26.symbol)
     .window(1m)
-    .select(
-        symbol: EMA12.symbol,
-        macd_line: EMA12.ema_12 - EMA26.ema_26
-    )
-    .emit(event_type: "MACD")
+    .emit(symbol: EMA12.symbol, macd_line: EMA12.ema_12 - EMA26.ema_26)
 
-# Left outer join — emits even when payments are missing
-stream Enriched = left_join(
-    stream orders = OrderStream.on(order_id),
-    stream payments = PaymentStream.on(order_id)
-)
-.window(5m)
+# Left outer join: each order at once, and again when its payment arrives
+stream Enriched = left_join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(5m)
+    .emit(order_id: Order.order_id, paid: Payment.amount)
 ```
 
 ---

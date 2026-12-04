@@ -2,151 +2,233 @@
 
 Complete reference for stream join types in VPL.
 
-> **Joins do not run in the engine as it ships.** They parse and pass
-> `varpulis check`, but `varpulis simulate` and a Vejas detect unit run the
-> engine's synchronous path, which refuses a join when it loads the program:
-> `stream 'X' is a join, which the synchronous execution path does not
-> implement`. No shipped command runs the asynchronous path since the platform
-> was retired ([ADR-008](../adr/008-engine-only-platform-retired.md)). To correlate two event types today, use a
-> sequence, which runs everywhere: `A as a -> B where key == a.key as b` with
-> `.within(5m)`.
+> **Joins run on the asynchronous engine only**, `varpulis-runtime`'s
+> `Engine`. The synchronous path, which `Program`, `varpulis check`,
+> `varpulis simulate` and a Vejas detect unit use, refuses a join when it
+> loads the program (E105). It used to load the join and then fail on each
+> event that reached it. No shipped command runs the asynchronous path since
+> the platform was retired ([ADR-008](../adr/008-engine-only-platform-retired.md)).
+> To correlate two event types on the synchronous path, use a sequence:
+> `A as a -> B as b .where(b.key == a.key).within(5m)`.
 
 ## Join Types
 
-| Type | Syntax | Left Preserved | Right Preserved | Null Fill |
-|------|--------|----------------|-----------------|-----------|
-| Inner | `join(...)` | Only matched | Only matched | None |
-| Left | `left_join(...)` | All | Only matched | Right-side nulls |
-| Right | `right_join(...)` | Only matched | All | Left-side nulls |
-| Full | `full_join(...)` | All | All | Both sides |
+| Type | Syntax | Left Preserved | Right Preserved | Unmatched side |
+|------|--------|----------------|-----------------|----------------|
+| Inner | `join(...)` | Only matched | Only matched | Not emitted |
+| Left | `left_join(...)` | All | Only matched | Right key `null` |
+| Right | `right_join(...)` | Only matched | All | Left key `null` |
+| Full | `full_join(...)` | All | All | Its key `null` |
+
+---
+
+## Writing a Join
+
+A join names its sources, then says in `.on()` which field of each source is
+its key, then how long it keeps each source's events in `.window()`:
+
+<!-- engine-refuses: E105 -->
+```vpl
+stream Payments = Payment.where(status == "settled")
+
+stream Settled = join(Order, Payments)
+    .on(Order.order_id == Payments.order_id)
+    .window(5m)
+    .emit(order: Order.order_id, amount: Order.amount, paid: Payments.amount)
+```
+
+- **A source** is an event type, or a stream declared above the join.
+- **`.on()`** holds equalities between a field of one source and a field of
+  another, joined by `and`. Each source appears with one field, its key, and
+  the equalities link every source: `.on(A.k == B.k and B.k == C.k)` keys
+  three sources by `k`. The fields may have different names:
+  `.on(Order.id == Payment.order_id)`. A source may be named by the event
+  type its stream reads, `Payment.order_id` for `Payments` above, when no
+  other source reads that type.
+- **`.window(<duration>)`** is how long each source's events are kept. A join
+  without one is refused (E013).
+- **The result's fields** are read by source, `Order.amount` and
+  `Payments.amount`, and by the name `.on()` takes for a source:
+  `Payment.amount` for `Payments` above, when no other source reads
+  `Payment`. Each field is also given under its bare name, from the first
+  source that carries it.
+
+When an event comes, it is matched with the latest event of each other source
+that has the same key value. An inner join emits one result per event that
+finds a match on every other source.
+
+### What a join refuses
+
+Each of these loaded and ran otherwise than written, or not at all. They are
+refused when the program loads (E016), by `check` and by the engine:
+
+| Written | What the engine did | Write instead |
+|---|---|---|
+| `join(stream Left = LeftEvent, ...)` | never read the name `Left`, so `Left.key` keyed nothing and `Left.n` had no value | declare `stream Left = LeftEvent` above the join and write `join(Left, ...)`, or `join(LeftEvent, ...)` |
+| `RightEvent.on(...)` inside `join(...)` | read a clause's own `.on()` for one side at most | write `.on(...)` once, after the join |
+| `.on(order_id)`, or no `.on()` | keyed the join by a field named `symbol`, or guessed one from the event | `.on(Order.order_id == Payment.order_id)` |
+| `.on(A.a == B.a and A.b == B.b)` | kept one key per source, the last one written | one field per source; a key of several fields is not read yet |
+| `.on(A.k == B.k and A.n > B.n)`, `or`, a constant | dropped every term but the equalities | a condition on a match goes in `.where()` after the join |
+| `.on(A.k == B.k and C.k == D.k)` | matched all four on one value | link the two groups: `and B.k == C.k` |
+| `join(A, B)` where `A` and `B` both read `Login` with no operator, or `join(Login, Login)` | gave each `Login` to one source only, so the join never matched | a sequence, below |
+| `.aggregate()` on a join | aggregated each match alone | read the join from a stream with a time window, below |
+| `.partition_by()`, `.print()`, `.log()`, `.pattern()`, `.forecast()` on a join | gathered the matches in a window by partition, or skipped the operator | read the join from another stream |
+
+A `.where()` after the join tests the match the join made, with the latest
+event of each other source; it does not look for another pair in the window.
+
+A refused form, for reference:
+
+<!-- engine-refuses: E016, E105 -->
+```vpl
+stream Result = join(
+    stream Left = LeftEvent,
+    stream Right = RightEvent.on(Left.key == Right.key)
+)
+    .window(5m)
+    .emit(key: Left.key)
+```
+
+To correlate two events of one type, such as two logins of one user from two
+countries within 10 minutes, write a sequence. It runs on every engine:
+
+```vpl
+stream Travel = Login as a -> Login as b
+    .where(a.user == b.user and a.country != b.country)
+    .within(10m)
+    .emit(user: a.user, first: a.country, second: b.country)
+```
+
+To join two readings of one type, read it through streams whose operators
+tell them apart, such as `stream Buys = Order.where(side == "buy")`.
 
 ---
 
 ## Inner Join
 
-Produces output only when both sides have matching events within the window.
+Produces output only when every source has an event with the key within the
+window.
 
-**Syntax:**
+<!-- engine-refuses: E105 -->
 ```vpl
-stream Result = join(
-    stream Left = LeftEvent,
-    stream Right = RightEvent.on(Left.key == Right.key)
-)
-.window(5m)
-.emit(...)
+stream Result = join(LeftEvent, RightEvent)
+    .on(LeftEvent.key == RightEvent.key)
+    .window(5m)
+    .emit(key: LeftEvent.key, n: LeftEvent.n, m: RightEvent.m)
 ```
 
 **Behavior:**
-- Events are buffered per side within the window
-- When a new event arrives, it is matched against buffered events from the other side
-- Only matching pairs produce output
-- Unmatched events expire silently when the window closes
+- Events are buffered per source within the window, by key value
+- When a new event arrives, it is matched with the latest buffered event of
+  each other source that has its key
+- Unmatched events expire when the window has passed
 
 ---
 
-## Left Join
+## Outer Joins
 
-All left-side events produce output. Right-side fields are `null` when no match exists.
+Measured on the asynchronous engine, with two orders and three payments:
 
-**Syntax:**
+| At | Event |
+|----|-------|
+| 0 ms | `Order { order_id: "o1", amount: 10.0 }` |
+| 10 ms | `Order { order_id: "o2", amount: 20.0 }` |
+| 20 ms | `Payment { order_id: "o1", paid: 10.0 }` |
+| 30 ms | `Payment { order_id: "o3", paid: 5.0 }` |
+| 40 ms | `Payment { order_id: "o1", paid: 11.0 }` |
+
+<!-- engine-refuses: E105 -->
 ```vpl
-stream Result = left_join(
-    stream Left = LeftEvent,
-    stream Right = RightEvent.on(Left.key == Right.key)
-)
-.window(5m)
-.emit(...)
+stream Paid = left_join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(1m)
+    .emit(
+        order: Order.order_id,
+        payment: Payment.order_id,
+        paid: Payment.paid,
+        unpaid: Payment.order_id is null
+    )
 ```
 
-**Behavior:**
-- Every left event is guaranteed to produce at least one output event
-- If a matching right event exists, fields are joined normally
-- If no matching right event exists within the window, right-side fields are `null`
-- Unmatched left events emit at window close (or immediately if configured)
+| At | `join` | `left_join` | `right_join` | `full_join` |
+|----|--------|-------------|--------------|-------------|
+| 0 ms | | o1, payment `null`, no `paid`, unpaid | | o1, payment `null`, no `paid`, unpaid |
+| 10 ms | | o2, payment `null`, no `paid`, unpaid | | o2, payment `null`, no `paid`, unpaid |
+| 20 ms | o1, o1, paid 10.0 | o1, o1, paid 10.0 | o1, o1, paid 10.0 | o1, o1, paid 10.0 |
+| 30 ms | | | order `null`, o3, paid 5.0 | order `null`, o3, paid 5.0 |
+| 40 ms | o1, o1, paid 11.0 | o1, o1, paid 11.0 | o1, o1, paid 11.0 | o1, o1, paid 11.0 |
 
-**Use cases:**
-- Find orders without payments
-- Enrich events with optional reference data
-- Detect missing acknowledgments
+- **An unmatched event comes out at once**, with the other side's key field
+  `null` and none of the other side's fields: `Payment.order_id` is `null`,
+  `Payment.paid` is not there. It is not held until the window closes. An
+  `.emit()` that reads `Payment.paid` leaves it out, and counts it in
+  `values_left_out`.
+- **It comes out again when its match arrives**: in a left join, an order paid
+  after it was placed is emitted twice, first unmatched, then matched.
+- **Test the missing side with `is null`**: `Payment.order_id is null` and
+  `Payment.paid is null` both hold for an unmatched order. `==` and `!=` with
+  `null` are refused (E064): for a field the event does not carry they have no
+  value, and a `.where()` drops the event.
+
+`right_join(A, B)` is `left_join(B, A)` with the roles of the sources swapped.
+
+### Orders without a payment
+
+To find the events of one type that no event of another type follows, use an
+absence. It emits once per order left unpaid, when its 5 minutes have passed,
+where a left join emits every order at once, paid or not:
+
+```vpl
+pattern Unpaid =
+    Order as o
+    -> NOT Payment where order_id == o.order_id
+    within 5m
+
+stream UnpaidOrders = Unpaid
+    .emit(order: o.order_id, amount: o.amount)
+```
 
 ---
 
-## Right Join
+## Aggregating Matches
 
-All right-side events produce output. Left-side fields are `null` when no match exists.
+A join gives each match on its own. To count or sum the matches, read the
+join from a stream with a time window:
 
-**Syntax:**
+<!-- engine-refuses: E105 -->
 ```vpl
-stream Result = right_join(
-    stream Left = LeftEvent,
-    stream Right = RightEvent.on(Left.key == Right.key)
-)
-.window(5m)
-.emit(...)
+stream Matches = join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(5m)
+    .emit(order: Order.order_id, paid: Payment.amount)
+
+stream PaidPerMinute = Matches
+    .window(1m)
+    .aggregate(n: count(), total: sum(paid))
+    .emit(n: n, total: total)
 ```
 
-**Behavior:**
-- Mirror of left join: every right event produces output
-- Left-side fields are `null` when unmatched
-
-**Note:** `right_join(A, B)` is semantically equivalent to `left_join(B, A)` with swapped field references.
+A match is dated at the latest event of its pair, so a window over the
+join's results closes once the clocks of the join's sources pass its end,
+as a window over any stream does. The join's own `.window()`, how long it
+keeps each source's events, does not hold it back.
 
 ---
 
-## Full Join
+## Multi-Source Joins
 
-All events from both sides produce output.
+Every source is keyed by one field, and the equalities link them all:
 
-**Syntax:**
+<!-- engine-refuses: E105 -->
 ```vpl
-stream Result = full_join(
-    stream Left = LeftEvent,
-    stream Right = RightEvent.on(Left.key == Right.key)
-)
-.window(5m)
-.emit(...)
+stream Fulfilled = join(Order, Shipment, Invoice)
+    .on(Order.order_id == Shipment.order_id and Shipment.order_id == Invoice.order_id)
+    .window(1h)
+    .emit(order: Order.order_id, carrier: Shipment.carrier, total: Invoice.total)
 ```
 
-**Behavior:**
-- Matched pairs produce output with all fields populated
-- Unmatched left events produce output with null right-side fields
-- Unmatched right events produce output with null left-side fields
-
-**Use cases:**
-- Reconciliation (detect mismatches from either side)
-- Data quality monitoring
-- Complete audit trails
-
----
-
-## Join Conditions
-
-### Simple Equality
-
-```vpl
-.on(Left.key == Right.key)
-```
-
-### Composite Keys
-
-```vpl
-.on(Left.customer_id == Right.customer_id
-    and Left.region == Right.region)
-```
-
-### Multi-Stream Joins
-
-```vpl
-stream Result = join(
-    stream A = EventA,
-    stream B = EventB.on(A.id == B.a_id),
-    stream C = EventC.on(A.id == C.a_id)
-)
-.window(5m)
-.emit(...)
-```
-
-Multi-stream joins evaluate pairwise: A matches B, then the result matches C.
+An event is matched with the latest event of each other source that has its
+key value: the join emits once all three have one within the window.
 
 ---
 
@@ -169,48 +251,16 @@ argument was read as a one-minute slide, and is now refused (E080).
 
 ---
 
-## Null-Fill Behavior
-
-For outer joins, unmatched fields are filled with VPL `null`:
-
-```vpl
-# Detect null-filled fields
-.where(Right.field == null)      # Unmatched right
-.where(Left.field != null)       # Matched left
-
-# Provide defaults
-.emit(
-    value: if Right.amount != null then Right.amount else 0
-)
-```
-
-Null comparisons follow SQL semantics:
-- `null == null` evaluates to `false`
-- `null != value` evaluates to `true`
-- Use `== null` / `!= null` for null checks
-
----
-
 ## Performance Notes
 
-- **Buffer size**: Each side buffers events within the window. Memory is `O(events_per_window × 2)`
-- **Match complexity**: each side's buffer is keyed by the join key's value, so a new event is compared only with the buffered events that share its key
-- **Window size**: Smaller windows reduce memory and improve match latency
+- **Buffer size**: each source buffers its events within the window, keyed by
+  the value of its key
+- **Match complexity**: a new event is compared only with the buffered events
+  that share its key value
+- **Window size**: smaller windows reduce memory
 
-### No Partitioning Needed
-
-A join clause takes nothing but `.on(...)`, so `.partition_by()` cannot be put
-inside `join(...)`, and it would not help: the buffers are already keyed by the
-join key, as the match complexity above says.
-
-```vpl
-stream Result = join(
-    stream A = EventA,
-    stream B = EventB.on(A.key == B.key)
-)
-.window(5m)
-.emit(key: A.key, a_value: A.value, b_value: B.value)
-```
+The buffers are keyed by the join key already, so a join takes no
+`.partition_by()` (E016).
 
 ---
 
@@ -219,13 +269,13 @@ stream Result = join(
 | Component | Location |
 |-----------|----------|
 | JoinType enum | `varpulis-core/src/ast.rs` |
-| Join execution | `varpulis-runtime/src/engine.rs` |
-| Null emission | `varpulis-runtime/src/join.rs` |
+| How `.on()` is read, for `check` and the engine | `varpulis-core/src/validate/join.rs` |
+| Matching and null emission | `varpulis-runtime/src/join.rs` |
 
 ---
 
 ## See Also
 
-- [Outer Joins Tutorial](../tutorials/outer-joins-tutorial.md) -- Step-by-step outer join examples
-- [Language Tutorial Part 5: Joins](../tutorials/language-tutorial.md#part-5-joins) -- Inner join patterns
-- [Windows & Aggregations Reference](windows-aggregations.md) -- Window types for joins
+- [Outer Joins Tutorial](../tutorials/outer-joins-tutorial.md): outer joins step by step
+- [Language Tutorial Part 5: Joins](../tutorials/language-tutorial.md#part-5-joins): inner joins
+- [Windows & Aggregations Reference](windows-aggregations.md): window types

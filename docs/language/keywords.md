@@ -40,10 +40,10 @@ set aside and not implemented at all.
 | `from` | Connector source binding (`.from()`) |
 | `where` | Filtering |
 | `select` | Projection |
-| `join` | Inner stream join. Not run by the shipped engine: the first event a join receives is an error |
-| `left_join` | Left outer join. Not run by the shipped engine: the first event a join receives is an error |
-| `right_join` | Right outer join. Not run by the shipped engine: the first event a join receives is an error |
-| `full_join` | Full outer join. Not run by the shipped engine: the first event a join receives is an error |
+| `join` | Inner stream join. Run by the asynchronous engine; the shipped engine refuses it at load (E105) |
+| `left_join` | Left outer join. Run by the asynchronous engine; the shipped engine refuses it at load (E105) |
+| `right_join` | Right outer join. Run by the asynchronous engine; the shipped engine refuses it at load (E105) |
+| `full_join` | Full outer join. Run by the asynchronous engine; the shipped engine refuses it at load (E105) |
 | `merge` | Stream merge |
 | `window` | Time window |
 | `aggregate` | Aggregation |
