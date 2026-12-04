@@ -440,8 +440,8 @@ It is the same window on both execution paths and in every build.
 - A constant is read in a function's body, in the branches of a
   `merge(...)` and in every operator, as elsewhere. Each read a field of
   that name, which had no value: a merge branch `.where(x > T)` dropped
-  every event. A function's parameter, or a name
-  its body assigns, hides the constant.
+  every event. A function's parameter, or a name its body assigns, hides
+  the constant.
 
 ### Fixed: the editor offers what `check` accepts
 
