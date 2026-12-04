@@ -154,7 +154,9 @@ Multi-stream joins evaluate pairwise: A matches B, then the result matches C.
 
 A join needs a time window, `.window(<duration>)`. When an event comes, it
 is matched with the latest event of each other side that has its key and is
-stamped at most that long before it. A join without a window, or with a
+stamped at most that long before it. Two keys are one when `==` calls them
+equal, as for a partition: `7` and `7.0` join, `7` and `"7"` do not. An event
+without its key field joins nothing, and counts in `filters_without_value`. A join without a window, or with a
 count, a slide or a session gap, is refused when the program loads (E013).
 Without one it kept its events a minute, whatever the program said, and it
 read no count, slide or gap.

@@ -3,7 +3,7 @@
 //! Takes a single `RecordBatch` + a list of `(alias, accumulator, field)`
 //! specs, hashes the group-key column(s) via [`GroupKeyEncoder`], resizes
 //! each accumulator, calls `update_batch` on each, and drains the per-group
-//! results back out in the same `Vec<(String, IndexMap<String, Value>)>`
+//! results back out in the same `Vec<(PartitionKey, IndexMap<String, Value>)>`
 //! shape that `PartitionedAggregatorState::apply_row` returns. The row
 //! path and the columnar path are therefore interchangeable from the
 //! perspective of the rest of the pipeline.
@@ -16,7 +16,7 @@
 use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::{ArrowError, Field};
 use indexmap::IndexMap;
-use varpulis_core::Value;
+use varpulis_core::{PartitionKey, Value};
 
 use super::accumulator::ColumnarAccumulator;
 use super::group_keys::GroupKeyEncoder;
@@ -35,12 +35,6 @@ pub(crate) struct ColumnarGroupedAggregator {
     specs: Vec<AggSpec>,
     key_field_names: Vec<String>,
     encoder: GroupKeyEncoder,
-    /// Lightweight string-keyed group lookup for the single-event fast
-    /// path. Populated lazily alongside the RowConverter-based `encoder`
-    /// so that both paths see the same group indices. Phase 2 fast path
-    /// uses this instead of building a 1-row RecordBatch.
-    fast_group_map: rustc_hash::FxHashMap<String, u32>,
-    next_fast_group: u32,
 }
 
 impl ColumnarGroupedAggregator {
@@ -50,23 +44,10 @@ impl ColumnarGroupedAggregator {
     /// `key_fields` describes the columns to group by; typical phase-1
     /// usage passes a single-element slice with just the partition key.
     pub(crate) fn try_new(key_fields: &[Field], specs: Vec<AggSpec>) -> Result<Self, ArrowError> {
-        Self::try_new_with_hint(key_fields, specs, 0)
-    }
-
-    pub(crate) fn try_new_with_hint(
-        key_fields: &[Field],
-        specs: Vec<AggSpec>,
-        group_count_hint: usize,
-    ) -> Result<Self, ArrowError> {
         Ok(Self {
             specs,
             key_field_names: key_fields.iter().map(|f| f.name().clone()).collect(),
             encoder: GroupKeyEncoder::new(key_fields)?,
-            fast_group_map: rustc_hash::FxHashMap::with_capacity_and_hasher(
-                group_count_hint,
-                Default::default(),
-            ),
-            next_fast_group: 0,
         })
     }
 
@@ -86,8 +67,8 @@ impl ColumnarGroupedAggregator {
             .collect::<Result<Vec<_>, _>>()?;
 
         // 2. Encode group keys. The display_fn pulls the first row's
-        //    value out of the (single) key column and renders via
-        //    `Value::to_partition_key` to match the row path exactly.
+        //    value out of the (single) key column, as a `PartitionKey` to
+        //    match the row path exactly.
         let key_cols_for_display = key_cols.clone();
         let (group_indices, total_groups) = self.encoder.encode_batch(&key_cols, |row_idx| {
             display_key_for_row(&key_cols_for_display, row_idx)
@@ -105,16 +86,9 @@ impl ColumnarGroupedAggregator {
         Ok(())
     }
 
-    pub(crate) fn drain_as_row_results(mut self) -> Vec<(String, IndexMap<String, Value>)> {
-        // Groups may have been populated via the columnar `update()`
-        // path (uses the `encoder` / RowConverter) OR the single-event
-        // `update_single_event()` path (uses `fast_group_map`). In
-        // practice a given aggregator instance uses one or the other,
-        // never both in the same session, but we handle the union.
-        let total = self
-            .encoder
-            .total_groups()
-            .max(self.next_fast_group as usize);
+    /// The result of each group, in group-index order.
+    pub(crate) fn drain_as_row_results(mut self) -> Vec<(PartitionKey, IndexMap<String, Value>)> {
+        let total = self.encoder.total_groups();
 
         // Evaluate each accumulator once — returns a total-group-length
         // Arrow array, which we index per group below.
@@ -124,26 +98,8 @@ impl ColumnarGroupedAggregator {
             .map(|spec| (spec.alias.clone(), spec.accumulator.evaluate()))
             .collect();
 
-        // Collect display keys in group-index order. Merge from both
-        // sources (encoder for columnar path, fast_group_map for
-        // single-event path).
-        let mut keys: Vec<(usize, String)> = self
-            .encoder
-            .iter_keys()
-            .map(|(gi, s)| (gi, s.to_string()))
-            .collect();
-        // Add keys from the fast path that aren't already present.
-        let encoder_gis: std::collections::HashSet<usize> =
-            keys.iter().map(|(gi, _)| *gi).collect();
-        for (display_key, &gi) in &self.fast_group_map {
-            if !encoder_gis.contains(&(gi as usize)) {
-                keys.push((gi as usize, display_key.clone()));
-            }
-        }
-        keys.sort_unstable_by_key(|(gi, _)| *gi);
-
         let mut out = Vec::with_capacity(total);
-        for (gi, display_key) in keys {
+        for (gi, display_key) in self.encoder.into_keys() {
             let mut map = IndexMap::with_capacity(evaluated.len());
             for (alias, arr) in &evaluated {
                 map.insert(alias.clone(), array_value_at(arr.as_ref(), gi));
@@ -154,25 +110,14 @@ impl ColumnarGroupedAggregator {
     }
 }
 
-/// Render the `row_idx`-th value of a single-column key as its
-/// `to_partition_key()` string, matching the row-oriented path's
-/// `Value::to_partition_key().into_owned()` behaviour.
-///
-/// For multi-column keys (phase 2+), we'd join the individual
-/// `to_partition_key()` strings with a separator. Phase 1 only uses one
-/// key column.
-fn display_key_for_row(key_cols: &[ArrayRef], row_idx: usize) -> String {
-    if key_cols.is_empty() {
-        return "default".to_string();
-    }
-    // Phase 1: single key column. Take the first.
-    let col = &key_cols[0];
-    let v = array_value_at(col.as_ref(), row_idx);
-    // Match the row path: missing/null → "default".
-    if matches!(v, Value::Null) {
-        return "default".to_string();
-    }
-    v.to_partition_key().into_owned()
+/// The key of the `row_idx`-th row of a single-column key, as the row
+/// path keys it. The caller sends only key columns that hold every key
+/// as it is (`arrow_bridge::column_is_a_key`).
+fn display_key_for_row(key_cols: &[ArrayRef], row_idx: usize) -> PartitionKey {
+    let value = key_cols
+        .first()
+        .map_or(Value::Null, |col| array_value_at(col.as_ref(), row_idx));
+    PartitionKey::from_value(value)
 }
 
 /// Read the scalar value at position `i` of a generic Arrow array.
@@ -256,22 +201,23 @@ mod tests {
         // Sort for deterministic assertions — iter_keys yields by group_idx,
         // which is insertion order ("d0" first, then "d1", then "d2").
         results.sort_by(|a, b| a.0.cmp(&b.0));
+        let key = |s: &str| PartitionKey::of(&Value::str(s));
 
         // d0: sum=10+30+60=100, count=3, avg=100/3
         // d1: sum=20+50=70, count=2, avg=35
         // d2: sum=40, count=1, avg=40
-        assert_eq!(results[0].0, "d0");
+        assert_eq!(results[0].0, key("d0"));
         assert_eq!(results[0].1["s"], Value::Float(100.0));
         let d0_avg = results[0].1["a"].as_float().unwrap();
         assert!((d0_avg - 100.0 / 3.0).abs() < 1e-9);
         assert_eq!(results[0].1["c"], Value::Int(3));
 
-        assert_eq!(results[1].0, "d1");
+        assert_eq!(results[1].0, key("d1"));
         assert_eq!(results[1].1["s"], Value::Float(70.0));
         assert_eq!(results[1].1["a"], Value::Float(35.0));
         assert_eq!(results[1].1["c"], Value::Int(2));
 
-        assert_eq!(results[2].0, "d2");
+        assert_eq!(results[2].0, key("d2"));
         assert_eq!(results[2].1["s"], Value::Float(40.0));
         assert_eq!(results[2].1["a"], Value::Float(40.0));
         assert_eq!(results[2].1["c"], Value::Int(1));

@@ -1367,8 +1367,10 @@ mod columnar_mixes {
             "stream S = A.partition_by(k).window(1m).aggregate(n: count(), s: sum(x)).emit(n: n, s: s)",
             events,
         );
-        assert_eq!(out, vec![numbers(&[("n", 40.0), ("s", 40.0)])]);
-        // `1` then thirty-nine `1.0`.
+        // Two keys, by number then string.
+        let twenty = numbers(&[("n", 20.0), ("s", 20.0)]);
+        assert_eq!(out, vec![twenty.clone(), twenty]);
+        // `1` then thirty-nine `1.0`: one key.
         let events = forty(
             &[("k", Value::Int(1)), ("x", Value::Int(1))],
             &[("k", Value::Float(1.0)), ("x", Value::Float(2.5))],
@@ -1378,7 +1380,7 @@ mod columnar_mixes {
             events,
         );
         assert_eq!(out, vec![numbers(&[("n", 40.0), ("s", 98.5)])]);
-        // One event without the key.
+        // One event without the key, in no window.
         let events: Vec<Event> = forty(&[], &[])
             .into_iter()
             .enumerate()
@@ -1395,14 +1397,6 @@ mod columnar_mixes {
             "stream S = A.partition_by(k).window(1m).aggregate(n: count(), s: sum(x)).emit(n: n, s: s)",
             events,
         );
-        let mut out = out;
-        out.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        assert_eq!(
-            out,
-            vec![
-                numbers(&[("n", 1.0), ("s", 1.0)]),
-                numbers(&[("n", 39.0), ("s", 39.0)])
-            ]
-        );
+        assert_eq!(out, vec![numbers(&[("n", 39.0), ("s", 39.0)])]);
     }
 }

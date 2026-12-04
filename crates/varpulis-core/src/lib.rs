@@ -61,6 +61,7 @@ pub mod event;
 pub mod event_time;
 pub mod limits;
 pub mod pagination;
+pub mod partition_key;
 pub mod plan;
 pub mod security;
 pub mod span;
@@ -70,6 +71,7 @@ pub mod value;
 
 pub use ast::*;
 pub use event::{Event, FieldKey, SharedEvent};
+pub use partition_key::PartitionKey;
 pub use span::Span;
 pub use types::*;
 pub use value::Value;

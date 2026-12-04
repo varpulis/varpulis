@@ -1,6 +1,5 @@
 //! Runtime values for VPL
 
-use std::borrow::Cow;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -215,8 +214,11 @@ impl Value {
         }
     }
 
-    /// Fast partition key extraction: returns `Cow` to avoid allocation for string keys.
-    pub fn to_partition_key(&self) -> Cow<'_, str> {
+    /// The text a key was filed under before keys had a kind: `7` and `"7"`
+    /// give the same text. The engine no longer reads it.
+    #[deprecated(note = "use `PartitionKey`, which keeps the kind of the key")]
+    pub fn to_partition_key(&self) -> std::borrow::Cow<'_, str> {
+        use std::borrow::Cow;
         match self {
             Self::Str(s) => Cow::Borrowed(&**s),
             Self::Int(n) => Cow::Owned(n.to_string()),
@@ -881,37 +883,6 @@ mod tests {
 
         // Should only have one zero value
         assert_eq!(set.len(), 1);
-    }
-
-    // ==========================================================================
-    // Partition Key Tests
-    // ==========================================================================
-
-    #[test]
-    fn test_partition_key_str_borrows() {
-        let v = Value::str("device-42");
-        let key = v.to_partition_key();
-        assert_eq!(&*key, "device-42");
-        // Str variant should borrow, not allocate
-        assert!(matches!(key, Cow::Borrowed(_)));
-    }
-
-    #[test]
-    fn test_partition_key_int_owned() {
-        let v = Value::Int(99);
-        let key = v.to_partition_key();
-        assert_eq!(&*key, "99");
-        assert!(matches!(key, Cow::Owned(_)));
-    }
-
-    #[test]
-    fn test_partition_key_bool_borrows() {
-        assert_eq!(&*Value::Bool(true).to_partition_key(), "true");
-        assert_eq!(&*Value::Bool(false).to_partition_key(), "false");
-        assert!(matches!(
-            Value::Bool(true).to_partition_key(),
-            Cow::Borrowed(_)
-        ));
     }
 
     // ==========================================================================

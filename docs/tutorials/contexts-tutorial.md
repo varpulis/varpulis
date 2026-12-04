@@ -391,9 +391,10 @@ varpulis simulate -p parallel_windows.vpl -e parallel_windows.evt --verbose
 ```
 
 `stddev` is the sample standard deviation. An aggregate item must be an
-aggregate function, so the partition key comes out through `last(sensor_id)`;
-a bare `sensor_id: sensor_id` is rejected by `varpulis check` (E073). The key
-is also in `_partition`.
+aggregate function: a bare `sensor_id: sensor_id` in `.aggregate()` is
+rejected by `varpulis check` (E073). The result carries the key anyway, under
+its own name, so `.emit(sensor_id: sensor_id)` reads it without
+`last(sensor_id)`, and under `_partition`.
 
 ### Without Contexts (Baseline)
 

@@ -1726,6 +1726,9 @@ impl Engine {
         for stream in self.streams.values() {
             c.filters_without_value += stream.filters_without_value;
             c.calls_cut += stream.calls_cut;
+            if let Some(join) = &stream.join_buffer {
+                c.filters_without_value += join.events_without_key();
+            }
             if let Some(sase) = &stream.sase_engine {
                 c.runs_dropped += sase.total_runs_dropped;
                 c.runs_evicted += sase.total_runs_evicted;
@@ -1739,6 +1742,17 @@ impl Engine {
                     RuntimeOp::Window(WindowType::PartitionedTumbling(w)) => w.late_events(),
                     RuntimeOp::Window(WindowType::PartitionedSliding(w)) => w.late_events(),
                     RuntimeOp::Window(WindowType::PartitionedSession(w)) => w.late_events(),
+                    _ => 0,
+                };
+                // An event without the key of a partition joins none, as a
+                // condition on a field the event lacks has no value.
+                c.filters_without_value += match op {
+                    RuntimeOp::Window(WindowType::PartitionedTumbling(w)) => w.events_without_key(),
+                    RuntimeOp::Window(WindowType::PartitionedSliding(w)) => w.events_without_key(),
+                    RuntimeOp::Window(WindowType::PartitionedSession(w)) => w.events_without_key(),
+                    RuntimeOp::PartitionedWindow(w) => w.without_key,
+                    RuntimeOp::PartitionedSlidingCountWindow(w) => w.without_key,
+                    RuntimeOp::PartitionedAggregate(a) => a.without_key,
                     _ => 0,
                 };
             }
@@ -2253,12 +2267,13 @@ impl Engine {
                         for (key, cw) in &pw.windows {
                             let sub_cp = cw.checkpoint();
                             partitions.insert(
-                                key.clone(),
+                                key.snapshot_text(),
                                 crate::persistence::PartitionedWindowCheckpoint {
                                     events: sub_cp.events,
                                     window_start_ms: sub_cp.window_start_ms,
                                     ..Default::default()
-                                },
+                                }
+                                .with_key(key),
                             );
                         }
                         window_states.insert(
@@ -2276,13 +2291,14 @@ impl Engine {
                         for (key, scw) in &pw.windows {
                             let sub_cp = scw.checkpoint();
                             partitions.insert(
-                                key.clone(),
+                                key.snapshot_text(),
                                 crate::persistence::PartitionedWindowCheckpoint {
                                     events: sub_cp.events,
                                     window_start_ms: sub_cp.window_start_ms,
                                     since_emit: sub_cp.since_emit,
                                     ..Default::default()
-                                },
+                                }
+                                .with_key(key),
                             );
                         }
                         window_states.insert(
@@ -2397,8 +2413,14 @@ impl Engine {
                             WindowType::PartitionedTumbling(w) => w.restore(wcp),
                             WindowType::PartitionedSliding(w) => w.restore(wcp),
                         },
+                        // A partition is filed under its key as `Partitioned`
+                        // restores it (`PartitionedWindowCheckpoint::key`).
                         RuntimeOp::PartitionedWindow(pw) => {
-                            for (key, pcp) in &wcp.partitions {
+                            for (text, pcp) in &wcp.partitions {
+                                let Some(key) = pcp.key(&pw.partition_key, text) else {
+                                    pw.without_key += pcp.events.len() as u64;
+                                    continue;
+                                };
                                 let sub_wcp = crate::persistence::WindowCheckpoint {
                                     events: pcp.events.clone(),
                                     window_start_ms: pcp.window_start_ms,
@@ -2406,20 +2428,24 @@ impl Engine {
                                 };
                                 let window = pw
                                     .windows
-                                    .entry(key.clone())
+                                    .entry(key)
                                     .or_insert_with(|| CountWindow::new(pw.window_size));
                                 window.restore(&sub_wcp);
                             }
                         }
                         RuntimeOp::PartitionedSlidingCountWindow(pw) => {
-                            for (key, pcp) in &wcp.partitions {
+                            for (text, pcp) in &wcp.partitions {
+                                let Some(key) = pcp.key(&pw.partition_key, text) else {
+                                    pw.without_key += pcp.events.len() as u64;
+                                    continue;
+                                };
                                 let sub_wcp = crate::persistence::WindowCheckpoint {
                                     events: pcp.events.clone(),
                                     window_start_ms: pcp.window_start_ms,
                                     since_emit: pcp.since_emit,
                                     ..Default::default()
                                 };
-                                let window = pw.windows.entry(key.clone()).or_insert_with(|| {
+                                let window = pw.windows.entry(key).or_insert_with(|| {
                                     SlidingCountWindow::new(pw.window_size, pw.slide_size)
                                 });
                                 window.restore(&sub_wcp);

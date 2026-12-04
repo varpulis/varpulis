@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use chrono::DateTime;
+use varpulis_core::PartitionKey;
 use varpulis_sase::{
     AndState, KleeneCapture, OrFamily, Run, SaseEngine, SharedEvent, StackEntry, Timestamp,
 };
@@ -214,7 +215,7 @@ impl SaseCheckpointExt for SaseEngine {
                 let mut runs: Vec<&Run> = partition.all_runs().collect();
                 runs.sort_by_key(|r| r.seq);
                 let run_cps = runs.into_iter().map(|r| r.checkpoint()).collect();
-                (k.clone(), run_cps)
+                (k.snapshot_text(), run_cps)
             })
             .collect();
 
@@ -249,20 +250,20 @@ impl SaseCheckpointExt for SaseEngine {
         // the key the partition "": the first two part, and a run an event
         // without the key opened is in no partition now, so it is dropped.
         let field = self.partition_by().map(str::to_string);
-        let mut partitions: rustc_hash::FxHashMap<String, Vec<Run>> =
+        let mut partitions: rustc_hash::FxHashMap<PartitionKey, Vec<Run>> =
             rustc_hash::FxHashMap::default();
         for (k, runs) in &cp.partitioned_runs {
             for run in runs.iter().map(Run::from_checkpoint) {
                 let opened_by = run.stack.first().map(|entry| Arc::clone(&entry.event));
                 let key = match (&field, opened_by) {
                     (Some(field), Some(event)) => match event.get(field) {
-                        Some(value) => varpulis_sase::partition_key(value).into_owned(),
+                        Some(value) => PartitionKey::of(value),
                         None => {
                             self.total_runs_dropped += 1;
                             continue;
                         }
                     },
-                    _ => k.clone(),
+                    _ => PartitionKey::from_snapshot_text(k),
                 };
                 partitions.entry(key).or_default().push(run);
             }

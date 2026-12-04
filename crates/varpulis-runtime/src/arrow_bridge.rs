@@ -108,10 +108,10 @@ pub(crate) fn column_reads_whole(events: &[SharedEvent], schema: &Schema, name: 
     })
 }
 
-/// Whether the column `name` of `schema` groups `events` as the row path
-/// does: every event carries the key, and every key is a string in a string
-/// column, an int in an int column or a bool in a bool column. Floats,
-/// other kinds and keyless events take the row path.
+/// Whether the column `name` of `schema` groups `events` by their
+/// [`varpulis_core::PartitionKey`]: every event carries the key, and every
+/// key is a string in a string column, an int in an int column or a bool in
+/// a bool column. Floats, other kinds and keyless events take the row path.
 pub(crate) fn column_is_a_key(events: &[SharedEvent], schema: &Schema, name: &str) -> bool {
     let Ok(field) = schema.field_with_name(name) else {
         return false;

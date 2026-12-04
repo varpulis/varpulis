@@ -8,7 +8,7 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use varpulis_core::ast::{ConfigValue, Expr, SasePatternExpr};
-use varpulis_core::Value;
+use varpulis_core::{PartitionKey, Value};
 
 use crate::aggregation::Aggregator;
 use crate::event::SharedEvent;
@@ -523,11 +523,15 @@ pub struct StreamProcessResult {
     pub sink_events_sent: u64,
 }
 
-/// State for partitioned windows - maintains separate windows per partition key
+/// A count window per value of a key field, `.partition_by(<field>)`.
+/// Two events share a key when `==` calls their values equal; an event
+/// without the field joins no window, and is counted in `without_key`.
 pub struct PartitionedWindowState {
     pub partition_key: String,
     pub window_size: usize, // For count-based windows
-    pub windows: FxHashMap<String, CountWindow>,
+    pub windows: FxHashMap<PartitionKey, CountWindow>,
+    /// Events dropped for want of the key field.
+    pub without_key: u64,
 }
 
 impl PartitionedWindowState {
@@ -536,14 +540,15 @@ impl PartitionedWindowState {
             partition_key,
             window_size,
             windows: FxHashMap::default(),
+            without_key: 0,
         }
     }
 
     pub fn add(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
-        let key = event.get(&self.partition_key).map_or_else(
-            || "default".to_string(),
-            |v| v.to_partition_key().into_owned(),
-        );
+        let Some(key) = event.get(&self.partition_key).map(PartitionKey::of) else {
+            self.without_key += 1;
+            return None;
+        };
 
         let window = self
             .windows
@@ -554,12 +559,15 @@ impl PartitionedWindowState {
     }
 }
 
-/// State for partitioned sliding count windows - maintains separate sliding windows per partition key
+/// A sliding count window per value of a key field, keyed as
+/// [`PartitionedWindowState`] is.
 pub struct PartitionedSlidingCountWindowState {
     pub partition_key: String,
     pub window_size: usize,
     pub slide_size: usize,
-    pub windows: FxHashMap<String, SlidingCountWindow>,
+    pub windows: FxHashMap<PartitionKey, SlidingCountWindow>,
+    /// Events dropped for want of the key field.
+    pub without_key: u64,
 }
 
 impl PartitionedSlidingCountWindowState {
@@ -569,14 +577,15 @@ impl PartitionedSlidingCountWindowState {
             window_size,
             slide_size,
             windows: FxHashMap::default(),
+            without_key: 0,
         }
     }
 
     pub fn add(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
-        let key = event.get(&self.partition_key).map_or_else(
-            || "default".to_string(),
-            |v| v.to_partition_key().into_owned(),
-        );
+        let Some(key) = event.get(&self.partition_key).map(PartitionKey::of) else {
+            self.without_key += 1;
+            return None;
+        };
 
         let window = self
             .windows
@@ -702,11 +711,17 @@ fn columnar_reads_whole(
     })
 }
 
-/// State for partitioned aggregators
+/// An aggregate per value of a key field.
+///
+/// `.partition_by(<field>)` before `.aggregate()`. Two events share a group
+/// when `==` calls their keys equal ([`PartitionKey`]); an event without
+/// the field joins no group, and is counted in `without_key`.
 #[derive(Debug)]
 pub struct PartitionedAggregatorState {
     pub partition_key: String,
     pub aggregator_template: Aggregator,
+    /// Events dropped for want of the key field.
+    pub without_key: u64,
     /// Schema cache reused across calls so every fire doesn't re-infer the
     /// event schema. Only populated on the columnar fast path.
     #[cfg(feature = "arrow")]
@@ -718,6 +733,7 @@ impl PartitionedAggregatorState {
         Self {
             partition_key,
             aggregator_template: aggregator,
+            without_key: 0,
             #[cfg(feature = "arrow")]
             schema_cache: crate::arrow_bridge::SchemaCache::new(),
         }
@@ -726,8 +742,12 @@ impl PartitionedAggregatorState {
     /// Entry point called by the pipeline executor. Dispatches between the
     /// row-oriented path (always available) and the streaming columnar
     /// path (behind `arrow` feature, gated on batch size and supported
-    /// aggregate-function set).
-    pub fn apply(&mut self, events: &[SharedEvent]) -> Vec<(String, IndexMap<String, Value>)> {
+    /// aggregate-function set). The results come by key, in the order of
+    /// [`PartitionKey`].
+    pub fn apply(
+        &mut self,
+        events: &[SharedEvent],
+    ) -> Vec<(PartitionKey, IndexMap<String, Value>)> {
         #[cfg(feature = "arrow")]
         {
             // Columnar fast path. Criteria:
@@ -760,25 +780,31 @@ impl PartitionedAggregatorState {
     /// can measure each path directly. NOT part of the public API and
     /// may change without notice.
     #[doc(hidden)]
-    pub fn apply_row(&mut self, events: &[SharedEvent]) -> Vec<(String, IndexMap<String, Value>)> {
+    pub fn apply_row(
+        &mut self,
+        events: &[SharedEvent],
+    ) -> Vec<(PartitionKey, IndexMap<String, Value>)> {
         // Group events by partition key - use Arc::clone to avoid deep clones
-        let mut partitions: FxHashMap<String, Vec<SharedEvent>> = FxHashMap::default();
+        let mut partitions: FxHashMap<PartitionKey, Vec<SharedEvent>> = FxHashMap::default();
 
         for event in events {
-            let key = event.get(&self.partition_key).map_or_else(
-                || "default".to_string(),
-                |v| v.to_partition_key().into_owned(),
-            );
-            partitions.entry(key).or_default().push(Arc::clone(event));
+            match event.get(&self.partition_key) {
+                Some(value) => partitions
+                    .entry(PartitionKey::of(value))
+                    .or_default()
+                    .push(Arc::clone(event)),
+                None => self.without_key += 1,
+            }
         }
 
-        // Apply aggregator to each partition using apply_shared
-        let mut results = Vec::new();
-        for (key, partition_events) in partitions {
-            let result = self.aggregator_template.apply_shared(&partition_events);
-            results.push((key, result));
-        }
-
+        let mut results: Vec<_> = partitions
+            .into_iter()
+            .map(|(key, partition_events)| {
+                let result = self.aggregator_template.apply_shared(&partition_events);
+                (key, result)
+            })
+            .collect();
+        results.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         results
     }
 
@@ -797,7 +823,7 @@ impl PartitionedAggregatorState {
     pub fn apply_columnar(
         &mut self,
         events: &[SharedEvent],
-    ) -> Option<Vec<(String, IndexMap<String, Value>)>> {
+    ) -> Option<Vec<(PartitionKey, IndexMap<String, Value>)>> {
         use crate::arrow_aggregate::grouped::AggSpec;
         use crate::arrow_aggregate::{make_accumulator_for, ColumnarGroupedAggregator};
 
@@ -838,7 +864,9 @@ impl PartitionedAggregatorState {
 
         // 4. Feed the batch (one call in phase 1; phase 2 streams).
         agg.update(&batch).ok()?;
-        Some(agg.drain_as_row_results())
+        let mut results = agg.drain_as_row_results();
+        results.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Some(results)
     }
 }
 
@@ -947,8 +975,8 @@ mod arrow_parity_tests {
     /// Normalise an `apply` result to a sorted-by-key representation so
     /// we can compare the two paths without caring about iteration order.
     fn normalise(
-        results: Vec<(String, IndexMap<String, Value>)>,
-    ) -> BTreeMap<String, BTreeMap<String, Value>> {
+        results: Vec<(PartitionKey, IndexMap<String, Value>)>,
+    ) -> BTreeMap<PartitionKey, BTreeMap<String, Value>> {
         results
             .into_iter()
             .map(|(k, inner)| (k, inner.into_iter().collect()))
@@ -959,8 +987,8 @@ mod arrow_parity_tests {
     /// via tolerance and every other variant via exact equality. Returns
     /// the first mismatch as a formatted string, or None on equality.
     fn diff(
-        row: &BTreeMap<String, BTreeMap<String, Value>>,
-        col: &BTreeMap<String, BTreeMap<String, Value>>,
+        row: &BTreeMap<PartitionKey, BTreeMap<String, Value>>,
+        col: &BTreeMap<PartitionKey, BTreeMap<String, Value>>,
         tol: f64,
     ) -> Option<String> {
         if row.len() != col.len() {
@@ -1118,9 +1146,9 @@ mod arrow_parity_tests {
 
     #[test]
     fn handles_int_partition_key() {
-        // Row path's to_partition_key() renders Int as its decimal
-        // string; the columnar path hashes it through RowConverter on
-        // Int64. Both should produce the same group identity.
+        // The row path keys an Int by its value; the columnar path hashes
+        // it through RowConverter on Int64. Both should produce the same
+        // group identity.
         let mut events = Vec::new();
         for i in 0..100 {
             events.push(Arc::new(
@@ -1302,8 +1330,8 @@ mod arrow_parity_tests {
             assert!(make_state().apply_columnar(&events).is_none(), "{first:?}");
             let row = make_np_state().apply_row(&events);
             assert_eq!(make_np_state().apply(&events), row, "{first:?}");
-            let row = normalise(make_state().apply_row(&events));
-            assert_eq!(normalise(make_state().apply(&events)), row, "{first:?}");
+            let row = make_state().apply_row(&events);
+            assert_eq!(make_state().apply(&events), row, "{first:?}");
         }
         // Ints throughout, or ints then floats in a float column, are read
         // whole.
@@ -1314,9 +1342,8 @@ mod arrow_parity_tests {
     }
 
     /// The columnar path groups by its key column only when the column
-    /// holds every key as it is: `7` and `"7"` would split there, one of
-    /// them a null, as would `7.0` and `7.5` keys in an int column, and a
-    /// keyless event would not go to the row path's `"default"`.
+    /// holds every key as it is: `7` and `"7"` would share a null there,
+    /// as would `7.0` and `7.5` keys in an int column, or a keyless event.
     #[test]
     fn a_key_the_columns_would_misread_takes_the_row_path() {
         let mixed = |i: usize| {
@@ -1339,12 +1366,26 @@ mod arrow_parity_tests {
             keyless,
         ] {
             assert!(make_state().apply_columnar(&events).is_none());
-            let row = normalise(make_state().apply_row(&events));
-            assert_eq!(normalise(make_state().apply(&events)), row);
+            let mut row_state = make_state();
+            let row = row_state.apply_row(&events);
+            let mut state = make_state();
+            assert_eq!(state.apply(&events), row);
+            assert_eq!(state.without_key, row_state.without_key);
         }
-        // The row path keys `7` and `"7"` by their text, one group.
+        // Two keys of two kinds, two groups; the keyless event, counted.
         let events = readings(Some(Value::Float(1.0)), Value::Float(1.5), mixed);
-        assert_eq!(make_state().apply(&events).len(), 1);
+        assert_eq!(make_state().apply(&events).len(), 2);
+        let mut keyless = readings(Some(Value::Float(1.0)), Value::Float(1.5), |_| {
+            Value::str("d0")
+        });
+        keyless.push(Arc::new(
+            Event::new("Reading").with_field("value", Value::Float(9.0)),
+        ));
+        let mut state = make_state();
+        let out = state.apply(&keyless);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].1["c"], Value::Int(40));
+        assert_eq!(state.without_key, 1);
     }
 
     #[test]

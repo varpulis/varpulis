@@ -336,6 +336,30 @@ It is the same window on both execution paths and in every build.
   (E013).
 - `EngineBuilder::plan_checkpointing` does nothing: every window is
   checkpointed.
+- Partition keys were compared as text in windows, count windows,
+  partitioned aggregates and joins: `7` and `"7"` shared a window, and
+  joined, as did `true` and `"true"` or `null` and `"null"`, and an event
+  without the key went to a `"default"` partition, with the events whose
+  key was the string `"default"`. Now two keys are one when `==` calls
+  them equal, as in patterns: `7` and `7.0` are one key, `7` and `"7"`
+  two. An event without the key joins no window and no join, and counts in
+  `filters_without_value`. Past 2^53, an int key and a float key are one
+  only as the same number (windows-aggregations.md). Results that close
+  together come by key, numbers by value then strings, and so do a
+  partitioned aggregate's results (they came in no set order).
+  `varpulis_core::PartitionKey` keys patterns, windows, aggregates and
+  joins alike, with no text built per event. The partitioned windows'
+  `close_through` and `check_expired`, and
+  `PartitionedAggregatorState::apply`, give it where they gave the key's
+  text; `Value::to_partition_key` is deprecated. A snapshot written before
+  restores: a window's partition takes the key of its first event, a
+  join's event the key of its own field, and the events filed under
+  `"default"` without the key are dropped and counted.
+- A partitioned aggregate's result did not carry its key:
+  `.partition_by(symbol) ... .aggregate(...) .emit(symbol: symbol)`, as
+  builtins.md writes it, emitted no `symbol`. The result now carries the
+  key under the key field's name, and in `_partition` with its type (it
+  was always a string there, `"7"` for 7).
 
 ### Fixed: names, chains and arguments read as written
 

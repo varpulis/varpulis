@@ -1384,7 +1384,7 @@ impl Engine {
         stream: &mut StreamDefinition,
         wm: DateTime<Utc>,
     ) -> Option<(usize, Vec<Vec<SharedEvent>>)> {
-        let unkeyed = |closed: Vec<(String, Vec<SharedEvent>)>| -> Vec<Vec<SharedEvent>> {
+        let unkeyed = |closed: Vec<(varpulis_core::PartitionKey, Vec<SharedEvent>)>| -> Vec<Vec<SharedEvent>> {
             closed.into_iter().map(|(_, events)| events).collect()
         };
         for (idx, op) in stream.operations.iter_mut().enumerate() {

@@ -720,6 +720,48 @@ fn a_number_and_a_string_are_two_partition_keys() {
     assert_eq!(out, Vec::<serde_json::Value>::new());
 }
 
+/// windows-aggregations.md, "Partitioned Windows": two events share a
+/// partition when `==` calls their keys equal, and an event without the key
+/// joins none and counts in `filters_without_value`. Windows compared keys
+/// as text and put a keyless event in a `"default"` window (H10); the key
+/// was not in the aggregate's result, so `.emit(k: k)` had nothing (M19).
+#[test]
+fn a_number_and_a_string_are_two_window_keys() {
+    let events = [
+        ("A", 0, r#""k":7"#),
+        ("A", 1, r#""k":"7""#),
+        ("A", 2, r#""k":7.0"#),
+        ("A", 3, ""),
+        ("A", 4, r#""k":"7""#),
+        ("A", 5, r#""k":"default""#),
+    ];
+    let (out, losses) = run(
+        "stream S = A\n    .partition_by(k)\n    .window(10s)\n    .aggregate(n: count())\n    .emit(k: k, n: n)\n",
+        &events,
+    );
+    assert_eq!(
+        out.concat(),
+        vec![
+            serde_json::json!({"k": 7, "n": 2}),
+            serde_json::json!({"k": "7", "n": 2}),
+            serde_json::json!({"k": "default", "n": 1}),
+        ]
+    );
+    assert_eq!(losses, 1, "the event without the key");
+    let (out, losses) = run(
+        "stream S = A\n    .partition_by(k)\n    .window(2)\n    .aggregate(n: count())\n    .emit(k: k, n: n)\n",
+        &events,
+    );
+    assert_eq!(
+        out.concat(),
+        vec![
+            serde_json::json!({"k": 7, "n": 2}),
+            serde_json::json!({"k": "7", "n": 2}),
+        ]
+    );
+    assert_eq!(losses, 1, "the event without the key");
+}
+
 /// operators.md, "The Kleene event cap": under `.longest()` "the match
 /// itself carries `_kleene_truncated`: the number of events dropped".
 #[test]

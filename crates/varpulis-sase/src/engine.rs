@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap;
+use varpulis_core::PartitionKey;
 
 use super::advance::{
     advance_run_shared, complete_at_deadline, holds_on_first_entry, passes_over, OrEffects, OrLeft,
@@ -67,13 +68,13 @@ pub struct SaseEngine {
     partition_by: Option<String>,
     /// Partitioned runs for SASEXT. IDX-03: each partition may file its
     /// waiting runs in its own predicate index (`Partition`).
-    pub partitioned_runs: FxHashMap<String, Partition>,
+    pub partitioned_runs: FxHashMap<PartitionKey, Partition>,
     /// The event-time deadline of each partitioned run, with its partition,
     /// in order: the watermark sweep visits the partitions holding a run it
     /// has made due, instead of every partition on every event. An entry can
     /// outlive its run (one that completed or was cancelled first); visiting
     /// it then finds nothing to do.
-    partition_deadlines: BTreeSet<(DateTime<Utc>, String)>,
+    partition_deadlines: BTreeSet<(DateTime<Utc>, PartitionKey)>,
     /// Size at which `partition_deadlines` is rebuilt from the live runs:
     /// twice what the last rebuild left. Entries of runs that completed
     /// early would otherwise stay until their deadline, a day of them with
@@ -244,7 +245,7 @@ impl std::fmt::Debug for SaseEngine {
 /// IDX-03: a partition's parked runs expire by their wall-clock deadline
 /// (`now`), as `keep` drops the visited ones.
 fn retain_and_evict_empty_partitions<F: Fn(&Run) -> bool>(
-    partitioned_runs: &mut FxHashMap<String, Partition>,
+    partitioned_runs: &mut FxHashMap<PartitionKey, Partition>,
     keep: F,
     now: Timestamp,
 ) {
@@ -1652,7 +1653,7 @@ impl SaseEngine {
     fn admit_new_run(
         &mut self,
         mut run: Run,
-        partition_key: Option<&str>,
+        partition_key: Option<&PartitionKey>,
         completed: &mut Vec<MatchResult>,
     ) -> (bool, Option<ProcessWarning>) {
         if self.nfa.states[run.current_state].state_type == StateType::Accept {
@@ -1791,18 +1792,18 @@ impl SaseEngine {
 
     /// File a partitioned run's event-time deadline, for the watermark sweep
     /// to visit that partition when it passes.
-    fn index_partition_deadline(&mut self, deadline: DateTime<Utc>, partition_key: &str) {
+    fn index_partition_deadline(&mut self, deadline: DateTime<Utc>, partition_key: &PartitionKey) {
         if self.partition_deadlines.len() >= self.partition_deadlines_compact_at {
             self.purge_partition_deadlines();
         }
         self.partition_deadlines
-            .insert((deadline, partition_key.to_string()));
+            .insert((deadline, partition_key.clone()));
     }
 
     /// BP-01: Handle backpressure for partitioned runs
     fn handle_backpressure_partitioned(
         &mut self,
-        partition_key: &str,
+        partition_key: &PartitionKey,
         run: Run,
     ) -> (bool, Option<ProcessWarning>) {
         if let Some(deadline) = run.event_time_deadline {
@@ -1811,7 +1812,7 @@ impl SaseEngine {
         let nfa = &self.nfa;
         let partition = self
             .partitioned_runs
-            .entry(partition_key.to_string())
+            .entry(partition_key.clone())
             .or_default();
 
         if partition.len() < self.max_runs {
@@ -1912,7 +1913,7 @@ impl SaseEngine {
 
     fn process_partition_shared(
         &mut self,
-        partition_key: &str,
+        partition_key: &PartitionKey,
         event: SharedEvent,
     ) -> (Vec<MatchResult>, bool) {
         let usable = self.index_usable();
@@ -1992,7 +1993,7 @@ impl SaseEngine {
                 }
                 if let Some(deadline) = run.event_time_deadline {
                     if deadline_before != Some(deadline) {
-                        partition_deadlines.insert((deadline, partition_key.to_string()));
+                        partition_deadlines.insert((deadline, partition_key.clone()));
                     }
                 }
                 if matches!(advanced, RunAdvanceResult::Invalidate) && !run.or_families.is_empty() {
@@ -2103,7 +2104,7 @@ impl SaseEngine {
     /// the parent commits to the alternative itself: the copy takes its
     /// place, and the alternatives the parent still held open are lost,
     /// counted as a dropped run.
-    fn admit_fork(&mut self, fork: Run, parent: u64, partition_key: Option<&str>) {
+    fn admit_fork(&mut self, fork: Run, parent: u64, partition_key: Option<&PartitionKey>) {
         let families: Vec<u64> = fork.or_families.iter().map(|m| m.family).collect();
         let kin = |r: &Run| r.or_families.iter().any(|m| families.contains(&m.family));
         let held = match partition_key {
@@ -2146,13 +2147,7 @@ impl SaseEngine {
         if room {
             // A member of an `or` family: never parked.
             let runs = match partition_key {
-                Some(key) => {
-                    &mut self
-                        .partitioned_runs
-                        .entry(key.to_string())
-                        .or_default()
-                        .runs
-                }
+                Some(key) => &mut self.partitioned_runs.entry(key.clone()).or_default().runs,
                 None => &mut self.runs,
             };
             runs.push(fork);
@@ -2161,13 +2156,7 @@ impl SaseEngine {
         }
         // No room: the parent commits to this alternative.
         let runs = match partition_key {
-            Some(key) => {
-                &mut self
-                    .partitioned_runs
-                    .entry(key.to_string())
-                    .or_default()
-                    .runs
-            }
+            Some(key) => &mut self.partitioned_runs.entry(key.clone()).or_default().runs,
             None => &mut self.runs,
         };
         if let Some(slot) = runs.iter().position(|r| r.seq == parent && !r.invalidated) {
@@ -2938,10 +2927,7 @@ impl SaseEngine {
             // partition an ordinary event of that shape would.
             if let Some(ref partition_field) = self.partition_by {
                 // An event without the key is in no partition: it cancels none.
-                let Some(key) = event
-                    .get(partition_field.as_str())
-                    .map(|v| crate::partition::partition_key(v).into_owned())
-                else {
+                let Some(key) = event.get(partition_field.as_str()).map(PartitionKey::of) else {
                     continue;
                 };
                 // IDX-03: global negations keep every index off, so no run
@@ -3021,10 +3007,8 @@ impl SaseEngine {
 /// carry has no value, so the event joins no partition. It opens no run and
 /// no run takes it, and it counts among the events a condition could not
 /// judge ([`SaseEngine::total_events_without_value`]).
-fn partition_of(event: &varpulis_core::Event, field: &str) -> Option<String> {
-    let key = event
-        .get(field)
-        .map(|v| crate::partition::partition_key(v).into_owned());
+fn partition_of(event: &varpulis_core::Event, field: &str) -> Option<PartitionKey> {
+    let key = event.get(field).map(PartitionKey::of);
     if key.is_none() {
         crate::predicate::note_without_value();
     }
@@ -3039,28 +3023,29 @@ mod tests {
     fn retain_and_evict_removes_emptied_partitions() {
         // A "poison" partition whose runs all die must be dropped from the map,
         // not left behind as an empty Vec (the unbounded-growth leak).
-        let mut parts: FxHashMap<String, Partition> = FxHashMap::default();
+        let mut parts: FxHashMap<PartitionKey, Partition> = FxHashMap::default();
+        let key = |k: &str| PartitionKey::of(&varpulis_core::Value::str(k));
         let dead = || {
             let mut r = Run::new(0);
             r.invalidated = true;
             r
         };
-        parts.insert("keep".to_string(), vec![Run::new(0), dead()].into()); // one survives
-        parts.insert("poison".to_string(), vec![dead(), dead()].into()); // all die
+        parts.insert(key("keep"), vec![Run::new(0), dead()].into()); // one survives
+        parts.insert(key("poison"), vec![dead(), dead()].into()); // all die
 
         retain_and_evict_empty_partitions(&mut parts, |r| !r.invalidated, Timestamp::now());
 
         assert!(
-            parts.contains_key("keep"),
+            parts.contains_key(&key("keep")),
             "a partition with a live run must remain"
         );
         assert_eq!(
-            parts["keep"].len(),
+            parts[&key("keep")].len(),
             1,
             "dead run pruned within the partition"
         );
         assert!(
-            !parts.contains_key("poison"),
+            !parts.contains_key(&key("poison")),
             "an emptied partition must be evicted, not kept as an empty Vec"
         );
         assert_eq!(parts.len(), 1);

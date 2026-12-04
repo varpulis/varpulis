@@ -17,7 +17,7 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
-use varpulis_core::Value;
+use varpulis_core::{PartitionKey, Value};
 use varpulis_runtime::event::Event;
 use varpulis_runtime::window::*;
 
@@ -54,8 +54,12 @@ fn keyed(field: &str, key: &str, ts_offset_sec: i64) -> Arc<Event> {
 }
 
 /// What a close gave, as (key, number of events), sorted by key.
-fn sizes(closed: Vec<(String, Vec<Arc<Event>>)>) -> Vec<(String, usize)> {
-    let mut out: Vec<(String, usize)> = closed.into_iter().map(|(k, e)| (k, e.len())).collect();
+/// Each closed window's key, as text, and its size.
+fn sizes(closed: Vec<(PartitionKey, Vec<Arc<Event>>)>) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = closed
+        .into_iter()
+        .map(|(k, e)| (k.to_string(), e.len()))
+        .collect();
     out.sort();
     out
 }
@@ -88,16 +92,52 @@ fn partitioned_tumbling_multiple_partitions_independent_windows() {
     assert_eq!(sizes(w.close_through(at(6))), vec![("GOOG".to_string(), 2)]);
 }
 
+/// H10: an event without the key field joined a `"default"` partition, with
+/// the events whose key was the string `"default"`.
 #[test]
-fn partitioned_tumbling_default_partition_key() {
-    // Events without the partition key field go into the "default" partition.
+fn an_event_without_the_key_joins_no_window_and_is_counted() {
     let mut w = PartitionedTumblingWindow::new("region".to_string(), Duration::seconds(5));
 
-    w.add_shared(shared(make_event("T", 0, vec![("other", Value::Int(1))])));
-    w.add_shared(shared(make_event("T", 6, vec![("other", Value::Int(2))])));
+    assert!(!w.add_shared(shared(make_event("T", 0, vec![("other", Value::Int(1))]))));
+    assert!(w.add_shared(keyed("region", "default", 1)));
+    assert!(!w.add_shared(shared(make_event("T", 6, vec![("other", Value::Int(2))]))));
+    assert_eq!(w.events_without_key(), 2);
+    assert_eq!(w.late_events(), 0);
     assert_eq!(
         sizes(w.close_through(at(6))),
         vec![("default".to_string(), 1)]
+    );
+}
+
+/// H10: keys were compared as text, so `7` and `"7"` shared a window, as did
+/// `true` and `"true"`. Two keys are one when `==` calls them equal.
+#[test]
+fn two_keys_share_a_window_when_double_equals_holds_between_them() {
+    let mut w = PartitionedTumblingWindow::new("k".to_string(), Duration::seconds(5));
+    let at_second = |k: Value, secs| shared(make_event("T", secs, vec![("k", k)]));
+    for (k, secs) in [
+        (Value::Int(7), 0),
+        (Value::str("7"), 1),
+        (Value::Float(7.0), 2),
+        (Value::Bool(true), 3),
+        (Value::str("true"), 4),
+    ] {
+        assert!(w.add_shared(at_second(k, secs)));
+    }
+    let mut closed = w.close_through(end_of_input());
+    closed.sort_by(|a, b| a.0.cmp(&b.0));
+    let closed: Vec<(Value, usize)> = closed
+        .into_iter()
+        .map(|(k, e)| (k.into_value(), e.len()))
+        .collect();
+    assert_eq!(
+        closed,
+        vec![
+            (Value::Bool(true), 1),
+            (Value::Int(7), 2),
+            (Value::str("7"), 1),
+            (Value::str("true"), 1),
+        ]
     );
 }
 
