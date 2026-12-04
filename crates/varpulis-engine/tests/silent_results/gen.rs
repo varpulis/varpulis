@@ -39,6 +39,8 @@ pub struct Knobs {
     pub sliding: bool,
     /// `.window(duration)`, besides count windows.
     pub tumbling_time_windows: bool,
+    /// `.subsets()` on a closure followed by a step.
+    pub subsets: bool,
 }
 
 impl Default for Knobs {
@@ -56,6 +58,7 @@ impl Default for Knobs {
             absence_over_two_types: false,
             sliding: true,
             tumbling_time_windows: true,
+            subsets: true,
         }
     }
 }
@@ -447,9 +450,12 @@ pub fn kleene_case(rng: &mut Rng, knobs: &Knobs) -> Case {
         pred: step_pred(rng, &["a".to_string(), "b".to_string()], knobs),
         alias: "c".to_string(),
     });
-    let mode = match rng.below(3) {
+    let mode = match rng.below(4) {
         0 => Emission::Longest,
         1 => Emission::Each,
+        // A closure that ends the pattern under `.subsets()` is not
+        // described: it completes on no event.
+        2 if last.is_some() && knobs.subsets => Emission::Subsets,
         _ => Emission::Default,
     };
     let mut aliases = vec!["a".to_string(), "b".to_string()];
@@ -485,6 +491,19 @@ pub fn kleene_case(rng: &mut Rng, knobs: &Knobs) -> Case {
     // A closure that ends the pattern always gets a `within`: with none,
     // nothing ends it, and the program is refused (E045).
     let within = (rng.chance(40) || last.is_none()).then(|| span(rng));
+    // Three filters that each hold now and then seldom hold together: one
+    // case in twenty matched before the steps went bare half the time.
+    let (mut first, mut all, mut last) = (first, all, last);
+    for pred in [&mut first.pred, &mut all.pred] {
+        if rng.chance(50) {
+            *pred = None;
+        }
+    }
+    if let Some(l) = last.as_mut() {
+        if rng.chance(50) {
+            l.pred = None;
+        }
+    }
     let prog = Prog::Kleene {
         first,
         all,
@@ -502,8 +521,34 @@ pub fn kleene_case(rng: &mut Rng, knobs: &Knobs) -> Case {
         always,
         ints_only: false,
     };
-    let events = gen_events(rng, &prog.types(), &shape, knobs);
+    // Two stretches of events, so that runs have room to complete.
+    let mut events = gen_events(rng, &prog.types(), &shape, knobs);
+    let after = events.last().map_or(T0, |e| e.ts) + 1000;
+    events.extend(
+        gen_events(rng, &prog.types(), &shape, knobs)
+            .into_iter()
+            .map(|e| Ev {
+                ts: e.ts - T0 + after,
+                ..e
+            }),
+    );
     (prog, events)
+}
+
+/// A closure followed by a step, under `.subsets()`.
+pub fn subsets_case(rng: &mut Rng, knobs: &Knobs) -> Case {
+    loop {
+        let (mut prog, events) = kleene_case(rng, knobs);
+        if let Prog::Kleene {
+            last: Some(_),
+            mode,
+            ..
+        } = &mut prog
+        {
+            *mode = Emission::Subsets;
+            return (prog, events);
+        }
+    }
 }
 
 pub fn window_case(rng: &mut Rng, knobs: &Knobs) -> Case {
