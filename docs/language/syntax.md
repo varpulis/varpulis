@@ -120,8 +120,10 @@ count one:
   slowest clock of the types feeding it, less its
   `.watermark(out_of_order: ...)`). The other streams of the event's type
   read it, those without `.allowed_lateness()` included. It applies to
-  input events only: on a stream that reads another stream, it is refused
-  when the program loads (E024);
+  input events only: on a stream that reads another stream anywhere (as
+  its source, a branch of a merge or a join, a step of its sequence, a
+  `.not()`, or a step of the named pattern it reads), it is refused when
+  the program loads (E024);
 - at a time window (tumbling, sliding or session, partitioned or not), an
   event stamped before the end of a window that has given its result (for
   a session window, within the gap of a session that has given its
@@ -603,6 +605,13 @@ stream FraudForecast = Transaction as t1
 | `hawkes` | `bool` | `true` | Enable Hawkes intensity modulation |
 | `conformal` | `bool` | `true` | Enable conformal prediction intervals |
 
+Each is read once, when the program loads. A value outside its type or its
+range is refused there: a `confidence` from 0 to 1, a `horizon` that is a
+duration above zero, a whole `warmup` from 0 and `max_depth` from 1, `true`
+or `false`, one of the three modes. So is a name `.forecast()` does not
+read, and one given twice. Each of these fell back to the mode's default,
+and an unknown name was dropped.
+
 Mode presets provide convenient defaults (explicit params override):
 
 | Mode | `warmup` | `max_depth` | `hawkes` | `conformal` | Adaptive warmup |
@@ -648,6 +657,13 @@ stream Enriched = Temperature as t
 | `cache_ttl` | No | none | TTL for caching results (e.g., `5m`, `1h`) |
 | `timeout` | No | `5s` | Max time to wait for response |
 | `fallback` | No | none | Default value when lookup fails |
+
+`timeout` and `cache_ttl` are durations, read once when the program loads,
+as a `.within()` is: a number with no unit, a `var` or a field is refused
+(E061), and so is a timeout of zero. A timeout that was not a duration
+literal was 5 seconds, and such a `cache_ttl` turned the cache off. Each
+argument is given once. `Program`, the CLI and the WASM build refuse
+`.enrich()` itself (E103): the host enriches the event before feeding it.
 
 ### Enrich Built-in Variables
 

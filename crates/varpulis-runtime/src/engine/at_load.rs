@@ -1019,4 +1019,56 @@ mod tests {
             assert!(err.contains("`.where()` before `->`"), "{err}");
         }
     }
+
+    /// The engine reads `.forecast()` and `.enrich()` as written or refuses
+    /// the load, behind the validator, which refuses each program first
+    /// (E061, E081). A value it could not read fell back to a default.
+    #[test]
+    fn forecast_and_enrich_values_are_refused_behind_the_validator() {
+        let forecast = |args: &str| {
+            format!(
+                "stream F = A as a\n    -> B as b\n    .within(5m)\n    .forecast({args})\n    \
+                 .emit(p: forecast_probability)\n"
+            )
+        };
+        let enrich = |args: &str| {
+            format!(
+                "connector API = http(url: \"https://example.com/api\")\nstream E = Event\n    \
+                 .enrich(API, key: id, fields: [name], {args})\n    .emit()\n"
+            )
+        };
+        for (vpl, refused) in [
+            (forecast("confidence: 2"), "`.forecast(confidence: 2)`"),
+            (forecast("confidence: 1.5"), "`.forecast(confidence: 1.5)`"),
+            (
+                forecast("confidence: \"high\""),
+                "`.forecast(confidence: \"high\")`",
+            ),
+            (forecast("horizon: 5"), "`.forecast(horizon: 5)`"),
+            (forecast("warmup: -1"), "`.forecast(warmup: -1)`"),
+            (forecast("max_depth: 0"), "`.forecast(max_depth: 0)`"),
+            (forecast("hawkes: 1"), "`.forecast(hawkes: 1)`"),
+            (
+                forecast("conformal: \"yes\""),
+                "`.forecast(conformal: \"yes\")`",
+            ),
+            (
+                forecast("mode: \"fastest\""),
+                "`.forecast(mode: \"fastest\")`",
+            ),
+            (enrich("timeout: 5"), "`.enrich(..., timeout: 5)`"),
+            (enrich("cache_ttl: 300"), "`.enrich(..., cache_ttl: 300)`"),
+        ] {
+            let program = varpulis_parser::parse(&vpl).unwrap();
+            assert!(
+                crate::engine::Engine::validate(None, &program).is_err(),
+                "{vpl}"
+            );
+            let err = crate::engine::Engine::new_sync()
+                .load_unchecked(&program)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(refused), "{vpl}: {err}");
+        }
+    }
 }

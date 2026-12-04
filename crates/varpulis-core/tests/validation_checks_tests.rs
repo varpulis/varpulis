@@ -1772,3 +1772,65 @@ fn is_takes_null_only() {
         assert!(!has_code(&d, "E063"), "{ok}: {d:?}");
     }
 }
+
+/// E047: two aliases one of which is the other followed by `_` share the
+/// names of the match's fields.
+#[test]
+fn aliases_whose_fields_collide_are_refused() {
+    for vpl in [
+        "stream M = A as a -> B as a_b\n    .within(10s)\n    .emit(v: a_b.x)\n",
+        "stream M = A as a_b -> B as a\n    .within(10s)\n    .emit(v: a.x)\n",
+        "pattern P = A as k -> B as k_2 within 10s\nstream S = P\n    .emit(v: k.x)\n",
+    ] {
+        assert!(has_error(&validate_vpl(vpl), "E047"), "{vpl}");
+    }
+    let d = validate_vpl("stream M = A as a -> B as ab\n    .within(10s)\n    .emit(v: ab.x)\n");
+    assert!(!has_code(&d, "E047"), "{d:?}");
+}
+
+/// A closure is a step of a sequence: with no `->` it is refused (E020).
+#[test]
+fn a_closure_with_no_sequence_is_refused() {
+    let d = validate_vpl("stream T = all A as b\n    .emit(n: count(b))\n");
+    assert!(has_error(&d, "E020"), "{d:?}");
+    let d = validate_vpl(
+        "stream T = X as x -> all A as b -> C as c\n    .within(1m)\n    .emit(n: count(b))\n",
+    );
+    assert!(!has_code(&d, "E020"), "{d:?}");
+}
+
+/// E024 reads every input of the stream: a sequence's later steps, its
+/// `.not()` and a named pattern's steps too, where it read the source alone.
+#[test]
+fn lateness_is_refused_on_a_stream_that_reads_a_stream_anywhere() {
+    let w = "stream W = A\n    .where(x > 0)\n";
+    for (reader, refused) in [
+        (
+            "stream S = B as b -> W as w\n    .within(10s)\n    .allowed_lateness(1s)\n    .emit(x: w.x)\n",
+            true,
+        ),
+        (
+            "stream S = W as w -> B as b\n    .within(10s)\n    .allowed_lateness(1s)\n    .emit(x: b.x)\n",
+            true,
+        ),
+        (
+            "pattern P = B as b -> W as w within 10s\nstream S = P\n    .allowed_lateness(1s)\n    .emit(x: w.x)\n",
+            true,
+        ),
+        (
+            "stream S = B as b -> C as c\n    .not(W)\n    .within(10s)\n    .allowed_lateness(1s)\n    .emit(x: c.x)\n",
+            true,
+        ),
+        (
+            "stream S = B as b -> C as c\n    .within(10s)\n    .allowed_lateness(1s)\n    .emit(x: c.x)\n",
+            false,
+        ),
+        (
+            "pattern P = B as b -> C as c within 10s\nstream S = P\n    .allowed_lateness(1s)\n    .emit(x: c.x)\n",
+            false,
+        ),
+    ] {
+        let d = validate_vpl(&format!("{w}{reader}"));
+        assert_eq!(has_error(&d, "E024"), refused, "{reader}: {d:?}");
+    }
+}

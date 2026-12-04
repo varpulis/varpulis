@@ -590,8 +590,16 @@ async fn pattern_analyzer_ident_source() {
 
 #[tokio::test]
 async fn pattern_analyzer_all_with_alias_source() {
+    // A closure is a step of a sequence. Alone, it ran as a plain stream,
+    // and `count(readings)` had no value: it is refused (E020).
+    let lone = parse("stream S = all SensorReading as readings\n    .emit(matched: \"yes\")\n")
+        .expect("parse");
+    let (tx, _rx) = mpsc::channel(100);
+    let error = Engine::new(tx).load(&lone).expect_err("a closure alone");
+    assert!(error.to_string().contains("E020"), "{error}");
     let code = r#"
-        stream S = all SensorReading as readings
+        stream S = all SensorReading as readings -> Done as d
+            .within(10s)
             .emit(matched: "yes")
     "#;
     let program = parse(code).expect("parse");

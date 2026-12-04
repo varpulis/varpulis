@@ -649,6 +649,13 @@ pattern SameUser =
     within 1h
 ```
 
+A match holds the fields of each step's event under `alias_field`, so two
+aliases one of which is the other followed by `_` are refused (E047): with
+`a` and `a_b`, `a.b_x` and `a_b.x` are both `a_b_x`, and the one written last
+was read for both. A closure is a step of a sequence: `all A as b` on a
+stream with no `->` is refused (E020), where it ran as a plain stream and
+`count(b)` and `b.x` had no value.
+
 ### Compound Predicates
 
 ```vpl

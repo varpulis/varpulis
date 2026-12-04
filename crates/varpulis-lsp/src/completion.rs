@@ -275,15 +275,15 @@ fn get_stream_operation_completions() -> Vec<CompletionItem> {
             "where",
             CompletionItemKind::METHOD,
             "Filter events by condition",
-            "where($1)",
+            "where(${1:condition})",
             Some(".where(condition)"),
         ),
         completion_item(
             "select",
             CompletionItemKind::METHOD,
-            "Transform/project events",
-            "select({ $1 })",
-            Some(".select({ field: expr })"),
+            "Give each event a new shape",
+            "select(${1:name}: ${2:expression})",
+            Some(".select(name: expression)"),
         ),
         completion_item(
             "aggregate",
@@ -303,7 +303,7 @@ fn get_stream_operation_completions() -> Vec<CompletionItem> {
             "partition_by",
             CompletionItemKind::METHOD,
             "Partition stream by key",
-            "partition_by($1)",
+            "partition_by(${1:key})",
             Some(".partition_by(key)"),
         ),
         completion_item(
@@ -321,13 +321,6 @@ fn get_stream_operation_completions() -> Vec<CompletionItem> {
             Some(".to(Connector, topic: \"topic\")"),
         ),
         completion_item(
-            "tap",
-            CompletionItemKind::METHOD,
-            "Side-effect for debugging",
-            "tap(|e| => $1)",
-            Some(".tap(|e| => print(e))"),
-        ),
-        completion_item(
             "forecast",
             CompletionItemKind::METHOD,
             "PST-based pattern forecasting",
@@ -335,25 +328,11 @@ fn get_stream_operation_completions() -> Vec<CompletionItem> {
             Some(".forecast(confidence: 0.7, horizon: 2m)"),
         ),
         completion_item(
-            "enrich",
-            CompletionItemKind::METHOD,
-            "Enrich events from external connector",
-            "enrich(${1:Connector}, key: ${2:expr}, fields: [${3:field}], cache_ttl: ${4:5m})",
-            Some(".enrich(Connector, key: e.id, fields: [name, category], cache_ttl: 5m)"),
-        ),
-        completion_item(
-            "merge",
-            CompletionItemKind::METHOD,
-            "Merge multiple streams",
-            "merge(${1:stream1}, ${2:stream2})",
-            Some(".merge(streamA, streamB)"),
-        ),
-        completion_item(
             "alert",
             CompletionItemKind::METHOD,
-            "Send alert notification via webhook",
-            "alert(webhook: \"${1:https://...}\", message: \"${2:Alert: {field}}\")",
-            Some(".alert(webhook: \"https://hooks.slack.com/...\", message: \"Fraud: {amount}\")"),
+            "Log a message for each event (a webhook is refused by this engine, E104)",
+            "alert(message: \"${1:Alert: {field\\}}\")",
+            Some(".alert(message: \"Large transfer: {amount}\")"),
         ),
         completion_item(
             "log",
@@ -406,7 +385,7 @@ fn get_top_level_completions() -> Vec<CompletionItem> {
             "stream",
             CompletionItemKind::KEYWORD,
             "Declare a data stream",
-            "stream ${1:Name} = ${2:EventType}.from(${3:Connector}, topic: \"${4:topic}\")\n    .where($5)\n    .emit($6)",
+            "stream ${1:Name} = ${2:EventType}.from(${3:Connector}, topic: \"${4:topic}\")\n    .where(${5:condition})\n    .emit($6)",
             Some("stream Name = EventType.from(Connector, topic: \"...\")"),
         ),
         completion_item(
@@ -420,15 +399,8 @@ fn get_top_level_completions() -> Vec<CompletionItem> {
             "stream (sequence)",
             CompletionItemKind::KEYWORD,
             "Declare a sequence pattern stream",
-            "stream ${1:Name} = ${2:EventA} as ${3:a} -> ${4:EventB} as ${5:b}\n    .within(${6:5m})\n    .where(${7:condition})\n    .emit($8)",
-            Some("stream Name = EventA as a -> EventB as b\n    .within(5m)"),
-        ),
-        completion_item(
-            "context",
-            CompletionItemKind::KEYWORD,
-            "Declare an execution context",
-            "context ${1:name}(${2:cores: [1, 2]})",
-            Some("context name(cores: [1, 2])"),
+            "stream ${1:Name} = ${2:EventA} as ${3:a} -> ${4:EventB} where ${5:condition} as ${6:b}\n    .within(${7:5m})\n    .emit($8)",
+            Some("stream Name = EventA as a -> EventB where condition as b\n    .within(5m)"),
         ),
         completion_item(
             "pattern",
@@ -441,29 +413,29 @@ fn get_top_level_completions() -> Vec<CompletionItem> {
             "let",
             CompletionItemKind::KEYWORD,
             "Declare immutable variable",
-            "let ${1:name} = ${2:value}",
+            "let ${1:name} = ${2:0}",
             Some("let name = value"),
         ),
         completion_item(
             "var",
             CompletionItemKind::KEYWORD,
             "Declare mutable variable",
-            "var ${1:name} = ${2:value}",
+            "var ${1:name} = ${2:0}",
             Some("var name = value"),
         ),
         completion_item(
             "const",
             CompletionItemKind::KEYWORD,
             "Declare constant",
-            "const ${1:NAME} = ${2:value}",
+            "const ${1:NAME} = ${2:0}",
             Some("const NAME = value"),
         ),
         completion_item(
             "fn",
             CompletionItemKind::KEYWORD,
             "Declare function",
-            "fn ${1:name}(${2:params}) -> ${3:ReturnType} {\n    $4\n}",
-            Some("fn name(params) -> ReturnType { ... }"),
+            "fn ${1:name}(${2:x}: ${3:float}) -> ${4:float}:\n    return ${5:x}",
+            Some("fn name(x: float) -> float:\n    return x"),
         ),
     ]
 }
@@ -558,13 +530,6 @@ fn get_aggregation_completions() -> Vec<CompletionItem> {
             Some("stddev(field)"),
         ),
         completion_item(
-            "variance",
-            CompletionItemKind::FUNCTION,
-            "Variance",
-            "variance(${1:field})",
-            Some("variance(field)"),
-        ),
-        completion_item(
             "first",
             CompletionItemKind::FUNCTION,
             "First value in window",
@@ -579,18 +544,18 @@ fn get_aggregation_completions() -> Vec<CompletionItem> {
             Some("last(field)"),
         ),
         completion_item(
-            "collect",
+            "count_distinct",
             CompletionItemKind::FUNCTION,
-            "Collect all values",
-            "collect(${1:field})",
-            Some("collect(field)"),
+            "Number of distinct values",
+            "count_distinct(${1:field})",
+            Some("count_distinct(field)"),
         ),
         completion_item(
-            "distinct",
+            "ema",
             CompletionItemKind::FUNCTION,
-            "Distinct values",
-            "distinct(${1:field})",
-            Some("distinct(field)"),
+            "Exponential moving average over a number of events",
+            "ema(${1:field}, ${2:12})",
+            Some("ema(field, period)"),
         ),
         completion_item(
             "median",
@@ -747,28 +712,7 @@ fn get_expression_completions() -> Vec<CompletionItem> {
             "if ${1:condition} then\n    ${2:expr}\nelse\n    ${3:expr}",
             Some("if ... then ... else ..."),
         ),
-        completion_item(
-            "match",
-            CompletionItemKind::KEYWORD,
-            "Pattern matching",
-            "match ${1:value} {\n    ${2:pattern} => ${3:result},\n    _ => ${4:default}\n}",
-            Some("match value { pattern => result }"),
-        ),
-        completion_item(
-            "for",
-            CompletionItemKind::KEYWORD,
-            "For loop",
-            "for ${1:item} in ${2:collection} {\n    $3\n}",
-            Some("for item in collection { ... }"),
-        ),
         // Built-in functions
-        completion_item(
-            "now",
-            CompletionItemKind::FUNCTION,
-            "Current timestamp",
-            "now()",
-            None,
-        ),
         completion_item(
             "len",
             CompletionItemKind::FUNCTION,
@@ -811,27 +755,6 @@ fn get_expression_completions() -> Vec<CompletionItem> {
             "round(${1:number})",
             None,
         ),
-        completion_item(
-            "map",
-            CompletionItemKind::FUNCTION,
-            "Transform collection",
-            "map(${1:collection}, |${2:x}| => ${3:expr})",
-            None,
-        ),
-        completion_item(
-            "filter",
-            CompletionItemKind::FUNCTION,
-            "Filter collection",
-            "filter(${1:collection}, |${2:x}| => ${3:condition})",
-            None,
-        ),
-        completion_item(
-            "reduce",
-            CompletionItemKind::FUNCTION,
-            "Reduce collection",
-            "reduce(${1:collection}, ${2:initial}, |${3:acc}, ${4:x}| => ${5:expr})",
-            None,
-        ),
         // Logical
         completion_item(
             "true",
@@ -871,8 +794,25 @@ fn get_expression_completions() -> Vec<CompletionItem> {
         ),
     ];
 
-    // Add aggregation functions that can be used in expressions
-    items.extend(get_aggregation_completions());
+    // The aggregate functions (`p50`, `median`, `stddev`, ...) are offered
+    // inside `.aggregate()` only: anywhere else they are unknown functions
+    // (E050).
+    items.extend([
+        completion_item(
+            "min",
+            CompletionItemKind::FUNCTION,
+            "The lesser of two values",
+            "min(${1:a}, ${2:b})",
+            None,
+        ),
+        completion_item(
+            "max",
+            CompletionItemKind::FUNCTION,
+            "The greater of two values",
+            "max(${1:a}, ${2:b})",
+            None,
+        ),
+    ]);
 
     items
 }
@@ -927,8 +867,8 @@ fn get_connector_type_completions() -> Vec<CompletionItem> {
             "http",
             CompletionItemKind::CLASS,
             "HTTP API endpoint",
-            "http(base_url: \"${1:https://api.example.com}\")",
-            Some("http(base_url: \"https://api.example.com\")"),
+            "http(url: \"${1:https://api.example.com}\")",
+            Some("http(url: \"https://api.example.com\")"),
         ),
         completion_item(
             "websocket",
@@ -1373,6 +1313,8 @@ fn get_select_field_completions(text: &str, position: Position) -> Vec<Completio
 
 #[cfg(test)]
 mod tests {
+    use tower_lsp::lsp_types::DiagnosticSeverity;
+
     use super::*;
 
     #[test]
@@ -1549,8 +1491,11 @@ mod tests {
         assert!(labels.contains(&"forecast_time"));
     }
 
+    /// The http connector reads `url` (the validator warns on `base_url`,
+    /// W080, and the sink refuses to build without `url`); the completion
+    /// offered `base_url`.
     #[test]
-    fn test_http_connector_uses_base_url() {
+    fn test_http_connector_uses_url() {
         let text = "connector C = ";
         let position = Position {
             line: 0,
@@ -1560,13 +1505,182 @@ mod tests {
         let http_item = completions.iter().find(|c| c.label == "http").unwrap();
         let insert = http_item.insert_text.as_deref().unwrap();
         assert!(
-            insert.contains("base_url"),
-            "HTTP snippet should use base_url, got: {insert}"
+            insert.starts_with("http(url:"),
+            "HTTP snippet should use url, got: {insert}"
         );
+        assert!(!insert.contains("base_url"), "{insert}");
+    }
+
+    /// A snippet as the editor inserts it, each placeholder left at its
+    /// default text: `${1:5m}` is `5m`, `$1` is nothing, `\}` is `}`.
+    fn expand(snippet: &str) -> String {
+        fn text(chars: &[char], i: &mut usize, closed_by_brace: bool) -> String {
+            let mut out = String::new();
+            while let Some(&c) = chars.get(*i) {
+                *i += 1;
+                match c {
+                    '\\' => {
+                        out.extend(chars.get(*i));
+                        *i += 1;
+                    }
+                    '}' if closed_by_brace => return out,
+                    '$' => {
+                        let braced = chars.get(*i) == Some(&'{');
+                        if braced {
+                            *i += 1;
+                        }
+                        while chars.get(*i).is_some_and(char::is_ascii_digit) {
+                            *i += 1;
+                        }
+                        if braced {
+                            if chars.get(*i) == Some(&':') {
+                                *i += 1;
+                            }
+                            out.push_str(&text(chars, i, true));
+                        }
+                    }
+                    _ => out.push(c),
+                }
+            }
+            out
+        }
+        let chars: Vec<char> = snippet.chars().collect();
+        text(&chars, &mut 0, false)
+    }
+
+    #[test]
+    fn a_snippet_expands_to_its_defaults() {
+        assert_eq!(expand("window(${1:5m})"), "window(5m)");
+        assert_eq!(expand("emit($1)"), "emit()");
+        assert_eq!(
+            expand("alert(message: \"${1:Alert: {field\\}}\")"),
+            "alert(message: \"Alert: {field}\")"
+        );
+    }
+
+    /// The errors the editor shows on `source`.
+    fn assert_accepted(what: &str, source: &str) {
+        let errors: Vec<String> = crate::diagnostics::get_diagnostics(source)
+            .into_iter()
+            .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+            .map(|d| d.message)
+            .collect();
         assert!(
-            !insert.contains("http(url:"),
-            "Should not contain http(url:"
+            errors.is_empty(),
+            "the completion {what} is refused:\n{source}\n{errors:#?}"
         );
+    }
+
+    const BROKER: &str = "connector Connector = mqtt(host: \"localhost\", port: 1883)\n\n";
+
+    fn inserted(item: &CompletionItem) -> String {
+        expand(item.insert_text.as_deref().unwrap_or_default())
+    }
+
+    /// Every operator the editor completes after a `.` is accepted where it
+    /// goes. It offered `.select({ ... })`, `.tap(|e| => ...)` and
+    /// `.merge(a, b)`, which do not parse, `.alert(webhook: ...)` and
+    /// `.enrich(...)`, which the engine refuses (E104, E103).
+    #[test]
+    fn every_operator_completion_is_accepted() {
+        let items = get_stream_operation_completions();
+        for item in &items {
+            let op = inserted(item);
+            let source = match item.label.as_str() {
+                "from" => format!("{BROKER}stream S = A.{op}\n    .emit()\n"),
+                "to" => format!("{BROKER}stream S = A\n    .emit()\n    .{op}\n"),
+                "within" => format!("stream S = A as a -> B as b\n    .{op}\n    .emit()\n"),
+                "forecast" => format!(
+                    "stream S = A as a -> B as b\n    .within(5m)\n    .{op}\n    .emit()\n"
+                ),
+                "window" => format!(
+                    "stream S = A\n    .{op}\n    .aggregate(n: count())\n    .emit(n: n)\n"
+                ),
+                "aggregate" => format!("stream S = A\n    .window(1m)\n    .{op}\n    .emit()\n"),
+                "emit" => format!("stream S = A\n    .{op}\n"),
+                _ => format!("stream S = A\n    .{op}\n    .emit()\n"),
+            };
+            assert_accepted(&format!("`.{}`", item.label), &source);
+        }
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        for gone in ["tap", "merge", "enrich"] {
+            assert!(!labels.contains(&gone), "{gone}");
+        }
+    }
+
+    /// Every declaration the editor completes is accepted. `fn` had its body
+    /// in braces, which do not parse, and `context` is refused by the engine
+    /// (E101).
+    #[test]
+    fn every_declaration_completion_is_accepted() {
+        for item in get_top_level_completions() {
+            let declaration = inserted(&item);
+            assert_accepted(
+                &format!("`{}`", item.label),
+                &format!("{BROKER}{declaration}\n"),
+            );
+        }
+    }
+
+    /// Every window, aggregate, sequence step, type, connector, time and
+    /// forecast argument the editor completes is accepted. `variance()`,
+    /// `collect()` and `distinct()` are not aggregate functions (E070);
+    /// `now()`, `map()`, `filter()` and `reduce()` are no functions at all
+    /// (E050), and `match` does not parse.
+    #[test]
+    fn every_completion_in_an_argument_is_accepted() {
+        for item in get_window_completions() {
+            let args = inserted(&item);
+            let source = format!(
+                "stream S = A\n    .window({args})\n    .aggregate(n: count())\n    .emit(n: n)\n"
+            );
+            assert_accepted(&format!("`{}`", item.label), &source);
+        }
+        for item in get_aggregation_completions() {
+            let call = inserted(&item);
+            let source = format!(
+                "stream S = A\n    .window(1m)\n    .aggregate(x: {call})\n    .emit(x: x)\n"
+            );
+            assert_accepted(&format!("`{}`", item.label), &source);
+        }
+        for item in get_pattern_completions() {
+            let part = inserted(&item);
+            let source = match item.label.as_str() {
+                "->" => format!("pattern P = A {part}\n"),
+                "within" => format!("pattern P = A -> B {part}\n"),
+                _ => format!("pattern P = A -> {part} -> C\n"),
+            };
+            assert_accepted(&format!("`{}`", item.label), &source);
+        }
+        for item in get_expression_completions() {
+            let e = inserted(&item);
+            let source = match item.label.as_str() {
+                "and" | "or" => format!("stream S = A\n    .where(x {e} y)\n    .emit()\n"),
+                "not" => format!("stream S = A\n    .where({e} x)\n    .emit()\n"),
+                _ => format!("stream S = A\n    .emit(x: {e})\n"),
+            };
+            assert_accepted(&format!("`{}`", item.label), &source);
+        }
+        for item in get_type_completions() {
+            let t = inserted(&item);
+            let source = format!("fn f(x: {t}) -> bool:\n    return true\n");
+            assert_accepted(&format!("`{}`", item.label), &source);
+        }
+        for item in get_connector_type_completions() {
+            let source = format!("connector C = {}\n", inserted(&item));
+            assert_accepted(&format!("`{}`", item.label), &source);
+        }
+        for item in get_timestamp_completions() {
+            let source = format!("let t = {}\n", inserted(&item));
+            assert_accepted(&format!("`{}`", item.label), &source);
+        }
+        for item in get_forecast_param_completions() {
+            let source = format!(
+                "stream S = A as a -> B as b\n    .within(5m)\n    .forecast({})\n    .emit()\n",
+                inserted(&item)
+            );
+            assert_accepted(&format!("`{}`", item.label), &source);
+        }
     }
 
     #[test]

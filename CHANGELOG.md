@@ -158,6 +158,32 @@ at load, with the line, the construct as written and what is accepted.
   float, a duration plus a number (`5s + 1`), a duration below zero. E062.
   `-(-9223372036854775807 - 1)` made the constant folder panic in a debug
   build. `is` with anything but `null` on its right: E063.
+- Two aliases of one sequence, or of one named pattern, one of which is
+  the other followed by `_` (`a` and `a_b`): the match holds `a.b_x` and
+  `a_b.x` under one name, and the one written last was read for both.
+  E047.
+- `all A as b` on a stream with no `->`: it ran as a plain stream, and
+  `count(b)` and `b.x` had no value. E020.
+- `.allowed_lateness()` on a stream that reads another stream in a later
+  step of its sequence, in a `.not()` or in a step of the named pattern it
+  reads. E024 was decided on the stream's source alone, so
+  `A as a -> W as w` loaded and dropped none of what `W` sends.
+- A timestamp literal that is not a time: `@2026-02-31` was 3 March,
+  `@2026-13-01` December, a year past 2262 the last time the engine holds,
+  and an offset `+05:30` was five hours. A parse error, with the literal
+  and why.
+- A `.forecast()` argument the engine cannot read: a `confidence` that is
+  not a number from 0 to 1, a `horizon` that is not a duration above zero,
+  a `warmup` or a `max_depth` that is not a whole number (from 0, from 1),
+  a `hawkes` or a `conformal` that is not `true` or `false`, a `mode` that
+  is not `"fast"`, `"balanced"` or `"accurate"` (E061, E081). Each fell
+  back to the mode's default. A name `.forecast()` does not read was
+  dropped, and one given twice kept the last value: a parse error now.
+- `.enrich()`'s `timeout` and `cache_ttl` are durations read at load (E061);
+  a timeout that was not a duration literal was 5 seconds, and such a
+  time to live turned the cache off. A timeout of zero (E081) and an
+  argument given twice (a parse error) are refused. This is for a host
+  that embeds the runtime's engine: `Program` refuses `.enrich()` (E103).
 
 ### Changed (breaking): results that change, in patterns
 
@@ -451,6 +477,18 @@ It is the same window on both execution paths and in every build.
   parse) or without a time window (E013). It offers `.window(5m)`,
   `10m, sliding: 1m` and `session: 30s` in a window,
   `.aggregate(n: count())`, and a `stream (join)` with its `.window()`.
+- Nor `.select({ ... })`, `.tap(|e| => ...)`, `.merge(a, b)`, `match`, a
+  function whose body is in braces (they do not parse), `.alert(webhook:
+  ...)` (E104), `.enrich(...)` (E103), `context` (E101), `now()`, `map()`,
+  `filter()` and `reduce()` (E050), `variance()`, `collect()` and
+  `distinct()` in an `.aggregate()` (E070), or `http(base_url: ...)`: the
+  connector reads `url` (W080). It offers `.select(name: expression)`,
+  `.alert(message: ...)`, `count_distinct()` and `ema()`, and a sequence
+  whose second step carries its `where`. Each completion is checked, as
+  inserted, against the editor's own diagnostics.
+- The hover texts showed the same refused forms, and `.window(tumbling(5m))`,
+  events declared in braces, `|x| => x` and `match`. Each example a hover
+  shows is now a program the editor accepts, which a test checks.
 
 ### Fixed: names, chains and arguments read as written
 

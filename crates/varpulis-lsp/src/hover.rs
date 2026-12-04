@@ -1,6 +1,10 @@
 //! Hover documentation provider
-
-#![allow(clippy::useless_format)]
+//!
+//! Each example a hover shows is a program the editor accepts: a test
+//! checks every ```vpl block below with the editor's own diagnostics. Some
+//! used to show forms the parser or the engine refuses (`.select({ ... })`,
+//! `.window(tumbling(5m))`, `.aggregate({ ... })`, `|x| => x`, `match`,
+//! `now()`, an event declared with braces, a function body in braces).
 
 use tower_lsp::lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position};
 
@@ -57,991 +61,912 @@ fn is_word_char(c: Option<char>) -> bool {
 
 /// Get documentation for a keyword, function, or type
 fn get_documentation(word: &str) -> Option<String> {
-    match word {
-        // Keywords - Declarations
-        "stream" => Some(format!(
-            "## stream\n\n\
-            Declares a data stream pipeline.\n\n\
-            **Syntax (simple):**\n\
-            ```vpl\n\
-            stream <Name> = <EventType>.from(<Connector>, topic: \"...\")\n\
-                .where(condition)\n\
-                .emit(field: value)\n\
-            ```\n\n\
-            **Syntax (sequence pattern):**\n\
-            ```vpl\n\
-            stream <Name> = EventA as a -> EventB as b\n\
-                .within(5m)\n\
-                .where(b.value > a.value)\n\
-                .emit(alert: \"pattern_detected\")\n\
-            ```\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            connector Broker = mqtt(host: \"localhost\", port: 1883)\n\n\
-            stream SensorData = TemperatureReading.from(Broker, topic: \"sensors/#\")\n\
-                .where(temperature > 25)\n\
-                .window(tumbling(5m))\n\
-                .aggregate(avg_temp: avg(temperature))\n\
-                .emit()\n\
-            ```"
-        )),
-
-        "connector" => Some(format!(
-            "## connector\n\n\
-            Declares a data source/sink connection.\n\n\
-            **Syntax:**\n\
-            ```vpl\n\
-            connector <Name> = <type>(<params>)\n\
-            ```\n\n\
-            **Connector types:** `mqtt`, `kafka`, `nats`, `http`, `websocket`, `file`, `postgres_cdc`\n\n\
-            **Examples:**\n\
-            ```vpl\n\
-            connector Broker = mqtt(host: \"localhost\", port: 1883)\n\
-            connector Stream = kafka(brokers: [\"kafka:9092\"])\n\
-            connector Msg = nats(url: \"nats://localhost:4222\")\n\
-            connector PG = postgres_cdc(host: \"localhost\", dbname: \"mydb\")\n\
-            ```"
-        )),
-
-        "postgres_cdc" => Some(format!(
-            "## postgres_cdc\n\n\
-            PostgreSQL CDC (Change Data Capture) connector.\n\
-            Streams database changes via logical replication.\n\n\
-            **Parameters:**\n\
-            - `host` — PostgreSQL hostname (required)\n\
-            - `dbname` — Database name (required)\n\
-            - `port` — Port (default 5432)\n\
-            - `user` — Database user (default \"postgres\")\n\
-            - `password` — Database password\n\
-            - `slot_name` — Replication slot (default \"varpulis_slot\")\n\
-            - `publication` — Publication name (default \"varpulis_pub\")\n\n\
-            **Event format:** `{{table}}.{{INSERT|UPDATE|DELETE}}`\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            connector pg = postgres_cdc(\n\
-                host: \"localhost\", dbname: \"myapp\",\n\
-                publication: \"my_pub\"\n\
-            )\n\
-            stream Changes = pg.from(orders)\n\
-                .where(_op == \"INSERT\")\n\
-            ```"
-        )),
-
-        "context" => Some(format!(
-            "## context\n\n\
-            Declares an execution context for parallel processing.\n\n\
-            **Syntax:**\n\
-            ```vpl\n\
-            context <name>(<params>)\n\
-            ```\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            context cpu_bound(cores: [1, 2, 3])\n\
-            ```"
-        )),
-
-        "event" => Some(format!(
-            "## event\n\n\
-            Declares an event type with typed fields.\n\n\
-            **Syntax:**\n\
-            ```vpl\n\
-            event <Name>:\n\
-                field1: type1\n\
-                field2: type2\n\
-            ```\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            event TemperatureReading:\n\
-                sensor_id: str\n\
-                temperature: float\n\
-                timestamp: timestamp\n\
-            ```"
-        )),
-
-        "pattern" => Some(format!(
-            "## pattern\n\n\
-            Declares a SASE+ pattern for complex event processing.\n\n\
-            **Syntax:**\n\
-            ```vpl\n\
-            pattern <Name> = <event> -> <event> -> ... within <duration>\n\
-            ```\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            pattern TemperatureSpike = TempReading as a\n\
-                -> TempReading where temp > a.temp + 10 as b\n\
-                within 5m\n\
-            ```"
-        )),
-
-        "from" => Some(format!(
-            "## .from()\n\n\
-            Binds a stream to a connector source.\n\n\
-            **Syntax:** `EventType.from(Connector, key: value, ...)`\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            connector MqttSensors = mqtt(url: \"localhost:1883\")\n\
-            stream Temperatures = TemperatureReading.from(MqttSensors, topic: \"sensors/#\")\n\
-            ```"
-        )),
-
-        // Control flow
-        "if" => Some(format!(
-            "## if\n\n\
-            Conditional expression.\n\n\
-            **Syntax:**\n\
-            ```vpl\n\
-            if condition then\n\
-                expr\n\
-            elif condition then\n\
-                expr\n\
-            else\n\
-                expr\n\
-            ```"
-        )),
-
-        "match" => Some(format!(
-            "## match\n\n\
-            Pattern matching expression.\n\n\
-            **Syntax:**\n\
-            ```vpl\n\
-            match value {{\n\
-                pattern1 => result1,\n\
-                pattern2 => result2,\n\
-                _ => default\n\
-            }}\n\
-            ```"
-        )),
-
-        // Variables
-        "let" => Some(format!(
-            "## let\n\n\
-            Declares an immutable variable binding.\n\n\
-            **Syntax:**\n\
-            ```vpl\n\
-            let name = value\n\
-            let name: Type = value\n\
-            ```"
-        )),
-
-        "var" => Some(format!(
-            "## var\n\n\
-            Declares a mutable variable.\n\n\
-            **Syntax:**\n\
-            ```vpl\n\
-            var name = value\n\
-            var name: Type = value\n\
-            ```"
-        )),
-
-        "const" => Some(format!(
-            "## const\n\n\
-            Declares a compile-time constant.\n\n\
-            **Syntax:**\n\
-            ```vpl\n\
-            const NAME = value\n\
-            ```"
-        )),
-
-        "fn" => Some(format!(
-            "## fn\n\n\
-            Declares a function.\n\n\
-            **Syntax:**\n\
-            ```vpl\n\
-            fn name(param1: Type1, param2: Type2) -> ReturnType {{\n\
-                body\n\
-            }}\n\
-            ```"
-        )),
-
-        // Stream operations
-        "where" => Some(format!(
-            "## .where()\n\n\
-            Filters stream events based on a condition.\n\n\
-            **Syntax:**\n\
-            ```vpl\n\
-            stream.where(condition)\n\
-            ```\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            stream SensorData from \"mqtt://...\"\n\
-                .where(temperature > 25 and humidity < 80)\n\
-            ```"
-        )),
-
-        "select" => Some(format!(
-            "## .select()\n\n\
-            Projects/transforms stream events to a new shape.\n\n\
-            **Syntax:**\n\
-            ```vpl\n\
-            stream.select({{ field1: expr1, field2: expr2 }})\n\
-            ```\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            stream.select({{\n\
-                celsius: (fahrenheit - 32) * 5/9,\n\
-                source: sensor_id\n\
-            }})\n\
-            ```"
-        )),
-
-        "aggregate" => Some(format!(
-            "## .aggregate()\n\n\
-            Aggregates events within a window.\n\n\
-            **Syntax:**\n\
-            ```vpl\n\
-            stream.aggregate({{ field: agg_func(expr) }})\n\
-            ```\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            stream\n\
-                .window(tumbling(5m))\n\
-                .aggregate({{\n\
-                    avg_temp: avg(temperature),\n\
-                    max_temp: max(temperature),\n\
-                    count: count()\n\
-                }})\n\
-            ```"
-        )),
-
-        "window" => Some(format!(
-            "## .window()\n\n\
-            Defines a time window for aggregation.\n\n\
-            **Window types:**\n\
-            - `tumbling(duration)` - Non-overlapping fixed windows\n\
-            - `sliding(size, slide)` - Overlapping windows\n\
-            - `session_window(gap)` - Gap-based sessions\n\
-            **Example:**\n\
-            ```vpl\n\
-            stream\n\
-                .window(sliding(10m, 1m))\n\
-                .aggregate({{ avg: avg(value) }})\n\
-            ```"
-        )),
-
-        "emit" => Some(format!(
-            "## .emit()\n\n\
-            Outputs the stream to the console or default sink.\n\n\
-            **Syntax:**\n\
-            ```vpl\n\
-            stream.emit()\n\
-            ```"
-        )),
-
-        "to" => Some(format!(
-            "## .to()\n\n\
-            Outputs the stream to a specified sink.\n\n\
-            **Supported sinks:**\n\
-            - `console://` - Console output\n\
-            - `file://` - File output\n\
-            - `mqtt://` - MQTT publish\n\
-            - `kafka://` - Kafka produce\n\
-            - `nats://` - NATS publish\n\
-            - `http://` - HTTP POST\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            stream.to(\"file://output.json\")\n\
-            ```"
-        )),
-
-        "alert" => Some(format!(
-            "## .alert()\n\n\
-            Sends alert notifications via webhook when events flow through\n\
-            the pipeline. Fire-and-forget: does not consume events.\n\n\
-            **Parameters:**\n\
-            - `webhook` — URL to HTTP POST the alert payload (required for delivery)\n\
-            - `message` — Template string with `{{field}}` interpolation (optional)\n\n\
-            **Behavior:**\n\
-            - Sends a JSON payload with `text`, `event_type`, and `stream` fields\n\
-            - Non-blocking: failed webhooks log a warning but don't block the pipeline\n\
-            - Events continue downstream after the alert is sent\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            stream FraudAlerts = Login as l -> LargeTransfer as t\n\
-                .within(5m)\n\
-                .where(t.amount > 10000)\n\
-                .alert(webhook: \"https://hooks.slack.com/...\", message: \"Fraud: {{amount}}\")\n\
-                .emit(user: l.user_id, amount: t.amount)\n\
-            ```"
-        )),
-
-        "forecast" => Some(format!(
-            "## .forecast()\n\n\
-            PST-based pattern forecasting. Predicts whether a partially-matched\n\
-            sequence pattern will complete, and estimates when.\n\n\
-            **Parameters:**\n\
-            - `mode` — Preset: `\"fast\"`, `\"accurate\"`, or `\"balanced\"` (default)\n\
-            - `confidence` — Minimum probability to emit (default 0.5)\n\
-            - `horizon` — Forecast window (default = within duration)\n\
-            - `warmup` — Min events before forecasting starts (default 100)\n\
-            - `max_depth` — PST context depth (default 3)\n\
-            - `hawkes` — Enable Hawkes intensity modulation (default true)\n\
-            - `conformal` — Enable conformal prediction intervals (default true)\n\n\
-            **Modes:**\n\
-            - `\"fast\"` — hawkes:off, conformal:off, warmup:50, max_depth:3\n\
-            - `\"accurate\"` — hawkes:on, conformal:on, warmup:200, max_depth:5\n\
-            - `\"balanced\"` — hawkes:on, conformal:on, warmup:100 (default)\n\n\
-            **Built-in variables** (after `.forecast()`):\n\
-            - `forecast_probability` — Completion probability (0.0–1.0)\n\
-            - `forecast_confidence` — Prediction stability (0.0–1.0)\n\
-            - `forecast_time` — Expected time to completion (ns)\n\
-            - `forecast_state` — Current NFA state label\n\
-            - `forecast_context_depth` — PST context depth used\n\
-            - `forecast_lower` — Conformal prediction interval lower bound\n\
-            - `forecast_upper` — Conformal prediction interval upper bound\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            stream Alerts = Event as e1\n\
-                -> Event as e2 where e2.value > e1.value\n\
-                .within(5m)\n\
-                .forecast(mode: \"accurate\")\n\
-                .where(forecast_confidence > 0.8)\n\
-                .emit(prob: forecast_probability)\n\
-            ```"
-        )),
-
-        "enrich" => Some(format!(
-            "## .enrich()\n\n\
-            Enriches streaming events with data from an external connector\n\
-            (HTTP API, SQL database, or Redis).\n\n\
-            **Parameters:**\n\
-            - `connector` — Connector name (first positional arg)\n\
-            - `key` — Expression to use as lookup key (required)\n\
-            - `fields` — List of fields to extract from the response (required)\n\
-            - `cache_ttl` — How long to cache results (optional, e.g. `5m`)\n\
-            - `timeout` — Max time to wait for response (optional, default `5s`)\n\
-            - `fallback` — Default value on failure (optional)\n\n\
-            **Built-in variables** (after `.enrich()`):\n\
-            - `enrich_status` — `\"ok\"`, `\"error\"`, `\"cached\"`, or `\"timeout\"`\n\
-            - `enrich_latency_ms` — Lookup latency in ms (0 for cache hits)\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            connector WeatherAPI = http(url: \"https://api.weather.com/v1\")\n\n\
-            stream Enriched = Temperature as t\n\
-                .enrich(WeatherAPI, key: t.city, fields: [forecast, humidity], cache_ttl: 5m)\n\
-                .where(forecast == \"rain\")\n\
-                .emit(city: t.city, forecast: forecast)\n\
-            ```"
-        )),
-
-        "partition_by" => Some(format!(
-            "## .partition_by()\n\n\
-            Partitions the stream by a key for parallel processing.\n\n\
-            **Syntax:**\n\
-            ```vpl\n\
-            stream.partition_by(key_expr)\n\
-            ```\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            stream\n\
-                .partition_by(sensor_id)\n\
-                .window(tumbling(1m))\n\
-                .aggregate({{ avg: avg(value) }})\n\
-            ```"
-        )),
-
-        "join" => Some(format!(
-            "## join()\n\n\
-            Inner join — emit only when all sources match.\n\n\
-            **Syntax:**\n\
-            ```vpl\n\
-            stream Result = join(\n\
-                stream a = StreamA.on(key),\n\
-                stream b = StreamB.on(key)\n\
-            )\n\
-            .window(5m)\n\
-            ```\n\n\
-            **Variants:** `left_join`, `right_join`, `full_join`"
-        )),
-
-        "left_join" => Some(format!(
-            "## left_join()\n\n\
-            Left outer join — emit when the left source has an event,\n\
-            filling `null` for missing right-side fields.\n\n\
-            **Syntax:**\n\
-            ```vpl\n\
-            stream Enriched = left_join(\n\
-                stream orders = OrderStream.on(order_id),\n\
-                stream payments = PaymentStream.on(order_id)\n\
-            )\n\
-            .window(5m)\n\
-            ```\n\n\
-            Events from the left source always produce output, even\n\
-            without a matching right-side event."
-        )),
-
-        "right_join" => Some(format!(
-            "## right_join()\n\n\
-            Right outer join — emit when the right source has an event,\n\
-            filling `null` for missing left-side fields.\n\n\
-            **Syntax:**\n\
-            ```vpl\n\
-            stream Result = right_join(\n\
-                stream a = StreamA.on(key),\n\
-                stream b = StreamB.on(key)\n\
-            )\n\
-            .window(5m)\n\
-            ```"
-        )),
-
-        "full_join" => Some(format!(
-            "## full_join()\n\n\
-            Full outer join — emit for either side, filling `null`\n\
-            for missing sources.\n\n\
-            **Syntax:**\n\
-            ```vpl\n\
-            stream Result = full_join(\n\
-                stream a = StreamA.on(key),\n\
-                stream b = StreamB.on(key)\n\
-            )\n\
-            .window(5m)\n\
-            ```\n\n\
-            Both sides produce output independently."
-        )),
-
-        // SASE+ Pattern operators
-        "NOT" => Some(format!(
-            "## NOT (Negation)\n\n\
-            Matches when an event does NOT occur.\n\n\
-            **Syntax:**\n\
-            ```vpl\n\
-            pattern P = EventA -> NOT EventB -> EventC\n\
-            ```\n\n\
-            EventB must not occur between EventA and EventC."
-        )),
-
-        "within" => Some(format!(
-            "## within\n\n\
-            Specifies the time window for pattern matching.\n\n\
-            **Syntax:**\n\
-            ```vpl\n\
-            pattern ... within <duration>\n\
-            ```\n\n\
-            **Duration units:**\n\
-            - `ms` - milliseconds\n\
-            - `s` - seconds\n\
-            - `m` - minutes\n\
-            - `h` - hours\n\
-            - `d` - days\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            pattern Alert = Warning as a -> Error as b within 30s\n\
-            ```"
-        )),
-
-        // Aggregation functions
-        "sum" => Some(format!(
-            "## sum(expr)\n\n\
-            Returns the sum of values in a window.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            .aggregate({{ total: sum(amount) }})\n\
-            ```"
-        )),
-
-        "avg" => Some(format!(
-            "## avg(expr)\n\n\
-            Returns the average of values in a window.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            .aggregate({{ average: avg(temperature) }})\n\
-            ```"
-        )),
-
-        "count" => Some(format!(
-            "## count()\n\n\
-            Returns the count of events in a window.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            .aggregate({{ total_events: count() }})\n\
-            ```"
-        )),
-
-        "min" => Some(format!(
-            "## min(expr)\n\n\
-            Returns the minimum value in a window.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            .aggregate({{ lowest: min(price) }})\n\
-            ```"
-        )),
-
-        "max" => Some(format!(
-            "## max(expr)\n\n\
-            Returns the maximum value in a window.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            .aggregate({{ highest: max(price) }})\n\
-            ```"
-        )),
-
-        "stddev" => Some(format!(
-            "## stddev(expr)\n\n\
-            Returns the standard deviation of values in a window.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            .aggregate({{ std: stddev(value) }})\n\
-            ```"
-        )),
-
-        "variance" => Some(format!(
-            "## variance(expr)\n\n\
-            Returns the variance of values in a window.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            .aggregate({{ var: variance(value) }})\n\
-            ```"
-        )),
-
-        "first" => Some(format!(
-            "## first(expr)\n\n\
-            Returns the first value in a window.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            .aggregate({{ earliest: first(timestamp) }})\n\
-            ```"
-        )),
-
-        "last" => Some(format!(
-            "## last(expr)\n\n\
-            Returns the last value in a window.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            .aggregate({{ latest: last(value) }})\n\
-            ```"
-        )),
-
-        "collect" => Some(format!(
-            "## collect(expr)\n\n\
-            Collects all values in a window into a list.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            .aggregate({{ all_values: collect(value) }})\n\
-            ```"
-        )),
-
-        "median" => Some(format!(
-            "## median(expr)\n\n\
-            Returns the median (50th percentile) of values in a window.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            .aggregate({{ med_price: median(price) }})\n\
-            ```"
-        )),
-
-        "percentile" => Some(format!(
-            "## percentile(expr, quantile)\n\n\
-            Returns the q-th percentile (0.0–1.0) using linear interpolation.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            .aggregate({{\n\
-                p99_latency: percentile(latency, 0.99),\n\
-                p999_latency: percentile(latency, 0.999)\n\
-            }})\n\
-            ```"
-        )),
-
-        "p50" => Some(format!(
-            "## p50(expr)\n\n\
-            50th percentile (alias for `percentile(expr, 0.5)`).\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            .aggregate({{ p50_latency: p50(latency) }})\n\
-            ```"
-        )),
-
-        "p95" => Some(format!(
-            "## p95(expr)\n\n\
-            95th percentile (alias for `percentile(expr, 0.95)`).\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            .aggregate({{ p95_latency: p95(latency) }})\n\
-            ```"
-        )),
-
-        "p99" => Some(format!(
-            "## p99(expr)\n\n\
-            99th percentile (alias for `percentile(expr, 0.99)`).\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            .aggregate({{ p99_latency: p99(latency) }})\n\
-            ```"
-        )),
-
-        "distinct" => Some(format!(
-            "## distinct(expr)\n\n\
-            Returns distinct values.\n\n\
-            **As aggregation:**\n\
-            ```vpl\n\
-            .aggregate({{ unique: distinct(category) }})\n\
-            ```"
-        )),
-
-        // Window functions
-        "tumbling" => Some(format!(
-            "## tumbling(duration)\n\n\
-            Creates non-overlapping fixed-size windows.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            stream\n\
-                .window(tumbling(5m))\n\
-                .aggregate({{ count: count() }})\n\
-            ```\n\n\
-            Events are grouped into consecutive, non-overlapping time buckets."
-        )),
-
-        "sliding" => Some(format!(
-            "## sliding(size, slide)\n\n\
-            Creates overlapping sliding windows.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            stream\n\
-                .window(sliding(10m, 1m))\n\
-                .aggregate({{ avg: avg(value) }})\n\
-            ```\n\n\
-            - `size`: Window duration\n\
-            - `slide`: How often to emit results"
-        )),
-
-        "session_window" => Some(format!(
-            "## session_window(gap)\n\n\
-            Creates session windows based on inactivity gaps.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            stream\n\
-                .window(session_window(30s))\n\
-                .aggregate({{ ... }})\n\
-            ```\n\n\
-            A new window starts after `gap` duration of inactivity."
-        )),
-
-        // Built-in functions
-        "now" => Some(format!(
-            "## now()\n\n\
-            Returns the current timestamp.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            let current_time = now()\n\
-            ```"
-        )),
-
-        "len" => Some(format!(
-            "## len(collection)\n\n\
-            Returns the length of a string or collection.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            let size = len(items)\n\
-            let str_len = len(\"hello\")\n\
-            ```"
-        )),
-
-        "abs" => Some(format!(
-            "## abs(number)\n\n\
-            Returns the absolute value.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            let positive = abs(-5)  # Returns 5\n\
-            ```"
-        )),
-
-        "sqrt" => Some(format!(
-            "## sqrt(number)\n\n\
-            Returns the square root.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            let root = sqrt(16)  # Returns 4.0\n\
-            ```"
-        )),
-
-        "pow" => Some(format!(
-            "## pow(base, exponent)\n\n\
-            Returns base raised to the power of exponent.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            let squared = pow(2, 3)  # Returns 8\n\
-            ```"
-        )),
-
-        "floor" => Some(format!(
-            "## floor(number)\n\n\
-            Rounds down to the nearest integer.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            let floored = floor(3.7)  # Returns 3\n\
-            ```"
-        )),
-
-        "ceil" => Some(format!(
-            "## ceil(number)\n\n\
-            Rounds up to the nearest integer.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            let ceiled = ceil(3.2)  # Returns 4\n\
-            ```"
-        )),
-
-        "round" => Some(format!(
-            "## round(number)\n\n\
-            Rounds to the nearest integer.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            let rounded = round(3.5)  # Returns 4\n\
-            ```"
-        )),
-
-        // Types
-        "int" => Some(format!(
-            "## int\n\n\
-            64-bit signed integer type.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            let count: int = 42\n\
-            ```"
-        )),
-
-        "float" => Some(format!(
-            "## float\n\n\
-            64-bit floating-point number type.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            let temperature: float = 23.5\n\
-            ```"
-        )),
-
-        "bool" => Some(format!(
-            "## bool\n\n\
-            Boolean type (`true` or `false`).\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            let is_active: bool = true\n\
-            ```"
-        )),
-
-        "str" => Some(format!(
-            "## str\n\n\
-            String type for text values.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            let name: str = \"sensor-1\"\n\
-            ```"
-        )),
-
-        "timestamp" => Some(format!(
-            "## timestamp\n\n\
-            Timestamp type for date/time values.\n\n\
-            **Literal syntax:**\n\
-            ```vpl\n\
-            let t = @2024-01-01T12:00:00Z\n\
-            ```\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            event Reading {{\n\
-                ts: timestamp,\n\
-                value: float\n\
-            }}\n\
-            ```"
-        )),
-
-        "duration" => Some(format!(
-            "## duration\n\n\
-            Duration type for time intervals.\n\n\
-            **Units:**\n\
-            - `ms` - milliseconds\n\
-            - `s` - seconds\n\
-            - `m` - minutes\n\
-            - `h` - hours\n\
-            - `d` - days\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            let timeout: duration = 30s\n\
-            let window_size = 5m\n\
-            ```"
-        )),
-
-        "Stream" => Some(format!(
-            "## Stream<T>\n\n\
-            A continuous flow of events of type T.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            fn process(input: Stream<SensorData>) -> Stream<Alert> {{\n\
-                input\n\
-                    .where(value > threshold)\n\
-                    .select({{ alert: \"High value\" }})\n\
-            }}\n\
-            ```"
-        )),
-
-        "list" => Some(format!(
-            "## list\n\n\
-            Dynamic list/array type.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            let items: list = [1, 2, 3, 4, 5]\n\
-            ```"
-        )),
-
-        "map" => Some(format!(
-            "## map\n\n\
-            Key-value map type, or the `map` function for transforming collections.\n\n\
-            **As type:**\n\
-            ```vpl\n\
-            let data: map = {{ \"key\": \"value\" }}\n\
-            ```\n\n\
-            **As function:**\n\
-            ```vpl\n\
-            let doubled = map(items, |x| => x * 2)\n\
-            ```"
-        )),
-
-        "filter" => Some(format!(
-            "## filter(collection, predicate)\n\n\
-            Filters a collection keeping only elements matching the predicate.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            let positive = filter(numbers, |x| => x > 0)\n\
-            ```"
-        )),
-
-        "reduce" => Some(format!(
-            "## reduce(collection, initial, accumulator)\n\n\
-            Reduces a collection to a single value.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            let total = reduce(numbers, 0, |acc, x| => acc + x)\n\
-            ```"
-        )),
-
-        // Logical operators
-        "and" => Some(format!(
-            "## and\n\n\
-            Logical AND operator. In a `pattern`, both events in any order, \
-            within the pattern's `within`.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            if temp > 25 and humidity > 80 then\n\
-                \"Hot and humid\"\n\
-            pattern BothDocs = DocA as a and DocB where id == a.id as b within 1h\n\
-            ```"
-        )),
-
-        "or" => Some(format!(
-            "## or\n\n\
-            Logical OR operator. In a `pattern`, either event; `and` binds \
-            tighter, `->` looser.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            if status == \"error\" or status == \"critical\" then\n\
-                emit_alert()\n\
-            pattern Paid = Order as o -> (Card as p or Transfer as p) within 1h\n\
-            ```"
-        )),
-
-        "not" => Some(format!(
-            "## not\n\n\
-            Logical NOT operator.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            if not is_valid then\n\
-                handle_error()\n\
-            ```"
-        )),
-
-        "as" => Some(format!(
-            "## as\n\n\
-            Binds an event to an alias in a sequence pattern.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            stream Alert = Login as login -> PasswordChange as pc\n\
-                .within(30m)\n\
-                .where(pc.user_id == login.user_id)\n\
-            ```"
-        )),
-
-        // Forecast built-in variables
-        "forecast_probability" => Some(format!(
-            "## forecast_probability\n\n\
-            **Type:** `float` (0.0 - 1.0)\n\n\
-            Probability that the current sequence pattern will complete.\n\
-            Available after `.forecast()` in the pipeline.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            .forecast(confidence: 0.7)\n\
-            .where(forecast_probability > 0.8)\n\
-            .emit(prob: forecast_probability)\n\
-            ```"
-        )),
-
-        "forecast_confidence" => Some(format!(
-            "## forecast_confidence\n\n\
-            **Type:** `float` (0.0 - 1.0)\n\n\
-            Prediction stability — how confident the PST model is in \
-            the forecast. Higher values indicate more reliable predictions.\n\
-            Available after `.forecast()`."
-        )),
-
-        "forecast_time" => Some(format!(
-            "## forecast_time\n\n\
-            **Type:** `int` (nanoseconds)\n\n\
-            Estimated time until the sequence pattern completes.\n\
-            Available after `.forecast()`.\n\n\
-            **Example:**\n\
-            ```vpl\n\
-            .emit(expected_completion: forecast_time)\n\
-            ```"
-        )),
-
-        "forecast_state" => Some(format!(
-            "## forecast_state\n\n\
-            **Type:** `str`\n\n\
-            Current NFA state label in the sequence pattern.\n\
-            Available after `.forecast()`."
-        )),
-
-        "forecast_context_depth" => Some(format!(
-            "## forecast_context_depth\n\n\
-            **Type:** `int`\n\n\
-            PST context depth used for the prediction.\n\
-            Available after `.forecast()`."
-        )),
-
-        "forecast_lower" => Some(format!(
-            "## forecast_lower\n\n\
-            **Type:** `float` (0.0 - 1.0)\n\n\
-            Conformal prediction interval lower bound.\n\
-            Available when `.forecast(conformal: true)` is set.\n\
-            Use with `forecast_upper` for confidence intervals."
-        )),
-
-        "forecast_upper" => Some(format!(
-            "## forecast_upper\n\n\
-            **Type:** `float` (0.0 - 1.0)\n\n\
-            Conformal prediction interval upper bound.\n\
-            Available when `.forecast(conformal: true)` is set."
-        )),
-
-        // Enrich built-in variables
-        "enrich_status" => Some(format!(
-            "## enrich_status\n\n\
-            **Type:** `str`\n\n\
-            Status of the last `.enrich()` lookup.\n\
-            Values: `\"ok\"`, `\"error\"`, `\"cached\"`, `\"timeout\"`"
-        )),
-
-        "enrich_latency_ms" => Some(format!(
-            "## enrich_latency_ms\n\n\
-            **Type:** `int`\n\n\
-            Lookup latency in milliseconds. Returns 0 for cache hits."
-        )),
-
-        "true" => Some("## true\n\nBoolean true literal.".to_string()),
-        "false" => Some("## false\n\nBoolean false literal.".to_string()),
-        "null" => Some("## null\n\nNull/empty value.".to_string()),
-
-        _ => None,
-    }
+    DOCS.iter()
+        .find(|(name, _)| *name == word)
+        .map(|(_, doc)| (*doc).to_string())
 }
+
+/// An aggregate function's hover: what it computes and a stream that uses it.
+macro_rules! aggregate {
+    ($signature:literal, $what:literal, $item:literal, $field:literal) => {
+        concat!(
+            "## ",
+            $signature,
+            "\n\n",
+            $what,
+            " Used in `.aggregate()`.\n\n```vpl\nstream Stats = Reading\n    .window(1m)\n    .aggregate(",
+            $item,
+            ")\n    .emit(",
+            $field,
+            ": ",
+            $field,
+            ")\n```"
+        )
+    };
+}
+
+/// The hover texts, by the word under the cursor.
+static DOCS: &[(&str, &str)] = &[
+    // Declarations
+    (
+        "stream",
+        r"## stream
+
+Declares a stream: a source, then operators. The source is an event type, another stream, a sequence (`A as a -> B as b`), a `merge(...)` or a `join(...)`.
+
+```vpl
+stream Hot = Reading
+    .where(temperature > 25)
+    .emit(sensor: sensor_id, temperature: temperature)
+```
+
+A sequence: a `Warning`, then an `Error` on the same host within 5 minutes.
+
+```vpl
+stream Escalation = Warning as w
+    -> Error where host == w.host as e
+    .within(5m)
+    .emit(host: w.host, code: e.code)
+```",
+    ),
+    (
+        "connector",
+        r#"## connector
+
+Declares a connection to a broker or a service, read with `.from()` and written with `.to()`.
+
+**Types:** `mqtt`, `kafka`, `nats`, `http`, `websocket`, `file`, `postgres_cdc`; docs/language/connectors.md lists them all.
+
+```vpl
+connector Broker = mqtt(host: "localhost", port: 1883)
+connector Bus = kafka(brokers: ["kafka:9092"], group_id: "varpulis")
+connector Msg = nats(url: "nats://localhost:4222")
+```"#,
+    ),
+    (
+        "postgres_cdc",
+        r#"## postgres_cdc
+
+A connector that reads a PostgreSQL database's changes by logical replication.
+
+**Parameters:** `host` and `dbname` (required), `port` (default 5432), `user` (default "postgres"), `password`, `slot_name` (default "varpulis_slot"), `publication` (default "varpulis_pub")
+
+**Event format:** `{table}.{INSERT|UPDATE|DELETE}`
+
+```vpl
+connector PG = postgres_cdc(host: "localhost", dbname: "myapp", publication: "my_pub")
+```"#,
+    ),
+    (
+        "context",
+        r"## context
+
+Declares an execution context. The shipped engine refuses it (E101): one program runs on one thread. Run several programs to use several cores.",
+    ),
+    (
+        "event",
+        r"## event
+
+Declares an event type and the types of its fields, one per indented line.
+
+```vpl
+event TemperatureReading:
+    sensor_id: str
+    temperature: float
+    ts: timestamp
+```",
+    ),
+    (
+        "pattern",
+        r"## pattern
+
+Declares a named sequence, read by a stream that names it.
+
+```vpl
+pattern TemperatureSpike = TempReading as a
+    -> TempReading where temp > a.temp + 10 as b
+    within 5m
+
+stream Spikes = TemperatureSpike
+    .emit(before: a.temp, after: b.temp)
+```",
+    ),
+    (
+        "from",
+        r#"## .from()
+
+Reads an event type from a connector: `EventType.from(Connector, param: value, ...)`.
+
+```vpl
+connector Sensors = mqtt(host: "localhost", port: 1883)
+
+stream Temperatures = TemperatureReading.from(Sensors, topic: "sensors/#")
+    .emit(sensor: sensor_id, temperature: temperature)
+```"#,
+    ),
+    // Control flow
+    (
+        "if",
+        r#"## if
+
+As an expression, `if condition then a else b`, with both branches. When the condition has no value (it reads a field the event does not carry), the `else` branch is taken.
+
+```vpl
+stream Labeled = Reading
+    .emit(sensor: sensor_id, level: if temperature > 30 then "hot" else "normal")
+```
+
+As a statement, in a function: `if`, `elif` and `else` each end with `:` and an indented block.
+
+```vpl
+fn level(t: float) -> str:
+    if t > 30.0:
+        return "hot"
+    elif t < 5.0:
+        return "cold"
+    else:
+        return "normal"
+```"#,
+    ),
+    // Variables
+    (
+        "let",
+        r#"## let
+
+Declares a variable that is not reassigned.
+
+```vpl
+let limit = 100
+let label: str = "north"
+```"#,
+    ),
+    (
+        "var",
+        r"## var
+
+Declares a variable that `:=` can reassign.
+
+```vpl
+var seen = 0
+seen := seen + 1
+```",
+    ),
+    (
+        "const",
+        r"## const
+
+Declares a constant. Its value is known when the program loads, so a `.window()` or a `.within()` can read it, and so can a function, a merge or a join.
+
+```vpl
+const LIMIT = 25
+const PERIOD = 5m
+
+stream Hot = Reading
+    .where(temperature > LIMIT)
+    .window(PERIOD)
+    .aggregate(n: count())
+    .emit(n: n)
+```",
+    ),
+    (
+        "fn",
+        r"## fn
+
+Declares a function. Its parameters and its result have types, and its body is an indented block after `:`.
+
+```vpl
+fn celsius(f: float) -> float:
+    return (f - 32.0) * 5.0 / 9.0
+
+stream Converted = Reading
+    .emit(sensor: sensor_id, celsius: celsius(fahrenheit))
+```",
+    ),
+    // Stream operations
+    (
+        "where",
+        r"## .where()
+
+Keeps the events on which the condition holds. An event on which it has no value (it reads a field the event does not carry) is dropped and counted in `filters_without_value`.
+
+```vpl
+stream Hot = Reading
+    .where(temperature > 25 and humidity < 80)
+    .emit(sensor: sensor_id)
+```",
+    ),
+    (
+        "select",
+        r"## .select()
+
+Gives each event a new shape, from `name: expression` items or field names.
+
+```vpl
+stream Converted = Reading
+    .select(celsius: (fahrenheit - 32.0) * 5.0 / 9.0, source: sensor_id)
+    .emit(celsius: celsius, source: source)
+```",
+    ),
+    (
+        "aggregate",
+        r"## .aggregate()
+
+Computes `name: function(field)` items over each window: `count()`, `sum`, `avg`, `min`, `max`, `stddev`, `first`, `last`, `count_distinct`, `ema(field, period)`, `median`, `percentile(field, q)`, `p50`, `p95`, `p99`.
+
+```vpl
+stream Stats = Reading
+    .window(5m)
+    .aggregate(avg_temp: avg(temperature), max_temp: max(temperature), n: count())
+    .emit(avg_temp: avg_temp, max_temp: max_temp, n: n)
+```",
+    ),
+    (
+        "window",
+        r"## .window()
+
+Groups events for `.aggregate()`:
+
+- `.window(5m)`: windows of 5 minutes, one after the other;
+- `.window(10m, sliding: 1m)`: a window of 10 minutes every minute;
+- `.window(session: 30s)`: a window that closes after 30 seconds without an event;
+- `.window(100)`: every 100 events.
+
+```vpl
+stream Average = Reading
+    .window(10m, sliding: 1m)
+    .aggregate(avg_value: avg(value))
+    .emit(avg_value: avg_value)
+```",
+    ),
+    (
+        "sliding",
+        r"## sliding
+
+The slide of a sliding window: `.window(10m, sliding: 1m)` gives a window of 10 minutes every minute.
+
+```vpl
+stream Average = Reading
+    .window(10m, sliding: 1m)
+    .aggregate(avg_value: avg(value))
+    .emit(avg_value: avg_value)
+```",
+    ),
+    (
+        "session",
+        r"## session
+
+A session window closes after a gap without an event: `.window(session: 30s)`.
+
+```vpl
+stream Visits = Click
+    .partition_by(user_id)
+    .window(session: 30s)
+    .aggregate(clicks: count())
+    .emit(clicks: clicks)
+```",
+    ),
+    (
+        "emit",
+        r"## .emit()
+
+Names what the stream outputs: `.emit(name: expression, ...)`. `.emit()` alone outputs the event as it is. A field whose expression has no value is left out.
+
+```vpl
+stream Hot = Reading
+    .where(temperature > 25)
+    .emit(sensor: sensor_id, temperature: temperature)
+```",
+    ),
+    (
+        "to",
+        r#"## .to()
+
+Sends what the stream outputs to a connector: `.to(Connector, param: value, ...)`.
+
+```vpl
+connector Broker = mqtt(host: "localhost", port: 1883)
+
+stream Alerts = Reading
+    .where(temperature > 40)
+    .emit(sensor: sensor_id, temperature: temperature)
+    .to(Broker, topic: "alerts")
+```"#,
+    ),
+    (
+        "alert",
+        r#"## .alert()
+
+`.alert(message: "...")` logs the message for each event, with `{field}` replaced by the event's field, and passes the event on.
+
+`.alert(webhook: ...)` is refused by the shipped engine (E104): the webhook is not called. Route the stream with `.to()` instead.
+
+```vpl
+stream BigTransfers = Transfer
+    .where(amount > 10000)
+    .alert(message: "Large transfer: {amount}")
+    .emit(user: user_id, amount: amount)
+```"#,
+    ),
+    (
+        "forecast",
+        r#"## .forecast()
+
+Predicts whether a sequence under way will complete, and when. It follows a sequence.
+
+**Parameters** (a value the engine cannot read is refused when the program loads):
+- `mode`: `"fast"`, `"balanced"` (default) or `"accurate"`
+- `confidence`: the least probability to emit, from 0 to 1 (default 0.5)
+- `horizon`: a duration (default: the sequence's `.within()`)
+- `warmup`: events before forecasting starts (default 100)
+- `max_depth`: context depth, from 1 (default 3)
+- `hawkes`, `conformal`: `true` or `false` (default `true`)
+
+**Modes:**
+- `"fast"`: hawkes and conformal off, warmup 50, max_depth 3
+- `"accurate"`: hawkes and conformal on, warmup 200, max_depth 5
+- `"balanced"`: hawkes and conformal on, warmup 100, max_depth 3
+
+**Variables** (after `.forecast()`): `forecast_probability`, `forecast_confidence`, `forecast_time`, `forecast_state`, `forecast_context_depth`, `forecast_lower`, `forecast_upper`
+
+```vpl
+stream Rising = Reading as e1
+    -> Reading where value > e1.value as e2
+    .within(5m)
+    .forecast(mode: "accurate")
+    .where(forecast_confidence > 0.8)
+    .emit(probability: forecast_probability, eta: forecast_time)
+```"#,
+    ),
+    (
+        "enrich",
+        r#"## .enrich()
+
+Looks a key up in an `http`, `database` or `redis` connector and adds the fields it returns: `.enrich(Connector, key: expression, fields: [a, b], cache_ttl: 5m, timeout: 2s, fallback: "unknown")`.
+
+The shipped engine refuses it (E103): the lookup is not performed. The host enriches the event before feeding it."#,
+    ),
+    (
+        "partition_by",
+        r"## .partition_by()
+
+Splits the stream by a key: each key has its own windows and its own sequences.
+
+```vpl
+stream PerSensor = Reading
+    .partition_by(sensor_id)
+    .window(1m)
+    .aggregate(sensor: last(sensor_id), avg_value: avg(value))
+    .emit(sensor: sensor, avg_value: avg_value)
+```",
+    ),
+    (
+        "join",
+        r"## join()
+
+Inner join: emits when every source has an event with the same key within the window. **Variants:** `left_join`, `right_join`, `full_join`
+
+```vpl
+stream Settled = join(
+    stream o = Order.on(order_id),
+    stream p = Payment.on(order_id)
+)
+    .window(5m)
+    .emit(order: o.order_id, amount: o.amount, paid: p.paid)
+```",
+    ),
+    (
+        "left_join",
+        r"## left_join()
+
+Left outer join: emits for each event of the left source, with `null` for the fields of a right source that has no match.
+
+```vpl
+stream Billed = left_join(
+    stream o = Order.on(order_id),
+    stream p = Payment.on(order_id)
+)
+    .window(5m)
+    .emit(order: o.order_id, paid: p.paid)
+```",
+    ),
+    (
+        "right_join",
+        r"## right_join()
+
+Right outer join: emits for each event of the right source, with `null` for the fields of a left source that has no match.
+
+```vpl
+stream Paid = right_join(
+    stream o = Order.on(order_id),
+    stream p = Payment.on(order_id)
+)
+    .window(5m)
+    .emit(order: p.order_id, amount: o.amount)
+```",
+    ),
+    (
+        "full_join",
+        r"## full_join()
+
+Full outer join: emits for an event of either side, with `null` for the fields of a side that has no match.
+
+```vpl
+stream Either = full_join(
+    stream o = Order.on(order_id),
+    stream p = Payment.on(order_id)
+)
+    .window(5m)
+    .emit(order: o.order_id, payment: p.order_id)
+```",
+    ),
+    // Sequence operators
+    (
+        "NOT",
+        r"## NOT
+
+A step that must not occur: here, no `EventB` between `EventA` and `EventC`.
+
+```vpl
+pattern P = EventA -> NOT EventB -> EventC
+```",
+    ),
+    (
+        "within",
+        r"## within
+
+Bounds the time a sequence may take: `within 30s` after a `pattern`, `.within(30s)` on a stream. **Units:** `ms`, `s`, `m`, `h`, `d`
+
+```vpl
+pattern Alert = Warning as a -> Error as b within 30s
+```",
+    ),
+    // Aggregate functions
+    (
+        "sum",
+        aggregate!(
+            "sum(field)",
+            "The sum of the field over the window.",
+            "total: sum(amount)",
+            "total"
+        ),
+    ),
+    (
+        "avg",
+        aggregate!(
+            "avg(field)",
+            "The mean of the field over the window.",
+            "average: avg(temperature)",
+            "average"
+        ),
+    ),
+    (
+        "count",
+        aggregate!(
+            "count()",
+            "The number of events in the window.",
+            "events: count()",
+            "events"
+        ),
+    ),
+    (
+        "min",
+        aggregate!(
+            "min(field)",
+            "The least value of the field over the window. `min(a, b)` is the lesser of two values.",
+            "lowest: min(price)",
+            "lowest"
+        ),
+    ),
+    (
+        "max",
+        aggregate!(
+            "max(field)",
+            "The greatest value of the field over the window. `max(a, b)` is the greater of two values.",
+            "highest: max(price)",
+            "highest"
+        ),
+    ),
+    (
+        "stddev",
+        aggregate!(
+            "stddev(field)",
+            "The standard deviation of the field over the window.",
+            "spread: stddev(value)",
+            "spread"
+        ),
+    ),
+    (
+        "first",
+        aggregate!(
+            "first(field)",
+            "The field in the first event of the window that carries it.",
+            "opening: first(price)",
+            "opening"
+        ),
+    ),
+    (
+        "last",
+        aggregate!(
+            "last(field)",
+            "The field in the last event of the window that carries it.",
+            "latest: last(value)",
+            "latest"
+        ),
+    ),
+    (
+        "count_distinct",
+        aggregate!(
+            "count_distinct(field)",
+            "The number of distinct values of the field over the window.",
+            "users: count_distinct(user_id)",
+            "users"
+        ),
+    ),
+    (
+        "ema",
+        aggregate!(
+            "ema(field, period)",
+            "The exponential moving average of the field over the given number of events.",
+            "trend: ema(price, 12)",
+            "trend"
+        ),
+    ),
+    (
+        "median",
+        aggregate!(
+            "median(field)",
+            "The median of the field over the window.",
+            "middle: median(price)",
+            "middle"
+        ),
+    ),
+    (
+        "percentile",
+        aggregate!(
+            "percentile(field, q)",
+            "The q-th percentile of the field, q from 0 to 1, by linear interpolation.",
+            "slowest: percentile(latency, 0.99)",
+            "slowest"
+        ),
+    ),
+    (
+        "p50",
+        aggregate!(
+            "p50(field)",
+            "The 50th percentile, `percentile(field, 0.5)`.",
+            "typical: p50(latency)",
+            "typical"
+        ),
+    ),
+    (
+        "p95",
+        aggregate!(
+            "p95(field)",
+            "The 95th percentile, `percentile(field, 0.95)`.",
+            "high: p95(latency)",
+            "high"
+        ),
+    ),
+    (
+        "p99",
+        aggregate!(
+            "p99(field)",
+            "The 99th percentile, `percentile(field, 0.99)`.",
+            "tail: p99(latency)",
+            "tail"
+        ),
+    ),
+    (
+        "variance",
+        r"## variance(list)
+
+The variance of a list of numbers. Not an aggregate function: over a window, use `stddev`.
+
+```vpl
+let v = variance([1.0, 2.0, 4.0])
+```",
+    ),
+    (
+        "collect",
+        r"## collect(alias.field)
+
+The values of the field in the events a closure (`all B as b`) took, as a list.
+
+```vpl
+stream Burst = Login as login
+    -> all FailedLogin where user == login.user as fails
+    -> Lockout where user == login.user as lock
+    .within(5m)
+    .emit(user: login.user, ips: collect(fails.ip))
+```",
+    ),
+    // Built-in functions
+    (
+        "len",
+        r#"## len(value)
+
+The number of characters of a string, or of items of a list.
+
+```vpl
+let size = len("hello")
+let items = len([1, 2, 3])
+```"#,
+    ),
+    (
+        "abs",
+        r"## abs(number)
+
+The absolute value. The least 64-bit integer has none.
+
+```vpl
+let positive = abs(-5)
+```",
+    ),
+    (
+        "sqrt",
+        r"## sqrt(number)
+
+The square root, a float.
+
+```vpl
+let root = sqrt(16)
+```",
+    ),
+    (
+        "pow",
+        r"## pow(base, exponent)
+
+`base ** exponent`: an integer for two integers and an exponent from 0 up, a float otherwise. A result past the 64-bit integers has no value.
+
+```vpl
+let cube = pow(2, 3)
+```",
+    ),
+    (
+        "floor",
+        r"## floor(number)
+
+Rounds down to an integer.
+
+```vpl
+let down = floor(3.7)
+```",
+    ),
+    (
+        "ceil",
+        r"## ceil(number)
+
+Rounds up to an integer.
+
+```vpl
+let up = ceil(3.2)
+```",
+    ),
+    (
+        "round",
+        r"## round(number) / round(number, digits)
+
+`round(x)` rounds to the nearest integer. `round(x, n)` keeps `n` decimals, `n` from 0 to 15, as a float.
+
+```vpl
+let near = round(3.5)
+let cents = round(2.345, 2)
+```",
+    ),
+    // Types
+    (
+        "int",
+        r"## int
+
+A 64-bit signed integer. An operation whose result is past the 64-bit integers has no value.
+
+```vpl
+let count: int = 42
+```",
+    ),
+    (
+        "float",
+        r"## float
+
+A 64-bit floating-point number.
+
+```vpl
+let temperature: float = 23.5
+```",
+    ),
+    (
+        "bool",
+        r"## bool
+
+`true` or `false`.
+
+```vpl
+let is_active: bool = true
+```",
+    ),
+    (
+        "str",
+        r#"## str
+
+A string.
+
+```vpl
+let name: str = "sensor-1"
+```"#,
+    ),
+    (
+        "timestamp",
+        r"## timestamp
+
+A point in time. A literal is `@YYYY-MM-DD`, or `@YYYY-MM-DDTHH:MM:SS` followed by `Z` or an offset `+HH:MM`. A literal that is not a time (`@2026-02-31`) is refused.
+
+```vpl
+let t = @2024-01-01T12:00:00Z
+```",
+    ),
+    (
+        "duration",
+        r"## duration
+
+A length of time. **Units:** `ms`, `s`, `m`, `h`, `d`
+
+```vpl
+let timeout: duration = 30s
+let window_size = 5m
+```",
+    ),
+    // Logical operators
+    (
+        "and",
+        r"## and
+
+Logical and. In a `pattern`, both events in any order, within the pattern's `within`.
+
+```vpl
+stream Humid = Reading
+    .where(temperature > 25 and humidity > 80)
+    .emit(sensor: sensor_id)
+
+pattern BothDocs = DocA as a and DocB where id == a.id as b within 1h
+```",
+    ),
+    (
+        "or",
+        r#"## or
+
+Logical or. In a `pattern`, either event; `and` binds tighter, `->` looser.
+
+```vpl
+stream Failing = Status
+    .where(status == "error" or status == "critical")
+    .emit(status: status)
+
+pattern Paid = Order as o -> (Card as p or Transfer as p) within 1h
+```"#,
+    ),
+    (
+        "not",
+        r"## not
+
+Logical not.
+
+```vpl
+stream Idle = Device
+    .where(not active)
+    .emit(device: device_id)
+```",
+    ),
+    (
+        "is",
+        r"## is
+
+`x is null` holds when `x` is null or the event does not carry it; `x is not null` when it carries a value. `is` compares with `null` only (E063): to compare two values, use `==`.
+
+```vpl
+stream Unassigned = Ticket
+    .where(owner is null)
+    .emit(ticket: ticket_id)
+```",
+    ),
+    (
+        "as",
+        r"## as
+
+Names the event a step of a sequence takes; the steps after it, and the stream's operators, read its fields through that name.
+
+```vpl
+stream Takeover = Login as login
+    -> PasswordChange where user_id == login.user_id as pc
+    .within(30m)
+    .emit(user: login.user_id, at: pc.ts)
+```",
+    ),
+    // Forecast variables
+    (
+        "forecast_probability",
+        r"## forecast_probability
+
+**Type:** `float` (0 to 1)
+
+The probability that the sequence under way completes. Set by `.forecast()`.",
+    ),
+    (
+        "forecast_confidence",
+        r"## forecast_confidence
+
+**Type:** `float` (0 to 1)
+
+How stable the prediction is: higher values mean more reliable predictions. Set by `.forecast()`.",
+    ),
+    (
+        "forecast_time",
+        r"## forecast_time
+
+**Type:** `int` (nanoseconds)
+
+The expected time until the sequence completes. Set by `.forecast()`.",
+    ),
+    (
+        "forecast_state",
+        r"## forecast_state
+
+**Type:** `str`
+
+The label of the sequence's current state. Set by `.forecast()`.",
+    ),
+    (
+        "forecast_context_depth",
+        r"## forecast_context_depth
+
+**Type:** `int`
+
+The context depth the prediction used. Set by `.forecast()`.",
+    ),
+    (
+        "forecast_lower",
+        r"## forecast_lower
+
+**Type:** `float` (0 to 1)
+
+The lower bound of the prediction interval, with `.forecast(conformal: true)`.",
+    ),
+    (
+        "forecast_upper",
+        r"## forecast_upper
+
+**Type:** `float` (0 to 1)
+
+The upper bound of the prediction interval, with `.forecast(conformal: true)`.",
+    ),
+    // Enrich variables
+    (
+        "enrich_status",
+        r#"## enrich_status
+
+**Type:** `str`
+
+The status of the last `.enrich()` lookup: `"ok"`, `"error"`, `"cached"` or `"timeout"`. The shipped engine refuses `.enrich()` (E103)."#,
+    ),
+    (
+        "enrich_latency_ms",
+        r"## enrich_latency_ms
+
+**Type:** `int`
+
+The lookup's latency in milliseconds, 0 for a cache hit. The shipped engine refuses `.enrich()` (E103).",
+    ),
+    ("true", "## true\n\nBoolean true literal."),
+    ("false", "## false\n\nBoolean false literal."),
+    (
+        "null",
+        "## null\n\nNo value. `x is null` holds when `x` is null or the event does not carry it.",
+    ),
+];
 
 #[cfg(test)]
 mod tests {
+    use tower_lsp::lsp_types::DiagnosticSeverity;
+
     use super::*;
 
     #[test]
@@ -1077,5 +1002,71 @@ mod tests {
             },
         );
         assert!(hover.is_some());
+    }
+
+    /// The ```vpl blocks of a hover text.
+    fn examples(doc: &str) -> Vec<&str> {
+        doc.split("```vpl\n")
+            .skip(1)
+            .map(|rest| rest.split("```").next().unwrap_or(""))
+            .collect()
+    }
+
+    /// Every example a hover shows is a program the editor accepts: it
+    /// parses, and neither the validator nor the engine's support check
+    /// refuses it. They used to show `.select({ ... })`, `.aggregate({ ... })`,
+    /// `.window(tumbling(5m))`, `|x| => x`, `now()`, `match`, and functions
+    /// and events written with braces, which do not parse or are refused.
+    #[test]
+    fn every_example_is_accepted_by_the_editor() {
+        let mut checked = 0;
+        for (word, doc) in DOCS {
+            for example in examples(doc) {
+                let errors: Vec<_> = crate::diagnostics::get_diagnostics(example)
+                    .into_iter()
+                    .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                    .map(|d| d.message)
+                    .collect();
+                assert!(
+                    errors.is_empty(),
+                    "the hover of `{word}` shows a refused form:\n{example}\n{errors:#?}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 50, "{checked} examples");
+    }
+
+    /// The forms the hovers no longer show.
+    #[test]
+    fn no_hover_shows_a_refused_form() {
+        for (word, doc) in DOCS {
+            for refused in [
+                "select({",
+                "aggregate({",
+                "tumbling(",
+                "session_window(",
+                "|x|",
+                "now()",
+                "webhook: \"",
+            ] {
+                assert!(
+                    !doc.contains(refused),
+                    "the hover of `{word}` shows `{refused}`"
+                );
+            }
+        }
+        for gone in ["match", "now", "Stream", "list", "map", "filter", "reduce"] {
+            assert!(get_documentation(gone).is_none(), "{gone}");
+        }
+    }
+
+    #[test]
+    fn each_word_has_one_hover() {
+        let mut words: Vec<&str> = DOCS.iter().map(|(word, _)| *word).collect();
+        words.sort_unstable();
+        let count = words.len();
+        words.dedup();
+        assert_eq!(words.len(), count, "a word listed twice");
     }
 }

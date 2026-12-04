@@ -49,6 +49,9 @@ const GROUP_WHERE: &str = "W039";
 /// `first(b.x)` or `last(b.x)` on a step's alias `b`: it has no value,
 /// where `first(b).x` reads the field of the first event `b` took.
 const FIELD_OF_FIRST: &str = "E046";
+/// Two aliases of one pattern, one the other followed by `_` (`a` and
+/// `a_b`): the match holds `a.b_x` and `a_b.x` under one name.
+const ALIASES_COLLIDE: &str = "E047";
 
 /// One step of a sequence, or a `.not()` clause, in the order written.
 struct Step<'a> {
@@ -785,6 +788,19 @@ pub(super) fn check_stream(
     span: Span,
 ) {
     let sequence = stream_steps(program, source, ops, op_spans, span);
+    let mut aliases: Vec<&str> = match source {
+        StreamSource::IdentWithAlias { alias, .. } => vec![alias.as_str()],
+        StreamSource::IdentWithFilterAndAlias { alias, .. }
+        | StreamSource::AllWithAlias { alias, .. } => alias.iter().map(String::as_str).collect(),
+        StreamSource::Sequence(decl) => decl.steps.iter().map(|s| s.alias.as_str()).collect(),
+        _ => Vec::new(),
+    };
+    for op in ops {
+        if let StreamOp::FollowedBy(clause) | StreamOp::Not(clause) = op {
+            aliases.extend(clause.alias.as_deref());
+        }
+    }
+    check_alias_prefixes(v, &aliases, span);
     check_steps(v, &sequence.steps);
     check_after(v, &sequence);
     check_first_of_field(v, &sequence);
@@ -1061,10 +1077,36 @@ fn pattern_misread(v: &mut Validator, name: &str, span: Span) {
     );
 }
 
+/// A match holds the fields of each step's event under `alias_field`, so
+/// two aliases one of which is the other followed by `_` share names:
+/// with `a` and `a_b`, `a.b_x` and `a_b.x` are both `a_b_x`, and the one
+/// written last was read for both. Refused (E047).
+fn check_alias_prefixes(v: &mut Validator, aliases: &[&str], span: Span) {
+    for short in aliases {
+        let prefix = format!("{short}_");
+        if let Some(long) = aliases.iter().find(|a| a.starts_with(&prefix)) {
+            v.emit_with_hint(
+                Severity::Error,
+                span,
+                ALIASES_COLLIDE,
+                format!(
+                    "aliases `{short}` and `{long}` collide: `{short}.{rest}_x` and `{long}.x` \
+                     are one field of the match",
+                    rest = &long[prefix.len()..]
+                ),
+                format!("rename `{long}` so that it does not start with `{prefix}`"),
+            );
+            return;
+        }
+    }
+}
+
 /// The steps of a pattern declaration: what each `where` reads, and no
 /// step that names a pattern.
 pub(super) fn check_pattern_decl(v: &mut Validator, expr: &SasePatternExpr, span: Span) {
     let items = expr.items();
+    let aliases: Vec<&str> = items.iter().filter_map(|i| i.alias.as_deref()).collect();
+    check_alias_prefixes(v, &aliases, span);
     for item in &items {
         let name = item.event_type.trim_start_matches('!');
         if v.symbols.patterns.contains_key(name) {

@@ -99,6 +99,7 @@ fn refuse_unless_duration(
 /// The checks of one stream declaration.
 pub(super) fn check_stream(
     v: &mut Validator,
+    program: &crate::ast::Program,
     source: &StreamSource,
     ops: &[StreamOp],
     op_spans: &[Span],
@@ -128,7 +129,24 @@ pub(super) fn check_stream(
         .iter()
         .position(|op| matches!(op, StreamOp::AllowedLateness(_)))
     {
-        lateness_on_events(v, source, span_of(i));
+        lateness_on_events(v, program, source, ops, span_of(i));
+    }
+
+    // `all A as a` with no `->` is not a pattern: the stream read each `A`
+    // as a plain stream does, and `count(a)` or `a.x` had no value.
+    if let StreamSource::AllWithAlias { name, .. } = source {
+        if !ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_))) {
+            v.emit_with_hint(
+                Severity::Error,
+                span,
+                NO_SEQUENCE,
+                format!("`all {name}` on a stream with no `->` has no meaning"),
+                format!(
+                    "a closure is a step of a sequence: `X as x -> all {name} as a`, or \
+                     `all {name} as a -> Y as y`. To read each `{name}`, write `{name} as a`"
+                ),
+            );
+        }
     }
 
     if let StreamSource::Sequence(decl) = source {
@@ -181,6 +199,8 @@ pub(super) fn check_stream(
                 }
             }
             StreamOp::Aggregate(items) => aggregate_args(v, items, op_span),
+            StreamOp::Forecast(spec) => forecast_args(v, spec, op_span),
+            StreamOp::Enrich(spec) => enrich_args(v, spec, op_span),
             StreamOp::Not(clause) if !has_sequence => {
                 v.emit_with_hint(
                     Severity::Error,
@@ -668,19 +688,142 @@ fn join_window(v: &mut Validator, ops: &[StreamOp], op_spans: &[Span], span: Spa
     );
 }
 
-/// `.allowed_lateness()` drops an input event stamped too far behind the
-/// stream's clock, before the stream reads it. What another stream emits
-/// is no input event: on a stream that reads a stream, the lateness was
-/// never applied.
-fn lateness_on_events(v: &mut Validator, source: &StreamSource, span: Span) {
-    let inputs: Vec<&str> = match source {
+/// The arguments of `.forecast()`, read once, at load. Each one the engine
+/// could not read fell back to its mode's default: `confidence: "high"`,
+/// `horizon: 5` or `mode: "fastest"` ran as if not written.
+fn forecast_args(v: &mut Validator, spec: &crate::ast::ForecastSpec, span: Span) {
+    let refuse = |v: &mut Validator, written: String, takes: &str| {
+        v.emit_with_hint(
+            Severity::Error,
+            span,
+            OUT_OF_RANGE,
+            format!("`.forecast({written})`: the engine does not read this value"),
+            format!("it takes {takes}"),
+        );
+    };
+    if let Some(e) = &spec.confidence {
+        let probability = match args::literal(e) {
+            Some(Expr::Int(n)) => Some(n as f64),
+            Some(Expr::Float(f)) => Some(f),
+            _ => None,
+        };
+        if !probability.is_some_and(|p| (0.0..=1.0).contains(&p)) {
+            refuse(
+                v,
+                format!("confidence: {}", args::render(e)),
+                "a probability from 0 to 1: `confidence: 0.8`",
+            );
+        }
+    }
+    if let Some(e) = &spec.horizon {
+        if duration(v, e, ".forecast(horizon: {})", span) == Some(0) {
+            refuse(
+                v,
+                format!("horizon: {}", args::render(e)),
+                "a duration above zero",
+            );
+        }
+    }
+    for (name, e, least) in [
+        ("warmup", &spec.warmup, 0),
+        ("max_depth", &spec.max_depth, 1),
+    ] {
+        let Some(e) = e else { continue };
+        if !matches!(args::literal(e), Some(Expr::Int(n)) if n >= least) {
+            refuse(
+                v,
+                format!("{name}: {}", args::render(e)),
+                &format!("a whole number from {least} up"),
+            );
+        }
+    }
+    for (name, e) in [("hawkes", &spec.hawkes), ("conformal", &spec.conformal)] {
+        let Some(e) = e else { continue };
+        if !matches!(e, Expr::Bool(_)) {
+            refuse(
+                v,
+                format!("{name}: {}", args::render(e)),
+                "`true` or `false`",
+            );
+        }
+    }
+    if let Some(e) = &spec.mode {
+        if !matches!(e, Expr::Str(m) if matches!(m.as_str(), "fast" | "balanced" | "accurate")) {
+            refuse(
+                v,
+                format!("mode: {}", args::render(e)),
+                "\"fast\", \"balanced\" or \"accurate\"",
+            );
+        }
+    }
+}
+
+/// The arguments of `.enrich()` read once, at load: the timeout and the
+/// cache's time to live. The timeout was 5 seconds and the cache off when
+/// they were not duration literals.
+fn enrich_args(v: &mut Validator, spec: &crate::ast::EnrichSpec, span: Span) {
+    if let Some(e) = &spec.timeout {
+        if duration(v, e, ".enrich(..., timeout: {})", span) == Some(0) {
+            v.emit_with_hint(
+                Severity::Error,
+                span,
+                OUT_OF_RANGE,
+                format!(
+                    "`.enrich(..., timeout: {})`: every lookup would time out",
+                    args::render(e)
+                ),
+                "it takes a duration above zero".to_string(),
+            );
+        }
+    }
+    if let Some(e) = &spec.cache_ttl {
+        duration(v, e, ".enrich(..., cache_ttl: {})", span);
+    }
+}
+
+/// `.allowed_lateness()` drops the input events that come too late, before
+/// the stream reads them. What another stream emits is not one: on a
+/// stream that reads another stream anywhere (its source, a branch of a
+/// merge or a join, a step of its sequence, a `.not()`, a step of the named
+/// pattern it reads), it would not apply to what that stream sends, so it
+/// is refused (E024). It used to be decided on the source alone, so
+/// `A as a -> W as w` with `W` a stream was accepted.
+fn lateness_on_events(
+    v: &mut Validator,
+    program: &crate::ast::Program,
+    source: &StreamSource,
+    ops: &[StreamOp],
+    span: Span,
+) {
+    let mut inputs: Vec<&str> = match source {
         StreamSource::Ident(name)
         | StreamSource::IdentWithAlias { name, .. }
-        | StreamSource::IdentWithFilterAndAlias { name, .. } => vec![name.as_str()],
+        | StreamSource::IdentWithFilterAndAlias { name, .. }
+        | StreamSource::AllWithAlias { name, .. } => vec![name.as_str()],
         StreamSource::Merge(decls) => decls.iter().map(|d| d.source.as_str()).collect(),
         StreamSource::Join(clauses) => clauses.iter().map(|c| c.source.as_str()).collect(),
-        _ => return,
+        StreamSource::Sequence(decl) => decl.steps.iter().map(|s| s.event_type.as_str()).collect(),
+        StreamSource::FromConnector { .. } | StreamSource::Timer(_) => Vec::new(),
     };
+    for op in ops {
+        if let StreamOp::FollowedBy(clause) | StreamOp::Not(clause) = op {
+            inputs.push(clause.event_type.trim_start_matches('!'));
+        }
+    }
+    // The steps of a named pattern the stream reads.
+    if let StreamSource::Ident(name) = source {
+        for s in &program.statements {
+            if let Stmt::PatternDecl { name: n, expr, .. } = &s.node {
+                if n == name {
+                    inputs.extend(
+                        expr.items()
+                            .into_iter()
+                            .map(|item| item.event_type.trim_start_matches('!')),
+                    );
+                }
+            }
+        }
+    }
     let Some(stream) = inputs
         .into_iter()
         .find(|name| v.symbols.streams.contains_key(*name))

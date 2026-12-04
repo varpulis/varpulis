@@ -12,6 +12,11 @@
 | `duration` | Time duration | `5s`, `10m`, `1h`, `2d` |
 | `null` | Absence of value | `null` |
 
+A timestamp literal is `@YYYY-MM-DD`, or `@YYYY-MM-DDTHH:MM:SS` followed by
+`Z` or an offset `+HH:MM` / `-HH:MM`, from 1677 to 2262. One that is not a
+time is refused where it is written: `@2026-02-31` used to be 3 March,
+`@2026-13-01` December, and an offset `+05:30` five hours.
+
 ### Strings
 
 A string is written in double or single quotes, and neither form has escape
