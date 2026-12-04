@@ -416,6 +416,92 @@ fn a_window_over_a_partitioned_window_keeps_each_key_s_result() {
     );
 }
 
+/// R12: a type that reaches a window both directly and through a window
+/// holds that window's clock by the longer path. W2 reads A's events and
+/// W1's results, which W1 dates up to an hour before A's clock: a's
+/// result, closed by c at 61 minutes and dated 0, still joins W2's first
+/// window, with A's event of 0.
+#[test]
+fn a_window_fed_directly_and_through_a_window_waits_for_the_longer_path() {
+    assert_chain(
+        "stream W1 = A.partition_by(u).window(1h).aggregate(n: count()).emit(u: u, n: n)\n\
+         stream W2 = merge(A, W1).window(5m).aggregate(m: count()).emit(m: m)\n",
+        &[
+            ("A", 0, r#""u": "a""#),
+            ("A", 1800 * S, r#""u": "b""#),
+            ("A", 3540 * S, r#""u": "b""#),
+            ("A", 3660 * S, r#""u": "c""#),
+        ],
+        "W2",
+        &[r#"0 {"m":2}"#, r#"1800 {"m":1}"#, r#"3660 {"m":4}"#],
+    );
+}
+
+/// R10: a sequence takes results in the order they come out. A result of
+/// W2 comes out once the clock is an hour past its window, after W1's
+/// results of that hour, so a sequence over both pairs a result with what
+/// comes out after it, and the results of a batch come out at its end, W1's
+/// before W2's. The windows give the same results in every cut.
+#[test]
+fn a_sequence_over_a_window_and_the_window_over_it_pairs_them_as_they_come_out() {
+    const CHAIN: &str = "stream W1 = A.window(1h).aggregate(n: count()).emit(n: n)\n\
+         stream W2 = W1.window(5m).aggregate(m: count(), s: sum(n)).emit(m: m, s: s)\n";
+    let input = [
+        ("A", 0, ""),
+        ("A", 1800 * S, ""),
+        ("A", 3660 * S, ""),
+        ("A", 7500 * S, ""),
+        ("A", 12000 * S, ""),
+    ];
+    // Each sequence, with its matches fed one by one and in one batch.
+    let cases: [(&str, &[&str], &[&str]); 2] = [
+        // W2's result of 30 minutes comes out after W1's of 61 minutes, and
+        // takes W1's next, of 125 minutes; in one batch, after W1's of 125
+        // minutes too, and the next is past its 2 hours.
+        (
+            "stream P = W2 as y -> W1 as x .within(2h).emit(s: y.s, n: x.n)\n",
+            &[r#"7500 {"n":1,"s":2.0}"#, r#"12000 {"n":1,"s":1.0}"#],
+            &[r#"12000 {"n":1,"s":1.0}"#],
+        ),
+        (
+            "stream P = W1 as x -> W2 as y .within(2h)\n    \
+             .emit(n: x.n, s: y.s, xt: x.timestamp, yt: y.timestamp)\n",
+            // W1's result of 61 minutes takes W2's of 30 minutes, dated
+            // before it, and W1's of 125 minutes W2's of 61 minutes.
+            &[
+                r#"1800 {"n":2,"s":2.0,"xt":1800000,"yt":1800000}"#,
+                r#"3660 {"n":1,"s":2.0,"xt":3660000,"yt":1800000}"#,
+                r#"7500 {"n":1,"s":1.0,"xt":7500000,"yt":3660000}"#,
+                r#"12000 {"n":1,"s":1.0,"xt":12000000,"yt":12000000}"#,
+            ],
+            // In one batch, W1's results of 30, 61 and 125 minutes all
+            // take W2's of 30 minutes.
+            &[
+                r#"1800 {"n":2,"s":2.0,"xt":1800000,"yt":1800000}"#,
+                r#"3660 {"n":1,"s":2.0,"xt":3660000,"yt":1800000}"#,
+                r#"7500 {"n":1,"s":2.0,"xt":7500000,"yt":1800000}"#,
+                r#"12000 {"n":1,"s":1.0,"xt":12000000,"yt":12000000}"#,
+            ],
+        ),
+    ];
+    for (sequence, one_by_one, in_one_batch) in cases {
+        let vpl = format!("{CHAIN}{sequence}");
+        let (straight, late) = run_cut(&vpl, &input, Cut::OneByOne);
+        assert_eq!(late, 0, "{straight:?}");
+        assert_eq!(straight["P"], one_by_one, "{sequence}");
+        let (batch, late) = run_cut(&vpl, &input, Cut::OneBatch);
+        assert_eq!(late, 0, "{batch:?}");
+        assert_eq!(batch["P"], in_one_batch, "{sequence}");
+        assert_eq!(batch["W1"], straight["W1"]);
+        assert_eq!(batch["W2"], straight["W2"]);
+        assert_eq!(
+            run_cut(&vpl, &input, Cut::RestoredEach),
+            (straight.clone(), 0),
+            "{sequence}"
+        );
+    }
+}
+
 /// R1 under session windows: a session is dated at its last event, up to
 /// its gap before its stream's clock.
 #[test]

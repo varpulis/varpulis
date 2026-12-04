@@ -32,6 +32,16 @@ may never happen.
   and behind the `.watermark()` of the stream above. A count per 5 minutes
   over a count per hour gives its results up to an hour later than over
   the events themselves.
+- A sequence takes results in the order they come out, as it takes events
+  in the order they arrive. Over `W1 = A.window(1h)` and
+  `W2 = W1.window(5m)`, a result of W2 comes out once the clock is an hour
+  past its window, after the results W1 gave in that hour. So
+  `W2 as y -> W1 as x` pairs a result of W2 with a result W1 gives after
+  it, of a later window than those W2 counted, and `W1 as x -> W2 as y`
+  can pair a result of W1 with a result of W2 dated before it. The results
+  of a batch come out at its end, W1's before W2's, so the same events in
+  one batch can pair otherwise than fed one by one. Nothing is dropped, and
+  no counter moves.
 - `.watermark(out_of_order: 30s)` on a stream holds its windows 30 seconds
   longer, for events that arrive late.
 - At the end of a bounded input (`varpulis simulate`), every window closes.
