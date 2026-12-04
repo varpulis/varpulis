@@ -151,7 +151,8 @@ fn why(op: BinOp, left: &Value, right: &Value) -> &'static str {
         (BinOp::Div | BinOp::Mod, _, Value::Float(f)) if *f == 0.0 => {
             "a division by zero has no value"
         }
-        (BinOp::Shl | BinOp::Shr, Value::Int(_), Value::Int(_)) => {
+        (BinOp::Div | BinOp::Mod, _, Value::Duration(0)) => "a division by zero has no value",
+        (BinOp::Shl | BinOp::Shr, Value::Int(_), Value::Int(by)) if !(0..64).contains(by) => {
             "an integer shifts by 0 to 63 places"
         }
         (BinOp::Pow, Value::Int(0), Value::Int(exponent)) if *exponent < 0 => {
@@ -161,6 +162,9 @@ fn why(op: BinOp, left: &Value, right: &Value) -> &'static str {
         (BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr, _, _) => {
             "the bit operators take two integers"
         }
+        (_, Value::Timestamp(_), _) | (_, _, Value::Timestamp(_)) => {
+            "a timestamp takes no arithmetic: compare it with another"
+        }
         (_, Value::Duration(_), _) | (_, _, Value::Duration(_)) => {
             "a duration adds to a duration, and multiplies or divides by a number; the \
              result is not below zero nor past 292 years"
@@ -168,6 +172,18 @@ fn why(op: BinOp, left: &Value, right: &Value) -> &'static str {
         (BinOp::Add, _, _) => "`+` takes two numbers, two durations or two strings",
         _ => "the operator takes two numbers",
     }
+}
+
+/// E063 on `e`, an `is` or an `is not` with something but `null` on its
+/// right.
+fn is_takes_null(v: &mut Validator, e: &Expr, span: Span) {
+    v.emit_with_hint(
+        Severity::Error,
+        span,
+        IS_TAKES_NULL,
+        format!("`{}`: `is` compares with `null` only", args::render(e)),
+        "write `x is null` or `x is not null`; to compare two values, use `==`".to_string(),
+    );
 }
 
 fn expr(v: &mut Validator, e: &Expr, span: Span) {
@@ -213,17 +229,22 @@ fn expr(v: &mut Validator, e: &Expr, span: Span) {
                 );
             }
             if *op == BinOp::Is && !matches!(**right, Expr::Null) {
-                v.emit_with_hint(
-                    Severity::Error,
-                    span,
-                    IS_TAKES_NULL,
-                    format!("`{}`: `is` compares with `null` only", args::render(e)),
-                    "write `x is null` or `x is not null`; to compare two values, use `==`"
-                        .to_string(),
-                );
+                is_takes_null(v, e, span);
             }
             expr(v, left, span);
             expr(v, right, span);
+        }
+        // `x is not 3` is `not (x is 3)`: quoted as written.
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr: inner,
+        } if matches!(&**inner, Expr::Binary { op: BinOp::Is, right, .. } if !matches!(**right, Expr::Null)) =>
+        {
+            is_takes_null(v, e, span);
+            if let Expr::Binary { left, right, .. } = &**inner {
+                expr(v, left, span);
+                expr(v, right, span);
+            }
         }
         Expr::Unary { op, expr: inner } => {
             let none = match (op, literal(inner)) {

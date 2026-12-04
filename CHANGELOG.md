@@ -157,24 +157,33 @@ at load, with the line, the construct as written and what is accepted.
   division by zero, a shift by 64 places or more, a bit operator on a
   float, a duration plus a number (`5s + 1`), a duration below zero. E062.
   `-(-9223372036854775807 - 1)` made the constant folder panic in a debug
-  build. `is` with anything but `null` on its right: E063.
+  build. The check reads operators, not calls: `pow(2, 70)` loads, and has
+  no value on any event. `is` with anything but `null` on its right: E063.
 - Two aliases of one sequence, or of one named pattern, one of which is
   the other followed by `_` (`a` and `a_b`): the match holds `a.b_x` and
   `a_b.x` under one name, and the one written last was read for both.
   E047.
 - `all A as b` on a stream with no `->`: it ran as a plain stream, and
   `count(b)` and `b.x` had no value. E020.
-- `.allowed_lateness()` on a stream that reads another stream in a later
-  step of its sequence, in a `.not()` or in a step of the named pattern it
-  reads. E024 was decided on the stream's source alone, so
-  `A as a -> W as w` loaded and dropped none of what `W` sends.
+- `.allowed_lateness()` on a stream that reads what another stream emits
+  in a later step of its sequence or in a `.not()`, or that reads another
+  stream in a step of the named pattern it reads. E024 was decided on the
+  stream's source alone, so `A as a -> W as w`, with a `W` that emits,
+  loaded and dropped none of what `W` sends. A step or a `.not()` of the
+  stream's own sequence that names a stream which only filters an event
+  type, declared above, reads that type, and the lateness applies there:
+  it stays accepted, and so is now such a stream as the first step, which
+  E024 refused.
 - A timestamp literal that is not a time: `@2026-02-31` was 3 March,
-  `@2026-13-01` December, a year past 2262 the last time the engine holds,
-  and an offset `+05:30` was five hours. A parse error, with the literal
-  and why.
+  `@2026-13-01` December, a time past `2262-04-11T23:47:16Z` the last one
+  the engine holds, and an offset `+05:30` was five hours. A parse error,
+  with the literal and why, and the bounds when it is out of them. A time
+  with no `Z` and no offset is UTC, as it was.
 - A `.forecast()` argument the engine cannot read: a `confidence` that is
   not a number from 0 to 1, a `horizon` that is not a duration above zero,
-  a `warmup` or a `max_depth` that is not a whole number (from 0, from 1),
+  a `warmup` or a `max_depth` that is not a whole number from 0 (a depth
+  of 0 reads no context, a model of order zero, which the engine runs; a
+  depth above 32 is in the next section),
   a `hawkes` or a `conformal` that is not `true` or `false`, a `mode` that
   is not `"fast"`, `"balanced"` or `"accurate"` (E061, E081). Each fell
   back to the mode's default. A name `.forecast()` does not read was
@@ -184,6 +193,16 @@ at load, with the line, the construct as written and what is accepted.
   time to live turned the cache off. A timeout of zero (E081) and an
   argument given twice (a parse error) are refused. This is for a host
   that embeds the runtime's engine: `Program` refuses `.enrich()` (E103).
+
+### Changed (breaking): a forecast deeper than 32 is refused
+
+`.forecast(max_depth: ...)` takes a whole number from 0 to 32. A deeper
+one is refused (E081) with the bound in the message: `` `.forecast(max_depth:
+33)`: the engine does not read this value; it takes a whole number from 0
+to 32`` at load, and the same in `check`, the bound as its hint. A deeper
+one ran before: the forecaster allocates a context of that length when the
+program loads, so `max_depth: 100000000000` aborted the process at load,
+`check` included. The modes use 3 and 5.
 
 ### Changed (breaking): results that change, in patterns
 
@@ -432,30 +451,40 @@ It is the same window on both execution paths and in every build.
 - The bit operators `&`, `|`, `^`, `~`, `<<` and `>>` have a value on
   integers. They had none, so a `.where()` that used one dropped every
   event and an `.emit()` left the field out, and `>>` was read as `<<`. A
-  shift by a count outside 0 to 63, or a bit operator on a float, has no
-  value.
+  shift by a count outside 0 to 63, a `<<` that would push a bit past the
+  top (`3 << 62`: `a << b` is `a * 2 ** b`, exact as `*`), or a bit
+  operator on a float, has no value.
 - `x is null` holds when `x` is null or the event does not carry it, and
   `x is not null` (new) is its negation. `is` had no value: a `.where()`
   that used it dropped every event, and so did a step's `where`.
 - `-x ** 2` is `-(x ** 2)`, as the precedence table says; it was
-  `(-x) ** 2`. `**` groups to the right, and `2 ** -1` parses (0.5).
+  `(-x) ** 2`. `**` groups to the right.
+- An integer to a negative power is a float: `2 ** -1` is 0.5, it was 0.
 - Integer arithmetic is exact or has no value: `+`, `-`, `*` and `**` past
   the 64-bit integers, `-` and `abs()` of the least integer. On a field,
-  `x ** 2` went through a float and lost the digits past 2^53; two
-  integers with an exponent from 0 up give an integer. `pow(a, b)` is
-  `a ** b`.
+  `**` went through a float: it lost the digits past 2^53 and stopped at
+  the largest integer (`x ** 53` was 9223372036854775807 for an `x` of 3),
+  and `-x` and `abs(x)` of the least integer panicked in a debug build.
+  Two integers with an exponent from 0 up give an integer. `pow(a, b)` is
+  `a ** b`. On literals, `+`, `-`, `*` and `**` wrapped (E062 above).
 - `in`, `not in` and `contains()` compare as `==` does: `x in [3.0]` holds
   for `x = 3`. It was false.
 - `round(x, n)` keeps `n` decimals, `n` from 0 to 15, as a float; it
   ignored `n`. `round(x)`, `floor(x)`, `ceil(x)` and `to_int(x)` have no
   value for a NaN, an infinity or a float past the integers, which they
   made 0 or the nearest end.
-- `if c then a else b` is `b` when `c` has no value (it reads a field the
-  event does not carry), as a `.where()` judges it false. It had no value.
-- `to_string()` and `join()` write a string as it is (they quoted it) and
-  a duration as `5s`; `len()` and `substring()` count characters, where
-  `len("hé")` was 3 and `substring()` failed on a character of more than
-  one byte.
+- `if c then a else b` has no value when `c` is not `true` or `false`, as
+  a `.where()` has none for it: the `.emit()` leaves the field out and
+  counts it in `values_left_out`. A `c` that was `null` or a number took
+  `else`. A `c` with no value (a field the event does not carry, a
+  division by zero) gave the `if` none already, and still does.
+- `to_string()` and `join()` write a string as it is (they quoted it);
+  `len()` and `substring()` count characters, where `len("hé")` was 3 and
+  `substring()` failed on a character of more than one byte.
+- `to_string()` of a timestamp writes no `@`: `"2026-01-23T10:00:00Z"`,
+  where it wrote `"@2026-01-23T10:00:00Z"`. `to_string()` of a duration is
+  exact, `"90s"` and `"1500ms"`, where it kept the largest whole unit,
+  `"1m"` and `"1s"`.
 - `min(a, b)` and `max(a, b)` of two integers are an integer, and have no
   value when one side is a NaN. An array literal with an element that has
   no value has none: `[zz, 1]` had one item.
@@ -464,7 +493,12 @@ It is the same window on both execution paths and in every build.
   no value there.
 - On a stream with no `->`, the source's alias names its event:
   `A as a .where(a.x > 5)` reads `x`. It never passed, and `.emit(x: a.x)`
-  left the field out.
+  left the field out. When the event also carries a field named like the
+  alias, `a.b` reads the event's `b`, not the `b` of that field: with
+  `A as a .emit(v: a.b)` and the event `{"a": {"b": 1}, "b": 2}`, `v` was
+  1 and is 2. A lambda parameter named like a field read through the
+  alias does not take that read: in `[1, 2].map(x => a.x + x)`, `a.x` is
+  the event's `x`.
 - A constant is read in a function's body, in the branches of a
   `merge(...)` and in every operator, as elsewhere. Each read a field of
   that name, which had no value: a merge branch `.where(x > T)` dropped
@@ -535,6 +569,20 @@ The join pages describe what the engine does: an outer join emits an
 unmatched event at once, with the other side's key `null` and none of its
 other fields, and again when its match arrives; the events no other event
 follows are an absence, `A as a -> NOT B where k == a.k within 5m`.
+
+### Added: a count of the values left out
+
+- `LossCounters::values_left_out`, which `Program::losses` reports with
+  the others and the playground shows: each field an `.emit()`, a
+  `.select()` or an `emit` statement left out because its expression had
+  no value (a field the event does not carry, a division by zero, an
+  integer past 64 bits, a call that fails, an `if` whose condition has
+  none), and each event an aggregate skipped because the expression it
+  aggregates had none. Such a field was left out, and such an event
+  skipped, in silence: `max(x ** 2)` over 3, 5000000000 and 4 is 16, and
+  now says that it left one value out. It counts at each operator, so one
+  event can count at several: at a `.select()` and the `.emit()` that
+  reads its field again, or at each sliding window that holds it.
 
 ### Fixed: the editor offers what `check` accepts
 

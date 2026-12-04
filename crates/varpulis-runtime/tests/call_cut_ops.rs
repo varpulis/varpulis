@@ -69,3 +69,46 @@ async fn an_enrich_key_cut_short_drops_the_event() {
     assert!(drain(&mut rx).is_empty());
     assert_eq!(engine.loss_counters().calls_cut, 1);
 }
+
+/// A field whose call is cut fails the whole emit, counted in `calls_cut`
+/// alone; a field with no value is left out and counted in
+/// `values_left_out`.
+#[tokio::test]
+async fn a_field_cut_short_is_not_counted_as_left_out_of_an_emit() {
+    let code = format!("{COUNT_DOWN}stream S = Input\n    .emit(a: f(n), b: n / 0)\n");
+    let (mut emits, mut rx) = engine(&code);
+    emits.process(input(3)).await.unwrap();
+    let out = drain(&mut rx);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].get("a"), Some(&Value::Int(3)));
+    assert!(out[0].get("b").is_none(), "{out:?}");
+    assert_eq!(emits.loss_counters().values_left_out, 1);
+    emits.process(input(300)).await.unwrap();
+    assert!(drain(&mut rx).is_empty());
+    let losses = emits.loss_counters();
+    assert_eq!(
+        (losses.calls_cut, losses.values_left_out),
+        (1, 1),
+        "{losses:?}"
+    );
+}
+
+/// The same in an `emit` statement.
+#[tokio::test]
+async fn a_field_cut_short_is_not_counted_as_left_out_of_an_emit_statement() {
+    let code = format!(
+        "{COUNT_DOWN}fn pr(n: int):\n    emit Out(a: f(n), b: n / 0)\n\nstream S = Input\n    .process(pr(n))\n"
+    );
+    let (mut process, mut rx) = engine(&code);
+    process.process(input(3)).await.unwrap();
+    assert_eq!(drain(&mut rx).len(), 1);
+    assert_eq!(process.loss_counters().values_left_out, 1);
+    process.process(input(300)).await.unwrap();
+    assert!(drain(&mut rx).is_empty());
+    let losses = process.loss_counters();
+    assert_eq!(
+        (losses.calls_cut, losses.values_left_out),
+        (1, 1),
+        "{losses:?}"
+    );
+}

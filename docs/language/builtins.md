@@ -175,7 +175,8 @@ anything else, or a NaN: `sort([3, 1.5, 2])` is `[1.5, 2, 3]`, and
 `sort([3, "a"])` has no value.
 
 As any expression without a value, it makes a `.where()` drop the event and
-count it in `filters_without_value`, and an `.emit()` leave the field out.
+count it in `filters_without_value`, and an `.emit()` leave the field out
+and count it in `values_left_out`.
 
 ### Map/Object Functions (Implemented)
 
@@ -199,10 +200,14 @@ count it in `filters_without_value`, and an `.emit()` leave the field out.
 
 `round(x)`, `floor(x)`, `ceil(x)` and `to_int(x)` have no value for a NaN,
 an infinity or a float past the 64-bit integers, which they used to make 0
-or the nearest end. `round(x, n)` rounds `x` times 10 to the `n` half away
-from zero: a float holds most decimals approximately, so `round(2.675, 2)`
-is 2.67, as the float written 2.675 is a little below it. `min` and `max`
-have no value when one side is a NaN, and `abs` none for the least integer.
+or the nearest end. `round(x, n)` computes `x` times 10 to the `n` as a
+float, rounds that half away from zero, and divides back. A float holds
+most decimals approximately, and so does the product, so the result
+follows neither the decimals as written nor the float exactly:
+`round(2.675, 2)` is 2.68, as 2.675 times 100 comes to 267.5 exactly, and
+`round(1.005, 2)` is 1.0. `round(x, n)` has no value when the product is
+past the floats (`round(1e300, 15)`). `min` and `max` have no value when
+one side is a NaN, and `abs` none for the least integer.
 
 ### Type Functions (Implemented)
 

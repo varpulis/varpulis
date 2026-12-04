@@ -13,8 +13,10 @@
 | `-` (unary) | Negation | `-a` |
 
 Two integers give an integer, and it is exact: `+`, `-`, `*` and `**` have
-no value past the 64-bit integers, where they used to wrap
-(`9223372036854775807 + 1` was negative, `2 ** 70` was 0). `/` truncates
+no value past the 64-bit integers. On literals they used to wrap
+(`9223372036854775807 + 1` was negative, `2 ** 70` was 0), and on a field
+`**` stopped at the largest integer (`x ** 53` was 9223372036854775807 for
+an `x` of 3). `/` truncates
 toward zero (`-7 / 2` is -3), `%` takes the sign of its left side (`-7 % 3`
 is -1), and both have no value when they divide by zero. `a ** b` of two
 integers is an integer when `b` is 0 or more and a float when `b` is below
@@ -28,8 +30,10 @@ value.
 
 An operation on literals that has no value is refused when the program
 loads (E062), with why: `9223372036854775807 + 1`, `1 / 0`, `1 << 64`,
-`5s + 1`. On a field it has no value on the events where it has none, as
-any expression (see [Conditions without a value](syntax.md#conditions-without-a-value)).
+`5s + 1`. The check reads the operators, not the calls: `pow(2, 70)` and
+`abs(-9223372036854775807 - 1)` load, and have no value on any event. On a
+field an operation has no value on the events where it has none, as any
+expression (see [Conditions without a value](syntax.md#conditions-without-a-value)).
 
 ## Comparison Operators
 
@@ -84,7 +88,9 @@ dropped the event. Write `y is null` and `y is not null`.
 | `<<` | Left shift | `a << 2` |
 | `>>` | Right shift | `a >> 2` |
 
-They take integers and give one. `>>` keeps the sign (`-8 >> 1` is -4). A
+They take integers and give one. `>>` keeps the sign (`-8 >> 1` is -4).
+`a << b` is `a * 2 ** b`, exact as `*` is: it has no value when a bit
+would pass the top (`3 << 62`, `1 << 63`). A
 shift by a count outside 0 to 63, or an operand that is not an integer,
 has no value.
 

@@ -140,21 +140,23 @@ pub(super) fn check_stream(
         .iter()
         .position(|op| matches!(op, StreamOp::AllowedLateness(_)))
     {
-        lateness_on_events(v, program, source, ops, span_of(i));
+        lateness_on_events(v, program, source, ops, span, span_of(i));
     }
 
     // `all A as a` with no `->` is not a pattern: the stream read each `A`
     // as a plain stream does, and `count(a)` or `a.x` had no value.
-    if let StreamSource::AllWithAlias { name, .. } = source {
+    if let StreamSource::AllWithAlias { name, alias } = source {
         if !ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_))) {
+            let a = alias.as_deref().unwrap_or("a");
             v.emit_with_hint(
                 Severity::Error,
                 span,
                 NO_SEQUENCE,
                 format!("`all {name}` on a stream with no `->` has no meaning"),
                 format!(
-                    "a closure is a step of a sequence: `X as x -> all {name} as a`, or \
-                     `all {name} as a -> Y as y`. To read each `{name}`, write `{name} as a`"
+                    "a closure on its own is a named pattern: `pattern P = all {name} as {a} \
+                     within 1m`, then `stream T = P`. In a stream it is a step of a sequence: \
+                     `X as x -> all {name} as {a}`. To read each `{name}`, write `{name} as {a}`"
                 ),
             );
         }
@@ -815,16 +817,18 @@ fn forecast_args(v: &mut Validator, spec: &crate::ast::ForecastSpec, span: Span)
             );
         }
     }
-    for (name, e, least) in [
-        ("warmup", &spec.warmup, 0),
-        ("max_depth", &spec.max_depth, 1),
+    for (name, e, takes) in [
+        ("warmup", &spec.warmup, 0..=i64::MAX),
+        // 0 reads no context, a model of order zero, which the engine runs.
+        // A deeper context than the bound is a size the program would set.
+        ("max_depth", &spec.max_depth, 0..=args::FORECAST_MAX_DEPTH),
     ] {
         let Some(e) = e else { continue };
-        if !matches!(args::literal(e), Some(Expr::Int(n)) if n >= least) {
+        if !matches!(args::literal(e), Some(Expr::Int(n)) if takes.contains(&n)) {
             refuse(
                 v,
                 format!("{name}: {}", args::render(e)),
-                &format!("a whole number from {least} up"),
+                &args::whole_number(&takes),
             );
         }
     }
@@ -874,31 +878,48 @@ fn enrich_args(v: &mut Validator, spec: &crate::ast::EnrichSpec, span: Span) {
 
 /// `.allowed_lateness()` drops the input events that come too late, before
 /// the stream reads them. What another stream emits is not one: on a
-/// stream that reads another stream anywhere (its source, a branch of a
-/// merge or a join, a step of its sequence, a `.not()`, a step of the named
-/// pattern it reads), it would not apply to what that stream sends, so it
-/// is refused (E024). It used to be decided on the source alone, so
-/// `A as a -> W as w` with `W` a stream was accepted.
+/// stream that reads another stream (its source, a branch of a merge or a
+/// join, a step of its sequence, a `.not()`, a step of the named pattern it
+/// reads), it would not apply to what that stream sends, so it is refused
+/// (E024).
+///
+/// The stream's own sequence is the exception. There a step or a `.not()`
+/// that names a stream which only filters an event type reads that type,
+/// with the stream's `.where()`, as the engine compiles it (`filters_only`
+/// in its compilation): the lateness drops a late event of that type, as
+/// it does when the filter is written in the step. A named pattern's steps
+/// are not: there the late event was counted and matched anyway.
 fn lateness_on_events(
     v: &mut Validator,
     program: &crate::ast::Program,
     source: &StreamSource,
     ops: &[StreamOp],
+    stream_at: Span,
     span: Span,
 ) {
-    let mut inputs: Vec<&str> = match source {
+    // A `->` makes the stream's source the first step of its sequence. The
+    // engine also takes a `.not()` or a `.within()` for one, which E020
+    // refuses on a stream with no `->`.
+    let sequence = ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_)));
+    // Each name the stream reads, and whether it is a step of the
+    // stream's own sequence.
+    let mut inputs: Vec<(&str, bool)> = match source {
         StreamSource::Ident(name)
         | StreamSource::IdentWithAlias { name, .. }
         | StreamSource::IdentWithFilterAndAlias { name, .. }
-        | StreamSource::AllWithAlias { name, .. } => vec![name.as_str()],
-        StreamSource::Merge(decls) => decls.iter().map(|d| d.source.as_str()).collect(),
-        StreamSource::Join(clauses) => clauses.iter().map(|c| c.source.as_str()).collect(),
-        StreamSource::Sequence(decl) => decl.steps.iter().map(|s| s.event_type.as_str()).collect(),
+        | StreamSource::AllWithAlias { name, .. } => vec![(name.as_str(), sequence)],
+        StreamSource::Merge(decls) => decls.iter().map(|d| (d.source.as_str(), false)).collect(),
+        StreamSource::Join(clauses) => clauses.iter().map(|c| (c.source.as_str(), false)).collect(),
+        StreamSource::Sequence(decl) => decl
+            .steps
+            .iter()
+            .map(|s| (s.event_type.as_str(), false))
+            .collect(),
         StreamSource::FromConnector { .. } | StreamSource::Timer(_) => Vec::new(),
     };
     for op in ops {
         if let StreamOp::FollowedBy(clause) | StreamOp::Not(clause) = op {
-            inputs.push(clause.event_type.trim_start_matches('!'));
+            inputs.push((clause.event_type.trim_start_matches('!'), true));
         }
     }
     // The steps of a named pattern the stream reads.
@@ -909,16 +930,16 @@ fn lateness_on_events(
                     inputs.extend(
                         expr.items()
                             .into_iter()
-                            .map(|item| item.event_type.trim_start_matches('!')),
+                            .map(|item| (item.event_type.trim_start_matches('!'), false)),
                     );
                 }
             }
         }
     }
-    let Some(stream) = inputs
-        .into_iter()
-        .find(|name| v.symbols.streams.contains_key(*name))
-    else {
+    let Some((stream, _)) = inputs.into_iter().find(|(name, own_step)| {
+        v.symbols.streams.contains_key(*name)
+            && !(*own_step && filters_an_event_type(v, program, name, stream_at))
+    }) else {
         return;
     };
     v.emit_with_hint(
@@ -934,6 +955,54 @@ fn lateness_on_events(
              `{stream}` or one above it"
         ),
     );
+}
+
+/// Whether the stream `name`, declared above `stream_at`, does nothing but
+/// filter an event type, once: then a step of a sequence that names it
+/// reads that type with its filter, as the engine reads it. The engine
+/// resolves a step's name against the streams it has loaded, the ones
+/// declared above; one declared below is read by what it emits.
+fn filters_an_event_type(
+    v: &Validator,
+    program: &crate::ast::Program,
+    name: &str,
+    stream_at: Span,
+) -> bool {
+    program.statements.iter().any(|s| {
+        let Stmt::StreamDecl {
+            name: declared,
+            source,
+            ops,
+            ..
+        } = &s.node
+        else {
+            return false;
+        };
+        if declared != name || s.span.start >= stream_at.start {
+            return false;
+        }
+        let (from, mut filters) = match source {
+            StreamSource::Ident(from)
+            | StreamSource::IdentWithAlias { name: from, .. }
+            | StreamSource::FromConnector {
+                event_type: from, ..
+            } => (from, 0),
+            StreamSource::IdentWithFilterAndAlias { name: from, .. } => (from, 1),
+            _ => return false,
+        };
+        for op in ops {
+            match op {
+                StreamOp::Where(_) => filters += 1,
+                // Settings, which the engine compiles to no operator of
+                // the stream.
+                StreamOp::Context(_) | StreamOp::Watermark(_) | StreamOp::AllowedLateness(_) => {}
+                _ => return false,
+            }
+        }
+        filters <= 1
+            && !v.symbols.streams.contains_key(from.as_str())
+            && !v.symbols.patterns.contains_key(from.as_str())
+    })
 }
 
 /// A window's size, slide and session gap, which the engine reads at load.

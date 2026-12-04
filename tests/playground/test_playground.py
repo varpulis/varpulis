@@ -3,7 +3,7 @@
 
 For every example of examples/playground/examples.json: load the page, pick
 the example, press Run, and compare what the page shows (its JSON view, its
-table, its loss counters) with the example's `expect`; then press each
+table, its loss counters) with the example's `expect` and `losses`; then press each
 control's "Try it" and compare with that control's `expect`; then copy the
 share link, open it in a fresh page and check the same program, events and
 detections come back. Also: a program that does not parse points at its
@@ -34,6 +34,7 @@ LOSSES = [
     "filters_without_value",
     "timer_periods_skipped",
     "calls_cut",
+    "values_left_out",
     "times_unreadable",
     "late_events",
 ]
@@ -88,13 +89,15 @@ def run_page(page):
     return state, shown, rows, losses, notes
 
 
-def same(page_result, want):
+def same(page_result, want, listed):
+    """The page shows `want`, and the loss counters the manifest lists (0 for the rest)."""
     state, shown, rows, losses, _ = page_result
+    listed = listed or {}
     return (
         state == "done"
         and shown == want
         and rows == len(want)
-        and all(v == "0" for v in losses.values())
+        and losses == {k: str(listed.get(k, 0)) for k in LOSSES}
     )
 
 
@@ -131,7 +134,7 @@ def main():
             id_ = ex["id"]
             page.select_option("#example", id_)
             got = run_page(page)
-            ok = same(got, ex["expect"])
+            ok = same(got, ex["expect"], ex.get("losses"))
             if not ok:
                 failures.append(f"{id_}: expected {ex['expect']}\n  page showed {got}")
             controls = []
@@ -163,7 +166,7 @@ def main():
                 other.input_value("#vpl") == page.input_value("#vpl")
                 and other.input_value("#events") == page.input_value("#events")
                 and other.input_value("#example") == "__shared__"
-                and same(run_page(other), ex["expect"])
+                and same(run_page(other), ex["expect"], ex.get("losses"))
             )
             other.close()
             if not sok:

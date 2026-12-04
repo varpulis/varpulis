@@ -332,7 +332,9 @@ impl Program {
     /// events a `.where()`, a `.pattern()` matcher or a sequence step
     /// discarded because a condition had no value,
     /// evaluations that failed because a user-function call nested past the
-    /// runtime's limit (`calls_cut`), timer periods skipped because the timers' clock jumped past them (see
+    /// runtime's limit (`calls_cut`), values left out of an `.emit()` or
+    /// an aggregate because their expression had none (`values_left_out`),
+    /// timer periods skipped because the timers' clock jumped past them (see
     /// [`Program::fire_due`]), events with no usable time (`times_unreadable`),
     /// and events dropped for coming too late (`late_events`).
     /// Plain counters, cheap to read on every batch; a host publishes them,
@@ -364,6 +366,11 @@ impl Program {
             self.losses_carried.calls_cut,
             self.losses_base.calls_cut,
             now.calls_cut,
+        );
+        losses.values_left_out = since(
+            self.losses_carried.values_left_out,
+            self.losses_base.values_left_out,
+            now.values_left_out,
         );
         losses.times_unreadable = since(
             self.losses_carried.times_unreadable,

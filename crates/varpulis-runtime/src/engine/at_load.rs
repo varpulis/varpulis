@@ -187,9 +187,13 @@ fn collect_alias_fields(e: &Expr, alias: &str, out: &mut Vec<String>) {
     }
 }
 
-/// `alias.f` in `e` made `f`, the field of the event. Not where a lambda
-/// parameter or a block's `let` takes the alias's name, or the field's:
-/// there `f` would read the parameter.
+/// `alias.f` in `e` made `f`, the field of the event.
+///
+/// Not where a lambda parameter or a block's `let` takes the alias's name:
+/// there `alias` names it. One that takes the name of a field read through
+/// the alias (`x => a.x + x`) would take that read once it is `x`: it is
+/// renamed first, with its uses, to a name no program can write. The
+/// rewrite skipped such a lambda, so `a.x` had no value in it.
 fn read_alias_as_event(e: &mut Expr, alias: &str) {
     let field = match e {
         Expr::Member { expr, member } | Expr::OptionalMember { expr, member } if matches!(&**expr, Expr::Ident(a) if a == alias) => {
@@ -248,25 +252,39 @@ fn read_alias_as_event(e: &mut Expr, alias: &str) {
             go(end);
         }
         Expr::Lambda { params, body } => {
-            let fields = alias_fields(body, alias);
-            if !params.iter().any(|p| p == alias || fields.contains(p)) {
-                go(body);
+            if params.iter().any(|p| p == alias) {
+                return;
             }
+            let fields = alias_fields(body, alias);
+            for p in params.iter_mut() {
+                if fields.contains(p) {
+                    let fresh = unwritable(p);
+                    rename_free(body, p, &fresh);
+                    *p = fresh;
+                }
+            }
+            go(body);
         }
         Expr::Block { stmts, result } => {
             let mut fields = alias_fields(result, alias);
             for (_, _, value, _) in stmts.iter() {
                 fields.extend(alias_fields(value, alias));
             }
-            if !stmts
-                .iter()
-                .any(|(name, ..)| name == alias || fields.contains(name))
-            {
-                for (_, _, value, _) in stmts.iter_mut() {
-                    go(value);
+            for i in 0..stmts.len() {
+                // A `let`'s value reads what is bound before it.
+                go(&mut stmts[i].2);
+                let name = stmts[i].0.clone();
+                if name == alias {
+                    // From here on `alias` names the `let`.
+                    return;
                 }
-                go(result);
+                if fields.contains(&name) {
+                    let fresh = unwritable(&name);
+                    rename_in_tail(&mut stmts[i + 1..], result, &name, &fresh);
+                    stmts[i].0 = fresh;
+                }
             }
+            go(result);
         }
         Expr::Null
         | Expr::Bool(_)
@@ -276,6 +294,110 @@ fn read_alias_as_event(e: &mut Expr, alias: &str) {
         | Expr::Duration(_)
         | Expr::Timestamp(_)
         | Expr::Ident(_) => {}
+    }
+}
+
+/// A name for `name` that no program can write, so no field and no other
+/// name takes it.
+fn unwritable(name: &str) -> String {
+    format!("{name}'")
+}
+
+/// `from` made `to` in the statements of a block after the `let` that
+/// binds `from`, and in its result, up to a `let` that binds `from` again.
+fn rename_in_tail(
+    stmts: &mut [(String, Option<varpulis_core::Type>, Expr, bool)],
+    result: &mut Expr,
+    from: &str,
+    to: &str,
+) {
+    for (name, _, value, _) in stmts.iter_mut() {
+        rename_free(value, from, to);
+        if name.as_str() == from {
+            return;
+        }
+    }
+    rename_free(result, from, to);
+}
+
+/// The reads of the name `from` in `e` made reads of `to`: not inside a
+/// lambda that binds `from` again, nor after a block's `let` that does,
+/// nor the name of a function a call makes.
+fn rename_free(e: &mut Expr, from: &str, to: &str) {
+    let go = |x: &mut Expr| rename_free(x, from, to);
+    match e {
+        Expr::Ident(name) => {
+            if name.as_str() == from {
+                *name = to.to_string();
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            go(left);
+            go(right);
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Member { expr, .. }
+        | Expr::OptionalMember { expr, .. } => go(expr),
+        Expr::Call { func, args } => {
+            if !matches!(**func, Expr::Ident(_)) {
+                go(func);
+            }
+            for arg in args {
+                match arg {
+                    Arg::Positional(x) | Arg::Named(_, x) => go(x),
+                }
+            }
+        }
+        Expr::Index { expr, index } => {
+            go(expr);
+            go(index);
+        }
+        Expr::Slice { expr, start, end } => {
+            go(expr);
+            for bound in [start, end].into_iter().flatten() {
+                go(bound);
+            }
+        }
+        Expr::Array(items) => items.iter_mut().for_each(go),
+        Expr::Map(entries) => entries.iter_mut().for_each(|(_, x)| go(x)),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            go(cond);
+            go(then_branch);
+            go(else_branch);
+        }
+        Expr::Coalesce { expr, default } => {
+            go(expr);
+            go(default);
+        }
+        Expr::Range { start, end, .. } => {
+            go(start);
+            go(end);
+        }
+        Expr::Lambda { params, body } => {
+            if !params.iter().any(|p| p == from) {
+                go(body);
+            }
+        }
+        Expr::Block { stmts, result } => {
+            for (name, _, value, _) in stmts.iter_mut() {
+                go(value);
+                if name.as_str() == from {
+                    return;
+                }
+            }
+            go(result);
+        }
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::Duration(_)
+        | Expr::Timestamp(_) => {}
     }
 }
 
@@ -1082,9 +1204,12 @@ mod tests {
 
     /// The engine reads `.forecast()` and `.enrich()` as written or refuses
     /// the load, behind the validator, which refuses each program first
-    /// (E061, E081). A value it could not read fell back to a default.
+    /// (E061, E081). A value it could not read fell back to a default. A
+    /// zero timeout is refused at load too (the review of #333, B3).
     #[test]
     fn forecast_and_enrich_values_are_refused_behind_the_validator() {
+        // Every row is tried, and every one that fails is listed.
+        let mut failures = Vec::new();
         let forecast = |args: &str| {
             format!(
                 "stream F = A as a\n    -> B as b\n    .within(5m)\n    .forecast({args})\n    \
@@ -1106,7 +1231,15 @@ mod tests {
             ),
             (forecast("horizon: 5"), "`.forecast(horizon: 5)`"),
             (forecast("warmup: -1"), "`.forecast(warmup: -1)`"),
-            (forecast("max_depth: 0"), "`.forecast(max_depth: 0)`"),
+            (forecast("horizon: 0s"), "`.forecast(horizon: 0s)`"),
+            (forecast("max_depth: -1"), "`.forecast(max_depth: -1)`"),
+            // The forecaster sizes its context by the depth: past the bound,
+            // `max_depth: 100000000000` aborted the process.
+            (
+                forecast("max_depth: 33"),
+                "`.forecast(max_depth: 33)`: the engine does not read this value; it takes a \
+                 whole number from 0 to 32",
+            ),
             (forecast("hawkes: 1"), "`.forecast(hawkes: 1)`"),
             (
                 forecast("conformal: \"yes\""),
@@ -1117,18 +1250,18 @@ mod tests {
                 "`.forecast(mode: \"fastest\")`",
             ),
             (enrich("timeout: 5"), "`.enrich(..., timeout: 5)`"),
+            (enrich("timeout: 0s"), "`.enrich(..., timeout: 0s)`"),
             (enrich("cache_ttl: 300"), "`.enrich(..., cache_ttl: 300)`"),
         ] {
             let program = varpulis_parser::parse(&vpl).unwrap();
-            assert!(
-                crate::engine::Engine::validate(None, &program).is_err(),
-                "{vpl}"
-            );
-            let err = crate::engine::Engine::new_sync()
-                .load_unchecked(&program)
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains(refused), "{vpl}: {err}");
+            if crate::engine::Engine::validate(None, &program).is_ok() {
+                failures.push(format!("the validator accepts {refused}"));
+            }
+            match crate::engine::Engine::new_sync().load_unchecked(&program) {
+                Err(err) if err.to_string().contains(refused) => {}
+                other => failures.push(format!("the load does not refuse {refused}: {other:?}")),
+            }
         }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }
