@@ -505,7 +505,9 @@ It is the same window on both execution paths and in every build.
   none), and each event an aggregate skipped because the expression it
   aggregates had none. Such a field was left out, and such an event
   skipped, in silence: `max(x ** 2)` over 3, 5000000000 and 4 is 16, and
-  now says that it left one value out.
+  now says that it left one value out. It counts at each operator, so one
+  event can count at several: at a `.select()` and the `.emit()` that
+  reads its field again, or at each sliding window that holds it.
 
 ### Fixed: the editor offers what `check` accepts
 

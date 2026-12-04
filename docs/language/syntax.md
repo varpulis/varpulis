@@ -148,9 +148,10 @@ an `emit` statement leaves out, a field the event does not carry
 included, and each event an aggregate skips because the expression it
 aggregates has no value there (`max(x ** 2)` skips an `x` whose square is
 past the integers, and says so). An aggregate of a bare field (`sum(x)`)
-reads the events that carry it and counts none. A value counts at each
-operator that leaves it out: a `.select()` field that a later `.emit()`
-reads again counts at both.
+reads the events that carry it and counts none. It counts at each
+operator, so one event can count at several: a `.select()` field that a
+later `.emit()` reads again counts at both, and an event that several
+sliding windows hold counts at the aggregate of each.
 
 A `.pattern(name: events => condition)` matcher is such a condition, on the
 events it sees: `events` (or the lambda's own parameter) is a list of maps,

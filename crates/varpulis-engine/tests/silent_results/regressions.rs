@@ -1593,6 +1593,13 @@ fn a_value_left_out_is_counted_whatever_the_cause() {
             1,
         ),
         (
+            "a .select() field that the .emit() after it reads again, at both",
+            "stream S = A\n    .select(v: x / zero, k: 1)\n    .emit(v: v, k: k)\n".into(),
+            r#""x":3,"zero":0"#,
+            k(),
+            2,
+        ),
+        (
             "an emit statement of a .process() function",
             "event A:\n    x: int\n\nevent Out:\n    v: int\n    k: int\n\n\
              fn relay(x: int):\n    emit Out(v: x / 0, k: 1)\n\n\
@@ -1639,6 +1646,27 @@ fn an_aggregate_counts_the_inputs_it_skips() {
     );
     assert_eq!(out[0], serde_json::json!({"n": 3, "m": 16.0}));
     assert_eq!(losses.values_left_out, 1, "{losses:?}");
+    // Sliding windows of 10 s every 5 s: the event at 6 s is in two of
+    // them, and the aggregate of each skips it.
+    let (out, losses) = counted(
+        "stream S = A\n    .window(10s, sliding: 5s)\n    .aggregate(n: count(), m: max(x ** 2))\n    \
+         .emit(n: n, m: m)\n",
+        &[
+            ("A", 1, r#""x":3"#),
+            ("A", 6, r#""x":5000000000"#),
+            ("A", 8, r#""x":4"#),
+            ("A", 40, r#""x":1"#),
+        ],
+    );
+    assert_eq!(
+        out,
+        vec![
+            serde_json::json!({"n": 3, "m": 16.0}),
+            serde_json::json!({"n": 2, "m": 16.0}),
+            serde_json::json!({"n": 1, "m": 1.0}),
+        ]
+    );
+    assert_eq!(losses.values_left_out, 2, "{losses:?}");
     let (_, losses) = counted(
         "stream S = A\n    .window(10s)\n    .aggregate(s: sum(x))\n    .emit(s: s)\n",
         &[
