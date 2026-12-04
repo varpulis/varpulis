@@ -306,13 +306,20 @@ It is the same window on both execution paths and in every build.
   declares the lateness drops it, judged on its own clock, the slowest of
   the types feeding it; the other streams read it. Each stream that drops
   an event counts it in `late_events`.
+- `.allowed_lateness()` on a stream that reads another stream was never
+  applied: such a stream reads no input event. It is refused at load
+  (E024).
 - A reload kept the old declaration of a stream that had as many
   operators in the new program: a window resized from 5 s to 10 s, a
   changed `.where()` or a named pattern changed under the same name ran as
-  before. Now a stream keeps its state only when the new program declares
-  it the same, its named pattern included; otherwise it runs as declared,
-  from an empty state (`ReloadReport::state_reset`). A reload also reads
-  the `.allowed_lateness()` the new program declares.
+  before. Now a stream keeps its state when the new program declares it
+  the same, its named pattern included, or changes only the `.emit()` that
+  shapes its output, which it then takes. Any other change runs it as
+  declared, from an empty state: `ReloadReport::state_reset` lists it, and
+  when it held a window, a pattern, a join, a trend aggregate or a
+  forecast, a warning names it and `LossCounters::streams_reset` counts
+  it. A reload also reads the `.allowed_lateness()` the new program
+  declares.
 - With `.watermark()`, the tumbling window after one the watermark closed
   started at the watermark's time. Now it starts at its earliest event,
   as without.
@@ -373,7 +380,9 @@ It is the same window on both execution paths and in every build.
   `.partition_by(symbol) ... .aggregate(...) .emit(symbol: symbol)`, as
   builtins.md writes it, emitted no `symbol`. The result now carries the
   key under the key field's name, and in `_partition` with its type (it
-  was always a string there, `"7"` for 7).
+  was always a string there, `"7"` for 7). The key comes out as its value,
+  `7.0` as `7` since the two are one key; an aggregate of the key field's
+  name takes its place, so `k: last(k)` gives the event's own `7.0`.
 
 ### Changed (breaking): results that change, in expressions
 
@@ -383,6 +392,9 @@ It is the same window on both execution paths and in every build.
   `.where(x <= y * 0)` no longer passes an event without `y`, `s * 1` on a
   string has no value, and a float times 0 is the float 0.0. Two literals
   are still computed at load.
+- `check` and the load panicked on `(-9223372036854775807 - 1) / -1`, and
+  on the same `% -1`, a quotient no int holds. It is left as written, and
+  has no value at run time.
 
 ### Fixed: the editor offers what `check` accepts
 

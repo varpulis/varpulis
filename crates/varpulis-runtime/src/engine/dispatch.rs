@@ -614,7 +614,7 @@ impl Engine {
             .filter_map(|source| self.source_clocks.get(source.as_str()).copied())
             .min()?;
         Some(match self.window_out_of_order.get(stream) {
-            Some(out_of_order) => slowest - *out_of_order,
+            Some(out_of_order) => before(slowest, *out_of_order),
             None => slowest,
         })
     }

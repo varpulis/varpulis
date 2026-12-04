@@ -122,6 +122,16 @@ pub struct LossCounters {
     /// of two streams let go of counts at each of them. A late event routed
     /// to a side output is not counted.
     pub late_events: u64,
+    /// Streams that [`crate::Engine::reload`] started over, dropping what
+    /// their window, pattern, join, trend aggregate or forecast held, as
+    /// the new program declares them otherwise. A change to the `.emit()`
+    /// that shapes a stream's output alone keeps what it holds. Each such
+    /// stream also gets a warning that names it, logged and in the
+    /// [`ReloadReport`]. Counted once per stream at each reload, whether or
+    /// not it held anything then; a stream that holds nothing across
+    /// events (a filter) is not counted. `varpulis-engine`'s `Program` does
+    /// not reload and leaves it at 0.
+    pub streams_reset: u64,
 }
 
 /// Report from a hot reload operation
@@ -246,6 +256,27 @@ pub struct Declared {
     pub ops: Vec<varpulis_core::ast::StreamOp>,
     /// The expression, `within` and key of the named pattern it reads.
     pub pattern: Option<(SasePatternExpr, Option<Expr>, Option<Expr>)>,
+}
+
+#[cfg(feature = "async-runtime")]
+impl Declared {
+    /// Whether `new` declares the stream as this does but for its
+    /// `.emit()`: the same source, named pattern and operators, an
+    /// `.emit()` in the same place. An `.emit()` only shapes the output:
+    /// the load refuses it before `->` (E022), and after it any operator
+    /// but `.to()`, `.print()`, `.log()`, `.alert()` and the settings that
+    /// hold wherever they are written (E023).
+    pub fn differs_in_output_only(&self, new: &Self) -> bool {
+        use varpulis_core::ast::StreamOp;
+        self.source == new.source
+            && self.pattern == new.pattern
+            && self.ops.len() == new.ops.len()
+            && self.ops.iter().zip(&new.ops).all(|(old, new)| {
+                old == new
+                    || (matches!(old, StreamOp::Emit { .. })
+                        && matches!(new, StreamOp::Emit { .. }))
+            })
+    }
 }
 
 /// Source of events for a stream

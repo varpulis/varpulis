@@ -766,6 +766,116 @@ fn a_number_and_a_string_are_two_window_keys() {
     assert_eq!(losses, 1, "the event without the key");
 }
 
+/// windows-aggregations.md, "Partitioned Windows": a result carries its
+/// key under the key field's name, as the key's value, an integral float as
+/// the int. An aggregate of that name takes the key's place, so
+/// `k: last(k)` keeps the event's own value; Vejas's window detects write
+/// `ip: last(ip)` over `.partition_by(ip)`.
+#[test]
+fn an_aggregate_named_like_the_key_takes_its_place() {
+    let events = [
+        ("A", 0, r#""k":7.0"#),
+        ("A", 1, r#""k":7.0"#),
+        ("A", 20, r#""k":8.5"#),
+    ];
+    let results = |aggregate: &str, emit: &str| {
+        let vpl = format!(
+            "stream S = A\n    .partition_by(k)\n    .window(10s)\n    \
+             .aggregate({aggregate})\n    .emit({emit})\n"
+        );
+        run(&vpl, &events).0.concat()
+    };
+    assert_eq!(
+        results("n: count()", "k: k, n: n"),
+        vec![
+            serde_json::json!({"k": 7, "n": 2}),
+            serde_json::json!({"k": 8.5, "n": 1}),
+        ]
+    );
+    assert_eq!(
+        results("k: last(k), n: count()", "k: k, n: n"),
+        vec![
+            serde_json::json!({"k": 7.0, "n": 2}),
+            serde_json::json!({"k": 8.5, "n": 1}),
+        ]
+    );
+    // An aggregate of another value under the key's name: the count.
+    assert_eq!(
+        results("k: count()", "k: k"),
+        vec![serde_json::json!({"k": 2}), serde_json::json!({"k": 1})]
+    );
+}
+
+/// windows-aggregations.md, "Partitioned Windows": `[7]` and `[7.0]` are
+/// two keys, since an array compares element by element without widening.
+/// They print alike, and a snapshot filed each partition under the printed
+/// key: restored, a window, a count window or a pattern kept one of the two
+/// (R3). Each keeps both now, restored after any event.
+#[test]
+fn two_keys_that_print_alike_keep_their_partitions_across_a_restore() {
+    let events = [
+        ("A", 0, r#""k":[7],"x":1"#),
+        ("A", 1, r#""k":[7.0],"x":2"#),
+        ("A", 2, r#""k":{"a":[1]},"x":4"#),
+        ("A", 3, r#""k":{"a":[1.0]},"x":8"#),
+        ("A", 4, r#""k":[7],"x":16"#),
+        ("A", 5, r#""k":[7.0],"x":32"#),
+        ("B", 6, r#""k":[7],"x":64"#),
+        ("B", 7, r#""k":[7.0],"x":128"#),
+        ("A", 30, r#""k":"z","x":0"#),
+    ];
+    let windowed = |window: &str| {
+        format!(
+            "stream S = A\n    .partition_by(k)\n    .window({window})\n    \
+             .aggregate(n: count(), sx: sum(x))\n    .emit(k: k, n: n, sx: sx)\n"
+        )
+    };
+    let result = |k: serde_json::Value, n: i64, sx: f64| serde_json::json!({"event_type": "S", "k": k, "n": n, "sx": sx});
+    let (seven, seven_f) = (serde_json::json!([7]), serde_json::json!([7.0]));
+    let (one, one_f) = (
+        serde_json::json!({"a": [1]}),
+        serde_json::json!({"a": [1.0]}),
+    );
+    let in_one_window = vec![
+        result(seven.clone(), 2, 17.0),
+        result(seven_f.clone(), 2, 34.0),
+        result(one, 1, 4.0),
+        result(one_f, 1, 8.0),
+        result(serde_json::json!("z"), 1, 0.0),
+    ];
+    let pairs = vec![result(seven, 2, 17.0), result(seven_f, 2, 34.0)];
+    let matched = |ax: i64, bx: i64| serde_json::json!({"event_type": "S", "ax": ax, "bx": bx});
+    for (vpl, expected) in [
+        (windowed("10s"), in_one_window.clone()),
+        (windowed("session: 10s"), in_one_window),
+        (windowed("2"), pairs.clone()),
+        (windowed("2, sliding: 1"), pairs),
+        (
+            "stream S = A as a\n    -> B as b\n    .within(1m)\n    .partition_by(k)\n    \
+             .emit(ax: a.x, bx: b.x)\n"
+                .to_string(),
+            vec![
+                matched(1, 64),
+                matched(16, 64),
+                matched(2, 128),
+                matched(32, 128),
+            ],
+        ),
+    ] {
+        let straight = restoring(&vpl, &events, None);
+        let mut expected = expected;
+        expected.sort_by_key(|m| m.to_string());
+        assert_eq!(straight, expected, "{vpl}");
+        for cut in 0..events.len() - 1 {
+            assert_eq!(
+                restoring(&vpl, &events, Some(cut)),
+                straight,
+                "{vpl}restored after event {cut}"
+            );
+        }
+    }
+}
+
 /// operators.md, "The Kleene event cap": under `.longest()` "the match
 /// itself carries `_kleene_truncated`: the number of events dropped".
 #[test]
@@ -1248,6 +1358,25 @@ fn an_event_dropped_for_being_late_is_counted() {
     assert_eq!(read("y"), vec![4], "G reads its B: {out:?}");
     assert_eq!(read("n"), vec![1, 1], "W drops the A at 5 s: {out:?}");
     assert_eq!(losses, 1, "W's drop counts once: {out:?}");
+}
+
+/// syntax.md: a stream's `.allowed_lateness()` is measured from its clock,
+/// "the slowest clock of the types feeding it, less its
+/// `.watermark(out_of_order: ...)`". With a 10 s watermark, the clock is at
+/// 10 s once A reaches 20 s, so an A at 15 s is in time for a 2 s lateness.
+#[test]
+fn the_lateness_is_measured_from_the_clock_the_watermark_holds_back() {
+    let vpl = "stream W = A\n    .watermark(out_of_order: 10s)\n    .allowed_lateness(2s)\n    \
+               .window(5s)\n    .aggregate(n: count(), s: sum(x))\n    .emit(n: n, s: s)\n";
+    let (out, losses) = run(vpl, &[("A", 20, r#""x":1"#), ("A", 15, r#""x":2"#)]);
+    assert_eq!(
+        out.concat(),
+        vec![
+            serde_json::json!({"n": 1, "s": 2.0}),
+            serde_json::json!({"n": 1, "s": 1.0}),
+        ]
+    );
+    assert_eq!(losses, 0);
 }
 
 /// An event whose time cannot be read was placed at its arrival time, and

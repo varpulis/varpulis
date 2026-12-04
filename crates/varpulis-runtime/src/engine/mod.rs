@@ -130,6 +130,8 @@ pub struct Engine {
     /// Events dropped behind the watermark ([`LossCounters::late_events`]);
     /// the windows count their own.
     pub(super) late_events: u64,
+    /// Streams a reload started over ([`LossCounters::streams_reset`]).
+    pub(super) streams_reset: u64,
     pub(super) output_events_emitted: u64,
     /// Prometheus metrics (async-runtime only)
     #[cfg(feature = "async-runtime")]
@@ -369,6 +371,7 @@ impl Engine {
             latest_event_time: None,
             latest_event_time_by_type: FxHashMap::default(),
             late_events: 0,
+            streams_reset: 0,
             trace_collector: trace::TraceCollector::new(),
             collected_outputs: Vec::new(),
             source_offsets: std::sync::Arc::new(std::sync::Mutex::new(
@@ -428,6 +431,7 @@ impl Engine {
                 latest_event_time: None,
                 latest_event_time_by_type: FxHashMap::default(),
                 late_events: 0,
+                streams_reset: 0,
                 trace_collector: trace::TraceCollector::new(),
                 source_offsets: std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::HashMap::new(),
@@ -1726,6 +1730,7 @@ impl Engine {
         let mut c = LossCounters {
             times_unreadable: self.times_unreadable,
             late_events: self.late_events,
+            streams_reset: self.streams_reset,
             ..LossCounters::default()
         };
         for stream in self.streams.values() {
@@ -2021,19 +2026,41 @@ impl Engine {
             report.streams_removed.push(name.clone());
         }
 
+        // Streams whose `.emit()` alone changed: each keeps what it holds,
+        // and takes the new program's output operators.
+        let mut reshaped = Vec::new();
         for name in old_streams.intersection(&new_streams) {
             let old_stream = self.streams.get(name).unwrap();
             let new_stream = new_engine.streams.get(name).unwrap();
 
-            // A stream keeps its state only when the new program declares
-            // it as before. One whose window, filter or named pattern
-            // changed under the same name kept its old operators, and ran
-            // as the old program said, when it had as many of them.
-            if old_stream.declared != new_stream.declared {
+            // A stream keeps its state when the new program declares it as
+            // before, or changes only the `.emit()` that shapes its output.
+            // One whose window, filter or named pattern changed under the
+            // same name kept its old operators, and ran as the old program
+            // said, when it had as many of them.
+            if old_stream.declared == new_stream.declared {
+                report.state_preserved.push(name.clone());
+            } else if old_stream
+                .declared
+                .differs_in_output_only(&new_stream.declared)
+                && same_operators(&old_stream.operations, &new_stream.operations)
+            {
+                report.streams_updated.push(name.clone());
+                report.state_preserved.push(name.clone());
+                reshaped.push(name.clone());
+            } else {
                 report.streams_updated.push(name.clone());
                 report.state_reset.push(name.clone());
-            } else {
-                report.state_preserved.push(name.clone());
+                // What it held is dropped: never in silence.
+                if holds_state(old_stream) {
+                    let warning = format!(
+                        "stream '{name}' is declared otherwise than before: it starts over, \
+                         and what it held is dropped"
+                    );
+                    warn!("{warning}");
+                    report.warnings.push(warning);
+                    self.streams_reset += 1;
+                }
             }
         }
 
@@ -2047,10 +2074,27 @@ impl Engine {
             }
         }
 
-        for name in &report.streams_updated {
+        for name in &report.state_reset {
             if let Some(stream) = new_engine.streams.remove(name) {
                 self.streams.insert(name.clone(), stream);
             }
+        }
+
+        for name in &reshaped {
+            let (Some(kept), Some(mut new)) =
+                (self.streams.get_mut(name), new_engine.streams.remove(name))
+            else {
+                continue;
+            };
+            for (op, new_op) in kept.operations.iter_mut().zip(new.operations.drain(..)) {
+                if matches!(
+                    new_op,
+                    RuntimeOp::Emit(_) | RuntimeOp::EmitExpr(_) | RuntimeOp::Sequence(_)
+                ) {
+                    *op = new_op;
+                }
+            }
+            std::mem::swap(&mut kept.declared, &mut new.declared);
         }
 
         // Adopt the freshly-compiled router wholesale instead of rebuilding it
@@ -2794,6 +2838,37 @@ impl Engine {
             cfg.side_output_stream = Some(side_output.to_string());
         }
     }
+}
+
+/// Whether a stream holds anything across events: a window, a pattern, a
+/// join, a trend aggregate or a forecast.
+#[cfg(feature = "async-runtime")]
+fn holds_state(stream: &StreamDefinition) -> bool {
+    stream.sase_engine.is_some()
+        || stream.join_buffer.is_some()
+        || stream.hamlet_aggregator.is_some()
+        || stream.shared_hamlet_ref.is_some()
+        || stream.pst_forecaster.is_some()
+        || stream.operations.iter().any(|op| {
+            matches!(
+                op,
+                RuntimeOp::Window(_)
+                    | RuntimeOp::PartitionedWindow(_)
+                    | RuntimeOp::PartitionedSlidingCountWindow(_)
+            )
+        })
+}
+
+/// Whether two streams' operators are the same ones in the same places,
+/// an `.emit()` of either form for an `.emit()`: a stream whose `.emit()`
+/// alone changed keeps its own and takes the new `.emit()`.
+#[cfg(feature = "async-runtime")]
+fn same_operators(old: &[RuntimeOp], new: &[RuntimeOp]) -> bool {
+    let emits = |op: &RuntimeOp| matches!(op, RuntimeOp::Emit(_) | RuntimeOp::EmitExpr(_));
+    old.len() == new.len()
+        && old.iter().zip(new).all(|(old, new)| {
+            std::mem::discriminant(old) == std::mem::discriminant(new) || (emits(old) && emits(new))
+        })
 }
 
 /// A program the validator refuses (E020: `.not()` on a stream with no

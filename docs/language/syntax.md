@@ -114,7 +114,9 @@ count one:
   an event stamped before its clock less that lateness (its clock is the
   slowest clock of the types feeding it, less its
   `.watermark(out_of_order: ...)`). The other streams of the event's type
-  read it, those without `.allowed_lateness()` included;
+  read it, those without `.allowed_lateness()` included. It applies to
+  input events only: on a stream that reads another stream, it is refused
+  when the program loads (E024);
 - at a time window (tumbling, sliding or session, partitioned or not), an
   event stamped before the end of a window that has given its result (for
   a session window, within the gap of a session that has given its

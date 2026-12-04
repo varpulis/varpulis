@@ -302,7 +302,8 @@ opens none, and a `.not()` event without it cancels nothing. So every step's
 event must carry the key: in `A as a -> B where uid == a.user as b
 .partition_by(a.user)`, a `B` without `user` is never taken. `varpulis check`
 warns about a step whose event is declared without the key (W035); correlate
-such a step in its `where` instead.
+such a step in its `where` instead. An event whose key is `null` does carry
+one: `null` is a key of its own.
 
 A computed key (`.partition_by(a + b)`, `.partition_by(lower(host))`) is
 **refused at compile time**. It used to be dropped on the floor, leaving a global
@@ -312,9 +313,14 @@ window and an unpartitioned pattern engine. Derive the value into a field with
 **Behavior:**
 - Each key has its own windows, opened by its own events; the stream's
   clock closes them all, the earliest end first, and keys in order when
-  two windows end together: numbers by value, then strings
+  two windows end together: `null`, bools, numbers by value, strings, then
+  the other kinds
 - Each result of `.aggregate()` carries its key under the key field's
-  name, so `.emit(device: device_id)` reads it, and under `_partition`
+  name, so `.emit(device: device_id)` reads it, and under `_partition`.
+  The key comes out as the key's value: since `7` and `7.0` are one key,
+  an integral float comes out as the int, `7`. An aggregate of the key
+  field's name takes the key's place, so `k: last(k)` in `.aggregate()`
+  gives the event's own value, `7.0`
 - A key whose windows hold nothing is dropped once the clock has gone a
   window's length past the last one it gave, so memory scales with the
   keys of the open windows

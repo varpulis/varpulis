@@ -724,6 +724,35 @@ mod tests {
         assert_eq!(joined.get("A.k"), Some(&Value::Int(7)));
     }
 
+    /// `[7]` and `[7.0]` are two keys that print alike. A snapshot filed
+    /// each under the printed key, so a restore kept one of them (R3).
+    #[test]
+    fn a_snapshot_keeps_two_keys_that_print_alike() {
+        let sources = vec!["A".to_string(), "B".to_string()];
+        let mut join_keys = FxHashMap::default();
+        join_keys.insert("A".to_string(), "k".to_string());
+        join_keys.insert("B".to_string(), "k".to_string());
+        let mut buffer = JoinBuffer::new(sources.clone(), join_keys.clone(), Duration::minutes(1));
+        let keyed = |ty: &str, seven: Value, x: i64| {
+            Event::new(ty)
+                .with_field("k", Value::array(vec![seven]))
+                .with_field("x", x)
+        };
+        buffer.add_event("A", keyed("A", Value::Int(7), 1));
+        buffer.add_event("A", keyed("A", Value::Float(7.0), 2));
+        let cp = buffer.checkpoint();
+        assert_eq!(cp.buffers["A"].len(), 2, "two keys, two entries");
+
+        let mut restored = JoinBuffer::new(sources, join_keys, Duration::minutes(1));
+        restored.restore(&cp);
+        for (seven, x) in [(Value::Int(7), 1), (Value::Float(7.0), 2)] {
+            let joined = restored
+                .add_event("B", keyed("B", seven.clone(), 0))
+                .unwrap_or_else(|| panic!("{seven:?} joins"));
+            assert_eq!(joined.get("A.x"), Some(&Value::Int(x)), "{seven:?}");
+        }
+    }
+
     #[test]
     fn test_join_buffer_common_key_detection() {
         let sources = vec!["A".to_string(), "B".to_string()];

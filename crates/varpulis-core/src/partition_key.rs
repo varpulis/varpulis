@@ -59,9 +59,12 @@ impl PartitionKey {
         self.0
     }
 
-    /// The text a snapshot files the partition under, one per key: a string
-    /// is its own text, any other key a mark, a letter for its kind and the
-    /// value. A string that starts with the mark is written as such a key.
+    /// The text a snapshot files the partition under: one per key, and
+    /// never the same for two keys. A string is its own text, any other key
+    /// a mark, a letter for its kind and the value. A timestamp, a duration,
+    /// an array or a map is written whole, each part with its kind, so that
+    /// `[7]` and `[7.0]`, which print alike, are two texts. A string that
+    /// starts with the mark is written as such a key.
     pub fn snapshot_text(&self) -> String {
         match &self.0 {
             Value::Str(s) if !s.starts_with(TYPED) => s.to_string(),
@@ -70,14 +73,17 @@ impl PartitionKey {
             Value::Float(f) => format!("{TYPED}n{f}"),
             Value::Bool(b) => format!("{TYPED}b{b}"),
             Value::Null => format!("{TYPED}z"),
-            other => format!("{TYPED}v{other}"),
+            other => {
+                let mut text = format!("{TYPED}v");
+                write_whole(other, &mut text);
+                text
+            }
         }
     }
 
-    /// The key [`Self::snapshot_text`] wrote. A key of another kind than a
-    /// string, a number, a bool or null comes back as the string of its
-    /// text: a snapshot also keeps the events of the partition, which say
-    /// the key.
+    /// The key [`Self::snapshot_text`] wrote. A text without the mark is a
+    /// string key: a snapshot written before keys had a kind filed every
+    /// key by its text.
     pub fn from_snapshot_text(text: &str) -> Self {
         let Some(rest) = text.strip_prefix(TYPED) else {
             return Self(Value::str(text));
@@ -98,9 +104,124 @@ impl PartitionKey {
             Some('b') if body == "true" => Self(Value::Bool(true)),
             Some('b') if body == "false" => Self(Value::Bool(false)),
             Some('z') if body.is_empty() => Self(Value::Null),
+            Some('v') => match read_whole(body) {
+                Some((value, "")) => Self::from_value(value),
+                _ => Self(Value::str(text)),
+            },
             _ => Self(Value::str(text)),
         }
     }
+}
+
+/// Write `value` whole at the end of `text`, each part with a letter for
+/// its kind, so that two values `==` calls different never write the same
+/// text: `i7;` and `f7.0;` are two. A string, and a map's names, go with
+/// their length. Every NaN writes one text, and so do the two zeros, and a
+/// map whatever the order of its entries, as `==` holds between them.
+/// [`read_whole`] reads it back.
+fn write_whole(value: &Value, text: &mut String) {
+    use std::fmt::Write as _;
+    // Writing to a `String` does not fail.
+    let _ = match value {
+        Value::Null => text.write_str("z"),
+        Value::Bool(b) => write!(text, "b{};", u8::from(*b)),
+        Value::Int(n) => write!(text, "i{n};"),
+        Value::Float(f) if f.is_nan() => text.write_str("fNaN;"),
+        Value::Float(f) if *f == 0.0 => text.write_str("f0;"),
+        // The shortest text that reads back as the same float.
+        Value::Float(f) => write!(text, "f{f:?};"),
+        Value::Str(s) => write!(text, "s{}:{s}", s.len()),
+        Value::Timestamp(ns) => write!(text, "t{ns};"),
+        Value::Duration(ns) => write!(text, "d{ns};"),
+        Value::Array(items) => {
+            let written = write!(text, "a{}:", items.len());
+            for item in items.iter() {
+                write_whole(item, text);
+            }
+            written
+        }
+        Value::Map(map) => {
+            let written = write!(text, "m{}:", map.len());
+            for (name, value) in sorted_entries(map) {
+                let _ = write!(text, "{}:{name}", name.len());
+                write_whole(value, text);
+            }
+            written
+        }
+    };
+}
+
+/// The value [`write_whole`] wrote at the start of `text`, and the text
+/// after it; `None` when `text` does not start with one.
+fn read_whole(text: &str) -> Option<(Value, &str)> {
+    let (kind, rest) = text.split_at_checked(1)?;
+    fn ended(rest: &str) -> Option<(&str, &str)> {
+        rest.split_once(';')
+    }
+    match kind {
+        "z" => Some((Value::Null, rest)),
+        "b" => {
+            let (bit, rest) = ended(rest)?;
+            let b = match bit {
+                "1" => true,
+                "0" => false,
+                _ => return None,
+            };
+            Some((Value::Bool(b), rest))
+        }
+        "i" => {
+            let (n, rest) = ended(rest)?;
+            Some((Value::Int(n.parse().ok()?), rest))
+        }
+        "f" => {
+            let (f, rest) = ended(rest)?;
+            Some((Value::Float(f.parse().ok()?), rest))
+        }
+        "t" => {
+            let (ns, rest) = ended(rest)?;
+            Some((Value::Timestamp(ns.parse().ok()?), rest))
+        }
+        "d" => {
+            let (ns, rest) = ended(rest)?;
+            Some((Value::Duration(ns.parse().ok()?), rest))
+        }
+        "s" => {
+            let (s, rest) = read_sized(rest)?;
+            Some((Value::str(s), rest))
+        }
+        "a" => {
+            let (count, mut rest) = rest.split_once(':')?;
+            let count: usize = count.parse().ok()?;
+            let mut items = Vec::new();
+            for _ in 0..count {
+                let (item, after) = read_whole(rest)?;
+                items.push(item);
+                rest = after;
+            }
+            Some((Value::array(items), rest))
+        }
+        "m" => {
+            let (count, mut rest) = rest.split_once(':')?;
+            let count: usize = count.parse().ok()?;
+            let mut map = FxIndexMap::default();
+            for _ in 0..count {
+                let (name, after) = read_sized(rest)?;
+                let (value, after) = read_whole(after)?;
+                map.insert(Arc::from(name), value);
+                rest = after;
+            }
+            Some((Value::map(map), rest))
+        }
+        _ => None,
+    }
+}
+
+/// A text written with its length, `<length>:<text>`, and the text after
+/// it.
+fn read_sized(text: &str) -> Option<(&str, &str)> {
+    let (length, rest) = text.split_once(':')?;
+    let length: usize = length.parse().ok()?;
+    Some((rest.get(..length)?, rest.get(length..)?))
 }
 
 /// The integer a float equals, when it is integral and an `i64` holds it.
@@ -363,6 +484,53 @@ mod tests {
             PartitionKey::of(&Value::str("7"))
         );
         assert_eq!(PartitionKey::of(&Value::str("u")).snapshot_text(), "u");
+    }
+
+    /// R3: `[7]` and `[7.0]` are two keys that print alike, and so are two
+    /// timestamps in one second. Each key keeps a text of its own, and
+    /// comes back from it as it was.
+    #[test]
+    fn two_keys_that_print_alike_keep_two_snapshot_texts() {
+        let mut values = edges();
+        values.extend([
+            map(&[("a", Value::array(vec![Value::Int(1)]))]),
+            map(&[("a", Value::array(vec![Value::Float(1.0)]))]),
+            map(&[("a:1", Value::Int(1))]),
+            map(&[("a", Value::str("1"))]),
+            map(&[]),
+            Value::Timestamp(1_700_000_000_000_000_000),
+            Value::Timestamp(1_700_000_000_000_000_001),
+            Value::Duration(1_000),
+            Value::Duration(1_001),
+            Value::array(vec![]),
+            Value::array(vec![Value::array(vec![])]),
+            Value::array(vec![Value::str("a,b")]),
+            Value::array(vec![Value::str("a"), Value::str("b")]),
+            Value::array(vec![Value::str("s1:a")]),
+            Value::array(vec![Value::Null]),
+            Value::array(vec![Value::Bool(true)]),
+            Value::array(vec![Value::Float(f64::NAN)]),
+            Value::array(vec![Value::Float(-f64::NAN)]),
+            Value::array(vec![Value::Float(0.0)]),
+            Value::array(vec![Value::Float(-0.0)]),
+            Value::array(vec![Value::Float(0.1)]),
+            Value::array(vec![Value::Float(1e300)]),
+            Value::array(vec![Value::Float(f64::NEG_INFINITY)]),
+            Value::array(vec![Value::Timestamp(7), Value::Duration(7)]),
+            Value::array(vec![Value::str("\u{e9}:\u{1}")]),
+        ]);
+        let keys: Vec<PartitionKey> = values.iter().map(PartitionKey::of).collect();
+        for a in &keys {
+            let text = a.snapshot_text();
+            assert_eq!(
+                &PartitionKey::from_snapshot_text(&text),
+                a,
+                "{a:?} written {text:?}"
+            );
+            for b in &keys {
+                assert_eq!(text == b.snapshot_text(), a == b, "{a:?} and {b:?}");
+            }
+        }
     }
 
     #[test]

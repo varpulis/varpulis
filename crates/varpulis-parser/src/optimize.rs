@@ -248,8 +248,14 @@ fn fold_binary(op: BinOp, left: Expr, right: Expr) -> Expr {
         (BinOp::Add, Expr::Int(a), Expr::Int(b)) => return Expr::Int(a.wrapping_add(*b)),
         (BinOp::Sub, Expr::Int(a), Expr::Int(b)) => return Expr::Int(a.wrapping_sub(*b)),
         (BinOp::Mul, Expr::Int(a), Expr::Int(b)) => return Expr::Int(a.wrapping_mul(*b)),
-        (BinOp::Div, Expr::Int(a), Expr::Int(b)) if *b != 0 => return Expr::Int(a / b),
-        (BinOp::Mod, Expr::Int(a), Expr::Int(b)) if *b != 0 => return Expr::Int(a % b),
+        // Left as written when it has no value, as at run time: by zero, and
+        // the one quotient past the ints, `i64::MIN / -1`.
+        (BinOp::Div, Expr::Int(a), Expr::Int(b)) if a.checked_div(*b).is_some() => {
+            return Expr::Int(a / b);
+        }
+        (BinOp::Mod, Expr::Int(a), Expr::Int(b)) if a.checked_rem(*b).is_some() => {
+            return Expr::Int(a % b);
+        }
         (BinOp::Pow, Expr::Int(a), Expr::Int(b)) if *b >= 0 => {
             return Expr::Int(a.wrapping_pow(*b as u32));
         }
@@ -397,6 +403,19 @@ mod tests {
         let expr = bin(BinOp::Div, Expr::Int(1), Expr::Int(0));
         let folded = fold_expr(expr);
         assert!(matches!(folded, Expr::Binary { .. }));
+    }
+
+    /// R7: `check` panicked on `(-9223372036854775807 - 1) / -1`, a quotient
+    /// no int holds, and on the same `% -1`. Both are left as written, as
+    /// the evaluator gives them no value at run time.
+    #[test]
+    fn a_quotient_past_the_ints_is_not_folded() {
+        for op in [BinOp::Div, BinOp::Mod] {
+            let expr = bin(op, Expr::Int(i64::MIN), Expr::Int(-1));
+            assert!(matches!(fold_expr(expr), Expr::Binary { .. }), "{op:?}");
+        }
+        let expr = bin(BinOp::Mod, Expr::Int(i64::MIN), Expr::Int(2));
+        assert_eq!(fold_expr(expr), Expr::Int(0));
     }
 
     /// H4: `x * 0` was folded to 0, and `x * 1`, `x + 0`, `x - 0` and `x / 1`

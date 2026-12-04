@@ -69,6 +69,20 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "2:5:",
         "`.window(2s, sliding: 5s)`: a slide longer than the window",
     ),
+    // R8: `.allowed_lateness()` drops input events, and a stream that reads
+    // a stream reads none: it was never applied.
+    (
+        "stream W = A\n    .window(1s)\n    .aggregate(n: count())\n    .emit(n: n)\n\
+         stream D = W\n    .allowed_lateness(0s)\n    .emit(m: n)\n",
+        "6:5:",
+        "`.allowed_lateness()` would not apply here",
+    ),
+    (
+        "stream W = A\n    .where(x > 0)\n\
+         stream D = merge(B, W)\n    .allowed_lateness(1s)\n    .emit(x: x)\n",
+        "4:5:",
+        "the stream `W` emits",
+    ),
     // L8: a join without a time window kept its events a minute, whatever
     // the program said, and read no count, slide or session gap.
     (

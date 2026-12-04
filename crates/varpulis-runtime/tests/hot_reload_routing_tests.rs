@@ -202,3 +202,115 @@ fn a_reload_reads_the_lateness_the_new_program_declares() {
     assert_eq!(read, vec![10, 5, 3]);
     assert_eq!(engine.loss_counters().late_events, 1);
 }
+
+// ---- what a reload keeps, and what it says it drops -----------------------
+
+/// Each output's `field`, as an int.
+fn ints(rx: &mut mpsc::Receiver<Event>, field: &str) -> Vec<i64> {
+    let mut out = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        if let Some(varpulis_core::Value::Int(n)) = e.data.get(field) {
+            out.push(*n);
+        }
+    }
+    out
+}
+
+/// A reload that changes only the `.emit()` after a window keeps what the
+/// window holds, since `.emit()` only shapes the output, and emits as the
+/// new program says. An `.emit()` that computes takes the place of one that
+/// reads fields.
+#[test]
+fn a_reload_that_changes_only_the_emit_keeps_what_the_window_holds() {
+    let (tx, mut rx) = mpsc::channel::<Event>(64);
+    let mut engine = Engine::new(tx);
+    engine.load(&parse(FIVE_SECONDS).unwrap()).expect("load");
+    engine
+        .process_batch_sync(vec![reading(0), reading(1)])
+        .expect("process");
+
+    let v2 = FIVE_SECONDS.replace(".emit(n: n)", ".emit(n: n, tens: n * 10)");
+    let report = engine.reload(&parse(&v2).unwrap()).expect("reload");
+    assert_eq!(report.streams_updated, vec!["W".to_string()]);
+    assert_eq!(report.state_preserved, vec!["W".to_string()]);
+    assert!(report.state_reset.is_empty());
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+    engine
+        .process_batch_sync(vec![reading(6)])
+        .expect("process");
+    assert_eq!(ints(&mut rx, "tens"), vec![20], "[0 s, 5 s) held 0 and 1");
+    assert_eq!(engine.loss_counters().streams_reset, 0);
+}
+
+/// The same for a pattern: its open run is kept, and its match takes the
+/// new `.emit()`, which reads another step and a step's time.
+#[test]
+fn a_reload_that_changes_only_the_emit_keeps_the_open_runs() {
+    let v1 = "pattern P =\n    A as a\n    -> B as b\n    within 1m\n\
+              stream S = P\n    .emit(x: a.x)\n";
+    let (tx, mut rx) = mpsc::channel::<Event>(64);
+    let mut engine = Engine::new(tx);
+    engine.load(&parse(v1).unwrap()).expect("load");
+    engine
+        .process_batch_sync(vec![reading(5)])
+        .expect("process");
+
+    let v2 = v1.replace(".emit(x: a.x)", ".emit(x: a.x, y: b.y, at: a.timestamp)");
+    let report = engine.reload(&parse(&v2).unwrap()).expect("reload");
+    assert_eq!(report.state_preserved, vec!["S".to_string()]);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+    let b = Event::new("B")
+        .with_field("y", 7_i64)
+        .with_timestamp(chrono::DateTime::from_timestamp(1_700_000_010, 0).unwrap());
+    engine.process_batch_sync(vec![b]).expect("process");
+    let out = rx.try_recv().expect("the run A opened matched");
+    assert_eq!(out.data.get("y"), Some(&varpulis_core::Value::Int(7)));
+    assert_eq!(
+        out.data.get("at"),
+        Some(&varpulis_core::Value::Int(1_700_000_005_000)),
+        "{out:?}"
+    );
+}
+
+/// A reload that moves a named pattern to another key starts the stream
+/// over: the runs it held were opened under the old key. The reset is
+/// never silent: a warning names the stream, and `streams_reset` counts it.
+/// A changed filter, which holds nothing, is not counted.
+#[test]
+fn a_reload_that_moves_a_pattern_to_another_key_starts_it_over_and_says_so() {
+    let v1 = "pattern P =\n    A as a\n    -> B as b\n    within 1m\n    partition by u\n\
+              stream S = P\n    .emit(x: a.x)\n\
+              stream F = A\n    .where(x > 0)\n    .emit(f: x)\n";
+    let at = |event_type: &str, secs: i64, u: i64, v: i64| {
+        Event::new(event_type)
+            .with_field("u", u)
+            .with_field("v", v)
+            .with_field("x", secs)
+            .with_timestamp(chrono::DateTime::from_timestamp(1_700_000_000 + secs, 0).unwrap())
+    };
+    let (tx, mut rx) = mpsc::channel::<Event>(64);
+    let mut engine = Engine::new(tx);
+    engine.load(&parse(v1).unwrap()).expect("load");
+    engine
+        .process_batch_sync(vec![at("A", 1, 1, 1)])
+        .expect("process");
+
+    let v2 = v1
+        .replace("partition by u", "partition by v")
+        .replace("x > 0", "x > 1");
+    let report = engine.reload(&parse(&v2).unwrap()).expect("reload");
+    let mut reset = report.state_reset.clone();
+    reset.sort();
+    assert_eq!(reset, vec!["F".to_string(), "S".to_string()]);
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(report.warnings[0].contains("'S'"), "{:?}", report.warnings);
+    assert_eq!(engine.loss_counters().streams_reset, 1);
+
+    // Keyed by v now: an A and a B of one v and two u match.
+    engine
+        .process_batch_sync(vec![at("A", 2, 1, 5), at("B", 3, 2, 5)])
+        .expect("process");
+    assert_eq!(ints(&mut rx, "x"), vec![2]);
+}
