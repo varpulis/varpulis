@@ -2163,7 +2163,10 @@ fn parse_dot_op(pair: pest::iterators::Pair<Rule>) -> ParseResult<StreamOp> {
                                 Rule::enrich_fallback_param => {
                                     let literal_pair =
                                         param_inner.into_inner().expect_next("fallback literal")?;
-                                    fallback = Some(parse_expr(literal_pair)?);
+                                    // `parse_expr` read the literal's inner
+                                    // rule as an identifier, so every
+                                    // fallback was null.
+                                    fallback = Some(parse_literal(literal_pair)?);
                                 }
                                 _ => {}
                             }

@@ -46,6 +46,12 @@ fn assert_float_near(val: &Value, expected: f64, tolerance: f64) {
 // 1. Count
 // ==========================================================================
 
+/// What an aggregate gives for no value ([`varpulis_runtime::aggregation::NO_VALUE`]),
+/// which the aggregator leaves out of its result and counts.
+fn no_value(value: &Value) -> bool {
+    matches!(value, Value::Float(f) if f.is_nan())
+}
+
 #[test]
 fn count_empty_events() {
     let events: Vec<Event> = vec![];
@@ -79,7 +85,7 @@ fn count_single_event() {
 #[test]
 fn sum_empty_events() {
     let events: Vec<Event> = vec![];
-    assert_eq!(Sum.apply(&events, Some("value")), Value::Float(0.0));
+    assert_eq!(Sum.apply(&events, Some("value")), Value::Null);
 }
 
 #[test]
@@ -715,7 +721,7 @@ fn ema_apply_shared() {
 fn apply_shared_empty() {
     let events: Vec<Arc<Event>> = vec![];
     assert_eq!(Count.apply_shared(&events, None), Value::Int(0));
-    assert_eq!(Sum.apply_shared(&events, Some("value")), Value::Float(0.0));
+    assert_eq!(Sum.apply_shared(&events, Some("value")), Value::Null);
     assert_eq!(Avg.apply_shared(&events, Some("value")), Value::Null);
     assert_eq!(Min.apply_shared(&events, Some("value")), Value::Null);
     assert_eq!(Max.apply_shared(&events, Some("value")), Value::Null);
@@ -869,8 +875,8 @@ fn expr_count_div_count() {
 fn expr_int_div_by_zero() {
     let events: Vec<Event> = vec![];
     let expr = ExprAggregate::new(Box::new(Count), None, AggBinOp::Div, Box::new(Count), None);
-    // 0 / 0 for integers => 0 (as defined in the implementation)
-    assert_eq!(expr.apply(&events, None), Value::Int(0));
+    // 0 / 0 for integers has no value, as in the evaluator: it was 0.
+    assert!(no_value(&expr.apply(&events, None)));
 }
 
 #[test]
@@ -892,8 +898,9 @@ fn expr_float_div_by_zero() {
 }
 
 #[test]
-fn expr_null_operand_returns_null() {
-    // Avg of empty => Null; combining Null with anything => Null
+fn expr_null_operand_has_no_value() {
+    // Avg of empty => Null, and an operation on null has no value, as in
+    // the evaluator.
     let events: Vec<Event> = vec![];
     let expr = ExprAggregate::new(
         Box::new(Avg),
@@ -902,8 +909,7 @@ fn expr_null_operand_returns_null() {
         Box::new(Count),
         None,
     );
-    // Null + Int(0) => Null (no matching arm)
-    assert_eq!(expr.apply(&events, None), Value::Null);
+    assert!(no_value(&expr.apply(&events, None)));
 }
 
 #[test]
@@ -964,7 +970,7 @@ fn expr_apply_refs_int_div_by_zero() {
     let events: Vec<Event> = vec![];
     let refs: Vec<&Event> = events.iter().collect();
     let expr = ExprAggregate::new(Box::new(Count), None, AggBinOp::Div, Box::new(Count), None);
-    assert_eq!(expr.apply_refs(&refs, None), Value::Int(0));
+    assert!(no_value(&expr.apply_refs(&refs, None)));
 }
 
 #[test]
@@ -996,8 +1002,8 @@ fn expr_apply_refs_null_operand() {
         Box::new(Min),
         Some("value".to_string()),
     );
-    // Null - Null => Null
-    assert_eq!(expr.apply_refs(&refs, None), Value::Null);
+    // Null - Null has no value.
+    assert!(no_value(&expr.apply_refs(&refs, None)));
 }
 
 #[test]
@@ -1041,7 +1047,7 @@ fn expr_apply_refs_int_float_div_by_zero() {
         Box::new(Sum),
         Some("value".to_string()),
     );
-    // Int(0) / Float(0.0) => Float(NaN) [Int/Float arm, r==0.0]
+    // Int(0) / null (a sum of nothing) has no value
     if let Value::Float(v) = expr.apply_refs(&refs, None) {
         assert!(v.is_nan());
     } else {
@@ -1060,7 +1066,7 @@ fn expr_apply_refs_float_int_div_by_zero() {
         Box::new(Count),
         None,
     );
-    // Float(0.0) / Int(0) => Float(NaN) [Float/Int arm, r==0.0]
+    // null (a sum of nothing) / Int(0) has no value
     if let Value::Float(v) = expr.apply_refs(&refs, None) {
         assert!(v.is_nan());
     } else {

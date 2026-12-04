@@ -9,7 +9,10 @@ Complete reference for stream join types in VPL.
 > event that reached it. No shipped command runs the asynchronous path since
 > the platform was retired ([ADR-008](../adr/008-engine-only-platform-retired.md)).
 > To correlate two event types on the synchronous path, use a sequence:
-> `A as a -> B as b .where(b.key == a.key).within(5m)`.
+> `A as a -> B as b .where(b.key == a.key).within(5m)`. It differs from a
+> join twice. It matches a `B` that comes after its `A` only. And a `B`
+> pairs with each `A` of its key still waiting: two `A` with one key, then
+> one `B`, give two results, where a join gives one, with the latest `A`.
 
 ## Join Types
 
@@ -50,8 +53,10 @@ stream Settled = join(Order, Payments)
 - **The result's fields** are read by source, `Order.amount` and
   `Payments.amount`, and by the name `.on()` takes for a source:
   `Payment.amount` for `Payments` above, when no other source reads
-  `Payment`. Each field is also given under its bare name, from the first
-  source that carries it.
+  `Payment`. Where two sources read it, `Payment.amount` is refused when
+  the program loads, as `.on()` refuses `Payment` (E016): it gave the
+  fields of a source with no operator, or nothing. Each field is also
+  given under its bare name, from the first source that carries it.
 
 When an event comes, it is matched with the latest event of each other source
 that has the same key value. An inner join emits one result per event that
@@ -73,6 +78,12 @@ refused when the program loads (E016), by `check` and by the engine:
 | `join(A, B)` where `A` and `B` both read `Login` with no operator, or `join(Login, Login)` | gave each `Login` to one source only, so the join never matched | a sequence, below |
 | `.aggregate()` on a join | aggregated each match alone | read the join from a stream with a time window, below |
 | `.partition_by()`, `.print()`, `.log()`, `.pattern()`, `.forecast()` on a join | gathered the matches in a window by partition, or skipped the operator | read the join from another stream |
+
+A `.watermark()` or an `.allowed_lateness()` on a source with no operator,
+`stream O = Order.watermark(out_of_order: 10s)`, is refused too (E024): the
+join reads such a source by its event type, so the setting did not reach
+the join. Write it on the join, after `join(...)`, where it applies to
+every source.
 
 A `.where()` after the join tests the match the join made, with the latest
 event of each other source; it does not look for another pair in the window.

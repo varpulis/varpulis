@@ -290,6 +290,7 @@ stream X = Start -> all Reading as b -> End
 | `collect(b.field)` | List of `field` values across all captured Bs (returns `Value::Array`) |
 | `sum(b.field)`, `avg(b.field)`, `min(b.field)`, `max(b.field)` | Numeric aggregates over the captured Bs |
 | `distinct_count(b.field)` | Number of distinct values for `field` |
+| `stddev(b.field)`, `median(b.field)`, `count_distinct(b.field)`, the percentiles, `ema(b.field, n)` | The window aggregate of that name over the captured Bs |
 
 **Note**: `b.field` (without `.LEN` or indexing) returns the **last** captured event's field. This is a Varpulis-specific ergonomic shortcut. To get a specific element, use `b[i].field`. To get a list, use `collect(b.field)`. `first()` and `last()` take the closure, not one of its fields: `first(b.field)` is refused (E046), write `first(b).field`.
 

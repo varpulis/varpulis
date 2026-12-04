@@ -15,7 +15,7 @@
 //! unmatched order.
 
 use super::{args, Severity, Validator};
-use crate::ast::{BinOp, Expr, Program, Stmt, UnaryOp};
+use crate::ast::{Arg, BinOp, Expr, Program, Stmt, StreamOp, UnaryOp};
 use crate::span::Span;
 use crate::{arith, Value};
 
@@ -85,6 +85,11 @@ fn statement(v: &mut Validator, stmt: &Stmt, span: Span) {
                 let op_span = op_spans.get(i).copied().unwrap_or(span);
                 for e in op.expressions() {
                     expr(v, e, op_span);
+                }
+                if let StreamOp::Aggregate(items) = op {
+                    for item in items {
+                        by_zero(v, &item.expr, op_span);
+                    }
                 }
             }
         }
@@ -171,6 +176,44 @@ fn why(op: BinOp, left: &Value, right: &Value) -> &'static str {
         }
         (BinOp::Add, _, _) => "`+` takes two numbers, two durations or two strings",
         _ => "the operator takes two numbers",
+    }
+}
+
+/// E062 on a division by a literal zero in an aggregate's expression,
+/// `count() / 0` or `sum(x / 0)`: it has no value on any window (M18).
+/// It was 0 between two integers, and NaN with a float.
+fn by_zero(v: &mut Validator, e: &Expr, span: Span) {
+    match e {
+        Expr::Binary { op, left, right } => {
+            let zero = match literal(right) {
+                Some(Value::Int(n)) => n == 0,
+                Some(Value::Float(f)) => f == 0.0,
+                _ => false,
+            };
+            // Between two literals, `expr` above refuses it already.
+            if matches!(op, BinOp::Div | BinOp::Mod) && zero && literal(left).is_none() {
+                v.emit_with_hint(
+                    Severity::Error,
+                    span,
+                    NO_VALUE,
+                    format!(
+                        "`{}` has no value: a division by zero has no value",
+                        args::render(e)
+                    ),
+                    "an aggregate with no value is left out of every result".to_string(),
+                );
+            }
+            by_zero(v, left, span);
+            by_zero(v, right, span);
+        }
+        Expr::Unary { expr, .. } => by_zero(v, expr, span),
+        Expr::Call { args, .. } => {
+            for arg in args {
+                let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
+                by_zero(v, e, span);
+            }
+        }
+        _ => {}
     }
 }
 

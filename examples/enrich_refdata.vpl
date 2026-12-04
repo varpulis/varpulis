@@ -2,15 +2,13 @@
 # engine-refuses: E103
 #   No shipped binary performs .enrich(): the varpulis CLI, the
 #   varpulis-engine library and the WASM build refuse it at load.
-# Enriches order events with product catalog data from PostgreSQL
-# and user profile data from Redis
+# Enriches order events with product catalog data and user profile
+# data, each looked up from an HTTP service: `.enrich()` reads an `http`
+# connector, and refuses another type (E032).
 
-connector ProductDB = database(
-    url: "postgres://localhost:5432/catalog",
-    query: "SELECT name, category, price, supplier FROM products WHERE id = $1"
-)
+connector ProductAPI = http(url: "https://catalog.example.com/products")
 
-connector UserCache = redis(url: "redis://localhost:6379")
+connector UserAPI = http(url: "https://profiles.example.com/users")
 
 event Order:
     order_id: str
@@ -20,7 +18,7 @@ event Order:
 
 # Enrich orders with product details
 stream OrdersWithProducts = Order as o
-    .enrich(ProductDB, key: o.product_id, fields: [name, category, price, supplier], cache_ttl: 1h)
+    .enrich(ProductAPI, key: o.product_id, fields: [name, category, price, supplier], cache_ttl: 1h)
     .emit(
         order_id: o.order_id,
         product: name,
@@ -31,8 +29,8 @@ stream OrdersWithProducts = Order as o
 
 # Chain enrichments: product data + user profile
 stream FullOrders = Order as o
-    .enrich(ProductDB, key: o.product_id, fields: [name, category, price], cache_ttl: 1h)
-    .enrich(UserCache, key: o.user_id, fields: [user_tier, country], cache_ttl: 10m)
+    .enrich(ProductAPI, key: o.product_id, fields: [name, category, price], cache_ttl: 1h)
+    .enrich(UserAPI, key: o.user_id, fields: [user_tier, country], cache_ttl: 10m)
     .where(user_tier == "premium" and category == "electronics")
     .emit(
         order_id: o.order_id,

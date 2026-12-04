@@ -261,14 +261,16 @@ pub async fn execute_pipeline(
 
 /// Whether `op` can leave a value out, counted in
 /// [`evaluator::values_left_out`]: a field of an `.emit()`, a `.select()`
-/// or a `.process()`'s `emit`, an input of an aggregate. None of them
-/// suspends, so the count is read on one thread around it.
+/// or a `.process()`'s `emit`, an input of an aggregate, a value a
+/// closure's `collect(b.x)` or `sum(b.x)` skips in a `.where()`. None of
+/// them suspends, so the count is read on one thread around it.
 const fn leaves_values_out(op: &RuntimeOp) -> bool {
     matches!(
         op,
         RuntimeOp::Select(_)
             | RuntimeOp::Emit(_)
             | RuntimeOp::EmitExpr(_)
+            | RuntimeOp::WhereExpr(_)
             | RuntimeOp::Aggregate(_)
             | RuntimeOp::PartitionedAggregate(_)
             | RuntimeOp::Process(_)
@@ -783,18 +785,32 @@ pub(super) fn sequence_match_event(
                 if &**field == "timestamp" {
                     continue;
                 }
-                // Numeric aggregates (sum, avg, min, max)
+                // Numeric aggregates (sum, avg, min, max), over the
+                // numbers of the field, as a window reads them: an event
+                // without it, or with null, is passed over, and one where
+                // it holds something else (a string, NaN) is skipped, and
+                // counted when an aggregate is read (M22). A NaN made the
+                // sum NaN.
+                let mut skipped = 0i64;
                 let numeric_vals: Vec<f64> = events
                     .iter()
-                    .filter_map(|ev| ev.get(field.as_ref()))
-                    .filter_map(|v| match v {
-                        Value::Float(f) => Some(*f),
-                        Value::Int(i) => Some(*i as f64),
-                        _ => None,
+                    .filter_map(|ev| match ev.get(field.as_ref())? {
+                        Value::Null => None,
+                        value => {
+                            let number = value.as_float().filter(|f| !f.is_nan());
+                            skipped += i64::from(number.is_none());
+                            number
+                        }
                     })
                     .collect();
 
                 insert_number_aggregates(&mut seq_event, alias, field, &numeric_vals);
+                if skipped > 0 {
+                    seq_event.data.insert(
+                        format!("_agg_skipped_{alias}_{field}").into(),
+                        Value::Int(skipped),
+                    );
+                }
 
                 // Distinct count (works for all value types).
                 // `Value` implements a consistent `Hash + Eq`

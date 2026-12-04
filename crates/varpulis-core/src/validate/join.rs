@@ -266,6 +266,51 @@ pub fn second_names(
         .collect()
 }
 
+/// Why `name`, read as `name.field` after the join, names no source:
+/// several sources read `name` and none is named so, the case `.on()`
+/// refuses as ambiguous. `None` when it names one source or none.
+///
+/// The result gives each source's fields under its own name and under its
+/// [`second_names`] alone. A source with no operator also gave them under
+/// the event type it reads, a name `.on()` refused when another source
+/// read that type (R1 of the recheck of #334).
+pub fn ambiguous(
+    clauses: &[JoinClause],
+    source_of: &dyn Fn(&str) -> Option<Read>,
+    name: &str,
+) -> Option<Refused> {
+    if clauses.iter().any(|c| c.source == name) {
+        return None;
+    }
+    let reading: Vec<&str> = clauses
+        .iter()
+        .filter(|c| source_of(&c.source).is_some_and(|read| read.reads == name))
+        .map(|c| c.source.as_str())
+        .collect();
+    if reading.len() < 2 {
+        return None;
+    }
+    let names = reading
+        .iter()
+        .map(|source| format!("`{source}`"))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    Some(Refused {
+        message: format!(
+            "`{name}` could be {names}: the join's result gives their fields under their own \
+             names, as `.on()` reads them"
+        ),
+        hint: format!(
+            "name the source as `join(...)` does: {}",
+            reading
+                .iter()
+                .map(|source| format!("`{source}.field`"))
+                .collect::<Vec<_>>()
+                .join(" or ")
+        ),
+    })
+}
+
 /// The stream `name` among `declared`, the statements above a join, as
 /// [`keys`] takes it.
 ///
@@ -301,8 +346,10 @@ pub fn declared_read(
         StreamSource::Merge(_) | StreamSource::Join(_) | StreamSource::Timer(_) => return None,
     };
     // The engine compiles these to no operator of the stream: a context,
-    // event-time settings, and `.on()`, which only a join reads. A filter
-    // in the source, `Order where x > 1`, and a closure are operators.
+    // event-time settings, `.on()`, which only a join reads, and
+    // `.partition_by()`, which only a window, an aggregate or a sequence
+    // after it reads. A filter in the source, `Order where x > 1`, and a
+    // closure are operators.
     let plain = !matches!(
         source,
         StreamSource::IdentWithFilterAndAlias { .. }
@@ -315,6 +362,7 @@ pub fn declared_read(
                 | StreamOp::Watermark(_)
                 | StreamOp::AllowedLateness(_)
                 | StreamOp::On(_)
+                | StreamOp::PartitionBy(_)
         )
     });
     Some(Read {

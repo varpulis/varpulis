@@ -345,42 +345,11 @@ impl Program {
     /// program had counted.
     pub fn losses(&self) -> LossCounters {
         let now = self.engine.loss_counters();
-        let since = |carried: u64, base: u64, now: u64| carried + now.saturating_sub(base);
-        let mut losses = LossCounters::default();
-        losses.runs_dropped = since(
-            self.losses_carried.runs_dropped,
-            self.losses_base.runs_dropped,
-            now.runs_dropped,
-        );
-        losses.runs_evicted = since(
-            self.losses_carried.runs_evicted,
-            self.losses_base.runs_evicted,
-            now.runs_evicted,
-        );
-        losses.filters_without_value = since(
-            self.losses_carried.filters_without_value,
-            self.losses_base.filters_without_value,
-            now.filters_without_value,
-        );
-        losses.calls_cut = since(
-            self.losses_carried.calls_cut,
-            self.losses_base.calls_cut,
-            now.calls_cut,
-        );
-        losses.values_left_out = since(
-            self.losses_carried.values_left_out,
-            self.losses_base.values_left_out,
-            now.values_left_out,
-        );
-        losses.times_unreadable = since(
-            self.losses_carried.times_unreadable,
-            self.losses_base.times_unreadable,
-            now.times_unreadable,
-        );
-        losses.late_events = since(
-            self.losses_carried.late_events,
-            self.losses_base.late_events,
-            now.late_events,
+        // Each kind, carried plus counted since the base: kind by kind, so
+        // a kind added to `LossCounters` is counted here too.
+        let mut losses = self.losses_carried.zip_with(
+            now.zip_with(self.losses_base, u64::saturating_sub),
+            u64::saturating_add,
         );
         losses.timer_periods_skipped = self.timers.periods_skipped;
         losses

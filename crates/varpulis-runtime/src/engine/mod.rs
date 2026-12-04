@@ -1041,33 +1041,23 @@ impl Engine {
             )));
         }
 
-        // Patterns first: a stream reads a pattern declared above or below
-        // it, as it reads a stream (syntax.md). Read in order, a pattern
-        // declared below was taken as an event type that never comes.
-        for stmt in &program.statements {
-            if let Stmt::PatternDecl {
-                name,
-                expr,
-                within,
-                partition_by,
-            } = &stmt.node
-            {
-                self.register_pattern(name, expr, within.as_ref(), partition_by.as_ref())?;
-            }
-        }
+        // Patterns, functions and connectors first: a stream reads a
+        // pattern declared above or below it, as it reads a stream
+        // (syntax.md). Read in order, a pattern declared below was taken as
+        // an event type that never comes. An aggregate's expression takes
+        // the functions declared when its stream compiles, so one declared
+        // below would have no value there (H38). A connector declared below
+        // gave `.enrich()` no provider, and every event went on without its
+        // lookup.
         for stmt in &program.statements {
             match &stmt.node {
-                Stmt::StreamDecl {
-                    name, source, ops, ..
+                Stmt::PatternDecl {
+                    name,
+                    expr,
+                    within,
+                    partition_by,
                 } => {
-                    self.register_stream(name, source, ops)?;
-                }
-                Stmt::EventDecl { name, fields, .. } => {
-                    info!(
-                        "Registered event type: {} with {} fields",
-                        name,
-                        fields.len()
-                    );
+                    self.register_pattern(name, expr, within.as_ref(), partition_by.as_ref())?;
                 }
                 Stmt::FnDecl {
                     name,
@@ -1090,6 +1080,67 @@ impl Engine {
                         user_fn.params.len()
                     );
                     self.functions.insert(name.clone(), user_fn);
+                }
+                #[cfg(feature = "async-runtime")]
+                Stmt::ConnectorDecl {
+                    name,
+                    connector_type,
+                    params,
+                } => {
+                    let mut config =
+                        sink_factory::connector_params_to_config(connector_type, params);
+
+                    // Resolve credentials profile if specified
+                    if let Some(profile_name) = config.properties.swap_remove("profile") {
+                        if let Some(ref store) = self.credentials_store {
+                            store
+                                .merge_profile(&profile_name, &mut config)
+                                .map_err(|e| {
+                                    error::EngineError::Compilation(format!(
+                                        "Failed to resolve credentials profile '{}' for connector '{}': {}",
+                                        profile_name, name, e
+                                    ))
+                                })?;
+                            info!(
+                                "Registered connector: {} (type: {}, profile: {})",
+                                name, connector_type, profile_name
+                            );
+                        } else {
+                            return Err(error::EngineError::Compilation(format!(
+                                "Connector '{}' references profile '{}' but no credentials file was provided. \
+                                 Use --credentials or set VARPULIS_CREDENTIALS.",
+                                name, profile_name
+                            )));
+                        }
+                    } else {
+                        info!("Registered connector: {} (type: {})", name, connector_type);
+                    }
+
+                    self.connectors.insert(name.clone(), config);
+                }
+                #[cfg(not(feature = "async-runtime"))]
+                Stmt::ConnectorDecl { name, .. } => {
+                    warn!(
+                        "Connector '{}' declarations require async-runtime feature; ignoring",
+                        name
+                    );
+                }
+                _ => {}
+            }
+        }
+        for stmt in &program.statements {
+            match &stmt.node {
+                Stmt::StreamDecl {
+                    name, source, ops, ..
+                } => {
+                    self.register_stream(name, source, ops)?;
+                }
+                Stmt::EventDecl { name, fields, .. } => {
+                    info!(
+                        "Registered event type: {} with {} fields",
+                        name,
+                        fields.len()
+                    );
                 }
                 Stmt::Config { name, items } => {
                     warn!(
@@ -1118,7 +1169,7 @@ impl Engine {
                     );
                 }
                 // Registered before the streams, above.
-                Stmt::PatternDecl { .. } => {}
+                Stmt::PatternDecl { .. } | Stmt::FnDecl { .. } | Stmt::ConnectorDecl { .. } => {}
                 Stmt::Import { path, alias } => {
                     warn!(
                         "Unresolved import '{}' (alias: {:?}) — imports must be resolved before engine.load()",
@@ -1249,50 +1300,6 @@ impl Engine {
                 #[cfg(not(feature = "async-runtime"))]
                 Stmt::ContextDecl { .. } => {
                     warn!("Context declarations require async-runtime feature; ignoring");
-                }
-                #[cfg(feature = "async-runtime")]
-                Stmt::ConnectorDecl {
-                    name,
-                    connector_type,
-                    params,
-                } => {
-                    let mut config =
-                        sink_factory::connector_params_to_config(connector_type, params);
-
-                    // Resolve credentials profile if specified
-                    if let Some(profile_name) = config.properties.swap_remove("profile") {
-                        if let Some(ref store) = self.credentials_store {
-                            store
-                                .merge_profile(&profile_name, &mut config)
-                                .map_err(|e| {
-                                    error::EngineError::Compilation(format!(
-                                        "Failed to resolve credentials profile '{}' for connector '{}': {}",
-                                        profile_name, name, e
-                                    ))
-                                })?;
-                            info!(
-                                "Registered connector: {} (type: {}, profile: {})",
-                                name, connector_type, profile_name
-                            );
-                        } else {
-                            return Err(error::EngineError::Compilation(format!(
-                                "Connector '{}' references profile '{}' but no credentials file was provided. \
-                                 Use --credentials or set VARPULIS_CREDENTIALS.",
-                                name, profile_name
-                            )));
-                        }
-                    } else {
-                        info!("Registered connector: {} (type: {})", name, connector_type);
-                    }
-
-                    self.connectors.insert(name.clone(), config);
-                }
-                #[cfg(not(feature = "async-runtime"))]
-                Stmt::ConnectorDecl { name, .. } => {
-                    warn!(
-                        "Connector '{}' declarations require async-runtime feature; ignoring",
-                        name
-                    );
                 }
                 _ => {
                     tracing::debug!("Skipping statement: {:?}", stmt.node);

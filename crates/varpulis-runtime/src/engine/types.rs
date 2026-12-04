@@ -152,6 +152,70 @@ pub struct LossCounters {
     pub streams_reset: u64,
 }
 
+impl LossCounters {
+    /// Every kind of loss, by the name of its field, with its count, zeros
+    /// included, in the order of the fields.
+    ///
+    /// A host that reports each kind, as a metric label or a log line,
+    /// takes the kinds from here: with a list of its own, a kind added
+    /// later would be left out of its reports without a word.
+    pub fn iter(&self) -> impl Iterator<Item = (&'static str, u64)> {
+        // Every field, by name: a field added to the struct and not here
+        // does not compile.
+        let Self {
+            runs_dropped,
+            runs_evicted,
+            filters_without_value,
+            timer_periods_skipped,
+            calls_cut,
+            values_left_out,
+            times_unreadable,
+            late_events,
+            streams_reset,
+        } = *self;
+        [
+            ("runs_dropped", runs_dropped),
+            ("runs_evicted", runs_evicted),
+            ("filters_without_value", filters_without_value),
+            ("timer_periods_skipped", timer_periods_skipped),
+            ("calls_cut", calls_cut),
+            ("values_left_out", values_left_out),
+            ("times_unreadable", times_unreadable),
+            ("late_events", late_events),
+            ("streams_reset", streams_reset),
+        ]
+        .into_iter()
+    }
+
+    /// Each kind of `self` and `other` combined by `f`, kind by kind:
+    /// `now.zip_with(base, u64::saturating_sub)` counts since `base`.
+    #[must_use]
+    pub fn zip_with(self, other: Self, mut f: impl FnMut(u64, u64) -> u64) -> Self {
+        let Self {
+            runs_dropped,
+            runs_evicted,
+            filters_without_value,
+            timer_periods_skipped,
+            calls_cut,
+            values_left_out,
+            times_unreadable,
+            late_events,
+            streams_reset,
+        } = self;
+        Self {
+            runs_dropped: f(runs_dropped, other.runs_dropped),
+            runs_evicted: f(runs_evicted, other.runs_evicted),
+            filters_without_value: f(filters_without_value, other.filters_without_value),
+            timer_periods_skipped: f(timer_periods_skipped, other.timer_periods_skipped),
+            calls_cut: f(calls_cut, other.calls_cut),
+            values_left_out: f(values_left_out, other.values_left_out),
+            times_unreadable: f(times_unreadable, other.times_unreadable),
+            late_events: f(late_events, other.late_events),
+            streams_reset: f(streams_reset, other.streams_reset),
+        }
+    }
+}
+
 /// Report from a hot reload operation
 #[derive(Debug, Clone, Default)]
 pub struct ReloadReport {
@@ -1252,8 +1316,10 @@ mod arrow_parity_tests {
 
     #[test]
     fn handles_nan_values() {
-        // Scatter NaN into the value column. Both paths should skip
-        // NaN when computing sum/avg/min/max.
+        // Scatter NaN into the value column. The columns would skip it
+        // without a word, so the batch takes the row path, where sum, avg,
+        // min and max each skip it and count it (M22).
+        use crate::engine::evaluator::values_left_out;
         let mut events = Vec::new();
         for i in 0..200 {
             let v = if i % 10 == 0 { f64::NAN } else { i as f64 };
@@ -1263,13 +1329,12 @@ mod arrow_parity_tests {
                     .with_field("value", Value::Float(v)),
             ));
         }
+        assert!(make_state().apply_columnar(&events).is_none());
         let row = normalise(make_state().apply_row(&events));
-        let col = normalise(
-            make_state()
-                .apply_columnar(&events)
-                .expect("columnar path should succeed"),
-        );
-        if let Some(msg) = diff(&row, &col, 1e-6) {
+        let before = values_left_out();
+        let out = normalise(make_state().apply(&events));
+        assert_eq!(values_left_out() - before, 20 * 4);
+        if let Some(msg) = diff(&row, &out, 0.0) {
             panic!("NaN handling parity failed: {msg}");
         }
     }
@@ -1341,6 +1406,8 @@ mod arrow_parity_tests {
 
     #[test]
     fn np_handles_nan_values() {
+        // As `handles_nan_values`, with one group.
+        use crate::engine::evaluator::values_left_out;
         let mut events = Vec::new();
         for i in 0..500 {
             let v = if i % 10 == 0 { f64::NAN } else { i as f64 };
@@ -1348,11 +1415,12 @@ mod arrow_parity_tests {
                 Event::new("Reading").with_field("value", Value::Float(v)),
             ));
         }
+        assert!(make_np_state().apply_columnar(&events).is_none());
         let row = make_np_state().apply_row(&events);
-        let col = make_np_state()
-            .apply_columnar(&events)
-            .expect("columnar path should succeed");
-        if let Some(msg) = diff_single(&row, &col, 1e-6) {
+        let before = values_left_out();
+        let out = make_np_state().apply(&events);
+        assert_eq!(values_left_out() - before, 50 * 4);
+        if let Some(msg) = diff_single(&row, &out, 0.0) {
             panic!("non-partitioned NaN parity failed: {msg}");
         }
     }
@@ -1423,6 +1491,61 @@ mod arrow_parity_tests {
         assert!(make_np_state().apply_columnar(&floats_first).is_some());
     }
 
+    /// A NaN, or a string in a float column, drops out of a columnar sum
+    /// without a word; the row path counts it in `values_left_out` (M22),
+    /// so such a batch takes the row path. An event without the field, or
+    /// with null, is passed over by both.
+    #[test]
+    fn a_value_the_row_path_would_count_takes_the_row_path() {
+        use crate::engine::evaluator::values_left_out;
+        let device = |i: usize| Value::str(if i.is_multiple_of(2) { "d0" } else { "d1" });
+        let with_fifth = |value: Option<Value>| {
+            let mut events = readings(Some(Value::Float(0.5)), Value::Float(1.5), device);
+            let mut fifth = Event::new("Reading").with_field("device_id", device(5));
+            if let Some(value) = value {
+                fifth = fifth.with_field("value", value);
+            }
+            events[5] = Arc::new(fifth);
+            events
+        };
+        for skipped in [Value::Float(f64::NAN), Value::str("x")] {
+            let events = with_fifth(Some(skipped.clone()));
+            assert!(
+                make_np_state().apply_columnar(&events).is_none(),
+                "{skipped:?}"
+            );
+            assert!(
+                make_state().apply_columnar(&events).is_none(),
+                "{skipped:?}"
+            );
+            // Sum, avg, min and max each skip it, and count it.
+            let before = values_left_out();
+            let result = make_np_state().apply(&events);
+            assert_eq!(values_left_out() - before, 4, "{skipped:?}");
+            assert_eq!(result.get("s"), Some(&Value::Float(0.5 + 1.5 * 38.0)));
+        }
+        for passed in [None, Some(Value::Null)] {
+            let events = with_fifth(passed.clone());
+            let columns = make_np_state().apply_columnar(&events);
+            assert_eq!(
+                columns,
+                Some(make_np_state().apply_row(&events)),
+                "{passed:?}"
+            );
+            let before = values_left_out();
+            make_np_state().apply_row(&events);
+            assert_eq!(values_left_out(), before, "{passed:?}");
+        }
+        // A group of no number has a null sum on both paths.
+        let mut events = readings(Some(Value::Float(0.5)), Value::Float(1.5), device);
+        events.push(Arc::new(
+            Event::new("Reading").with_field("device_id", Value::str("d2")),
+        ));
+        let columns = make_state().apply_columnar(&events).expect("read whole");
+        assert_eq!(columns, make_state().apply_row(&events));
+        assert_eq!(columns[2].1.get("s"), Some(&Value::Null));
+    }
+
     /// The columnar path groups by its key column only when the column
     /// holds every key as it is: `7` and `"7"` would share a null there,
     /// as would `7.0` and `7.5` keys in an int column, or a keyless event.
@@ -1480,5 +1603,66 @@ mod arrow_parity_tests {
         let out = make_np_state().apply(&events);
         assert_eq!(out.len(), 5, "should have all 5 aliases present");
         assert_eq!(out.get("c"), Some(&Value::Int(0)));
+    }
+}
+
+#[cfg(test)]
+mod loss_counters_tests {
+    use super::LossCounters;
+
+    fn numbered() -> LossCounters {
+        LossCounters {
+            runs_dropped: 1,
+            runs_evicted: 2,
+            filters_without_value: 3,
+            timer_periods_skipped: 4,
+            calls_cut: 5,
+            values_left_out: 6,
+            times_unreadable: 7,
+            late_events: 8,
+            streams_reset: 9,
+        }
+    }
+
+    /// `iter()` gives every kind under its field's name, zeros included,
+    /// so that a host reports each one without a list of its own.
+    #[test]
+    fn every_kind_is_given_under_its_name() {
+        let counters = numbered();
+        let kinds: Vec<(&str, u64)> = counters.iter().collect();
+        // `Debug` writes each field as `name: count`.
+        let debug = format!("{counters:?}");
+        for (name, count) in &kinds {
+            assert!(
+                debug.contains(&format!("{name}: {count},"))
+                    || debug.contains(&format!("{name}: {count} }}")),
+                "{name}: {debug}"
+            );
+        }
+        assert_eq!(kinds.len(), debug.matches(": ").count(), "{debug}");
+        let counts: Vec<u64> = kinds.iter().map(|(_, count)| *count).collect();
+        assert_eq!(counts, (1..=9).collect::<Vec<u64>>());
+        assert!(LossCounters::default().iter().all(|(_, count)| count == 0));
+        assert_eq!(LossCounters::default().iter().count(), 9);
+    }
+
+    /// `zip_with` combines two counters kind by kind.
+    #[test]
+    fn zip_with_combines_each_kind() {
+        let counters = numbered();
+        let doubled = counters.zip_with(counters, u64::saturating_add);
+        for ((name, twice), (_, once)) in doubled.iter().zip(counters.iter()) {
+            assert_eq!(twice, 2 * once, "{name}");
+        }
+        let base = LossCounters {
+            late_events: 10,
+            calls_cut: 2,
+            ..LossCounters::default()
+        };
+        let since = counters.zip_with(base, u64::saturating_sub);
+        assert_eq!(
+            since.iter().map(|(_, count)| count).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 3, 6, 7, 0, 9]
+        );
     }
 }

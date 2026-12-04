@@ -571,13 +571,78 @@ that name in the result too. With `stream Payments = Payment.where(...)` and
 `.on(Order.id == Payment.order_id)`, `Payment.amount` gave nothing, since
 the stream's results reach the join under its name; it now gives what
 `Payments.amount` gives. An outer join's unmatched side has its key `null`
-under both names. A source takes that name where `.on()` takes it for that
-source alone: when no source is named so and no other source reads the type.
+under both names. With a source that has no operator, read by its event
+type, that key was left out of an unmatched row; an `.emit()` now writes it
+as `null`. A source takes that name where `.on()` takes it for that source
+alone: when no source is named so and no other source reads the type.
+Where two sources read the type, a field read by its name after the join,
+`.emit(t: Payment.amount)`, is refused as `.on()` refuses it (E016): it gave
+the fields of the source with no operator, or nothing and counted it.
 
 The join pages describe what the engine does: an outer join emits an
 unmatched event at once, with the other side's key `null` and none of its
 other fields, and again when its match arrives; the events no other event
 follows are an absence, `A as a -> NOT B where k == a.k within 5m`.
+
+### Changed (breaking): aggregates give null for no number, and count what they skip
+
+- **`sum(x)` over no number is `null`**, as `avg`, `min` and `max` are. It
+  was 0.0, so `.aggregate(s: sum(zz)).where(s < 1)` held on every window.
+  An event without the field, or with it `null`, is passed over by the
+  numeric aggregates, as `count(x)` passes it over. One where it holds
+  something other than a number (a string, a bool, NaN) is skipped and
+  counted in `values_left_out`, once by each aggregate that skips it: they
+  skipped it without a word, and a NaN made `stddev` and `ema` NaN. The
+  same holds for `sum(b.x)` and the others over a closure's alias. A
+  window large enough for the columnar path takes the row path when it
+  holds such a value, so that it is counted.
+- **Arithmetic between aggregates** computes as the evaluator does: two
+  integers give an integer, `/` truncating, and a division by zero, an
+  integer past 64 bits or a `null` side has no value. Such a field is left
+  out of the result and counted in `values_left_out`. `count() /
+  count_distinct(k)` over no `k` was 0, a division by a float zero NaN, and
+  an integer sum past 64 bits wrapped. A division by a literal zero in an
+  aggregate, `sum(x) / 0`, is refused at load (E062).
+- **An aggregate's expression calls the program's functions**, declared
+  above or below the stream. `max(sq(x))` with `fn sq` was `null` on every
+  window: the expression was evaluated with no function. A call in it cut
+  short counts in `calls_cut`.
+- **`count_distinct(b.x)`, `stddev(b.x)`, `median(b.x)`, the percentiles
+  and `ema(b.x, n)`** over a closure's alias give the window aggregate of
+  that name over the events the alias took. They had no value, and the
+  `.emit()` left their field out. `collect(b.x)` counts in
+  `values_left_out` each event it leaves out of its list for want of `x`.
+  A `.where()` after the sequence counts them as an `.emit()` does.
+
+### Changed (breaking): lateness on a join's sources
+
+- `.watermark()` and `.allowed_lateness()` on a join's source with no
+  operator, `stream O = Order.watermark(out_of_order: 10s)`, are refused at
+  load (E024): the join reads such a source by its event type, so they did
+  not reach it. Written on the join, they apply.
+- E024 accepts `.allowed_lateness()` on a join over such a source, and on a
+  sequence step naming a stream that only partitions, or partitions and
+  filters: the engine reads the event type there and drops a late event
+  of it. It refused them, and its hint led to a stream whose lateness did
+  not apply. A `.partition_by()` that nothing after it reads is a setting,
+  as `.watermark()` is.
+
+### Fixed: `.enrich()` reads what the program declares
+
+- A connector declared below the stream that enriches from it is read. The
+  stream had no provider, and every event went on without its lookup, with
+  one warning in the log at load.
+- `fallback:` is the literal written. It was `null` whatever the program
+  wrote: the parser read the literal as a name.
+- `check` names `http`, the one connector type `.enrich()` reads, and
+  refuses `database` and `redis` (E032): it offered them, and the load then
+  refused them.
+
+### Added: each kind of loss, by name
+
+- `LossCounters::iter()` gives every kind of loss under its field's name,
+  zeros included, so that a host reports each one without a list of its
+  own. `LossCounters::zip_with()` combines two counters kind by kind.
 
 ### Added: a count of the values left out
 

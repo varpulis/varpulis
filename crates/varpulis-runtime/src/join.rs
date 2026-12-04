@@ -297,17 +297,16 @@ impl JoinBuffer {
                         }
                         let prefixed_key = format!("{source}.{field}");
                         correlated.data.insert(prefixed_key.into(), value.clone());
+                        // The source's second name is the only other:
+                        // a source with no operator, whose events reach the
+                        // join under the type it reads, gave them under
+                        // that type too, a name `.on()` refuses when
+                        // another source reads the type (R1 of the recheck
+                        // of #334).
                         if let Some(second) = second {
                             correlated
                                 .data
                                 .insert(format!("{second}.{field}").into(), value.clone());
-                        }
-
-                        if *source != &*event.event_type {
-                            let et_prefixed_key = format!("{}.{}", event.event_type, field);
-                            correlated
-                                .data
-                                .insert(et_prefixed_key.into(), value.clone());
                         }
 
                         if !correlated.data.contains_key(field) {
@@ -1060,5 +1059,37 @@ mod tests {
         // Both sides should emit
         let result = buffer.add_event("B", create_event("B", "BTC", 200.0));
         assert!(result.is_some(), "Inner join should emit with both sides");
+    }
+
+    /// R1 of the recheck of #334: a source with no operator, `Pp = Payment`,
+    /// gets its events under their type, and the result gave its fields
+    /// under `Payment.` too, a name `.on()` refuses when `Pd` reads
+    /// `Payment` as well. Its fields are under its own name, and under its
+    /// second name when it has one.
+    #[test]
+    fn a_source_gives_its_fields_under_its_names_alone() {
+        let sources = vec!["Pp".to_string(), "Pd".to_string()];
+        let mut join_keys = FxHashMap::default();
+        join_keys.insert("Pp".to_string(), "symbol".to_string());
+        join_keys.insert("Pd".to_string(), "symbol".to_string());
+        let joined = |second_names: FxHashMap<String, String>| {
+            let mut buffer =
+                JoinBuffer::new(sources.clone(), join_keys.clone(), Duration::minutes(1))
+                    .with_second_names(second_names);
+            assert!(buffer
+                .add_event("Pp", create_event("Payment", "BTC", 1.0))
+                .is_none());
+            buffer
+                .add_event("Pd", create_event("Pd", "BTC", 2.0))
+                .expect("a match")
+        };
+        let ambiguous = joined(FxHashMap::default());
+        assert_eq!(ambiguous.get("Pp.value"), Some(&Value::Float(1.0)));
+        assert_eq!(ambiguous.get("Pd.value"), Some(&Value::Float(2.0)));
+        assert_eq!(ambiguous.get("Payment.value"), None, "{ambiguous:?}");
+        let mut second = FxHashMap::default();
+        second.insert("Pp".to_string(), "Payment".to_string());
+        let named = joined(second);
+        assert_eq!(named.get("Payment.value"), Some(&Value::Float(1.0)));
     }
 }

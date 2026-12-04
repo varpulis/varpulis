@@ -14,9 +14,24 @@ use crate::aggregation::{
 };
 use crate::sase::{CompareOp, Predicate, SasePattern};
 
-/// Compile an aggregate expression into an AggregateFunc
+/// The functions a program declares, which an aggregate's expression may
+/// call (H38).
+pub type Functions = std::sync::Arc<rustc_hash::FxHashMap<String, super::UserFunction>>;
+
+/// Compile an aggregate expression into an AggregateFunc, with no user
+/// function: [`compile_agg_expr_with_functions`] gives it the program's.
 pub fn compile_agg_expr(
     expr: &varpulis_core::ast::Expr,
+) -> Option<(Box<dyn crate::aggregation::AggregateFunc>, Option<String>)> {
+    compile_agg_expr_in(expr, &Functions::default())
+}
+
+/// [`compile_agg_expr`], where an expression evaluated per event,
+/// `max(sq(x))`, calls the program's `functions`. It was evaluated with
+/// none, so a user function had no value there (H38).
+fn compile_agg_expr_in(
+    expr: &varpulis_core::ast::Expr,
+    functions: &Functions,
 ) -> Option<(Box<dyn crate::aggregation::AggregateFunc>, Option<String>)> {
     use varpulis_core::ast::{Arg, BinOp, Expr, UnaryOp};
 
@@ -85,10 +100,13 @@ pub fn compile_agg_expr(
                                     Some((Box::new(CountDistinct), Some(s.clone())))
                                 }
                                 [Arg::Positional(e)] => Some((
-                                    Box::new(crate::aggregation::ProjectedAggregate::new(
-                                        Box::new(CountDistinct),
-                                        e.clone(),
-                                    )),
+                                    Box::new(
+                                        crate::aggregation::ProjectedAggregate::new(
+                                            Box::new(CountDistinct),
+                                            e.clone(),
+                                        )
+                                        .with_functions(std::sync::Arc::clone(functions)),
+                                    ),
                                     None,
                                 )),
                                 _ => None,
@@ -181,7 +199,10 @@ pub fn compile_agg_expr(
 
             match projection {
                 Some(expr) => Some((
-                    Box::new(crate::aggregation::ProjectedAggregate::new(agg_func, expr)),
+                    Box::new(
+                        crate::aggregation::ProjectedAggregate::new(agg_func, expr)
+                            .with_functions(std::sync::Arc::clone(functions)),
+                    ),
                     None,
                 )),
                 None => Some((agg_func, field)),
@@ -213,8 +234,8 @@ pub fn compile_agg_expr(
                 return None;
             }
 
-            let (left_func, left_field) = compile_agg_expr(left)?;
-            let (right_func, right_field) = compile_agg_expr(right)?;
+            let (left_func, left_field) = compile_agg_expr_in(left, functions)?;
+            let (right_func, right_field) = compile_agg_expr_in(right, functions)?;
 
             let expr_agg =
                 ExprAggregate::new(left_func, left_field, agg_op, right_func, right_field);
@@ -238,8 +259,18 @@ pub fn compile_agg_expr_with_udfs(
     expr: &varpulis_core::ast::Expr,
     udf_registry: &crate::udf::UdfRegistry,
 ) -> Option<(Box<dyn crate::aggregation::AggregateFunc>, Option<String>)> {
+    compile_agg_expr_with_functions(expr, udf_registry, &Functions::default())
+}
+
+/// [`compile_agg_expr_with_udfs`], where an expression evaluated per event
+/// calls the program's `functions`.
+pub fn compile_agg_expr_with_functions(
+    expr: &varpulis_core::ast::Expr,
+    udf_registry: &crate::udf::UdfRegistry,
+    functions: &Functions,
+) -> Option<(Box<dyn crate::aggregation::AggregateFunc>, Option<String>)> {
     // Try built-in first
-    if let Some(result) = compile_agg_expr(expr) {
+    if let Some(result) = compile_agg_expr_in(expr, functions) {
         return Some(result);
     }
 

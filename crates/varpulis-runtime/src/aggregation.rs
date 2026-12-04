@@ -220,7 +220,37 @@ impl AggregateFunc for CountValues {
     }
 }
 
-/// Sum aggregation (SIMD-optimized)
+/// The numbers of `field` in `events`, in their order. An event without the
+/// field, or with it null, has none to give and is passed over, as
+/// `count(x)` passes it over. One where the field holds something other
+/// than a number (a string, a bool, NaN) is skipped, and counts in
+/// `values_left_out`: the numeric aggregates skipped it without a word
+/// (M22).
+fn numbers(events: &[&Event], field: &str) -> Vec<f64> {
+    let mut skipped = 0;
+    let values = events
+        .iter()
+        .filter_map(|e| match e.get(field)? {
+            Value::Null => None,
+            value => {
+                let number = value.as_float().filter(|f| !f.is_nan());
+                skipped += u64::from(number.is_none());
+                number
+            }
+        })
+        .collect();
+    crate::engine::evaluator::count_left_out(skipped);
+    values
+}
+
+/// `events` as references, for an aggregate that reads them as such.
+fn refs(events: &[Event]) -> Vec<&Event> {
+    events.iter().collect()
+}
+
+/// `sum(x)`: the sum of the numbers of `x`, null when there is none, as
+/// `avg(x)` and `min(x)` are. It was 0.0, so `.where(s < 1)` held for a
+/// window with no number to sum (M22).
 #[derive(Debug)]
 pub struct Sum;
 
@@ -230,44 +260,20 @@ impl AggregateFunc for Sum {
     }
 
     fn apply(&self, events: &[Event], field: Option<&str>) -> Value {
-        let field = field.unwrap_or("value");
-        Value::Float(crate::simd::simd_sum(events, field))
+        self.apply_refs(&refs(events), field)
     }
 
     fn apply_refs(&self, events: &[&Event], field: Option<&str>) -> Value {
-        let field = field.unwrap_or("value");
-        // Extract values to contiguous array for SIMD
-        let values: Vec<f64> = events
-            .iter()
-            .filter_map(|e| e.get_float(field))
-            .filter(|v| !v.is_nan())
-            .collect();
-        Value::Float(crate::simd::sum_f64(&values))
-    }
-
-    fn apply_columnar(&self, buffer: &mut ColumnarBuffer, field: Option<&str>) -> Value {
-        let field = field.unwrap_or("value");
-        let col = buffer.ensure_float_column(field);
-        // Filter NaN values for sum
-        let valid: Vec<f64> = col.iter().copied().filter(|v| !v.is_nan()).collect();
-        Value::Float(crate::simd::sum_f64(&valid))
-    }
-
-    #[cfg(feature = "arrow")]
-    fn apply_arrow(&self, batch: &arrow_array::RecordBatch, field: Option<&str>) -> Value {
-        let field = field.unwrap_or("value");
-        if let Some(col) = crate::arrow_bridge::get_float64_column(batch, field) {
-            match arrow_arith::aggregate::sum(col) {
-                Some(s) => Value::Float(s),
-                None => Value::Float(0.0),
-            }
+        let values = numbers(events, field.unwrap_or("value"));
+        if values.is_empty() {
+            Value::Null
         } else {
-            Value::Float(0.0)
+            Value::Float(crate::simd::sum_f64(&values))
         }
     }
 }
 
-/// Average aggregation (SIMD-optimized)
+/// `avg(x)`: the mean of the numbers of `x`, null when there is none.
 #[derive(Debug)]
 pub struct Avg;
 
@@ -277,60 +283,20 @@ impl AggregateFunc for Avg {
     }
 
     fn apply(&self, events: &[Event], field: Option<&str>) -> Value {
-        let field = field.unwrap_or("value");
-        match crate::simd::simd_avg(events, field) {
-            Some(avg) => Value::Float(avg),
-            None => Value::Null,
-        }
+        self.apply_refs(&refs(events), field)
     }
 
     fn apply_refs(&self, events: &[&Event], field: Option<&str>) -> Value {
-        let field = field.unwrap_or("value");
-        // Extract values to contiguous array for SIMD
-        let values: Vec<f64> = events
-            .iter()
-            .filter_map(|e| e.get_float(field))
-            .filter(|v| !v.is_nan())
-            .collect();
-
+        let values = numbers(events, field.unwrap_or("value"));
         if values.is_empty() {
             Value::Null
         } else {
             Value::Float(crate::simd::sum_f64(&values) / values.len() as f64)
         }
     }
-
-    fn apply_columnar(&self, buffer: &mut ColumnarBuffer, field: Option<&str>) -> Value {
-        let field = field.unwrap_or("value");
-        let col = buffer.ensure_float_column(field);
-        let valid: Vec<f64> = col.iter().copied().filter(|v| !v.is_nan()).collect();
-        if valid.is_empty() {
-            Value::Null
-        } else {
-            Value::Float(crate::simd::sum_f64(&valid) / valid.len() as f64)
-        }
-    }
-
-    #[cfg(feature = "arrow")]
-    fn apply_arrow(&self, batch: &arrow_array::RecordBatch, field: Option<&str>) -> Value {
-        use arrow_array::Array;
-        let field = field.unwrap_or("value");
-        if let Some(col) = crate::arrow_bridge::get_float64_column(batch, field) {
-            let non_null = col.len() - col.null_count();
-            if non_null == 0 {
-                return Value::Null;
-            }
-            match arrow_arith::aggregate::sum(col) {
-                Some(s) => Value::Float(s / non_null as f64),
-                None => Value::Null,
-            }
-        } else {
-            Value::Null
-        }
-    }
 }
 
-/// Min aggregation (SIMD-optimized)
+/// `min(x)`: the least number of `x`, null when there is none.
 #[derive(Debug)]
 pub struct Min;
 
@@ -340,51 +306,16 @@ impl AggregateFunc for Min {
     }
 
     fn apply(&self, events: &[Event], field: Option<&str>) -> Value {
-        let field = field.unwrap_or("value");
-        match crate::simd::simd_min(events, field) {
-            Some(min) => Value::Float(min),
-            None => Value::Null,
-        }
+        self.apply_refs(&refs(events), field)
     }
 
     fn apply_refs(&self, events: &[&Event], field: Option<&str>) -> Value {
-        let field = field.unwrap_or("value");
-        let values: Vec<f64> = events
-            .iter()
-            .filter_map(|e| e.get_float(field))
-            .filter(|v| !v.is_nan())
-            .collect();
-        match crate::simd::min_f64(&values) {
-            Some(min) => Value::Float(min),
-            None => Value::Null,
-        }
-    }
-
-    fn apply_columnar(&self, buffer: &mut ColumnarBuffer, field: Option<&str>) -> Value {
-        let field = field.unwrap_or("value");
-        let col = buffer.ensure_float_column(field);
-        let valid: Vec<f64> = col.iter().copied().filter(|v| !v.is_nan()).collect();
-        match crate::simd::min_f64(&valid) {
-            Some(min) => Value::Float(min),
-            None => Value::Null,
-        }
-    }
-
-    #[cfg(feature = "arrow")]
-    fn apply_arrow(&self, batch: &arrow_array::RecordBatch, field: Option<&str>) -> Value {
-        let field = field.unwrap_or("value");
-        if let Some(col) = crate::arrow_bridge::get_float64_column(batch, field) {
-            match arrow_arith::aggregate::min(col) {
-                Some(v) => Value::Float(v),
-                None => Value::Null,
-            }
-        } else {
-            Value::Null
-        }
+        crate::simd::min_f64(&numbers(events, field.unwrap_or("value")))
+            .map_or(Value::Null, Value::Float)
     }
 }
 
-/// Max aggregation (SIMD-optimized)
+/// `max(x)`: the greatest number of `x`, null when there is none.
 #[derive(Debug)]
 pub struct Max;
 
@@ -394,51 +325,17 @@ impl AggregateFunc for Max {
     }
 
     fn apply(&self, events: &[Event], field: Option<&str>) -> Value {
-        let field = field.unwrap_or("value");
-        match crate::simd::simd_max(events, field) {
-            Some(max) => Value::Float(max),
-            None => Value::Null,
-        }
+        self.apply_refs(&refs(events), field)
     }
 
     fn apply_refs(&self, events: &[&Event], field: Option<&str>) -> Value {
-        let field = field.unwrap_or("value");
-        let values: Vec<f64> = events
-            .iter()
-            .filter_map(|e| e.get_float(field))
-            .filter(|v| !v.is_nan())
-            .collect();
-        match crate::simd::max_f64(&values) {
-            Some(max) => Value::Float(max),
-            None => Value::Null,
-        }
-    }
-
-    fn apply_columnar(&self, buffer: &mut ColumnarBuffer, field: Option<&str>) -> Value {
-        let field = field.unwrap_or("value");
-        let col = buffer.ensure_float_column(field);
-        let valid: Vec<f64> = col.iter().copied().filter(|v| !v.is_nan()).collect();
-        match crate::simd::max_f64(&valid) {
-            Some(max) => Value::Float(max),
-            None => Value::Null,
-        }
-    }
-
-    #[cfg(feature = "arrow")]
-    fn apply_arrow(&self, batch: &arrow_array::RecordBatch, field: Option<&str>) -> Value {
-        let field = field.unwrap_or("value");
-        if let Some(col) = crate::arrow_bridge::get_float64_column(batch, field) {
-            match arrow_arith::aggregate::max(col) {
-                Some(v) => Value::Float(v),
-                None => Value::Null,
-            }
-        } else {
-            Value::Null
-        }
+        crate::simd::max_f64(&numbers(events, field.unwrap_or("value")))
+            .map_or(Value::Null, Value::Float)
     }
 }
 
-/// Standard deviation aggregation (Welford's online algorithm for single-pass)
+/// `stddev(x)`: the sample standard deviation of the numbers of `x`, by
+/// Welford's algorithm, null with fewer than two.
 #[derive(Debug)]
 pub struct StdDev;
 
@@ -448,54 +345,25 @@ impl AggregateFunc for StdDev {
     }
 
     fn apply(&self, events: &[Event], field: Option<&str>) -> Value {
-        let field = field.unwrap_or("value");
-
-        // Welford's online algorithm for numerically stable variance
-        // Single pass: no intermediate Vec allocation
-        let mut count = 0usize;
-        let mut mean = 0.0;
-        let mut m2 = 0.0; // Sum of squared differences from mean
-
-        for event in events {
-            if let Some(x) = event.get_float(field) {
-                count += 1;
-                let delta = x - mean;
-                mean += delta / count as f64;
-                let delta2 = x - mean;
-                m2 += delta * delta2;
-            }
-        }
-
-        if count < 2 {
-            return Value::Null;
-        }
-
-        // Sample standard deviation (n-1 denominator)
-        let variance = m2 / (count - 1) as f64;
-        Value::Float(variance.sqrt())
+        self.apply_refs(&refs(events), field)
     }
 
     fn apply_refs(&self, events: &[&Event], field: Option<&str>) -> Value {
-        let field = field.unwrap_or("value");
-
+        let values = numbers(events, field.unwrap_or("value"));
         let mut count = 0usize;
         let mut mean = 0.0;
-        let mut m2 = 0.0;
-
-        for event in events {
-            if let Some(x) = event.get_float(field) {
-                count += 1;
-                let delta = x - mean;
-                mean += delta / count as f64;
-                let delta2 = x - mean;
-                m2 += delta * delta2;
-            }
+        let mut m2 = 0.0; // Sum of squared differences from the mean
+        for x in values {
+            count += 1;
+            let delta = x - mean;
+            mean += delta / count as f64;
+            let delta2 = x - mean;
+            m2 += delta * delta2;
         }
-
         if count < 2 {
             return Value::Null;
         }
-
+        // Sample standard deviation (n-1 denominator)
         let variance = m2 / (count - 1) as f64;
         Value::Float(variance.sqrt())
     }
@@ -630,6 +498,15 @@ pub enum AggBinOp {
     Div,
 }
 
+/// What an aggregate gives for no value.
+///
+/// An [`ExprAggregate`] whose operation has none gives it, as
+/// `count() / count_distinct(k)` over no `k`. The [`Aggregator`] leaves an
+/// aggregate whose value is NaN out of its result, and counts it in
+/// `values_left_out`, as an `.emit()` leaves out a field without a value.
+/// NaN is no value anywhere: an operation on it is NaN.
+pub const NO_VALUE: Value = Value::Float(f64::NAN);
+
 /// Field name under which [`ProjectedAggregate`] stores the value of the
 /// projected expression. Deliberately un-typeable in VPL so it can never
 /// collide with a real field.
@@ -656,6 +533,10 @@ const PROJECTION_FIELD: &str = "__vpl_projection";
 pub struct ProjectedAggregate {
     inner: Box<dyn AggregateFunc>,
     expr: varpulis_core::ast::Expr,
+    /// The program's functions, which `expr` may call: `max(sq(x))`. It
+    /// was evaluated with none, so a user function had no value there
+    /// (H38).
+    functions: std::sync::Arc<rustc_hash::FxHashMap<String, crate::engine::UserFunction>>,
 }
 
 impl std::fmt::Debug for ProjectedAggregate {
@@ -670,35 +551,56 @@ impl std::fmt::Debug for ProjectedAggregate {
 impl ProjectedAggregate {
     /// Wrap `inner` so it aggregates the value of `expr` instead of a field.
     pub fn new(inner: Box<dyn AggregateFunc>, expr: varpulis_core::ast::Expr) -> Self {
-        Self { inner, expr }
+        Self {
+            inner,
+            expr,
+            functions: std::sync::Arc::default(),
+        }
     }
 
+    /// The user functions `expr` calls, the program's.
+    #[must_use]
+    pub fn with_functions(
+        mut self,
+        functions: std::sync::Arc<rustc_hash::FxHashMap<String, crate::engine::UserFunction>>,
+    ) -> Self {
+        self.functions = functions;
+        self
+    }
+
+    /// The value of `expr` on each event that has one. An event where it
+    /// has none counts in `values_left_out`, and one where a call in it was
+    /// cut short in `calls_cut`: the evaluation counts that cut, once for
+    /// the event, and the event is not counted again here.
     fn project(&self, events: &[&Event]) -> Vec<Event> {
+        use crate::engine::evaluator;
         events
             .iter()
-            .map(|e| {
-                let mut projected =
-                    Event::with_capacity_at(std::sync::Arc::clone(&e.event_type), 1, e.timestamp);
-                if let Some(v) = crate::engine::evaluator::eval_expr_with_functions(
+            .filter_map(|e| {
+                let cuts = evaluator::calls_cut();
+                let value = evaluator::eval_expr_with_functions(
                     &self.expr,
                     e,
                     crate::sequence::SequenceContext::empty(),
-                    &EMPTY_FUNCTIONS,
+                    &self.functions,
                     &EMPTY_BINDINGS,
-                ) {
-                    projected.data.insert(PROJECTION_FIELD.into(), v);
-                } else {
-                    crate::engine::evaluator::count_left_out(1);
+                );
+                if evaluator::calls_cut() != cuts {
+                    return None;
                 }
-                projected
+                let Some(value) = value else {
+                    evaluator::count_left_out(1);
+                    return None;
+                };
+                let mut projected =
+                    Event::with_capacity_at(std::sync::Arc::clone(&e.event_type), 1, e.timestamp);
+                projected.data.insert(PROJECTION_FIELD.into(), value);
+                Some(projected)
             })
             .collect()
     }
 }
 
-static EMPTY_FUNCTIONS: std::sync::LazyLock<
-    rustc_hash::FxHashMap<String, crate::engine::UserFunction>,
-> = std::sync::LazyLock::new(rustc_hash::FxHashMap::default);
 static EMPTY_BINDINGS: std::sync::LazyLock<rustc_hash::FxHashMap<String, Value>> =
     std::sync::LazyLock::new(rustc_hash::FxHashMap::default);
 
@@ -718,7 +620,8 @@ impl AggregateFunc for ProjectedAggregate {
 
     fn apply_refs(&self, events: &[&Event], _field: Option<&str>) -> Value {
         let projected = self.project(events);
-        self.inner.apply(&projected, Some(PROJECTION_FIELD))
+        self.inner
+            .apply_refs(&refs(&projected), Some(PROJECTION_FIELD))
     }
 
     fn apply_shared(&self, events: &[SharedEvent], _field: Option<&str>) -> Value {
@@ -808,145 +711,23 @@ impl AggregateFunc for ExprAggregate {
     }
 
     fn apply(&self, events: &[Event], _field: Option<&str>) -> Value {
-        let left_val = self.left.apply(events, self.left_field.as_deref());
-        let right_val = self.right.apply(events, self.right_field.as_deref());
-
-        match (left_val, right_val) {
-            (Value::Float(l), Value::Float(r)) => {
-                let result = match self.op {
-                    AggBinOp::Add => l + r,
-                    AggBinOp::Sub => l - r,
-                    AggBinOp::Mul => l * r,
-                    AggBinOp::Div => {
-                        if r != 0.0 {
-                            l / r
-                        } else {
-                            f64::NAN
-                        }
-                    }
-                };
-                Value::Float(result)
-            }
-            (Value::Int(l), Value::Int(r)) => {
-                let result = match self.op {
-                    AggBinOp::Add => l + r,
-                    AggBinOp::Sub => l - r,
-                    AggBinOp::Mul => l * r,
-                    AggBinOp::Div => {
-                        if r != 0 {
-                            l / r
-                        } else {
-                            0
-                        }
-                    }
-                };
-                Value::Int(result)
-            }
-            (Value::Int(l), Value::Float(r)) => {
-                let l = l as f64;
-                let result = match self.op {
-                    AggBinOp::Add => l + r,
-                    AggBinOp::Sub => l - r,
-                    AggBinOp::Mul => l * r,
-                    AggBinOp::Div => {
-                        if r != 0.0 {
-                            l / r
-                        } else {
-                            f64::NAN
-                        }
-                    }
-                };
-                Value::Float(result)
-            }
-            (Value::Float(l), Value::Int(r)) => {
-                let r = r as f64;
-                let result = match self.op {
-                    AggBinOp::Add => l + r,
-                    AggBinOp::Sub => l - r,
-                    AggBinOp::Mul => l * r,
-                    AggBinOp::Div => {
-                        if r != 0.0 {
-                            l / r
-                        } else {
-                            f64::NAN
-                        }
-                    }
-                };
-                Value::Float(result)
-            }
-            _ => Value::Null,
-        }
+        self.apply_refs(&refs(events), None)
     }
 
     fn apply_refs(&self, events: &[&Event], _field: Option<&str>) -> Value {
-        let left_val = self.left.apply_refs(events, self.left_field.as_deref());
-        let right_val = self.right.apply_refs(events, self.right_field.as_deref());
-
-        match (left_val, right_val) {
-            (Value::Float(l), Value::Float(r)) => {
-                let result = match self.op {
-                    AggBinOp::Add => l + r,
-                    AggBinOp::Sub => l - r,
-                    AggBinOp::Mul => l * r,
-                    AggBinOp::Div => {
-                        if r != 0.0 {
-                            l / r
-                        } else {
-                            f64::NAN
-                        }
-                    }
-                };
-                Value::Float(result)
-            }
-            (Value::Int(l), Value::Int(r)) => {
-                let result = match self.op {
-                    AggBinOp::Add => l + r,
-                    AggBinOp::Sub => l - r,
-                    AggBinOp::Mul => l * r,
-                    AggBinOp::Div => {
-                        if r != 0 {
-                            l / r
-                        } else {
-                            0
-                        }
-                    }
-                };
-                Value::Int(result)
-            }
-            (Value::Int(l), Value::Float(r)) => {
-                let l = l as f64;
-                let result = match self.op {
-                    AggBinOp::Add => l + r,
-                    AggBinOp::Sub => l - r,
-                    AggBinOp::Mul => l * r,
-                    AggBinOp::Div => {
-                        if r != 0.0 {
-                            l / r
-                        } else {
-                            f64::NAN
-                        }
-                    }
-                };
-                Value::Float(result)
-            }
-            (Value::Float(l), Value::Int(r)) => {
-                let r = r as f64;
-                let result = match self.op {
-                    AggBinOp::Add => l + r,
-                    AggBinOp::Sub => l - r,
-                    AggBinOp::Mul => l * r,
-                    AggBinOp::Div => {
-                        if r != 0.0 {
-                            l / r
-                        } else {
-                            f64::NAN
-                        }
-                    }
-                };
-                Value::Float(result)
-            }
-            _ => Value::Null,
-        }
+        let left = self.left.apply_refs(events, self.left_field.as_deref());
+        let right = self.right.apply_refs(events, self.right_field.as_deref());
+        let op = match self.op {
+            AggBinOp::Add => varpulis_core::ast::BinOp::Add,
+            AggBinOp::Sub => varpulis_core::ast::BinOp::Sub,
+            AggBinOp::Mul => varpulis_core::ast::BinOp::Mul,
+            AggBinOp::Div => varpulis_core::ast::BinOp::Div,
+        };
+        // As the evaluator computes it: a division by zero, an integer past
+        // 64 bits, or a side that is null has no value (M18). A division by
+        // an integer zero was 0, and by a float zero NaN, and integers
+        // wrapped past 64 bits.
+        varpulis_core::arith::binary(op, &left, &right).unwrap_or(NO_VALUE)
     }
 }
 
@@ -964,38 +745,15 @@ impl AggregateFunc for Ema {
     }
 
     fn apply(&self, events: &[Event], field: Option<&str>) -> Value {
-        let field = field.unwrap_or("value");
-        let k = 2.0 / (self.period as f64 + 1.0);
-
-        // Single-pass EMA calculation
-        let mut ema: Option<f64> = None;
-        for event in events {
-            if let Some(value) = event.get_float(field) {
-                ema = Some(match ema {
-                    Some(prev) => value.mul_add(k, prev * (1.0 - k)),
-                    None => value,
-                });
-            }
-        }
-
-        ema.map_or(Value::Null, Value::Float)
+        self.apply_refs(&refs(events), field)
     }
 
     fn apply_refs(&self, events: &[&Event], field: Option<&str>) -> Value {
-        let field = field.unwrap_or("value");
         let k = 2.0 / (self.period as f64 + 1.0);
-
-        let mut ema: Option<f64> = None;
-        for event in events {
-            if let Some(value) = event.get_float(field) {
-                ema = Some(match ema {
-                    Some(prev) => value.mul_add(k, prev * (1.0 - k)),
-                    None => value,
-                });
-            }
-        }
-
-        ema.map_or(Value::Null, Value::Float)
+        numbers(events, field.unwrap_or("value"))
+            .into_iter()
+            .reduce(|ema, value| value.mul_add(k, ema * (1.0 - k)))
+            .map_or(Value::Null, Value::Float)
     }
 }
 
@@ -1045,30 +803,15 @@ impl AggregateFunc for Percentile {
     }
 
     fn apply(&self, events: &[Event], field: Option<&str>) -> Value {
-        let field = field.unwrap_or("value");
-        let mut values: Vec<f64> = events
-            .iter()
-            .filter_map(|e| e.get_float(field))
-            .filter(|v| !v.is_nan())
-            .collect();
-        if values.is_empty() {
-            return Value::Null;
-        }
-        values.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        Value::Float(Self::interpolate(&values, self.quantile))
+        self.apply_refs(&refs(events), field)
     }
 
     fn apply_refs(&self, events: &[&Event], field: Option<&str>) -> Value {
-        let field = field.unwrap_or("value");
-        let mut values: Vec<f64> = events
-            .iter()
-            .filter_map(|e| e.get_float(field))
-            .filter(|v| !v.is_nan())
-            .collect();
+        let mut values = numbers(events, field.unwrap_or("value"));
         if values.is_empty() {
             return Value::Null;
         }
-        values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        values.sort_by(f64::total_cmp);
         Value::Float(Self::interpolate(&values, self.quantile))
     }
 }
@@ -1145,6 +888,17 @@ impl AggregateFunc for P99 {
     }
 }
 
+/// Put `value` in `result` under `alias`, unless it is no value
+/// ([`NO_VALUE`], NaN): that one is left out, and counted in
+/// `values_left_out`.
+fn put(result: &mut AggResult, alias: &str, value: Value) {
+    if matches!(value, Value::Float(f) if f.is_nan()) {
+        crate::engine::evaluator::count_left_out(1);
+    } else {
+        result.insert(alias.to_string(), value);
+    }
+}
+
 /// Aggregator that can apply multiple aggregations
 pub struct Aggregator {
     aggregations: Vec<(String, Box<dyn AggregateFunc>, Option<String>)>,
@@ -1185,8 +939,7 @@ impl Aggregator {
     pub fn apply(&self, events: &[Event]) -> AggResult {
         let mut result = IndexMap::new();
         for (alias, func, field) in &self.aggregations {
-            let value = func.apply(events, field.as_deref());
-            result.insert(alias.clone(), value);
+            put(&mut result, alias, func.apply(events, field.as_deref()));
         }
         result
     }
@@ -1195,8 +948,11 @@ impl Aggregator {
     pub fn apply_shared(&self, events: &[SharedEvent]) -> AggResult {
         let mut result = IndexMap::new();
         for (alias, func, field) in &self.aggregations {
-            let value = func.apply_shared(events, field.as_deref());
-            result.insert(alias.clone(), value);
+            put(
+                &mut result,
+                alias,
+                func.apply_shared(events, field.as_deref()),
+            );
         }
         result
     }
@@ -1222,8 +978,11 @@ impl Aggregator {
     pub fn apply_columnar(&self, buffer: &mut ColumnarBuffer) -> AggResult {
         let mut result = IndexMap::new();
         for (alias, func, field) in &self.aggregations {
-            let value = func.apply_columnar(buffer, field.as_deref());
-            result.insert(alias.clone(), value);
+            put(
+                &mut result,
+                alias,
+                func.apply_columnar(buffer, field.as_deref()),
+            );
         }
         result
     }
@@ -1233,8 +992,11 @@ impl Aggregator {
     pub fn apply_arrow(&self, batch: &arrow_array::RecordBatch) -> AggResult {
         let mut result = IndexMap::new();
         for (alias, func, field) in &self.aggregations {
-            let value = func.apply_arrow(batch, field.as_deref());
-            result.insert(alias.clone(), value);
+            put(
+                &mut result,
+                alias,
+                func.apply_arrow(batch, field.as_deref()),
+            );
         }
         result
     }
@@ -1372,7 +1134,7 @@ mod tests {
     #[test]
     fn test_sum_empty() {
         let events: Vec<Event> = vec![];
-        assert_eq!(Sum.apply(&events, Some("value")), Value::Float(0.0));
+        assert_eq!(Sum.apply(&events, Some("value")), Value::Null);
     }
 
     #[test]
@@ -1435,7 +1197,7 @@ mod tests {
     #[test]
     fn test_missing_field() {
         let events = vec![Event::new("Test").with_field("other", 10.0)];
-        assert_eq!(Sum.apply(&events, Some("value")), Value::Float(0.0));
+        assert_eq!(Sum.apply(&events, Some("value")), Value::Null);
         assert_eq!(Avg.apply(&events, Some("value")), Value::Null);
     }
 
@@ -1765,18 +1527,29 @@ mod tests {
         assert_eq!(result.get("max"), Some(&Value::Float(30.0)));
     }
 
+    /// The columnar path of `sum`, `avg`, `min` and `max` reads the events
+    /// as their row path does: its float column made a string, a missing
+    /// value and a NaN alike, so it could not count the string it skipped
+    /// (M22).
     #[test]
-    fn test_columnar_column_caching() {
-        let mut buffer = make_columnar_buffer();
-
-        // First access extracts column
-        assert!(!buffer.has_column("value"));
-        let _sum1 = Sum.apply_columnar(&mut buffer, Some("value"));
-        assert!(buffer.has_column("value"));
-
-        // Second access reuses cached column
-        let _sum2 = Avg.apply_columnar(&mut buffer, Some("value"));
-        assert!(buffer.has_column("value"));
+    fn test_columnar_reads_as_the_row_path() {
+        use crate::engine::evaluator::values_left_out;
+        let events = vec![
+            Arc::new(Event::new("Test").with_field("value", 10.0)),
+            Arc::new(Event::new("Test").with_field("value", "ten")),
+            Arc::new(Event::new("Test")),
+            Arc::new(Event::new("Test").with_field("value", 30.0)),
+        ];
+        let mut buffer = ColumnarBuffer::from_events(events.clone());
+        let funcs: [&dyn AggregateFunc; 4] = [&Sum, &Avg, &Min, &Max];
+        for func in funcs {
+            let before = values_left_out();
+            let row = func.apply_shared(&events, Some("value"));
+            assert_eq!(values_left_out() - before, 1, "{}", func.name());
+            let before = values_left_out();
+            assert_eq!(func.apply_columnar(&mut buffer, Some("value")), row);
+            assert_eq!(values_left_out() - before, 1, "{}", func.name());
+        }
     }
 
     #[test]
@@ -1784,10 +1557,7 @@ mod tests {
         let mut buffer = ColumnarBuffer::new();
 
         assert_eq!(Count.apply_columnar(&mut buffer, None), Value::Int(0));
-        assert_eq!(
-            Sum.apply_columnar(&mut buffer, Some("value")),
-            Value::Float(0.0)
-        );
+        assert_eq!(Sum.apply_columnar(&mut buffer, Some("value")), Value::Null);
         assert_eq!(Avg.apply_columnar(&mut buffer, Some("value")), Value::Null);
         assert_eq!(Min.apply_columnar(&mut buffer, Some("value")), Value::Null);
         assert_eq!(Max.apply_columnar(&mut buffer, Some("value")), Value::Null);
@@ -1948,5 +1718,177 @@ mod tests {
         ];
         let result = Median.apply(&events, Some("value"));
         assert_eq!(result, Value::Float(30.0));
+    }
+
+    /// The events of `xs`, each an `A` with `x` set to the value given, or
+    /// without `x` for `None`.
+    fn with_x(xs: &[Option<Value>]) -> Vec<Event> {
+        xs.iter()
+            .map(|x| match x {
+                Some(x) => Event::new("A").with_field("x", x.clone()),
+                None => Event::new("A"),
+            })
+            .collect()
+    }
+
+    fn near(value: &Value, want: f64) -> bool {
+        matches!(value, Value::Float(f) if (f - want).abs() < 1e-9)
+    }
+
+    /// The numeric aggregates read the numbers of their field. An event
+    /// without it, or with it null, is passed over, as `count(x)` does; one
+    /// where it holds something other than a number (a string, NaN) is
+    /// skipped and counted in `values_left_out`, once by each aggregate
+    /// that skips it (M22). They skipped it without a word, and `stddev`
+    /// and `ema` took a NaN into their result.
+    #[test]
+    fn a_numeric_aggregate_counts_the_events_it_skips() {
+        use crate::engine::evaluator::values_left_out;
+        let events = with_x(&[
+            Some(Value::Int(3)),
+            None,
+            Some(Value::str("str")),
+            Some(Value::Float(3.0)),
+            Some(Value::Float(f64::NAN)),
+            Some(Value::Null),
+            Some(Value::Int(5)),
+        ]);
+        let shared: Vec<SharedEvent> = events.iter().cloned().map(std::sync::Arc::new).collect();
+        let k = 2.0 / 3.0;
+        let cases: Vec<(Box<dyn AggregateFunc>, f64)> = vec![
+            (Box::new(Sum), 11.0),
+            (Box::new(Avg), 11.0 / 3.0),
+            (Box::new(Min), 3.0),
+            (Box::new(Max), 5.0),
+            (Box::new(StdDev), (4.0_f64 / 3.0).sqrt()),
+            (Box::new(Median), 3.0),
+            (Box::new(Ema::new(2)), 5.0_f64.mul_add(k, 3.0 * (1.0 - k))),
+        ];
+        for (func, want) in cases {
+            let before = values_left_out();
+            let owned = func.apply(&events, Some("x"));
+            assert!(near(&owned, want), "{}: {owned:?}", func.name());
+            assert_eq!(values_left_out() - before, 2, "{}", func.name());
+            let before = values_left_out();
+            let value = func.apply_shared(&shared, Some("x"));
+            assert!(near(&value, want), "{}: {value:?}", func.name());
+            assert_eq!(values_left_out() - before, 2, "{}", func.name());
+        }
+        // `count(x)`, `first(x)` and `last(x)` skip such an event by their
+        // definition, and do not count it.
+        let before = values_left_out();
+        assert_eq!(CountValues.apply(&events, Some("x")), Value::Int(5));
+        assert_eq!(First.apply(&events, Some("x")), Value::Int(3));
+        assert_eq!(values_left_out(), before);
+    }
+
+    /// With no number to read, each gives null, and counts the events it
+    /// skipped: `sum` gave 0.0, so `.where(s < 1)` held for a window with
+    /// nothing to sum (M22).
+    #[test]
+    fn a_numeric_aggregate_over_no_number_is_null() {
+        use crate::engine::evaluator::values_left_out;
+        let events = with_x(&[
+            None,
+            Some(Value::Null),
+            Some(Value::str("s")),
+            Some(Value::Float(f64::NAN)),
+        ]);
+        let funcs: Vec<Box<dyn AggregateFunc>> = vec![
+            Box::new(Sum),
+            Box::new(Avg),
+            Box::new(Min),
+            Box::new(Max),
+            Box::new(StdDev),
+            Box::new(Median),
+            Box::new(Ema::new(3)),
+        ];
+        for func in funcs {
+            let before = values_left_out();
+            assert_eq!(
+                func.apply(&events, Some("x")),
+                Value::Null,
+                "{}",
+                func.name()
+            );
+            assert_eq!(values_left_out() - before, 2, "{}", func.name());
+        }
+    }
+
+    /// Arithmetic between aggregates computes as the evaluator does (M18):
+    /// two integers give an integer and `/` truncates; a division by zero,
+    /// an integer past 64 bits or a null side has no value. The aggregator
+    /// leaves such a field out of its result and counts it. A division by
+    /// an integer zero was 0, and by a float zero NaN.
+    #[test]
+    fn an_aggregate_operation_without_a_value_is_left_out_and_counted() {
+        use crate::engine::evaluator::values_left_out;
+        let div = |left: Box<dyn AggregateFunc>,
+                   lf: Option<&str>,
+                   right: Box<dyn AggregateFunc>,
+                   rf: Option<&str>| {
+            ExprAggregate::new(
+                left,
+                lf.map(String::from),
+                AggBinOp::Div,
+                right,
+                rf.map(String::from),
+            )
+        };
+        let five = with_x(&[
+            Some(Value::Int(1)),
+            Some(Value::Int(1)),
+            Some(Value::Int(2)),
+            Some(Value::Int(2)),
+            Some(Value::Int(3)),
+        ]);
+        // 5 / 3, two integers.
+        let ratio = div(Box::new(Count), None, Box::new(CountDistinct), Some("x"));
+        assert_eq!(ratio.apply(&five, None), Value::Int(1));
+        // 5 / 0 and 9.0 / 0.0.
+        let by_int_zero = div(Box::new(Count), None, Box::new(CountDistinct), Some("zz"));
+        assert!(matches!(by_int_zero.apply(&five, None), Value::Float(f) if f.is_nan()));
+        let by_float_zero = ExprAggregate::new(
+            Box::new(Sum),
+            Some("x".into()),
+            AggBinOp::Div,
+            Box::new(ConstantAggregate(Value::Float(0.0))),
+            None,
+        );
+        assert!(matches!(by_float_zero.apply(&five, None), Value::Float(f) if f.is_nan()));
+        // A sum past 64 bits: the max integer plus the count.
+        let past = ExprAggregate::new(
+            Box::new(ConstantAggregate(Value::Int(i64::MAX))),
+            None,
+            AggBinOp::Add,
+            Box::new(Count),
+            None,
+        );
+        assert!(matches!(past.apply(&five, None), Value::Float(f) if f.is_nan()));
+        // A null side: `avg(zz)` is null, and `avg(zz) + count()` has none.
+        let null_side = ExprAggregate::new(
+            Box::new(Avg),
+            Some("zz".into()),
+            AggBinOp::Add,
+            Box::new(Count),
+            None,
+        );
+        assert!(matches!(null_side.apply(&five, None), Value::Float(f) if f.is_nan()));
+
+        let aggregator = Aggregator::new()
+            .add("n", Box::new(Count), None)
+            .add("ratio", Box::new(ratio), None)
+            .add("by_zero", Box::new(by_int_zero), None)
+            .add("past", Box::new(past), None);
+        let before = values_left_out();
+        let result = aggregator.apply(&five);
+        assert_eq!(values_left_out() - before, 2);
+        assert_eq!(
+            result.into_iter().collect::<Vec<_>>(),
+            vec![
+                ("n".to_string(), Value::Int(5)),
+                ("ratio".to_string(), Value::Int(1))
+            ]
+        );
     }
 }

@@ -1,25 +1,14 @@
 //! `SumAccumulator` — grouped SUM(f64), coercing Int64 → f64.
 //!
 //! State layout: `Vec<f64> sums`, `Vec<u64> counts`. `counts[gi] == 0` means
-//! "no non-null, non-NaN values seen for this group" and evaluates to
-//! `Float64::null` (which the row-oriented `Sum::apply_refs` represents as
-//! `Value::Float(0.0)` via `crate::simd::sum_f64(&[])`, but the row-oriented
-//! path conflates "empty group" with "sum is zero" — the columnar path
-//! matches that by emitting 0.0 for empty groups too, so round-tripping
-//! through the `Value::Float` bridge is bit-identical).
-//!
-//! This matches what the row-oriented `Sum::apply_refs` does:
-//!
-//! ```text
-//! let values: Vec<f64> = events
-//!     .iter()
-//!     .filter_map(|e| e.get_float(field))
-//!     .filter(|v| !v.is_nan())
-//!     .collect();
-//! Value::Float(crate::simd::sum_f64(&values))  // empty → 0.0
-//! ```
+//! "no non-null, non-NaN values seen for this group" and evaluates to null,
+//! as the row-oriented `Sum::apply_refs` gives `Value::Null` for no number
+//! (it gave 0.0, M22). The engine sends this path no NaN and no value that
+//! is not a number ([`crate::arrow_bridge::column_reads_whole`]), so the row
+//! path counts the events a sum skips.
 
-use arrow_array::{Array, ArrayRef, Float64Array};
+use arrow_array::builder::Float64Builder;
+use arrow_array::{Array, ArrayRef};
 
 use super::accumulator::{arc, values_as_f64, ColumnarAccumulator};
 
@@ -77,12 +66,18 @@ impl ColumnarAccumulator for SumAccumulator {
     }
 
     fn evaluate(&mut self) -> ArrayRef {
-        // Match row-oriented Sum::apply_refs semantics: empty group → 0.0,
-        // not null. The row path returns `Value::Float(sum_f64(&[])) = 0.0`.
-        let out = Float64Array::from(self.sums.clone());
-        // Do NOT drain self.sums/counts — the accumulator can be reused
-        // across evaluate() calls in phase 2's streaming driver.
-        arc(out)
+        // As the row-oriented Sum::apply_refs: no number → null. Do NOT
+        // drain self.sums/counts — the accumulator can be reused across
+        // evaluate() calls in phase 2's streaming driver.
+        let mut builder = Float64Builder::with_capacity(self.sums.len());
+        for (sum, count) in self.sums.iter().zip(&self.counts) {
+            if *count == 0 {
+                builder.append_null();
+            } else {
+                builder.append_value(*sum);
+            }
+        }
+        arc(builder.finish())
     }
 
     fn name(&self) -> &'static str {
@@ -96,7 +91,7 @@ impl ColumnarAccumulator for SumAccumulator {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::Float64Array;
+    use arrow_array::{Array, Float64Array};
 
     use super::*;
 
@@ -176,16 +171,16 @@ mod tests {
     }
 
     #[test]
-    fn empty_group_evaluates_to_zero() {
-        // Match row-oriented Sum::apply_refs: empty → Value::Float(0.0).
+    fn empty_group_evaluates_to_null() {
+        // As the row-oriented Sum::apply_refs: no number → Value::Null.
         let mut acc = SumAccumulator::default();
         acc.resize(3);
-        // Only put data in group 1.
-        acc.update_batch(Some(&make_values(&[5.0])), &[1]);
+        // Only put data in group 1, and a NaN in group 2.
+        acc.update_batch(Some(&make_values(&[5.0, f64::NAN])), &[1, 2]);
         let out = acc.evaluate();
         let arr = out.as_any().downcast_ref::<Float64Array>().unwrap();
-        assert_eq!(arr.value(0), 0.0);
+        assert!(arr.is_null(0));
         assert_eq!(arr.value(1), 5.0);
-        assert_eq!(arr.value(2), 0.0);
+        assert!(arr.is_null(2));
     }
 }

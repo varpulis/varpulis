@@ -849,6 +849,69 @@ fn text(value: &Value) -> String {
     }
 }
 
+/// The window aggregates a match does not carry for a closure's alias,
+/// which [`closure_aggregate`] computes over the events the alias took.
+pub(crate) const CLOSURE_AGGREGATES: &[&str] = &[
+    "count_distinct",
+    "stddev",
+    "median",
+    "p50",
+    "p95",
+    "p99",
+    "percentile",
+    "ema",
+];
+
+/// `stddev(b.x)`, and the other [`CLOSURE_AGGREGATES`], over the events the
+/// closure's alias `b` took (`_events_b`), as a window computes `stddev(x)`
+/// over its events. They had no value after a sequence, and the `.emit()`
+/// field was left out (M24). `None` when the call does not read
+/// `alias.field`, or the match carries no events for the alias.
+fn closure_aggregate(
+    func_name: &str,
+    args: &[varpulis_core::ast::Arg],
+    event: &Event,
+) -> Option<Value> {
+    use varpulis_core::ast::Arg;
+    let (Arg::Positional(Expr::Member { expr, member }), rest) = args.split_first()? else {
+        return None;
+    };
+    let Expr::Ident(alias) = expr.as_ref() else {
+        return None;
+    };
+    // A window reads `timestamp` as the event's time, which the maps of
+    // `_events_b` hold as a field.
+    if member == "timestamp" {
+        return None;
+    }
+    let Some(Value::Array(taken)) = event.get(format!("_events_{alias}").as_str()) else {
+        return None;
+    };
+    let call = Expr::Call {
+        func: Box::new(Expr::Ident(func_name.to_string())),
+        args: std::iter::once(Arg::Positional(Expr::Ident(member.clone())))
+            .chain(rest.iter().cloned())
+            .collect(),
+    };
+    let (aggregate, field) = super::compiler::compile_agg_expr(&call)?;
+    let events: Vec<Event> = taken
+        .iter()
+        .filter_map(|v| match v {
+            Value::Map(fields) => {
+                let mut e = Event::with_capacity_at(
+                    std::sync::Arc::clone(&event.event_type),
+                    fields.len(),
+                    event.timestamp,
+                );
+                e.data.clone_from(fields);
+                Some(e)
+            }
+            _ => None,
+        })
+        .collect();
+    Some(aggregate.apply(&events, field.as_deref()))
+}
+
 /// Evaluate a built-in function call.
 ///
 /// This centralizes all built-in function implementations including:
@@ -1769,6 +1832,11 @@ fn eval_inner(
         }
         Expr::Call { func, args } => {
             if let Expr::Ident(func_name) = func.as_ref() {
+                if CLOSURE_AGGREGATES.contains(&func_name.as_str()) {
+                    if let Some(value) = closure_aggregate(func_name, args, event) {
+                        return Some(value);
+                    }
+                }
                 // Kleene aggregate functions: sum(f.field), avg(f.field), etc.
                 // These are pre-computed in pipeline.rs and stored as _agg_{func}_{alias}_{field}.
                 // One argument only: `min(a.x, b.x)` and `max(a.x, 100)` are
@@ -1789,6 +1857,13 @@ fn eval_inner(
                                 if let Expr::Ident(alias) = obj.as_ref() {
                                     let key = format!("_agg_{}_{alias}_{field}", func_name);
                                     if let Some(val) = event.get(&key) {
+                                        // The events whose field held no
+                                        // number, skipped: counted, as a
+                                        // window's aggregate counts them.
+                                        let skipped = format!("_agg_skipped_{alias}_{field}");
+                                        if let Some(Value::Int(n)) = event.get(&skipped) {
+                                            count_left_out(u64::try_from(*n).unwrap_or(0));
+                                        }
                                         return Some(val.clone());
                                     }
                                 }
@@ -1843,6 +1918,10 @@ fn eval_inner(
                                                 _ => None,
                                             })
                                             .collect();
+                                        // An event the alias took without the
+                                        // field is left out of the list: counted,
+                                        // where it was skipped without a word.
+                                        count_left_out((events_arr.len() - collected.len()) as u64);
                                         return Some(Value::array(collected));
                                     }
                                 }
