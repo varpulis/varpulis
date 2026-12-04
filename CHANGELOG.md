@@ -384,6 +384,15 @@ It is the same window on both execution paths and in every build.
   string has no value, and a float times 0 is the float 0.0. Two literals
   are still computed at load.
 
+### Fixed: the editor offers what `check` accepts
+
+- The language server no longer offers `.order_by()` (E090),
+  `.window(tumbling(5m))`, `sliding(...)` and `session_window(...)` (E061),
+  `.aggregate({ ... })` (did not parse), or a join as a method (did not
+  parse) or without a time window (E013). It offers `.window(5m)`,
+  `10m, sliding: 1m` and `session: 30s` in a window,
+  `.aggregate(n: count())`, and a `stream (join)` with its `.window()`.
+
 ### Fixed: names, chains and arguments read as written
 
 - A stream reads a named pattern declared below it, as one declared above
