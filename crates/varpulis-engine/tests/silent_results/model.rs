@@ -178,6 +178,19 @@ pub enum Ex {
 }
 
 impl Ex {
+    /// Whether the expression reads `alias.field` for this alias.
+    pub fn reads(&self, alias: &str) -> bool {
+        match self {
+            Self::Field(_) | Self::Lit(_) => false,
+            Self::Alias(a, _) => a == alias,
+            Self::Cmp(_, l, r) | Self::Arith(_, l, r) | Self::And(l, r) | Self::Or(l, r) => {
+                l.reads(alias) || r.reads(alias)
+            }
+            Self::Not(e) | Self::In(e, _, _) => e.reads(alias),
+            Self::Call(_, args) => args.iter().any(|a| a.reads(alias)),
+        }
+    }
+
     pub fn vpl(&self) -> String {
         self.text(&Style::default())
     }
@@ -314,6 +327,8 @@ pub enum Emission {
     Default,
     Each,
     Longest,
+    /// `.subsets()`: one match per non-empty subset of the closure.
+    Subsets,
 }
 
 /// What an emit reads from a closure `all B as b`.
@@ -577,6 +592,7 @@ impl Prog {
                     Emission::Default => {}
                     Emission::Each => out.push_str("    .each()\n"),
                     Emission::Longest => out.push_str("    .longest()\n"),
+                    Emission::Subsets => out.push_str("    .subsets()\n"),
                 }
                 let items: Vec<String> = emit
                     .iter()

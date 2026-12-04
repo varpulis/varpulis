@@ -673,6 +673,8 @@ fn kleene(
                     bound.insert(l.alias.clone(), ev.clone());
                     if mode == Emission::Longest {
                         out.push(kleene_fields(emit, &bound, &all.alias, &run.taken)?);
+                    } else if mode == Emission::Subsets {
+                        out.extend(subsets(emit, &bound, &all.alias, &run.taken)?);
                     } else {
                         for n in 1..=run.taken.len() {
                             bound.insert(all.alias.clone(), run.taken[n - 1].clone());
@@ -724,6 +726,35 @@ fn kleene(
     };
     trace.push(end);
     Ok(trace)
+}
+
+/// sase-patterns.md, "`.subsets()`": "one match per non-empty subset of the
+/// Kleene capture ... 2^N − 1 matches"; "Each match holds its own subset:
+/// `count(b)` is 1 in the match of `{B2}` and 3 in the match of `{B1, B2,
+/// B3}`, and `sum(b.x)` adds the subset's values." Which B the bare alias
+/// names in a subset's match is not said, nor which matches the cap of
+/// 10 000 keeps.
+fn subsets(emit: &[(String, KEmit)], bound: &Bound, alias: &str, taken: &[Ev]) -> R<Vec<Fields>> {
+    if emit
+        .iter()
+        .any(|(_, item)| matches!(item, KEmit::Expr(ex) if ex.reads(alias)))
+    {
+        return Err(Ambiguous("the closure's alias read bare under .subsets()"));
+    }
+    if taken.len() > 13 {
+        return Err(Ambiguous("more subsets than the cap of 10 000"));
+    }
+    let mut out = Vec::new();
+    for mask in 1u32..(1 << taken.len()) {
+        let subset: Vec<Ev> = taken
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, e)| e.clone())
+            .collect();
+        out.push(kleene_fields(emit, bound, alias, &subset)?);
+    }
+    Ok(out)
 }
 
 /// The matches of the runs whose `within` the clock `held` has passed,

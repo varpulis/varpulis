@@ -97,7 +97,7 @@ pub fn check(test: u64, knobs: &Knobs, make: fn(&mut Rng, &Knobs) -> Case) {
 /// default number of cases from the test's own first seed.
 fn check_from(first: u64, knobs: &Knobs, make: fn(&mut Rng, &Knobs) -> Case) {
     let total = crate::cases();
-    let (mut same, mut counted) = (0u64, 0u64);
+    let (mut same, mut counted, mut emitting) = (0u64, 0u64, 0u64);
     let mut ambiguous: BTreeMap<&'static str, u64> = BTreeMap::new();
     let mut refused: BTreeMap<String, (u64, String)> = BTreeMap::new();
     let mut silent: Vec<String> = Vec::new();
@@ -107,7 +107,14 @@ fn check_from(first: u64, knobs: &Knobs, make: fn(&mut Rng, &Knobs) -> Case) {
         let mut rng = Rng::new(seed);
         let (prog, events) = make(&mut rng, knobs);
         match judge(&prog, &events) {
-            Verdict::Same => same += 1,
+            Verdict::Same => {
+                same += 1;
+                if crate::oracle::run(&prog, STREAM, &events)
+                    .is_ok_and(|t| t.iter().any(|step| !step.is_empty()))
+                {
+                    emitting += 1;
+                }
+            }
             Verdict::Ambiguous(why) => *ambiguous.entry(why).or_default() += 1,
             Verdict::Refused(e) => {
                 let key: String = e.chars().take(60).collect();
@@ -137,7 +144,8 @@ fn check_from(first: u64, knobs: &Knobs, make: fn(&mut Rng, &Knobs) -> Case) {
     let skipped: u64 = ambiguous.values().sum();
     let refusals: u64 = refused.values().map(|(n, _)| n).sum();
     println!(
-        "{total} cases from seed {first}: {same} agree, {skipped} undecided by the docs, \
+        "{total} cases from seed {first}: {same} agree ({emitting} of them with a result), \
+         {skipped} undecided by the docs, \
          {refusals} refused at load, {counted} differ with a loss counted, {silent_count} differ in silence"
     );
     for (why, n) in &ambiguous {
@@ -177,6 +185,13 @@ fn sequences_match_the_documented_semantics() {
 #[test]
 fn closures_match_the_documented_semantics() {
     check(3, &Knobs::default(), gen::kleene_case);
+}
+
+/// sase-patterns.md, "`.subsets()`": one match per non-empty subset of the
+/// closure, each with its own subset's aggregates.
+#[test]
+fn subsets_match_the_documented_semantics() {
+    check(8, &Knobs::default(), gen::subsets_case);
 }
 
 #[test]
