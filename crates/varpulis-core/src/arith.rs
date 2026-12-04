@@ -1,0 +1,302 @@
+//! The arithmetic of VPL values: one definition for the evaluator, the
+//! constant folder and the checks the validator makes at load.
+//!
+//! An operation has a value or none. It has none, rather than a value made
+//! up, where the result is not a value of its type: an integer past 64
+//! bits, a division by zero, a shift by 64 or more, a duration below zero.
+//! An expression without a value makes a `.where()` drop the event (counted
+//! in `filters_without_value`), and leaves an `.emit()` field out.
+//!
+//! - Integers: `+ - * / %` are exact. `/` truncates toward zero and `%`
+//!   takes the sign of its left side (`7 / 2` is 3, `-7 % 3` is -1).
+//!   `a ** b` is an integer for `b` from 0 up, and a float for `b` below 0
+//!   (`2 ** -1` is 0.5).
+//! - An integer and a float: a float. `/` and `%` by zero have no value.
+//! - Bits, on integers only: `& | ^ ~`, and `<< >>` by 0 to 63 places.
+//!   `>>` keeps the sign.
+//! - Durations, as an argument read at load evaluates them
+//!   ([`crate::validate::args`]): a duration plus or minus a duration, a
+//!   duration times or divided by a number, and a duration divided by a
+//!   duration, which is a float.
+//! - Two strings: `+` joins them.
+
+use crate::ast::BinOp;
+use crate::validate::args::MAX_DURATION_NS;
+use crate::Value;
+
+/// `left op right`, for the arithmetic and bit operators. `None` when the
+/// result has no value, and for any other operator.
+#[inline]
+pub fn binary(op: BinOp, left: &Value, right: &Value) -> Option<Value> {
+    match (left, right) {
+        (Value::Int(a), Value::Int(b)) => ints(op, *a, *b),
+        (Value::Float(a), Value::Float(b)) => floats(op, *a, *b),
+        (Value::Int(a), Value::Float(b)) => floats(op, *a as f64, *b),
+        // A whole exponent multiplies; one past `i32` is not cut to its low
+        // bits.
+        (Value::Float(a), Value::Int(b)) if op == BinOp::Pow => {
+            Some(Value::Float(match i32::try_from(*b) {
+                Ok(e) => a.powi(e),
+                Err(_) => a.powf(*b as f64),
+            }))
+        }
+        (Value::Float(a), Value::Int(b)) => floats(op, *a, *b as f64),
+        (Value::Duration(_), _) | (_, Value::Duration(_)) => durations(op, left, right),
+        (Value::Str(a), Value::Str(b)) if op == BinOp::Add => {
+            let mut joined = String::with_capacity(a.len() + b.len());
+            joined.push_str(a);
+            joined.push_str(b);
+            Some(Value::Str(joined.into()))
+        }
+        _ => None,
+    }
+}
+
+/// `-value`: an integer or a float. The least integer has no negation.
+#[inline]
+pub fn negate(value: &Value) -> Option<Value> {
+    match value {
+        Value::Int(n) => n.checked_neg().map(Value::Int),
+        Value::Float(f) => Some(Value::Float(-f)),
+        _ => None,
+    }
+}
+
+/// `~value`, on an integer.
+#[inline]
+pub fn bit_not(value: &Value) -> Option<Value> {
+    match value {
+        Value::Int(n) => Some(Value::Int(!n)),
+        _ => None,
+    }
+}
+
+/// `|n|`, on an integer or a float. The least integer has none.
+#[inline]
+pub fn abs(value: &Value) -> Option<Value> {
+    match value {
+        Value::Int(n) => n.checked_abs().map(Value::Int),
+        Value::Float(f) => Some(Value::Float(f.abs())),
+        _ => None,
+    }
+}
+
+/// `base ** exponent` on integers.
+#[inline]
+pub fn int_pow(base: i64, exponent: i64) -> Option<Value> {
+    if exponent < 0 {
+        let power = (base as f64).powf(exponent as f64);
+        return power.is_finite().then_some(Value::Float(power));
+    }
+    match u32::try_from(exponent) {
+        Ok(e) => base.checked_pow(e).map(Value::Int),
+        // Past `u32`: only 0, 1 and -1 stay within the integers.
+        Err(_) => match base {
+            0 | 1 => Some(Value::Int(base)),
+            -1 => Some(Value::Int(if exponent % 2 == 0 { 1 } else { -1 })),
+            _ => None,
+        },
+    }
+}
+
+/// An integer from a float that holds one: a whole number within the
+/// integers.
+///
+/// `floor`, `ceil`, `round` and `to_int` go through it; the cast they made
+/// turned a NaN into 0 and a float past the integers into the nearest end.
+#[inline]
+pub fn whole(f: f64) -> Option<i64> {
+    // `i64::MAX as f64` is 2^63, which no i64 holds.
+    (f.is_finite() && f >= i64::MIN as f64 && f < i64::MAX as f64).then_some(f as i64)
+}
+
+#[inline]
+fn ints(op: BinOp, a: i64, b: i64) -> Option<Value> {
+    let n = match op {
+        BinOp::Add => a.checked_add(b),
+        BinOp::Sub => a.checked_sub(b),
+        BinOp::Mul => a.checked_mul(b),
+        // By zero, and `i64::MIN / -1`, have none.
+        BinOp::Div => a.checked_div(b),
+        BinOp::Mod => a.checked_rem(b),
+        BinOp::Pow => return int_pow(a, b),
+        BinOp::BitAnd => Some(a & b),
+        BinOp::BitOr => Some(a | b),
+        BinOp::BitXor => Some(a ^ b),
+        BinOp::Shl => u32::try_from(b).ok().and_then(|b| a.checked_shl(b)),
+        BinOp::Shr => u32::try_from(b).ok().and_then(|b| a.checked_shr(b)),
+        _ => None,
+    };
+    n.map(Value::Int)
+}
+
+#[inline]
+fn floats(op: BinOp, a: f64, b: f64) -> Option<Value> {
+    let f = match op {
+        BinOp::Add => a + b,
+        BinOp::Sub => a - b,
+        BinOp::Mul => a * b,
+        BinOp::Div if b != 0.0 => a / b,
+        BinOp::Mod if b != 0.0 => a % b,
+        BinOp::Pow => a.powf(b),
+        _ => return None,
+    };
+    Some(Value::Float(f))
+}
+
+/// A duration from nanoseconds computed as a float, rounded: none below
+/// zero, past what the engine holds, or not a number.
+fn rounded(ns: f64) -> Option<Value> {
+    let ns = ns.round();
+    (ns.is_finite() && ns >= 0.0 && ns <= MAX_DURATION_NS as f64)
+        .then(|| Value::Duration(ns as u64))
+}
+
+/// A duration from nanoseconds: none below zero or past what the engine
+/// holds.
+fn exact(ns: Option<i128>) -> Option<Value> {
+    ns.filter(|ns| (0..=i128::from(MAX_DURATION_NS)).contains(ns))
+        .and_then(|ns| u64::try_from(ns).ok())
+        .map(Value::Duration)
+}
+
+fn durations(op: BinOp, left: &Value, right: &Value) -> Option<Value> {
+    let number = |v: &Value| match v {
+        Value::Int(n) => Some(*n as f64),
+        Value::Float(f) => Some(*f),
+        _ => None,
+    };
+    match (op, left, right) {
+        (BinOp::Add, Value::Duration(a), Value::Duration(b)) => {
+            exact(i128::from(*a).checked_add(i128::from(*b)))
+        }
+        (BinOp::Sub, Value::Duration(a), Value::Duration(b)) => {
+            exact(i128::from(*a).checked_sub(i128::from(*b)))
+        }
+        (BinOp::Mul, Value::Duration(d), Value::Int(n))
+        | (BinOp::Mul, Value::Int(n), Value::Duration(d)) => {
+            exact(i128::from(*d).checked_mul(i128::from(*n)))
+        }
+        (BinOp::Mul, Value::Duration(d), Value::Float(f))
+        | (BinOp::Mul, Value::Float(f), Value::Duration(d)) => rounded(*d as f64 * f),
+        (BinOp::Div, Value::Duration(a), Value::Duration(b)) if *b != 0 => {
+            Some(Value::Float(*a as f64 / *b as f64))
+        }
+        (BinOp::Div, Value::Duration(d), divisor) => match number(divisor) {
+            Some(by) if by != 0.0 => rounded(*d as f64 / by),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn int(op: BinOp, a: i64, b: i64) -> Option<Value> {
+        binary(op, &Value::Int(a), &Value::Int(b))
+    }
+
+    #[test]
+    fn integers_are_exact_or_have_no_value() {
+        assert_eq!(int(BinOp::Add, 2, 3), Some(Value::Int(5)));
+        assert_eq!(int(BinOp::Add, i64::MAX, 1), None);
+        assert_eq!(int(BinOp::Sub, i64::MIN, 1), None);
+        assert_eq!(int(BinOp::Mul, i64::MAX, 2), None);
+        assert_eq!(int(BinOp::Div, 7, 2), Some(Value::Int(3)));
+        assert_eq!(int(BinOp::Div, -7, 2), Some(Value::Int(-3)));
+        assert_eq!(int(BinOp::Mod, -7, 3), Some(Value::Int(-1)));
+        assert_eq!(int(BinOp::Div, 1, 0), None);
+        assert_eq!(int(BinOp::Mod, 1, 0), None);
+        assert_eq!(int(BinOp::Div, i64::MIN, -1), None);
+        assert_eq!(negate(&Value::Int(i64::MIN)), None);
+        assert_eq!(negate(&Value::Int(3)), Some(Value::Int(-3)));
+        assert_eq!(abs(&Value::Int(i64::MIN)), None);
+        assert_eq!(abs(&Value::Int(-3)), Some(Value::Int(3)));
+    }
+
+    #[test]
+    fn a_power_of_integers_is_exact() {
+        assert_eq!(int(BinOp::Pow, 3, 2), Some(Value::Int(9)));
+        assert_eq!(int(BinOp::Pow, 2, 62), Some(Value::Int(1 << 62)));
+        assert_eq!(int(BinOp::Pow, 2, 63), None);
+        assert_eq!(int(BinOp::Pow, 2, 70), None);
+        // 3^39 is past 2^53: a float would not hold it.
+        assert_eq!(
+            int(BinOp::Pow, 3, 39),
+            Some(Value::Int(4_052_555_153_018_976_267))
+        );
+        // An exponent past u32 is not cut to its low bits.
+        assert_eq!(int(BinOp::Pow, 2, 4_294_967_297), None);
+        assert_eq!(int(BinOp::Pow, -1, 4_294_967_297), Some(Value::Int(-1)));
+        assert_eq!(int(BinOp::Pow, 1, i64::MAX), Some(Value::Int(1)));
+        assert_eq!(int(BinOp::Pow, 2, -1), Some(Value::Float(0.5)));
+        assert_eq!(int(BinOp::Pow, 0, -1), None);
+        assert_eq!(
+            binary(BinOp::Pow, &Value::Float(2.0), &Value::Int(4_294_967_297)),
+            Some(Value::Float(f64::INFINITY))
+        );
+    }
+
+    #[test]
+    fn bits_are_on_integers() {
+        assert_eq!(int(BinOp::BitAnd, 3, 1), Some(Value::Int(1)));
+        assert_eq!(int(BinOp::BitOr, 3, 4), Some(Value::Int(7)));
+        assert_eq!(int(BinOp::BitXor, 3, 1), Some(Value::Int(2)));
+        assert_eq!(int(BinOp::Shl, 3, 2), Some(Value::Int(12)));
+        assert_eq!(int(BinOp::Shr, 12, 2), Some(Value::Int(3)));
+        assert_eq!(int(BinOp::Shr, -8, 1), Some(Value::Int(-4)));
+        assert_eq!(int(BinOp::Shl, 1, 63), Some(Value::Int(i64::MIN)));
+        assert_eq!(int(BinOp::Shl, 1, 64), None);
+        assert_eq!(int(BinOp::Shr, 1, -1), None);
+        assert_eq!(bit_not(&Value::Int(0)), Some(Value::Int(-1)));
+        assert_eq!(
+            binary(BinOp::BitAnd, &Value::Float(3.0), &Value::Int(1)),
+            None
+        );
+        assert_eq!(bit_not(&Value::Float(0.0)), None);
+    }
+
+    #[test]
+    fn durations_compute_as_at_load() {
+        const S: u64 = 1_000_000_000;
+        let d = |ns: u64| Value::Duration(ns);
+        assert_eq!(binary(BinOp::Add, &d(S), &d(S / 2)), Some(d(3 * S / 2)));
+        assert_eq!(binary(BinOp::Sub, &d(S), &d(2 * S)), None);
+        assert_eq!(
+            binary(BinOp::Mul, &Value::Int(2), &d(5 * S)),
+            Some(d(10 * S))
+        );
+        assert_eq!(binary(BinOp::Mul, &d(S), &Value::Int(-1)), None);
+        assert_eq!(
+            binary(BinOp::Mul, &d(S), &Value::Float(0.5)),
+            Some(d(S / 2))
+        );
+        assert_eq!(
+            binary(BinOp::Div, &d(3600 * S), &Value::Int(4)),
+            Some(d(900 * S))
+        );
+        assert_eq!(binary(BinOp::Div, &d(S), &Value::Int(0)), None);
+        assert_eq!(
+            binary(BinOp::Div, &d(3 * S), &d(2 * S)),
+            Some(Value::Float(1.5))
+        );
+        assert_eq!(binary(BinOp::Add, &d(S), &Value::Int(1)), None);
+        assert_eq!(binary(BinOp::Mul, &d(S), &d(S)), None);
+        assert_eq!(
+            binary(BinOp::Mul, &d(MAX_DURATION_NS), &Value::Int(2)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_float_is_whole_within_the_integers() {
+        assert_eq!(whole(2.0), Some(2));
+        assert_eq!(whole(f64::NAN), None);
+        assert_eq!(whole(f64::INFINITY), None);
+        assert_eq!(whole(9.3e18), None);
+        assert_eq!(whole(-9.3e18), None);
+        assert_eq!(whole(-9_223_372_036_854_775_808.0), Some(i64::MIN));
+    }
+}

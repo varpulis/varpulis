@@ -241,6 +241,214 @@ impl SasePatternExpr {
     }
 }
 
+impl StreamSource {
+    /// The expressions the source holds: a filter, the steps' filters and
+    /// bounds, a timer's period and delay, the branches' filters and the
+    /// joins' conditions.
+    pub fn expressions(&self) -> Vec<&Expr> {
+        match self {
+            Self::IdentWithFilterAndAlias { filter, .. } => vec![filter],
+            Self::Sequence(decl) => {
+                let mut out: Vec<&Expr> = decl.timeout.iter().map(|t| &**t).collect();
+                for step in &decl.steps {
+                    out.extend(step.filter.iter());
+                    out.extend(step.timeout.iter().map(|t| &**t));
+                }
+                out
+            }
+            Self::Timer(decl) => {
+                let mut out = vec![&decl.interval];
+                out.extend(decl.initial_delay.iter().map(|d| &**d));
+                out
+            }
+            Self::Merge(decls) => decls.iter().filter_map(|d| d.filter.as_ref()).collect(),
+            Self::Join(clauses) => clauses.iter().filter_map(|c| c.on.as_ref()).collect(),
+            Self::Ident(_)
+            | Self::IdentWithAlias { .. }
+            | Self::AllWithAlias { .. }
+            | Self::FromConnector { .. } => Vec::new(),
+        }
+    }
+}
+
+impl StreamOp {
+    /// The expressions the operator holds, those of the operators nested in
+    /// it included (a `.fork()` path's).
+    pub fn expressions(&self) -> Vec<&Expr> {
+        fn named(args: &[NamedArg]) -> Vec<&Expr> {
+            args.iter().map(|a| &a.value).collect()
+        }
+        match self {
+            Self::Where(e)
+            | Self::Having(e)
+            | Self::PartitionBy(e)
+            | Self::Limit(e)
+            | Self::Map(e)
+            | Self::Filter(e)
+            | Self::ToExpr(e)
+            | Self::Process(e)
+            | Self::OnError(e)
+            | Self::On(e)
+            | Self::Within(e)
+            | Self::AllowedLateness(e) => vec![e],
+            Self::Select(items) => items
+                .iter()
+                .filter_map(|item| match item {
+                    SelectItem::Alias(_, e) => Some(e),
+                    SelectItem::Field(_) => None,
+                })
+                .collect(),
+            Self::Window(w) => [
+                Some(&w.duration),
+                w.sliding.as_ref(),
+                w.policy.as_ref(),
+                w.session_gap.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            Self::Aggregate(items) => items.iter().map(|item| &item.expr).collect(),
+            Self::OrderBy(items) => items.iter().map(|item| &item.expr).collect(),
+            Self::Distinct(e) => e.iter().collect(),
+            Self::Tap(args)
+            | Self::Log(args)
+            | Self::Concurrent(args)
+            | Self::Watermark(args)
+            | Self::Alert(args) => named(args),
+            Self::Emit { fields, .. } => named(fields),
+            Self::Print(exprs) => exprs.iter().collect(),
+            Self::Pattern(def) => vec![&def.matcher],
+            Self::FollowedBy(clause) | Self::Not(clause) => clause.filter.iter().collect(),
+            Self::Fork(paths) => paths
+                .iter()
+                .flat_map(|path| path.ops.iter().flat_map(Self::expressions))
+                .collect(),
+            Self::TrendAggregate(items) => {
+                items.iter().filter_map(|item| item.arg.as_ref()).collect()
+            }
+            Self::Forecast(spec) => [
+                &spec.confidence,
+                &spec.horizon,
+                &spec.warmup,
+                &spec.max_depth,
+                &spec.hawkes,
+                &spec.conformal,
+                &spec.mode,
+            ]
+            .into_iter()
+            .filter_map(Option::as_ref)
+            .collect(),
+            Self::Enrich(spec) => {
+                let mut out = vec![&*spec.key_expr];
+                out.extend(
+                    [&spec.cache_ttl, &spec.timeout, &spec.fallback]
+                        .into_iter()
+                        .filter_map(Option::as_ref),
+                );
+                out
+            }
+            Self::To { .. }
+            | Self::Collect
+            | Self::Any(_)
+            | Self::All
+            | Self::First
+            | Self::Context(_)
+            | Self::Score(_)
+            | Self::SelectionMode(_)
+            | Self::EmissionMode(_) => Vec::new(),
+        }
+    }
+}
+
+impl StreamOp {
+    /// [`StreamOp::expressions`], to change them.
+    pub fn expressions_mut(&mut self) -> Vec<&mut Expr> {
+        fn named(args: &mut [NamedArg]) -> Vec<&mut Expr> {
+            args.iter_mut().map(|a| &mut a.value).collect()
+        }
+        match self {
+            Self::Where(e)
+            | Self::Having(e)
+            | Self::PartitionBy(e)
+            | Self::Limit(e)
+            | Self::Map(e)
+            | Self::Filter(e)
+            | Self::ToExpr(e)
+            | Self::Process(e)
+            | Self::OnError(e)
+            | Self::On(e)
+            | Self::Within(e)
+            | Self::AllowedLateness(e) => vec![e],
+            Self::Select(items) => items
+                .iter_mut()
+                .filter_map(|item| match item {
+                    SelectItem::Alias(_, e) => Some(e),
+                    SelectItem::Field(_) => None,
+                })
+                .collect(),
+            Self::Window(w) => [
+                Some(&mut w.duration),
+                w.sliding.as_mut(),
+                w.policy.as_mut(),
+                w.session_gap.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            Self::Aggregate(items) => items.iter_mut().map(|item| &mut item.expr).collect(),
+            Self::OrderBy(items) => items.iter_mut().map(|item| &mut item.expr).collect(),
+            Self::Distinct(e) => e.iter_mut().collect(),
+            Self::Tap(args)
+            | Self::Log(args)
+            | Self::Concurrent(args)
+            | Self::Watermark(args)
+            | Self::Alert(args) => named(args),
+            Self::Emit { fields, .. } => named(fields),
+            Self::Print(exprs) => exprs.iter_mut().collect(),
+            Self::Pattern(def) => vec![&mut def.matcher],
+            Self::FollowedBy(clause) | Self::Not(clause) => clause.filter.iter_mut().collect(),
+            Self::Fork(paths) => paths
+                .iter_mut()
+                .flat_map(|path| path.ops.iter_mut().flat_map(Self::expressions_mut))
+                .collect(),
+            Self::TrendAggregate(items) => items
+                .iter_mut()
+                .filter_map(|item| item.arg.as_mut())
+                .collect(),
+            Self::Forecast(spec) => [
+                &mut spec.confidence,
+                &mut spec.horizon,
+                &mut spec.warmup,
+                &mut spec.max_depth,
+                &mut spec.hawkes,
+                &mut spec.conformal,
+                &mut spec.mode,
+            ]
+            .into_iter()
+            .filter_map(Option::as_mut)
+            .collect(),
+            Self::Enrich(spec) => {
+                let mut out = vec![&mut *spec.key_expr];
+                out.extend(
+                    [&mut spec.cache_ttl, &mut spec.timeout, &mut spec.fallback]
+                        .into_iter()
+                        .filter_map(Option::as_mut),
+                );
+                out
+            }
+            Self::To { .. }
+            | Self::Collect
+            | Self::Any(_)
+            | Self::All
+            | Self::First
+            | Self::Context(_)
+            | Self::Score(_)
+            | Self::SelectionMode(_)
+            | Self::EmissionMode(_) => Vec::new(),
+        }
+    }
+}
+
 /// Item in a SASE+ sequence with optional Kleene operator
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SasePatternItem {

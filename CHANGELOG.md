@@ -152,6 +152,12 @@ at load, with the line, the construct as written and what is accepted.
   `check` and the load refuse (E090), is gone: `Engine::load_unchecked`
   refuses them too. A snapshot keeps the two fields it had for them,
   empty, so the binary snapshots of earlier versions restore.
+- An operation on literals that has no value, with why: past the 64-bit
+  integers (`9223372036854775807 + 1` was negative, `2 ** 70` was 0), a
+  division by zero, a shift by 64 places or more, a bit operator on a
+  float, a duration plus a number (`5s + 1`), a duration below zero. E062.
+  `-(-9223372036854775807 - 1)` made the constant folder panic in a debug
+  build. `is` with anything but `null` on its right: E063.
 
 ### Changed (breaking): results that change, in patterns
 
@@ -395,6 +401,47 @@ It is the same window on both execution paths and in every build.
 - `check` and the load panicked on `(-9223372036854775807 - 1) / -1`, and
   on the same `% -1`, a quotient no int holds. It is left as written, and
   has no value at run time.
+- The bit operators `&`, `|`, `^`, `~`, `<<` and `>>` have a value on
+  integers. They had none, so a `.where()` that used one dropped every
+  event and an `.emit()` left the field out, and `>>` was read as `<<`. A
+  shift by a count outside 0 to 63, or a bit operator on a float, has no
+  value.
+- `x is null` holds when `x` is null or the event does not carry it, and
+  `x is not null` (new) is its negation. `is` had no value: a `.where()`
+  that used it dropped every event, and so did a step's `where`.
+- `-x ** 2` is `-(x ** 2)`, as the precedence table says; it was
+  `(-x) ** 2`. `**` groups to the right, and `2 ** -1` parses (0.5).
+- Integer arithmetic is exact or has no value: `+`, `-`, `*` and `**` past
+  the 64-bit integers, `-` and `abs()` of the least integer. On a field,
+  `x ** 2` went through a float and lost the digits past 2^53; two
+  integers with an exponent from 0 up give an integer. `pow(a, b)` is
+  `a ** b`.
+- `in`, `not in` and `contains()` compare as `==` does: `x in [3.0]` holds
+  for `x = 3`. It was false.
+- `round(x, n)` keeps `n` decimals, `n` from 0 to 15, as a float; it
+  ignored `n`. `round(x)`, `floor(x)`, `ceil(x)` and `to_int(x)` have no
+  value for a NaN, an infinity or a float past the integers, which they
+  made 0 or the nearest end.
+- `if c then a else b` is `b` when `c` has no value (it reads a field the
+  event does not carry), as a `.where()` judges it false. It had no value.
+- `to_string()` and `join()` write a string as it is (they quoted it) and
+  a duration as `5s`; `len()` and `substring()` count characters, where
+  `len("hé")` was 3 and `substring()` failed on a character of more than
+  one byte.
+- `min(a, b)` and `max(a, b)` of two integers are an integer, and have no
+  value when one side is a NaN. An array literal with an element that has
+  no value has none: `[zz, 1]` had one item.
+- A duration plus a duration, or a duration times or divided by a number,
+  is computed in an `.emit()` or a `.where()` as at load: `1s + 500ms` had
+  no value there.
+- On a stream with no `->`, the source's alias names its event:
+  `A as a .where(a.x > 5)` reads `x`. It never passed, and `.emit(x: a.x)`
+  left the field out.
+- A constant is read in a function's body, in the branches of a
+  `merge(...)` and in every operator, as elsewhere. Each read a field of
+  that name, which had no value: a merge branch `.where(x > T)` dropped
+  every event. A function's parameter, or a name
+  its body assigns, hides the constant.
 
 ### Fixed: the editor offers what `check` accepts
 

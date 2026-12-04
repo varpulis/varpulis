@@ -222,6 +222,10 @@ stream HighValue = Order as o
 At runtime, nested structures are represented as maps. JSON payloads with nested
 objects are automatically converted to the correct structure.
 
+On a stream with no `->`, the alias names the event the stream reads:
+`o.total` is the event's `total`. It used to read nothing, so the `.where()`
+above never passed, and an `.emit()` left out every field read through `o`.
+
 ### Method Calls
 
 Values support method-call syntax for built-in operations. Any built-in function

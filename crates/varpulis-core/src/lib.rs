@@ -55,6 +55,7 @@
 //! - [`varpulis_parser`](../varpulis_parser): Parsing VPL source code
 //! - [`varpulis_runtime`](../varpulis_runtime): Executing VPL programs
 
+pub mod arith;
 pub mod ast;
 pub mod decode;
 pub mod event;

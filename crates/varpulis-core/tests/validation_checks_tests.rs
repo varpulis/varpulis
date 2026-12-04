@@ -1710,3 +1710,65 @@ fn w039_a_where_on_the_group_that_ends_a_pattern() {
         );
     }
 }
+
+// =============================================================================
+// Values (PR 5)
+// =============================================================================
+
+/// E062: an operation on literals that has no value is refused, with why.
+/// It wrapped (`9223372036854775807 + 1`), or had no value on every event.
+#[test]
+fn an_operation_on_literals_without_value_is_refused() {
+    for (expr, why) in [
+        ("9223372036854775807 + 1", "past the 64-bit integers"),
+        ("2 ** 70", "past the 64-bit integers"),
+        ("1 / 0", "a division by zero"),
+        ("1.5 % 0.0", "a division by zero"),
+        ("1 << 64", "shifts by 0 to 63 places"),
+        ("1 >> -1", "shifts by 0 to 63 places"),
+        ("0 ** -1", "zero to a power below zero"),
+        ("1.5 & 1", "the bit operators take two integers"),
+        ("5s + 1", "a duration adds to a duration"),
+        ("1s - 2s", "not below zero"),
+        (
+            "\"a\" + 1",
+            "`+` takes two numbers, two durations or two strings",
+        ),
+        ("\"a\" * 2", "the operator takes two numbers"),
+        ("~1.5", "`~` takes an integer"),
+    ] {
+        let d = validate_vpl(&format!("stream S = A\n    .emit(v: {expr})\n"));
+        let found = d.iter().find(|(_, c, _)| *c == Some("E062"));
+        assert!(
+            found.is_some_and(|(s, _, m)| *s == Severity::Error && m.contains(why)),
+            "{expr}: {d:?}"
+        );
+    }
+    // On a field it has no value on some events, which is not refused; on
+    // literals that have one, it is folded.
+    for expr in [
+        "x + 9223372036854775807",
+        "1 + 2",
+        "\"a\" + \"b\"",
+        "1s + 500ms",
+        "7 / 2",
+        "2 ** -1",
+        "-7 >> 1",
+    ] {
+        let d = validate_vpl(&format!("stream S = A\n    .emit(v: {expr})\n"));
+        assert!(!has_code(&d, "E062"), "{expr}: {d:?}");
+    }
+}
+
+/// E063: `is` compares with `null` only.
+#[test]
+fn is_takes_null_only() {
+    let d = validate_vpl("stream S = A\n    .where(x is 3)\n    .emit(x: x)\n");
+    assert!(has_error(&d, "E063"), "{d:?}");
+    for ok in ["x is null", "x is not null", "not (x is null)"] {
+        let d = validate_vpl(&format!(
+            "stream S = A\n    .where({ok})\n    .emit(x: x)\n"
+        ));
+        assert!(!has_code(&d, "E063"), "{ok}: {d:?}");
+    }
+}

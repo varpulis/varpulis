@@ -49,6 +49,11 @@ block's own `let`; and `lower(x)` stays a call to `lower` even next to a
 `let lower`. A `var` is not visible to streams: its value can change, and a
 stream reads the event's field of that name instead.
 
+A function's body, the branches of a `merge(...)` and every operator read
+it too: they read a field of that name before, which had no value. A
+function's parameters, and the names its body assigns, are its own and
+hide a constant of the same name.
+
 Some arguments are read once, when the program loads: a `.within()`, a
 window's size, slide and session gap, `.watermark(out_of_order: ...)`,
 `.allowed_lateness()`, a pattern's `within`, and the period and
@@ -459,6 +464,10 @@ else:
 # Ternary expression
 let status = if active then "enabled" else "disabled"
 ```
+
+When the condition of `if ... then ... else` has no value (it reads a field
+the event does not carry), the `else` branch is taken, as a `.where()`
+judges such a condition false. It had no value.
 
 ### Loops
 

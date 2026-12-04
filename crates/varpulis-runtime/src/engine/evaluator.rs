@@ -802,6 +802,28 @@ fn some_array_numbers(value: &Value) -> Option<Vec<f64>> {
     array_numbers(value).filter(|nums| !nums.is_empty())
 }
 
+/// A number with an order: `None` for a NaN and for anything but a number.
+fn finite_order(value: &Value) -> Option<f64> {
+    match value {
+        Value::Int(n) => Some(*n as f64),
+        Value::Float(f) if !f.is_nan() => Some(*f),
+        _ => None,
+    }
+}
+
+/// A value as text, as `to_string` and `join` write it: a string as it is,
+/// not quoted; a duration in the largest unit that divides it (`90s`, not
+/// `1m`); a time with its fraction of a second when it has one.
+fn text(value: &Value) -> String {
+    match value {
+        Value::Str(s) => s.to_string(),
+        Value::Duration(ns) => varpulis_core::validate::args::format_duration(*ns),
+        Value::Timestamp(ns) => chrono::DateTime::<chrono::Utc>::from_timestamp_nanos(*ns)
+            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        other => other.to_string(),
+    }
+}
+
 /// Evaluate a built-in function call.
 ///
 /// This centralizes all built-in function implementations including:
@@ -814,38 +836,50 @@ fn some_array_numbers(value: &Value) -> Option<Vec<f64>> {
 fn eval_builtin_function(func_name: &str, args: &[Value]) -> Option<Value> {
     match func_name {
         // Math functions
-        "abs" => args.first().and_then(|v| match v {
-            Value::Int(n) => Some(Value::Int(n.abs())),
-            Value::Float(f) => Some(Value::Float(f.abs())),
-            _ => None,
-        }),
+        "abs" => args.first().and_then(varpulis_core::arith::abs),
         "sqrt" => args.first().and_then(|v| match v {
             Value::Int(n) => Some(Value::Float((*n as f64).sqrt())),
             Value::Float(f) => Some(Value::Float(f.sqrt())),
             _ => None,
         }),
+        // To a whole number, an integer: none for a NaN, an infinity or a
+        // float past the integers, which the cast made 0 or the nearest end.
         "floor" => args.first().and_then(|v| match v {
-            Value::Float(f) => Some(Value::Int(f.floor() as i64)),
+            Value::Float(f) => varpulis_core::arith::whole(f.floor()).map(Value::Int),
             Value::Int(n) => Some(Value::Int(*n)),
             _ => None,
         }),
         "ceil" => args.first().and_then(|v| match v {
-            Value::Float(f) => Some(Value::Int(f.ceil() as i64)),
+            Value::Float(f) => varpulis_core::arith::whole(f.ceil()).map(Value::Int),
             Value::Int(n) => Some(Value::Int(*n)),
             _ => None,
         }),
+        // `round(x)`: the nearest integer, a half away from zero.
+        // `round(x, n)`: a float, to `n` decimals from 0 to 15, a half away
+        // from zero as `x * 10^n` is computed. The second argument used to
+        // be ignored.
+        "round" if args.len() == 2 => {
+            let decimals = match &args[1] {
+                Value::Int(n) if (0..=15).contains(n) => *n as i32,
+                _ => return None,
+            };
+            let x = match &args[0] {
+                Value::Int(n) => *n as f64,
+                Value::Float(f) => *f,
+                _ => return None,
+            };
+            let scale = 10f64.powi(decimals);
+            let rounded = (x * scale).round() / scale;
+            rounded.is_finite().then_some(Value::Float(rounded))
+        }
         "round" => args.first().and_then(|v| match v {
-            Value::Float(f) => Some(Value::Int(f.round() as i64)),
+            Value::Float(f) => varpulis_core::arith::whole(f.round()).map(Value::Int),
             Value::Int(n) => Some(Value::Int(*n)),
             _ => None,
         }),
-        "pow" if args.len() == 2 => match (&args[0], &args[1]) {
-            (Value::Int(a), Value::Int(b)) => Some(Value::Int((*a as f64).powi(*b as i32) as i64)),
-            (Value::Float(a), Value::Int(b)) => Some(Value::Float(a.powi(*b as i32))),
-            (Value::Float(a), Value::Float(b)) => Some(Value::Float(a.powf(*b))),
-            (Value::Int(a), Value::Float(b)) => Some(Value::Float((*a as f64).powf(*b))),
-            _ => None,
-        },
+        "pow" if args.len() == 2 => {
+            varpulis_core::arith::binary(varpulis_core::ast::BinOp::Pow, &args[0], &args[1])
+        }
         "log" => args.first().and_then(|v| match v {
             Value::Int(n) => Some(Value::Float((*n as f64).ln())),
             Value::Float(f) => Some(Value::Float(f.ln())),
@@ -876,19 +910,21 @@ fn eval_builtin_function(func_name: &str, args: &[Value]) -> Option<Value> {
             Value::Float(f) => Some(Value::Float(f.tan())),
             _ => None,
         }),
+        // Of two numbers. A NaN has no order, so neither has a least or a
+        // greatest with it: `f64::min` answered the other number.
         "min" if args.len() == 2 => match (&args[0], &args[1]) {
             (Value::Int(a), Value::Int(b)) => Some(Value::Int(*a.min(b))),
-            (Value::Float(a), Value::Float(b)) => Some(Value::Float(a.min(*b))),
-            (Value::Int(a), Value::Float(b)) => Some(Value::Float((*a as f64).min(*b))),
-            (Value::Float(a), Value::Int(b)) => Some(Value::Float(a.min(*b as f64))),
-            _ => None,
+            (a, b) => {
+                let (a, b) = (finite_order(a)?, finite_order(b)?);
+                Some(Value::Float(a.min(b)))
+            }
         },
         "max" if args.len() == 2 => match (&args[0], &args[1]) {
             (Value::Int(a), Value::Int(b)) => Some(Value::Int(*a.max(b))),
-            (Value::Float(a), Value::Float(b)) => Some(Value::Float(a.max(*b))),
-            (Value::Int(a), Value::Float(b)) => Some(Value::Float((*a as f64).max(*b))),
-            (Value::Float(a), Value::Int(b)) => Some(Value::Float(a.max(*b as f64))),
-            _ => None,
+            (a, b) => {
+                let (a, b) = (finite_order(a)?, finite_order(b)?);
+                Some(Value::Float(a.max(b)))
+            }
         },
 
         // Of an array of numbers: its least and greatest, as a float; no
@@ -941,8 +977,9 @@ fn eval_builtin_function(func_name: &str, args: &[Value]) -> Option<Value> {
             )),
             _ => None,
         }),
+        // A string's length in characters, not bytes: `len("hé")` is 2.
         "len" => args.first().and_then(|v| match v {
-            Value::Str(s) => Some(Value::Int(s.len() as i64)),
+            Value::Str(s) => Some(Value::Int(s.chars().count() as i64)),
             Value::Array(a) => Some(Value::Int(a.len() as i64)),
             Value::Map(m) => Some(Value::Int(m.len() as i64)),
             _ => None,
@@ -1016,7 +1053,8 @@ fn eval_builtin_function(func_name: &str, args: &[Value]) -> Option<Value> {
             _ => None,
         }),
         "contains" if args.len() == 2 => match (&args[0], &args[1]) {
-            (Value::Array(arr), val) => Some(Value::Bool(arr.contains(val))),
+            // Widens as `==` does: `contains([3.0], 3)` holds.
+            (Value::Array(arr), val) => Some(Value::Bool(arr.iter().any(|item| item.vpl_eq(val)))),
             (Value::Str(s), Value::Str(sub)) => Some(Value::Bool(s.contains(&**sub))),
             (Value::Map(m), Value::Str(key)) => Some(Value::Bool(m.contains_key(&**key))),
             _ => None,
@@ -1077,10 +1115,10 @@ fn eval_builtin_function(func_name: &str, args: &[Value]) -> Option<Value> {
         }
 
         // String functions
-        "to_string" => args.first().map(|v| Value::Str(format!("{v}").into())),
+        "to_string" => args.first().map(|v| Value::Str(text(v).into())),
         "to_int" => args.first().and_then(|v| match v {
             Value::Int(n) => Some(Value::Int(*n)),
-            Value::Float(f) => Some(Value::Int(*f as i64)),
+            Value::Float(f) => varpulis_core::arith::whole(f.trunc()).map(Value::Int),
             Value::Str(s) => s.parse::<i64>().ok().map(Value::Int),
             Value::Bool(b) => Some(Value::Int(i64::from(*b))),
             _ => None,
@@ -1111,7 +1149,7 @@ fn eval_builtin_function(func_name: &str, args: &[Value]) -> Option<Value> {
         },
         "join" if args.len() == 2 => match (&args[0], &args[1]) {
             (Value::Array(arr), Value::Str(sep)) => {
-                let strs: Vec<String> = arr.iter().map(|v| format!("{v}")).collect();
+                let strs: Vec<String> = arr.iter().map(text).collect();
                 Some(Value::Str(strs.join(&**sep).into()))
             }
             _ => None,
@@ -1140,15 +1178,17 @@ fn eval_builtin_function(func_name: &str, args: &[Value]) -> Option<Value> {
                     Value::Int(n) => *n as usize,
                     _ => return None,
                 };
+                let chars: Vec<char> = s.chars().collect();
+                // In characters, as `start`: the default end was the byte
+                // length, past the last character of a non-ASCII string.
                 let end = if args.len() >= 3 {
                     match &args[2] {
                         Value::Int(n) => *n as usize,
                         _ => return None,
                     }
                 } else {
-                    s.len()
+                    chars.len()
                 };
-                let chars: Vec<char> = s.chars().collect();
                 (start <= end && end <= chars.len())
                     .then(|| Value::Str(chars[start..end].iter().collect::<String>().into()))
             }
@@ -1515,12 +1555,13 @@ fn eval_inner(
         Expr::Bool(b) => Some(Value::Bool(*b)),
         Expr::Duration(ns) => Some(Value::Duration(*ns)),
 
-        // Array literal: [1, 2, 3]
+        // Array literal: [1, 2, 3]. An element with no value leaves the
+        // list without one: dropping it moved every element after it.
         Expr::Array(items) => {
-            let values: Vec<Value> = items
+            let values = items
                 .iter()
-                .filter_map(|e| eval_inner(e, event, ctx, functions, bindings))
-                .collect();
+                .map(|e| eval_inner(e, event, ctx, functions, bindings))
+                .collect::<Option<Vec<Value>>>()?;
             Some(Value::array(values))
         }
 
@@ -1850,54 +1891,39 @@ fn eval_inner(
                 _ => holds(left) ^ holds(right),
             }))
         }
+        // `x is null`: the value is null, or there is none (a field the
+        // event does not carry). The validator refuses `is` with anything but
+        // `null` on its right.
+        Expr::Binary {
+            op: BinOp::Is,
+            left,
+            right,
+        } => match right.as_ref() {
+            Expr::Null => Some(Value::Bool(matches!(
+                eval_inner(left, event, ctx, functions, bindings),
+                None | Some(Value::Null)
+            ))),
+            _ => None,
+        },
         Expr::Binary { op, left, right } => {
             let left_val = eval_inner(left, event, ctx, functions, bindings)?;
             let right_val = eval_inner(right, event, ctx, functions, bindings)?;
 
             match op {
-                BinOp::Add => match (&left_val, &right_val) {
-                    // Checked: overflow yields None (dropped) rather than
-                    // panicking the worker in overflow-checked builds.
-                    (Value::Int(a), Value::Int(b)) => a.checked_add(*b).map(Value::Int),
-                    (Value::Float(a), Value::Float(b)) => Some(Value::Float(a + b)),
-                    (Value::Int(a), Value::Float(b)) => Some(Value::Float(*a as f64 + b)),
-                    (Value::Float(a), Value::Int(b)) => Some(Value::Float(a + *b as f64)),
-                    (Value::Str(_), Value::Str(_)) => match (left_val, right_val) {
-                        (Value::Str(a), Value::Str(b)) => {
-                            let mut result = a.into_string();
-                            result.push_str(&b);
-                            Some(Value::Str(result.into()))
-                        }
-                        _ => unreachable!(),
-                    },
-                    _ => None,
-                },
-                BinOp::Sub => match (&left_val, &right_val) {
-                    (Value::Int(a), Value::Int(b)) => a.checked_sub(*b).map(Value::Int),
-                    (Value::Float(a), Value::Float(b)) => Some(Value::Float(a - b)),
-                    (Value::Int(a), Value::Float(b)) => Some(Value::Float(*a as f64 - b)),
-                    (Value::Float(a), Value::Int(b)) => Some(Value::Float(a - *b as f64)),
-                    _ => None,
-                },
-                BinOp::Mul => match (&left_val, &right_val) {
-                    (Value::Int(a), Value::Int(b)) => a.checked_mul(*b).map(Value::Int),
-                    (Value::Float(a), Value::Float(b)) => Some(Value::Float(a * b)),
-                    (Value::Int(a), Value::Float(b)) => Some(Value::Float(*a as f64 * b)),
-                    (Value::Float(a), Value::Int(b)) => Some(Value::Float(a * *b as f64)),
-                    _ => None,
-                },
-                BinOp::Div => match (&left_val, &right_val) {
-                    // checked_div covers both divide-by-zero and i64::MIN / -1.
-                    (Value::Int(a), Value::Int(b)) => a.checked_div(*b).map(Value::Int),
-                    (Value::Float(a), Value::Float(b)) if *b != 0.0 => Some(Value::Float(a / b)),
-                    (Value::Int(a), Value::Float(b)) if *b != 0.0 => {
-                        Some(Value::Float(*a as f64 / b))
-                    }
-                    (Value::Float(a), Value::Int(b)) if *b != 0 => {
-                        Some(Value::Float(a / *b as f64))
-                    }
-                    _ => None,
-                },
+                // One arithmetic for the evaluator, the constant folder and
+                // the checks at load: exact on integers, no value where the
+                // result is none (`varpulis_core::arith`).
+                BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Mod
+                | BinOp::Pow
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr => varpulis_core::arith::binary(*op, &left_val, &right_val),
                 // `vpl_eq`, not `==`: VPL's equality widens int/float exactly
                 // as `<`/`>`/`<=`/`>=` below already do, and exactly as the
                 // SASE+ predicate evaluator does, so the same predicate means
@@ -1944,35 +1970,19 @@ fn eval_inner(
                     (Value::Str(a), Value::Str(b)) => Some(Value::Bool(a >= b)),
                     _ => None,
                 },
-                BinOp::Mod => match (&left_val, &right_val) {
-                    // checked_rem covers both modulo-by-zero and i64::MIN % -1.
-                    (Value::Int(a), Value::Int(b)) => a.checked_rem(*b).map(Value::Int),
-                    (Value::Float(a), Value::Float(b)) if *b != 0.0 => Some(Value::Float(a % b)),
-                    (Value::Int(a), Value::Float(b)) if *b != 0.0 => {
-                        Some(Value::Float(*a as f64 % b))
-                    }
-                    (Value::Float(a), Value::Int(b)) if *b != 0 => {
-                        Some(Value::Float(a % *b as f64))
-                    }
-                    _ => None,
-                },
-                BinOp::Pow => match (&left_val, &right_val) {
-                    (Value::Int(a), Value::Int(b)) => {
-                        Some(Value::Int((*a as f64).powi(*b as i32) as i64))
-                    }
-                    (Value::Float(a), Value::Int(b)) => Some(Value::Float(a.powi(*b as i32))),
-                    (Value::Float(a), Value::Float(b)) => Some(Value::Float(a.powf(*b))),
-                    (Value::Int(a), Value::Float(b)) => Some(Value::Float((*a as f64).powf(*b))),
-                    _ => None,
-                },
+                // Membership widens as `==` does: `3 in [3.0]` holds.
                 BinOp::In => match (&left_val, &right_val) {
-                    (val, Value::Array(arr)) => Some(Value::Bool(arr.contains(val))),
+                    (val, Value::Array(arr)) => {
+                        Some(Value::Bool(arr.iter().any(|item| item.vpl_eq(val))))
+                    }
                     (Value::Str(key), Value::Map(m)) => Some(Value::Bool(m.contains_key(&**key))),
                     (Value::Str(sub), Value::Str(s)) => Some(Value::Bool(s.contains(&**sub))),
                     _ => None,
                 },
                 BinOp::NotIn => match (&left_val, &right_val) {
-                    (val, Value::Array(arr)) => Some(Value::Bool(!arr.contains(val))),
+                    (val, Value::Array(arr)) => {
+                        Some(Value::Bool(!arr.iter().any(|item| item.vpl_eq(val))))
+                    }
                     (Value::Str(key), Value::Map(m)) => Some(Value::Bool(!m.contains_key(&**key))),
                     (Value::Str(sub), Value::Str(s)) => Some(Value::Bool(!s.contains(&**sub))),
                     _ => None,
@@ -1998,12 +2008,9 @@ fn eval_inner(
         Expr::Unary { op, expr: inner } => {
             let val = eval_inner(inner, event, ctx, functions, bindings)?;
             match op {
-                varpulis_core::ast::UnaryOp::Neg => match val {
-                    Value::Int(n) => Some(Value::Int(-n)),
-                    Value::Float(f) => Some(Value::Float(-f)),
-                    _ => None,
-                },
-                _ => None,
+                varpulis_core::ast::UnaryOp::Neg => varpulis_core::arith::negate(&val),
+                varpulis_core::ast::UnaryOp::BitNot => varpulis_core::arith::bit_not(&val),
+                varpulis_core::ast::UnaryOp::Not => None,
             }
         }
 
@@ -2012,9 +2019,12 @@ fn eval_inner(
             then_branch,
             else_branch,
         } => {
-            // Evaluate condition
-            let cond_val = eval_inner(cond, event, ctx, functions, bindings)?;
-            if cond_val.as_bool().unwrap_or(false) {
+            // A condition with no true/false value (a field the event does
+            // not carry) is false, as in `.where()`: the `else` branch.
+            let holds = eval_inner(cond, event, ctx, functions, bindings)
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if holds {
                 eval_inner(then_branch, event, ctx, functions, bindings)
             } else {
                 eval_inner(else_branch, event, ctx, functions, bindings)
