@@ -12,7 +12,8 @@ use crate::rng::Rng;
 /// the reason, for the fix to un-ignore.
 #[derive(Clone, Copy, Debug)]
 pub struct Knobs {
-    /// `s != 3`: an inequality between a string and a number.
+    /// `s != 3`, an inequality between a string and a number, in place of
+    /// the `k == "..."` the filters write otherwise.
     pub mismatched_inequality: bool,
     /// A `->` step whose filter reads a field of the event with `in [...]`.
     pub in_list_in_step: bool,
@@ -50,7 +51,7 @@ impl Default for Knobs {
             ties: true,
             skip_styles: &[],
             min_max_in_sequence_emit: false,
-            times_zero: false,
+            times_zero: true,
             trailing_closure: false,
             absence_over_two_types: false,
             sliding: true,

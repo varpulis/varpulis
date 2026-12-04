@@ -198,7 +198,6 @@ fn alternatives_match_the_documented_semantics() {
 // un-ignores the test, then sets the knob in `Knobs::default()`.
 
 #[test]
-#[ignore = "`e * 0` is 0 whatever `e` is, so a filter on a missing field passes"]
 fn filters_with_a_multiplication_by_zero() {
     let knobs = Knobs {
         times_zero: true,
@@ -209,7 +208,6 @@ fn filters_with_a_multiplication_by_zero() {
 }
 
 #[test]
-#[ignore = "`!=` between a string and a number is true"]
 fn filters_with_an_inequality_between_a_string_and_a_number() {
     let knobs = Knobs {
         mismatched_inequality: true,

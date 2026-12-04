@@ -422,24 +422,28 @@ fn a_restored_absence_keeps_the_clock_of_the_type_that_can_cancel_it() {
 }
 
 /// builtins.md, "Fields the event does not carry": "A condition on a field
-/// the event does not carry is **false**".
+/// the event does not carry is **false**". `y * 0` was folded to 0 when the
+/// program loaded, and `s * 1` to `s` (H4).
 #[test]
-#[ignore = "`e * 0` is 0 whatever `e` is, a missing field and a string included"]
 fn a_missing_field_times_zero_is_still_missing() {
     assert_eq!(
         passing("x <= (y * 0)", &[("A", 0, r#""x":-1"#)]),
         Vec::<i64>::new()
     );
     assert_eq!(value("s * 0"), serde_json::Value::Null);
+    assert_eq!(value("s * 1"), serde_json::Value::Null);
+    assert_eq!(value("y * 0"), serde_json::json!(0.0));
 }
 
-/// operators.md: "Comparisons between values that are not both numeric (a
-/// string and an int, say) are neither true nor false: the predicate does
-/// not match."
+/// operators.md: "`==` and `!=` have a value for any two values: values of
+/// different types are unequal, so `"5" == 5` is false and `"5" != 5` is
+/// true". Only the orderings have no value between a string and a number.
 #[test]
-#[ignore = "`!=` between a string and a number is true"]
-fn an_inequality_between_a_string_and_a_number_does_not_match() {
-    assert_eq!(passing("s != 3", TWO), Vec::<i64>::new());
+fn an_inequality_between_a_string_and_a_number_holds() {
+    assert_eq!(passing("s != 3", TWO), vec![3, -7]);
+    assert_eq!(passing("s == 3", TWO), Vec::<i64>::new());
+    let (_, losses) = run("stream S = A\n    .where(s < 3)\n    .emit(x: x)\n", TWO);
+    assert_eq!(losses, 2, "an ordering has no value: counted");
 }
 
 /// operators.md lists `&`, `|`, `^`, `~`, `<<`, `>>`; `check` accepts them.

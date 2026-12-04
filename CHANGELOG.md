@@ -361,6 +361,15 @@ It is the same window on both execution paths and in every build.
   key under the key field's name, and in `_partition` with its type (it
   was always a string there, `"7"` for 7).
 
+### Changed (breaking): results that change, in expressions
+
+- `x * 0` was 0 whatever `x` was, and `x * 1`, `x + 0`, `x - 0` and
+  `x / 1` were `x`: the program was simplified when it loaded. A field the
+  event does not carry, a string or a bool has no value there, so
+  `.where(x <= y * 0)` no longer passes an event without `y`, `s * 1` on a
+  string has no value, and a float times 0 is the float 0.0. Two literals
+  are still computed at load.
+
 ### Fixed: names, chains and arguments read as written
 
 - A stream reads a named pattern declared below it, as one declared above
