@@ -38,9 +38,18 @@ use crate::persistence::{PartitionedWindowCheckpoint, SerializableEvent, WindowC
 #[derive(Debug, Default)]
 struct TimeOrdered {
     events: VecDeque<SharedEvent>,
+    /// `events.len()`, which a `const fn` can read.
+    len: usize,
 }
 
 impl TimeOrdered {
+    const fn new() -> Self {
+        Self {
+            events: VecDeque::new(),
+            len: 0,
+        }
+    }
+
     fn insert(&mut self, event: SharedEvent) {
         let ts = event.timestamp;
         if self.events.back().is_none_or(|last| last.timestamp <= ts) {
@@ -49,18 +58,19 @@ impl TimeOrdered {
             let at = self.events.partition_point(|e| e.timestamp <= ts);
             self.events.insert(at, event);
         }
+        self.len += 1;
     }
 
     fn first_time(&self) -> Option<DateTime<Utc>> {
         self.events.front().map(|e| e.timestamp)
     }
 
-    fn is_empty(&self) -> bool {
-        self.events.is_empty()
+    const fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
-    fn len(&self) -> usize {
-        self.events.len()
+    const fn len(&self) -> usize {
+        self.len
     }
 
     fn count_before(&self, end: DateTime<Utc>) -> usize {
@@ -70,6 +80,7 @@ impl TimeOrdered {
     /// Take the events stamped before `end`.
     fn take_before(&mut self, end: DateTime<Utc>) -> Vec<SharedEvent> {
         let n = self.count_before(end);
+        self.len -= n;
         self.events.drain(..n).collect()
     }
 
@@ -81,11 +92,19 @@ impl TimeOrdered {
 
     fn drop_before(&mut self, start: DateTime<Utc>) {
         let n = self.count_before(start);
+        self.len -= n;
         self.events.drain(..n);
     }
 
     fn take_all(&mut self) -> Vec<SharedEvent> {
+        self.len = 0;
         self.events.drain(..).collect()
+    }
+
+    /// Add the events of `later`, all stamped after these.
+    fn append(&mut self, later: Self) {
+        self.len += later.len;
+        self.events.extend(later.events);
     }
 
     fn serialized(&self) -> Vec<SerializableEvent> {
@@ -215,11 +234,11 @@ impl TumblingWindow {
     }
 
     /// The number of events held.
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.pending.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.pending.is_empty()
     }
 
@@ -321,9 +340,7 @@ impl SlidingWindow {
         Self {
             window_size,
             slide_interval,
-            pending: TimeOrdered {
-                events: VecDeque::new(),
-            },
+            pending: TimeOrdered::new(),
             next_start: None,
             closed_through: None,
             clock: None,
@@ -565,7 +582,7 @@ impl SessionWindow {
                     let next = self.sessions.remove(idx + 1);
                     let session = &mut self.sessions[idx];
                     session.end = session.end.max(next.end);
-                    session.events.events.extend(next.events.events);
+                    session.events.append(next.events);
                 }
             }
             _ => {
@@ -856,6 +873,126 @@ impl<W: EventTimeWindow> Partitioned<W> {
             }
         }
         self.clock = from_millis(cp.clock_ms);
+    }
+}
+
+// =============================================================================
+// WHAT A HOST CALLED BEFORE THE CLOCK CLOSED THE WINDOWS
+// =============================================================================
+//
+// Kept for the hosts that call them, over the windows as they are now: the
+// clock closes them, and `close_through` gives each window apart.
+
+/// `windows`, their events one after the other; `None` when there is none.
+fn one_after_the_other(windows: Vec<Vec<SharedEvent>>) -> Option<Vec<SharedEvent>> {
+    (!windows.is_empty()).then(|| windows.into_iter().flatten().collect())
+}
+
+fn cloned(events: Vec<SharedEvent>) -> Vec<Event> {
+    events.into_iter().map(|e| (*e).clone()).collect()
+}
+
+impl TumblingWindow {
+    /// Every window held, closed as the end of the input closes them: their
+    /// events, the earliest window first.
+    #[deprecated(note = "use `close_through`, which gives each window apart")]
+    pub fn flush_shared(&mut self) -> Vec<SharedEvent> {
+        one_after_the_other(self.close_through(DateTime::<Utc>::MAX_UTC)).unwrap_or_default()
+    }
+
+    /// [`Self::flush_shared`], in a columnar buffer.
+    #[deprecated(note = "use `close_through`, which gives each window apart")]
+    pub fn flush_columnar(&mut self) -> ColumnarBuffer {
+        #[allow(deprecated)]
+        ColumnarBuffer::from_events(self.flush_shared())
+    }
+
+    /// [`Self::flush_shared`], the events cloned.
+    #[deprecated(note = "use `close_through`, which gives each window apart")]
+    pub fn flush(&mut self) -> Vec<Event> {
+        #[allow(deprecated)]
+        cloned(self.flush_shared())
+    }
+
+    /// The windows event time `wm` closes, their events one after the
+    /// other; `None` when it closes none.
+    #[deprecated(note = "use `close_through`, which gives each window apart")]
+    pub fn advance_watermark(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
+        one_after_the_other(self.close_through(wm))
+    }
+}
+
+impl SlidingWindow {
+    /// [`Self::current_shared`], the events cloned.
+    #[deprecated(note = "use `current_shared`")]
+    pub fn current(&self) -> Vec<Event> {
+        cloned(self.current_shared())
+    }
+
+    /// Whether event time `wm` has reached the end of the next window to
+    /// close.
+    #[deprecated(note = "use `close_through`")]
+    pub fn slide_due(&self, wm: DateTime<Utc>) -> bool {
+        self.next_window_start()
+            .is_some_and(|start| later(start, self.window_size) <= wm)
+    }
+
+    /// The last window event time `wm` closes; `None` when it closes none.
+    #[deprecated(note = "use `close_through`, which gives every window it closes")]
+    pub fn advance_watermark(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
+        self.close_through(wm).pop()
+    }
+}
+
+impl SessionWindow {
+    /// [`Self::new`]: every session window is judged in event time.
+    #[deprecated(note = "use `new`: every session window is judged in event time")]
+    pub fn new_watermark_driven(gap: Duration) -> Self {
+        Self::new(gap)
+    }
+
+    /// `true`: every session window is judged in event time.
+    #[deprecated(note = "every session window is judged in event time")]
+    pub const fn is_watermark_driven(&self) -> bool {
+        true
+    }
+
+    /// The sessions event time `wm` closes, each with the time of its first
+    /// event in milliseconds, earliest first.
+    #[deprecated(note = "use `close_through`")]
+    pub fn drain_watermark(&mut self, wm: DateTime<Utc>) -> Vec<(i64, Vec<SharedEvent>)> {
+        self.close_through(wm)
+            .into_iter()
+            .map(|events| {
+                let start = events.first().map_or(0, |e| e.timestamp.timestamp_millis());
+                (start, events)
+            })
+            .collect()
+    }
+
+    /// [`Self::flush_shared`], in a columnar buffer.
+    #[deprecated(note = "use `close_through`, which gives each session apart")]
+    pub fn flush_columnar(&mut self) -> ColumnarBuffer {
+        ColumnarBuffer::from_events(self.flush_shared())
+    }
+
+    /// [`Self::flush_shared`], the events cloned.
+    #[deprecated(note = "use `close_through`, which gives each session apart")]
+    pub fn flush(&mut self) -> Vec<Event> {
+        cloned(self.flush_shared())
+    }
+
+    /// The sessions event time `wm` closes, their events one after the
+    /// other; `None` when it closes none.
+    #[deprecated(note = "use `close_through`, which gives each session apart")]
+    pub fn advance_watermark(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
+        one_after_the_other(self.close_through(wm))
+    }
+
+    /// [`Self::advance_watermark`].
+    #[deprecated(note = "use `close_through`, which gives each session apart")]
+    pub fn close_past(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
+        one_after_the_other(self.close_through(wm))
     }
 }
 
@@ -2249,6 +2386,47 @@ mod tests {
         straight.sort();
         restored.sort();
         assert_eq!(straight, restored);
+    }
+
+    /// The methods a host called before the clock closed the windows give
+    /// the windows `close_through` gives.
+    #[test]
+    #[allow(deprecated)]
+    fn the_former_methods_give_the_windows_close_through_gives() {
+        let mut w = TumblingWindow::new(Duration::seconds(5));
+        for secs in [0.0, 1.0, 6.0] {
+            assert!(w.add(ev(secs)));
+        }
+        assert_eq!(w.len(), 3);
+        assert_eq!(w.advance_watermark(at(5.0)).map(|e| e.len()), Some(2));
+        assert!(w.advance_watermark(at(5.5)).is_none());
+        assert_eq!(w.flush().len(), 1);
+        assert!(w.is_empty());
+
+        let mut s = SlidingWindow::new(Duration::seconds(4), Duration::seconds(2));
+        assert!(s.add(ev(0.0)));
+        assert!(s.add(ev(3.0)));
+        assert_eq!(s.current().len(), 2);
+        assert!(!s.slide_due(at(3.9)));
+        assert!(s.slide_due(at(4.0)));
+        assert_eq!(
+            s.advance_watermark(at(6.0)).map(|e| e.len()),
+            Some(1),
+            "[0, 4) then [2, 6): the last"
+        );
+
+        let mut g = SessionWindow::new_watermark_driven(Duration::seconds(2));
+        assert!(g.is_watermark_driven());
+        for secs in [0.0, 1.0, 10.0] {
+            assert!(g.add(ev(secs)));
+        }
+        let drained: Vec<(i64, usize)> = g
+            .drain_watermark(at(5.0))
+            .into_iter()
+            .map(|(start, events)| (start, events.len()))
+            .collect();
+        assert_eq!(drained, vec![(0, 2)]);
+        assert_eq!(g.close_past(at(20.0)).map(|e| e.len()), Some(1));
     }
 
     #[test]
