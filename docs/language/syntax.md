@@ -123,10 +123,14 @@ count one:
   slowest clock of the types feeding it, less its
   `.watermark(out_of_order: ...)`). The other streams of the event's type
   read it, those without `.allowed_lateness()` included. It applies to
-  input events only: on a stream that reads another stream anywhere (as
-  its source, a branch of a merge or a join, a step of its sequence, a
+  input events only: on a stream that reads another stream (as its
+  source, a branch of a merge or a join, a step of its sequence, a
   `.not()`, or a step of the named pattern it reads), it is refused when
-  the program loads (E024);
+  the program loads (E024). The stream's own sequence is the exception: a
+  step there, the first included, or a `.not()`, that names a stream
+  declared above it which only filters an event type (one `.where()`,
+  settings such as `.watermark()` aside) reads that type with that
+  `.where()` (see below), and the lateness drops a late event of it;
 - at a time window (tumbling, sliding or session, partitioned or not), an
   event stamped before the end of a window that has given its result (for
   a session window, within the gap of a session that has given its
@@ -631,7 +635,8 @@ stream FraudForecast = Transaction as t1
 
 Each is read once, when the program loads. A value outside its type or its
 range is refused there: a `confidence` from 0 to 1, a `horizon` that is a
-duration above zero, a whole `warmup` from 0 and `max_depth` from 1, `true`
+duration above zero, a whole `warmup` and `max_depth` from 0 (a depth of 0
+reads no context: the forecast is how often each event comes next), `true`
 or `false`, one of the three modes. So is a name `.forecast()` does not
 read, and one given twice. Each of these fell back to the mode's default,
 and an unknown name was dropped.

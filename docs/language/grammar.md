@@ -329,7 +329,7 @@ forecast_args   ::= named_arg (',' named_arg)*
 # confidence: float  — minimum probability threshold (default 0.5)
 # horizon: duration  — forecast time window (default = within duration)
 # warmup: int        — events before forecasting starts (default 100)
-# max_depth: int     — PST context depth (default 5)
+# max_depth: int     — PST context depth, from 0 (default 3)
 ```
 
 ### Enrichment Parameters

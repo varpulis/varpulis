@@ -60,7 +60,7 @@ async fn a_forecast_argument_is_read_as_written_or_refused() {
         "horizon: 0s",
         "warmup: -1",
         "warmup: 2.5",
-        "max_depth: 0",
+        "max_depth: -1",
         "hawkes: 1",
         "conformal: \"yes\"",
         "mode: \"fastest\"",
@@ -73,6 +73,9 @@ async fn a_forecast_argument_is_read_as_written_or_refused() {
     }
     load("confidence: 1, horizon: H, warmup: 0, max_depth: 1, hawkes: false, mode: \"fast\"")
         .expect("every argument read");
+    // A depth of 0 reads no context, a model of order zero (the review of
+    // #333, B4).
+    load("max_depth: 0").expect("a depth of 0");
 }
 
 // =============================================================================

@@ -526,12 +526,12 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "`all A` on a stream with no `->` has no meaning",
     ),
     // L9: E024 was decided on the stream's source alone, so a sequence that
-    // reads a stream in a later step, or a named pattern that does, loaded
-    // and dropped nothing of what that stream sends.
+    // reads in a later step a stream that emits, or a named pattern that
+    // reads a stream, loaded and dropped nothing of what that stream sends.
     (
-        "stream W = A\n    .where(x > 0)\nstream S = B as b -> W as w\n    .within(10s)\n    \
-         .allowed_lateness(1s)\n    .emit(x: w.x)\n",
-        "5:5:",
+        "stream W = A\n    .where(x > 0)\n    .emit(x: x)\nstream S = B as b -> W as w\n    \
+         .within(10s)\n    .allowed_lateness(1s)\n    .emit(x: w.x)\n",
+        "6:5:",
         "the stream `W` emits",
     ),
     (
@@ -579,10 +579,10 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "`.forecast(mode: \"fastest\")`",
     ),
     (
-        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(max_depth: 0)\n    \
+        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(max_depth: -1)\n    \
          .emit(p: forecast_probability)\n",
         "3:5:",
-        "`.forecast(max_depth: 0)`",
+        "`.forecast(max_depth: -1)`",
     ),
     (
         "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(hawkes: 1)\n    \
@@ -653,6 +653,9 @@ fn the_working_forms_of_what_pr_5_refuses_load() {
         "const H = 2m\nstream S = A as a -> B as b\n    .within(5m)\n    \
          .forecast(confidence: 1, horizon: H, warmup: 0, max_depth: 1, hawkes: false, \
          conformal: true, mode: \"fast\")\n    .emit(p: forecast_probability)\n",
+        // A depth of 0 reads no context, a model of order zero.
+        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(max_depth: 0)\n    \
+         .emit(p: forecast_probability)\n",
     ] {
         if let Err(e) = Program::compile_with(vpl, &options) {
             panic!("{e}\n{vpl}");

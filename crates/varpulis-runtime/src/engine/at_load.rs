@@ -1144,9 +1144,12 @@ mod tests {
 
     /// The engine reads `.forecast()` and `.enrich()` as written or refuses
     /// the load, behind the validator, which refuses each program first
-    /// (E061, E081). A value it could not read fell back to a default.
+    /// (E061, E081). A value it could not read fell back to a default. A
+    /// zero timeout is refused at load too (the review of #333, B3).
     #[test]
     fn forecast_and_enrich_values_are_refused_behind_the_validator() {
+        // Every row is tried, and every one that fails is listed.
+        let mut failures = Vec::new();
         let forecast = |args: &str| {
             format!(
                 "stream F = A as a\n    -> B as b\n    .within(5m)\n    .forecast({args})\n    \
@@ -1168,7 +1171,8 @@ mod tests {
             ),
             (forecast("horizon: 5"), "`.forecast(horizon: 5)`"),
             (forecast("warmup: -1"), "`.forecast(warmup: -1)`"),
-            (forecast("max_depth: 0"), "`.forecast(max_depth: 0)`"),
+            (forecast("horizon: 0s"), "`.forecast(horizon: 0s)`"),
+            (forecast("max_depth: -1"), "`.forecast(max_depth: -1)`"),
             (forecast("hawkes: 1"), "`.forecast(hawkes: 1)`"),
             (
                 forecast("conformal: \"yes\""),
@@ -1179,18 +1183,18 @@ mod tests {
                 "`.forecast(mode: \"fastest\")`",
             ),
             (enrich("timeout: 5"), "`.enrich(..., timeout: 5)`"),
+            (enrich("timeout: 0s"), "`.enrich(..., timeout: 0s)`"),
             (enrich("cache_ttl: 300"), "`.enrich(..., cache_ttl: 300)`"),
         ] {
             let program = varpulis_parser::parse(&vpl).unwrap();
-            assert!(
-                crate::engine::Engine::validate(None, &program).is_err(),
-                "{vpl}"
-            );
-            let err = crate::engine::Engine::new_sync()
-                .load_unchecked(&program)
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains(refused), "{vpl}: {err}");
+            if crate::engine::Engine::validate(None, &program).is_ok() {
+                failures.push(format!("the validator accepts {refused}"));
+            }
+            match crate::engine::Engine::new_sync().load_unchecked(&program) {
+                Err(err) if err.to_string().contains(refused) => {}
+                other => failures.push(format!("the load does not refuse {refused}: {other:?}")),
+            }
         }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

@@ -189,14 +189,14 @@ stream Temperatures = TemperatureReading.from(Sensors, topic: "sensors/#")
         "if",
         r#"## if
 
-As an expression, `if condition then a else b`, with both branches. When the condition has no value (it reads a field the event does not carry), the `else` branch is taken.
+As an expression, `if condition then a else b`, with both branches. When the condition is not `true` or `false` (it has no value, as when it reads a field the event does not carry, or it is `null` or a number), the `if` has none and takes neither branch: in an `.emit()` the field is left out and counted in `values_left_out`.
 
 ```vpl
 stream Labeled = Reading
     .emit(sensor: sensor_id, level: if temperature > 30 then "hot" else "normal")
 ```
 
-As a statement, in a function: `if`, `elif` and `else` each end with `:` and an indented block.
+As a statement, in a function: `if`, `elif` and `else` each end with `:` and an indented block. On a condition that is not `true` or `false`, the statement goes on to the next `elif` whose condition is `true`, or to its `else` block.
 
 ```vpl
 fn level(t: float) -> str:
@@ -349,7 +349,7 @@ stream Visits = Click
         "emit",
         r"## .emit()
 
-Names what the stream outputs: `.emit(name: expression, ...)`. `.emit()` alone outputs the event as it is. A field whose expression has no value is left out.
+Names what the stream outputs: `.emit(name: expression, ...)`. `.emit()` alone outputs the event as it is. A field whose expression has no value is left out, and counted in `values_left_out`.
 
 ```vpl
 stream Hot = Reading
@@ -398,7 +398,7 @@ Predicts whether a sequence under way will complete, and when. It follows a sequ
 - `confidence`: the least probability to emit, from 0 to 1 (default 0.5)
 - `horizon`: a duration (default: the sequence's `.within()`)
 - `warmup`: events before forecasting starts (default 100)
-- `max_depth`: context depth, from 1 (default 3)
+- `max_depth`: context depth, from 0, which reads no context (default 3)
 - `hawkes`, `conformal`: `true` or `false` (default `true`)
 
 **Modes:**
@@ -798,7 +798,7 @@ let name: str = "sensor-1"
         "timestamp",
         r"## timestamp
 
-A point in time. A literal is `@YYYY-MM-DD`, or `@YYYY-MM-DDTHH:MM:SS` followed by `Z` or an offset `+HH:MM`. A literal that is not a time (`@2026-02-31`) is refused.
+A point in time. A literal is `@YYYY-MM-DD`, or `@YYYY-MM-DDTHH:MM:SS`, which is UTC, or followed by `Z` or an offset `+HH:MM`. A literal that is not a time (`@2026-02-31`) is refused.
 
 ```vpl
 let t = @2024-01-01T12:00:00Z

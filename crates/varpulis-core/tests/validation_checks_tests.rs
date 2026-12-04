@@ -1846,10 +1846,27 @@ fn aliases_whose_fields_collide_are_refused() {
 }
 
 /// A closure is a step of a sequence: with no `->` it is refused (E020).
+/// The hint offers a named pattern of the closure alone, which runs, and
+/// gives it the alias written (the review of #333, B2).
 #[test]
 fn a_closure_with_no_sequence_is_refused() {
-    let d = validate_vpl("stream T = all A as b\n    .emit(n: count(b))\n");
+    let code = "stream T = all A as b\n    .emit(n: count(b))\n";
+    let d = validate_vpl(code);
     assert!(has_error(&d, "E020"), "{d:?}");
+    let result = validate(code, &parse(code).unwrap());
+    let hint = result
+        .diagnostics
+        .iter()
+        .find(|d| d.code == Some("E020"))
+        .and_then(|d| d.hint.clone());
+    assert!(
+        hint.as_deref()
+            .is_some_and(|h| h.contains("`pattern P = all A as b within 1m`, then `stream T = P`")),
+        "{hint:?}"
+    );
+    let d =
+        validate_vpl("pattern P = all A as b within 1m\nstream T = P\n    .emit(n: count(b))\n");
+    assert!(d.iter().all(|(s, _, _)| *s != Severity::Error), "{d:?}");
     let d = validate_vpl(
         "stream T = X as x -> all A as b -> C as c\n    .within(1m)\n    .emit(n: count(b))\n",
     );
@@ -1857,37 +1874,102 @@ fn a_closure_with_no_sequence_is_refused() {
 }
 
 /// E024 reads every input of the stream: a sequence's later steps, its
-/// `.not()` and a named pattern's steps too, where it read the source alone.
+/// `.not()` and a named pattern's steps too, where it read the source
+/// alone. In the stream's own sequence (its first step, a later one, a
+/// `.not()`), a stream that only filters an event type, declared above, is
+/// read at that type, and the lateness applies (the review of #333, B1).
 #[test]
-fn lateness_is_refused_on_a_stream_that_reads_a_stream_anywhere() {
-    let w = "stream W = A\n    .where(x > 0)\n";
-    for (reader, refused) in [
+fn lateness_is_refused_on_a_stream_that_reads_what_a_stream_emits() {
+    let filters = "stream W = A\n    .where(x > 0)\n";
+    let emits = "stream W = A\n    .where(x > 0)\n    .emit(x: x)\n";
+    let twice = "stream W = A\n    .where(x > 0)\n    .where(x < 9)\n";
+    let over_a_stream = "stream V = A\n    .where(x > 0)\nstream W = V\n    .where(x < 9)\n";
+    let later = "stream S = B as b -> W as w\n    .within(10s)\n    .allowed_lateness(1s)\n    .emit(x: w.x)\n";
+    let first = "stream S = W as w -> B as b\n    .within(10s)\n    .allowed_lateness(1s)\n    .emit(x: b.x)\n";
+    let not = "stream S = B as b -> C as c\n    .not(W)\n    .within(10s)\n    .allowed_lateness(1s)\n    .emit(x: c.x)\n";
+    let pattern = "pattern P = B as b -> W as w within 10s\nstream S = P\n    .allowed_lateness(1s)\n    .emit(x: w.x)\n";
+    let plain = "stream S = W\n    .allowed_lateness(1s)\n    .emit(x: x)\n";
+    let mut failures = Vec::new();
+    for (case, vpl, refused) in [
+        ("a later step that filters", format!("{filters}{later}"), false),
+        ("a first step that filters", format!("{filters}{first}"), false),
+        ("a .not() that filters", format!("{filters}{not}"), false),
+        ("a named pattern's step", format!("{filters}{pattern}"), true),
+        ("a plain stream", format!("{filters}{plain}"), true),
+        ("a later step that emits", format!("{emits}{later}"), true),
+        ("a first step that emits", format!("{emits}{first}"), true),
+        ("a .not() that emits", format!("{emits}{not}"), true),
+        ("a step that filters twice", format!("{twice}{later}"), true),
         (
-            "stream S = B as b -> W as w\n    .within(10s)\n    .allowed_lateness(1s)\n    .emit(x: w.x)\n",
-            true,
-        ),
-        (
-            "stream S = W as w -> B as b\n    .within(10s)\n    .allowed_lateness(1s)\n    .emit(x: b.x)\n",
-            true,
-        ),
-        (
-            "pattern P = B as b -> W as w within 10s\nstream S = P\n    .allowed_lateness(1s)\n    .emit(x: w.x)\n",
-            true,
-        ),
-        (
-            "stream S = B as b -> C as c\n    .not(W)\n    .within(10s)\n    .allowed_lateness(1s)\n    .emit(x: c.x)\n",
-            true,
-        ),
-        (
-            "stream S = B as b -> C as c\n    .within(10s)\n    .allowed_lateness(1s)\n    .emit(x: c.x)\n",
+            "a step whose stream filters in its source",
+            format!("stream W = A where x > 0 as a\n{later}"),
             false,
         ),
         (
-            "pattern P = B as b -> C as c within 10s\nstream S = P\n    .allowed_lateness(1s)\n    .emit(x: c.x)\n",
+            "a step whose stream filters in its source and a .where()",
+            format!("stream W = A where x > 0 as a\n    .where(x < 9)\n{later}"),
+            true,
+        ),
+        ("a step over a stream", format!("{over_a_stream}{later}"), true),
+        ("a step declared below", format!("{later}{filters}"), true),
+        // Settings compile to no operator of `W`, and a connector's stream
+        // reads its event type.
+        (
+            "a step that filters, with settings",
+            format!(
+                "stream W = A\n    .where(x > 0)\n    .watermark(out_of_order: 1s)\n    \
+                 .allowed_lateness(2s)\n{later}"
+            ),
+            false,
+        ),
+        (
+            "a step that filters, in a context",
+            format!("context c1\nstream W = A\n    .context(c1)\n    .where(x > 0)\n{later}"),
+            false,
+        ),
+        (
+            "a step through a connector's stream",
+            format!(
+                "connector C = http(url: \"https://example.com/in\")\nstream W = A.from(C, path: \"/in\")\n    \
+                 .where(x > 0)\n{later}"
+            ),
+            false,
+        ),
+        // A `sequence()` step and a branch read what `W` emits: the late
+        // event was counted, and matched anyway.
+        (
+            "a sequence() step",
+            format!("{filters}stream S = sequence(b: B, w: W)\n    .allowed_lateness(1s)\n    .emit(x: w.x)\n"),
+            true,
+        ),
+        (
+            "a merge branch",
+            format!("{filters}stream S = merge(W, B)\n    .allowed_lateness(1s)\n    .emit(x: x)\n"),
+            true,
+        ),
+        (
+            "a join branch",
+            format!(
+                "{filters}stream S = join(W, B)\n    .on(W.x == B.x)\n    .window(1m)\n    \
+                 .allowed_lateness(1s)\n    .emit(x: W.x)\n"
+            ),
+            true,
+        ),
+        (
+            "no stream",
+            "stream S = B as b -> C as c\n    .within(10s)\n    .allowed_lateness(1s)\n    .emit(x: c.x)\n".to_string(),
+            false,
+        ),
+        (
+            "a named pattern of event types",
+            "pattern P = B as b -> C as c within 10s\nstream S = P\n    .allowed_lateness(1s)\n    .emit(x: c.x)\n".to_string(),
             false,
         ),
     ] {
-        let d = validate_vpl(&format!("{w}{reader}"));
-        assert_eq!(has_error(&d, "E024"), refused, "{reader}: {d:?}");
+        let d = validate_vpl(&vpl);
+        if has_error(&d, "E024") != refused {
+            failures.push(format!("{case}: {d:?}"));
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

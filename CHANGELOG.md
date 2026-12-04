@@ -165,17 +165,24 @@ at load, with the line, the construct as written and what is accepted.
   E047.
 - `all A as b` on a stream with no `->`: it ran as a plain stream, and
   `count(b)` and `b.x` had no value. E020.
-- `.allowed_lateness()` on a stream that reads another stream in a later
-  step of its sequence, in a `.not()` or in a step of the named pattern it
-  reads. E024 was decided on the stream's source alone, so
-  `A as a -> W as w` loaded and dropped none of what `W` sends.
+- `.allowed_lateness()` on a stream that reads what another stream emits
+  in a later step of its sequence or in a `.not()`, or that reads another
+  stream in a step of the named pattern it reads. E024 was decided on the
+  stream's source alone, so `A as a -> W as w`, with a `W` that emits,
+  loaded and dropped none of what `W` sends. A step or a `.not()` of the
+  stream's own sequence that names a stream which only filters an event
+  type, declared above, reads that type, and the lateness applies there:
+  it stays accepted, and so is now such a stream as the first step, which
+  E024 refused.
 - A timestamp literal that is not a time: `@2026-02-31` was 3 March,
-  `@2026-13-01` December, a year past 2262 the last time the engine holds,
-  and an offset `+05:30` was five hours. A parse error, with the literal
-  and why.
+  `@2026-13-01` December, a time past `2262-04-11T23:47:16Z` the last one
+  the engine holds, and an offset `+05:30` was five hours. A parse error,
+  with the literal and why, and the bounds when it is out of them. A time
+  with no `Z` and no offset is UTC, as it was.
 - A `.forecast()` argument the engine cannot read: a `confidence` that is
   not a number from 0 to 1, a `horizon` that is not a duration above zero,
-  a `warmup` or a `max_depth` that is not a whole number (from 0, from 1),
+  a `warmup` or a `max_depth` that is not a whole number from 0 (a depth
+  of 0 reads no context, a model of order zero, which the engine runs),
   a `hawkes` or a `conformal` that is not `true` or `false`, a `mode` that
   is not `"fast"`, `"balanced"` or `"accurate"` (E061, E081). Each fell
   back to the mode's default. A name `.forecast()` does not read was

@@ -3945,10 +3945,21 @@ fn is_not_and_not_in_parse() {
 /// (M8): `@2026-02-31` was 3 March.
 #[test]
 fn a_timestamp_literal_that_is_no_time_is_refused() {
-    let err = parse("stream S = A\n    .where(ts > @2026-02-31)\n    .emit(x: x)\n")
-        .expect_err("no 31 February")
-        .to_string();
+    let refused = parse("stream S = A\n    .where(ts > @2026-02-31)\n    .emit(x: x)\n")
+        .expect_err("no 31 February");
+    let err = refused.to_string();
     assert!(err.contains("`@2026-02-31` is not a time"), "{err}");
+    // The hint gives each form, the one with no zone read as UTC (the
+    // review of #333, B5).
+    let hint = match &refused {
+        varpulis_parser::ParseError::Located { hint, .. } => hint.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        hint.as_deref()
+            .is_some_and(|h| h.contains("@YYYY-MM-DDTHH:MM:SS, which is UTC")),
+        "{hint:?}"
+    );
     assert!(matches!(
         emitted("@2026-01-23T10:00:00+05:30"),
         Expr::Timestamp(1_769_142_600_000_000_000)

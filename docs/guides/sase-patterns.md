@@ -652,9 +652,20 @@ pattern SameUser =
 A match holds the fields of each step's event under `alias_field`, so two
 aliases one of which is the other followed by `_` are refused (E047): with
 `a` and `a_b`, `a.b_x` and `a_b.x` are both `a_b_x`, and the one written last
-was read for both. A closure is a step of a sequence: `all A as b` on a
-stream with no `->` is refused (E020), where it ran as a plain stream and
-`count(b)` and `b.x` had no value.
+was read for both. In a stream, a closure is a step of a sequence: `all A
+as b` on a stream with no `->` is refused (E020), where it ran as a plain
+stream and `count(b)` and `b.x` had no value. A closure on its own is a
+named pattern, which a stream reads:
+
+```vpl
+pattern Burst = all A as b within 1m
+
+stream T = Burst
+    .emit(n: count(b))
+```
+
+Each `A` adds to the run and emits it (`n` is 1, 2, 3), until the minute
+is out and a new run starts.
 
 ### Compound Predicates
 
@@ -1121,7 +1132,7 @@ stream FraudForecast = Transaction as t1
     )
 ```
 
-**Parameters**: `confidence` (min probability, default 0.5), `horizon` (forecast window), `warmup` (learning period, default 100), `max_depth` (PST depth, default 5)
+**Parameters**: `confidence` (min probability, default 0.5), `horizon` (forecast window), `warmup` (learning period, default 100), `max_depth` (PST depth, from 0, default 3)
 
 **Built-in variables** (available after `.forecast()`): `forecast_probability`, `forecast_time`, `forecast_state`, `forecast_context_depth`
 

@@ -46,10 +46,12 @@ pub fn parse_duration(s: &str) -> Result<u64, String> {
 /// `@2024-01-15T10:30:00+05:30`) in nanoseconds since the epoch, or why it
 /// is not a time.
 ///
-/// A date that does not exist, a time past 23:59:59, an offset past 23:59
-/// and a time outside what nanoseconds since 1970 hold in 64 bits (about
-/// 1677 to 2262) are refused. [`parse_timestamp`] moved them: `@2026-02-31`
-/// was 3 March, `@2026-13-01` December, and `+05:30` was five hours.
+/// A time with no `Z` and no offset is UTC. A date that does not exist, a
+/// time past 23:59:59, an offset past 23:59 and a time outside what
+/// nanoseconds since 1970 hold in 64 bits (from 1677-09-21T00:12:44Z to
+/// 2262-04-11T23:47:16Z, at a whole second) are refused.
+/// [`parse_timestamp`] moved them: `@2026-02-31` was 3 March, `@2026-13-01`
+/// December, and `+05:30` was five hours.
 pub fn timestamp_literal(s: &str) -> Result<i64, String> {
     let text = s.strip_prefix('@').unwrap_or(s);
     let number = |part: &str| {
@@ -116,9 +118,9 @@ pub fn timestamp_literal(s: &str) -> Result<i64, String> {
         // The offset is how far the local time is ahead of UTC.
         seconds += hours * 3_600 + minutes * 60 + secs - offset;
     }
-    seconds
-        .checked_mul(1_000_000_000)
-        .ok_or_else(|| "the engine holds times from 1677 to 2262".to_string())
+    seconds.checked_mul(1_000_000_000).ok_or_else(|| {
+        "the engine holds times from 1677-09-21T00:12:44Z to 2262-04-11T23:47:16Z".to_string()
+    })
 }
 
 /// Parse an ISO8601 timestamp like "@2024-01-15" or "@2024-01-15T10:30:00Z" into nanoseconds since epoch
@@ -252,38 +254,57 @@ mod tests {
     #[test]
     fn a_timestamp_literal_is_a_time_or_refused() {
         const S: i64 = 1_000_000_000;
-        assert_eq!(timestamp_literal("@1970-01-01"), Ok(0));
-        assert_eq!(timestamp_literal("@1970-01-01T01:00:00Z"), Ok(3_600 * S));
-        assert_eq!(
-            timestamp_literal("@2026-01-23T10:00:00Z"),
-            Ok(1_769_162_400 * S)
-        );
-        // An offset keeps its minutes: 10:00 at +05:30 is 04:30 UTC.
-        assert_eq!(
-            timestamp_literal("@2026-01-23T10:00:00+05:30"),
-            Ok(1_769_142_600 * S)
-        );
-        assert_eq!(
-            timestamp_literal("@2026-01-23T10:00:00-02:15"),
-            Ok((1_769_162_400 + 2 * 3_600 + 15 * 60) * S)
-        );
-        assert_eq!(timestamp_literal("@2024-02-29"), Ok(1_709_164_800 * S));
-        assert_eq!(timestamp_literal("@1969-12-31T23:59:59Z"), Ok(-S));
-        for bad in [
-            "@2026-02-31",
-            "@2025-02-29",
-            "@2026-13-01",
-            "@2026-00-10",
-            "@2026-04-31",
-            "@2026-01-01T24:00:00Z",
-            "@2026-01-01T10:60:00Z",
-            "@2026-01-01T10:00:60Z",
-            "@2026-01-01T10:00:00+24:00",
-            "@2263-01-01",
-            "@1677-01-01",
+        const BOUNDS: &str = "from 1677-09-21T00:12:44Z to 2262-04-11T23:47:16Z";
+        // Every literal is tried, and every one read wrong is listed.
+        let mut failures = Vec::new();
+        for (literal, want) in [
+            ("@1970-01-01", 0),
+            ("@1970-01-01T01:00:00Z", 3_600 * S),
+            ("@2026-01-23T10:00:00Z", 1_769_162_400 * S),
+            // An offset keeps its minutes: 10:00 at +05:30 is 04:30 UTC.
+            ("@2026-01-23T10:00:00+05:30", 1_769_142_600 * S),
+            (
+                "@2026-01-23T10:00:00-02:15",
+                (1_769_162_400 + 2 * 3_600 + 15 * 60) * S,
+            ),
+            ("@2024-02-29", 1_709_164_800 * S),
+            ("@1969-12-31T23:59:59Z", -S),
+            // A time with no zone is UTC.
+            ("@2026-01-23T10:00:00", 1_769_162_400 * S),
+            // 2000 is a leap year, as every fourth century is; 2100 is not.
+            ("@2000-02-29", 951_782_400 * S),
+            // The bounds, at a whole second: what nanoseconds hold in an i64.
+            ("@1677-09-21T00:12:44Z", -9_223_372_036 * S),
+            ("@2262-04-11T23:47:16Z", 9_223_372_036 * S),
         ] {
-            assert!(timestamp_literal(bad).is_err(), "{bad}");
+            let got = timestamp_literal(literal);
+            if got != Ok(want) {
+                failures.push(format!("{literal}: {got:?}, not {want}"));
+            }
         }
+        for (bad, why) in [
+            ("@2026-02-31", "has 28 days"),
+            ("@2025-02-29", "has 28 days"),
+            ("@2026-13-01", "not one of the 12"),
+            ("@2026-00-10", "not one of the 12"),
+            ("@2026-04-31", "has 30 days"),
+            ("@2026-01-01T24:00:00Z", "not a time of day"),
+            ("@2026-01-01T10:60:00Z", "not a time of day"),
+            ("@2026-01-01T10:00:60Z", "not a time of day"),
+            ("@2026-01-01T10:00:00+24:00", "offset"),
+            ("@2026-01-01T10:00:00+05:60", "offset"),
+            ("@2100-02-29", "has 28 days"),
+            ("@2263-01-01", BOUNDS),
+            ("@1677-01-01", BOUNDS),
+            ("@1677-09-21T00:12:43Z", BOUNDS),
+            ("@2262-04-11T23:47:17Z", BOUNDS),
+        ] {
+            match timestamp_literal(bad) {
+                Err(err) if err.contains(why) => {}
+                other => failures.push(format!("{bad}: {other:?}, not an error that says `{why}`")),
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]

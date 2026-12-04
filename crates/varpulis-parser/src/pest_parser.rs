@@ -3624,8 +3624,8 @@ fn parse_literal(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr> {
                 position: source_span(&inner).start,
                 message: format!("`{}` is not a time: {why}", inner.as_str()),
                 hint: Some(
-                    "write @YYYY-MM-DD, or @YYYY-MM-DDTHH:MM:SS followed by Z or an offset \
-                     +HH:MM"
+                    "write @YYYY-MM-DD, or @YYYY-MM-DDTHH:MM:SS, which is UTC, or followed by \
+                     Z or an offset +HH:MM"
                         .to_string(),
                 ),
             }),

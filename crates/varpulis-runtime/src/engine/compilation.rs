@@ -707,7 +707,17 @@ impl Engine {
                         })
                     };
                     let timeout_ns = match &spec.timeout {
-                        Some(e) => read(".enrich(..., timeout: {})", e)?,
+                        // A timeout of zero times every lookup out, as the
+                        // validator says (E081).
+                        Some(e) => match read(".enrich(..., timeout: {})", e)? {
+                            0 => {
+                                return Err(super::error::EngineError::Compilation(format!(
+                                    "`.enrich(..., timeout: {})`: every lookup would time out",
+                                    varpulis_core::validate::args::render(e)
+                                )))
+                            }
+                            ns => ns,
+                        },
                         None => 5_000_000_000u64,
                     };
                     let cache_ttl_ns = spec
@@ -1953,7 +1963,9 @@ impl Engine {
             },
         };
         let warmup = whole("warmup", &spec.warmup, 0)?.map_or(mode_warmup, |n| n as u64);
-        let max_depth = whole("max_depth", &spec.max_depth, 1)?
+        // A depth of 0 reads no context: the forecast is the frequency of
+        // each next event, a model of order zero.
+        let max_depth = whole("max_depth", &spec.max_depth, 0)?
             .map_or(mode_max_depth, |n| usize::try_from(n).unwrap_or(usize::MAX));
         let flag = |name: &str, e: &Option<Expr>, default: bool| match e {
             None => Ok(default),
