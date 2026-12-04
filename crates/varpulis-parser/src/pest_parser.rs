@@ -12,7 +12,7 @@ use varpulis_core::span::{Span, Spanned};
 use varpulis_core::types::Type;
 
 use crate::error::{ParseError, ParseResult};
-use crate::helpers::{parse_duration, parse_timestamp};
+use crate::helpers::{parse_duration, timestamp_literal};
 use crate::indent::{
     preprocess_indentation_mapped, DEDENT as DEDENT_MARKER, INDENT as INDENT_MARKER,
 };
@@ -2048,19 +2048,43 @@ fn parse_dot_op(pair: pest::iterators::Pair<Rule>) -> ParseResult<StreamOp> {
                 if p.as_rule() == Rule::forecast_params {
                     for param_pair in p.into_inner() {
                         if param_pair.as_rule() == Rule::forecast_param {
+                            let position = source_span(&param_pair).start;
                             let mut inner = param_pair.into_inner();
                             let name = inner.expect_next("forecast param name")?.as_str();
                             let value_pair = inner.expect_next("forecast param value")?;
                             let expr = parse_expr(value_pair)?;
-                            match name {
-                                "confidence" => confidence = Some(expr),
-                                "horizon" => horizon = Some(expr),
-                                "warmup" => warmup = Some(expr),
-                                "max_depth" => max_depth = Some(expr),
-                                "hawkes" => hawkes = Some(expr),
-                                "conformal" => conformal = Some(expr),
-                                "mode" => mode = Some(expr),
-                                _ => {}
+                            // A name it does not read was dropped, and a
+                            // name given twice kept the last value.
+                            let slot = match name {
+                                "confidence" => &mut confidence,
+                                "horizon" => &mut horizon,
+                                "warmup" => &mut warmup,
+                                "max_depth" => &mut max_depth,
+                                "hawkes" => &mut hawkes,
+                                "conformal" => &mut conformal,
+                                "mode" => &mut mode,
+                                _ => {
+                                    return Err(ParseError::Located {
+                                        line: 0,
+                                        column: 0,
+                                        position,
+                                        message: format!(".forecast() does not read `{name}:`"),
+                                        hint: Some(
+                                            ".forecast() reads confidence, horizon, warmup, \
+                                             max_depth, hawkes, conformal and mode"
+                                                .to_string(),
+                                        ),
+                                    })
+                                }
+                            };
+                            if slot.replace(expr).is_some() {
+                                return Err(ParseError::Located {
+                                    line: 0,
+                                    column: 0,
+                                    position,
+                                    message: format!(".forecast() is given `{name}:` twice"),
+                                    hint: Some("give each argument once".to_string()),
+                                });
                             }
                         }
                     }
@@ -2084,12 +2108,33 @@ fn parse_dot_op(pair: pest::iterators::Pair<Rule>) -> ParseResult<StreamOp> {
             let mut cache_ttl = None;
             let mut timeout = None;
             let mut fallback = None;
+            let mut seen: Vec<Rule> = Vec::new();
             for p in inner {
                 if p.as_rule() == Rule::enrich_params {
                     for param_pair in p.into_inner() {
                         if param_pair.as_rule() == Rule::enrich_param {
+                            let position = source_span(&param_pair).start;
                             let param_inner =
                                 param_pair.into_inner().expect_next("enrich param")?;
+                            // Each once: a second one replaced the first.
+                            let rule = param_inner.as_rule();
+                            if seen.contains(&rule) {
+                                let name = param_inner
+                                    .as_str()
+                                    .split(':')
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                return Err(ParseError::Located {
+                                    line: 0,
+                                    column: 0,
+                                    position,
+                                    message: format!(".enrich() is given `{name}:` twice"),
+                                    hint: Some("give each argument once".to_string()),
+                                });
+                            }
+                            seen.push(rule);
                             match param_inner.as_rule() {
                                 Rule::enrich_key_param => {
                                     let expr_pair =
@@ -3571,7 +3616,19 @@ fn parse_literal(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr> {
         Rule::duration => Ok(Expr::Duration(
             parse_duration(inner.as_str()).map_err(ParseError::InvalidDuration)?,
         )),
-        Rule::timestamp => Ok(Expr::Timestamp(parse_timestamp(inner.as_str()))),
+        Rule::timestamp => timestamp_literal(inner.as_str())
+            .map(Expr::Timestamp)
+            .map_err(|why| ParseError::Located {
+                line: 0,
+                column: 0,
+                position: source_span(&inner).start,
+                message: format!("`{}` is not a time: {why}", inner.as_str()),
+                hint: Some(
+                    "write @YYYY-MM-DD, or @YYYY-MM-DDTHH:MM:SS, which is UTC, or followed by \
+                     Z or an offset +HH:MM"
+                        .to_string(),
+                ),
+            }),
         Rule::boolean => Ok(Expr::Bool(inner.as_str() == "true")),
         Rule::null => Ok(Expr::Null),
         _ => Ok(Expr::Null),

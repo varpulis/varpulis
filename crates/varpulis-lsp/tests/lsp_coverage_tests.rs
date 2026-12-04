@@ -33,7 +33,7 @@ fn hover_keyword_stream() {
     let text = "stream SensorData from \"mqtt://localhost\"";
     let h = hover_text(text, 0, 0).unwrap();
     assert!(h.contains("stream"));
-    assert!(h.contains("Declares a data stream"));
+    assert!(h.contains("Declares a stream"));
 }
 
 #[test]
@@ -49,7 +49,7 @@ fn hover_keyword_pattern() {
     let text = "pattern Alert = Warning as a -> Error as b within 5m";
     let h = hover_text(text, 0, 0).unwrap();
     assert!(h.contains("pattern"));
-    assert!(h.contains("SASE+"));
+    assert!(h.contains("named sequence"));
 }
 
 #[test]
@@ -64,15 +64,13 @@ fn hover_keyword_if() {
     let text = "if condition then expr";
     let h = hover_text(text, 0, 0).unwrap();
     assert!(h.contains("if"));
-    assert!(h.contains("Conditional"));
+    assert!(h.contains("if condition then a else b"));
 }
 
+/// The language has no `match`: the hover documented one.
 #[test]
 fn hover_keyword_match() {
-    let text = "match value { }";
-    let h = hover_text(text, 0, 0).unwrap();
-    assert!(h.contains("match"));
-    assert!(h.contains("Pattern matching"));
+    assert!(hover_text("match value { }", 0, 0).is_none());
 }
 
 #[test]
@@ -80,7 +78,7 @@ fn hover_keyword_let() {
     let text = "let x = 5";
     let h = hover_text(text, 0, 0).unwrap();
     assert!(h.contains("let"));
-    assert!(h.contains("immutable"));
+    assert!(h.contains("not reassigned"));
 }
 
 #[test]
@@ -88,7 +86,7 @@ fn hover_keyword_var() {
     let text = "var count = 0";
     let h = hover_text(text, 0, 0).unwrap();
     assert!(h.contains("var"));
-    assert!(h.contains("mutable"));
+    assert!(h.contains("`:=` can reassign"));
 }
 
 #[test]
@@ -96,7 +94,7 @@ fn hover_keyword_const() {
     let text = "const MAX = 100";
     let h = hover_text(text, 0, 0).unwrap();
     assert!(h.contains("const"));
-    assert!(h.contains("compile-time"));
+    assert!(h.contains("known when the program loads"));
 }
 
 #[test]
@@ -112,7 +110,7 @@ fn hover_stream_ops_where() {
     let text = "where condition";
     let h = hover_text(text, 0, 0).unwrap();
     assert!(h.contains("where"));
-    assert!(h.contains("Filter"));
+    assert!(h.contains("Keeps the events"));
 }
 
 #[test]
@@ -120,7 +118,7 @@ fn hover_stream_ops_select() {
     let text = "select expr";
     let h = hover_text(text, 0, 0).unwrap();
     assert!(h.contains("select"));
-    assert!(h.contains("Projects"));
+    assert!(h.contains("new shape"));
 }
 
 #[test]
@@ -128,7 +126,7 @@ fn hover_stream_ops_aggregate() {
     let text = "aggregate something";
     let h = hover_text(text, 0, 0).unwrap();
     assert!(h.contains("aggregate"));
-    assert!(h.contains("Aggregate"));
+    assert!(h.contains("over each window"));
 }
 
 #[test]
@@ -136,7 +134,7 @@ fn hover_stream_ops_window() {
     let text = "window something";
     let h = hover_text(text, 0, 0).unwrap();
     assert!(h.contains("window"));
-    assert!(h.contains("Window types"));
+    assert!(h.contains("sliding: 1m"));
 }
 
 #[test]
@@ -144,7 +142,7 @@ fn hover_stream_ops_emit() {
     let text = "emit something";
     let h = hover_text(text, 0, 0).unwrap();
     assert!(h.contains("emit"));
-    assert!(h.contains("Output"));
+    assert!(h.contains("outputs"));
 }
 
 #[test]
@@ -152,7 +150,7 @@ fn hover_stream_ops_to() {
     let text = "to sink";
     let h = hover_text(text, 0, 0).unwrap();
     assert!(h.contains("to"));
-    assert!(h.contains("sink"));
+    assert!(h.contains("to a connector"));
 }
 
 #[test]
@@ -160,7 +158,7 @@ fn hover_stream_ops_forecast() {
     let text = "forecast params";
     let h = hover_text(text, 0, 0).unwrap();
     assert!(h.contains("forecast"));
-    assert!(h.contains("forecasting"));
+    assert!(h.contains("Predicts"));
 }
 
 #[test]
@@ -168,7 +166,7 @@ fn hover_stream_ops_enrich() {
     let text = "enrich connector";
     let h = hover_text(text, 0, 0).unwrap();
     assert!(h.contains("enrich"));
-    assert!(h.contains("Enriches"));
+    assert!(h.contains("E103"));
 }
 
 #[test]
@@ -176,7 +174,7 @@ fn hover_stream_ops_partition_by() {
     let text = "partition_by key";
     let h = hover_text(text, 0, 0).unwrap();
     assert!(h.contains("partition_by"));
-    assert!(h.contains("Partitions"));
+    assert!(h.contains("Splits the stream by a key"));
 }
 
 /// The load refuses `.trend_aggregate()` (E090), and `.distinct()`,
@@ -205,7 +203,7 @@ fn hover_sase_not() {
     let text = "NOT(EventB)";
     let h = hover_text(text, 0, 0).unwrap();
     assert!(h.contains("NOT"));
-    assert!(h.contains("Negation"));
+    assert!(h.contains("must not occur"));
 }
 
 #[test]
@@ -213,23 +211,23 @@ fn hover_within() {
     let text = "within 5m";
     let h = hover_text(text, 0, 0).unwrap();
     assert!(h.contains("within"));
-    assert!(h.contains("time window"));
+    assert!(h.contains("Bounds the time"));
 }
 
 #[test]
 fn hover_agg_functions() {
     for (name, expected) in [
         ("sum", "sum"),
-        ("avg", "average"),
+        ("avg", "mean"),
         ("count", "count"),
-        ("min", "minimum"),
-        ("max", "maximum"),
+        ("min", "least"),
+        ("max", "greatest"),
         ("stddev", "standard deviation"),
         ("variance", "variance"),
         ("first", "first"),
         ("last", "last"),
-        ("collect", "collects"),
-        ("distinct", "distinct"),
+        ("collect", "closure"),
+        ("count_distinct", "distinct"),
     ] {
         let text = format!("{name} something");
         let h =
@@ -243,11 +241,11 @@ fn hover_agg_functions() {
 
 #[test]
 fn hover_window_types() {
-    for (name, expected) in [
-        ("tumbling", "non-overlapping"),
-        ("sliding", "overlapping"),
-        ("session_window", "session"),
-    ] {
+    // `tumbling(5m)` and `session_window(30s)` are refused (E061): the
+    // forms are `.window(5m)` and `.window(session: 30s)`.
+    assert!(hover_text("tumbling something", 0, 0).is_none());
+    assert!(hover_text("session_window something", 0, 0).is_none());
+    for (name, expected) in [("sliding", "every minute"), ("session", "gap")] {
         let text = format!("{name} something");
         let h =
             hover_text(&text, 0, 0).unwrap_or_else(|| panic!("hover should exist for '{name}'"));
@@ -261,11 +259,10 @@ fn hover_window_types() {
 #[test]
 fn hover_builtin_functions() {
     for (name, expected) in [
-        ("now", "current timestamp"),
-        ("len", "length"),
+        ("len", "characters"),
         ("abs", "absolute"),
         ("sqrt", "square root"),
-        ("pow", "power"),
+        ("pow", "exponent"),
         ("floor", "Rounds down"),
         ("ceil", "Rounds up"),
         ("round", "Rounds"),
@@ -285,12 +282,10 @@ fn hover_types() {
     for (name, expected) in [
         ("int", "integer"),
         ("float", "floating-point"),
-        ("bool", "Boolean"),
-        ("str", "String type"),
-        ("timestamp", "Timestamp"),
-        ("duration", "Duration"),
-        ("list", "list"),
-        ("map", "map"),
+        ("bool", "`true` or `false`"),
+        ("str", "string"),
+        ("timestamp", "point in time"),
+        ("duration", "length of time"),
     ] {
         let text = format!("{name} something");
         let h =
@@ -302,25 +297,15 @@ fn hover_types() {
     }
 }
 
+/// `now()`, `map()`, `filter()` and `reduce()` are no functions (E050),
+/// and `list`, `map` and `Stream<T>` are no types a program can use: the
+/// hovers documented them.
 #[test]
 fn hover_stream_type() {
-    let text = "Stream something";
-    let h = hover_text(text, 0, 0).unwrap();
-    assert!(h.contains("Stream<T>"));
-}
-
-#[test]
-fn hover_collection_functions() {
-    for (name, expected) in [
-        ("filter", "Filters a collection"),
-        ("reduce", "Reduces a collection"),
-    ] {
-        let text = format!("{name} something");
-        let h =
-            hover_text(&text, 0, 0).unwrap_or_else(|| panic!("hover should exist for '{name}'"));
+    for name in ["now", "Stream", "list", "map", "filter", "reduce"] {
         assert!(
-            h.contains(expected),
-            "hover for '{name}' should contain '{expected}', got: {h}"
+            hover_text(&format!("{name} something"), 0, 0).is_none(),
+            "{name}"
         );
     }
 }
@@ -328,9 +313,9 @@ fn hover_collection_functions() {
 #[test]
 fn hover_logical_operators() {
     for (name, expected) in [
-        ("and", "Logical AND"),
-        ("or", "Logical OR"),
-        ("not", "Logical NOT"),
+        ("and", "Logical and"),
+        ("or", "Logical or"),
+        ("not", "Logical not"),
     ] {
         let text = format!("{name} something");
         let h =
@@ -346,7 +331,7 @@ fn hover_logical_operators() {
 fn hover_literals() {
     assert!(hover_text("true", 0, 0).unwrap().contains("true"));
     assert!(hover_text("false", 0, 0).unwrap().contains("false"));
-    assert!(hover_text("null", 0, 0).unwrap().contains("Null"));
+    assert!(hover_text("null", 0, 0).unwrap().contains("No value"));
 }
 
 #[test]
@@ -852,10 +837,13 @@ fn completion_after_dot() {
     assert!(labels.contains(&"window"));
     assert!(labels.contains(&"emit"));
     assert!(labels.contains(&"to"));
-    assert!(labels.contains(&"tap"));
     assert!(labels.contains(&"partition_by"));
     assert!(labels.contains(&"forecast"));
-    assert!(labels.contains(&"enrich"));
+    // `.tap()` and `.merge()` are no operators the engine runs, and it
+    // refuses `.enrich()` (E103).
+    for refused in ["tap", "merge", "enrich"] {
+        assert!(!labels.contains(&refused), "offers `.{refused}()`");
+    }
     // The load refuses these (E090): the editor does not offer them. Nor
     // the joins, which are a stream's source and do not parse as methods.
     for refused in [
@@ -970,13 +958,25 @@ fn completion_in_aggregate() {
     let items = get_completions(text, pos(0, 23));
     let labels: Vec<&str> = items.iter().map(|c| c.label.as_str()).collect();
     for func in [
-        "sum", "avg", "count", "min", "max", "stddev", "variance", "first", "last", "collect",
-        "distinct",
+        "sum",
+        "avg",
+        "count",
+        "min",
+        "max",
+        "stddev",
+        "first",
+        "last",
+        "count_distinct",
+        "ema",
     ] {
         assert!(
             labels.contains(&func),
             "aggregate completions should contain '{func}'"
         );
+    }
+    // Not aggregate functions: refused in `.aggregate()` (E070).
+    for func in ["variance", "collect", "distinct"] {
+        assert!(!labels.contains(&func), "offers {func}()");
     }
 }
 
@@ -1022,12 +1022,15 @@ fn completion_expression_context() {
     let items = get_completions(text, pos(1, 13));
     let labels: Vec<&str> = items.iter().map(|c| c.label.as_str()).collect();
     assert!(labels.contains(&"if"));
-    assert!(labels.contains(&"match"));
     assert!(labels.contains(&"true"));
     assert!(labels.contains(&"false"));
     assert!(labels.contains(&"null"));
-    assert!(labels.contains(&"now"));
     assert!(labels.contains(&"len"));
+    // No `match` in the language, and no `now()`: they do not parse or are
+    // unknown functions (E050).
+    for gone in ["match", "now", "map", "filter", "reduce"] {
+        assert!(!labels.contains(&gone), "offers {gone}");
+    }
 }
 
 #[test]

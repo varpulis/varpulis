@@ -506,6 +506,110 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "2:5:",
         "`x is 3`: `is` compares with `null` only",
     ),
+    // L1: a match holds `a.b_x` and `a_b.x` under one name, and the one
+    // written last was read for both (E047).
+    (
+        "stream M = A as a -> B as a_b\n    .within(10s)\n    .emit(v: a.b_x, w: a_b.x)\n",
+        "1:1:",
+        "aliases `a` and `a_b` collide: `a.b_x` and `a_b.x` are one field of the match",
+    ),
+    (
+        "pattern P = A as x -> B as x_y within 10s\nstream S = P\n    .emit(v: x_y.z)\n",
+        "1:1:",
+        "aliases `x` and `x_y` collide",
+    ),
+    // A closure is a step of a sequence: `all A as b` with no `->` ran as
+    // a plain stream, so `count(b)` and `b.x` had no value.
+    (
+        "stream T = all A as b\n    .emit(n: count(b), x: b.x)\n",
+        "1:1:",
+        "`all A` on a stream with no `->` has no meaning",
+    ),
+    // L9: E024 was decided on the stream's source alone, so a sequence that
+    // reads in a later step a stream that emits, or a named pattern that
+    // reads a stream, loaded and dropped nothing of what that stream sends.
+    (
+        "stream W = A\n    .where(x > 0)\n    .emit(x: x)\nstream S = B as b -> W as w\n    \
+         .within(10s)\n    .allowed_lateness(1s)\n    .emit(x: w.x)\n",
+        "6:5:",
+        "the stream `W` emits",
+    ),
+    (
+        "stream W = A\n    .where(x > 0)\npattern P = B as b -> W as w within 10s\nstream S = P\n    \
+         .allowed_lateness(1s)\n    .emit(x: w.x)\n",
+        "5:5:",
+        "the stream `W` emits",
+    ),
+    // M8: a timestamp literal that is no time was moved to one:
+    // `@2026-02-31` was 3 March, `@2026-13-01` December.
+    (
+        "stream S = A\n    .where(ts > @2026-02-31)\n    .emit(x: x)\n",
+        "Line 2, column 17:",
+        "`@2026-02-31` is not a time: 2026-02 has 28 days",
+    ),
+    (
+        "stream S = A\n    .where(ts > @2026-13-01T10:00:00Z)\n    .emit(x: x)\n",
+        "Line 2, column 17:",
+        "month 13 is not one of the 12",
+    ),
+    // `.forecast()` fell back to its mode's default on a value it could not
+    // read, and dropped a name it does not know.
+    (
+        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(confidence: \"high\")\n    \
+         .emit(p: forecast_probability)\n",
+        "3:5:",
+        "`.forecast(confidence: \"high\")`: the engine does not read this value",
+    ),
+    (
+        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(confidence: 1.5)\n    \
+         .emit(p: forecast_probability)\n",
+        "3:5:",
+        "`.forecast(confidence: 1.5)`",
+    ),
+    (
+        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(horizon: 5)\n    \
+         .emit(p: forecast_probability)\n",
+        "3:5:",
+        "`.forecast(horizon: 5)`",
+    ),
+    (
+        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(mode: \"fastest\")\n    \
+         .emit(p: forecast_probability)\n",
+        "3:5:",
+        "`.forecast(mode: \"fastest\")`",
+    ),
+    (
+        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(max_depth: -1)\n    \
+         .emit(p: forecast_probability)\n",
+        "3:5:",
+        "`.forecast(max_depth: -1)`",
+    ),
+    // The forecaster allocated its context by the depth: `check` and the
+    // load aborted the process.
+    (
+        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(max_depth: 33)\n    \
+         .emit(p: forecast_probability)\n",
+        "3:5:",
+        "`.forecast(max_depth: 33)`",
+    ),
+    (
+        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(hawkes: 1)\n    \
+         .emit(p: forecast_probability)\n",
+        "3:5:",
+        "`.forecast(hawkes: 1)`",
+    ),
+    (
+        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(depth: 3)\n    \
+         .emit(p: forecast_probability)\n",
+        "Line 3, column 15:",
+        ".forecast() does not read `depth:`",
+    ),
+    (
+        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(warmup: 10, warmup: 20)\n    \
+         .emit(p: forecast_probability)\n",
+        "Line 3, column 27:",
+        ".forecast() is given `warmup:` twice",
+    ),
 ];
 
 #[test]
@@ -547,6 +651,22 @@ fn the_working_forms_of_what_pr_5_refuses_load() {
         // refused (E062 is for literals).
         "stream S = A\n    .emit(v: x + 9223372036854775807, w: x << 64, z: 7 / x)\n",
         "stream S = A\n    .where(x is not null and y is null)\n    .emit(x: x)\n",
+        // `ab` and `b_a` are not an alias followed by `_` (E047).
+        "stream M = A as a -> B as ab -> C as b_a\n    .within(10s)\n    .emit(v: ab.x)\n",
+        // A closure between two steps.
+        "stream T = X as x -> all A as b -> Y as y\n    .within(1m)\n    .emit(n: count(b))\n",
+        // A sequence of input events may drop the late ones.
+        "stream S = A as a -> B as b\n    .within(10s)\n    .allowed_lateness(1s)\n    .emit(x: b.x)\n",
+        "stream S = A\n    .where(ts > @2024-02-29T23:59:59+05:30)\n    .emit(x: x)\n",
+        "const H = 2m\nstream S = A as a -> B as b\n    .within(5m)\n    \
+         .forecast(confidence: 1, horizon: H, warmup: 0, max_depth: 1, hawkes: false, \
+         conformal: true, mode: \"fast\")\n    .emit(p: forecast_probability)\n",
+        // A depth of 0 reads no context, a model of order zero; 32 is the
+        // deepest.
+        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(max_depth: 0)\n    \
+         .emit(p: forecast_probability)\n",
+        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(max_depth: 32)\n    \
+         .emit(p: forecast_probability)\n",
     ] {
         if let Err(e) = Program::compile_with(vpl, &options) {
             panic!("{e}\n{vpl}");

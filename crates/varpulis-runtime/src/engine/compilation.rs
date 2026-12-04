@@ -694,33 +694,51 @@ impl Engine {
                     continue;
                 }
                 StreamOp::Enrich(spec) => {
-                    // Resolve timeout (default 5s = 5_000_000_000 ns)
+                    // The timeout and the cache's time to live are read
+                    // once, as every duration argument is (the validator
+                    // refuses what this refuses): a timeout that was not a
+                    // duration literal was 5 seconds, a time to live none.
+                    let read = |written: &str, e: &varpulis_core::ast::Expr| {
+                        varpulis_core::validate::args::duration_ns(e).map_err(|why| {
+                            super::error::EngineError::Compilation(format!(
+                                "`{}`: {why}",
+                                written.replace("{}", &varpulis_core::validate::args::render(e))
+                            ))
+                        })
+                    };
                     let timeout_ns = match &spec.timeout {
-                        Some(varpulis_core::ast::Expr::Duration(ns)) => *ns,
-                        _ => 5_000_000_000u64,
+                        // A timeout of zero times every lookup out, as the
+                        // validator says (E081).
+                        Some(e) => match read(".enrich(..., timeout: {})", e)? {
+                            0 => {
+                                return Err(super::error::EngineError::Compilation(format!(
+                                    "`.enrich(..., timeout: {})`: every lookup would time out",
+                                    varpulis_core::validate::args::render(e)
+                                )))
+                            }
+                            ns => ns,
+                        },
+                        None => 5_000_000_000u64,
                     };
-                    // Resolve cache TTL
-                    let cache_ttl_ns = match &spec.cache_ttl {
-                        Some(varpulis_core::ast::Expr::Duration(ns)) => Some(*ns),
-                        _ => None,
-                    };
-                    // Resolve fallback value
-                    let fallback = match &spec.fallback {
-                        Some(varpulis_core::ast::Expr::Str(s)) => {
-                            Some(varpulis_core::Value::str(s.as_str()))
+                    let cache_ttl_ns = spec
+                        .cache_ttl
+                        .as_ref()
+                        .map(|e| read(".enrich(..., cache_ttl: {})", e))
+                        .transpose()?;
+                    // The grammar takes a literal; each kind is a value.
+                    let fallback = spec.fallback.as_ref().map(|e| match e {
+                        varpulis_core::ast::Expr::Str(s) => varpulis_core::Value::str(s.as_str()),
+                        varpulis_core::ast::Expr::Int(i) => varpulis_core::Value::Int(*i),
+                        varpulis_core::ast::Expr::Float(f) => varpulis_core::Value::Float(*f),
+                        varpulis_core::ast::Expr::Bool(b) => varpulis_core::Value::Bool(*b),
+                        varpulis_core::ast::Expr::Duration(ns) => {
+                            varpulis_core::Value::Duration(*ns)
                         }
-                        Some(varpulis_core::ast::Expr::Int(i)) => {
-                            Some(varpulis_core::Value::Int(*i))
+                        varpulis_core::ast::Expr::Timestamp(ns) => {
+                            varpulis_core::Value::Timestamp(*ns)
                         }
-                        Some(varpulis_core::ast::Expr::Float(f)) => {
-                            Some(varpulis_core::Value::Float(*f))
-                        }
-                        Some(varpulis_core::ast::Expr::Bool(b)) => {
-                            Some(varpulis_core::Value::Bool(*b))
-                        }
-                        Some(varpulis_core::ast::Expr::Null) => Some(varpulis_core::Value::Null),
-                        _ => None,
-                    };
+                        _ => varpulis_core::Value::Null,
+                    });
                     runtime_ops.push(RuntimeOp::Enrich(EnrichConfig {
                         connector_name: spec.connector_name.clone(),
                         key_expr: (*spec.key_expr).clone(),
@@ -1870,10 +1888,29 @@ impl Engine {
             ));
         }
 
-        // Resolve mode preset first, then allow explicit params to override
+        // Each argument is read as written or the load is refused, as the
+        // validator refuses it: one the engine could not read fell back to
+        // the mode's default.
+        use varpulis_core::ast::Expr;
+        use varpulis_core::validate::args::{
+            duration_ns, literal, render, whole_number, FORECAST_MAX_DEPTH,
+        };
+        let refuse = |written: String, takes: &str| {
+            super::error::EngineError::Compilation(format!(
+                "`.forecast({written})`: the engine does not read this value; it takes {takes}"
+            ))
+        };
         let mode_str = match &spec.mode {
-            Some(varpulis_core::ast::Expr::Str(s)) => Some(s.as_str()),
-            _ => None,
+            None => None,
+            Some(Expr::Str(s)) if matches!(s.as_str(), "fast" | "balanced" | "accurate") => {
+                Some(s.as_str())
+            }
+            Some(e) => {
+                return Err(refuse(
+                    format!("mode: {}", render(e)),
+                    "\"fast\", \"balanced\" or \"accurate\"",
+                ))
+            }
         };
 
         // Mode presets: defaults that can be overridden by explicit params
@@ -1891,32 +1928,59 @@ impl Engine {
             _ => (0.5, 100, 3, true, true, true),
         };
 
-        // Extract forecast parameters — explicit params override mode defaults
+        // Explicit params override the mode's defaults.
         let confidence = match &spec.confidence {
-            Some(varpulis_core::ast::Expr::Float(f)) => *f,
-            Some(varpulis_core::ast::Expr::Int(i)) => *i as f64,
-            _ => mode_confidence,
+            None => mode_confidence,
+            Some(e) => match literal(e) {
+                Some(Expr::Float(f)) if (0.0..=1.0).contains(&f) => f,
+                Some(Expr::Int(n @ 0..=1)) => n as f64,
+                _ => {
+                    return Err(refuse(
+                        format!("confidence: {}", render(e)),
+                        "a probability from 0 to 1",
+                    ))
+                }
+            },
         };
         let horizon_ns = match &spec.horizon {
-            Some(varpulis_core::ast::Expr::Duration(ns)) => *ns,
-            _ => global_within.map_or(300_000_000_000, |d| d.as_nanos() as u64),
+            None => global_within.map_or(300_000_000_000, |d| d.as_nanos() as u64),
+            Some(e) => match duration_ns(e) {
+                Ok(ns) if ns > 0 => ns,
+                _ => {
+                    return Err(refuse(
+                        format!("horizon: {}", render(e)),
+                        "a duration above zero",
+                    ))
+                }
+            },
         };
-        let warmup = match &spec.warmup {
-            Some(varpulis_core::ast::Expr::Int(n)) => *n as u64,
-            _ => mode_warmup,
+        let whole = |name: &str, e: &Option<Expr>, takes: std::ops::RangeInclusive<i64>| match e {
+            None => Ok(None),
+            Some(e) => match literal(e) {
+                Some(Expr::Int(n)) if takes.contains(&n) => Ok(Some(n)),
+                _ => Err(refuse(
+                    format!("{name}: {}", render(e)),
+                    &whole_number(&takes),
+                )),
+            },
         };
-        let max_depth = match &spec.max_depth {
-            Some(varpulis_core::ast::Expr::Int(n)) => *n as usize,
-            _ => mode_max_depth,
+        let warmup = whole("warmup", &spec.warmup, 0..=i64::MAX)?.map_or(mode_warmup, |n| n as u64);
+        // A depth of 0 reads no context: the forecast is the frequency of
+        // each next event, a model of order zero. The forecaster allocates
+        // its context by the depth, so the bound keeps it a size the engine
+        // sets.
+        let max_depth = whole("max_depth", &spec.max_depth, 0..=FORECAST_MAX_DEPTH)?
+            .map_or(mode_max_depth, |n| usize::try_from(n).unwrap_or(usize::MAX));
+        let flag = |name: &str, e: &Option<Expr>, default: bool| match e {
+            None => Ok(default),
+            Some(Expr::Bool(b)) => Ok(*b),
+            Some(e) => Err(refuse(
+                format!("{name}: {}", render(e)),
+                "`true` or `false`",
+            )),
         };
-        let hawkes = match &spec.hawkes {
-            Some(varpulis_core::ast::Expr::Bool(b)) => *b,
-            _ => mode_hawkes,
-        };
-        let conformal = match &spec.conformal {
-            Some(varpulis_core::ast::Expr::Bool(b)) => *b,
-            _ => mode_conformal,
-        };
+        let hawkes = flag("hawkes", &spec.hawkes, mode_hawkes)?;
+        let conformal = flag("conformal", &spec.conformal, mode_conformal)?;
         let adaptive_warmup = mode_adaptive && spec.warmup.is_none();
 
         // Build NFA transition map from SASE engine

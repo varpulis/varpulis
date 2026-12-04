@@ -23,6 +23,24 @@ use crate::ast::{BinOp, Expr, StreamSource, UnaryOp};
 /// 292 years. Several places compute with signed nanoseconds.
 pub const MAX_DURATION_NS: u64 = i64::MAX as u64;
 
+/// The deepest context `.forecast(max_depth: ...)` takes.
+///
+/// The forecaster holds a context of that length, allocated when the
+/// program loads, and adds up to that many nodes to its tree an event, so
+/// the depth is a size the program sets: `max_depth: 100000000000` aborted
+/// the process at load. The modes use 3 and 5.
+pub const FORECAST_MAX_DEPTH: i64 = 32;
+
+/// What a whole-number argument takes, as a refusal says it: "a whole
+/// number from 0 up", or "from 0 to 32".
+pub fn whole_number(takes: &std::ops::RangeInclusive<i64>) -> String {
+    if *takes.end() == i64::MAX {
+        format!("a whole number from {} up", takes.start())
+    } else {
+        format!("a whole number from {} to {}", takes.start(), takes.end())
+    }
+}
+
 /// Why an expression is not a duration load can evaluate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

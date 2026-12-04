@@ -1593,6 +1593,13 @@ fn a_value_left_out_is_counted_whatever_the_cause() {
             1,
         ),
         (
+            "a .select() field that the .emit() after it reads again, at both",
+            "stream S = A\n    .select(v: x / zero, k: 1)\n    .emit(v: v, k: k)\n".into(),
+            r#""x":3,"zero":0"#,
+            k(),
+            2,
+        ),
+        (
             "an emit statement of a .process() function",
             "event A:\n    x: int\n\nevent Out:\n    v: int\n    k: int\n\n\
              fn relay(x: int):\n    emit Out(v: x / 0, k: 1)\n\n\
@@ -1639,6 +1646,27 @@ fn an_aggregate_counts_the_inputs_it_skips() {
     );
     assert_eq!(out[0], serde_json::json!({"n": 3, "m": 16.0}));
     assert_eq!(losses.values_left_out, 1, "{losses:?}");
+    // Sliding windows of 10 s every 5 s: the event at 6 s is in two of
+    // them, and the aggregate of each skips it.
+    let (out, losses) = counted(
+        "stream S = A\n    .window(10s, sliding: 5s)\n    .aggregate(n: count(), m: max(x ** 2))\n    \
+         .emit(n: n, m: m)\n",
+        &[
+            ("A", 1, r#""x":3"#),
+            ("A", 6, r#""x":5000000000"#),
+            ("A", 8, r#""x":4"#),
+            ("A", 40, r#""x":1"#),
+        ],
+    );
+    assert_eq!(
+        out,
+        vec![
+            serde_json::json!({"n": 3, "m": 16.0}),
+            serde_json::json!({"n": 2, "m": 16.0}),
+            serde_json::json!({"n": 1, "m": 1.0}),
+        ]
+    );
+    assert_eq!(losses.values_left_out, 2, "{losses:?}");
     let (_, losses) = counted(
         "stream S = A\n    .window(10s)\n    .aggregate(s: sum(x))\n    .emit(s: s)\n",
         &[
@@ -1753,6 +1781,147 @@ fn the_lateness_is_measured_from_the_clock_the_watermark_holds_back() {
         ]
     );
     assert_eq!(losses, 0);
+}
+
+/// The review of #333, B4: `.forecast(max_depth: 0)` loads and runs a model
+/// of order zero, which reads no context: each forecast is made at depth 0,
+/// where a depth of 1 reads the event before. 5b refused it, in the
+/// validator and at load.
+#[test]
+fn a_forecast_of_depth_zero_reads_no_context() {
+    let types = "CCBAAACACAABBACABAACABACACCBCACCACCAAACBBCBBCCCCCACBCBCAABCC";
+    let events: Vec<(&str, i64, &str)> = (0..types.len())
+        .map(|i| (&types[i..=i], i64::try_from(i).unwrap(), ""))
+        .collect();
+    let depths = |depth: u32| -> Vec<i64> {
+        let vpl = format!(
+            "stream S = A as a\n    -> B as b\n    .within(5m)\n    \
+             .forecast(warmup: 0, max_depth: {depth}, confidence: 0.0)\n    \
+             .emit(d: forecast_context_depth)\n"
+        );
+        let (out, _) = counted(&vpl, &events);
+        out.iter()
+            .filter_map(|e| e.get("d").and_then(serde_json::Value::as_i64))
+            .collect()
+    };
+    let zero = depths(0);
+    let one = depths(1);
+    assert!(!zero.is_empty() && zero.iter().all(|d| *d == 0), "{zero:?}");
+    assert!(one.contains(&1), "{one:?}");
+}
+
+/// The review of #333, B2: a closure on its own, refused on a stream
+/// (E020), runs as a named pattern, as E020's hint offers: each `A` adds to
+/// the run, until the minute is out.
+#[test]
+fn a_lone_closure_runs_as_a_named_pattern() {
+    let (out, losses) = counted(
+        "pattern P = all A as b within 1m\nstream T = P\n    .emit(n: count(b))\n",
+        &[("A", 0, ""), ("A", 10, ""), ("A", 20, ""), ("A", 80, "")],
+    );
+    assert_eq!(
+        out,
+        vec![
+            serde_json::json!({"n": 1}),
+            serde_json::json!({"n": 2}),
+            serde_json::json!({"n": 3}),
+            serde_json::json!({"n": 1}),
+        ]
+    );
+    assert_eq!(losses, varpulis_engine::LossCounters::default());
+}
+
+/// The review of #333, B1: in a stream's own sequence, a step or a `.not()`
+/// that names a stream which only filters reads that stream's source with
+/// its `.where()`, so `.allowed_lateness()` applies there as it does when
+/// the filter is written in the step: the late event is dropped and
+/// counted. So in the first step. 5b refused the three, and main the first.
+#[test]
+fn lateness_applies_through_a_stream_that_only_filters() {
+    // `W` filters, in a `.where()` or in its source, and a watermark of its
+    // own changes nothing of that.
+    let ws = [
+        "stream W = A\n    .where(x > 0)\n",
+        "stream W = A where x > 0\n",
+        "stream W = A\n    .where(x > 0)\n    .watermark(out_of_order: 1s)\n",
+    ];
+    let late = "    .within(10s)\n    .allowed_lateness(1s)\n";
+    // Each position: the stream read through `W`, the same with the filter
+    // in the step, and events where one `A` comes late for the stream.
+    // What the stream gives with the lateness, and without it.
+    #[allow(clippy::type_complexity)]
+    let cases: [(
+        &str,
+        &str,
+        &str,
+        &str,
+        Vec<(&str, i64, &str)>,
+        serde_json::Value,
+    ); 3] = [
+        (
+            "a later step",
+            "stream S = B as b -> W as w\n",
+            "stream S = B as b -> A where x > 0 as w\n",
+            "    .emit(b: b.n, x: w.x)\n",
+            vec![
+                ("B", 0, r#""n":1"#),
+                ("A", 8, r#""x":-1"#),
+                ("B", 8, r#""n":2"#),
+                ("A", 5, r#""x":5"#),
+                ("A", 9, r#""x":6"#),
+            ],
+            serde_json::json!([[{"b": 1, "x": 6}, {"b": 2, "x": 6}], [{"b": 1, "x": 5}, {"b": 2, "x": 5}]]),
+        ),
+        (
+            "a .not()",
+            "stream S = B as b -> C as c\n    .not(W)\n",
+            "stream S = B as b -> C as c\n    .not(A where x > 0)\n",
+            "    .emit(b: b.n)\n",
+            vec![
+                ("B", 0, r#""n":1"#),
+                ("B", 4, r#""n":2"#),
+                ("A", 8, r#""x":-1"#),
+                ("A", 2, r#""x":5"#),
+                ("C", 9, ""),
+            ],
+            serde_json::json!([[{"b": 1}, {"b": 2}], []]),
+        ),
+        (
+            "the first step",
+            "stream S = W as w -> B as b\n",
+            "stream S = A where x > 0 as w -> B as b\n",
+            "    .emit(x: w.x, b: b.n)\n",
+            vec![
+                ("A", 0, r#""x":1"#),
+                ("A", 8, r#""x":-1"#),
+                ("B", 8, r#""n":1"#),
+                ("A", 5, r#""x":5"#),
+                ("B", 9, r#""n":2"#),
+            ],
+            serde_json::json!([[{"x": 1, "b": 1}], [{"x": 1, "b": 1}, {"x": 5, "b": 2}]]),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for ((case, through, written, emit, events, outputs), w) in
+        cases.iter().flat_map(|c| ws.iter().map(move |w| (c, w)))
+    {
+        let run =
+            |head: &str, lateness: &str| counted(&format!("{w}{head}{lateness}{emit}"), events);
+        let (got, losses) = run(through, late);
+        let (want, written_losses) = run(written, late);
+        let (without, _) = run(through, "    .within(10s)\n");
+        if got != want
+            || losses.late_events != 1
+            || written_losses.late_events != 1
+            || serde_json::json!([got, without]) != *outputs
+        {
+            failures.push(format!(
+                "{case}, {w:?}: through W {got:?} ({losses:?}), written {want:?} \
+                 ({written_losses:?}), without lateness {without:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// An event whose time cannot be read was placed at its arrival time, and

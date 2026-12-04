@@ -159,6 +159,50 @@ at load, with the line, the construct as written and what is accepted.
   `-(-9223372036854775807 - 1)` made the constant folder panic in a debug
   build. The check reads operators, not calls: `pow(2, 70)` loads, and has
   no value on any event. `is` with anything but `null` on its right: E063.
+- Two aliases of one sequence, or of one named pattern, one of which is
+  the other followed by `_` (`a` and `a_b`): the match holds `a.b_x` and
+  `a_b.x` under one name, and the one written last was read for both.
+  E047.
+- `all A as b` on a stream with no `->`: it ran as a plain stream, and
+  `count(b)` and `b.x` had no value. E020.
+- `.allowed_lateness()` on a stream that reads what another stream emits
+  in a later step of its sequence or in a `.not()`, or that reads another
+  stream in a step of the named pattern it reads. E024 was decided on the
+  stream's source alone, so `A as a -> W as w`, with a `W` that emits,
+  loaded and dropped none of what `W` sends. A step or a `.not()` of the
+  stream's own sequence that names a stream which only filters an event
+  type, declared above, reads that type, and the lateness applies there:
+  it stays accepted, and so is now such a stream as the first step, which
+  E024 refused.
+- A timestamp literal that is not a time: `@2026-02-31` was 3 March,
+  `@2026-13-01` December, a time past `2262-04-11T23:47:16Z` the last one
+  the engine holds, and an offset `+05:30` was five hours. A parse error,
+  with the literal and why, and the bounds when it is out of them. A time
+  with no `Z` and no offset is UTC, as it was.
+- A `.forecast()` argument the engine cannot read: a `confidence` that is
+  not a number from 0 to 1, a `horizon` that is not a duration above zero,
+  a `warmup` or a `max_depth` that is not a whole number from 0 (a depth
+  of 0 reads no context, a model of order zero, which the engine runs; a
+  depth above 32 is in the next section),
+  a `hawkes` or a `conformal` that is not `true` or `false`, a `mode` that
+  is not `"fast"`, `"balanced"` or `"accurate"` (E061, E081). Each fell
+  back to the mode's default. A name `.forecast()` does not read was
+  dropped, and one given twice kept the last value: a parse error now.
+- `.enrich()`'s `timeout` and `cache_ttl` are durations read at load (E061);
+  a timeout that was not a duration literal was 5 seconds, and such a
+  time to live turned the cache off. A timeout of zero (E081) and an
+  argument given twice (a parse error) are refused. This is for a host
+  that embeds the runtime's engine: `Program` refuses `.enrich()` (E103).
+
+### Changed (breaking): a forecast deeper than 32 is refused
+
+`.forecast(max_depth: ...)` takes a whole number from 0 to 32. A deeper
+one is refused (E081) with the bound in the message: `` `.forecast(max_depth:
+33)`: the engine does not read this value; it takes a whole number from 0
+to 32`` at load, and the same in `check`, the bound as its hint. A deeper
+one ran before: the forecaster allocates a context of that length when the
+program loads, so `max_depth: 100000000000` aborted the process at load,
+`check` included. The modes use 3 and 5.
 
 ### Changed (breaking): results that change, in patterns
 
@@ -469,7 +513,9 @@ It is the same window on both execution paths and in every build.
   none), and each event an aggregate skipped because the expression it
   aggregates had none. Such a field was left out, and such an event
   skipped, in silence: `max(x ** 2)` over 3, 5000000000 and 4 is 16, and
-  now says that it left one value out.
+  now says that it left one value out. It counts at each operator, so one
+  event can count at several: at a `.select()` and the `.emit()` that
+  reads its field again, or at each sliding window that holds it.
 
 ### Fixed: the editor offers what `check` accepts
 
@@ -479,6 +525,18 @@ It is the same window on both execution paths and in every build.
   parse) or without a time window (E013). It offers `.window(5m)`,
   `10m, sliding: 1m` and `session: 30s` in a window,
   `.aggregate(n: count())`, and a `stream (join)` with its `.window()`.
+- Nor `.select({ ... })`, `.tap(|e| => ...)`, `.merge(a, b)`, `match`, a
+  function whose body is in braces (they do not parse), `.alert(webhook:
+  ...)` (E104), `.enrich(...)` (E103), `context` (E101), `now()`, `map()`,
+  `filter()` and `reduce()` (E050), `variance()`, `collect()` and
+  `distinct()` in an `.aggregate()` (E070), or `http(base_url: ...)`: the
+  connector reads `url` (W080). It offers `.select(name: expression)`,
+  `.alert(message: ...)`, `count_distinct()` and `ema()`, and a sequence
+  whose second step carries its `where`. Each completion is checked, as
+  inserted, against the editor's own diagnostics.
+- The hover texts showed the same refused forms, and `.window(tumbling(5m))`,
+  events declared in braces, `|x| => x` and `match`. Each example a hover
+  shows is now a program the editor accepts, which a test checks.
 
 ### Fixed: names, chains and arguments read as written
 

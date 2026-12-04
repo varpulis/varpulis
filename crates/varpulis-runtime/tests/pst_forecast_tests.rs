@@ -37,6 +37,50 @@ async fn run(code: &str, events: Vec<Event>) -> Vec<Event> {
     out
 }
 
+/// The engine reads `.forecast()`'s arguments as written or refuses the
+/// load. One it could not read fell back to its mode's default: a
+/// confidence of `"high"` was 0.5, a horizon of `5` the sequence's
+/// `.within()`, a mode of `"fastest"` the balanced one.
+#[tokio::test]
+async fn a_forecast_argument_is_read_as_written_or_refused() {
+    let load = |args: &str| {
+        let code = format!(
+            "const H = 2m\nstream F = A as a\n    -> B as b\n    .within(5m)\n    \
+             .forecast({args})\n    .emit(p: forecast_probability)\n"
+        );
+        let program = parse(&code).expect("parse");
+        let (tx, _rx) = mpsc::channel(16);
+        let mut engine = Engine::new(tx);
+        engine.load(&program).map_err(|e| e.to_string())
+    };
+    for args in [
+        "confidence: \"high\"",
+        "confidence: 2",
+        "horizon: 5",
+        "horizon: 0s",
+        "warmup: -1",
+        "warmup: 2.5",
+        "max_depth: -1",
+        "max_depth: 33",
+        "hawkes: 1",
+        "conformal: \"yes\"",
+        "mode: \"fastest\"",
+    ] {
+        let refused = load(args).expect_err(args);
+        assert!(
+            refused.contains(&format!("`.forecast({args})`")),
+            "{args}: {refused}"
+        );
+    }
+    load("confidence: 1, horizon: H, warmup: 0, max_depth: 1, hawkes: false, mode: \"fast\"")
+        .expect("every argument read");
+    // A depth of 0 reads no context, a model of order zero (the review of
+    // #333, B4).
+    load("max_depth: 0").expect("a depth of 0");
+    // The deepest context the forecaster takes.
+    load("max_depth: 32").expect("a depth of 32");
+}
+
 // =============================================================================
 // 1. test_forecast_parses — VPL with .forecast() parses successfully
 // =============================================================================
