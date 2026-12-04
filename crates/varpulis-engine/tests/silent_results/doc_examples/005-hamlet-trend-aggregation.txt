@@ -1,0 +1,11 @@
+# docs/adr/005-hamlet-trend-aggregation.md, read on 04/12; expected results from the docs only.
+page: docs/adr/005-hamlet-trend-aggregation.md
+
+example: stream Count1 = Purchase -> all Refund -> Close .within(1h)
+states nothing: marked `engine-refuses: E090`: "Since 2026-12, `varpulis
+  check` and the load refuse `.trend_aggregate()` (E090) until it is
+  rewritten ... The programs below are refused." Implemented nowhere.
+
+example: stream TrendCount = Purchase -> all Refund as refund -> Close
+states nothing: marked `engine-refuses: E090`: `.trend_aggregate()` is
+  refused at load until it is rewritten (Status); implemented nowhere.

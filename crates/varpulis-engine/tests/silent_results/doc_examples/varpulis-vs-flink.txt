@@ -1,0 +1,26 @@
+# docs/comparisons/varpulis-vs-flink.md, read on 04/12 in the worktree harness-1.
+# Two strings compare with `==`: "`==` and `!=` have a value for any two
+# values" (language/operators.md, Comparison Operators).
+page: docs/comparisons/varpulis-vs-flink.md
+
+example: stream SuspiciousActivity = Login as login
+says: Temporal Sequence: Login followed by Failed Transaction, the Flink
+  condition beside it: a "Transaction", "failed", whose user is the login's.
+  guides/sase-patterns.md, Skip-Till-Any-Match: "Every event that can start
+  the pattern opens a run ... A run that has completed is closed", so u1's
+  second failure finds no run; Per-Transition Constraints: the `within`
+  counts from the first event, so u4's failure 650 s after its login is out;
+  language/syntax.md, Conditions: `if ... then ... else`.
+events:
+@0s Login { user_id: "u1", ip_address: "10.0.0.1", device: "laptop-1" }
+@60s Login { user_id: "u2", ip_address: "10.0.0.2", device: "phone-2" }
+@120s Transaction { user_id: "u2", amount: 500.0, status: "failed", merchant: "m-1" }
+@180s Transaction { user_id: "u1", amount: 5000.0, status: "approved", merchant: "m-2" }
+@240s Transaction { user_id: "u1", amount: 1500.0, status: "failed", merchant: "m-3" }
+@300s Transaction { user_id: "u1", amount: 2000.0, status: "failed", merchant: "m-3" }
+@330s Transaction { user_id: "u3", amount: 3000.0, status: "failed", merchant: "m-4" }
+@400s Login { user_id: "u4", ip_address: "10.0.0.4", device: "laptop-4" }
+@1050s Transaction { user_id: "u4", amount: 3000.0, status: "failed", merchant: "m-5" }
+expect:
+SuspiciousActivity { alert_type: "LOGIN_THEN_FAILED_TX", user_id: "u2", severity: "medium" }
+SuspiciousActivity { alert_type: "LOGIN_THEN_FAILED_TX", user_id: "u1", severity: "high" }

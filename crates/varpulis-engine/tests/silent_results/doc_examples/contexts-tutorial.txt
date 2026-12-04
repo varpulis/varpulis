@@ -1,0 +1,169 @@
+# docs/tutorials/contexts-tutorial.md, read on 04/12 on test/harness-coverage-1.
+# The page's `.evt` files stamp events in milliseconds (`@100` is shown as
+# `@ 100ms`). `context:` in an `.emit()` routes the event and is not one of
+# its fields (Part 3 output). Output order across contexts is not fixed, so
+# every entry uses `expect:`.
+page: docs/tutorials/contexts-tutorial.md
+
+example: stream HighReadings = SensorReading
+engine: async
+says: Part 1: Your First Context, Expected output: `=> HighReadings` for S1
+  72.5, S1 88.3 and S2 91.7; "Key takeaway: The program behaves identically
+  to one without contexts".
+events:
+@0ms SensorReading { sensor_id: "S1", value: 72.5 }
+@100ms SensorReading { sensor_id: "S2", value: 31.0 }
+@200ms SensorReading { sensor_id: "S1", value: 88.3 }
+@300ms SensorReading { sensor_id: "S3", value: 45.0 }
+@400ms SensorReading { sensor_id: "S2", value: 91.7 }
+expect:
+HighReadings { sensor_id: "S1", value: 72.5 }
+HighReadings { sensor_id: "S1", value: 88.3 }
+HighReadings { sensor_id: "S2", value: 91.7 }
+
+example: stream HighTemps = TemperatureReading
+engine: async
+says: Part 2: Parallel Contexts, Expected output: HighTemps T1 85.0 and T1
+  91.2, HighPressure P1 110.0, P1 120.5 and P3 108.0.
+events:
+@0ms TemperatureReading { sensor_id: "T1", temperature: 85.0 }
+@50ms PressureReading { sensor_id: "P1", pressure: 110.0 }
+@100ms TemperatureReading { sensor_id: "T2", temperature: 72.0 }
+@150ms PressureReading { sensor_id: "P2", pressure: 95.0 }
+@200ms TemperatureReading { sensor_id: "T1", temperature: 91.2 }
+@250ms PressureReading { sensor_id: "P1", pressure: 120.5 }
+@300ms TemperatureReading { sensor_id: "T3", temperature: 65.0 }
+@350ms PressureReading { sensor_id: "P3", pressure: 108.0 }
+expect:
+HighTemps { sensor_id: "T1", temperature: 85.0 }
+HighTemps { sensor_id: "T1", temperature: 91.2 }
+HighPressure { sensor_id: "P1", pressure: 110.0 }
+HighPressure { sensor_id: "P1", pressure: 120.5 }
+HighPressure { sensor_id: "P3", pressure: 108.0 }
+
+example: stream OverheatAlerts = ZoneStats
+engine: async
+says: Part 3: Cross-Context Pipelines, Expected output: ValidReadings sends
+  six readings on (S6, -5.0, is filtered), ZoneStats gives north (avg 156.9,
+  max 170.2) and south (max 155.0; avg 338 / 3, printed 112.7), "ALERT:
+  ZoneOverheat" for both zones.
+events:
+@0ms SensorReading { sensor_id: "S1", value: 140.0, zone: "north" }
+@100ms SensorReading { sensor_id: "S2", value: 160.5, zone: "north" }
+@200ms SensorReading { sensor_id: "S3", value: 95.0, zone: "south" }
+@300ms SensorReading { sensor_id: "S4", value: 170.2, zone: "north" }
+@400ms SensorReading { sensor_id: "S5", value: 88.0, zone: "south" }
+@500ms SensorReading { sensor_id: "S6", value: -5.0, zone: "north" }
+@600ms SensorReading { sensor_id: "S7", value: 155.0, zone: "south" }
+expect:
+ValidReadings { sensor_id: "S1", value: 140.0, zone: "north" }
+ValidReadings { sensor_id: "S2", value: 160.5, zone: "north" }
+ValidReadings { sensor_id: "S3", value: 95.0, zone: "south" }
+ValidReadings { sensor_id: "S4", value: 170.2, zone: "north" }
+ValidReadings { sensor_id: "S5", value: 88.0, zone: "south" }
+ValidReadings { sensor_id: "S7", value: 155.0, zone: "south" }
+ZoneStats { zone: "north", avg_value: 156.9, max_value: 170.2 }
+ZoneStats { zone: "south", avg_value: 112.666666667, max_value: 155.0 }
+OverheatAlerts { alert_type: "ZoneOverheat", zone: "north", max_value: 170.2 }
+OverheatAlerts { alert_type: "ZoneOverheat", zone: "south", max_value: 155.0 }
+
+example: context zone_a_ctx
+engine: async
+says: Part 4: Windowed Aggregation in Parallel, Output: A2 (81.25, 82.5,
+  stddev 1.7677669529663689, 2), A1 (75.1666..., 78.0, 3.0138568866708524,
+  3), B1 (66.8333..., 68.0, 1.60727512683216, 3), B2 (72.0, 73.0,
+  1.4142135623730951, 2); "`stddev` is the sample standard deviation".
+events:
+@0ms SensorReading { sensor_id: "A1", value: 72.0, zone: "A" }
+@100ms SensorReading { sensor_id: "B1", value: 65.0, zone: "B" }
+@200ms SensorReading { sensor_id: "A1", value: 75.5, zone: "A" }
+@300ms SensorReading { sensor_id: "B1", value: 68.0, zone: "B" }
+@400ms SensorReading { sensor_id: "A2", value: 80.0, zone: "A" }
+@500ms SensorReading { sensor_id: "B2", value: 71.0, zone: "B" }
+@600ms SensorReading { sensor_id: "A1", value: 78.0, zone: "A" }
+@700ms SensorReading { sensor_id: "B1", value: 67.5, zone: "B" }
+@800ms SensorReading { sensor_id: "A2", value: 82.5, zone: "A" }
+@900ms SensorReading { sensor_id: "B2", value: 73.0, zone: "B" }
+expect:
+ZoneAStats { sensor_id: "A2", avg_value: 81.25, max_value: 82.5, stddev_value: 1.76776695297, reading_count: 2 }
+ZoneAStats { sensor_id: "A1", avg_value: 75.1666666667, max_value: 78.0, stddev_value: 3.01385688667, reading_count: 3 }
+ZoneBStats { sensor_id: "B1", avg_value: 66.8333333333, max_value: 68.0, stddev_value: 1.60727512683, reading_count: 3 }
+ZoneBStats { sensor_id: "B2", avg_value: 72.0, max_value: 73.0, stddev_value: 1.41421356237, reading_count: 2 }
+
+example: parallel_windows_single.vpl
+says: Part 4, Without Contexts (Baseline): "Same output" as the Output of
+  parallel_windows.vpl; windows-aggregations.md, Partitioned Windows, and
+  "At the end of a bounded input ..., every window closes."
+events:
+@0ms SensorReading { sensor_id: "A1", value: 72.0, zone: "A" }
+@100ms SensorReading { sensor_id: "B1", value: 65.0, zone: "B" }
+@200ms SensorReading { sensor_id: "A1", value: 75.5, zone: "A" }
+@300ms SensorReading { sensor_id: "B1", value: 68.0, zone: "B" }
+@400ms SensorReading { sensor_id: "A2", value: 80.0, zone: "A" }
+@500ms SensorReading { sensor_id: "B2", value: 71.0, zone: "B" }
+@600ms SensorReading { sensor_id: "A1", value: 78.0, zone: "A" }
+@700ms SensorReading { sensor_id: "B1", value: 67.5, zone: "B" }
+@800ms SensorReading { sensor_id: "A2", value: 82.5, zone: "A" }
+@900ms SensorReading { sensor_id: "B2", value: 73.0, zone: "B" }
+expect:
+ZoneAStats { sensor_id: "A2", avg_value: 81.25, max_value: 82.5, stddev_value: 1.76776695297, reading_count: 2 }
+ZoneAStats { sensor_id: "A1", avg_value: 75.1666666667, max_value: 78.0, stddev_value: 3.01385688667, reading_count: 3 }
+ZoneBStats { sensor_id: "B1", avg_value: 66.8333333333, max_value: 68.0, stddev_value: 1.60727512683, reading_count: 3 }
+ZoneBStats { sensor_id: "B2", avg_value: 72.0, max_value: 73.0, stddev_value: 1.41421356237, reading_count: 2 }
+
+example: session_contexts.vpl
+engine: async
+says: Part 5: Session Windows in Contexts, Expected output: alice 3 events
+  login..click, bob 4 events login..purchase, alice 3 events login..logout;
+  "If a user is inactive for more than 5 seconds, the session closes and
+  emits a summary"; windows-aggregations.md, Session Windows.
+events:
+@0s UserActivity { user_id: "alice", action: "login" }
+@1s UserActivity { user_id: "alice", action: "view_page" }
+@2s UserActivity { user_id: "bob", action: "login" }
+@3s UserActivity { user_id: "alice", action: "click" }
+@4s UserActivity { user_id: "bob", action: "view_page" }
+@6s UserActivity { user_id: "bob", action: "click" }
+@8s UserActivity { user_id: "bob", action: "purchase" }
+@15s UserActivity { user_id: "alice", action: "login" }
+@16s UserActivity { user_id: "alice", action: "view_page" }
+@17s UserActivity { user_id: "alice", action: "logout" }
+expect:
+UserSessions { user_id: "alice", event_count: 3, first_action: "login", last_action: "click" }
+UserSessions { user_id: "bob", event_count: 4, first_action: "login", last_action: "purchase" }
+UserSessions { user_id: "alice", event_count: 3, first_action: "login", last_action: "logout" }
+
+example: stream ValidActivity = UserActivity
+engine: async
+says: Part 5, Combining with Cross-Context Pipelines: ValidActivity keeps
+  `user_id != "" and action != ""` and sends `user_id` and `action` on; the
+  sessions as in the Expected output of session_contexts.vpl. The two
+  readings with an empty field would add an event to alice's first session
+  and a session of their own.
+events:
+@0s UserActivity { user_id: "alice", action: "login" }
+@1s UserActivity { user_id: "alice", action: "view_page" }
+@2s UserActivity { user_id: "bob", action: "login" }
+@2500ms UserActivity { user_id: "alice", action: "" }
+@2600ms UserActivity { user_id: "", action: "click" }
+@3s UserActivity { user_id: "alice", action: "click" }
+@4s UserActivity { user_id: "bob", action: "view_page" }
+@6s UserActivity { user_id: "bob", action: "click" }
+@8s UserActivity { user_id: "bob", action: "purchase" }
+@15s UserActivity { user_id: "alice", action: "login" }
+@16s UserActivity { user_id: "alice", action: "view_page" }
+@17s UserActivity { user_id: "alice", action: "logout" }
+expect:
+ValidActivity { user_id: "alice", action: "login" }
+ValidActivity { user_id: "alice", action: "view_page" }
+ValidActivity { user_id: "bob", action: "login" }
+ValidActivity { user_id: "alice", action: "click" }
+ValidActivity { user_id: "bob", action: "view_page" }
+ValidActivity { user_id: "bob", action: "click" }
+ValidActivity { user_id: "bob", action: "purchase" }
+ValidActivity { user_id: "alice", action: "login" }
+ValidActivity { user_id: "alice", action: "view_page" }
+ValidActivity { user_id: "alice", action: "logout" }
+UserSessions { user_id: "alice", event_count: 3, first_action: "login", last_action: "click" }
+UserSessions { user_id: "bob", event_count: 4, first_action: "login", last_action: "purchase" }
+UserSessions { user_id: "alice", event_count: 3, first_action: "login", last_action: "logout" }

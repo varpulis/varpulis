@@ -1,0 +1,1024 @@
+# docs/guides/sase-patterns.md, read on 04/12/2026; results from the docs only.
+# Ids compared with `==` are numbers, so no fixture rests on known doubt 7.
+page: docs/guides/sase-patterns.md
+
+example: pattern BruteForce = AuthEvent where status == "failed" as first
+states nothing: the program declares only a named pattern, which no stream
+  reads, so nothing emits: a pattern's matches reach the output through a
+  stream that reads it ("Via separate `stream = Pattern.emit(...)`", When to
+  Use Which; "A closure on its own is a named pattern, which a stream
+  reads", Reference Comparisons).
+
+example: stream FraudAlert = login as l
+says: Inline Stream Patterns: the `.where()` after the last step "decides
+  which event completes the run, as the step's own `where` would";
+  Per-Transition Constraints: the `within` "bounds the whole sequence,
+  counted from its first event". Each user's first transfer decides here,
+  so filtering the match would give the same (known doubt 1).
+events:
+@0s login { user_id: 1 }
+@60s transfer { user_id: 1, amount: 6000 }
+=> FraudAlert { alert: "Suspicious transfer", user: 1 }
+@10m login { user_id: 2 }
+@11m transfer { user_id: 2, amount: 100 }
+@20m login { user_id: 3 }
+@26m transfer { user_id: 3, amount: 7000 }
+end
+
+example: stream FraudAlert = login as l
+says: Inline Stream Patterns, the page's rule for this example (known doubt
+  1): "A run closes with the event that completes it, so a filter on the
+  match would lose the user's transfer that follows another user's; the
+  condition is judged on each transfer instead."
+events:
+@0s login { user_id: 1 }
+@10s login { user_id: 2 }
+@20s transfer { user_id: 2, amount: 6000 }
+=> FraudAlert { alert: "Suspicious transfer", user: 2 }
+@25s transfer { user_id: 1, amount: 100 }
+@30s transfer { user_id: 1, amount: 6000 }
+=> FraudAlert { alert: "Suspicious transfer", user: 1 }
+end
+
+statement: a .where() on the first step, before the next ->
+program:
+stream S = Login.where(country != 33) -> Transfer as t
+    .within(5m)
+    .emit(amount: t.amount)
+says: Inline Stream Patterns: "A `.where()` written after a step and before
+  the next `->` reads that step's events, and filters it:
+  `Login.where(country != "FR") -> Transfer as t` is `Login where country
+  != "FR" -> Transfer as t`". FR is 33 here.
+events:
+@0s Login { country: 33 }
+@10s Transfer { amount: 10 }
+@60s Login { country: 49 }
+@70s Transfer { amount: 20 }
+=> S { amount: 20 }
+end
+
+statement: a .where() on a middle step, before the next ->
+program:
+stream S = Login as l -> Transfer as t .where(amount > 5000) -> Logout
+    .within(5m)
+    .emit(user: l.user_id, amount: t.amount)
+says: Inline Stream Patterns: "`-> Transfer as t .where(amount > 5000) ->
+  Logout` is `-> Transfer where amount > 5000 as t -> Logout`. It reads the
+  step's own fields bare"; a step skips the events its `where` refuses
+  (Zero or More: "a step skips whatever comes before its event").
+events:
+@0s Login { user_id: 1 }
+@10s Transfer { amount: 100 }
+@20s Transfer { amount: 6000 }
+@30s Logout { }
+=> S { user: 1, amount: 6000 }
+end
+
+statement: a .where() after a named pattern, for its stream only
+program:
+pattern P = Login as l -> Transfer as t within 5m
+stream S = P
+    .where(t.user_id == l.user_id)
+    .emit(user: l.user_id)
+stream R = P
+    .emit(user: l.user_id, to: t.user_id)
+says: Inline Stream Patterns: "`pattern P = Login as l -> Transfer as t
+  within 5m` read by `stream S = P .where(t.user_id == l.user_id)` judges
+  the condition on each transfer, for `S` only; another stream that reads
+  `P` is not affected."
+events:
+@0s Login { user_id: 1 }
+@10s Transfer { user_id: 2 }
+=> R { user: 1, to: 2 }
+@20s Transfer { user_id: 1 }
+=> S { user: 1 }
+end
+
+example: -> all LoginFailed where user_id == f.user_id as fails
+says: `.each()` (the default): "emits **5 matches** when `End` arrives, one
+  per B: each binds `b` to its own B and holds the closure as it stood at
+  that B"; Skip-Till-Any-Match (the default): "Every event that can start
+  the pattern opens a run, including one that an open run also takes";
+  Kleene Plus: `all` is "One or more", so the run opened by the last
+  failure, and user 2's, give nothing.
+events:
+@0s LoginFailed { user_id: 1 }
+@10s LoginFailed { user_id: 2 }
+@20s LoginFailed { user_id: 1 }
+@30s LoginSuccess { user_id: 2 }
+@40s LoginFailed { user_id: 1 }
+@50s LoginSuccess { user_id: 1 }
+expect:
+BruteForce { failures: 2 }
+BruteForce { failures: 3 }
+BruteForce { failures: 2 }
+
+example: stream BruteForce = LoginFailed as first
+says: `.stnm()`: "Four failures and a success give one alert with
+  `failures: 4`; two attacks give two alerts"; `.longest()`: "Emit **one
+  consolidated match** when the pattern completes: when the step after the
+  closure arrives".
+events:
+@0s LoginFailed { user_id: 1 }
+@30s LoginFailed { user_id: 2 }
+@60s LoginFailed { user_id: 1 }
+@90s LoginFailed { user_id: 2 }
+@120s LoginFailed { user_id: 1 }
+@150s LoginSuccess { user_id: 2 }
+=> BruteForce { user: 2, failures: 2 }
+@180s LoginFailed { user_id: 1 }
+@240s LoginSuccess { user_id: 1 }
+=> BruteForce { user: 1, failures: 4 }
+@20m LoginFailed { user_id: 1 }
+@21m LoginFailed { user_id: 1 }
+@22m LoginSuccess { user_id: 1 }
+=> BruteForce { user: 1, failures: 2 }
+end
+
+statement: the BruteForce of .stnm() without .stnm()
+program:
+stream BruteForce = LoginFailed as first
+    -> all LoginFailed where user_id == first.user_id as fails
+    -> LoginSuccess where user_id == first.user_id as success
+    .within(10m)
+    .partition_by(user_id)
+    .longest()
+    .emit(user: first.user_id, failures: count(fails) + 1)
+says: `.stnm()`: "Without `.stnm()` each failure but the last also starts a
+  run, and the same four failures and a success give three alerts, with 4,
+  3 and 2 failures."
+events:
+@0s LoginFailed { user_id: 1 }
+@60s LoginFailed { user_id: 1 }
+@120s LoginFailed { user_id: 1 }
+@180s LoginFailed { user_id: 1 }
+@240s LoginSuccess { user_id: 1 }
+expect:
+BruteForce { user: 1, failures: 4 }
+BruteForce { user: 1, failures: 3 }
+BruteForce { user: 1, failures: 2 }
+
+example: stream FailedAttempts = LoginFailed as first
+says: `.each()`: "A closure that ends the pattern (`Start -> all B as b`,
+  no step after it) is the case that emits as it grows: one match each time
+  it takes a B. Like any step, it skips the Bs its condition refuses [and]
+  the run goes on until its `within` passes"; Skip-Till-Any-Match: each
+  failure also opens a run of its own; Timeout Handling: under `.each()` a
+  run that times out "has already emitted one match per event it took".
+events:
+@0s LoginFailed { user_id: 1 }
+@60s LoginFailed { user_id: 1 }
+=> FailedAttempts { alert: "Login failed", user: 1 }
+@90s LoginFailed { user_id: 2 }
+@120s LoginFailed { user_id: 1 }
+=> FailedAttempts { alert: "Login failed", user: 1 }
+=> FailedAttempts { alert: "Login failed", user: 1 }
+@20m LoginFailed { user_id: 1 }
+@21m LoginFailed { user_id: 2 }
+end
+
+example: stream Alert = BruteForce
+says: `.longest()`: "in `BruteForce` every failure can start a run
+  (skip-till-any-match, the default), so three failures then a success give
+  two alerts at the success, with `num_fails` 3 and 2, and failures with no
+  success give none." User 2's failures have no success.
+events:
+@0s LoginFailed { user_id: 1 }
+@10s LoginFailed { user_id: 2 }
+@20s LoginFailed { user_id: 1 }
+@30s LoginFailed { user_id: 2 }
+@40s LoginFailed { user_id: 1 }
+@50s LoginSuccess { user_id: 1 }
+expect:
+Alert { user: 1, num_fails: 3 }
+Alert { user: 1, num_fails: 2 }
+
+example: stream Transfers = Login as l
+says: `.longest()`, a closure that ends the pattern: "Its match comes out
+  when the `within` passes, holding every transfer the run took [...]. The
+  `within` passes in event time, on the clock of the closure's type [...]:
+  in a replay, with the first transfer stamped past the deadline."
+events:
+@0s Login { user_id: 1 }
+@60s Transfer { user_id: 1 }
+@120s Transfer { user_id: 1 }
+@180s Transfer { user_id: 2 }
+@11m Transfer { user_id: 2 }
+=> Transfers { user: 1, transfers: 2 }
+end
+
+example: stream Transfers = Login as l
+says: `.longest()`: the `within` passes "on the clock of the closure's type"
+  (a Login moves no Transfer clock); "The end of the input releases the
+  quiet types to the latest time read of the pattern's types, as for an
+  absence: a run whose deadline that time has passed completes, and one
+  whose deadline is later does not." User 2's deadline (18m) is later.
+events:
+@0s Login { user_id: 1 }
+@60s Transfer { user_id: 1 }
+@8m Login { user_id: 2 }
+@9m Transfer { user_id: 2 }
+@15m Login { user_id: 3 }
+end
+=> Transfers { user: 1, transfers: 1 }
+
+statement: the three emission modes on A -> all B -> C with three Bs
+program:
+stream Each = A -> all B as b -> C
+    .within(1h)
+    .emit(b: b.id, n: count(b))
+stream Longest = A -> all B as b -> C
+    .within(1h)
+    .longest()
+    .emit(b: b.id, n: count(b))
+stream Subsets = A -> all B as b -> C
+    .within(1h)
+    .subsets()
+    .emit(n: count(b), total: sum(b.x))
+says: Comparison Table, "For pattern `A -> all B -> C` with events `A, B1,
+  B2, B3, C`": `.each()` 3, "`b=B1`, `b=B2`, `b=B3` (one per B, all emitted
+  when C arrives)", each holding "the closure as it stood at that B";
+  `.longest()` 1, "`b=B3` (last captured)"; `.subsets()` 7, "one per
+  non-empty subset", where "`count(b)` is 1 in the match of `{B2}` and 3 in
+  the match of `{B1, B2, B3}`, and `sum(b.x)` adds the subset's values".
+events:
+@0s A { }
+@1s B { id: "b1", x: 1 }
+@2s B { id: "b2", x: 2 }
+@3s B { id: "b3", x: 4 }
+@4s C { }
+expect:
+Each { b: "b1", n: 1 }
+Each { b: "b2", n: 2 }
+Each { b: "b3", n: 3 }
+Longest { b: "b3", n: 3 }
+Subsets { n: 1, total: 1 }
+Subsets { n: 1, total: 2 }
+Subsets { n: 1, total: 4 }
+Subsets { n: 2, total: 3 }
+Subsets { n: 2, total: 5 }
+Subsets { n: 2, total: 6 }
+Subsets { n: 3, total: 7 }
+
+statement: a closure that ends the pattern, under .each() and .longest()
+program:
+stream Each = A -> all B as b
+    .within(1m)
+    .emit(n: count(b))
+stream Longest = A -> all B as b
+    .within(1m)
+    .longest()
+    .emit(n: count(b))
+says: Comparison Table, "For pattern `A -> all B as b .within(1m)`, which
+  the closure ends, with events `A, B1, B2, B3`": `.each()` 3 "one as each B
+  arrives", `.longest()` 1 "when the minute has passed"; `.longest()`: the
+  `within` passes on the clock of the closure's type, "with the first
+  transfer stamped past the deadline".
+events:
+@0s A { }
+@10s B { x: 1 }
+=> Each { n: 1 }
+@20s B { x: 2 }
+=> Each { n: 2 }
+@30s B { x: 4 }
+=> Each { n: 3 }
+@2m B { x: 8 }
+=> Longest { n: 3 }
+end
+
+statement: a closure that ends the pattern, under .subsets()
+program:
+stream Subsets = A -> all B as b
+    .within(1m)
+    .subsets()
+    .emit(n: count(b), total: sum(b.x))
+says: Comparison Table: `.subsets()` gives 7 for `A -> all B as b
+  .within(1m)` and `A, B1, B2, B3`, "when the minute has passed";
+  `.subsets()`: "Each match holds its own subset". The B at 2m is past the
+  minute.
+events:
+@0s A { }
+@10s B { x: 1 }
+@20s B { x: 2 }
+@30s B { x: 4 }
+@2m B { x: 8 }
+expect:
+Subsets { n: 1, total: 1 }
+Subsets { n: 1, total: 2 }
+Subsets { n: 1, total: 4 }
+Subsets { n: 2, total: 3 }
+Subsets { n: 2, total: 5 }
+Subsets { n: 2, total: 6 }
+Subsets { n: 3, total: 7 }
+
+example: stream X = Start -> all Reading as b -> End
+says: Kleene-bound Variables as Arrays: "`b.LEN` or `count(b)`: Number of
+  captured Bs", "`b[i].field`: Field of the i-th captured B
+  (zero-indexed)", "`collect(b.field)`: List of `field` values across all
+  captured Bs"; `.longest()`: one match "when the step after the closure
+  arrives".
+events:
+@0s Start { }
+@1s Reading { id: 1, val: 10.0 }
+@2s Reading { id: 2, val: 20.0 }
+@3s Reading { id: 3, val: 30.0 }
+@4s End { }
+=> X { count: 3, first_id: 1, last_id: 3, all_ids: [1, 2, 3], all_vals: [10.0, 20.0, 30.0] }
+end
+
+example: pattern ThreeStep = A -> B -> C within 5m
+states nothing: the program declares only a named pattern, which no stream
+  reads, so nothing emits (When to Use Which: `.emit()` "Via separate
+  `stream = Pattern.emit(...)`"). Its stream form, the next block, has a
+  fixture.
+
+example: stream ThreeStep = A -> B -> C
+says: Sequence: "Events must occur in the specified order", "in a stream
+  expression, which outputs each match"; Per-Transition Constraints: the
+  `within` "bounds the whole sequence, counted from its first event": C at
+  16m is past the 15m of the A at 10m.
+events:
+@0s A { }
+@1m B { }
+@2m C { }
+=> ThreeStep { matched: true }
+@10m A { }
+@12m B { }
+@16m C { }
+end
+
+example: stream BruteForceAlerts = LoginFailed as first
+says: Kleene Plus: "A closure that another step follows produces its
+  matches when that step arrives, and none if it never does [...];
+  `.longest()` brings one per run, carrying the whole closure"; every
+  failure opens a run (Skip-Till-Any-Match). The pattern `BruteForce`,
+  which no stream reads, emits nothing.
+events:
+@0s LoginFailed { user_id: 1 }
+@60s LoginFailed { user_id: 1 }
+@120s LoginFailed { user_id: 1 }
+@180s LoginSuccess { user_id: 1 }
+@4m LoginFailed { user_id: 2 }
+@5m LoginFailed { user_id: 2 }
+expect:
+BruteForceAlerts { user: 1, failures: 3 }
+BruteForceAlerts { user: 1, failures: 2 }
+
+example: stream ActiveSessions = ActiveSession
+says: Zero or More: "Add `-> all Activity as acts` when you need the
+  activity itself, and then at least one is required"; `.longest()`: one
+  match per run, when the step after the closure arrives. `Session` has no
+  stream and emits nothing.
+events:
+@0s SessionStart { user_id: 1 }
+@30s Activity { user_id: 2 }
+@60s Activity { user_id: 1 }
+@120s Activity { user_id: 1 }
+@180s SessionEnd { user_id: 1 }
+=> ActiveSessions { user: 1, activities: 2 }
+@10m SessionStart { user_id: 2 }
+@11m SessionEnd { user_id: 2 }
+end
+
+statement: Session and ActiveSession, each read by a stream
+program:
+pattern Session =
+    SessionStart as start
+    -> SessionEnd where user_id == start.user_id
+    within 1h
+pattern ActiveSession =
+    SessionStart as start
+    -> all Activity where user_id == start.user_id as acts
+    -> SessionEnd where user_id == start.user_id
+    within 1h
+stream Sessions = Session
+    .emit(user: start.user_id)
+stream ActiveSessions = ActiveSession
+    .longest()
+    .emit(user: start.user_id, activities: count(acts))
+says: Zero or More: "A session with two activities matches both patterns; a
+  session with none matches only `Session`."
+events:
+@0s SessionStart { user_id: 1 }
+@30s Activity { user_id: 2 }
+@60s Activity { user_id: 1 }
+@120s Activity { user_id: 1 }
+@180s SessionEnd { user_id: 1 }
+@10m SessionStart { user_id: 2 }
+@11m SessionEnd { user_id: 2 }
+expect:
+Sessions { user: 1 }
+ActiveSessions { user: 1, activities: 2 }
+Sessions { user: 2 }
+
+example: stream Unconfirmed = UnconfirmedOrder
+says: Negation: "Orders o1 at 10:00 and o2 at 10:05, a confirmation for o2
+  at 10:10, then another order at 11:30: the alert for o1 comes out [...],
+  nothing comes out for o2, and nothing for the 11:30 order either, whose
+  hour has not passed when the input ends." 10:00 is @0m. Not timed: when
+  the o1 alert comes is where this page and operators.md differ.
+events:
+@0m OrderPlaced { order_id: 1 }
+@5m OrderPlaced { order_id: 2 }
+@10m OrderConfirmed { order_id: 2 }
+@90m OrderPlaced { order_id: 3 }
+expect:
+Unconfirmed { order: 1 }
+
+example: stream Unconfirmed = UnconfirmedOrder
+says: operators.md, Absence: "It waits for the clock of the type that can
+  cancel it [...]: the alert comes with the first event that takes that
+  type's event time past the deadline"; "A type's clock is the latest time
+  read of that type, across all keys and partitions". A confirmation of
+  another order takes that clock past o1's hour.
+events:
+@0m OrderPlaced { order_id: 1 }
+@5m OrderPlaced { order_id: 2 }
+@10m OrderConfirmed { order_id: 2 }
+@90m OrderConfirmed { order_id: 9 }
+=> Unconfirmed { order: 1 }
+end
+
+example: pattern ShippedUnpaid =
+states nothing: the program declares only a named pattern, which no stream
+  reads, so nothing emits (When to Use Which). Its rule is tested by the
+  statement below.
+
+statement: ShippedUnpaid read by a stream
+program:
+pattern ShippedUnpaid =
+    Order as o
+    -> NOT Payment where order_id == o.order_id
+    -> Shipment where order_id == o.order_id as s
+    within 1d
+stream Unpaid = ShippedUnpaid
+    .emit(order: o.order_id)
+says: Negation, Between two steps: "`A -> NOT B -> C` reads "A, then C, with
+  no B in between": a B matching the step's `where` that arrives after A
+  and before the run takes C invalidates the run, and C completes it at
+  once." The payment of order 4 does not match order 3's `where`.
+events:
+@0m Order { order_id: 1 }
+@60m Shipment { order_id: 1 }
+=> Unpaid { order: 1 }
+@120m Order { order_id: 2 }
+@180m Payment { order_id: 2 }
+@240m Shipment { order_id: 2 }
+@300m Order { order_id: 3 }
+@360m Payment { order_id: 4 }
+@420m Shipment { order_id: 3 }
+=> Unpaid { order: 3 }
+end
+
+statement: the next B for k1, with no other B in between
+program:
+pattern NextK1 =
+    A as a
+    -> NOT B
+    -> B where id == 1 as b
+    within 1h
+stream S = NextK1
+    .emit(id: b.id)
+says: Negation, Between two steps: "The event that takes the step after the
+  absence is not inside the gap, even when it fits the forbidden filter:
+  `A -> NOT B -> B where id == "k1"` is "the next B for k1, with no other B
+  in between""; operators.md, Between two steps: "a B for k2 first cancels
+  the run, a B for k1 completes it". k1 is 1 and k2 is 2 here.
+events:
+@0m A { }
+@1m B { id: 1 }
+=> S { id: 1 }
+@10m A { }
+@11m B { id: 2 }
+@12m B { id: 1 }
+end
+
+example: stream Complete = BothDocs
+says: Both, in any order: "A then B for one case, or B then A, fires
+  `Complete`; a case with only one of the two fires nothing"; "a
+  `DocumentB` that comes first waits, and is judged when a `DocumentA`
+  arrives"; "Each run completes once, with the first partner that comes
+  after it". The cases are more than the `within` apart.
+events:
+@0m DocumentA { case_id: 1 }
+@10m DocumentB { case_id: 1 }
+=> Complete { case_id: 1 }
+@120m DocumentB { case_id: 2 }
+@140m DocumentA { case_id: 2 }
+=> Complete { case_id: 2 }
+@240m DocumentA { case_id: 3 }
+end
+
+statement: and, a run per event under skip-till-any-match
+program:
+pattern Both = A as a and B as b within 1h
+stream S = Both
+    .emit(a: a.id, b: b.id)
+says: Both, in any order: "Each run completes once, with the first partner
+  that comes after it. Under the default `.stam()` every `DocumentA` and
+  every `DocumentB` opens a run, so A1, A2, B gives two matches, (A1, B) and
+  (A2, B); A, B1, B2 gives one, (A, B1), as `A -> B` does."
+events:
+@0m A { id: "a1" }
+@1m A { id: "a2" }
+@2m B { id: "b1" }
+@100m A { id: "a3" }
+@101m B { id: "b2" }
+@102m B { id: "b3" }
+expect:
+S { a: "a1", b: "b1" }
+S { a: "a2", b: "b1" }
+S { a: "a3", b: "b2" }
+
+statement: and over two operands of one type
+program:
+pattern TwoA = A as x and A as y within 1h
+stream S = TwoA
+    .emit(x: x.id, y: y.id)
+says: Both, in any order: "**Each operand takes a different event.** `A as
+  x and A as y` needs two As. An event takes the first operand, in source
+  order, that it satisfies"; a run "completes once, with the first partner
+  that comes after it".
+events:
+@0s A { id: "a1" }
+@10s A { id: "a2" }
+=> S { x: "a1", y: "a2" }
+end
+
+example: stream SettledOrders = Settled
+says: Both, in any order: "The absence is watched from the moment the `and`
+  completes to the pattern's deadline, counted from its first event (the
+  order)"; operators.md, Absence: the alert "comes with the first event that
+  takes that type's event time past the deadline", a type's clock being
+  "the latest time read of that type, across all keys and partitions". 1d
+  is 1440m: order 1's deadline is 1440m, order 3's 1800m.
+events:
+@0m Order { order_id: 1 }
+@60m Shipment { order_id: 1 }
+@120m Invoice { order_id: 1 }
+@180m Order { order_id: 2 }
+@200m Invoice { order_id: 2 }
+@240m Shipment { order_id: 2 }
+@300m Complaint { order_id: 2 }
+@360m Order { order_id: 3 }
+@380m Complaint { order_id: 3 }
+@400m Shipment { order_id: 3 }
+@420m Invoice { order_id: 3 }
+@500m Order { order_id: 4 }
+@510m Shipment { order_id: 4 }
+@1500m Complaint { order_id: 9 }
+=> SettledOrders { order: 1 }
+@1900m Complaint { order_id: 9 }
+=> SettledOrders { order: 3 }
+end
+
+example: stream Delivered = Paid
+says: Either: "`A or B` matches either event. It is a step like any
+  other"; "only the alternative that matched binds its aliases. Give the
+  alternatives the same alias, as `p` above, to read whichever came."
+events:
+@0m Order { order_id: 1 }
+@5m CardPayment { order_id: 1, amount: 10.0 }
+@10m Shipped { order_id: 1 }
+=> Delivered { order: 1, amount: 10.0 }
+@100m Order { order_id: 2 }
+@105m Transfer { order_id: 2, amount: 20.0 }
+@110m Shipped { order_id: 2 }
+=> Delivered { order: 2, amount: 20.0 }
+@200m Order { order_id: 3 }
+@205m Shipped { order_id: 3 }
+end
+
+statement: or with a sequence among its alternatives
+program:
+pattern P = A as a -> ((B as b -> C as c) or D as d) -> E as e within 1h
+stream S = P
+    .emit(a: a.id, d: d.id, e: e.id)
+says: Either: "In `A -> ((B -> C) or D) -> E`, the events A, B, D, E match
+  through D while the copy still waits for C. The first copy to complete
+  its alternative ends the others, so a run gives at most one match through
+  an `or`".
+events:
+@0s A { id: "a1" }
+@1s B { id: "b1" }
+@2s D { id: "d1" }
+@3s E { id: "e1" }
+=> S { a: "a1", d: "d1", e: "e1" }
+@4s C { id: "c1" }
+@5s E { id: "e2" }
+end
+
+statement: or, two alternatives that start with the same event
+program:
+pattern P = X as x -> ((B -> C as c) or (B -> D as d)) within 1h
+stream S = P
+    .emit(x: x.id, d: d.id)
+says: Either: "with `X -> ((B -> C) or (B -> D))`, X, B, D matches through
+  the second."
+events:
+@0s X { id: "x1" }
+@1s B { }
+@2s D { id: "d1" }
+=> S { x: "x1", d: "d1" }
+end
+
+statement: or under .strict()
+program:
+pattern P = X as x -> ((B -> C) or (D -> E)) within 1h
+stream S = P
+    .strict()
+    .emit(x: x.id)
+says: Either: "**Under `.strict()`** the event that forks the run is the
+  run's next event: a later one cannot start another alternative.
+  `X -> ((B -> C) or (D -> E))` matches X, B, C and X, D, E, not X, B, D,
+  E."
+events:
+@0s X { id: "x1" }
+@1s B { }
+@2s C { }
+=> S { x: "x1" }
+@10s X { id: "x2" }
+@11s D { }
+@12s E { }
+=> S { x: "x2" }
+@20s X { id: "x3" }
+@21s B { }
+@22s D { }
+@23s E { }
+end
+
+statement: an or with nothing after it
+program:
+pattern Either = A as e or B as e
+stream S = Either
+    .emit(id: e.id)
+says: Either: "`pattern Either = A or B` matches each A and each B on its
+  own"; "Give the alternatives the same alias [...] to read whichever
+  came."
+events:
+@0s A { id: "a1" }
+=> S { id: "a1" }
+@10s B { id: "b1" }
+=> S { id: "b1" }
+@20s A { id: "a2" }
+=> S { id: "a2" }
+end
+
+statement: precedence, A -> B or C -> D
+program:
+pattern P = A -> B or C -> D within 1h
+stream S = P
+    .emit(matched: true)
+says: Precedence: "Loosest first: `->`, then `or`, then `and`", and
+  `A -> B or C -> D` reads `A -> (B or C) -> D`: C then D with no A before
+  them is no match.
+events:
+@0s C { }
+@1s D { }
+@10s A { }
+@11s B { }
+@12s D { }
+=> S { matched: true }
+end
+
+example: pattern HighValue =
+states nothing: the program declares only named patterns, which no stream
+  reads, so nothing emits (When to Use Which: `.emit()` "Via separate
+  `stream = Pattern.emit(...)`").
+
+example: pattern SameUser =
+states nothing: the program declares only a named pattern, which no stream
+  reads, so nothing emits (When to Use Which).
+
+example: pattern Burst = all A as b within 1m
+says: Reference Comparisons: "Each `A` adds to the run and emits it [...],
+  until the minute is out and a new run starts"; `.each()`: a closure that
+  ends the pattern "emits as it grows". One A per minute, so whether each A
+  also opens a run does not matter (see the next entry).
+events:
+@0s A { }
+=> T { n: 1 }
+@2m A { }
+=> T { n: 1 }
+@4m A { }
+=> T { n: 1 }
+end
+
+example: pattern Burst = all A as b within 1m
+ambiguous: Reference Comparisons, "Each `A` adds to the run and emits it
+  (`n` is 1, 2, 3), until the minute is out and a new run starts", has one
+  run per minute; Skip-Till-Any-Match, "Every event that can start the
+  pattern opens a run, including one that an open run also takes" (and
+  language-tutorial.md, Kleene Plus: "each failure can start a run"), has
+  every A open a run, so three As in a minute give 1, 2, 1, 3, 2, 1.
+
+example: pattern Complex =
+states nothing: the program declares only a named pattern, which no stream
+  reads, so nothing emits (When to Use Which).
+
+example: pattern MustBeQuick =
+states nothing: the program declares only a named pattern, which no stream
+  reads, so nothing emits (When to Use Which). The page's results about it
+  are tested by the two statements below.
+
+statement: MustBeQuick, one within for the whole sequence
+program:
+pattern MustBeQuick =
+    Start -> Middle -> End
+    within 5m
+stream Quick = MustBeQuick
+    .emit(matched: true)
+says: Per-Transition Constraints: "In `MustBeQuick` above, Start at 10:00,
+  Middle at 10:04 and End at 10:06 do not match; the same three steps at
+  10:10, 10:12 and 10:14:30 do." 10:00 is @0s.
+events:
+@0s Start { }
+@240s Middle { }
+@360s End { }
+@600s Start { }
+@720s Middle { }
+@870s End { }
+=> Quick { matched: true }
+end
+
+statement: MustBeQuick, the bound is inclusive
+program:
+pattern MustBeQuick =
+    Start -> Middle -> End
+    within 5m
+stream Quick = MustBeQuick
+    .emit(matched: true)
+says: Per-Transition Constraints: "The bound is inclusive: an event stamped
+  exactly `within` after the first one is inside it, and End at 10:15 still
+  matches the Start at 10:10." 10:10 is @600s.
+events:
+@600s Start { }
+@720s Middle { }
+@900s End { }
+=> Quick { matched: true }
+end
+
+example: stream RisingTemp = TempReading
+says: Rising & Monotonic Patterns: "`.increasing()` / `.decreasing()`
+  automatically use `.longest()` mode — one alert when the trend ends";
+  `.longest()`: the match comes "with `.increasing()` or `.decreasing()` at
+  the first event of its type that breaks the trend", the alias "bound to
+  the **last** captured event". Each run's first closure event is past its
+  anchor, so it is taken whether compared with the anchor (Manual
+  Self-Reference) or unknown (syntax.md, Conditions without a value); the
+  runs that do not complete never break (no `within` ends them).
+events:
+@0s TempReading { sensor_id: "s1", temperature: 10.0 }
+@1s TempReading { sensor_id: "s1", temperature: 20.0 }
+@2s TempReading { sensor_id: "s1", temperature: 15.0 }
+=> RisingTemp { sensor: "s1", max: 20.0, count: 1 }
+@3s Sensor { sensor_id: "p1", pressure: 30.0 }
+@4s Sensor { sensor_id: "p1", pressure: 20.0 }
+@5s Sensor { sensor_id: "p1", pressure: 25.0 }
+=> DropPressure { sensor: "p1", min: 20.0 }
+end
+
+example: stream RisingTemp = TempReading
+ambiguous: doc ambiguity 17. A rise of more than one step, 10, 20, 30 then
+  25: "Every event that can start the pattern opens a run, including one
+  that an open run also takes" (Skip-Till-Any-Match) and "That is one match
+  per run" (`.longest()`) give two alerts, for the runs of 10 and of 20;
+  "one alert when the trend ends" (Rising & Monotonic Patterns) and "users
+  want one \"rising sequence ended\" alert" give one. The fixture above, a
+  rise of one step, is the same under both.
+
+example: pattern StrictlyRising = SensorReading as first
+states nothing: the program declares only a named pattern, which no stream
+  reads, so nothing emits (When to Use Which). Its "How it works" is tested
+  by the statement below.
+
+statement: StrictlyRising read by a stream, under .longest()
+program:
+pattern StrictlyRising = SensorReading as first
+    -> all SensorReading where temperature > rising.temperature as rising
+    -> SensorReading where temperature < first.temperature as drop
+    within 5m partition by sensor_id
+stream Rises = StrictlyRising
+    .longest()
+    .emit(start: first.temperature, peak: rising.temperature, n: count(rising), low: drop.temperature)
+says: Manual Self-Reference: the predicate "compares each new event against
+  the **last captured Kleene event**"; "Terminator: The final
+  `SensorReading where temperature < first.temperature` closes the
+  pattern"; `.longest()`: one match per run, every reading opening one
+  (Skip-Till-Any-Match). Each run's first closure event is past its anchor,
+  as in RisingTemp.
+  A rise of more than one step is doc ambiguity 17 (one alert per trend or
+  per run), so the rise here has one step: the run of 25 takes no closure
+  event, whether 15 is compared with its anchor or taken.
+events:
+@0s SensorReading { sensor_id: "s1", temperature: 20.0 }
+@10s SensorReading { sensor_id: "s1", temperature: 25.0 }
+@30s SensorReading { sensor_id: "s1", temperature: 15.0 }
+expect:
+Rises { start: 20.0, peak: 25.0, n: 1, low: 15.0 }
+
+example: pattern CoolingDown = SensorReading as first
+states nothing: the program declares only a named pattern, which no stream
+  reads, so nothing emits (When to Use Which).
+
+example: stream EscalationAlert = Escalation
+says: `.each()`: "A closure that ends the pattern [...] emits as it grows:
+  one match each time it takes a B. Like any step, it skips the Bs its
+  condition refuses"; Manual Self-Reference: the predicate "compares each
+  new event against the **last captured Kleene event**"; Inline Stream
+  Patterns: "A `.where()` that reads [...] `count(b)` [...] filters the
+  match". Every Alert opens a run (Skip-Till-Any-Match). Whether a closure
+  that reads its own alias is "monotonic" and so `.longest()` by default is
+  doc ambiguity 18: the input ends the escalation with a fall, so both modes
+  give the same one alert (at the 4 under `.each()`, at the fall under
+  `.longest()`), and no run reaches 3 steps after it.
+events:
+@0s Alert { host: "h1", severity: 1 }
+@60s Alert { host: "h1", severity: 2 }
+@90s Alert { host: "h2", severity: 1 }
+@120s Alert { host: "h1", severity: 3 }
+@150s Alert { host: "h2", severity: 2 }
+@180s Alert { host: "h1", severity: 4 }
+@240s Alert { host: "h1", severity: 2 }
+expect:
+EscalationAlert { host: "h1", initial_severity: 1, final_severity: 4, steps: 3 }
+
+example: stream TrendStats = StockTick as first
+states nothing: marked `engine-refuses: E090`; "`varpulis check` and the
+  load refuse `.trend_aggregate()` (E090) until it is rewritten"
+  (Aggregating Over Trends).
+
+example: pattern PerUser =
+states nothing: the program declares only a named pattern, which no stream
+  reads, so nothing emits (When to Use Which).
+
+example: pattern GlobalPattern =
+states nothing: the program declares only a named pattern, which no stream
+  reads, so nothing emits (When to Use Which).
+
+example: pattern Debug1 = A -> B within 1h
+states nothing: the program declares only named patterns, which no stream
+  reads, so nothing emits (When to Use Which).
+
+example: pattern Isolated =
+states nothing: the program declares only a named pattern, which no stream
+  reads, so nothing emits (When to Use Which).
+
+example: pattern Limited =
+states nothing: the program declares only named patterns, which no stream
+  reads, so nothing emits (When to Use Which).
+
+example: -> NOT Exactly_This_Type
+states nothing: the program declares only a named pattern, which no stream
+  reads, so nothing emits (When to Use Which).
+
+statement: skip-till-any-match, A -> B over A1, B1, A2, B2
+program:
+stream S = A as a -> B as b
+    .within(1h)
+    .emit(a: a.id, b: b.id)
+says: Event Selection Strategies, Skip-Till-Any-Match: "Given events: A1,
+  B1, A2, B2 / Pattern: A -> B / Matches: (A1, B1), (A2, B2) / B2 does not
+  also complete (A1, B2): that run closed with B1".
+events:
+@0s A { id: "a1" }
+@1s B { id: "b1" }
+=> S { a: "a1", b: "b1" }
+@2s A { id: "a2" }
+@3s B { id: "b2" }
+=> S { a: "a2", b: "b2" }
+end
+
+statement: skip-till-any-match, A -> B over A1, A2, B1
+program:
+stream S = A as a -> B as b
+    .within(1h)
+    .emit(a: a.id, b: b.id)
+says: Skip-Till-Any-Match: "Given events: A1, A2, B1 / Matches: (A1, B1),
+  (A2, B1)"; `.stam()`: "With events `Login1, Login2, Transaction1`, you get
+  **two matches**".
+events:
+@0s A { id: "a1" }
+@1s A { id: "a2" }
+@2s B { id: "b1" }
+expect:
+S { a: "a1", b: "b1" }
+S { a: "a2", b: "b1" }
+
+statement: skip-till-next-match, A -> B over A1, A2, B1
+program:
+stream S = A as a -> B as b
+    .within(1h)
+    .stnm()
+    .emit(a: a.id, b: b.id)
+says: Skip-Till-Next-Match: "Given events: A1, A2, B1 / Pattern: A -> B
+  (stnm) / Matches: (A1, B1), (A2, B1): both runs were open, and both take
+  B1".
+events:
+@0s A { id: "a1" }
+@1s A { id: "a2" }
+@2s B { id: "b1" }
+expect:
+S { a: "a1", b: "b1" }
+S { a: "a2", b: "b1" }
+
+statement: strict contiguity, a B that fails the step
+program:
+stream S = A as a -> B where id != 0 as b
+    .within(1h)
+    .strict()
+    .emit(a: a.id, b: b.id)
+says: Strict Contiguity: "Given events: A1, B0, B1 / Pattern: A -> B where
+  id != "B0" (strict) / Matches: none: B0, a B that fails the condition,
+  breaks contiguity". B0 has id 0 here.
+events:
+@0s A { id: "a1" }
+@1s B { id: 0 }
+@2s B { id: 1 }
+expect: nothing
+
+statement: strict contiguity, a type the pattern does not name
+program:
+stream S = A as a -> B as b
+    .within(1h)
+    .strict()
+    .emit(a: a.id, b: b.id)
+says: Strict Contiguity: "Given events: A1, C1, B1 / Pattern: A -> B
+  (strict) / Matches: (A1, B1): the pattern never receives C events".
+events:
+@0s A { id: "a1" }
+@1s C { id: "c1" }
+@2s B { id: "b1" }
+=> S { a: "a1", b: "b1" }
+end
+
+example: stream FraudAlerts = SmurfingPattern
+says: Fraud Detection: "Multiple small transactions followed by large
+  withdrawal"; Kleene Plus: a closure that another step follows "produces
+  its matches when that step arrives, and none if it never does";
+  `.each()`: one match per B. One small per run, as the next fixture has
+  two; partitions are independent (Partition-By Attribute).
+events:
+@0s Transaction { account_id: "a1", amount: 100.0 }
+@30s Transaction { account_id: "a2", amount: 300.0 }
+@60s Transaction { account_id: "a1", amount: 5000.0 }
+@120s Transaction { account_id: "a1", amount: 9500.0 }
+=> FraudAlerts { alert: "Smurfing", account: "a1", num_small: 1 }
+@180s Transaction { account_id: "a2", amount: 9800.0 }
+=> FraudAlerts { alert: "Smurfing", account: "a2", num_small: 1 }
+@200s Transaction { account_id: "a3", amount: 9900.0 }
+end
+
+example: stream FraudAlerts = SmurfingPattern
+says: language-tutorial.md, Kleene Plus, on `all LoginFailed as fails ->
+  LoginSuccess`: "each failure can start a run, so two failures then a
+  success give two alerts"; here under `.each()`, "one match per Kleene
+  event extension", each holding "the closure as it stood at that B".
+events:
+@0s Transaction { account_id: "a1", amount: 100.0 }
+@30s Transaction { account_id: "a1", amount: 200.0 }
+@60s Transaction { account_id: "a1", amount: 9500.0 }
+expect:
+FraudAlerts { alert: "Smurfing", account: "a1", num_small: 1 }
+FraudAlerts { alert: "Smurfing", account: "a1", num_small: 2 }
+FraudAlerts { alert: "Smurfing", account: "a1", num_small: 1 }
+
+example: stream SLAAlerts = SLABreach
+says: SLA Monitoring: "Request without response within SLA"; How Negation
+  Works: "If the negated event occurs before timeout, the pattern fails";
+  operators.md, Absence: the alert "comes with the first event that takes
+  that type's event time past the deadline", and at the end of a replay an
+  absence "whose deadline is later is not" raised.
+events:
+@0s Request { id: 1 }
+@2s Response { request_id: 1 }
+@10s Request { id: 2 }
+@17s Response { request_id: 99 }
+=> SLAAlerts { alert: "SLA breach", request_id: 2 }
+@30s Request { id: 3 }
+end
+
+example: stream OfflineAlerts = DeviceOffline
+says: IoT Device Monitoring: "Device going offline (no heartbeat within
+  1m)"; How Negation Works: "If the negated event occurs before timeout,
+  the pattern fails"; operators.md, Absence: the alert comes with the first
+  event that takes the Heartbeat clock past the deadline, a type's clock
+  being "the latest time read of that type, across all keys and
+  partitions"; partitions do not cancel each other's runs (Partition-By
+  Attribute).
+events:
+@0s Heartbeat { device_id: "d1" }
+@10s Heartbeat { device_id: "d2" }
+@30s Heartbeat { device_id: "d1" }
+@40s Heartbeat { device_id: "d2" }
+@70s Heartbeat { device_id: "d2" }
+@100s Heartbeat { device_id: "d2" }
+=> OfflineAlerts { alert: "Device offline", device: "d1" }
+@130s Heartbeat { device_id: "d2" }
+end
+
+example: stream FraudForecast = Transaction as t1
+states nothing: the output is a forecast from a model learned online ("The
+  PST learns online from the event stream", Pattern Forecasting), filtered
+  on `forecast_probability > 0.8`; no page fixes that probability, nor
+  whether a completed match passes through the stream.

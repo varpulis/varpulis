@@ -1,0 +1,49 @@
+# docs/siem-evasion-lab-01-psexec.md, read on 04/12 in the worktree harness-1.
+# `"\services.exe"` is a backslash followed by `services.exe`: "neither form
+# has escape sequences" (language/types.md, Strings). `ends_with` and
+# `contains` are "Available as both functions and methods"
+# (language/builtins.md, String Functions). A backslash in a value is written
+# `\\`: one or two backslashes, the value ends with `\services.exe` all the
+# same; emitted values hold none. The filter streams have no `.emit()`, so
+# they send nothing to the output (reference/windows-aggregations.md, When
+# windows close). `event_type: "KillChainAlert"` is written as one more field
+# of the emit: no page says that an `.emit()` field of that name does
+# anything else (a new doubt, see the report).
+page: docs/siem-evasion-lab-01-psexec.md
+
+example: stream BehavioralLateralMovement = SMBServicePipe as smb
+says: "It fires when: 1. A network connection to port 445 is observed 2.
+  Followed by a process creation where the parent is `services.exe` (or
+  `PSEXESVC.exe`) 3. Both events occur within a 2-minute window"; The
+  Renamed Binary Test: "Renamed PsExec (`svcupdate.exe`)" 1 alert, "Normal
+  PsExec" 1 alert. The rename only changes the client on the source
+  (Variant 1, `svcupdate.exe \\DC01 -s cmd.exe`), which the rule does not
+  read; on the target PsExec still copies "a service binary
+  (`PSEXESVC.exe`)" and starts it "via SCM" (Variant 3). So on each target
+  `services.exe` starts PSEXESVC.exe, which starts cmd.exe: the run closes
+  with the first of the two
+  (guides/sase-patterns.md, Skip-Till-Any-Match: "A run that has completed
+  is closed").
+events:
+@0s SysmonNetworkConnect { Hostname: "WS01", DestinationIp: "10.0.0.10", DestinationPort: 445 }
+@15s SysmonProcessCreate { Hostname: "DC01", Image: "PSEXESVC.exe", CommandLine: "PSEXESVC.exe", ParentImage: "C:\\Windows\\System32\\services.exe" }
+@16s SysmonProcessCreate { Hostname: "DC01", Image: "cmd.exe", CommandLine: "cmd.exe", ParentImage: "C:\\Windows\\PSEXESVC.exe" }
+@10m SysmonNetworkConnect { Hostname: "WS04", DestinationIp: "10.0.0.11", DestinationPort: 445 }
+@615s SysmonProcessCreate { Hostname: "SRV01", Image: "PSEXESVC.exe", CommandLine: "PSEXESVC.exe", ParentImage: "C:\\Windows\\System32\\services.exe" }
+@616s SysmonProcessCreate { Hostname: "SRV01", Image: "cmd.exe", CommandLine: "cmd.exe", ParentImage: "C:\\Windows\\PSEXESVC.exe" }
+expect:
+BehavioralLateralMovement { event_type: "KillChainAlert", mitre: "T1021.002", severity: "critical", source_host: "WS01", target_ip: "10.0.0.10", remote_process: "PSEXESVC.exe", remote_cmdline: "PSEXESVC.exe" }
+BehavioralLateralMovement { event_type: "KillChainAlert", mitre: "T1021.002", severity: "critical", source_host: "WS04", target_ip: "10.0.0.11", remote_process: "PSEXESVC.exe", remote_cmdline: "PSEXESVC.exe" }
+
+example: stream BehavioralLateralMovement = SMBServicePipe as smb
+says: the side where it does not fire, from the same three conditions: a
+  connection to port 3389 before a `services.exe` child, a child of
+  `explorer.exe` after a connection to 445, and a `services.exe` child 3
+  minutes after that connection, past "within a 2-minute window".
+events:
+@0s SysmonNetworkConnect { Hostname: "WS02", DestinationIp: "10.0.0.20", DestinationPort: 3389 }
+@20s SysmonProcessCreate { Hostname: "SRV02", Image: "svchost.exe", CommandLine: "svchost.exe -k netsvcs", ParentImage: "C:\\Windows\\System32\\services.exe" }
+@10m SysmonNetworkConnect { Hostname: "WS03", DestinationIp: "10.0.0.30", DestinationPort: 445 }
+@630s SysmonProcessCreate { Hostname: "SRV03", Image: "notepad.exe", CommandLine: "notepad.exe", ParentImage: "C:\\Windows\\explorer.exe" }
+@780s SysmonProcessCreate { Hostname: "SRV03", Image: "PSEXESVC.exe", CommandLine: "PSEXESVC.exe", ParentImage: "C:\\Windows\\System32\\services.exe" }
+expect: nothing

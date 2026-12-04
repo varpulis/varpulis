@@ -1,0 +1,170 @@
+# docs/comparisons/varpulis-vs-proton.md, read on 04/12 in the worktree harness-1.
+# `.from()` and `.to()` name a connector the host serves: "The engine opens no
+# socket" (tutorials/getting-started.md, Run it on a bus); "a `.from()` or
+# `.to()` in VPL names a connector and a topic, and the host decides how it
+# connects" (language/connectors.md, Kafka, Security). Two strings compare
+# with `==`: "`==` and `!=` have a value for any two values"
+# (language/operators.md, Comparison Operators).
+page: docs/comparisons/varpulis-vs-proton.md
+
+example: .from(KafkaIn)
+says: Workload 1: "Compute sum/avg/min/max per device per minute, write to
+  another Kafka topic". reference/windows-aggregations.md, Tumbling Windows:
+  "`[start, start + duration)`", "It closes once its stream's clock reaches
+  its end", "The first event at or after its end opens the next window";
+  Partitioned Windows: "the stream's clock closes them all, the earliest end
+  first", "Each result of `.aggregate()` carries its key under the key
+  field's name"; When windows close: "A stream with no `.emit()`, `.to()` or
+  `.process()` sends nothing to the output", so this one, which has `.to()`,
+  sends its results, the aggregates and the key, "under the key field's
+  name ... and under `_partition`"; "At the end of a bounded input (`varpulis
+  simulate`), every window closes."
+events:
+@0s Reading { device_id: "d1", temperature: 10.0 }
+@10s Reading { device_id: "d2", temperature: 30.0 }
+@20s Reading { device_id: "d1", temperature: 20.0 }
+@75s Reading { device_id: "d1", temperature: 40.0 }
+=> DeviceAgg { s: 30.0, a: 15.0, mn: 10.0, mx: 20.0, device_id: "d1", _partition: "d1" }
+=> DeviceAgg { s: 30.0, a: 30.0, mn: 30.0, mx: 30.0, device_id: "d2", _partition: "d2" }
+end
+=> DeviceAgg { s: 40.0, a: 40.0, mn: 40.0, mx: 40.0, device_id: "d1", _partition: "d1" }
+
+example: stream EnrichedTrade = left_join(Trades, Quotes)
+engine: async
+says: Workload 2: "Each Trade comes out at once, with the latest Quote of its
+  symbol from the 5 seconds before it when there is one. A Quote is matched
+  with the latest Trade of its symbol alone, so a Trade comes out again with
+  each Quote of its symbol in the 5 seconds after it only while it is the
+  latest Trade of its symbol: with Trades at 2 s and 4 s, a Quote at 5 s comes
+  out with the Trade at 4 s." reference/joins.md, Join Types: a left join
+  keeps the right side "Only matched"; Outer Joins: "An unmatched event comes
+  out at once, with the other side's key field `null` and none of the other
+  side's fields", so `.select()` and `.emit()` leave `bid` and `ask` out.
+events:
+@2s Trade { symbol: "ACME", price: 10.0 }
+=> EnrichedTrade { symbol: "ACME", trade_price: 10.0 }
+@3s Quote { symbol: "XYZ", bid: 1.0, ask: 1.1 }
+@4s Trade { symbol: "ACME", price: 11.0 }
+=> EnrichedTrade { symbol: "ACME", trade_price: 11.0 }
+@5s Quote { symbol: "ACME", bid: 10.9, ask: 11.1 }
+=> EnrichedTrade { symbol: "ACME", trade_price: 11.0, bid: 10.9, ask: 11.1 }
+@6s Trade { symbol: "ACME", price: 12.0 }
+=> EnrichedTrade { symbol: "ACME", trade_price: 12.0, bid: 10.9, ask: 11.1 }
+end
+
+example: stream SuspiciousSession = Login as login
+says: Workload 3: "Login → Password Change → 3+ Transfers → Logout, within 5
+  minutes, total > $10K"; "`.longest()` makes one match per session that holds
+  every transfer, which `count(txs)` and `sum(txs.amount)` read".
+  guides/sase-patterns.md, `.longest()`: "Emit one consolidated match when
+  the pattern completes: when the step after the closure arrives"; "A
+  `.where()` that reads anything else (a bare name, `count(b)` or
+  `match_count`) ... filters the match". One logout per user, so filtering
+  the match and judging each logout give the same result (known doubt 1).
+events:
+@0s Login { user_id: "u1", ip: "10.0.0.1" }
+@30s PasswordChange { user_id: "u1" }
+@60s Transfer { user_id: "u1", amount: 4000.0 }
+@90s Transfer { user_id: "u1", amount: 3500.0 }
+@120s Transfer { user_id: "u1", amount: 3000.0 }
+@150s Logout { user_id: "u1" }
+=> SuspiciousSession { user_id: "u1", total: 10500.0, transfer_count: 3 }
+end
+
+example: stream SuspiciousSession = Login as login
+says: Workload 3, the side where nothing comes out: two transfers (u2), a
+  total of 900 (u3), a logout 6 minutes after the login (u4: "`within(5m)`
+  bounds the entire pattern"), no password change (u5); "`partition_by` keeps
+  state isolated per user".
+events:
+@0s Login { user_id: "u2", ip: "10.0.0.2" }
+@10s PasswordChange { user_id: "u2" }
+@20s Transfer { user_id: "u2", amount: 9000.0 }
+@30s Transfer { user_id: "u2", amount: 9000.0 }
+@40s Logout { user_id: "u2" }
+@10m Login { user_id: "u3", ip: "10.0.0.3" }
+@610s PasswordChange { user_id: "u3" }
+@620s Transfer { user_id: "u3", amount: 300.0 }
+@630s Transfer { user_id: "u3", amount: 300.0 }
+@640s Transfer { user_id: "u3", amount: 300.0 }
+@650s Logout { user_id: "u3" }
+@20m Login { user_id: "u4", ip: "10.0.0.4" }
+@1210s PasswordChange { user_id: "u4" }
+@1220s Transfer { user_id: "u4", amount: 5000.0 }
+@1230s Transfer { user_id: "u4", amount: 5000.0 }
+@1240s Transfer { user_id: "u4", amount: 5000.0 }
+@26m Logout { user_id: "u4" }
+@30m Login { user_id: "u5", ip: "10.0.0.5" }
+@1810s Transfer { user_id: "u5", amount: 5000.0 }
+@1820s Transfer { user_id: "u5", amount: 5000.0 }
+@1830s Transfer { user_id: "u5", amount: 5000.0 }
+@1840s Logout { user_id: "u5" }
+expect: nothing
+
+example: pattern PsExecKillChain =
+says: Workload 4: "cmd.exe spawns powershell whose `parent_pid` matches the
+  captured cmd's `pid`, followed by a network connection to SMB ports on the
+  same host, all within 10 minutes. `partition by host` keeps per-host state
+  isolated."; language/operators.md, Collection Operators: "`in` and `not
+  in` compare as `==` does".
+events:
+@0s ProcessCreate { host: "ws-01", image: "cmd.exe", pid: 100, parent_pid: 4 }
+@20s ProcessCreate { host: "ws-01", image: "powershell.exe", pid: 200, parent_pid: 100 }
+@60s NetworkConnect { host: "ws-01", dest_port: 445 }
+@15m ProcessCreate { host: "ws-02", image: "cmd.exe", pid: 300, parent_pid: 4 }
+@16m ProcessCreate { host: "ws-02", image: "powershell.exe", pid: 310, parent_pid: 300 }
+@17m NetworkConnect { host: "ws-02", dest_port: 139 }
+expect:
+APT { alert_type: "PSEXEC_KILL_CHAIN", host: "ws-01", cmd_pid: 100, ps_pid: 200, target_port: 445, technique: "T1021.002" }
+APT { alert_type: "PSEXEC_KILL_CHAIN", host: "ws-02", cmd_pid: 300, ps_pid: 310, target_port: 139, technique: "T1021.002" }
+
+example: pattern PsExecKillChain =
+says: Workload 4, the side where nothing comes out: a powershell whose
+  `parent_pid` is not the cmd's `pid` (ws-03), a connection to port 80, not
+  an SMB port (ws-04), a connection 11 minutes after the cmd.exe, past "all
+  within 10 minutes" (ws-05).
+events:
+@0s ProcessCreate { host: "ws-03", image: "cmd.exe", pid: 400, parent_pid: 4 }
+@20s ProcessCreate { host: "ws-03", image: "powershell.exe", pid: 410, parent_pid: 999 }
+@60s NetworkConnect { host: "ws-03", dest_port: 445 }
+@15m ProcessCreate { host: "ws-04", image: "cmd.exe", pid: 500, parent_pid: 4 }
+@16m ProcessCreate { host: "ws-04", image: "powershell.exe", pid: 510, parent_pid: 500 }
+@17m NetworkConnect { host: "ws-04", dest_port: 80 }
+@30m ProcessCreate { host: "ws-05", image: "cmd.exe", pid: 600, parent_pid: 4 }
+@31m ProcessCreate { host: "ws-05", image: "powershell.exe", pid: 610, parent_pid: 600 }
+@41m NetworkConnect { host: "ws-05", dest_port: 445 }
+expect: nothing
+
+example: stream Filtered = Tick
+says: Performance, Scenario 1 — Filter (price > 50), beside the SQL "WHERE
+  price > 50.0"; language/syntax.md, What comes after `.emit()`: "A stream
+  outputs each event its `.emit()` makes, as it makes it." A price of 50.0 is
+  not above 50.0.
+events:
+@0s Tick { symbol: "AAA", price: 50.0, volume: 10 }
+@1s Tick { symbol: "BBB", price: 50.5, volume: 20 }
+@2s Tick { symbol: "CCC", price: 12.0, volume: 30 }
+@3s Tick { symbol: "DDD", price: 120.0, volume: 40 }
+expect:
+Filtered { symbol: "BBB", price: 50.5, volume: 20 }
+Filtered { symbol: "DDD", price: 120.0, volume: 40 }
+
+example: .window(1s)
+says: Scenario 2 — Tumbling 1-second windowed aggregation per device;
+  reference/windows-aggregations.md, Tumbling Windows: "`[start, start +
+  duration)`", "It closes once its stream's clock reaches its end"; "The
+  first event at or after its end opens the next window"; Partitioned
+  Windows: "Each key has its own windows, opened by its own events; the
+  stream's clock closes them all, the earliest end first", and the result
+  "carries its key under the key field's name, so `.emit(device:
+  device_id)` reads it"; When windows close: "At the end of a bounded input
+  (`varpulis simulate`), every window closes."
+events:
+@0ms Reading { device_id: "d1", temperature: 10.0 }
+@200ms Reading { device_id: "d2", temperature: 5.0 }
+@500ms Reading { device_id: "d1", temperature: 20.0 }
+@1500ms Reading { device_id: "d1", temperature: 30.0 }
+=> DeviceAgg { device_id: "d1", s: 30.0, a: 15.0, mn: 10.0, mx: 20.0 }
+=> DeviceAgg { device_id: "d2", s: 5.0, a: 5.0, mn: 5.0, mx: 5.0 }
+end
+=> DeviceAgg { device_id: "d1", s: 30.0, a: 30.0, mn: 30.0, mx: 30.0 }

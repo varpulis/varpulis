@@ -1,0 +1,24 @@
+# Vejas docs/book/src/concepts/detects.md, its program, origin/master eb1aa35 (04/12).
+connector Bus = nats (
+    url: "ignored: the bus is NATS_URL"
+)
+
+event SmbConnect:
+    host: str
+    target: str
+
+event ServiceStart:
+    host: str
+    image: str
+
+stream Net = SmbConnect
+    .from(Bus, topic: "vx.sysmon.net")
+
+stream Proc = ServiceStart
+    .from(Bus, topic: "vx.sysmon.proc")
+
+stream LateralMovement = SmbConnect as smb
+    -> ServiceStart where host == smb.target as svc
+    .within(2m)
+    .emit(rule: "lateral_movement", from: smb.host, to: svc.host, image: svc.image)
+    .to(Bus, topic: "vx.alerts.lateral")

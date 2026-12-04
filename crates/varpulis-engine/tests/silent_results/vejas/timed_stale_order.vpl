@@ -1,0 +1,23 @@
+# Vejas core/src/main.rs, the timer program of its tests (TIMED), origin/master eb1aa35 (04/12):
+# an order then two heartbeats within a minute. Vejas runs timers on the host clock.
+connector Bus = nats (
+    url: "x"
+)
+
+event Order:
+    id: str
+
+stream Orders = Order
+    .from(Bus, topic: "vx.tm.order")
+
+stream Beat = timer(1s)
+    .emit(kind: "beat", at: timestamp)
+
+pattern Waited =
+    Order as o
+    -> Beat
+    -> Beat
+    within 1m
+
+stream Stale = Waited
+    .emit(rule: "two_beats", order: o.id)

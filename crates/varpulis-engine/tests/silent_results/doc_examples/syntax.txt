@@ -1,0 +1,242 @@
+# docs/language/syntax.md, read on 04/12; expected results from the docs only.
+page: docs/language/syntax.md
+
+example: stream ManyFailures = AuthEvent
+says: Variable Declaration: "A top-level `let` or `const` whose value is a
+  literal ... is what a stream reads under that name"; windows-aggregations.md,
+  Tumbling Windows: "`[start, start + duration)`"; Partitioned Windows: "Each
+  key has its own windows, opened by its own events"; When windows close: "At
+  the end of a bounded input (`varpulis simulate`), every window closes."
+  10.0.0.1 fails 5 times in one window (5 >= FAILURES); 10.0.0.2 fails 4
+  times, its two successes are filtered out; 10.0.0.3 fails 3 times in each
+  of two windows.
+events:
+@0s AuthEvent { source_ip: "10.0.0.1", status: "failed" }
+@10s AuthEvent { source_ip: "10.0.0.2", status: "failed" }
+@20s AuthEvent { source_ip: "10.0.0.1", status: "failed" }
+@30s AuthEvent { source_ip: "10.0.0.2", status: "failed" }
+@40s AuthEvent { source_ip: "10.0.0.1", status: "failed" }
+@50s AuthEvent { source_ip: "10.0.0.2", status: "failed" }
+@60s AuthEvent { source_ip: "10.0.0.1", status: "failed" }
+@70s AuthEvent { source_ip: "10.0.0.2", status: "failed" }
+@80s AuthEvent { source_ip: "10.0.0.1", status: "failed" }
+@90s AuthEvent { source_ip: "10.0.0.2", status: "success" }
+@100s AuthEvent { source_ip: "10.0.0.2", status: "success" }
+@6m AuthEvent { source_ip: "10.0.0.3", status: "failed" }
+@7m AuthEvent { source_ip: "10.0.0.3", status: "failed" }
+@8m AuthEvent { source_ip: "10.0.0.3", status: "failed" }
+@12m AuthEvent { source_ip: "10.0.0.3", status: "failed" }
+@13m AuthEvent { source_ip: "10.0.0.3", status: "failed" }
+@14m AuthEvent { source_ip: "10.0.0.3", status: "failed" }
+expect:
+ManyFailures { ip: "10.0.0.1", failures: 5 }
+
+example: stream Slow = Request as req
+says: The time of an event: "`timestamp` reads it, in epoch milliseconds, and
+  `alias.timestamp` reads a captured event's, in a `.where()`, a step's
+  condition, an `.emit()`"; "In an event file, `@5s` gives the time."
+  sase-patterns.md, Per-Transition Constraints: a pattern's `within` "bounds
+  the whole sequence, counted from its first event"; Skip-Till-Any-Match: "A
+  run that has completed is closed." r1's responses come 1000 ms, then 4000 ms
+  after it; r2's only one 1500 ms after it; r3's 90 s after it.
+events:
+@10s Request { id: "r1" }
+@11s Response { id: "r1" }
+@14s Response { id: "r1" }
+=> Slow { id: "r1", ms: 4000 }
+@20s Request { id: "r2" }
+@21500ms Response { id: "r2" }
+@30s Request { id: "r3" }
+@2m Response { id: "r3" }
+end
+
+example: stream WebShellProbe = Proxy
+says: Field names that are not identifiers: "write such a name between
+  backticks, wherever an expression reads a field, bare or after a dot";
+  builtins.md: `lower(s)` "Convert to lowercase", `contains(s, sub)`
+  "Substring check"; sase-patterns.md: the `within` bounds the sequence from
+  its first event. cli-reference.md gives an event file line as `Type {
+  field: value, ... }` and no quoted key; the reader takes `c-ip` bare (a
+  quoted key keeps its quotes in the name: L25).
+events:
+@0s Login { user: "alice", ip: "10.0.0.5" }
+@1m Proxy { c-ip: "10.0.0.5", cs-method: "POST", cs-uri-query: "f=/up.aspx&CMD=whoami" }
+@2m Proxy { c-ip: "10.0.0.7", cs-method: "GET", cs-uri-query: "cmd=dir" }
+@3m Proxy { c-ip: "10.0.0.8", cs-method: "POST", cs-uri-query: "q=report" }
+@4m Login { user: "bob", ip: "10.0.0.9" }
+@20m Proxy { c-ip: "10.0.0.9", cs-method: "POST", cs-uri-query: "x=1" }
+expect:
+WebShellProbe { client: "10.0.0.5", query: "f=/up.aspx&CMD=whoami" }
+LoginThenProbe { user: "alice", query: "f=/up.aspx&CMD=whoami" }
+
+example: stream EnrichedOrders = join(OrderEvent, CustomerEvent)
+says: Joins: "Joins run on the asynchronous engine only"; "The result gives
+  each field under its source." joins.md, Writing a Join: "When an event
+  comes, it is matched with the latest event of each other source that has
+  the same key value. An inner join emits one result per event that finds a
+  match on every other source"; Window Interaction: "stamped at most that long
+  before it". c2 arrives after its order; o3 comes 10 minutes after c1.
+engine: async
+events:
+@0s CustomerEvent { id: "c1", name: "Alice" }
+@10s OrderEvent { id: "o1", customer_id: "c1", amount: 50.0 }
+@20s OrderEvent { id: "o2", customer_id: "c2", amount: 20.0 }
+@30s CustomerEvent { id: "c2", name: "Bob" }
+@10m OrderEvent { id: "o3", customer_id: "c1", amount: 30.0 }
+expect:
+EnrichedOrders { order_id: "o1", customer_name: "Alice", amount: 50.0 }
+EnrichedOrders { order_id: "o2", customer_name: "Bob", amount: 20.0 }
+
+example: stream WithPayments = left_join(OrderEvent, PaymentEvent)
+says: Outer Joins: "LEFT JOIN: every order, at once, and again when its
+  payment arrives"; "RIGHT JOIN: every payment, at once, and again when its
+  order arrives"; "FULL JOIN: the events of both sides"; "A side with no match
+  gives its key as `null` and none of its other fields". joins.md, Outer
+  Joins: "An unmatched event comes out at once ... An `.emit()` that reads
+  `Payment.paid` leaves it out", and its table, whose events these are.
+engine: async
+events:
+@0ms OrderEvent { order_id: "o1", amount: 10.0 }
+@10ms OrderEvent { order_id: "o2", amount: 20.0 }
+@20ms PaymentEvent { order_id: "o1", amount: 10.0 }
+@30ms PaymentEvent { order_id: "o3", amount: 5.0 }
+@40ms PaymentEvent { order_id: "o1", amount: 11.0 }
+expect:
+WithPayments { order_id: "o1" }
+WithPayments { order_id: "o2" }
+WithPayments { order_id: "o1", paid: 10.0 }
+WithPayments { order_id: "o1", paid: 11.0 }
+AllPayments { order_id: "o1", order_amount: 10.0 }
+AllPayments { order_id: "o3" }
+AllPayments { order_id: "o1", order_amount: 10.0 }
+Reconciliation { order_id: "o1", payment_ref: null }
+Reconciliation { order_id: "o2", payment_ref: null }
+Reconciliation { order_id: "o1", payment_ref: "o1" }
+Reconciliation { order_id: null, payment_ref: "o3" }
+Reconciliation { order_id: "o1", payment_ref: "o1" }
+
+statement: a constant declared below the stream, folded, beside a field of its name
+program:
+stream Big = Reading
+    .where(value >= LIMIT)
+    .emit(value: value)
+
+let BASE = 5
+let LIMIT = BASE * 2
+says: Variable Declaration: "A top-level `let` or `const` whose value is a
+  literal (or folds to one, like `let limit = base * 2`) is what a stream
+  reads under that name, anywhere in the program, above or below its
+  declaration"; "A field the event carries under the same name does not
+  change it."
+events:
+@0s Reading { value: 9, LIMIT: 1 }
+@1s Reading { value: 10 }
+@2s Reading { value: 12, LIMIT: 50 }
+expect:
+Big { value: 10 }
+Big { value: 12 }
+
+statement: a var is not what a stream reads
+program:
+var limit = 5
+
+stream Over = Reading
+    .where(value > limit)
+    .emit(value: value)
+says: Variable Declaration: "A `var` is not visible to streams: its value can
+  change, and a stream reads the event's field of that name instead."
+events:
+@0s Reading { value: 3, limit: 1 }
+@1s Reading { value: 7, limit: 9 }
+@2s Reading { value: 7 }
+expect:
+Over { value: 3 }
+
+statement: not of a number in a where
+program:
+stream Flagged = M
+    .where(not n)
+    .emit(id: id)
+says: Conditions without a value: "`not` of a value that is not a boolean
+  (`not n` on a number) has no value, so the event is dropped and counted";
+  "An event dropped for want of a value counts in the `filters_without_value`
+  loss counter".
+events:
+@0s M { id: 1, n: 3 }
+@1s M { id: 2, n: false }
+@2s M { id: 3, n: true }
+expect:
+Flagged { id: 2 }
+losses: filters_without_value 1
+
+statement: an if whose condition is a number, in an emit
+program:
+stream Label = M
+    .emit(id: id, label: if flag then "on" else "off")
+says: Conditions: "When the condition of `if ... then ... else` is not `true`
+  or `false` (... or it is another value, such as `null` or a number), the
+  `if` has no value: it takes neither branch. In an `.emit()` the field is
+  left out and counted in `values_left_out`".
+events:
+@0s M { id: 1, flag: true }
+@1s M { id: 2, flag: false }
+@2s M { id: 3, flag: 7 }
+expect:
+Label { id: 1, label: "on" }
+Label { id: 2, label: "off" }
+Label { id: 3 }
+losses: values_left_out 1
+
+statement: a field the event does not carry, in an emit
+program:
+stream Out = A
+    .emit(a: a, b: b)
+says: Conditions without a value: "An expression without a value outside a
+  condition leaves its value out, and counts in `values_left_out`: each field
+  an `.emit()`, a `.select()` or an `emit` statement leaves out, a field the
+  event does not carry included".
+events:
+@0s A { a: 1 }
+expect:
+Out { a: 1 }
+losses: values_left_out 1
+
+statement: a constant read in a function, a parameter that hides it, lower beside a let lower
+program:
+const FACTOR = 3
+let lower = "not a function"
+
+fn scale(x: int) -> int:
+    return x * FACTOR
+
+fn shadow(FACTOR: int) -> int:
+    return FACTOR + 1
+
+stream Scaled = M
+    .emit(s: scale(v), h: shadow(v), w: lower(name))
+says: Variable Declaration: "`lower(x)` stays a call to `lower` even next to a
+  `let lower`"; "A function's body, the branches of a `merge(...)` and every
+  operator read it too ... A function's parameters, and the names its body
+  assigns, are its own and hide a constant of the same name."
+events:
+@0s M { v: 2, name: "ABC" }
+expect:
+Scaled { s: 6, h: 3, w: "abc" }
+
+statement: a recursion cut past 256 calls
+program:
+fn depth(n: int) -> int:
+    return if n <= 0 then 0 else 1 + depth(n - 1)
+
+stream Deep = Req
+    .where(depth(n) >= 0)
+    .emit(id: id)
+says: Functions: "A function may call itself or another function, up to 256
+  calls deep ... A call nested deeper is cut, and the cut fails the whole
+  evaluation that made it ... The `.where()` drops its event". n = 10 nests
+  11 calls, n = 1000 nests 1001.
+events:
+@0s Req { id: 1, n: 10 }
+@1s Req { id: 2, n: 1000 }
+expect:
+Deep { id: 1 }

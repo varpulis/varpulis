@@ -15,6 +15,9 @@
 //! `regressions` pins the minimal program of each defect the harness has
 //! found, `#[ignore]`d with the reason until its fix lands.
 //!
+//! `doc_examples` runs the programs of the documentation on the results
+//! their pages state, from fixtures in `doc_examples/`, one file per page.
+//!
 //! A failing case prints its seed, its program and its events (as `.evt`
 //! lines, ready for `varpulis simulate`), reduced to the events that matter.
 //! `VARPULIS_SILENT_CASES` sets the number of cases per test (default 250,
@@ -23,6 +26,7 @@
 
 mod at_load;
 mod differential;
+mod doc_examples;
 mod engine;
 mod gen;
 mod metamorphic;
@@ -30,6 +34,9 @@ mod model;
 mod oracle;
 mod regressions;
 mod rng;
+mod shipped;
+mod time_order;
+mod timers_and_idle;
 
 /// Cases per test.
 pub fn cases() -> u64 {

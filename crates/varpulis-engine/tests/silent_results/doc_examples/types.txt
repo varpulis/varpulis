@@ -1,0 +1,58 @@
+# docs/language/types.md, read on 04/12; expected results from the docs only.
+page: docs/language/types.md
+
+example: stream TempExec = SysmonProcessCreate
+says: Strings: "A **single-quoted** string is raw ...: a backslash is only a
+  backslash, even last", so the needle ends in a backslash; builtins.md:
+  `lower(s)` "Convert to lowercase", `contains(s, sub)` "Substring check".
+  The paths are written double-quoted, each backslash before a letter, which
+  the page keeps as written ("the backslashes stay in the value"); the page
+  does not say how an event file reads a backslash. The third path has
+  `\TempFiles\`, not `\Temp\`.
+events:
+@0s SysmonProcessCreate { Image: "C:\Users\Bob\AppData\Local\Temp\dropper.exe", ParentImage: "C:\Windows\explorer.exe" }
+@1s SysmonProcessCreate { Image: "C:\Windows\System32\cmd.exe", ParentImage: "C:\Windows\explorer.exe" }
+@2s SysmonProcessCreate { Image: "C:\Users\Bob\AppData\Local\TempFiles\setup.exe", ParentImage: "C:\Windows\explorer.exe" }
+expect:
+TempExec { image: "C:\Users\Bob\AppData\Local\Temp\dropper.exe", parent: "C:\Windows\explorer.exe" }
+
+statement: the constant QUOTE of the example
+program:
+const QUOTE = 'it''s'
+
+stream Quoted = Note
+    .where(text == QUOTE)
+    .emit(text: text)
+says: Strings: "A **single-quoted** string is raw ... and `''` stands for one
+  quote"; the example: `const QUOTE = 'it''s'   # it's`.
+events:
+@0s Note { text: "it's" }
+@1s Note { text: "it''s" }
+expect:
+Quoted { text: "it's" }
+
+statement: an alias on a stream with no sequence
+program:
+stream HighValue = Order as o
+    .where(o.total > 1000)
+    .emit(order_id: o.id, total: o.total)
+says: Nested Field Access: "On a stream with no `->`, the alias names the
+  event the stream reads: `o.total` is the event's `total`. It used to read
+  nothing, so the `.where()` above never passed".
+events:
+@0s Order { id: "a1", total: 1500.0 }
+@1s Order { id: "a2", total: 900.0 }
+expect:
+HighValue { order_id: "a1", total: 1500.0 }
+
+statement: string methods
+program:
+stream Names = User
+    .emit(up: name.upper(), low: name.lower(), n: name.len(), a: name.starts_with("A"))
+says: Method Calls: "Any built-in function can be called as a method on its
+  first argument": `name.upper()` "ALICE", `name.lower()` "alice",
+  `name.len()` "character count", `name.starts_with("A")` "true/false".
+events:
+@0s User { name: "Alice" }
+expect:
+Names { up: "ALICE", low: "alice", n: 5, a: true }

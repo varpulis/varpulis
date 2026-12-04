@@ -1,0 +1,150 @@
+# docs/guides/contexts.md, read on 04/12 on test/harness-coverage-1.
+# Contexts choose the thread a stream runs on: each program gives what it
+# gives without them (contexts-tutorial.md, Part 1: "The program behaves
+# identically to one without contexts"). `context:` in an `.emit()` routes
+# the event and is not one of its fields (contexts-tutorial.md, Part 3 output).
+page: docs/guides/contexts.md
+
+example: stream RawEvents = SensorReading
+engine: async
+says: Assigning Streams to Contexts: RawEvents keeps the readings with
+  `value > 0`, Stats averages and counts them per minute; windows-aggregations.md,
+  Tumbling Windows: "[start, start + duration)", "The first event at or after
+  its end opens the next window"; "At the end of a bounded input ..., every
+  window closes."
+events:
+@0s SensorReading { sensor_id: "s1", value: 10.0 }
+@20s SensorReading { sensor_id: "s2", value: -4.0 }
+@40s SensorReading { sensor_id: "s1", value: 24.0 }
+@70s SensorReading { sensor_id: "s3", value: 6.0 }
+expect:
+RawEvents { sensor_id: "s1", value: 10.0 }
+RawEvents { sensor_id: "s1", value: 24.0 }
+RawEvents { sensor_id: "s3", value: 6.0 }
+Stats { avg_value: 10.0, count: 3 }
+Stats { avg_value: 6.0, count: 1 }
+
+example: stream FilteredEvents = SensorReading
+engine: async
+says: Cross-Context Communication. `threshold` is declared nowhere, so the
+  stream reads the event's field of that name (Complete Program, the note
+  below it: streams "would read an event field named `threshold` instead";
+  syntax.md, Variable Declaration). AggregatedStats per minute of what
+  passes; CriticalAlerts when `max_value > 200`.
+events:
+@0s SensorReading { sensor_id: "s1", value: 250.0, threshold: 100.0 }
+@10s SensorReading { sensor_id: "s2", value: 50.0, threshold: 60.0 }
+@20s SensorReading { sensor_id: "s3", value: 150.0, threshold: 200.0 }
+@30s SensorReading { sensor_id: "s4", value: 210.0, threshold: 100.0 }
+@70s SensorReading { sensor_id: "s5", value: 120.0, threshold: 100.0 }
+expect:
+FilteredEvents { sensor_id: "s1", value: 250.0 }
+FilteredEvents { sensor_id: "s4", value: 210.0 }
+FilteredEvents { sensor_id: "s5", value: 120.0 }
+AggregatedStats { avg_value: 230.0, max_value: 250.0 }
+AggregatedStats { avg_value: 120.0, max_value: 120.0 }
+CriticalAlerts { alert_type: "CriticalTemperature", message: "Max value exceeded threshold" }
+
+example: Fast filtering in the ingestion context
+engine: async
+says: Step 2: Ingestion Stage: `.where(value > 0 and sensor_id != "")`, then
+  `sensor_id`, `value` and `zone` sent on to `analyze`.
+events:
+@0s SensorReading { sensor_id: "s1", value: 10.0, zone: "north" }
+@1s SensorReading { sensor_id: "", value: 12.0, zone: "north" }
+@2s SensorReading { sensor_id: "s2", value: -1.0, zone: "south" }
+@3s SensorReading { sensor_id: "s3", value: 0.5, zone: "south" }
+expect:
+ValidReadings { sensor_id: "s1", value: 10.0, zone: "north" }
+ValidReadings { sensor_id: "s3", value: 0.5, zone: "south" }
+
+example: Per-zone statistics in the analytics context
+engine: async
+says: Step 3: Analytics Stage. Alone in its block, `ValidReadings` is an
+  event type (syntax.md, Simple Stream, "From an event source");
+  windows-aggregations.md, Partitioned Windows: "Each key has its own
+  windows, opened by its own events"; Tumbling Windows: "[start, start +
+  duration)"; "At the end of a bounded input ..., every window closes."
+events:
+@0s ValidReadings { sensor_id: "s1", value: 140.0, zone: "north" }
+@10s ValidReadings { sensor_id: "s2", value: 160.0, zone: "north" }
+@20s ValidReadings { sensor_id: "s3", value: 95.0, zone: "south" }
+@30s ValidReadings { sensor_id: "s4", value: 105.0, zone: "south" }
+@70s ValidReadings { sensor_id: "s5", value: 150.0, zone: "north" }
+expect:
+ZoneStats { zone: "north", avg_value: 150.0, max_value: 160.0, reading_count: 2 }
+ZoneStats { zone: "south", avg_value: 100.0, max_value: 105.0, reading_count: 2 }
+ZoneStats { zone: "north", avg_value: 150.0, max_value: 150.0, reading_count: 1 }
+
+example: stream LowActivityAlerts = ZoneStats
+engine: async
+says: Step 4: Alert Stage, `.where(max_value > 150)` and `.where(reading_count
+  < 5)`. Alone in its block, `ZoneStats` is an event type. The second event
+  sits on both thresholds and raises neither.
+events:
+@0s ZoneStats { zone: "north", avg_value: 150.0, max_value: 170.0, reading_count: 3 }
+@1s ZoneStats { zone: "south", avg_value: 100.0, max_value: 150.0, reading_count: 5 }
+@2s ZoneStats { zone: "east", avg_value: 140.0, max_value: 151.0, reading_count: 9 }
+expect:
+OverheatAlerts { alert_type: "ZoneOverheat", message: "Zone overheated" }
+OverheatAlerts { alert_type: "ZoneOverheat", message: "Zone overheated" }
+LowActivityAlerts { alert_type: "LowActivity", message: "Low sensor activity" }
+
+example: IoT Monitoring Pipeline with Contexts
+engine: async
+says: Complete Program: ValidReadings `.where(value > 0 and sensor_id !=
+  "")`, ZoneStats per zone and minute, OverheatAlerts on `max_value > 150`;
+  windows-aggregations.md: "At the end of a bounded input ..., every window
+  closes", and "What a window emits reaches the streams below it".
+events:
+@0s SensorReading { sensor_id: "s1", value: 140.0, zone: "north" }
+@10s SensorReading { sensor_id: "s2", value: 170.0, zone: "north" }
+@20s SensorReading { sensor_id: "s3", value: 90.0, zone: "south" }
+@30s SensorReading { sensor_id: "s4", value: -5.0, zone: "south" }
+@40s SensorReading { sensor_id: "", value: 300.0, zone: "south" }
+expect:
+ValidReadings { sensor_id: "s1", value: 140.0, zone: "north" }
+ValidReadings { sensor_id: "s2", value: 170.0, zone: "north" }
+ValidReadings { sensor_id: "s3", value: 90.0, zone: "south" }
+ZoneStats { zone: "north", avg_value: 155.0, max_value: 170.0, reading_count: 2 }
+ZoneStats { zone: "south", avg_value: 90.0, max_value: 90.0, reading_count: 1 }
+OverheatAlerts { alert_type: "ZoneOverheat", message: "Zone overheated" }
+
+statement: a session closed by an event of another key
+program:
+stream Sessions = Click
+    .partition_by(user)
+    .window(session: 5s)
+    .aggregate(clicks: count())
+    .emit(user: user, clicks: clicks)
+says: Session Window Lifecycle, Event-Driven Gap Detection: "A session closes
+  once its stream's clock is more than the gap past its last event ...: an
+  event that moves the clock that far closes it, after it is filed";
+  Batch/Simulation Mode: "At the end of a bounded input (`varpulis
+  simulate`), every session closes"; windows-aggregations.md, Session
+  Windows: "Events no more than `<gap>` apart in time are one session".
+events:
+@0s Click { user: "x" }
+@2s Click { user: "x" }
+@4s Click { user: "y" }
+@8s Click { user: "y" }
+=> Sessions { user: "x", clicks: 2 }
+@20s Click { user: "x" }
+=> Sessions { user: "y", clicks: 2 }
+end
+=> Sessions { user: "x", clicks: 1 }
+
+example: stream FilteredLate = Unfiltered
+engine: async
+says: Best Practices, 2. Minimize Cross-Context Traffic: Filtered sends the
+  `data` of the events with `important == true`, Unfiltered the `data` of
+  every event. FilteredLate has no `.emit()`, so it sends nothing to the
+  output (W004); the events it reads carry `data` only (syntax.md: "A stream
+  outputs each event its `.emit()` makes"), so its `.where()` keeps none.
+events:
+@0s RawData { data: "a", important: true }
+@1s RawData { data: "b", important: false }
+expect:
+Filtered { data: "a" }
+Unfiltered { data: "a" }
+Unfiltered { data: "b" }

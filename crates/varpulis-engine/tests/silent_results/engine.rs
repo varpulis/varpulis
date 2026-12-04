@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use varpulis_engine::{Emit, Program};
+use varpulis_engine::{CompileOptions, Emit, Program, TimerClock};
 
 use crate::model::{Ev, Rec, Trace, Val};
 
@@ -45,7 +45,7 @@ fn val(json: &serde_json::Value) -> Val {
     }
 }
 
-fn record(emit: &Emit) -> (Rec, i64) {
+pub fn record(emit: &Emit) -> (Rec, i64) {
     let mut fields = BTreeMap::new();
     if let serde_json::Value::Object(map) = emit.to_json() {
         for (k, v) in &map {
@@ -74,13 +74,34 @@ pub fn total(program: &Program) -> u64 {
 
 /// Load `vpl` as a host does. `Err` is a load error: the engine said no.
 pub fn compile(vpl: &str) -> Result<Program, String> {
+    compile_on(vpl, false)
+}
+
+/// [`compile`], with `timer()` sources on the events' clock when
+/// `event_clock` (as `varpulis simulate` runs them).
+pub fn compile_on(vpl: &str, event_clock: bool) -> Result<Program, String> {
+    if event_clock {
+        let options = CompileOptions::new().timer_clock(TimerClock::EventTime);
+        Program::check_with(vpl, &options).map_err(|e| e.to_string())?;
+        return Program::compile_with(vpl, &options).map_err(|e| e.to_string());
+    }
     Program::check(vpl).map_err(|e| e.to_string())?;
     Program::compile(vpl).map_err(|e| e.to_string())
 }
 
 /// Run `vpl` over `events`. `Err` is a load or run error: not silent.
 pub fn run(vpl: &str, events: &[Ev], feeding: Feeding) -> Result<Outcome, String> {
-    let mut program = compile(vpl)?;
+    run_with(vpl, events, feeding, false)
+}
+
+/// [`run`], with timers on the events' clock when `event_clock`.
+pub fn run_with(
+    vpl: &str,
+    events: &[Ev],
+    feeding: Feeding,
+    event_clock: bool,
+) -> Result<Outcome, String> {
+    let mut program = compile_on(vpl, event_clock)?;
     let mut trace = Vec::new();
     let mut times = Vec::new();
     let mut losses = 0;
@@ -99,7 +120,7 @@ pub fn run(vpl: &str, events: &[Ev], feeding: Feeding) -> Result<Outcome, String
                 if feeding == Feeding::RestoreEachEvent {
                     let snapshot = program.snapshot().map_err(|e| e.to_string())?;
                     losses += total(&program);
-                    program = compile(vpl)?;
+                    program = compile_on(vpl, event_clock)?;
                     program.restore(&snapshot).map_err(|e| e.to_string())?;
                 }
             }

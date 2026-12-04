@@ -1,0 +1,58 @@
+# docs/siem-evasion-lab-03-lateral-movement.md, read on 04/12 in the worktree harness-1.
+# `"\services.exe"` is a backslash followed by `services.exe`, and
+# `"\rundll32.exe"` a backslash followed by `rundll32.exe`, never a carriage
+# return: "neither form has escape sequences" (language/types.md, Strings).
+# `ends_with` is "Available as both functions and methods"
+# (language/builtins.md, String Functions). A backslash in a value is written
+# `\\`, in the events and in the emits alike: one or two backslashes, the
+# values end with `\services.exe` all the same. The filter streams have no
+# `.emit()`, so they send nothing to the output
+# (reference/windows-aggregations.md, When windows close). `event_type:
+# "KillChainAlert"` is written as one more field of the emit: no page says
+# that an `.emit()` field of that name does anything else (a new doubt, see
+# the report).
+page: docs/siem-evasion-lab-03-lateral-movement.md
+
+example: stream MultiVectorLateralMovement = RemoteExecConnection as conn
+says: "One rule. Five techniques": "1. A network connection to a remote
+  execution port is observed 2. Followed by a process creation where the
+  parent is a known remote execution host 3. Both events occur within a
+  2-minute window"; The Evasion Test: PsExec (`services.exe`), WMI
+  (`WmiPrvSE.exe`), WinRM (`wsmprovhost.exe`), DCOM (`mmc.exe`) and
+  Scheduled Task (`svchost.exe`, with the child filter `cmd.exe`,
+  `powershell.exe`, `rundll32.exe`) give "1 alert" each; ports from the
+  mechanism table. Ten minutes apart, so each connection's run takes its
+  own child.
+events:
+@0s SysmonNetworkConnect { Image: "System", SourceIp: "10.0.0.5", DestinationIp: "10.0.0.20", DestinationPort: 445, Protocol: "tcp", Hostname: "WS05", ProcessId: 4 }
+@20s SysmonProcessCreate { Image: "C:\\Windows\\System32\\cmd.exe", CommandLine: "cmd.exe /c whoami", ParentImage: "C:\\Windows\\System32\\services.exe", User: "SYSTEM", Hostname: "SRV20", ProcessId: 5000, ParentProcessId: 700 }
+@10m SysmonNetworkConnect { Image: "wmic.exe", SourceIp: "10.0.0.5", DestinationIp: "10.0.0.21", DestinationPort: 135, Protocol: "tcp", Hostname: "WS05", ProcessId: 1200 }
+@620s SysmonProcessCreate { Image: "C:\\Windows\\System32\\cmd.exe", CommandLine: "cmd.exe /c whoami", ParentImage: "C:\\Windows\\System32\\wbem\\WmiPrvSE.exe", User: "admin", Hostname: "DC01", ProcessId: 5100, ParentProcessId: 2200 }
+@20m SysmonNetworkConnect { Image: "powershell.exe", SourceIp: "10.0.0.5", DestinationIp: "10.0.0.22", DestinationPort: 5985, Protocol: "tcp", Hostname: "WS05", ProcessId: 1300 }
+@1220s SysmonProcessCreate { Image: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", CommandLine: "powershell.exe -NoProfile", ParentImage: "C:\\Windows\\System32\\wsmprovhost.exe", User: "admin", Hostname: "SRV22", ProcessId: 5200, ParentProcessId: 2300 }
+@30m SysmonNetworkConnect { Image: "powershell.exe", SourceIp: "10.0.0.5", DestinationIp: "10.0.0.23", DestinationPort: 135, Protocol: "tcp", Hostname: "WS05", ProcessId: 1400 }
+@1820s SysmonProcessCreate { Image: "C:\\Windows\\System32\\cmd.exe", CommandLine: "cmd.exe /c whoami", ParentImage: "C:\\Windows\\System32\\mmc.exe", User: "admin", Hostname: "SRV23", ProcessId: 5300, ParentProcessId: 2400 }
+@40m SysmonNetworkConnect { Image: "schtasks.exe", SourceIp: "10.0.0.5", DestinationIp: "10.0.0.24", DestinationPort: 445, Protocol: "tcp", Hostname: "WS05", ProcessId: 1500 }
+@2420s SysmonProcessCreate { Image: "C:\\Windows\\System32\\rundll32.exe", CommandLine: "rundll32.exe payload.dll Start", ParentImage: "C:\\Windows\\System32\\svchost.exe", User: "SYSTEM", Hostname: "SRV24", ProcessId: 5400, ParentProcessId: 900 }
+expect:
+MultiVectorLateralMovement { event_type: "KillChainAlert", rule: "multi_vector_lateral_movement", mitre: "T1021", severity: "critical", source_host: "WS05", target_ip: "10.0.0.20", target_port: 445, remote_parent: "C:\\Windows\\System32\\services.exe", remote_process: "C:\\Windows\\System32\\cmd.exe", remote_cmdline: "cmd.exe /c whoami", remote_host: "SRV20", summary: "Lateral movement detected via behavioral multi-vector analysis" }
+MultiVectorLateralMovement { event_type: "KillChainAlert", rule: "multi_vector_lateral_movement", mitre: "T1021", severity: "critical", source_host: "WS05", target_ip: "10.0.0.21", target_port: 135, remote_parent: "C:\\Windows\\System32\\wbem\\WmiPrvSE.exe", remote_process: "C:\\Windows\\System32\\cmd.exe", remote_cmdline: "cmd.exe /c whoami", remote_host: "DC01", summary: "Lateral movement detected via behavioral multi-vector analysis" }
+MultiVectorLateralMovement { event_type: "KillChainAlert", rule: "multi_vector_lateral_movement", mitre: "T1021", severity: "critical", source_host: "WS05", target_ip: "10.0.0.22", target_port: 5985, remote_parent: "C:\\Windows\\System32\\wsmprovhost.exe", remote_process: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", remote_cmdline: "powershell.exe -NoProfile", remote_host: "SRV22", summary: "Lateral movement detected via behavioral multi-vector analysis" }
+MultiVectorLateralMovement { event_type: "KillChainAlert", rule: "multi_vector_lateral_movement", mitre: "T1021", severity: "critical", source_host: "WS05", target_ip: "10.0.0.23", target_port: 135, remote_parent: "C:\\Windows\\System32\\mmc.exe", remote_process: "C:\\Windows\\System32\\cmd.exe", remote_cmdline: "cmd.exe /c whoami", remote_host: "SRV23", summary: "Lateral movement detected via behavioral multi-vector analysis" }
+MultiVectorLateralMovement { event_type: "KillChainAlert", rule: "multi_vector_lateral_movement", mitre: "T1021", severity: "critical", source_host: "WS05", target_ip: "10.0.0.24", target_port: 445, remote_parent: "C:\\Windows\\System32\\svchost.exe", remote_process: "C:\\Windows\\System32\\rundll32.exe", remote_cmdline: "rundll32.exe payload.dll Start", remote_host: "SRV24", summary: "Lateral movement detected via behavioral multi-vector analysis" }
+
+example: stream MultiVectorLateralMovement = RemoteExecConnection as conn
+says: the side where it does not fire: `svchost.exe` starting `conhost.exe`,
+  outside the child filter ("the VPL rule adds a child-process filter
+  (`cmd.exe`, `powershell.exe`, `rundll32.exe`)"), a `WmiPrvSE.exe` child
+  after a connection to port 3389, not a remote execution port, and a
+  `wsmprovhost.exe` child 3 minutes after a connection to 5986, past "within
+  a 2-minute window".
+events:
+@0s SysmonNetworkConnect { Image: "System", SourceIp: "10.0.0.6", DestinationIp: "10.0.0.30", DestinationPort: 445, Protocol: "tcp", Hostname: "WS06", ProcessId: 4 }
+@20s SysmonProcessCreate { Image: "C:\\Windows\\System32\\conhost.exe", CommandLine: "conhost.exe 0xffffffff", ParentImage: "C:\\Windows\\System32\\svchost.exe", User: "SYSTEM", Hostname: "SRV30", ProcessId: 6000, ParentProcessId: 900 }
+@10m SysmonNetworkConnect { Image: "mstsc.exe", SourceIp: "10.0.0.6", DestinationIp: "10.0.0.31", DestinationPort: 3389, Protocol: "tcp", Hostname: "WS06", ProcessId: 1600 }
+@620s SysmonProcessCreate { Image: "C:\\Windows\\System32\\cmd.exe", CommandLine: "cmd.exe /c whoami", ParentImage: "C:\\Windows\\System32\\wbem\\WmiPrvSE.exe", User: "admin", Hostname: "SRV31", ProcessId: 6100, ParentProcessId: 2200 }
+@20m SysmonNetworkConnect { Image: "powershell.exe", SourceIp: "10.0.0.6", DestinationIp: "10.0.0.32", DestinationPort: 5986, Protocol: "tcp", Hostname: "WS06", ProcessId: 1700 }
+@1380s SysmonProcessCreate { Image: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", CommandLine: "powershell.exe -NoProfile", ParentImage: "C:\\Windows\\System32\\wsmprovhost.exe", User: "admin", Hostname: "SRV32", ProcessId: 6200, ParentProcessId: 2300 }
+expect: nothing

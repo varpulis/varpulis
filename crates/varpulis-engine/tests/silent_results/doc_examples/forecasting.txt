@@ -1,0 +1,16 @@
+# docs/architecture/forecasting.md, read on 04/12; expected results from the docs only.
+# The probability is learned online and fixed by no page; the warmup is.
+page: docs/architecture/forecasting.md
+
+example: stream BearingFailureAlert = VibrationReading as vib
+says: Event Processing Pipeline: "3. **Suppress during minimum warmup**
+  (configurable, default 100 events)"; the stream sets `warmup: 500`.
+  forecasting-tutorial.md, Warmup Period: "During warmup ... no forecasts are
+  emitted". Three events; m1's run waits for its failure, and no input
+  completes the pattern (whether a completed match comes out of a
+  `.forecast()` stream is not said).
+events:
+@0s VibrationReading { machine_id: "m1", amplitude_mm: 4.2, frequency_hz: 120.0, zone: "A" }
+@60m TemperatureReading { machine_id: "m1", value_celsius: 82.0, zone: "A" }
+@90m VibrationReading { machine_id: "m2", amplitude_mm: 3.9, frequency_hz: 118.0, zone: "B" }
+expect: nothing

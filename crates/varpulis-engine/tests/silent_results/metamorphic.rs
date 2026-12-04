@@ -41,7 +41,7 @@ fn stamps(o: &Outcome, by: i64) -> Vec<Vec<i64>> {
 
 /// Compare two runs step by step: what was emitted after each event, and
 /// the event time each emit carries (the left one's moved by `shift`).
-fn same_steps(what: &str, left: (&str, &Outcome), right: (&str, &Outcome), shift: i64) -> Rel {
+pub fn same_steps(what: &str, left: (&str, &Outcome), right: (&str, &Outcome), shift: i64) -> Rel {
     let (a, b) = (canon_trace(&left.1.trace), canon_trace(&right.1.trace));
     let (ta, tb) = (stamps(left.1, shift), stamps(right.1, 0));
     if a == b && ta == tb {
@@ -73,7 +73,7 @@ fn same_steps(what: &str, left: (&str, &Outcome), right: (&str, &Outcome), shift
 }
 
 /// Compare everything two runs emitted, whenever it came.
-fn same_bag(what: &str, left: (&str, &Outcome), right: (&str, &Outcome)) -> Rel {
+pub fn same_bag(what: &str, left: (&str, &Outcome), right: (&str, &Outcome)) -> Rel {
     let (a, b) = (canon_bag(&left.1.trace), canon_bag(&right.1.trace));
     if a == b {
         Rel::Same

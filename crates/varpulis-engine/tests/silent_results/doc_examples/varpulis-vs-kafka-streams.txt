@@ -1,0 +1,78 @@
+# docs/comparisons/varpulis-vs-kafka-streams.md, read on 04/12 in the worktree harness-1.
+# Two strings compare with `==`: "`==` and `!=` have a value for any two
+# values" (language/operators.md, Comparison Operators). `.from()` and `.to()`
+# name a connector the host serves: "The engine opens no socket"
+# (tutorials/getting-started.md, Run it on a bus).
+page: docs/comparisons/varpulis-vs-kafka-streams.md
+
+example: stream FraudPattern = Login as login
+says: Pattern Matching: "Login from a new IP, followed by three or more small
+  transactions, followed by a large withdrawal -- all within 2 hours, for the
+  same user": the steps take three purchases under 100 of the login's user,
+  then a withdrawal over 1000. guides/sase-patterns.md: a step skips the
+  events its `where` refuses (Skip-Till-Any-Match), so u2's purchase and
+  u1's withdrawal of 500 before the third purchase are passed over.
+events:
+@0s Login { user_id: "u1", ip_address: "10.0.0.1" }
+@5m Transaction { user_id: "u1", amount: 20.0, type: "purchase" }
+@10m Transaction { user_id: "u2", amount: 30.0, type: "purchase" }
+@15m Transaction { user_id: "u1", amount: 45.0, type: "purchase" }
+@20m Transaction { user_id: "u1", amount: 500.0, type: "withdrawal" }
+@25m Transaction { user_id: "u1", amount: 99.0, type: "purchase" }
+@30m Transaction { user_id: "u1", amount: 2500.0, type: "withdrawal" }
+expect:
+FraudPattern { alert_type: "FRAUD_PATTERN", user_id: "u1", withdrawal_amount: 2500.0 }
+
+example: stream FraudPattern = Login as login
+says: Pattern Matching, the side where nothing comes out: two small purchases
+  only (u3), a withdrawal of 900, not "large" (u4), a withdrawal 2h30m after
+  the login, past "all within 2 hours" (u5; the `within` counts from the
+  first event, guides/sase-patterns.md, Per-Transition Constraints).
+events:
+@0s Login { user_id: "u3", ip_address: "10.0.0.3" }
+@1m Transaction { user_id: "u3", amount: 10.0, type: "purchase" }
+@2m Transaction { user_id: "u3", amount: 10.0, type: "purchase" }
+@3m Transaction { user_id: "u3", amount: 5000.0, type: "withdrawal" }
+@10m Login { user_id: "u4", ip_address: "10.0.0.4" }
+@11m Transaction { user_id: "u4", amount: 10.0, type: "purchase" }
+@12m Transaction { user_id: "u4", amount: 10.0, type: "purchase" }
+@13m Transaction { user_id: "u4", amount: 10.0, type: "purchase" }
+@14m Transaction { user_id: "u4", amount: 900.0, type: "withdrawal" }
+@20m Login { user_id: "u5", ip_address: "10.0.0.5" }
+@21m Transaction { user_id: "u5", amount: 10.0, type: "purchase" }
+@22m Transaction { user_id: "u5", amount: 10.0, type: "purchase" }
+@23m Transaction { user_id: "u5", amount: 10.0, type: "purchase" }
+@170m Transaction { user_id: "u5", amount: 5000.0, type: "withdrawal" }
+expect: nothing
+
+example: pattern RisingPrices = StockTick as first
+states nothing: a named pattern that no stream reads. A pattern's matches come
+  out through a stream that reads it (guides/sase-patterns.md, When to Use
+  Which: `.emit()` on a named pattern goes "Via separate `stream =
+  Pattern.emit(...)`"; Sequence: the stream form is the one "which outputs
+  each match"), so the program sends nothing to the output for any input. The
+  page's "99K+ matches" is about what a reading stream would get, and which
+  matches depends on whether one tick that fits both the closure and the
+  last step does both, which no page says.
+
+example: stream FraudAlerts = Logins as login
+says: Varpulis Kafka Connector: the login-then-failed-transaction rule, its
+  steps reading the streams of the two topics, which pass on every Login and
+  Transaction (language/syntax.md, Conditions without a value: a step that
+  names a stream which only filters "applies that stream's `.where()` to the
+  events of its source type"; these have none). guides/sase-patterns.md,
+  Per-Transition Constraints: the `within` counts from the first event, so
+  u2's failure 17 minutes after its login is out; a failure before any login
+  of its user finds no run.
+  reference/windows-aggregations.md, When windows close: `Logins` and
+  `Transactions`, with no `.emit()`, `.to()` or `.process()`, send nothing to
+  the output.
+events:
+@0s Login { user_id: "u1", ip_address: "10.0.0.1" }
+@1m Transaction { user_id: "u2", amount: 900.0, status: "failed" }
+@2m Transaction { user_id: "u1", amount: 250.0, status: "failed" }
+@3m Login { user_id: "u2", ip_address: "10.0.0.2" }
+@4m Transaction { user_id: "u2", amount: 75.0, status: "approved" }
+@20m Transaction { user_id: "u2", amount: 80.0, status: "failed" }
+expect:
+FraudAlerts { alert_type: "LOGIN_THEN_FAILED_TX", user_id: "u1", amount: 250.0 }

@@ -1,0 +1,158 @@
+# docs/reference/windows-aggregations.md, read on 04/12 at 9a5d7a68.
+page: docs/reference/windows-aggregations.md
+
+example: stream MinuteStats = SensorReading
+says: Tumbling Windows, Behavior: "A window opens at the time of its earliest
+  event and lasts `<duration>` of event time: `[start, start + duration)`";
+  "It closes once its stream's clock reaches its end"; "The first event at
+  or after its end opens the next window, so a quiet stretch gives no empty
+  windows"; "At the end of a bounded input (`varpulis simulate`), every
+  window closes."
+events:
+@5s SensorReading { value: 10.0 }
+@30s SensorReading { value: 20.0 }
+@64s SensorReading { value: 30.0 }
+@65s SensorReading { value: 5.0 }
+=> MinuteStats { avg_value: 20.0, max_value: 30.0, min_value: 10.0, count: 3 }
+@200s SensorReading { value: 7.0 }
+=> MinuteStats { avg_value: 5.0, max_value: 5.0, min_value: 5.0, count: 1 }
+end
+=> MinuteStats { avg_value: 7.0, max_value: 7.0, min_value: 7.0, count: 1 }
+
+example: stream RollingAverage = TemperatureReading
+says: Sliding Windows, Behavior: "The first window opens at the time of the
+  earliest event and lasts `<size>`; the next opens `<slide>` later, and so
+  on while the events go on. Each window closes once its stream's clock
+  reaches its end, and gives its result when it holds an event: an event
+  counts in every window of the series that covers it."
+events:
+@0s TemperatureReading { temperature: 10.0 }
+@60s TemperatureReading { temperature: 20.0 }
+expect:
+RollingAverage { rolling_avg: 15.0, recent_max: 20.0 }
+RollingAverage { rolling_avg: 20.0, recent_max: 20.0 }
+RollingAverage { rolling_avg: 20.0, recent_max: 20.0 }
+
+example: stream BatchProcessor = Transaction
+says: Count Windows, Behavior: "Collects exactly N events", "Emits when
+  count is reached", "Resets to empty after emission". A window not full at
+  the end of the input is doc ambiguity 2, so the input fills two windows.
+events:
+@0s Transaction { amount: 1.0 } x99
+@1s Transaction { amount: 2.0 }
+=> BatchProcessor { batch_total: 101.0, batch_count: 100 }
+@2s Transaction { amount: 3.0 } x99
+@3s Transaction { amount: 4.0 }
+=> BatchProcessor { batch_total: 301.0, batch_count: 100 }
+end
+
+example: stream RollingBatch = Reading
+ambiguous: Sliding Count Windows gives the size and the slide in events and
+  nothing else: whether the first result comes at the 25th event or the
+  100th, and what a result holds before 100 events, is not said.
+
+example: stream PerDeviceStats = SensorReading
+says: Partitioned Windows, Behavior: "Each key has its own windows, opened by
+  its own events; the stream's clock closes them all, the earliest end
+  first"; Tumbling Windows: "[start, start + duration)".
+events:
+@0s SensorReading { device_id: "b", value: 10.0 }
+@10s SensorReading { device_id: "a", value: 20.0 }
+@30s SensorReading { device_id: "b", value: 30.0 }
+@65s SensorReading { device_id: "a", value: 1.0 }
+=> PerDeviceStats { device: "b", avg_reading: 20.0, readings: 2 }
+@70s SensorReading { device_id: "b", value: 5.0 }
+=> PerDeviceStats { device: "a", avg_reading: 10.5, readings: 2 }
+end
+=> PerDeviceStats { device: "b", avg_reading: 5.0, readings: 1 }
+
+example: stream PerDeviceStats = SensorReading
+says: Partitioned Windows, Behavior: "the stream's clock closes them all, the
+  earliest end first, and keys in order when two windows end together:
+  `null`, bools, numbers by value, strings, then the other kinds".
+events:
+@0s SensorReading { device_id: "b", value: 4.0 }
+@0s SensorReading { device_id: "a", value: 3.0 }
+@0s SensorReading { device_id: 3, value: 2.0 }
+@0s SensorReading { device_id: true, value: 1.0 }
+expect in order:
+PerDeviceStats { device: true, avg_reading: 1.0, readings: 1 }
+PerDeviceStats { device: 3, avg_reading: 2.0, readings: 1 }
+PerDeviceStats { device: "a", avg_reading: 3.0, readings: 1 }
+PerDeviceStats { device: "b", avg_reading: 4.0, readings: 1 }
+
+example: stream SensorAlerts = SensorReading
+states nothing: a heading and the program, whose `.where()` reads
+  `threshold` and `critical_threshold`, which the program declares nowhere
+  and the aggregate does not give: no result follows from the page.
+
+example: stream RollingStats = MarketData
+says: no prose of its own; Sliding Windows, Behavior (as for RollingAverage)
+  and the aggregates' definitions: `sum`, `max`, `min`, "`stddev`: the sample
+  standard deviation", and aggregates combined with `/`.
+events:
+@0s MarketData { price: 10.0, volume: 1.0 }
+@5s MarketData { price: 20.0, volume: 3.0 }
+@20s MarketData { price: 30.0, volume: 1.0 }
+@25s MarketData { price: 40.0, volume: 1.0 }
+expect:
+RollingStats { vwap: 23.3333333333, high: 40.0, low: 10.0, volatility: 12.9099444874 }
+RollingStats { vwap: 35.0, high: 40.0, low: 30.0, volatility: 7.07106781187 }
+RollingStats { vwap: 35.0, high: 40.0, low: 30.0, volatility: 7.07106781187 }
+
+example: stream BatchReport = Transaction
+says: no prose of its own; Count Windows, Behavior: "Collects exactly N
+  events", "Emits when count is reached"; `count(distinct(x))` "Count unique
+  values of a field".
+events:
+@0s Transaction { amount: 2.0, customer_id: "c1" } x600
+@1s Transaction { amount: 1.0, customer_id: "c2" } x399
+@2s Transaction { amount: 1.0, customer_id: "c2" }
+=> BatchReport { batch_num: 1000, total_value: 1600.0, avg_value: 1.6, unique_customers: 2 }
+end
+
+example: stream ApiLatency = RequestEvent
+says: no prose of its own; Partitioned Windows, the percentile aggregates
+  (every latency of a window equal, so the interpolation does not matter),
+  and `.where(p99 > 500)` after the window.
+events:
+@0s RequestEvent { endpoint: "/a", latency_ms: 600 }
+@1s RequestEvent { endpoint: "/b", latency_ms: 100 }
+@2s RequestEvent { endpoint: "/a", latency_ms: 600 }
+@3s RequestEvent { endpoint: "/b", latency_ms: 100 }
+@4s RequestEvent { endpoint: "/a", latency_ms: 600 }
+expect:
+ApiLatency { alert: "high_latency", endpoint: "/a", p99_ms: 600.0, request_count: 3 }
+
+example: stream DeviceMinutes = SensorReading
+says: Multi-Level Aggregation; When windows close: "What a window emits
+  reaches the streams below it before their own windows close"; "At the end
+  of a bounded input (`varpulis simulate`), every window closes."
+events:
+@0s SensorReading { device_id: "d1", value: 10.0 }
+@10s SensorReading { device_id: "d2", value: 30.0 }
+@30s SensorReading { device_id: "d1", value: 20.0 }
+expect:
+DeviceMinutes { device: "d1", minute_avg: 15.0 }
+DeviceMinutes { device: "d2", minute_avg: 30.0 }
+HourlyOverview { active_devices: 2, overall_avg: 22.5, hottest_device: 30.0 }
+
+statement: a sliding window over five events
+program:
+stream S = A
+    .window(5s, sliding: 2s)
+    .aggregate(n: count())
+    .emit(n: n)
+says: Sliding Windows, Behavior: "`.window(5s, sliding: 2s)` over events at
+  0, 2.5, 3, 3.5 and 4 seconds gives 5 for `[0s, 5s)`, 4 for `[2s, 7s)` and
+  1 for `[4s, 9s)`"
+events:
+@0ms A { }
+@2500ms A { }
+@3000ms A { }
+@3500ms A { }
+@4000ms A { }
+expect:
+S { n: 5 }
+S { n: 4 }
+S { n: 1 }
