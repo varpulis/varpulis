@@ -638,7 +638,8 @@ stream S = J
 /// `Payment.amount`: the stream's results reach the join under its name
 /// (J1). An outer join's unmatched side has its key `null` under both
 /// names, and an `.emit()` that reads its other fields leaves them out, and
-/// counts them. Where two sources read the type, neither takes its name.
+/// counts them. Where two sources read the type, neither takes its name,
+/// and a field read by it is refused, as `.on()` refuses it.
 #[tokio::test]
 async fn a_source_named_by_its_type_in_on_is_read_by_it_in_the_result() {
     fn ev(ty: &str, ms: i64, fields: &[(&str, Value)]) -> Event {
@@ -713,12 +714,20 @@ async fn a_source_named_by_its_type_in_on_is_read_by_it_in_the_result() {
         "{vpl}"
     );
 
-    // `Order.n` could be either source: `.on()` refuses it, and the result
-    // does not give it.
+    // `Order.n` could be either source: `.on()` refuses it, and so does
+    // the `.emit()` that reads it (R1 of the recheck of #334). It loaded,
+    // and the result left `either` out on every match.
     let vpl = "stream Buy = Order.where(side == \"buy\")\n\
                stream Sell = Order.where(side == \"sell\")\n\
                stream J = join(Buy, Sell)\n    .on(Buy.id == Sell.id)\n    .window(1m)\n    \
                .emit(bought: Buy.n, either: Order.n)\n";
+    let program = varpulis_parser::parse(vpl).expect(vpl);
+    let (tx, _rx) = mpsc::channel(100);
+    let refused = Engine::new(tx).load(&program).expect_err(vpl).to_string();
+    assert!(
+        refused.contains("error[E016] `Order` could be `Buy` or `Sell`"),
+        "{refused}"
+    );
     let orders = vec![
         ev(
             "Order",
@@ -731,9 +740,10 @@ async fn a_source_named_by_its_type_in_on_is_read_by_it_in_the_result() {
             &[("id", s("a")), ("side", s("sell")), ("n", i(3))],
         ),
     ];
+    let vpl = vpl.replace("either: Order.n", "sold: Sell.n");
     assert_eq!(
-        run(vpl, orders).await,
-        (vec!["bought=1".to_string()], 1),
+        run(&vpl, orders).await,
+        (vec!["bought=1 sold=3".to_string()], 0),
         "{vpl}"
     );
 }

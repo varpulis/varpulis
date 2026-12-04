@@ -421,7 +421,7 @@ stream Rising = Reading as e1
         "enrich",
         r#"## .enrich()
 
-Looks a key up in an `http`, `database` or `redis` connector and adds the fields it returns: `.enrich(Connector, key: expression, fields: [a, b], cache_ttl: 5m, timeout: 2s, fallback: "unknown")`.
+Looks a key up in an `http` connector, the one type it reads, and adds the fields it returns: `.enrich(Connector, key: expression, fields: [a, b], cache_ttl: 5m, timeout: 2s, fallback: "unknown")`.
 
 The shipped engine refuses it (E103): the lookup is not performed. The host enriches the event before feeding it."#,
     ),

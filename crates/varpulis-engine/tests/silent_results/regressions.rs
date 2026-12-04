@@ -1839,11 +1839,13 @@ fn a_lone_closure_runs_as_a_named_pattern() {
 #[test]
 fn lateness_applies_through_a_stream_that_only_filters() {
     // `W` filters, in a `.where()` or in its source, and a watermark of its
-    // own changes nothing of that.
+    // own changes nothing of that, nor a `.partition_by()` that nothing
+    // after it reads (N1 of the recheck of #333: `check` refused it).
     let ws = [
         "stream W = A\n    .where(x > 0)\n",
         "stream W = A where x > 0\n",
         "stream W = A\n    .where(x > 0)\n    .watermark(out_of_order: 1s)\n",
+        "stream W = A\n    .partition_by(k)\n    .where(x > 0)\n",
     ];
     let late = "    .within(10s)\n    .allowed_lateness(1s)\n";
     // Each position: the stream read through `W`, the same with the filter
@@ -1951,4 +1953,233 @@ fn an_event_with_no_readable_time_does_not_end_a_within() {
         pairs.contains(&(1, 4)),
         "the run opened at 10:00:01 was ended: {pairs:?}"
     );
+}
+
+/// M22: a window's numeric aggregate reads the numbers of its field. With
+/// none it is null, where `sum(zz)` was 0.0 and `.where(s < 1)` held. A
+/// value that is not a number is skipped and counted in `values_left_out`,
+/// once by each aggregate; an event without the field is passed over, as
+/// `count(x)` passes it over.
+#[test]
+fn a_window_aggregate_over_no_number_is_null_and_counts_what_it_skips() {
+    use serde_json::json;
+    let events = [
+        ("A", 0, r#""x":3"#),
+        ("A", 1, ""),
+        ("A", 2, r#""x":"str""#),
+        ("A", 3, r#""x":3.0"#),
+        ("A", 4, r#""x":5"#),
+        ("A", 20, r#""x":1"#),
+    ];
+    let (out, losses) = counted(
+        "stream S = A\n    .window(10s)\n    \
+         .aggregate(n: count(), s: sum(x), a: avg(x), lo: min(x), hi: max(x), z: sum(zz))\n    \
+         .emit(n: n, s: s, a: a, lo: lo, hi: hi, z: z)\n",
+        &events,
+    );
+    assert_eq!(
+        out,
+        vec![
+            json!({"n": 5, "s": 11.0, "a": 11.0 / 3.0, "lo": 3.0, "hi": 5.0, "z": null}),
+            json!({"n": 1, "s": 1.0, "a": 1.0, "lo": 1.0, "hi": 1.0, "z": null}),
+        ]
+    );
+    // "str", skipped by `sum`, `avg`, `min` and `max`.
+    assert_eq!(losses.values_left_out, 4, "{losses:?}");
+    // A null sum is no number below 1: the condition has no value.
+    let (out, losses) = counted(
+        "stream S = A\n    .window(10s)\n    .aggregate(z: sum(zz))\n    .where(z < 1)\n    \
+         .emit(z: z)\n",
+        &events,
+    );
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(losses.filters_without_value, 2, "{losses:?}");
+}
+
+/// A `.having()` whose condition has no value drops the result and counts
+/// it in `filters_without_value`, as a `.where()` does. With `sum` null
+/// over no number, `.having(s < 1)` dropped such a window without a count;
+/// before, it let it through with 0.0.
+#[test]
+fn a_having_without_a_value_counts_the_result_it_drops() {
+    let (out, losses) = counted(
+        "stream S = A\n    .window(10s)\n    .aggregate(s: sum(x), n: count())\n    \
+         .having(s < 1)\n    .emit(s: s, n: n)\n",
+        &[
+            ("A", 0, r#""y":1"#),
+            ("A", 1, r#""y":2"#),
+            ("A", 20, r#""x":4.0"#),
+        ],
+    );
+    // The first window, with no `x`, is counted. The second, with 4.0, is
+    // not: its condition is false.
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(losses.filters_without_value, 1, "{losses:?}");
+}
+
+/// H38: an aggregate's expression calls the program's functions, declared
+/// above or below its stream. It evaluated them with none, so `max(sq(x))`
+/// was null on every window. A call cut short counts in `calls_cut`, once
+/// per event, and not in `values_left_out`.
+#[test]
+fn an_aggregate_calls_the_programs_functions() {
+    use serde_json::json;
+    let events = [
+        ("A", 0, r#""x":3"#),
+        ("A", 1, r#""x":-4"#),
+        ("A", 20, r#""x":1"#),
+    ];
+    let function = "fn sq(v: int) -> int:\n    return v * v\n";
+    let stream =
+        "stream S = A\n    .window(10s)\n    .aggregate(u: max(sq(x)), e: max(x * x))\n    \
+                  .emit(u: u, e: e)\n";
+    for vpl in [format!("{function}{stream}"), format!("{stream}{function}")] {
+        let (out, losses) = counted(&vpl, &events);
+        assert_eq!(
+            out,
+            vec![json!({"u": 16.0, "e": 16.0}), json!({"u": 1.0, "e": 1.0})],
+            "{vpl}"
+        );
+        assert_eq!(losses.values_left_out, 0, "{vpl}: {losses:?}");
+    }
+    let (out, losses) = counted(
+        "fn deep(v: int) -> int:\n    return deep(v)\nstream S = A\n    .window(10s)\n    \
+         .aggregate(n: count(), u: max(deep(x)))\n    .emit(n: n, u: u)\n",
+        &events,
+    );
+    assert_eq!(
+        out,
+        vec![json!({"n": 2, "u": null}), json!({"n": 1, "u": null})]
+    );
+    assert_eq!(
+        (losses.calls_cut, losses.values_left_out),
+        (3, 0),
+        "{losses:?}"
+    );
+}
+
+/// M18: arithmetic between aggregates computes as the evaluator does. Two
+/// integers give an integer, `/` truncating; a division by zero has no
+/// value, so the result leaves the field out and counts it, as the
+/// `.emit()` that reads it does. It was 0 for an integer zero and NaN for
+/// a float one. A division by a literal zero is refused at load (E062).
+#[test]
+fn an_aggregate_division_by_zero_is_left_out_and_counted() {
+    use serde_json::json;
+    let events = [
+        ("A", 0, r#""k":"u""#),
+        ("A", 1, r#""k":"v""#),
+        ("A", 2, r#""k":"u""#),
+        ("A", 3, r#""k":"u""#),
+        ("A", 4, r#""k":"w""#),
+        ("A", 20, r#""k":"u""#),
+    ];
+    let (out, losses) = counted(
+        "stream S = A\n    .window(10s)\n    \
+         .aggregate(n: count(), r: count() / count_distinct(k), f: count() * 1.0 / count_distinct(k), \
+         none: count() / count_distinct(zz), fz: count() / (count_distinct(zz) * 1.0))\n    \
+         .emit(n: n, r: r, f: f, none: none, fz: fz)\n",
+        &events,
+    );
+    assert_eq!(
+        out,
+        vec![
+            json!({"n": 5, "r": 1, "f": 5.0 / 3.0}),
+            json!({"n": 1, "r": 1, "f": 1.0}),
+        ]
+    );
+    // `none` and `fz`, at the aggregate and at the `.emit()`, in each window.
+    assert_eq!(losses.values_left_out, 8, "{losses:?}");
+    for item in ["sum(x) / 0", "count() / 0.0", "sum(x / 0)", "max(x % 0)"] {
+        let vpl =
+            format!("stream S = A\n    .window(10s)\n    .aggregate(r: {item})\n    .emit(r: r)\n");
+        let refused = Program::compile(&vpl).map(|_| ()).unwrap_err().to_string();
+        assert!(refused.contains("error[E062]"), "{item}: {refused}");
+    }
+}
+
+/// M24: `count_distinct(b.x)`, `stddev(b.x)`, `median(b.x)` and the other
+/// window aggregates read the events the closure's alias took, as a window
+/// reads its events. They had no value, and the `.emit()` left the field
+/// out. Each counts the values it skips, as `sum(b.x)` now does, and
+/// `collect(b.x)` counts the events it leaves out of its list.
+#[test]
+fn a_window_aggregate_reads_the_events_a_closure_took() {
+    use serde_json::json;
+    let vpl = "fn tot(v: float) -> float:\n    return v * 2\n\
+               stream S = A as a -> all B as b -> C as c\n    .within(10s)\n    .longest()\n    \
+               .emit(t: tot(sum(b.x)), cd: count_distinct(b.x), sd: stddev(b.x), md: median(b.x), \
+               p: percentile(b.x, 1.0), xs: collect(b.x))\n";
+    let (out, losses) = counted(
+        vpl,
+        &[
+            ("A", 0, r#""x":1"#),
+            ("B", 1, r#""x":10"#),
+            ("B", 2, r#""x":20"#),
+            ("B", 3, r#""y":0"#),
+            ("B", 4, r#""x":30"#),
+            ("C", 5, r#""x":5"#),
+        ],
+    );
+    assert_eq!(
+        out,
+        vec![json!({"t": 120.0, "cd": 3, "sd": 10.0, "md": 20.0, "p": 30.0, "xs": [10, 20, 30]})]
+    );
+    // The `B` without `x`, left out of `xs`.
+    assert_eq!(losses.values_left_out, 1, "{losses:?}");
+    let (out, losses) = counted(
+        vpl,
+        &[
+            ("A", 0, r#""x":1"#),
+            ("B", 1, r#""x":10"#),
+            ("B", 2, r#""x":"s""#),
+            ("B", 3, r#""x":30"#),
+            ("C", 5, r#""x":5"#),
+        ],
+    );
+    assert_eq!(
+        out,
+        // `sd`: the square root of 200 as `Emit::to_json` writes it, one
+        // bit off (L19): it reads the payload back with serde_json's
+        // default float parser, and the payload has 14.142135623730951.
+        // The fix of L19 makes this value and the one below ...951.
+        vec![
+            json!({"t": 80.0, "cd": 3, "sd": 14.142135623730953, "md": 20.0, "p": 30.0, "xs": [10, "s", 30]})
+        ]
+    );
+    // "s", skipped by `sum`, `stddev`, `median` and `percentile`.
+    assert_eq!(losses.values_left_out, 4, "{losses:?}");
+    // Alone in its `.emit()`, without a `collect()` that keeps the events.
+    let (out, _) = counted(
+        "stream S = A as a -> all B as b -> C as c\n    .within(10s)\n    .longest()\n    \
+         .emit(sd: stddev(b.x))\n",
+        &[
+            ("A", 0, r#""x":1"#),
+            ("B", 1, r#""x":10"#),
+            ("B", 2, r#""x":30"#),
+            ("C", 5, r#""x":5"#),
+        ],
+    );
+    // The same value, one bit off the same way (L19).
+    assert_eq!(out, vec![json!({"sd": 14.142135623730953})]);
+}
+
+/// A closure's aggregate in a `.where()` counts what it skips, as in an
+/// `.emit()`: the count was made, and no stream took it.
+#[test]
+fn a_closure_aggregate_in_a_where_counts_what_it_skips() {
+    use serde_json::json;
+    let (out, losses) = counted(
+        "stream S = A as a -> all B as b -> C as c\n    .within(10s)\n    .longest()\n    \
+         .where(stddev(b.x) > 1)\n    .emit(n: count(b))\n",
+        &[
+            ("A", 0, r#""x":1"#),
+            ("B", 1, r#""x":10"#),
+            ("B", 2, r#""x":"s""#),
+            ("B", 3, r#""x":30"#),
+            ("C", 5, r#""x":5"#),
+        ],
+    );
+    assert_eq!(out, vec![json!({"n": 3})]);
+    assert_eq!(losses.values_left_out, 1, "{losses:?}");
 }

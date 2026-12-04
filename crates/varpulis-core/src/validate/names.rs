@@ -286,7 +286,7 @@ fn pattern_expr<'a>(program: &'a Program, name: &str) -> Option<&'a SasePatternE
 
 /// The expressions an operator after the steps reads, with its name for a
 /// message.
-fn op_exprs(op: &StreamOp) -> Option<(&'static str, Vec<&Expr>)> {
+pub(super) fn op_exprs(op: &StreamOp) -> Option<(&'static str, Vec<&Expr>)> {
     Some(match op {
         StreamOp::Where(e) => (".where()", vec![e]),
         StreamOp::Having(e) => (".having()", vec![e]),
@@ -317,7 +317,7 @@ fn op_exprs(op: &StreamOp) -> Option<(&'static str, Vec<&Expr>)> {
 
 /// The names whose member `expr` reads, `z` in `z.k`, outside lambdas,
 /// whose parameters are their own.
-fn member_roots<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+pub(super) fn member_roots<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
     match expr {
         Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. } => match expr.as_ref() {
             Expr::Ident(root) => out.push(root),

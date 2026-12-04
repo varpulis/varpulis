@@ -14,7 +14,8 @@
 //! small, fixed set of syntactic forms:
 //!
 //! - the `_events_{alias}` array via positional index `alias[i]`, via
-//!   `collect(alias.field)`, or via bare `collect(alias)`;
+//!   `collect(alias.field)`, via bare `collect(alias)`, or via a window
+//!   aggregate the match does not carry, `stddev(alias.field)`;
 //! - the aggregates via `sum|avg|min|max|distinct_count(alias.field)`.
 //!
 //! So we can walk the downstream operators at compile time, record which
@@ -150,6 +151,16 @@ fn visit_expr(expr: &Expr, cfg: &mut SequenceMatchConfig) {
                             }
                             _ => {}
                         },
+                        // `stddev(alias.field)` and the other window
+                        // aggregates the match does not carry read the
+                        // events the alias took (M24).
+                        name if super::evaluator::CLOSURE_AGGREGATES.contains(&name) => {
+                            if let Expr::Member { expr: obj, .. } = arg {
+                                if let Expr::Ident(name) = obj.as_ref() {
+                                    cfg.aliases_needing_events.insert(name.clone());
+                                }
+                            }
+                        }
                         "sum" | "avg" | "min" | "max" | "distinct_count" => {
                             if let Expr::Member { expr: obj, .. } = arg {
                                 if let Expr::Ident(name) = obj.as_ref() {

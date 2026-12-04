@@ -1,7 +1,7 @@
 //! External connector enrichment for VPL streams.
 //!
-//! This crate provides the [`EnrichmentProvider`] trait and concrete implementations
-//! for HTTP, SQL, and Redis connectors, plus a [`EnrichmentCache`] for TTL-based caching.
+//! This crate provides the [`EnrichmentProvider`] trait and its HTTP
+//! implementation, plus a [`EnrichmentCache`] for TTL-based caching.
 
 mod cache;
 mod http;
@@ -60,8 +60,10 @@ pub fn create_provider(
         "http" => Ok(Box::new(http::HttpEnrichmentProvider::new(
             connector_config,
         ))),
+        // `check` refuses the others (E032): `database` and `redis` were
+        // named here, and had no provider.
         other => Err(format!(
-            ".enrich() is not supported for connector type '{other}' — use http, database, or redis"
+            ".enrich() takes an http connector, not one of type '{other}'"
         )),
     }
 }
@@ -80,9 +82,9 @@ mod tests {
                     err.contains("ftp"),
                     "error should mention the unsupported type, got: {err}"
                 );
-                assert!(
-                    err.contains("not supported"),
-                    "error should indicate lack of support, got: {err}"
+                assert_eq!(
+                    err, ".enrich() takes an http connector, not one of type 'ftp'",
+                    "the message names the one type that is read"
                 );
             }
             Ok(_) => panic!("expected Err for unsupported connector type 'ftp'"),

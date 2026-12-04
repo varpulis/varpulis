@@ -127,11 +127,18 @@ count one:
   input events only: on a stream that reads another stream (as its
   source, a branch of a merge or a join, a step of its sequence, a
   `.not()`, or a step of the named pattern it reads), it is refused when
-  the program loads (E024). The stream's own sequence is the exception: a
-  step there, the first included, or a `.not()`, that names a stream
+  the program loads (E024). Two exceptions read an event type directly,
+  and the lateness drops a late event of it. A step of the stream's own
+  sequence, the first included, or a `.not()`, that names a stream
   declared above it which only filters an event type (one `.where()`,
-  settings such as `.watermark()` aside) reads that type with that
-  `.where()` (see below), and the lateness drops a late event of it;
+  settings such as `.watermark()` and `.partition_by()` aside) reads that
+  type with that `.where()` (see below). A join's source declared above
+  it with no operator, settings aside, is read by the event type it
+  reads. A `.partition_by()` with nothing after it that reads its key was
+  counted as an operator, so E024 refused these and the hint led to a
+  stream whose lateness did not apply. On such a join source,
+  `.watermark()` and `.allowed_lateness()` do not reach the join and are
+  refused (E024): declare them on the join;
 - at a time window (tumbling, sliding or session, partitioned or not), an
   event stamped before the end of a window that has given its result (for
   a session window, within the gap of a session that has given its
@@ -149,8 +156,14 @@ an `emit` statement leaves out, a field the event does not carry
 included, and each event an aggregate skips because the expression it
 aggregates has no value there (`max(x ** 2)` skips an `x` whose square is
 past the integers, and says so). An aggregate of a bare field (`sum(x)`)
-reads the events that carry it and counts none. It counts at each
-operator, so one event can count at several: a `.select()` field that a
+reads the events that carry it with a value other than null, and counts
+each one it skips because that value is not a number (a string, a bool,
+NaN); it skipped those without a word. An aggregate whose value is an
+operation without one (`count() / count_distinct(k)` over no `k`) is
+left out of the result and counted. After a sequence, in an `.emit()` or
+a `.where()`, `collect(b.x)` counts each event of `b` it leaves out of its
+list for want of `x`, and `sum(b.x)` and the other numeric aggregates of
+a closure each value they skip. It counts at each operator, so one event can count at several: a `.select()` field that a
 later `.emit()` reads again counts at both, and an event that several
 sliding windows hold counts at the aggregate of each.
 
@@ -703,7 +716,12 @@ Available in `.where()` and `.emit()` after `.enrich()`:
 | `enrich_status` | `str` | `"ok"`, `"error"`, `"cached"`, or `"timeout"` |
 | `enrich_latency_ms` | `int` | Lookup latency in ms (0 for cache hits) |
 
-Enrichment calls out to a provider the host supplies — HTTP, a database, a cache; the engine only sees the values that come back.
+The asynchronous engine looks the key up in an `http` connector, the one
+type `.enrich()` reads: a connector of another type is refused when the
+program loads (E032). `database` and `redis` were accepted by `check`,
+and the load then refused them. The connector may be declared above or
+below the stream; one declared below gave no lookup, and every event
+went on without it.
 
 ## Alert Notifications
 

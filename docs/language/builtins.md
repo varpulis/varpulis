@@ -324,6 +324,15 @@ These functions operate on Kleene (`all`) captures in sequence patterns. They ca
 | `distinct_count(alias.field)` | Number of unique values | `distinct_count(s.source_ip)` |
 | `first(alias).field` | Field from first matched event | `first(f).city` |
 | `last(alias).field` | Field from last matched event | `last(f).city` |
+| `count_distinct`, `stddev`, `median`, `p50`, `p95`, `p99`, `percentile(alias.field, q)`, `ema(alias.field, n)` | The window aggregate of that name, over the events the alias took | `stddev(t.amount)` |
+
+The numeric ones read the numbers of the field, as a window's aggregates
+do: an event without the field, or with it `null`, is passed over, and one
+where it holds something else (a string, NaN) is skipped and counted in
+`values_left_out`. `count_distinct`, `stddev`, `median` and the others of
+the last row had no value, and the `.emit()` left their field out.
+`collect(alias.field)` counts each event it leaves out of its list for want
+of the field.
 
 ### Kleene Aggregate Example
 

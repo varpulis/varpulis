@@ -10,8 +10,10 @@ stream's clock is the slowest clock of the types feeding it, through any
 chain of streams, less its `.watermark(out_of_order: ...)`. A join is the
 exception: it reads a source with no operator, such as
 `stream O = Order.watermark(out_of_order: 10s)`, by its event type, so that
-source's `.watermark()` and `.allowed_lateness()` do not reach the join. A
-`.watermark()` written on the join, or on a source with an operator, does.
+source's `.watermark()` and `.allowed_lateness()` would not reach the join:
+they are refused when the program loads (E024), and written on the join
+they apply. A `.watermark()` on a source with an operator reaches the join
+too.
 A window holds
 its events in time order, whatever order they come in, and closes once its
 stream's clock reaches its end, whichever stream or partition moved the
@@ -378,6 +380,16 @@ stream PerDeviceStats = SensorReading
 
 All aggregations operate on events within a window.
 
+`sum`, `avg`, `min`, `max`, `stddev`, `ema` and the percentiles read the
+numbers of their field. An event without the field, or with it `null`, is
+passed over, as `count(x)` passes it over. An event where the field holds
+something other than a number (a string, a bool, NaN) is skipped, and
+counted in `values_left_out`, once by each aggregate that skips it. Each
+gives `null` when no event of the window holds a number, `stddev` with
+fewer than two. `sum` gave 0.0 there, so `.where(s < 1)` held for a window
+with nothing to sum; the strings were skipped without a word, and a NaN
+made `stddev` and `ema` NaN.
+
 ### `count()` and `count(x)`
 
 `count()` counts the events in the window. `count(x)` counts the events in
@@ -402,12 +414,29 @@ not. To count the events in which it holds, filter first:
 
 Sum numeric field values. SIMD-optimized on x86_64 with AVX2.
 
-**Signature:** `sum(field | expression) -> float`
+**Signature:** `sum(field | expression) -> float | null`
+
+**Returns:** `null` if no event of the window holds a number in the field.
 
 The argument may be a field name or an expression evaluated per event, so
 `sum(price * quantity)` sums the products rather than requiring a precomputed
 column. The same holds for `avg`, `min`, `max`, `stddev`, the percentiles, and
-`count_distinct`.
+`count_distinct`. The expression may call the program's functions, declared
+above or below the stream: with `fn sq(v: int) -> int`, `max(sq(x))` is the
+greatest square. It was `null` on every window, the expression evaluated
+with no function. An event where the expression has no value is skipped and
+counted in `values_left_out`; one where a call in it is cut short counts in
+`calls_cut`.
+
+Aggregates combine with `+`, `-`, `*` and `/` and with numbers, as in
+`(max(x) - min(x)) * 8` or `count() / count_distinct(k)`, computed as
+[operators](../language/operators.md) says: two integers give an integer,
+`/` truncating (`5 / 3` is 1; `count() * 1.0 / count_distinct(k)` is
+1.67). A division by zero, an integer past 64 bits or a `null` side has no
+value: the field is left out of the result and counted in
+`values_left_out`. A division by an integer zero was 0, and by a float
+zero NaN. A division by a literal zero, `sum(x) / 0`, is refused when the
+program loads (E062).
 
 **Example:**
 ```vpl
@@ -538,17 +567,9 @@ Convenience aliases for common percentiles.
 
 ### `collect(field)`
 
-Collect all field values into an array.
-
-**Signature:** `collect(field: string) -> array`
-
-**Example:**
-```vpl
-.aggregate(
-    all_sensors: collect(sensor_id),
-    all_values: collect(value)
-)
-```
+Not an aggregate of `.aggregate()` yet: `check` refuses it (E070). After a
+sequence, `collect(alias.field)` lists the values a closure took
+([builtins](../language/builtins.md)).
 
 ---
 

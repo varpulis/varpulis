@@ -142,8 +142,10 @@ pub static FORECAST_BUILTIN_VARS: &[&str] = &[
 /// Built-in variables available after `.enrich()`.
 pub static ENRICH_BUILTIN_VARS: &[&str] = &["enrich_status", "enrich_latency_ms"];
 
-/// Connector types that support request-response lookups for `.enrich()`.
-pub static ENRICH_COMPATIBLE_TYPES: &[&str] = &["http", "database", "redis"];
+/// Connector types that support request-response lookups for `.enrich()`:
+/// `http` alone. `database` and `redis` were listed, and the load then
+/// refused them, with no provider for either.
+pub static ENRICH_COMPATIBLE_TYPES: &[&str] = &["http"];
 
 /// Valid parameter names for `.concurrent()`.
 pub static CONCURRENT_PARAMS: &[&str] = &["workers", "partition_key"];

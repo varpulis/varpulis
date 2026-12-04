@@ -91,21 +91,20 @@ fn value_to_data_type(value: &Value) -> Option<DataType> {
 /// row path does. The schema is the first event's of its type, so a value
 /// of another kind than its column's would be a null there and drop out of
 /// a sum, as would every value of a field the first event lacked. Only
-/// numbers count: an int in an int or float column, a float in a float
-/// column; an event without the field, or with null, is a null either way.
+/// numbers count: an int in an int or float column, a float that is not
+/// NaN in a float column; an event without the field, or with null, is a
+/// null either way, passed over by both. The row path counts each value it
+/// skips in `values_left_out` (M22); the columns skip a NaN without a word.
 pub(crate) fn column_reads_whole(events: &[SharedEvent], schema: &Schema, name: &str) -> bool {
     let data_type = schema.field_with_name(name).ok().map(Field::data_type);
-    events.iter().all(|event| {
-        matches!(
-            (event.get(name), data_type),
+    events
+        .iter()
+        .all(|event| match (event.get(name), data_type) {
             (None | Some(Value::Null), _)
-                | (
-                    Some(Value::Int(_)),
-                    Some(DataType::Int64 | DataType::Float64)
-                )
-                | (Some(Value::Float(_)), Some(DataType::Float64))
-        )
-    })
+            | (Some(Value::Int(_)), Some(DataType::Int64 | DataType::Float64)) => true,
+            (Some(Value::Float(f)), Some(DataType::Float64)) => !f.is_nan(),
+            _ => false,
+        })
 }
 
 /// Whether the column `name` of `schema` groups `events` by their

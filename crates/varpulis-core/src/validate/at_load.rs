@@ -14,7 +14,7 @@ use super::{Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
     AggItem, Arg, EmissionMode, Expr, SelectionMode, Stmt, StreamOp, StreamSource, WindowArgs,
 };
-use crate::span::Span;
+use crate::span::{Span, Spanned};
 
 /// A duration argument the engine cannot read at load.
 const NOT_A_DURATION: &str = "E061";
@@ -712,28 +712,86 @@ fn join_keys(
     op_spans: &[Span],
     span: Span,
 ) {
-    let above = program
-        .statements
-        .iter()
-        .position(|stmt| stmt.span == span)
-        .unwrap_or(program.statements.len());
-    let declared = &program.statements[..above];
+    let declared = declared_above(program, span);
     let patterns = &v.symbols.patterns;
     let is_pattern = |name: &str| patterns.contains_key(name);
     let source_of = |name: &str| super::join::declared_read(declared, name, &is_pattern);
-    if let Err(refused) = super::join::keys(clauses, ops, &source_of) {
+    // Each refusal, with its place, its code and its hint.
+    let mut refused: Vec<(Span, &'static str, String, String)> = Vec::new();
+    if let Err(keys) = super::join::keys(clauses, ops, &source_of) {
         let at = ops
             .iter()
             .position(|op| matches!(op, StreamOp::On(_)))
             .and_then(|i| op_spans.get(i).copied())
             .unwrap_or(span);
-        v.emit_with_hint(
-            Severity::Error,
-            at,
-            super::join::JOIN_ON,
-            refused.message,
-            refused.hint,
-        );
+        refused.push((at, super::join::JOIN_ON, keys.message, keys.hint));
+    } else {
+        // The result gives a source's fields under the names `.on()` takes
+        // for it, and no other (R1 of the recheck of #334): a name `.on()`
+        // refuses as ambiguous had no value, or the value of the source
+        // with no operator.
+        for (i, op) in ops.iter().enumerate() {
+            let Some((_, exprs)) = super::names::op_exprs(op) else {
+                continue;
+            };
+            let mut roots = Vec::new();
+            for e in exprs {
+                super::names::member_roots(e, &mut roots);
+            }
+            if let Some(ambiguous) = roots
+                .iter()
+                .find_map(|name| super::join::ambiguous(clauses, &source_of, name))
+            {
+                let at = op_spans.get(i).copied().unwrap_or(span);
+                refused.push((at, super::join::JOIN_ON, ambiguous.message, ambiguous.hint));
+            }
+        }
+    }
+    // A source with no operator is read at the event type it reads, by that
+    // type: its own `.watermark()` and `.allowed_lateness()` never reach
+    // the join (L11).
+    for clause in clauses {
+        if !source_of(&clause.source).is_some_and(|read| read.plain) {
+            continue;
+        }
+        let Some((read, settings)) = declared.iter().find_map(|stmt| match &stmt.node {
+            Stmt::StreamDecl {
+                name, source, ops, ..
+            } if *name == clause.source => Some((source, ops)),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let read = match read {
+            StreamSource::Ident(read)
+            | StreamSource::IdentWithAlias { name: read, .. }
+            | StreamSource::FromConnector {
+                event_type: read, ..
+            } => read.as_str(),
+            _ => clause.source.as_str(),
+        };
+        for setting in settings.iter().filter_map(|op| match op {
+            StreamOp::Watermark(_) => Some(".watermark()"),
+            StreamOp::AllowedLateness(_) => Some(".allowed_lateness()"),
+            _ => None,
+        }) {
+            refused.push((
+                span,
+                NOT_APPLIED,
+                format!(
+                    "`{setting}` on `{}` would not apply to this join: `{}` has no operator, so \
+                     the join reads `{read}` events directly",
+                    clause.source, clause.source
+                ),
+                format!(
+                    "declare `{setting}` on the join, after `join(...)`, where it applies to \
+                     every source"
+                ),
+            ));
+        }
+    }
+    for (at, code, message, hint) in refused {
+        v.emit_with_hint(Severity::Error, at, code, message, hint);
     }
 }
 
@@ -889,6 +947,10 @@ fn enrich_args(v: &mut Validator, spec: &crate::ast::EnrichSpec, span: Span) {
 /// in its compilation): the lateness drops a late event of that type, as
 /// it does when the filter is written in the step. A named pattern's steps
 /// are not: there the late event was counted and matched anyway.
+///
+/// A join's source with no operator is the other: the join reads the
+/// event type it reads, by that type ([`super::join::Read::plain`]), and
+/// the lateness drops a late event of it (N3 of the recheck of #333).
 fn lateness_on_events(
     v: &mut Validator,
     program: &crate::ast::Program,
@@ -901,25 +963,35 @@ fn lateness_on_events(
     // engine also takes a `.not()` or a `.within()` for one, which E020
     // refuses on a stream with no `->`.
     let sequence = ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_)));
-    // Each name the stream reads, and whether it is a step of the
-    // stream's own sequence.
-    let mut inputs: Vec<(&str, bool)> = match source {
+    // Each name the stream reads, and how.
+    let own = if sequence {
+        Input::OwnStep
+    } else {
+        Input::Emitted
+    };
+    let mut inputs: Vec<(&str, Input)> = match source {
         StreamSource::Ident(name)
         | StreamSource::IdentWithAlias { name, .. }
         | StreamSource::IdentWithFilterAndAlias { name, .. }
-        | StreamSource::AllWithAlias { name, .. } => vec![(name.as_str(), sequence)],
-        StreamSource::Merge(decls) => decls.iter().map(|d| (d.source.as_str(), false)).collect(),
-        StreamSource::Join(clauses) => clauses.iter().map(|c| (c.source.as_str(), false)).collect(),
+        | StreamSource::AllWithAlias { name, .. } => vec![(name.as_str(), own)],
+        StreamSource::Merge(decls) => decls
+            .iter()
+            .map(|d| (d.source.as_str(), Input::Emitted))
+            .collect(),
+        StreamSource::Join(clauses) => clauses
+            .iter()
+            .map(|c| (c.source.as_str(), Input::JoinSource))
+            .collect(),
         StreamSource::Sequence(decl) => decl
             .steps
             .iter()
-            .map(|s| (s.event_type.as_str(), false))
+            .map(|s| (s.event_type.as_str(), Input::Emitted))
             .collect(),
         StreamSource::FromConnector { .. } | StreamSource::Timer(_) => Vec::new(),
     };
     for op in ops {
         if let StreamOp::FollowedBy(clause) | StreamOp::Not(clause) = op {
-            inputs.push((clause.event_type.trim_start_matches('!'), true));
+            inputs.push((clause.event_type.trim_start_matches('!'), Input::OwnStep));
         }
     }
     // The steps of a named pattern the stream reads.
@@ -930,15 +1002,19 @@ fn lateness_on_events(
                     inputs.extend(
                         expr.items()
                             .into_iter()
-                            .map(|item| (item.event_type.trim_start_matches('!'), false)),
+                            .map(|item| (item.event_type.trim_start_matches('!'), Input::Emitted)),
                     );
                 }
             }
         }
     }
-    let Some((stream, _)) = inputs.into_iter().find(|(name, own_step)| {
+    let Some((stream, _)) = inputs.into_iter().find(|(name, input)| {
         v.symbols.streams.contains_key(*name)
-            && !(*own_step && filters_an_event_type(v, program, name, stream_at))
+            && match input {
+                Input::OwnStep => !filters_an_event_type(v, program, name, stream_at),
+                Input::JoinSource => !join_reads_its_type(v, program, name, stream_at),
+                Input::Emitted => true,
+            }
     }) else {
         return;
     };
@@ -955,6 +1031,44 @@ fn lateness_on_events(
              `{stream}` or one above it"
         ),
     );
+}
+
+/// How a stream reads a name among its inputs, for E024.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Input {
+    /// A step or a `.not()` of the stream's own sequence.
+    OwnStep,
+    /// A source of the stream's join.
+    JoinSource,
+    /// What the stream named so emits: a merge branch, a `sequence()` step,
+    /// a named pattern's step, or the source of a stream with no `->`.
+    Emitted,
+}
+
+/// The statements declared above `stream_at`, as a join compiled there
+/// sees them: the engine loads the streams in the order they are written.
+fn declared_above(program: &crate::ast::Program, stream_at: Span) -> &[Spanned<Stmt>] {
+    let above = program
+        .statements
+        .iter()
+        .position(|stmt| stmt.span == stream_at)
+        .unwrap_or(program.statements.len());
+    &program.statements[..above]
+}
+
+/// Whether a join declared at `stream_at` reads its source `name` at the
+/// event type `name` reads: a stream declared above it with no operator.
+fn join_reads_its_type(
+    v: &Validator,
+    program: &crate::ast::Program,
+    name: &str,
+    stream_at: Span,
+) -> bool {
+    let patterns = &v.symbols.patterns;
+    super::join::declared_read(declared_above(program, stream_at), name, &|read| {
+        patterns.contains_key(read)
+    })
+    .is_some_and(|read| read.plain)
 }
 
 /// Whether the stream `name`, declared above `stream_at`, does nothing but
@@ -994,8 +1108,14 @@ fn filters_an_event_type(
             match op {
                 StreamOp::Where(_) => filters += 1,
                 // Settings, which the engine compiles to no operator of
-                // the stream.
-                StreamOp::Context(_) | StreamOp::Watermark(_) | StreamOp::AllowedLateness(_) => {}
+                // the stream. `.partition_by()` is one where nothing after
+                // it reads its key: only a window, an aggregate or a
+                // sequence does, and each of those returns false here (N1
+                // of the recheck of #333).
+                StreamOp::Context(_)
+                | StreamOp::Watermark(_)
+                | StreamOp::AllowedLateness(_)
+                | StreamOp::PartitionBy(_) => {}
                 _ => return false,
             }
         }

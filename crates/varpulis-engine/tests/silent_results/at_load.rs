@@ -1461,3 +1461,44 @@ fn a_trend_aggregate_is_refused_and_still_reads_a_step_by_its_alias_or_type() {
         );
     }
 }
+
+/// L6: `Program` loads only what `check` accepts, with its message (#326).
+/// `simulate` and `Program::compile` ran each of these: a stream or a
+/// pattern declared twice, two windows on one stream, a `.within()` on a
+/// stream that reads a pattern, an argument the operator does not take, and
+/// an operator that does not run.
+#[test]
+fn the_load_refuses_what_check_refuses() {
+    for (vpl, code) in [
+        (
+            "stream S = A\n    .where(x > 5)\n    .emit(k: k)\nstream S = A\n    .where(x < 5)\n    \
+             .emit(k: k)\n",
+            "E002",
+        ),
+        (
+            "pattern P = A as a -> B as b within 5s\npattern P = A as a -> C as c within 5s\n\
+             stream S = P\n    .emit(ak: a.k)\n",
+            "E006",
+        ),
+        (
+            "stream S = A\n    .window(5s)\n    .window(10s)\n    .aggregate(n: count())\n    \
+             .emit(n: n)\n",
+            "E012",
+        ),
+        (
+            "pattern P = A as a -> B where k == a.k as b within 5s\nstream S = P\n    \
+             .within(1s)\n    .emit(ak: a.k, bx: b.x)\n",
+            "E020",
+        ),
+        (
+            "stream S = A\n    .window(5s)\n    .aggregate(v: sum(field: x))\n    .emit(v: v)\n",
+            "E080",
+        ),
+        ("stream S = A\n    .map(x)\n    .emit(x: x)\n", "E090"),
+    ] {
+        let refused = Program::compile(vpl).map(|_| ()).unwrap_err().to_string();
+        assert!(refused.contains(&format!("error[{code}]")), "{code}: {refused}");
+        let checked = Program::check(vpl).unwrap_err().to_string();
+        assert_eq!(refused, checked, "{code}");
+    }
+}

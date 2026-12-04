@@ -1877,7 +1877,8 @@ fn a_closure_with_no_sequence_is_refused() {
 /// `.not()` and a named pattern's steps too, where it read the source
 /// alone. In the stream's own sequence (its first step, a later one, a
 /// `.not()`), a stream that only filters an event type, declared above, is
-/// read at that type, and the lateness applies (the review of #333, B1).
+/// read at that type, and the lateness applies (the review of #333, B1),
+/// with a `.partition_by()` that nothing after it reads (its recheck, N1).
 #[test]
 fn lateness_is_refused_on_a_stream_that_reads_what_a_stream_emits() {
     let filters = "stream W = A\n    .where(x > 0)\n";
@@ -1927,6 +1928,24 @@ fn lateness_is_refused_on_a_stream_that_reads_what_a_stream_emits() {
             format!("context c1\nstream W = A\n    .context(c1)\n    .where(x > 0)\n{later}"),
             false,
         ),
+        // With nothing after it that reads its key, `.partition_by()` is a
+        // setting too (N1 of the recheck of #333); a window after it reads
+        // the key, and the step then reads what `W` emits.
+        (
+            "a step that partitions",
+            format!("stream W = A\n    .partition_by(k)\n{later}"),
+            false,
+        ),
+        (
+            "a step that partitions and filters",
+            format!("stream W = A\n    .partition_by(k)\n    .where(x > 0)\n{later}"),
+            false,
+        ),
+        (
+            "a step that partitions a window",
+            format!("stream W = A\n    .partition_by(k)\n    .window(5s)\n{later}"),
+            true,
+        ),
         (
             "a step through a connector's stream",
             format!(
@@ -1953,6 +1972,30 @@ fn lateness_is_refused_on_a_stream_that_reads_what_a_stream_emits() {
                 "{filters}stream S = join(W, B)\n    .on(W.x == B.x)\n    .window(1m)\n    \
                  .allowed_lateness(1s)\n    .emit(x: W.x)\n"
             ),
+            true,
+        ),
+        // A join reads a source with no operator at the event type it
+        // reads, and the lateness drops a late event of it (N3 of the
+        // recheck of #333).
+        (
+            "a join branch with no operator",
+            "stream W = A\nstream S = join(W, B)\n    .on(W.x == B.x)\n    .window(1m)\n    \
+             .allowed_lateness(1s)\n    .emit(x: W.x)\n"
+                .to_string(),
+            false,
+        ),
+        (
+            "a join branch that only partitions",
+            "stream W = A\n    .partition_by(k)\nstream S = join(W, B)\n    .on(W.x == B.x)\n    \
+             .window(1m)\n    .allowed_lateness(1s)\n    .emit(x: W.x)\n"
+                .to_string(),
+            false,
+        ),
+        (
+            "a join branch with no operator, declared below",
+            "stream S = join(W, B)\n    .on(W.x == B.x)\n    .window(1m)\n    \
+             .allowed_lateness(1s)\n    .emit(x: W.x)\nstream W = A\n"
+                .to_string(),
             true,
         ),
         (
@@ -2296,4 +2339,122 @@ fn a_join_source_has_a_second_name_where_on_takes_it_for_it_alone() {
     ] {
         assert_eq!(names(vpl), expected, "{vpl}");
     }
+}
+
+/// R1 of the recheck of #334: the result of a join gives a source's fields
+/// under the names `.on()` takes for it, and a name `.on()` refuses as
+/// ambiguous is refused after the join too (E016). With `Pp = Payment`
+/// next to `Pd = Payment.where(...)`, `Payment.amount` was `Pp`'s, and
+/// with two derived readings it was always left out.
+#[test]
+fn a_name_the_on_refuses_is_refused_in_the_result_too() {
+    let join = |above: &str, emit: &str| {
+        format!(
+            "{above}stream J = join(Pp, Pd)\n    .on(Pp.order_id == Pd.order_id)\n    \
+             .window(1m)\n    .emit({emit})\n"
+        )
+    };
+    let plain_and_derived = "stream Pp = Payment\nstream Pd = Payment.where(amount > 5)\n";
+    let two_derived =
+        "stream Pp = Payment.where(amount < 9)\nstream Pd = Payment.where(amount > 5)\n";
+    let mut failures = Vec::new();
+    for (case, vpl, refused) in [
+        (
+            "a plain and a derived reading",
+            join(plain_and_derived, "t: Payment.amount"),
+            true,
+        ),
+        (
+            "two derived readings",
+            join(two_derived, "t: Payment.amount"),
+            true,
+        ),
+        (
+            "in a .where()",
+            join(plain_and_derived, "t: Pp.amount")
+                .replace("    .emit(", "    .where(Payment.amount > 1)\n    .emit("),
+            true,
+        ),
+        (
+            "each source by its name",
+            join(plain_and_derived, "t: Pp.amount, u: Pd.amount"),
+            false,
+        ),
+        (
+            "one reading of the type",
+            "stream Payments = Payment.where(amount > 0)\nstream J = join(Order, Payments)\n    \
+             .on(Order.id == Payment.order_id)\n    .window(1m)\n    .emit(t: Payment.amount)\n"
+                .to_string(),
+            false,
+        ),
+    ] {
+        let d = validate_vpl(&vpl);
+        let ambiguous = d.iter().any(|(sev, code, message)| {
+            *sev == Severity::Error
+                && *code == Some("E016")
+                && message.contains("`Payment` could be `Pp` or `Pd`")
+        });
+        if ambiguous != refused {
+            failures.push(format!("{case}: {d:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// L11: a join reads a source with no operator at the event type it reads,
+/// so that source's own `.watermark()` and `.allowed_lateness()` never
+/// reached the join. Each is refused (E024); on the join, or on a source
+/// with an operator, they apply.
+#[test]
+fn a_setting_of_a_join_source_with_no_operator_is_refused() {
+    let join = |source: &str, settings: &str| {
+        format!(
+            "{source}stream J = join(O, Payment)\n    .on(O.id == Payment.id)\n    \
+             .window(1m)\n{settings}    .emit(n: O.n)\n"
+        )
+    };
+    let mut failures = Vec::new();
+    for (case, vpl, refused) in [
+        (
+            "a watermark on a plain source",
+            join("stream O = Order\n    .watermark(out_of_order: 10s)\n", ""),
+            Some("`.watermark()` on `O` would not apply to this join"),
+        ),
+        (
+            "a lateness on a plain source",
+            join("stream O = Order\n    .allowed_lateness(5s)\n", ""),
+            Some("`.allowed_lateness()` on `O` would not apply to this join"),
+        ),
+        (
+            "a watermark on a source with an operator",
+            join(
+                "stream O = Order\n    .where(n > 0)\n    .watermark(out_of_order: 10s)\n",
+                "",
+            ),
+            None,
+        ),
+        (
+            "both on the join",
+            join(
+                "stream O = Order\n",
+                "    .watermark(out_of_order: 10s)\n    .allowed_lateness(5s)\n",
+            ),
+            None,
+        ),
+    ] {
+        let d = validate_vpl(&vpl);
+        let e024: Vec<&String> = d
+            .iter()
+            .filter(|(sev, code, _)| *sev == Severity::Error && *code == Some("E024"))
+            .map(|(_, _, message)| message)
+            .collect();
+        let ok = match refused {
+            Some(message) => e024.iter().any(|m| m.contains(message)),
+            None => e024.is_empty(),
+        };
+        if !ok {
+            failures.push(format!("{case}: {d:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

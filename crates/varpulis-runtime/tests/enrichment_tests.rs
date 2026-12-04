@@ -48,7 +48,9 @@ fn test_enrich_parses_full_params() {
             assert_eq!(spec.fields, vec!["forecast", "humidity"]);
             assert!(spec.cache_ttl.is_some());
             assert!(spec.timeout.is_some());
-            assert!(spec.fallback.is_some());
+            // The literal as written: it was read as an identifier, and
+            // the fallback was null.
+            assert_eq!(spec.fallback, Some(Expr::Str("unknown".into())));
         }
     } else {
         panic!("Expected StreamDecl");
@@ -348,4 +350,69 @@ fn test_cache_eviction_at_capacity() {
     // Verify no panics and latest entry is still accessible
     let result = cache.get("key:100009");
     assert!(result.is_some(), "Latest entry should still be accessible");
+}
+
+/// The load registers every connector before the streams, so an `.enrich()`
+/// reads a connector declared below it. It found none there: the stream
+/// had no provider, and every event went on without its lookup, with a
+/// warning per event. Here the lookup is made, and fails on a port nothing
+/// listens on: the event says so, and takes the fallback as written (it
+/// was null whatever the program wrote).
+#[tokio::test]
+async fn an_enrich_reads_a_connector_declared_below_it() {
+    use tokio::sync::mpsc;
+    use varpulis_runtime::engine::Engine;
+    use varpulis_runtime::Event;
+
+    let stream = "stream Enriched = Event\n    \
+                  .enrich(API, key: id, fields: [name], timeout: 2s, fallback: \"none\")\n    \
+                  .emit(id: id, name: name, status: enrich_status)\n";
+    let connector = "connector API = http(url: \"http://127.0.0.1:9/lookup\")\n";
+    for code in [
+        format!("{connector}{stream}"),
+        format!("{stream}{connector}"),
+    ] {
+        let program = parse(&code).expect("parse");
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut engine = Engine::new(tx);
+        engine.load(&program).expect("load");
+        engine
+            .process(Event::new("Event").with_field("id", 7i64))
+            .await
+            .expect("process");
+        let out = rx.try_recv().expect("one event");
+        assert_eq!(out.get("status"), Some(&Value::str("error")), "{code}");
+        assert_eq!(out.get("name"), Some(&Value::str("none")), "{code}");
+    }
+}
+
+/// `check` names `http`, the one type `.enrich()` reads: `database` and
+/// `redis` were offered, and the load then refused them (E032).
+#[test]
+fn an_enrich_from_a_connector_it_does_not_read_is_refused() {
+    for (connector, ty) in [
+        ("database(url: \"postgres://localhost/test\")", "database"),
+        ("redis(url: \"redis://localhost:6379\")", "redis"),
+    ] {
+        let code = format!(
+            "connector Store = {connector}\nstream Enriched = Event\n    \
+             .enrich(Store, key: id, fields: [name])\n    .emit()\n"
+        );
+        let program = parse(&code).expect("parse");
+        let found = varpulis_core::validate::validate(&code, &program);
+        let e032: Vec<_> = found
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == Some("E032"))
+            .collect();
+        assert_eq!(e032.len(), 1, "{ty}: {:?}", found.diagnostics);
+        assert!(
+            e032[0]
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("(http)")),
+            "{ty}: {:?}",
+            e032[0]
+        );
+    }
 }

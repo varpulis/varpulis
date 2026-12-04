@@ -275,7 +275,6 @@ stream RollingBatch = Reading
 | `p50(field)` | 50th percentile shorthand | `p50(latency)` |
 | `p95(field)` | 95th percentile shorthand | `p95(latency)` |
 | `p99(field)` | 99th percentile shorthand | `p99(latency)` |
-| `collect(field)` | Collect values into array | `collect(sensor_id)` |
 | `first(field)` | First value in window | `first(timestamp)` |
 | `last(field)` | Last value in window | `last(value)` |
 

@@ -1001,14 +1001,20 @@ impl Engine {
                 }
                 StreamOp::Aggregate(items) => {
                     let mut aggregator = Aggregator::new();
+                    // The program's functions, declared above or below
+                    // (the load registers them first), which an
+                    // expression evaluated per event may call (H38).
+                    let functions: compiler::Functions = Arc::new(self.functions.clone());
                     for item in items {
                         // A field the aggregator cannot compute is an error
                         // of the program. It used to be left out of every
                         // result with only a log line, so `.where()` and
                         // `.emit()` after it read a field that never came.
-                        let Some((func, field)) =
-                            compiler::compile_agg_expr_with_udfs(&item.expr, &self.udf_registry)
-                        else {
+                        let Some((func, field)) = compiler::compile_agg_expr_with_functions(
+                            &item.expr,
+                            &self.udf_registry,
+                            &functions,
+                        ) else {
                             let hint = match item.expr {
                                 varpulis_core::ast::Expr::Ident(_)
                                 | varpulis_core::ast::Expr::Member { .. } => {
