@@ -299,6 +299,13 @@ It is the same window on both execution paths and in every build.
   where its time puts it, and drops one that comes after its window has
   given its result, counted in `late_events`. An event that bridges the
   gap of two sessions joins them.
+- An event stamped before a stream's clock less its `.allowed_lateness()`
+  was dropped for every stream of every type, judged on the slowest clock
+  of all the types read: a filter on the same type lost it, and so did the
+  streams of a type that no such stream reads. Now only the stream that
+  declares the lateness drops it, judged on its own clock, the slowest of
+  the types feeding it; the other streams read it. Each stream that drops
+  an event counts it in `late_events`.
 - With `.watermark()`, the tumbling window after one the watermark closed
   started at the watermark's time. Now it starts at its earliest event,
   as without.

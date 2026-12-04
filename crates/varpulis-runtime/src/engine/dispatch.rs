@@ -52,6 +52,62 @@ enum Placed {
     Unreadable(Option<DateTime<Utc>>),
 }
 
+/// The streams of its type an input event came too late for, by their
+/// `.allowed_lateness()`: it skips them. `None` for every event a stream
+/// outputs.
+type LateFor = Option<Box<[String]>>;
+
+/// An event waiting for the streams that read its type: how many streams
+/// it has passed through, and the streams it came too late for.
+type Queued = (SharedEvent, usize, LateFor);
+
+/// What the lateness of the streams of its type leaves of an input event.
+enum Lateness {
+    /// The streams of its type read it, except these.
+    Read(LateFor),
+    /// Every stream of its type dropped it, or sent it to its side output.
+    Dropped,
+}
+
+/// Whether `stream` is one of the streams an event came too late for.
+fn came_late_for(late_for: Option<&[String]>, stream: &str) -> bool {
+    late_for.is_some_and(|late| late.iter().any(|name| name == stream))
+}
+
+/// The streams that read each route: what feeds each stream, by event
+/// type or by the name of the stream it reads.
+fn stream_inputs(routes: &FxHashMap<String, Arc<[String]>>) -> FxHashMap<&str, Vec<&str>> {
+    let mut inputs: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
+    for (key, streams) in routes {
+        for stream in streams.iter() {
+            inputs
+                .entry(stream.as_str())
+                .or_default()
+                .push(key.as_str());
+        }
+    }
+    inputs
+}
+
+/// The input event types feeding a stream, through any chain of streams.
+fn feeding_types<'a>(
+    name: &'a str,
+    inputs: &FxHashMap<&'a str, Vec<&'a str>>,
+    streams: &FxHashMap<String, StreamDefinition>,
+    seen: &mut rustc_hash::FxHashSet<&'a str>,
+    out: &mut Vec<String>,
+) {
+    for &input in inputs.get(name).into_iter().flatten() {
+        if streams.contains_key(input) {
+            if seen.insert(input) {
+                feeding_types(input, inputs, streams, seen, out);
+            }
+        } else if !out.iter().any(|known| known == input) {
+            out.push(input.to_string());
+        }
+    }
+}
+
 /// A stream holding a time window or an absence, and what its clock waits
 /// for: the input event types that feed it (through any chain of streams),
 /// and the patterns above it that time completes.
@@ -315,18 +371,18 @@ impl Engine {
             m.record_event(&event.event_type);
         }
 
-        // Watermark: late-data check + per-source observe, shared with the
-        // batch dispatch paths. Returns true when the event was consumed as
-        // late (dropped or routed to a side-output) and must not be dispatched.
-        if self.pre_dispatch_watermark(&event) {
+        // Lateness and the watermark, shared with the batch dispatch paths:
+        // the streams of its type that the event came too late for skip it.
+        let Lateness::Read(late_for) = self.pre_dispatch_watermark(&event) else {
             return Ok(());
-        }
+        };
         // An event with no usable time moves no type's clock (see `place`).
         if readable {
             self.observe_source_clock(&event);
         }
 
-        self.run_async_chain(VecDeque::from([(event, 0)])).await?;
+        self.run_async_chain(VecDeque::from([(event, 0, late_for)]))
+            .await?;
 
         // Then the windows the event moved the clocks past close.
         self.flush_watermark().await?;
@@ -345,14 +401,14 @@ impl Engine {
     #[cfg(feature = "async-runtime")]
     async fn run_async_chain(
         &mut self,
-        mut pending_events: VecDeque<(SharedEvent, usize)>,
+        mut pending_events: VecDeque<Queued>,
     ) -> Result<(), super::error::EngineError> {
         // A chain with no circle passes its event on whatever its length;
         // see `max_chain_depth`. SharedEvent avoids cloning.
         let max_chain_depth = self.max_chain_depth();
 
         // Process events iteratively, feeding output to dependent streams
-        while let Some((current_event, depth)) = pending_events.pop_front() {
+        while let Some((current_event, depth, late_for)) = pending_events.pop_front() {
             if depth >= max_chain_depth {
                 warn!(
                     "an event of type {} went round a circle of streams the load could not see \
@@ -371,6 +427,9 @@ impl Engine {
                 .unwrap_or_else(|| Arc::from([]));
 
             for stream_name in stream_names.iter() {
+                if came_late_for(late_for.as_deref(), stream_name) {
+                    continue;
+                }
                 if let Some(stream) = self.streams.get_mut(stream_name) {
                     // Record trace: event routed to stream
                     if self.trace_collector.is_enabled() {
@@ -449,7 +508,7 @@ impl Engine {
 
                     // Queue output events for processing by dependent streams
                     for output_event in result.output_events {
-                        pending_events.push_back((output_event, depth + 1));
+                        pending_events.push_back((output_event, depth + 1, None));
                     }
                 }
             }
@@ -457,86 +516,130 @@ impl Engine {
         Ok(())
     }
 
-    /// Pre-dispatch watermark bookkeeping shared by every dispatch path.
+    /// Lateness and the watermark, before any stream reads an input event.
+    /// Shared by every dispatch path, and synchronous so that the sync batch
+    /// path calls it too, event by event: a batch drops what its events
+    /// drop one by one.
     ///
-    /// Returns `true` when the event is late and was consumed here — dropped, or
-    /// routed to a configured side-output — and therefore must NOT be dispatched
-    /// to streams. Fully synchronous so the sync `process_batch_sync` hot path
-    /// can call it too. Before this existed the late-data check + per-source
-    /// observe lived only in `process_inner`, so batch ingestion (the default
-    /// `run`/`simulate` paths) silently processed late events as on-time and
-    /// never advanced the watermark. In benchmark mode (no tracker) this is a
-    /// single `Option` branch per event.
-    fn pre_dispatch_watermark(&mut self, event: &SharedEvent) -> bool {
-        // 0. A `timer()` fire is made by the engine's host, not read from a
-        //    source: it is never late, and it is no source of the watermark.
-        //    Judged against the data's watermark, a timer driven by a clock
-        //    behind the data was dropped on every fire, and counted nowhere.
-        if self.watermark_tracker.is_some() && self.is_timer_event(&event.event_type) {
-            return false;
+    /// A stream that declares `.allowed_lateness()` drops an event stamped
+    /// before its clock less that lateness (see [`Self::lateness_clock`]).
+    /// The event goes to the stream's side output if it has one, and
+    /// counts in `late_events` otherwise, once per stream that drops it.
+    /// The other streams of its type read it, those without
+    /// `.allowed_lateness()` included: before, any stream's lateness
+    /// dropped it for every stream of every type, judged on the slowest
+    /// clock of all the types read. An event that every stream of its type
+    /// dropped, or with no usable time, then moves no watermark.
+    fn pre_dispatch_watermark(&mut self, event: &SharedEvent) -> Lateness {
+        // A `timer()` fire is made by the engine's host, not read from a
+        // source: it is never late, and it is no source of the watermark.
+        // Judged against the data's clock, a timer driven by a clock behind
+        // the data was dropped on every fire, and counted nowhere.
+        if (self.watermark_tracker.is_some() || !self.late_data_configs.is_empty())
+            && self.is_timer_event(&event.event_type)
+        {
+            return Lateness::Read(None);
         }
-        // 1. Late-data check against the CURRENT effective watermark.
-        if let Some(ref tracker) = self.watermark_tracker {
-            if let Some(effective_wm) = tracker.effective_watermark() {
-                if event.timestamp < effective_wm {
-                    // Event is behind the watermark — allowed only if some target
-                    // stream's configured lateness still covers it.
-                    let mut allowed = false;
-                    if let Some(stream_names) = self.router.get_routes(&event.event_type) {
-                        for sn in stream_names.iter() {
-                            if let Some(cfg) = self.late_data_configs.get(sn) {
-                                if event.timestamp >= effective_wm - cfg.allowed_lateness {
-                                    allowed = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if !allowed && !self.late_data_configs.is_empty() {
-                        // Route to side-output if configured, otherwise drop.
-                        let mut routed = false;
-                        if let Some(stream_names) = self.router.get_routes(&event.event_type) {
-                            for sn in stream_names.iter() {
-                                if let Some(cfg) = self.late_data_configs.get(sn) {
-                                    if let Some(ref side_stream) = cfg.side_output_stream {
-                                        debug!(
-                                            "Routing late event to side-output '{}' type={} ts={}",
-                                            side_stream, event.event_type, event.timestamp
-                                        );
-                                        let mut late_event = (**event).clone();
-                                        late_event.event_type = side_stream.clone().into();
-                                        self.send_output(late_event);
-                                        routed = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if !routed {
-                            debug!(
-                                "Dropping late event type={} ts={} (watermark={})",
-                                event.event_type, event.timestamp, effective_wm
-                            );
-                            self.late_events += 1;
-                        }
-                        return true;
-                    }
-                }
-            }
-        }
-        // 2. Observe the event to advance per-source watermarks. The window
-        //    flush itself is a separate concern (event-time close is tracked in
-        //    a follow-up); here we only keep the watermark advancing correctly
-        //    across all ingestion paths. An event with no usable time is not
-        //    observed: at a time its type has not reached (another type's, or
-        //    its arrival), it would start or move its type's watermark (see
-        //    `place`).
-        if let Some(ref mut tracker) = self.watermark_tracker {
+        let lateness = if self.late_data_configs.is_empty() {
+            Lateness::Read(None)
+        } else {
+            self.drop_late(event)
+        };
+        // An event with no usable time is not observed: at a time its type
+        // has not reached (another type's, or its arrival), it would start
+        // or move its type's watermark (see `place`).
+        if let (Lateness::Read(_), Some(tracker)) = (&lateness, &mut self.watermark_tracker) {
             if !event.time_unreadable() {
                 tracker.observe_event(&event.event_type, event.timestamp);
             }
         }
-        false
+        lateness
+    }
+
+    /// Drop an input event for each stream of its type that it comes too
+    /// late for: send it to that stream's side output, or count it.
+    fn drop_late(&mut self, event: &SharedEvent) -> Lateness {
+        let Some(routes) = self.router.get_routes(&event.event_type).cloned() else {
+            return Lateness::Read(None);
+        };
+        let sources = self.lateness_sources();
+        let mut late: Vec<String> = Vec::new();
+        for stream in routes.iter() {
+            let Some(cfg) = self.late_data_configs.get(stream) else {
+                continue;
+            };
+            let feeding = sources.get(stream).map_or(&[][..], |types| &types[..]);
+            let Some(clock) = self.lateness_clock(stream, feeding) else {
+                continue;
+            };
+            if event.timestamp >= clock - cfg.allowed_lateness {
+                continue;
+            }
+            match cfg.side_output_stream.clone() {
+                Some(side_stream) => {
+                    debug!(
+                        "Routing late event to side-output '{}' type={} ts={}",
+                        side_stream, event.event_type, event.timestamp
+                    );
+                    let mut late_event = (**event).clone();
+                    late_event.event_type = side_stream.into();
+                    self.send_output(late_event);
+                }
+                None => {
+                    debug!(
+                        "Dropping late event for stream {} type={} ts={} (clock={})",
+                        stream, event.event_type, event.timestamp, clock
+                    );
+                    self.late_events += 1;
+                }
+            }
+            late.push(stream.clone());
+        }
+        if late.is_empty() {
+            Lateness::Read(None)
+        } else if late.len() == routes.len() {
+            Lateness::Dropped
+        } else {
+            Lateness::Read(Some(late.into_boxed_slice()))
+        }
+    }
+
+    /// The clock a stream's `.allowed_lateness()` is measured from: the
+    /// stream's clock, the slowest clock of the types feeding it, less its
+    /// `.watermark(out_of_order: ...)`, as its windows close on. A type not
+    /// read yet holds nothing back; `None` while none has been read.
+    fn lateness_clock(&self, stream: &str, feeding: &[String]) -> Option<DateTime<Utc>> {
+        let slowest = feeding
+            .iter()
+            .filter_map(|source| self.source_clocks.get(source.as_str()).copied())
+            .min()?;
+        Some(match self.window_out_of_order.get(stream) {
+            Some(out_of_order) => slowest - *out_of_order,
+            None => slowest,
+        })
+    }
+
+    /// The input event types feeding each stream that declares
+    /// `.allowed_lateness()`, through any chain of streams. Worked out once
+    /// per set of streams.
+    fn lateness_sources(&mut self) -> Arc<FxHashMap<String, Box<[String]>>> {
+        if let Some(sources) = &self.lateness_sources {
+            return Arc::clone(sources);
+        }
+        let inputs = stream_inputs(self.router.all_routes());
+        let sources: FxHashMap<String, Box<[String]>> = self
+            .late_data_configs
+            .keys()
+            .map(|name| {
+                let mut found = Vec::new();
+                let mut seen = rustc_hash::FxHashSet::default();
+                feeding_types(name, &inputs, &self.streams, &mut seen, &mut found);
+                (name.clone(), found.into_boxed_slice())
+            })
+            .collect();
+        let sources = Arc::new(sources);
+        self.lateness_sources = Some(Arc::clone(&sources));
+        sources
     }
 
     /// Whether `event_type` is what a `timer()` source fires: a
@@ -606,7 +709,7 @@ impl Engine {
 
         // Pre-allocate pending events with capacity for batch + some derived events
         // Use VecDeque so we can process in FIFO order (push_back + pop_front)
-        let mut pending_events: VecDeque<(SharedEvent, usize)> =
+        let mut pending_events: VecDeque<Queued> =
             VecDeque::with_capacity(batch_size + batch_size / 4);
 
         // Convert to SharedEvents; drop / side-output late events via the shared
@@ -614,13 +717,13 @@ impl Engine {
         // ingestion ignored allowed_lateness / side-outputs entirely).
         for (event, readable) in events.into_iter().zip(readable) {
             let shared = Arc::new(event);
-            if self.pre_dispatch_watermark(&shared) {
+            let Lateness::Read(late_for) = self.pre_dispatch_watermark(&shared) else {
                 continue;
-            }
+            };
             if readable {
                 self.observe_source_clock(&shared);
             }
-            pending_events.push_back((shared, 0));
+            pending_events.push_back((shared, 0, late_for));
         }
 
         let max_chain_depth = self.max_chain_depth();
@@ -629,7 +732,7 @@ impl Engine {
         let mut emitted_batch: Vec<SharedEvent> = Vec::with_capacity(batch_size / 10);
 
         // Process all events in FIFO order (critical for sequence patterns!)
-        while let Some((current_event, depth)) = pending_events.pop_front() {
+        while let Some((current_event, depth, late_for)) = pending_events.pop_front() {
             if depth >= max_chain_depth {
                 warn!(
                     "an event of type {} went round a circle of streams the load could not see \
@@ -656,10 +759,13 @@ impl Engine {
             // boundaries. Single-target runs have no cross-stream interleave,
             // so batching stays safe (and beneficial) there.
             let mut run: Vec<SharedEvent> = vec![current_event];
-            if stream_names.len() == 1 {
-                while let Some((next, next_depth)) = pending_events.front() {
-                    if *next_depth == depth && next.event_type == run[0].event_type {
-                        let (event, _) = pending_events
+            if stream_names.len() == 1 && late_for.is_none() {
+                while let Some((next, next_depth, next_late_for)) = pending_events.front() {
+                    if *next_depth == depth
+                        && next_late_for.is_none()
+                        && next.event_type == run[0].event_type
+                    {
+                        let (event, _, _) = pending_events
                             .pop_front()
                             .expect("front() just returned Some");
                         run.push(event);
@@ -670,6 +776,9 @@ impl Engine {
             }
 
             for stream_name in stream_names.iter() {
+                if came_late_for(late_for.as_deref(), stream_name) {
+                    continue;
+                }
                 if let Some(stream) = self.streams.get_mut(stream_name) {
                     // Record trace: event routed to stream
                     if self.trace_collector.is_enabled() {
@@ -774,7 +883,7 @@ impl Engine {
 
         // Pre-allocate pending events with capacity for batch + some derived events
         // Use VecDeque so we can process in FIFO order (push_back + pop_front)
-        let mut pending_events: VecDeque<(SharedEvent, usize)> =
+        let mut pending_events: VecDeque<Queued> =
             VecDeque::with_capacity(batch_size + batch_size / 4);
 
         // Place each event, then convert it to a SharedEvent; drop /
@@ -785,13 +894,13 @@ impl Engine {
         for mut event in events {
             let readable = self.note_time(&mut event);
             let shared = Arc::new(event);
-            if self.pre_dispatch_watermark(&shared) {
+            let Lateness::Read(late_for) = self.pre_dispatch_watermark(&shared) else {
                 continue;
-            }
+            };
             if readable {
                 self.observe_source_clock(&shared);
             }
-            pending_events.push_back((shared, 0));
+            pending_events.push_back((shared, 0, late_for));
         }
 
         let max_chain_depth = self.max_chain_depth();
@@ -800,7 +909,7 @@ impl Engine {
         let mut emitted_batch: Vec<SharedEvent> = Vec::with_capacity(batch_size / 10);
 
         // Process all events in FIFO order (critical for sequence patterns!)
-        while let Some((current_event, depth)) = pending_events.pop_front() {
+        while let Some((current_event, depth, late_for)) = pending_events.pop_front() {
             if depth >= max_chain_depth {
                 warn!(
                     "an event of type {} went round a circle of streams the load could not see \
@@ -812,6 +921,7 @@ impl Engine {
             self.dispatch_sync_event(
                 current_event,
                 depth,
+                late_for.as_deref(),
                 &mut pending_events,
                 &mut emitted_batch,
             )?;
@@ -962,15 +1072,7 @@ impl Engine {
             return Arc::clone(order);
         }
         let routes = self.router.all_routes();
-        let mut inputs: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
-        for (key, streams) in routes {
-            for stream in streams.iter() {
-                inputs
-                    .entry(stream.as_str())
-                    .or_default()
-                    .push(key.as_str());
-            }
-        }
+        let inputs = stream_inputs(routes);
 
         fn downstream_first<'a>(
             name: &'a str,
@@ -1277,8 +1379,11 @@ impl Engine {
         } else {
             self.output_events_emitted += result.sink_events_sent;
         }
-        let downstream: VecDeque<(SharedEvent, usize)> =
-            result.output_events.into_iter().map(|e| (e, 1)).collect();
+        let downstream: VecDeque<Queued> = result
+            .output_events
+            .into_iter()
+            .map(|e| (e, 1, None))
+            .collect();
         self.run_async_chain(downstream).await
     }
 
@@ -1330,13 +1435,16 @@ impl Engine {
             self.output_events_emitted += result.sink_events_sent;
         }
         if routed {
-            let mut downstream: VecDeque<(SharedEvent, usize)> =
-                result.output_events.into_iter().map(|e| (e, 1)).collect();
-            while let Some((event, depth)) = downstream.pop_front() {
+            let mut downstream: VecDeque<Queued> = result
+                .output_events
+                .into_iter()
+                .map(|e| (e, 1, None))
+                .collect();
+            while let Some((event, depth, _)) = downstream.pop_front() {
                 if depth >= max_chain_depth {
                     continue;
                 }
-                self.dispatch_sync_event(event, depth, &mut downstream, emitted_batch)?;
+                self.dispatch_sync_event(event, depth, None, &mut downstream, emitted_batch)?;
             }
         }
         Ok(())
@@ -1405,13 +1513,15 @@ impl Engine {
         None
     }
 
-    /// Route one event to the streams that read its type, run each of them,
-    /// and queue what they output for the streams below.
+    /// Route one event to the streams that read its type, except those it
+    /// came too late for, run each of them, and queue what they output for
+    /// the streams below.
     fn dispatch_sync_event(
         &mut self,
         current_event: SharedEvent,
         depth: usize,
-        pending_events: &mut VecDeque<(SharedEvent, usize)>,
+        late_for: Option<&[String]>,
+        pending_events: &mut VecDeque<Queued>,
         emitted_batch: &mut Vec<SharedEvent>,
     ) -> Result<(), super::error::EngineError> {
         // Get stream names (Arc clone is O(1))
@@ -1422,6 +1532,9 @@ impl Engine {
             .unwrap_or_else(|| Arc::from([]));
 
         for stream_name in stream_names.iter() {
+            if came_late_for(late_for, stream_name) {
+                continue;
+            }
             if let Some(stream) = self.streams.get_mut(stream_name) {
                 // Record trace: event routed to stream
                 if self.trace_collector.is_enabled() {
@@ -1481,7 +1594,7 @@ impl Engine {
                 // causing a loop until the chain bound.
                 if !skip_rename {
                     for output_event in result.output_events {
-                        pending_events.push_back((output_event, depth + 1));
+                        pending_events.push_back((output_event, depth + 1, None));
                     }
                 }
             }
@@ -1596,17 +1709,17 @@ impl Engine {
         }
 
         // Use VecDeque so we can process in FIFO order (critical for sequence patterns!)
-        let mut pending_events: VecDeque<(SharedEvent, usize)> =
+        let mut pending_events: VecDeque<Queued> =
             VecDeque::with_capacity(batch_size + batch_size / 4);
 
         for (event, readable) in events.into_iter().zip(readable) {
-            if self.pre_dispatch_watermark(&event) {
+            let Lateness::Read(late_for) = self.pre_dispatch_watermark(&event) else {
                 continue;
-            }
+            };
             if readable {
                 self.observe_source_clock(&event);
             }
-            pending_events.push_back((event, 0));
+            pending_events.push_back((event, 0, late_for));
         }
 
         let max_chain_depth = self.max_chain_depth();
@@ -1614,7 +1727,7 @@ impl Engine {
         let mut emitted_batch: Vec<SharedEvent> = Vec::with_capacity(batch_size / 10);
 
         // Process all events in FIFO order
-        while let Some((current_event, depth)) = pending_events.pop_front() {
+        while let Some((current_event, depth, late_for)) = pending_events.pop_front() {
             if depth >= max_chain_depth {
                 warn!(
                     "an event of type {} went round a circle of streams the load could not see \
@@ -1631,6 +1744,9 @@ impl Engine {
                 .unwrap_or_else(|| Arc::from([]));
 
             for stream_name in stream_names.iter() {
+                if came_late_for(late_for.as_deref(), stream_name) {
+                    continue;
+                }
                 if let Some(stream) = self.streams.get_mut(stream_name) {
                     let start = std::time::Instant::now();
                     let result = Self::process_stream_with_functions(
@@ -1667,7 +1783,7 @@ impl Engine {
                     }
 
                     for output_event in result.output_events {
-                        pending_events.push_back((output_event, depth + 1));
+                        pending_events.push_back((output_event, depth + 1, None));
                     }
                 }
             }
@@ -1798,7 +1914,7 @@ impl Engine {
         trace_collector: &mut super::trace::TraceCollector,
         output_events_emitted: &mut u64,
         emitted_batch: &mut Vec<SharedEvent>,
-        pending_events: &mut VecDeque<(SharedEvent, usize)>,
+        pending_events: &mut VecDeque<Queued>,
         depth: usize,
     ) {
         // Record trace: pipeline result
@@ -1830,7 +1946,7 @@ impl Engine {
 
         // Queue output events (push_back to maintain order)
         for output_event in result.output_events {
-            pending_events.push_back((output_event, depth + 1));
+            pending_events.push_back((output_event, depth + 1, None));
         }
     }
 

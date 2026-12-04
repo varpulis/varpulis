@@ -108,18 +108,19 @@ pub struct LossCounters {
     /// engine had read of its type, else of any type, else left at its
     /// arrival time, and `timestamp` has no value on it.
     pub times_unreadable: u64,
-    /// Events dropped for coming too late: behind the watermark by more
-    /// than a stream's `.allowed_lateness()` allows, before any stream
-    /// reads them; or at a time window (tumbling, sliding or session,
+    /// Events dropped for coming too late: by a stream that declares
+    /// `.allowed_lateness()`, before it reads them, when they are stamped
+    /// before its clock less that lateness (the other streams of their
+    /// type read them); or at a time window (tumbling, sliding or session,
     /// partitioned or not), stamped before the end of a window it belongs
     /// to that has given its result, or opening a window whose end the
     /// clock had already passed. No window takes such an event. A count
     /// window takes every event.
     ///
-    /// Counted once per event at each place that drops it: before any
-    /// stream (the watermark), or at a window. An event that the windows of
-    /// two streams let go of counts at each of them. A late event routed to
-    /// a side output is not counted.
+    /// Counted once per event at each place that drops it: at each stream
+    /// whose lateness drops it, or at a window. An event that the windows
+    /// of two streams let go of counts at each of them. A late event routed
+    /// to a side output is not counted.
     pub late_events: u64,
 }
 

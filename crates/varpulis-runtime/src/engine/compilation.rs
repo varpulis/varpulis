@@ -425,6 +425,7 @@ impl Engine {
         };
 
         self.window_close_order = None;
+        self.lateness_sources = None;
         self.streams.insert(
             name.to_string(),
             StreamDefinition {

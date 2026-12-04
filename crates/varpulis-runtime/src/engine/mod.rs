@@ -162,6 +162,9 @@ pub struct Engine {
     /// The streams holding a time window, upstream first, with the types
     /// feeding them; `None` once the streams have changed.
     pub(super) window_close_order: Option<Arc<[dispatch::WindowCloser]>>,
+    /// The types feeding each stream that declares `.allowed_lateness()`;
+    /// `None` once the streams have changed.
+    pub(super) lateness_sources: Option<Arc<FxHashMap<String, Box<[String]>>>>,
     /// What a stream declared with `.watermark(out_of_order: X)`: its windows
     /// close that much later on the clock.
     pub(super) window_out_of_order: FxHashMap<String, Duration>,
@@ -346,6 +349,7 @@ impl Engine {
             first_read: None,
             unread_clock: None,
             window_close_order: None,
+            lateness_sources: None,
             window_out_of_order: FxHashMap::default(),
             late_data_configs: FxHashMap::default(),
             context_name: None,
@@ -407,6 +411,7 @@ impl Engine {
                 first_read: None,
                 unread_clock: None,
                 window_close_order: None,
+                lateness_sources: None,
                 window_out_of_order: FxHashMap::default(),
                 late_data_configs: FxHashMap::default(),
                 context_name: None,
@@ -2060,6 +2065,7 @@ impl Engine {
         self.router = std::mem::take(&mut new_engine.router);
         self.window_out_of_order = std::mem::take(&mut new_engine.window_out_of_order);
         self.window_close_order = None;
+        self.lateness_sources = None;
         // A type the program no longer reads feeds no time (see `place`).
         let mut by_type = std::mem::take(&mut self.latest_event_time_by_type);
         by_type.retain(|event_type, _| self.reads_time_of(event_type));
@@ -2679,10 +2685,10 @@ impl Engine {
 
     /// Advance the watermark from an external source (async-runtime only):
     /// no event of `source_context` earlier than `watermark_ms` is to come.
-    /// The watermark decides which events are dropped as late before any
-    /// stream reads them. When `source_context` is an event type the
-    /// program reads, its clock moves there too, as an event of that type
-    /// at that time would move it, and the windows it has passed close.
+    /// When `source_context` is an event type the program reads, its clock
+    /// moves there too, as an event of that type at that time would move
+    /// it: the windows it has passed close, and the streams it feeds
+    /// measure their `.allowed_lateness()` from there.
     #[cfg(feature = "async-runtime")]
     #[tracing::instrument(skip(self))]
     pub async fn advance_external_watermark(

@@ -1219,29 +1219,35 @@ fn an_alias_on_a_plain_stream_reads_the_event() {
 // ---- time, fixed in #323 -------------------------------------------------
 
 /// The engine's promise: what it lets go of, it counts. An event dropped
-/// for coming too late counts in `late_events`.
+/// for coming too late counts in `late_events`, and only the stream whose
+/// `.allowed_lateness()` it came too late for drops it (H23): a filter on
+/// the same type, and the streams of a type no such stream reads, still
+/// read it.
 #[test]
 fn an_event_dropped_for_being_late_is_counted() {
     let vpl = "stream W = A\n    .watermark(out_of_order: 1s)\n    .allowed_lateness(1s)\n    \
                .window(5s)\n    .aggregate(n: count())\n    .emit(n: n)\n\
-               stream F = A\n    .where(x > 0)\n    .emit(x: x)\n";
+               stream F = A\n    .where(x > 0)\n    .emit(x: x)\n\
+               stream G = B\n    .where(x > 0)\n    .emit(y: x)\n";
     let (out, losses) = run(
         vpl,
         &[
             ("A", 10, r#""x":1"#),
             ("A", 20, r#""x":2"#),
             ("A", 5, r#""x":3"#),
+            ("B", 2, r#""x":4"#),
         ],
     );
-    let passed = out
-        .iter()
-        .flatten()
-        .filter(|e| e.get("x").is_some())
-        .count();
-    assert!(
-        passed == 3 || losses > 0,
-        "the event at 5 s reached no stream and no counter: {out:?}"
-    );
+    let read = |field: &str| -> Vec<i64> {
+        out.iter()
+            .flatten()
+            .filter_map(|e| e.get(field).and_then(serde_json::Value::as_i64))
+            .collect()
+    };
+    assert_eq!(read("x"), vec![1, 2, 3], "F reads every A: {out:?}");
+    assert_eq!(read("y"), vec![4], "G reads its B: {out:?}");
+    assert_eq!(read("n"), vec![1, 1], "W drops the A at 5 s: {out:?}");
+    assert_eq!(losses, 1, "W's drop counts once: {out:?}");
 }
 
 /// An event whose time cannot be read was placed at its arrival time, and
