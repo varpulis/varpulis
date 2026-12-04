@@ -422,24 +422,28 @@ fn a_restored_absence_keeps_the_clock_of_the_type_that_can_cancel_it() {
 }
 
 /// builtins.md, "Fields the event does not carry": "A condition on a field
-/// the event does not carry is **false**".
+/// the event does not carry is **false**". `y * 0` was folded to 0 when the
+/// program loaded, and `s * 1` to `s` (H4).
 #[test]
-#[ignore = "`e * 0` is 0 whatever `e` is, a missing field and a string included"]
 fn a_missing_field_times_zero_is_still_missing() {
     assert_eq!(
         passing("x <= (y * 0)", &[("A", 0, r#""x":-1"#)]),
         Vec::<i64>::new()
     );
     assert_eq!(value("s * 0"), serde_json::Value::Null);
+    assert_eq!(value("s * 1"), serde_json::Value::Null);
+    assert_eq!(value("y * 0"), serde_json::json!(0.0));
 }
 
-/// operators.md: "Comparisons between values that are not both numeric (a
-/// string and an int, say) are neither true nor false: the predicate does
-/// not match."
+/// operators.md: "`==` and `!=` have a value for any two values: values of
+/// different types are unequal, so `"5" == 5` is false and `"5" != 5` is
+/// true". Only the orderings have no value between a string and a number.
 #[test]
-#[ignore = "`!=` between a string and a number is true"]
-fn an_inequality_between_a_string_and_a_number_does_not_match() {
-    assert_eq!(passing("s != 3", TWO), Vec::<i64>::new());
+fn an_inequality_between_a_string_and_a_number_holds() {
+    assert_eq!(passing("s != 3", TWO), vec![3, -7]);
+    assert_eq!(passing("s == 3", TWO), Vec::<i64>::new());
+    let (_, losses) = run("stream S = A\n    .where(s < 3)\n    .emit(x: x)\n", TWO);
+    assert_eq!(losses, 2, "an ordering has no value: counted");
 }
 
 /// operators.md lists `&`, `|`, `^`, `~`, `<<`, `>>`; `check` accepts them.
@@ -718,6 +722,158 @@ fn a_number_and_a_string_are_two_partition_keys() {
         ],
     );
     assert_eq!(out, Vec::<serde_json::Value>::new());
+}
+
+/// windows-aggregations.md, "Partitioned Windows": two events share a
+/// partition when `==` calls their keys equal, and an event without the key
+/// joins none and counts in `filters_without_value`. Windows compared keys
+/// as text and put a keyless event in a `"default"` window (H10); the key
+/// was not in the aggregate's result, so `.emit(k: k)` had nothing (M19).
+#[test]
+fn a_number_and_a_string_are_two_window_keys() {
+    let events = [
+        ("A", 0, r#""k":7"#),
+        ("A", 1, r#""k":"7""#),
+        ("A", 2, r#""k":7.0"#),
+        ("A", 3, ""),
+        ("A", 4, r#""k":"7""#),
+        ("A", 5, r#""k":"default""#),
+    ];
+    let (out, losses) = run(
+        "stream S = A\n    .partition_by(k)\n    .window(10s)\n    .aggregate(n: count())\n    .emit(k: k, n: n)\n",
+        &events,
+    );
+    assert_eq!(
+        out.concat(),
+        vec![
+            serde_json::json!({"k": 7, "n": 2}),
+            serde_json::json!({"k": "7", "n": 2}),
+            serde_json::json!({"k": "default", "n": 1}),
+        ]
+    );
+    assert_eq!(losses, 1, "the event without the key");
+    let (out, losses) = run(
+        "stream S = A\n    .partition_by(k)\n    .window(2)\n    .aggregate(n: count())\n    .emit(k: k, n: n)\n",
+        &events,
+    );
+    assert_eq!(
+        out.concat(),
+        vec![
+            serde_json::json!({"k": 7, "n": 2}),
+            serde_json::json!({"k": "7", "n": 2}),
+        ]
+    );
+    assert_eq!(losses, 1, "the event without the key");
+}
+
+/// windows-aggregations.md, "Partitioned Windows": a result carries its
+/// key under the key field's name, as the key's value, an integral float as
+/// the int. An aggregate of that name takes the key's place, so
+/// `k: last(k)` keeps the event's own value; Vejas's window detects write
+/// `ip: last(ip)` over `.partition_by(ip)`.
+#[test]
+fn an_aggregate_named_like_the_key_takes_its_place() {
+    let events = [
+        ("A", 0, r#""k":7.0"#),
+        ("A", 1, r#""k":7.0"#),
+        ("A", 20, r#""k":8.5"#),
+    ];
+    let results = |aggregate: &str, emit: &str| {
+        let vpl = format!(
+            "stream S = A\n    .partition_by(k)\n    .window(10s)\n    \
+             .aggregate({aggregate})\n    .emit({emit})\n"
+        );
+        run(&vpl, &events).0.concat()
+    };
+    assert_eq!(
+        results("n: count()", "k: k, n: n"),
+        vec![
+            serde_json::json!({"k": 7, "n": 2}),
+            serde_json::json!({"k": 8.5, "n": 1}),
+        ]
+    );
+    assert_eq!(
+        results("k: last(k), n: count()", "k: k, n: n"),
+        vec![
+            serde_json::json!({"k": 7.0, "n": 2}),
+            serde_json::json!({"k": 8.5, "n": 1}),
+        ]
+    );
+    // An aggregate of another value under the key's name: the count.
+    assert_eq!(
+        results("k: count()", "k: k"),
+        vec![serde_json::json!({"k": 2}), serde_json::json!({"k": 1})]
+    );
+}
+
+/// windows-aggregations.md, "Partitioned Windows": `[7]` and `[7.0]` are
+/// two keys, since an array compares element by element without widening.
+/// They print alike, and a snapshot filed each partition under the printed
+/// key: restored, a window, a count window or a pattern kept one of the two
+/// (R3). Each keeps both now, restored after any event.
+#[test]
+fn two_keys_that_print_alike_keep_their_partitions_across_a_restore() {
+    let events = [
+        ("A", 0, r#""k":[7],"x":1"#),
+        ("A", 1, r#""k":[7.0],"x":2"#),
+        ("A", 2, r#""k":{"a":[1]},"x":4"#),
+        ("A", 3, r#""k":{"a":[1.0]},"x":8"#),
+        ("A", 4, r#""k":[7],"x":16"#),
+        ("A", 5, r#""k":[7.0],"x":32"#),
+        ("B", 6, r#""k":[7],"x":64"#),
+        ("B", 7, r#""k":[7.0],"x":128"#),
+        ("A", 30, r#""k":"z","x":0"#),
+    ];
+    let windowed = |window: &str| {
+        format!(
+            "stream S = A\n    .partition_by(k)\n    .window({window})\n    \
+             .aggregate(n: count(), sx: sum(x))\n    .emit(k: k, n: n, sx: sx)\n"
+        )
+    };
+    let result = |k: serde_json::Value, n: i64, sx: f64| serde_json::json!({"event_type": "S", "k": k, "n": n, "sx": sx});
+    let (seven, seven_f) = (serde_json::json!([7]), serde_json::json!([7.0]));
+    let (one, one_f) = (
+        serde_json::json!({"a": [1]}),
+        serde_json::json!({"a": [1.0]}),
+    );
+    let in_one_window = vec![
+        result(seven.clone(), 2, 17.0),
+        result(seven_f.clone(), 2, 34.0),
+        result(one, 1, 4.0),
+        result(one_f, 1, 8.0),
+        result(serde_json::json!("z"), 1, 0.0),
+    ];
+    let pairs = vec![result(seven, 2, 17.0), result(seven_f, 2, 34.0)];
+    let matched = |ax: i64, bx: i64| serde_json::json!({"event_type": "S", "ax": ax, "bx": bx});
+    for (vpl, expected) in [
+        (windowed("10s"), in_one_window.clone()),
+        (windowed("session: 10s"), in_one_window),
+        (windowed("2"), pairs.clone()),
+        (windowed("2, sliding: 1"), pairs),
+        (
+            "stream S = A as a\n    -> B as b\n    .within(1m)\n    .partition_by(k)\n    \
+             .emit(ax: a.x, bx: b.x)\n"
+                .to_string(),
+            vec![
+                matched(1, 64),
+                matched(16, 64),
+                matched(2, 128),
+                matched(32, 128),
+            ],
+        ),
+    ] {
+        let straight = restoring(&vpl, &events, None);
+        let mut expected = expected;
+        expected.sort_by_key(|m| m.to_string());
+        assert_eq!(straight, expected, "{vpl}");
+        for cut in 0..events.len() - 1 {
+            assert_eq!(
+                restoring(&vpl, &events, Some(cut)),
+                straight,
+                "{vpl}restored after event {cut}"
+            );
+        }
+    }
 }
 
 /// operators.md, "The Kleene event cap": under `.longest()` "the match
@@ -1173,29 +1329,54 @@ fn an_alias_on_a_plain_stream_reads_the_event() {
 // ---- time, fixed in #323 -------------------------------------------------
 
 /// The engine's promise: what it lets go of, it counts. An event dropped
-/// for coming too late counts in `late_events`.
+/// for coming too late counts in `late_events`, and only the stream whose
+/// `.allowed_lateness()` it came too late for drops it (H23): a filter on
+/// the same type, and the streams of a type no such stream reads, still
+/// read it.
 #[test]
 fn an_event_dropped_for_being_late_is_counted() {
     let vpl = "stream W = A\n    .watermark(out_of_order: 1s)\n    .allowed_lateness(1s)\n    \
                .window(5s)\n    .aggregate(n: count())\n    .emit(n: n)\n\
-               stream F = A\n    .where(x > 0)\n    .emit(x: x)\n";
+               stream F = A\n    .where(x > 0)\n    .emit(x: x)\n\
+               stream G = B\n    .where(x > 0)\n    .emit(y: x)\n";
     let (out, losses) = run(
         vpl,
         &[
             ("A", 10, r#""x":1"#),
             ("A", 20, r#""x":2"#),
             ("A", 5, r#""x":3"#),
+            ("B", 2, r#""x":4"#),
         ],
     );
-    let passed = out
-        .iter()
-        .flatten()
-        .filter(|e| e.get("x").is_some())
-        .count();
-    assert!(
-        passed == 3 || losses > 0,
-        "the event at 5 s reached no stream and no counter: {out:?}"
+    let read = |field: &str| -> Vec<i64> {
+        out.iter()
+            .flatten()
+            .filter_map(|e| e.get(field).and_then(serde_json::Value::as_i64))
+            .collect()
+    };
+    assert_eq!(read("x"), vec![1, 2, 3], "F reads every A: {out:?}");
+    assert_eq!(read("y"), vec![4], "G reads its B: {out:?}");
+    assert_eq!(read("n"), vec![1, 1], "W drops the A at 5 s: {out:?}");
+    assert_eq!(losses, 1, "W's drop counts once: {out:?}");
+}
+
+/// syntax.md: a stream's `.allowed_lateness()` is measured from its clock,
+/// "the slowest clock of the types feeding it, less its
+/// `.watermark(out_of_order: ...)`". With a 10 s watermark, the clock is at
+/// 10 s once A reaches 20 s, so an A at 15 s is in time for a 2 s lateness.
+#[test]
+fn the_lateness_is_measured_from_the_clock_the_watermark_holds_back() {
+    let vpl = "stream W = A\n    .watermark(out_of_order: 10s)\n    .allowed_lateness(2s)\n    \
+               .window(5s)\n    .aggregate(n: count(), s: sum(x))\n    .emit(n: n, s: s)\n";
+    let (out, losses) = run(vpl, &[("A", 20, r#""x":1"#), ("A", 15, r#""x":2"#)]);
+    assert_eq!(
+        out.concat(),
+        vec![
+            serde_json::json!({"n": 1, "s": 2.0}),
+            serde_json::json!({"n": 1, "s": 1.0}),
+        ]
     );
+    assert_eq!(losses, 0);
 }
 
 /// An event whose time cannot be read was placed at its arrival time, and

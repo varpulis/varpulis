@@ -852,14 +852,23 @@ fn completion_after_dot() {
     assert!(labels.contains(&"window"));
     assert!(labels.contains(&"emit"));
     assert!(labels.contains(&"to"));
-    assert!(labels.contains(&"join"));
-    assert!(labels.contains(&"order_by"));
     assert!(labels.contains(&"tap"));
     assert!(labels.contains(&"partition_by"));
     assert!(labels.contains(&"forecast"));
     assert!(labels.contains(&"enrich"));
-    // The load refuses these (E090): the editor does not offer them.
-    for refused in ["distinct", "limit", "first", "trend_aggregate"] {
+    // The load refuses these (E090): the editor does not offer them. Nor
+    // the joins, which are a stream's source and do not parse as methods.
+    for refused in [
+        "distinct",
+        "limit",
+        "first",
+        "trend_aggregate",
+        "order_by",
+        "join",
+        "left_join",
+        "right_join",
+        "full_join",
+    ] {
         assert!(!labels.contains(&refused), "offers `.{refused}()`");
     }
 }
@@ -880,7 +889,79 @@ fn completion_in_window() {
     let labels: Vec<&str> = items.iter().map(|c| c.label.as_str()).collect();
     assert!(labels.contains(&"tumbling"));
     assert!(labels.contains(&"sliding"));
-    assert!(labels.contains(&"session_window"));
+    assert!(labels.contains(&"session"));
+}
+
+/// A snippet as the editor inserts it when each placeholder keeps its
+/// default: `${1:5m}` is `5m`, and `$1` is nothing.
+fn with_defaults(snippet: &str) -> String {
+    let mut out = String::new();
+    let mut rest = snippet;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        if let Some(inner) = rest.strip_prefix('{') {
+            let close = inner.find('}').expect("a closed placeholder");
+            let placeholder = &inner[..close];
+            out.push_str(
+                placeholder
+                    .split_once(':')
+                    .map_or("", |(_, default)| default),
+            );
+            rest = &inner[close + 1..];
+        } else {
+            rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What the editor offers for a window, an aggregate and a join, inserted
+/// with its defaults, is what `check` accepts: no error in the editor's own
+/// diagnostics. It offered `.window(tumbling(5m))`, `.aggregate({ ... })`
+/// and joins with no time window, all refused.
+#[test]
+fn the_window_aggregate_and_join_completions_check() {
+    const EVENTS: &str =
+        "event Y:\n    x: int\nevent EventA:\n    id: str\nevent EventB:\n    id: str\n";
+    let inserted =
+        |item: &CompletionItem| with_defaults(item.insert_text.as_deref().unwrap_or(&item.label));
+    let errors = |program: &str| -> Vec<String> {
+        get_diagnostics(program)
+            .into_iter()
+            .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+            .map(|d| d.message)
+            .collect()
+    };
+    let mut programs = Vec::new();
+    for item in get_completions("stream X = Y.window(", pos(0, 20)) {
+        programs.push(format!(
+            "{EVENTS}stream X = Y\n    .window({})\n    .aggregate(n: count())\n    .emit(n: n)\n",
+            inserted(&item)
+        ));
+    }
+    let methods = get_completions("stream X = Y.", pos(0, 13));
+    for label in ["window", "aggregate"] {
+        let item = methods.iter().find(|i| i.label == label).expect(label);
+        let (window, aggregate) = if label == "window" {
+            (inserted(item), "aggregate(n: count())".to_string())
+        } else {
+            ("window(5m)".to_string(), inserted(item))
+        };
+        programs.push(format!(
+            "{EVENTS}stream X = Y\n    .{window}\n    .{aggregate}\n    .emit(n: n)\n"
+        ));
+    }
+    let top = get_completions("", pos(0, 0));
+    let join = top
+        .iter()
+        .find(|i| i.label == "stream (join)")
+        .expect("a join");
+    programs.push(format!("{EVENTS}{}\n", inserted(join)));
+    for program in programs {
+        assert_eq!(errors(&program), Vec::<String>::new(), "{program}");
+    }
 }
 
 #[test]

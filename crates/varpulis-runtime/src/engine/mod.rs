@@ -130,6 +130,8 @@ pub struct Engine {
     /// Events dropped behind the watermark ([`LossCounters::late_events`]);
     /// the windows count their own.
     pub(super) late_events: u64,
+    /// Streams a reload started over ([`LossCounters::streams_reset`]).
+    pub(super) streams_reset: u64,
     pub(super) output_events_emitted: u64,
     /// Prometheus metrics (async-runtime only)
     #[cfg(feature = "async-runtime")]
@@ -162,6 +164,9 @@ pub struct Engine {
     /// The streams holding a time window, upstream first, with the types
     /// feeding them; `None` once the streams have changed.
     pub(super) window_close_order: Option<Arc<[dispatch::WindowCloser]>>,
+    /// The types feeding each stream that declares `.allowed_lateness()`;
+    /// `None` once the streams have changed.
+    pub(super) lateness_sources: Option<Arc<FxHashMap<String, Box<[String]>>>>,
     /// What a stream declared with `.watermark(out_of_order: X)`: its windows
     /// close that much later on the clock.
     pub(super) window_out_of_order: FxHashMap<String, Duration>,
@@ -346,6 +351,7 @@ impl Engine {
             first_read: None,
             unread_clock: None,
             window_close_order: None,
+            lateness_sources: None,
             window_out_of_order: FxHashMap::default(),
             late_data_configs: FxHashMap::default(),
             context_name: None,
@@ -365,6 +371,7 @@ impl Engine {
             latest_event_time: None,
             latest_event_time_by_type: FxHashMap::default(),
             late_events: 0,
+            streams_reset: 0,
             trace_collector: trace::TraceCollector::new(),
             collected_outputs: Vec::new(),
             source_offsets: std::sync::Arc::new(std::sync::Mutex::new(
@@ -407,6 +414,7 @@ impl Engine {
                 first_read: None,
                 unread_clock: None,
                 window_close_order: None,
+                lateness_sources: None,
                 window_out_of_order: FxHashMap::default(),
                 late_data_configs: FxHashMap::default(),
                 context_name: None,
@@ -423,6 +431,7 @@ impl Engine {
                 latest_event_time: None,
                 latest_event_time_by_type: FxHashMap::default(),
                 late_events: 0,
+                streams_reset: 0,
                 trace_collector: trace::TraceCollector::new(),
                 source_offsets: std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::HashMap::new(),
@@ -1721,11 +1730,15 @@ impl Engine {
         let mut c = LossCounters {
             times_unreadable: self.times_unreadable,
             late_events: self.late_events,
+            streams_reset: self.streams_reset,
             ..LossCounters::default()
         };
         for stream in self.streams.values() {
             c.filters_without_value += stream.filters_without_value;
             c.calls_cut += stream.calls_cut;
+            if let Some(join) = &stream.join_buffer {
+                c.filters_without_value += join.events_without_key();
+            }
             if let Some(sase) = &stream.sase_engine {
                 c.runs_dropped += sase.total_runs_dropped;
                 c.runs_evicted += sase.total_runs_evicted;
@@ -1739,6 +1752,17 @@ impl Engine {
                     RuntimeOp::Window(WindowType::PartitionedTumbling(w)) => w.late_events(),
                     RuntimeOp::Window(WindowType::PartitionedSliding(w)) => w.late_events(),
                     RuntimeOp::Window(WindowType::PartitionedSession(w)) => w.late_events(),
+                    _ => 0,
+                };
+                // An event without the key of a partition joins none, as a
+                // condition on a field the event lacks has no value.
+                c.filters_without_value += match op {
+                    RuntimeOp::Window(WindowType::PartitionedTumbling(w)) => w.events_without_key(),
+                    RuntimeOp::Window(WindowType::PartitionedSliding(w)) => w.events_without_key(),
+                    RuntimeOp::Window(WindowType::PartitionedSession(w)) => w.events_without_key(),
+                    RuntimeOp::PartitionedWindow(w) => w.without_key,
+                    RuntimeOp::PartitionedSlidingCountWindow(w) => w.without_key,
+                    RuntimeOp::PartitionedAggregate(a) => a.without_key,
                     _ => 0,
                 };
             }
@@ -2002,18 +2026,41 @@ impl Engine {
             report.streams_removed.push(name.clone());
         }
 
+        // Streams whose `.emit()` alone changed: each keeps what it holds,
+        // and takes the new program's output operators.
+        let mut reshaped = Vec::new();
         for name in old_streams.intersection(&new_streams) {
             let old_stream = self.streams.get(name).unwrap();
             let new_stream = new_engine.streams.get(name).unwrap();
 
-            let source_changed = !Self::sources_compatible(&old_stream.source, &new_stream.source);
-            let ops_changed = old_stream.operations.len() != new_stream.operations.len();
-
-            if source_changed || ops_changed {
+            // A stream keeps its state when the new program declares it as
+            // before, or changes only the `.emit()` that shapes its output.
+            // One whose window, filter or named pattern changed under the
+            // same name kept its old operators, and ran as the old program
+            // said, when it had as many of them.
+            if old_stream.declared == new_stream.declared {
+                report.state_preserved.push(name.clone());
+            } else if old_stream
+                .declared
+                .differs_in_output_only(&new_stream.declared)
+                && same_operators(&old_stream.operations, &new_stream.operations)
+            {
+                report.streams_updated.push(name.clone());
+                report.state_preserved.push(name.clone());
+                reshaped.push(name.clone());
+            } else {
                 report.streams_updated.push(name.clone());
                 report.state_reset.push(name.clone());
-            } else {
-                report.state_preserved.push(name.clone());
+                // What it held is dropped: never in silence.
+                if holds_state(old_stream) {
+                    let warning = format!(
+                        "stream '{name}' is declared otherwise than before: it starts over, \
+                         and what it held is dropped"
+                    );
+                    warn!("{warning}");
+                    report.warnings.push(warning);
+                    self.streams_reset += 1;
+                }
             }
         }
 
@@ -2027,10 +2074,27 @@ impl Engine {
             }
         }
 
-        for name in &report.streams_updated {
+        for name in &report.state_reset {
             if let Some(stream) = new_engine.streams.remove(name) {
                 self.streams.insert(name.clone(), stream);
             }
+        }
+
+        for name in &reshaped {
+            let (Some(kept), Some(mut new)) =
+                (self.streams.get_mut(name), new_engine.streams.remove(name))
+            else {
+                continue;
+            };
+            for (op, new_op) in kept.operations.iter_mut().zip(new.operations.drain(..)) {
+                if matches!(
+                    new_op,
+                    RuntimeOp::Emit(_) | RuntimeOp::EmitExpr(_) | RuntimeOp::Sequence(_)
+                ) {
+                    *op = new_op;
+                }
+            }
+            std::mem::swap(&mut kept.declared, &mut new.declared);
         }
 
         // Adopt the freshly-compiled router wholesale instead of rebuilding it
@@ -2045,7 +2109,22 @@ impl Engine {
         // built by the same pattern/join analysis as the initial compile.
         self.router = std::mem::take(&mut new_engine.router);
         self.window_out_of_order = std::mem::take(&mut new_engine.window_out_of_order);
+        // The lateness the new program declares, each stream keeping the
+        // side output its host set, as long as it still declares one.
+        let mut late_data_configs = std::mem::take(&mut new_engine.late_data_configs);
+        for (stream, config) in &mut late_data_configs {
+            if let Some(kept) = self.late_data_configs.get(stream) {
+                config
+                    .side_output_stream
+                    .clone_from(&kept.side_output_stream);
+            }
+        }
+        self.late_data_configs = late_data_configs;
+        if self.watermark_tracker.is_none() {
+            self.watermark_tracker = new_engine.watermark_tracker.take();
+        }
         self.window_close_order = None;
+        self.lateness_sources = None;
         // A type the program no longer reads feeds no time (see `place`).
         let mut by_type = std::mem::take(&mut self.latest_event_time_by_type);
         by_type.retain(|event_type, _| self.reads_time_of(event_type));
@@ -2253,12 +2332,13 @@ impl Engine {
                         for (key, cw) in &pw.windows {
                             let sub_cp = cw.checkpoint();
                             partitions.insert(
-                                key.clone(),
+                                key.snapshot_text(),
                                 crate::persistence::PartitionedWindowCheckpoint {
                                     events: sub_cp.events,
                                     window_start_ms: sub_cp.window_start_ms,
                                     ..Default::default()
-                                },
+                                }
+                                .with_key(key),
                             );
                         }
                         window_states.insert(
@@ -2276,13 +2356,14 @@ impl Engine {
                         for (key, scw) in &pw.windows {
                             let sub_cp = scw.checkpoint();
                             partitions.insert(
-                                key.clone(),
+                                key.snapshot_text(),
                                 crate::persistence::PartitionedWindowCheckpoint {
                                     events: sub_cp.events,
                                     window_start_ms: sub_cp.window_start_ms,
                                     since_emit: sub_cp.since_emit,
                                     ..Default::default()
-                                },
+                                }
+                                .with_key(key),
                             );
                         }
                         window_states.insert(
@@ -2397,8 +2478,14 @@ impl Engine {
                             WindowType::PartitionedTumbling(w) => w.restore(wcp),
                             WindowType::PartitionedSliding(w) => w.restore(wcp),
                         },
+                        // A partition is filed under its key as `Partitioned`
+                        // restores it (`PartitionedWindowCheckpoint::key`).
                         RuntimeOp::PartitionedWindow(pw) => {
-                            for (key, pcp) in &wcp.partitions {
+                            for (text, pcp) in &wcp.partitions {
+                                let Some(key) = pcp.key(&pw.partition_key, text) else {
+                                    pw.without_key += pcp.events.len() as u64;
+                                    continue;
+                                };
                                 let sub_wcp = crate::persistence::WindowCheckpoint {
                                     events: pcp.events.clone(),
                                     window_start_ms: pcp.window_start_ms,
@@ -2406,20 +2493,24 @@ impl Engine {
                                 };
                                 let window = pw
                                     .windows
-                                    .entry(key.clone())
+                                    .entry(key)
                                     .or_insert_with(|| CountWindow::new(pw.window_size));
                                 window.restore(&sub_wcp);
                             }
                         }
                         RuntimeOp::PartitionedSlidingCountWindow(pw) => {
-                            for (key, pcp) in &wcp.partitions {
+                            for (text, pcp) in &wcp.partitions {
+                                let Some(key) = pcp.key(&pw.partition_key, text) else {
+                                    pw.without_key += pcp.events.len() as u64;
+                                    continue;
+                                };
                                 let sub_wcp = crate::persistence::WindowCheckpoint {
                                     events: pcp.events.clone(),
                                     window_start_ms: pcp.window_start_ms,
                                     since_emit: pcp.since_emit,
                                     ..Default::default()
                                 };
-                                let window = pw.windows.entry(key.clone()).or_insert_with(|| {
+                                let window = pw.windows.entry(key).or_insert_with(|| {
                                     SlidingCountWindow::new(pw.window_size, pw.slide_size)
                                 });
                                 window.restore(&sub_wcp);
@@ -2653,10 +2744,10 @@ impl Engine {
 
     /// Advance the watermark from an external source (async-runtime only):
     /// no event of `source_context` earlier than `watermark_ms` is to come.
-    /// The watermark decides which events are dropped as late before any
-    /// stream reads them. When `source_context` is an event type the
-    /// program reads, its clock moves there too, as an event of that type
-    /// at that time would move it, and the windows it has passed close.
+    /// When `source_context` is an event type the program reads, its clock
+    /// moves there too, as an event of that type at that time would move
+    /// it: the windows it has passed close, and the streams it feeds
+    /// measure their `.allowed_lateness()` from there.
     #[cfg(feature = "async-runtime")]
     #[tracing::instrument(skip(self))]
     pub async fn advance_external_watermark(
@@ -2747,26 +2838,37 @@ impl Engine {
             cfg.side_output_stream = Some(side_output.to_string());
         }
     }
+}
 
-    /// Check if two runtime sources are compatible for state preservation (used by reload).
-    #[cfg(feature = "async-runtime")]
-    fn sources_compatible(a: &RuntimeSource, b: &RuntimeSource) -> bool {
-        match (a, b) {
-            (RuntimeSource::EventType(a), RuntimeSource::EventType(b)) => a == b,
-            (RuntimeSource::Stream(a), RuntimeSource::Stream(b)) => a == b,
-            (RuntimeSource::Timer(a), RuntimeSource::Timer(b)) => {
-                a.interval_ns == b.interval_ns && a.timer_event_type == b.timer_event_type
-            }
-            (RuntimeSource::Merge(a), RuntimeSource::Merge(b)) => {
-                a.len() == b.len()
-                    && a.iter()
-                        .zip(b.iter())
-                        .all(|(x, y)| x.event_type == y.event_type)
-            }
-            (RuntimeSource::Join(a), RuntimeSource::Join(b)) => a == b,
-            _ => false,
-        }
-    }
+/// Whether a stream holds anything across events: a window, a pattern, a
+/// join, a trend aggregate or a forecast.
+#[cfg(feature = "async-runtime")]
+fn holds_state(stream: &StreamDefinition) -> bool {
+    stream.sase_engine.is_some()
+        || stream.join_buffer.is_some()
+        || stream.hamlet_aggregator.is_some()
+        || stream.shared_hamlet_ref.is_some()
+        || stream.pst_forecaster.is_some()
+        || stream.operations.iter().any(|op| {
+            matches!(
+                op,
+                RuntimeOp::Window(_)
+                    | RuntimeOp::PartitionedWindow(_)
+                    | RuntimeOp::PartitionedSlidingCountWindow(_)
+            )
+        })
+}
+
+/// Whether two streams' operators are the same ones in the same places,
+/// an `.emit()` of either form for an `.emit()`: a stream whose `.emit()`
+/// alone changed keeps its own and takes the new `.emit()`.
+#[cfg(feature = "async-runtime")]
+fn same_operators(old: &[RuntimeOp], new: &[RuntimeOp]) -> bool {
+    let emits = |op: &RuntimeOp| matches!(op, RuntimeOp::Emit(_) | RuntimeOp::EmitExpr(_));
+    old.len() == new.len()
+        && old.iter().zip(new).all(|(old, new)| {
+            std::mem::discriminant(old) == std::mem::discriminant(new) || (emits(old) && emits(new))
+        })
 }
 
 /// A program the validator refuses (E020: `.not()` on a stream with no

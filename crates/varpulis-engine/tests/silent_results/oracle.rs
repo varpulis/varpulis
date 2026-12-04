@@ -28,10 +28,11 @@ struct Scope<'a> {
     bound: &'a Bound,
 }
 
-/// A value, and whether a comparison between mismatched types took part in
-/// it. operators.md: such a comparison is "neither true nor false: the
-/// predicate does not match". That decides a predicate that fails on it; it
-/// does not say what `not` makes of it, so a `not` over one is ambiguous.
+/// A value, and whether an ordering between mismatched types took part in
+/// it. operators.md: `<`, `<=`, `>` and `>=` have no value for a pair of
+/// different types, "the predicate is neither true nor false, does not
+/// match". That decides a predicate that fails on it; it does not say what
+/// `not` makes of it, so a `not` over one is ambiguous.
 struct Out {
     val: Option<Val>,
     tainted: bool,
@@ -93,9 +94,14 @@ fn eval(ex: &Ex, scope: &Scope<'_>) -> R<Out> {
                     _ => return Err(Ambiguous("ordering two booleans")),
                 },
                 (Val::Null, _) | (_, Val::Null) => return Err(Ambiguous("comparing with null")),
-                // operators.md: "Comparisons between values that are not
-                // both numeric (a string and an int, say) are neither true
-                // nor false: the predicate does not match."
+                // operators.md: "`==` and `!=` have a value for any two
+                // values: values of different types are unequal, so `"5" ==
+                // 5` is false and `"5" != 5` is true".
+                _ if *op == "==" => Some(false),
+                _ if *op == "!=" => Some(true),
+                // operators.md: "Only `<`, `<=`, `>` and `>=` have no value
+                // for a pair of different types (a string and an int, say):
+                // the predicate is neither true nor false, does not match".
                 _ => {
                     return Ok(Out {
                         val: Some(Val::Bool(false)),

@@ -184,11 +184,13 @@ fn run(program: &mut Program, events: &[(&str, String)]) -> Vec<Out> {
 /// was lost, an event was dropped as late, a window was split, and an
 /// absence fired that should not have.
 ///
-/// One snapshot cannot give it. A source clock keeps the events the
-/// watermark let through, and in `watermark` both B events before the
-/// fourth came too late, behind A's time: that snapshot keeps no time of B.
-/// B's next event with no usable time then goes at A's 12:00, where the
-/// run that never stopped put it at B's 10:00:30 and dropped it as late.
+/// One snapshot cannot give it. The build that wrote `watermark`'s judged
+/// lateness on one watermark for every stream: both B events before the
+/// fourth came too late there, behind A's time, and no clock read them, so
+/// that snapshot keeps no time of B. B's next event with no usable time
+/// then goes at A's 12:00, where the run that never stopped puts it at B's
+/// 10:00:30. `G` reads it at both times: it judges lateness on B's clock
+/// alone (H23).
 ///
 /// The window streams are compared in every build: with `varpulis-runtime`'s
 /// `arrow` feature a snapshot kept no tumbling window (the audit's H26), and
@@ -216,16 +218,18 @@ fn a_snapshot_written_before_resumes_as_the_run_that_never_stopped() {
         let mut restored = compile(source, *event_time);
         restored.restore(snapshot.as_bytes()).unwrap();
         let mut resumed = run(&mut restored, &events[cut..]);
+        let mut expected = whole[cut..].to_vec();
         if (name, cut) == ("watermark", 4) {
-            assert!(whole[cut].is_empty(), "{:?}", whole[cut]);
-            let g = resumed[0]
-                .iter()
-                .map(|(stream, at, _)| (stream.as_str(), at.as_str()))
-                .collect::<Vec<_>>();
-            assert_eq!(g, [("G", "2026-11-29T12:00:00+00:00")]);
+            let at = |out: &Out| {
+                out.iter()
+                    .map(|(stream, at, _)| format!("{stream} {at}"))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(at(&expected[0]), ["G 2026-11-29T10:00:30+00:00"]);
+            assert_eq!(at(&resumed[0]), ["G 2026-11-29T12:00:00+00:00"]);
+            expected[0].clear();
             resumed[0].clear();
         }
-        let mut expected = whole[cut..].to_vec();
         if name == "absence" && cut >= 3 {
             // The build that wrote the snapshots completed an absence on the
             // first clock of the pattern's types past its deadline: A's

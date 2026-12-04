@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use rustc_hash::FxHashMap;
+use varpulis_core::PartitionKey;
 
 use crate::columnar::{ColumnarAccess, ColumnarBuffer};
 use crate::event::{Event, SharedEvent};
@@ -301,6 +302,7 @@ impl EventTimeWindow for TumblingWindow {
             window_start_ms: millis(self.pending.first_time()),
             closed_through_ms: millis(self.closed_through),
             since_emit: None,
+            key: None,
         }
     }
 
@@ -457,6 +459,7 @@ impl EventTimeWindow for SlidingWindow {
             window_start_ms: millis(self.next_start),
             closed_through_ms: millis(self.closed_through),
             since_emit: None,
+            key: None,
         }
     }
 
@@ -660,6 +663,7 @@ impl EventTimeWindow for SessionWindow {
             window_start_ms: None,
             closed_through_ms: millis(self.closed_through),
             since_emit: None,
+            key: None,
         }
     }
 
@@ -676,7 +680,9 @@ impl EventTimeWindow for SessionWindow {
 /// A time window per value of a key field, `.partition_by(<field>)`.
 ///
 /// Each key has its own windows, opened by its own events, and the clock
-/// closes them all. An event without the field goes to the `"default"` key.
+/// closes them all. Two events share a key when `==` calls their values
+/// equal ([`PartitionKey`]). An event without the field joins no window: it
+/// is dropped and counted in [`Self::events_without_key`].
 ///
 /// A key whose windows hold nothing is dropped once any event it would
 /// refuse as late is refused by the clock alone, so the keys held are
@@ -685,11 +691,12 @@ impl EventTimeWindow for SessionWindow {
 pub struct Partitioned<W> {
     partition_key: String,
     template: W,
-    windows: FxHashMap<String, W>,
+    windows: FxHashMap<PartitionKey, W>,
     /// When each key's windows next have something to do, earliest first.
-    due: BTreeSet<(DateTime<Utc>, String)>,
+    due: BTreeSet<(DateTime<Utc>, PartitionKey)>,
     clock: Option<DateTime<Utc>>,
     late_events: u64,
+    without_key: u64,
 }
 
 /// [`TumblingWindow`] per key.
@@ -733,7 +740,7 @@ impl PartitionedSessionWindow {
     }
 
     /// [`SessionWindow::check_expired`] for every key, with the key.
-    pub fn check_expired(&mut self, now: DateTime<Utc>) -> Vec<(String, Vec<SharedEvent>)> {
+    pub fn check_expired(&mut self, now: DateTime<Utc>) -> Vec<(PartitionKey, Vec<SharedEvent>)> {
         self.close_with(now, false)
     }
 }
@@ -747,6 +754,7 @@ impl<W: EventTimeWindow> Partitioned<W> {
             due: BTreeSet::new(),
             clock: None,
             late_events: 0,
+            without_key: 0,
         }
     }
 
@@ -761,12 +769,13 @@ impl<W: EventTimeWindow> Partitioned<W> {
     }
 
     /// Take an event into its key's windows. `false` when it comes too
-    /// late: it is dropped and counted in [`Self::late_events`].
+    /// late, or carries no key: it is dropped and counted in
+    /// [`Self::late_events`] or [`Self::events_without_key`].
     pub fn add_shared(&mut self, event: SharedEvent) -> bool {
-        let key = event.get(&self.partition_key).map_or_else(
-            || "default".to_string(),
-            |v| v.to_partition_key().into_owned(),
-        );
+        let Some(key) = event.get(&self.partition_key).map(PartitionKey::of) else {
+            self.without_key += 1;
+            return false;
+        };
         let clock = self.clock;
         match self.windows.entry(key) {
             Entry::Occupied(mut entry) => {
@@ -808,11 +817,15 @@ impl<W: EventTimeWindow> Partitioned<W> {
 
     /// The windows event time `wm` has closed, with their key, the earliest
     /// end first; at one end, by key.
-    pub fn close_through(&mut self, wm: DateTime<Utc>) -> Vec<(String, Vec<SharedEvent>)> {
+    pub fn close_through(&mut self, wm: DateTime<Utc>) -> Vec<(PartitionKey, Vec<SharedEvent>)> {
         self.close_with(wm, true)
     }
 
-    fn close_with(&mut self, wm: DateTime<Utc>, is_clock: bool) -> Vec<(String, Vec<SharedEvent>)> {
+    fn close_with(
+        &mut self,
+        wm: DateTime<Utc>,
+        is_clock: bool,
+    ) -> Vec<(PartitionKey, Vec<SharedEvent>)> {
         if is_clock {
             self.clock = latest(self.clock, wm);
         }
@@ -855,6 +868,11 @@ impl<W: EventTimeWindow> Partitioned<W> {
         self.late_events
     }
 
+    /// Events dropped for want of the key field.
+    pub const fn events_without_key(&self) -> u64 {
+        self.without_key
+    }
+
     pub fn checkpoint(&self) -> WindowCheckpoint {
         WindowCheckpoint {
             events: Vec::new(),
@@ -863,7 +881,12 @@ impl<W: EventTimeWindow> Partitioned<W> {
             partitions: self
                 .windows
                 .iter()
-                .map(|(key, window)| (key.clone(), window.checkpoint_partition()))
+                .map(|(key, window)| {
+                    (
+                        key.snapshot_text(),
+                        window.checkpoint_partition().with_key(key),
+                    )
+                })
                 .collect(),
             closed_through_ms: None,
             clock_ms: millis(self.clock),
@@ -871,15 +894,23 @@ impl<W: EventTimeWindow> Partitioned<W> {
         }
     }
 
+    /// A snapshot written before keys had a kind filed a number and a
+    /// string of the same text under one key, and the events without the
+    /// key under `"default"`: such a partition takes the key of its first
+    /// event, and one of events without the key is dropped and counted.
     pub fn restore(&mut self, cp: &WindowCheckpoint) {
         self.windows.clear();
         self.due.clear();
-        for (key, pcp) in &cp.partitions {
+        for (text, pcp) in &cp.partitions {
+            let Some(key) = pcp.key(&self.partition_key, text) else {
+                self.without_key += pcp.events.len() as u64;
+                continue;
+            };
             let mut window = self.template.fresh();
             window.restore_partition(pcp);
             if let Some(at) = window.wake_at() {
                 self.due.insert((at, key.clone()));
-                self.windows.insert(key.clone(), window);
+                self.windows.insert(key, window);
             }
         }
         self.clock = from_millis(cp.clock_ms);
@@ -1586,6 +1617,8 @@ pub struct IncrementalAggregates {
 
 #[cfg(test)]
 mod tests {
+    use varpulis_core::Value;
+
     use super::*;
 
     #[test]
@@ -2346,8 +2379,12 @@ mod tests {
         w.add(keyed(2.0, "c"));
         w.add(keyed(7.0, "a"));
         let closed = w.close_through(at(7.0));
-        let order: Vec<(&str, usize)> = closed.iter().map(|(k, e)| (k.as_str(), e.len())).collect();
-        assert_eq!(order, vec![("a", 1), ("b", 1), ("c", 1)]);
+        let order: Vec<(String, usize)> = closed
+            .iter()
+            .map(|(k, e)| (k.to_string(), e.len()))
+            .collect();
+        let expected = [("a", 1), ("b", 1), ("c", 1)].map(|(k, n)| (k.to_string(), n));
+        assert_eq!(order, expected);
         assert_eq!(
             w.partition_count(),
             3,
@@ -2383,12 +2420,12 @@ mod tests {
         );
         r.restore(&cp);
         assert!(!r.add(keyed(2.0, "a")), "a's first window has closed");
-        let mut straight: Vec<(String, usize)> = w
+        let mut straight: Vec<(PartitionKey, usize)> = w
             .close_through(DateTime::<Utc>::MAX_UTC)
             .into_iter()
             .map(|(k, e)| (k, e.len()))
             .collect();
-        let mut restored: Vec<(String, usize)> = r
+        let mut restored: Vec<(PartitionKey, usize)> = r
             .close_through(DateTime::<Utc>::MAX_UTC)
             .into_iter()
             .map(|(k, e)| (k, e.len()))
@@ -2437,6 +2474,48 @@ mod tests {
             .collect();
         assert_eq!(drained, vec![(0, 2)]);
         assert_eq!(g.close_past(at(20.0)).map(|e| e.len()), Some(1));
+    }
+
+    /// A snapshot written before keys had a kind: no key beside each
+    /// partition, `7` filed as `"7"`, and the events without the key under
+    /// `"default"`. A partition takes its first event's key; the keyless
+    /// events are dropped and counted.
+    #[test]
+    fn a_snapshot_with_text_keys_takes_each_partitions_first_key() {
+        let mut w = PartitionedTumblingWindow::new("k".to_string(), Duration::seconds(5));
+        assert!(w.add(ev(0.0).with_field("k", 7_i64)));
+        assert!(w.add(ev(1.0).with_field("k", "u")));
+        let mut cp = w.checkpoint();
+        let mut int_key = cp.partitions.remove("\u{1}n7").expect("the int key");
+        int_key.key = None;
+        let mut keyless = int_key.clone();
+        keyless.events = vec![SerializableEvent::from(&ev(2.0))];
+        cp.partitions.insert("7".to_string(), int_key);
+        cp.partitions.insert("default".to_string(), keyless);
+        if let Some(u) = cp.partitions.get_mut("u") {
+            u.key = None;
+        }
+
+        let mut r = PartitionedTumblingWindow::new("k".to_string(), Duration::seconds(5));
+        r.restore(&cp);
+        assert_eq!(r.events_without_key(), 1);
+        assert_eq!(r.partition_count(), 2);
+        assert!(r.add(ev(3.0).with_field("k", 7_i64)));
+        assert!(r.add(ev(3.5).with_field("k", "7")));
+        let mut closed: Vec<(Value, usize)> = r
+            .close_through(at(100.0))
+            .into_iter()
+            .map(|(k, e)| (k.into_value(), e.len()))
+            .collect();
+        closed.sort_by(|a, b| format!("{:?}", a.0).cmp(&format!("{:?}", b.0)));
+        assert_eq!(
+            closed,
+            vec![
+                (Value::Int(7), 2),
+                (Value::str("7"), 1),
+                (Value::str("u"), 1)
+            ]
+        );
     }
 
     #[test]

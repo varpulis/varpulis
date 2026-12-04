@@ -983,21 +983,26 @@ fn execute_op_common(
             // Use the latest event's timestamp for the aggregation results
             let ts = current_events.last().map(|e| e.timestamp);
             let results = state.apply(current_events);
+            // Each result carries its key under the key field's own name, as
+            // `.emit(<field>: <field>)` reads it, and under `_partition`. An
+            // aggregate of the same name wins.
+            let key_field = Arc::clone(&state.key_field);
             *current_events = results
                 .into_iter()
                 .map(|(partition_key, result)| {
-                    // `+ 1` for the `_partition` field injected below.
-                    let cap = result.len() + 1;
+                    // `+ 2` for the key fields injected below.
+                    let cap = result.len() + 2;
                     let mut agg_event = match ts {
                         Some(ts) => {
                             Event::with_capacity_at(AGGREGATION_RESULT_TYPE.clone(), cap, ts)
                         }
                         None => Event::with_capacity(AGGREGATION_RESULT_TYPE.clone(), cap),
                     };
-                    agg_event.data.insert(
-                        PARTITION_FIELD_KEY.clone(),
-                        Value::Str(partition_key.into()),
-                    );
+                    let key = partition_key.into_value();
+                    agg_event
+                        .data
+                        .insert(PARTITION_FIELD_KEY.clone(), key.clone());
+                    agg_event.data.insert(Arc::clone(&key_field), key);
                     for (key, value) in result {
                         agg_event.data.insert(key.into(), value);
                     }

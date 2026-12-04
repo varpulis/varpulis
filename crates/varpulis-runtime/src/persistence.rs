@@ -228,6 +228,7 @@ impl WindowCheckpoint {
             window_start_ms: self.window_start_ms,
             closed_through_ms: self.closed_through_ms.or(self.last_emit_ms),
             since_emit: None,
+            key: None,
         }
     }
 }
@@ -244,6 +245,42 @@ pub struct PartitionedWindowCheckpoint {
     /// See [`WindowCheckpoint::since_emit`].
     #[serde(default)]
     pub since_emit: Option<usize>,
+    // New fields go last: the binary codec writes this struct as a
+    // positional array.
+    /// The partition's key, with its kind. Absent from a snapshot written
+    /// before keys had one: the partition then takes the key of its first
+    /// event.
+    #[serde(default)]
+    pub key: Option<SerializableValue>,
+}
+
+impl PartitionedWindowCheckpoint {
+    /// This checkpoint, filed under `key`.
+    pub(crate) fn with_key(self, key: &varpulis_core::PartitionKey) -> Self {
+        Self {
+            key: Some(value_to_serializable(key.value())),
+            ..self
+        }
+    }
+
+    /// The key of the partition a snapshot filed under `text`, for a window
+    /// keyed by `field`. A snapshot written before keys had a kind filed a
+    /// number and a string of the same text under one text, and the events
+    /// without the key under `"default"`: the key of the partition's first
+    /// event stands in for it, and `None` says its events carry no key.
+    pub(crate) fn key(&self, field: &str, text: &str) -> Option<varpulis_core::PartitionKey> {
+        use varpulis_core::PartitionKey;
+        if let Some(key) = &self.key {
+            return Some(PartitionKey::from_value(serializable_to_value(key.clone())));
+        }
+        match self.events.first() {
+            Some(event) => event
+                .fields
+                .get(field)
+                .map(|value| PartitionKey::from_value(serializable_to_value(value.clone()))),
+            None => Some(PartitionKey::from_snapshot_text(text)),
+        }
+    }
 }
 
 /// Checkpoint for pattern matcher state

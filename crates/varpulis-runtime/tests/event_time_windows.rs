@@ -167,12 +167,12 @@ fn beyond_lateness_routed_to_side_output_within_lateness_admitted() {
 // (c2) Late drops are counted in `late_events`
 // =============================================================================
 
-/// An event dropped behind the watermark counts once, however many streams
-/// read its type; an event on time does not count.
+/// A stream's `.allowed_lateness()` drops a late event for that stream
+/// only, and counts it once: a stream of the same type without one reads
+/// it. In a batch, as one by one. An event on time does not count.
 #[test]
-fn a_drop_behind_the_watermark_counts_once() {
-    let (mut engine, _rx) = engine_with(
-        r"
+fn a_streams_lateness_drops_an_event_for_that_stream_only() {
+    const PROGRAM: &str = r"
         stream W = SensorEvent
             .watermark(out_of_order: 0s)
             .allowed_lateness(0s)
@@ -183,21 +183,179 @@ fn a_drop_behind_the_watermark_counts_once() {
         stream V = SensorEvent
             .where(value > 0)
             .emit(v: value)
+        ";
+    for batched in [false, true] {
+        let (mut engine, mut rx) = engine_with(PROGRAM);
+        let events = vec![ev(0, 1), ev(2_000, 2), ev(500, 3)];
+        if batched {
+            engine.process_batch_sync(events).expect("process");
+        } else {
+            for event in events {
+                engine.process_batch_sync(vec![event]).expect("process");
+            }
+        }
+        // 0.5 s, behind W's clock (2 s), no lateness allowed: W drops it,
+        // V reads it.
+        assert_eq!(engine.loss_counters().late_events, 1, "batched: {batched}");
+        engine
+            .process_batch_sync(vec![ev(2_500, 4)])
+            .expect("process");
+        assert_eq!(engine.loss_counters().late_events, 1, "batched: {batched}");
+        engine.flush_final_watermark_sync().expect("drain");
+        let (mut read_by_v, mut windows) = (Vec::new(), Vec::new());
+        while let Ok(e) = rx.try_recv() {
+            if e.data.contains_key("v") {
+                read_by_v.push(num(&e, "v"));
+            } else {
+                windows.push((num(&e, "n"), num(&e, "s")));
+            }
+        }
+        assert_eq!(read_by_v, vec![1, 2, 3, 4], "batched: {batched}");
+        assert_eq!(windows, vec![(1, 1), (2, 6)], "batched: {batched}");
+    }
+}
+
+/// A stream's lateness is measured on its own clock: a type it does not
+/// read moves nothing it judges, and the event is late only on the clock
+/// of the types feeding it.
+#[test]
+fn a_streams_lateness_is_judged_on_the_types_feeding_it() {
+    let (mut engine, mut rx) = engine_with(
+        r"
+        stream W = Reading
+            .watermark(out_of_order: 0s)
+            .allowed_lateness(1s)
+            .emit(r: value)
+
+        stream V = SensorEvent
+            .where(value > 0)
+            .emit(v: value)
+        ",
+    );
+    let reading = |offset_ms: i64, value: i64| {
+        Event::new("Reading")
+            .with_field("value", value)
+            .with_timestamp(ts(offset_ms))
+    };
+    engine
+        .process_batch_sync(vec![ev(10_000, 1), reading(2_000, 2)])
+        .expect("process");
+    // Before, a SensorEvent at 10 s made the Reading at 2 s late.
+    engine
+        .process_batch_sync(vec![
+            reading(5_000, 3),
+            reading(4_500, 4),
+            reading(3_000, 5),
+        ])
+        .expect("process");
+    let mut read = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        if e.data.contains_key("r") {
+            read.push(num(&e, "r"));
+        }
+    }
+    // 4.5 s is within the second W allows behind 5 s; 3 s is not.
+    assert_eq!(read, vec![2, 3, 4]);
+    assert_eq!(engine.loss_counters().late_events, 1);
+}
+
+/// Each stream that drops a late event counts it. An event that every
+/// stream of its type drops reaches none of them.
+#[test]
+fn each_stream_that_drops_a_late_event_counts_it() {
+    let (mut engine, mut rx) = engine_with(
+        r"
+        stream W1 = SensorEvent
+            .watermark(out_of_order: 0s)
+            .allowed_lateness(0s)
+            .emit(a: value)
+
+        stream W2 = SensorEvent
+            .watermark(out_of_order: 0s)
+            .allowed_lateness(1s)
+            .emit(b: value)
         ",
     );
     engine
-        .process_batch_sync(vec![ev(0, 1), ev(2_000, 2)])
+        .process_batch_sync(vec![ev(2_000, 1), ev(1_500, 2), ev(500, 3)])
         .expect("process");
-    assert_eq!(engine.loss_counters().late_events, 0);
-    // 0.5 s, behind the watermark (2 s), no lateness allowed: dropped.
-    engine
-        .process_batch_sync(vec![ev(500, 3)])
-        .expect("process");
-    assert_eq!(engine.loss_counters().late_events, 1);
-    engine
-        .process_batch_sync(vec![ev(2_500, 4)])
-        .expect("process");
-    assert_eq!(engine.loss_counters().late_events, 1);
+    let mut read = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        for field in ["a", "b"] {
+            if e.data.contains_key(field) {
+                read.push((field, num(&e, field)));
+            }
+        }
+    }
+    // 1.5 s: late for W1 only. 0.5 s: late for both.
+    assert_eq!(read, vec![("a", 1), ("b", 1), ("b", 2)]);
+    assert_eq!(engine.loss_counters().late_events, 3);
+}
+
+/// The asynchronous paths drop a late event for the streams it is late
+/// for only, as the synchronous one.
+#[tokio::test]
+async fn the_async_paths_drop_a_late_event_for_its_streams_only() {
+    const PROGRAM: &str = r"
+        stream W = SensorEvent
+            .watermark(out_of_order: 0s)
+            .allowed_lateness(0s)
+            .emit(w: value)
+
+        stream V = SensorEvent
+            .where(value > 0)
+            .emit(v: value)
+        ";
+    let fields = |rx: &mut mpsc::Receiver<Event>| -> Vec<(String, i64)> {
+        let mut out = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            for field in ["w", "v"] {
+                if e.data.contains_key(field) {
+                    out.push((field.to_string(), num(&e, field)));
+                }
+            }
+        }
+        out.sort();
+        out
+    };
+    let expected: Vec<(String, i64)> = vec![
+        ("v".into(), 1),
+        ("v".into(), 2),
+        ("v".into(), 3),
+        ("w".into(), 1),
+        ("w".into(), 2),
+    ];
+    for way in [
+        "process",
+        "process_shared",
+        "process_batch",
+        "process_batch_shared",
+    ] {
+        let (mut engine, mut rx) = engine_with(PROGRAM);
+        let events = vec![ev(0, 1), ev(2_000, 2), ev(500, 3)];
+        match way {
+            "process" => {
+                for event in events {
+                    engine.process(event).await.expect("process");
+                }
+            }
+            "process_shared" => {
+                for event in events {
+                    engine
+                        .process_shared(std::sync::Arc::new(event))
+                        .await
+                        .expect("process");
+                }
+            }
+            "process_batch" => engine.process_batch(events).await.expect("process"),
+            _ => engine
+                .process_batch_shared(events.into_iter().map(std::sync::Arc::new).collect())
+                .await
+                .expect("process"),
+        }
+        assert_eq!(fields(&mut rx), expected, "{way}");
+        assert_eq!(engine.loss_counters().late_events, 1, "{way}");
+    }
 }
 
 /// A `.window().aggregate()` without `.watermark()` drops an event whose

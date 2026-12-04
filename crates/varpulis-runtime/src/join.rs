@@ -10,12 +10,13 @@ use chrono::{DateTime, Duration, Utc};
 use rustc_hash::FxHashMap;
 use tracing::{debug, trace};
 use varpulis_core::ast::JoinType;
-use varpulis_core::Value;
+use varpulis_core::{PartitionKey, Value};
 
 use crate::event::Event;
 
-/// Type alias for timestamped events stored by key value
-type KeyedEventBuffer = FxHashMap<String, Vec<(DateTime<Utc>, Event)>>;
+/// Type alias for timestamped events stored by key value. Two events share
+/// a key when `==` calls their key values equal ([`PartitionKey`]).
+type KeyedEventBuffer = FxHashMap<PartitionKey, Vec<(DateTime<Utc>, Event)>>;
 
 /// Buffer for join operations - stores events from each source and correlates them
 #[derive(Debug)]
@@ -34,13 +35,15 @@ pub struct JoinBuffer {
     max_events_per_key: usize,
     /// Expiry queue for O(log n) garbage collection
     /// Contains (expiry_time, source, key) tuples ordered by expiry_time
-    expiry_queue: BinaryHeap<Reverse<(DateTime<Utc>, String, String)>>,
+    expiry_queue: BinaryHeap<Reverse<(DateTime<Utc>, String, PartitionKey)>>,
     /// Last GC time to avoid running on every event
     last_gc: Option<DateTime<Utc>>,
     /// Minimum interval between GC runs (default: 100ms of window duration)
     gc_interval: Duration,
     /// Join type (Inner, Left, Right, Full)
     join_type: JoinType,
+    /// Events dropped for want of their join key field.
+    without_key: u64,
 }
 
 impl JoinBuffer {
@@ -74,6 +77,7 @@ impl JoinBuffer {
             last_gc: None,
             gc_interval,
             join_type: JoinType::Inner,
+            without_key: 0,
         }
     }
 
@@ -111,19 +115,22 @@ impl JoinBuffer {
                         "No join key field found for source '{}', skipping",
                         source_name
                     );
+                    self.without_key += 1;
                     return None;
                 }
             }
         };
 
-        // Extract the join key value from the event
+        // Extract the join key value from the event. Without it, the
+        // event joins nothing: `.on()` has no value for it.
         let key_value = match event.get(&join_key_field) {
-            Some(v) => v.to_partition_key().into_owned(),
+            Some(v) => PartitionKey::of(v),
             None => {
                 debug!(
                     "Event missing join key field '{}', skipping",
                     join_key_field
                 );
+                self.without_key += 1;
                 return None;
             }
         };
@@ -169,7 +176,7 @@ impl JoinBuffer {
     /// For outer joins: emits with `Value::Null` for missing source fields.
     fn try_correlate(
         &mut self,
-        key_value: &str,
+        key_value: &PartitionKey,
         current_time: DateTime<Utc>,
         triggering_source: Option<&str>,
     ) -> Option<Event> {
@@ -368,6 +375,11 @@ impl JoinBuffer {
         None
     }
 
+    /// Events dropped for want of their join key field.
+    pub const fn events_without_key(&self) -> u64 {
+        self.without_key
+    }
+
     /// Get statistics about the buffer state (for debugging)
     pub fn stats(&self) -> JoinBufferStats {
         let mut total_events = 0;
@@ -399,7 +411,7 @@ impl JoinBuffer {
                     .iter()
                     .map(|(ts, e)| (ts.timestamp_millis(), SerializableEvent::from(e)))
                     .collect();
-                keyed.insert(key.clone(), serialized);
+                keyed.insert(key.snapshot_text(), serialized);
             }
             buffers.insert(source.clone(), keyed);
         }
@@ -425,26 +437,30 @@ impl JoinBuffer {
         self.buffers.clear();
         self.expiry_queue = BinaryHeap::new();
 
+        // Each event is filed under the key its own join field gives: a
+        // snapshot written before keys had a kind filed `7` and `"7"` under
+        // one text.
         for (source, keyed) in &cp.buffers {
+            let field = self.join_keys.get(source).cloned();
             let mut keyed_buffer: KeyedEventBuffer = FxHashMap::default();
-            for (key, events) in keyed {
-                let restored: Vec<(DateTime<Utc>, Event)> = events
-                    .iter()
-                    .filter_map(|(ts_ms, se)| {
-                        let ts = DateTime::from_timestamp_millis(*ts_ms)?;
-                        let event = Event::from(se.clone());
-                        Some((ts, event))
-                    })
-                    .collect();
-
-                // Rebuild expiry queue entries
-                for (ts, _) in &restored {
-                    let expiry_time = *ts + self.window_duration;
+            for (text, events) in keyed {
+                for (ts_ms, se) in events {
+                    let Some(ts) = DateTime::from_timestamp_millis(*ts_ms) else {
+                        continue;
+                    };
+                    let event = Event::from(se.clone());
+                    let key = field
+                        .as_deref()
+                        .and_then(|field| event.get(field))
+                        .map_or_else(|| PartitionKey::from_snapshot_text(text), PartitionKey::of);
+                    let expiry_time = ts + self.window_duration;
                     self.expiry_queue
                         .push(Reverse((expiry_time, source.clone(), key.clone())));
+                    keyed_buffer.entry(key).or_default().push((ts, event));
                 }
-
-                keyed_buffer.insert(key.clone(), restored);
+            }
+            for events in keyed_buffer.values_mut() {
+                events.sort_by_key(|(ts, _)| *ts);
             }
             self.buffers.insert(source.clone(), keyed_buffer);
         }
@@ -654,6 +670,87 @@ mod tests {
         let result = buffer.add_event("B", event_b);
 
         assert!(result.is_none(), "Should not correlate - missing key field");
+    }
+
+    /// Join keys were compared as text: `7` joined `"7"`. Two keys are one
+    /// when `==` calls them equal, `7` and `7.0` included. An event without
+    /// its key joins nothing and is counted.
+    #[test]
+    fn a_number_and_a_string_are_two_join_keys() {
+        let sources = vec!["A".to_string(), "B".to_string()];
+        let mut join_keys = FxHashMap::default();
+        join_keys.insert("A".to_string(), "k".to_string());
+        join_keys.insert("B".to_string(), "k".to_string());
+        let mut buffer = JoinBuffer::new(sources, join_keys, Duration::minutes(1));
+        let keyed = |ty: &str, k: Value| Event::new(ty).with_field("k", k);
+
+        assert!(buffer.add_event("A", keyed("A", Value::Int(7))).is_none());
+        assert!(buffer.add_event("B", keyed("B", Value::str("7"))).is_none());
+        assert!(buffer
+            .add_event("B", keyed("B", Value::Float(7.0)))
+            .is_some());
+        assert!(buffer.add_event("B", Event::new("B")).is_none());
+        assert_eq!(buffer.events_without_key(), 1);
+    }
+
+    /// A snapshot written before keys had a kind filed `7` and `"7"` under
+    /// one text: a restore files each event under its own key.
+    #[test]
+    fn a_snapshot_with_text_keys_is_restored_under_each_events_key() {
+        let sources = vec!["A".to_string(), "B".to_string()];
+        let mut join_keys = FxHashMap::default();
+        join_keys.insert("A".to_string(), "k".to_string());
+        join_keys.insert("B".to_string(), "k".to_string());
+        let mut buffer = JoinBuffer::new(sources.clone(), join_keys.clone(), Duration::minutes(1));
+        let keyed = |ty: &str, k: Value| Event::new(ty).with_field("k", k);
+        buffer.add_event("A", keyed("A", Value::Int(7)));
+        buffer.add_event("A", keyed("A", Value::str("7")));
+        let mut cp = buffer.checkpoint();
+        // As an older build wrote it: both events under "7".
+        let side = cp.buffers.get_mut("A").unwrap();
+        let mut merged: Vec<_> = side.drain().flat_map(|(_, events)| events).collect();
+        merged.sort_by_key(|(ts, _)| *ts);
+        side.insert("7".to_string(), merged);
+
+        let mut restored = JoinBuffer::new(sources, join_keys, Duration::minutes(1));
+        restored.restore(&cp);
+        let joined = restored
+            .add_event("B", keyed("B", Value::str("7")))
+            .expect("the string key joins");
+        assert_eq!(joined.get("A.k"), Some(&Value::str("7")));
+        let joined = restored
+            .add_event("B", keyed("B", Value::Int(7)))
+            .expect("the int key joins");
+        assert_eq!(joined.get("A.k"), Some(&Value::Int(7)));
+    }
+
+    /// `[7]` and `[7.0]` are two keys that print alike. A snapshot filed
+    /// each under the printed key, so a restore kept one of them (R3).
+    #[test]
+    fn a_snapshot_keeps_two_keys_that_print_alike() {
+        let sources = vec!["A".to_string(), "B".to_string()];
+        let mut join_keys = FxHashMap::default();
+        join_keys.insert("A".to_string(), "k".to_string());
+        join_keys.insert("B".to_string(), "k".to_string());
+        let mut buffer = JoinBuffer::new(sources.clone(), join_keys.clone(), Duration::minutes(1));
+        let keyed = |ty: &str, seven: Value, x: i64| {
+            Event::new(ty)
+                .with_field("k", Value::array(vec![seven]))
+                .with_field("x", x)
+        };
+        buffer.add_event("A", keyed("A", Value::Int(7), 1));
+        buffer.add_event("A", keyed("A", Value::Float(7.0), 2));
+        let cp = buffer.checkpoint();
+        assert_eq!(cp.buffers["A"].len(), 2, "two keys, two entries");
+
+        let mut restored = JoinBuffer::new(sources, join_keys, Duration::minutes(1));
+        restored.restore(&cp);
+        for (seven, x) in [(Value::Int(7), 1), (Value::Float(7.0), 2)] {
+            let joined = restored
+                .add_event("B", keyed("B", seven.clone(), 0))
+                .unwrap_or_else(|| panic!("{seven:?} joins"));
+            assert_eq!(joined.get("A.x"), Some(&Value::Int(x)), "{seven:?}");
+        }
     }
 
     #[test]

@@ -36,6 +36,8 @@ const OUT_OF_RANGE: &str = "E081";
 const NOT_OUTPUT: &str = "W004";
 /// A closure whose match nothing brings.
 const NEVER_ENDS: &str = "E045";
+/// An operator that would act on nothing the stream reads.
+const NOT_APPLIED: &str = "E024";
 
 /// What a duration argument accepts, for a hint.
 const DURATION_FORMS: &str =
@@ -120,6 +122,13 @@ pub(super) fn check_stream(
 
     if matches!(source, StreamSource::Join(_)) {
         join_window(v, ops, op_spans, span);
+    }
+
+    if let Some(i) = ops
+        .iter()
+        .position(|op| matches!(op, StreamOp::AllowedLateness(_)))
+    {
+        lateness_on_events(v, source, span_of(i));
     }
 
     if let StreamSource::Sequence(decl) = source {
@@ -656,6 +665,40 @@ fn join_window(v: &mut Validator, ops: &[StreamOp], op_spans: &[Span], span: Spa
         "write `.window(5m)` after `join(...)`, with the time a match may span; a join reads \
          no count, slide or session gap"
             .to_string(),
+    );
+}
+
+/// `.allowed_lateness()` drops an input event stamped too far behind the
+/// stream's clock, before the stream reads it. What another stream emits
+/// is no input event: on a stream that reads a stream, the lateness was
+/// never applied.
+fn lateness_on_events(v: &mut Validator, source: &StreamSource, span: Span) {
+    let inputs: Vec<&str> = match source {
+        StreamSource::Ident(name)
+        | StreamSource::IdentWithAlias { name, .. }
+        | StreamSource::IdentWithFilterAndAlias { name, .. } => vec![name.as_str()],
+        StreamSource::Merge(decls) => decls.iter().map(|d| d.source.as_str()).collect(),
+        StreamSource::Join(clauses) => clauses.iter().map(|c| c.source.as_str()).collect(),
+        _ => return,
+    };
+    let Some(stream) = inputs
+        .into_iter()
+        .find(|name| v.symbols.streams.contains_key(*name))
+    else {
+        return;
+    };
+    v.emit_with_hint(
+        Severity::Error,
+        span,
+        NOT_APPLIED,
+        format!(
+            "`.allowed_lateness()` would not apply here: it drops input events, and what the \
+             stream `{stream}` emits is not one"
+        ),
+        format!(
+            "declare `.allowed_lateness()` on the stream that reads the input events, \
+             `{stream}` or one above it"
+        ),
     );
 }
 

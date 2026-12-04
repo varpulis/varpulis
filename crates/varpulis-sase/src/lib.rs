@@ -56,7 +56,7 @@ pub use kleene::KleeneCapture;
 pub use metrics::{LatencyHistogram, MetricsSummary, SaseMetrics};
 pub use negation::NegationConstraint;
 pub use nfa::{is_unnamed_closure, Nfa, NfaCompiler, OrGroup, State, StateType, UNNAMED_CLOSURE};
-pub use partition::{partition_key, Partition};
+pub use partition::Partition;
 pub use predicate::{classify_predicate, PredicateClass};
 pub use run::{OrFamily, Run};
 // ---------------------------------------------------------------------------

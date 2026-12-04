@@ -110,17 +110,23 @@ whose time fields hold no time in an accepted form counts once in
 An event dropped for coming too late counts in `late_events`. Two places
 count one:
 
-- behind the watermark by more than a stream's `.allowed_lateness()`
-  allows, the event is dropped before any stream reads it;
+- a stream that declares `.allowed_lateness()` drops, before reading it,
+  an event stamped before its clock less that lateness (its clock is the
+  slowest clock of the types feeding it, less its
+  `.watermark(out_of_order: ...)`). The other streams of the event's type
+  read it, those without `.allowed_lateness()` included. It applies to
+  input events only: on a stream that reads another stream, it is refused
+  when the program loads (E024);
 - at a time window (tumbling, sliding or session, partitioned or not), an
   event stamped before the end of a window that has given its result (for
   a session window, within the gap of a session that has given its
   result), or one that would open a window its stream's clock has already
   passed, goes in no window.
 
-It counts once per event at each place that drops it; a late event sent
-to a side output does not count. A count window takes every event, late
-or not. See [When windows close](../reference/windows-aggregations.md#when-windows-close).
+It counts once per event at each place that drops it, each stream and
+each window; a late event sent to a side output does not count. A count
+window takes every event, late or not. See
+[When windows close](../reference/windows-aggregations.md#when-windows-close).
 
 A `.pattern(name: events => condition)` matcher is such a condition, on the
 events it sees: `events` (or the lambda's own parameter) is a list of maps,

@@ -248,8 +248,14 @@ fn fold_binary(op: BinOp, left: Expr, right: Expr) -> Expr {
         (BinOp::Add, Expr::Int(a), Expr::Int(b)) => return Expr::Int(a.wrapping_add(*b)),
         (BinOp::Sub, Expr::Int(a), Expr::Int(b)) => return Expr::Int(a.wrapping_sub(*b)),
         (BinOp::Mul, Expr::Int(a), Expr::Int(b)) => return Expr::Int(a.wrapping_mul(*b)),
-        (BinOp::Div, Expr::Int(a), Expr::Int(b)) if *b != 0 => return Expr::Int(a / b),
-        (BinOp::Mod, Expr::Int(a), Expr::Int(b)) if *b != 0 => return Expr::Int(a % b),
+        // Left as written when it has no value, as at run time: by zero, and
+        // the one quotient past the ints, `i64::MIN / -1`.
+        (BinOp::Div, Expr::Int(a), Expr::Int(b)) if a.checked_div(*b).is_some() => {
+            return Expr::Int(a / b);
+        }
+        (BinOp::Mod, Expr::Int(a), Expr::Int(b)) if a.checked_rem(*b).is_some() => {
+            return Expr::Int(a % b);
+        }
         (BinOp::Pow, Expr::Int(a), Expr::Int(b)) if *b >= 0 => {
             return Expr::Int(a.wrapping_pow(*b as u32));
         }
@@ -265,27 +271,10 @@ fn fold_binary(op: BinOp, left: Expr, right: Expr) -> Expr {
         _ => {}
     }
 
-    // Second: identity folding (one operand is a known identity value)
-    match (&op, &left, &right) {
-        // x * 0 or 0 * x → 0 (integer only)
-        (BinOp::Mul, _, Expr::Int(0)) | (BinOp::Mul, Expr::Int(0), _) => {
-            return Expr::Int(0);
-        }
-        // x * 1 → x
-        (BinOp::Mul, _, Expr::Int(1)) => return left,
-        // 1 * x → x
-        (BinOp::Mul, Expr::Int(1), _) => return right,
-        // x + 0 → x
-        (BinOp::Add, _, Expr::Int(0)) => return left,
-        // 0 + x → x
-        (BinOp::Add, Expr::Int(0), _) => return right,
-        // x - 0 → x
-        (BinOp::Sub, _, Expr::Int(0)) => return left,
-        // x / 1 → x
-        (BinOp::Div, _, Expr::Int(1)) => return left,
-
-        _ => {}
-    }
+    // No identity is folded when one side is not a literal: `x * 0` is not 0
+    // when `x` is missing or is not a number, it has no value, and `x * 1`,
+    // `x + 0`, `x - 0` and `x / 1` are not `x` then either (H4). Nor is
+    // `x * 0` the int 0 when `x` is a float.
 
     // Not foldable — reconstruct
     Expr::Binary {
@@ -364,27 +353,6 @@ mod tests {
     }
 
     #[test]
-    fn fold_identity_mul_zero() {
-        // x * 0 → 0
-        let expr = bin(BinOp::Mul, Expr::Ident("x".into()), Expr::Int(0));
-        assert_eq!(fold_expr(expr), Expr::Int(0));
-    }
-
-    #[test]
-    fn fold_identity_mul_one() {
-        // x * 1 → x
-        let expr = bin(BinOp::Mul, Expr::Ident("x".into()), Expr::Int(1));
-        assert_eq!(fold_expr(expr), Expr::Ident("x".into()));
-    }
-
-    #[test]
-    fn fold_identity_add_zero() {
-        // x + 0 → x
-        let expr = bin(BinOp::Add, Expr::Ident("x".into()), Expr::Int(0));
-        assert_eq!(fold_expr(expr), Expr::Ident("x".into()));
-    }
-
-    #[test]
     fn fold_nested_expression() {
         // (2 + 3) * 4 → 20
         let inner = bin(BinOp::Add, Expr::Int(2), Expr::Int(3));
@@ -437,17 +405,36 @@ mod tests {
         assert!(matches!(folded, Expr::Binary { .. }));
     }
 
+    /// R7: `check` panicked on `(-9223372036854775807 - 1) / -1`, a quotient
+    /// no int holds, and on the same `% -1`. Both are left as written, as
+    /// the evaluator gives them no value at run time.
     #[test]
-    fn fold_identity_sub_zero() {
-        // x - 0 → x
-        let expr = bin(BinOp::Sub, Expr::Ident("x".into()), Expr::Int(0));
-        assert_eq!(fold_expr(expr), Expr::Ident("x".into()));
+    fn a_quotient_past_the_ints_is_not_folded() {
+        for op in [BinOp::Div, BinOp::Mod] {
+            let expr = bin(op, Expr::Int(i64::MIN), Expr::Int(-1));
+            assert!(matches!(fold_expr(expr), Expr::Binary { .. }), "{op:?}");
+        }
+        let expr = bin(BinOp::Mod, Expr::Int(i64::MIN), Expr::Int(2));
+        assert_eq!(fold_expr(expr), Expr::Int(0));
     }
 
+    /// H4: `x * 0` was folded to 0, and `x * 1`, `x + 0`, `x - 0` and `x / 1`
+    /// to `x`, whatever `x` is. A missing field, a string or a bool has no
+    /// value there, and a float times 0 is a float.
     #[test]
-    fn fold_identity_div_one() {
-        // x / 1 → x
-        let expr = bin(BinOp::Div, Expr::Ident("x".into()), Expr::Int(1));
-        assert_eq!(fold_expr(expr), Expr::Ident("x".into()));
+    fn an_identity_with_a_field_is_not_folded() {
+        for (op, left, right) in [
+            (BinOp::Mul, Expr::Ident("x".into()), Expr::Int(0)),
+            (BinOp::Mul, Expr::Int(0), Expr::Ident("x".into())),
+            (BinOp::Mul, Expr::Ident("x".into()), Expr::Int(1)),
+            (BinOp::Mul, Expr::Int(1), Expr::Ident("x".into())),
+            (BinOp::Add, Expr::Ident("x".into()), Expr::Int(0)),
+            (BinOp::Add, Expr::Int(0), Expr::Ident("x".into())),
+            (BinOp::Sub, Expr::Ident("x".into()), Expr::Int(0)),
+            (BinOp::Div, Expr::Ident("x".into()), Expr::Int(1)),
+        ] {
+            let expr = bin(op, left, right);
+            assert_eq!(fold_expr(expr.clone()), expr);
+        }
     }
 }

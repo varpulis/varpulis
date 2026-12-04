@@ -299,6 +299,27 @@ It is the same window on both execution paths and in every build.
   where its time puts it, and drops one that comes after its window has
   given its result, counted in `late_events`. An event that bridges the
   gap of two sessions joins them.
+- An event stamped before a stream's clock less its `.allowed_lateness()`
+  was dropped for every stream of every type, judged on the slowest clock
+  of all the types read: a filter on the same type lost it, and so did the
+  streams of a type that no such stream reads. Now only the stream that
+  declares the lateness drops it, judged on its own clock, the slowest of
+  the types feeding it; the other streams read it. Each stream that drops
+  an event counts it in `late_events`.
+- `.allowed_lateness()` on a stream that reads another stream was never
+  applied: such a stream reads no input event. It is refused at load
+  (E024).
+- A reload kept the old declaration of a stream that had as many
+  operators in the new program: a window resized from 5 s to 10 s, a
+  changed `.where()` or a named pattern changed under the same name ran as
+  before. Now a stream keeps its state when the new program declares it
+  the same, its named pattern included, or changes only the `.emit()` that
+  shapes its output, which it then takes. Any other change runs it as
+  declared, from an empty state: `ReloadReport::state_reset` lists it, and
+  when it held a window, a pattern, a join, a trend aggregate or a
+  forecast, a warning names it and `LossCounters::streams_reset` counts
+  it. A reload also reads the `.allowed_lateness()` the new program
+  declares.
 - With `.watermark()`, the tumbling window after one the watermark closed
   started at the watermark's time. Now it starts at its earliest event,
   as without.
@@ -336,6 +357,53 @@ It is the same window on both execution paths and in every build.
   (E013).
 - `EngineBuilder::plan_checkpointing` does nothing: every window is
   checkpointed.
+- Partition keys were compared as text in windows, count windows,
+  partitioned aggregates and joins: `7` and `"7"` shared a window, and
+  joined, as did `true` and `"true"` or `null` and `"null"`, and an event
+  without the key went to a `"default"` partition, with the events whose
+  key was the string `"default"`. Now two keys are one when `==` calls
+  them equal, as in patterns: `7` and `7.0` are one key, `7` and `"7"`
+  two. An event without the key joins no window and no join, and counts in
+  `filters_without_value`. Past 2^53, an int key and a float key are one
+  only as the same number (windows-aggregations.md). Results that close
+  together come by key, numbers by value then strings, and so do a
+  partitioned aggregate's results (they came in no set order).
+  `varpulis_core::PartitionKey` keys patterns, windows, aggregates and
+  joins alike, with no text built per event. The partitioned windows'
+  `close_through` and `check_expired`, and
+  `PartitionedAggregatorState::apply`, give it where they gave the key's
+  text; `Value::to_partition_key` is deprecated. A snapshot written before
+  restores: a window's partition takes the key of its first event, a
+  join's event the key of its own field, and the events filed under
+  `"default"` without the key are dropped and counted.
+- A partitioned aggregate's result did not carry its key:
+  `.partition_by(symbol) ... .aggregate(...) .emit(symbol: symbol)`, as
+  builtins.md writes it, emitted no `symbol`. The result now carries the
+  key under the key field's name, and in `_partition` with its type (it
+  was always a string there, `"7"` for 7). The key comes out as its value,
+  `7.0` as `7` since the two are one key; an aggregate of the key field's
+  name takes its place, so `k: last(k)` gives the event's own `7.0`.
+
+### Changed (breaking): results that change, in expressions
+
+- `x * 0` was 0 whatever `x` was, and `x * 1`, `x + 0`, `x - 0` and
+  `x / 1` were `x`: the program was simplified when it loaded. A field the
+  event does not carry, a string or a bool has no value there, so
+  `.where(x <= y * 0)` no longer passes an event without `y`, `s * 1` on a
+  string has no value, and a float times 0 is the float 0.0. Two literals
+  are still computed at load.
+- `check` and the load panicked on `(-9223372036854775807 - 1) / -1`, and
+  on the same `% -1`, a quotient no int holds. It is left as written, and
+  has no value at run time.
+
+### Fixed: the editor offers what `check` accepts
+
+- The language server no longer offers `.order_by()` (E090),
+  `.window(tumbling(5m))`, `sliding(...)` and `session_window(...)` (E061),
+  `.aggregate({ ... })` (did not parse), or a join as a method (did not
+  parse) or without a time window (E013). It offers `.window(5m)`,
+  `10m, sliding: 1m` and `session: 30s` in a window,
+  `.aggregate(n: count())`, and a `stream (join)` with its `.window()`.
 
 ### Fixed: names, chains and arguments read as written
 
