@@ -1228,3 +1228,181 @@ fn all_aggs_default_to_value_field() {
     // EMA(3) k=0.5: 10, 15, 22.5
     assert_float_near(&ema_result, 22.5, 0.001);
 }
+
+// ==========================================================================
+// With `arrow`, a window of 32 events or more reads its values whole
+// ==========================================================================
+
+/// The columnar path reads each field as its first event carries it: a
+/// batch that mixes kinds takes the row path, so a time window gives what a
+/// build without `arrow` gives (`cm1` to `cm6`, `cmc` in the review of the
+/// windows PR).
+#[cfg(feature = "arrow")]
+mod columnar_mixes {
+    use tokio::sync::mpsc;
+    use varpulis_core::Value;
+    use varpulis_runtime::engine::Engine;
+    use varpulis_runtime::Event;
+
+    /// 40 events of type A a second apart: the first with `first`, the
+    /// others with `rest`.
+    fn forty(first: &[(&str, Value)], rest: &[(&str, Value)]) -> Vec<Event> {
+        (0..40)
+            .map(|i| {
+                let fields = if i == 0 { first } else { rest };
+                let mut event =
+                    Event::new("A").with_timestamp(chrono::DateTime::from_timestamp(i, 0).unwrap());
+                for (name, value) in fields {
+                    event = event.with_field(*name, value.clone());
+                }
+                event
+            })
+            .collect()
+    }
+
+    /// What `vpl` emits over `events` to the end of the input, each result
+    /// as its numbers, by name.
+    fn run(vpl: &str, events: Vec<Event>) -> Vec<Vec<(String, f64)>> {
+        let program = varpulis_parser::parse(vpl).unwrap();
+        let (tx, mut rx) = mpsc::channel::<Event>(64);
+        let mut engine = Engine::new(tx);
+        engine.load(&program).unwrap();
+        engine.process_batch_sync(events).unwrap();
+        engine.flush_end_of_input_sync().unwrap();
+        drop(engine);
+        let mut out = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            let mut numbers: Vec<(String, f64)> = event
+                .data
+                .iter()
+                .filter_map(|(name, value)| {
+                    let number = match value {
+                        Value::Int(n) => *n as f64,
+                        Value::Float(f) => *f,
+                        _ => return None,
+                    };
+                    Some((name.to_string(), number))
+                })
+                .collect();
+            numbers.sort_by(|a, b| a.0.cmp(&b.0));
+            out.push(numbers);
+        }
+        out
+    }
+
+    fn numbers(pairs: &[(&str, f64)]) -> Vec<(String, f64)> {
+        let mut numbers: Vec<(String, f64)> = pairs
+            .iter()
+            .map(|(name, number)| ((*name).to_string(), *number))
+            .collect();
+        numbers.sort_by(|a, b| a.0.cmp(&b.0));
+        numbers
+    }
+
+    const FIVE: &str = ".aggregate(s: sum(x), n: count(), mn: min(x), mx: max(x), a: avg(x))\
+                        .emit(s: s, n: n, mn: mn, mx: mx, a: a)";
+
+    #[test]
+    fn an_int_first_then_floats() {
+        let events = forty(&[("x", Value::Int(1))], &[("x", Value::Float(1.5))]);
+        let out = run(&format!("stream S = A.window(1m){FIVE}"), events.clone());
+        let whole = numbers(&[
+            ("s", 59.5),
+            ("n", 40.0),
+            ("mn", 1.0),
+            ("mx", 1.5),
+            ("a", 1.4875),
+        ]);
+        assert_eq!(out, vec![whole]);
+        // A count window of 40 took the columnar path on main too.
+        let out = run(
+            "stream S = A.window(40).aggregate(s: sum(x), n: count()).emit(s: s, n: n)",
+            events,
+        );
+        assert_eq!(out, vec![numbers(&[("s", 59.5), ("n", 40.0)])]);
+        let keyed = forty(
+            &[("k", Value::str("u")), ("x", Value::Int(1))],
+            &[("k", Value::str("u")), ("x", Value::Float(1.5))],
+        );
+        let out = run(
+            "stream S = A.partition_by(k).window(1m)\
+             .aggregate(s: sum(x), n: count(), mx: max(x)).emit(s: s, n: n, mx: mx)",
+            keyed,
+        );
+        assert_eq!(out, vec![numbers(&[("s", 59.5), ("n", 40.0), ("mx", 1.5)])]);
+    }
+
+    #[test]
+    fn a_first_event_without_the_field_or_with_a_string() {
+        let all_twos = numbers(&[
+            ("s", 78.0),
+            ("n", 40.0),
+            ("mn", 2.0),
+            ("mx", 2.0),
+            ("a", 2.0),
+        ]);
+        for first in [("y", Value::Int(1)), ("x", Value::str("5"))] {
+            let events = forty(std::slice::from_ref(&first), &[("x", Value::Int(2))]);
+            let out = run(&format!("stream S = A.window(1m){FIVE}"), events);
+            assert_eq!(out, vec![all_twos.clone()], "{first:?}");
+        }
+    }
+
+    #[test]
+    fn keys_of_two_kinds_or_none() {
+        // `1` and `"1"` by turns.
+        let events: Vec<Event> = forty(&[], &[])
+            .into_iter()
+            .enumerate()
+            .map(|(i, event)| {
+                let key = if i % 2 == 0 {
+                    Value::Int(1)
+                } else {
+                    Value::str("1")
+                };
+                event.with_field("k", key).with_field("x", Value::Int(1))
+            })
+            .collect();
+        let out = run(
+            "stream S = A.partition_by(k).window(1m).aggregate(n: count(), s: sum(x)).emit(n: n, s: s)",
+            events,
+        );
+        assert_eq!(out, vec![numbers(&[("n", 40.0), ("s", 40.0)])]);
+        // `1` then thirty-nine `1.0`.
+        let events = forty(
+            &[("k", Value::Int(1)), ("x", Value::Int(1))],
+            &[("k", Value::Float(1.0)), ("x", Value::Float(2.5))],
+        );
+        let out = run(
+            "stream S = A.partition_by(k).window(1m).aggregate(n: count(), s: sum(x)).emit(n: n, s: s)",
+            events,
+        );
+        assert_eq!(out, vec![numbers(&[("n", 40.0), ("s", 98.5)])]);
+        // One event without the key.
+        let events: Vec<Event> = forty(&[], &[])
+            .into_iter()
+            .enumerate()
+            .map(|(i, event)| {
+                let event = event.with_field("x", Value::Int(1));
+                if i == 1 {
+                    event
+                } else {
+                    event.with_field("k", Value::Int(1))
+                }
+            })
+            .collect();
+        let out = run(
+            "stream S = A.partition_by(k).window(1m).aggregate(n: count(), s: sum(x)).emit(n: n, s: s)",
+            events,
+        );
+        let mut out = out;
+        out.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(
+            out,
+            vec![
+                numbers(&[("n", 1.0), ("s", 1.0)]),
+                numbers(&[("n", 39.0), ("s", 39.0)])
+            ]
+        );
+    }
+}

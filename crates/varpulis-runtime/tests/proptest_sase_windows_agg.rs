@@ -166,7 +166,8 @@ proptest! {
         prop_assert_eq!(window.current_count(), expected_remaining);
     }
 
-    /// TumblingWindow: events within duration stay in same window.
+    /// TumblingWindow: events within duration stay in same window, which
+    /// closes when the clock reaches its end.
     #[test]
     fn tumbling_window_contains_within_duration(
         duration_secs in 1i64..60,
@@ -180,17 +181,18 @@ proptest! {
         for i in 0..n_events {
             let frac = i as i64 * (duration_secs * 1_000_000_000 / (n_events as i64 + 1));
             let ts = base + Duration::nanoseconds(frac);
-            let event = Event::new_at("E", ts);
-            let result = window.add(event);
-            // No event should trigger emission since all are within first window
-            prop_assert!(result.is_none(), "event {} unexpectedly triggered window emission", i);
+            prop_assert!(window.add(Event::new_at("E", ts)), "event {} refused", i);
         }
 
         // Window should contain all events
         prop_assert_eq!(window.len(), n_events);
+        prop_assert!(window.close_through(base + dur - Duration::nanoseconds(1)).is_empty());
+        let closed = window.close_through(base + dur);
+        prop_assert_eq!(closed.len(), 1);
+        prop_assert_eq!(closed[0].len(), n_events);
     }
 
-    /// SessionWindow: gap exceeding produces emission.
+    /// SessionWindow: a clock past the gap closes the session.
     #[test]
     fn session_window_gap_produces_emission(
         gap_secs in 1i64..30,
@@ -203,22 +205,21 @@ proptest! {
         // Add events within gap
         for i in 0..n_before {
             let ts = base + Duration::milliseconds(i as i64 * 100);
-            let event = Event::new_at("E", ts);
-            let result = window.add(event);
-            prop_assert!(result.is_none(), "should not emit within gap");
+            prop_assert!(window.add(Event::new_at("E", ts)));
         }
 
-        // Add event exceeding gap
+        // An event past the gap opens a second session; the clock at its
+        // time closes the first.
         let late_ts = base + Duration::seconds(gap_secs + 1);
-        let late_event = Event::new_at("E", late_ts);
-        let result = window.add(late_event);
+        prop_assert!(window.add(Event::new_at("E", late_ts)));
+        let closed = window.close_through(late_ts);
 
-        prop_assert!(result.is_some(), "should emit after gap exceeded");
-        let emitted = result.unwrap();
-        prop_assert_eq!(emitted.len(), n_before, "emitted session should have {} events", n_before);
+        prop_assert_eq!(closed.len(), 1, "one session should close");
+        prop_assert_eq!(closed[0].len(), n_before, "emitted session should have {} events", n_before);
     }
 
-    /// SlidingWindow: slide interval triggers overlapping windows.
+    /// SlidingWindow: every window that the clock passes closes, with the
+    /// events of its span.
     #[test]
     fn sliding_window_slide_triggers(
         window_secs in 4i64..30,
@@ -232,20 +233,23 @@ proptest! {
         let mut window = SlidingWindow::new(window_dur, slide_dur);
         let base = Utc.timestamp_nanos(0);
 
-        let mut total_emitted = 0usize;
-        // Add events over 2x the window duration at 1-second intervals
-        let total_events = (window_secs * 2) as usize;
+        let mut emitted = Vec::new();
+        // Add events over 2x the window duration at 1-second intervals,
+        // the clock following them.
+        let total_events = window_secs * 2;
         for i in 0..total_events {
-            let ts = base + Duration::seconds(i as i64);
-            let event = Event::new_at("E", ts);
-            if let Some(batch) = window.add(event) {
-                prop_assert!(!batch.is_empty(), "emitted batch should not be empty");
-                total_emitted += 1;
-            }
+            let ts = base + Duration::seconds(i);
+            window.add(Event::new_at("E", ts));
+            emitted.extend(window.close_through(ts));
         }
 
-        // Over 2x window duration, we should get at least one emission
-        prop_assert!(total_emitted >= 1, "should emit at least once over 2x window duration");
+        // Windows [k * slide, k * slide + window) for every k the clock
+        // (2 * window - 1) has passed, each holding one event per second.
+        let expected = ((window_secs - 1) / slide_secs + 1) as usize;
+        prop_assert_eq!(emitted.len(), expected);
+        for batch in &emitted {
+            prop_assert_eq!(batch.len(), window_secs as usize);
+        }
     }
 }
 

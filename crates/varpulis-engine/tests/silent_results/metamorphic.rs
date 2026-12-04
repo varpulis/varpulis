@@ -568,7 +568,7 @@ fn check_cases(
     );
 }
 
-/// Sliding windows are left to the two ignored tests below.
+/// Sliding windows have the two tests below.
 fn without_sliding() -> Knobs {
     Knobs {
         sliding: false,
@@ -582,7 +582,6 @@ fn batches_emit_what_single_events_emit() {
 }
 
 #[test]
-#[ignore = "a sliding time window emits other slides, with other contents, when its events arrive in one batch"]
 fn sliding_windows_emit_in_batches_what_they_emit_event_by_event() {
     check_cases(11, &Knobs::default(), gen::sliding_case, batching);
 }
@@ -593,13 +592,11 @@ fn a_restored_program_emits_what_an_uninterrupted_one_emits() {
 }
 
 #[test]
-#[ignore = "a snapshot does not keep a sliding window: restored, a sliding count window never emits again and a partitioned sliding time window loses what it held"]
 fn a_restored_sliding_window_emits_what_an_uninterrupted_one_emits() {
     check_cases(12, &Knobs::default(), gen::sliding_case, restore);
 }
 
 #[test]
-#[ignore = "with varpulis-runtime's `arrow` feature (any build of the whole workspace) a snapshot does not keep a tumbling time window, and moving every timestamp changes its results; passes in a build of varpulis-engine alone"]
 fn tumbling_time_windows_restore_and_move_in_every_build() {
     let knobs = Knobs {
         tumbling_time_windows: true,

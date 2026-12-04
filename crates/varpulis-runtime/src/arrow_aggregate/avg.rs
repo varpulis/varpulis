@@ -63,24 +63,6 @@ impl ColumnarAccumulator for AvgAccumulator {
         }
     }
 
-    fn drain_single(&self, group_idx: u32) -> varpulis_core::Value {
-        let gi = group_idx as usize;
-        let c = self.counts[gi];
-        if c == 0 {
-            varpulis_core::Value::Null
-        } else {
-            varpulis_core::Value::Float(self.sums[gi] / c as f64)
-        }
-    }
-
-    fn update_single(&mut self, group_idx: u32, value: Option<f64>) {
-        if let Some(v) = value {
-            let gi = group_idx as usize;
-            self.sums[gi] += v;
-            self.counts[gi] += 1;
-        }
-    }
-
     fn evaluate(&mut self) -> ArrayRef {
         let total = self.sums.len();
         let mut builder = Float64Builder::with_capacity(total);

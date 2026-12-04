@@ -626,9 +626,9 @@ fn test_pre_versioning_checkpoint_deserialization() {
 }
 
 // =============================================================================
-// Audit C1 — fused columnar-aggregate ops silently drop windowed state on
-// checkpoint/restore. Fix: EngineBuilder::plan_checkpointing(true) un-fuses so
-// the checkpointable classic Window+Aggregate path is compiled instead.
+// Audit C1 — a fused columnar-aggregate op dropped windowed state on
+// checkpoint/restore, in a build with `arrow`. The op is gone: a window and
+// its aggregate are the same, and kept in a checkpoint, in every build.
 // =============================================================================
 
 fn c1_ts(ms: i64) -> chrono::DateTime<chrono::Utc> {
@@ -678,9 +678,6 @@ async fn checkpoint_planned_partition_window_survives_restart() {
     }
 
     let cp = engine1.create_checkpoint();
-    // The un-fused classic Window op is what makes this state visible to the
-    // checkpoint. A fused engine would have no `DeviceAgg` window entry at all
-    // (see fused_partition_window_state_not_checkpointed below).
     let wcp = cp
         .window_states
         .get("DeviceAgg")
@@ -728,13 +725,10 @@ async fn checkpoint_planned_partition_window_survives_restart() {
     );
 }
 
-/// Documents the contained C1 bug that `plan_checkpointing` works around: on the
-/// default (arrow) build WITHOUT planning, the pipeline fuses into
-/// `PartitionedWindowedColumnarAggregate`, whose windowed state is invisible to
-/// `create_checkpoint` — so the in-flight events are silently lost on restore.
-#[cfg(feature = "arrow")]
+/// Without `plan_checkpointing`, in a build with `arrow` or without, the
+/// window's in-flight events are in the checkpoint.
 #[tokio::test]
-async fn fused_partition_window_state_not_checkpointed() {
+async fn a_partitioned_window_is_checkpointed_in_every_build() {
     let code = r"
         event Reading:
             device_id: str
@@ -748,7 +742,6 @@ async fn fused_partition_window_state_not_checkpointed() {
     ";
     let program = parse(code).expect("parse");
 
-    // Default builder → no plan_checkpointing → columnar fusion kicks in.
     let (tx, _rx) = mpsc::channel::<Event>(1000);
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
@@ -766,10 +759,10 @@ async fn fused_partition_window_state_not_checkpointed() {
     }
 
     let cp = engine.create_checkpoint();
-    assert!(
-        !cp.window_states.contains_key("DeviceAgg"),
-        "fused columnar op state is NOT captured — this is the C1 bug that \
-         plan_checkpointing(true) avoids; got {:?}",
-        cp.window_states.get("DeviceAgg")
-    );
+    let held = cp
+        .window_states
+        .get("DeviceAgg")
+        .and_then(|w| w.partitions.get("d1"))
+        .map(|p| p.events.len());
+    assert_eq!(held, Some(3), "{:?}", cp.window_states.get("DeviceAgg"));
 }

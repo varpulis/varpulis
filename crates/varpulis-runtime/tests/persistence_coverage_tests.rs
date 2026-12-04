@@ -646,6 +646,7 @@ fn checkpoint_serde_round_trip() {
                     window_start_ms: Some(100),
                     last_emit_ms: None,
                     partitions: HashMap::new(),
+                    ..Default::default()
                 },
             );
             ws
@@ -708,6 +709,7 @@ fn checkpoint_with_events_round_trip() {
                     window_start_ms: None,
                     last_emit_ms: None,
                     partitions: HashMap::new(),
+                    ..Default::default()
                 },
             );
             ws

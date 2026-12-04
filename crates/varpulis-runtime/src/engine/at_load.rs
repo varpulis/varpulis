@@ -133,13 +133,27 @@ fn window(
             session_gap: None,
         });
     }
+    let duration = above_zero(".window({})", "a window", &w.duration)?;
+    let sliding = w
+        .sliding
+        .as_ref()
+        .map(|s| above_zero(".window(N, sliding: {})", "a slide", s))
+        .transpose()?;
+    if let (Expr::Duration(size), Some(Expr::Duration(step)), Some(slide)) =
+        (&duration, &sliding, &w.sliding)
+    {
+        if step > size {
+            return Err(refuse(format!(
+                "`.window({}, sliding: {})`: a slide longer than the window would leave the \
+                 events between two windows out of every one",
+                render(&w.duration),
+                render(slide)
+            )));
+        }
+    }
     Ok(WindowArgs {
-        duration: above_zero(".window({})", "a window", &w.duration)?,
-        sliding: w
-            .sliding
-            .as_ref()
-            .map(|s| above_zero(".window(N, sliding: {})", "a slide", s))
-            .transpose()?,
+        duration,
+        sliding,
         policy: None,
         session_gap: None,
     })
@@ -717,6 +731,47 @@ mod tests {
             "{source:?}"
         );
         assert!(matches!(ops.first(), Some(StreamOp::Where(_))), "{ops:?}");
+    }
+
+    /// The engine's own guards, behind the validator (E013): a slide longer
+    /// than its window, and a join with no time window or with another kind
+    /// of window, which the join buffer would not read.
+    #[test]
+    fn a_long_slide_and_a_join_without_a_time_window_are_refused_by_the_engine_too() {
+        let load = |vpl: &str| {
+            let program = varpulis_parser::parse(vpl).unwrap();
+            crate::engine::Engine::new_sync()
+                .load_unchecked(&program)
+                .map_err(|e| e.to_string())
+        };
+        let err = load(
+            "stream S = Reading\n    .window(2s, sliding: 5s)\n    .aggregate(n: count())\n    \
+             .emit(n: n)\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("a slide longer than the window"), "{err}");
+        load(
+            "stream S = Reading\n    .window(5s, sliding: 5s)\n    .aggregate(n: count())\n    \
+             .emit(n: n)\n",
+        )
+        .unwrap();
+        for window in [
+            "",
+            "\n    .window(100)",
+            "\n    .window(5m, sliding: 1m)",
+            "\n    .window(session: 5m)",
+        ] {
+            let err = load(&format!(
+                "stream S = join(A, B)\n    .on(A.k == B.k){window}\n    .emit(k: A.k)\n"
+            ))
+            .unwrap_err();
+            assert!(
+                err.contains("a join needs a time window"),
+                "{window:?}: {err}"
+            );
+        }
+        load("stream S = join(A, B)\n    .on(A.k == B.k)\n    .window(5m)\n    .emit(k: A.k)\n")
+            .unwrap();
     }
 
     #[test]

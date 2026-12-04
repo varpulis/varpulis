@@ -5,26 +5,54 @@ Complete reference for window types and aggregation functions in VPL.
 ## When windows close
 
 Time windows are judged in the time the events carry. A program keeps a
-clock per input event type, the latest timestamp read of that type, and a
-window closes once the clocks of the types feeding it (through any chain of
-streams) have passed its end, whichever stream or partition moved them. A
-brute force counted per address on Security events raises its alert on the
-next Security event of any kind, not when the same address fails again,
-which after a successful logon may never happen.
+clock per input event type, the latest timestamp read of that type. A
+stream's clock is the slowest clock of the types feeding it, through any
+chain of streams, less its `.watermark(out_of_order: ...)`. A window holds
+its events in time order, whatever order they come in, and closes once its
+stream's clock reaches its end, whichever stream or partition moved the
+clocks. An event does not close a window by arriving: it moves its type's
+clock. A brute force counted per address on Security events raises its
+alert on the next Security event of any kind stamped past the window's
+end, not when the same address fails again, which after a successful logon
+may never happen.
 
 - A window fed by several types waits for the slowest of them, so a source
   that delivers late does not see its windows closed by a faster one. A type
   that never arrived does not hold anything back, and a quiet type only holds
   back the windows it feeds.
 - Windows close after each batch of input (for `varpulis simulate` and a
-  Vejas detect unit, after each event), as an event of their own arriving at
-  that time would close them. A sliding window emits at each slide reached.
+  Vejas detect unit, after each event). The clocks move at the end of the
+  batch, so an event stamped before another of its batch is filed where
+  its time puts it.
 - What a window emits reaches the streams below it before their own windows
   close, so a count over a count, or a correlation over a count, sees it in
-  the right window.
+  the right window. A window dates its result at its last event, which can
+  be up to a window before its stream's clock (for a session window, its
+  gap), so a stream below it keeps its own clock that much further behind,
+  and behind the `.watermark()` of the stream above. A count per 5 minutes
+  over a count per hour gives its results up to an hour later than over
+  the events themselves.
+- A sequence takes results in the order they come out, as it takes events
+  in the order they arrive. Over `W1 = A.window(1h)` and
+  `W2 = W1.window(5m)`, a result of W2 comes out once the clock is an hour
+  past its window, after the results W1 gave in that hour. So
+  `W2 as y -> W1 as x` pairs a result of W2 with a result W1 gives after
+  it, of a later window than those W2 counted, and `W1 as x -> W2 as y`
+  can pair a result of W1 with a result of W2 dated before it. The results
+  of a batch come out at its end, W1's before W2's, so the same events in
+  one batch can pair otherwise than fed one by one. Nothing is dropped, and
+  no counter moves.
 - `.watermark(out_of_order: 30s)` on a stream holds its windows 30 seconds
   longer, for events that arrive late.
 - At the end of a bounded input (`varpulis simulate`), every window closes.
+- An event that comes too late is dropped and counted in `late_events`: one
+  stamped before the end of a window that has given its result (for a
+  session window, within the gap of a session that has given its result),
+  or one that would open a window its stream's clock has already passed. A
+  count window takes every event.
+- A stream with no `.emit()`, `.to()` or `.process()` sends nothing to the
+  output when its windows close, at the end of the input too; the streams
+  that read it get its results (W004).
 
 A live host can also let time pass when a source goes quiet: with an idle
 grace set (`Program::set_idle_grace`; a Vejas detect unit sets
@@ -35,6 +63,15 @@ brute force on a sparse source is then raised about a grace after its window
 ends. The type's clock is kept in the program's snapshot, so a restarted
 host picks up where it was. `varpulis simulate` sets no grace: a replay is
 judged in event time alone, and gives the same alerts however fast it runs.
+
+A snapshot keeps every time window: its events, the windows it has given
+and its stream's clock, so a restored program gives the results of one
+that never stopped.
+
+Both execution paths close windows this way: the synchronous one, which
+`varpulis simulate` and a Vejas detect unit run, and the asynchronous one.
+So does every build of `varpulis-runtime`, with or without its `arrow`
+feature.
 
 An absence (`-> NOT B within 4h`, see
 [Absence](../language/operators.md#absence-not-b)) completes on the same
@@ -52,11 +89,8 @@ first event the program read. The end of the input releases the quiet types,
 and those not read yet, to the latest time read of the types feeding the
 pattern: an absence or a closure whose deadline that time has passed
 completes, and one whose deadline is later does not. Each is dated at its
-deadline.
-
-This is the synchronous engine, the one `varpulis simulate` and a Vejas
-detect unit run. The legacy asynchronous runtime still closes a window when
-one of its own events arrives, or on `.watermark()`.
+deadline, so a stream below the pattern keeps its clock behind the
+earliest deadline of the runs still open.
 
 ## Window Types
 
@@ -75,11 +109,13 @@ stream Name = EventType
 - `<duration>`: Window length (e.g., `5s`, `1m`, `1h`)
 
 **Behavior:**
-- The window opens with its first event and lasts `<duration>` of event time
-- It closes once event time reaches `window_start + duration`: when any
-  later event of the types feeding it arrives, from any stream or partition,
-  not only one of its own (see [When windows close](#when-windows-close))
-- The next event of the stream opens the next window
+- A window opens at the time of its earliest event and lasts `<duration>`
+  of event time: `[start, start + duration)`
+- It closes once its stream's clock reaches its end, moved by any event of
+  the types feeding it, not only one of its own (see
+  [When windows close](#when-windows-close))
+- The first event at or after its end opens the next window, so a quiet
+  stretch gives no empty windows
 
 **Example:**
 ```vpl
@@ -99,7 +135,7 @@ stream MinuteStats = SensorReading
     )
 ```
 
-**Implementation:** `TumblingWindow` struct in `varpulis-runtime/src/window.rs:15`
+**Implementation:** `TumblingWindow` in `varpulis-runtime/src/window.rs`
 
 ---
 
@@ -116,13 +152,20 @@ stream Name = EventType
 
 **Parameters:**
 - `<size>`: Window size (e.g., `5m`)
-- `<slide>`: Slide interval (e.g., `1m`)
+- `<slide>`: Slide interval (e.g., `1m`), at most `<size>`: a longer slide
+  would leave the events between two windows out of every one, and is
+  refused when the program loads (E013)
 
 **Behavior:**
-- Maintains events within the window size
-- Emits current window contents at each slide interval
-- Old events are evicted as they fall outside the window
-- Window contents overlap between emissions
+- The first window opens at the time of the earliest event and lasts
+  `<size>`; the next opens `<slide>` later, and so on while the events go
+  on. Each window closes once its stream's clock reaches its end, and gives
+  its result when it holds an event: an event counts in every window of
+  the series that covers it
+- An event stamped after the end of every window given so far starts a new
+  series at its time
+- `.window(5s, sliding: 2s)` over events at 0, 2.5, 3, 3.5 and 4 seconds
+  gives 5 for `[0s, 5s)`, 4 for `[2s, 7s)` and 1 for `[4s, 9s)`
 
 **Example:**
 ```vpl
@@ -135,7 +178,7 @@ stream RollingAverage = TemperatureReading
     .emit(rolling_avg: rolling_avg, recent_max: recent_max)
 ```
 
-**Implementation:** `SlidingWindow` struct in `varpulis-runtime/src/window.rs:77`
+**Implementation:** `SlidingWindow` in `varpulis-runtime/src/window.rs`
 
 ---
 
@@ -169,7 +212,7 @@ stream BatchProcessor = Transaction
     .emit(batch_total: batch_total, batch_count: batch_count)
 ```
 
-**Implementation:** `CountWindow` struct in `varpulis-runtime/src/window.rs:146`
+**Implementation:** `CountWindow` in `varpulis-runtime/src/window.rs`
 
 ---
 
@@ -198,7 +241,31 @@ stream RollingBatch = Reading
     .emit(rolling_sum: rolling_sum)
 ```
 
-**Implementation:** `SlidingCountWindow` struct in `varpulis-runtime/src/window.rs:194`
+**Implementation:** `SlidingCountWindow` in `varpulis-runtime/src/window.rs`
+
+---
+
+### Session Windows
+
+Windows of activity: events no more than a gap apart in time are one
+session.
+
+**Syntax:**
+```vpl
+stream Name = EventType
+    .partition_by(<field>)
+    .window(session: <gap>)
+    .aggregate(...)
+```
+
+**Behavior:**
+- Events no more than `<gap>` apart in time are one session, whatever
+  order they come in; an event that falls within the gap of two sessions
+  joins them
+- A session closes once its stream's clock is more than `<gap>` past its
+  last event
+
+**Implementation:** `SessionWindow` in `varpulis-runtime/src/window.rs`
 
 ---
 
@@ -237,9 +304,12 @@ window and an unpartitioned pattern engine. Derive the value into a field with
 `.select()` or `.emit()` first, then partition on that field.
 
 **Behavior:**
-- Creates independent windows per unique partition key
-- Each partition emits separately
-- Memory scales with number of unique keys
+- Each key has its own windows, opened by its own events; the stream's
+  clock closes them all, the earliest end first, and keys in order when
+  two windows end together
+- A key whose windows hold nothing is dropped once the clock has gone a
+  window's length past the last one it gave, so memory scales with the
+  keys of the open windows
 
 **Example:**
 ```vpl
@@ -257,6 +327,7 @@ stream PerDeviceStats = SensorReading
 **Implementations:**
 - `PartitionedTumblingWindow` in `window.rs`
 - `PartitionedSlidingWindow` in `window.rs`
+- `PartitionedSessionWindow` in `window.rs`
 
 ---
 

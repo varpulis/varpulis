@@ -10,10 +10,11 @@
 //!
 //! This file intentionally uses only APIs that exist pre-C2b (engine load,
 //! batch dispatch, output channel) so it can be run against the old code to
-//! demonstrate fail-before/pass-after:
-//! - the `oo_*` and `closes_on_watermark_*` tests FAIL on pre-C2b code;
-//! - the `regression_guard_*` tests PASS unchanged on both (N1: zero change
-//!   without `.watermark()`).
+//! demonstrate fail-before/pass-after: the `oo_*` and `closes_on_watermark_*`
+//! tests FAIL on pre-C2b code.
+//!
+//! Since then every time window is an event-time window, with or without
+//! `.watermark()`: the `no_watermark_*` tests pin that.
 
 use chrono::{DateTime, Utc};
 use tokio::sync::mpsc;
@@ -166,16 +167,17 @@ async fn closes_on_watermark_not_arrival_async() {
 }
 
 // =============================================================================
-// (e) N1 regression guards — ZERO change when no `.watermark()` is declared
+// (e) Without `.watermark()`: the same event-time windows, on the clock
 // =============================================================================
 //
-// Golden outputs captured from pre-C2b `main`. These must stay byte-identical:
-// the arrival-driven window paths are structurally untouched by C2b.
+// These pinned the arrival-driven windows. Without `.watermark()` a window
+// now files its events by time and closes once the clock of the types that
+// feed it passes its end, after each batch.
 
-/// Tumbling+aggregate (the arrow feature fuses this shape into the streaming
-/// columnar op on default builds — golden reflects that path).
+/// Tumbling+aggregate, one batch: the event at 2 s comes after the one at
+/// 3 s, in the same batch, before the clock moves: it opens its own window.
 #[test]
-fn regression_guard_tumbling_no_watermark() {
+fn no_watermark_tumbling_files_events_by_time() {
     let (mut engine, mut rx) = engine_with(
         r"
         stream W = SensorEvent
@@ -194,22 +196,13 @@ fn regression_guard_tumbling_no_watermark() {
         ])
         .expect("process");
 
-    // NOTE: the fused columnar op advances its internal watermark to the
-    // running max event time and flushes per ingest, so the out-of-order
-    // ts=2s event (value 3) lands in an already-flushed bin and is DROPPED.
-    // That is pre-C2b behavior and stays untouched without `.watermark()` —
-    // declaring `.watermark(out_of_order: …)` is exactly what fixes it.
-    assert_eq!(
-        drain_n_s(&mut rx),
-        vec![(1, 1), (1, 2), (1, 4)],
-        "no-watermark tumbling output must be identical to pre-C2b main"
-    );
+    assert_eq!(drain_n_s(&mut rx), vec![(1, 1), (1, 2), (1, 3), (1, 4)]);
 }
 
-/// Low-ratio sliding window (never fused; the classic arrival-driven
-/// SlidingWindow path).
+/// Low-ratio sliding: [0s,2s) and [1s,3s) close at 3 s; the event at 3 s,
+/// after both, opens a new series.
 #[test]
-fn regression_guard_sliding_no_watermark() {
+fn no_watermark_sliding_closes_on_the_clock() {
     let (mut engine, mut rx) = engine_with(
         r"
         stream W = SensorEvent
@@ -222,16 +215,13 @@ fn regression_guard_sliding_no_watermark() {
         .process_batch_sync(vec![ev(0, 1), ev(500, 2), ev(1_500, 3), ev(3_000, 4)])
         .expect("process");
 
-    assert_eq!(
-        drain_n_s(&mut rx),
-        vec![(1, 1), (3, 6), (2, 7)],
-        "no-watermark sliding output must be identical to pre-C2b main"
-    );
+    assert_eq!(drain_n_s(&mut rx), vec![(3, 6), (1, 3)]);
 }
 
-/// Session window (arrival-driven gap close).
+/// Session window: closes once the clock is past its last event plus the
+/// gap.
 #[test]
-fn regression_guard_session_no_watermark() {
+fn no_watermark_session_closes_on_the_clock() {
     let (mut engine, mut rx) = engine_with(
         r"
         stream W = SensorEvent
@@ -247,13 +237,14 @@ fn regression_guard_session_no_watermark() {
     assert_eq!(
         drain_n_s(&mut rx),
         vec![(2, 3)],
-        "no-watermark session output must be identical to pre-C2b main"
+        "the session {{0s, 1s}} closes at 5s, {{5s}} is open"
     );
 }
 
-/// Partitioned tumbling+aggregate (fused on default builds).
+/// Partitioned tumbling+aggregate: each key's window opens with its first
+/// event.
 #[test]
-fn regression_guard_partitioned_tumbling_no_watermark() {
+fn no_watermark_partitioned_tumbling_closes_on_the_clock() {
     let program = parse(
         r"
         stream W = SensorEvent
@@ -288,6 +279,6 @@ fn regression_guard_partitioned_tumbling_no_watermark() {
     assert_eq!(
         got,
         vec![(1, 2), (2, 4)],
-        "no-watermark partitioned tumbling output must be identical to pre-C2b main"
+        "a: [0s,1s) holds 0s and 0.6s; b: [0.3s,1.3s) holds 0.3s"
     );
 }

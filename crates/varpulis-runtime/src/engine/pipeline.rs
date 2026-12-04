@@ -896,18 +896,29 @@ fn execute_op_common(
         }
 
         RuntimeOp::Window(window) => {
+            // A time window only takes its events: the clock closes it (see
+            // `Engine::close_windows_sync`), and a late event is counted
+            // there. A count window gives its result on its last event.
             let mut window_results = Vec::new();
             for event in current_events.drain(..) {
                 match window {
                     WindowType::Tumbling(w) => {
-                        if let Some(completed) = w.add_shared(event) {
-                            window_results.extend(completed);
-                        }
+                        w.add_shared(event);
                     }
                     WindowType::Sliding(w) => {
-                        if let Some(window_events) = w.add_shared(event) {
-                            window_results.extend(window_events);
-                        }
+                        w.add_shared(event);
+                    }
+                    WindowType::Session(w) => {
+                        w.add_shared(event);
+                    }
+                    WindowType::PartitionedTumbling(w) => {
+                        w.add_shared(event);
+                    }
+                    WindowType::PartitionedSliding(w) => {
+                        w.add_shared(event);
+                    }
+                    WindowType::PartitionedSession(w) => {
+                        w.add_shared(event);
                     }
                     WindowType::Count(w) => {
                         if let Some(completed) = w.add_shared(event) {
@@ -915,36 +926,6 @@ fn execute_op_common(
                         }
                     }
                     WindowType::SlidingCount(w) => {
-                        if let Some(window_events) = w.add_shared(event) {
-                            window_results.extend(window_events);
-                        }
-                    }
-                    WindowType::PartitionedTumbling(w) => {
-                        if let Some(completed) = w.add_shared(event) {
-                            window_results.extend(completed);
-                        }
-                    }
-                    WindowType::PartitionedSliding(w) => {
-                        if let Some(window_events) = w.add_shared(event) {
-                            window_results.extend(window_events);
-                        }
-                    }
-                    WindowType::Session(w) => {
-                        if let Some(completed) = w.add_shared(event) {
-                            window_results.extend(completed);
-                        }
-                    }
-                    WindowType::PartitionedSession(w) => {
-                        if let Some(completed) = w.add_shared(event) {
-                            window_results.extend(completed);
-                        }
-                    }
-                    WindowType::BinnedSliding(w) => {
-                        if let Some(window_events) = w.add_shared(event) {
-                            window_results.extend(window_events);
-                        }
-                    }
-                    WindowType::PartitionedBinnedSliding(w) => {
                         if let Some(window_events) = w.add_shared(event) {
                             window_results.extend(window_events);
                         }
@@ -1013,65 +994,6 @@ fn execute_op_common(
                         }
                         None => Event::with_capacity(AGGREGATION_RESULT_TYPE.clone(), cap),
                     };
-                    agg_event.data.insert(
-                        PARTITION_FIELD_KEY.clone(),
-                        Value::Str(partition_key.into()),
-                    );
-                    for (key, value) in result {
-                        agg_event.data.insert(key.into(), value);
-                    }
-                    Arc::new(agg_event)
-                })
-                .collect();
-        }
-
-        #[cfg(feature = "arrow")]
-        RuntimeOp::WindowedColumnarAggregate(state) => {
-            // Phase-3b fused operator: hand the incoming batch to the
-            // streaming bin-keyed single-group aggregator. Flushed bins
-            // become `AggregationResult` events timestamped to bin_end.
-            let flushed = state.ingest_and_flush(current_events);
-            *current_events = flushed
-                .into_iter()
-                .map(|(bin_start_ms, result)| {
-                    let ts = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-                        bin_start_ms + state.bin_duration_ms,
-                    )
-                    .unwrap_or_else(chrono::Utc::now);
-                    let mut agg_event =
-                        Event::with_capacity_at(AGGREGATION_RESULT_TYPE.clone(), result.len(), ts);
-                    for (key, value) in result {
-                        agg_event.data.insert(key.into(), value);
-                    }
-                    Arc::new(agg_event)
-                })
-                .collect();
-        }
-
-        #[cfg(feature = "arrow")]
-        RuntimeOp::PartitionedWindowedColumnarAggregate(state) => {
-            // Phase-2 fused operator: hand the incoming batch to the
-            // streaming bin-keyed aggregator. It buckets events by bin,
-            // updates per-bin accumulator state in place, advances the
-            // watermark to the running max event time, and drains any
-            // bins whose end is at or below the new watermark.
-            let flushed = state.ingest_and_flush(current_events);
-            *current_events = flushed
-                .into_iter()
-                .map(|(bin_start_ms, partition_key, result)| {
-                    // Use bin_end as the result timestamp so downstream
-                    // ordering matches the existing PartitionedAggregate
-                    // path (which uses the latest event's timestamp).
-                    let ts = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-                        bin_start_ms + state.bin_duration_ms,
-                    )
-                    .unwrap_or_else(chrono::Utc::now);
-                    // `+ 1` for the `_partition` field injected below.
-                    let mut agg_event = Event::with_capacity_at(
-                        AGGREGATION_RESULT_TYPE.clone(),
-                        result.len() + 1,
-                        ts,
-                    );
                     agg_event.data.insert(
                         PARTITION_FIELD_KEY.clone(),
                         Value::Str(partition_key.into()),

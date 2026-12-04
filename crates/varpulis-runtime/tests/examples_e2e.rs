@@ -174,7 +174,7 @@ const EXAMPLE_CASES: &[(&str, &str, usize)] = &[
     (
         "examples/vpl-by-example/07_sliding_window.vpl",
         "examples/vpl-by-example/07_sliding_window.evt",
-        3,
+        4,
     ),
     (
         "examples/vpl-by-example/08_session_window.vpl",

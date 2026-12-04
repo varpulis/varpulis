@@ -118,6 +118,10 @@ pub(super) fn check_stream(
         .iter()
         .position(|op| matches!(op, StreamOp::Emit { .. }));
 
+    if matches!(source, StreamSource::Join(_)) {
+        join_window(v, ops, op_spans, span);
+    }
+
     if let StreamSource::Sequence(decl) = source {
         for step in &decl.steps {
             if step.timeout.is_some() {
@@ -623,6 +627,38 @@ fn acts_on_events(op: &StreamOp) -> Option<&'static str> {
     })
 }
 
+/// A join keeps each side's events for its window's size, in the time they
+/// carry, and reads nothing else of the window. Without a time window it
+/// kept them a minute, whatever the program said; a count, a session gap
+/// and a slide were not read.
+fn join_window(v: &mut Validator, ops: &[StreamOp], op_spans: &[Span], span: Span) {
+    let window = ops.iter().enumerate().find_map(|(i, op)| match op {
+        StreamOp::Window(w) => Some((op_spans.get(i).copied().unwrap_or(span), w)),
+        _ => None,
+    });
+    let at = match window {
+        None => span,
+        Some((at, w)) => {
+            let by_count = matches!(args::literal(&w.duration), Some(Expr::Int(_)));
+            if w.session_gap.is_none() && w.sliding.is_none() && !by_count {
+                return;
+            }
+            at
+        }
+    };
+    v.emit_with_hint(
+        Severity::Error,
+        at,
+        BAD_WINDOW,
+        "a join needs a time window, `.window(<duration>)`: it keeps each side's events for \
+         that long"
+            .to_string(),
+        "write `.window(5m)` after `join(...)`, with the time a match may span; a join reads \
+         no count, slide or session gap"
+            .to_string(),
+    );
+}
+
 /// A window's size, slide and session gap, which the engine reads at load.
 fn window(v: &mut Validator, w: &WindowArgs, span: Span) {
     if let Some(policy) = &w.policy {
@@ -685,8 +721,27 @@ fn window(v: &mut Validator, w: &WindowArgs, span: Span) {
         zero(v, ".window({})", &w.duration, "a window", span);
     }
     if let Some(slide) = &w.sliding {
-        if duration(v, slide, ".window(N, sliding: {})", span) == Some(0) {
+        let step = duration(v, slide, ".window(N, sliding: {})", span);
+        if step == Some(0) {
             zero(v, ".window(N, sliding: {})", slide, "a slide", span);
+        }
+        if let (Some(size), Some(step)) = (size, step) {
+            if step > size {
+                v.emit_with_hint(
+                    Severity::Error,
+                    span,
+                    BAD_WINDOW,
+                    format!(
+                        "`.window({}, sliding: {})`: a slide longer than the window would \
+                         leave the events between two windows out of every one",
+                        args::render(&w.duration),
+                        args::render(slide)
+                    ),
+                    "make the slide at most the window's size; a slide equal to it gives \
+                     back-to-back windows, as `.window(5s)` does"
+                        .to_string(),
+                );
+            }
         }
     }
 }
@@ -857,9 +912,8 @@ fn aggregate_arity(v: &mut Validator, name: &str, args: &[Arg], span: Span) {
 }
 
 /// A stream with no `.emit()` and no `.to()` that no other stream reads:
-/// what it computes is not output, except a window still open when the
-/// input ends, which the end-of-input flush sends. A warning, since it
-/// loads and runs.
+/// what it computes is not output, whatever closes its windows. A warning,
+/// since it loads and runs.
 pub(super) fn check_unread_streams(v: &mut Validator, program: &crate::ast::Program) {
     let mut read: Vec<&str> = Vec::new();
     for stmt in &program.statements {
@@ -911,7 +965,7 @@ pub(super) fn check_unread_streams(v: &mut Validator, program: &crate::ast::Prog
                 NOT_OUTPUT,
                 format!(
                     "stream '{name}' has no `.emit()` and no `.to()`, and no stream reads it: \
-                     its results are not output, except a window still open when the input ends"
+                     its results are not output"
                 ),
                 "end it with `.emit(...)` to name what it outputs, or `.to(...)` to send it"
                     .to_string(),

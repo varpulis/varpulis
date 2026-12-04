@@ -106,10 +106,6 @@ fn visit_op(op: &RuntimeOp, cfg: &mut SequenceMatchConfig) {
         | RuntimeOp::Score(_)
         | RuntimeOp::Forecast(_)
         | RuntimeOp::Alert(_) => {}
-
-        #[cfg(feature = "arrow")]
-        RuntimeOp::PartitionedWindowedColumnarAggregate(_)
-        | RuntimeOp::WindowedColumnarAggregate(_) => {}
     }
 }
 

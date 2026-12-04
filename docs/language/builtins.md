@@ -93,6 +93,7 @@ stream Enriched = left_join(
     stream orders = OrderStream.on(order_id),
     stream payments = PaymentStream.on(order_id)
 )
+.window(5m)
 ```
 
 ---

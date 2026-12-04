@@ -7,7 +7,7 @@
 //! - Delay buffers (rstream equivalent)
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
@@ -17,283 +17,992 @@ use crate::columnar::{ColumnarAccess, ColumnarBuffer};
 use crate::event::{Event, SharedEvent};
 use crate::persistence::{PartitionedWindowCheckpoint, SerializableEvent, WindowCheckpoint};
 
-/// A tumbling window that collects events over a fixed duration.
+// =============================================================================
+// TIME WINDOWS
+// =============================================================================
+//
+// A time window is judged in the time its events carry: it holds them by
+// their own time, whatever order they come in, and only the clock closes it
+// (see "When windows close" in docs/reference/windows-aggregations.md). The
+// engine closes a stream's windows once the clocks of the event types
+// feeding it have passed their end, or at the end of a bounded input; taking
+// an event never closes one.
+//
+// An event comes too late when a window it belongs to has already given its
+// result, or when the window it would open has already been passed by the
+// clock the windows were last closed at. It is then dropped and counted in
+// `late_events`, never filed in another window.
+
+/// Events held by their own time, earliest first. Events of one instant keep
+/// the order they came in.
+#[derive(Debug, Default)]
+struct TimeOrdered {
+    events: VecDeque<SharedEvent>,
+    /// `events.len()`, which a `const fn` can read.
+    len: usize,
+}
+
+impl TimeOrdered {
+    const fn new() -> Self {
+        Self {
+            events: VecDeque::new(),
+            len: 0,
+        }
+    }
+
+    fn insert(&mut self, event: SharedEvent) {
+        let ts = event.timestamp;
+        if self.events.back().is_none_or(|last| last.timestamp <= ts) {
+            self.events.push_back(event);
+        } else {
+            let at = self.events.partition_point(|e| e.timestamp <= ts);
+            self.events.insert(at, event);
+        }
+        self.len += 1;
+    }
+
+    fn first_time(&self) -> Option<DateTime<Utc>> {
+        self.events.front().map(|e| e.timestamp)
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    const fn len(&self) -> usize {
+        self.len
+    }
+
+    fn count_before(&self, end: DateTime<Utc>) -> usize {
+        self.events.partition_point(|e| e.timestamp < end)
+    }
+
+    /// Take the events stamped before `end`.
+    fn take_before(&mut self, end: DateTime<Utc>) -> Vec<SharedEvent> {
+        let n = self.count_before(end);
+        self.len -= n;
+        self.events.drain(..n).collect()
+    }
+
+    /// The events stamped before `end`, which stay held.
+    fn before(&self, end: DateTime<Utc>) -> Vec<SharedEvent> {
+        let n = self.count_before(end);
+        self.events.range(..n).map(Arc::clone).collect()
+    }
+
+    fn drop_before(&mut self, start: DateTime<Utc>) {
+        let n = self.count_before(start);
+        self.len -= n;
+        self.events.drain(..n);
+    }
+
+    fn take_all(&mut self) -> Vec<SharedEvent> {
+        self.len = 0;
+        self.events.drain(..).collect()
+    }
+
+    /// Add the events of `later`, all stamped after these.
+    fn append(&mut self, later: Self) {
+        self.len += later.len;
+        self.events.extend(later.events);
+    }
+
+    fn serialized(&self) -> Vec<SerializableEvent> {
+        self.events
+            .iter()
+            .map(|e| SerializableEvent::from(e.as_ref()))
+            .collect()
+    }
+
+    fn restored(events: &[SerializableEvent]) -> Self {
+        let mut held = Self::default();
+        for se in events {
+            held.insert(Arc::new(Event::from(se.clone())));
+        }
+        held
+    }
+}
+
+/// `at + span`, held at the latest time a `DateTime` can carry.
+fn later(at: DateTime<Utc>, span: Duration) -> DateTime<Utc> {
+    at.checked_add_signed(span)
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+}
+
+fn millis(at: Option<DateTime<Utc>>) -> Option<i64> {
+    at.map(|t| t.timestamp_millis())
+}
+
+fn from_millis(ms: Option<i64>) -> Option<DateTime<Utc>> {
+    ms.and_then(DateTime::from_timestamp_millis)
+}
+
+/// The latest of two clocks.
+fn latest(clock: Option<DateTime<Utc>>, wm: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    // The end of a bounded input closes every window at the latest time a
+    // `DateTime` holds; it is no clock to judge later events by.
+    if wm == DateTime::<Utc>::MAX_UTC {
+        return clock;
+    }
+    Some(clock.map_or(wm, |c| c.max(wm)))
+}
+
+/// What a time window does that a partitioned one does per key.
+pub trait EventTimeWindow: std::fmt::Debug {
+    /// An empty window like this one, for a new partition.
+    fn fresh(&self) -> Self
+    where
+        Self: Sized;
+
+    /// Take an event, or refuse it as too late against `clock`, the latest
+    /// clock the windows were closed at (see the section's comment).
+    fn admit(&mut self, event: SharedEvent, clock: Option<DateTime<Utc>>) -> bool;
+
+    /// Close the earliest window, when event time `wm` has reached its end.
+    fn close_next(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>>;
+
+    /// The clock at which [`Self::close_next`] has something to do: close a
+    /// window, or, for a window that holds nothing, the clock from which it
+    /// can be dropped, any event it would refuse as late being refused by
+    /// the clock alone from then on. `None`: it holds nothing and has
+    /// closed nothing.
+    fn wake_at(&self) -> Option<DateTime<Utc>>;
+
+    /// Whether it holds no event.
+    fn is_empty(&self) -> bool;
+
+    fn checkpoint_partition(&self) -> PartitionedWindowCheckpoint;
+
+    fn restore_partition(&mut self, cp: &PartitionedWindowCheckpoint);
+}
+
+/// A tumbling window, `.window(<duration>)`.
 ///
-/// Supports both row-oriented and columnar access patterns:
-/// - `flush_shared()`: Row-oriented access for backward compatibility
-/// - `flush_columnar()`: Columnar access for SIMD-optimized aggregations
+/// A window opens with its first event in time and lasts `duration`; the
+/// first event at or after its end opens the next one. It closes once the
+/// clock reaches its end.
+///
+/// Too late: an event stamped before the end of a window that has closed,
+/// or one that would open a window whose end the clock has already reached.
 #[derive(Debug)]
 pub struct TumblingWindow {
     duration: Duration,
-    /// Columnar storage for events (pub(crate) for checkpoint access)
-    pub(crate) columnar: ColumnarBuffer,
-    /// Window start time (pub(crate) for checkpoint access)
-    pub(crate) window_start: Option<DateTime<Utc>>,
+    /// The events of the windows still open, earliest first.
+    pending: TimeOrdered,
+    /// The end of the last window closed.
+    closed_through: Option<DateTime<Utc>>,
+    /// The latest clock the window was closed at.
+    clock: Option<DateTime<Utc>>,
+    late_events: u64,
 }
 
 impl TumblingWindow {
     pub fn new(duration: Duration) -> Self {
         Self {
             duration,
-            columnar: ColumnarBuffer::new(),
-            window_start: None,
+            pending: TimeOrdered::default(),
+            closed_through: None,
+            clock: None,
+            late_events: 0,
         }
     }
 
-    /// Bin width for this tumbling window. Used by the phase-3b
-    /// fusion logic in `engine::compilation` to convert a
-    /// `Window(Tumbling)` into a `WindowedColumnarAggregate` op.
     pub const fn duration(&self) -> Duration {
         self.duration
     }
 
-    /// Add a shared event to the window, returning completed window if triggered.
-    pub fn add_shared(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
-        let event_time = event.timestamp;
-
-        // Initialize window start on first event
-        if self.window_start.is_none() {
-            self.window_start = Some(event_time);
+    /// Take an event. `false` when it comes too late: it is dropped and
+    /// counted in [`Self::late_events`].
+    pub fn add_shared(&mut self, event: SharedEvent) -> bool {
+        let taken = self.admit(event, self.clock);
+        if !taken {
+            self.late_events += 1;
         }
-
-        // Safe: we just set it above if it was None
-        let window_start = self.window_start?;
-        let window_end = window_start + self.duration;
-
-        if event_time >= window_end {
-            // Window is complete, emit and start new window
-            let completed = self.columnar.take_all();
-            self.window_start = Some(event_time);
-            self.columnar.push(event);
-            Some(completed)
-        } else {
-            self.columnar.push(event);
-            None
-        }
+        taken
     }
 
-    /// Add an event to the window (wraps in Arc).
-    pub fn add(&mut self, event: Event) -> Option<Vec<Event>> {
+    /// [`Self::add_shared`] for an owned event.
+    pub fn add(&mut self, event: Event) -> bool {
         self.add_shared(Arc::new(event))
-            .map(|events| events.into_iter().map(|e| (*e).clone()).collect())
     }
 
-    /// Flush all events as SharedEvent references.
-    pub fn flush_shared(&mut self) -> Vec<SharedEvent> {
-        self.columnar.take_all()
+    /// The windows event time `wm` has closed, earliest first, each with its
+    /// events in time order.
+    pub fn close_through(&mut self, wm: DateTime<Utc>) -> Vec<Vec<SharedEvent>> {
+        self.clock = latest(self.clock, wm);
+        std::iter::from_fn(|| self.close_next(wm)).collect()
     }
 
-    /// Flush and return the columnar buffer for SIMD-optimized aggregations.
-    ///
-    /// The returned buffer can be used with `Aggregator::apply_columnar()`.
-    pub fn flush_columnar(&mut self) -> ColumnarBuffer {
-        self.window_start = None;
-        std::mem::take(&mut self.columnar)
-    }
-
-    /// Flush all events (clones for backward compatibility).
-    pub fn flush(&mut self) -> Vec<Event> {
-        self.flush_shared()
-            .into_iter()
-            .map(|e| (*e).clone())
-            .collect()
-    }
-
-    /// Get the number of events currently in the window.
+    /// The number of events held.
     pub const fn len(&self) -> usize {
-        self.columnar.len()
+        self.pending.len()
     }
 
-    /// Check if the window is empty.
     pub const fn is_empty(&self) -> bool {
-        self.columnar.is_empty()
+        self.pending.is_empty()
     }
 
-    /// Create a checkpoint of the current window state.
+    /// Events dropped for coming too late.
+    pub const fn late_events(&self) -> u64 {
+        self.late_events
+    }
+
     pub fn checkpoint(&self) -> WindowCheckpoint {
-        WindowCheckpoint {
-            events: self
-                .columnar
-                .events()
-                .iter()
-                .map(|e| SerializableEvent::from(e.as_ref()))
-                .collect(),
-            window_start_ms: self.window_start.map(|t| t.timestamp_millis()),
-            last_emit_ms: None,
-            partitions: std::collections::HashMap::new(),
-        }
+        WindowCheckpoint::single(self.checkpoint_partition(), self.clock)
     }
 
-    /// Restore window state from a checkpoint.
     pub fn restore(&mut self, cp: &WindowCheckpoint) {
-        let events: Vec<SharedEvent> = cp
-            .events
-            .iter()
-            .map(|se| Arc::new(Event::from(se.clone())))
-            .collect();
-        self.columnar = ColumnarBuffer::from_events(events);
-        self.window_start = cp.window_start_ms.and_then(DateTime::from_timestamp_millis);
+        self.restore_partition(&cp.as_partition());
+        self.clock = from_millis(cp.clock_ms);
+    }
+}
+
+impl EventTimeWindow for TumblingWindow {
+    fn fresh(&self) -> Self {
+        Self::new(self.duration)
     }
 
-    /// Advance watermark — close window if watermark passes window end.
-    pub fn advance_watermark(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
-        if let Some(start) = self.window_start {
-            if wm >= start + self.duration && !self.columnar.is_empty() {
-                let completed = self.columnar.take_all();
-                self.window_start = Some(wm);
-                return Some(completed);
-            }
+    fn admit(&mut self, event: SharedEvent, clock: Option<DateTime<Utc>>) -> bool {
+        let ts = event.timestamp;
+        if self.closed_through.is_some_and(|closed| ts < closed) {
+            return false;
         }
-        None
+        let opens = self.pending.first_time().is_none_or(|first| ts < first);
+        if opens && clock.is_some_and(|clock| clock >= later(ts, self.duration)) {
+            return false;
+        }
+        self.pending.insert(event);
+        true
     }
 
-    /// Close the window once event time `wm` has reached its end, as an event
-    /// of this window arriving at `wm` would: its events come back, and the
-    /// next event opens the next window. Nothing comes back while the window
-    /// is still running or holds nothing.
-    pub fn close_through(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
-        let start = self.window_start?;
-        if wm < start + self.duration {
+    fn close_next(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
+        let end = later(self.pending.first_time()?, self.duration);
+        if wm < end {
             return None;
         }
-        self.window_start = None;
-        let events = self.columnar.take_all();
-        (!events.is_empty()).then_some(events)
+        self.closed_through = Some(end);
+        Some(self.pending.take_before(end))
+    }
+
+    fn wake_at(&self) -> Option<DateTime<Utc>> {
+        self.pending
+            .first_time()
+            .or(self.closed_through)
+            .map(|at| later(at, self.duration))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    fn checkpoint_partition(&self) -> PartitionedWindowCheckpoint {
+        PartitionedWindowCheckpoint {
+            events: self.pending.serialized(),
+            window_start_ms: millis(self.pending.first_time()),
+            closed_through_ms: millis(self.closed_through),
+            since_emit: None,
+        }
+    }
+
+    fn restore_partition(&mut self, cp: &PartitionedWindowCheckpoint) {
+        self.pending = TimeOrdered::restored(&cp.events);
+        self.closed_through = from_millis(cp.closed_through_ms);
     }
 }
 
-impl ColumnarAccess for TumblingWindow {
-    fn columnar(&self) -> &ColumnarBuffer {
-        &self.columnar
-    }
-
-    fn columnar_mut(&mut self) -> &mut ColumnarBuffer {
-        &mut self.columnar
-    }
-}
-
-/// A sliding window that maintains overlapping windows
+/// A sliding window, `.window(<size>, sliding: <slide>)`.
+///
+/// The first window opens with the first event in time and lasts `size`;
+/// the next opens `slide` after it, and so on, while the events go on. Each
+/// closes once the clock reaches its end, and gives its result when it
+/// holds an event. An event that comes after the end of the last window
+/// that held one opens a new series.
+///
+/// Too late: an event stamped before the end of a window that has closed,
+/// or one that would open a series whose first window the clock has already
+/// passed.
 #[derive(Debug)]
 pub struct SlidingWindow {
     window_size: Duration,
     slide_interval: Duration,
-    events: VecDeque<SharedEvent>,
-    last_emit: Option<DateTime<Utc>>,
+    /// The events of the windows still to close, earliest first.
+    pending: TimeOrdered,
+    /// The start of the series' next window.
+    next_start: Option<DateTime<Utc>>,
+    /// The end of the last window closed.
+    closed_through: Option<DateTime<Utc>>,
+    clock: Option<DateTime<Utc>>,
+    late_events: u64,
 }
 
 impl SlidingWindow {
-    /// Whether this window currently holds no events — used to evict idle
-    /// partition entries in [`PartitionedSlidingWindow`].
-    pub fn is_empty(&self) -> bool {
-        self.events.is_empty()
-    }
-
     pub const fn new(window_size: Duration, slide_interval: Duration) -> Self {
         Self {
             window_size,
             slide_interval,
-            events: VecDeque::new(),
-            last_emit: None,
+            pending: TimeOrdered::new(),
+            next_start: None,
+            closed_through: None,
+            clock: None,
+            late_events: 0,
         }
     }
 
-    /// Add a shared event, returning window contents if slide interval reached.
-    pub fn add_shared(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
-        let event_time = event.timestamp;
-        self.events.push_back(event);
-
-        // Evict everything older than the cutoff.
-        //
-        // This used to drain the prefix up to the first in-window event, which
-        // is only correct if the deque is sorted by timestamp. `push_back`
-        // appends in ARRIVAL order, so a single out-of-order event sits behind
-        // a newer one: `position` then stops at the newer event, the late one
-        // is never reached, and eviction is poisoned for the life of the
-        // window — unbounded overcount and unbounded memory. The prefix scan
-        // bought nothing anyway, since `position` is itself linear.
-        let cutoff = event_time - self.window_size;
-        self.events.retain(|e| e.timestamp >= cutoff);
-
-        // Check if we should emit based on slide interval
-        let should_emit = match self.last_emit {
-            None => true,
-            Some(last) => event_time >= last + self.slide_interval,
-        };
-
-        should_emit.then(|| {
-            self.last_emit = Some(event_time);
-            self.events.iter().map(Arc::clone).collect()
-        })
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
     }
 
-    /// Add an event (wraps in Arc).
-    pub fn add(&mut self, event: Event) -> Option<Vec<Event>> {
+    /// The span of each window.
+    pub const fn window_size(&self) -> Duration {
+        self.window_size
+    }
+
+    /// Take an event. `false` when it comes too late: it is dropped and
+    /// counted in [`Self::late_events`].
+    pub fn add_shared(&mut self, event: SharedEvent) -> bool {
+        let taken = self.admit(event, self.clock);
+        if !taken {
+            self.late_events += 1;
+        }
+        taken
+    }
+
+    /// [`Self::add_shared`] for an owned event.
+    pub fn add(&mut self, event: Event) -> bool {
         self.add_shared(Arc::new(event))
-            .map(|events| events.into_iter().map(|e| (*e).clone()).collect())
     }
 
-    /// Get current window contents as shared references.
+    /// The windows event time `wm` has closed, earliest first.
+    pub fn close_through(&mut self, wm: DateTime<Utc>) -> Vec<Vec<SharedEvent>> {
+        self.clock = latest(self.clock, wm);
+        std::iter::from_fn(|| self.close_next(wm)).collect()
+    }
+
+    /// The events held, earliest first.
     pub fn current_shared(&self) -> Vec<SharedEvent> {
-        self.events.iter().map(Arc::clone).collect()
+        self.pending.events.iter().map(Arc::clone).collect()
     }
 
-    /// Get current window contents (clones for backward compatibility).
-    pub fn current(&self) -> Vec<Event> {
-        self.events.iter().map(|e| (**e).clone()).collect()
+    /// Events dropped for coming too late.
+    pub const fn late_events(&self) -> u64 {
+        self.late_events
     }
 
-    /// Create a checkpoint of the current window state.
     pub fn checkpoint(&self) -> WindowCheckpoint {
-        WindowCheckpoint {
+        WindowCheckpoint::single(self.checkpoint_partition(), self.clock)
+    }
+
+    pub fn restore(&mut self, cp: &WindowCheckpoint) {
+        self.restore_partition(&cp.as_partition());
+        self.clock = from_millis(cp.clock_ms);
+    }
+
+    /// Where the next window starts: on the series while the earliest event
+    /// held is inside the last window closed, else with that event.
+    fn next_window_start(&self) -> Option<DateTime<Utc>> {
+        let first = self.pending.first_time()?;
+        match (self.next_start, self.closed_through) {
+            (Some(next), Some(closed)) if first < closed => Some(next),
+            _ => Some(first),
+        }
+    }
+}
+
+impl EventTimeWindow for SlidingWindow {
+    fn fresh(&self) -> Self {
+        Self::new(self.window_size, self.slide_interval)
+    }
+
+    fn admit(&mut self, event: SharedEvent, clock: Option<DateTime<Utc>>) -> bool {
+        let ts = event.timestamp;
+        if self.closed_through.is_some_and(|closed| ts < closed) {
+            return false;
+        }
+        let opens = self.pending.first_time().is_none_or(|first| ts < first);
+        if opens && clock.is_some_and(|clock| clock >= later(ts, self.window_size)) {
+            return false;
+        }
+        self.pending.insert(event);
+        true
+    }
+
+    fn close_next(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
+        let start = self.next_window_start()?;
+        let end = later(start, self.window_size);
+        if wm < end {
+            return None;
+        }
+        self.pending.drop_before(start);
+        let events = self.pending.before(end);
+        let next = later(start, self.slide_interval);
+        self.pending.drop_before(next);
+        self.next_start = Some(next);
+        self.closed_through = Some(end);
+        Some(events)
+    }
+
+    fn wake_at(&self) -> Option<DateTime<Utc>> {
+        self.next_window_start()
+            .or(self.closed_through)
+            .map(|at| later(at, self.window_size))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    fn checkpoint_partition(&self) -> PartitionedWindowCheckpoint {
+        PartitionedWindowCheckpoint {
+            events: self.pending.serialized(),
+            window_start_ms: millis(self.next_start),
+            closed_through_ms: millis(self.closed_through),
+            since_emit: None,
+        }
+    }
+
+    fn restore_partition(&mut self, cp: &PartitionedWindowCheckpoint) {
+        self.pending = TimeOrdered::restored(&cp.events);
+        self.next_start = from_millis(cp.window_start_ms);
+        self.closed_through = from_millis(cp.closed_through_ms);
+    }
+}
+
+/// One session of a [`SessionWindow`].
+#[derive(Debug)]
+struct OpenSession {
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    events: TimeOrdered,
+}
+
+/// A session window, `.window(session: <gap>)`.
+///
+/// Events no more than `gap` apart in time are one session, whatever order
+/// they come in, and an event that falls within the gap of two sessions
+/// joins them. A session closes once the clock is more than `gap` past its
+/// last event.
+///
+/// Too late: an event within the gap of a session that has closed, or
+/// before it, and one that would start a session the clock has already
+/// closed.
+#[derive(Debug)]
+pub struct SessionWindow {
+    gap: Duration,
+    /// Disjoint, by start, each more than `gap` from the next.
+    sessions: Vec<OpenSession>,
+    /// The time a session closed would still take: its last event plus the
+    /// gap, for the latest session closed.
+    closed_through: Option<DateTime<Utc>>,
+    clock: Option<DateTime<Utc>>,
+    late_events: u64,
+}
+
+impl SessionWindow {
+    pub fn new(gap: Duration) -> Self {
+        Self {
+            gap,
+            sessions: Vec::new(),
+            closed_through: None,
+            clock: None,
+            late_events: 0,
+        }
+    }
+
+    pub const fn gap(&self) -> Duration {
+        self.gap
+    }
+
+    /// Take an event. `false` when it comes too late: it is dropped and
+    /// counted in [`Self::late_events`].
+    pub fn add_shared(&mut self, event: SharedEvent) -> bool {
+        let taken = self.admit(event, self.clock);
+        if !taken {
+            self.late_events += 1;
+        }
+        taken
+    }
+
+    /// [`Self::add_shared`] for an owned event.
+    pub fn add(&mut self, event: Event) -> bool {
+        self.add_shared(Arc::new(event))
+    }
+
+    /// The sessions event time `wm` has closed, earliest first.
+    pub fn close_through(&mut self, wm: DateTime<Utc>) -> Vec<Vec<SharedEvent>> {
+        self.clock = latest(self.clock, wm);
+        std::iter::from_fn(|| self.close_next(wm)).collect()
+    }
+
+    /// Close the sessions whose last event is more than the gap before the
+    /// wall clock `now`, for a live host that sweeps its sessions (see
+    /// `Engine::flush_expired_sessions`). The wall clock does not become
+    /// the clock later events are judged late by.
+    pub fn check_expired(&mut self, now: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
+        let mut closed: Vec<SharedEvent> = Vec::new();
+        while let Some(events) = self.close_next(now) {
+            closed.extend(events);
+        }
+        (!closed.is_empty()).then_some(closed)
+    }
+
+    /// Every session, closed now (the end of a bounded input, a shutdown).
+    pub fn flush_shared(&mut self) -> Vec<SharedEvent> {
+        self.check_expired(DateTime::<Utc>::MAX_UTC)
+            .unwrap_or_default()
+    }
+
+    /// Whether a session is open.
+    pub fn has_open_sessions(&self) -> bool {
+        !self.sessions.is_empty()
+    }
+
+    /// Events dropped for coming too late.
+    pub const fn late_events(&self) -> u64 {
+        self.late_events
+    }
+
+    pub fn checkpoint(&self) -> WindowCheckpoint {
+        WindowCheckpoint::single(self.checkpoint_partition(), self.clock)
+    }
+
+    pub fn restore(&mut self, cp: &WindowCheckpoint) {
+        self.restore_partition(&cp.as_partition());
+        self.clock = from_millis(cp.clock_ms);
+    }
+
+    /// File an event in the session it falls in, joining the sessions it
+    /// bridges.
+    fn insert(&mut self, event: SharedEvent) {
+        let ts = event.timestamp;
+        let gap = self.gap;
+        let idx = self.sessions.partition_point(|s| later(s.end, gap) < ts);
+        match self.sessions.get_mut(idx) {
+            Some(session) if ts >= session.start - gap => {
+                session.start = session.start.min(ts);
+                session.end = session.end.max(ts);
+                session.events.insert(event);
+                while idx + 1 < self.sessions.len()
+                    && self.sessions[idx + 1].start - self.sessions[idx].end <= gap
+                {
+                    let next = self.sessions.remove(idx + 1);
+                    let session = &mut self.sessions[idx];
+                    session.end = session.end.max(next.end);
+                    session.events.append(next.events);
+                }
+            }
+            _ => {
+                let mut events = TimeOrdered::default();
+                events.insert(event);
+                self.sessions.insert(
+                    idx,
+                    OpenSession {
+                        start: ts,
+                        end: ts,
+                        events,
+                    },
+                );
+            }
+        }
+    }
+}
+
+impl EventTimeWindow for SessionWindow {
+    fn fresh(&self) -> Self {
+        Self::new(self.gap)
+    }
+
+    fn admit(&mut self, event: SharedEvent, clock: Option<DateTime<Utc>>) -> bool {
+        let ts = event.timestamp;
+        if self.closed_through.is_some_and(|closed| ts <= closed) {
+            return false;
+        }
+        let gap = self.gap;
+        let joins = self
+            .sessions
+            .get(self.sessions.partition_point(|s| later(s.end, gap) < ts))
+            .is_some_and(|s| ts >= s.start - gap);
+        if !joins && clock.is_some_and(|clock| clock > later(ts, gap)) {
+            return false;
+        }
+        self.insert(event);
+        true
+    }
+
+    fn close_next(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
+        let closes = later(self.sessions.first()?.end, self.gap);
+        if wm <= closes {
+            return None;
+        }
+        let mut session = self.sessions.remove(0);
+        self.closed_through = Some(self.closed_through.map_or(closes, |c| c.max(closes)));
+        Some(session.events.take_all())
+    }
+
+    fn wake_at(&self) -> Option<DateTime<Utc>> {
+        let at = match self.sessions.first() {
+            Some(session) => session.end,
+            None => self.closed_through?,
+        };
+        Some(later(later(at, self.gap), Duration::nanoseconds(1)))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+
+    fn checkpoint_partition(&self) -> PartitionedWindowCheckpoint {
+        PartitionedWindowCheckpoint {
             events: self
-                .events
+                .sessions
                 .iter()
-                .map(|e| SerializableEvent::from(e.as_ref()))
+                .flat_map(|s| s.events.serialized())
                 .collect(),
             window_start_ms: None,
-            last_emit_ms: self.last_emit.map(|t| t.timestamp_millis()),
-            partitions: std::collections::HashMap::new(),
+            closed_through_ms: millis(self.closed_through),
+            since_emit: None,
         }
     }
 
-    /// Restore window state from a checkpoint.
+    fn restore_partition(&mut self, cp: &PartitionedWindowCheckpoint) {
+        // The sessions are rebuilt from the events' times.
+        self.sessions.clear();
+        for se in &cp.events {
+            self.insert(Arc::new(Event::from(se.clone())));
+        }
+        self.closed_through = from_millis(cp.closed_through_ms);
+    }
+}
+
+/// A time window per value of a key field, `.partition_by(<field>)`.
+///
+/// Each key has its own windows, opened by its own events, and the clock
+/// closes them all. An event without the field goes to the `"default"` key.
+///
+/// A key whose windows hold nothing is dropped once any event it would
+/// refuse as late is refused by the clock alone, so the keys held are
+/// bounded by the events of the last windows, not by every key ever seen.
+#[derive(Debug)]
+pub struct Partitioned<W> {
+    partition_key: String,
+    template: W,
+    windows: FxHashMap<String, W>,
+    /// When each key's windows next have something to do, earliest first.
+    due: BTreeSet<(DateTime<Utc>, String)>,
+    clock: Option<DateTime<Utc>>,
+    late_events: u64,
+}
+
+/// [`TumblingWindow`] per key.
+pub type PartitionedTumblingWindow = Partitioned<TumblingWindow>;
+/// [`SlidingWindow`] per key.
+pub type PartitionedSlidingWindow = Partitioned<SlidingWindow>;
+/// [`SessionWindow`] per key.
+pub type PartitionedSessionWindow = Partitioned<SessionWindow>;
+
+impl PartitionedTumblingWindow {
+    pub fn new(partition_key: String, duration: Duration) -> Self {
+        Self::with_template(partition_key, TumblingWindow::new(duration))
+    }
+
+    pub const fn duration(&self) -> Duration {
+        self.template.duration
+    }
+}
+
+impl PartitionedSlidingWindow {
+    pub fn new(partition_key: String, window_size: Duration, slide_interval: Duration) -> Self {
+        Self::with_template(
+            partition_key,
+            SlidingWindow::new(window_size, slide_interval),
+        )
+    }
+
+    /// The span of each window.
+    pub const fn window_size(&self) -> Duration {
+        self.template.window_size
+    }
+}
+
+impl PartitionedSessionWindow {
+    pub fn new(partition_key: String, gap: Duration) -> Self {
+        Self::with_template(partition_key, SessionWindow::new(gap))
+    }
+
+    pub const fn gap(&self) -> Duration {
+        self.template.gap
+    }
+
+    /// [`SessionWindow::check_expired`] for every key, with the key.
+    pub fn check_expired(&mut self, now: DateTime<Utc>) -> Vec<(String, Vec<SharedEvent>)> {
+        self.close_with(now, false)
+    }
+}
+
+impl<W: EventTimeWindow> Partitioned<W> {
+    fn with_template(partition_key: String, template: W) -> Self {
+        Self {
+            partition_key,
+            template,
+            windows: FxHashMap::default(),
+            due: BTreeSet::new(),
+            clock: None,
+            late_events: 0,
+        }
+    }
+
+    /// The number of keys held.
+    pub fn partition_count(&self) -> usize {
+        self.windows.len()
+    }
+
+    /// The field the windows are keyed by.
+    pub fn partition_key(&self) -> &str {
+        &self.partition_key
+    }
+
+    /// Take an event into its key's windows. `false` when it comes too
+    /// late: it is dropped and counted in [`Self::late_events`].
+    pub fn add_shared(&mut self, event: SharedEvent) -> bool {
+        let key = event.get(&self.partition_key).map_or_else(
+            || "default".to_string(),
+            |v| v.to_partition_key().into_owned(),
+        );
+        let clock = self.clock;
+        match self.windows.entry(key) {
+            Entry::Occupied(mut entry) => {
+                let before = entry.get().wake_at();
+                if !entry.get_mut().admit(event, clock) {
+                    self.late_events += 1;
+                    return false;
+                }
+                let after = entry.get().wake_at();
+                if before != after {
+                    let key = entry.key().clone();
+                    if let Some(at) = before {
+                        self.due.remove(&(at, key.clone()));
+                    }
+                    if let Some(at) = after {
+                        self.due.insert((at, key));
+                    }
+                }
+            }
+            Entry::Vacant(entry) => {
+                let mut window = self.template.fresh();
+                if !window.admit(event, clock) {
+                    self.late_events += 1;
+                    return false;
+                }
+                if let Some(at) = window.wake_at() {
+                    self.due.insert((at, entry.key().clone()));
+                }
+                entry.insert(window);
+            }
+        }
+        true
+    }
+
+    /// [`Self::add_shared`] for an owned event.
+    pub fn add(&mut self, event: Event) -> bool {
+        self.add_shared(Arc::new(event))
+    }
+
+    /// The windows event time `wm` has closed, with their key, the earliest
+    /// end first; at one end, by key.
+    pub fn close_through(&mut self, wm: DateTime<Utc>) -> Vec<(String, Vec<SharedEvent>)> {
+        self.close_with(wm, true)
+    }
+
+    fn close_with(&mut self, wm: DateTime<Utc>, is_clock: bool) -> Vec<(String, Vec<SharedEvent>)> {
+        if is_clock {
+            self.clock = latest(self.clock, wm);
+        }
+        let mut closed = Vec::new();
+        // A sweep by the wall clock drops no key: only the clock that judges
+        // late events can tell when a key's past no longer matters.
+        let mut kept = Vec::new();
+        while self.due.first().is_some_and(|(at, _)| *at <= wm) {
+            let Some((_, key)) = self.due.pop_first() else {
+                break;
+            };
+            let Some(window) = self.windows.get_mut(&key) else {
+                continue;
+            };
+            let events = window.close_next(wm);
+            match window.wake_at() {
+                // Its next window: popped again in this loop if `wm` has
+                // reached it too, so the windows come out by end.
+                Some(at) if !window.is_empty() => {
+                    self.due.insert((at, key.clone()));
+                }
+                Some(at) if at > wm => {
+                    self.due.insert((at, key.clone()));
+                }
+                Some(at) if !is_clock => kept.push((at, key.clone())),
+                _ => {
+                    self.windows.remove(&key);
+                }
+            }
+            if let Some(events) = events {
+                closed.push((key, events));
+            }
+        }
+        self.due.extend(kept);
+        closed
+    }
+
+    /// Events dropped for coming too late.
+    pub const fn late_events(&self) -> u64 {
+        self.late_events
+    }
+
+    pub fn checkpoint(&self) -> WindowCheckpoint {
+        WindowCheckpoint {
+            events: Vec::new(),
+            window_start_ms: None,
+            last_emit_ms: None,
+            partitions: self
+                .windows
+                .iter()
+                .map(|(key, window)| (key.clone(), window.checkpoint_partition()))
+                .collect(),
+            closed_through_ms: None,
+            clock_ms: millis(self.clock),
+            since_emit: None,
+        }
+    }
+
     pub fn restore(&mut self, cp: &WindowCheckpoint) {
-        self.events = cp
-            .events
-            .iter()
-            .map(|se| Arc::new(Event::from(se.clone())))
-            .collect::<Vec<_>>()
-            .into();
-        self.last_emit = cp.last_emit_ms.and_then(DateTime::from_timestamp_millis);
+        self.windows.clear();
+        self.due.clear();
+        for (key, pcp) in &cp.partitions {
+            let mut window = self.template.fresh();
+            window.restore_partition(pcp);
+            if let Some(at) = window.wake_at() {
+                self.due.insert((at, key.clone()));
+                self.windows.insert(key.clone(), window);
+            }
+        }
+        self.clock = from_millis(cp.clock_ms);
+    }
+}
+
+// =============================================================================
+// WHAT A HOST CALLED BEFORE THE CLOCK CLOSED THE WINDOWS
+// =============================================================================
+//
+// Kept for the hosts that call them, over the windows as they are now: the
+// clock closes them, and `close_through` gives each window apart.
+
+/// `windows`, their events one after the other; `None` when there is none.
+fn one_after_the_other(windows: Vec<Vec<SharedEvent>>) -> Option<Vec<SharedEvent>> {
+    (!windows.is_empty()).then(|| windows.into_iter().flatten().collect())
+}
+
+fn cloned(events: Vec<SharedEvent>) -> Vec<Event> {
+    events.into_iter().map(|e| (*e).clone()).collect()
+}
+
+impl TumblingWindow {
+    /// Every window held, closed as the end of the input closes them: their
+    /// events, the earliest window first.
+    #[deprecated(note = "use `close_through`, which gives each window apart")]
+    pub fn flush_shared(&mut self) -> Vec<SharedEvent> {
+        one_after_the_other(self.close_through(DateTime::<Utc>::MAX_UTC)).unwrap_or_default()
     }
 
-    /// Whether event time `wm` has reached the window's next slide, so that
-    /// [`Self::advance_watermark`] would emit: the cheap test that spares a
-    /// scan of the window on every tick of the clock.
-    pub fn slide_due(&self, wm: DateTime<Utc>) -> bool {
-        !self.events.is_empty()
-            && self
-                .last_emit
-                .is_none_or(|last| wm >= last + self.slide_interval)
+    /// [`Self::flush_shared`], in a columnar buffer.
+    #[deprecated(note = "use `close_through`, which gives each window apart")]
+    pub fn flush_columnar(&mut self) -> ColumnarBuffer {
+        #[allow(deprecated)]
+        ColumnarBuffer::from_events(self.flush_shared())
     }
 
-    /// Advance watermark — emit window if slide interval has passed relative to watermark.
+    /// [`Self::flush_shared`], the events cloned.
+    #[deprecated(note = "use `close_through`, which gives each window apart")]
+    pub fn flush(&mut self) -> Vec<Event> {
+        #[allow(deprecated)]
+        cloned(self.flush_shared())
+    }
+
+    /// The windows event time `wm` closes, their events one after the
+    /// other; `None` when it closes none.
+    #[deprecated(note = "use `close_through`, which gives each window apart")]
     pub fn advance_watermark(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
-        // Remove expired events. `retain` rather than a prefix drain, for the
-        // same reason as in `add_shared`: the deque is in arrival order, not
-        // timestamp order.
-        let cutoff = wm - self.window_size;
-        self.events.retain(|e| e.timestamp >= cutoff);
+        one_after_the_other(self.close_through(wm))
+    }
+}
 
-        let should_emit = match self.last_emit {
-            None => !self.events.is_empty(),
-            Some(last) => wm >= last + self.slide_interval && !self.events.is_empty(),
-        };
+impl SlidingWindow {
+    /// [`Self::current_shared`], the events cloned.
+    #[deprecated(note = "use `current_shared`")]
+    pub fn current(&self) -> Vec<Event> {
+        cloned(self.current_shared())
+    }
 
-        should_emit.then(|| {
-            self.last_emit = Some(wm);
-            self.events.iter().map(Arc::clone).collect()
-        })
+    /// Whether event time `wm` has reached the end of the next window to
+    /// close.
+    #[deprecated(note = "use `close_through`")]
+    pub fn slide_due(&self, wm: DateTime<Utc>) -> bool {
+        self.next_window_start()
+            .is_some_and(|start| later(start, self.window_size) <= wm)
+    }
+
+    /// The last window event time `wm` closes; `None` when it closes none.
+    #[deprecated(note = "use `close_through`, which gives every window it closes")]
+    pub fn advance_watermark(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
+        self.close_through(wm).pop()
+    }
+}
+
+impl SessionWindow {
+    /// [`Self::new`]: every session window is judged in event time.
+    #[deprecated(note = "use `new`: every session window is judged in event time")]
+    pub fn new_watermark_driven(gap: Duration) -> Self {
+        Self::new(gap)
+    }
+
+    /// `true`: every session window is judged in event time.
+    #[deprecated(note = "every session window is judged in event time")]
+    pub const fn is_watermark_driven(&self) -> bool {
+        true
+    }
+
+    /// The sessions event time `wm` closes, each with the time of its first
+    /// event in milliseconds, earliest first.
+    #[deprecated(note = "use `close_through`")]
+    pub fn drain_watermark(&mut self, wm: DateTime<Utc>) -> Vec<(i64, Vec<SharedEvent>)> {
+        self.close_through(wm)
+            .into_iter()
+            .map(|events| {
+                let start = events.first().map_or(0, |e| e.timestamp.timestamp_millis());
+                (start, events)
+            })
+            .collect()
+    }
+
+    /// [`Self::flush_shared`], in a columnar buffer.
+    #[deprecated(note = "use `close_through`, which gives each session apart")]
+    pub fn flush_columnar(&mut self) -> ColumnarBuffer {
+        ColumnarBuffer::from_events(self.flush_shared())
+    }
+
+    /// [`Self::flush_shared`], the events cloned.
+    #[deprecated(note = "use `close_through`, which gives each session apart")]
+    pub fn flush(&mut self) -> Vec<Event> {
+        cloned(self.flush_shared())
+    }
+
+    /// The sessions event time `wm` closes, their events one after the
+    /// other; `None` when it closes none.
+    #[deprecated(note = "use `close_through`, which gives each session apart")]
+    pub fn advance_watermark(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
+        one_after_the_other(self.close_through(wm))
+    }
+
+    /// [`Self::advance_watermark`].
+    #[deprecated(note = "use `close_through`, which gives each session apart")]
+    pub fn close_past(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
+        one_after_the_other(self.close_through(wm))
     }
 }
 
@@ -364,6 +1073,9 @@ impl CountWindow {
             window_start_ms: None,
             last_emit_ms: None,
             partitions: std::collections::HashMap::new(),
+            closed_through_ms: None,
+            clock_ms: None,
+            since_emit: None,
         }
     }
 
@@ -449,10 +1161,14 @@ impl SlidingCountWindow {
             window_start_ms: None,
             last_emit_ms: None,
             partitions: std::collections::HashMap::new(),
+            closed_through_ms: None,
+            clock_ms: None,
+            since_emit: Some(self.events_since_emit),
         }
     }
 
-    /// Restore window state from a checkpoint.
+    /// Restore window state from a checkpoint. A snapshot written before it
+    /// kept the count since the last emission counts from the restore.
     pub fn restore(&mut self, cp: &WindowCheckpoint) {
         self.events = cp
             .events
@@ -460,890 +1176,7 @@ impl SlidingCountWindow {
             .map(|se| Arc::new(Event::from(se.clone())))
             .collect::<Vec<_>>()
             .into();
-        self.events_since_emit = 0;
-    }
-}
-
-/// A session window that groups events separated by gaps of inactivity.
-///
-/// Events are accumulated into a session. When a new event arrives after a gap
-/// exceeding the configured duration, the current session is closed (emitted)
-/// and a new session begins with the incoming event.
-///
-/// Supports both row-oriented and columnar access patterns:
-/// - `flush_shared()`: Row-oriented access for backward compatibility
-/// - `flush_columnar()`: Columnar access for SIMD-optimized aggregations
-#[derive(Debug)]
-pub struct SessionWindow {
-    gap: Duration,
-    /// Columnar storage for events (pub(crate) for checkpoint access)
-    pub(crate) columnar: ColumnarBuffer,
-    /// Last event time (pub(crate) for checkpoint access)
-    pub(crate) last_event_time: Option<DateTime<Utc>>,
-    /// C2b event-time mode: sessions live in `open_sessions`, merge on
-    /// out-of-order arrivals, and close only when the watermark passes
-    /// `session_end + gap` (see [`Self::drain_watermark`]). `add_shared`
-    /// never self-fires in this mode.
-    watermark_driven: bool,
-    /// Open sessions, disjoint and sorted by start; consecutive sessions are
-    /// separated by more than `gap` (otherwise they merge).
-    open_sessions: Vec<OpenSession>,
-}
-
-/// One open event-time session (C2b watermark mode).
-#[derive(Debug)]
-struct OpenSession {
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
-    events: Vec<SharedEvent>,
-}
-
-impl SessionWindow {
-    pub fn new(gap: Duration) -> Self {
-        Self {
-            gap,
-            columnar: ColumnarBuffer::new(),
-            last_event_time: None,
-            watermark_driven: false,
-            open_sessions: Vec::new(),
-        }
-    }
-
-    /// Create a session window in watermark-driven (event-time) mode.
-    ///
-    /// Out-of-order events extend or merge the correct session by their own
-    /// timestamp; a session closes only when the watermark passes
-    /// `session_end + gap`, never on arrival of a later event.
-    pub fn new_watermark_driven(gap: Duration) -> Self {
-        let mut w = Self::new(gap);
-        w.watermark_driven = true;
-        w
-    }
-
-    /// Whether this session window closes on watermark advance instead of
-    /// on arrival / wall clock.
-    pub const fn is_watermark_driven(&self) -> bool {
-        self.watermark_driven
-    }
-
-    /// Add a shared event to the session window.
-    /// Returns the completed session if the gap was exceeded.
-    pub fn add_shared(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
-        if self.watermark_driven {
-            self.insert_event_time(event);
-            return None;
-        }
-        let event_time = event.timestamp;
-        if let Some(last_time) = self.last_event_time {
-            if event_time - last_time > self.gap {
-                // Gap exceeded — close current session, start new one
-                let completed = self.columnar.take_all();
-                self.columnar.push(event);
-                self.last_event_time = Some(event_time);
-                return Some(completed);
-            }
-        }
-        // Within session gap (or first event)
-        self.columnar.push(event);
-        self.last_event_time = Some(event_time);
-        None
-    }
-
-    /// File an event into the open session set by its own timestamp,
-    /// merging sessions the event bridges (C2b event-time mode).
-    fn insert_event_time(&mut self, event: SharedEvent) {
-        let ts = event.timestamp;
-        // First session whose extended interval [start − gap, end + gap]
-        // can still reach `ts` from the left.
-        let idx = self
-            .open_sessions
-            .partition_point(|s| s.end + self.gap < ts);
-        if let Some(session) = self.open_sessions.get_mut(idx) {
-            if ts >= session.start - self.gap {
-                // Joins this session; extending the end may bridge into the
-                // following session(s).
-                if ts < session.start {
-                    session.start = ts;
-                }
-                if ts > session.end {
-                    session.end = ts;
-                }
-                session.events.push(event);
-                while idx + 1 < self.open_sessions.len()
-                    && self.open_sessions[idx + 1].start - self.open_sessions[idx].end <= self.gap
-                {
-                    let next = self.open_sessions.remove(idx + 1);
-                    let session = &mut self.open_sessions[idx];
-                    if next.end > session.end {
-                        session.end = next.end;
-                    }
-                    session.events.extend(next.events);
-                }
-                return;
-            }
-        }
-        // Standalone session between idx-1 and idx.
-        self.open_sessions.insert(
-            idx,
-            OpenSession {
-                start: ts,
-                end: ts,
-                events: vec![event],
-            },
-        );
-    }
-
-    /// Close every open session the watermark has passed (C2b event-time
-    /// mode): a session graduates when `wm ≥ session_end + gap`. Returns one
-    /// `(session_start_ms, events)` entry per closed session, in ascending
-    /// session-start order.
-    pub fn drain_watermark(&mut self, wm: DateTime<Utc>) -> Vec<(i64, Vec<SharedEvent>)> {
-        let mut out = Vec::new();
-        let gap = self.gap;
-        let mut i = 0;
-        while i < self.open_sessions.len() {
-            if wm >= self.open_sessions[i].end + gap {
-                let s = self.open_sessions.remove(i);
-                out.push((s.start.timestamp_millis(), s.events));
-            } else {
-                i += 1;
-            }
-        }
-        out
-    }
-
-    /// Whether any event-time sessions are still open (C2b watermark mode).
-    pub fn has_open_sessions(&self) -> bool {
-        !self.open_sessions.is_empty()
-    }
-
-    /// Add an event (wraps in Arc).
-    pub fn add(&mut self, event: Event) -> Option<Vec<Event>> {
-        self.add_shared(Arc::new(event))
-            .map(|events| events.into_iter().map(|e| (*e).clone()).collect())
-    }
-
-    /// Check if this session has expired (last event time + gap < now).
-    /// Returns accumulated events if expired, None otherwise.
-    ///
-    /// Watermark-driven sessions close on event time, never on the wall
-    /// clock, so this sweep is a no-op for them (they graduate via
-    /// [`Self::drain_watermark`]).
-    pub fn check_expired(&mut self, now: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
-        if self.watermark_driven {
-            return None;
-        }
-        if let Some(last) = self.last_event_time {
-            if now - last > self.gap {
-                return Some(self.flush_shared());
-            }
-        }
-        None
-    }
-
-    /// Get the configured gap duration.
-    pub const fn gap(&self) -> Duration {
-        self.gap
-    }
-
-    /// Flush all events as SharedEvent references.
-    pub fn flush_shared(&mut self) -> Vec<SharedEvent> {
-        self.last_event_time = None;
-        if self.watermark_driven {
-            let mut all: Vec<SharedEvent> = Vec::new();
-            for s in self.open_sessions.drain(..) {
-                all.extend(s.events);
-            }
-            return all;
-        }
-        self.columnar.take_all()
-    }
-
-    /// Flush and return the columnar buffer for SIMD-optimized aggregations.
-    pub fn flush_columnar(&mut self) -> ColumnarBuffer {
-        self.last_event_time = None;
-        std::mem::take(&mut self.columnar)
-    }
-
-    /// Flush all events (clones for backward compatibility).
-    pub fn flush(&mut self) -> Vec<Event> {
-        self.flush_shared()
-            .into_iter()
-            .map(|e| (*e).clone())
-            .collect()
-    }
-
-    /// Serialize the buffered events for a checkpoint — the open event-time
-    /// sessions in watermark mode, the single columnar buffer otherwise.
-    pub(crate) fn checkpoint_events(&self) -> Vec<SerializableEvent> {
-        if self.watermark_driven {
-            return self
-                .open_sessions
-                .iter()
-                .flat_map(|s| s.events.iter())
-                .map(|e| SerializableEvent::from(e.as_ref()))
-                .collect();
-        }
-        self.columnar
-            .events()
-            .iter()
-            .map(|e| SerializableEvent::from(e.as_ref()))
-            .collect()
-    }
-
-    /// Create a checkpoint of the current session state.
-    pub fn checkpoint(&self) -> WindowCheckpoint {
-        WindowCheckpoint {
-            events: self.checkpoint_events(),
-            window_start_ms: self.last_event_time.map(|t| t.timestamp_millis()),
-            last_emit_ms: None,
-            partitions: std::collections::HashMap::new(),
-        }
-    }
-
-    /// Restore session state from a checkpoint.
-    pub fn restore(&mut self, cp: &WindowCheckpoint) {
-        if self.watermark_driven {
-            // Re-file each event through the event-time path; session
-            // intervals and merges are rebuilt from the timestamps.
-            self.open_sessions.clear();
-            for se in &cp.events {
-                self.insert_event_time(Arc::new(Event::from(se.clone())));
-            }
-            return;
-        }
-        let events: Vec<SharedEvent> = cp
-            .events
-            .iter()
-            .map(|se| Arc::new(Event::from(se.clone())))
-            .collect();
-        self.columnar = ColumnarBuffer::from_events(events);
-        self.last_event_time = cp.window_start_ms.and_then(DateTime::from_timestamp_millis);
-    }
-
-    /// Advance watermark — close session if watermark exceeds last_event_time + gap.
-    pub fn advance_watermark(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
-        if let Some(last) = self.last_event_time {
-            if wm >= last + self.gap && !self.columnar.is_empty() {
-                return Some(self.flush_shared());
-            }
-        }
-        None
-    }
-
-    /// Close the session once event time `wm` is more than the gap past its
-    /// last event, exactly as an event arriving at `wm` would: an event right
-    /// at the gap still belongs to the session.
-    pub fn close_past(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
-        let last = self.last_event_time?;
-        if wm - last <= self.gap {
-            return None;
-        }
-        let events = self.flush_shared();
-        (!events.is_empty()).then_some(events)
-    }
-}
-
-impl ColumnarAccess for SessionWindow {
-    fn columnar(&self) -> &ColumnarBuffer {
-        &self.columnar
-    }
-
-    fn columnar_mut(&mut self) -> &mut ColumnarBuffer {
-        &mut self.columnar
-    }
-}
-
-/// A partitioned session window that maintains separate sessions per partition key
-#[derive(Debug)]
-pub struct PartitionedSessionWindow {
-    partition_key: String,
-    gap: Duration,
-    windows: FxHashMap<String, SessionWindow>,
-    /// No session ends before this (a lower bound, exact after each scan):
-    /// until the event clock reaches it, there is nothing to scan.
-    next_due: Option<DateTime<Utc>>,
-    /// C2b event-time mode: per-key sessions are created watermark-driven
-    /// and close only via [`Self::drain_watermark`].
-    watermark_driven: bool,
-}
-
-impl PartitionedSessionWindow {
-    pub fn new(partition_key: String, gap: Duration) -> Self {
-        Self {
-            partition_key,
-            gap,
-            windows: FxHashMap::default(),
-            next_due: None,
-            watermark_driven: false,
-        }
-    }
-
-    /// Create a partitioned session window in watermark-driven (event-time)
-    /// mode. See [`SessionWindow::new_watermark_driven`].
-    pub fn new_watermark_driven(partition_key: String, gap: Duration) -> Self {
-        let mut w = Self::new(partition_key, gap);
-        w.watermark_driven = true;
-        w
-    }
-
-    /// Whether per-key sessions close on watermark advance instead of on
-    /// arrival / wall clock.
-    pub const fn is_watermark_driven(&self) -> bool {
-        self.watermark_driven
-    }
-
-    /// Add a shared event to the appropriate partition session.
-    pub fn add_shared(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
-        let key = event.get(&self.partition_key).map_or_else(
-            || "default".to_string(),
-            |v| v.to_partition_key().into_owned(),
-        );
-
-        let watermark_driven = self.watermark_driven;
-        let gap = self.gap;
-        let window = self.windows.entry(key).or_insert_with(|| {
-            if watermark_driven {
-                SessionWindow::new_watermark_driven(gap)
-            } else {
-                SessionWindow::new(gap)
-            }
-        });
-
-        let out = window.add_shared(event);
-        if let Some(due) = window.last_event_time.map(|last| last + gap) {
-            self.next_due = Some(self.next_due.map_or(due, |current| current.min(due)));
-        }
-        out
-    }
-
-    /// [`SessionWindow::close_past`] for every partition, by partition key;
-    /// before the earliest possible end nothing is scanned. A closed
-    /// partition is dropped until its next event.
-    pub fn close_past(&mut self, wm: DateTime<Utc>) -> Vec<(String, Vec<SharedEvent>)> {
-        if self.next_due.is_some_and(|due| wm <= due) {
-            return Vec::new();
-        }
-        let mut closed: Vec<(String, Vec<SharedEvent>)> = self
-            .windows
-            .iter_mut()
-            .filter_map(|(key, window)| window.close_past(wm).map(|events| (key.clone(), events)))
-            .collect();
-        self.windows
-            .retain(|_, window| window.last_event_time.is_some());
-        let gap = self.gap;
-        self.next_due = self
-            .windows
-            .values()
-            .filter_map(|window| window.last_event_time.map(|last| last + gap))
-            .min();
-        closed.sort_by(|a, b| a.0.cmp(&b.0));
-        closed
-    }
-
-    /// Add an event (wraps in Arc).
-    pub fn add(&mut self, event: Event) -> Option<Vec<Event>> {
-        self.add_shared(Arc::new(event))
-            .map(|events| events.into_iter().map(|e| (*e).clone()).collect())
-    }
-
-    /// Check all partitions for expired sessions.
-    /// Returns a list of (partition_key, events) for each expired session,
-    /// and removes those partitions from the map.
-    ///
-    /// Watermark-driven sessions close on event time, never on the wall
-    /// clock — this sweep is a no-op for them.
-    pub fn check_expired(&mut self, now: DateTime<Utc>) -> Vec<(String, Vec<SharedEvent>)> {
-        if self.watermark_driven {
-            return Vec::new();
-        }
-        let mut expired = Vec::with_capacity(self.windows.len());
-        let mut to_remove = Vec::new();
-        for (key, window) in &mut self.windows {
-            if let Some(events) = window.check_expired(now) {
-                if !events.is_empty() {
-                    expired.push((key.clone(), events));
-                }
-                to_remove.push(key.clone());
-            }
-        }
-        for key in to_remove {
-            self.windows.remove(&key);
-        }
-        expired
-    }
-
-    /// Get the configured gap duration.
-    pub const fn gap(&self) -> Duration {
-        self.gap
-    }
-
-    /// Flush all partition sessions as SharedEvent references.
-    pub fn flush_shared(&mut self) -> Vec<SharedEvent> {
-        let mut all_events = Vec::new();
-        for window in self.windows.values_mut() {
-            all_events.extend(window.flush_shared());
-        }
-        all_events
-    }
-
-    /// Flush all partition sessions (clones for backward compatibility).
-    pub fn flush(&mut self) -> Vec<Event> {
-        self.flush_shared()
-            .into_iter()
-            .map(|e| (*e).clone())
-            .collect()
-    }
-
-    /// Create a checkpoint of all partition sessions.
-    pub fn checkpoint(&self) -> WindowCheckpoint {
-        let partitions = self
-            .windows
-            .iter()
-            .map(|(key, window)| {
-                (
-                    key.clone(),
-                    PartitionedWindowCheckpoint {
-                        events: window.checkpoint_events(),
-                        window_start_ms: window.last_event_time.map(|t| t.timestamp_millis()),
-                    },
-                )
-            })
-            .collect();
-
-        WindowCheckpoint {
-            events: Vec::new(),
-            window_start_ms: None,
-            last_emit_ms: None,
-            partitions,
-        }
-    }
-
-    /// Restore partition sessions from a checkpoint.
-    pub fn restore(&mut self, cp: &WindowCheckpoint) {
-        self.windows.clear();
-        for (key, pcp) in &cp.partitions {
-            if self.watermark_driven {
-                let mut window = SessionWindow::new_watermark_driven(self.gap);
-                for se in &pcp.events {
-                    window.insert_event_time(Arc::new(Event::from(se.clone())));
-                }
-                self.windows.insert(key.clone(), window);
-                continue;
-            }
-            let mut window = SessionWindow::new(self.gap);
-            let events: Vec<SharedEvent> = pcp
-                .events
-                .iter()
-                .map(|se| Arc::new(Event::from(se.clone())))
-                .collect();
-            window.columnar = ColumnarBuffer::from_events(events);
-            window.last_event_time = pcp
-                .window_start_ms
-                .and_then(DateTime::from_timestamp_millis);
-            self.windows.insert(key.clone(), window);
-        }
-    }
-
-    /// Advance watermark — close expired sessions across all partitions.
-    pub fn advance_watermark(&mut self, wm: DateTime<Utc>) -> Vec<(String, Vec<SharedEvent>)> {
-        let mut expired = Vec::with_capacity(self.windows.len());
-        let mut to_remove = Vec::new();
-        for (key, window) in &mut self.windows {
-            if let Some(events) = window.advance_watermark(wm) {
-                if !events.is_empty() {
-                    expired.push((key.clone(), events));
-                }
-                to_remove.push(key.clone());
-            }
-        }
-        for key in to_remove {
-            self.windows.remove(&key);
-        }
-        expired
-    }
-
-    /// Close graduated event-time sessions across all partitions (C2b
-    /// watermark mode). Returns one `(session_start_ms, partition_key,
-    /// events)` entry per closed session, ordered by session start then key;
-    /// partitions with no remaining open sessions are removed.
-    pub fn drain_watermark(&mut self, wm: DateTime<Utc>) -> Vec<(i64, String, Vec<SharedEvent>)> {
-        let mut out = Vec::new();
-        for (key, window) in &mut self.windows {
-            for (start, events) in window.drain_watermark(wm) {
-                out.push((start, key.clone(), events));
-            }
-        }
-        self.windows
-            .retain(|_, w| w.has_open_sessions() || !w.is_watermark_driven());
-        out.sort_by(|a, b| (a.0, a.1.as_str()).cmp(&(b.0, b.1.as_str())));
-        out
-    }
-}
-
-/// A partitioned tumbling window that maintains separate windows per partition key
-#[derive(Debug)]
-pub struct PartitionedTumblingWindow {
-    partition_key: String,
-    duration: Duration,
-    windows: FxHashMap<String, TumblingWindow>,
-    /// Each open window's end with its partition key, earliest first, so the
-    /// event clock closes the windows it reached without visiting the others.
-    /// An entry can be stale (its window moved on); closing re-files it.
-    ends: BTreeSet<(DateTime<Utc>, String)>,
-}
-
-impl PartitionedTumblingWindow {
-    /// Number of live partition keys currently held. Bounded by eviction of
-    /// empty windows on watermark advance (see `advance_watermark`).
-    pub fn partition_count(&self) -> usize {
-        self.windows.len()
-    }
-
-    pub fn new(partition_key: String, duration: Duration) -> Self {
-        Self {
-            partition_key,
-            duration,
-            windows: FxHashMap::default(),
-            ends: BTreeSet::new(),
-        }
-    }
-
-    /// Bin width. Used by the phase-2 columnar fusion compiler pass to
-    /// build a `StreamingPartitionedWindow` with the same bin size.
-    pub const fn duration(&self) -> Duration {
-        self.duration
-    }
-
-    /// Add a shared event to the appropriate partition window.
-    pub fn add_shared(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
-        let key = event.get(&self.partition_key).map_or_else(
-            || "default".to_string(),
-            |v| v.to_partition_key().into_owned(),
-        );
-        let duration = self.duration;
-        match self.windows.entry(key) {
-            Entry::Occupied(mut entry) => {
-                let before = entry.get().window_start;
-                let out = entry.get_mut().add_shared(event);
-                let after = entry.get().window_start;
-                if before != after {
-                    let key = entry.key().clone();
-                    if let Some(start) = before {
-                        self.ends.remove(&(start + duration, key.clone()));
-                    }
-                    if let Some(start) = after {
-                        self.ends.insert((start + duration, key));
-                    }
-                }
-                out
-            }
-            Entry::Vacant(entry) => {
-                let key = entry.key().clone();
-                let window = entry.insert(TumblingWindow::new(duration));
-                let out = window.add_shared(event);
-                if let Some(start) = window.window_start {
-                    self.ends.insert((start + duration, key));
-                }
-                out
-            }
-        }
-    }
-
-    fn rebuild_ends(&mut self) {
-        let duration = self.duration;
-        self.ends = self
-            .windows
-            .iter()
-            .filter_map(|(key, window)| {
-                window
-                    .window_start
-                    .map(|start| (start + duration, key.clone()))
-            })
-            .collect();
-    }
-
-    /// Add an event (wraps in Arc).
-    pub fn add(&mut self, event: Event) -> Option<Vec<Event>> {
-        self.add_shared(Arc::new(event))
-            .map(|events| events.into_iter().map(|e| (*e).clone()).collect())
-    }
-
-    /// Flush all partition windows as SharedEvent references.
-    pub fn flush_shared(&mut self) -> Vec<SharedEvent> {
-        let mut all_events = Vec::new();
-        for window in self.windows.values_mut() {
-            all_events.extend(window.flush_shared());
-        }
-        all_events
-    }
-
-    /// Flush all partition windows (clones for backward compatibility).
-    pub fn flush(&mut self) -> Vec<Event> {
-        self.flush_shared()
-            .into_iter()
-            .map(|e| (*e).clone())
-            .collect()
-    }
-
-    /// Create a checkpoint of all partition windows.
-    pub fn checkpoint(&self) -> WindowCheckpoint {
-        let partitions = self
-            .windows
-            .iter()
-            .map(|(key, window)| {
-                (
-                    key.clone(),
-                    PartitionedWindowCheckpoint {
-                        events: window
-                            .columnar
-                            .events()
-                            .iter()
-                            .map(|e| SerializableEvent::from(e.as_ref()))
-                            .collect(),
-                        window_start_ms: window.window_start.map(|t| t.timestamp_millis()),
-                    },
-                )
-            })
-            .collect();
-
-        WindowCheckpoint {
-            events: Vec::new(),
-            window_start_ms: None,
-            last_emit_ms: None,
-            partitions,
-        }
-    }
-
-    /// Restore partition windows from a checkpoint.
-    pub fn restore(&mut self, cp: &WindowCheckpoint) {
-        self.windows.clear();
-        for (key, pcp) in &cp.partitions {
-            let mut window = TumblingWindow::new(self.duration);
-            let events: Vec<SharedEvent> = pcp
-                .events
-                .iter()
-                .map(|se| Arc::new(Event::from(se.clone())))
-                .collect();
-            window.columnar = ColumnarBuffer::from_events(events);
-            window.window_start = pcp
-                .window_start_ms
-                .and_then(DateTime::from_timestamp_millis);
-            self.windows.insert(key.clone(), window);
-        }
-        self.rebuild_ends();
-    }
-
-    /// Advance watermark across all partitions.
-    pub fn advance_watermark(&mut self, wm: DateTime<Utc>) -> Vec<(String, Vec<SharedEvent>)> {
-        let mut results = Vec::new();
-        for (key, window) in &mut self.windows {
-            if let Some(events) = window.advance_watermark(wm) {
-                results.push((key.clone(), events));
-            }
-        }
-        // Evict partition keys whose window is now empty (fired past the
-        // watermark, or never filled) so a high-cardinality `partition_by`
-        // cannot grow this map without bound. A later event for the key simply
-        // re-creates its window — no data is lost. Mirrors the eviction the
-        // partitioned session window already performs.
-        self.windows.retain(|_, window| !window.is_empty());
-        self.rebuild_ends();
-        results
-    }
-
-    /// [`TumblingWindow::close_through`] for every partition whose window
-    /// event time `wm` has reached: one entry per closed window, earliest end
-    /// first. Only those windows are visited. A closed partition is dropped
-    /// until its next event, so a high-cardinality `partition_by` does not
-    /// grow the map.
-    pub fn close_through(&mut self, wm: DateTime<Utc>) -> Vec<(String, Vec<SharedEvent>)> {
-        let mut closed = Vec::new();
-        while self.ends.first().is_some_and(|(end, _)| *end <= wm) {
-            let Some((_, key)) = self.ends.pop_first() else {
-                break;
-            };
-            let Some(window) = self.windows.get_mut(&key) else {
-                continue;
-            };
-            let events = window.close_through(wm);
-            match window.window_start {
-                // A stale entry: the window moved on, and ends after `wm`.
-                Some(start) => {
-                    self.ends.insert((start + self.duration, key.clone()));
-                }
-                None => {
-                    self.windows.remove(&key);
-                }
-            }
-            if let Some(events) = events {
-                closed.push((key, events));
-            }
-        }
-        closed
-    }
-}
-
-/// A partitioned sliding window that maintains separate windows per partition key
-#[derive(Debug)]
-pub struct PartitionedSlidingWindow {
-    partition_key: String,
-    window_size: Duration,
-    slide_interval: Duration,
-    windows: FxHashMap<String, SlidingWindow>,
-    /// No partition's next slide comes before this (a lower bound, exact after
-    /// each scan): until the event clock reaches it, there is nothing to scan.
-    next_due: Option<DateTime<Utc>>,
-}
-
-impl PartitionedSlidingWindow {
-    /// Number of live partition keys currently held. Bounded by eviction of
-    /// empty windows on watermark advance (see `advance_watermark`).
-    pub fn partition_count(&self) -> usize {
-        self.windows.len()
-    }
-
-    pub fn new(partition_key: String, window_size: Duration, slide_interval: Duration) -> Self {
-        Self {
-            partition_key,
-            window_size,
-            slide_interval,
-            windows: FxHashMap::default(),
-            next_due: None,
-        }
-    }
-
-    /// Add a shared event to the appropriate partition window.
-    pub fn add_shared(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
-        let key = event.get(&self.partition_key).map_or_else(
-            || "default".to_string(),
-            |v| v.to_partition_key().into_owned(),
-        );
-
-        let window = self
-            .windows
-            .entry(key)
-            .or_insert_with(|| SlidingWindow::new(self.window_size, self.slide_interval));
-
-        let out = window.add_shared(event);
-        if let Some(due) = window.last_emit.map(|last| last + self.slide_interval) {
-            self.next_due = Some(self.next_due.map_or(due, |current| current.min(due)));
-        }
-        out
-    }
-
-    /// Add an event (wraps in Arc).
-    pub fn add(&mut self, event: Event) -> Option<Vec<Event>> {
-        self.add_shared(Arc::new(event))
-            .map(|events| events.into_iter().map(|e| (*e).clone()).collect())
-    }
-
-    /// Get all current events from all partitions as shared references.
-    pub fn current_all_shared(&self) -> Vec<SharedEvent> {
-        let mut all_events = Vec::new();
-        for window in self.windows.values() {
-            all_events.extend(window.current_shared());
-        }
-        all_events
-    }
-
-    /// Get all current events from all partitions (clones for backward compatibility).
-    pub fn current_all(&self) -> Vec<Event> {
-        self.current_all_shared()
-            .into_iter()
-            .map(|e| (*e).clone())
-            .collect()
-    }
-
-    /// Create a checkpoint of all partition windows.
-    pub fn checkpoint(&self) -> WindowCheckpoint {
-        let partitions = self
-            .windows
-            .iter()
-            .map(|(key, window)| {
-                (
-                    key.clone(),
-                    PartitionedWindowCheckpoint {
-                        events: window
-                            .events
-                            .iter()
-                            .map(|e| SerializableEvent::from(e.as_ref()))
-                            .collect(),
-                        window_start_ms: window.last_emit.map(|t| t.timestamp_millis()),
-                    },
-                )
-            })
-            .collect();
-
-        WindowCheckpoint {
-            events: Vec::new(),
-            window_start_ms: None,
-            last_emit_ms: None,
-            partitions,
-        }
-    }
-
-    /// Restore partition windows from a checkpoint.
-    pub fn restore(&mut self, cp: &WindowCheckpoint) {
-        self.windows.clear();
-        for (key, pcp) in &cp.partitions {
-            let mut window = SlidingWindow::new(self.window_size, self.slide_interval);
-            window.events = pcp
-                .events
-                .iter()
-                .map(|se| Arc::new(Event::from(se.clone())))
-                .collect::<Vec<_>>()
-                .into();
-            window.last_emit = pcp
-                .window_start_ms
-                .and_then(DateTime::from_timestamp_millis);
-            self.windows.insert(key.clone(), window);
-        }
-    }
-
-    /// Advance watermark across all partitions.
-    pub fn advance_watermark(&mut self, wm: DateTime<Utc>) -> Vec<(String, Vec<SharedEvent>)> {
-        let mut results = Vec::new();
-        for (key, window) in &mut self.windows {
-            if let Some(events) = window.advance_watermark(wm) {
-                results.push((key.clone(), events));
-            }
-        }
-        // Evict partition keys whose window is now empty (fired past the
-        // watermark, or never filled) so a high-cardinality `partition_by`
-        // cannot grow this map without bound. A later event for the key simply
-        // re-creates its window — no data is lost. Mirrors the eviction the
-        // partitioned session window already performs.
-        self.windows.retain(|_, window| !window.is_empty());
-        results
-    }
-
-    /// [`SlidingWindow::advance_watermark`] for the partitions whose next
-    /// slide event time `wm` has reached, by partition key. Nothing is scanned
-    /// before the earliest next slide.
-    pub fn advance_due(&mut self, wm: DateTime<Utc>) -> Vec<(String, Vec<SharedEvent>)> {
-        if self.next_due.is_some_and(|due| wm < due) {
-            return Vec::new();
-        }
-        let mut results: Vec<(String, Vec<SharedEvent>)> = self
-            .windows
-            .iter_mut()
-            .filter(|(_, window)| window.slide_due(wm))
-            .filter_map(|(key, window)| {
-                window
-                    .advance_watermark(wm)
-                    .map(|events| (key.clone(), events))
-            })
-            .collect();
-        self.windows.retain(|_, window| !window.is_empty());
-        let slide = self.slide_interval;
-        self.next_due = self
-            .windows
-            .values()
-            .filter_map(|window| window.last_emit.map(|last| last + slide))
-            .min();
-        results.sort_by(|a, b| a.0.cmp(&b.0));
-        results
+        self.events_since_emit = cp.since_emit.unwrap_or(0);
     }
 }
 
@@ -1751,682 +1584,9 @@ pub struct IncrementalAggregates {
     pub event_count: usize,
 }
 
-// =============================================================================
-// BINNED SLIDING WINDOW
-// =============================================================================
-
-/// Pre-aggregated values for a single time bin.
-#[derive(Debug, Clone)]
-struct BinAggregate {
-    sum: f64,
-    count: usize,
-    min: f64,
-    max: f64,
-}
-
-impl BinAggregate {
-    fn new() -> Self {
-        Self {
-            sum: 0.0,
-            count: 0,
-            min: f64::INFINITY,
-            max: f64::NEG_INFINITY,
-        }
-    }
-
-    fn add(&mut self, v: f64) {
-        self.sum += v;
-        self.count += 1;
-        if v < self.min {
-            self.min = v;
-        }
-        if v > self.max {
-            self.max = v;
-        }
-    }
-}
-
-/// A single time bin holding events and pre-aggregated values.
-#[derive(Debug, Clone)]
-struct WindowBin {
-    events: Vec<SharedEvent>,
-    /// Pre-aggregated values per tracked field.
-    aggregates: FxHashMap<String, BinAggregate>,
-}
-
-impl WindowBin {
-    fn new() -> Self {
-        Self {
-            events: Vec::new(),
-            aggregates: FxHashMap::default(),
-        }
-    }
-
-    fn add_event(&mut self, event: &SharedEvent, tracked_fields: &[String]) {
-        for field in tracked_fields {
-            if let Some(v) = event.get_float(field) {
-                if !v.is_nan() {
-                    self.aggregates
-                        .entry(field.clone())
-                        .or_insert_with(BinAggregate::new)
-                        .add(v);
-                }
-            }
-        }
-        self.events.push(Arc::clone(event));
-    }
-}
-
-/// A sliding window using time-binned aggregation for O(bins) emit cost.
-///
-/// Instead of storing individual events in a flat deque, events are grouped into
-/// time bins (one per slide interval). Sliding the window adds/removes entire bins
-/// rather than scanning individual events.
-///
-/// For a 1-hour window with 5-second slide, this means 720 bins instead of
-/// potentially millions of events — a 10x+ improvement for wide windows.
-///
-/// Decomposable aggregations (sum, count, avg, min, max) are pre-computed per bin,
-/// so emitting aggregates is O(bins_per_window) instead of O(events).
-#[derive(Debug)]
-#[allow(dead_code)]
-pub struct BinnedSlidingWindow {
-    window_size: Duration,
-    slide_interval: Duration,
-    /// Bins indexed by bin start time (milliseconds).
-    bins: BTreeMap<i64, WindowBin>,
-    /// Number of bins that fit in one window.
-    bins_per_window: usize,
-    /// Last emitted bin boundary (milliseconds). In watermark-driven mode
-    /// this is the start of the last *finalized* grid window instead.
-    last_emit_bin: Option<i64>,
-    /// Fields to track for pre-aggregation.
-    tracked_fields: Vec<String>,
-    /// Slide interval in milliseconds (cached for hot path).
-    slide_ms: i64,
-    /// Window size in milliseconds (cached for hot path).
-    window_ms: i64,
-    /// C2b event-time mode: when true, `add_shared` only buffers (never
-    /// self-fires) and emission/eviction happen exclusively in
-    /// [`Self::drain_watermark`] when the watermark passes a window end.
-    watermark_driven: bool,
-    /// C2b: how long bins stay resident past the watermark so
-    /// within-lateness events can still be admitted (milliseconds).
-    allowed_lateness_ms: i64,
-    /// Watermark mode: events that came after every grid window holding
-    /// them had been finalized, so that no result takes them.
-    late_events: u64,
-}
-
-impl BinnedSlidingWindow {
-    /// Whether this window currently holds no bins (hence no events) — used to
-    /// evict idle partition entries on watermark advance.
-    pub fn is_empty(&self) -> bool {
-        self.bins.is_empty()
-    }
-
-    /// Create a new binned sliding window.
-    ///
-    /// `tracked_fields` lists field names for which per-bin aggregates are
-    /// maintained. Pass an empty slice if only event-level access is needed.
-    pub fn new(
-        window_size: Duration,
-        slide_interval: Duration,
-        tracked_fields: Vec<String>,
-    ) -> Self {
-        let slide_ms = slide_interval.num_milliseconds().max(1);
-        let window_ms = window_size.num_milliseconds();
-        let bins_per_window = (window_ms / slide_ms) as usize;
-
-        Self {
-            window_size,
-            slide_interval,
-            bins: BTreeMap::new(),
-            bins_per_window,
-            last_emit_bin: None,
-            tracked_fields,
-            slide_ms,
-            window_ms,
-            watermark_driven: false,
-            allowed_lateness_ms: 0,
-            late_events: 0,
-        }
-    }
-
-    /// Watermark mode: events that came after every grid window holding them
-    /// had been finalized. They are kept in their bin, and no result takes
-    /// them (v1: accumulate, emit once).
-    pub const fn late_events(&self) -> u64 {
-        self.late_events
-    }
-
-    /// Create a binned window in watermark-driven (event-time) mode.
-    ///
-    /// Events are filed into slide-grid bins by their own timestamp; grid
-    /// windows `[w, w + window)` emit only when the watermark passes
-    /// `w + window` (see [`Self::drain_watermark`]). A tumbling event-time
-    /// window is expressed as `slide_interval == window_size`.
-    pub fn new_watermark_driven(
-        window_size: Duration,
-        slide_interval: Duration,
-        tracked_fields: Vec<String>,
-        allowed_lateness: Duration,
-    ) -> Self {
-        let mut w = Self::new(window_size, slide_interval, tracked_fields);
-        w.watermark_driven = true;
-        w.allowed_lateness_ms = allowed_lateness.num_milliseconds().max(0);
-        w
-    }
-
-    /// Whether this window emits on watermark advance instead of on arrival.
-    pub const fn is_watermark_driven(&self) -> bool {
-        self.watermark_driven
-    }
-
-    /// Compute the bin key (start time in ms) for a given event timestamp.
-    #[inline]
-    fn bin_key(&self, event_time_ms: i64) -> i64 {
-        (event_time_ms / self.slide_ms) * self.slide_ms
-    }
-
-    /// Add a shared event, returning window contents if slide interval reached.
-    ///
-    /// Returns `Some(events)` when the window slides, containing all events
-    /// currently within the window. Returns `None` otherwise.
-    pub fn add_shared(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
-        let event_time_ms = event.timestamp.timestamp_millis();
-        let bin_key = self.bin_key(event_time_ms);
-
-        // Watermark mode: the latest grid window holding the event starts at
-        // its bin; when that one is finalized, so are all the others.
-        if self.watermark_driven && self.last_emit_bin.is_some_and(|last| bin_key <= last) {
-            self.late_events += 1;
-        }
-
-        // Insert into bin
-        let bin = self.bins.entry(bin_key).or_insert_with(WindowBin::new);
-        bin.add_event(&event, &self.tracked_fields);
-
-        // C2b watermark mode: buffer only. Firing here (on arrival) would
-        // mis-place out-of-order events; emission and eviction are driven
-        // exclusively by `drain_watermark`.
-        if self.watermark_driven {
-            return None;
-        }
-
-        // Expire old bins
-        let cutoff = bin_key - self.window_ms;
-        // split_off returns everything >= cutoff; we keep that part
-        let keep = self.bins.split_off(&cutoff);
-        self.bins = keep;
-
-        // Check if we should emit
-        let should_emit = match self.last_emit_bin {
-            None => true,
-            Some(last) => bin_key > last,
-        };
-
-        should_emit.then(|| {
-            self.last_emit_bin = Some(bin_key);
-            self.collect_events()
-        })
-    }
-
-    /// Collect all events from all bins (Arc clone, no deep copy).
-    fn collect_events(&self) -> Vec<SharedEvent> {
-        let estimated_size: usize = self.bins.values().map(|b| b.events.len()).sum();
-        let mut events = Vec::with_capacity(estimated_size);
-        for bin in self.bins.values() {
-            events.extend(bin.events.iter().map(Arc::clone));
-        }
-        events
-    }
-
-    /// Get pre-aggregated results across all bins for a given field.
-    ///
-    /// This is O(bins_per_window) — much faster than scanning all events.
-    /// Returns `None` if no data exists for the field.
-    pub fn bin_aggregates(&self, field: &str) -> Option<IncrementalAggregates> {
-        let mut sum = 0.0;
-        let mut count = 0usize;
-        let mut min = f64::INFINITY;
-        let mut max = f64::NEG_INFINITY;
-        let mut event_count = 0usize;
-
-        for bin in self.bins.values() {
-            event_count += bin.events.len();
-            if let Some(agg) = bin.aggregates.get(field) {
-                sum += agg.sum;
-                count += agg.count;
-                if agg.min < min {
-                    min = agg.min;
-                }
-                if agg.max > max {
-                    max = agg.max;
-                }
-            }
-        }
-
-        if count == 0 {
-            return None;
-        }
-
-        Some(IncrementalAggregates {
-            sum,
-            count,
-            avg: Some(sum / count as f64),
-            min: Some(min),
-            max: Some(max),
-            event_count,
-        })
-    }
-
-    /// Get current window contents as shared references.
-    pub fn current_shared(&self) -> Vec<SharedEvent> {
-        self.collect_events()
-    }
-
-    /// Number of bins currently in the window.
-    pub fn bin_count(&self) -> usize {
-        self.bins.len()
-    }
-
-    /// Create a checkpoint of the current window state.
-    pub fn checkpoint(&self) -> WindowCheckpoint {
-        // Serialize all events from all bins (aggregates are recomputed on restore)
-        let events: Vec<SerializableEvent> = self
-            .bins
-            .values()
-            .flat_map(|bin| bin.events.iter())
-            .map(|e| SerializableEvent::from(e.as_ref()))
-            .collect();
-
-        WindowCheckpoint {
-            events,
-            window_start_ms: None,
-            last_emit_ms: self.last_emit_bin,
-            partitions: std::collections::HashMap::new(),
-        }
-    }
-
-    /// Restore window state from a checkpoint.
-    pub fn restore(&mut self, cp: &WindowCheckpoint) {
-        self.bins.clear();
-        self.last_emit_bin = cp.last_emit_ms;
-
-        // Re-insert all events into bins (aggregates recomputed automatically)
-        for se in &cp.events {
-            let event = Arc::new(Event::from(se.clone()));
-            let event_time_ms = event.timestamp.timestamp_millis();
-            let bin_key = self.bin_key(event_time_ms);
-
-            let bin = self.bins.entry(bin_key).or_insert_with(WindowBin::new);
-            bin.add_event(&event, &self.tracked_fields);
-        }
-    }
-
-    /// Whether event time `wm` is in a later bin than the last emission, so
-    /// that [`Self::advance_watermark`] would emit.
-    pub fn slide_due(&self, wm: DateTime<Utc>) -> bool {
-        !self.bins.is_empty()
-            && self
-                .last_emit_bin
-                .is_none_or(|last| self.bin_key(wm.timestamp_millis()) > last)
-    }
-
-    /// Advance watermark — emit window if slide interval has passed.
-    pub fn advance_watermark(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
-        let wm_ms = wm.timestamp_millis();
-
-        // Expire old bins
-        let cutoff = wm_ms - self.window_ms;
-        let keep = self.bins.split_off(&cutoff);
-        self.bins = keep;
-
-        let should_emit = match self.last_emit_bin {
-            None => !self.bins.is_empty(),
-            Some(last) => {
-                let current_bin = self.bin_key(wm_ms);
-                current_bin > last && !self.bins.is_empty()
-            }
-        };
-
-        should_emit.then(|| {
-            self.last_emit_bin = Some(self.bin_key(wm_ms));
-            self.collect_events()
-        })
-    }
-
-    /// Drain every grid window whose end the watermark has passed (C2b
-    /// event-time mode).
-    ///
-    /// Windows are the slide-grid intervals `[w, w + window)` for `w` a
-    /// multiple of the slide. A window graduates when `w + window ≤ wm`;
-    /// graduated windows are returned in ascending window-start order, each
-    /// as its own `(window_start_ms, events)` entry so a downstream
-    /// aggregation runs once per window instead of merging simultaneous
-    /// graduations. Windows at or below the horizon are final even when
-    /// empty: a later within-lateness event may still be admitted into a
-    /// resident bin, but an already-graduated window is never re-emitted
-    /// (v1 semantics: accumulate and emit once; no retraction).
-    ///
-    /// Bins are evicted only once `bin_start + window < wm − allowed_lateness`,
-    /// keeping them resident through the lateness horizon.
-    pub fn drain_watermark(&mut self, wm_ms: i64) -> Vec<(i64, Vec<SharedEvent>)> {
-        let mut emissions = Vec::new();
-        let (w_ms, s_ms) = (self.window_ms, self.slide_ms);
-        let Some(emit_horizon) = wm_ms.checked_sub(w_ms) else {
-            return emissions;
-        };
-        // Largest final window start: every grid window at or below this has
-        // been passed by the watermark.
-        let grid_horizon = emit_horizon.div_euclid(s_ms) * s_ms;
-
-        if let Some(&min_bin) = self.bins.keys().next() {
-            // First candidate: the window after the last finalized one, or
-            // the earliest grid window overlapping the oldest bin.
-            let mut w = match self.last_emit_bin {
-                Some(last) => last + s_ms,
-                None => ((min_bin - w_ms).div_euclid(s_ms) + 1) * s_ms,
-            };
-            while w <= grid_horizon {
-                match self.bins.range(w..).next() {
-                    None => break,
-                    Some((&next_bin, _)) if next_bin >= w + w_ms => {
-                        // Empty stretch: jump to the first grid window that
-                        // overlaps the next occupied bin.
-                        let jump = ((next_bin - w_ms).div_euclid(s_ms) + 1) * s_ms;
-                        w = jump.max(w + s_ms);
-                    }
-                    Some(_) => {
-                        let end = w + w_ms;
-                        let mut events: Vec<SharedEvent> = Vec::new();
-                        for bin in self.bins.range(w..end).map(|(_, b)| b) {
-                            // The trailing bin may straddle the window end
-                            // when the window is not a multiple of the slide.
-                            events.extend(
-                                bin.events
-                                    .iter()
-                                    .filter(|e| e.timestamp.timestamp_millis() < end)
-                                    .map(Arc::clone),
-                            );
-                        }
-                        if !events.is_empty() {
-                            emissions.push((w, events));
-                        }
-                        w += s_ms;
-                    }
-                }
-            }
-        }
-
-        if self.last_emit_bin.is_none_or(|last| grid_horizon > last) {
-            self.last_emit_bin = Some(grid_horizon);
-        }
-
-        // Evict bins past the lateness horizon: bin_end < wm − lateness.
-        let evict_cutoff = wm_ms
-            .saturating_sub(self.allowed_lateness_ms)
-            .saturating_sub(w_ms);
-        let keep = self.bins.split_off(&evict_cutoff);
-        self.bins = keep;
-
-        emissions
-    }
-}
-
-/// A partitioned binned sliding window that maintains separate binned windows per partition key.
-#[derive(Debug)]
-pub struct PartitionedBinnedSlidingWindow {
-    partition_key: String,
-    window_size: Duration,
-    slide_interval: Duration,
-    tracked_fields: Vec<String>,
-    windows: FxHashMap<String, BinnedSlidingWindow>,
-    /// C2b event-time mode: per-key windows are created watermark-driven and
-    /// emit only via [`Self::drain_watermark`].
-    watermark_driven: bool,
-    /// C2b: lateness slack forwarded to per-key windows.
-    allowed_lateness: Duration,
-    /// The slide bin of the clock at the last scan: partitions only come due
-    /// when the clock enters a later bin.
-    last_due_bin: Option<i64>,
-    /// [`BinnedSlidingWindow::late_events`] of every partition, kept here
-    /// since an idle partition's window is dropped.
-    late_events: u64,
-}
-
-impl PartitionedBinnedSlidingWindow {
-    pub fn new(
-        partition_key: String,
-        window_size: Duration,
-        slide_interval: Duration,
-        tracked_fields: Vec<String>,
-    ) -> Self {
-        Self {
-            partition_key,
-            window_size,
-            slide_interval,
-            tracked_fields,
-            windows: FxHashMap::default(),
-            watermark_driven: false,
-            allowed_lateness: Duration::zero(),
-            last_due_bin: None,
-            late_events: 0,
-        }
-    }
-
-    /// [`BinnedSlidingWindow::late_events`] over all partitions.
-    pub const fn late_events(&self) -> u64 {
-        self.late_events
-    }
-
-    /// Create a partitioned binned window in watermark-driven (event-time)
-    /// mode. See [`BinnedSlidingWindow::new_watermark_driven`].
-    pub fn new_watermark_driven(
-        partition_key: String,
-        window_size: Duration,
-        slide_interval: Duration,
-        tracked_fields: Vec<String>,
-        allowed_lateness: Duration,
-    ) -> Self {
-        let mut w = Self::new(partition_key, window_size, slide_interval, tracked_fields);
-        w.watermark_driven = true;
-        w.allowed_lateness = allowed_lateness;
-        w
-    }
-
-    /// Whether per-key windows emit on watermark advance instead of on arrival.
-    pub const fn is_watermark_driven(&self) -> bool {
-        self.watermark_driven
-    }
-
-    /// Construct a per-key inner window in the mode this partitioned window
-    /// was compiled in.
-    fn new_inner_window(&self) -> BinnedSlidingWindow {
-        if self.watermark_driven {
-            BinnedSlidingWindow::new_watermark_driven(
-                self.window_size,
-                self.slide_interval,
-                self.tracked_fields.clone(),
-                self.allowed_lateness,
-            )
-        } else {
-            BinnedSlidingWindow::new(
-                self.window_size,
-                self.slide_interval,
-                self.tracked_fields.clone(),
-            )
-        }
-    }
-
-    /// Add a shared event to the appropriate partition window.
-    pub fn add_shared(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
-        let key = event.get(&self.partition_key).map_or_else(
-            || "default".to_string(),
-            |v| v.to_partition_key().into_owned(),
-        );
-
-        if let Some(window) = self.windows.get_mut(&key) {
-            let before = window.late_events();
-            let result = window.add_shared(event);
-            self.late_events += window.late_events() - before;
-            return result;
-        }
-        let mut window = self.new_inner_window();
-        let result = window.add_shared(event);
-        self.windows.insert(key, window);
-        result
-    }
-
-    /// Get all current events from all partitions.
-    pub fn current_all_shared(&self) -> Vec<SharedEvent> {
-        let mut all_events = Vec::new();
-        for window in self.windows.values() {
-            all_events.extend(window.current_shared());
-        }
-        all_events
-    }
-
-    /// Create a checkpoint of all partition windows.
-    pub fn checkpoint(&self) -> WindowCheckpoint {
-        let partitions = self
-            .windows
-            .iter()
-            .map(|(key, window)| {
-                let events: Vec<SerializableEvent> = window
-                    .bins
-                    .values()
-                    .flat_map(|bin| bin.events.iter())
-                    .map(|e| SerializableEvent::from(e.as_ref()))
-                    .collect();
-
-                (
-                    key.clone(),
-                    PartitionedWindowCheckpoint {
-                        events,
-                        window_start_ms: window.last_emit_bin,
-                    },
-                )
-            })
-            .collect();
-
-        WindowCheckpoint {
-            events: Vec::new(),
-            window_start_ms: None,
-            last_emit_ms: None,
-            partitions,
-        }
-    }
-
-    /// Restore partition windows from a checkpoint.
-    pub fn restore(&mut self, cp: &WindowCheckpoint) {
-        self.windows.clear();
-        for (key, pcp) in &cp.partitions {
-            let mut window = self.new_inner_window();
-            window.last_emit_bin = pcp.window_start_ms;
-
-            for se in &pcp.events {
-                let event = Arc::new(Event::from(se.clone()));
-                let event_time_ms = event.timestamp.timestamp_millis();
-                let bin_key = window.bin_key(event_time_ms);
-
-                let bin = window.bins.entry(bin_key).or_insert_with(WindowBin::new);
-                bin.add_event(&event, &self.tracked_fields);
-            }
-
-            self.windows.insert(key.clone(), window);
-        }
-    }
-
-    /// Advance watermark across all partitions.
-    pub fn advance_watermark(&mut self, wm: DateTime<Utc>) -> Vec<(String, Vec<SharedEvent>)> {
-        let mut results = Vec::new();
-        for (key, window) in &mut self.windows {
-            if let Some(events) = window.advance_watermark(wm) {
-                results.push((key.clone(), events));
-            }
-        }
-        // Evict partition keys whose window is now empty (fired past the
-        // watermark, or never filled) so a high-cardinality `partition_by`
-        // cannot grow this map without bound. A later event for the key simply
-        // re-creates its window — no data is lost. Mirrors the eviction the
-        // partitioned session window already performs.
-        self.windows.retain(|_, window| !window.is_empty());
-        results
-    }
-
-    /// [`Self::advance_watermark`] once per slide bin of event time `wm`,
-    /// by partition key: within a bin, no partition can come due again.
-    pub fn advance_due(&mut self, wm: DateTime<Utc>) -> Vec<(String, Vec<SharedEvent>)> {
-        let slide_ms = self.slide_interval.num_milliseconds().max(1);
-        let bin = wm.timestamp_millis().div_euclid(slide_ms);
-        if self.last_due_bin.is_some_and(|last| bin <= last) {
-            return Vec::new();
-        }
-        self.last_due_bin = Some(bin);
-        let mut due = self.advance_watermark(wm);
-        due.sort_by(|a, b| a.0.cmp(&b.0));
-        due
-    }
-
-    /// Drain graduated grid windows across all partitions (C2b event-time
-    /// mode). Returns one `(window_start_ms, partition_key, events)` entry
-    /// per graduated per-key window, ordered by window start then key so
-    /// output is deterministic.
-    pub fn drain_watermark(&mut self, wm_ms: i64) -> Vec<(i64, String, Vec<SharedEvent>)> {
-        let mut out = Vec::new();
-        for (key, window) in &mut self.windows {
-            for (start, events) in window.drain_watermark(wm_ms) {
-                out.push((start, key.clone(), events));
-            }
-        }
-        out.sort_by(|a, b| (a.0, a.1.as_str()).cmp(&(b.0, b.1.as_str())));
-        out
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_tumbling_window() {
-        let mut window = TumblingWindow::new(Duration::seconds(5));
-        let base_time = Utc::now();
-
-        // Add events within first window
-        for i in 0..3 {
-            let event = Event::new("Test").with_timestamp(base_time + Duration::seconds(i));
-            assert!(window.add(event).is_none());
-        }
-
-        // Add event that triggers new window
-        let event = Event::new("Test").with_timestamp(base_time + Duration::seconds(6));
-        let result = window.add(event);
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().len(), 3);
-    }
-
-    #[test]
-    fn test_sliding_window() {
-        let mut window = SlidingWindow::new(Duration::seconds(10), Duration::seconds(2));
-        let base_time = Utc::now();
-
-        // Add first event - should emit
-        let event = Event::new("Test").with_timestamp(base_time);
-        assert!(window.add(event).is_some());
-
-        // Add event within slide interval - should not emit
-        let event = Event::new("Test").with_timestamp(base_time + Duration::seconds(1));
-        assert!(window.add(event).is_none());
-
-        // Add event after slide interval - should emit
-        let event = Event::new("Test").with_timestamp(base_time + Duration::seconds(3));
-        let result = window.add(event);
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().len(), 3);
-    }
 
     #[test]
     fn test_count_window() {
@@ -2493,107 +1653,6 @@ mod tests {
                 assert_eq!(result.unwrap().len(), 5);
             }
         }
-    }
-
-    #[test]
-    fn test_tumbling_window_flush() {
-        let mut window = TumblingWindow::new(Duration::seconds(10));
-        let base_time = Utc::now();
-
-        // Add some events
-        for i in 0..3 {
-            let event = Event::new("Test").with_timestamp(base_time + Duration::seconds(i));
-            window.add(event);
-        }
-
-        // Flush should return all events
-        let flushed = window.flush();
-        assert_eq!(flushed.len(), 3);
-    }
-
-    #[test]
-    fn test_sliding_window_current() {
-        let mut window = SlidingWindow::new(Duration::seconds(10), Duration::seconds(1));
-        let base_time = Utc::now();
-
-        // Add events
-        window.add(Event::new("Test").with_timestamp(base_time));
-        window.add(Event::new("Test").with_timestamp(base_time + Duration::seconds(1)));
-        window.add(Event::new("Test").with_timestamp(base_time + Duration::seconds(2)));
-
-        // current() should return all events in window
-        let current = window.current();
-        assert_eq!(current.len(), 3);
-    }
-
-    #[test]
-    fn test_sliding_window_expiry() {
-        let mut window = SlidingWindow::new(Duration::seconds(5), Duration::seconds(1));
-        let base_time = Utc::now();
-
-        // Add early event
-        window.add(Event::new("Test").with_timestamp(base_time));
-
-        // Add event much later - should expire the first one
-        let later_event = Event::new("Test").with_timestamp(base_time + Duration::seconds(10));
-        window.add(later_event);
-
-        // Current should only have the later event
-        let current = window.current();
-        assert_eq!(current.len(), 1);
-    }
-
-    #[test]
-    fn test_partitioned_tumbling_window() {
-        let mut window = PartitionedTumblingWindow::new("region".to_string(), Duration::seconds(5));
-        let base_time = Utc::now();
-
-        // Add events for "east" region
-        let event1 = Event::new("Test")
-            .with_timestamp(base_time)
-            .with_field("region", "east");
-        window.add(event1);
-
-        // Add events for "west" region
-        let event2 = Event::new("Test")
-            .with_timestamp(base_time)
-            .with_field("region", "west");
-        window.add(event2);
-
-        // Trigger east window completion
-        let event3 = Event::new("Test")
-            .with_timestamp(base_time + Duration::seconds(6))
-            .with_field("region", "east");
-        let result = window.add(event3);
-        assert!(result.is_some());
-        // Only "east" events should be in result
-        assert_eq!(result.unwrap().len(), 1);
-    }
-
-    #[test]
-    fn test_partitioned_sliding_window() {
-        let mut window = PartitionedSlidingWindow::new(
-            "region".to_string(),
-            Duration::seconds(10),
-            Duration::seconds(2),
-        );
-        let base_time = Utc::now();
-
-        // Add event for "east"
-        let event = Event::new("Test")
-            .with_timestamp(base_time)
-            .with_field("region", "east");
-        let result = window.add(event);
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().len(), 1);
-
-        // Add event for "west" within slide interval
-        let event = Event::new("Test")
-            .with_timestamp(base_time + Duration::seconds(1))
-            .with_field("region", "west");
-        let result = window.add(event);
-        // First event for west partition, should emit
-        assert!(result.is_some());
     }
 
     #[test]
@@ -2982,289 +2041,6 @@ mod tests {
         assert_eq!(agg.sum, 600.0);
     }
 
-    // ==========================================================================
-    // SessionWindow Tests
-    // ==========================================================================
-
-    #[test]
-    fn test_session_window_basic() {
-        let mut window = SessionWindow::new(Duration::seconds(5));
-        let base_time = Utc::now();
-
-        // Events within 5s gap — all in same session
-        assert!(window
-            .add(Event::new("Test").with_timestamp(base_time))
-            .is_none());
-        assert!(window
-            .add(Event::new("Test").with_timestamp(base_time + Duration::seconds(2)))
-            .is_none());
-        assert!(window
-            .add(Event::new("Test").with_timestamp(base_time + Duration::seconds(4)))
-            .is_none());
-
-        // Event after 6s gap — closes session
-        let result =
-            window.add(Event::new("Test").with_timestamp(base_time + Duration::seconds(10)));
-        assert!(result.is_some());
-        assert_eq!(
-            result.unwrap().len(),
-            3,
-            "First session should have 3 events"
-        );
-    }
-
-    #[test]
-    fn test_session_window_no_gap() {
-        let mut window = SessionWindow::new(Duration::seconds(10));
-        let base_time = Utc::now();
-
-        // All events within gap — no session closes
-        for i in 0..5 {
-            assert!(window
-                .add(Event::new("Test").with_timestamp(base_time + Duration::seconds(i)))
-                .is_none());
-        }
-
-        // Flush returns all events
-        let flushed = window.flush();
-        assert_eq!(flushed.len(), 5);
-    }
-
-    #[test]
-    fn test_session_window_multiple_sessions() {
-        let mut window = SessionWindow::new(Duration::seconds(3));
-        let base_time = Utc::now();
-
-        // Session 1: t=0, t=1, t=2
-        window.add(Event::new("Test").with_timestamp(base_time));
-        window.add(Event::new("Test").with_timestamp(base_time + Duration::seconds(1)));
-        window.add(Event::new("Test").with_timestamp(base_time + Duration::seconds(2)));
-
-        // Gap of 5s -> session 1 closes
-        let result =
-            window.add(Event::new("Test").with_timestamp(base_time + Duration::seconds(7)));
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().len(), 3);
-
-        // Session 2: t=7, t=8
-        window.add(Event::new("Test").with_timestamp(base_time + Duration::seconds(8)));
-
-        // Gap of 4s -> session 2 closes
-        let result =
-            window.add(Event::new("Test").with_timestamp(base_time + Duration::seconds(12)));
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().len(), 2);
-    }
-
-    #[test]
-    fn test_session_window_flush() {
-        let mut window = SessionWindow::new(Duration::seconds(5));
-        let base_time = Utc::now();
-
-        window.add(Event::new("Test").with_timestamp(base_time));
-        window.add(Event::new("Test").with_timestamp(base_time + Duration::seconds(1)));
-
-        let flushed = window.flush();
-        assert_eq!(flushed.len(), 2);
-
-        // After flush, window is empty
-        let flushed_again = window.flush();
-        assert_eq!(flushed_again.len(), 0);
-    }
-
-    // ==========================================================================
-    // PartitionedSessionWindow Tests
-    // ==========================================================================
-
-    #[test]
-    fn test_session_window_check_expired_not_expired() {
-        let mut window = SessionWindow::new(Duration::seconds(5));
-        let base_time = Utc::now();
-
-        // Add events
-        window.add(Event::new("Test").with_timestamp(base_time));
-        window.add(Event::new("Test").with_timestamp(base_time + Duration::seconds(2)));
-
-        // Check at a time within the gap — should not expire
-        let check_time = base_time + Duration::seconds(4);
-        assert!(window.check_expired(check_time).is_none());
-    }
-
-    #[test]
-    fn test_session_window_check_expired_returns_events() {
-        let mut window = SessionWindow::new(Duration::seconds(5));
-        let base_time = Utc::now();
-
-        // Add events
-        window.add(Event::new("Test").with_timestamp(base_time));
-        window.add(Event::new("Test").with_timestamp(base_time + Duration::seconds(1)));
-        window.add(Event::new("Test").with_timestamp(base_time + Duration::seconds(2)));
-
-        // Check at a time past the gap — should expire
-        let check_time = base_time + Duration::seconds(8);
-        let result = window.check_expired(check_time);
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().len(), 3);
-
-        // After expiry, window should be empty
-        let flushed = window.flush();
-        assert_eq!(flushed.len(), 0);
-    }
-
-    #[test]
-    fn test_session_window_check_expired_empty() {
-        let mut window = SessionWindow::new(Duration::seconds(5));
-        // Empty window should return None
-        assert!(window.check_expired(Utc::now()).is_none());
-    }
-
-    #[test]
-    fn test_session_window_gap_getter() {
-        let window = SessionWindow::new(Duration::seconds(7));
-        assert_eq!(window.gap(), Duration::seconds(7));
-    }
-
-    #[test]
-    fn test_partitioned_session_window_check_expired() {
-        let mut window = PartitionedSessionWindow::new("region".to_string(), Duration::seconds(5));
-        let base_time = Utc::now();
-
-        // Add events to two partitions at different times
-        window.add(
-            Event::new("Test")
-                .with_timestamp(base_time)
-                .with_field("region", "east"),
-        );
-        window.add(
-            Event::new("Test")
-                .with_timestamp(base_time + Duration::seconds(3))
-                .with_field("region", "west"),
-        );
-
-        // At base_time + 6s: east expired (last=0, gap=5), west still active (last=3)
-        // Note: partition keys are formatted via Display, which quotes strings
-        let check_time = base_time + Duration::seconds(6);
-        let expired = window.check_expired(check_time);
-        assert_eq!(expired.len(), 1);
-        assert_eq!(expired[0].1.len(), 1);
-
-        // At base_time + 9s: west now expired too
-        let check_time2 = base_time + Duration::seconds(9);
-        let expired2 = window.check_expired(check_time2);
-        assert_eq!(expired2.len(), 1);
-    }
-
-    #[test]
-    fn test_partitioned_session_window_removes_expired() {
-        let mut window = PartitionedSessionWindow::new("region".to_string(), Duration::seconds(3));
-        let base_time = Utc::now();
-
-        window.add(
-            Event::new("Test")
-                .with_timestamp(base_time)
-                .with_field("region", "east"),
-        );
-        window.add(
-            Event::new("Test")
-                .with_timestamp(base_time)
-                .with_field("region", "west"),
-        );
-
-        // Expire both partitions
-        let check_time = base_time + Duration::seconds(5);
-        let expired = window.check_expired(check_time);
-        assert_eq!(expired.len(), 2);
-
-        // After expiry, flush should return nothing
-        let flushed = window.flush();
-        assert_eq!(flushed.len(), 0);
-    }
-
-    #[test]
-    fn test_partitioned_session_window_gap_getter() {
-        let window = PartitionedSessionWindow::new("k".to_string(), Duration::seconds(10));
-        assert_eq!(window.gap(), Duration::seconds(10));
-    }
-
-    #[test]
-    fn test_partitioned_session_window() {
-        let mut window = PartitionedSessionWindow::new("region".to_string(), Duration::seconds(5));
-        let base_time = Utc::now();
-
-        // East: t=0, t=2
-        window.add(
-            Event::new("Test")
-                .with_timestamp(base_time)
-                .with_field("region", "east"),
-        );
-        window.add(
-            Event::new("Test")
-                .with_timestamp(base_time + Duration::seconds(2))
-                .with_field("region", "east"),
-        );
-
-        // West: t=0
-        window.add(
-            Event::new("Test")
-                .with_timestamp(base_time)
-                .with_field("region", "west"),
-        );
-
-        // East: gap of 6s -> east session closes
-        let result = window.add(
-            Event::new("Test")
-                .with_timestamp(base_time + Duration::seconds(8))
-                .with_field("region", "east"),
-        );
-        assert!(result.is_some());
-        assert_eq!(
-            result.unwrap().len(),
-            2,
-            "East session should have 2 events"
-        );
-
-        // West still open (no gap exceeded)
-        let result = window.add(
-            Event::new("Test")
-                .with_timestamp(base_time + Duration::seconds(3))
-                .with_field("region", "west"),
-        );
-        assert!(result.is_none(), "West session should still be open");
-    }
-
-    #[test]
-    fn test_tumbling_window_checkpoint_restore() {
-        let mut window = TumblingWindow::new(Duration::seconds(5));
-        let base_time = Utc::now();
-
-        // Add 2 events within first window
-        let e1 = Event::new("Test").with_timestamp(base_time);
-        assert!(window.add(e1).is_none());
-        let e2 = Event::new("Test").with_timestamp(base_time + Duration::seconds(1));
-        assert!(window.add(e2).is_none());
-
-        // Checkpoint
-        let cp = window.checkpoint();
-
-        // Restore into a new window
-        let mut restored = TumblingWindow::new(Duration::seconds(5));
-        restored.restore(&cp);
-
-        // Add event that triggers window close (falls into next window)
-        let e3 = Event::new("Test").with_timestamp(base_time + Duration::seconds(6));
-        let result = restored.add(e3);
-        assert!(
-            result.is_some(),
-            "Window should close on event past boundary"
-        );
-        let emitted = result.unwrap();
-        assert_eq!(
-            emitted.len(),
-            2,
-            "Restored window should contain the 2 checkpointed events"
-        );
-    }
-
     #[test]
     fn test_count_window_checkpoint_restore() {
         let mut window = CountWindow::new(3);
@@ -3337,578 +2113,341 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_session_window_checkpoint_restore() {
-        let mut window = SessionWindow::new(Duration::seconds(5));
-        let base_time = Utc::now();
-
-        // Add 2 events 1 second apart (within session gap)
-        let e1 = Event::new("Test").with_timestamp(base_time);
-        assert!(window.add(e1).is_none());
-        let e2 = Event::new("Test").with_timestamp(base_time + Duration::seconds(1));
-        assert!(window.add(e2).is_none());
-
-        // Checkpoint
-        let cp = window.checkpoint();
-
-        // Restore into a new window
-        let mut restored = SessionWindow::new(Duration::seconds(5));
-        restored.restore(&cp);
-
-        // Add event with 6s gap from last event to close the session
-        let e3 = Event::new("Test").with_timestamp(base_time + Duration::seconds(7));
-        let result = restored.add(e3);
-        assert!(
-            result.is_some(),
-            "Session should close due to gap exceeding 5s"
-        );
-        let emitted = result.unwrap();
-        assert_eq!(
-            emitted.len(),
-            2,
-            "Closed session should contain the 2 checkpointed events"
-        );
-    }
-
-    #[test]
-    fn test_tumbling_window_advance_watermark() {
-        let mut window = TumblingWindow::new(Duration::seconds(5));
-        let base_time = Utc::now();
-
-        // Add 3 events within first window
-        for i in 0..3 {
-            let event = Event::new("Test").with_timestamp(base_time + Duration::seconds(i));
-            assert!(window.add(event).is_none());
-        }
-
-        // Advance watermark past window boundary (base_time + 5s)
-        let result = window.advance_watermark(base_time + Duration::seconds(6));
-        assert!(
-            result.is_some(),
-            "Watermark past window end should emit events"
-        );
-        let emitted = result.unwrap();
-        assert_eq!(
-            emitted.len(),
-            3,
-            "All 3 events in the window should be emitted"
-        );
-    }
-
-    #[test]
-    fn test_session_window_advance_watermark() {
-        let mut window = SessionWindow::new(Duration::seconds(5));
-        let base_time = Utc::now();
-
-        // Add events within session
-        let e1 = Event::new("Test").with_timestamp(base_time);
-        assert!(window.add(e1).is_none());
-        let e2 = Event::new("Test").with_timestamp(base_time + Duration::seconds(2));
-        assert!(window.add(e2).is_none());
-
-        // Advance watermark past last_event_time + gap (base_time + 2s + 5s = base_time + 7s)
-        let result = window.advance_watermark(base_time + Duration::seconds(8));
-        assert!(
-            result.is_some(),
-            "Watermark past session gap should close the session"
-        );
-        let emitted = result.unwrap();
-        assert_eq!(
-            emitted.len(),
-            2,
-            "Closed session should contain the 2 events"
-        );
-    }
-
     // =========================================================================
-    // BinnedSlidingWindow tests
+    // Time windows: event time, closed by the clock only
     // =========================================================================
 
-    #[test]
-    fn test_binned_sliding_basic() {
-        // 10s window, 1s slide → 10 bins (ratio=10, triggers binned selection)
-        let mut window =
-            BinnedSlidingWindow::new(Duration::seconds(10), Duration::seconds(1), Vec::new());
-        // Use a fixed base time aligned to a second boundary
-        let base_time = DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
-
-        // First event should trigger emit (first event always emits)
-        let e1 = Arc::new(Event::new("A").with_timestamp(base_time));
-        let result = window.add_shared(e1);
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().len(), 1);
-
-        // Event in same bin should not emit (same second)
-        let e2 = Arc::new(Event::new("A").with_timestamp(base_time + Duration::milliseconds(500)));
-        let result = window.add_shared(e2);
-        assert!(result.is_none());
-
-        // Event in next bin should emit (next second)
-        let e3 = Arc::new(Event::new("A").with_timestamp(base_time + Duration::seconds(1)));
-        let result = window.add_shared(e3);
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().len(), 3); // all 3 events in window
+    fn at(secs: f64) -> DateTime<Utc> {
+        DateTime::from_timestamp_millis((secs * 1000.0) as i64).unwrap()
     }
 
-    #[test]
-    fn test_binned_sliding_expiry() {
-        // 5s window, 1s slide
-        let mut window =
-            BinnedSlidingWindow::new(Duration::seconds(5), Duration::seconds(1), Vec::new());
-        let base_time = DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
-
-        // Add events at t=0, t=1, t=2, t=3, t=4
-        for i in 0..5 {
-            let e = Arc::new(Event::new("A").with_timestamp(base_time + Duration::seconds(i)));
-            window.add_shared(e);
-        }
-
-        // At t=6, the t=0 bin should be expired
-        let e6 = Arc::new(Event::new("A").with_timestamp(base_time + Duration::seconds(6)));
-        let result = window.add_shared(e6);
-        assert!(result.is_some());
-        let events = result.unwrap();
-        // t=0 expired (cutoff = 6-5 = 1), so events at t=1,2,3,4,6 = 5 events
-        assert_eq!(events.len(), 5);
+    fn ev(secs: f64) -> Event {
+        Event::new("A")
+            .with_field("x", (secs * 10.0) as i64)
+            .with_timestamp(at(secs))
     }
 
-    #[test]
-    fn test_binned_sliding_equivalence_with_sliding() {
-        // Both windows should produce the same output events for the same input
-        let window_size = Duration::seconds(10);
-        let slide = Duration::seconds(1);
-        let mut binned = BinnedSlidingWindow::new(window_size, slide, Vec::new());
-        let mut regular = SlidingWindow::new(window_size, slide);
-        let base_time = DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
-
-        for i in 0..20 {
-            let e = Arc::new(Event::new("A").with_timestamp(base_time + Duration::seconds(i)));
-            let binned_result = binned.add_shared(Arc::clone(&e));
-            let regular_result = regular.add_shared(e);
-
-            match (&binned_result, &regular_result) {
-                (Some(b), Some(r)) => {
-                    assert_eq!(
-                        b.len(),
-                        r.len(),
-                        "Event count mismatch at t={i}: binned={}, regular={}",
-                        b.len(),
-                        r.len()
-                    );
-                }
-                (None, None) => {}
-                _ => panic!(
-                    "Emit mismatch at t={i}: binned={}, regular={}",
-                    binned_result.is_some(),
-                    regular_result.is_some()
-                ),
-            }
-        }
+    fn keyed(secs: f64, k: &str) -> Event {
+        ev(secs).with_field("k", k)
     }
 
-    #[test]
-    fn test_binned_sliding_bin_aggregates() {
-        let mut window = BinnedSlidingWindow::new(
-            Duration::seconds(10),
-            Duration::seconds(1),
-            vec!["value".to_string()],
-        );
-        let base_time = DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
-
-        // Add events with known values
-        for i in 0..5 {
-            let e = Event::new("A")
-                .with_timestamp(base_time + Duration::seconds(i))
-                .with_field("value", varpulis_core::Value::Float(i as f64 * 10.0));
-            window.add_shared(Arc::new(e));
-        }
-
-        let agg = window.bin_aggregates("value").unwrap();
-        assert_eq!(agg.count, 5);
-        assert!((agg.sum - 100.0).abs() < f64::EPSILON); // 0+10+20+30+40
-        assert!((agg.avg.unwrap() - 20.0).abs() < f64::EPSILON);
-        assert!((agg.min.unwrap() - 0.0).abs() < f64::EPSILON);
-        assert!((agg.max.unwrap() - 40.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn test_binned_sliding_checkpoint_restore() {
-        let mut window = BinnedSlidingWindow::new(
-            Duration::seconds(10),
-            Duration::seconds(1),
-            vec!["val".to_string()],
-        );
-        let base_time = DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
-
-        for i in 0..5 {
-            let e = Event::new("A")
-                .with_timestamp(base_time + Duration::seconds(i))
-                .with_field("val", varpulis_core::Value::Float(i as f64));
-            window.add_shared(Arc::new(e));
-        }
-
-        let cp = window.checkpoint();
-
-        // Restore into new window
-        let mut restored = BinnedSlidingWindow::new(
-            Duration::seconds(10),
-            Duration::seconds(1),
-            vec!["val".to_string()],
-        );
-        restored.restore(&cp);
-
-        // Verify event count
-        assert_eq!(restored.current_shared().len(), 5);
-        assert_eq!(restored.bin_count(), window.bin_count());
-
-        // Verify aggregates recomputed correctly
-        let orig_agg = window.bin_aggregates("val").unwrap();
-        let rest_agg = restored.bin_aggregates("val").unwrap();
-        assert_eq!(orig_agg.count, rest_agg.count);
-        assert!((orig_agg.sum - rest_agg.sum).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn test_binned_sliding_watermark() {
-        let mut window =
-            BinnedSlidingWindow::new(Duration::seconds(10), Duration::seconds(2), Vec::new());
-        let base_time = DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
-
-        // Add events at t=0, t=2, t=4, t=6, t=8
-        for i in (0..10).step_by(2) {
-            let e = Arc::new(Event::new("A").with_timestamp(base_time + Duration::seconds(i)));
-            window.add_shared(e);
-        }
-
-        // Advance watermark to t+12 — should expire some bins
-        // cutoff = 12-10 = 2, bins with key >= 2000ms survive
-        // Bins: 0,2000,4000,6000,8000 → bins 2000,4000,6000,8000 survive (4 events)
-        let result = window.advance_watermark(base_time + Duration::seconds(12));
-        assert!(
-            result.is_some(),
-            "Should emit after watermark advance past bins"
-        );
-        let events = result.unwrap();
-        assert_eq!(events.len(), 4, "t=0 expired, t=2,4,6,8 survive");
-    }
-
-    #[test]
-    fn test_partitioned_binned_sliding() {
-        let mut window = PartitionedBinnedSlidingWindow::new(
-            "device_id".to_string(),
-            Duration::seconds(10),
-            Duration::seconds(1),
-            Vec::new(),
-        );
-        let base_time = DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
-
-        // Add events for two partitions
-        let e1 = Event::new("A")
-            .with_timestamp(base_time)
-            .with_field("device_id", varpulis_core::Value::Str("dev1".into()));
-        window.add_shared(Arc::new(e1));
-
-        let e2 = Event::new("A")
-            .with_timestamp(base_time)
-            .with_field("device_id", varpulis_core::Value::Str("dev2".into()));
-        window.add_shared(Arc::new(e2));
-
-        // Trigger emit for dev1 at next slide
-        let e3 = Event::new("A")
-            .with_timestamp(base_time + Duration::seconds(1))
-            .with_field("device_id", varpulis_core::Value::Str("dev1".into()));
-        let result = window.add_shared(Arc::new(e3));
-        assert!(result.is_some());
-        // dev1 should have 2 events
-        assert_eq!(result.unwrap().len(), 2);
-
-        // All events across partitions
-        assert_eq!(window.current_all_shared().len(), 3);
-    }
-
-    #[test]
-    fn test_partitioned_binned_checkpoint_restore() {
-        let mut window = PartitionedBinnedSlidingWindow::new(
-            "key".to_string(),
-            Duration::seconds(10),
-            Duration::seconds(1),
-            Vec::new(),
-        );
-        let base_time = DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
-
-        for part in &["a", "b"] {
-            let e = Event::new("A")
-                .with_timestamp(base_time)
-                .with_field("key", varpulis_core::Value::Str((*part).into()));
-            window.add_shared(Arc::new(e));
-        }
-
-        let cp = window.checkpoint();
-        let mut restored = PartitionedBinnedSlidingWindow::new(
-            "key".to_string(),
-            Duration::seconds(10),
-            Duration::seconds(1),
-            Vec::new(),
-        );
-        restored.restore(&cp);
-
-        assert_eq!(restored.current_all_shared().len(), 2);
-    }
-
-    // =========================================================================
-    // C2b — watermark-driven (event-time) window modes
-    // =========================================================================
-
-    /// Fixed epoch-aligned event-time base (multiple of every window size
-    /// used below, so grid windows land on round offsets).
-    const C2B_BASE_MS: i64 = 1_700_000_000_000;
-
-    fn c2b_event(offset_ms: i64) -> SharedEvent {
-        Arc::new(
-            Event::new("T")
-                .with_timestamp(DateTime::from_timestamp_millis(C2B_BASE_MS + offset_ms).unwrap())
-                .with_field("v", offset_ms),
-        )
-    }
-
-    /// Window starts relative to the base, extracted for compact asserts.
-    fn rel_starts(emissions: &[(i64, Vec<SharedEvent>)]) -> Vec<(i64, Vec<i64>)> {
-        emissions
+    /// The times of each window's events, in seconds.
+    fn times(windows: &[Vec<SharedEvent>]) -> Vec<Vec<f64>> {
+        windows
             .iter()
-            .map(|(start, events)| {
-                (
-                    start - C2B_BASE_MS,
-                    events
-                        .iter()
-                        .map(|e| e.timestamp.timestamp_millis() - C2B_BASE_MS)
-                        .collect(),
-                )
+            .map(|w| {
+                w.iter()
+                    .map(|e| e.timestamp.timestamp_millis() as f64 / 1000.0)
+                    .collect()
             })
             .collect()
     }
 
     #[test]
-    fn binned_wm_never_self_fires_and_files_out_of_order_by_timestamp() {
-        // Tumbling event-time window: slide == window == 1s.
-        let mut w = BinnedSlidingWindow::new_watermark_driven(
-            Duration::seconds(1),
-            Duration::seconds(1),
-            Vec::new(),
-            Duration::zero(),
-        );
-        // Arrival order 0, 1, 3, 2 — ts=2 arrives after ts=3 crossed its
-        // window boundary. In arrival-driven mode the window would already
-        // have fired; here nothing fires on add.
-        for off in [0, 1_000, 3_000, 2_000] {
-            assert!(
-                w.add_shared(c2b_event(off)).is_none(),
-                "must never self-fire"
-            );
-        }
-        // Watermark reaches 3s: windows [0,1), [1,2), [2,3) graduate; the
-        // out-of-order ts=2 event sits in ITS window [2,3), not a later one.
-        let drained = rel_starts(&w.drain_watermark(C2B_BASE_MS + 3_000));
-        assert_eq!(
-            drained,
-            vec![(0, vec![0]), (1_000, vec![1_000]), (2_000, vec![2_000]),]
-        );
-        // Final drain: the last window graduates too.
-        let drained = rel_starts(&w.drain_watermark(i64::MAX));
-        assert_eq!(drained, vec![(3_000, vec![3_000])]);
+    fn a_tumbling_window_opens_with_its_first_event_and_closes_on_the_clock() {
+        let mut w = TumblingWindow::new(Duration::seconds(5));
+        assert!(w.add(ev(1.0)));
+        assert!(w.add(ev(3.0)));
+        // An event past the end closes nothing: only the clock does.
+        assert!(w.add(ev(6.5)));
+        assert!(w.close_through(at(5.9)).is_empty());
+        assert_eq!(times(&w.close_through(at(6.0))), vec![vec![1.0, 3.0]]);
+        // The next window opens with the next event, at 6.5.
+        assert!(w.close_through(at(11.4)).is_empty());
+        assert_eq!(times(&w.close_through(at(11.5))), vec![vec![6.5]]);
     }
 
     #[test]
-    fn binned_wm_sliding_emits_overlapping_grid_windows() {
-        // 2s window sliding by 1s (ratio < 10 — the shape that used to
-        // compile to the arrival-driven SlidingWindow).
-        let mut w = BinnedSlidingWindow::new_watermark_driven(
-            Duration::seconds(2),
-            Duration::seconds(1),
-            Vec::new(),
-            Duration::zero(),
-        );
-        for off in [500, 1_500, 3_500] {
-            assert!(w.add_shared(c2b_event(off)).is_none());
+    fn a_tumbling_window_files_events_by_their_time() {
+        let mut w = TumblingWindow::new(Duration::seconds(5));
+        for t in [0.0, 1.0, 6.0, 3.0, 7.0, 8.0] {
+            assert!(w.add(ev(t)));
         }
-        // wm = 3.5s → windows ending ≤ 3.5s: [-1,1), [0,2), [1,3).
-        let drained = rel_starts(&w.drain_watermark(C2B_BASE_MS + 3_500));
         assert_eq!(
-            drained,
+            times(&w.close_through(DateTime::<Utc>::MAX_UTC)),
+            vec![vec![0.0, 1.0, 3.0], vec![6.0, 7.0, 8.0]]
+        );
+    }
+
+    #[test]
+    fn an_event_whose_tumbling_window_has_closed_is_late() {
+        let mut w = TumblingWindow::new(Duration::seconds(5));
+        w.add(ev(0.0));
+        w.add(ev(7.0));
+        assert_eq!(times(&w.close_through(at(7.0))), vec![vec![0.0]]);
+        // Stamped inside the closed window: late, not filed with 7.
+        assert!(!w.add(ev(4.0)));
+        // After its end, it opens the next window, before 7.
+        assert!(w.add(ev(5.5)));
+        assert_eq!(w.late_events(), 1);
+        assert_eq!(
+            times(&w.close_through(DateTime::<Utc>::MAX_UTC)),
+            vec![vec![5.5, 7.0]]
+        );
+    }
+
+    #[test]
+    fn an_event_that_would_open_a_window_the_clock_has_passed_is_late() {
+        let mut w = TumblingWindow::new(Duration::seconds(5));
+        w.add(ev(20.0));
+        assert!(w.close_through(at(20.0)).is_empty());
+        // Its window [10, 15) ended before the clock (20).
+        assert!(!w.add(ev(10.0)));
+        // [16, 21) has not.
+        assert!(w.add(ev(16.0)));
+        assert_eq!(w.late_events(), 1);
+    }
+
+    #[test]
+    fn the_end_of_the_input_is_no_clock_for_later_events() {
+        let mut w = TumblingWindow::new(Duration::seconds(5));
+        w.add(ev(1.0));
+        assert_eq!(w.close_through(DateTime::<Utc>::MAX_UTC).len(), 1);
+        assert!(w.add(ev(2000.0)));
+    }
+
+    #[test]
+    fn a_restored_tumbling_window_closes_and_judges_as_before() {
+        let mut w = TumblingWindow::new(Duration::seconds(5));
+        w.add(ev(0.0));
+        w.add(ev(30.0));
+        w.close_through(at(30.0));
+        w.add(ev(31.0));
+        let cp = w.checkpoint();
+        let mut r = TumblingWindow::new(Duration::seconds(5));
+        r.restore(&cp);
+        assert!(!r.add(ev(4.0)), "the closed window is remembered");
+        assert!(!r.add(ev(10.0)), "so is the clock");
+        assert!(r.add(ev(26.0)));
+        assert_eq!(times(&r.close_through(at(35.0))), vec![vec![26.0, 30.0]]);
+    }
+
+    #[test]
+    fn a_sliding_window_opens_its_windows_from_its_first_event() {
+        // H6: five events within 5 s are seen together.
+        let mut w = SlidingWindow::new(Duration::seconds(5), Duration::seconds(2));
+        for t in [0.0, 2.5, 3.0, 3.5, 4.0, 20.0] {
+            assert!(w.add(ev(t)));
+        }
+        assert_eq!(
+            times(&w.close_through(at(20.0))),
             vec![
-                (-1_000, vec![500]),
-                (0, vec![500, 1_500]),
-                (1_000, vec![1_500]),
+                vec![0.0, 2.5, 3.0, 3.5, 4.0],
+                vec![2.5, 3.0, 3.5, 4.0],
+                vec![4.0],
             ]
         );
-        // Everything else graduates on the final drain.
-        let drained = rel_starts(&w.drain_watermark(i64::MAX));
-        assert_eq!(drained, vec![(2_000, vec![3_500]), (3_000, vec![3_500])]);
+        // After a pause, 20 opens a new series.
+        assert!(w.close_through(at(24.9)).is_empty());
+        assert_eq!(
+            times(&w.close_through(DateTime::<Utc>::MAX_UTC)),
+            vec![vec![20.0]]
+        );
     }
 
     #[test]
-    fn binned_wm_lateness_admits_into_resident_bin_but_never_reemits() {
-        let mut w = BinnedSlidingWindow::new_watermark_driven(
-            Duration::seconds(1),
-            Duration::seconds(1),
-            Vec::new(),
-            Duration::seconds(2),
-        );
-        w.add_shared(c2b_event(0));
-        w.add_shared(c2b_event(2_500));
-        // wm = 3s: [0,1) and [2,3) emit. Bin 0 stays resident (lateness 2s:
-        // evict only when bin_end 1s < wm − 2s).
-        let drained = rel_starts(&w.drain_watermark(C2B_BASE_MS + 3_000));
-        assert_eq!(drained, vec![(0, vec![0]), (2_000, vec![2_500])]);
-        assert_eq!(w.bin_count(), 2, "bins stay resident through lateness");
-        // A within-lateness event (ts=0.5 ≥ wm − 2s) is admitted into the
-        // resident bin — and its already-graduated window must NOT re-emit.
-        w.add_shared(c2b_event(500));
-        assert!(w.drain_watermark(C2B_BASE_MS + 3_000).is_empty());
-        assert!(
-            rel_starts(&w.drain_watermark(i64::MAX)).is_empty(),
-            "graduated windows never re-emit (v1: accumulate, emit once)"
-        );
-        // Advancing the watermark past the lateness horizon evicts the bins.
-        assert_eq!(w.bin_count(), 0, "final drain evicts everything");
+    fn a_sliding_window_gives_the_same_windows_batched_or_one_by_one() {
+        // H7.
+        let events = [0.0, 1.0, 1.5, 4.0, 4.0, 6.0, 9.5, 10.0, 17.0];
+        let mut one = SlidingWindow::new(Duration::milliseconds(7500), Duration::seconds(2));
+        let mut by_one = Vec::new();
+        for t in events {
+            one.add(ev(t));
+            by_one.extend(one.close_through(at(t)));
+        }
+        by_one.extend(one.close_through(DateTime::<Utc>::MAX_UTC));
+        let mut all = SlidingWindow::new(Duration::milliseconds(7500), Duration::seconds(2));
+        for t in events {
+            all.add(ev(t));
+        }
+        let mut batched = all.close_through(at(17.0));
+        batched.extend(all.close_through(DateTime::<Utc>::MAX_UTC));
+        assert_eq!(times(&by_one), times(&batched));
     }
 
     #[test]
-    fn binned_wm_checkpoint_restore_roundtrip_preserves_drain() {
-        let make = || {
-            BinnedSlidingWindow::new_watermark_driven(
-                Duration::seconds(1),
-                Duration::seconds(1),
-                Vec::new(),
-                Duration::zero(),
-            )
+    fn a_restored_sliding_window_goes_on_where_it_was() {
+        // H8.
+        let run = |restore_after: Option<usize>| {
+            let mut w = SlidingWindow::new(Duration::seconds(5), Duration::seconds(2));
+            let mut out = Vec::new();
+            for (i, t) in [0.0, 1.0, 3.0, 6.0, 8.0, 13.0].into_iter().enumerate() {
+                w.add(ev(t));
+                out.extend(w.close_through(at(t)));
+                if restore_after == Some(i) {
+                    let cp = w.checkpoint();
+                    w = SlidingWindow::new(Duration::seconds(5), Duration::seconds(2));
+                    w.restore(&cp);
+                }
+            }
+            out.extend(w.close_through(DateTime::<Utc>::MAX_UTC));
+            times(&out)
         };
-        let mut a = make();
-        for off in [0, 1_000, 3_000, 2_000] {
-            a.add_shared(c2b_event(off));
+        let straight = run(None);
+        for i in 0..6 {
+            assert_eq!(run(Some(i)), straight, "restored after event {i}");
         }
-        let mut b = make();
-        b.restore(&a.checkpoint());
+    }
+
+    #[test]
+    fn a_session_files_events_by_their_time_and_closes_past_its_gap() {
+        let mut w = SessionWindow::new(Duration::seconds(5));
+        for t in [0.0, 12.0, 2.0, 9.0] {
+            assert!(w.add(ev(t)));
+        }
+        // 9 is more than 5 s after 2 and within 5 s of 12.
+        assert!(w.close_through(at(7.0)).is_empty(), "the gap itself is in");
+        assert_eq!(times(&w.close_through(at(7.5))), vec![vec![0.0, 2.0]]);
         assert_eq!(
-            rel_starts(&a.drain_watermark(i64::MAX)),
-            rel_starts(&b.drain_watermark(i64::MAX)),
-            "restored window must drain identically"
+            times(&w.close_through(DateTime::<Utc>::MAX_UTC)),
+            vec![vec![9.0, 12.0]]
         );
     }
 
     #[test]
-    fn partitioned_binned_wm_drains_ordered_by_window_then_key() {
-        let mut w = PartitionedBinnedSlidingWindow::new_watermark_driven(
-            "dev".to_string(),
-            Duration::seconds(1),
-            Duration::seconds(1),
-            Vec::new(),
-            Duration::zero(),
+    fn an_event_bridging_two_sessions_joins_them() {
+        let mut w = SessionWindow::new(Duration::seconds(5));
+        w.add(ev(0.0));
+        w.add(ev(10.0));
+        w.add(ev(5.0));
+        assert_eq!(
+            times(&w.close_through(DateTime::<Utc>::MAX_UTC)),
+            vec![vec![0.0, 5.0, 10.0]]
         );
-        for (off, dev) in [(0, "b"), (0, "a"), (1_200, "a")] {
-            let e = Event::new("T")
-                .with_timestamp(DateTime::from_timestamp_millis(C2B_BASE_MS + off).unwrap())
-                .with_field("dev", varpulis_core::Value::Str(dev.into()));
-            assert!(w.add_shared(Arc::new(e)).is_none());
+    }
+
+    #[test]
+    fn an_event_for_a_session_that_has_closed_is_late() {
+        // P16: no second session for the late event.
+        let mut w = SessionWindow::new(Duration::seconds(5));
+        for t in [0.0, 2.0, 20.0] {
+            w.add(ev(t));
         }
-        let drained: Vec<(i64, String, usize)> = w
-            .drain_watermark(i64::MAX)
+        assert_eq!(times(&w.close_through(at(20.0))), vec![vec![0.0, 2.0]]);
+        assert!(!w.add(ev(4.0)));
+        assert!(!w.add(ev(7.0)), "within the gap of the closed session");
+        assert!(w.add(ev(16.0)), "within the gap of the open one");
+        assert_eq!(w.late_events(), 2);
+    }
+
+    #[test]
+    fn a_wall_clock_sweep_closes_sessions_without_judging_later_events() {
+        let mut w = SessionWindow::new(Duration::seconds(5));
+        w.add(ev(0.0));
+        assert_eq!(w.check_expired(at(100.0)).map(|e| e.len()), Some(1));
+        assert!(w.add(ev(50.0)));
+    }
+
+    #[test]
+    fn a_partitioned_window_closes_each_key_on_the_clock_earliest_first() {
+        let mut w = PartitionedTumblingWindow::new("k".to_string(), Duration::seconds(5));
+        w.add(keyed(2.0, "b"));
+        w.add(keyed(1.0, "a"));
+        w.add(keyed(2.0, "c"));
+        w.add(keyed(7.0, "a"));
+        let closed = w.close_through(at(7.0));
+        let order: Vec<(&str, usize)> = closed.iter().map(|(k, e)| (k.as_str(), e.len())).collect();
+        assert_eq!(order, vec![("a", 1), ("b", 1), ("c", 1)]);
+        assert_eq!(
+            w.partition_count(),
+            3,
+            "closed keys stay while they can judge a late event"
+        );
+        assert!(!w.add(keyed(4.0, "b")), "b's window has closed");
+        assert!(w.close_through(at(11.0)).is_empty());
+        assert_eq!(w.partition_count(), 3);
+        let closed = w.close_through(at(12.0));
+        assert_eq!(closed.len(), 1);
+        assert_eq!(w.partition_count(), 1, "a's window has just closed");
+        // A dropped key's late event is still late: the clock says so.
+        assert!(!w.add(keyed(4.5, "b")));
+        assert_eq!(w.late_events(), 2);
+    }
+
+    #[test]
+    fn a_restored_partitioned_window_keeps_its_keys_and_clock() {
+        let mut w = PartitionedSlidingWindow::new(
+            "k".to_string(),
+            Duration::seconds(4),
+            Duration::seconds(2),
+        );
+        w.add(keyed(0.0, "a"));
+        w.add(keyed(1.0, "b"));
+        w.add(keyed(3.0, "a"));
+        w.close_through(at(4.0));
+        let cp = w.checkpoint();
+        let mut r = PartitionedSlidingWindow::new(
+            "k".to_string(),
+            Duration::seconds(4),
+            Duration::seconds(2),
+        );
+        r.restore(&cp);
+        assert!(!r.add(keyed(2.0, "a")), "a's first window has closed");
+        let mut straight: Vec<(String, usize)> = w
+            .close_through(DateTime::<Utc>::MAX_UTC)
             .into_iter()
-            .map(|(start, key, events)| (start - C2B_BASE_MS, key, events.len()))
+            .map(|(k, e)| (k, e.len()))
             .collect();
-        assert_eq!(
-            drained,
-            vec![
-                (0, "a".to_string(), 1),
-                (0, "b".to_string(), 1),
-                (1_000, "a".to_string(), 1),
-            ]
-        );
+        let mut restored: Vec<(String, usize)> = r
+            .close_through(DateTime::<Utc>::MAX_UTC)
+            .into_iter()
+            .map(|(k, e)| (k, e.len()))
+            .collect();
+        straight.sort();
+        restored.sort();
+        assert_eq!(straight, restored);
     }
 
+    /// The methods a host called before the clock closed the windows give
+    /// the windows `close_through` gives.
     #[test]
-    fn session_wm_out_of_order_arrival_builds_correct_sessions() {
-        // gap 1.5s; arrival order 0, 5, 1, 3 (event-time seconds). The
-        // arrival-driven session would close {0} on seeing 5 and then absorb
-        // 1 into the {5} session. Event-time sessions must come out as
-        // {0,1}, {3}, {5}.
-        let mut w = SessionWindow::new_watermark_driven(Duration::milliseconds(1_500));
-        for off in [0, 5_000, 1_000, 3_000] {
-            assert!(
-                w.add_shared(c2b_event(off)).is_none(),
-                "must never self-fire"
-            );
+    #[allow(deprecated)]
+    fn the_former_methods_give_the_windows_close_through_gives() {
+        let mut w = TumblingWindow::new(Duration::seconds(5));
+        for secs in [0.0, 1.0, 6.0] {
+            assert!(w.add(ev(secs)));
         }
-        let drained = rel_starts(&w.drain_watermark(DateTime::<Utc>::MAX_UTC));
+        assert_eq!(w.len(), 3);
+        assert_eq!(w.advance_watermark(at(5.0)).map(|e| e.len()), Some(2));
+        assert!(w.advance_watermark(at(5.5)).is_none());
+        assert_eq!(w.flush().len(), 1);
+        assert!(w.is_empty());
+
+        let mut s = SlidingWindow::new(Duration::seconds(4), Duration::seconds(2));
+        assert!(s.add(ev(0.0)));
+        assert!(s.add(ev(3.0)));
+        assert_eq!(s.current().len(), 2);
+        assert!(!s.slide_due(at(3.9)));
+        assert!(s.slide_due(at(4.0)));
         assert_eq!(
-            drained,
-            vec![
-                (0, vec![0, 1_000]),
-                (3_000, vec![3_000]),
-                (5_000, vec![5_000]),
-            ]
+            s.advance_watermark(at(6.0)).map(|e| e.len()),
+            Some(1),
+            "[0, 4) then [2, 6): the last"
         );
-    }
 
-    #[test]
-    fn session_wm_event_bridges_and_merges_two_sessions() {
-        let mut w = SessionWindow::new_watermark_driven(Duration::milliseconds(1_500));
-        w.add_shared(c2b_event(0));
-        w.add_shared(c2b_event(3_000));
-        // ts=1.5s reaches {0} (1.5 − 0 ≤ gap) and bridges to {3} (3 − 1.5 ≤ gap).
-        w.add_shared(c2b_event(1_500));
-        let drained = rel_starts(&w.drain_watermark(DateTime::<Utc>::MAX_UTC));
-        assert_eq!(drained.len(), 1, "bridged sessions must merge");
-        let mut members = drained[0].1.clone();
-        members.sort_unstable();
-        assert_eq!((drained[0].0, members), (0, vec![0, 1_500, 3_000]));
-    }
-
-    #[test]
-    fn session_wm_closes_only_when_watermark_passes_end_plus_gap() {
-        let mut w = SessionWindow::new_watermark_driven(Duration::seconds(2));
-        w.add_shared(c2b_event(0));
-        w.add_shared(c2b_event(10_000));
-        // Wall-clock sweep must not touch event-time sessions.
-        assert!(w.check_expired(DateTime::<Utc>::MAX_UTC).is_none());
-        // wm = 5s closes {0} (0 + 2s ≤ 5s) but not {10}.
-        let drained = rel_starts(
-            &w.drain_watermark(DateTime::from_timestamp_millis(C2B_BASE_MS + 5_000).unwrap()),
-        );
-        assert_eq!(drained, vec![(0, vec![0])]);
-        // wm = 12s closes {10}.
-        let drained = rel_starts(
-            &w.drain_watermark(DateTime::from_timestamp_millis(C2B_BASE_MS + 12_000).unwrap()),
-        );
-        assert_eq!(drained, vec![(10_000, vec![10_000])]);
-    }
-
-    #[test]
-    fn session_wm_checkpoint_restore_rebuilds_sessions() {
-        let mut a = SessionWindow::new_watermark_driven(Duration::milliseconds(1_500));
-        for off in [0, 5_000, 1_000, 3_000] {
-            a.add_shared(c2b_event(off));
+        let mut g = SessionWindow::new_watermark_driven(Duration::seconds(2));
+        assert!(g.is_watermark_driven());
+        for secs in [0.0, 1.0, 10.0] {
+            assert!(g.add(ev(secs)));
         }
-        let mut b = SessionWindow::new_watermark_driven(Duration::milliseconds(1_500));
-        b.restore(&a.checkpoint());
-        let wm = DateTime::<Utc>::MAX_UTC;
-        assert_eq!(
-            rel_starts(&a.drain_watermark(wm)),
-            rel_starts(&b.drain_watermark(wm)),
-            "restored session window must drain identically"
-        );
+        let drained: Vec<(i64, usize)> = g
+            .drain_watermark(at(5.0))
+            .into_iter()
+            .map(|(start, events)| (start, events.len()))
+            .collect();
+        assert_eq!(drained, vec![(0, 2)]);
+        assert_eq!(g.close_past(at(20.0)).map(|e| e.len()), Some(1));
     }
 
     #[test]
-    fn partitioned_session_wm_wall_clock_sweep_is_noop() {
-        let mut w =
-            PartitionedSessionWindow::new_watermark_driven("dev".to_string(), Duration::seconds(1));
-        let e = Event::new("T")
-            .with_timestamp(DateTime::from_timestamp_millis(C2B_BASE_MS).unwrap())
-            .with_field("dev", varpulis_core::Value::Str("a".into()));
-        assert!(w.add_shared(Arc::new(e)).is_none());
-        assert!(w.check_expired(DateTime::<Utc>::MAX_UTC).is_empty());
-        let drained = w.drain_watermark(DateTime::<Utc>::MAX_UTC);
-        assert_eq!(drained.len(), 1);
-        assert_eq!(drained[0].1, "a");
+    fn a_restored_sliding_count_window_keeps_its_count() {
+        // H8, by count: restored after one event, `.window(2, sliding: 2)`
+        // still gives its result on the second.
+        let mut w = SlidingCountWindow::new(2, 2);
+        assert!(w.add(ev(17.0)).is_none());
+        let cp = w.checkpoint();
+        let mut r = SlidingCountWindow::new(2, 2);
+        r.restore(&cp);
+        assert_eq!(r.add(ev(18.0)).map(|e| e.len()), Some(2));
     }
 }

@@ -247,7 +247,6 @@ fn sequences_that_emit_a_min_or_max_of_two_values() {
 }
 
 #[test]
-#[ignore = "with varpulis-runtime's `arrow` feature (any build of the whole workspace) a tumbling time window is a bin on the epoch, not a window opened by its first event; passes in a build of varpulis-engine alone"]
 fn tumbling_time_windows_in_every_build() {
     let knobs = Knobs {
         tumbling_time_windows: true,

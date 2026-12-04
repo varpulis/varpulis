@@ -1,12 +1,12 @@
-//! A sliding window must evict by timestamp, not by position in arrival order.
+//! A sliding window must file events by timestamp, not by position in
+//! arrival order.
 //!
-//! `SlidingWindow` stores events in a `VecDeque` in the order they arrive and
-//! used to evict by draining the prefix up to the first in-window event. That
-//! is only correct if the deque is sorted by timestamp. One out-of-order
-//! arrival puts an old event *behind* a newer one, the prefix scan stops at
-//! the newer one, and the late event is never evicted again — the window keeps
+//! `SlidingWindow` used to store events in the order they arrived and evict
+//! by draining the prefix up to the first in-window event. One out-of-order
+//! arrival put an old event *behind* a newer one, the prefix scan stopped at
+//! the newer one, and the old event was never evicted again: the window kept
 //! it forever, over-counting every aggregate computed over it and growing
-//! without bound.
+//! without bound. The window now holds its events sorted by time.
 //!
 //! Both of the documented headline examples use a window/slide ratio that
 //! selects this window type: `.window(5m, sliding: 1m)` in
@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use chrono::{Duration, TimeZone, Utc};
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use varpulis_core::{Event, Value};
 use varpulis_runtime::window::SlidingWindow;
 
@@ -25,54 +25,64 @@ fn at(secs: i64, n: i64) -> Arc<Event> {
     Arc::new(e)
 }
 
-/// Fail-before: the 60 s event is still in a 5-minute window at t=780 s,
-/// twelve minutes after it happened, so the window reports 4 events summing
-/// to 1014 instead of 3 summing to 14.
+/// Each window as (number of events, sum of `n`).
+fn sums(windows: Vec<Vec<Arc<Event>>>) -> Vec<(usize, i64)> {
+    windows
+        .iter()
+        .map(|w| {
+            let sum = w
+                .iter()
+                .map(|e| match e.data.get("n") {
+                    Some(Value::Int(v)) => v,
+                    other => panic!("unexpected payload: {other:?}"),
+                })
+                .sum();
+            (w.len(), sum)
+        })
+        .collect()
+}
+
+/// Fail-before: the 60 s event stayed in the 5-minute window at t=780 s,
+/// twelve minutes after it happened, so the window reported 4 events
+/// summing to 1014 instead of 3 summing to 1013.
 #[test]
 fn one_late_arrival_does_not_poison_eviction() {
     // 5-minute window, 1-minute slide — the ratio in the shipped docs.
     let mut w = SlidingWindow::new(Duration::minutes(5), Duration::minutes(1));
 
-    w.add_shared(at(0, 1)); //   t=0    — falls out well before the end
-    w.add_shared(at(600, 1000)); // t=600 — in window at t=780
-    w.add_shared(at(60, 999)); //  t=60   — LATE, arrives after t=600
-    w.add_shared(at(660, 10)); //  t=660 — in window
-    let emitted = w
-        .add_shared(at(780, 3)) //  t=780 — in window, triggers the slide
-        .expect("the slide interval has elapsed, the window must emit");
+    w.add_shared(at(0, 1)); //   t=0
+    w.add_shared(at(600, 1000)); // t=600
+    w.add_shared(at(60, 999)); //  t=60, arrives after t=600
+    w.add_shared(at(660, 10)); //  t=660
+    w.add_shared(at(780, 3)); //  t=780
 
-    let n: i64 = emitted
-        .iter()
-        .map(|e| match e.data.get("n") {
-            Some(Value::Int(v)) => *v,
-            other => panic!("unexpected payload: {other:?}"),
-        })
-        .sum();
-
+    // [0, 300) holds t=0 and t=60, [60, 360) holds t=60; nothing falls in
+    // the windows after that until t=600 opens a new series, whose windows
+    // [600, 900), [660, 960), [720, 1020) and [780, 1080) hold what is left.
     assert_eq!(
-        emitted.len(),
-        3,
-        "a 5-minute window at t=780s holds t=600, 660, 780 — the t=60 event is \
-         12 minutes old and must have been evicted despite arriving late"
+        sums(w.close_through(DateTime::<Utc>::MAX_UTC)),
+        vec![(2, 1000), (1, 999), (3, 1013), (2, 13), (1, 3), (1, 3)],
+        "the t=60 event is filed by its time and never reaches the window at t=780"
     );
-    assert_eq!(n, 1013, "sum over the three in-window events");
 }
 
-/// The same property on the watermark-driven path.
+/// The same property when the clock closes the windows.
 #[test]
-fn late_arrival_is_evicted_on_watermark_advance() {
+fn late_arrival_is_evicted_on_the_clock() {
     let mut w = SlidingWindow::new(Duration::minutes(5), Duration::minutes(1));
 
     w.add_shared(at(600, 1000));
-    w.add_shared(at(60, 999)); // late, sits behind t=600
+    w.add_shared(at(60, 999)); // out of order, sorted before t=600
 
-    let emitted = w
-        .advance_watermark(Utc.timestamp_opt(780, 0).unwrap())
-        .expect("window must emit on watermark advance");
-
+    // The clock at t=780 closes [60, 360) only.
     assert_eq!(
-        emitted.len(),
-        1,
-        "only t=600 is within 5 minutes of the t=780 watermark"
+        sums(w.close_through(Utc.timestamp_opt(780, 0).unwrap())),
+        vec![(1, 999)]
+    );
+    // t=600 is in a window of its own.
+    assert_eq!(
+        sums(w.close_through(DateTime::<Utc>::MAX_UTC)),
+        vec![(1, 1000)],
+        "only t=600 is within 5 minutes of t=780"
     );
 }

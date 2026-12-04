@@ -181,23 +181,69 @@ pub struct Checkpoint {
 }
 
 /// Checkpoint for window state
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WindowCheckpoint {
     /// Events currently in the window
     pub events: Vec<SerializableEvent>,
-    /// Window start timestamp (if applicable)
+    /// The start of a sliding window's next window. Written before the
+    /// windows were judged in event time: the start of the open window.
     pub window_start_ms: Option<i64>,
-    /// Last emit timestamp (for sliding windows)
+    /// Written before the windows were judged in event time, for a sliding
+    /// window: the time of its last result. Read as the end of its last
+    /// window closed.
     pub last_emit_ms: Option<i64>,
     /// Partitioned window states
     pub partitions: HashMap<String, PartitionedWindowCheckpoint>,
+    /// A time window: the end of its last window closed, which decides
+    /// what comes too late.
+    #[serde(default)]
+    pub closed_through_ms: Option<i64>,
+    /// A time window: the latest clock its windows were closed at.
+    #[serde(default)]
+    pub clock_ms: Option<i64>,
+    /// A sliding count window: the events taken since its last result.
+    #[serde(default)]
+    pub since_emit: Option<usize>,
+}
+
+impl WindowCheckpoint {
+    /// The checkpoint of a window that is not partitioned.
+    pub(crate) fn single(
+        window: PartitionedWindowCheckpoint,
+        clock: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Self {
+        Self {
+            events: window.events,
+            window_start_ms: window.window_start_ms,
+            closed_through_ms: window.closed_through_ms,
+            clock_ms: clock.map(|t| t.timestamp_millis()),
+            ..Self::default()
+        }
+    }
+
+    /// What [`Self::single`] took.
+    pub(crate) fn as_partition(&self) -> PartitionedWindowCheckpoint {
+        PartitionedWindowCheckpoint {
+            events: self.events.clone(),
+            window_start_ms: self.window_start_ms,
+            closed_through_ms: self.closed_through_ms.or(self.last_emit_ms),
+            since_emit: None,
+        }
+    }
 }
 
 /// Checkpoint for partitioned window
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PartitionedWindowCheckpoint {
     pub events: Vec<SerializableEvent>,
+    /// See [`WindowCheckpoint::window_start_ms`].
     pub window_start_ms: Option<i64>,
+    /// See [`WindowCheckpoint::closed_through_ms`].
+    #[serde(default)]
+    pub closed_through_ms: Option<i64>,
+    /// See [`WindowCheckpoint::since_emit`].
+    #[serde(default)]
+    pub since_emit: Option<usize>,
 }
 
 /// Checkpoint for pattern matcher state

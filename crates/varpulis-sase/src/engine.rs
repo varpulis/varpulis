@@ -952,6 +952,25 @@ impl SaseEngine {
         self.watermark
     }
 
+    /// The earliest event-time deadline of the runs held: a match that
+    /// time completes from now on is dated at its deadline
+    /// ([`MatchResult::completed_at`]), so none is dated before it. `None`
+    /// when no run has a deadline.
+    pub fn earliest_deadline(&self) -> Option<DateTime<Utc>> {
+        // An entry of the partitions' index can outlive its run, which only
+        // makes it earlier.
+        let partitioned = self
+            .partition_deadlines
+            .first()
+            .map(|(deadline, _)| *deadline);
+        self.runs
+            .iter()
+            .chain(self.parked_runs())
+            .filter_map(|run| run.event_time_deadline)
+            .chain(partitioned)
+            .min()
+    }
+
     /// Manually advance the watermark (useful for testing or external control)
     /// NEG-01: This also confirms any pending negations whose deadline has passed
     /// Advance the watermark, returning any matches that time completed.

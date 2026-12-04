@@ -50,26 +50,6 @@ pub(crate) trait ColumnarAccumulator: Send + Sync {
     /// state being drained.
     fn evaluate(&mut self) -> ArrayRef;
 
-    /// Update a single group with a single scalar value. This is the
-    /// **fast path** for per-event updates that bypass Arrow
-    /// `RecordBatch` construction. Called by the streaming op when the
-    /// incoming batch has exactly 1 event — the value is extracted
-    /// directly from the `Event`'s field via `get_float()`.
-    ///
-    /// `value` is `None` for events where the field is missing or NaN
-    /// (the caller pre-filters). `Count` ignores `value` entirely.
-    fn update_single(&mut self, group_idx: u32, value: Option<f64>);
-
-    /// Read the scalar value for a single group WITHOUT building an
-    /// Arrow array. This is the fast drain path used when
-    /// `drain_as_row_results` is called after `update_single`-only
-    /// sessions — avoids the Arrow array roundtrip of `evaluate() →
-    /// array_value_at()`.
-    ///
-    /// Returns `Value::Float`, `Value::Int`, or `Value::Null` depending
-    /// on the accumulator type and whether the group has data.
-    fn drain_single(&self, group_idx: u32) -> varpulis_core::Value;
-
     /// Human-readable name (`"sum"`, `"avg"`, …) used for error messages
     /// and the debug output of the aggregator itself. Unused on the hot
     /// path in phase 1; phase 2's streaming driver needs it for the
@@ -85,11 +65,7 @@ pub(crate) trait ColumnarAccumulator: Send + Sync {
     fn input_type(&self) -> Option<DataType>;
 }
 
-/// Tag enum used by the streaming driver (phase 2) to instantiate a fresh
-/// accumulator per bin without knowing the concrete type. Phase 1 uses
-/// [`make_accumulator_for`] via a string name, but phase 2's
-/// `StreamingAggregatorTemplate` stores this kind and calls
-/// [`make_from_kind`] on every new bin.
+/// The aggregate functions the columnar path computes, by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AccumulatorKind {
     Sum,
@@ -124,18 +100,6 @@ pub(crate) fn make_accumulator_for(func_name: &str) -> Option<Box<dyn ColumnarAc
         AccumulatorKind::Max => Box::new(super::min_max::MaxAccumulator::default()),
         AccumulatorKind::Count => Box::new(super::count::CountAccumulator::default()),
     })
-}
-
-/// Same as [`make_accumulator_for`] but dispatches on the enum tag.
-#[allow(dead_code)] // used by phase 2's streaming driver
-pub(crate) fn make_from_kind(kind: AccumulatorKind) -> Box<dyn ColumnarAccumulator> {
-    match kind {
-        AccumulatorKind::Sum => Box::new(super::sum::SumAccumulator::default()),
-        AccumulatorKind::Avg => Box::new(super::avg::AvgAccumulator::default()),
-        AccumulatorKind::Min => Box::new(super::min_max::MinAccumulator::default()),
-        AccumulatorKind::Max => Box::new(super::min_max::MaxAccumulator::default()),
-        AccumulatorKind::Count => Box::new(super::count::CountAccumulator::default()),
-    }
 }
 
 /// Convenience: downcast `values` to a `Float64Array` slice, coercing
