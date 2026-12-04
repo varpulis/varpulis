@@ -511,7 +511,8 @@ Joins run on the asynchronous engine, `varpulis-runtime`'s `Engine`. The
 synchronous path (`Program`, `varpulis check` and `simulate`, the WASM build,
 the editor) refuses a join at load (E105). It used to load the join, and
 then each event that reached it was an error: a host that dead-letters such
-events lost every one.
+events lost every one. The hint gives the form that runs there, a sequence:
+`A as a -> B as b .where(a.k == b.k).within(5m)`.
 
 What a join reads, the validator and the engine now read alike, and each
 form below is refused at load (E016), with the form that works:
@@ -564,6 +565,14 @@ that does not carry `x` they have no value, and a `.where()` dropped the
 event: an outer join leaves out every field of an unmatched side but its
 key, so `.where(Payment.status == null)` kept no unpaid order. Rewrite
 `x == null` as `x is null`, and `x != null` as `x is not null`.
+
+A source that `.on()` names by the event type its stream reads is read by
+that name in the result too. With `stream Payments = Payment.where(...)` and
+`.on(Order.id == Payment.order_id)`, `Payment.amount` gave nothing, since
+the stream's results reach the join under its name; it now gives what
+`Payments.amount` gives. An outer join's unmatched side has its key `null`
+under both names. A source takes that name where `.on()` takes it for that
+source alone: when no source is named so and no other source reads the type.
 
 The join pages describe what the engine does: an outer join emits an
 unmatched event at once, with the other side's key `null` and none of its

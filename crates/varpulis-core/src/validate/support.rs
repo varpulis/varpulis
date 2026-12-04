@@ -119,7 +119,8 @@ pub fn check_engine_support(program: &Program, support: EngineSupport) -> Valida
                         JOIN_UNSUPPORTED,
                         "a join is not run by this engine: each event it reads would be an error"
                             .to_string(),
-                        "joins run on the asynchronous engine, varpulis-runtime's `Engine`",
+                        "to correlate two event types here, write a sequence: \
+                         `A as a -> B as b .where(a.k == b.k).within(5m)`",
                     ));
                 }
                 if let StreamSource::Timer(decl) = source {

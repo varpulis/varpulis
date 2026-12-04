@@ -177,8 +177,10 @@ stream EnrichedTrade = left_join(Trades, Quotes)
 Joins run on the asynchronous engine only: the synchronous path (`Program`,
 `varpulis check`, `varpulis simulate`) refuses them at load (E105). Each Trade
 comes out at once, with the latest Quote of its symbol from the 5 seconds
-before it when there is one, and again with each Quote of its symbol that
-comes in the 5 seconds after it.
+before it when there is one. A Quote is matched with the latest Trade of its
+symbol alone, so a Trade comes out again with each Quote of its symbol in the
+5 seconds after it only while it is the latest Trade of its symbol: with
+Trades at 2 s and 4 s, a Quote at 5 s comes out with the Trade at 4 s.
 
 Both engines handle this, but **Arroyo's documented restriction is that windowed joins require identical window definitions on both sides** — you cannot directly express "the most-recent quote up to and including this trade's timestamp" with a windowed join. The closest workaround is an updating join with a TTL, which produces a changelog stream and has different semantics. Varpulis's `left_join ... within` matches each Trade with the Quote that fell inside the lookback window without forcing both streams into the same tumble.
 

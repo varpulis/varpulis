@@ -7,7 +7,12 @@ Complete reference for window types and aggregation functions in VPL.
 Time windows are judged in the time the events carry. A program keeps a
 clock per input event type, the latest timestamp read of that type. A
 stream's clock is the slowest clock of the types feeding it, through any
-chain of streams, less its `.watermark(out_of_order: ...)`. A window holds
+chain of streams, less its `.watermark(out_of_order: ...)`. A join is the
+exception: it reads a source with no operator, such as
+`stream O = Order.watermark(out_of_order: 10s)`, by its event type, so that
+source's `.watermark()` and `.allowed_lateness()` do not reach the join. A
+`.watermark()` written on the join, or on a source with an operator, does.
+A window holds
 its events in time order, whatever order they come in, and closes once its
 stream's clock reaches its end, whichever stream or partition moved the
 clocks. An event does not close a window by arriving: it moves its type's

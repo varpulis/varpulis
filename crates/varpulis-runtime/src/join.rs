@@ -44,6 +44,10 @@ pub struct JoinBuffer {
     join_type: JoinType,
     /// Events dropped for want of their join key field.
     without_key: u64,
+    /// The second name of a source, the event type its stream reads, which
+    /// `.on()` also takes for it: the result gives the source's fields under
+    /// both ([`varpulis_core::validate::join::second_names`]).
+    second_names: FxHashMap<String, String>,
 }
 
 impl JoinBuffer {
@@ -78,12 +82,21 @@ impl JoinBuffer {
             gc_interval,
             join_type: JoinType::Inner,
             without_key: 0,
+            second_names: FxHashMap::default(),
         }
     }
 
     /// Set the join type (Inner, Left, Right, Full)
     pub const fn with_join_type(mut self, join_type: JoinType) -> Self {
         self.join_type = join_type;
+        self
+    }
+
+    /// Name each source's fields in the result under its second name too:
+    /// `source -> name`, `Payments -> Payment` for
+    /// `stream Payments = Payment.where(...)`.
+    pub fn with_second_names(mut self, second_names: FxHashMap<String, String>) -> Self {
+        self.second_names = second_names;
         self
     }
 
@@ -275,6 +288,7 @@ impl JoinBuffer {
 
         // Merge fields from all events, prefixed by source name
         for (source, maybe_event) in source_events {
+            let second = self.second_names.get(*source);
             match maybe_event {
                 Some(event) => {
                     for (field, value) in &event.data {
@@ -283,6 +297,11 @@ impl JoinBuffer {
                         }
                         let prefixed_key = format!("{source}.{field}");
                         correlated.data.insert(prefixed_key.into(), value.clone());
+                        if let Some(second) = second {
+                            correlated
+                                .data
+                                .insert(format!("{second}.{field}").into(), value.clone());
+                        }
 
                         if *source != &*event.event_type {
                             let et_prefixed_key = format!("{}.{}", event.event_type, field);
@@ -303,6 +322,11 @@ impl JoinBuffer {
                     if let Some(key_field) = self.join_keys.get(*source) {
                         let prefixed_key = format!("{source}.{key_field}");
                         correlated.data.insert(prefixed_key.into(), Value::Null);
+                        if let Some(second) = second {
+                            correlated
+                                .data
+                                .insert(format!("{second}.{key_field}").into(), Value::Null);
+                        }
                     }
                 }
             }

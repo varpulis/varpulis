@@ -2242,3 +2242,58 @@ fn comparing_with_null_is_refused() {
         assert!(!has_code(&validate_vpl(vpl), "E064"), "{vpl}");
     }
 }
+
+/// The second name of a join's source, which the result reads as its own,
+/// is the event type or stream its stream reads, where `.on()` takes that
+/// name for this source alone (J1).
+#[test]
+fn a_join_source_has_a_second_name_where_on_takes_it_for_it_alone() {
+    use varpulis_core::ast::{Stmt, StreamSource};
+    use varpulis_core::validate::join::{declared_read, second_names};
+    let names = |vpl: &str| -> Vec<Option<String>> {
+        let program = parse(vpl).expect(vpl);
+        let (join, above) = program.statements.split_last().expect(vpl);
+        let Stmt::StreamDecl {
+            source: StreamSource::Join(clauses),
+            ..
+        } = &join.node
+        else {
+            panic!("no join last: {vpl}");
+        };
+        second_names(clauses, &|name| declared_read(above, name, &|_| false))
+    };
+    let some = |name: &str| Some(name.to_string());
+    for (vpl, expected) in [
+        (
+            "stream Payments = Payment.where(amount > 0)\n\
+             stream J = join(Order, Payments)\n    .on(Order.id == Payment.order_id)\n    \
+             .window(1m)\n",
+            vec![None, some("Payment")],
+        ),
+        (
+            "stream Trades = Trade\nstream Quotes = Quote.where(bid > 0)\n\
+             stream J = join(Trades, Quotes)\n    .on(Trades.s == Quotes.s)\n    .window(1m)\n",
+            vec![some("Trade"), some("Quote")],
+        ),
+        (
+            "stream P1 = Payment.where(amount > 0)\nstream P2 = P1.where(amount < 9)\n\
+             stream J = join(Order, P2)\n    .on(Order.id == P2.order_id)\n    .window(1m)\n",
+            vec![None, some("P1")],
+        ),
+        // Two sources read `Order`: `Order.id` in `.on()` could be either.
+        (
+            "stream Buy = Order.where(side == \"buy\")\n\
+             stream Sell = Order.where(side == \"sell\")\n\
+             stream J = join(Buy, Sell)\n    .on(Buy.id == Sell.id)\n    .window(1m)\n",
+            vec![None, None],
+        ),
+        // `Payment` is the first source's own name.
+        (
+            "stream Big = Payment.where(amount > 5)\n\
+             stream J = join(Payment, Big)\n    .on(Payment.id == Big.id)\n    .window(1m)\n",
+            vec![None, None],
+        ),
+    ] {
+        assert_eq!(names(vpl), expected, "{vpl}");
+    }
+}

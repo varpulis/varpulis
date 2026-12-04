@@ -47,10 +47,11 @@ stream Settled = join(Order, Payments)
   other source reads that type.
 - **`.window(<duration>)`** is how long each source's events are kept. A join
   without one is refused (E013).
-- **The result's fields** are read by source: `Order.amount`,
-  `Payments.amount`. A stream with no operator also gives its fields under the
-  event type it reads, and each field is also given under its bare name, from
-  the first source that carries it.
+- **The result's fields** are read by source, `Order.amount` and
+  `Payments.amount`, and by the name `.on()` takes for a source:
+  `Payment.amount` for `Payments` above, when no other source reads
+  `Payment`. Each field is also given under its bare name, from the first
+  source that carries it.
 
 When an event comes, it is matched with the latest event of each other source
 that has the same key value. An inner join emits one result per event that
@@ -159,7 +160,9 @@ stream Paid = left_join(Order, Payment)
 
 - **An unmatched event comes out at once**, with the other side's key field
   `null` and none of the other side's fields: `Payment.order_id` is `null`,
-  `Payment.paid` is not there. It is not held until the window closes.
+  `Payment.paid` is not there. It is not held until the window closes. An
+  `.emit()` that reads `Payment.paid` leaves it out, and counts it in
+  `values_left_out`.
 - **It comes out again when its match arrives**: in a left join, an order paid
   after it was placed is emitted twice, first unmatched, then matched.
 - **Test the missing side with `is null`**: `Payment.order_id is null` and

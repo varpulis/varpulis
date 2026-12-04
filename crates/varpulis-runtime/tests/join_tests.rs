@@ -631,3 +631,109 @@ stream S = J
         ["after Payment@70000: n=Some(Int(2)) total=Some(Float(20.0))"]
     );
 }
+
+/// A source that `.on()` names by the event type its stream reads is read by
+/// that name in the result too. With `stream Payments = Payment.where(...)`
+/// keyed by `Payment.order_id`, the result gave `Payments.amount` and no
+/// `Payment.amount`: the stream's results reach the join under its name
+/// (J1). An outer join's unmatched side has its key `null` under both
+/// names, and an `.emit()` that reads its other fields leaves them out, and
+/// counts them. Where two sources read the type, neither takes its name.
+#[tokio::test]
+async fn a_source_named_by_its_type_in_on_is_read_by_it_in_the_result() {
+    fn ev(ty: &str, ms: i64, fields: &[(&str, Value)]) -> Event {
+        let mut e = Event::new(ty);
+        e.timestamp = chrono::DateTime::from_timestamp_millis(1_700_000_000_000 + ms).unwrap();
+        for (k, v) in fields {
+            e.data.insert((*k).into(), v.clone());
+        }
+        e
+    }
+    async fn run(vpl: &str, events: Vec<Event>) -> (Vec<String>, u64) {
+        let program = varpulis_parser::parse(vpl).expect(vpl);
+        let (tx, mut rx) = mpsc::channel(100);
+        let mut engine = Engine::new(tx);
+        engine
+            .load(&program)
+            .unwrap_or_else(|e| panic!("{vpl}: {e}"));
+        for e in events {
+            engine.process(e).await.unwrap();
+        }
+        let mut out = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            if &*e.event_type != "J" {
+                continue;
+            }
+            let mut fields: Vec<String> = e.data.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            fields.sort();
+            out.push(fields.join(" "));
+        }
+        (out, engine.loss_counters().values_left_out)
+    }
+    let s = |t: &str| Value::Str(t.into());
+    let i = Value::Int;
+    let orders_and_payments = || {
+        vec![
+            ev("Order", 0, &[("order_id", s("o1")), ("total", i(10))]),
+            ev("Order", 10, &[("order_id", s("o2")), ("total", i(20))]),
+            ev("Payment", 20, &[("order_id", s("o1")), ("amount", i(10))]),
+            // Not settled: `Payments` drops it.
+            ev("Payment", 30, &[("order_id", s("o2")), ("amount", i(0))]),
+        ]
+    };
+    const PAYMENTS: &str = "stream Payments = Payment.where(amount > 0)\n";
+
+    let vpl = format!(
+        "{PAYMENTS}stream J = join(Order, Payments)\n    .on(Order.order_id == Payment.order_id)\n    \
+         .window(1m)\n    .emit(by_type: Payment.amount, by_name: Payments.amount)\n"
+    );
+    assert_eq!(
+        run(&vpl, orders_and_payments()).await,
+        (vec!["by_name=10 by_type=10".to_string()], 0),
+        "{vpl}"
+    );
+
+    let vpl = format!(
+        "{PAYMENTS}stream J = left_join(Order, Payments)\n    \
+         .on(Order.order_id == Payment.order_id)\n    .window(1m)\n    \
+         .emit(o: Order.order_id, by_type: Payment.order_id, by_name: Payments.order_id, \
+         paid: Payment.amount)\n"
+    );
+    assert_eq!(
+        run(&vpl, orders_and_payments()).await,
+        (
+            vec![
+                "by_name=null by_type=null o=\"o1\"".to_string(),
+                "by_name=null by_type=null o=\"o2\"".to_string(),
+                "by_name=\"o1\" by_type=\"o1\" o=\"o1\" paid=10".to_string(),
+            ],
+            // `paid`, on each order that comes out alone.
+            2
+        ),
+        "{vpl}"
+    );
+
+    // `Order.n` could be either source: `.on()` refuses it, and the result
+    // does not give it.
+    let vpl = "stream Buy = Order.where(side == \"buy\")\n\
+               stream Sell = Order.where(side == \"sell\")\n\
+               stream J = join(Buy, Sell)\n    .on(Buy.id == Sell.id)\n    .window(1m)\n    \
+               .emit(bought: Buy.n, either: Order.n)\n";
+    let orders = vec![
+        ev(
+            "Order",
+            0,
+            &[("id", s("a")), ("side", s("buy")), ("n", i(1))],
+        ),
+        ev(
+            "Order",
+            20,
+            &[("id", s("a")), ("side", s("sell")), ("n", i(3))],
+        ),
+    ];
+    assert_eq!(
+        run(vpl, orders).await,
+        (vec!["bought=1".to_string()], 1),
+        "{vpl}"
+    );
+}

@@ -445,7 +445,7 @@ stream PerSensor = Reading
 
 Inner join: emits when every source has an event with the same key within the window, as in `join(Order, Payment).on(Order.order_id == Payment.order_id).window(5m)`. A source is a stream or an event type, and the result's fields are read by source: `Order.amount`. **Variants:** `left_join`, `right_join`, `full_join`
 
-The shipped engine refuses it (E105): joins run on the asynchronous engine, `varpulis-runtime`'s `Engine`.",
+Joins run on the asynchronous engine only: the shipped engine refuses them (E105). To correlate two event types there, write a sequence: `Order as o -> Payment as p .where(o.order_id == p.order_id).within(5m)`.",
     ),
     (
         "left_join",
@@ -453,7 +453,7 @@ The shipped engine refuses it (E105): joins run on the asynchronous engine, `var
 
 Left outer join: emits each event of the left source at once, with the right source's key `null` and none of its other fields, and again when its match arrives: `left_join(Order, Payment).on(Order.order_id == Payment.order_id).window(5m)`. Test the missing side with `is null`.
 
-The shipped engine refuses it (E105): joins run on the asynchronous engine, `varpulis-runtime`'s `Engine`.",
+Joins run on the asynchronous engine only: the shipped engine refuses them (E105). To correlate two event types there, write a sequence: `Order as o -> Payment as p .where(o.order_id == p.order_id).within(5m)`.",
     ),
     (
         "right_join",
@@ -461,7 +461,7 @@ The shipped engine refuses it (E105): joins run on the asynchronous engine, `var
 
 Right outer join: emits each event of the right source at once, with the left source's key `null` and none of its other fields, and again when its match arrives: `right_join(Order, Payment).on(Order.order_id == Payment.order_id).window(5m)`. Test the missing side with `is null`.
 
-The shipped engine refuses it (E105): joins run on the asynchronous engine, `varpulis-runtime`'s `Engine`.",
+Joins run on the asynchronous engine only: the shipped engine refuses them (E105). To correlate two event types there, write a sequence: `Order as o -> Payment as p .where(o.order_id == p.order_id).within(5m)`.",
     ),
     (
         "full_join",
@@ -469,7 +469,7 @@ The shipped engine refuses it (E105): joins run on the asynchronous engine, `var
 
 Full outer join: emits each event of either side at once, with the other side's key `null` and none of its other fields, and again when its match arrives: `full_join(Order, Payment).on(Order.order_id == Payment.order_id).window(5m)`. Test the missing side with `is null`.
 
-The shipped engine refuses it (E105): joins run on the asynchronous engine, `varpulis-runtime`'s `Engine`.",
+Joins run on the asynchronous engine only: the shipped engine refuses them (E105). To correlate two event types there, write a sequence: `Order as o -> Payment as p .where(o.order_id == p.order_id).within(5m)`.",
     ),
     // Sequence operators
     (

@@ -372,6 +372,16 @@ impl Engine {
         let join_buffer = if let StreamSource::Join(clauses) = source {
             let join_sources: Vec<String> = clauses.iter().map(|c| c.source.clone()).collect();
             let join_keys = self.extract_join_keys(name, clauses, ops)?;
+            // The name `.on()` also takes for a source, the type its stream
+            // reads: the result reads it too (J1).
+            let second_names: FxHashMap<String, String> = join_sources
+                .iter()
+                .zip(varpulis_core::validate::join::second_names(
+                    clauses,
+                    &|source| self.join_read(source),
+                ))
+                .filter_map(|(source, second)| Some((source.clone(), second?)))
+                .collect();
             // The validator refuses a join without one (E013).
             let window_duration = self.extract_window_duration(ops).ok_or_else(|| {
                 super::error::EngineError::Compilation(format!(
@@ -387,7 +397,9 @@ impl Engine {
             );
 
             Some(
-                JoinBuffer::new(join_sources, join_keys, window_duration).with_join_type(join_type),
+                JoinBuffer::new(join_sources, join_keys, window_duration)
+                    .with_join_type(join_type)
+                    .with_second_names(second_names),
             )
         } else if ops.iter().any(|op| matches!(op, StreamOp::On(_))) {
             // The validator refuses it too (E016): it keyed nothing.
@@ -2096,19 +2108,7 @@ impl Engine {
         clauses: &[varpulis_core::ast::JoinClause],
         ops: &[StreamOp],
     ) -> Result<FxHashMap<String, String>, super::error::EngineError> {
-        let source_of = |source: &str| {
-            let stream = self.streams.get(source)?;
-            match &stream.source {
-                RuntimeSource::EventType(read) | RuntimeSource::Stream(read) => {
-                    Some(varpulis_core::validate::join::Read {
-                        reads: read.clone(),
-                        plain: stream.operations.is_empty(),
-                    })
-                }
-                _ => None,
-            }
-        };
-        varpulis_core::validate::join::keys(clauses, ops, &source_of)
+        varpulis_core::validate::join::keys(clauses, ops, &|source| self.join_read(source))
             .map(|keys| keys.into_iter().collect())
             .map_err(|refused| {
                 super::error::EngineError::Compilation(format!(
@@ -2116,6 +2116,21 @@ impl Engine {
                     refused.message, refused.hint
                 ))
             })
+    }
+
+    /// What a source of a join reads, when it is a stream loaded above the
+    /// join: [`varpulis_core::validate::join::Read`].
+    fn join_read(&self, source: &str) -> Option<varpulis_core::validate::join::Read> {
+        let stream = self.streams.get(source)?;
+        match &stream.source {
+            RuntimeSource::EventType(read) | RuntimeSource::Stream(read) => {
+                Some(varpulis_core::validate::join::Read {
+                    reads: read.clone(),
+                    plain: stream.operations.is_empty(),
+                })
+            }
+            _ => None,
+        }
     }
 
     /// The size of a join's time window, which is how long it keeps each

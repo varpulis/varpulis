@@ -754,6 +754,8 @@ mod tests {
     /// A join loaded, and each event that reached it was an error; a host
     /// that dead-letters such events lost every one. It is refused at load
     /// (E105), alone: the join is otherwise one the asynchronous engine runs.
+    /// The hint gives what runs here, a sequence: it named the asynchronous
+    /// engine, which a host of this one, Vejas among them, cannot pick.
     #[test]
     fn a_join_is_refused_at_load_rather_than_an_error_on_each_event() {
         let msg = refusal(&format!(
@@ -763,6 +765,17 @@ mod tests {
         assert!(msg.contains("error[E105]"), "{msg}");
         assert_eq!(msg.matches("error[").count(), 1, "{msg}");
         assert!(!msg.contains("\nerror: "), "the load itself passes: {msg}");
+        assert!(
+            msg.contains("write a sequence: `A as a -> B as b .where(a.k == b.k).within(5m)`"),
+            "{msg}"
+        );
+        assert!(!msg.contains("varpulis-runtime"), "{msg}");
+        // The sequence the hint gives runs here.
+        Program::compile(&format!(
+            "{ORDER}event Payment:\n    id: str\n\n\
+             stream S = Order as a -> Payment as b .where(a.id == b.id).within(5m)\n"
+        ))
+        .unwrap();
     }
 
     #[test]

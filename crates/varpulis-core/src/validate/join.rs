@@ -240,6 +240,32 @@ pub fn keys(
         .collect())
 }
 
+/// The second name of each source of a join, in the order of `clauses`.
+///
+/// It is the event type or stream the source's stream reads, where `.on()`
+/// takes that name for this source alone: `Payment` for `Payments` in
+/// `stream Payments = Payment.where(...)`, unless a source is named
+/// `Payment` or another source reads `Payment` too.
+///
+/// A join's result gives each source's fields under this name as under
+/// the source's own: `.on(Order.id == Payment.order_id)` keyed `Payments`,
+/// and `Payment.amount` gave nothing in the result when the stream had an
+/// operator (J1).
+pub fn second_names(
+    clauses: &[JoinClause],
+    source_of: &dyn Fn(&str) -> Option<Read>,
+) -> Vec<Option<String>> {
+    let reads: Vec<Option<Read>> = clauses.iter().map(|c| source_of(&c.source)).collect();
+    (0..clauses.len())
+        .map(|i| {
+            let read = reads[i].as_ref()?;
+            source(clauses, &reads, &read.reads)
+                .is_ok_and(|found| found == i)
+                .then(|| read.reads.clone())
+        })
+        .collect()
+}
+
 /// The stream `name` among `declared`, the statements above a join, as
 /// [`keys`] takes it.
 ///
