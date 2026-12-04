@@ -2025,10 +2025,11 @@ impl Engine {
             let old_stream = self.streams.get(name).unwrap();
             let new_stream = new_engine.streams.get(name).unwrap();
 
-            let source_changed = !Self::sources_compatible(&old_stream.source, &new_stream.source);
-            let ops_changed = old_stream.operations.len() != new_stream.operations.len();
-
-            if source_changed || ops_changed {
+            // A stream keeps its state only when the new program declares
+            // it as before. One whose window, filter or named pattern
+            // changed under the same name kept its old operators, and ran
+            // as the old program said, when it had as many of them.
+            if old_stream.declared != new_stream.declared {
                 report.streams_updated.push(name.clone());
                 report.state_reset.push(name.clone());
             } else {
@@ -2064,6 +2065,20 @@ impl Engine {
         // built by the same pattern/join analysis as the initial compile.
         self.router = std::mem::take(&mut new_engine.router);
         self.window_out_of_order = std::mem::take(&mut new_engine.window_out_of_order);
+        // The lateness the new program declares, each stream keeping the
+        // side output its host set, as long as it still declares one.
+        let mut late_data_configs = std::mem::take(&mut new_engine.late_data_configs);
+        for (stream, config) in &mut late_data_configs {
+            if let Some(kept) = self.late_data_configs.get(stream) {
+                config
+                    .side_output_stream
+                    .clone_from(&kept.side_output_stream);
+            }
+        }
+        self.late_data_configs = late_data_configs;
+        if self.watermark_tracker.is_none() {
+            self.watermark_tracker = new_engine.watermark_tracker.take();
+        }
         self.window_close_order = None;
         self.lateness_sources = None;
         // A type the program no longer reads feeds no time (see `place`).
@@ -2777,26 +2792,6 @@ impl Engine {
     pub fn set_late_data_side_output(&mut self, stream: &str, side_output: &str) {
         if let Some(cfg) = self.late_data_configs.get_mut(stream) {
             cfg.side_output_stream = Some(side_output.to_string());
-        }
-    }
-
-    /// Check if two runtime sources are compatible for state preservation (used by reload).
-    #[cfg(feature = "async-runtime")]
-    fn sources_compatible(a: &RuntimeSource, b: &RuntimeSource) -> bool {
-        match (a, b) {
-            (RuntimeSource::EventType(a), RuntimeSource::EventType(b)) => a == b,
-            (RuntimeSource::Stream(a), RuntimeSource::Stream(b)) => a == b,
-            (RuntimeSource::Timer(a), RuntimeSource::Timer(b)) => {
-                a.interval_ns == b.interval_ns && a.timer_event_type == b.timer_event_type
-            }
-            (RuntimeSource::Merge(a), RuntimeSource::Merge(b)) => {
-                a.len() == b.len()
-                    && a.iter()
-                        .zip(b.iter())
-                        .all(|(x, y)| x.event_type == y.event_type)
-            }
-            (RuntimeSource::Join(a), RuntimeSource::Join(b)) => a == b,
-            _ => false,
         }
     }
 }

@@ -232,6 +232,20 @@ pub struct StreamDefinition {
     #[cfg(feature = "async-runtime")]
     #[allow(dead_code)]
     pub buffer_config: Option<crate::backpressure::StageBufferConfig>,
+    /// What the program declared: a reload keeps this stream's state only
+    /// when the new program declares it the same.
+    pub declared: Declared,
+}
+
+/// A stream as its program declares it: its source, its operators, and the
+/// named pattern it reads, constants substituted. Two streams declared the
+/// same run the same.
+#[derive(Debug, PartialEq)]
+pub struct Declared {
+    pub source: varpulis_core::ast::StreamSource,
+    pub ops: Vec<varpulis_core::ast::StreamOp>,
+    /// The expression, `within` and key of the named pattern it reads.
+    pub pattern: Option<(SasePatternExpr, Option<Expr>, Option<Expr>)>,
 }
 
 /// Source of events for a stream

@@ -62,6 +62,17 @@ impl Engine {
         source: &StreamSource,
         ops: &[StreamOp],
     ) -> Result<(), super::error::EngineError> {
+        let declared = super::types::Declared {
+            source: source.clone(),
+            ops: ops.to_vec(),
+            pattern: match source {
+                StreamSource::Ident(pattern) => self
+                    .patterns
+                    .get(pattern)
+                    .map(|p| (p.expr.clone(), p.within.clone(), p.partition_by.clone())),
+                _ => None,
+            },
+        };
         // Every argument read at load evaluated, or the load refused; a
         // `.where()` before the first `->` made the first step's condition.
         let (source, mut ops) = super::at_load::resolve(name, source, ops)?;
@@ -446,6 +457,7 @@ impl Engine {
                 enrichment,
                 #[cfg(feature = "async-runtime")]
                 buffer_config: None,
+                declared,
             },
         );
 

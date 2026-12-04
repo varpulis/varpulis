@@ -306,6 +306,13 @@ It is the same window on both execution paths and in every build.
   declares the lateness drops it, judged on its own clock, the slowest of
   the types feeding it; the other streams read it. Each stream that drops
   an event counts it in `late_events`.
+- A reload kept the old declaration of a stream that had as many
+  operators in the new program: a window resized from 5 s to 10 s, a
+  changed `.where()` or a named pattern changed under the same name ran as
+  before. Now a stream keeps its state only when the new program declares
+  it the same, its named pattern included; otherwise it runs as declared,
+  from an empty state (`ReloadReport::state_reset`). A reload also reads
+  the `.allowed_lateness()` the new program declares.
 - With `.watermark()`, the tumbling window after one the watermark closed
   started at the watermark's time. Now it starts at its earliest event,
   as without.
