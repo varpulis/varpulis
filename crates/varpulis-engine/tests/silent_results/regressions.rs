@@ -1996,6 +1996,27 @@ fn a_window_aggregate_over_no_number_is_null_and_counts_what_it_skips() {
     assert_eq!(losses.filters_without_value, 2, "{losses:?}");
 }
 
+/// A `.having()` whose condition has no value drops the result and counts
+/// it in `filters_without_value`, as a `.where()` does. With `sum` null
+/// over no number, `.having(s < 1)` dropped such a window without a count;
+/// before, it let it through with 0.0.
+#[test]
+fn a_having_without_a_value_counts_the_result_it_drops() {
+    let (out, losses) = counted(
+        "stream S = A\n    .window(10s)\n    .aggregate(s: sum(x), n: count())\n    \
+         .having(s < 1)\n    .emit(s: s, n: n)\n",
+        &[
+            ("A", 0, r#""y":1"#),
+            ("A", 1, r#""y":2"#),
+            ("A", 20, r#""x":4.0"#),
+        ],
+    );
+    // The first window, with no `x`, is counted. The second, with 4.0, is
+    // not: its condition is false.
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(losses.filters_without_value, 1, "{losses:?}");
+}
+
 /// H38: an aggregate's expression calls the program's functions, declared
 /// above or below its stream. It evaluated them with none, so `max(sq(x))`
 /// was null on every window. A call cut short counts in `calls_cut`, once
@@ -2056,7 +2077,8 @@ fn an_aggregate_division_by_zero_is_left_out_and_counted() {
     let (out, losses) = counted(
         "stream S = A\n    .window(10s)\n    \
          .aggregate(n: count(), r: count() / count_distinct(k), f: count() * 1.0 / count_distinct(k), \
-         none: count() / count_distinct(zz))\n    .emit(n: n, r: r, f: f, none: none)\n",
+         none: count() / count_distinct(zz), fz: count() / (count_distinct(zz) * 1.0))\n    \
+         .emit(n: n, r: r, f: f, none: none, fz: fz)\n",
         &events,
     );
     assert_eq!(
@@ -2066,9 +2088,9 @@ fn an_aggregate_division_by_zero_is_left_out_and_counted() {
             json!({"n": 1, "r": 1, "f": 1.0}),
         ]
     );
-    // `none`, at the aggregate and at the `.emit()`, in each window.
-    assert_eq!(losses.values_left_out, 4, "{losses:?}");
-    for item in ["sum(x) / 0", "count() / 0.0", "sum(x / 0)"] {
+    // `none` and `fz`, at the aggregate and at the `.emit()`, in each window.
+    assert_eq!(losses.values_left_out, 8, "{losses:?}");
+    for item in ["sum(x) / 0", "count() / 0.0", "sum(x / 0)", "max(x % 0)"] {
         let vpl =
             format!("stream S = A\n    .window(10s)\n    .aggregate(r: {item})\n    .emit(r: r)\n");
         let refused = Program::compile(&vpl).map(|_| ()).unwrap_err().to_string();
@@ -2117,9 +2139,10 @@ fn a_window_aggregate_reads_the_events_a_closure_took() {
     );
     assert_eq!(
         out,
-        // `sd`: the square root of 200 as `Emit::to_json` writes it. It
-        // reads the payload back with serde_json's default float parser,
-        // one bit off here: the payload has 14.142135623730951.
+        // `sd`: the square root of 200 as `Emit::to_json` writes it, one
+        // bit off (L19): it reads the payload back with serde_json's
+        // default float parser, and the payload has 14.142135623730951.
+        // The fix of L19 makes this value and the one below ...951.
         vec![
             json!({"t": 80.0, "cd": 3, "sd": 14.142135623730953, "md": 20.0, "p": 30.0, "xs": [10, "s", 30]})
         ]
@@ -2137,7 +2160,7 @@ fn a_window_aggregate_reads_the_events_a_closure_took() {
             ("C", 5, r#""x":5"#),
         ],
     );
-    // The same value, read the same way.
+    // The same value, one bit off the same way (L19).
     assert_eq!(out, vec![json!({"sd": 14.142135623730953})]);
 }
 

@@ -138,11 +138,11 @@ varpulis-wasm = { version = "0.11.0", path = "../varpulis-wasm", optional = true
 # Event generation for interactive mode
 
 [features]
-# `arrow` is in default so the release binary and web-ui preview mode get
-# the streaming columnar aggregation fast path automatically. WASM builds
-# must pass `--no-default-features --features wasm` (already the documented
-# way to build for wasm32-unknown-unknown); the `wasm` feature set does NOT
-# enable `arrow`, keeping the sync-only build path lean.
+# `arrow` is in default, so a build of this crate with its default features
+# takes the columnar aggregation path. No shipped binary does since
+# a899c966: the CLI, varpulis-engine and WASM turn the default features off.
+# WASM builds pass `--no-default-features --features wasm`; the `wasm`
+# feature set does not enable `arrow`.
 default = ["async-runtime", "arrow"]
 # Full async runtime with tokio, connectors, metrics, and all async infrastructure.
 # Disable this (use --no-default-features) for WASM or pure-sync builds.

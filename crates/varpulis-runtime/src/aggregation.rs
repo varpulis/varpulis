@@ -143,19 +143,20 @@ pub trait AggregateFunc: Send + Sync {
         self.apply(&owned, field)
     }
 
-    /// Apply aggregation to columnar buffer (SIMD-optimized for numeric aggregations).
+    /// Apply aggregation to a columnar buffer.
     ///
-    /// Default implementation falls back to shared events. Override this for
-    /// aggregations that can benefit from columnar data layout (sum, avg, min, max).
+    /// The default reads the buffer's events, as `apply_shared` does. An
+    /// override must give the value `apply_shared` gives, and count the
+    /// values it skips the same way; `sum`, `avg`, `min` and `max` have none.
     fn apply_columnar(&self, buffer: &mut ColumnarBuffer, field: Option<&str>) -> Value {
         // Default: fall back to shared event access
         self.apply_shared(buffer.events(), field)
     }
 
-    /// Apply aggregation to an Arrow RecordBatch (vectorized via Arrow compute).
+    /// Apply aggregation to an Arrow RecordBatch.
     ///
-    /// Default falls back to `apply_shared` via batch-to-events conversion.
-    /// Override for Sum, Avg, Min, Max, Count to use Arrow compute kernels.
+    /// The default turns the batch into events and calls `apply_shared`.
+    /// An override must give the same value, as for `apply_columnar`.
     #[cfg(feature = "arrow")]
     fn apply_arrow(&self, batch: &arrow_array::RecordBatch, field: Option<&str>) -> Value {
         let event_type: std::sync::Arc<str> = "arrow_agg".into();
@@ -1737,10 +1738,10 @@ mod tests {
 
     /// The numeric aggregates read the numbers of their field. An event
     /// without it, or with it null, is passed over, as `count(x)` does; one
-    /// where it holds something other than a number (a string, NaN) is
-    /// skipped and counted in `values_left_out`, once by each aggregate
-    /// that skips it (M22). They skipped it without a word, and `stddev`
-    /// and `ema` took a NaN into their result.
+    /// where it holds something other than a number (a string, a bool,
+    /// NaN) is skipped and counted in `values_left_out`, once by each
+    /// aggregate that skips it (M22). They skipped it without a word, and
+    /// `stddev` and `ema` took a NaN into their result.
     #[test]
     fn a_numeric_aggregate_counts_the_events_it_skips() {
         use crate::engine::evaluator::values_left_out;
@@ -1749,6 +1750,7 @@ mod tests {
             None,
             Some(Value::str("str")),
             Some(Value::Float(3.0)),
+            Some(Value::Bool(true)),
             Some(Value::Float(f64::NAN)),
             Some(Value::Null),
             Some(Value::Int(5)),
@@ -1768,16 +1770,16 @@ mod tests {
             let before = values_left_out();
             let owned = func.apply(&events, Some("x"));
             assert!(near(&owned, want), "{}: {owned:?}", func.name());
-            assert_eq!(values_left_out() - before, 2, "{}", func.name());
+            assert_eq!(values_left_out() - before, 3, "{}", func.name());
             let before = values_left_out();
             let value = func.apply_shared(&shared, Some("x"));
             assert!(near(&value, want), "{}: {value:?}", func.name());
-            assert_eq!(values_left_out() - before, 2, "{}", func.name());
+            assert_eq!(values_left_out() - before, 3, "{}", func.name());
         }
         // `count(x)`, `first(x)` and `last(x)` skip such an event by their
         // definition, and do not count it.
         let before = values_left_out();
-        assert_eq!(CountValues.apply(&events, Some("x")), Value::Int(5));
+        assert_eq!(CountValues.apply(&events, Some("x")), Value::Int(6));
         assert_eq!(First.apply(&events, Some("x")), Value::Int(3));
         assert_eq!(values_left_out(), before);
     }

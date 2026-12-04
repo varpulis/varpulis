@@ -592,10 +592,19 @@ follows are an absence, `A as a -> NOT B where k == a.k within 5m`.
   numeric aggregates, as `count(x)` passes it over. One where it holds
   something other than a number (a string, a bool, NaN) is skipped and
   counted in `values_left_out`, once by each aggregate that skips it: they
-  skipped it without a word, and a NaN made `stddev` and `ema` NaN. The
-  same holds for `sum(b.x)` and the others over a closure's alias. A
+  skipped it without a word, and a NaN made `stddev` and `ema` NaN.
+  `sum(b.x)` and the others over a closure's alias skip and count the same
+  values. With no number to read they have no value, where a window's
+  `sum` is `null`: an `.emit()` leaves the field out and counts it. A
   window large enough for the columnar path takes the row path when it
   holds such a value, so that it is counted.
+- **`first(x)` and `last(x)` over a NaN** leave the field out of the
+  result and count it in `values_left_out`, as every aggregate whose value
+  is NaN does. It was written as `null`.
+- **A `.having()` whose condition has no value** drops the result and
+  counts it in `filters_without_value`, as a `.where()` does. With `sum`
+  now `null` over no number, `.having(s < 1)` drops such a window, which
+  it let through with 0.0.
 - **Arithmetic between aggregates** computes as the evaluator does: two
   integers give an integer, `/` truncating, and a division by zero, an
   integer past 64 bits or a `null` side has no value. Such a field is left

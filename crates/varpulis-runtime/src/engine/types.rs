@@ -71,14 +71,14 @@ pub struct LossCounters {
     /// missing field, a type mismatch, a failed call. The event was treated
     /// as not matching.
     ///
-    /// Counted for each event a `.where()` or a `.pattern()` matcher
-    /// discarded, and for each event a sequence step's condition (a `where`
-    /// on a step, a `-> NOT` step, a `.not()`) could not judge for a run
-    /// waiting there, once however many runs it was offered to. A step that
-    /// names a stream which only filters takes that stream's `.where()` too,
-    /// and leaves its count to the stream, which judges the same events.
-    /// As [`LossCounters::calls_cut`], it counts judgments per operator, so
-    /// one event can count at several operators.
+    /// Counted for each event a `.where()`, a `.having()` or a `.pattern()`
+    /// matcher discarded, and for each event a sequence step's condition
+    /// (a `where` on a step, a `-> NOT` step, a `.not()`) could not judge
+    /// for a run waiting there, once however many runs it was offered to. A
+    /// step that names a stream which only filters takes that stream's
+    /// `.where()` too, and leaves its count to the stream, which judges the
+    /// same events. As [`LossCounters::calls_cut`], it counts judgments per
+    /// operator, so one event can count at several operators.
     pub filters_without_value: u64,
     /// Periods of a `timer()` that passed without firing because its clock
     /// jumped past more than one deadline at once: the timer fired once, for
@@ -308,8 +308,9 @@ pub struct StreamDefinition {
     /// Last raw event that entered the pipeline (used by Forecast op to learn
     /// from every event even when the Sequence op clears current_events).
     pub last_raw_event: Option<crate::event::SharedEvent>,
-    /// Events a `.where()` predicate let through as false because it had no
-    /// true/false value: a missing field, a type mismatch, a failed call.
+    /// Events a `.where()` or `.having()` predicate let through as false
+    /// because it had no true/false value: a missing field, a type mismatch,
+    /// a failed call.
     pub filters_without_value: u64,
     /// Evaluations of this stream in which a user-function call was cut
     /// (see `evaluator::MAX_CALL_DEPTH`).

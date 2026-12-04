@@ -913,7 +913,9 @@ fn execute_op_common(
             current_events.retain(|e| predicate(e));
         }
 
-        RuntimeOp::WhereExpr(expr) => {
+        // A `.having()` filters the aggregate's results as a `.where()` does,
+        // and counts a condition without a value the same way.
+        RuntimeOp::WhereExpr(expr) | RuntimeOp::Having(expr) => {
             let mut without_value = 0u64;
             current_events.retain(|e| {
                 let (keep, no_value) = evaluator::filter_verdict(
@@ -1045,20 +1047,6 @@ fn execute_op_common(
                     Arc::new(agg_event)
                 })
                 .collect();
-        }
-
-        RuntimeOp::Having(expr) => {
-            current_events.retain(|event| {
-                evaluator::eval_expr_with_functions(
-                    expr,
-                    event.as_ref(),
-                    SequenceContext::empty(),
-                    functions,
-                    empty_vars(),
-                )
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            });
         }
 
         RuntimeOp::Select(config) => {
