@@ -283,6 +283,15 @@ It is the same window on both execution paths and in every build.
   `merge(A, B).window(5s)` over B at 0 s, A at 1 s, A at 6 s, B at 3 s,
   A at 7 s and B at 8 s gave 2 and 4. Now it waits for the slower type's
   clock: 3 and 3.
+- A window that reads another stream closed on its own events. Now it
+  closes on the clock too, kept behind the stream above by what that stream
+  may still give: a window there dates a result at its last event, up to a
+  window before its own clock (a session window, its gap), and a
+  `.watermark()` holds it further back. So a window over a window keeps
+  each result, however the input is cut, and gives its own up to a window
+  of the stream above later: a count per 5 minutes over a count per hour,
+  up to an hour later. Below a pattern whose absences wait for a type not
+  read yet, a window waits for the pattern's earliest open deadline.
 - A late event went into the window open when it came (a tumbling window
   without `.watermark()`), into the open session, whose next gap it
   measured (a session window without it), or into a session of its own (a
@@ -300,6 +309,15 @@ It is the same window on both execution paths and in every build.
   is gone, with `WindowedColumnarAggregateState`: every build gives the
   documented window, one result here, at the same times. The columnar
   aggregate functions stay.
+- With the `arrow` feature, an aggregate over a count window of 32 events
+  or more read each field with the type of the first event of its type ever
+  seen: an int there turned the floats after it into nulls, left out of
+  `sum`, `avg`, `min` and `max` (`sum(x)` over 1 then thirty-nine 1.5 gave
+  1.0, not 59.5), and a first event without the field, or with a string,
+  left every value out (`sum(x)` over thirty-nine 2 gave 0.0, not 78.0). A
+  key column did the same to the keys, and merged them. Such a batch now
+  takes the row path, in a count window and in a time window alike: the
+  same result in every build.
 - A snapshot did not keep a sliding window: restored, a count window never
   emitted and a time window lost what it held. Now it keeps them, and each
   time window's clock.

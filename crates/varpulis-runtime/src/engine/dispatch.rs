@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rustc_hash::FxHashMap;
 use tracing::{debug, warn};
 
@@ -52,14 +52,117 @@ enum Placed {
     Unreadable(Option<DateTime<Utc>>),
 }
 
-/// A stream holding a time window or an absence, and the input event types
-/// that feed it (through any chain of streams): it closes on their clocks.
+/// A stream holding a time window or an absence, and what its clock waits
+/// for: the input event types that feed it (through any chain of streams),
+/// and the patterns above it that time completes.
 pub(crate) struct WindowCloser {
     stream: String,
-    sources: Box<[String]>,
+    /// Each input event type feeding it, with how far behind that type's
+    /// clock its own stays: as far as the streams in between may still
+    /// date what they give. A time window above it dates a result at its
+    /// window's last event, up to its span before its own clock (a session
+    /// window, its gap), and a `.watermark(out_of_order: X)` above it holds
+    /// that stream's clock X behind.
+    sources: Box<[(String, Duration)]>,
+    /// Each pattern above it that time completes, with how far behind the
+    /// pattern's earliest deadline its clock stays: such a match is dated
+    /// at its deadline, which a type that holds it back can leave behind
+    /// the clocks.
+    held_by: Box<[(String, Duration)]>,
     /// Time alone completes some of its pattern's matches: a negated step,
     /// or a closure that ends the pattern under `.longest()` or `.subsets()`.
     absences: bool,
+}
+
+/// `at - span`, held at the earliest time a `DateTime` can carry.
+fn before(at: DateTime<Utc>, span: Duration) -> DateTime<Utc> {
+    at.checked_sub_signed(span)
+        .unwrap_or(DateTime::<Utc>::MIN_UTC)
+}
+
+/// What reaches a stream from above (see [`WindowCloser`]): each input
+/// event type, and each pattern that time completes, with how far behind
+/// it.
+#[derive(Clone, Default)]
+struct Upstream {
+    types: Vec<(String, Duration)>,
+    held_by: Vec<(String, Duration)>,
+}
+
+impl Upstream {
+    /// Keep `name` at `behind`, or further behind where another path holds
+    /// it so.
+    fn note(list: &mut Vec<(String, Duration)>, name: &str, behind: Duration) {
+        match list.iter_mut().find(|(known, _)| known == name) {
+            Some((_, known)) => *known = (*known).max(behind),
+            None => list.push((name.to_string(), behind)),
+        }
+    }
+
+    /// Take in what reaches `other`, held back a further `behind`.
+    fn add(&mut self, other: &Self, behind: Duration) {
+        for (name, b) in &other.types {
+            Self::note(&mut self.types, name, *b + behind);
+        }
+        for (name, b) in &other.held_by {
+            Self::note(&mut self.held_by, name, *b + behind);
+        }
+    }
+}
+
+/// The streams and what each reads, for [`Upstream`].
+struct Graph<'a> {
+    inputs: FxHashMap<&'a str, Vec<&'a str>>,
+    streams: &'a FxHashMap<String, StreamDefinition>,
+    out_of_order: &'a FxHashMap<String, Duration>,
+    /// What each stream's output waits for; `None` while it is worked out,
+    /// so that a circle of streams ends.
+    outputs: FxHashMap<&'a str, Option<Upstream>>,
+}
+
+impl<'a> Graph<'a> {
+    /// What reaches the input of the stream `name`.
+    fn input_of(&mut self, name: &str) -> Upstream {
+        let mut found = Upstream::default();
+        let inputs = self.inputs.get(name).cloned().unwrap_or_default();
+        for input in inputs {
+            if self.streams.contains_key(input) {
+                let output = self.out_of(input);
+                found.add(&output, Duration::zero());
+            } else {
+                Upstream::note(&mut found.types, input, Duration::zero());
+            }
+        }
+        found
+    }
+
+    /// What the output of the stream `name` waits for: what reaches its
+    /// input, held back by its `.watermark()` and by the span of its time
+    /// window, and the stream itself when time completes its pattern.
+    fn out_of(&mut self, name: &'a str) -> Upstream {
+        match self.outputs.get(name) {
+            Some(Some(done)) => return done.clone(),
+            Some(None) => return Upstream::default(),
+            None => {}
+        }
+        self.outputs.insert(name, None);
+        let mut output = Upstream::default();
+        if let Some(stream) = self.streams.get(name) {
+            let span = stream
+                .operations
+                .iter()
+                .find_map(Engine::time_span)
+                .unwrap_or_default();
+            let out_of_order = self.out_of_order.get(name).copied().unwrap_or_default();
+            let input = self.input_of(name);
+            output.add(&input, out_of_order + span);
+            if Engine::completes_on_time(stream) {
+                Upstream::note(&mut output.held_by, name, Duration::zero());
+            }
+        }
+        self.outputs.insert(name, Some(output.clone()));
+        output
+    }
 }
 
 impl Engine {
@@ -851,9 +954,9 @@ impl Engine {
 
     /// The streams holding a time window or an absence, upstream first, so
     /// that what one emits reaches the streams below it before they close,
-    /// each with the input event types that feed it. Worked out once per set
-    /// of streams: a stream's output is routed under the stream's name, so
-    /// the routes are the edges.
+    /// each with what its clock waits for (see [`WindowCloser`]). Worked out
+    /// once per set of streams: a stream's output is routed under the
+    /// stream's name, so the routes are the edges.
     fn window_close_order(&mut self) -> Arc<[WindowCloser]> {
         if let Some(order) = &self.window_close_order {
             return Arc::clone(order);
@@ -886,24 +989,6 @@ impl Engine {
             post.push(name);
         }
 
-        fn sources<'a>(
-            name: &'a str,
-            inputs: &FxHashMap<&'a str, Vec<&'a str>>,
-            streams: &FxHashMap<String, StreamDefinition>,
-            seen: &mut rustc_hash::FxHashSet<&'a str>,
-            out: &mut Vec<String>,
-        ) {
-            for &input in inputs.get(name).into_iter().flatten() {
-                if streams.contains_key(input) {
-                    if seen.insert(input) {
-                        sources(input, inputs, streams, seen, out);
-                    }
-                } else if !out.iter().any(|known| known == input) {
-                    out.push(input.to_string());
-                }
-            }
-        }
-
         let mut names: Vec<&str> = self.streams.keys().map(String::as_str).collect();
         names.sort_unstable();
         let mut seen = rustc_hash::FxHashSet::default();
@@ -911,27 +996,27 @@ impl Engine {
         for name in names {
             downstream_first(name, routes, &mut seen, &mut post);
         }
+        let mut graph = Graph {
+            inputs,
+            streams: &self.streams,
+            out_of_order: &self.window_out_of_order,
+            outputs: FxHashMap::default(),
+        };
         let order: Arc<[WindowCloser]> = post
             .into_iter()
             .rev()
             .filter_map(|name| {
                 let stream = self.streams.get(name)?;
-                // An absence, or a closure that ends its pattern under
-                // `.longest()` or `.subsets()`: time completes their matches.
-                let absences = stream.sase_engine.as_ref().is_some_and(|sase| {
-                    sase.time_semantics() == crate::sase::TimeSemantics::EventTime
-                        && sase.completes_on_time()
-                });
+                let absences = Self::completes_on_time(stream);
                 (absences || stream.operations.iter().any(Self::is_time_window))
                     .then_some((name, absences))
             })
             .map(|(name, absences)| {
-                let mut found = Vec::new();
-                let mut seen = rustc_hash::FxHashSet::default();
-                sources(name, &inputs, &self.streams, &mut seen, &mut found);
+                let upstream = graph.input_of(name);
                 WindowCloser {
                     stream: name.to_string(),
-                    sources: found.into_boxed_slice(),
+                    sources: upstream.types.into_boxed_slice(),
+                    held_by: upstream.held_by.into_boxed_slice(),
                     absences,
                 }
             })
@@ -940,13 +1025,36 @@ impl Engine {
         order
     }
 
+    /// Whether time completes some of a stream's matches: an absence, or a
+    /// closure that ends its pattern under `.longest()` or `.subsets()`.
+    fn completes_on_time(stream: &StreamDefinition) -> bool {
+        stream.sase_engine.as_ref().is_some_and(|sase| {
+            sase.time_semantics() == crate::sase::TimeSemantics::EventTime
+                && sase.completes_on_time()
+        })
+    }
+
     /// Whether an op holds events for a span of event time.
     fn is_time_window(op: &RuntimeOp) -> bool {
-        matches!(
-            op,
-            RuntimeOp::Window(w)
-                if !matches!(w, WindowType::Count(_) | WindowType::SlidingCount(_))
-        )
+        Self::time_span(op).is_some()
+    }
+
+    /// The span of event time a time window holds: its size, or a session
+    /// window's gap. A window still open dates its result at its last
+    /// event, so no later than that span before its stream's clock.
+    fn time_span(op: &RuntimeOp) -> Option<Duration> {
+        let RuntimeOp::Window(window) = op else {
+            return None;
+        };
+        match window {
+            WindowType::Tumbling(w) => Some(w.duration()),
+            WindowType::Sliding(w) => Some(w.window_size()),
+            WindowType::Session(w) => Some(w.gap()),
+            WindowType::PartitionedTumbling(w) => Some(w.duration()),
+            WindowType::PartitionedSliding(w) => Some(w.window_size()),
+            WindowType::PartitionedSession(w) => Some(w.gap()),
+            WindowType::Count(_) | WindowType::SlidingCount(_) => None,
+        }
     }
 
     /// Close the windows `at` calls for, send what they emit, and pass what
@@ -1009,6 +1117,31 @@ impl Engine {
         Ok(())
     }
 
+    /// The clock a stream's windows close on, before its own
+    /// `.watermark()`: the slowest clock of the types feeding it, each held
+    /// back by what the streams in between may still give it, and the
+    /// earliest deadline of each pattern above it that time completes (see
+    /// [`WindowCloser`]). `None` when none of those types has been read.
+    fn slowest_clock(&self, closer: &WindowCloser) -> Option<DateTime<Utc>> {
+        let slowest = closer
+            .sources
+            .iter()
+            .filter_map(|(source, behind)| {
+                let clock = self.source_clocks.get(source.as_str())?;
+                Some(before(*clock, *behind))
+            })
+            .min()?;
+        let held = closer
+            .held_by
+            .iter()
+            .filter_map(|(pattern, behind)| {
+                let sase = self.streams.get(pattern)?.sase_engine.as_ref()?;
+                Some(before(sase.earliest_deadline()?, *behind))
+            })
+            .min();
+        Some(held.map_or(slowest, |held| held.min(slowest)))
+    }
+
     /// When `at` closes a stream: the event time its windows close at, and
     /// the time its absences complete at, if it holds any and any is due.
     /// `None` when none of the types feeding it has been read.
@@ -1023,19 +1156,18 @@ impl Engine {
             closer
                 .sources
                 .iter()
-                .filter_map(|source| self.source_clocks.get(source.as_str()).copied())
+                .filter_map(|(source, _)| self.source_clocks.get(source.as_str()).copied())
         };
         // The end of the input releases the quiet ones to the latest.
         let latest = clocks().max();
         let out_of_order = self.window_out_of_order.get(&closer.stream).copied();
         let tolerated = |clock: DateTime<Utc>| match out_of_order {
-            Some(out_of_order) => clock - out_of_order,
+            Some(out_of_order) => before(clock, out_of_order),
             None => clock,
         };
         let wm = match at {
             CloseAt::EndOfInput => DateTime::<Utc>::MAX_UTC,
-            // The slowest of them.
-            CloseAt::Clock => tolerated(clocks().min()?),
+            CloseAt::Clock => tolerated(self.slowest_clock(closer)?),
         };
         if !closer.absences {
             return Some((wm, None));

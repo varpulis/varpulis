@@ -657,6 +657,9 @@ impl AggregatorState {
         use crate::arrow_aggregate::{make_accumulator_for, NonPartitionedColumnarAggregator};
 
         let schema = self.schema_cache.get_or_infer(events);
+        if !self.columnar_reads_whole(events, &schema) {
+            return None;
+        }
         let batch = crate::arrow_bridge::events_to_record_batch(events, &schema).ok()?;
 
         let specs: Vec<AggSpec> = self
@@ -676,6 +679,27 @@ impl AggregatorState {
         agg.update(&batch).ok()?;
         Some(agg.drain())
     }
+
+    /// Whether the columnar path reads every aggregated field of `events`
+    /// as the row path does ([`crate::arrow_bridge::column_reads_whole`]).
+    #[cfg(feature = "arrow")]
+    fn columnar_reads_whole(&self, events: &[SharedEvent], schema: &arrow_schema::Schema) -> bool {
+        columnar_reads_whole(&self.aggregator_template, events, schema)
+    }
+}
+
+/// [`AggregatorState::columnar_reads_whole`], for any aggregator.
+#[cfg(feature = "arrow")]
+fn columnar_reads_whole(
+    aggregator: &Aggregator,
+    events: &[SharedEvent],
+    schema: &arrow_schema::Schema,
+) -> bool {
+    aggregator.iter_specs().all(|(_, _, field)| {
+        field
+            .as_deref()
+            .is_none_or(|field| crate::arrow_bridge::column_reads_whole(events, schema, field))
+    })
 }
 
 /// State for partitioned aggregators
@@ -777,14 +801,19 @@ impl PartitionedAggregatorState {
         use crate::arrow_aggregate::grouped::AggSpec;
         use crate::arrow_aggregate::{make_accumulator_for, ColumnarGroupedAggregator};
 
-        // 1. Infer schema & build RecordBatch for all events.
+        // 1. Infer schema & build RecordBatch for all events. A batch the
+        //    columns would not read as the row path does takes the row
+        //    path: a key missing or of another kind, or a field whose
+        //    values the column would turn into nulls.
         let schema = self.schema_cache.get_or_infer(events);
+        if !crate::arrow_bridge::column_is_a_key(events, &schema, &self.partition_key)
+            || !columnar_reads_whole(&self.aggregator_template, events, &schema)
+        {
+            return None;
+        }
         let batch = crate::arrow_bridge::events_to_record_batch(events, &schema).ok()?;
 
-        // 2. Locate the partition key field in the inferred schema. If
-        //    the field isn't present (e.g. all events had it null and
-        //    `infer_schema` skipped it), fall back to the row path —
-        //    which handles that case via `map_or_else("default", ..)`.
+        // 2. Locate the partition key field in the inferred schema.
         let key_field = schema.field_with_name(&self.partition_key).ok()?.clone();
 
         // 3. Build one accumulator per (alias, func_name, field) spec.
@@ -1233,6 +1262,89 @@ mod arrow_parity_tests {
         // Both inputs are identical shapes → identical outputs.
         assert_eq!(out_a.get("s"), out_b.get("s"));
         assert_eq!(out_a.get("c"), out_b.get("c"));
+    }
+
+    /// 40 readings of `value`, the first `first` and the others `rest`,
+    /// every one keyed `device_id: key(i)`.
+    fn readings(
+        first: Option<Value>,
+        rest: Value,
+        key: impl Fn(usize) -> Value,
+    ) -> Vec<SharedEvent> {
+        (0..40)
+            .map(|i| {
+                let mut event = Event::new("Reading").with_field("device_id", key(i));
+                let value = if i == 0 {
+                    first.clone()
+                } else {
+                    Some(rest.clone())
+                };
+                if let Some(value) = value {
+                    event = event.with_field("value", value);
+                }
+                Arc::new(event)
+            })
+            .collect()
+    }
+
+    /// The schema is the first event's: an int there made the column an int
+    /// column, and the floats after it nulls, dropped from the sum; a first
+    /// event without the field, or with a string, left every value out.
+    #[test]
+    fn a_batch_the_columns_would_misread_takes_the_row_path() {
+        let device = |i: usize| Value::str(if i.is_multiple_of(2) { "d0" } else { "d1" });
+        for first in [Some(Value::Int(1)), None, Some(Value::str("x"))] {
+            let events = readings(first.clone(), Value::Float(1.5), device);
+            assert!(
+                make_np_state().apply_columnar(&events).is_none(),
+                "{first:?}"
+            );
+            assert!(make_state().apply_columnar(&events).is_none(), "{first:?}");
+            let row = make_np_state().apply_row(&events);
+            assert_eq!(make_np_state().apply(&events), row, "{first:?}");
+            let row = normalise(make_state().apply_row(&events));
+            assert_eq!(normalise(make_state().apply(&events)), row, "{first:?}");
+        }
+        // Ints throughout, or ints then floats in a float column, are read
+        // whole.
+        let ints = readings(Some(Value::Int(1)), Value::Int(2), device);
+        assert!(make_np_state().apply_columnar(&ints).is_some());
+        let floats_first = readings(Some(Value::Float(0.5)), Value::Int(2), device);
+        assert!(make_np_state().apply_columnar(&floats_first).is_some());
+    }
+
+    /// The columnar path groups by its key column only when the column
+    /// holds every key as it is: `7` and `"7"` would split there, one of
+    /// them a null, as would `7.0` and `7.5` keys in an int column, and a
+    /// keyless event would not go to the row path's `"default"`.
+    #[test]
+    fn a_key_the_columns_would_misread_takes_the_row_path() {
+        let mixed = |i: usize| {
+            if i.is_multiple_of(2) {
+                Value::Int(7)
+            } else {
+                Value::str("7")
+            }
+        };
+        let floats = |i: usize| Value::Float(if i.is_multiple_of(2) { 7.0 } else { 7.5 });
+        let mut keyless = readings(Some(Value::Float(1.0)), Value::Float(1.5), |_| {
+            Value::str("d0")
+        });
+        keyless.push(Arc::new(
+            Event::new("Reading").with_field("value", Value::Float(9.0)),
+        ));
+        for events in [
+            readings(Some(Value::Float(1.0)), Value::Float(1.5), mixed),
+            readings(Some(Value::Float(1.0)), Value::Float(1.5), floats),
+            keyless,
+        ] {
+            assert!(make_state().apply_columnar(&events).is_none());
+            let row = normalise(make_state().apply_row(&events));
+            assert_eq!(normalise(make_state().apply(&events)), row);
+        }
+        // The row path keys `7` and `"7"` by their text, one group.
+        let events = readings(Some(Value::Float(1.0)), Value::Float(1.5), mixed);
+        assert_eq!(make_state().apply(&events).len(), 1);
     }
 
     #[test]

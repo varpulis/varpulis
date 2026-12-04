@@ -352,6 +352,11 @@ impl SlidingWindow {
         self.pending.is_empty()
     }
 
+    /// The span of each window.
+    pub const fn window_size(&self) -> Duration {
+        self.window_size
+    }
+
     /// Take an event. `false` when it comes too late: it is dropped and
     /// counted in [`Self::late_events`].
     pub fn add_shared(&mut self, event: SharedEvent) -> bool {
@@ -710,6 +715,11 @@ impl PartitionedSlidingWindow {
             partition_key,
             SlidingWindow::new(window_size, slide_interval),
         )
+    }
+
+    /// The span of each window.
+    pub const fn window_size(&self) -> Duration {
+        self.template.window_size
     }
 }
 

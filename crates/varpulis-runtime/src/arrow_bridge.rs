@@ -87,6 +87,46 @@ fn value_to_data_type(value: &Value) -> Option<DataType> {
     }
 }
 
+/// Whether a columnar aggregate reads the field `name` of `events` as the
+/// row path does. The schema is the first event's of its type, so a value
+/// of another kind than its column's would be a null there and drop out of
+/// a sum, as would every value of a field the first event lacked. Only
+/// numbers count: an int in an int or float column, a float in a float
+/// column; an event without the field, or with null, is a null either way.
+pub(crate) fn column_reads_whole(events: &[SharedEvent], schema: &Schema, name: &str) -> bool {
+    let data_type = schema.field_with_name(name).ok().map(Field::data_type);
+    events.iter().all(|event| {
+        matches!(
+            (event.get(name), data_type),
+            (None | Some(Value::Null), _)
+                | (
+                    Some(Value::Int(_)),
+                    Some(DataType::Int64 | DataType::Float64)
+                )
+                | (Some(Value::Float(_)), Some(DataType::Float64))
+        )
+    })
+}
+
+/// Whether the column `name` of `schema` groups `events` as the row path
+/// does: every event carries the key, and every key is a string in a string
+/// column, an int in an int column or a bool in a bool column. Floats,
+/// other kinds and keyless events take the row path.
+pub(crate) fn column_is_a_key(events: &[SharedEvent], schema: &Schema, name: &str) -> bool {
+    let Ok(field) = schema.field_with_name(name) else {
+        return false;
+    };
+    let data_type = field.data_type();
+    events.iter().all(|event| {
+        matches!(
+            (event.get(name), data_type),
+            (Some(Value::Str(_)), DataType::Utf8)
+                | (Some(Value::Int(_)), DataType::Int64)
+                | (Some(Value::Bool(_)), DataType::Boolean)
+        )
+    })
+}
+
 /// Convert a batch of events to an Arrow RecordBatch.
 ///
 /// The schema must have been inferred via `SchemaCache::get_or_infer`.

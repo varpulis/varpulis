@@ -26,7 +26,12 @@ may never happen.
   its time puts it.
 - What a window emits reaches the streams below it before their own windows
   close, so a count over a count, or a correlation over a count, sees it in
-  the right window.
+  the right window. A window dates its result at its last event, which can
+  be up to a window before its stream's clock (for a session window, its
+  gap), so a stream below it keeps its own clock that much further behind,
+  and behind the `.watermark()` of the stream above. A count per 5 minutes
+  over a count per hour gives its results up to an hour later than over
+  the events themselves.
 - `.watermark(out_of_order: 30s)` on a stream holds its windows 30 seconds
   longer, for events that arrive late.
 - At the end of a bounded input (`varpulis simulate`), every window closes.
@@ -74,7 +79,8 @@ first event the program read. The end of the input releases the quiet types,
 and those not read yet, to the latest time read of the types feeding the
 pattern: an absence or a closure whose deadline that time has passed
 completes, and one whose deadline is later does not. Each is dated at its
-deadline.
+deadline, so a stream below the pattern keeps its clock behind the
+earliest deadline of the runs still open.
 
 ## Window Types
 
