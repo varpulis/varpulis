@@ -58,6 +58,11 @@ pub struct Losses {
     /// one per event at each operator that judged it, so one event can
     /// count at several operators.
     pub calls_cut: u64,
+    /// Values left out because their expression had none: a field of an
+    /// `.emit()`, a `.select()` or an `emit` statement, an event an
+    /// aggregate skipped (`max(x ** 2)` past the integers). Once per value
+    /// at each operator that leaves it out.
+    pub values_left_out: u64,
     /// Events whose time fields gave no time in an accepted form: placed at
     /// the latest time read of their type, else of any type, else at their
     /// arrival, with no value for `timestamp`.
@@ -230,6 +235,7 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
         filters_without_value: l.filters_without_value,
         timer_periods_skipped: l.timer_periods_skipped,
         calls_cut: l.calls_cut,
+        values_left_out: l.values_left_out,
         times_unreadable: l.times_unreadable,
         late_events: l.late_events,
     };

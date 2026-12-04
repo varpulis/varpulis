@@ -428,6 +428,10 @@ fn eval_stmt_inner(
             for arg in fields {
                 if let Some(value) = eval_inner(&arg.value, event, ctx, functions, bindings) {
                     new_event.data.insert(arg.name.clone().into(), value);
+                } else if !CUT.with(std::cell::Cell::get) {
+                    // A cut call fails the whole evaluation, which emits
+                    // nothing and counts in `calls_cut`.
+                    count_left_out(1);
                 }
             }
             collect_emitted_event(new_event);
@@ -494,6 +498,8 @@ thread_local! {
     static EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Evaluations cut on this thread, ever.
     static CUTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Values left out on this thread, ever (see [`values_left_out`]).
+    static LEFT_OUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Without a known stack limit: where the current segment starts and
     /// how much of it the calls may use; 0 when no call is open.
     static SEGMENT_LEFT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
@@ -524,6 +530,25 @@ pub fn reset_open_calls() {
 /// caller counts the difference across the work it attributes.
 pub fn calls_cut() -> u64 {
     CUTS.with(std::cell::Cell::get)
+}
+
+/// Values left out on this thread since it started.
+///
+/// Each field an `.emit()`, a `.select()` or an `emit` statement left out
+/// because its expression had no value, and each event an aggregate
+/// skipped because its input expression had none. Monotonic; a caller
+/// counts the difference across the work it attributes, as with
+/// [`calls_cut`].
+pub fn values_left_out() -> u64 {
+    LEFT_OUT.with(std::cell::Cell::get)
+}
+
+/// Count `n` values left out (see [`values_left_out`]).
+#[inline]
+pub fn count_left_out(n: u64) {
+    if n > 0 {
+        LEFT_OUT.with(|c| c.set(c.get() + n));
+    }
 }
 
 /// Count the evaluations cut since `since` as `n`, when any was.
@@ -2019,11 +2044,12 @@ fn eval_inner(
             then_branch,
             else_branch,
         } => {
-            // A condition with no true/false value (a field the event does
-            // not carry) is false, as in `.where()`: the `else` branch.
-            let holds = eval_inner(cond, event, ctx, functions, bindings)
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            // A condition that is not `true` or `false` (a field the event
+            // does not carry, a division by zero, null) decides neither
+            // branch: the `if` has no value, as a `.where()` has none for
+            // it. Taking `else` made `if errors / total > 0.05 then "alert"
+            // else "ok"` say "ok" for a total of 0.
+            let holds = eval_inner(cond, event, ctx, functions, bindings)?.as_bool()?;
             if holds {
                 eval_inner(then_branch, event, ctx, functions, bindings)
             } else {
