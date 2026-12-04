@@ -1132,7 +1132,7 @@ stream FraudForecast = Transaction as t1
     )
 ```
 
-**Parameters**: `confidence` (min probability, default 0.5), `horizon` (forecast window), `warmup` (learning period, default 100), `max_depth` (PST depth, from 0, default 3)
+**Parameters**: `confidence` (min probability, default 0.5), `horizon` (forecast window), `warmup` (learning period, default 100), `max_depth` (PST depth, from 0 to 32, default 3)
 
 **Built-in variables** (available after `.forecast()`): `forecast_probability`, `forecast_time`, `forecast_state`, `forecast_context_depth`
 

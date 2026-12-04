@@ -1173,6 +1173,13 @@ mod tests {
             (forecast("warmup: -1"), "`.forecast(warmup: -1)`"),
             (forecast("horizon: 0s"), "`.forecast(horizon: 0s)`"),
             (forecast("max_depth: -1"), "`.forecast(max_depth: -1)`"),
+            // The forecaster sizes its context by the depth: past the bound,
+            // `max_depth: 100000000000` aborted the process.
+            (
+                forecast("max_depth: 33"),
+                "`.forecast(max_depth: 33)`: the engine does not read this value; it takes a \
+                 whole number from 0 to 32",
+            ),
             (forecast("hawkes: 1"), "`.forecast(hawkes: 1)`"),
             (
                 forecast("conformal: \"yes\""),

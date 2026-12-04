@@ -181,8 +181,11 @@ at load, with the line, the construct as written and what is accepted.
   with no `Z` and no offset is UTC, as it was.
 - A `.forecast()` argument the engine cannot read: a `confidence` that is
   not a number from 0 to 1, a `horizon` that is not a duration above zero,
-  a `warmup` or a `max_depth` that is not a whole number from 0 (a depth
-  of 0 reads no context, a model of order zero, which the engine runs),
+  a `warmup` that is not a whole number from 0, a `max_depth` that is not
+  one from 0 to 32 (a depth of 0 reads no context, a model of order zero,
+  which the engine runs; the forecaster sized its context by the depth,
+  so `max_depth: 100000000000` aborted the process at load, `check`
+  included),
   a `hawkes` or a `conformal` that is not `true` or `false`, a `mode` that
   is not `"fast"`, `"balanced"` or `"accurate"` (E061, E081). Each fell
   back to the mode's default. A name `.forecast()` does not read was

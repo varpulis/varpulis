@@ -398,7 +398,7 @@ Predicts whether a sequence under way will complete, and when. It follows a sequ
 - `confidence`: the least probability to emit, from 0 to 1 (default 0.5)
 - `horizon`: a duration (default: the sequence's `.within()`)
 - `warmup`: events before forecasting starts (default 100)
-- `max_depth`: context depth, from 0, which reads no context (default 3)
+- `max_depth`: context depth, from 0, which reads no context, to 32 (default 3)
 - `hawkes`, `conformal`: `true` or `false` (default `true`)
 
 **Modes:**

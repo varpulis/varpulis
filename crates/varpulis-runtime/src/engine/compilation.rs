@@ -1892,7 +1892,9 @@ impl Engine {
         // validator refuses it: one the engine could not read fell back to
         // the mode's default.
         use varpulis_core::ast::Expr;
-        use varpulis_core::validate::args::{duration_ns, literal, render};
+        use varpulis_core::validate::args::{
+            duration_ns, literal, render, whole_number, FORECAST_MAX_DEPTH,
+        };
         let refuse = |written: String, takes: &str| {
             super::error::EngineError::Compilation(format!(
                 "`.forecast({written})`: the engine does not read this value; it takes {takes}"
@@ -1952,20 +1954,22 @@ impl Engine {
                 }
             },
         };
-        let whole = |name: &str, e: &Option<Expr>, least: i64| match e {
+        let whole = |name: &str, e: &Option<Expr>, takes: std::ops::RangeInclusive<i64>| match e {
             None => Ok(None),
             Some(e) => match literal(e) {
-                Some(Expr::Int(n)) if n >= least => Ok(Some(n)),
+                Some(Expr::Int(n)) if takes.contains(&n) => Ok(Some(n)),
                 _ => Err(refuse(
                     format!("{name}: {}", render(e)),
-                    &format!("a whole number from {least} up"),
+                    &whole_number(&takes),
                 )),
             },
         };
-        let warmup = whole("warmup", &spec.warmup, 0)?.map_or(mode_warmup, |n| n as u64);
+        let warmup = whole("warmup", &spec.warmup, 0..=i64::MAX)?.map_or(mode_warmup, |n| n as u64);
         // A depth of 0 reads no context: the forecast is the frequency of
-        // each next event, a model of order zero.
-        let max_depth = whole("max_depth", &spec.max_depth, 0)?
+        // each next event, a model of order zero. The forecaster allocates
+        // its context by the depth, so the bound keeps it a size the engine
+        // sets.
+        let max_depth = whole("max_depth", &spec.max_depth, 0..=FORECAST_MAX_DEPTH)?
             .map_or(mode_max_depth, |n| usize::try_from(n).unwrap_or(usize::MAX));
         let flag = |name: &str, e: &Option<Expr>, default: bool| match e {
             None => Ok(default),

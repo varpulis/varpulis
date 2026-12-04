@@ -584,6 +584,14 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "3:5:",
         "`.forecast(max_depth: -1)`",
     ),
+    // The forecaster allocated its context by the depth: `check` and the
+    // load aborted the process.
+    (
+        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(max_depth: 33)\n    \
+         .emit(p: forecast_probability)\n",
+        "3:5:",
+        "`.forecast(max_depth: 33)`",
+    ),
     (
         "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(hawkes: 1)\n    \
          .emit(p: forecast_probability)\n",
@@ -653,8 +661,11 @@ fn the_working_forms_of_what_pr_5_refuses_load() {
         "const H = 2m\nstream S = A as a -> B as b\n    .within(5m)\n    \
          .forecast(confidence: 1, horizon: H, warmup: 0, max_depth: 1, hawkes: false, \
          conformal: true, mode: \"fast\")\n    .emit(p: forecast_probability)\n",
-        // A depth of 0 reads no context, a model of order zero.
+        // A depth of 0 reads no context, a model of order zero; 32 is the
+        // deepest.
         "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(max_depth: 0)\n    \
+         .emit(p: forecast_probability)\n",
+        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(max_depth: 32)\n    \
          .emit(p: forecast_probability)\n",
     ] {
         if let Err(e) = Program::compile_with(vpl, &options) {

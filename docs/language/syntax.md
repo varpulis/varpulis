@@ -635,9 +635,10 @@ stream FraudForecast = Transaction as t1
 
 Each is read once, when the program loads. A value outside its type or its
 range is refused there: a `confidence` from 0 to 1, a `horizon` that is a
-duration above zero, a whole `warmup` and `max_depth` from 0 (a depth of 0
-reads no context: the forecast is how often each event comes next), `true`
-or `false`, one of the three modes. So is a name `.forecast()` does not
+duration above zero, a whole `warmup` from 0, a whole `max_depth` from 0
+to 32 (a depth of 0 reads no context: the forecast is how often each event
+comes next; the forecaster holds a context of that length, so a deeper one
+is refused), `true` or `false`, one of the three modes. So is a name `.forecast()` does not
 read, and one given twice. Each of these fell back to the mode's default,
 and an unknown name was dropped.
 

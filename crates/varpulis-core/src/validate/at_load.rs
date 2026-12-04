@@ -726,17 +726,18 @@ fn forecast_args(v: &mut Validator, spec: &crate::ast::ForecastSpec, span: Span)
             );
         }
     }
-    for (name, e, least) in [
-        ("warmup", &spec.warmup, 0),
+    for (name, e, takes) in [
+        ("warmup", &spec.warmup, 0..=i64::MAX),
         // 0 reads no context, a model of order zero, which the engine runs.
-        ("max_depth", &spec.max_depth, 0),
+        // A deeper context than the bound is a size the program would set.
+        ("max_depth", &spec.max_depth, 0..=args::FORECAST_MAX_DEPTH),
     ] {
         let Some(e) = e else { continue };
-        if !matches!(args::literal(e), Some(Expr::Int(n)) if n >= least) {
+        if !matches!(args::literal(e), Some(Expr::Int(n)) if takes.contains(&n)) {
             refuse(
                 v,
                 format!("{name}: {}", args::render(e)),
-                &format!("a whole number from {least} up"),
+                &args::whole_number(&takes),
             );
         }
     }
