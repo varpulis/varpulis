@@ -2252,3 +2252,116 @@ fn an_event_file_key_in_quotes_is_read_without_them_or_refused() {
         .collect();
     assert_eq!(keys, ["c-ip"]);
 }
+
+// ---------------------------------------------------------------------------
+// Found by reading the second half of pest_parser.rs (04/12, item 7 of the
+// coverage pass). Each passes when the load refuses the program, or when it
+// gives what the docs say.
+// ---------------------------------------------------------------------------
+
+/// The emits of `vpl` over `events`, or `None` when the load refuses it.
+fn all_or_refused(vpl: &str, events: &[(&str, i64, &str)]) -> Option<Vec<serde_json::Value>> {
+    Program::compile(vpl).ok()?;
+    Some(all(vpl, events))
+}
+
+/// H40. syntax.md:57-61: a window's size "is a duration literal, a `const`
+/// that holds one, or arithmetic on them"; windows-aggregations.md:
+/// `.window(d)` is a tumbling window, `[start, start + duration)`. The
+/// parser read a const whose name starts with `session` as a session gap,
+/// and dropped its `sliding:`.
+#[test]
+#[ignore = "H40: a window-size constant whose name starts with session makes a session window"]
+fn a_window_size_constant_is_read_by_its_value_whatever_its_name() {
+    use serde_json::json;
+    let events: Vec<(&str, i64, &str)> = [0, 3, 6, 9, 12, 15, 40]
+        .iter()
+        .map(|s| ("A", *s, ""))
+        .collect();
+    for name in ["window_len", "session_len"] {
+        let vpl = format!(
+            "const {name} = 10s\n\nstream S = A\n    .window({name})\n    \
+             .aggregate(n: count())\n    .emit(n: n)\n"
+        );
+        assert_eq!(
+            all(&vpl, &events),
+            vec![json!({"n": 4}), json!({"n": 2}), json!({"n": 1})],
+            "{name}"
+        );
+    }
+}
+
+/// H41. types.md:237-238: "Any built-in function can be called as a method
+/// on its first argument"; builtins.md lists `log(x)`. At the end of a
+/// step's `where`, `a.v.log()` lost its call, which became a `.log()` stream
+/// operator: `v > a.v.log()` read `v > a.v`, and `check` said ok.
+#[test]
+#[ignore = "H41: a method call ending a step's where is cut off and becomes a stream operator"]
+fn a_method_call_in_a_step_is_the_call() {
+    use serde_json::json;
+    let events = [("A", 0, r#""k":"a1","v":100.0"#), ("B", 1, r#""v":50.0"#)];
+    let step = |cond: &str| {
+        format!("stream S = A as a\n    -> B where {cond}\n    .within(1m)\n    .emit(k: a.k)\n")
+    };
+    assert_eq!(
+        all(&step("v > log(a.v)"), &events),
+        vec![json!({"k": "a1"})]
+    );
+    if let Some(out) = all_or_refused(&step("v > a.v.log()"), &events) {
+        assert_eq!(out, vec![json!({"k": "a1"})]);
+    }
+    if let Some(out) = all_or_refused(&step("v < a.v.log()"), &events) {
+        assert!(out.is_empty(), "{out:?}");
+    }
+}
+
+/// H42. grammar.md:258 and :293: `if` ... `then` ... `else` is an
+/// expression that has its `else`, and `if expr ':' block` a statement; `if`,
+/// `then` and `else` are keywords (grammar.md:18-19). In a function body
+/// they were read as names, so `if c then return true` was four expression
+/// statements, the last a `return`, and the function returned true for
+/// every event.
+#[test]
+#[ignore = "H42: in a function body, if, then and else are read as names"]
+fn a_function_line_the_grammar_does_not_have_is_refused() {
+    use serde_json::json;
+    let vpl = "fn is_large(amount: float) -> bool:\n    if amount > 10000.0 then return true\n    \
+               return false\n\nstream Large = Transfer\n    .where(is_large(amount))\n    .emit(id: id)\n";
+    let events = [
+        ("Transfer", 0, r#""id":"t1","amount":50.0"#),
+        ("Transfer", 1, r#""id":"t2","amount":20000.0"#),
+    ];
+    if let Some(out) = all_or_refused(vpl, &events) {
+        assert_eq!(out, vec![json!({"id": "t2"})]);
+    }
+    let vpl = "fn pos(x: int) -> int:\n    return x if x > 0 else 0\n\nstream S = A\n    \
+               .emit(p: pos(x))\n";
+    if let Some(out) = all_or_refused(vpl, &[("A", 0, r#""x":-5"#)]) {
+        assert_eq!(out, vec![json!({"p": 0})]);
+    }
+}
+
+/// L26. syntax.md: `/* */` comments go between tokens; operators.md:
+/// `not in`. A comment between `not` and `in` turned the test into `==`.
+#[test]
+#[ignore = "L26: a comment between not and in turns not in into =="]
+fn a_comment_inside_not_in_changes_nothing() {
+    use serde_json::json;
+    let events = [("A", 0, r#""k":"u""#), ("A", 1, r#""k":"w""#)];
+    let vpl = "stream S = A\n    .where(k not/* deny */in [\"u\", \"v\"])\n    .emit(k: k)\n";
+    if let Some(out) = all_or_refused(vpl, &events) {
+        assert_eq!(out, vec![json!({"k": "w"})]);
+    }
+}
+
+/// L27. operators.md:28-29: "A duration below zero or past 292 years has no
+/// value", and an operation on literals with no value is refused (E062), as
+/// `106752d + 0s` is. The literal alone had a value.
+#[test]
+#[ignore = "L27: a duration literal past 292 years has a value"]
+fn a_duration_literal_past_292_years_has_no_value() {
+    use serde_json::json;
+    if let Some(out) = all_or_refused("stream S = A\n    .emit(d: 106752d)\n", &[("A", 0, "")]) {
+        assert_eq!(out, vec![json!({})]);
+    }
+}
