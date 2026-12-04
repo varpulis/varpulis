@@ -280,3 +280,21 @@ fn an_event_right_at_the_gap_still_belongs_to_the_session() {
     assert_eq!(out.len(), 1, "{out:?}");
     assert_eq!(out[0]["pages"], 2);
 }
+
+/// M20: a stream with no `.emit()`, `.to()` or `.process()` outputs nothing
+/// when the clock closes its window; the stream that reads it gets the result.
+#[test]
+fn a_window_without_emit_outputs_nothing_when_the_clock_closes_it() {
+    let mut program = Program::compile(
+        "stream W = Web\n    .window(1m)\n    .aggregate(n: count())\n\
+         stream R = W\n    .emit(n: n)\n",
+    )
+    .unwrap();
+    for time in ["10:00:00", "10:00:10", "10:00:20"] {
+        assert!(feed(&mut program, "Web", &visit(time, "alice", "/a")).is_empty());
+    }
+    let out = feed(&mut program, "Web", &visit("10:01:30", "bob", "/b"));
+    assert_eq!(out.len(), 1, "R's emit only: {out:?}");
+    assert_eq!(out[0]["event_type"], "R");
+    assert_eq!(out[0]["n"], 3);
+}
