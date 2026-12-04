@@ -198,7 +198,7 @@ Esper, running on the JVM, carries the memory and startup costs in the table abo
 | Event windows | Time, count, sliding | Time, count, length, expression, snapshot |
 | Output limiting | Tumbling/sliding emit | `output first/last/all/snapshot every N` |
 | Aggregation | `sum`, `count`, `avg`, `min`, `max`, `ema`, `count_distinct` | Full SQL aggregation + custom |
-| Stream joins | Declarative `.join()` | SQL-style `from A, B where ...` |
+| Stream joins | `join(A, B).on(A.k == B.k)`, on the asynchronous engine | SQL-style `from A, B where ...` |
 | Named windows | Not applicable (stream-oriented) | Create window + insert/select |
 | Pattern forecasting | Built-in PST (51 ns/prediction) | Not available |
 | Contexts / partitioning | `.partition_by()` + contexts | Context partitions, keyed/hash/category |

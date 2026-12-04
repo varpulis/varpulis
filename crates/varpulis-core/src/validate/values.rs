@@ -8,7 +8,11 @@
 //! `.emit()`. It is refused here (E062), with why.
 //!
 //! `is` compares with `null` and nothing else (E063): `x is null` holds when
-//! `x` is null or the event does not carry it.
+//! `x` is null or the event does not carry it. `x == null` and `x != null`
+//! are refused (E064): for an event without `x` they have no value, and a
+//! `.where()` drops the event; an outer join leaves out every field of a
+//! side with no match but its key, so `Payment.status == null` kept no
+//! unmatched order.
 
 use super::{args, Severity, Validator};
 use crate::ast::{BinOp, Expr, Program, Stmt, UnaryOp};
@@ -19,6 +23,8 @@ use crate::{arith, Value};
 const NO_VALUE: &str = "E062";
 /// `is` with anything but `null` on its right.
 const IS_TAKES_NULL: &str = "E063";
+/// `==` or `!=` with `null`.
+const COMPARED_WITH_NULL: &str = "E064";
 
 /// The checks of every expression of `program`.
 pub(super) fn check_program(v: &mut Validator, program: &Program) {
@@ -181,6 +187,30 @@ fn expr(v: &mut Validator, e: &Expr, span: Span) {
                         );
                     }
                 }
+            }
+            if matches!(op, BinOp::Eq | BinOp::NotEq)
+                && (matches!(**left, Expr::Null) || matches!(**right, Expr::Null))
+            {
+                let written = if matches!(**right, Expr::Null) {
+                    args::render(left)
+                } else {
+                    args::render(right)
+                };
+                let is = if *op == BinOp::Eq { "is" } else { "is not" };
+                v.emit_with_hint(
+                    Severity::Error,
+                    span,
+                    COMPARED_WITH_NULL,
+                    format!(
+                        "`{}`: for an event that does not carry the value, `==` and `!=` with \
+                         `null` have no value, and a `.where()` drops the event",
+                        args::render(e)
+                    ),
+                    format!(
+                        "write `{written} {is} null`: `is` holds or fails on every event, and \
+                         `{written} is null` holds when the event does not carry it"
+                    ),
+                );
             }
             if *op == BinOp::Is && !matches!(**right, Expr::Null) {
                 v.emit_with_hint(

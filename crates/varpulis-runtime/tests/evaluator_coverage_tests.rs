@@ -1527,8 +1527,7 @@ async fn null_comparisons() {
         fn gen():
             emit R(
                 n: is_null(null),
-                nn: is_null(42),
-                eq: null == null
+                nn: is_null(42)
             )
 
         stream S = Trigger

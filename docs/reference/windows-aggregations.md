@@ -31,7 +31,10 @@ may never happen.
   gap), so a stream below it keeps its own clock that much further behind,
   and behind the `.watermark()` of the stream above. A count per 5 minutes
   over a count per hour gives its results up to an hour later than over
-  the events themselves.
+  the events themselves. A join dates each match at the latest event of
+  its pair, so a window below a join waits for the clocks of the join's
+  sources and no longer: the join's `.window()` is how long it keeps the
+  sources' events, not a window of its matches.
 - A sequence takes results in the order they come out, as it takes events
   in the order they arrive. Over `W1 = A.window(1h)` and
   `W2 = W1.window(5m)`, a result of W2 comes out once the clock is an hour

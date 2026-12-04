@@ -816,6 +816,66 @@ mod tests {
         }
     }
 
+    /// A join the engine would not key as written is refused by the engine
+    /// itself, behind the validator, which refuses it first (E016): it
+    /// keyed a join with no `.on()` by `symbol`, kept the last field of a
+    /// source, read `.on()` on a stream that is no join as nothing, and
+    /// gave the events of one type to one plain source only (H33 to H35).
+    #[test]
+    fn the_engine_refuses_a_join_it_would_not_key_as_written() {
+        const STREAMS: &str = "stream L = LeftEvent\nstream R = RightEvent\n";
+        for (vpl, refused) in [
+            (
+                format!("{STREAMS}stream J = join(L, R)\n    .window(1m)\n"),
+                "stream 'J': a join with no `.on()`",
+            ),
+            (
+                format!(
+                    "{STREAMS}stream J = join(L, R)\n    .on(L.a == R.a and L.b == R.b)\n    \
+                     .window(1m)\n"
+                ),
+                "`L` is keyed by two fields",
+            ),
+            (
+                format!("{STREAMS}stream J = join(L, R)\n    .on(L.k == R.k or L.j == R.j)\n    .window(1m)\n"),
+                "is not an equality",
+            ),
+            (
+                "stream A = Order\nstream B = Order\nstream J = join(A, B)\n    .on(A.id == B.id)\n    \
+                 .window(1m)\n"
+                    .to_string(),
+                "`A` and `B` both read `Order` events",
+            ),
+            (
+                "stream S = LeftEvent\n    .on(LeftEvent.k == RightEvent.k)\n".to_string(),
+                "stream 'S': `.on()` keys a join, and this stream reads none",
+            ),
+        ] {
+            let program = varpulis_parser::parse(&vpl).unwrap();
+            assert!(crate::engine::Engine::validate(None, &program).is_err(), "{vpl}");
+            let err = crate::engine::Engine::new_sync()
+                .load_unchecked(&program)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(refused), "{vpl}: {err}");
+        }
+        // The engine names a source by what its stream reads, as `check`
+        // does, and keys each source by its own field.
+        let program = varpulis_parser::parse(&format!(
+            "{STREAMS}stream J = join(L, R)\n    .on(LeftEvent.k == R.zone)\n    .window(1m)\n"
+        ))
+        .unwrap();
+        let mut engine = crate::engine::Engine::new_sync();
+        engine.load_unchecked(&program).unwrap();
+        let keys = engine.streams["J"]
+            .join_buffer
+            .as_ref()
+            .expect("a join buffer")
+            .join_keys();
+        assert_eq!(keys.get("L").map(String::as_str), Some("k"));
+        assert_eq!(keys.get("R").map(String::as_str), Some("zone"));
+    }
+
     /// The engine's own guard, behind the validator (E045): a closure that
     /// ends the pattern under `.longest()` with no `.within()` never emits.
     #[test]

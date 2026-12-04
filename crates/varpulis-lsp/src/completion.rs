@@ -389,13 +389,6 @@ fn get_top_level_completions() -> Vec<CompletionItem> {
             Some("stream Name = EventType.from(Connector, topic: \"...\")"),
         ),
         completion_item(
-            "stream (join)",
-            CompletionItemKind::KEYWORD,
-            "Join two streams on a key, over a time window (left_join, right_join and full_join keep the events with no match)",
-            "stream ${1:Name} = join(stream ${2:a} = ${3:EventA}.on(${4:id}), stream ${5:b} = ${6:EventB}.on(${7:id}))\n    .window(${8:5m})\n    .emit($9)",
-            Some("stream Name = join(stream a = A.on(id), stream b = B.on(id))\n    .window(5m)"),
-        ),
-        completion_item(
             "stream (sequence)",
             CompletionItemKind::KEYWORD,
             "Declare a sequence pattern stream",

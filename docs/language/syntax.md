@@ -93,9 +93,10 @@ stream FilteredTrades = Trades
 A condition decides an event only when it is `true` or `false`. A field the
 event does not carry, an order between values that do not compare (`"a" > 1`,
 `n < 3` on a null `n`), a call that fails: the condition has no value, and the
-event is treated as not matching. `null` is a value: `n == null` holds when
-`n` is null, and `==` and `!=` have a value for any two values (see
-[Comparison operators](operators.md#comparison-operators)). `and` and `or`
+event is treated as not matching. `null` is a value, tested with `is null`,
+which holds for a null and for a field the event does not carry; `==` and
+`!=` with `null` are refused (E064). Otherwise `==` and `!=` have a value for
+any two values (see [Comparison operators](operators.md#comparison-operators)). `and` and `or`
 read an operand without a value as false, and stop at the operand that
 decides. `not` of a condition without a value holds, so `selection and not
 filter` keeps the events that lack the filter's field; `not` of a value that
@@ -321,54 +322,51 @@ stream BuildingMetrics = merge(
 
 ## Joins
 
+A join names its sources, event types or streams declared above it, keys each
+by one field in `.on()`, and keeps their events for its `.window()`. The
+result gives each field under its source. Joins run on the asynchronous
+engine only: the synchronous path (`Program`, `varpulis check`,
+`varpulis simulate`, a Vejas detect unit) refuses them at load (E105).
+
 ### Inner Join
 
-```varpulis
-stream EnrichedOrders = join(
-    stream Orders = OrderEvent,
-    stream Customers = CustomerEvent
-        on Orders.customer_id == Customers.id,
-    stream Inventory = InventoryEvent
-        on Orders.product_id == Inventory.product_id
-)
-.window(5m)
-.emit(
-    order_id: Orders.id,
-    customer_name: Customers.name,
-    stock: Inventory.quantity
-)
+<!-- engine-refuses: E105 -->
+```vpl
+stream EnrichedOrders = join(OrderEvent, CustomerEvent)
+    .on(OrderEvent.customer_id == CustomerEvent.id)
+    .window(5m)
+    .emit(
+        order_id: OrderEvent.id,
+        customer_name: CustomerEvent.name,
+        amount: OrderEvent.amount
+    )
 ```
 
 ### Outer Joins
 
-```varpulis
-# LEFT JOIN — all left events, null-fill unmatched right fields
-stream WithPayments = left_join(
-    stream Orders = OrderEvent,
-    stream Payments = PaymentEvent
-        on Orders.order_id == Payments.order_id
-)
-.window(5m)
-.emit(order_id: Orders.order_id, paid: Payments.amount)
+<!-- engine-refuses: E105 -->
+```vpl
+# LEFT JOIN: every order, at once, and again when its payment arrives
+stream WithPayments = left_join(OrderEvent, PaymentEvent)
+    .on(OrderEvent.order_id == PaymentEvent.order_id)
+    .window(5m)
+    .emit(order_id: OrderEvent.order_id, paid: PaymentEvent.amount)
 
-# RIGHT JOIN — all right events, null-fill unmatched left fields
-stream AllPayments = right_join(
-    stream Orders = OrderEvent,
-    stream Payments = PaymentEvent
-        on Orders.order_id == Payments.order_id
-)
-.window(5m)
-.emit(order_id: Payments.order_id, order_amount: Orders.amount)
+# RIGHT JOIN: every payment, at once, and again when its order arrives
+stream AllPayments = right_join(OrderEvent, PaymentEvent)
+    .on(OrderEvent.order_id == PaymentEvent.order_id)
+    .window(5m)
+    .emit(order_id: PaymentEvent.order_id, order_amount: OrderEvent.amount)
 
-# FULL JOIN — all events from both sides
-stream Reconciliation = full_join(
-    stream Orders = OrderEvent,
-    stream Payments = PaymentEvent
-        on Orders.order_id == Payments.order_id
-)
-.window(5m)
-.emit(order_id: Orders.order_id, payment_ref: Payments.order_id)
+# FULL JOIN: the events of both sides
+stream Reconciliation = full_join(OrderEvent, PaymentEvent)
+    .on(OrderEvent.order_id == PaymentEvent.order_id)
+    .window(5m)
+    .emit(order_id: OrderEvent.order_id, payment_ref: PaymentEvent.order_id)
 ```
+
+A side with no match gives its key as `null` and none of its other fields:
+test it with `is null`.
 
 See the [Joins Reference](../reference/joins.md) for complete semantics and the [Outer Joins Tutorial](../tutorials/outer-joins-tutorial.md) for step-by-step examples.
 

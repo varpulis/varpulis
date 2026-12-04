@@ -48,7 +48,7 @@ varpulis simulate -p <example>.vpl -e <example>.evt -v -w 1
 ### Multi-Stream Operations
 | # | File | Concept | Key Syntax |
 |---|------|---------|------------|
-| 19 | [join](19_join.vpl) | Correlate events from two streams | `join(A, B)`, `.on()`, `.window()` |
+| 19 | [join](19_join.vpl) | Correlate events from two streams (asynchronous engine only: `simulate` refuses it, E105) | `join(A, B)`, `.on()`, `.window()` |
 | 20 | [merge](20_merge.vpl) | Union multiple streams | `merge(StreamA, StreamB)` |
 
 ### Functions & Expressions

@@ -1,4 +1,8 @@
 # Financial Markets - Technical Analysis & Pattern Detection
+# engine-refuses: E105
+#   Joins run on the asynchronous engine, varpulis-runtime's Engine: the
+#   varpulis CLI, the varpulis-engine library and the WASM build refuse them
+#   at load.
 # Varpulis CEP Engine Example
 #
 # This example demonstrates real-time trading signals using:

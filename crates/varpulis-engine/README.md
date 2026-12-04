@@ -85,8 +85,10 @@ compile time with a code instead of being loaded and skipped:
 | `timer()` compiled without a timer clock, or whose period or delay is not a duration literal, or a zero period | E102 |
 | `.enrich()` | E103 |
 | `.alert(webhook: ...)` | E104 |
+| `join(...)`, `left_join(...)`, `right_join(...)`, `full_join(...)` | E105 |
 
-A join is not run either: the first event it receives is an error.
+A join used to load, and then each event that reached it was an error. Joins
+run on the asynchronous engine, `varpulis-runtime`'s `Engine`.
 
 Not in the language either: `wait`/`at` timers, a `match` expression,
 `try`/`catch`. A sequence is `A -> B`, an absence is `-> NOT B .within()`,

@@ -371,7 +371,7 @@ impl Engine {
         // Create JoinBuffer for Join sources
         let join_buffer = if let StreamSource::Join(clauses) = source {
             let join_sources: Vec<String> = clauses.iter().map(|c| c.source.clone()).collect();
-            let join_keys = self.extract_join_keys(clauses, ops);
+            let join_keys = self.extract_join_keys(name, clauses, ops)?;
             // The validator refuses a join without one (E013).
             let window_duration = self.extract_window_duration(ops).ok_or_else(|| {
                 super::error::EngineError::Compilation(format!(
@@ -389,6 +389,11 @@ impl Engine {
             Some(
                 JoinBuffer::new(join_sources, join_keys, window_duration).with_join_type(join_type),
             )
+        } else if ops.iter().any(|op| matches!(op, StreamOp::On(_))) {
+            // The validator refuses it too (E016): it keyed nothing.
+            return Err(super::error::EngineError::Compilation(format!(
+                "stream '{name}': `.on()` keys a join, and this stream reads none"
+            )));
         } else {
             None
         };
@@ -2060,157 +2065,40 @@ impl Engine {
         Ok(Some(pmc))
     }
 
-    /// Extract join keys from join clauses and operations
-    /// Returns a map of source_name -> join_key_field
+    /// The field each source of a join is keyed by, read as `check` reads
+    /// it: [`varpulis_core::validate::join::keys`]. A source of the join
+    /// may be named in `.on()` by what its stream reads, `LeftEvent.key`
+    /// for `stream L = LeftEvent`.
+    ///
+    /// It used to keep the last field written for each source, drop every
+    /// term but the equalities, key a join with no `.on()` by `symbol`, and
+    /// leave the buffer to guess a key for a source with none (H33, H34).
     pub(super) fn extract_join_keys(
         &self,
+        name: &str,
         clauses: &[varpulis_core::ast::JoinClause],
         ops: &[StreamOp],
-    ) -> FxHashMap<String, String> {
-        let mut join_keys: FxHashMap<String, String> = FxHashMap::default();
-
-        // First check clauses for on conditions
-        for clause in clauses {
-            if let Some(ref on_expr) = clause.on {
-                if let Some((source, field)) = self.extract_field_from_expr(on_expr, &clause.source)
-                {
-                    join_keys.insert(source, field);
+    ) -> Result<FxHashMap<String, String>, super::error::EngineError> {
+        let source_of = |source: &str| {
+            let stream = self.streams.get(source)?;
+            match &stream.source {
+                RuntimeSource::EventType(read) | RuntimeSource::Stream(read) => {
+                    Some(varpulis_core::validate::join::Read {
+                        reads: read.clone(),
+                        plain: stream.operations.is_empty(),
+                    })
                 }
+                _ => None,
             }
-        }
-
-        // Then check operations for StreamOp::On
-        for op in ops {
-            if let StreamOp::On(expr) = op {
-                // Parse expressions like: EMA12.symbol == EMA26.symbol
-                // or: A.key == B.key and B.key == C.key
-                self.extract_join_keys_from_expr(expr, &mut join_keys);
-            }
-        }
-
-        // Normalize join key source names to match clause source names.
-        // The .on() expression may use event type names (e.g., "Transaction") while
-        // the clause sources use stream names (e.g., "Transactions").
-        let clause_sources: Vec<String> = clauses.iter().map(|c| c.source.clone()).collect();
-        let mut normalized_keys: FxHashMap<String, String> = FxHashMap::default();
-        for (src, field) in &join_keys {
-            if clause_sources.contains(src) {
-                // Already matches a clause source
-                normalized_keys.insert(src.clone(), field.clone());
-            } else {
-                // Try to find a clause source whose underlying event type matches
-                let mut found = false;
-                for clause in clauses {
-                    if let Some(stream_def) = self.streams.get(&clause.source) {
-                        let matches = match &stream_def.source {
-                            RuntimeSource::EventType(et) => et == src,
-                            RuntimeSource::Stream(s) => s == src,
-                            _ => false,
-                        };
-                        if matches {
-                            normalized_keys.insert(clause.source.clone(), field.clone());
-                            found = true;
-                            break;
-                        }
-                    }
-                }
-                if !found {
-                    normalized_keys.insert(src.clone(), field.clone());
-                }
-            }
-        }
-
-        // If no join keys found, use "symbol" as default (common join key)
-        if normalized_keys.is_empty() {
-            for clause in clauses {
-                normalized_keys.insert(clause.source.clone(), "symbol".to_string());
-            }
-        }
-
-        normalized_keys
-    }
-
-    /// Extract join keys from an expression (e.g., EMA12.symbol == EMA26.symbol)
-    fn extract_join_keys_from_expr(
-        &self,
-        expr: &varpulis_core::ast::Expr,
-        keys: &mut FxHashMap<String, String>,
-    ) {
-        use varpulis_core::ast::{BinOp, Expr};
-
-        if let Expr::Binary { op, left, right } = expr {
-            match op {
-                BinOp::Eq => {
-                    // Extract source.field from both sides
-                    if let (Some((src1, field1)), Some((src2, field2))) = (
-                        self.extract_source_field(left),
-                        self.extract_source_field(right),
-                    ) {
-                        keys.insert(src1, field1);
-                        keys.insert(src2, field2);
-                    }
-                }
-                BinOp::And => {
-                    // Recursively process both sides for compound conditions
-                    self.extract_join_keys_from_expr(left, keys);
-                    self.extract_join_keys_from_expr(right, keys);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Extract source name and field name from an expression like EMA12.symbol
-    fn extract_source_field(
-        &self,
-        expr_node: &varpulis_core::ast::Expr,
-    ) -> Option<(String, String)> {
-        use varpulis_core::ast::Expr;
-
-        match expr_node {
-            Expr::Member { expr, member } => {
-                if let Expr::Ident(source) = expr.as_ref() {
-                    return Some((source.clone(), member.clone()));
-                }
-            }
-            Expr::Ident(name) => {
-                // Simple identifier - might be just a field name
-                // Return as field only, source will be inferred
-                return Some((String::new(), name.clone()));
-            }
-            _ => {}
-        }
-        None
-    }
-
-    /// Extract a field from an expression for a specific source
-    fn extract_field_from_expr(
-        &self,
-        expr: &varpulis_core::ast::Expr,
-        source: &str,
-    ) -> Option<(String, String)> {
-        use varpulis_core::ast::{BinOp, Expr};
-
-        if let Expr::Binary {
-            op: BinOp::Eq,
-            left,
-            right,
-        } = expr
-        {
-            // Check left side
-            if let Some((src, field)) = self.extract_source_field(left) {
-                if src == source || src.is_empty() {
-                    return Some((source.to_string(), field));
-                }
-            }
-            // Check right side
-            if let Some((src, field)) = self.extract_source_field(right) {
-                if src == source || src.is_empty() {
-                    return Some((source.to_string(), field));
-                }
-            }
-        }
-        None
+        };
+        varpulis_core::validate::join::keys(clauses, ops, &source_of)
+            .map(|keys| keys.into_iter().collect())
+            .map_err(|refused| {
+                super::error::EngineError::Compilation(format!(
+                    "stream '{name}': {}; {}",
+                    refused.message, refused.hint
+                ))
+            })
     }
 
     /// The size of a join's time window, which is how long it keeps each

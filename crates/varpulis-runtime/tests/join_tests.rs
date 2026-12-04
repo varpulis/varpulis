@@ -458,3 +458,176 @@ async fn test_macd_example_produces_signals() {
     );
     println!("MACD events received: {macd_count}");
 }
+
+/// The joins the engine keys as written, end to end: each source keyed by
+/// its own field, in either order, by the stream's name or the event type
+/// it reads, three sources linked by `and`, and two sources of one type
+/// through operators. The result's fields are read by source (H33 to H35).
+#[tokio::test]
+async fn the_joins_check_accepts_join_as_written() {
+    fn ev(ty: &str, ms: i64, fields: &[(&str, Value)]) -> Event {
+        let mut e = Event::new(ty);
+        e.timestamp = chrono::DateTime::from_timestamp_millis(1_700_000_000_000 + ms).unwrap();
+        for (k, v) in fields {
+            e.data.insert((*k).into(), v.clone());
+        }
+        e
+    }
+    async fn run(vpl: &str, events: Vec<Event>) -> Vec<String> {
+        let program = varpulis_parser::parse(vpl).expect(vpl);
+        let (tx, mut rx) = mpsc::channel(100);
+        let mut engine = Engine::new(tx);
+        engine
+            .load(&program)
+            .unwrap_or_else(|e| panic!("{vpl}: {e}"));
+        for e in events {
+            engine.process(e).await.unwrap();
+        }
+        let mut out = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            if &*e.event_type != "J" {
+                continue;
+            }
+            let mut fields: Vec<String> = e.data.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            fields.sort();
+            out.push(fields.join(" "));
+        }
+        out
+    }
+    let s = |t: &str| Value::Str(t.into());
+    let i = Value::Int;
+    let left_right = || {
+        vec![
+            ev(
+                "LeftEvent",
+                0,
+                &[("key", s("k1")), ("zone", s("z1")), ("n", i(1))],
+            ),
+            ev(
+                "RightEvent",
+                10,
+                &[("key", s("k2")), ("zone", s("k1")), ("m", i(2))],
+            ),
+            ev(
+                "RightEvent",
+                20,
+                &[("key", s("k1")), ("zone", s("z1")), ("m", i(3))],
+            ),
+        ]
+    };
+    const STREAMS: &str = "stream L = LeftEvent\nstream R = RightEvent\n";
+    for (on, joined) in [
+        ("L.key == R.key", "m=3 n=1"),
+        ("R.key == L.key", "m=3 n=1"),
+        ("LeftEvent.key == RightEvent.key", "m=3 n=1"),
+        // L by `key`, R by `zone`.
+        ("L.key == R.zone", "m=2 n=1"),
+    ] {
+        let vpl = format!(
+            "{STREAMS}stream J = join(L, R)\n    .on({on})\n    .window(1m)\n    \
+             .emit(n: L.n, m: R.m)\n"
+        );
+        assert_eq!(run(&vpl, left_right()).await, vec![joined], "{vpl}");
+    }
+    // The event types themselves; the result names each field by source.
+    let vpl =
+        "stream J = join(LeftEvent, RightEvent)\n    .on(LeftEvent.key == RightEvent.key)\n    \
+               .window(1m)\n    .emit(n: LeftEvent.n, m: RightEvent.m)\n";
+    assert_eq!(run(vpl, left_right()).await, vec!["m=3 n=1"], "{vpl}");
+
+    // Three sources, linked by `and`.
+    let vpl = format!(
+        "{STREAMS}stream C = ThirdEvent\nstream J = join(L, R, C)\n    \
+         .on(L.key == R.key and R.key == C.key)\n    .window(1m)\n    \
+         .emit(n: L.n, m: R.m, c: C.c)\n"
+    );
+    let mut events = left_right();
+    events.push(ev("ThirdEvent", 30, &[("key", s("k2")), ("c", i(4))]));
+    events.push(ev("ThirdEvent", 40, &[("key", s("k1")), ("c", i(5))]));
+    assert_eq!(run(&vpl, events).await, vec!["c=5 m=3 n=1"], "{vpl}");
+
+    // Two sources of one type, through operators that tell them apart.
+    let vpl =
+        "stream Buy = Order.where(side == \"buy\")\nstream Sell = Order.where(side == \"sell\")\n\
+               stream J = join(Buy, Sell)\n    .on(Buy.id == Sell.id)\n    .window(1m)\n    \
+               .emit(bought: Buy.n, sold: Sell.n)\n";
+    let orders = vec![
+        ev(
+            "Order",
+            0,
+            &[("id", s("a")), ("side", s("buy")), ("n", i(1))],
+        ),
+        ev(
+            "Order",
+            10,
+            &[("id", s("b")), ("side", s("sell")), ("n", i(2))],
+        ),
+        ev(
+            "Order",
+            20,
+            &[("id", s("a")), ("side", s("sell")), ("n", i(3))],
+        ),
+    ];
+    assert_eq!(run(vpl, orders).await, vec!["bought=1 sold=3"], "{vpl}");
+}
+
+/// A time window over a join's results closes on the clocks of the join's
+/// sources. The join's own `.window()` held it back by its span: with a
+/// minute, the window below closed a minute late, and on an input shorter
+/// than that, only at its end.
+#[tokio::test]
+async fn a_window_over_a_join_closes_on_the_clocks_of_its_sources() {
+    fn ev(ty: &str, ms: i64, order_id: &str, amount: f64) -> Event {
+        let mut e = Event::new(ty);
+        e.timestamp = chrono::DateTime::from_timestamp_millis(1_700_000_000_000 + ms).unwrap();
+        e.data
+            .insert("order_id".into(), Value::Str(order_id.into()));
+        e.data.insert("amount".into(), Value::Float(amount));
+        e
+    }
+    let vpl = "stream J = join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(1m)
+    .emit(id: Order.order_id, amount: Order.amount)
+stream S = J
+    .window(1m)
+    .aggregate(n: count(), total: sum(amount))
+    .emit(n: n, total: total)
+";
+    let program = varpulis_parser::parse(vpl).unwrap();
+    let (tx, mut rx) = mpsc::channel(100);
+    let mut engine = Engine::new(tx);
+    engine.load(&program).unwrap();
+    let mut out = Vec::new();
+    for e in [
+        ev("Order", 0, "o1", 10.0),
+        ev("Order", 10, "o2", 20.0),
+        ev("Payment", 20, "o1", 10.0),
+        ev("Payment", 40, "o1", 11.0),
+        ev("Order", 65_000, "o5", 30.0),
+        ev("Payment", 70_000, "o5", 30.0),
+    ] {
+        let after = format!(
+            "{}@{}",
+            e.event_type,
+            e.timestamp.timestamp_millis() - 1_700_000_000_000
+        );
+        engine.process(e).await.unwrap();
+        while let Ok(o) = rx.try_recv() {
+            if &*o.event_type == "S" {
+                out.push(format!(
+                    "after {after}: n={:?} total={:?}",
+                    o.get("n"),
+                    o.get("total")
+                ));
+            }
+        }
+    }
+    // The two matches of the first minute come out once both sources have
+    // passed it: the payment at 70s, as the order at 65s left the payments
+    // at 40ms.
+    assert_eq!(
+        out,
+        ["after Payment@70000: n=Some(Int(2)) total=Some(Float(20.0))"]
+    );
+}

@@ -1,248 +1,224 @@
 # Outer Joins Tutorial
 
-This tutorial teaches you to use LEFT, RIGHT, and FULL outer joins in VPL for stream processing. You'll start with an inner join recap, then build progressively through each outer join type, null handling, and a complete reconciliation example.
+This tutorial teaches you to use LEFT, RIGHT, and FULL outer joins in VPL for stream processing. You'll start with an inner join recap, then build progressively through each outer join type, null handling, and a reconciliation example.
 
-> **Joins do not run in the engine as it ships.** They parse and pass
-> `varpulis check`, but `varpulis simulate` and a Vejas detect unit run the
-> engine's synchronous path, which refuses a join when it loads the program:
-> `stream 'X' is a join, which the synchronous execution path does not
-> implement`. No shipped command runs the asynchronous path since the platform
-> was retired ([ADR-008](../adr/008-engine-only-platform-retired.md)). To correlate two event types today, use a
-> sequence, which runs everywhere: `A as a -> B where key == a.key as b` with
-> `.within(5m)`.
-
-> The expected-output tables below were written for that asynchronous path and
-> cannot be reproduced with a shipped command. The join buffer's unit tests
-> (`crates/varpulis-runtime/src/join.rs`) show one difference from them: in a
-> left join, a left event with no match is emitted at once with the right side
-> `null`, and a match that arrives later is emitted as a second event, so an
-> order paid after it was placed appears twice, not once.
+> **Joins run on the asynchronous engine only**, `varpulis-runtime`'s
+> `Engine`. The synchronous path, which `Program`, `varpulis check`,
+> `varpulis simulate` and a Vejas detect unit use, refuses a join when it
+> loads the program (E105). No shipped command runs the asynchronous path since the
+> platform was retired ([ADR-008](../adr/008-engine-only-platform-retired.md)).
+> The outputs below are the asynchronous engine's, for the events listed. To
+> correlate two event types on the synchronous path, use a sequence, or an
+> absence as in Part 5.
 
 ## Prerequisites
 
-- Varpulis built and on your `PATH` (see [Getting Started](getting-started.md))
 - Basic VPL knowledge: streams, `where`, `window`, `join` (see [Language Tutorial](language-tutorial.md))
+- The [Joins Reference](../reference/joins.md), for what a join takes and refuses
+
+## The events
+
+Every part reads these events, in this order:
+
+| At | Event |
+|----|-------|
+| 0s | `OrderEvent { order_id: "O1", customer: "alice", amount: 100 }` |
+| 1s | `OrderEvent { order_id: "O2", customer: "bob", amount: 200 }` |
+| 2s | `OrderEvent { order_id: "O3", customer: "charlie", amount: 300 }` |
+| 3s | `PaymentEvent { order_id: "O1", status: "paid", amount: 100 }` |
+| 4s | `PaymentEvent { order_id: "O3", status: "partial", amount: 150 }` |
+| 5s | `PaymentEvent { order_id: "O4", status: "refund", amount: 50 }` |
+
+Both types have an `amount`. The result of a join gives each field under its
+source, `OrderEvent.amount` and `PaymentEvent.amount`, so the two stay apart.
 
 ---
 
 ## Part 1: Inner Join Recap
 
-Before learning outer joins, recall how inner joins work. An inner join only produces output when both sides have matching events:
+An inner join produces output only when both sides have an event with the key:
 
+<!-- engine-refuses: E105 -->
 ```vpl
-stream EnrichedOrders = join(
-    stream Orders = OrderEvent,
-    stream Customers = CustomerEvent.on(Orders.customer_id == Customers.id)
-)
-.window(5m)
-.emit(
-    order_id: Orders.id,
-    customer_name: Customers.name,
-    amount: Orders.amount
-)
+stream PaidOrders = join(OrderEvent, PaymentEvent)
+    .on(OrderEvent.order_id == PaymentEvent.order_id)
+    .window(5m)
+    .emit(
+        order_id: OrderEvent.order_id,
+        amount: OrderEvent.amount,
+        paid: PaymentEvent.amount
+    )
 ```
 
-If an order arrives but no matching customer event exists in the window, **no output is produced**. This is fine when both sides are always present, but many real-world scenarios need to handle missing data.
+| At | order_id | amount | paid |
+|----|----------|--------|------|
+| 3s | O1 | 100 | 100 |
+| 4s | O3 | 300 | 150 |
+
+Each payment is matched with the latest order of its key. O2 has no payment and
+O4 no order: neither comes out.
 
 ---
 
-## Part 2: LEFT JOIN — Keep All Left-Side Events
+## Part 2: LEFT JOIN, every left-side event
 
-A LEFT JOIN keeps all events from the left stream, filling in `null` for unmatched right-side fields:
+A LEFT JOIN emits every event of the left source:
 
+<!-- engine-refuses: E105 -->
 ```vpl
-stream OrdersWithPayments = left_join(
-    stream Orders = OrderEvent,
-    stream Payments = PaymentEvent.on(Orders.order_id == Payments.order_id)
-)
-.window(5m)
-.emit(
-    order_id: Orders.order_id,
-    amount: Orders.amount,
-    payment_status: Payments.status,
-    paid: Payments.amount
-)
+stream OrdersWithPayments = left_join(OrderEvent, PaymentEvent)
+    .on(OrderEvent.order_id == PaymentEvent.order_id)
+    .window(5m)
+    .emit(
+        order_id: OrderEvent.order_id,
+        amount: OrderEvent.amount,
+        payment_status: PaymentEvent.status,
+        paid: PaymentEvent.amount
+    )
 ```
 
-### Test Data
+| At | order_id | amount | payment_status | paid |
+|----|----------|--------|----------------|------|
+| 0s | O1 | 100 | *absent* | *absent* |
+| 1s | O2 | 200 | *absent* | *absent* |
+| 2s | O3 | 300 | *absent* | *absent* |
+| 3s | O1 | 100 | paid | 100 |
+| 4s | O3 | 300 | partial | 150 |
 
-Create `outer_join_left.evt`:
+Two things to know:
 
-```
-# Orders (left side - all will appear in output)
-OrderEvent { order_id: "O1", customer: "alice", amount: 100 }
-OrderEvent { order_id: "O2", customer: "bob", amount: 200 }
-OrderEvent { order_id: "O3", customer: "charlie", amount: 300 }
-
-# Payments (right side - only O1 and O3 have payments)
-PaymentEvent { order_id: "O1", status: "paid", amount: 100 }
-PaymentEvent { order_id: "O3", status: "partial", amount: 150 }
-```
-
-### Expected Output
-
-| order_id | amount | payment_status | paid |
-|----------|--------|----------------|------|
-| O1 | 100 | paid | 100 |
-| O2 | 200 | *null* | *null* |
-| O3 | 300 | partial | 150 |
-
-Order O2 appears in the output even though it has no matching payment. The payment fields are `null`.
-
-**Key takeaway:** LEFT JOIN guarantees every left-side event produces output, with nulls for unmatched right-side fields.
+- **An order comes out at once**, before any payment could match it. The
+  payment side gives its key, `PaymentEvent.order_id`, as `null`, and none of
+  its other fields: `payment_status` and `paid` have no value and are left out
+  of the emitted event.
+- **A paid order comes out twice**: once unmatched when it arrives, and again
+  when its payment arrives. O1 and O3 do.
 
 ---
 
-## Part 3: RIGHT JOIN — Keep All Right-Side Events
+## Part 3: RIGHT JOIN, every right-side event
 
-A RIGHT JOIN is the mirror of LEFT JOIN. All right-side events are preserved:
+A RIGHT JOIN is the mirror of LEFT JOIN. Every payment comes out:
 
+<!-- engine-refuses: E105 -->
 ```vpl
-stream PaymentReconciliation = right_join(
-    stream Orders = OrderEvent,
-    stream Payments = PaymentEvent.on(Orders.order_id == Payments.order_id)
-)
-.window(5m)
-.emit(
-    order_id: Payments.order_id,
-    order_amount: Orders.amount,
-    payment_amount: Payments.amount,
-    status: Payments.status
-)
+stream PaymentReconciliation = right_join(OrderEvent, PaymentEvent)
+    .on(OrderEvent.order_id == PaymentEvent.order_id)
+    .window(5m)
+    .emit(
+        order_id: PaymentEvent.order_id,
+        order_amount: OrderEvent.amount,
+        payment_amount: PaymentEvent.amount,
+        status: PaymentEvent.status
+    )
 ```
 
-If a payment arrives for an order that hasn't been seen yet, the order fields are `null`:
+| At | order_id | order_amount | payment_amount | status |
+|----|----------|--------------|----------------|--------|
+| 3s | O1 | 100 | 100 | paid |
+| 4s | O3 | 300 | 150 | partial |
+| 5s | O4 | *absent* | 50 | refund |
 
-| order_id | order_amount | payment_amount | status |
-|----------|-------------|----------------|--------|
-| O1 | 100 | 100 | paid |
-| O4 | *null* | 50 | refund |
-
-Payment O4 appears even though no matching order exists. Use RIGHT JOIN when the right-side stream is the "primary" data source.
+The orders alone emit nothing. Payment O4 comes out with no order:
+`OrderEvent.order_id` is `null` and `order_amount` is left out.
 
 ---
 
-## Part 4: FULL JOIN — Keep Everything
+## Part 4: FULL JOIN, both sides
 
-A FULL JOIN keeps all events from both sides, with nulls where either side is missing:
+A FULL JOIN emits the events of both sides, matched or not:
 
+<!-- engine-refuses: E105 -->
 ```vpl
-stream FullReconciliation = full_join(
-    stream Orders = OrderEvent,
-    stream Payments = PaymentEvent.on(Orders.order_id == Payments.order_id)
-)
-.window(5m)
-.emit(
-    order_id: Orders.order_id,
-    payment_ref: Payments.order_id,
-    order_amount: Orders.amount,
-    payment_amount: Payments.amount,
-    status: Payments.status
-)
+stream FullReconciliation = full_join(OrderEvent, PaymentEvent)
+    .on(OrderEvent.order_id == PaymentEvent.order_id)
+    .window(5m)
+    .emit(
+        order_id: OrderEvent.order_id,
+        payment_ref: PaymentEvent.order_id,
+        order_amount: OrderEvent.amount,
+        payment_amount: PaymentEvent.amount
+    )
 ```
 
-### Expected Output
-
-| order_id | payment_ref | order_amount | payment_amount | status |
-|----------|-------------|-------------|----------------|--------|
-| O1 | O1 | 100 | 100 | paid |
-| O2 | *null* | 200 | *null* | *null* |
-| *null* | O4 | *null* | 50 | refund |
-
-FULL JOIN is ideal for reconciliation: identify orders without payments AND payments without orders.
+| At | order_id | payment_ref | order_amount | payment_amount |
+|----|----------|-------------|--------------|----------------|
+| 0s | O1 | `null` | 100 | *absent* |
+| 1s | O2 | `null` | 200 | *absent* |
+| 2s | O3 | `null` | 300 | *absent* |
+| 3s | O1 | O1 | 100 | 100 |
+| 4s | O3 | O3 | 300 | 150 |
+| 5s | `null` | O4 | *absent* | 50 |
 
 ---
 
 ## Part 5: Null Handling
 
-When outer joins produce null fields, you can filter and handle them:
+The side with no match gives its key as `null` and none of its other fields.
+Test it with `is null`, which holds for a `null` and for a field the event
+does not carry:
 
-### Filtering for Unmatched Events
-
+<!-- engine-refuses: E105 -->
 ```vpl
-# Find orders that have NO matching payment (null payment)
-stream UnpaidOrders = left_join(
-    stream Orders = OrderEvent,
-    stream Payments = PaymentEvent.on(Orders.order_id == Payments.order_id)
-)
-.window(5m)
-.where(Payments.status == null)
-.emit(
-    order_id: Orders.order_id,
-    amount: Orders.amount,
-    alert: "unpaid_order"
-)
+stream OrdersAsTheyCome = left_join(OrderEvent, PaymentEvent)
+    .on(OrderEvent.order_id == PaymentEvent.order_id)
+    .window(5m)
+    .emit(
+        order_id: OrderEvent.order_id,
+        status: if PaymentEvent.status is null then "awaiting_payment" else PaymentEvent.status
+    )
 ```
 
-### Coalescing Null Values
+`==` and `!=` with `null` are refused (E064): for a field the event does not
+carry they have no value, so `.where(PaymentEvent.status == null)` dropped
+every unmatched order it was meant to keep.
 
-Use conditional expressions to provide defaults for null fields:
+### Orders with no payment
+
+`.where(PaymentEvent.order_id is null)` on the left join keeps O1, O2 and O3:
+each order comes out unmatched when it arrives, paid later or not. To find the
+orders no payment follows, use an absence. It emits each order left unpaid,
+once its 5 minutes have passed:
 
 ```vpl
-stream SafeJoin = left_join(
-    stream Orders = OrderEvent,
-    stream Payments = PaymentEvent.on(Orders.order_id == Payments.order_id)
-)
-.window(5m)
-.emit(
-    order_id: Orders.order_id,
-    amount: Orders.amount,
-    status: if Payments.status != null then Payments.status else "awaiting_payment"
-)
+pattern Unpaid =
+    OrderEvent as o
+    -> NOT PaymentEvent where order_id == o.order_id
+    within 5m
+
+stream UnpaidOrders = Unpaid
+    .emit(order_id: o.order_id, amount: o.amount, alert: "unpaid_order")
 ```
+
+With the events above, it emits O2 once the time of the events passes 5m 1s.
 
 ---
 
-## Part 6: Complete Example — Order-Payment Reconciliation
+## Part 6: Reconciliation
 
+A full join tells, for each event, whether its other side was there when it
+arrived:
+
+<!-- engine-refuses: E105 -->
 ```vpl
-# Full reconciliation across orders and payments
-stream Reconciliation = full_join(
-    stream Orders = OrderEvent,
-    stream Payments = PaymentEvent.on(Orders.order_id == Payments.order_id)
-)
-.window(10m)
-.emit(
-    order_id: Orders.order_id,
-    payment_ref: Payments.order_id,
-    order_amount: Orders.amount,
-    paid_amount: Payments.amount,
-    match_status: if Orders.order_id != null and Payments.order_id != null
-        then "matched"
-        else if Orders.order_id != null
-            then "order_no_payment"
-            else "payment_no_order"
-)
-
-# Alert on mismatches
-stream Mismatches = Reconciliation
-    .where(match_status != "matched")
+stream Reconciliation = full_join(OrderEvent, PaymentEvent)
+    .on(OrderEvent.order_id == PaymentEvent.order_id)
+    .window(10m)
     .emit(
-        alert: "reconciliation_mismatch",
-        type: match_status,
-        order_id: order_id,
-        payment_ref: payment_ref
+        order_id: OrderEvent.order_id,
+        payment_ref: PaymentEvent.order_id,
+        match_status: if OrderEvent.order_id is not null and PaymentEvent.order_id is not null
+            then "matched"
+            else if OrderEvent.order_id is not null
+                then "order_first"
+                else "payment_no_order"
     )
-
-# Reconciliation summary per window, one count per status
-stream MatchedPerWindow = Reconciliation
-    .where(match_status == "matched")
-    .window(10m)
-    .aggregate(matched: count())
-    .emit(matched: matched)
-
-stream UnmatchedOrdersPerWindow = Reconciliation
-    .where(match_status == "order_no_payment")
-    .window(10m)
-    .aggregate(unmatched_orders: count())
-    .emit(unmatched_orders: unmatched_orders)
-
-stream OrphanPaymentsPerWindow = Reconciliation
-    .where(match_status == "payment_no_order")
-    .window(10m)
-    .aggregate(orphan_payments: count())
-    .emit(orphan_payments: orphan_payments)
 ```
+
+Every order comes out first as `order_first`, since it arrives before its
+payment. A payment with no order in the window comes out as
+`payment_no_order`: O4 here. The orders that stay unpaid are the absence of
+Part 5.
 
 ---
 
@@ -250,23 +226,24 @@ stream OrphanPaymentsPerWindow = Reconciliation
 
 | Join Type | Syntax | Behavior |
 |-----------|--------|----------|
-| Inner | `join(...)` | Only matching events |
-| Left | `left_join(...)` | All left + matching right (nulls for unmatched) |
-| Right | `right_join(...)` | Matching left + all right (nulls for unmatched) |
-| Full | `full_join(...)` | All from both sides (nulls for unmatched) |
+| Inner | `join(A, B).on(A.k == B.k)` | One result per event matched on every side |
+| Left | `left_join(A, B).on(A.k == B.k)` | Each `A` at once, and again when matched |
+| Right | `right_join(A, B).on(A.k == B.k)` | Each `B` at once, and again when matched |
+| Full | `full_join(A, B).on(A.k == B.k)` | Each event at once, and again when matched |
 
 ### Null Patterns
 
 | Pattern | Purpose |
 |---------|---------|
-| `.where(field == null)` | Find unmatched (null-filled) events |
-| `.where(field != null)` | Find matched events |
-| `if field != null then field else default` | Coalesce nulls |
+| `B.k is null` | The event had no match on `B` when it came out |
+| `B.k is not null` | The event was matched on `B` |
+| `if B.f is null then default else B.f` | A default for a field of an unmatched side |
+| `A as a -> NOT B where k == a.k within 5m` | The `A` that no `B` follows |
 
 ---
 
 ## Next Steps
 
-- [Joins Reference](../reference/joins.md) -- Complete join semantics and performance notes
-- [Language Tutorial Part 5: Joins](language-tutorial.md#part-5-joins) -- Inner join patterns
-- [Windows & Aggregations Reference](../reference/windows-aggregations.md) -- Window types for joins
+- [Joins Reference](../reference/joins.md): join semantics and what a join refuses
+- [Language Tutorial Part 5: Joins](language-tutorial.md#part-5-joins): inner joins
+- [Windows & Aggregations Reference](../reference/windows-aggregations.md): window types

@@ -8,6 +8,7 @@ pub mod args;
 mod at_load;
 pub mod builtins;
 mod checks;
+pub mod join;
 pub mod names;
 pub mod scope;
 mod suggest;

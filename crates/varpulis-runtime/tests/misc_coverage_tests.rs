@@ -327,7 +327,7 @@ mod join_tests {
 
     #[test]
     fn test_join_buffer_unknown_source_with_common_key() {
-        // Source "C" is not registered, but has "id" field -> auto-detect
+        // Source "C" is not a source of the join and has no key: nothing joins
         let sources = vec!["A".to_string(), "B".to_string()];
         let mut join_keys = FxHashMap::default();
         join_keys.insert("A".to_string(), "id".to_string());
@@ -340,7 +340,7 @@ mod join_tests {
             .with_field("val", 1.0);
         buffer.add_event("A", event_a);
 
-        // Source "C" not in the join, add_event should still accept via common-key detection
+        // Source "C" is not in the join: its event is not keyed, nor joined
         let event_c = Event::new("C")
             .with_field("id", "k1")
             .with_field("extra", 99.0);

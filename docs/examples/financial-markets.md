@@ -118,6 +118,10 @@ varpulis simulate -p examples/financial_markets.vpl -e market_data.evt
 # On a bus, the program is a Vejas detect unit: put it under detects/
 ```
 
+Both commands refuse this program as it ships (E105): its `MACD` and
+`TechnicalAnalysis` streams are joins, and joins run on the asynchronous
+engine only.
+
 ## See Also
 
 - [VPL Syntax](../language/syntax.md)

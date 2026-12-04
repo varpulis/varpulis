@@ -3,7 +3,8 @@
 //! The language is wider than the engine that ships. `Program` (the library),
 //! the CLI and the WASM build all run the synchronous path, and some
 //! constructs the parser accepts do nothing there: an `.enrich()` was skipped,
-//! a `context` was dropped, an `import` was logged and forgotten. A rule that
+//! a `context` was dropped, an `import` was logged and forgotten, a join
+//! loaded and then failed on each event it read. A rule that
 //! compiles and then silently does less than it says is worse than one that
 //! is refused, so these are refused at load, each with a code and a hint.
 //!
@@ -33,6 +34,9 @@ pub const TIMER_UNSUPPORTED: &str = "E102";
 pub const ENRICH_UNSUPPORTED: &str = "E103";
 /// `.alert(webhook: ...)`: the webhook is not called.
 pub const ALERT_WEBHOOK_UNSUPPORTED: &str = "E104";
+/// `join(...)`: the synchronous engine does not run a join, and failed on
+/// each event that reached one.
+pub const JOIN_UNSUPPORTED: &str = "E105";
 
 /// Whether an engine fires `timer()` sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +113,15 @@ pub fn check_engine_support(program: &Program, support: EngineSupport) -> Valida
                 op_spans,
                 ..
             } => {
+                if let StreamSource::Join(_) = source {
+                    diagnostics.push(error(
+                        span,
+                        JOIN_UNSUPPORTED,
+                        "a join is not run by this engine: each event it reads would be an error"
+                            .to_string(),
+                        "joins run on the asynchronous engine, varpulis-runtime's `Engine`",
+                    ));
+                }
                 if let StreamSource::Timer(decl) = source {
                     match support.timers {
                         TimerSupport::Run => check_timer(decl, span, &mut diagnostics),

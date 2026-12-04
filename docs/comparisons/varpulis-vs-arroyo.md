@@ -146,6 +146,7 @@ ON t.w = q.w AND t.symbol = q.symbol;
 
 **Varpulis — left join with temporal correlation**
 
+<!-- engine-refuses: E105 -->
 ```vpl
 event Trade:
     symbol: str
@@ -172,6 +173,12 @@ stream EnrichedTrade = left_join(Trades, Quotes)
     )
     .emit(symbol: symbol, trade_price: trade_price, bid: bid, ask: ask)
 ```
+
+Joins run on the asynchronous engine only: the synchronous path (`Program`,
+`varpulis check`, `varpulis simulate`) refuses them at load (E105). Each Trade
+comes out at once, with the latest Quote of its symbol from the 5 seconds
+before it when there is one, and again with each Quote of its symbol that
+comes in the 5 seconds after it.
 
 Both engines handle this, but **Arroyo's documented restriction is that windowed joins require identical window definitions on both sides** — you cannot directly express "the most-recent quote up to and including this trade's timestamp" with a windowed join. The closest workaround is an updating join with a TTL, which produces a changelog stream and has different semantics. Varpulis's `left_join ... within` matches each Trade with the Quote that fell inside the lookback window without forcing both streams into the same tumble.
 

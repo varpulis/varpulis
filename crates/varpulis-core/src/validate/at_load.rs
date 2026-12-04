@@ -121,8 +121,19 @@ pub(super) fn check_stream(
         .iter()
         .position(|op| matches!(op, StreamOp::Emit { .. }));
 
-    if matches!(source, StreamSource::Join(_)) {
+    if let StreamSource::Join(clauses) = source {
         join_window(v, ops, op_spans, span);
+        join_keys(v, program, clauses, ops, op_spans, span);
+        join_ops(v, ops, op_spans, span);
+    } else if let Some(i) = ops.iter().position(|op| matches!(op, StreamOp::On(_))) {
+        v.emit_with_hint(
+            Severity::Error,
+            span_of(i),
+            super::join::JOIN_ON,
+            "`.on()` keys a join, and this stream reads none: the engine did not read it"
+                .to_string(),
+            "remove `.on()`, or join the streams: `join(A, B).on(A.k == B.k)`".to_string(),
+        );
     }
 
     if let Some(i) = ops
@@ -686,6 +697,86 @@ fn join_window(v: &mut Validator, ops: &[StreamOp], op_spans: &[Span], span: Spa
          no count, slide or session gap"
             .to_string(),
     );
+}
+
+/// A join's sources and `.on()`, as the engine reads them, or refused
+/// (E016): see [`super::join`]. The engine loads the streams in the order
+/// they are written, so a join sees those declared above it.
+fn join_keys(
+    v: &mut Validator,
+    program: &crate::ast::Program,
+    clauses: &[crate::ast::JoinClause],
+    ops: &[StreamOp],
+    op_spans: &[Span],
+    span: Span,
+) {
+    let above = program
+        .statements
+        .iter()
+        .position(|stmt| stmt.span == span)
+        .unwrap_or(program.statements.len());
+    let declared = &program.statements[..above];
+    let patterns = &v.symbols.patterns;
+    let is_pattern = |name: &str| patterns.contains_key(name);
+    let source_of = |name: &str| super::join::declared_read(declared, name, &is_pattern);
+    if let Err(refused) = super::join::keys(clauses, ops, &source_of) {
+        let at = ops
+            .iter()
+            .position(|op| matches!(op, StreamOp::On(_)))
+            .and_then(|i| op_spans.get(i).copied())
+            .unwrap_or(span);
+        v.emit_with_hint(
+            Severity::Error,
+            at,
+            super::join::JOIN_ON,
+            refused.message,
+            refused.hint,
+        );
+    }
+}
+
+/// What the engine runs on a join's matches: each match goes through
+/// `.where()`, `.select()`, `.emit()`, `.to()` and the like. It skipped
+/// `.print()`, `.log()`, `.pattern()` and `.forecast()` there, and ran
+/// `.aggregate()` on each match alone, since the join's `.window()` keeps
+/// the sources' events for matching and no window gathers the matches
+/// (H36). Each is refused (E016).
+fn join_ops(v: &mut Validator, ops: &[StreamOp], op_spans: &[Span], span: Span) {
+    for (i, op) in ops.iter().enumerate() {
+        let (name, why) = match op {
+            StreamOp::Aggregate(_) => (
+                ".aggregate()",
+                "it aggregates each match alone: the join's `.window()` keeps the sources' \
+                 events for matching, and no window gathers the matches",
+            ),
+            StreamOp::PartitionBy(_) => (
+                ".partition_by()",
+                "the join keys its sources by `.on()`, and the engine would also gather its \
+                 matches in a window by partition",
+            ),
+            StreamOp::Print(_) => (".print()", "the engine skips it after a join"),
+            StreamOp::Log(_) => (".log()", "the engine skips it after a join"),
+            StreamOp::Pattern(_) => (".pattern()", "the engine skips it after a join"),
+            StreamOp::Forecast(_) => (".forecast()", "the engine skips it after a join"),
+            _ => continue,
+        };
+        let mut hint =
+            "a join runs `.where()`, `.select()`, `.emit()` and `.to()` on each match".to_string();
+        if matches!(op, StreamOp::Aggregate(_)) {
+            hint.push_str(
+                "; to aggregate the matches, read the join from a stream with a time window: \
+                 `stream Totals = Matches.window(5m).aggregate(n: count())`, where `Matches` is \
+                 the join",
+            );
+        }
+        v.emit_with_hint(
+            Severity::Error,
+            op_spans.get(i).copied().unwrap_or(span),
+            super::join::JOIN_ON,
+            format!("`{name}` on a join: {why}"),
+            hint,
+        );
+    }
 }
 
 /// The arguments of `.forecast()`, read once, at load. Each one the engine

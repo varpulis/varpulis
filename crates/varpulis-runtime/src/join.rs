@@ -103,22 +103,15 @@ impl JoinBuffer {
     /// If events from all sources with matching keys exist within the window,
     /// returns a correlated event containing fields from all sources.
     pub fn add_event(&mut self, source_name: &str, event: Event) -> Option<Event> {
-        // Get the join key for this source
-        let join_key_field = match self.join_keys.get(source_name) {
-            Some(field) => field.clone(),
-            None => {
-                // Try to find a common key field
-                if let Some(field) = self.find_common_key_field(&event) {
-                    field
-                } else {
-                    debug!(
-                        "No join key field found for source '{}', skipping",
-                        source_name
-                    );
-                    self.without_key += 1;
-                    return None;
-                }
-            }
+        // The field `.on()` keys this source by. The engine resolves one for
+        // every source when it loads the join, or refuses it (E016); a
+        // source with none is never keyed by a field guessed from the event,
+        // as it was by the first of `symbol`, `key`, `id`, `user_id` and
+        // `order_id` it carried.
+        let Some(join_key_field) = self.join_keys.get(source_name).cloned() else {
+            debug!("No join key for source '{}', skipping", source_name);
+            self.without_key += 1;
+            return None;
         };
 
         // Extract the join key value from the event. Without it, the
@@ -362,17 +355,10 @@ impl JoinBuffer {
         }
     }
 
-    /// Try to find a common key field from the event's fields
-    fn find_common_key_field(&self, event: &Event) -> Option<String> {
-        // Common join key field names
-        const COMMON_KEYS: &[&str] = &["symbol", "key", "id", "user_id", "order_id"];
-
-        for key in COMMON_KEYS {
-            if event.data.contains_key(*key) {
-                return Some((*key).to_string());
-            }
-        }
-        None
+    /// The field each source is keyed by.
+    #[cfg(test)]
+    pub(crate) const fn join_keys(&self) -> &FxHashMap<String, String> {
+        &self.join_keys
     }
 
     /// Events dropped for want of their join key field.
@@ -753,23 +739,34 @@ mod tests {
         }
     }
 
+    /// A source the join has no key for is never keyed by a field guessed
+    /// from its events: they used to join on the first of `symbol`, `key`,
+    /// `id`, `user_id` and `order_id` they carried (H34).
     #[test]
-    fn test_join_buffer_common_key_detection() {
+    fn a_source_with_no_key_is_not_keyed_by_a_guessed_field() {
         let sources = vec!["A".to_string(), "B".to_string()];
-        // Empty join keys - should detect common "symbol" field
-        let join_keys = FxHashMap::default();
+        let mut join_keys = FxHashMap::default();
+        join_keys.insert("A".to_string(), "symbol".to_string());
+        let mut buffer = JoinBuffer::new(sources.clone(), join_keys, Duration::minutes(1));
 
-        let mut buffer = JoinBuffer::new(sources, join_keys, Duration::minutes(1));
+        assert!(buffer
+            .add_event("A", create_event("A", "BTC", 100.0))
+            .is_none());
+        // B carries `symbol` with A's value, and has no key: nothing joins.
+        assert!(buffer
+            .add_event("B", create_event("B", "BTC", 200.0))
+            .is_none());
+        assert_eq!(buffer.events_without_key(), 1);
 
-        // Add events with symbol field
-        buffer.add_event("A", create_event("A", "BTC", 100.0));
-        let result = buffer.add_event("B", create_event("B", "BTC", 200.0));
-
-        // Should auto-detect "symbol" as common key
-        assert!(
-            result.is_some(),
-            "Should correlate using auto-detected symbol key"
-        );
+        let mut unkeyed = JoinBuffer::new(sources, FxHashMap::default(), Duration::minutes(1));
+        for (source, field) in [("A", "key"), ("B", "key"), ("A", "id"), ("B", "id")] {
+            let event = Event::new(source).with_field(field, "k1");
+            assert!(
+                unkeyed.add_event(source, event).is_none(),
+                "{source}.{field}"
+            );
+        }
+        assert_eq!(unkeyed.events_without_key(), 4);
     }
 
     #[test]
