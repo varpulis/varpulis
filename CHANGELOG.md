@@ -181,11 +181,9 @@ at load, with the line, the construct as written and what is accepted.
   with no `Z` and no offset is UTC, as it was.
 - A `.forecast()` argument the engine cannot read: a `confidence` that is
   not a number from 0 to 1, a `horizon` that is not a duration above zero,
-  a `warmup` that is not a whole number from 0, a `max_depth` that is not
-  one from 0 to 32 (a depth of 0 reads no context, a model of order zero,
-  which the engine runs; the forecaster sized its context by the depth,
-  so `max_depth: 100000000000` aborted the process at load, `check`
-  included),
+  a `warmup` or a `max_depth` that is not a whole number from 0 (a depth
+  of 0 reads no context, a model of order zero, which the engine runs; a
+  depth above 32 is in the next section),
   a `hawkes` or a `conformal` that is not `true` or `false`, a `mode` that
   is not `"fast"`, `"balanced"` or `"accurate"` (E061, E081). Each fell
   back to the mode's default. A name `.forecast()` does not read was
@@ -195,6 +193,16 @@ at load, with the line, the construct as written and what is accepted.
   time to live turned the cache off. A timeout of zero (E081) and an
   argument given twice (a parse error) are refused. This is for a host
   that embeds the runtime's engine: `Program` refuses `.enrich()` (E103).
+
+### Changed (breaking): a forecast deeper than 32 is refused
+
+`.forecast(max_depth: ...)` takes a whole number from 0 to 32. A deeper
+one is refused (E081) with the bound in the message: `` `.forecast(max_depth:
+33)`: the engine does not read this value; it takes a whole number from 0
+to 32`` at load, and the same in `check`, the bound as its hint. A deeper
+one ran before: the forecaster allocates a context of that length when the
+program loads, so `max_depth: 100000000000` aborted the process at load,
+`check` included. The modes use 3 and 5.
 
 ### Changed (breaking): results that change, in patterns
 
