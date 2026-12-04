@@ -102,6 +102,24 @@ pub struct LossCounters {
     /// judgments, one per event at each operator that judged it: an event
     /// that the `.where()` of two streams cannot judge counts twice.
     pub calls_cut: u64,
+    /// Values left out because their expression had none: each field an
+    /// `.emit()`, a `.select()` or an `emit` statement of a `.process()`
+    /// function left out, and each event an aggregate skipped because the
+    /// expression it aggregates had no value on it (`max(x ** 2)` on an
+    /// `x` whose square is past the 64-bit integers).
+    ///
+    /// The causes are those of a condition without a value: a field the
+    /// event does not carry, a division by zero, an integer past 64 bits, a
+    /// call that fails, an `if` whose condition has no value. An aggregate
+    /// of a bare field (`sum(x)`) reads the events that carry it and
+    /// counts none. A field whose call was cut is counted in
+    /// [`LossCounters::calls_cut`] alone.
+    ///
+    /// Counted once per value at each operator that leaves it out: a
+    /// `.select()` field that a later `.emit()` reads again counts at
+    /// both, and an event in two sliding windows at each aggregate that
+    /// skips it.
+    pub values_left_out: u64,
     /// Events whose time fields (`@timestamp`, `ts`, `timestamp`, `UtcTime`,
     /// `TimeCreated`) gave no time in an accepted form, or that came in with
     /// `@time_unreadable: true`: each was placed at the latest time the
@@ -232,6 +250,9 @@ pub struct StreamDefinition {
     /// Evaluations of this stream in which a user-function call was cut
     /// (see `evaluator::MAX_CALL_DEPTH`).
     pub calls_cut: u64,
+    /// Values this stream left out because their expression had none (see
+    /// [`LossCounters::values_left_out`]).
+    pub values_left_out: u64,
     /// Enrichment provider + cache (when .enrich() is used, async-runtime only)
     #[cfg(feature = "async-runtime")]
     pub enrichment: Option<(

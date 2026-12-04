@@ -648,8 +648,11 @@ const PROJECTION_FIELD: &str = "__vpl_projection";
 /// event, which the wrapped aggregate then consumes exactly as it would a real
 /// field. That keeps every aggregate — including `median`, `p95`, `stddev` and
 /// `count_distinct`, which read `Value`s rather than `f64`s — correct for free.
-/// Events whose expression does not evaluate (a missing field, a type error)
-/// contribute no value, matching how a missing real field behaves.
+/// Events whose expression does not evaluate (a missing field, a type error,
+/// a division by zero, an integer past 64 bits) contribute no value, as an
+/// event without a real field does, and each counts in the
+/// `values_left_out` loss counter: `max(x ** 2)` over 3, 5000000000 and 4
+/// is 16, and says that one value was left out.
 pub struct ProjectedAggregate {
     inner: Box<dyn AggregateFunc>,
     expr: varpulis_core::ast::Expr,
@@ -684,6 +687,8 @@ impl ProjectedAggregate {
                     &EMPTY_BINDINGS,
                 ) {
                     projected.data.insert(PROJECTION_FIELD.into(), v);
+                } else {
+                    crate::engine::evaluator::count_left_out(1);
                 }
                 projected
             })

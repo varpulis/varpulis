@@ -230,7 +230,28 @@ pub fn render(expr: &Expr) -> String {
         Expr::Null => "null".to_string(),
         Expr::Ident(name) => name.clone(),
         Expr::Member { expr, member } => format!("{}.{member}", render(expr)),
-        Expr::Unary { op, expr } => format!("{}{}", op.as_str(), render(expr)),
+        // `is not` is `not (... is ...)`.
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } => match &**expr {
+            Expr::Binary {
+                op: BinOp::Is,
+                left,
+                right,
+            } => format!("{} is not {}", render(left), render(right)),
+            inner => format!("not {}", render(inner)),
+        },
+        // `-(-1)`, `-(a + b)`: as the operator reads them.
+        Expr::Unary { op, expr } => {
+            let inner = render(expr);
+            if inner.starts_with('-') || matches!(**expr, Expr::Binary { .. }) {
+                format!("{}({inner})", op.as_str())
+            } else {
+                format!("{}{inner}", op.as_str())
+            }
+        }
+        Expr::Timestamp(ns) => crate::Value::Timestamp(*ns).to_string(),
         Expr::Binary { op, left, right } => {
             format!("{} {} {}", render(left), op.as_str(), render(right))
         }

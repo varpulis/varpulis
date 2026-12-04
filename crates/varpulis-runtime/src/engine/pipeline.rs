@@ -192,6 +192,7 @@ pub async fn execute_pipeline(
         // their own, around each evaluation, never across an `.await`.
         let counts_cuts = !matches!(op, RuntimeOp::To(_) | RuntimeOp::Enrich(_));
         let cuts = evaluator::calls_cut();
+        let left_out = leaves_values_out(op).then(evaluator::values_left_out);
         execute_op(
             op,
             &stream.name_arc,
@@ -212,6 +213,9 @@ pub async fn execute_pipeline(
         .await?;
         if counts_cuts {
             stream.calls_cut += evaluator::calls_cut().saturating_sub(cuts);
+        }
+        if let Some(before) = left_out {
+            stream.values_left_out += evaluator::values_left_out() - before;
         }
 
         // Don't exit early if the Forecast op hasn't run yet — it needs to
@@ -253,6 +257,22 @@ pub async fn execute_pipeline(
         output_events,
         sink_events_sent,
     })
+}
+
+/// Whether `op` can leave a value out, counted in
+/// [`evaluator::values_left_out`]: a field of an `.emit()`, a `.select()`
+/// or a `.process()`'s `emit`, an input of an aggregate. None of them
+/// suspends, so the count is read on one thread around it.
+const fn leaves_values_out(op: &RuntimeOp) -> bool {
+    matches!(
+        op,
+        RuntimeOp::Select(_)
+            | RuntimeOp::Emit(_)
+            | RuntimeOp::EmitExpr(_)
+            | RuntimeOp::Aggregate(_)
+            | RuntimeOp::PartitionedAggregate(_)
+            | RuntimeOp::Process(_)
+    )
 }
 
 /// Check if an operation should be skipped based on flags
@@ -1036,6 +1056,7 @@ fn execute_op_common(
                     );
                     varpulis_core::event_time::inherit(&mut new_event, event);
                     let cuts = evaluator::calls_cut();
+                    let mut left_out = 0;
                     for (out_name, expr) in &config.fields {
                         if let Some(value) = evaluator::eval_expr_with_functions(
                             expr,
@@ -1045,9 +1066,15 @@ fn execute_op_common(
                             empty_vars(),
                         ) {
                             new_event.data.insert(Arc::clone(out_name), value);
+                        } else {
+                            left_out += 1;
                         }
                     }
-                    // An event counts once, however many fields were cut.
+                    // An event counts once, however many fields were cut;
+                    // a field cut short is not counted as left out.
+                    if evaluator::calls_cut() == cuts {
+                        evaluator::count_left_out(left_out);
+                    }
                     evaluator::count_cuts_as(cuts, 1);
                     Arc::new(new_event)
                 })
@@ -1085,6 +1112,8 @@ fn execute_op_common(
                                 .unwrap_or_else(|| event.get(name).cloned());
                             if let Some(value) = value {
                                 new_event.data.insert(Arc::clone(out_name), value);
+                            } else {
+                                evaluator::count_left_out(1);
                             }
                         }
                     }
@@ -1098,71 +1127,42 @@ fn execute_op_common(
         RuntimeOp::EmitExpr(config) => {
             let mut emitted: Vec<SharedEvent> = Vec::with_capacity(current_events.len());
 
-            // Fast path: if ALL emit fields are simple `Ident(name)`
-            // expressions (pure field copies with no computation),
-            // skip the full expression evaluator and do direct field
-            // lookups. This is the common case for `.emit(a: a, b: b)`
-            // and saves ~200 ns per field per event (500k expression
-            // evals on scenario 02's 100k output events × 5 fields).
-            let all_ident = config
-                .fields
-                .iter()
-                .all(|(_, expr)| matches!(expr, varpulis_core::ast::Expr::Ident(_)));
-
-            if all_ident {
-                for event in current_events.iter() {
-                    let mut new_event = Event::with_capacity_at(
-                        config
-                            .event_type
-                            .as_ref()
-                            .map_or_else(|| Arc::clone(stream_name), Arc::clone),
-                        config.fields.len(),
-                        event.timestamp,
-                    );
-                    varpulis_core::event_time::inherit(&mut new_event, event);
-                    for (out_name, expr) in &config.fields {
-                        if let varpulis_core::ast::Expr::Ident(field_name) = expr {
-                            let value = evaluator::event_time_field(event, field_name)
-                                .unwrap_or_else(|| event.get(field_name).cloned());
-                            if let Some(value) = value {
-                                new_event.data.insert(Arc::clone(out_name), value);
-                            }
-                        }
+            // An `.emit()` of field names and literals alone compiles to
+            // `RuntimeOp::Emit`, so this op always has a field to compute.
+            for event in current_events.iter() {
+                let mut new_event = Event::with_capacity_at(
+                    config
+                        .event_type
+                        .as_ref()
+                        .map_or_else(|| Arc::clone(stream_name), Arc::clone),
+                    config.fields.len(),
+                    event.timestamp,
+                );
+                varpulis_core::event_time::inherit(&mut new_event, event);
+                let cuts = evaluator::calls_cut();
+                let mut left_out = 0;
+                for (out_name, expr) in &config.fields {
+                    if let Some(value) = evaluator::eval_expr_with_functions(
+                        expr,
+                        event.as_ref(),
+                        SequenceContext::empty(),
+                        functions,
+                        empty_vars(),
+                    ) {
+                        new_event.data.insert(Arc::clone(out_name), value);
+                    } else {
+                        left_out += 1;
                     }
-                    emitted.push(Arc::new(new_event));
                 }
-            } else {
-                for event in current_events.iter() {
-                    let mut new_event = Event::with_capacity_at(
-                        config
-                            .event_type
-                            .as_ref()
-                            .map_or_else(|| Arc::clone(stream_name), Arc::clone),
-                        config.fields.len(),
-                        event.timestamp,
-                    );
-                    varpulis_core::event_time::inherit(&mut new_event, event);
-                    let cuts = evaluator::calls_cut();
-                    for (out_name, expr) in &config.fields {
-                        if let Some(value) = evaluator::eval_expr_with_functions(
-                            expr,
-                            event.as_ref(),
-                            SequenceContext::empty(),
-                            functions,
-                            empty_vars(),
-                        ) {
-                            new_event.data.insert(Arc::clone(out_name), value);
-                        }
-                    }
-                    // A field cut short is an error of the emit, not a
-                    // missing field: emit nothing, counted once in
-                    // `calls_cut` however many fields were cut.
-                    if evaluator::calls_cut() != cuts {
-                        evaluator::count_cuts_as(cuts, 1);
-                        continue;
-                    }
-                    emitted.push(Arc::new(new_event));
+                // A field cut short is an error of the emit, not a
+                // missing field: emit nothing, counted once in
+                // `calls_cut` however many fields were cut.
+                if evaluator::calls_cut() != cuts {
+                    evaluator::count_cuts_as(cuts, 1);
+                    continue;
                 }
+                evaluator::count_left_out(left_out);
+                emitted.push(Arc::new(new_event));
             }
 
             emitted_events.extend(emitted.iter().map(Arc::clone));
@@ -1630,6 +1630,7 @@ pub fn execute_pipeline_sync(
         }
 
         let cuts = evaluator::calls_cut();
+        let left_out = leaves_values_out(op).then(evaluator::values_left_out);
         execute_op_sync(
             op,
             &stream.name_arc,
@@ -1644,6 +1645,9 @@ pub fn execute_pipeline_sync(
             &mut stream.filters_without_value,
         )?;
         stream.calls_cut += evaluator::calls_cut() - cuts;
+        if let Some(before) = left_out {
+            stream.values_left_out += evaluator::values_left_out() - before;
+        }
 
         // Don't exit early if the Forecast op hasn't run yet
         if current_events.is_empty() && !(has_forecast && matches!(op, RuntimeOp::Sequence(_))) {

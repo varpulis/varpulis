@@ -1719,6 +1719,8 @@ fn w039_a_where_on_the_group_that_ends_a_pattern() {
 /// It wrapped (`9223372036854775807 + 1`), or had no value on every event.
 #[test]
 fn an_operation_on_literals_without_value_is_refused() {
+    // Every case runs, and every failing one is listed.
+    let mut failures = Vec::new();
     for (expr, why) in [
         ("9223372036854775807 + 1", "past the 64-bit integers"),
         ("2 ** 70", "past the 64-bit integers"),
@@ -1735,14 +1737,19 @@ fn an_operation_on_literals_without_value_is_refused() {
             "`+` takes two numbers, two durations or two strings",
         ),
         ("\"a\" * 2", "the operator takes two numbers"),
+        ("\"a\" * \"b\"", "the operator takes two numbers"),
         ("~1.5", "`~` takes an integer"),
+        // `<<` is exact: a bit past the top has no value.
+        ("3 << 62", "past the 64-bit integers"),
+        ("1 << 63", "past the 64-bit integers"),
+        // Inside an array literal.
+        ("[1, 1 / 0]", "a division by zero"),
     ] {
         let d = validate_vpl(&format!("stream S = A\n    .emit(v: {expr})\n"));
         let found = d.iter().find(|(_, c, _)| *c == Some("E062"));
-        assert!(
-            found.is_some_and(|(s, _, m)| *s == Severity::Error && m.contains(why)),
-            "{expr}: {d:?}"
-        );
+        if !found.is_some_and(|(s, _, m)| *s == Severity::Error && m.contains(why)) {
+            failures.push(format!("{expr}: {d:?}"));
+        }
     }
     // On a field it has no value on some events, which is not refused; on
     // literals that have one, it is folded.
@@ -1754,10 +1761,60 @@ fn an_operation_on_literals_without_value_is_refused() {
         "7 / 2",
         "2 ** -1",
         "-7 >> 1",
+        "1 << 62",
+        "-1 << 63",
     ] {
         let d = validate_vpl(&format!("stream S = A\n    .emit(v: {expr})\n"));
-        assert!(!has_code(&d, "E062"), "{expr}: {d:?}");
+        if has_code(&d, "E062") {
+            failures.push(format!("{expr} is refused: {d:?}"));
+        }
     }
+    // In a function's body and in a named pattern's step.
+    for vpl in [
+        "fn f() -> int:\n    return 1 / 0\n\nstream S = A\n    .emit(v: f())\n",
+        "pattern P = A where x > 1 / 0 -> B within 1m\n",
+    ] {
+        let d = validate_vpl(vpl);
+        if !has_error(&d, "E062") {
+            failures.push(format!("{vpl}: {d:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The review of #332, A8: a refusal quotes the expression as it reads,
+/// and gives the cause that applies.
+#[test]
+fn a_refusal_quotes_the_expression_as_it_reads() {
+    // Every case runs, and every failing one is listed.
+    let mut failures = Vec::new();
+    for (expr, quoted, why) in [
+        (
+            "-(-9223372036854775807 - 1)",
+            "`-(-9223372036854775808)`",
+            "the least integer has no negation",
+        ),
+        ("10s / 0s", "`10s / 0s`", "a division by zero"),
+        ("10s / 0", "`10s / 0`", "a division by zero"),
+        (
+            "@2026-01-01T00:00:00Z + 1s",
+            "`@2026-01-01T00:00:00Z + 1s`",
+            "a timestamp takes no arithmetic",
+        ),
+    ] {
+        let d = validate_vpl(&format!("stream S = A\n    .emit(v: {expr})\n"));
+        let found = d.iter().find(|(_, c, _)| *c == Some("E062"));
+        if !found.is_some_and(|(_, _, m)| m.contains(quoted) && m.contains(why)) {
+            failures.push(format!("{expr}: {d:?}"));
+        }
+    }
+    // Once, quoted whole.
+    let d = validate_vpl("stream S = A\n    .where(x is not 3)\n    .emit(x: x)\n");
+    let e063: Vec<_> = d.iter().filter(|(_, c, _)| *c == Some("E063")).collect();
+    if e063.len() != 1 || !e063[0].2.contains("`x is not 3`") {
+        failures.push(format!("x is not 3: {d:?}"));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// E063: `is` compares with `null` only.

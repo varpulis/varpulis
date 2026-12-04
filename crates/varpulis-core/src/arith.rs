@@ -5,7 +5,8 @@
 //! up, where the result is not a value of its type: an integer past 64
 //! bits, a division by zero, a shift by 64 or more, a duration below zero.
 //! An expression without a value makes a `.where()` drop the event (counted
-//! in `filters_without_value`), and leaves an `.emit()` field out.
+//! in `filters_without_value`), and leaves an `.emit()` field out (counted
+//! in `values_left_out`).
 //!
 //! - Integers: `+ - * / %` are exact. `/` truncates toward zero and `%`
 //!   takes the sign of its left side (`7 / 2` is 3, `-7 % 3` is -1).
@@ -13,7 +14,8 @@
 //!   (`2 ** -1` is 0.5).
 //! - An integer and a float: a float. `/` and `%` by zero have no value.
 //! - Bits, on integers only: `& | ^ ~`, and `<< >>` by 0 to 63 places.
-//!   `>>` keeps the sign.
+//!   `>>` keeps the sign. `a << b` is `a * 2 ** b`, exact as `*`: none when
+//!   a bit would pass the top (`3 << 62`).
 //! - Durations, as an argument read at load evaluates them
 //!   ([`crate::validate::args`]): a duration plus or minus a duration, a
 //!   duration times or divided by a number, and a duration divided by a
@@ -26,8 +28,34 @@ use crate::Value;
 
 /// `left op right`, for the arithmetic and bit operators. `None` when the
 /// result has no value, and for any other operator.
-#[inline]
+///
+/// `+ - * / %` on two integers or two floats are written out here, the
+/// most common operations by far, so that the evaluator computes them in
+/// place: the call to the general case costs more than they do. Each arm
+/// is what `ints` and `floats` give for its case.
+// `#[inline]` alone left `binary` out of line in a release build, which
+// kept half of the cost the fast path removes (measured on the review of
+// #332).
+#[allow(clippy::inline_always)]
+#[inline(always)]
 pub fn binary(op: BinOp, left: &Value, right: &Value) -> Option<Value> {
+    match (op, left, right) {
+        (BinOp::Add, Value::Int(a), Value::Int(b)) => a.checked_add(*b).map(Value::Int),
+        (BinOp::Sub, Value::Int(a), Value::Int(b)) => a.checked_sub(*b).map(Value::Int),
+        (BinOp::Mul, Value::Int(a), Value::Int(b)) => a.checked_mul(*b).map(Value::Int),
+        (BinOp::Div, Value::Int(a), Value::Int(b)) => a.checked_div(*b).map(Value::Int),
+        (BinOp::Mod, Value::Int(a), Value::Int(b)) => a.checked_rem(*b).map(Value::Int),
+        (BinOp::Add, Value::Float(a), Value::Float(b)) => Some(Value::Float(a + b)),
+        (BinOp::Sub, Value::Float(a), Value::Float(b)) => Some(Value::Float(a - b)),
+        (BinOp::Mul, Value::Float(a), Value::Float(b)) => Some(Value::Float(a * b)),
+        (BinOp::Div, Value::Float(a), Value::Float(b)) if *b != 0.0 => Some(Value::Float(a / b)),
+        _ => binary_rest(op, left, right),
+    }
+}
+
+/// [`binary`], for every case it does not write out.
+#[inline(never)]
+fn binary_rest(op: BinOp, left: &Value, right: &Value) -> Option<Value> {
     match (left, right) {
         (Value::Int(a), Value::Int(b)) => ints(op, *a, *b),
         (Value::Float(a), Value::Float(b)) => floats(op, *a, *b),
@@ -123,7 +151,11 @@ fn ints(op: BinOp, a: i64, b: i64) -> Option<Value> {
         BinOp::BitAnd => Some(a & b),
         BinOp::BitOr => Some(a | b),
         BinOp::BitXor => Some(a ^ b),
-        BinOp::Shl => u32::try_from(b).ok().and_then(|b| a.checked_shl(b)),
+        // Exact, as `*`: `checked_shl` checks only the count, and
+        // `3 << 62` dropped the bit that passed the top.
+        BinOp::Shl => u32::try_from(b)
+            .ok()
+            .and_then(|by| a.checked_shl(by).filter(|n| n >> by == a)),
         BinOp::Shr => u32::try_from(b).ok().and_then(|b| a.checked_shr(b)),
         _ => None,
     };
@@ -247,7 +279,13 @@ mod tests {
         assert_eq!(int(BinOp::Shl, 3, 2), Some(Value::Int(12)));
         assert_eq!(int(BinOp::Shr, 12, 2), Some(Value::Int(3)));
         assert_eq!(int(BinOp::Shr, -8, 1), Some(Value::Int(-4)));
-        assert_eq!(int(BinOp::Shl, 1, 63), Some(Value::Int(i64::MIN)));
+        assert_eq!(int(BinOp::Shl, 1, 62), Some(Value::Int(1 << 62)));
+        assert_eq!(int(BinOp::Shl, -1, 63), Some(Value::Int(i64::MIN)));
+        assert_eq!(int(BinOp::Shl, -3, 2), Some(Value::Int(-12)));
+        // A bit past the top: `1 << 63` is 2^63, past the integers.
+        assert_eq!(int(BinOp::Shl, 1, 63), None);
+        assert_eq!(int(BinOp::Shl, 3, 62), None);
+        assert_eq!(int(BinOp::Shl, i64::MIN, 1), None);
         assert_eq!(int(BinOp::Shl, 1, 64), None);
         assert_eq!(int(BinOp::Shr, 1, -1), None);
         assert_eq!(bit_not(&Value::Int(0)), Some(Value::Int(-1)));
@@ -278,6 +316,7 @@ mod tests {
             Some(d(900 * S))
         );
         assert_eq!(binary(BinOp::Div, &d(S), &Value::Int(0)), None);
+        assert_eq!(binary(BinOp::Div, &d(10 * S), &d(0)), None);
         assert_eq!(
             binary(BinOp::Div, &d(3 * S), &d(2 * S)),
             Some(Value::Float(1.5))
@@ -298,5 +337,76 @@ mod tests {
         assert_eq!(whole(9.3e18), None);
         assert_eq!(whole(-9.3e18), None);
         assert_eq!(whole(-9_223_372_036_854_775_808.0), Some(i64::MIN));
+        // 2^63, one past the largest integer: a cast would make it that.
+        assert_eq!(whole(9_223_372_036_854_775_808.0), None);
+        assert_eq!(
+            whole(9_223_372_036_854_774_784.0),
+            Some(9_223_372_036_854_774_784)
+        );
+    }
+
+    #[test]
+    fn two_strings_only_join() {
+        let s = |t: &str| Value::Str(t.into());
+        assert_eq!(binary(BinOp::Add, &s("a"), &s("b")), Some(s("ab")));
+        for op in [BinOp::Sub, BinOp::Mul, BinOp::Div, BinOp::Mod, BinOp::Pow] {
+            assert_eq!(binary(op, &s("a"), &s("b")), None, "{op:?}");
+        }
+    }
+
+    /// The cases [`binary`] writes out give what the general case gives,
+    /// at the ends of the integers and on the floats that are not numbers.
+    #[test]
+    fn the_written_out_cases_are_the_general_ones() {
+        let ints = [
+            i64::MIN,
+            i64::MIN + 1,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        let floats = [
+            f64::NEG_INFINITY,
+            f64::MIN,
+            -1.5,
+            -0.0,
+            0.0,
+            1.0,
+            2.5,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        let same = |a: &Option<Value>, b: &Option<Value>| match (a, b) {
+            (Some(Value::Float(x)), Some(Value::Float(y))) => {
+                x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan())
+            }
+            _ => a == b,
+        };
+        let ops = [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Div, BinOp::Mod];
+        for op in ops {
+            for a in ints {
+                for b in ints {
+                    let (l, r) = (Value::Int(a), Value::Int(b));
+                    assert!(
+                        same(&binary(op, &l, &r), &binary_rest(op, &l, &r)),
+                        "{op:?} {a} {b}"
+                    );
+                }
+            }
+            for a in floats {
+                for b in floats {
+                    let (l, r) = (Value::Float(a), Value::Float(b));
+                    assert!(
+                        same(&binary(op, &l, &r), &binary_rest(op, &l, &r)),
+                        "{op:?} {a} {b}"
+                    );
+                }
+            }
+        }
     }
 }

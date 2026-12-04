@@ -50,6 +50,7 @@ const LOSSES = [
   ["filters_without_value", "Events a filter could not judge"],
   ["timer_periods_skipped", "Timer periods skipped"],
   ["calls_cut", "Evaluations cut (calls nested past 64)"],
+  ["values_left_out", "Values left out (no value to emit or aggregate)"],
   ["times_unreadable", "Events with no usable time"],
   ["late_events", "Late events dropped"],
 ];
