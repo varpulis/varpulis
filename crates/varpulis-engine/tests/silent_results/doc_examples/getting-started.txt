@@ -1,0 +1,48 @@
+# docs/tutorials/getting-started.md, read on 04/12 in the worktree harness-1.
+page: docs/tutorials/getting-started.md
+
+example: stream LateralMovement = SmbConnect as smb
+says: Feed it events: `lateral.evt` (the SmbConnect, `BATCH 60000`, the
+  ServiceStart on its target) gives one line, `{"event_type":
+  "LateralMovement","rule":"lateral_movement","from":"ws-1","to":"srv-9",
+  "image":"psexesvc.exe",...}`.
+events:
+@0s SmbConnect { host: "ws-1", target: "srv-9" }
+@60s ServiceStart { host: "srv-9", image: "psexesvc.exe" }
+expect:
+LateralMovement { rule: "lateral_movement", from: "ws-1", to: "srv-9", image: "psexesvc.exe" }
+
+example: stream LateralMovement = SmbConnect as smb
+says: Feed it events: "Make the second batch `BATCH 180000` - three minutes
+  - and nothing is emitted: `.within(2m)` is judged in the events' own
+  time".
+events:
+@0s SmbConnect { host: "ws-1", target: "srv-9" }
+@180s ServiceStart { host: "srv-9", image: "psexesvc.exe" }
+expect: nothing
+
+example: stream LateralMovement = SmbConnect as smb
+says: Write a program: "an SMB connection followed, within two minutes, by
+  a service starting on the machine it connected to"; a service started on
+  another host does not match, the one on the target does.
+events:
+@0s SmbConnect { host: "ws-1", target: "srv-9" }
+@30s ServiceStart { host: "srv-1", image: "svchost.exe" }
+@60s ServiceStart { host: "srv-9", image: "psexesvc.exe" }
+expect:
+LateralMovement { rule: "lateral_movement", from: "ws-1", to: "srv-9", image: "psexesvc.exe" }
+
+statement: the program without its `event` declarations
+program:
+stream LateralMovement = SmbConnect as smb
+    -> ServiceStart where host == smb.target as svc
+    .within(2m)
+    .emit(rule: "lateral_movement", from: smb.host, to: svc.host, image: svc.image)
+says: Write a program: "The `event` declarations above are optional. ...
+  Without any, the program is open: the engine takes a name it does not
+  know as an event type".
+events:
+@0s SmbConnect { host: "ws-1", target: "srv-9" }
+@60s ServiceStart { host: "srv-9", image: "psexesvc.exe" }
+expect:
+LateralMovement { rule: "lateral_movement", from: "ws-1", to: "srv-9", image: "psexesvc.exe" }

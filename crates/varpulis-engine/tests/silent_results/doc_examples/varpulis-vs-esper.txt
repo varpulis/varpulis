@@ -1,0 +1,76 @@
+# docs/comparisons/varpulis-vs-esper.md, read on 04/12 in the worktree harness-1.
+# Two strings compare with `==`: "`==` and `!=` have a value for any two
+# values" (language/operators.md, Comparison Operators).
+page: docs/comparisons/varpulis-vs-esper.md
+
+example: stream Filtered = StockTick
+says: Simple Filter, beside the EPL "select symbol, price from StockTick where
+  price > 50.0"; language/syntax.md, What comes after `.emit()`: "A stream
+  outputs each event its `.emit()` makes". `event_type: "FilteredTick"` is
+  written as one more field of the emit: no page says that an `.emit()`
+  field of that name does anything else (a new doubt, see the report).
+events:
+@0s StockTick { symbol: "AAA", price: 50.0, volume: 10 }
+@1s StockTick { symbol: "BBB", price: 75.25, volume: 20 }
+@2s StockTick { symbol: "CCC", price: 49.99, volume: 30 }
+expect:
+Filtered { event_type: "FilteredTick", symbol: "BBB", price: 75.25 }
+
+example: stream SuspiciousActivity = Login as login
+says: Temporal Sequence (A -> B), beside the EPL "every a=Login ->
+  b=Transaction(userId=a.userId, status='failed') where timer:within(10
+  min)". guides/sase-patterns.md, Skip-Till-Any-Match: "Every event that can
+  start the pattern opens a run ... A run that has completed is closed", so
+  u1's second failure finds no run; Per-Transition Constraints: the `within`
+  counts from the first event, so u4's failure 650 s after its login is out;
+  language/syntax.md, Conditions: `if ... then ... else`.
+events:
+@0s Login { user_id: "u1", ip_address: "10.0.0.1" }
+@60s Login { user_id: "u2", ip_address: "10.0.0.2" }
+@120s Transaction { user_id: "u2", amount: 500.0, status: "failed" }
+@180s Transaction { user_id: "u1", amount: 5000.0, status: "approved" }
+@240s Transaction { user_id: "u1", amount: 1500.0, status: "failed" }
+@300s Transaction { user_id: "u1", amount: 2000.0, status: "failed" }
+@330s Transaction { user_id: "u3", amount: 3000.0, status: "failed" }
+@400s Login { user_id: "u4", ip_address: "10.0.0.4" }
+@1050s Transaction { user_id: "u4", amount: 3000.0, status: "failed" }
+expect:
+SuspiciousActivity { alert_type: "LOGIN_THEN_FAILED_TX", user_id: "u2", severity: "medium" }
+SuspiciousActivity { alert_type: "LOGIN_THEN_FAILED_TX", user_id: "u1", severity: "high" }
+
+example: pattern RisingSequence = StockTick as first
+states nothing: a named pattern that no stream reads. A pattern's matches come
+  out through a stream that reads it (guides/sase-patterns.md, When to Use
+  Which: `.emit()` on a named pattern goes "Via separate `stream =
+  Pattern.emit(...)`"; Sequence: the stream form is the one "which outputs
+  each match"), so the program sends nothing to the output for any input. The
+  page's claims ("all valid subsequences are reported", "5x more valid
+  pattern instances") are about matches a reading stream would get, and
+  which ones depends on whether one tick that fits both the closure and the
+  last step does both, which no page says.
+
+example: stream PageStats = PageView
+says: Windowed Aggregation, beside the EPL "from PageView#time(5 min) group by
+  category". reference/windows-aggregations.md, Sliding Windows: "The first
+  window opens at the time of the earliest event and lasts `<size>`; the
+  next opens `<slide>` later ... gives its result when it holds an event";
+  Partitioned Windows: "Each key has its own windows, opened by its own
+  events". Each key's events fall in its first 30 seconds, so only its first
+  window holds them; `count_distinct(user_id)` counts unique values.
+events:
+@0s PageView { category: "books", user_id: "u1", duration_ms: 100 }
+@5s PageView { category: "toys", user_id: "u3", duration_ms: 50 }
+@10s PageView { category: "books", user_id: "u2", duration_ms: 200 }
+@20s PageView { category: "books", user_id: "u1", duration_ms: 300 }
+expect:
+PageStats { category: "books", view_count: 3, unique_users: 2, avg_duration: 200.0 }
+PageStats { category: "toys", view_count: 1, unique_users: 1, avg_duration: 50.0 }
+
+example: stream FraudForecast = Login as login
+states nothing: `.forecast()` gives a probabilistic output, learned online by
+  a Prediction Suffix Tree with Hawkes modulation (Pattern Forecasting
+  section; guides/sase-patterns.md, Pattern Forecasting); no rule fixes
+  `forecast_probability` or `forecast_time`. Before its 500 warmup events "no
+  forecasts are emitted" (tutorials/forecasting-tutorial.md, Warmup Period),
+  but no page says whether a completed match comes out then, and with what
+  `forecast_probability`.

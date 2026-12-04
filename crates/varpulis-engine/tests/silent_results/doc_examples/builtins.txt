@@ -1,0 +1,129 @@
+# docs/language/builtins.md, read on 04/12; expected results from the docs only.
+page: docs/language/builtins.md
+
+example: stream MACD = join(EMA12, EMA26)
+says: Join Operations: "Joins run on the asynchronous engine"; the comments
+  "Inner join (default)" and "Left outer join: each order at once, and again
+  when its payment arrives". joins.md: "When an event comes, it is matched
+  with the latest event of each other source that has the same key value";
+  Window Interaction: "stamped at most that long before it"; Outer Joins: "An
+  unmatched event comes out at once ... An `.emit()` that reads
+  `Payment.paid` leaves it out". EMA12 and EMA26 have no `.emit()` and send
+  nothing themselves (W004). The last Ema12Event is 2m50s after the AAPL
+  Ema26Event.
+engine: async
+events:
+@0s Ema12Event { symbol: "AAPL", ema_12: 101.5 }
+@10s Ema26Event { symbol: "AAPL", ema_26: 100.0 }
+@20s Ema26Event { symbol: "MSFT", ema_26: 300.0 }
+@30s Ema12Event { symbol: "AAPL", ema_12: 102.0 }
+@40s Order { order_id: "o1" }
+@1m Payment { order_id: "o1", amount: 25.0 }
+@2m Payment { order_id: "o9", amount: 5.0 }
+@3m Ema12Event { symbol: "AAPL", ema_12: 103.0 }
+expect:
+MACD { symbol: "AAPL", macd_line: 1.5 }
+MACD { symbol: "AAPL", macd_line: 2.0 }
+Enriched { order_id: "o1" }
+Enriched { order_id: "o1", paid: 25.0 }
+
+example: stream EncodedPowershell = SysmonProcessCreate
+says: Regular expressions: "`regex_match(s, pattern)` searches `s` for
+  `pattern` and is true on the first match"; "`(?i)` ignores case"; the
+  syntax is Rust's `regex`. ws-1 and ws-4 give `-EncodedCommand` or `-ENC`
+  then 60 and 56 base64 characters; ws-2 gives 8, ws-3 no `-e`, ws-5 nothing
+  after `-e`.
+events:
+@0s SysmonProcessCreate { Hostname: "ws-1", CommandLine: "powershell.exe -NoProfile -EncodedCommand SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoAZQBjAHQAIABOAGUAdAAuAFcAZQBi" }
+@1s SysmonProcessCreate { Hostname: "ws-2", CommandLine: "powershell.exe -enc SQBFAFgA" }
+@2s SysmonProcessCreate { Hostname: "ws-3", CommandLine: "powershell.exe -File backup.ps1" }
+@3s SysmonProcessCreate { Hostname: "ws-4", CommandLine: "POWERSHELL.EXE -ENC JABjAGwAaQBlAG4AdAAgAD0AIABOAGUAdwAtAE8AYgBqAGUAYwB0ACAA" }
+@4s SysmonProcessCreate { Hostname: "ws-5", CommandLine: "cmd.exe /c powershell -e" }
+expect:
+EncodedPowershell { host: "ws-1", cmd: "powershell.exe -NoProfile -EncodedCommand SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoAZQBjAHQAIABOAGUAdAAuAFcAZQBi" }
+EncodedPowershell { host: "ws-4", cmd: "POWERSHELL.EXE -ENC JABjAGwAaQBlAG4AdAAgAD0AIABOAGUAdwAtAE8AYgBqAGUAYwB0ACAA" }
+
+statement: conditions on a field the event does not carry
+program:
+stream Lacking = E
+    .where(a == "x" or ends_with(b, "y"))
+    .where(not (b == "y"))
+    .emit(id: id, c: coalesce(b, "none"), n: is_null(b))
+says: Fields the event does not carry, the table: `a == "x" or ends_with(b,
+  "y")` "same as `a == "x"`"; `not (b == "y")` "true"; `is_null(b)` "true";
+  `coalesce(b, "none")` "`"none"`".
+events:
+@0s E { id: 1, a: "x" }
+@1s E { id: 2, a: "z" }
+@2s E { id: 3, a: "x", b: "y" }
+@3s E { id: 4, a: "x", b: "zy" }
+expect:
+Lacking { id: 1, c: "none", n: true }
+Lacking { id: 4, c: "zy", n: false }
+
+statement: list, string and math functions on literals
+program:
+stream Calc = E
+    .emit(
+        a: round(2.675, 2),
+        b: round(1.005, 2),
+        c: len("hé"),
+        d: contains([3.0], 3),
+        e: min(2, 7),
+        f: variance([1, 2, 3, 4]),
+        g: variance([1, "x", 3]),
+        h: floor(-2.5),
+        i: clamp(15, 0, 10),
+        j: sort([3, 1.5, 2])[0]
+    )
+says: Math Functions: "`round(2.675, 2)` is 2.68 ... and `round(1.005, 2)` is
+  1.0"; `floor(x)` "To an integer: ... down"; `min(a, b)` "an integer for two
+  integers"; `clamp(x, lo, hi)` "Clamp to range". String Functions:
+  "`len("hé")` is 2". Array/Collection Functions: "`contains([3.0], 3)`
+  holds"; `variance(arr)` "Population variance"; "`variance([1, "x", 3])` ...
+  have no value"; "`sort([3, 1.5, 2])` is `[1.5, 2, 3]`"; an expression
+  without a value makes "an `.emit()` leave the field out and count it in
+  `values_left_out`".
+events:
+@0s E { }
+expect:
+Calc { a: 2.68, b: 1.0, c: 2, d: true, e: 2, f: 1.25, h: -3, i: 10, j: 1.5 }
+losses: values_left_out 1
+
+statement: the match's own fields after a sequence
+program:
+stream Timing = A as a -> B as b
+    .within(1m)
+    .emit(n: match_count, d: match_duration_ms, r: match_rate)
+says: Sequence Pattern Built-in Variables: `match_count` "Total events in the
+  matched sequence"; `match_duration_ms` "Duration from first to last matched
+  event (milliseconds)"; `match_rate` "Events per second within the match
+  (`match_count / duration_seconds`)".
+events:
+@10s A { }
+@12s B { }
+expect:
+Timing { n: 2, d: 2000, r: 1.0 }
+
+statement: the aggregates of a closure, under .longest()
+program:
+stream Session = Login as l
+    -> all Transfer where user_id == l.user_id as t
+    -> Logout where user_id == l.user_id
+    .within(10m)
+    .longest()
+    .emit(user: l.user_id, n: count(t), total: sum(t.amount), first_amount: first(t).amount, last_amount: last(t).amount)
+says: Kleene Aggregate Functions: `sum(alias.field)` "Sum of field values
+  across Kleene matches", `count(alias)` "Number of events matched by alias",
+  `first(alias).field` "Field from first matched event", `last(alias).field`
+  "Field from last matched event". sase-patterns.md, `.longest()`: "Emit one
+  consolidated match when the pattern completes: when the step after the
+  closure arrives". u2's transfer fails the closure's condition.
+events:
+@0s Login { user_id: "u1" }
+@1m Transfer { user_id: "u1", amount: 100.0 }
+@2m Transfer { user_id: "u2", amount: 999.0 }
+@3m Transfer { user_id: "u1", amount: 250.0 }
+@4m Logout { user_id: "u1" }
+expect:
+Session { user: "u1", n: 2, total: 350.0, first_amount: 100.0, last_amount: 250.0 }

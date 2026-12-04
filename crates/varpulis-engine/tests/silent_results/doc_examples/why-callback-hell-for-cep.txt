@@ -1,0 +1,11 @@
+# docs/blog/why-callback-hell-for-cep.md, read on 04/12 in the worktree harness-1.
+# The other code blocks of the page are ```python, not programs.
+page: docs/blog/why-callback-hell-for-cep.md
+
+example: stream TransactionStats = TransactionOpen as open
+states nothing: marked engine-refuses E090. Its `.trend_aggregate()` is
+  refused by `varpulis check` and the load "until it is rewritten" (the
+  page's Note: "The `TransactionStats` example below does not run, and the
+  aggregation mode the post describes cannot be reached from VPL until
+  then"), and no engine runs its `avg_trends`, `max_trends`, `sum_trends`
+  and `count_events`, so no result follows for any input.

@@ -1,0 +1,21 @@
+# docs/index.md, read on 04/12 in the worktree harness-1.
+page: docs/index.md
+
+example: stream LateralMovement = SmbConnect as smb
+says: A rule, end to end, and the feature Log time, not arrival time:
+  "`.within(2m)` means two minutes between the timestamps in the logs." A
+  service starts on the connection's target one minute after it.
+events:
+@0s SmbConnect { host: "ws-1", target: "srv-9" }
+@60s ServiceStart { host: "srv-9", image: "psexesvc.exe" }
+expect:
+LateralMovement { rule: "lateral_movement", from: "ws-1", to: "srv-9", image: "psexesvc.exe" }
+
+example: stream LateralMovement = SmbConnect as smb
+says: Log time, not arrival time: "`.within(2m)` means two minutes between
+  the timestamps in the logs"; here the service starts three minutes after
+  the connection.
+events:
+@0s SmbConnect { host: "ws-1", target: "srv-9" }
+@180s ServiceStart { host: "srv-9", image: "psexesvc.exe" }
+expect: nothing

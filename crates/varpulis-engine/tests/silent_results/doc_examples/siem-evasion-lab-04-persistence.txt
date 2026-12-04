@@ -1,0 +1,59 @@
+# docs/siem-evasion-lab-04-persistence.md, read on 04/12 in the worktree harness-1.
+# `contains` is "Available as both functions and methods"
+# (language/builtins.md, String Functions). The registry paths are written
+# with `/`: the fixtures use the keys the filter names without a backslash
+# ("Image File Execution Options", "BootExecute", "AppInit_DLLs"), so no
+# result depends on how an event file reads `\\`, and no value holds a
+# backslash. `AutostartRegistryWrite` has no `.emit()`, so it sends nothing
+# to the output (reference/windows-aggregations.md, When windows close).
+# `event_type: "KillChainAlert"` is written as one more field of the emit: no
+# page says that an `.emit()` field of that name does anything else (a new
+# doubt, see the report).
+page: docs/siem-evasion-lab-04-persistence.md
+
+example: stream PersistenceBroad = SysmonProcessCreate as proc
+says: "It fires when: 1. A process creation event is observed 2. Followed by
+  a registry write to *any* known autostart location 3. Both events share
+  the same `ProcessId` on the same `Hostname` 4. Both events occur within a
+  10-minute window"; Try It Yourself, the IFEO dataset: "Result: 1 alert
+  (behavioral rule catches it)". Every process creation opens a run
+  (guides/sase-patterns.md, Skip-Till-Any-Match), the other one on WS05
+  included; only the run of pid 4242 takes the write.
+events:
+@0s SysmonProcessCreate { Image: "C:/Windows/explorer.exe", CommandLine: "explorer.exe", User: "admin", Hostname: "WS05", ProcessId: 1000 }
+@10s SysmonProcessCreate { Image: "C:/Windows/System32/reg.exe", CommandLine: "reg add IFEO/sethc.exe /v Debugger /d cmd.exe /f", User: "admin", Hostname: "WS05", ProcessId: 4242 }
+@12s SysmonRegistryValueSet { TargetObject: "HKLM/SOFTWARE/Microsoft/Windows NT/CurrentVersion/Image File Execution Options/sethc.exe/Debugger", Details: "C:/Windows/System32/cmd.exe", ProcessId: 4242, Hostname: "WS05" }
+expect:
+PersistenceBroad { event_type: "KillChainAlert", rule: "persistence_any_autostart", mitre: "T1547,T1546,T1053", severity: "high", host: "WS05", process: "C:/Windows/System32/reg.exe", cmdline: "reg add IFEO/sethc.exe /v Debugger /d cmd.exe /f", registry_key: "HKLM/SOFTWARE/Microsoft/Windows NT/CurrentVersion/Image File Execution Options/sethc.exe/Debugger", registry_value: "C:/Windows/System32/cmd.exe", user: "admin", summary: "Autostart persistence detected via behavioral sequence" }
+
+example: stream PersistenceBroad = SysmonProcessCreate as proc
+says: the same rule on two more autostart keys of its filter,
+  `TargetObject.contains("BootExecute")` and `contains("AppInit_DLLs")`:
+  "when the next autostart location is discovered, you add one line to the
+  `.where()` clause".
+events:
+@0s SysmonProcessCreate { Image: "C:/Users/eve/updater.exe", CommandLine: "updater.exe --install", User: "eve", Hostname: "WS11", ProcessId: 700 }
+@30s SysmonRegistryValueSet { TargetObject: "HKLM/SYSTEM/CurrentControlSet/Control/Session Manager/BootExecute", Details: "autocheck autochk * implant", ProcessId: 700, Hostname: "WS11" }
+@15m SysmonProcessCreate { Image: "C:/Users/eve/helper.exe", CommandLine: "helper.exe", User: "eve", Hostname: "WS12", ProcessId: 800 }
+@930s SysmonRegistryValueSet { TargetObject: "HKLM/SOFTWARE/Microsoft/Windows NT/CurrentVersion/Windows/AppInit_DLLs", Details: "C:/implant/beacon.dll", ProcessId: 800, Hostname: "WS12" }
+expect:
+PersistenceBroad { event_type: "KillChainAlert", rule: "persistence_any_autostart", mitre: "T1547,T1546,T1053", severity: "high", host: "WS11", process: "C:/Users/eve/updater.exe", cmdline: "updater.exe --install", registry_key: "HKLM/SYSTEM/CurrentControlSet/Control/Session Manager/BootExecute", registry_value: "autocheck autochk * implant", user: "eve", summary: "Autostart persistence detected via behavioral sequence" }
+PersistenceBroad { event_type: "KillChainAlert", rule: "persistence_any_autostart", mitre: "T1547,T1546,T1053", severity: "high", host: "WS12", process: "C:/Users/eve/helper.exe", cmdline: "helper.exe", registry_key: "HKLM/SOFTWARE/Microsoft/Windows NT/CurrentVersion/Windows/AppInit_DLLs", registry_value: "C:/implant/beacon.dll", user: "eve", summary: "Autostart persistence detected via behavioral sequence" }
+
+example: stream PersistenceBroad = SysmonProcessCreate as proc
+says: the side where it does not fire, from the same four conditions: a
+  write to a key that is not an autostart location (WS06), a write by
+  another `ProcessId` (WS07), a write 10 minutes 20 seconds after the process
+  creation, past "within a 10-minute window" (WS08), and a write by the same
+  `ProcessId` on another `Hostname` (WS09, then WS10; `.partition_by()`
+  keeps the hosts apart).
+events:
+@0s SysmonProcessCreate { Image: "C:/Program Files/App/app.exe", CommandLine: "app.exe", User: "bob", Hostname: "WS06", ProcessId: 100 }
+@10s SysmonRegistryValueSet { TargetObject: "HKCU/Software/Vendor/App/Theme", Details: "dark", ProcessId: 100, Hostname: "WS06" }
+@20s SysmonProcessCreate { Image: "C:/Windows/System32/reg.exe", CommandLine: "reg add", User: "bob", Hostname: "WS07", ProcessId: 200 }
+@30s SysmonRegistryValueSet { TargetObject: "HKLM/SOFTWARE/Microsoft/Windows NT/CurrentVersion/Image File Execution Options/utilman.exe/Debugger", Details: "C:/Windows/System32/cmd.exe", ProcessId: 201, Hostname: "WS07" }
+@40s SysmonProcessCreate { Image: "C:/Windows/System32/reg.exe", CommandLine: "reg add", User: "bob", Hostname: "WS08", ProcessId: 300 }
+@50s SysmonProcessCreate { Image: "C:/Windows/System32/reg.exe", CommandLine: "reg add", User: "bob", Hostname: "WS09", ProcessId: 400 }
+@60s SysmonRegistryValueSet { TargetObject: "HKLM/SOFTWARE/Microsoft/Windows NT/CurrentVersion/Image File Execution Options/osk.exe/Debugger", Details: "C:/Windows/System32/cmd.exe", ProcessId: 400, Hostname: "WS10" }
+@11m SysmonRegistryValueSet { TargetObject: "HKLM/SOFTWARE/Microsoft/Windows NT/CurrentVersion/Image File Execution Options/sethc.exe/Debugger", Details: "C:/Windows/System32/cmd.exe", ProcessId: 300, Hostname: "WS08" }
+expect: nothing

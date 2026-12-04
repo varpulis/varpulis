@@ -1,0 +1,79 @@
+# docs/tutorials/trend-aggregation-tutorial.md, read on 04/12; expected results from the docs only.
+page: docs/tutorials/trend-aggregation-tutorial.md
+
+example: stream RisingPrices = StockTick as first
+says: The Problem with Detection Mode: "On the five ticks below,
+  `RisingPrices` emits nine matches: four for the run that starts at 100
+  (with 1 to 4 ticks), three for the run at 105, one each for the runs at 110
+  and 108. That is one match per extension." How It Works: "Under the default
+  `.each()`, a run emits a match each time it takes a tick, and every tick
+  starts a run of its own."
+events:
+@0s StockTick { symbol: "AAPL", price: 100 }
+@1s StockTick { symbol: "AAPL", price: 105 }
+@2s StockTick { symbol: "AAPL", price: 110 }
+@3s StockTick { symbol: "AAPL", price: 108 }
+@4s StockTick { symbol: "AAPL", price: 115 }
+expect:
+RisingPrices { symbol: "AAPL", start_price: 100, ticks: 1 }
+RisingPrices { symbol: "AAPL", start_price: 100, ticks: 2 }
+RisingPrices { symbol: "AAPL", start_price: 100, ticks: 3 }
+RisingPrices { symbol: "AAPL", start_price: 100, ticks: 4 }
+RisingPrices { symbol: "AAPL", start_price: 105, ticks: 1 }
+RisingPrices { symbol: "AAPL", start_price: 105, ticks: 2 }
+RisingPrices { symbol: "AAPL", start_price: 105, ticks: 3 }
+RisingPrices { symbol: "AAPL", start_price: 110, ticks: 1 }
+RisingPrices { symbol: "AAPL", start_price: 108, ticks: 1 }
+
+example: stream RisingPrices = StockTick as first
+says: How It Works: "`.partition_by(symbol)` -- patterns are matched
+  independently per stock symbol"; "a run emits a match each time it takes a
+  tick". A MSFT tick above every AAPL price comes between two AAPL ticks; the
+  MSFT run has no later MSFT tick. sase-patterns.md, Timeout Handling: under
+  `.each()` a closure that ends the pattern "has already emitted one match
+  per event it took", so the end gives nothing more.
+events:
+@0s StockTick { symbol: "AAPL", price: 100 }
+@1s StockTick { symbol: "MSFT", price: 300 }
+@2s StockTick { symbol: "AAPL", price: 105 }
+=> RisingPrices { symbol: "AAPL", start_price: 100, ticks: 1 }
+end
+
+example: stream RisingTrendCount = StockTick as first
+states nothing: marked `engine-refuses: E090`: "`varpulis check` and the load
+  refuse `.trend_aggregate()` (E090) until it is rewritten ... none of them
+  runs today"; implemented nowhere.
+
+example: stream RisingTrendStats = StockTick as first
+states nothing: marked `engine-refuses: E090`: `.trend_aggregate()` is
+  refused at load until it is rewritten (the warning at the top of the page);
+  implemented nowhere.
+
+example: stream LowStartRising = StockTick where price < 50 as first
+states nothing: marked `engine-refuses: E090`: both streams use
+  `.trend_aggregate()`, refused at load until it is rewritten; implemented
+  nowhere.
+
+example: stream PriceSpikes = StockTick as t1
+says: When to Use Which Mode: "Good use of detection mode: few matches
+  expected"; Step 1: detection mode "finds individual event sequences that
+  match a pattern and returns the actual matched events". sase-patterns.md,
+  Skip-Till-Any-Match: "Every event that can start the pattern opens a run
+  ... A run that has completed is closed"; Per-Transition Constraints: the
+  `within` is "counted from its first event". 112 is above 100 * 1.1 and
+  below 104 * 1.1; 115 is above 104 * 1.1; MSFT 250 comes 100 s after
+  MSFT 200.
+events:
+@0s StockTick { symbol: "AAPL", price: 100.0 }
+@10s StockTick { symbol: "AAPL", price: 104.0 }
+@20s StockTick { symbol: "MSFT", price: 200.0 }
+@30s StockTick { symbol: "AAPL", price: 112.0 }
+=> PriceSpikes { symbol: "AAPL", from_price: 100.0, to_price: 112.0 }
+@40s StockTick { symbol: "AAPL", price: 115.0 }
+=> PriceSpikes { symbol: "AAPL", from_price: 104.0, to_price: 115.0 }
+@2m StockTick { symbol: "MSFT", price: 250.0 }
+end
+
+example: stream TrendDashboard = StockTick as first
+states nothing: marked `engine-refuses: E090`: `.trend_aggregate()` is
+  refused at load until it is rewritten; implemented nowhere.

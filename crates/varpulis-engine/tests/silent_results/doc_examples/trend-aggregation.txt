@@ -1,0 +1,46 @@
+# docs/reference/trend-aggregation.md, read on 04/12; expected results from the docs only.
+page: docs/reference/trend-aggregation.md
+
+example: stream S = Start as s
+states nothing: marked `engine-refuses: E090`: "`varpulis check` and the load
+  refuse `.trend_aggregate()` (E090) until it is rewritten"; implemented
+  nowhere. Its `threshold` is declared nowhere either.
+
+example: stream BruteForceAttempts = LoginFailed as f
+says: Detection Mode: "Without `.trend_aggregate()`, the engine runs the
+  SASE+ NFA. Each complete pattern match produces an output event";
+  sase-patterns.md, Kleene Plus: "A closure that another step follows
+  produces its matches when that step arrives, and none if it never does";
+  Skip-Till-Any-Match: every failure opens a run; Per-Transition Constraints:
+  the `within` is "counted from its first event"; syntax.md: "`timestamp`
+  reads it, in epoch milliseconds". u1's run from 10s holds one failure in
+  its closure, so `.each()`, `.longest()` and `.subsets()` all give it one
+  match, and this page's count of trends (2^1 - 1) agrees; u1's run from 20s
+  and u2's have an empty closure; u3's success comes 12 minutes after its
+  first failure.
+events:
+@10s LoginFailed { user_id: "u1" }
+@20s LoginFailed { user_id: "u1" }
+@30s LoginFailed { user_id: "u2" }
+@40s LoginSuccess { user_id: "u1" }
+=> BruteForceAttempts { user: "u1", failed_at: 10000, succeeded_at: 40000 }
+@50s LoginSuccess { user_id: "u2" }
+@1m LoginFailed { user_id: "u3" }
+@2m LoginFailed { user_id: "u3" }
+@13m LoginSuccess { user_id: "u3" }
+end
+
+example: stream BruteForceStats = LoginFailed as f
+states nothing: marked `engine-refuses: E090`: `.trend_aggregate()` is
+  refused at load until it is rewritten (the warning at the top of the page);
+  implemented nowhere.
+
+example: stream RisingTrends = StockTick as start
+states nothing: marked `engine-refuses: E090`: both streams use
+  `.trend_aggregate()`, refused at load until it is rewritten; implemented
+  nowhere.
+
+example: stream PriceTrendStats = StockTick as first
+states nothing: marked `engine-refuses: E090`: `.trend_aggregate()` is
+  refused at load until it is rewritten; implemented nowhere. The "Sample
+  output" (2^50 - 1 trends) is illustrative.

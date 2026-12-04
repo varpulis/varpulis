@@ -2183,3 +2183,72 @@ fn a_closure_aggregate_in_a_where_counts_what_it_skips() {
     assert_eq!(out, vec![json!({"n": 3})]);
     assert_eq!(losses.values_left_out, 1, "{losses:?}");
 }
+
+// ---------------------------------------------------------------------------
+// Found by the coverage pass of 04/12 (test/harness-coverage-1): session
+// windows, timers, events out of order within their type, the documented
+// programs and the programs Vejas ships.
+// ---------------------------------------------------------------------------
+
+/// Every emit of a run, sorted: for the findings below the order is not
+/// the point.
+fn sorted_emits(out: Vec<serde_json::Value>) -> Vec<String> {
+    let mut texts: Vec<String> = out.into_iter().map(|v| v.to_string()).collect();
+    texts.sort();
+    texts
+}
+
+/// H39. windows-aggregations.md, "Session Windows": "Events no more than
+/// `<gap>` apart in time are one session, whatever order they come in";
+/// "When windows close": an event "within the gap of a session that has
+/// given its result" is dropped and counted in `late_events`. A partitioned
+/// session window took such an event into a session of its key that an
+/// event out of order had opened, and counted nothing.
+#[test]
+#[ignore = "H39: a partitioned session takes an event within the gap of a session it gave"]
+fn a_partitioned_session_drops_an_event_within_the_gap_of_a_session_it_gave() {
+    use serde_json::json;
+    let (out, losses) = counted(
+        "stream S = A\n    .partition_by(k)\n    .window(session: 4s)\n    \
+         .aggregate(n: count(), s: sum(x))\n    .emit(k: k, n: n, s: s)\n",
+        &[
+            ("A", 16, r#""k":"u","x":5"#),
+            // Moves the clock to 25 s: the session of u gives its result.
+            ("A", 25, r#""k":"v","x":6"#),
+            // 4 s before the clock, 5 s after that session: a new session.
+            ("A", 21, r#""k":"u","x":2"#),
+            // 3 s after the session of u that gave its result: late.
+            ("A", 19, r#""k":"u","x":-3"#),
+        ],
+    );
+    assert_eq!(
+        sorted_emits(out),
+        sorted_emits(vec![
+            json!({"k": "u", "n": 1, "s": 5.0}),
+            json!({"k": "u", "n": 1, "s": 2.0}),
+            json!({"k": "v", "n": 1, "s": 6.0}),
+        ])
+    );
+    assert_eq!(losses.late_events, 1, "{losses:?}");
+}
+
+/// L25. cli-reference.md gives an event file line as `Type { field: value,
+/// ... }`; the reader takes a key written in quotes with its quotes, so the
+/// field reaches the program under another name and every filter on it
+/// drops the event, with no error. Fixed, the reader either refuses the line
+/// or reads the key without its quotes, as a VPL map literal does.
+#[test]
+#[ignore = "L25: the event file reader keeps the quotes of a quoted key in the field name"]
+fn an_event_file_key_in_quotes_is_read_without_them_or_refused() {
+    use varpulis_runtime::event_file::EventFileParser;
+    let Ok(events) = EventFileParser::parse("Proxy { \"c-ip\": \"10.0.0.5\" }\n") else {
+        return;
+    };
+    let keys: Vec<String> = events[0]
+        .event
+        .data
+        .keys()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(keys, ["c-ip"]);
+}

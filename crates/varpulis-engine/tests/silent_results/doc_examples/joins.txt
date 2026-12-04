@@ -1,0 +1,345 @@
+# docs/reference/joins.md, read on 04/12 on test/harness-coverage-1.
+page: docs/reference/joins.md
+
+example: stream Settled = join(Order, Payments)
+engine: async
+says: Writing a Join: "A source is an event type, or a stream declared above
+  the join"; "When an event comes, it is matched with the latest event of
+  each other source that has the same key value. An inner join emits one
+  result per event that finds a match on every other source"; Window
+  Interaction: "stamped at most that long before it". `Payments` has no
+  `.emit()`, so it sends nothing to the output (W004).
+events:
+@0s Order { order_id: "a1", amount: 50.0 }
+@10s Payment { order_id: "a1", status: "pending", amount: 50.0 }
+@20s Payment { order_id: "a1", status: "settled", amount: 45.0 }
+=> Settled { order: "a1", amount: 50.0, paid: 45.0 }
+@30s Payment { order_id: "b2", status: "settled", amount: 6.0 }
+@40s Order { order_id: "b2", amount: 7.0 }
+=> Settled { order: "b2", amount: 7.0, paid: 6.0 }
+@7m Payment { order_id: "a1", status: "settled", amount: 45.0 }
+end
+
+statement: `.on()` and the result name a stream source by the event type it reads
+program:
+stream Payments = Payment.where(status == "settled")
+stream Settled = join(Order, Payments)
+    .on(Order.order_id == Payment.order_id)
+    .window(5m)
+    .emit(order: Order.order_id, paid: Payment.amount)
+engine: async
+says: Writing a Join: "A source may be named by the event type its stream
+  reads, `Payment.order_id` for `Payments` above, when no other source reads
+  that type"; "The result's fields are read ... by the name `.on()` takes for
+  a source: `Payment.amount` for `Payments` above".
+events:
+@0s Order { order_id: "a1", amount: 50.0 }
+@10s Payment { order_id: "a1", status: "pending", amount: 50.0 }
+@20s Payment { order_id: "a1", status: "settled", amount: 45.0 }
+=> Settled { order: "a1", paid: 45.0 }
+end
+
+statement: a field read by its bare name in a join's result
+program:
+stream Bare = join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(5m)
+    .emit(order_id: order_id, amount: amount, method: method)
+engine: async
+says: Writing a Join: "Each field is also given under its bare name, from the
+  first source that carries it." Order is first in `join(...)` and first to
+  come, so either reading of "first" gives its `amount`.
+events:
+@0s Order { order_id: "o1", amount: 10.0 }
+@1s Payment { order_id: "o1", amount: 9.0, method: "card" }
+=> Bare { order_id: "o1", amount: 10.0, method: "card" }
+end
+
+example: stream Left = LeftEvent
+states nothing: "A refused form, for reference" (What a join refuses): a
+  `stream` declared inside `join(...)` and a clause's own `.on()` are refused
+  when the program loads (E016), by `check` and by the engine, so it runs on
+  neither engine and gives nothing to compare.
+
+statement: a `.where()` after a join tests the match it made
+program:
+stream Covered = join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(5m)
+    .where(Payment.amount >= Order.amount)
+    .emit(order: Order.order_id, amount: Order.amount, paid: Payment.amount)
+engine: async
+says: What a join refuses: "A `.where()` after the join tests the match the
+  join made, with the latest event of each other source; it does not look
+  for another pair in the window." The payment of 20 meets the order of 50,
+  the latest, and fails; the order of 10 is not tried.
+events:
+@0s Order { order_id: "o1", amount: 10.0 }
+@1s Order { order_id: "o1", amount: 50.0 }
+@2s Payment { order_id: "o1", amount: 20.0 }
+@3s Payment { order_id: "o1", amount: 60.0 }
+=> Covered { order: "o1", amount: 50.0, paid: 60.0 }
+end
+
+example: stream Travel = Login as a -> Login as b
+says: What a join refuses: "To correlate two events of one type, such as two
+  logins of one user from two countries within 10 minutes, write a sequence.
+  It runs on every engine". Two logins only: the `.where()` after the
+  sequence judges the one pair either way (doubt 1).
+events:
+@0s Login { user: "u1", country: "FR" }
+@2m Login { user: "u1", country: "DE" }
+expect:
+Travel { user: "u1", first: "FR", second: "DE" }
+
+example: stream Travel = Login as a -> Login as b
+says: What a join refuses: "two logins of one user from two countries within
+  10 minutes": nothing for one country, for two users, or for two logins 11
+  minutes apart (language-tutorial.md, Temporal Constraints: "`within` bounds
+  the whole sequence, counted from its first event"). Each run meets at most
+  one other login within its 10 minutes, so doubt 1 does not arise.
+events:
+@0s Login { user: "u1", country: "FR" }
+@1m Login { user: "u1", country: "FR" }
+@30m Login { user: "u2", country: "DE" }
+@31m Login { user: "u3", country: "FR" }
+@60m Login { user: "u4", country: "FR" }
+@71m Login { user: "u4", country: "DE" }
+expect: nothing
+
+statement: a sequence where a join pairs a `B` with the latest `A` only
+program:
+stream Corr = A as a -> B as b
+    .where(b.key == a.key)
+    .within(5m)
+    .emit(key: a.key, first: a.n, second: b.m)
+says: the note at the top: "use a sequence: `A as a -> B as b .where(b.key ==
+  a.key).within(5m)`. It differs from a join twice. It matches a `B` that
+  comes after its `A` only. And a `B` pairs with each `A` of its key still
+  waiting: two `A` with one key, then one `B`, give two results". Both runs
+  meet one `B`, which passes, so doubt 1 does not arise.
+events:
+@0s B { key: "k", m: 0 }
+@1s A { key: "k", n: 1 }
+@2s A { key: "k", n: 2 }
+@3s B { key: "k", m: 9 }
+expect:
+Corr { key: "k", first: 1, second: 9 }
+Corr { key: "k", first: 2, second: 9 }
+
+example: stream Result = join(LeftEvent, RightEvent)
+engine: async
+says: Inner Join, Behavior: "When a new event arrives, it is matched with the
+  latest buffered event of each other source that has its key"; "Unmatched
+  events expire when the window has passed"; Window Interaction: "stamped at
+  most that long before it"; the note at the top: "two `A` with one key,
+  then one `B`, give two results [in a sequence], where a join gives one,
+  with the latest `A`".
+events:
+@0s LeftEvent { key: "k1", n: 1 }
+@1s LeftEvent { key: "k1", n: 2 }
+@2s RightEvent { key: "k1", m: 10 }
+=> Result { key: "k1", n: 2, m: 10 }
+@3s LeftEvent { key: "k1", n: 3 }
+=> Result { key: "k1", n: 3, m: 10 }
+@4s RightEvent { key: "k2", m: 20 }
+@10m LeftEvent { key: "k2", n: 4 }
+@11m RightEvent { key: "k2", m: 21 }
+=> Result { key: "k2", n: 4, m: 21 }
+end
+
+example: stream Result = join(LeftEvent, RightEvent)
+engine: async
+says: Window Interaction: "Two keys are one when `==` calls them equal, as
+  for a partition: `7` and `7.0` join, `7` and `"7"` do not. An event without
+  its key field joins nothing, and counts in `filters_without_value`."
+events:
+@0s LeftEvent { key: 7, n: 1 }
+@1s RightEvent { key: 7.0, m: 2 }
+=> Result { key: 7, n: 1, m: 2 }
+@2s RightEvent { key: "7", m: 3 }
+@3s RightEvent { m: 4 }
+end
+losses: filters_without_value 1
+
+example: stream Paid = left_join(Order, Payment)
+engine: async
+says: Outer Joins, the table "Measured on the asynchronous engine", column
+  `left_join`; "An unmatched event comes out at once, with the other side's
+  key field `null` and none of the other side's fields ... It is not held
+  until the window closes. An `.emit()` that reads `Payment.paid` leaves it
+  out, and counts it in `values_left_out`."
+events:
+@0ms Order { order_id: "o1", amount: 10.0 }
+=> Paid { order: "o1", payment: null, unpaid: true }
+@10ms Order { order_id: "o2", amount: 20.0 }
+=> Paid { order: "o2", payment: null, unpaid: true }
+@20ms Payment { order_id: "o1", paid: 10.0 }
+=> Paid { order: "o1", payment: "o1", paid: 10.0, unpaid: false }
+@30ms Payment { order_id: "o3", paid: 5.0 }
+@40ms Payment { order_id: "o1", paid: 11.0 }
+=> Paid { order: "o1", payment: "o1", paid: 11.0, unpaid: false }
+end
+losses: values_left_out 2
+
+statement: the measured table of Outer Joins, column `join`
+program:
+stream Paid = join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(1m)
+    .emit(
+        order: Order.order_id,
+        payment: Payment.order_id,
+        paid: Payment.paid,
+        unpaid: Payment.order_id is null
+    )
+engine: async
+says: Outer Joins, the table "Measured on the asynchronous engine", column
+  `join`: "o1, o1, paid 10.0" at 20 ms, "o1, o1, paid 11.0" at 40 ms, and
+  nothing at 0, 10 and 30 ms.
+events:
+@0ms Order { order_id: "o1", amount: 10.0 }
+@10ms Order { order_id: "o2", amount: 20.0 }
+@20ms Payment { order_id: "o1", paid: 10.0 }
+=> Paid { order: "o1", payment: "o1", paid: 10.0, unpaid: false }
+@30ms Payment { order_id: "o3", paid: 5.0 }
+@40ms Payment { order_id: "o1", paid: 11.0 }
+=> Paid { order: "o1", payment: "o1", paid: 11.0, unpaid: false }
+end
+losses: none
+
+statement: the measured table of Outer Joins, column `right_join`
+program:
+stream Paid = right_join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(1m)
+    .emit(
+        order: Order.order_id,
+        payment: Payment.order_id,
+        paid: Payment.paid,
+        unpaid: Payment.order_id is null
+    )
+engine: async
+says: Outer Joins, the table "Measured on the asynchronous engine", column
+  `right_join`: nothing at 0 and 10 ms, "o1, o1, paid 10.0" at 20 ms, "order
+  `null`, o3, paid 5.0" at 30 ms, "o1, o1, paid 11.0" at 40 ms; Join Types:
+  "Right ... Left key `null`".
+events:
+@0ms Order { order_id: "o1", amount: 10.0 }
+@10ms Order { order_id: "o2", amount: 20.0 }
+@20ms Payment { order_id: "o1", paid: 10.0 }
+=> Paid { order: "o1", payment: "o1", paid: 10.0, unpaid: false }
+@30ms Payment { order_id: "o3", paid: 5.0 }
+=> Paid { order: null, payment: "o3", paid: 5.0, unpaid: false }
+@40ms Payment { order_id: "o1", paid: 11.0 }
+=> Paid { order: "o1", payment: "o1", paid: 11.0, unpaid: false }
+end
+losses: none
+
+statement: the measured table of Outer Joins, column `full_join`
+program:
+stream Paid = full_join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(1m)
+    .emit(
+        order: Order.order_id,
+        payment: Payment.order_id,
+        paid: Payment.paid,
+        unpaid: Payment.order_id is null
+    )
+engine: async
+says: Outer Joins, the table "Measured on the asynchronous engine", column
+  `full_join`: "o1, payment `null`, no `paid`, unpaid" at 0 ms, the same for
+  o2 at 10 ms, "o1, o1, paid 10.0" at 20 ms, "order `null`, o3, paid 5.0" at
+  30 ms, "o1, o1, paid 11.0" at 40 ms; `paid` left out counts in
+  `values_left_out`.
+events:
+@0ms Order { order_id: "o1", amount: 10.0 }
+=> Paid { order: "o1", payment: null, unpaid: true }
+@10ms Order { order_id: "o2", amount: 20.0 }
+=> Paid { order: "o2", payment: null, unpaid: true }
+@20ms Payment { order_id: "o1", paid: 10.0 }
+=> Paid { order: "o1", payment: "o1", paid: 10.0, unpaid: false }
+@30ms Payment { order_id: "o3", paid: 5.0 }
+=> Paid { order: null, payment: "o3", paid: 5.0, unpaid: false }
+@40ms Payment { order_id: "o1", paid: 11.0 }
+=> Paid { order: "o1", payment: "o1", paid: 11.0, unpaid: false }
+end
+losses: values_left_out 2
+
+example: stream UnpaidOrders = Unpaid
+says: Orders without a payment: "It emits once per order left unpaid, when
+  its 5 minutes have passed"; operators.md, Absence: "It waits for the clock
+  of the type that can cancel it ... the alert comes with the first event
+  that takes that type's event time past the deadline". The measured events,
+  then a Payment of another order at 6m.
+events:
+@0ms Order { order_id: "o1", amount: 10.0 }
+@10ms Order { order_id: "o2", amount: 20.0 }
+@20ms Payment { order_id: "o1", paid: 10.0 }
+@30ms Payment { order_id: "o3", paid: 5.0 }
+@40ms Payment { order_id: "o1", paid: 11.0 }
+@6m Payment { order_id: "o9", paid: 1.0 }
+=> UnpaidOrders { order: "o2", amount: 20.0 }
+end
+
+example: stream UnpaidOrders = Unpaid
+says: Orders without a payment: "once per order left unpaid, when its 5
+  minutes have passed"; operators.md, Absence: "A faster type does not
+  decide it"; "The end of a replayed file releases the quiet types ... to the
+  latest time read of the types feeding the pattern: an absence whose
+  deadline that time has passed is raised, one whose deadline is later is
+  not." An Order at 6m moves no Payment time: o2 comes at the end, o4
+  (deadline 11m) never.
+events:
+@0ms Order { order_id: "o1", amount: 10.0 }
+@10ms Order { order_id: "o2", amount: 20.0 }
+@20ms Payment { order_id: "o1", paid: 10.0 }
+@30ms Payment { order_id: "o3", paid: 5.0 }
+@40ms Payment { order_id: "o1", paid: 11.0 }
+@6m Order { order_id: "o4", amount: 40.0 }
+end
+=> UnpaidOrders { order: "o2", amount: 20.0 }
+
+example: stream Matches = join(Order, Payment)
+engine: async
+says: Aggregating Matches: "A match is dated at the latest event of its
+  pair, so a window over the join's results closes once the clocks of the
+  join's sources pass its end, as a window over any stream does. The join's
+  own `.window()` ... does not hold it back"; windows-aggregations.md: "A
+  stream's clock is the slowest clock of the types feeding it"; Tumbling
+  Windows: "[start, start + duration)". The Order at 80s leaves the Payment
+  clock at 30s: the window [10s, 70s) closes at the Payment at 90s.
+events:
+@0s Order { order_id: "a", amount: 10.0 }
+@10s Payment { order_id: "a", amount: 9.0 }
+=> Matches { order: "a", paid: 9.0 }
+@20s Order { order_id: "b", amount: 5.0 }
+@30s Payment { order_id: "b", amount: 4.0 }
+=> Matches { order: "b", paid: 4.0 }
+@80s Order { order_id: "c", amount: 3.0 }
+@90s Payment { order_id: "c", amount: 2.0 }
+=> Matches { order: "c", paid: 2.0 }
+=> PaidPerMinute { n: 2, total: 13.0 }
+@200s Order { order_id: "y", amount: 1.0 }
+@200s Payment { order_id: "z", amount: 1.0 }
+=> PaidPerMinute { n: 1, total: 2.0 }
+end
+
+example: stream Fulfilled = join(Order, Shipment, Invoice)
+engine: async
+says: Multi-Source Joins: "An event is matched with the latest event of each
+  other source that has its key value: the join emits once all three have
+  one within the window"; Window Interaction: "stamped at most that long
+  before it". o2 lacks a Shipment within the hour of its Order.
+events:
+@0s Order { order_id: "o1" }
+@10m Shipment { order_id: "o1", carrier: "DHL" }
+@20m Invoice { order_id: "o1", total: 99.0 }
+=> Fulfilled { order: "o1", carrier: "DHL", total: 99.0 }
+@25m Order { order_id: "o2" }
+@30m Invoice { order_id: "o2", total: 5.0 }
+@35m Shipment { order_id: "o1", carrier: "UPS" }
+=> Fulfilled { order: "o1", carrier: "UPS", total: 99.0 }
+@120m Shipment { order_id: "o2", carrier: "DHL" }
+end

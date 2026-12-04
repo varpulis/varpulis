@@ -1,0 +1,54 @@
+# docs/language/keywords.md, read on 04/12; expected results from the docs only.
+page: docs/language/keywords.md
+
+example: stream Beat = timer(1m, initial_delay: 10s)
+says: Stream operators refused by the shipped engine: "With
+  `TimerClock::EventTime`, as `varpulis check` and `varpulis simulate` use,
+  every event fed also moves the timers' clock to its time when later, and a
+  timer due at or before that time fires first"; "A clock that jumps over
+  several periods fires a timer once, for the latest of them, and counts the
+  others as skipped". The page does not say when the first beat comes (doc
+  ambiguity 16); the engine's README does: "`timer(p, initial_delay: d)`
+  fires first at `now + d + p`", `now` being the first event's time. So
+  70s, 130s, 190s, 250s: the event at 200s passes 130s and 190s and fires
+  once. Only an event fed moves this clock, so the end of the input fires
+  nothing.
+events:
+@0s Tick { }
+@15s Tick { }
+@40s Tick { }
+@75s Tick { }
+=> Beat { kind: "beat" }
+@200s Tick { }
+=> Beat { kind: "beat" }
+end
+losses: timer_periods_skipped 1
+
+example: stream Beat = timer(0s)
+states nothing: marked `engine-refuses: E102`: "A period or delay that is not
+  a duration the engine reads at load ..., or a period of zero, is refused
+  (E102) whatever the clock: ... a zero period would fire without end." No
+  engine runs it.
+
+statement: and binds tighter than or, between the steps of a pattern
+program:
+pattern P = X as x -> A or B and C within 1m
+
+stream S = P
+    .emit(start: x.id)
+says: Logical Operators: "`A and B` matches both, in any order, within the
+  pattern's `within`; `A or B` matches either. They bind tighter than `->`,
+  and `and` tighter than `or`: `X -> A or B and C` is
+  `X -> (A or (B and C))`." After X, an A alone completes the run, C then B
+  complete it, B alone does not.
+events:
+@0s X { id: 1 }
+@1s A { }
+@10s X { id: 2 }
+@11s C { }
+@12s B { }
+@20s X { id: 3 }
+@21s B { }
+expect:
+S { start: 1 }
+S { start: 2 }

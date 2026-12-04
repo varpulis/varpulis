@@ -1,0 +1,105 @@
+# docs/tutorials/forecasting-tutorial.md, read on 04/12; expected results from the docs only.
+# A forecast's probability, stability and time are learned online and fixed by
+# no page; these fixtures check what the page does fix: nothing comes out during
+# the warmup, and the plain sequence's match. No input completes a forecast
+# pattern: the page does not say whether a completed match comes out of a
+# `.forecast()` stream.
+page: docs/tutorials/forecasting-tutorial.md
+
+example: stream AlertName = EventA as a -> EventB as b
+says: Warmup Period: "During warmup, the model learns the event stream's
+  statistical properties -- no forecasts are emitted"; Parameters: `warmup`
+  "Minimum events before forecasting starts", default `100`; Modes:
+  `"balanced"` (default) warmup 100. Five EventA leave runs waiting for an
+  EventB.
+events:
+@0s EventA { }
+@1s EventA { }
+@2s EventA { }
+@3s EventA { }
+@4s EventA { }
+expect: nothing
+
+example: amplitude_mm: float
+states nothing: Step 1 only declares the event types VibrationReading,
+  TemperatureReading and MachineFailure; there is no stream.
+
+example: stream BearingFailurePattern = VibrationReading as vib
+says: Step 2: "This matches the full three-step failure cascade within a
+  4-hour window. Without forecasting, alerts fire only *after* the failure
+  has already occurred." m1's first temperature (70) is not above 75, a
+  reading of m2 comes between, then m1 at 82 and its failure at 3h; m2's
+  failure comes 4h50m after its vibration.
+events:
+@0s VibrationReading { machine_id: "m1", amplitude_mm: 4.2, frequency_hz: 120.0, zone: "A" }
+@10m VibrationReading { machine_id: "m2", amplitude_mm: 3.9, frequency_hz: 118.0, zone: "B" }
+@30m TemperatureReading { machine_id: "m1", value_celsius: 70.0, zone: "A" }
+@60m TemperatureReading { machine_id: "m2", value_celsius: 90.0, zone: "B" }
+@120m TemperatureReading { machine_id: "m1", value_celsius: 82.0, zone: "A" }
+@180m MachineFailure { machine_id: "m1", failure_type: "bearing", severity: "critical" }
+=> BearingFailurePattern { machine_id: "m1" }
+@300m MachineFailure { machine_id: "m2", failure_type: "bearing", severity: "critical" }
+end
+
+example: .emit(machine_id: vib.machine_id, probability: forecast_probability)
+says: Step 3: the engine will "Learn the sensor stream's statistical
+  properties during warmup (minimum 200 events, extended by adaptive warmup
+  until predictions stabilize)"; Warmup Period: "During warmup ... no
+  forecasts are emitted". Three events; m1's run waits for its failure.
+events:
+@0s VibrationReading { machine_id: "m1", amplitude_mm: 4.2, frequency_hz: 120.0, zone: "A" }
+@60m TemperatureReading { machine_id: "m1", value_celsius: 82.0, zone: "A" }
+@90m VibrationReading { machine_id: "m2", amplitude_mm: 3.9, frequency_hz: 118.0, zone: "B" }
+expect: nothing
+
+example: .forecast(mode: "accurate", confidence: 0.5, horizon: 2h)
+says: Modes: `"accurate"` warmup 200; Warmup Period: "During warmup ... no
+  forecasts are emitted". Three events; m1's run waits for its failure.
+events:
+@0s VibrationReading { machine_id: "m1", amplitude_mm: 4.2, frequency_hz: 120.0, zone: "A" }
+@60m TemperatureReading { machine_id: "m1", value_celsius: 82.0, zone: "A" }
+@90m VibrationReading { machine_id: "m2", amplitude_mm: 3.9, frequency_hz: 118.0, zone: "B" }
+expect: nothing
+
+example: stream EmergencyShutdown = VibrationReading as vib
+says: Tiered Alerting: both streams set `warmup: 500`; Warmup Period: "the
+  `warmup` parameter controls how many events the PST observes before it
+  starts making predictions. During warmup ... no forecasts are emitted".
+  Three events; m1's runs wait for its failure.
+events:
+@0s VibrationReading { machine_id: "m1", amplitude_mm: 4.2, frequency_hz: 120.0, zone: "A" }
+@60m TemperatureReading { machine_id: "m1", value_celsius: 82.0, zone: "A" }
+@90m VibrationReading { machine_id: "m2", amplitude_mm: 3.9, frequency_hz: 118.0, zone: "B" }
+expect: nothing
+
+example: stream UrgentForecast = SensorReading as baseline
+says: Using Expected Time: `warmup: 500`; Warmup Period: "During warmup ...
+  no forecasts are emitted". The second reading of s1 is a spike of the first
+  (25 > 10 * 2) and no SystemFailure comes.
+events:
+@0s SensorReading { sensor_id: "s1", value: 10.0 }
+@1m SensorReading { sensor_id: "s1", value: 25.0 }
+@2m SensorReading { sensor_id: "s2", value: 5.0 }
+expect: nothing
+
+example: stream APTForecast = NetworkScan as scan
+says: Full Example: Cybersecurity APT Detection: `warmup: 2000`; Warmup
+  Period: "During warmup ... no forecasts are emitted". A scan, a successful
+  exploit and a lateral move from the exploited host: the run waits for its
+  exfiltration. The Kafka connector is declared and no stream reads it. `ts`
+  holds each event's own time.
+events:
+@1m NetworkScan { source_ip: "203.0.113.5", target_subnet: "10.0.0.0/24", ports_scanned: 1024, ts: 60000 }
+@61m ExploitAttempt { source_ip: "203.0.113.5", target_host: "web-1", cve_id: "CVE-2024-0001", success: true, ts: 3660000 }
+@121m LateralMovement { source_host: "web-1", target_host: "db-1", method: "psexec", ts: 7260000 }
+expect: nothing
+
+example: stream PredictiveMaintenanceAlert = VibrationReading as vib
+says: Full Example: IoT Predictive Maintenance: `warmup: 1000`; Warmup Period:
+  "During warmup ... no forecasts are emitted". A vibration then a spike
+  above 80 for m1: the run waits for its failure. The MQTT connector is
+  declared and no stream reads it. `ts` holds each event's own time.
+events:
+@1m VibrationReading { machine_id: "m1", amplitude: 3.5, frequency: 120.0, ts: 60000 }
+@11m TemperatureSpike { machine_id: "m1", temp_celsius: 85.0, ts: 660000 }
+expect: nothing

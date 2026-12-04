@@ -1,0 +1,173 @@
+# docs/siem-correlation-on-the-stream.md, read on 04/12 in the worktree harness-1.
+# `.from()` and `.to()` name the subjects a host serves; "the playground
+# accepts them and takes its events from its own editor" (Two rules, ported),
+# and "The engine opens no socket" (tutorials/getting-started.md). The filter
+# streams (`Smb`, `ServiceChild`, `LsassRead`, `NetworkLogon`) have no
+# `.emit()`, `.to()` or `.process()`, so they send nothing to the output
+# (reference/windows-aggregations.md, When windows close). A step that names
+# one "applies that stream's `.where()` to the events of its source type"
+# (language/syntax.md, Conditions without a value).
+# A backslash in a value is written `\\`: one or two backslashes, the
+# values end with `\services.exe` all the same; emitted values hold none.
+page: docs/siem-correlation-on-the-stream.md
+
+example: stream LateralMovement = Smb as smb
+says: Lateral movement over SMB: "The sample events hold one attack (ws-07 to
+  srv-db-02) and one look-alike that must not fire: an SMB connection to a
+  file server while a service starts on the print server. The run gives one
+  detection, for srv-db-02."; "The join `host == smb.dst_host` keeps the
+  look-alike quiet."
+events:
+@0s NetworkConnection { host: "ws-07", dst_host: "srv-db-02", dst_ip: "10.1.2.20", dst_port: 445 }
+@20s NetworkConnection { host: "ws-12", dst_host: "srv-files-01", dst_ip: "10.1.2.30", dst_port: 445 }
+@40s ProcessCreation { host: "srv-print-01", image: "spoolhelper.exe", parent_image: "C:\\Windows\\System32\\services.exe", command_line: "spoolhelper.exe -service", user: "SYSTEM" }
+@60s ProcessCreation { host: "srv-db-02", image: "cmd.exe", parent_image: "C:\\Windows\\PSEXESVC.exe", command_line: "cmd.exe /c whoami", user: "admin" }
+expect:
+LateralMovement { rule: "lateral_movement_smb", mitre: "T1021.002", source_host: "ws-07", target_host: "srv-db-02", target_ip: "10.1.2.20", image: "cmd.exe", command_line: "cmd.exe /c whoami", user: "admin" }
+
+example: stream LateralMovement = Smb as smb
+says: Lateral movement over SMB: "Each SMB connection opens its own partial
+  match, so a client that opens several raises one alert per connection".
+events:
+@0s NetworkConnection { host: "ws-07", dst_host: "srv-db-02", dst_ip: "10.1.2.20", dst_port: 445 }
+@5s NetworkConnection { host: "ws-07", dst_host: "srv-db-02", dst_ip: "10.1.2.20", dst_port: 445 }
+@30s ProcessCreation { host: "srv-db-02", image: "PSEXESVC.exe", parent_image: "C:\\Windows\\System32\\services.exe", command_line: "PSEXESVC.exe", user: "SYSTEM" }
+expect:
+LateralMovement { rule: "lateral_movement_smb", mitre: "T1021.002", source_host: "ws-07", target_host: "srv-db-02", target_ip: "10.1.2.20", image: "PSEXESVC.exe", command_line: "PSEXESVC.exe", user: "SYSTEM" }
+LateralMovement { rule: "lateral_movement_smb", mitre: "T1021.002", source_host: "ws-07", target_host: "srv-db-02", target_ip: "10.1.2.20", image: "PSEXESVC.exe", command_line: "PSEXESVC.exe", user: "SYSTEM" }
+
+example: stream LateralMovement = Smb as smb
+says: Lateral movement over SMB, the late sample: "the process start, stamped
+  40 s, arrives after an SMB connection stamped 200 s, and nothing fires";
+  Three tests: "a partial match expires as soon as the pattern sees an event
+  stamped after its deadline, so a late process start finds nothing left to
+  complete". The connection at 200 s goes to another host, so its own run
+  does not take the process start.
+events:
+@10s NetworkConnection { host: "ws-07", dst_host: "srv-db-02", dst_ip: "10.1.2.20", dst_port: 445 }
+@200s NetworkConnection { host: "ws-12", dst_host: "srv-files-01", dst_ip: "10.1.2.30", dst_port: 445 }
+@40s ProcessCreation { host: "srv-db-02", image: "PSEXESVC.exe", parent_image: "C:\\Windows\\System32\\services.exe", command_line: "PSEXESVC.exe", user: "SYSTEM" }
+expect: nothing
+
+statement: LateralMovement with `.watermark(out_of_order: 5m)` under `.within(2m)`, on the late sample
+program:
+connector Bus = nats (
+    url: "ignored: the bus is NATS_URL"
+)
+
+event NetworkConnection:
+    host: str
+    dst_host: str
+    dst_ip: str
+    dst_port: int
+
+event ProcessCreation:
+    host: str
+    image: str
+    parent_image: str
+    command_line: str
+    user: str
+
+stream Smb = NetworkConnection
+    .from(Bus, topic: "vx.siem.network")
+    .where(dst_port == 445)
+
+stream ServiceChild = ProcessCreation
+    .from(Bus, topic: "vx.siem.process")
+    .where(ends_with(lower(parent_image), '\services.exe')
+        or ends_with(lower(parent_image), '\psexesvc.exe'))
+
+stream LateralMovement = Smb as smb
+    -> ServiceChild where host == smb.dst_host as exec
+    .within(2m)
+    .watermark(out_of_order: 5m)
+    .emit(
+        rule: "lateral_movement_smb",
+        mitre: "T1021.002",
+        source_host: smb.host,
+        target_host: exec.host,
+        target_ip: smb.dst_ip,
+        image: exec.image,
+        command_line: exec.command_line,
+        user: exec.user
+    )
+    .to(Bus, topic: "vx.alerts.lateral")
+says: Lateral movement over SMB: "Add `.watermark(out_of_order: 5m)` under
+  `.within(2m)`, run it again, and it fires."; Three tests: "Declaring
+  `.watermark(out_of_order: 10m)` on the stream that holds the sequence
+  keeps its partial matches open ten more minutes."
+events:
+@10s NetworkConnection { host: "ws-07", dst_host: "srv-db-02", dst_ip: "10.1.2.20", dst_port: 445 }
+@200s NetworkConnection { host: "ws-12", dst_host: "srv-files-01", dst_ip: "10.1.2.30", dst_port: 445 }
+@40s ProcessCreation { host: "srv-db-02", image: "PSEXESVC.exe", parent_image: "C:\\Windows\\System32\\services.exe", command_line: "PSEXESVC.exe", user: "SYSTEM" }
+expect:
+LateralMovement { rule: "lateral_movement_smb", mitre: "T1021.002", source_host: "ws-07", target_host: "srv-db-02", target_ip: "10.1.2.20", image: "PSEXESVC.exe", command_line: "PSEXESVC.exe", user: "SYSTEM" }
+
+example: stream LateralMovement = Smb as smb
+says: Lateral movement over SMB, the side where nothing comes out: "A
+  connection to port 445 on a host, then within two minutes a process
+  started on that host by the service control manager (`services.exe`) or
+  by the PsExec service": a connection to port 139, a child of
+  `explorer.exe`, and a `services.exe` child 3 minutes after the connection.
+events:
+@0s NetworkConnection { host: "ws-07", dst_host: "srv-app-03", dst_ip: "10.1.2.40", dst_port: 139 }
+@20s ProcessCreation { host: "srv-app-03", image: "PSEXESVC.exe", parent_image: "C:\\Windows\\System32\\services.exe", command_line: "PSEXESVC.exe", user: "SYSTEM" }
+@10m NetworkConnection { host: "ws-07", dst_host: "srv-app-04", dst_ip: "10.1.2.41", dst_port: 445 }
+@630s ProcessCreation { host: "srv-app-04", image: "notepad.exe", parent_image: "C:\\Windows\\explorer.exe", command_line: "notepad.exe", user: "admin" }
+@780s ProcessCreation { host: "srv-app-04", image: "PSEXESVC.exe", parent_image: "C:\\Windows\\System32\\services.exe", command_line: "PSEXESVC.exe", user: "SYSTEM" }
+expect: nothing
+
+example: stream CredentialUse = LsassRead as dump
+says: Credential dump, then remote use: "The sample events hold a dump on
+  ws-07, followed 25 minutes later by a network logon from ws-07 to
+  srv-db-02, and one look-alike: `csrss.exe` reading LSASS on ws-11, then a
+  logon from ws-11. The run gives one detection, for ws-07."
+events:
+@0s ProcessAccess { host: "ws-07", source_image: "procdump64.exe", target_image: "C:\\Windows\\System32\\lsass.exe", granted_access: "0x1438" }
+@60s ProcessAccess { host: "ws-11", source_image: "C:\\Windows\\System32\\csrss.exe", target_image: "C:\\Windows\\System32\\lsass.exe", granted_access: "0x1410" }
+@25m Logon { host: "srv-db-02", src_host: "ws-07", user: "alice", logon_type: 3 }
+@26m Logon { host: "srv-files-01", src_host: "ws-11", user: "bob", logon_type: 3 }
+expect:
+CredentialUse { rule: "credential_dump_then_remote_use", mitre: "T1003.001,T1078", host: "ws-07", dumped_by: "procdump64.exe", access: "0x1438", used_on: "srv-db-02", user: "alice" }
+
+example: stream CredentialUse = LsassRead as dump
+says: Credential dump, then remote use: "A process opens LSASS with an access
+  mask that includes reading its memory, and within the hour the same
+  machine logs on to another one over the network"; the program's masks
+  0x1010, 0x1410, 0x143a and 0x1fffff, one dump each, each machine then
+  logging on elsewhere; guides/sase-patterns.md, Skip-Till-Any-Match: each
+  dump opens its own run.
+events:
+@0s ProcessAccess { host: "ws-30", source_image: "debughelper.exe", target_image: "C:\\Windows\\System32\\lsass.exe", granted_access: "0x1010" }
+@1m ProcessAccess { host: "ws-31", source_image: "rundll32.exe", target_image: "C:\\Windows\\System32\\lsass.exe", granted_access: "0x1410" }
+@2m ProcessAccess { host: "ws-32", source_image: "memsvc.exe", target_image: "C:\\Windows\\System32\\lsass.exe", granted_access: "0x143a" }
+@3m ProcessAccess { host: "ws-33", source_image: "powershell.exe", target_image: "C:\\Windows\\System32\\lsass.exe", granted_access: "0x1fffff" }
+@10m Logon { host: "srv-a", src_host: "ws-30", user: "u30", logon_type: 3 }
+@11m Logon { host: "srv-b", src_host: "ws-31", user: "u31", logon_type: 3 }
+@12m Logon { host: "srv-c", src_host: "ws-32", user: "u32", logon_type: 3 }
+@13m Logon { host: "srv-d", src_host: "ws-33", user: "u33", logon_type: 3 }
+expect:
+CredentialUse { rule: "credential_dump_then_remote_use", mitre: "T1003.001,T1078", host: "ws-30", dumped_by: "debughelper.exe", access: "0x1010", used_on: "srv-a", user: "u30" }
+CredentialUse { rule: "credential_dump_then_remote_use", mitre: "T1003.001,T1078", host: "ws-31", dumped_by: "rundll32.exe", access: "0x1410", used_on: "srv-b", user: "u31" }
+CredentialUse { rule: "credential_dump_then_remote_use", mitre: "T1003.001,T1078", host: "ws-32", dumped_by: "memsvc.exe", access: "0x143a", used_on: "srv-c", user: "u32" }
+CredentialUse { rule: "credential_dump_then_remote_use", mitre: "T1003.001,T1078", host: "ws-33", dumped_by: "powershell.exe", access: "0x1fffff", used_on: "srv-d", user: "u33" }
+
+example: stream CredentialUse = LsassRead as dump
+says: Credential dump, then remote use, the side where nothing comes out: a
+  mask without memory read (0x1000, ws-20), `wininit.exe` reading LSASS
+  (ws-21), a read of another process (ws-23); after a real dump on ws-22, an
+  interactive logon (`logon_type` 2), a logon to ws-22 itself ("logs on to
+  another one"), and a network logon 61 minutes after the dump, past "within
+  the hour".
+events:
+@0s ProcessAccess { host: "ws-20", source_image: "procexp64.exe", target_image: "C:\\Windows\\System32\\lsass.exe", granted_access: "0x1000" }
+@30s ProcessAccess { host: "ws-21", source_image: "C:\\Windows\\System32\\wininit.exe", target_image: "C:\\Windows\\System32\\lsass.exe", granted_access: "0x1fffff" }
+@40s ProcessAccess { host: "ws-23", source_image: "dumper.exe", target_image: "C:\\Windows\\explorer.exe", granted_access: "0x1fffff" }
+@1m ProcessAccess { host: "ws-22", source_image: "dumper.exe", target_image: "C:\\Windows\\System32\\lsass.exe", granted_access: "0x1fffff" }
+@5m Logon { host: "srv-db-02", src_host: "ws-20", user: "a", logon_type: 3 }
+@6m Logon { host: "srv-db-02", src_host: "ws-21", user: "b", logon_type: 3 }
+@390s Logon { host: "srv-db-02", src_host: "ws-23", user: "d", logon_type: 3 }
+@7m Logon { host: "srv-db-02", src_host: "ws-22", user: "c", logon_type: 2 }
+@8m Logon { host: "ws-22", src_host: "ws-22", user: "c", logon_type: 3 }
+@62m Logon { host: "srv-db-02", src_host: "ws-22", user: "c", logon_type: 3 }
+expect: nothing

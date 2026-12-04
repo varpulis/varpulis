@@ -1,0 +1,652 @@
+# docs/tutorials/language-tutorial.md, read on 04/12 in the worktree harness-1.
+page: docs/tutorials/language-tutorial.md
+
+example: event HumidityReading:
+states nothing: the program only declares the event types
+  TemperatureReading and HumidityReading; no stream reads them, so no input
+  gives an output.
+
+example: stream T = Temperatures
+says: Part 1, Streams: "Basic stream: listen for all TemperatureReading
+  events", "Stream with alias"; `Temperatures` has no `.emit()`, so it sends
+  nothing to the output and `T` gets its events (windows-aggregations.md,
+  When windows close: "the streams that read it get its results (W004)").
+events:
+@0s TemperatureReading { sensor_id: "S1", temperature: 72.5, unit: "F" }
+@1s HumidityReading { sensor_id: "S1", humidity: 40.0 }
+@2s TemperatureReading { sensor_id: "S2", temperature: 80.0, unit: "F" }
+expect:
+T { sensor_id: "S1", temperature: 72.5 }
+T { sensor_id: "S2", temperature: 80.0 }
+
+example: stream CriticalTemps = TemperatureReading
+says: Part 1, Filtering with `.where()`: "Single condition", "Multiple
+  conditions (AND)", "OR conditions", "Compound conditions"; comparison
+  operators `>` and `==`. 100.0 is not above 100, 80.0 not above 80.
+events:
+@0s TemperatureReading { sensor_id: "critical-zone", temperature: 101.0, humidity: 10.0, emergency: false }
+@1s TemperatureReading { sensor_id: "zone-1", temperature: 100.0, humidity: 85.0, emergency: false }
+@2s TemperatureReading { sensor_id: "zone-2", temperature: 50.0, humidity: 90.0, emergency: true }
+@3s TemperatureReading { sensor_id: "zone-3", temperature: 95.0, humidity: 80.0, emergency: false }
+@4s TemperatureReading { sensor_id: "zone-1", temperature: 150.0, humidity: 0.0, emergency: false }
+expect:
+HighTemps { sensor_id: "critical-zone", temperature: 101.0 }
+HighTemps { sensor_id: "zone-1", temperature: 150.0 }
+CriticalTemps { sensor_id: "critical-zone", temperature: 101.0 }
+AlertZones { sensor_id: "zone-1", temperature: 100.0 }
+AlertZones { sensor_id: "zone-2", temperature: 50.0 }
+AlertZones { sensor_id: "zone-1", temperature: 150.0 }
+Filtered { sensor_id: "zone-1", temperature: 100.0 }
+Filtered { sensor_id: "zone-2", temperature: 50.0 }
+
+example: stream SimplifiedTemps = TemperatureReading
+says: Part 1, Selecting Fields with `.select()`: "Transform events by
+  selecting specific fields or computing new ones"; syntax.md, The time of
+  an event: "`timestamp` reads it, in epoch milliseconds", "In an event
+  file, `@5s` gives the time"; operators.md: "An integer and a float give a
+  float" (float temperatures, so no integer division).
+events:
+@5s TemperatureReading { sensor_id: "S1", temperature: 212.0 }
+@6s TemperatureReading { sensor_id: "S2", temperature: 72.5 }
+expect:
+SimplifiedTemps { sensor: "S1", temp: 212.0, is_high: true }
+SimplifiedTemps { sensor: "S2", temp: 72.5, is_high: false }
+EnhancedTemps { sensor_id: "S1", temp_celsius: 100.0, reading_time: 5000 }
+EnhancedTemps { sensor_id: "S2", temp_celsius: 22.5, reading_time: 6000 }
+
+example: stream TempAlerts = TemperatureReading
+says: Part 1, Emitting Alerts and Logs: "Use `.emit()` and `.print()` to
+  output data when conditions are met"; `TempLog` has `.print()` and no
+  `.emit()`, so it sends nothing to the output (W004). 150.0 is not above
+  150, 100.0 not above 100.
+events:
+@0s TemperatureReading { sensor_id: "S1", temperature: 100.0 }
+@1s TemperatureReading { sensor_id: "S2", temperature: 120.0 }
+@2s TemperatureReading { sensor_id: "S3", temperature: 150.0 }
+@3s TemperatureReading { sensor_id: "S4", temperature: 151.0 }
+expect:
+TempAlerts { alert_type: "HighTemperature", sensor_id: "S2", temperature: 120.0 }
+TempAlerts { alert_type: "HighTemperature", sensor_id: "S3", temperature: 150.0 }
+TempAlerts { alert_type: "HighTemperature", sensor_id: "S4", temperature: 151.0 }
+CriticalAlerts { alert_type: "CriticalTemperature", sensor_id: "S4", temperature: 151.0, severity: "critical" }
+
+statement: `.emit()` leaves `{sensor_id}` in a string as written
+program:
+stream Braces = TemperatureReading
+    .where(temperature > 100)
+    .emit(alert_type: "HighTemperature", message: "Sensor {sensor_id} is hot", sensor_id: sensor_id)
+says: Part 1, Emitting Alerts and Logs: "Neither `.emit()` nor `.print()`
+  fills in `{sensor_id}` inside a string: the braces come out as written."
+  (Part 3 says the same of `{first.user_id}`.)
+events:
+@0s TemperatureReading { sensor_id: "S1", temperature: 120.0 }
+expect:
+Braces { alert_type: "HighTemperature", message: "Sensor {sensor_id} is hot", sensor_id: "S1" }
+
+example: let threshold = 100
+says: Part 1, Variables and Constants: "A top-level `let` or `const` whose
+  value is a literal is what a stream reads under that name, even when an
+  event carries a field called `threshold`." 100.0 is not above 100.
+events:
+@0s TemperatureReading { sensor_id: "S1", temperature: 150.0, threshold: 200 }
+@1s TemperatureReading { sensor_id: "S2", temperature: 90.0, threshold: 50 }
+@2s TemperatureReading { sensor_id: "S3", temperature: 100.0 }
+@3s TemperatureReading { sensor_id: "S4", temperature: 101.0 }
+expect:
+Alerts { alert_type: "High", temperature: 150.0 }
+Alerts { alert_type: "High", temperature: 101.0 }
+
+statement: a `var` is not visible to streams
+program:
+var counter = 0
+stream Above = TemperatureReading
+    .where(temperature > counter)
+    .emit(sensor_id: sensor_id, temperature: temperature)
+says: Part 1, Variables and Constants: "A `var` is not visible to streams:
+  its value can change, so `.where(temperature > counter)` reads the
+  event's `counter` field." An event without `counter` gives the condition
+  no value and is dropped (syntax.md, Conditions without a value).
+events:
+@0s TemperatureReading { sensor_id: "S1", temperature: 50.0, counter: 60 }
+@1s TemperatureReading { sensor_id: "S2", temperature: 50.0, counter: 40 }
+@2s TemperatureReading { sensor_id: "S3", temperature: 5.0 }
+expect:
+Above { sensor_id: "S2", temperature: 50.0 }
+
+example: stream MinuteStats = TemperatureReading
+says: Part 2, Tumbling Windows: "Non-overlapping, fixed-duration windows";
+  windows-aggregations.md, Tumbling Windows: "`[start, start + duration)`",
+  "The first event at or after its end opens the next window"; When windows
+  close: a stream's clock is that of the types feeding it, and "At the end
+  of a bounded input (`varpulis simulate`), every window closes."
+events:
+@0s TemperatureReading { sensor_id: "S1", temperature: 10.0 }
+@0s SensorReading { value: 1.0 }
+@0s Transaction { amount: 100.0 }
+@3s SensorReading { value: 2.0 }
+@6s SensorReading { value: 3.0 }
+@30s TemperatureReading { sensor_id: "S1", temperature: 20.0 }
+@59s TemperatureReading { sensor_id: "S1", temperature: 30.0 }
+@61s TemperatureReading { sensor_id: "S1", temperature: 40.0 }
+@10m Transaction { amount: 50.0 }
+expect:
+MinuteStats { avg_temp: 20.0, max_temp: 30.0, count: 3 }
+MinuteStats { avg_temp: 40.0, max_temp: 40.0, count: 1 }
+RapidStats { readings: 2 }
+RapidStats { readings: 1 }
+HourlyReport { total: 150.0, avg_amount: 75.0 }
+
+example: stream SlidingAvg = TemperatureReading
+says: Part 2, Sliding Windows: "Overlapping windows with a slide interval";
+  windows-aggregations.md, Sliding Windows, Behavior: "The first window
+  opens at the time of the earliest event and lasts `<size>`; the next opens
+  `<slide>` later", "an event counts in every window of the series that
+  covers it"; every window closes at the end of the input. The event at 150s
+  is in the windows opened at 0, 1m and 2m; the one at 3s in those opened at
+  0 and 2s.
+events:
+@0s TemperatureReading { temperature: 10.0 }
+@0s SensorReading { value: 5.0 }
+@3s SensorReading { value: 1.0 }
+@150s TemperatureReading { temperature: 20.0 }
+expect:
+SlidingAvg { rolling_avg: 15.0 }
+SlidingAvg { rolling_avg: 20.0 }
+SlidingAvg { rolling_avg: 20.0 }
+RecentTrend { recent_max: 5.0, recent_min: 1.0 }
+RecentTrend { recent_max: 1.0, recent_min: 1.0 }
+
+example: stream BatchStats = Transaction
+says: Part 2, Count-Based Windows: "Every 100 events";
+  windows-aggregations.md, Count Windows: "Collects exactly N events",
+  "Emits when count is reached", "Resets to empty after emission". No
+  `Reading` comes, so `RollingBatch` gives nothing; a window not full at the
+  end is doubt 2, so the input fills two windows exactly.
+events:
+@0s Transaction { amount: 1.0 } x99
+@1s Transaction { amount: 101.0 }
+=> BatchStats { batch_total: 200.0, batch_avg: 2.0 }
+@2s Transaction { amount: 4.0 } x99
+@3s Transaction { amount: 4.0 }
+=> BatchStats { batch_total: 400.0, batch_avg: 4.0 }
+end
+
+example: stream RollingBatch = Reading
+ambiguous: "Sliding count window: 50 events, slide by 10", like the
+  reference's Sliding Count Windows, gives the size and the slide in events
+  and nothing else: whether the first result comes at the 10th event or the
+  50th, and what a result holds before 50 events, is not said.
+
+example: stream PerSensorStats = TemperatureReading
+says: Part 2, Partitioned Windows: "Per-sensor statistics", "Per-customer
+  totals"; windows-aggregations.md, Partitioned Windows: "Each key has its
+  own windows, opened by its own events"; Tumbling Windows: "`[start, start
+  + duration)`"; every window closes at the end of the input.
+events:
+@0s TemperatureReading { sensor_id: "S1", temperature: 10.0 }
+@0s Transaction { customer_id: "c1", amount: 100.0 }
+@10s TemperatureReading { sensor_id: "S2", temperature: 30.0 }
+@20s TemperatureReading { sensor_id: "S1", temperature: 20.0 }
+@75s TemperatureReading { sensor_id: "S1", temperature: 40.0 }
+@5m Transaction { customer_id: "c2", amount: 50.0 }
+@10m Transaction { customer_id: "c1", amount: 25.0 }
+expect:
+PerSensorStats { sensor: "S1", avg_temp: 15.0, readings: 2 }
+PerSensorStats { sensor: "S2", avg_temp: 30.0, readings: 1 }
+PerSensorStats { sensor: "S1", avg_temp: 40.0, readings: 1 }
+CustomerTotals { customer: "c1", hourly_spend: 125.0 }
+CustomerTotals { customer: "c2", hourly_spend: 50.0 }
+
+example: stream LatencyStats = RequestEvent
+says: Part 2, Percentile Aggregations: "The `percentile(field, q)` function
+  takes a quantile between 0.0 and 1.0. The `median`, `p50`, `p95`, and
+  `p99` functions are convenient shorthands"; windows-aggregations.md,
+  `percentile`: "linear interpolation". Of the nine sorted latencies the 3rd
+  to 6th are 300 and the 7th to 9th 900, so every placing of the quantile
+  gives 300 for the median and 900 from p95 up.
+events:
+@0s RequestEvent { latency_ms: 100 }
+@1s RequestEvent { latency_ms: 900 }
+@2s RequestEvent { latency_ms: 300 }
+@3s RequestEvent { latency_ms: 200 }
+@4s RequestEvent { latency_ms: 300 }
+@5s RequestEvent { latency_ms: 900 }
+@6s RequestEvent { latency_ms: 300 }
+@7s RequestEvent { latency_ms: 300 }
+@8s RequestEvent { latency_ms: 900 }
+expect:
+LatencyStats { median_ms: 300.0, p50: 300.0, p95: 900.0, p99: 900.0, p999: 900.0 }
+
+example: stream HighVolumeMinutes = Transaction
+says: Part 2, Filtering After Aggregation: "Apply conditions to aggregated
+  results"; Quick Reference: `.having(condition)`, "Post-aggregation
+  filter". The minute of exactly 10000 over 100 transactions passes neither
+  side of the `or`.
+events:
+@0s Transaction { amount: 7000.0 }
+@10s Transaction { amount: 5000.0 }
+@2m Transaction { amount: 100.0 } x100
+@4m Transaction { amount: 1.0 } x101
+expect:
+HighVolumeMinutes { alert_type: "HighVolume", transactions: 2, total: 12000.0 }
+HighVolumeMinutes { alert_type: "HighVolume", transactions: 101, total: 101.0 }
+
+example: stream Sessions = Login as l -> Logout
+says: Part 3, Basic Sequences: "Inline sequence in a stream", the step's
+  `where` ties the logout to the login's user; Temporal Constraints:
+  "`within` bounds the whole sequence, counted from its first event" (u2
+  logs out 70 minutes after logging in). The named patterns, which no stream
+  reads, give no output (sase-patterns.md: the stream form "outputs each
+  match"; chaining `.emit()` on a named pattern is "Via separate `stream =
+  Pattern.emit(...)`").
+events:
+@0s Login { user_id: "u1" }
+@10m Logout { user_id: "u2" }
+@30m Logout { user_id: "u1" }
+@40m Login { user_id: "u2" }
+@110m Logout { user_id: "u2" }
+expect:
+Sessions { user_id: "u1", message: "Session: user logged in and out" }
+
+example: stream BruteForceDetection = LoginAttempt
+says: Part 3, Sequences with Conditions: "Events must match conditions:
+  `where` follows the event type"; Temporal Constraints: `within` counts
+  from the first event. u1's three failures (a success among them is
+  skipped) give one alert; u3's third failure comes 6 minutes after its
+  first. The named pattern `FailedLogin`, which no stream reads, gives no
+  output.
+events:
+@0s LoginAttempt { user_id: "u1", status: "failed" }
+@30s LoginAttempt { user_id: "u2", status: "failed" }
+@1m LoginAttempt { user_id: "u1", status: "failed" }
+@90s LoginAttempt { user_id: "u1", status: "success" }
+@2m LoginAttempt { user_id: "u1", status: "failed" }
+@10m LoginAttempt { user_id: "u3", status: "failed" }
+@12m LoginAttempt { user_id: "u3", status: "failed" }
+@16m LoginAttempt { user_id: "u3", status: "failed" }
+expect:
+BruteForceDetection { alert_type: "BruteForce", user_id: "u1", attempts: 3 }
+
+example: stream Spikes = Trade as t1
+says: Part 3, Referencing Previous Events: "AAPL at 100, 105, then 112 gives
+  one spike, from 100 to 112: 112 is not 10% above 105." MSFT's rise comes
+  after `.within(1m)`. The named pattern `PriceSpike`, which no stream
+  reads, gives no output.
+events:
+@0s Trade { symbol: "AAPL", price: 100.0 }
+@10s Trade { symbol: "AAPL", price: 105.0 }
+@20s Trade { symbol: "AAPL", price: 112.0 }
+@30s Trade { symbol: "MSFT", price: 50.0 }
+@2m Trade { symbol: "MSFT", price: 60.0 }
+expect:
+Spikes { alert_type: "PriceSpike", symbol: "AAPL", from_price: 100.0, to_price: 112.0 }
+
+example: pattern QuickCheckout =
+states nothing: the program only declares the named pattern
+  `QuickCheckout`; no stream reads it, and the pages say what a stream
+  reading a pattern emits, not what a pattern alone gives. The statement
+  below reads it.
+
+statement: `within` bounds the whole checkout, counted from its first event
+program:
+pattern QuickCheckout =
+    CartAdd -> PaymentStart -> PaymentComplete
+    within 5m
+stream Checkouts = QuickCheckout
+    .emit(done: true)
+says: Part 3, Temporal Constraints: "`within` bounds the whole sequence,
+  counted from its first event. A deadline per step is not available." The
+  first checkout spans 6 minutes with no step over 4; the second 4.5.
+events:
+@0s CartAdd { cart_id: "k1" }
+@4m PaymentStart { cart_id: "k1" }
+@6m PaymentComplete { cart_id: "k1" }
+@10m CartAdd { cart_id: "k2" }
+@12m PaymentStart { cart_id: "k2" }
+@870s PaymentComplete { cart_id: "k2" }
+expect:
+Checkouts { done: true }
+
+example: stream Attacks = BruteForceSuccess
+says: Part 4, Kleene Plus (`all`): "Matches come when the success arrives,
+  and none come if it never does. With `.longest()` there is one per run,
+  carrying the run's failures". u3's success has no failure before it; u4's
+  comes 11 minutes after its failure, past `within 10m`.
+events:
+@0s LoginFailed { user_id: "u1" }
+@1m LoginSuccess { user_id: "u1" }
+=> Attacks { alert_type: "BruteForce", user: "u1", failures: 1 }
+@2m LoginFailed { user_id: "u2" }
+@3m LoginSuccess { user_id: "u3" }
+@4m LoginFailed { user_id: "u4" }
+@15m LoginSuccess { user_id: "u4" }
+end
+
+example: stream Attacks = BruteForceSuccess
+says: Part 4, Kleene Plus (`all`): "each failure can start a run, so two
+  failures then a success give two alerts, with 2 and 1 failures."
+events:
+@0s LoginFailed { user_id: "u1" }
+@1m LoginFailed { user_id: "u1" }
+@2m LoginSuccess { user_id: "u1" }
+expect:
+Attacks { alert_type: "BruteForce", user: "u1", failures: 2 }
+Attacks { alert_type: "BruteForce", user: "u1", failures: 1 }
+
+statement: `Attacks` without `.longest()`, under the default `.each()`
+program:
+pattern BruteForceSuccess =
+    all LoginFailed as fails
+    -> LoginSuccess as success
+    within 10m
+    partition by user_id
+stream Attacks = BruteForceSuccess
+    .emit(alert_type: "BruteForce", user: success.user_id, failures: count(fails))
+says: Part 4, Kleene Plus (`all`): "Under the default `.each()` the success
+  brings one match per failure in each run instead"; sase-patterns.md,
+  `.each()`: each match "binds `b` to its own B and holds the closure as it
+  stood at that B". The run of both failures gives 1 and 2, the run of the
+  second failure 1.
+events:
+@0s LoginFailed { user_id: "u1" }
+@1m LoginFailed { user_id: "u1" }
+@2m LoginSuccess { user_id: "u1" }
+expect:
+Attacks { alert_type: "BruteForce", user: "u1", failures: 1 }
+Attacks { alert_type: "BruteForce", user: "u1", failures: 2 }
+Attacks { alert_type: "BruteForce", user: "u1", failures: 1 }
+
+statement: `Attacks` with `.stnm()` before `.longest()`
+program:
+pattern BruteForceSuccess =
+    all LoginFailed as fails
+    -> LoginSuccess as success
+    within 10m
+    partition by user_id
+stream Attacks = BruteForceSuccess
+    .stnm()
+    .longest()
+    .emit(alert_type: "BruteForce", user: success.user_id, failures: count(fails))
+says: Part 4, Kleene Plus (`all`): "Add `.stnm()` before `.longest()` for one
+  alert per attack: a failure that a run takes then opens no run of its
+  own."
+events:
+@0s LoginFailed { user_id: "u1" }
+@1m LoginFailed { user_id: "u1" }
+@2m LoginSuccess { user_id: "u1" }
+expect:
+Attacks { alert_type: "BruteForce", user: "u1", failures: 2 }
+
+example: pattern FullSession =
+states nothing: the program only declares the named pattern `FullSession`;
+  no stream reads it, and the pages say what a stream reading a pattern
+  emits, not what a pattern alone gives. The statement below reads it.
+
+statement: `SessionStart -> SessionEnd` matches with or without activity between
+program:
+pattern FullSession =
+    SessionStart as start
+    -> SessionEnd where user_id == start.user_id
+    within 1h
+stream Sessions = FullSession
+    .emit(user: start.user_id)
+says: Part 4, Zero or More: "A step skips the events before it, so
+  `SessionStart -> SessionEnd` matches a session whether or not activity
+  came in between". u3's end has no start; u4's comes 70 minutes after its
+  start.
+events:
+@0s SessionStart { user_id: "u1" }
+@1m Activity { user_id: "u1" }
+@2m SessionEnd { user_id: "u1" }
+@3m SessionStart { user_id: "u2" }
+@4m SessionEnd { user_id: "u2" }
+@5m SessionEnd { user_id: "u3" }
+@10m SessionStart { user_id: "u4" }
+@80m SessionEnd { user_id: "u4" }
+expect:
+Sessions { user: "u1" }
+Sessions { user: "u2" }
+
+example: stream Abandoned = AbandonedPayment
+says: Part 4, Negation (`NOT`): "Payment started but not completed", "The
+  deadline is judged in event time"; operators.md, Absence: "The end of a
+  replayed file releases the quiet types ... an absence whose deadline that
+  time has passed is raised, one whose deadline is later is not." p1 is
+  completed in time, p2 never (deadline 6m, input read to 7m), p3's
+  deadline (10m) is after the end. No order comes, so `UnconfirmedOrder`
+  gives nothing. Which clock releases an absence is told three ways (see
+  the report), so the fixture checks the result, not its feed.
+events:
+@0s PaymentStart { payment_id: "p1" }
+@1m PaymentStart { payment_id: "p2" }
+@2m PaymentComplete { payment_id: "p1" }
+@5m PaymentStart { payment_id: "p3" }
+@7m PaymentComplete { payment_id: "p9" }
+expect:
+Abandoned { alert_type: "Abandoned", payment_id: "p2" }
+
+example: stream UploadThenSign = DocumentUploaded
+says: Part 4, Both, in Any Order: "There is no `AND(A, B)`: write one
+  sequence per order." doc1 is uploaded then signed, doc2 signed then
+  uploaded, doc3's signature comes 80 minutes after its upload.
+events:
+@0s DocumentUploaded { doc_id: "doc1" }
+@10m SignatureProvided { doc_id: "doc1" }
+@20m SignatureProvided { doc_id: "doc2" }
+@30m DocumentUploaded { doc_id: "doc2" }
+@40m DocumentUploaded { doc_id: "doc3" }
+@120m SignatureProvided { doc_id: "doc3" }
+expect:
+UploadThenSign { doc_id: "doc1" }
+SignThenUpload { doc_id: "doc2" }
+
+example: stream Payments = merge(CreditCardPayment, BankTransfer)
+says: Part 4, Either Event: "There is no `OR(A, B)`: merge the two event
+  types into one stream"; sase-patterns.md, Either: `pattern Either = A or
+  B` "matches each A and each B on its own; ... `merge(A, B)` does the same
+  without a pattern."
+events:
+@0s CreditCardPayment { order_id: "o1", amount: 10.0 }
+@1s BankTransfer { order_id: "o2", amount: 20.0 }
+@2s CashPayment { order_id: "o3", amount: 30.0 }
+expect:
+Payments { order_id: "o1", amount: 10.0 }
+Payments { order_id: "o2", amount: 20.0 }
+
+example: stream SuccessfulOrder = OrderPlaced
+says: Part 4, Combinations: "An order placed, given two items and shipped
+  raises one alert with `items: 2`"; sase-patterns.md, `.longest()`: one
+  match "when the step after the closure arrives".
+events:
+@0s OrderPlaced { order_id: "o1" }
+@1m ItemAdded { order_id: "o1" }
+@2m ItemAdded { order_id: "o1" }
+@3m OrderShipped { order_id: "o1" }
+=> SuccessfulOrder { order_id: "o1", items: 2 }
+end
+
+example: stream SuccessfulOrder = OrderPlaced
+says: Part 4, Combinations: `.not()` "cancels a run when that event
+  arrives"; "the same order cancelled before shipping raises none."
+events:
+@0s OrderPlaced { order_id: "o1" }
+@1m ItemAdded { order_id: "o1" }
+@2m ItemAdded { order_id: "o1" }
+@150s OrderCancelled { order_id: "o1" }
+@3m OrderShipped { order_id: "o1" }
+expect: nothing
+
+example: pattern FailedThenLocked =
+states nothing: the program only declares the named patterns
+  `FailedThenSuccess` and `FailedThenLocked`; no stream reads them, and the
+  pages say what a stream reading a pattern emits, not what a pattern alone
+  gives.
+
+example: stream UserAttacks = UserFailures
+says: Part 4, Partition-By for Patterns: "Process patterns independently
+  per partition key"; Kleene Plus: the success brings the matches, under the
+  default `.each()` one per failure the closure took; Zero or More: with
+  `all`, "at least one is required". u2 has a single failure; u3's success
+  comes after the 10 minutes.
+events:
+@0s LoginFailed { user_id: "u1" }
+@1m LoginFailed { user_id: "u1" }
+@2m LoginSuccess { user_id: "u1" }
+=> UserAttacks { alert_type: "UserBruteForce", user: "u1", failures: 2 }
+@3m LoginFailed { user_id: "u2" }
+@4m LoginSuccess { user_id: "u2" }
+@5m LoginFailed { user_id: "u3" }
+@6m LoginFailed { user_id: "u3" }
+@18m LoginSuccess { user_id: "u3" }
+end
+
+example: stream UserAttacks = UserFailures
+says: sase-patterns.md, `.each()`: "For `Start -> all B as b -> End` with 5
+  Bs, `.each()` emits 5 matches when `End` arrives, one per B: each binds
+  `b` to its own B and holds the closure as it stood at that B";
+  Skip-Till-Any-Match: every failure opens a run. Three failures then a
+  success: the run of the first gives `failures` 2 and 3, the run of the
+  second 2, the third has an empty closure.
+events:
+@0s LoginFailed { user_id: "u1" }
+@1m LoginFailed { user_id: "u1" }
+@2m LoginFailed { user_id: "u1" }
+@3m LoginSuccess { user_id: "u1" }
+expect:
+UserAttacks { alert_type: "UserBruteForce", user: "u1", failures: 2 }
+UserAttacks { alert_type: "UserBruteForce", user: "u1", failures: 3 }
+UserAttacks { alert_type: "UserBruteForce", user: "u1", failures: 2 }
+
+example: stream EnrichedOrders = join(OrderEvent, CustomerEvent)
+engine: async
+says: Part 5, Basic Join: "The result gives each field under its source";
+  "A join runs `.where()`, `.select()`, `.emit()` and `.to()` on each
+  match"; joins.md, Writing a Join: "When an event comes, it is matched
+  with the latest event of each other source that has the same key value";
+  Window Interaction: "stamped at most that long before it". o3's customer
+  is 9.5 minutes old.
+events:
+@0s CustomerEvent { id: "c1", name: "Alice" }
+@30s CustomerEvent { id: "c1", name: "Alicia" }
+@1m OrderEvent { id: "o1", customer_id: "c1", total: 50.0 }
+@2m OrderEvent { id: "o2", customer_id: "c2", total: 20.0 }
+@3m CustomerEvent { id: "c2", name: "Bob" }
+@10m OrderEvent { id: "o3", customer_id: "c1", total: 30.0 }
+expect:
+EnrichedOrders { order_id: "o1", customer_name: "Alicia", order_total: 50.0 }
+EnrichedOrders { order_id: "o2", customer_name: "Bob", order_total: 20.0 }
+
+example: stream FullOrderDetails = join(
+engine: async
+says: Part 5, Multi-Stream Join: "Each source has one key, and the
+  equalities link every source"; joins.md, Multi-Source Joins: "An event is
+  matched with the latest event of each other source that has its key
+  value: the join emits once all three have one within the window". o2 has
+  no shipment; the last invoice comes 20 minutes after o1's order.
+events:
+@0s OrderEvent { order_id: "o1" }
+@1m ShipmentEvent { order_id: "o1", carrier: "DHL" }
+@2m InvoiceEvent { order_id: "o1", total: 99.0 }
+@3m OrderEvent { order_id: "o2" }
+@4m InvoiceEvent { order_id: "o2", total: 10.0 }
+@20m InvoiceEvent { order_id: "o1", total: 5.0 }
+expect:
+FullOrderDetails { order_id: "o1", carrier: "DHL", total: 99.0 }
+
+example: stream AllSensors = merge(
+says: Part 5, Merge Streams: "Combine multiple streams of the same type";
+  the branches `Zone1` to `Zone3` have no `.emit()`, so they send nothing to
+  the output (W004); windows-aggregations.md, Tumbling Windows: the first
+  event at or after a window's end opens the next; every window closes at
+  the end of the input. Zone "4" is in no branch.
+events:
+@0s SensorReading { zone: "1", value: 10.0 }
+@10s SensorReading { zone: "2", value: 20.0 }
+@20s SensorReading { zone: "3", value: 30.0 }
+@30s SensorReading { zone: "4", value: 100.0 }
+@90s SensorReading { zone: "1", value: 50.0 }
+expect:
+AllSensors { total_sensors: 3, avg_value: 20.0 }
+AllSensors { total_sensors: 1, avg_value: 50.0 }
+
+example: stream HeavyAnalytics = SensorReading
+engine: async
+says: Part 6, Contexts: the programs "describe that runtime"; "Remove the
+  contexts and the program runs on one thread"; contexts-tutorial.md: the
+  version without contexts gives the "Same output". `RawFilter` keeps the
+  values above 0; `HeavyAnalytics` reads every reading: the average 3.0 and
+  the sample standard deviation of 2, 4, 6 and 0, sqrt(20/3).
+events:
+@0s SensorReading { sensor_id: "s1", value: 2.0 }
+@10s SensorReading { sensor_id: "s2", value: 4.0 }
+@20s SensorReading { sensor_id: "s3", value: 6.0 }
+@30s SensorReading { sensor_id: "s4", value: 0.0 }
+expect:
+RawFilter { sensor_id: "s1", value: 2.0 }
+RawFilter { sensor_id: "s2", value: 4.0 }
+RawFilter { sensor_id: "s3", value: 6.0 }
+HeavyAnalytics { avg: 3.0, stddev: 2.58198889747 }
+
+example: stream Stats = Filtered
+engine: async
+says: Part 6, Cross-Context Communication: "Send events from one context to
+  another using `context:` in `.emit()`"; contexts-tutorial.md, Part 3,
+  Expected output: a forwarded event carries the emitted fields, without
+  `context`, and comes out. Priority 5 is not above 5.
+events:
+@0s RawEvent { data: "a", priority: 9 }
+@10s RawEvent { data: "b", priority: 5 }
+@20s RawEvent { data: "c", priority: 7 }
+expect:
+Filtered { data: "a", priority: 9 }
+Filtered { data: "c", priority: 7 }
+Stats { count: 2, avg_priority: 8.0 }
+
+example: stream HighTempAlerts = TemperatureReading
+says: Best Practices, 1. Start Simple: a filter, then a window, then
+  `.having(count > 5)`: six readings above 100 in a minute raise the alert,
+  five do not (the message says "5+", the condition more than 5); the
+  reading at 100 passes no `.where()`.
+events:
+@0s TemperatureReading { sensor_id: "s1", temperature: 101.0 } x6
+@10s TemperatureReading { sensor_id: "s1", temperature: 100.0 }
+@2m TemperatureReading { sensor_id: "s1", temperature: 120.0 } x5
+expect:
+HighTemps { sensor_id: "s1", temperature: 101.0 }
+HighTemps { sensor_id: "s1", temperature: 101.0 }
+HighTemps { sensor_id: "s1", temperature: 101.0 }
+HighTemps { sensor_id: "s1", temperature: 101.0 }
+HighTemps { sensor_id: "s1", temperature: 101.0 }
+HighTemps { sensor_id: "s1", temperature: 101.0 }
+HighTemps { sensor_id: "s1", temperature: 120.0 }
+HighTemps { sensor_id: "s1", temperature: 120.0 }
+HighTemps { sensor_id: "s1", temperature: 120.0 }
+HighTemps { sensor_id: "s1", temperature: 120.0 }
+HighTemps { sensor_id: "s1", temperature: 120.0 }
+HighTempMinutes { count: 6 }
+HighTempMinutes { count: 5 }
+HighTempAlerts { alert_type: "SustainedHighTemp", message: "5+ high readings in 1 minute" }
+
+example: stream DeviceAlerts = SensorReading
+says: Best Practices, 2. Use Partitioning for Scale: "Process per-device
+  independently"; windows-aggregations.md, Partitioned Windows: "Each key
+  has its own windows"; `.having(avg_val > 100)`: d2's average is exactly
+  100.
+events:
+@0s SensorReading { device_id: "d1", value: 150.0 }
+@1s SensorReading { device_id: "d2", value: 100.0 }
+@2s SensorReading { device_id: "d1", value: 90.0 }
+@3s SensorReading { device_id: "d2", value: 100.0 }
+@4s SensorReading { device_id: "d3", value: 50.0 }
+expect:
+DeviceAlerts { avg_val: 120.0 }
+
+example: pattern QuickMatch =
+states nothing: the program only declares the named patterns `QuickMatch`
+  and `SlowProcess`; no stream reads them, and the pages say what a stream
+  reading a pattern emits, not what a pattern alone gives.
+
+example: pattern ClearPattern =
+states nothing: the program only declares the named pattern
+  `ClearPattern`; no stream reads it, and the pages say what a stream
+  reading a pattern emits, not what a pattern alone gives.

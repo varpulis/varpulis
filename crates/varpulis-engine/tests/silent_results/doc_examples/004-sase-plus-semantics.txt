@@ -1,0 +1,25 @@
+# docs/adr/004-sase-plus-semantics.md, read on 04/12/2026; results from the docs only.
+page: docs/adr/004-sase-plus-semantics.md
+
+example: stream FraudAlert = Login as login
+says: VPL syntax: "The `all` keyword before an event type enables Kleene
+  plus (`+`) semantics"; Core: "runs that reach the accept state produce
+  output events". sase-patterns.md: under `.each()` (the default) a closure
+  followed by a step gives "one per B, all emitted when C arrives", each
+  match binding the alias to its own B (Comparison Table, `.each()`); "A
+  `.where()` that reads anything else [than the last step's event with the
+  steps before it], or that follows a closure [...], filters the match"
+  (Inline Stream Patterns). Countries are numbers here (33 FR, 1 US, 49
+  DE); the output is the same whether the `.where()` filters the matches or
+  the closure (known doubt 1).
+events:
+@0s Login { user_id: 1, home_country: 33 }
+@60s Transaction { amount: 2000, merchant: 1 }
+@120s Transaction { amount: 500, merchant: 1 }
+@180s Transaction { amount: 3000, merchant: 33 }
+@240s Logout { }
+@60m Login { user_id: 2, home_country: 49 }
+@61m Transaction { amount: 5000, merchant: 49 }
+@62m Logout { }
+expect:
+FraudAlert { alert: "suspicious", user: 1 }
