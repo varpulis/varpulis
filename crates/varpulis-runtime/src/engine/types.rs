@@ -765,6 +765,8 @@ fn columnar_reads_whole(
 #[derive(Debug)]
 pub struct PartitionedAggregatorState {
     pub partition_key: String,
+    /// `partition_key`, as each result's field name.
+    pub(crate) key_field: Arc<str>,
     pub aggregator_template: Aggregator,
     /// Events dropped for want of the key field.
     pub without_key: u64,
@@ -777,6 +779,7 @@ pub struct PartitionedAggregatorState {
 impl PartitionedAggregatorState {
     pub fn new(partition_key: String, aggregator: Aggregator) -> Self {
         Self {
+            key_field: Arc::from(partition_key.as_str()),
             partition_key,
             aggregator_template: aggregator,
             without_key: 0,
@@ -830,6 +833,18 @@ impl PartitionedAggregatorState {
         &mut self,
         events: &[SharedEvent],
     ) -> Vec<(PartitionKey, IndexMap<String, Value>)> {
+        // The close of a partitioned window gives the events of one key:
+        // nothing to group.
+        if let Some(first) = events.first().and_then(|e| e.get(&self.partition_key)) {
+            let key = PartitionKey::of(first);
+            if events[1..].iter().all(|e| {
+                e.get(&self.partition_key)
+                    .is_some_and(|value| key.is_key_of(value))
+            }) {
+                return vec![(key, self.aggregator_template.apply_shared(events))];
+            }
+        }
+
         // Group events by partition key - use Arc::clone to avoid deep clones
         let mut partitions: FxHashMap<PartitionKey, Vec<SharedEvent>> = FxHashMap::default();
 

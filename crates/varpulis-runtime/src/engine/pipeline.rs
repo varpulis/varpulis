@@ -986,7 +986,7 @@ fn execute_op_common(
             // Each result carries its key under the key field's own name, as
             // `.emit(<field>: <field>)` reads it, and under `_partition`. An
             // aggregate of the same name wins.
-            let key_field: Arc<str> = Arc::from(state.partition_key.as_str());
+            let key_field = Arc::clone(&state.key_field);
             *current_events = results
                 .into_iter()
                 .map(|(partition_key, result)| {

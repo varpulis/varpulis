@@ -29,7 +29,7 @@ const TYPED: char = '\u{1}';
 /// Keys are ordered, so that windows closing together give their results in
 /// one order: by kind (null, bool, number, string, timestamp, duration,
 /// array, map), then by value, numbers by their value.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 pub struct PartitionKey(Value);
 
 impl PartitionKey {
@@ -46,6 +46,17 @@ impl PartitionKey {
         match value {
             Value::Float(f) => Self(integral(f).map_or(Value::Float(f), Value::Int)),
             other => Self(other),
+        }
+    }
+
+    /// Whether `value` gives this key: [`Self::of`], without building it.
+    #[inline]
+    pub fn is_key_of(&self, value: &Value) -> bool {
+        match (value, &self.0) {
+            (Value::Str(v), Value::Str(k)) => v == k,
+            (Value::Int(v), Value::Int(k)) => v == k,
+            (Value::Float(f), _) => *self == Self::from_value(Value::Float(*f)),
+            (v, k) => v == k,
         }
     }
 
@@ -242,9 +253,42 @@ impl fmt::Display for PartitionKey {
     }
 }
 
+// Equal keys are of one kind, so a string or an int key hashes, compares
+// and orders as such, without a call that goes through every kind: most
+// keys are one or the other.
+
+impl PartialEq for PartitionKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Value::Str(a), Value::Str(b)) => a == b,
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (a, b) => a == b,
+        }
+    }
+}
+
+impl Eq for PartitionKey {}
+
+impl std::hash::Hash for PartitionKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match &self.0 {
+            Value::Str(s) => s.hash(state),
+            Value::Int(n) => n.hash(state),
+            other => other.hash(state),
+        }
+    }
+}
+
 impl Ord for PartitionKey {
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        compare(&self.0, &other.0)
+        match (&self.0, &other.0) {
+            (Value::Str(a), Value::Str(b)) => a.cmp(b),
+            (Value::Int(a), Value::Int(b)) => a.cmp(b),
+            (a, b) => compare(a, b),
+        }
     }
 }
 
