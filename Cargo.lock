@@ -213,20 +213,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c02d123df017efcdfbd739ef81735b36c5ba83ec3c59c80a9d7ecc718f92e50"
 
 [[package]]
-name = "arrow-arith"
-version = "58.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ced5406f8b720cc0bc3aa9cf5758f93e8593cda5490677aa194e4b4b383f9a59"
-dependencies = [
- "arrow-array",
- "arrow-buffer",
- "arrow-data",
- "arrow-schema",
- "chrono",
- "num-traits",
-]
-
-[[package]]
 name = "arrow-array"
 version = "58.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5887,7 +5873,6 @@ version = "0.11.0"
 dependencies = [
  "aes-gcm",
  "argon2",
- "arrow-arith",
  "arrow-array",
  "arrow-row",
  "arrow-schema",

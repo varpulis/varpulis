@@ -67,9 +67,9 @@ ignore = [
     # chrono: unmaintained (2026-09-14, chronotope/chrono#1768), every version
     # affected, no patched release. Informational, not a vulnerability. Used
     # directly by varpulis-core, -runtime, -sase, -dead-letter and
-    # -connector-api for timestamps, and by arrow-array and arrow-arith, so it
-    # cannot leave until arrow does. Moving the workspace to jiff or time is its
-    # own change. Re-check 2027-02-27 or when arrow drops chrono.
+    # -connector-api for timestamps, and by arrow-array, so it cannot leave
+    # until arrow does. Moving the workspace to jiff or time is its own
+    # change. Re-check 2027-02-27 or when arrow drops chrono.
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no fix; direct and via arrow; migration to jiff/time is separate work (re-check 2027-02-27)" },
 
     # curve25519-dalek 4.1.3: its AVX-512 backend can compute a wrong scalar

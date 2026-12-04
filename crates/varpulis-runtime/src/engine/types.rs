@@ -734,8 +734,8 @@ impl PartitionedSlidingCountWindowState {
 /// row-oriented path and a single-group columnar path. Without this
 /// wrapper, the pipeline executor was rebuilding a fresh `SchemaCache`
 /// on every window fire (see `pipeline.rs` pre-phase-3a) and the four
-/// aggregate functions in `sum/avg/min/max` each ran their own
-/// `arrow_arith::aggregate::*` pass over the same column.
+/// aggregate functions in `sum/avg/min/max` each ran their own pass over
+/// the same column.
 #[derive(Debug)]
 pub struct AggregatorState {
     pub aggregator_template: Aggregator,

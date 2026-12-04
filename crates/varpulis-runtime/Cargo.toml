@@ -120,7 +120,6 @@ zstd = { version = "0.13", optional = true }
 # Apache Arrow columnar processing
 arrow-array = { version = "58", optional = true, default-features = false }
 arrow-schema = { version = "58", optional = true, default-features = false }
-arrow-arith = { version = "58", optional = true, default-features = false }
 # arrow-row: SIMD-friendly comparison encoding for multi-column group keys.
 # Used by the streaming columnar grouped aggregator to hash partition keys
 # in bulk, the same way DataFusion's GroupedHashAggregateStream does.
@@ -157,7 +156,7 @@ wasm = []
 persistence = ["rocksdb"]
 s3-state = ["aws-config", "aws-sdk-s3", "async-runtime"]
 checkpoint-compression = ["zstd"]
-arrow = ["arrow-array", "arrow-schema", "arrow-arith", "arrow-row"]
+arrow = ["arrow-array", "arrow-schema", "arrow-row"]
 onnx = ["ort"]
 gpu = ["onnx"]
 binary-codec = ["rmp-serde"]
