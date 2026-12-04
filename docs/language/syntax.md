@@ -270,7 +270,8 @@ the field cannot be read under that name.
 
 ### Field names that are not identifiers
 
-A field is read by its name, and a name is letters, digits and underscores. Web
+A field is read by its name, and a name is letters, digits and underscores,
+other than the keywords `if`, `then` and `else`. Web
 servers and proxies log in the W3C extended format, whose fields are called
 `cs-uri-query` or `sc-status`; write such a name between backticks, wherever
 an expression reads a field, bare or after a dot:

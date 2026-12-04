@@ -60,6 +60,12 @@ may never happen.
   session window, within the gap of a session that has given its result),
   or one that would open a window its stream's clock has already passed. A
   count window takes every event.
+- A partitioned window forgets a key once its windows have all given their
+  result and the clock alone drops the key's late events: for a session
+  window, two gaps after its last session closed. Past that, a chain of
+  events out of order, each within a gap of the one before, can reach back
+  into the gap of a session the key gave, and join a session the chain
+  opened.
 - A stream with no `.emit()`, `.to()` or `.process()` sends nothing to the
   output when its windows close, at the end of the input too; the streams
   that read it get its results (W004).

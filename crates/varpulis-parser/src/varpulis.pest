@@ -62,6 +62,7 @@ statement = {
     | emit_stmt
     | assignment_stmt
     | expr_stmt
+    | if_without_else
 }
 
 // ============================================================================
@@ -285,7 +286,8 @@ trend_agg_func = { identifier ~ "(" ~ expr? ~ ")" }
 select_list = { select_item ~ ("," ~ select_item)* }
 select_item = { (identifier ~ ":" ~ expr) | identifier }
 
-window_args = { "session" ~ ":" ~ expr | expr ~ window_slide? ~ window_policy? }
+window_args = { window_session | expr ~ window_slide? ~ window_policy? }
+window_session = { "session" ~ ":" ~ expr }
 window_slide = { "," ~ "sliding" ~ ":" ~ expr }
 // Parsed so that `varpulis check` can say the engine does not read it.
 window_policy = { "," ~ "policy" ~ ":" ~ expr }
@@ -420,6 +422,11 @@ emit_stmt = { &kw_emit ~ "emit" ~ identifier ~ "(" ~ named_arg_list? ~ ")" }
 assignment_stmt = { identifier ~ ":=" ~ expr }
 
 expr_stmt = { expr }
+
+// A line that starts `if c then` or `if c else` and is neither block nor
+// expression: `if amount > 10000.0 then return true` was read as names and
+// four statements (H42). Matched to be refused at load with a hint.
+if_without_else = { &kw_if ~ "if" ~ expr ~ ((&kw_then ~ "then") | (&kw_else ~ "else")) }
 
 // ============================================================================
 // Config
@@ -569,16 +576,19 @@ map_entry = { (string | identifier) ~ ":" ~ expr }
 // Identifiers and Keywords
 // ============================================================================
 
-// Identifiers: any word that is not exactly a keyword
-identifier = @{ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
+// Identifiers: any word but `if`, `then` and `else`, which would read an
+// `if` that has no `else` as names (H42). Other keywords are told by where
+// they stand; a field named `if` is read between backticks.
+identifier = @{ !reserved_word ~ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
+reserved_word = _{ kw_if | kw_then | kw_else }
 
 // A field whose name is not an identifier, between backticks: `cs-uri-query`,
 // `sc-status` (W3C web and proxy logs). Accepted where an expression reads a
 // field (a bare name or after a dot), not as the name of a declaration.
 quoted_identifier = @{ "`" ~ (!("`" | "\n") ~ ANY)+ ~ "`" }
 
-// Keywords are checked contextually, not blocked from identifiers
-// This allows "input" even though "in" is a keyword
+// Other keywords are checked contextually, not blocked from identifiers,
+// and a keyword is a whole word: "input" is a name though "in" is a keyword
 
 // Context-sensitive words that can be identifiers in some places
 context_keyword = {

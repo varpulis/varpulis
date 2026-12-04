@@ -1192,6 +1192,21 @@ fn parse_statement(pair: pest::iterators::Pair<Rule>) -> ParseResult<Spanned<Stm
             Stmt::Assignment { name, value }
         }
         Rule::expr_stmt => Stmt::Expr(parse_expr(inner.into_inner().expect_next("expression")?)?),
+        Rule::if_without_else => {
+            return Err(ParseError::Located {
+                line: 0,
+                column: 0,
+                position: span.start,
+                message: "this `if` is neither a block nor an expression: \
+                          an `if` expression has both `then` and `else`"
+                    .to_string(),
+                hint: Some(
+                    "write a block, `if c:` and its lines below, \
+                     or an expression, `if c then x else y`"
+                        .to_string(),
+                ),
+            })
+        }
         _ => {
             return Err(ParseError::UnexpectedToken {
                 position: span.start,
@@ -1306,12 +1321,16 @@ fn parse_stream_expr(
     pair: pest::iterators::Pair<Rule>,
 ) -> ParseResult<(StreamSource, Vec<StreamOp>, Vec<varpulis_core::span::Span>)> {
     let mut inner = pair.into_inner();
-    let source = parse_stream_source(inner.expect_next("stream source")?)?;
+    let source_pair = inner.expect_next("stream source")?;
+    let mut previous = source_pair.clone();
+    let source = parse_stream_source(source_pair)?;
     let mut ops = Vec::new();
     let mut op_spans = Vec::new();
 
     for p in inner {
         if p.as_rule() == Rule::stream_op {
+            refuse_log_cut_from_a_condition(&previous, &p)?;
+            previous = p.clone();
             let span = source_span(&p);
             ops.push(parse_stream_op(p)?);
             op_spans.push(span);
@@ -1319,6 +1338,53 @@ fn parse_stream_expr(
     }
 
     Ok((source, ops, op_spans))
+}
+
+/// A step's or a source's `where` stops before a member that a `(` follows,
+/// so `-> B where v > a.v.log()` read `v > a.v` and a `.log()` operator
+/// after it (H41). The operator with no argument, glued to the end of such
+/// a condition, is refused: it is the method form of the `log` function.
+fn refuse_log_cut_from_a_condition(
+    previous: &pest::iterators::Pair<Rule>,
+    op: &pest::iterators::Pair<Rule>,
+) -> ParseResult<()> {
+    let is_bare_log = op.clone().into_inner().next().is_some_and(|dot| {
+        dot.as_rule() == Rule::dot_op
+            && dot.into_inner().next().is_some_and(|log| {
+                log.as_rule() == Rule::log_op && log.into_inner().next().is_none()
+            })
+    });
+    if !is_bare_log {
+        return Ok(());
+    }
+    let at = op.as_span().start();
+    let receiver = previous
+        .clone()
+        .into_inner()
+        .flatten()
+        .find(|p| p.as_rule() == Rule::filter_postfix_expr && p.as_span().end() == at);
+    let Some(receiver) = receiver else {
+        return Ok(());
+    };
+    // The condition's last term spans the space before the operator: an
+    // operator after a space or on a line of its own is one.
+    let receiver = receiver.as_str();
+    if receiver.ends_with(char::is_whitespace) {
+        return Ok(());
+    }
+    Err(ParseError::Located {
+        line: 0,
+        column: 0,
+        position: source_span(op).start,
+        message: format!(
+            "`{receiver}.log()` ends a `where` condition, which stops at `{receiver}`: \
+             `.log()` would be read as the operator that logs the stream"
+        ),
+        hint: Some(format!(
+            "for the function, write `log({receiver})`; \
+             for the operator, put `.log()` on a line of its own"
+        )),
+    })
 }
 
 // ============================================================================
@@ -2353,14 +2419,13 @@ fn parse_select_item(pair: pest::iterators::Pair<Rule>) -> ParseResult<SelectIte
 }
 
 fn parse_window_args(pair: pest::iterators::Pair<Rule>) -> ParseResult<WindowArgs> {
-    let raw = pair.as_str().trim();
-    let is_session = raw.starts_with("session");
-
     let mut inner = pair.into_inner();
+    let first = inner.expect_next("window duration")?;
 
-    if is_session {
-        // session: <gap_expr>
-        let gap_expr = parse_expr(inner.expect_next("session gap duration")?)?;
+    // `session: <gap>` is told by the parse tree, not by the text: a size
+    // constant whose name starts with `session` is a duration (H40).
+    if first.as_rule() == Rule::window_session {
+        let gap_expr = parse_expr(first.into_inner().expect_next("session gap duration")?)?;
         return Ok(WindowArgs {
             duration: gap_expr.clone(),
             sliding: None,
@@ -2369,7 +2434,7 @@ fn parse_window_args(pair: pest::iterators::Pair<Rule>) -> ParseResult<WindowArg
         });
     }
 
-    let duration = parse_expr(inner.expect_next("window duration")?)?;
+    let duration = parse_expr(first)?;
 
     let mut sliding = None;
     let mut policy = None;
@@ -3070,21 +3135,23 @@ fn parse_filter_and_expr(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr>
 /// A comparison operator as written, and whether it is negated: `is not`
 /// is `not (... is ...)`, and `not in` its own operator.
 ///
-/// The two-word forms may hold a comment between their words, so they are
-/// told apart by their first and last words.
+/// The two-word forms may hold a comment between their words, with no
+/// space around it (`not/* c */in` was read as `==`, L26), so they are told
+/// apart by how they start and end.
 fn comparison_op(text: &str) -> (BinOp, bool) {
-    let first = text.split_whitespace().next().unwrap_or(text);
-    let last = text.split_whitespace().next_back().unwrap_or(text);
-    match (first, last) {
-        ("is", "not") => (BinOp::Is, true),
-        ("is", _) => (BinOp::Is, false),
-        ("not", _) => (BinOp::NotIn, false),
-        ("in", _) => (BinOp::In, false),
-        ("!=", _) => (BinOp::NotEq, false),
-        ("<", _) => (BinOp::Lt, false),
-        ("<=", _) => (BinOp::Le, false),
-        (">", _) => (BinOp::Gt, false),
-        (">=", _) => (BinOp::Ge, false),
+    if text.starts_with("is") {
+        return (BinOp::Is, text.ends_with("not"));
+    }
+    if text.starts_with("not") {
+        return (BinOp::NotIn, false);
+    }
+    match text {
+        "in" => (BinOp::In, false),
+        "!=" => (BinOp::NotEq, false),
+        "<" => (BinOp::Lt, false),
+        "<=" => (BinOp::Le, false),
+        ">" => (BinOp::Gt, false),
+        ">=" => (BinOp::Ge, false),
         // `==`, the one left in the grammar's `comparison_op`.
         _ => (BinOp::Eq, false),
     }
@@ -3616,9 +3683,15 @@ fn parse_literal(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr> {
             .map(Expr::Float)
             .map_err(|e| ParseError::InvalidNumber(format!("'{}': {}", inner.as_str(), e))),
         Rule::string => Ok(Expr::Str(string_literal_value(inner.as_str()))),
-        Rule::duration => Ok(Expr::Duration(
-            parse_duration(inner.as_str()).map_err(ParseError::InvalidDuration)?,
-        )),
+        Rule::duration => parse_duration(inner.as_str())
+            .map(Expr::Duration)
+            .map_err(|why| ParseError::Located {
+                line: 0,
+                column: 0,
+                position: source_span(&inner).start,
+                message: why,
+                hint: None,
+            }),
         Rule::timestamp => timestamp_literal(inner.as_str())
             .map(Expr::Timestamp)
             .map_err(|why| ParseError::Located {

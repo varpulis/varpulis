@@ -206,9 +206,8 @@ fn x_of(ev: &Ev) -> i64 {
 }
 
 /// The documented result of a tumbling or session case. `Err` names the
-/// rule the docs leave open, or the finding a case would only show again
-/// (`reach_known` false).
-pub fn oracle(case: &Case, reach_known: bool) -> Result<Expected, &'static str> {
+/// rule the docs leave open.
+pub fn oracle(case: &Case) -> Result<Expected, &'static str> {
     let held = case.watermark.unwrap_or(0);
     let mut latest: Option<i64> = None;
     let mut open: Vec<Open> = Vec::new();
@@ -275,15 +274,6 @@ pub fn oracle(case: &Case, reach_known: bool) -> Result<Expected, &'static str> 
                 Win::Session(g) => {
                     let near = |first: i64, last: i64| t >= first - g && t <= last + g;
                     if done.iter().any(|&(f, l)| near(f, l)) {
-                        if !reach_known
-                            && case.partitioned
-                            && open
-                                .iter()
-                                .any(|o| o.key == key && near(o.first(), o.last()))
-                        {
-                            return Err("H39, pinned: late within the gap of a session given, \
-                                        and of an open one of its key");
-                        }
                         is_late = true;
                     } else {
                         let (touching, rest): (Vec<Open>, Vec<Open>) = std::mem::take(&mut open)
@@ -466,8 +456,8 @@ fn covered_differs(case: &Case) -> Option<String> {
 
 /// The run against the oracle: the same results after each event, the same
 /// times, and `late_events` counts what the rules drop.
-fn oracle_differs(case: &Case, reach_known: bool) -> Result<Option<String>, &'static str> {
-    let expected = match oracle(case, reach_known) {
+fn oracle_differs(case: &Case) -> Result<Option<String>, &'static str> {
+    let expected = match oracle(case) {
         Ok(e) => e,
         Err(why) => {
             return match conservation(case) {
@@ -557,7 +547,7 @@ fn shrink(case: &Case, fails: impl Fn(&Case) -> bool) -> Case {
     out
 }
 
-fn check(test: u64, make: fn(&mut Rng) -> Case, oracle_mode: bool, reach_known: bool) {
+fn check(test: u64, make: fn(&mut Rng) -> Case, oracle_mode: bool) {
     let total = crate::cases();
     let first = crate::first_seed(test);
     let (mut same, mut differ) = (0u64, 0u64);
@@ -575,11 +565,11 @@ fn check(test: u64, make: fn(&mut Rng) -> Case, oracle_mode: bool, reach_known: 
         {
             disordered += 1;
         }
-        if oracle_mode && oracle(&case, true).is_ok_and(|e| e.late > 0) {
+        if oracle_mode && oracle(&case).is_ok_and(|e| e.late > 0) {
             with_late += 1;
         }
         let verdict = if oracle_mode {
-            oracle_differs(&case, reach_known)
+            oracle_differs(&case)
         } else {
             Ok(covered_differs(&case))
         };
@@ -591,14 +581,14 @@ fn check(test: u64, make: fn(&mut Rng) -> Case, oracle_mode: bool, reach_known: 
                 if shown.len() < 4 {
                     let fails = |c: &Case| {
                         if oracle_mode {
-                            matches!(oracle_differs(c, reach_known), Ok(Some(_)))
+                            matches!(oracle_differs(c), Ok(Some(_)))
                         } else {
                             covered_differs(c).is_some()
                         }
                     };
                     let small = shrink(&case, fails);
                     let why = if oracle_mode {
-                        oracle_differs(&small, reach_known).ok().flatten()
+                        oracle_differs(&small).ok().flatten()
                     } else {
                         covered_differs(&small)
                     }
@@ -638,20 +628,14 @@ fn check(test: u64, make: fn(&mut Rng) -> Case, oracle_mode: bool, reach_known: 
 /// gives what it gives in time order, and drops nothing.
 #[test]
 fn out_of_order_within_the_watermark_gives_the_in_order_results() {
-    check(40, covered, false, false);
+    check(40, covered, false);
 }
 
 /// The clock, the closing and the lateness rules of the module comment,
-/// tumbling and session windows, in order and out of order.
+/// tumbling and session windows, in order and out of order, with the cases
+/// of H39: a late event that also falls within the gap of an open session
+/// of its key.
 #[test]
 fn time_windows_close_and_drop_as_documented() {
-    check(41, any_disorder, true, false);
-}
-
-/// The same, with the cases of H39 in: a late event that also falls within
-/// the gap of an open session of its key.
-#[test]
-#[ignore = "H39: a partitioned session takes an event within the gap of a session it gave"]
-fn time_windows_close_and_drop_as_documented_with_h39() {
-    check(41, any_disorder, true, true);
+    check(41, any_disorder, true);
 }

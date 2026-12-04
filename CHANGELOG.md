@@ -193,6 +193,21 @@ at load, with the line, the construct as written and what is accepted.
   time to live turned the cache off. A timeout of zero (E081) and an
   argument given twice (a parse error) are refused. This is for a host
   that embeds the runtime's engine: `Program` refuses `.enrich()` (E103).
+- A `.log()` glued to the end of a step's or a source's `where`,
+  `-> B where v > a.v.log()`: the condition stopped at `a.v`, and `.log()`
+  became the operator that logs the stream, so the step tested `v > a.v`
+  and `check` said ok. It is refused, with a hint: `log(a.v)` for the
+  function, `.log()` on a line of its own for the operator. Any other
+  method call there was already refused.
+- `if`, `then` and `else` are keywords, and no longer names. In a
+  function, `if amount > 10000.0 then return true` was read as separate
+  statements, the last a `return`, so the function returned true on every
+  call, and `return x if x > 0 else 0` returned `x`. Both are refused,
+  with a hint: a block, `if c:`, or an expression with its `then` and its
+  `else`. A field named `if`, `then` or `else` is read between backticks.
+- A duration literal past 292 years, `106752d`. It had a value, while
+  `106752d + 0s` was refused for having none (E062). A parse error now,
+  with the literal.
 
 ### Changed (breaking): a forecast deeper than 32 is refused
 
@@ -436,6 +451,19 @@ It is the same window on both execution paths and in every build.
   was always a string there, `"7"` for 7). The key comes out as its value,
   `7.0` as `7` since the two are one key; an aggregate of the key field's
   name takes its place, so `k: last(k)` gives the event's own `7.0`.
+- A partitioned session window took an event within the gap of a session
+  its key had given, once another key had moved the clock past that
+  session and an event out of order had opened a new one: with a gap of
+  4 s, `u` at 16 s, `v` at 25 s, `u` at 21 s and `u` at 19 s gave `u` a
+  second session of two events. The event at 19 s is dropped and counted
+  in `late_events`, as without `.partition_by()`. The key is kept two gaps
+  longer for it; past that, a chain of events out of order, each within a
+  gap of the one before, can still reach back (windows-aggregations.md,
+  When windows close).
+- A window size given by a constant whose name starts with `session`,
+  `.window(session_len)`, made a session window of that gap, and dropped a
+  `sliding:` after it. It is the window of that size, as with any other
+  name; a session window is `.window(session: d)`.
 
 ### Changed (breaking): results that change, in expressions
 
@@ -504,6 +532,9 @@ It is the same window on both execution paths and in every build.
   that name, which had no value: a merge branch `.where(x > T)` dropped
   every event. A function's parameter, or a name its body assigns, hides
   the constant.
+- A comment between the words of `not in` or `is not` with no space
+  around it, `k not/* deny */in ["u", "v"]`, made the test `==`. It is
+  `not in`.
 
 ### Changed (breaking): joins are read as the engine runs them, or refused
 

@@ -2,7 +2,9 @@
 
 /// Parse a duration string like "5s", "100ms", "1h" into nanoseconds.
 ///
-/// Returns `Err` if the numeric value overflows `u64` when converted to nanoseconds.
+/// Returns `Err` if the numeric value overflows `u64` when converted to
+/// nanoseconds, or goes past `i64::MAX` nanoseconds (292 years), where a
+/// duration has no value.
 pub fn parse_duration(s: &str) -> Result<u64, String> {
     let len = s.len();
     let (num_str, unit) = if s.ends_with("ns") {
@@ -30,7 +32,7 @@ pub fn parse_duration(s: &str) -> Result<u64, String> {
         a.checked_mul(b)
             .ok_or_else(|| format!("duration overflows u64 nanoseconds: {s}"))
     };
-    match unit {
+    let nanos = match unit {
         "ns" => Ok(num),
         "us" => mul(num, 1_000),
         "ms" => mul(num, 1_000_000),
@@ -39,7 +41,15 @@ pub fn parse_duration(s: &str) -> Result<u64, String> {
         "h" => mul(num, 3_600_000_000_000),
         "d" => mul(num, 86_400_000_000_000),
         _ => Ok(0),
+    }?;
+    // The literal alone had a value there, while `106752d + 0s` is refused
+    // for having none (L27).
+    if nanos > i64::MAX as u64 {
+        return Err(format!(
+            "`{s}` is past 292 years, where a duration has no value"
+        ));
     }
+    Ok(nanos)
 }
 
 /// A timestamp literal (`@2024-01-15`, `@2024-01-15T10:30:00Z`,
@@ -340,6 +350,17 @@ mod tests {
         assert!(parse_duration("999999999999d").is_err());
         assert!(parse_duration("99999999999999999999h").is_err());
         assert!(parse_duration("18446744073709551616ns").is_err()); // u64::MAX + 1
+    }
+
+    #[test]
+    fn a_duration_past_292_years_has_no_value() {
+        assert_eq!(
+            parse_duration("9223372036854775807ns").unwrap(),
+            i64::MAX as u64
+        );
+        assert!(parse_duration("9223372036854775808ns").is_err());
+        assert!(parse_duration("106751d").is_ok());
+        assert!(parse_duration("106752d").is_err());
     }
 
     #[test]

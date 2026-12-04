@@ -3941,6 +3941,120 @@ fn is_not_and_not_in_parse() {
     assert!(step.is_ok(), "{step:?}");
 }
 
+/// A comment between the words of `not in` or `is not` with no space around
+/// it made the test `==` (L26).
+#[test]
+fn a_comment_glued_inside_not_in_or_is_not_changes_nothing() {
+    assert!(matches!(
+        emitted("x not/* c */in [1]"),
+        Expr::Binary {
+            op: BinOp::NotIn,
+            ..
+        }
+    ));
+    match emitted("x is/* c */not null") {
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } => assert!(matches!(*expr, Expr::Binary { op: BinOp::Is, .. })),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        emitted("x is/* not */null"),
+        Expr::Binary { op: BinOp::Is, .. }
+    ));
+}
+
+/// `.window(session: d)` is told by the parse tree: a size constant whose
+/// name starts with `session` is a size like any other, and a slide after
+/// it is kept (H40).
+#[test]
+fn a_window_size_constant_named_session_is_a_size() {
+    for (source, session, sliding) in [
+        (
+            "const session_len = 10s\nstream S = E.window(session_len)",
+            false,
+            false,
+        ),
+        (
+            "const session_len = 10s\nstream S = E.window(session_len, sliding: 2s)",
+            false,
+            true,
+        ),
+        ("stream S = E.window(session: 5m)", true, false),
+        ("stream S = E.window(session : 5m)", true, false),
+    ] {
+        let program = parse(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        let read = program
+            .statements
+            .iter()
+            .find_map(|s| match &s.node {
+                Stmt::StreamDecl { ops, .. } => ops.iter().find_map(|op| match op {
+                    StreamOp::Window(args) => {
+                        Some((args.session_gap.is_some(), args.sliding.is_some()))
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{source}: no window"));
+        assert_eq!(read, (session, sliding), "{source}");
+    }
+}
+
+/// A `.log()` glued to the end of a step's or a source's `where` is the
+/// method form of `log()`: the condition stopped before it, and the operator
+/// that logs the stream took its place (H41). It is refused with the call to
+/// write; the operator after a space or on a line of its own loads.
+#[test]
+fn a_log_call_glued_to_a_where_condition_is_refused() {
+    for (source, receiver) in [
+        (
+            "stream S = A as a\n    -> B where v > a.v.log()\n    .within(1m)\n    .emit(k: a.k)\n",
+            "a.v",
+        ),
+        (
+            "stream S = A where v > base.log()\n    .emit(v: v)\n",
+            "base",
+        ),
+    ] {
+        let refused = parse(source).expect_err(source);
+        let hint = match &refused {
+            varpulis_parser::ParseError::Located { hint, .. } => hint.clone(),
+            other => panic!("{source}: {other:?}"),
+        };
+        assert!(
+            hint.as_deref()
+                .is_some_and(|h| h.contains(&format!("`log({receiver})`"))),
+            "{source}: {hint:?}"
+        );
+    }
+    for source in [
+        "stream S = A as a\n    -> B where v > a.v .log()\n    .within(1m)\n    .emit(k: a.k)\n",
+        "stream S = A as a\n    -> B where v > a.v\n    .log()\n    .within(1m)\n    .emit(k: a.k)\n",
+        "stream S = A where v > base\n    .log()\n    .emit(v: v)\n",
+        "stream S = A.where(v > base).log()\n",
+    ] {
+        let parsed = parse(source);
+        assert!(parsed.is_ok(), "{source}: {:?}", parsed.err());
+    }
+}
+
+/// A duration literal past 292 years has no value, as `106752d + 0s` has
+/// none (L27): it is refused where it is written.
+#[test]
+fn a_duration_literal_past_292_years_is_refused_where_it_is_written() {
+    match parse("stream S = A\n    .emit(d: 106752d)\n").expect_err("past 292 years") {
+        varpulis_parser::ParseError::Located { line, message, .. } => {
+            assert_eq!(line, 2, "{message}");
+            assert!(message.contains("`106752d` is past 292 years"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let parsed = parse("stream S = A\n    .emit(d: 106751d)\n");
+    assert!(parsed.is_ok(), "{:?}", parsed.err());
+}
+
 /// A timestamp literal that is not a time is refused where it is written
 /// (M8): `@2026-02-31` was 3 March.
 #[test]

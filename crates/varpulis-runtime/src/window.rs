@@ -165,8 +165,8 @@ pub trait EventTimeWindow: std::fmt::Debug {
     /// The clock at which [`Self::close_next`] has something to do: close a
     /// window, or, for a window that holds nothing, the clock from which it
     /// can be dropped, any event it would refuse as late being refused by
-    /// the clock alone from then on. `None`: it holds nothing and has
-    /// closed nothing.
+    /// the clock alone from then on (for a session window, see its own).
+    /// `None`: it holds nothing and has closed nothing.
     fn wake_at(&self) -> Option<DateTime<Utc>>;
 
     /// Whether it holds no event.
@@ -644,7 +644,12 @@ impl EventTimeWindow for SessionWindow {
     fn wake_at(&self) -> Option<DateTime<Utc>> {
         let at = match self.sessions.first() {
             Some(session) => session.end,
-            None => self.closed_through?,
+            // Two gaps past where its sessions closed. Before that, an event
+            // out of order can open a session that reaches into the gap of a
+            // closed one, and an event that joins it there is late only by
+            // this window (H39). After it, only a chain of such events, each
+            // within a gap of the one before, reaches back that far.
+            None => later(self.closed_through?, self.gap),
         };
         Some(later(later(at, self.gap), Duration::nanoseconds(1)))
     }
@@ -687,6 +692,7 @@ impl EventTimeWindow for SessionWindow {
 /// A key whose windows hold nothing is dropped once any event it would
 /// refuse as late is refused by the clock alone, so the keys held are
 /// bounded by the events of the last windows, not by every key ever seen.
+/// A session window's key is kept a gap longer (see its `wake_at`).
 #[derive(Debug)]
 pub struct Partitioned<W> {
     partition_key: String,
@@ -2361,6 +2367,30 @@ mod tests {
         assert!(!w.add(ev(7.0)), "within the gap of the closed session");
         assert!(w.add(ev(16.0)), "within the gap of the open one");
         assert_eq!(w.late_events(), 2);
+    }
+
+    #[test]
+    fn a_partitioned_session_keeps_a_key_two_gaps_past_its_closed_sessions() {
+        // H39: another key moves the clock past u's session, which closes
+        // (u is late through 20 s); u at 21 opens a session, and u at 19,
+        // within the gap of the closed one, would have joined it.
+        let mut w = PartitionedSessionWindow::new("k".to_string(), Duration::seconds(4));
+        assert!(w.add(keyed(16.0, "u")));
+        assert!(w.add(keyed(25.0, "v")));
+        assert_eq!(w.close_through(at(25.0)).len(), 1);
+        assert!(w.add(keyed(21.0, "u")));
+        assert!(
+            !w.add(keyed(19.0, "u")),
+            "within the gap of u's closed session"
+        );
+        assert_eq!(w.late_events(), 1);
+        // The emptied key goes once the clock is two gaps past 20 s.
+        let mut w = PartitionedSessionWindow::new("k".to_string(), Duration::seconds(4));
+        w.add(keyed(16.0, "u"));
+        assert_eq!(w.close_through(at(28.0)).len(), 1);
+        assert_eq!(w.partition_count(), 1, "kept through 28 s");
+        assert!(w.close_through(at(28.5)).is_empty());
+        assert_eq!(w.partition_count(), 0, "dropped past 28 s");
     }
 
     #[test]
