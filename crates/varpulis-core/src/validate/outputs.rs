@@ -6,13 +6,14 @@
 //! name kept the last: `.emit(y: x, y: 7)` gave `y` 7 (M39). Both are
 //! refused here, wherever a name becomes an output field: `.emit()`,
 //! `.emit as T()`, an `emit` statement, `.select()` and `.aggregate()`, a
-//! name between backticks as a bare one.
+//! name between backticks as a bare one. `.select(timestamp)` is told to
+//! leave the field out: it reads the event's time, which the output carries.
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
 use super::{Diagnostic, RelatedSpan, Severity, Validator};
-use crate::ast::{Program, SelectItem, Stmt, StreamOp};
+use crate::ast::{Expr, Program, SelectItem, Stmt, StreamOp};
 use crate::span::{Span, Spanned};
 
 /// An output field named `timestamp`.
@@ -35,7 +36,7 @@ fn statement(v: &mut Validator, stmt: &Stmt, span: Span) {
     match stmt {
         Stmt::Emit { event_type, fields } => {
             let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
-            fields_of(v, &format!("emit {event_type}()"), &names, span);
+            fields_of(v, &format!("emit {event_type}()"), &names, &[], span);
         }
         Stmt::StreamDecl { ops, op_spans, .. } => {
             for (i, op) in ops.iter().enumerate() {
@@ -50,7 +51,7 @@ fn statement(v: &mut Validator, stmt: &Stmt, span: Span) {
                             .as_ref()
                             .map_or_else(|| ".emit()".to_string(), |t| format!(".emit as {t}()"));
                         let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
-                        fields_of(v, &what, &names, op_span);
+                        fields_of(v, &what, &names, &[], op_span);
                     }
                     StreamOp::Select(items) => {
                         let names: Vec<&str> = items
@@ -61,11 +62,21 @@ fn statement(v: &mut Validator, stmt: &Stmt, span: Span) {
                                 }
                             })
                             .collect();
-                        fields_of(v, ".select()", &names, op_span);
+                        // `.select(timestamp)` reads a field under its own
+                        // name: the event's time, which the output carries.
+                        let read_as_named: Vec<bool> = items
+                            .iter()
+                            .map(|item| match item {
+                                SelectItem::Field(_) => true,
+                                SelectItem::Alias(name, Expr::Ident(read)) => read == name,
+                                SelectItem::Alias(..) => false,
+                            })
+                            .collect();
+                        fields_of(v, ".select()", &names, &read_as_named, op_span);
                     }
                     StreamOp::Aggregate(items) => {
                         let names: Vec<&str> = items.iter().map(|i| i.alias.as_str()).collect();
-                        fields_of(v, ".aggregate()", &names, op_span);
+                        fields_of(v, ".aggregate()", &names, &[], op_span);
                     }
                     _ => {}
                 }
@@ -93,8 +104,9 @@ fn statement(v: &mut Validator, stmt: &Stmt, span: Span) {
 }
 
 /// The fields `names` of one list, `what` as a message gives it, written
-/// at `span`.
-fn fields_of(v: &mut Validator, what: &str, names: &[&str], span: Span) {
+/// at `span`. `read_as_named` says, by position, which read a field under
+/// their own name (`.select(timestamp)`); none when it is empty.
+fn fields_of(v: &mut Validator, what: &str, names: &[&str], read_as_named: &[bool], span: Span) {
     let at = written_at(v, names, span);
     let mut first: HashMap<&str, usize> = HashMap::new();
     for (i, &name) in names.iter().enumerate() {
@@ -107,9 +119,14 @@ fn fields_of(v: &mut Validator, what: &str, names: &[&str], span: Span) {
                 ),
                 code: Some(TIMESTAMP_FIELD),
                 hint: Some(
-                    "an output's `timestamp` is the event's time: name the field otherwise, \
-                     `event_time` for example"
-                        .to_string(),
+                    if read_as_named.get(i).copied().unwrap_or(false) {
+                        "the output always carries the event's time: leave `timestamp` out of \
+                         the list"
+                    } else {
+                        "an output's `timestamp` is the event's time: name the field otherwise, \
+                         `event_time` for example"
+                    }
+                    .to_string(),
                 ),
                 related: Vec::new(),
             });

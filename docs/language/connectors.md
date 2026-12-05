@@ -160,19 +160,23 @@ Events received from MQTT must be JSON with an `event_type` field (or `type` for
 
 ### Output Format
 
-Stream `.emit()` results are published as JSON:
+Stream `.emit()` results are published as one flat JSON object: the
+output's type under `event_type`, its time under `timestamp` (RFC 3339,
+UTC), then the fields in the order the `.emit()` names them.
 
 ```json
 {
   "event_type": "HighTempAlert",
-  "data": {
-    "alert_type": "HIGH_TEMPERATURE",
-    "zone": "lobby",
-    "temperature": 45.2
-  },
-  "timestamp": "2026-02-04T10:30:00Z"
+  "timestamp": "2026-02-04T10:30:00Z",
+  "alert_type": "HIGH_TEMPERATURE",
+  "zone": "lobby",
+  "temperature": 45.2
 }
 ```
+
+The type is the stream's name, the `T` of `.emit as T()`, or the value of
+an `event_type` field the `.emit()` names. Each key is written once (see
+[The names of output fields](syntax.md#the-names-of-output-fields)).
 
 ### Complete Example
 

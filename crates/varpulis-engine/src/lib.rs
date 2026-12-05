@@ -181,13 +181,16 @@ pub struct Emit {
     /// one is an intermediate result the host may log, forward, or drop.
     pub sink: Option<SinkBinding>,
     /// The event itself. Its `event_type` is the stream name, or the type
-    /// the stream's `.emit as T` names.
+    /// the stream's `.emit as T` names, whatever `event_type` field it
+    /// carries: the type streams read it by.
     pub event: Event,
 }
 
 impl Emit {
     /// The payload the Varpulis NATS sink would publish for this event:
-    /// `{"event_type": ..., "timestamp": ..., <fields>...}`.
+    /// `{"event_type": ..., "timestamp": ..., <fields>...}`, each key once.
+    /// Its `event_type` is the `event_type` field the emit names, when it
+    /// names one, and the event's type otherwise.
     ///
     /// Using the sink's own encoding means a host that embeds the engine
     /// publishes byte-for-byte what a Varpulis worker would have published.
@@ -932,6 +935,74 @@ mod tests {
         assert!(
             text.contains("\n  hint: for the function, write `log(base)`"),
             "{text}"
+        );
+    }
+
+    /// H44: an `.emit()` that names an `event_type` is published with it,
+    /// one `event_type` key in the envelope's place, and so is an `.emit as
+    /// T`. Inside the engine the event keeps the stream's name, or `T`, and
+    /// the streams that read it read it by that name.
+    #[test]
+    fn a_named_event_type_is_published_once_and_the_event_keeps_its_own() {
+        let mut program = Program::compile(
+            "event A:\n    x: int\n\nevent B:\n    x: int\n\nevent Alert:\n    y: int\n\n\
+             stream S = A\n    .emit(event_type: \"Z\", y: x)\n\n\
+             stream T = B\n    .emit as Alert(event_type: 7, y: x)\n\n\
+             stream U = B\n    .emit as Note(y: x)\n\n\
+             stream D = S\n    .emit(n: y)\n\n\
+             stream E = Alert\n    .emit(m: y)\n\n\
+             event Note:\n    y: int\n",
+        )
+        .unwrap();
+        let mut out = program
+            .feed_json("A", br#"{"ts":1770201000000,"x":1}"#)
+            .unwrap();
+        out.extend(
+            program
+                .feed_json("B", br#"{"ts":1770201000000,"x":2}"#)
+                .unwrap(),
+        );
+        let mut got: Vec<(String, String, String)> = out
+            .iter()
+            .map(|e| {
+                (
+                    e.stream.clone(),
+                    e.event.event_type.to_string(),
+                    String::from_utf8(e.to_payload()).unwrap(),
+                )
+            })
+            .collect();
+        got.sort();
+        let at = r#""timestamp":"2026-02-04T10:30:00Z""#;
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "D".into(),
+                    "D".into(),
+                    format!(r#"{{"event_type":"D",{at},"n":1}}"#)
+                ),
+                (
+                    "E".into(),
+                    "E".into(),
+                    format!(r#"{{"event_type":"E",{at},"m":2}}"#)
+                ),
+                (
+                    "S".into(),
+                    "S".into(),
+                    format!(r#"{{"event_type":"Z",{at},"y":1}}"#)
+                ),
+                (
+                    "T".into(),
+                    "Alert".into(),
+                    format!(r#"{{"event_type":7,{at},"y":2}}"#)
+                ),
+                (
+                    "U".into(),
+                    "Note".into(),
+                    format!(r#"{{"event_type":"Note",{at},"y":2}}"#)
+                ),
+            ]
         );
     }
 

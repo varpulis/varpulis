@@ -1880,6 +1880,37 @@ fn an_output_field_named_timestamp_is_refused() {
     );
 }
 
+/// E048's hint for `.select(timestamp)`, which reads the event's time into
+/// the field: the output carries it already, so the field is left out. A
+/// field that gives `timestamp` another value is named otherwise.
+#[test]
+fn the_hint_for_a_selected_timestamp_is_to_leave_it_out() {
+    let hint = |code: &str| {
+        validate(code, &parse(code).unwrap())
+            .diagnostics
+            .iter()
+            .find(|d| d.code == Some("E048"))
+            .and_then(|d| d.hint.clone())
+            .unwrap_or_default()
+    };
+    for code in [
+        "stream S = A\n    .select(timestamp, y: x)\n",
+        "stream S = A\n    .select(y: x, timestamp: timestamp)\n",
+    ] {
+        assert_eq!(
+            hint(code),
+            "the output always carries the event's time: leave `timestamp` out of the list",
+            "{code}"
+        );
+    }
+    for code in [
+        "stream S = A\n    .select(y: x, timestamp: x)\n",
+        "stream S = A\n    .emit(timestamp: timestamp)\n",
+    ] {
+        assert!(hint(code).contains("name the field otherwise"), "{code}");
+    }
+}
+
 /// E049: two output fields of one list with one name, of which the output
 /// kept the last (M39), in each list where a name becomes an output field.
 /// The hint gives both places, and the second points at the first.
