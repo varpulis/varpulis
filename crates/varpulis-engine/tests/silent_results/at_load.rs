@@ -518,6 +518,30 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "1:1:",
         "aliases `x` and `x_y` collide",
     ),
+    // H43: an output carries the event's time under `timestamp`, and left
+    // out a field of that name (E048).
+    (
+        "stream S = A as a -> B as b\n    .within(1m)\n    .emit(timestamp: a.ts, y: b.x)\n",
+        "3:11:",
+        "`.emit()` names a field `timestamp`, which the output would leave out",
+    ),
+    (
+        "stream S = A\n    .window(1m)\n    .aggregate(n: count(), timestamp: last(ts))\n    \
+         .emit(n: n)\n",
+        "3:28:",
+        "`.aggregate()` names a field `timestamp`",
+    ),
+    // M39: of two output fields with one name, the last was kept (E049).
+    (
+        "stream S = A\n    .emit(y: x, y: 7)\n",
+        "2:17:",
+        "`.emit()` names two fields `y`: the output would keep the last",
+    ),
+    (
+        "event Alert:\n    y: int\n\nstream S = A\n    .emit as Alert(y: x, `y`: 7)\n",
+        "5:26:",
+        "`.emit as Alert()` names two fields `y`",
+    ),
     // A closure is a step of a sequence: `all A as b` with no `->` ran as
     // a plain stream, so `count(b)` and `b.x` had no value.
     (
@@ -672,6 +696,35 @@ fn the_working_forms_of_what_pr_5_refuses_load() {
             panic!("{e}\n{vpl}");
         }
     }
+}
+
+/// H43 and M39: a field named as E048's hint says carries its value next
+/// to the output's `timestamp`, and `event_type:` still sets the output's
+/// type.
+#[test]
+fn an_output_field_named_otherwise_than_timestamp_carries_its_value() {
+    let out = emits(
+        "stream S = A as a -> B as b\n    .within(1m)\n    .emit(event_time: a.at, y: b.x)\n",
+        &[
+            ("A", 0, r#""at":"2026-03-01T10:00:00Z""#),
+            ("B", 5, r#""x":3"#),
+        ],
+    );
+    assert_eq!(
+        out,
+        vec![serde_json::json!({"event_time": "2026-03-01T10:00:00Z", "y": 3})]
+    );
+    let mut program = Program::compile("stream S = A\n    .emit(event_type: \"Z\", y: x)\n")
+        .unwrap_or_else(|e| panic!("{e}"));
+    let out = program
+        .feed_json("A", br#"{"ts":1700000000000,"x":1}"#)
+        .unwrap();
+    assert_eq!(
+        out.iter()
+            .map(|e| e.to_json()["event_type"].clone())
+            .collect::<Vec<_>>(),
+        vec![serde_json::json!("Z")]
+    );
 }
 
 /// Review R4: every operator of E023's refused arm, written after

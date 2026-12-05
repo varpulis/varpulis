@@ -10,6 +10,7 @@ pub mod builtins;
 mod checks;
 pub mod join;
 pub mod names;
+mod outputs;
 pub mod scope;
 mod suggest;
 pub mod support;
@@ -380,6 +381,7 @@ fn validate_inner(
     // Pass 2: semantic checks
     checks::pass2_semantic(&mut v, program);
     values::check_program(&mut v, program);
+    outputs::check_program(&mut v, program);
 
     (v.diagnostics, v.symbols)
 }

@@ -1845,6 +1845,71 @@ fn aliases_whose_fields_collide_are_refused() {
     assert!(!has_code(&d, "E047"), "{d:?}");
 }
 
+/// E048: an output field named `timestamp`, which the output left out for
+/// the event's time (H43), in each list where a name becomes an output
+/// field, bare or between backticks. `event_type` sets the output's type
+/// and stays.
+#[test]
+fn an_output_field_named_timestamp_is_refused() {
+    for vpl in [
+        "stream S = A\n    .emit(timestamp: x, y: x)\n",
+        "stream S = A\n    .emit(`timestamp`: x)\n",
+        "event Alert:\n    y: int\n\nstream S = A\n    .emit as Alert(y: x, timestamp: 1)\n",
+        "fn f(x: int) -> int:\n    emit Alert(timestamp: x)\n    return x\n",
+        "stream S = A\n    .select(timestamp, y: x)\n",
+        "stream S = A\n    .select(y: x, timestamp: x)\n",
+        "stream S = A\n    .window(1m)\n    .aggregate(timestamp: last(ts), n: count())\n    .emit(n: n)\n",
+    ] {
+        assert!(has_error(&validate_vpl(vpl), "E048"), "{vpl}");
+    }
+    for vpl in [
+        "stream S = A\n    .emit(event_type: \"Z\", y: x)\n",
+        "stream S = A\n    .emit(event_time: timestamp, y: x)\n",
+        "stream S = A\n    .where(timestamp > @2026-01-01)\n    .emit(y: x)\n",
+    ] {
+        assert!(!has_code(&validate_vpl(vpl), "E048"), "{vpl}");
+    }
+    let code = "stream S = A\n    .emit(y: x, timestamp: x)\n";
+    let result = validate(code, &parse(code).unwrap());
+    let text = result.format(code);
+    assert!(
+        text.contains("2:17: error[E048]")
+            && text.contains("hint: an output's `timestamp` is the event's time")
+            && text.contains("`event_time`"),
+        "{text}"
+    );
+}
+
+/// E049: two output fields of one list with one name, of which the output
+/// kept the last (M39), in each list where a name becomes an output field.
+/// The hint gives both places, and the second points at the first.
+#[test]
+fn two_output_fields_with_one_name_are_refused() {
+    for vpl in [
+        "stream S = A\n    .emit(y: x, y: 7)\n",
+        "stream S = A\n    .emit(y: x, `y`: 7)\n",
+        "event Alert:\n    y: int\n\nstream S = A\n    .emit as Alert(y: x, y: 7)\n",
+        "fn f(x: int) -> int:\n    emit Alert(y: x, y: 7)\n    return x\n",
+        "stream S = A\n    .select(y, y: x)\n",
+        "stream S = A\n    .window(1m)\n    .aggregate(n: count(), n: sum(x))\n    .emit(n: n)\n",
+    ] {
+        assert!(has_error(&validate_vpl(vpl), "E049"), "{vpl}");
+    }
+    let ok = validate_vpl(
+        "stream S = A\n    .window(1m)\n    .aggregate(n: count(), y: sum(x))\n    .emit(n: n, y: y)\n",
+    );
+    assert!(!has_code(&ok, "E049"), "{ok:?}");
+    let code = "stream S = A\n    .emit(y: x,\n          z: 1,\n          y: 7)\n";
+    let result = validate(code, &parse(code).unwrap());
+    let text = result.format(code);
+    assert!(
+        text.contains("4:11: error[E049] `.emit()` names two fields `y`")
+            && text.contains("hint: `y` is its 1st field and its 3rd")
+            && text.contains("  2:11: the first `y` is here"),
+        "{text}"
+    );
+}
+
 /// A closure is a step of a sequence: with no `->` it is refused (E020).
 /// The hint offers a named pattern of the closure alone, which runs, and
 /// gives it the alias written (the review of #333, B2).

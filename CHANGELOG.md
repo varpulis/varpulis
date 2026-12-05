@@ -220,6 +220,17 @@ at load, with the line, the construct as written and what is accepted.
   without its hint, which for these refusals is what says what to write.
   `Program::compile` now puts the hint under the message
   (`Error::Parse`), as it does a diagnostic's.
+- An output field named `timestamp`. An output carries the event's time
+  under `timestamp`, and a field of that name was left out of it, so
+  `.emit(timestamp: a.ts, y: x)` published the event's time. E048, with a
+  hint: name the field otherwise, `event_time` for example.
+- Two output fields of one list with one name: `.emit(y: x, y: 7)` gave
+  `y` 7. E049, with the place of both.
+
+  Both are refused in each list where a name becomes an output field:
+  `.emit()`, `.emit as T()`, an `emit` statement, `.select()` and
+  `.aggregate()`, and in `.emit()` a name between backticks as a bare
+  one. `event_type:` is not refused: it sets the output's type.
 
 ### Changed (breaking): a forecast deeper than 32 is refused
 
