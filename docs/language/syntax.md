@@ -295,6 +295,16 @@ An emitted field takes such a name between backticks too,
 `` .emit(`c-ip`: ip, `if`: flag) ``. The other names you give (streams,
 aggregates, the fields of an `event`) stay identifiers.
 
+### The names of output fields
+
+An output carries its type under `event_type`, the event's time under
+`timestamp`, and the fields its list names. A field named `timestamp`
+would be left out of it, so it is refused (E048): name it otherwise,
+`event_time` for example. A list that names one field twice would keep
+the last, and is refused too (E049), with the place of both. Both hold in
+`.emit()`, `.emit as T()`, an `emit` statement, `.select()` and
+`.aggregate()`.
+
 ### Stream with Projection
 
 ```varpulis
