@@ -223,14 +223,16 @@ at load, with the line, the construct as written and what is accepted.
 - An output field named `timestamp`. An output carries the event's time
   under `timestamp`, and a field of that name was left out of it, so
   `.emit(timestamp: a.ts, y: x)` published the event's time. E048, with a
-  hint: name the field otherwise, `event_time` for example.
+  hint: name the field otherwise, `event_time` for example, or for
+  `.select(timestamp)`, which reads the event's time, leave it out.
 - Two output fields of one list with one name: `.emit(y: x, y: 7)` gave
   `y` 7. E049, with the place of both.
 
   Both are refused in each list where a name becomes an output field:
   `.emit()`, `.emit as T()`, an `emit` statement, `.select()` and
   `.aggregate()`, and in `.emit()` a name between backticks as a bare
-  one. `event_type:` is not refused: it sets the output's type.
+  one. `event_type:` is not refused: it sets the type the output is
+  published with (below, "an output names its `event_type` once").
 
 ### Changed (breaking): a forecast deeper than 32 is refused
 
@@ -700,6 +702,20 @@ follows are an absence, `A as a -> NOT B where k == a.k within 5m`.
   of it. It refused them, and its hint led to a stream whose lateness did
   not apply. A `.partition_by()` that nothing after it reads is a setting,
   as `.watermark()` is.
+
+### Fixed: an output names its `event_type` once
+
+An `.emit()` that names an `event_type` field, as the SIEM labs' alerts do
+(`.emit(event_type: "SigmaAlert", ...)`), was published with two
+`event_type` keys: the stream's name, then the field. A reader that keeps
+the last key saw the field, one that keeps the first saw the stream's
+name, and a strict reader refused the document. The payload now has one
+`event_type`, in its place: the field's value, written as it is, or the
+stream's name when the emit names none. `.emit as T()` is the same, with
+`T` for the stream's name. Inside the engine the event keeps its type, the
+stream's name or `T`: the streams that read it read it by that type, and
+`Emit::event` carries it. This is the payload of the file and HTTP sinks
+and of `Emit::to_payload` and `Emit::to_json`.
 
 ### Fixed: `.enrich()` reads what the program declares
 

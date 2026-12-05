@@ -298,12 +298,20 @@ aggregates, the fields of an `event`) stay identifiers.
 ### The names of output fields
 
 An output carries its type under `event_type`, the event's time under
-`timestamp`, and the fields its list names. A field named `timestamp`
-would be left out of it, so it is refused (E048): name it otherwise,
-`event_time` for example. A list that names one field twice would keep
-the last, and is refused too (E049), with the place of both. Both hold in
-`.emit()`, `.emit as T()`, an `emit` statement, `.select()` and
-`.aggregate()`.
+`timestamp`, and the fields its list names, each key once. A field named
+`timestamp` would be left out of it, so it is refused (E048): name it
+otherwise, `event_time` for example. `.select(timestamp)` is told to leave
+it out, since the output always carries the event's time. A list that
+names one field twice would keep the last, and is refused too (E049), with
+the place of both. Both hold in `.emit()`, `.emit as T()`, an `emit`
+statement, `.select()` and `.aggregate()`.
+
+A field named `event_type` is the type the output is published with:
+`.emit(event_type: "SigmaAlert", host: Hostname)` is published as
+`{"event_type": "SigmaAlert", "timestamp": ..., "host": ...}`, with the
+value as it is. Inside the engine the event keeps its own type, the
+stream's name, or `T` after `.emit as T()`. A stream that reads it names
+that type, and a host finds it in `Emit::event`.
 
 ### Stream with Projection
 

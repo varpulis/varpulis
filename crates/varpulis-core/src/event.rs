@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 pub use crate::value::FxIndexMap;
 use crate::Value;
 
+/// The key of an output's type in the sink payload, and the data field
+/// that names it.
+const TYPE_KEY: &str = "event_type";
+
 /// Type alias for field name keys using `Arc<str>` for O(1) cloning.
 pub type FieldKey = Arc<str>;
 
@@ -161,7 +165,14 @@ impl Event {
         self.data.get(key).and_then(|v| v.as_str())
     }
 
-    /// Serialize for sink output: event_type + timestamp + data fields.
+    /// Serialize for sink output: one flat JSON object, `event_type`, then
+    /// `timestamp`, then the data fields in their order.
+    ///
+    /// Each key is written once. `timestamp` is the event's time, and a
+    /// data field of that name is left out. `event_type` is the value of the
+    /// data field `event_type` when there is one (`.emit(event_type: "Z")`),
+    /// written as it is, and the event's type otherwise; the event keeps its
+    /// type, which streams read it by.
     pub fn to_sink_payload(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(256);
         self.write_sink_payload(&mut buf);
@@ -180,12 +191,18 @@ impl Event {
         let mut map = ser
             .serialize_map(Some(2 + self.data.len()))
             .expect("serialize_map to Vec<u8> should not fail");
-        map.serialize_entry("event_type", self.event_type.as_ref())
-            .expect("serializing event_type entry should not fail");
+        // The type the output names is the one it is published with, in
+        // the envelope's place: a second `event_type` key after the first
+        // was read as the first, the last or an error, by reader.
+        match self.data.get(TYPE_KEY) {
+            Some(named) => map.serialize_entry(TYPE_KEY, named),
+            None => map.serialize_entry(TYPE_KEY, self.event_type.as_ref()),
+        }
+        .expect("serializing event_type entry should not fail");
         map.serialize_entry("timestamp", &self.timestamp)
             .expect("serializing timestamp entry should not fail");
         for (k, v) in &self.data {
-            if k.as_ref() != "timestamp" {
+            if k.as_ref() != "timestamp" && k.as_ref() != TYPE_KEY {
                 map.serialize_entry(k.as_ref(), v)
                     .expect("serializing data field entry should not fail");
             }
@@ -331,5 +348,43 @@ mod tests {
         assert_eq!(json["amount"], 99);
         // timestamp should be present in the output
         assert!(json.get("timestamp").is_some());
+    }
+
+    /// H44: a data field `event_type` is the payload's type, written once
+    /// in the envelope's place and as it is; without one, the event's type.
+    /// The event keeps its type. `timestamp` is the event's time, once.
+    #[test]
+    fn the_payload_writes_each_key_once() {
+        let ts = Utc.with_ymd_and_hms(2026, 2, 4, 10, 30, 0).unwrap();
+        let named = |ty: Value| {
+            Event::new("S")
+                .with_timestamp(ts)
+                .with_field("y", 1i64)
+                .with_field("event_type", ty)
+                .with_field("z", 2i64)
+        };
+        let text = |e: &Event| String::from_utf8(e.to_sink_payload()).unwrap();
+        assert_eq!(
+            text(&named(Value::str("Z"))),
+            r#"{"event_type":"Z","timestamp":"2026-02-04T10:30:00Z","y":1,"z":2}"#
+        );
+        assert_eq!(
+            text(&named(Value::Int(7))),
+            r#"{"event_type":7,"timestamp":"2026-02-04T10:30:00Z","y":1,"z":2}"#
+        );
+        assert_eq!(
+            text(&named(Value::Null)),
+            r#"{"event_type":null,"timestamp":"2026-02-04T10:30:00Z","y":1,"z":2}"#
+        );
+        assert_eq!(&*named(Value::str("Z")).event_type, "S");
+        let plain = Event::new("S").with_timestamp(ts).with_field("y", 1i64);
+        assert_eq!(
+            text(&plain),
+            r#"{"event_type":"S","timestamp":"2026-02-04T10:30:00Z","y":1}"#
+        );
+        assert_eq!(
+            text(&plain.with_field("timestamp", 5i64)),
+            r#"{"event_type":"S","timestamp":"2026-02-04T10:30:00Z","y":1}"#
+        );
     }
 }
