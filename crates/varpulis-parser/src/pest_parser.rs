@@ -1342,8 +1342,10 @@ fn parse_stream_expr(
 
 /// A step's or a source's `where` stops before a member that a `(` follows,
 /// so `-> B where v > a.v.log()` read `v > a.v` and a `.log()` operator
-/// after it (H41). The operator with no argument, glued to the end of such
-/// a condition, is refused: it is the method form of the `log` function.
+/// after it (H41), and so did `v > a.v .log()`; in `.where()` the same text
+/// is the `log` function. The operator with no argument, on the line of
+/// such a condition, glued or not, is refused. On a line of its own it is
+/// the operator.
 fn refuse_log_cut_from_a_condition(
     previous: &pest::iterators::Pair<Rule>,
     op: &pest::iterators::Pair<Rule>,
@@ -1366,22 +1368,32 @@ fn refuse_log_cut_from_a_condition(
     let Some(receiver) = receiver else {
         return Ok(());
     };
-    // The condition's last term spans the space before the operator: an
-    // operator after a space or on a line of its own is one.
-    let receiver = receiver.as_str();
-    if receiver.ends_with(char::is_whitespace) {
+    // The condition's last term spans the spaces and the comments between
+    // it and the operator: on a line of its own, the operator ends it with
+    // a line break and spaces.
+    let text = receiver.as_str();
+    if text
+        .rsplit_once('\n')
+        .is_some_and(|(_, line)| line.trim().is_empty())
+    {
         return Ok(());
+    }
+    // The term as written, without the comments after it; one that ends in
+    // `*/` outside a string is a comment.
+    let mut term = text.trim_end();
+    while let Some(start) = term.strip_suffix("*/").and_then(|t| t.rfind("/*")) {
+        term = term[..start].trim_end();
     }
     Err(ParseError::Located {
         line: 0,
         column: 0,
         position: source_span(op).start,
         message: format!(
-            "`{receiver}.log()` ends a `where` condition, which stops at `{receiver}`: \
-             `.log()` would be read as the operator that logs the stream"
+            "`.log()` on the line of a `where` condition: the condition stops at `{term}`, \
+             and `.log()` would be read as the operator that logs the stream"
         ),
         hint: Some(format!(
-            "for the function, write `log({receiver})`; \
+            "for the function, write `log({term})`; \
              for the operator, put `.log()` on a line of its own"
         )),
     })
@@ -1900,11 +1912,17 @@ fn parse_dot_op(pair: pest::iterators::Pair<Rule>) -> ParseResult<StreamOp> {
                                 .to_string(),
                         );
                     }
-                    Rule::named_arg_list => {
+                    Rule::emit_field_list => {
                         for arg in p.into_inner() {
+                            let quoted = arg
+                                .clone()
+                                .into_inner()
+                                .next()
+                                .is_some_and(|name| name.as_rule() == Rule::quoted_identifier);
                             let parsed = parse_named_arg(arg)?;
-                            // Extract `context: ctx_name` as target_context
-                            if parsed.name == "context" {
+                            // Extract `context: ctx_name` as target_context;
+                            // `` `context` `` names a field.
+                            if parsed.name == "context" && !quoted {
                                 if let Expr::Ident(ctx_name) = &parsed.value {
                                     target_context = Some(ctx_name.clone());
                                     continue;
@@ -2468,7 +2486,8 @@ fn parse_agg_item(pair: pest::iterators::Pair<Rule>) -> ParseResult<AggItem> {
 
 fn parse_named_arg(pair: pest::iterators::Pair<Rule>) -> ParseResult<NamedArg> {
     let mut inner = pair.into_inner();
-    let name = inner.expect_next("argument name")?.as_str().to_string();
+    // An output field of `.emit()` may be written between backticks.
+    let name = identifier_name(inner.expect_next("argument name")?.as_str());
     let value = parse_expr(inner.expect_next("argument value")?)?;
     Ok(NamedArg { name, value })
 }

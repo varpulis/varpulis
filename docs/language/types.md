@@ -272,6 +272,7 @@ items.filter(i => i.active).map(i => i.name).join(", ")
 
 In the `where` of a step (`-> B where ...`) or of a source (`A where ...`),
 a method call is refused when the program loads: write the function there,
-`log(a.v)`, not `a.v.log()`. A `.log()` glued to the end of such a
-condition was read as the operator that logs the stream, and the condition
-lost its call.
+`log(a.v)`, not `a.v.log()`. A `.log()` at the end of such a condition, on
+its line, glued or after a space, was read as the operator that logs the
+stream, and the condition lost its call. On a line of its own, `.log()` is
+that operator.

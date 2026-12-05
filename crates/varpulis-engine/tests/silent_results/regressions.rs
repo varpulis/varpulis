@@ -2231,6 +2231,44 @@ fn a_partitioned_session_drops_an_event_within_the_gap_of_a_session_it_gave() {
     assert_eq!(losses.late_events, 1, "{losses:?}");
 }
 
+/// H39, a chain (review of #338). windows-aggregations.md, "When windows
+/// close": a partitioned window forgets a key once the clock is more than
+/// three gaps past the last event of its last session, and a key's session
+/// window takes no event stamped more than two gaps before the clock it
+/// opened at. Past the first bound, events out of order, each within a gap
+/// before the one before, joined a session the first of them opened, the
+/// last within the gap of a session the key had given, and nothing was
+/// counted.
+#[test]
+fn a_partitioned_session_drops_a_chain_that_reaches_back_past_its_bound() {
+    use serde_json::json;
+    let (out, losses) = counted(
+        "stream S = A\n    .partition_by(k)\n    .window(session: 4s)\n    \
+         .aggregate(n: count(), s: sum(x))\n    .emit(k: k, n: n, s: s)\n",
+        &[
+            ("A", 16, r#""k":"u","x":5"#),
+            // The clock at 30 s: u's session gives its result, and u is
+            // forgotten (28 s is three gaps past its last event).
+            ("A", 30, r#""k":"v","x":6"#),
+            // u's window opens again at 30 s, so it takes nothing stamped
+            // before 22 s.
+            ("A", 26, r#""k":"u","x":1"#),
+            ("A", 23, r#""k":"u","x":2"#),
+            // Within a gap of 23 s, and of u's first session: late.
+            ("A", 19, r#""k":"u","x":100"#),
+        ],
+    );
+    assert_eq!(
+        sorted_emits(out),
+        sorted_emits(vec![
+            json!({"k": "u", "n": 1, "s": 5.0}),
+            json!({"k": "u", "n": 2, "s": 3.0}),
+            json!({"k": "v", "n": 1, "s": 6.0}),
+        ])
+    );
+    assert_eq!(losses.late_events, 1, "{losses:?}");
+}
+
 /// L25. cli-reference.md gives an event file line as `Type { field: value,
 /// ... }`; the reader takes a key written in quotes with its quotes, so the
 /// field reaches the program under another name and every filter on it

@@ -34,8 +34,8 @@ set aside and not implemented at all.
 | `continue` | Skip to next iteration |
 | `return` | Return a value |
 
-`if`, `then` and `else` are not names: a field called so is read between
-backticks, `` `if` `` (see
+`if`, `then` and `else` are not names: a field called so is read, and
+emitted, between backticks, `` `if` `` (see
 [Field names that are not identifiers](syntax.md#field-names-that-are-not-identifiers)).
 A line of a function that starts with `if` is a block, `if c:`, or an
 expression that has its `then` and its `else`. `if c then return true` is

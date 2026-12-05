@@ -31,6 +31,13 @@
 //! - "A window dates its result at its last event"; "Each result of
 //!   `.aggregate()` carries its key under the key field's name"; "At the end
 //!   of a bounded input, every window closes."
+//! - Partitioned session windows: a key is forgotten "once the clock is more
+//!   than three gaps past the last event of the key's last session", and
+//!   "A key's session window, opened by the key's first event or by its
+//!   first event after the key was forgotten, takes no event stamped more
+//!   than two gaps before the clock at that moment". Forgetting a tumbling
+//!   window's key changes nothing (the clock alone refuses its late
+//!   events), so the oracle keeps those.
 //!
 //! One case the rules leave open, and the oracle leaves undecided: an event
 //! stamped before the start of its key's open tumbling window, within a
@@ -186,6 +193,12 @@ pub struct Expected {
     pub trace: Trace,
     pub times: Vec<Vec<i64>>,
     pub late: u64,
+    /// Events that would join a session of their key, late by the bound
+    /// its window opened with: the end of a chain.
+    pub chained: u64,
+    /// Of those, the ones within the gap of a session the key gave before
+    /// it was forgotten.
+    pub chained_into_a_gap: u64,
 }
 
 fn key_of(ev: &Ev, partitioned: bool) -> Option<String> {
@@ -214,8 +227,15 @@ pub fn oracle(case: &Case) -> Result<Expected, &'static str> {
     // The windows that have given their result, per key: (first, end) for a
     // tumbling window, (first, last event) for a session.
     let mut given: BTreeMap<Option<String>, Vec<(i64, i64)>> = BTreeMap::new();
+    // A partitioned session window: the keys it holds, the bound each key's
+    // window opened with (nothing stamped before it), and the sessions of
+    // the keys it forgot.
+    let forgets = case.partitioned && matches!(case.win, Win::Session(_));
+    let mut keys: std::collections::BTreeSet<Option<String>> = Default::default();
+    let mut bound: BTreeMap<Option<String>, i64> = BTreeMap::new();
+    let mut forgotten: BTreeMap<Option<String>, Vec<(i64, i64)>> = BTreeMap::new();
     let (mut trace, mut times) = (Vec::new(), Vec::new());
-    let mut late = 0;
+    let (mut late, mut chained, mut chained_into_a_gap) = (0, 0, 0);
     let close = |open: &mut Vec<Open>,
                  given: &mut BTreeMap<Option<String>, Vec<(i64, i64)>>,
                  shut: &dyn Fn(&Open) -> bool|
@@ -246,6 +266,18 @@ pub fn oracle(case: &Case) -> Result<Expected, &'static str> {
             .lateness
             .is_some_and(|l| clock.is_some_and(|c| t < c - l));
         if !is_late {
+            if let (true, Win::Session(g)) = (forgets, case.win) {
+                if !keys.contains(&key) {
+                    // Opened, at this clock: what the key gave is forgotten.
+                    if let Some(gone) = given.remove(&key) {
+                        forgotten.entry(key.clone()).or_default().extend(gone);
+                    }
+                    match clock {
+                        Some(c) => bound.insert(key.clone(), c - 2 * g),
+                        None => bound.remove(&key),
+                    };
+                }
+            }
             let done = given.get(&key).cloned().unwrap_or_default();
             match case.win {
                 Win::Tumbling(d) => {
@@ -273,7 +305,22 @@ pub fn oracle(case: &Case) -> Result<Expected, &'static str> {
                 }
                 Win::Session(g) => {
                     let near = |first: i64, last: i64| t >= first - g && t <= last + g;
-                    if done.iter().any(|&(f, l)| near(f, l)) {
+                    if bound.get(&key).is_some_and(|&b| t < b) {
+                        is_late = true;
+                        // Opening a session, it is late by the clock too.
+                        if open
+                            .iter()
+                            .any(|o| o.key == key && near(o.first(), o.last()))
+                        {
+                            chained += 1;
+                            if forgotten
+                                .get(&key)
+                                .is_some_and(|gave| gave.iter().any(|&(f, l)| near(f, l)))
+                            {
+                                chained_into_a_gap += 1;
+                            }
+                        }
+                    } else if done.iter().any(|&(f, l)| near(f, l)) {
                         is_late = true;
                     } else {
                         let (touching, rest): (Vec<Open>, Vec<Open>) = std::mem::take(&mut open)
@@ -305,6 +352,9 @@ pub fn oracle(case: &Case) -> Result<Expected, &'static str> {
                 }
                 Win::Sliding(..) => return Err("sliding windows: no oracle"),
             }
+            if forgets && !is_late {
+                keys.insert(key.clone());
+            }
         }
         if is_late {
             late += 1;
@@ -316,13 +366,30 @@ pub fn oracle(case: &Case) -> Result<Expected, &'static str> {
             Win::Session(g) => close(&mut open, &mut given, &|o: &Open| c - o.last() > g),
             Win::Sliding(..) => (Vec::new(), Vec::new()),
         };
+        if let (true, Win::Session(g)) = (forgets, case.win) {
+            // Kept while a session is open, and until the clock is more than
+            // two gaps past where its sessions closed, a gap past the last.
+            keys.retain(|k| {
+                open.iter().any(|o| &o.key == k)
+                    || given
+                        .get(k)
+                        .and_then(|gave| gave.iter().map(|&(_, last)| last + g).max())
+                        .is_none_or(|closed| c <= closed + 2 * g)
+            });
+        }
         trace.push(recs);
         times.push(at);
     }
     let (recs, at) = close(&mut open, &mut given, &|_: &Open| true);
     trace.push(recs);
     times.push(at);
-    Ok(Expected { trace, times, late })
+    Ok(Expected {
+        trace,
+        times,
+        late,
+        chained,
+        chained_into_a_gap,
+    })
 }
 
 const KEYS: &[&str] = &["u", "v"];
@@ -409,6 +476,67 @@ fn any_disorder(rng: &mut Rng) -> Case {
         },
         lateness: if rng.chance(30) {
             Some(*rng.pick(&[0, 500, 1500]))
+        } else {
+            None
+        },
+        sorted,
+        arrival,
+    }
+}
+
+/// Chains (H39, review of #338). A key's session gives its result, another
+/// key moves the clock to about three gaps past its last event, so the key
+/// is forgotten or nearly, then events of the key come in reverse order,
+/// the first about a gap behind the clock, each next about a gap before the
+/// one before. Partitioned mostly; the rest are the same events, read
+/// without the key.
+fn chains(rng: &mut Rng) -> Case {
+    let g = *rng.pick(&[1000, 1500, 2000, 3000]);
+    let watermark = if rng.chance(30) {
+        Some(*rng.pick(&[500, 1000]))
+    } else {
+        None
+    };
+    let mut arrival = Vec::new();
+    let mut push = |rng: &mut Rng, ts: i64, k: &str| {
+        let mut fields = BTreeMap::new();
+        fields.insert("k".to_string(), Val::Str(k.to_string()));
+        fields.insert("x".to_string(), Val::Int(rng.range(-3, 9)));
+        arrival.push(Ev {
+            ty: "A".to_string(),
+            ts,
+            fields,
+        });
+    };
+    let mut t = T0;
+    for i in 0..rng.range(1, 3) {
+        if i > 0 {
+            t += rng.range(0, g);
+        }
+        push(rng, t, "u");
+    }
+    // The stream's clock, less the watermark: forgotten past `t + 3 g`.
+    let clock = t + 3 * g + *rng.pick(&[-g, -1, 0, 1, 2, g / 2, g, 2 * g]);
+    let v = clock + watermark.unwrap_or(0);
+    push(rng, v, "v");
+    let steps = [0, 1, g / 2, g - 1, g, g, g, g + 1];
+    let mut at = clock - *rng.pick(&steps);
+    for _ in 0..rng.range(3, 6) {
+        push(rng, at, "u");
+        at -= *rng.pick(&steps);
+    }
+    if rng.chance(30) {
+        let (later, k) = (v + rng.range(0, 2 * g), *rng.pick(KEYS));
+        push(rng, later, k);
+    }
+    let mut sorted = arrival.clone();
+    sorted.sort_by_key(|e| e.ts);
+    Case {
+        win: Win::Session(g),
+        partitioned: rng.chance(80),
+        watermark,
+        lateness: if rng.chance(15) {
+            Some(*rng.pick(&[0, 2 * g, 4 * g]))
         } else {
             None
         },
@@ -547,11 +675,14 @@ fn shrink(case: &Case, fails: impl Fn(&Case) -> bool) -> Case {
     out
 }
 
-fn check(test: u64, make: fn(&mut Rng) -> Case, oracle_mode: bool) {
+/// Each case `make` gives, against the oracle or in time order. The number
+/// of cases the oracle finds a chain in, past the bound of its key.
+fn check(test: u64, make: fn(&mut Rng) -> Case, oracle_mode: bool) -> u64 {
     let total = crate::cases();
     let first = crate::first_seed(test);
     let (mut same, mut differ) = (0u64, 0u64);
     let (mut disordered, mut with_late) = (0u64, 0u64);
+    let (mut chained, mut chained_into_a_gap) = (0u64, 0u64);
     let mut undecided: BTreeMap<&'static str, u64> = BTreeMap::new();
     let mut shown = Vec::new();
     for seed in first..first + total {
@@ -565,8 +696,10 @@ fn check(test: u64, make: fn(&mut Rng) -> Case, oracle_mode: bool) {
         {
             disordered += 1;
         }
-        if oracle_mode && oracle(&case).is_ok_and(|e| e.late > 0) {
-            with_late += 1;
+        if let (true, Ok(e)) = (oracle_mode, oracle(&case)) {
+            with_late += u64::from(e.late > 0);
+            chained += u64::from(e.chained > 0);
+            chained_into_a_gap += u64::from(e.chained_into_a_gap > 0);
         }
         let verdict = if oracle_mode {
             oracle_differs(&case)
@@ -604,7 +737,9 @@ fn check(test: u64, make: fn(&mut Rng) -> Case, oracle_mode: bool) {
     let skipped: u64 = undecided.values().sum();
     println!(
         "{total} cases from seed {first}: {same} as documented, {skipped} undecided by the docs, \
-         {differ} differ; {disordered} out of order, {with_late} with late events"
+         {differ} differ; {disordered} out of order, {with_late} with late events, \
+         {chained} with a chain past its key's bound ({chained_into_a_gap} into the gap of a \
+         session the key gave)"
     );
     for (why, n) in &undecided {
         println!("  undecided: {n} x {why}");
@@ -618,6 +753,7 @@ fn check(test: u64, make: fn(&mut Rng) -> Case, oracle_mode: bool) {
         "{differ} of {total} cases differ from the documented result:\n{}",
         shown.join("\n")
     );
+    chained
 }
 
 /// windows-aggregations.md: "A window holds its events in time order,
@@ -638,4 +774,16 @@ fn out_of_order_within_the_watermark_gives_the_in_order_results() {
 #[test]
 fn time_windows_close_and_drop_as_documented() {
     check(41, any_disorder, true);
+}
+
+/// windows-aggregations.md, "When windows close": the key a partitioned
+/// session window forgets, and the bound its window opens with when the
+/// key comes back, over chains of events out of order (see [`chains`]).
+#[test]
+fn a_chain_of_late_events_after_a_key_is_forgotten_is_late_as_documented() {
+    let chained = check(42, chains, true);
+    assert!(
+        chained * 10 >= crate::cases(),
+        "only {chained} cases reach a key's bound: the generator has drifted"
+    );
 }

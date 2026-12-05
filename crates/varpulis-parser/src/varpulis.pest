@@ -222,7 +222,11 @@ tap_op = { "tap" ~ "(" ~ named_arg_list ~ ")" }
 print_op = { "print" ~ "(" ~ expr_list? ~ ")" }
 log_op = { "log" ~ "(" ~ named_arg_list? ~ ")" }
 // .emit(field1: expr, field2: expr) or .emit as Type (field1: expr)
-emit_op = { &kw_emit ~ "emit" ~ emit_type_cast? ~ "(" ~ named_arg_list? ~ ")" }
+emit_op = { &kw_emit ~ "emit" ~ emit_type_cast? ~ "(" ~ emit_field_list? ~ ")" }
+// An output field is named as a field is read: an identifier, or any name
+// between backticks, `if` and `c-ip` included.
+emit_field_list = { emit_field ~ ("," ~ emit_field)* }
+emit_field = { (identifier | quoted_identifier) ~ ":" ~ expr }
 emit_type_cast = { &kw_as ~ "as" ~ identifier }
 
 // .to(Connector, topic: "...", method: "POST") - inline sink

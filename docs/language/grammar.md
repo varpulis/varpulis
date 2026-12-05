@@ -47,6 +47,7 @@ STRING      : '"' ([^"\\] | '\\' ANY)* '"'     # verbatim; \x pairs, so no trail
 DURATION    : [0-9]+ ('ns' | 'us' | 'ms' | 's' | 'm' | 'h' | 'd')
 TIMESTAMP   : '@' ISO8601_DATE
 IDENTIFIER  : [a-zA-Z_][a-zA-Z0-9_]*           # but not if, then or else
+QUOTED_NAME : '`' [^`\n]+ '`'                  # a field's name, any text
 ```
 
 ## Productions
@@ -180,7 +181,8 @@ stream_op       ::= '.context' '(' IDENTIFIER ')'
 window_args     ::= expr (',' named_arg)*
 concurrent_args ::= named_arg (',' named_arg)*
 tap_args        ::= named_arg (',' named_arg)*
-emit_args       ::= named_arg (',' named_arg)*
+emit_args       ::= emit_field (',' emit_field)*
+emit_field      ::= (IDENTIFIER | QUOTED_NAME) ':' expr
 forecast_args   ::= named_arg (',' named_arg)*
 
 select_list     ::= select_item (',' select_item)*
@@ -233,7 +235,7 @@ power           ::= postfix ('**' unary)?
 
 postfix         ::= primary (postfix_op)*
 
-postfix_op      ::= '.' IDENTIFIER
+postfix_op      ::= '.' (IDENTIFIER | QUOTED_NAME)
                   | '?.' IDENTIFIER
                   | '[' expr ']'
                   | '[' expr? ':' expr? ']'
@@ -241,6 +243,7 @@ postfix_op      ::= '.' IDENTIFIER
 
 primary         ::= literal
                   | IDENTIFIER
+                  | QUOTED_NAME
                   | '(' expr ')'
                   | '[' expr_list? ']'
                   | '{' map_entries? '}'

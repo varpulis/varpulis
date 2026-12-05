@@ -4002,12 +4002,13 @@ fn a_window_size_constant_named_session_is_a_size() {
     }
 }
 
-/// A `.log()` glued to the end of a step's or a source's `where` is the
-/// method form of `log()`: the condition stopped before it, and the operator
-/// that logs the stream took its place (H41). It is refused with the call to
-/// write; the operator after a space or on a line of its own loads.
+/// A `.log()` on the line of a step's or a source's `where`, glued to its
+/// end or after a space, is the method form of `log()` there: the condition
+/// stopped before it, and the operator that logs the stream took its place
+/// (H41; the spaced form, review of #338). It is refused with the call to
+/// write; on a line of its own, the operator loads.
 #[test]
-fn a_log_call_glued_to_a_where_condition_is_refused() {
+fn a_log_call_on_the_line_of_a_where_condition_is_refused() {
     for (source, receiver) in [
         (
             "stream S = A as a\n    -> B where v > a.v.log()\n    .within(1m)\n    .emit(k: a.k)\n",
@@ -4017,12 +4018,25 @@ fn a_log_call_glued_to_a_where_condition_is_refused() {
             "stream S = A where v > base.log()\n    .emit(v: v)\n",
             "base",
         ),
+        (
+            "stream S = A as a\n    -> B where v > a.v .log()\n    .within(1m)\n    .emit(k: a.k)\n",
+            "a.v",
+        ),
+        (
+            "stream S = A where v > base .log()\n    .emit(v: v)\n",
+            "base",
+        ),
+        (
+            "stream S = A where v > base /* why */ .log()\n    .emit(v: v)\n",
+            "base",
+        ),
     ] {
         let refused = parse(source).expect_err(source);
-        let hint = match &refused {
-            varpulis_parser::ParseError::Located { hint, .. } => hint.clone(),
+        let (line, hint) = match &refused {
+            varpulis_parser::ParseError::Located { line, hint, .. } => (*line, hint.clone()),
             other => panic!("{source}: {other:?}"),
         };
+        assert_eq!(line, source.lines().position(|l| l.contains(".log()")).unwrap() + 1);
         assert!(
             hint.as_deref()
                 .is_some_and(|h| h.contains(&format!("`log({receiver})`"))),
@@ -4030,14 +4044,44 @@ fn a_log_call_glued_to_a_where_condition_is_refused() {
         );
     }
     for source in [
-        "stream S = A as a\n    -> B where v > a.v .log()\n    .within(1m)\n    .emit(k: a.k)\n",
         "stream S = A as a\n    -> B where v > a.v\n    .log()\n    .within(1m)\n    .emit(k: a.k)\n",
         "stream S = A where v > base\n    .log()\n    .emit(v: v)\n",
+        "stream S = A where v > base # why\n    .log()\n    .emit(v: v)\n",
         "stream S = A.where(v > base).log()\n",
+        "stream S = A.where(v > base) .log()\n",
     ] {
         let parsed = parse(source);
         assert!(parsed.is_ok(), "{source}: {:?}", parsed.err());
     }
+}
+
+/// An output field named `if`, `then` or `else` is refused bare, since the
+/// three are keywords; `.emit()` takes it between backticks, as an
+/// expression reads it, and so any name, `c-ip` included. A `context`
+/// between backticks is a field, not the context to emit to (review of
+/// #338).
+#[test]
+fn an_output_field_takes_its_name_between_backticks() {
+    for name in ["if", "then", "else"] {
+        let bare = format!("stream S = A\n    .emit({name}: x)\n");
+        assert!(parse(&bare).is_err(), "{bare}");
+    }
+    let program = parse("stream S = A\n    .emit(`if`: x, `c-ip`: ip, `context`: c)\n")
+        .unwrap_or_else(|e| panic!("{e}"));
+    let Stmt::StreamDecl { ops, .. } = &program.statements[0].node else {
+        panic!("not a stream");
+    };
+    let Some(StreamOp::Emit {
+        fields,
+        target_context,
+        ..
+    }) = ops.last()
+    else {
+        panic!("no emit: {ops:?}");
+    };
+    let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["if", "c-ip", "context"]);
+    assert_eq!(*target_context, None);
 }
 
 /// A duration literal past 292 years has no value, as `106752d + 0s` has
