@@ -227,7 +227,13 @@ impl Program {
     /// [`Program::fire_due`]); one whose period or initial delay is not a
     /// duration literal, or whose period is zero, is still refused (E102).
     pub fn compile_with(vpl: &str, options: &CompileOptions) -> Result<Self, Error> {
-        let program = varpulis_parser::parse(vpl).map_err(|e| Error::Parse(e.to_string()))?;
+        // With its hint, which says what to write where the message may not.
+        let program = varpulis_parser::parse(vpl).map_err(|e| {
+            Error::Parse(match e.hint() {
+                Some(hint) => format!("{e}\n  hint: {hint}"),
+                None => e.to_string(),
+            })
+        })?;
         let support = if options.timer_clock.is_some() {
             EngineSupport::WITH_TIMERS
         } else {
@@ -914,6 +920,19 @@ mod tests {
     fn a_parse_error_is_a_parse_error() {
         let err = Program::check("stream = = =").unwrap_err();
         assert!(matches!(err, Error::Parse(_)), "{err}");
+    }
+
+    /// `varpulis check` prints this error: the hint is what says what to
+    /// write (review of #338).
+    #[test]
+    fn a_parse_error_carries_its_hint() {
+        let err =
+            Program::check("stream S = A where v > base .log()\n    .emit(v: v)\n").unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("\n  hint: for the function, write `log(base)`"),
+            "{text}"
+        );
     }
 
     #[test]

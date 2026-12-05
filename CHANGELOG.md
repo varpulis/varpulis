@@ -193,6 +193,33 @@ at load, with the line, the construct as written and what is accepted.
   time to live turned the cache off. A timeout of zero (E081) and an
   argument given twice (a parse error) are refused. This is for a host
   that embeds the runtime's engine: `Program` refuses `.enrich()` (E103).
+- A `.log()` at the end of a step's or a source's `where`, on its line,
+  glued or after a space, `-> B where v > a.v.log()` or
+  `-> B where v > a.v .log()`: the condition stopped at `a.v`, and
+  `.log()` became the operator that logs the stream, so the step tested
+  `v > a.v` and `check` said ok. In `.where()`, the same text is the call.
+  It is refused, with a hint: `log(a.v)` for the function, `.log()` on a
+  line of its own for the operator. Any other method call there was
+  already refused.
+- `if`, `then` and `else` are keywords, and no longer names. In a
+  function, `if amount > 10000.0 then return true` was read as separate
+  statements, the last a `return`, so the function returned true on every
+  call, and `return x if x > 0 else 0` returned `x`. Both are refused,
+  with a hint: a block, `if c:`, or an expression with its `then` and its
+  `else`. A field named `if`, `then` or `else` is read between backticks.
+  An output field can no longer be named so bare: `.emit(else: x)` is
+  refused. `.emit()` now takes a name between backticks, as an expression
+  reads one, so `` .emit(`else`: x) `` names the field `else` and
+  `` .emit(`c-ip`: ip) `` the field `c-ip`. An aggregate, a field of an
+  `event` and a map key without quotes can no longer be named `if`,
+  `then` or `else`.
+- A duration literal past 292 years, `106752d`. It had a value, while
+  `106752d + 0s` was refused for having none (E062). A parse error now,
+  with the literal.
+- `varpulis check` and `varpulis simulate` gave a parse error's message
+  without its hint, which for these refusals is what says what to write.
+  `Program::compile` now puts the hint under the message
+  (`Error::Parse`), as it does a diagnostic's.
 
 ### Changed (breaking): a forecast deeper than 32 is refused
 
@@ -436,6 +463,30 @@ It is the same window on both execution paths and in every build.
   was always a string there, `"7"` for 7). The key comes out as its value,
   `7.0` as `7` since the two are one key; an aggregate of the key field's
   name takes its place, so `k: last(k)` gives the event's own `7.0`.
+- A partitioned session window took an event within the gap of a session
+  its key had given, once another key had moved the clock past that
+  session and an event out of order had opened a new one: with a gap of
+  4 s, `u` at 16 s, `v` at 25 s, `u` at 21 s and `u` at 19 s gave `u` a
+  second session of two events. The event at 19 s is dropped and counted
+  in `late_events`, as without `.partition_by()`. The key is kept a gap
+  longer for it: a key whose sessions have all given their result is
+  forgotten once the clock is more than three gaps past the last event of
+  its last session.
+- A key's session window takes no event stamped more than two gaps before
+  the clock at which it opened, by the key's first event or by its first
+  event after the key was forgotten: such an event is late. One event out
+  of order cannot reach that far and join a session. A chain of them
+  could, and did so in silence: with a gap of 4 s, `u` at 16 s, `v` at
+  30 s, then `u` at 26, 23 and 19 s gave `u` a session of three events,
+  the one at 19 s within the gap of `u`'s first session, and nothing
+  late. It is late now, and so is the end of a chain that reaches no
+  session the key gave, which joined before. Without `.partition_by()`,
+  nothing is forgotten and nothing changes (windows-aggregations.md, When
+  windows close).
+- A window size given by a constant whose name starts with `session`,
+  `.window(session_len)`, made a session window of that gap, and dropped a
+  `sliding:` after it. It is the window of that size, as with any other
+  name; a session window is `.window(session: d)`.
 
 ### Changed (breaking): results that change, in expressions
 
@@ -504,6 +555,9 @@ It is the same window on both execution paths and in every build.
   that name, which had no value: a merge branch `.where(x > T)` dropped
   every event. A function's parameter, or a name its body assigns, hides
   the constant.
+- A comment between the words of `not in` or `is not` with no space
+  around it, `k not/* deny */in ["u", "v"]`, made the test `==`. It is
+  `not in`.
 
 ### Changed (breaking): joins are read as the engine runs them, or refused
 

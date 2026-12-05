@@ -24,7 +24,8 @@ set aside and not implemented at all.
 
 | Keyword | Description |
 |---------|-------------|
-| `if` | Condition |
+| `if` | Condition: `if c:` and a block, or `if c then x else y` |
+| `then` | The value of an `if` expression when its condition holds |
 | `else` | Alternative branch |
 | `elif` | Alternative condition (else if) |
 | `for` | Loop over iterable |
@@ -32,6 +33,14 @@ set aside and not implemented at all.
 | `break` | Exit loop |
 | `continue` | Skip to next iteration |
 | `return` | Return a value |
+
+`if`, `then` and `else` are not names: a field called so is read, and
+emitted, between backticks, `` `if` `` (see
+[Field names that are not identifiers](syntax.md#field-names-that-are-not-identifiers)).
+A line of a function that starts with `if` is a block, `if c:`, or an
+expression that has its `then` and its `else`. `if c then return true` is
+refused when the program loads: it was read as separate statements, the
+last a `return`, which returned on every call.
 
 ## Stream Operators
 

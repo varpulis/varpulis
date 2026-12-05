@@ -400,20 +400,20 @@ fn if_expressions_on_header_like_lines_are_bounded() {
     }
 }
 
-/// `else` is also an identifier, so a header `if` may hold one that closes
-/// it before its block opens. The block then takes over the header's level
-/// once, without undercounting.
+/// A header `if` may hold an `else` that closes it before its block opens.
+/// The block then takes over the header's level once, without
+/// undercounting. `else` is a keyword now, not a name (H42), so the parse
+/// refuses the line, after the nesting pre-scan has read it.
 ///
 /// Fail-before: the block's level was taken back by subtracting, which
 /// underflowed (a debug panic) or wrapped and let deeper nesting through.
 #[test]
 fn header_if_holding_an_else_identifier() {
-    let src = "fn f() -> int:\n    if else:\n        return 1\n    return 0\n";
-    assert!(
-        varpulis_parser::parse(src).is_ok(),
-        "{:?}",
-        varpulis_parser::parse(src).err()
-    );
+    let refused_for_the_name = |src: &str| {
+        let err = varpulis_parser::parse(src).expect_err("`else` is not a name");
+        assert!(!err.to_string().contains("Conditional nesting"), "{err}");
+    };
+    refused_for_the_name("fn f() -> int:\n    if else:\n        return 1\n    return 0\n");
 
     let with_else = |src: String| {
         src.lines()
@@ -425,12 +425,7 @@ fn header_if_holding_an_else_identifier() {
             .join("\n")
             + "\n"
     };
-    let ten = with_else(nested_if_statements(10));
-    assert!(
-        varpulis_parser::parse(&ten).is_ok(),
-        "{:?}",
-        varpulis_parser::parse(&ten).err()
-    );
+    refused_for_the_name(&with_else(nested_if_statements(10)));
     let eleven = with_else(nested_if_statements(11));
     let err = varpulis_parser::parse(&eleven).expect_err("eleven levels must be refused");
     assert!(err.to_string().contains("Conditional nesting"), "{err}");

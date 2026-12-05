@@ -135,6 +135,36 @@ fn long_filters_on_keyword_like_names_parse_fast() {
     }
 }
 
+/// `if`, `then` and `else` are not names (H42). In a function, `if c then
+/// return true` was read as names and statements, the last a `return`, and
+/// `x if c else y` returned `x`: both are refused, with the two forms an
+/// `if` takes. A field so named is read between backticks.
+#[test]
+fn if_then_and_else_are_not_names() {
+    for line in [
+        "if amount > 10000.0 then return true",
+        "return amount if amount > 0.0 else 0.0",
+    ] {
+        let source = format!("fn f(amount: float) -> float:\n    {line}\n    return 0.0\n");
+        let refused = parse(&source).expect_err(line);
+        let hint = match &refused {
+            varpulis_parser::ParseError::Located { hint, .. } => hint.clone(),
+            other => panic!("{line}: {other:?}"),
+        };
+        assert!(
+            hint.as_deref()
+                .is_some_and(|h| h.contains("`if c:`") && h.contains("`if c then x else y`")),
+            "{line}: {hint:?}"
+        );
+    }
+    for name in ["if", "then", "else"] {
+        assert!(value(name).is_err(), "{name} was read as a name");
+        assert_eq!(value(&format!("`{name}`")), Ok(ident(name)));
+    }
+    let statement = parse("fn f(x: int) -> int:\n    if x > 0 then 1 else 2\n");
+    assert!(statement.is_ok(), "{statement:?}");
+}
+
 /// Every word literal of a non-atomic rule in the grammar is guarded by its
 /// `kw_*` rule, unless a punctuation literal must follow it. A new keyword
 /// written bare would match the head of a longer name again.

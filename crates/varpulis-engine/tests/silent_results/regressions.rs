@@ -2205,7 +2205,6 @@ fn sorted_emits(out: Vec<serde_json::Value>) -> Vec<String> {
 /// session window took such an event into a session of its key that an
 /// event out of order had opened, and counted nothing.
 #[test]
-#[ignore = "H39: a partitioned session takes an event within the gap of a session it gave"]
 fn a_partitioned_session_drops_an_event_within_the_gap_of_a_session_it_gave() {
     use serde_json::json;
     let (out, losses) = counted(
@@ -2226,6 +2225,44 @@ fn a_partitioned_session_drops_an_event_within_the_gap_of_a_session_it_gave() {
         sorted_emits(vec![
             json!({"k": "u", "n": 1, "s": 5.0}),
             json!({"k": "u", "n": 1, "s": 2.0}),
+            json!({"k": "v", "n": 1, "s": 6.0}),
+        ])
+    );
+    assert_eq!(losses.late_events, 1, "{losses:?}");
+}
+
+/// H39, a chain (review of #338). windows-aggregations.md, "When windows
+/// close": a partitioned window forgets a key once the clock is more than
+/// three gaps past the last event of its last session, and a key's session
+/// window takes no event stamped more than two gaps before the clock it
+/// opened at. Past the first bound, events out of order, each within a gap
+/// before the one before, joined a session the first of them opened, the
+/// last within the gap of a session the key had given, and nothing was
+/// counted.
+#[test]
+fn a_partitioned_session_drops_a_chain_that_reaches_back_past_its_bound() {
+    use serde_json::json;
+    let (out, losses) = counted(
+        "stream S = A\n    .partition_by(k)\n    .window(session: 4s)\n    \
+         .aggregate(n: count(), s: sum(x))\n    .emit(k: k, n: n, s: s)\n",
+        &[
+            ("A", 16, r#""k":"u","x":5"#),
+            // The clock at 30 s: u's session gives its result, and u is
+            // forgotten (28 s is three gaps past its last event).
+            ("A", 30, r#""k":"v","x":6"#),
+            // u's window opens again at 30 s, so it takes nothing stamped
+            // before 22 s.
+            ("A", 26, r#""k":"u","x":1"#),
+            ("A", 23, r#""k":"u","x":2"#),
+            // Within a gap of 23 s, and of u's first session: late.
+            ("A", 19, r#""k":"u","x":100"#),
+        ],
+    );
+    assert_eq!(
+        sorted_emits(out),
+        sorted_emits(vec![
+            json!({"k": "u", "n": 1, "s": 5.0}),
+            json!({"k": "u", "n": 2, "s": 3.0}),
             json!({"k": "v", "n": 1, "s": 6.0}),
         ])
     );
@@ -2271,7 +2308,6 @@ fn all_or_refused(vpl: &str, events: &[(&str, i64, &str)]) -> Option<Vec<serde_j
 /// parser read a const whose name starts with `session` as a session gap,
 /// and dropped its `sliding:`.
 #[test]
-#[ignore = "H40: a window-size constant whose name starts with session makes a session window"]
 fn a_window_size_constant_is_read_by_its_value_whatever_its_name() {
     use serde_json::json;
     let events: Vec<(&str, i64, &str)> = [0, 3, 6, 9, 12, 15, 40]
@@ -2296,7 +2332,6 @@ fn a_window_size_constant_is_read_by_its_value_whatever_its_name() {
 /// step's `where`, `a.v.log()` lost its call, which became a `.log()` stream
 /// operator: `v > a.v.log()` read `v > a.v`, and `check` said ok.
 #[test]
-#[ignore = "H41: a method call ending a step's where is cut off and becomes a stream operator"]
 fn a_method_call_in_a_step_is_the_call() {
     use serde_json::json;
     let events = [("A", 0, r#""k":"a1","v":100.0"#), ("B", 1, r#""v":50.0"#)];
@@ -2322,7 +2357,6 @@ fn a_method_call_in_a_step_is_the_call() {
 /// statements, the last a `return`, and the function returned true for
 /// every event.
 #[test]
-#[ignore = "H42: in a function body, if, then and else are read as names"]
 fn a_function_line_the_grammar_does_not_have_is_refused() {
     use serde_json::json;
     let vpl = "fn is_large(amount: float) -> bool:\n    if amount > 10000.0 then return true\n    \
@@ -2344,7 +2378,6 @@ fn a_function_line_the_grammar_does_not_have_is_refused() {
 /// L26. syntax.md: `/* */` comments go between tokens; operators.md:
 /// `not in`. A comment between `not` and `in` turned the test into `==`.
 #[test]
-#[ignore = "L26: a comment between not and in turns not in into =="]
 fn a_comment_inside_not_in_changes_nothing() {
     use serde_json::json;
     let events = [("A", 0, r#""k":"u""#), ("A", 1, r#""k":"w""#)];
@@ -2358,7 +2391,6 @@ fn a_comment_inside_not_in_changes_nothing() {
 /// value", and an operation on literals with no value is refused (E062), as
 /// `106752d + 0s` is. The literal alone had a value.
 #[test]
-#[ignore = "L27: a duration literal past 292 years has a value"]
 fn a_duration_literal_past_292_years_has_no_value() {
     use serde_json::json;
     if let Some(out) = all_or_refused("stream S = A\n    .emit(d: 106752d)\n", &[("A", 0, "")]) {

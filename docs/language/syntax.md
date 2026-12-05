@@ -143,7 +143,11 @@ count one:
   event stamped before the end of a window that has given its result (for
   a session window, within the gap of a session that has given its
   result), or one that would open a window its stream's clock has already
-  passed, goes in no window.
+  passed, goes in no window. So does, at a partitioned session window, an
+  event stamped more than two gaps before the clock at which its key's
+  window opened: at the key's first event, or at its first event once the
+  clock was more than three gaps past the last event of the key's last
+  session.
 
 It counts once per event at each place that drops it, each stream and
 each window; a late event sent to a side output does not count. A count
@@ -270,7 +274,8 @@ the field cannot be read under that name.
 
 ### Field names that are not identifiers
 
-A field is read by its name, and a name is letters, digits and underscores. Web
+A field is read by its name, and a name is letters, digits and underscores,
+other than the keywords `if`, `then` and `else`. Web
 servers and proxies log in the W3C extended format, whose fields are called
 `cs-uri-query` or `sc-status`; write such a name between backticks, wherever
 an expression reads a field, bare or after a dot:
@@ -286,7 +291,9 @@ stream LoginThenProbe = Login as l
     .emit(user: l.user, query: p.`cs-uri-query`)
 ```
 
-The names you give (streams, emitted fields, aggregates) stay identifiers.
+An emitted field takes such a name between backticks too,
+`` .emit(`c-ip`: ip, `if`: flag) ``. The other names you give (streams,
+aggregates, the fields of an `event`) stay identifiers.
 
 ### Stream with Projection
 

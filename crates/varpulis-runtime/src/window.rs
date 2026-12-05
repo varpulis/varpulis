@@ -130,6 +130,12 @@ fn later(at: DateTime<Utc>, span: Duration) -> DateTime<Utc> {
         .unwrap_or(DateTime::<Utc>::MAX_UTC)
 }
 
+/// `at - span`, held at the earliest time a `DateTime` can carry.
+fn earlier(at: DateTime<Utc>, span: Duration) -> DateTime<Utc> {
+    at.checked_sub_signed(span)
+        .unwrap_or(DateTime::<Utc>::MIN_UTC)
+}
+
 fn millis(at: Option<DateTime<Utc>>) -> Option<i64> {
     at.map(|t| t.timestamp_millis())
 }
@@ -164,10 +170,17 @@ pub trait EventTimeWindow: std::fmt::Debug {
 
     /// The clock at which [`Self::close_next`] has something to do: close a
     /// window, or, for a window that holds nothing, the clock from which it
-    /// can be dropped, any event it would refuse as late being refused by
-    /// the clock alone from then on. `None`: it holds nothing and has
-    /// closed nothing.
+    /// can be dropped: any event it would refuse as late is refused from
+    /// then on by the clock, or, for a session window, by the bound that a
+    /// window opened again for its key starts with ([`Self::opened_at`]).
+    /// `None`: it holds nothing and has closed nothing.
     fn wake_at(&self) -> Option<DateTime<Utc>>;
+
+    /// [`Partitioned`] opens this window for a key that has none, at
+    /// `clock`. A session window takes a bound from it (see its own); the
+    /// others take nothing, the clock alone refusing what their key's
+    /// windows dropped before would.
+    fn opened_at(&mut self, _clock: Option<DateTime<Utc>>) {}
 
     /// Whether it holds no event.
     fn is_empty(&self) -> bool;
@@ -487,14 +500,16 @@ struct OpenSession {
 ///
 /// Too late: an event within the gap of a session that has closed, or
 /// before it, and one that would start a session the clock has already
-/// closed.
+/// closed. A key's window of a [`Partitioned`] one also refuses an event
+/// stamped more than two gaps before the clock it was opened at.
 #[derive(Debug)]
 pub struct SessionWindow {
     gap: Duration,
     /// Disjoint, by start, each more than `gap` from the next.
     sessions: Vec<OpenSession>,
     /// The time a session closed would still take: its last event plus the
-    /// gap, for the latest session closed.
+    /// gap, for the latest session closed; before any, the bound the window
+    /// was opened with for its key.
     closed_through: Option<DateTime<Utc>>,
     clock: Option<DateTime<Utc>>,
     late_events: u64,
@@ -644,9 +659,31 @@ impl EventTimeWindow for SessionWindow {
     fn wake_at(&self) -> Option<DateTime<Utc>> {
         let at = match self.sessions.first() {
             Some(session) => session.end,
-            None => self.closed_through?,
+            // Two gaps past where its sessions closed. A window opened again
+            // for its key from then on takes nothing at or before where they
+            // closed (`opened_at`), so it refuses what this one would (H39).
+            None => later(self.closed_through?, self.gap),
         };
         Some(later(later(at, self.gap), Duration::nanoseconds(1)))
+    }
+
+    /// Opened for a key at clock C, the window takes nothing at or before
+    /// C - 2 gaps - 1 ns. The key may have given sessions that no window
+    /// holds now: it was dropped once the clock was more than two gaps
+    /// past where they closed (`wake_at`), so this refuses whatever they
+    /// would (H39). One event out of order never meets it: an event that
+    /// opens a session is at most a gap behind the clock, and one that
+    /// joins that session at most a gap before it. Only a chain does: events
+    /// of the key, each at most a gap before the earliest so far.
+    fn opened_at(&mut self, clock: Option<DateTime<Utc>>) {
+        let Some(clock) = clock else {
+            return;
+        };
+        let bound = earlier(
+            earlier(earlier(clock, self.gap), self.gap),
+            Duration::nanoseconds(1),
+        );
+        self.closed_through = Some(self.closed_through.map_or(bound, |c| c.max(bound)));
     }
 
     fn is_empty(&self) -> bool {
@@ -684,9 +721,11 @@ impl EventTimeWindow for SessionWindow {
 /// equal ([`PartitionKey`]). An event without the field joins no window: it
 /// is dropped and counted in [`Self::events_without_key`].
 ///
-/// A key whose windows hold nothing is dropped once any event it would
-/// refuse as late is refused by the clock alone, so the keys held are
-/// bounded by the events of the last windows, not by every key ever seen.
+/// A key whose windows hold nothing is dropped once any event they would
+/// refuse as late is refused without them: by the clock, or, for a session
+/// window, by the bound its window takes when the key comes back
+/// ([`EventTimeWindow::opened_at`]). So the keys held are bounded by the
+/// events of the last windows, not by every key ever seen.
 #[derive(Debug)]
 pub struct Partitioned<W> {
     partition_key: String,
@@ -797,6 +836,7 @@ impl<W: EventTimeWindow> Partitioned<W> {
             }
             Entry::Vacant(entry) => {
                 let mut window = self.template.fresh();
+                window.opened_at(clock);
                 if !window.admit(event, clock) {
                     self.late_events += 1;
                     return false;
@@ -2361,6 +2401,103 @@ mod tests {
         assert!(!w.add(ev(7.0)), "within the gap of the closed session");
         assert!(w.add(ev(16.0)), "within the gap of the open one");
         assert_eq!(w.late_events(), 2);
+    }
+
+    #[test]
+    fn a_partitioned_session_keeps_a_key_two_gaps_past_its_closed_sessions() {
+        // H39: another key moves the clock past u's session, which closes
+        // (u is late through 20 s); u at 21 opens a session, and u at 19,
+        // within the gap of the closed one, would have joined it.
+        let mut w = PartitionedSessionWindow::new("k".to_string(), Duration::seconds(4));
+        assert!(w.add(keyed(16.0, "u")));
+        assert!(w.add(keyed(25.0, "v")));
+        assert_eq!(w.close_through(at(25.0)).len(), 1);
+        assert!(w.add(keyed(21.0, "u")));
+        assert!(
+            !w.add(keyed(19.0, "u")),
+            "within the gap of u's closed session"
+        );
+        assert_eq!(w.late_events(), 1);
+        // The emptied key goes once the clock is two gaps past 20 s.
+        let mut w = PartitionedSessionWindow::new("k".to_string(), Duration::seconds(4));
+        w.add(keyed(16.0, "u"));
+        assert_eq!(w.close_through(at(28.0)).len(), 1);
+        assert_eq!(w.partition_count(), 1, "kept through 28 s");
+        assert!(w.close_through(at(28.5)).is_empty());
+        assert_eq!(w.partition_count(), 0, "dropped past 28 s");
+    }
+
+    fn keyed_at(t: DateTime<Utc>, k: &str) -> Event {
+        Event::new("A")
+            .with_field("x", 1)
+            .with_field("k", k)
+            .with_timestamp(t)
+    }
+
+    #[test]
+    fn a_partitioned_session_refuses_a_chain_past_two_gaps_before_its_key_came_back() {
+        // H39, a chain: the clock at 30 s drops u, whose session closed at
+        // 20 s. u at 26 opens a session and u at 23 joins it; u at 19,
+        // within the gap of u's closed session, would join it too.
+        let mut w = PartitionedSessionWindow::new("k".to_string(), Duration::seconds(4));
+        assert!(w.add(keyed(16.0, "u")));
+        assert!(w.add(keyed(30.0, "v")));
+        assert_eq!(w.close_through(at(30.0)).len(), 1);
+        assert_eq!(w.partition_count(), 1, "u is dropped");
+        assert!(w.add(keyed(26.0, "u")));
+        assert!(w.add(keyed(23.0, "u")));
+        assert!(!w.add(keyed(19.0, "u")), "more than two gaps before 30 s");
+        assert_eq!(w.late_events(), 1);
+        let closed: Vec<Vec<SharedEvent>> = w
+            .close_through(DateTime::<Utc>::MAX_UTC)
+            .into_iter()
+            .map(|(_, events)| events)
+            .collect();
+        assert_eq!(times(&closed), vec![vec![23.0, 26.0], vec![30.0]]);
+    }
+
+    #[test]
+    fn a_key_opened_at_a_clock_takes_nothing_two_gaps_and_a_nanosecond_before_it() {
+        let (gap, ns) = (Duration::seconds(4), Duration::nanoseconds(1));
+        let mut w = PartitionedSessionWindow::new("k".to_string(), gap);
+        assert!(w.add(keyed(30.0, "v")));
+        assert!(w.close_through(at(30.0)).is_empty());
+        let clock = at(30.0);
+        // A new key: a gap behind the clock it opens a session, and a gap
+        // before that one event out of order joins it.
+        assert!(w.add(keyed_at(clock - gap, "w")));
+        assert!(
+            w.add(keyed_at(clock - gap - gap, "w")),
+            "one event out of order, two gaps before the clock"
+        );
+        // A chain: one more, a nanosecond earlier.
+        assert!(
+            !w.add(keyed_at(clock - gap - gap - ns, "w")),
+            "a chain, past the bound"
+        );
+        assert_eq!(w.late_events(), 1);
+    }
+
+    #[test]
+    fn a_restore_keeps_the_bound_a_key_was_opened_with() {
+        // To the millisecond, as a checkpoint keeps every time.
+        let gap = Duration::seconds(4);
+        let ms = |ms: i64| DateTime::from_timestamp_millis(ms).unwrap();
+        let keyed_ms = |t: i64, k: &str| keyed_at(ms(t), k);
+        let mut w = PartitionedSessionWindow::new("k".to_string(), gap);
+        assert!(w.add(keyed_ms(30_000, "v")));
+        assert!(w.close_through(ms(30_000)).is_empty());
+        assert!(w.add(keyed_ms(26_000, "w")));
+        let cp = w.checkpoint();
+        let mut r = PartitionedSessionWindow::new("k".to_string(), gap);
+        r.restore(&cp);
+        assert!(r.add(keyed_ms(22_000, "w")), "two gaps before 30 s");
+        assert!(!r.add(keyed_ms(21_999, "w")), "past the bound");
+        // A key opened after the restore: its bound is from the clock restored.
+        assert!(r.add(keyed_ms(26_000, "z")));
+        assert!(r.add(keyed_ms(22_000, "z")));
+        assert!(!r.add(keyed_ms(21_999, "z")));
+        assert_eq!(r.late_events(), 2);
     }
 
     #[test]
