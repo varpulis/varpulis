@@ -380,7 +380,12 @@ changes.
   later step.
 - The operands of an `and` come in any order, all at or after the step
   before the `and`. An `and` that starts the pattern has no step before it,
-  and a `.not()` goes by its earliest event.
+  and a `.not()` goes by its earliest event: a forbidden event stamped
+  before the run's earliest event is let pass, and cancels the run if an
+  operand stamped at or before it comes later.
+- A `.not()` still cancels a run for a forbidden event that arrives while
+  the run is open, stamped after the event that will end the run, as before:
+  the run's last event has not arrived to tell.
 - An event whose time could not be read was placed at a time already read,
   which moves no clock. It is taken, and a `.not()` judges it, in the order
   it arrives, and it moves no run's time.
@@ -391,9 +396,14 @@ changes.
   not cancelled by an event that arrives after.
 - `LossCounters::sequence_steps_out_of_order` counts each event a run did
   not take for this reason and could have taken in a step (its type and its
-  `where`), once per event at each pattern. A host that reports the kinds
-  of `LossCounters::iter()` reports it with no change; the playground shows
-  it. A snapshot keeps it, and the time each run goes by.
+  `where`, an operand's of an `and`, the first event of a closure compared
+  with the step before as the closure compares it), once per event at each
+  pattern. An event hidden only from an absence is not counted. A host that
+  reports the kinds of `LossCounters::iter()` reports it with no change; the
+  playground shows it. A snapshot keeps it, the times each run goes by, the
+  time it watches its absences from and the latest event a `.not()` let
+  pass. A run restored from an older snapshot goes by the times of its
+  events, and watches its absences from its earliest event.
 
 ### Changed (breaking): results that change, in windows
 

@@ -61,6 +61,20 @@ pub struct Run {
     /// read: a `.not()` clause does not cancel the run for an event stamped
     /// before it ([`Run::began_after`]). Kept as the latest is.
     pub earliest_event_time: Option<DateTime<Utc>>,
+    /// The time of the latest event a `.not()` clause forbids that the run
+    /// let pass for being stamped before its earliest event
+    /// ([`Run::let_pass`]). The operands of an `and` that starts the
+    /// pattern come in any order: should the run take one stamped at or
+    /// before it, that event is inside the run after all, and the run is
+    /// cancelled.
+    pub forbidden_let_pass: Option<DateTime<Utc>>,
+    /// The time from which the run watches the absences it waits out
+    /// ([`Run::pending_negations`]): its latest event's time when it began
+    /// to watch them, the first event of the closure for an absence after a
+    /// closure (`A -> all X -> NOT B -> C`). A forbidden event the run
+    /// hides is inside them when stamped at or after it
+    /// ([`Run::absence_sees`]).
+    pub absences_from: Option<DateTime<Utc>>,
 }
 
 /// A run's place in the family of runs following one `or`.
@@ -123,6 +137,8 @@ impl Default for Run {
             or_families: Vec::new(),
             latest_event_time: None,
             earliest_event_time: None,
+            forbidden_let_pass: None,
+            absences_from: None,
         }
     }
 }
@@ -153,6 +169,8 @@ impl Run {
             or_families: Vec::new(),
             latest_event_time: None,
             earliest_event_time: None,
+            forbidden_let_pass: None,
+            absences_from: None,
         }
     }
 
@@ -175,6 +193,8 @@ impl Run {
             or_families: Vec::new(),
             latest_event_time: None,
             earliest_event_time: None,
+            forbidden_let_pass: None,
+            absences_from: None,
         }
     }
 
@@ -201,38 +221,53 @@ impl Run {
     }
 
     /// Whether `event`, which the run hides ([`Run::hides`]), still cancels
-    /// it: an absence the run watches since before the event's time forbids
-    /// it. The run hides an event stamped before its latest event, and an
-    /// absence after a closure is watched from the closure's first event
-    /// (`A -> all X -> NOT B -> C`): a B stamped between two Xs is inside
-    /// it. After a single step the absence starts at the run's latest
-    /// event, and no hidden event is inside it.
+    /// it: an absence the run watches since before the event's time
+    /// ([`Run::absences_from`]) forbids it. The run hides an event stamped
+    /// before its latest event, and an absence after a closure is watched
+    /// from the closure's first event (`A -> all X -> NOT B -> C`): a B
+    /// stamped between two Xs is inside it. After a single step the absence
+    /// starts at the run's latest event, and no hidden event is inside it.
     pub fn absence_sees(
         &self,
         event: &varpulis_core::Event,
         evaluator: Option<&dyn ExprEvaluator>,
     ) -> bool {
-        self.pending_negations.iter().any(|n| {
-            n.watched_from.is_none_or(|from| event.timestamp >= from)
-                && n.is_violated_by(event, &self.captured, evaluator)
-        })
+        self.absences_from
+            .is_none_or(|from| event.timestamp >= from)
+            && self
+                .pending_negations
+                .iter()
+                .any(|n| n.is_violated_by(event, &self.captured, evaluator))
     }
 
     /// Whether the earliest event the run has taken whose time was read is
     /// stamped after `event_ts`, under event time: an event stamped before
     /// the run began is not inside it, and a `.not()` clause does not cancel
-    /// the run for it (H45). A run that holds no such event began at no
-    /// known time, and this is false. As for [`Run::hides`], the caller
-    /// asks only for an event whose time was read.
+    /// the run for it (H45), unless the run later takes an event stamped at
+    /// or before it ([`Run::let_pass`]). A run that holds no such event
+    /// began at no known time, and this is false. As for [`Run::hides`],
+    /// the caller asks only for an event whose time was read.
     #[inline]
     pub fn began_after(&self, event_ts: DateTime<Utc>) -> bool {
         self.earliest_event_time
             .is_some_and(|first| event_ts < first)
     }
 
+    /// A `.not()` clause forbids an event stamped `event_ts`, which it
+    /// does not hold against the run for now: the run began after it
+    /// ([`Run::began_after`]). Should the run take an event stamped at or
+    /// before it, the run is cancelled ([`Run::forbidden_let_pass`]).
+    pub fn let_pass(&mut self, event_ts: DateTime<Utc>) {
+        if self.forbidden_let_pass.is_none_or(|t| event_ts > t) {
+            self.forbidden_let_pass = Some(event_ts);
+        }
+    }
+
     /// Keep the latest and the earliest time of the events the run has
     /// taken. An event with no usable time was given a time already read,
-    /// or its arrival, and moves neither.
+    /// or its arrival, and moves neither. An earliest time at or before an
+    /// event a `.not()` clause let pass puts that event inside the run,
+    /// which is cancelled ([`Run::let_pass`]).
     #[inline]
     fn took(&mut self, event: &SharedEvent) {
         let ts = event.timestamp;
@@ -244,6 +279,9 @@ impl Run {
             }
             if earlier {
                 self.earliest_event_time = Some(ts);
+                if self.forbidden_let_pass.is_some_and(|t| ts <= t) {
+                    self.invalidated = true;
+                }
             }
         }
     }

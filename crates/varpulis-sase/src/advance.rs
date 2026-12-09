@@ -8,7 +8,7 @@ use super::kleene::{KleeneCapture, KleeneLimits};
 use super::negation::NegationConstraint;
 use super::nfa::{Nfa, State, StateType};
 use super::predicate::{
-    eval_predicate, event_matches_state, predicate_references_alias, takes, would_take,
+    eval_predicate, event_matches_state, predicate_references_alias, quietly, takes,
 };
 use super::types::{Predicate, StackEntry};
 
@@ -228,7 +228,6 @@ fn constraint_for(nfa: &Nfa, info: &NegationInfo, run: &Run) -> NegationConstrai
         },
         next_state: info.continue_state,
         until_next,
-        watched_from: run.latest_event_time,
     }
 }
 
@@ -236,6 +235,12 @@ fn constraint_for(nfa: &Nfa, info: &NegationInfo, run: &Run) -> NegationConstrai
 /// step right after it (`A -> NOT B -> NOT C -> D` forbids both B and C
 /// until D), unless the run already watches it.
 pub(crate) fn watch_negations(nfa: &Nfa, run: &mut Run, neg_id: usize) {
+    // A run that watches no absence begins now, from its latest event
+    // (H45). One attached while it watches others is watched from their
+    // earlier time: it sees more, never less.
+    if run.pending_negations.is_empty() {
+        run.absences_from = run.latest_event_time;
+    }
     let mut todo = vec![neg_id];
     while let Some(id) = todo.pop() {
         let Some(info) = nfa.states[id].negation_info.as_ref() else {
@@ -526,6 +531,12 @@ pub(crate) fn advance_run_shared(
     let result = advance_inner(
         nfa, strategy, run, event, limits, now, evaluator, mode, effects,
     );
+    // The run took an event stamped at or before one a `.not()` clause let
+    // pass (`Run::let_pass`): that event is inside the run, which is
+    // cancelled, whatever the step completed.
+    if run.invalidated {
+        return RunAdvanceResult::Invalidate;
+    }
     if run.current_state != before && !run.or_families.is_empty() {
         // Past the `or` it was at, the run starts no more alternatives.
         for m in &mut run.or_families {
@@ -1085,11 +1096,13 @@ pub(crate) fn passes_over(
 /// Whether `run` could have taken `event` in a step, had the run not hidden
 /// it for being stamped before its latest event ([`Run::hides`], H45): a
 /// step open to the run, the next of its closure or a step after it, would
-/// take the event, its type and its `where` (judged quietly, see
-/// [`would_take`]), or an `and` branch the run has not completed is of the
-/// event's type. An event it says yes to counts in
-/// `SaseEngine::total_steps_out_of_order`. A run at a closure, an `and`, an
-/// absence or under strict contiguity is offered every event
+/// take the event, its type and its `where` as the step would judge them
+/// (the first event of a closure that reads its own alias is compared with
+/// the step before), or an operand of an `and` the run has not matched
+/// would (see [`could_enter`]). Judged quietly: a condition that cannot
+/// judge the event does not note it ([`quietly`]). An event it says yes to
+/// counts in `SaseEngine::total_steps_out_of_order`. A run at a closure, an
+/// `and`, an absence or under strict contiguity is offered every event
 /// ([`passes_over`]), and a run waits for the event of its own key in a
 /// `where`: an `A` hidden from a run at `all B`, a `C` hidden as an
 /// absence, an event hidden instead of breaking a run's contiguity, or a
@@ -1101,33 +1114,75 @@ pub(crate) fn could_take(
     event: &SharedEvent,
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> bool {
-    let takes = |id: usize| {
-        let state = &nfa.states[id];
-        !other_type(state, event)
-            && (matches!(state.state_type, StateType::Negation | StateType::And)
-                || would_take(nfa, event, state, &run.captured, evaluator))
-    };
-    let steps_from = |split: usize| nfa.states[split].transitions.iter().any(|&t| takes(t));
-    let state = &nfa.states[run.current_state];
+    quietly(|| {
+        let state = &nfa.states[run.current_state];
+        match state.state_type {
+            StateType::Normal | StateType::Kleene => {
+                (state.self_loop
+                    && event_matches_state(nfa, event, state, &run.captured, evaluator))
+                    || steps_from(nfa, run, event, run.current_state, evaluator)
+                    || state
+                        .epsilon_transitions
+                        .iter()
+                        .any(|&e| steps_from(nfa, run, event, e, evaluator))
+            }
+            StateType::And | StateType::Negation => could_enter(nfa, run, event, state, evaluator),
+            StateType::Start | StateType::Accept => false,
+        }
+    })
+}
+
+/// Whether one of the steps after `split` would take `event` for `run`
+/// ([`could_take`]).
+fn steps_from(
+    nfa: &Nfa,
+    run: &Run,
+    event: &SharedEvent,
+    split: usize,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
+    nfa.states[split]
+        .transitions
+        .iter()
+        .any(|&next| could_enter(nfa, run, event, &nfa.states[next], evaluator))
+}
+
+/// Whether `state`, where `run` is or could go next, would take `event` in
+/// a step ([`could_take`]). An absence is no step: the step after it, when
+/// one follows, is. An `and` takes the event in an operand the run has not
+/// matched: an option of the event's type whose `where` holds, or reads an
+/// operand not matched yet, for which the event would wait.
+fn could_enter(
+    nfa: &Nfa,
+    run: &Run,
+    event: &SharedEvent,
+    state: &State,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
     match state.state_type {
-        StateType::And => state.and_config.as_ref().is_none_or(|config| {
-            config.branches.iter().enumerate().any(|(i, branch)| {
-                !run.and_state
+        StateType::Negation => state.negation_info.as_ref().is_some_and(|info| {
+            negation_in_middle(nfa, info)
+                && steps_from(nfa, run, event, info.continue_state, evaluator)
+        }),
+        StateType::And => state.and_config.as_ref().is_some_and(|config| {
+            let matched = |i: usize| {
+                run.and_state
                     .as_ref()
                     .is_some_and(|and| and.is_branch_completed(i))
-                    && branch.accepts_type(&event.event_type)
+            };
+            config.branches.iter().enumerate().any(|(i, branch)| {
+                !matched(i)
+                    && branch.options.iter().any(|option| {
+                        *event.event_type == option.event_type
+                            && (!option.sibling_refs.iter().all(|&r| matched(r))
+                                || option
+                                    .predicate
+                                    .as_ref()
+                                    .is_none_or(|p| takes(p, event, &run.captured, evaluator)))
+                    })
             })
         }),
-        StateType::Negation => state
-            .negation_info
-            .as_ref()
-            .is_some_and(|info| negation_in_middle(nfa, info) && steps_from(info.continue_state)),
-        StateType::Normal | StateType::Kleene => {
-            (state.self_loop && takes(run.current_state))
-                || steps_from(run.current_state)
-                || state.epsilon_transitions.iter().any(|&e| steps_from(e))
-        }
-        StateType::Start | StateType::Accept => false,
+        _ => !other_type(state, event) && step_takes(nfa, run, event, state, evaluator),
     }
 }
 
@@ -1166,6 +1221,72 @@ fn set_rank(nfa: &Nfa, run: &mut Run, split: usize, next: usize) {
     let rank = entry_rank(nfa, g, next);
     if let Some(m) = run.or_families.iter_mut().find(|m| m.group == g) {
         m.rank = rank;
+    }
+}
+
+/// Whether `state`, a step the run could take next, takes `event`: its type
+/// and its `where` ([`event_matches_state`]).
+///
+/// For Kleene states with self-referencing predicates: the first event
+/// entering the Kleene has no previous value to compare against under the
+/// Kleene's own alias. We temporarily bind the alias to the previous step's
+/// event (run.stack.last()) so .increasing()/.decreasing() compare against
+/// the anchor instead of being silently skipped.
+#[inline]
+fn step_takes(
+    nfa: &Nfa,
+    run: &Run,
+    event: &SharedEvent,
+    state: &State,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
+    let first_entry = state.state_type == StateType::Kleene
+        && state.self_loop
+        && state.alias.as_ref().is_some_and(|a| {
+            !run.captured.contains_key(a.as_str())
+                && state
+                    .predicate
+                    .as_ref()
+                    .is_some_and(|p| predicate_references_alias(p, a))
+        });
+    if !first_entry {
+        return event_matches_state(nfa, event, state, &run.captured, evaluator);
+    }
+    // Check event type first
+    let type_ok = state
+        .event_type
+        .as_ref()
+        .is_none_or(|et| *event.event_type == *et);
+    if !type_ok {
+        return false;
+    }
+    // Try to bind the Kleene alias to the previous step's event and evaluate
+    // the predicate. This makes .increasing()/.decreasing() compare against
+    // the anchor on the first Kleene entry. If the previous event doesn't
+    // carry the referenced fields, the conjuncts that read the alias hold
+    // and the others are judged.
+    let alias = state.alias.as_ref().unwrap().clone();
+    if let Some(prev) = run.stack.last() {
+        let mut tmp_captured = run.captured.clone();
+        tmp_captured.insert(alias.clone(), Arc::clone(&prev.event));
+        if let Some(p) = state.predicate.as_ref() {
+            let result = eval_predicate(p, event, &tmp_captured, evaluator);
+            // If false but the previous event lacks the referenced
+            // field(s), treat it as "no comparison possible" → skip.
+            if !result && !prev_event_has_referenced_fields(p, &prev.event, &alias) {
+                holds_on_first_entry(p, event, &tmp_captured, &alias, evaluator)
+            } else {
+                result
+            }
+        } else {
+            true
+        }
+    } else {
+        // No previous event: nothing to compare the alias with.
+        state
+            .predicate
+            .as_ref()
+            .is_none_or(|p| holds_on_first_entry(p, event, &run.captured, &alias, evaluator))
     }
 }
 
@@ -1211,61 +1332,7 @@ fn enter(ctx: &Step<'_>, run: &mut Run, next_id: usize) -> Option<RunAdvanceResu
         };
     }
 
-    // For Kleene states with self-referencing predicates: the first event
-    // entering the Kleene has no previous value to compare against under
-    // the Kleene's own alias. We temporarily bind the alias to the previous
-    // step's event (run.stack.last()) so .increasing()/.decreasing() compare
-    // against the anchor instead of being silently skipped.
-    let matches = if next_state.state_type == StateType::Kleene
-        && next_state.self_loop
-        && next_state.alias.as_ref().is_some_and(|a| {
-            !run.captured.contains_key(a.as_str())
-                && next_state
-                    .predicate
-                    .as_ref()
-                    .is_some_and(|p| predicate_references_alias(p, a))
-        }) {
-        // Check event type first
-        let type_ok = next_state
-            .event_type
-            .as_ref()
-            .is_none_or(|et| *event.event_type == *et);
-        if !type_ok {
-            false
-        } else {
-            // Try to bind the Kleene alias to the previous step's event
-            // and evaluate the predicate. This makes .increasing()/.decreasing()
-            // compare against the anchor on the first Kleene entry.
-            // If the previous event doesn't carry the referenced fields, the
-            // conjuncts that read the alias hold and the others are judged.
-            let alias = next_state.alias.as_ref().unwrap().clone();
-            if let Some(prev) = run.stack.last() {
-                let mut tmp_captured = run.captured.clone();
-                tmp_captured.insert(alias.clone(), Arc::clone(&prev.event));
-                if let Some(p) = next_state.predicate.as_ref() {
-                    let result = eval_predicate(p, event, &tmp_captured, evaluator);
-                    // If false but the previous event lacks the referenced
-                    // field(s), treat it as "no comparison possible" → skip.
-                    if !result && !prev_event_has_referenced_fields(p, &prev.event, &alias) {
-                        holds_on_first_entry(p, event, &tmp_captured, &alias, evaluator)
-                    } else {
-                        result
-                    }
-                } else {
-                    true
-                }
-            } else {
-                // No previous event: nothing to compare the alias with.
-                next_state.predicate.as_ref().is_none_or(|p| {
-                    holds_on_first_entry(p, event, &run.captured, &alias, evaluator)
-                })
-            }
-        }
-    } else {
-        event_matches_state(nfa, event, next_state, &run.captured, evaluator)
-    };
-
-    if !matches {
+    if !step_takes(nfa, run, event, next_state, evaluator) {
         return None;
     }
     run.current_state = next_id;

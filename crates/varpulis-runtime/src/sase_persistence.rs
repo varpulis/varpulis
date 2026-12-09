@@ -94,6 +94,13 @@ impl RunCheckpointExt for Run {
             earliest_event_ns: self
                 .earliest_event_time
                 .and_then(|t| t.timestamp_nanos_opt()),
+            forbidden_let_pass_ns: self
+                .forbidden_let_pass
+                .and_then(|t| t.timestamp_nanos_opt()),
+            absences_from_ns: match self.absences_from {
+                Some(t) => t.timestamp_nanos_opt(),
+                None => Some(persistence::ABSENCES_FROM_NO_TIME),
+            },
         }
     }
 
@@ -142,6 +149,11 @@ impl RunCheckpointExt for Run {
             .earliest_event_ns
             .map(DateTime::from_timestamp_nanos)
             .or_else(|| read_times().min());
+        let absences_from = match rc.absences_from_ns {
+            Some(persistence::ABSENCES_FROM_NO_TIME) => None,
+            Some(ns) => Some(DateTime::from_timestamp_nanos(ns)),
+            None => earliest_event_time,
+        };
 
         Self {
             current_state: rc.current_state,
@@ -194,6 +206,8 @@ impl RunCheckpointExt for Run {
                 .collect(),
             latest_event_time,
             earliest_event_time,
+            forbidden_let_pass: rc.forbidden_let_pass_ns.map(DateTime::from_timestamp_nanos),
+            absences_from,
         }
     }
 }

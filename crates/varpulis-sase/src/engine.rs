@@ -1110,7 +1110,8 @@ impl SaseEngine {
     /// dropped instead of completing. The constraint is the step's, with the
     /// run's deadline, as entering the step built it; a step in the middle of
     /// the pattern also forbids the negated steps right after it, and has no
-    /// deadline.
+    /// deadline. The run watches them from the time it began to, which the
+    /// checkpoint keeps ([`Run::absences_from`]), not from its latest event.
     fn restore_pending_negations(&mut self) {
         let nfa = &self.nfa;
         for run in self.runs.iter_mut().chain(
@@ -1121,18 +1122,18 @@ impl SaseEngine {
             if !run.pending_negations.is_empty() {
                 continue;
             }
+            let absences_from = run.absences_from;
             // A closure followed by a negated step watches it from inside.
             super::advance::watch_absence_after_closure(nfa, run);
-            if !run.pending_negations.is_empty() {
-                continue;
-            }
-            if nfa
-                .states
-                .get(run.current_state)
-                .is_some_and(|state| state.state_type == StateType::Negation)
+            if run.pending_negations.is_empty()
+                && nfa
+                    .states
+                    .get(run.current_state)
+                    .is_some_and(|state| state.state_type == StateType::Negation)
             {
                 super::advance::watch_negations(nfa, run, run.current_state);
             }
+            run.absences_from = absences_from;
         }
     }
 
@@ -1946,6 +1947,7 @@ impl SaseEngine {
         let strategy = self.strategy;
         let evaluator = self.evaluator.as_deref();
         let partition_deadlines = &mut self.partition_deadlines;
+        let metrics = &self.metrics;
         if let Some(partition) = self.partitioned_runs.get_mut(partition_key) {
             // IDX-03: the partition's own index, under the same thresholds as
             // the non-partitioned one, counted on this partition's runs.
@@ -2011,6 +2013,10 @@ impl SaseEngine {
                 }
                 if matches!(advanced, RunAdvanceResult::Invalidate) && !run.or_families.is_empty() {
                     pass.release(nfa, run);
+                }
+                // Cancelled by an event a `.not()` clause let pass.
+                if run.invalidated {
+                    metrics.record_run_invalidated();
                 }
                 let keep = Self::apply_advance(advanced, &mut completed, &mut consumed);
                 completed_seq.resize(completed.len(), run.seq);
@@ -2136,6 +2142,10 @@ impl SaseEngine {
     /// place, and the alternatives the parent still held open are lost,
     /// counted as a dropped run.
     fn admit_fork(&mut self, fork: Run, parent: u64, partition_key: Option<&PartitionKey>) {
+        // Cancelled as it was copied (`Run::let_pass`).
+        if fork.invalidated {
+            return;
+        }
         let families: Vec<u64> = fork.or_families.iter().map(|m| m.family).collect();
         let kin = |r: &Run| r.or_families.iter().any(|m| families.contains(&m.family));
         let held = match partition_key {
@@ -2305,6 +2315,10 @@ impl SaseEngine {
             {
                 pass.release(&self.nfa, &self.runs[i]);
             }
+            // Cancelled by an event a `.not()` clause let pass.
+            if self.runs[i].invalidated {
+                self.metrics.record_run_invalidated();
+            }
             let keep = Self::apply_advance(advanced, &mut completed, &mut consumed);
             completed_seq.resize(completed.len(), seq);
             if !keep {
@@ -2355,6 +2369,9 @@ impl SaseEngine {
             );
             if !effects.is_empty() {
                 pass.take(&mut effects);
+            }
+            if run.invalidated {
+                self.metrics.record_run_invalidated();
             }
             let keep = Self::apply_advance(advanced, &mut completed, &mut consumed);
             completed_seq.resize(completed.len(), seq);
@@ -2961,23 +2978,10 @@ impl SaseEngine {
             }
 
             // Invalidate runs where the predicate matches (or all runs if no
-            // predicate). An event stamped past a run's deadline is not
-            // inside the run, as for its steps: it may arrive while the run
-            // waits for the clocks of the types that can cancel it. Nor is
-            // one stamped before the run's first event (H45).
+            // predicate), as `judge_not` judges each.
+            let evaluator = self.evaluator.as_deref();
             for run in &mut self.runs {
-                if run.event_time_excludes(event.timestamp)
-                    || (ordered && run.began_after(event.timestamp))
-                {
-                    continue;
-                }
-                let should_invalidate = match &negation.predicate {
-                    Some(pred) => takes(pred, event, &run.captured, self.evaluator.as_deref()),
-                    None => true, // No predicate means any event of this type invalidates
-                };
-                if should_invalidate {
-                    run.invalidated = true;
-                }
+                judge_not(run, negation, event, ordered, evaluator);
             }
 
             // Also check partitioned runs — but only the partition this event
@@ -3004,39 +3008,13 @@ impl SaseEngine {
                 // of the partition is parked.
                 if let Some(partition) = self.partitioned_runs.get_mut(&key) {
                     for run in &mut partition.runs {
-                        if run.event_time_excludes(event.timestamp)
-                            || (ordered && run.began_after(event.timestamp))
-                        {
-                            continue;
-                        }
-                        let should_invalidate = match &negation.predicate {
-                            Some(pred) => {
-                                takes(pred, event, &run.captured, self.evaluator.as_deref())
-                            }
-                            None => true,
-                        };
-                        if should_invalidate {
-                            run.invalidated = true;
-                        }
+                        judge_not(run, negation, event, ordered, evaluator);
                     }
                 }
             } else {
                 for partition in self.partitioned_runs.values_mut() {
                     for run in &mut partition.runs {
-                        if run.event_time_excludes(event.timestamp)
-                            || (ordered && run.began_after(event.timestamp))
-                        {
-                            continue;
-                        }
-                        let should_invalidate = match &negation.predicate {
-                            Some(pred) => {
-                                takes(pred, event, &run.captured, self.evaluator.as_deref())
-                            }
-                            None => true,
-                        };
-                        if should_invalidate {
-                            run.invalidated = true;
-                        }
+                        judge_not(run, negation, event, ordered, evaluator);
                     }
                 }
             }
@@ -3087,6 +3065,40 @@ fn partition_of(event: &varpulis_core::Event, field: &str) -> Option<PartitionKe
         crate::predicate::note_without_value();
     }
     key
+}
+
+/// Judge `event`, of the type `negation` forbids, for `run`: cancel the run
+/// when the event is inside it and the clause's `where` holds. An event
+/// stamped past the run's deadline is not inside the run, as for its steps:
+/// it may arrive while the run waits for the clocks of the types that can
+/// cancel it. Under event time (`ordered`, H45) one stamped before the run's
+/// earliest event is not inside it either, unless the run takes an event
+/// stamped at or before it later: the run lets it pass and keeps its time
+/// ([`Run::let_pass`]). Known limit: an event that arrives while the run is
+/// open, stamped after the event that ends the run, still cancels it, as it
+/// did before H45.
+fn judge_not(
+    run: &mut Run,
+    negation: &GlobalNegation,
+    event: &varpulis_core::Event,
+    ordered: bool,
+    evaluator: Option<&dyn ExprEvaluator>,
+) {
+    if run.event_time_excludes(event.timestamp) {
+        return;
+    }
+    let forbids = negation
+        .predicate
+        .as_ref()
+        .is_none_or(|pred| takes(pred, event, &run.captured, evaluator));
+    if !forbids {
+        return;
+    }
+    if ordered && run.began_after(event.timestamp) {
+        run.let_pass(event.timestamp);
+    } else {
+        run.invalidated = true;
+    }
 }
 
 #[cfg(test)]

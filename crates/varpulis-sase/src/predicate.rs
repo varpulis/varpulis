@@ -31,24 +31,17 @@ pub(crate) fn take_without_value() -> bool {
     WITHOUT_VALUE.with(|c| c.replace(false))
 }
 
-/// Whether `state` would take `event` for a run that holds `captured`,
-/// without noting the event when the condition cannot judge it: the run
-/// does not judge the event, it asks whether it could have (see
-/// `advance::could_take`).
-pub(crate) fn would_take(
-    nfa: &Nfa,
-    event: &Event,
-    state: &State,
-    captured: &FxHashMap<String, SharedEvent>,
-    evaluator: Option<&dyn ExprEvaluator>,
-) -> bool {
+/// What `judge` says, without noting the event when a condition cannot
+/// judge it: a run that asks whether it could have taken an event does not
+/// judge the event (see `advance::could_take`).
+pub(crate) fn quietly(judge: impl FnOnce() -> bool) -> bool {
     let noted = take_without_value();
-    let takes = event_matches_state(nfa, event, state, captured, evaluator);
+    let verdict = judge();
     take_without_value();
     if noted {
         note_without_value();
     }
-    takes
+    verdict
 }
 
 pub(crate) fn event_matches_state(

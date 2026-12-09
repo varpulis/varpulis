@@ -32,13 +32,6 @@ pub struct NegationConstraint {
     /// confirms it. A trailing negated step (`A -> NOT B`) is the opposite:
     /// its deadline passing is what completes the match.
     pub until_next: bool,
-    /// The time of the latest event the run had taken when it began to
-    /// watch the absence: the absence is from then on, and a forbidden
-    /// event stamped before it is not inside it (H45). After a closure
-    /// (`A -> all X -> NOT B -> C`) that is the closure's first event, and
-    /// a run restored from a checkpoint watches again from its latest
-    /// event.
-    pub watched_from: Option<DateTime<Utc>>,
 }
 
 impl NegationConstraint {
