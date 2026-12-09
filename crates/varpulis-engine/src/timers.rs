@@ -13,6 +13,10 @@
 //! [`crate::LossCounters::timer_periods_skipped`]. The schedule does not
 //! drift: the next deadline stays on the grid the first instant fixed, however
 //! late the clock arrived.
+//!
+//! A deadline past the range of the clocks (2262-04-11T23:47:16.854775807Z)
+//! is held at its last instant, where it never fires: no time the clock reads
+//! is after it.
 
 use std::collections::HashMap;
 
@@ -44,9 +48,14 @@ struct Timer {
     event_type: String,
     interval_ns: i64,
     initial_delay_ns: i64,
-    /// `None` until the clock first reads a time.
+    /// `None` until the clock first reads a time; [`HELD`] past the range.
     next_ns: Option<i64>,
 }
+
+/// A next deadline past the range of the clocks, held at its last instant:
+/// a timer held there does not fire, as no time the clock reads is after the
+/// deadline it stands for.
+const HELD: i64 = i64::MAX;
 
 #[derive(Debug, Default)]
 pub(crate) struct Timers {
@@ -95,6 +104,7 @@ impl Timers {
         self.list
             .iter()
             .filter_map(|t| t.next_ns)
+            .filter(|&ns| ns != HELD)
             .min()
             .map(DateTime::from_timestamp_nanos)
     }
@@ -122,7 +132,7 @@ impl Timers {
         let mut fired: Vec<(i64, Event)> = Vec::new();
         for t in &mut self.list {
             let Some(next) = t.next_ns else { continue };
-            if next > now {
+            if next > now || next == HELD {
                 continue;
             }
             // Fire once, for the latest deadline the clock has reached; the

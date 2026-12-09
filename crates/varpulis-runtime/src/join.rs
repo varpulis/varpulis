@@ -10,7 +10,7 @@ use chrono::{DateTime, Duration, Utc};
 use rustc_hash::FxHashMap;
 use tracing::{debug, trace};
 use varpulis_core::ast::JoinType;
-use varpulis_core::{PartitionKey, Value};
+use varpulis_core::{time_range, PartitionKey, Value};
 
 use crate::event::Event;
 
@@ -163,7 +163,7 @@ impl JoinBuffer {
             key_events.push((event.timestamp, event.clone()));
 
             // Add to expiry queue for efficient GC
-            let expiry_time = event.timestamp + self.window_duration;
+            let expiry_time = time_range::add(event.timestamp, self.window_duration);
             self.expiry_queue.push(Reverse((
                 expiry_time,
                 source_name.to_string(),
@@ -186,7 +186,7 @@ impl JoinBuffer {
         current_time: DateTime<Utc>,
         triggering_source: Option<&str>,
     ) -> Option<Event> {
-        let cutoff = current_time - self.window_duration;
+        let cutoff = time_range::sub(current_time, self.window_duration);
 
         // Collect events per source (Some = found, None = missing)
         let mut source_events: Vec<(&str, Option<&Event>)> = Vec::new();
@@ -347,7 +347,7 @@ impl JoinBuffer {
         }
         self.last_gc = Some(current_time);
 
-        let cutoff = current_time - self.window_duration;
+        let cutoff = time_range::sub(current_time, self.window_duration);
 
         // Process only expired entries from the queue - O(k log n) where k is expired entries
         while let Some(Reverse((expiry_time, _, _))) = self.expiry_queue.peek() {
@@ -462,7 +462,7 @@ impl JoinBuffer {
                         .as_deref()
                         .and_then(|field| event.get(field))
                         .map_or_else(|| PartitionKey::from_snapshot_text(text), PartitionKey::of);
-                    let expiry_time = ts + self.window_duration;
+                    let expiry_time = time_range::add(ts, self.window_duration);
                     self.expiry_queue
                         .push(Reverse((expiry_time, source.clone(), key.clone())));
                     keyed_buffer.entry(key).or_default().push((ts, event));

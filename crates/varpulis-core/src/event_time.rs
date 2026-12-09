@@ -6,7 +6,10 @@
 //! by [`take_time`].
 //!
 //! The accepted forms are the documented ones and no others: no guess of
-//! seconds or milliseconds, of a timezone, or of a format.
+//! seconds or milliseconds, of a timezone, or of a format. A time in an
+//! accepted form is read only inside the range of the engine's clocks,
+//! years 1677 to 2262 ([`crate::time_range`]): outside it, the field gives
+//! no time.
 
 use std::sync::Arc;
 
@@ -16,7 +19,8 @@ use crate::event::SharedEvent;
 use crate::{Event, Value};
 
 /// The fields an event's time is read from, in order: the first one that
-/// holds a time in an accepted form gives it.
+/// holds a time in an accepted form, inside the range of the engine's
+/// clocks ([`crate::time_range::holds`]), gives it.
 ///
 /// - `@timestamp`: RFC 3339, with `Z` or an offset.
 /// - `ts`: an integer, epoch milliseconds.
@@ -81,16 +85,21 @@ impl<'a> TimeValue<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventTime {
     /// The time of the first field, in [`TIME_FIELDS`] order, that holds
-    /// one in an accepted form.
+    /// one in an accepted form, inside the clocks' range.
     At(DateTime<Utc>),
     /// No time field: the event is placed at its arrival time.
     Absent,
-    /// Time fields, none in an accepted form.
+    /// Time fields, none holding a time in an accepted form inside the
+    /// clocks' range.
     Unreadable,
 }
 
 /// The event's time from its fields: `field(i, name)` gives the value of
 /// `TIME_FIELDS[i]`, if the event has it.
+///
+/// A time outside the clocks' range ([`crate::time_range::holds`]) is no
+/// time, as a form that is not accepted: the next field is read, and with
+/// none left the time is [`EventTime::Unreadable`].
 pub fn event_time<'a>(mut field: impl FnMut(usize, &str) -> Option<TimeValue<'a>>) -> EventTime {
     let rfc3339 = |s: &str| {
         DateTime::parse_from_rfc3339(s)
@@ -114,7 +123,7 @@ pub fn event_time<'a>(mut field: impl FnMut(usize, &str) -> Option<TimeValue<'a>
             }),
             _ => None,
         };
-        if let Some(time) = time {
+        if let Some(time) = time.filter(|&t| crate::time_range::holds(t)) {
             return EventTime::At(time);
         }
     }
@@ -172,9 +181,7 @@ impl TimeHint {
     #[must_use]
     pub fn in_range(self) -> Self {
         match self {
-            Self::Fallback(t) | Self::Override(t) if t.timestamp_nanos_opt().is_none() => {
-                Self::None
-            }
+            Self::Fallback(t) | Self::Override(t) if !crate::time_range::holds(t) => Self::None,
             hint => hint,
         }
     }
@@ -449,6 +456,65 @@ mod tests {
                 TimeTaken::Fields(EventTime::Unreadable)
             );
         }
+    }
+
+    #[test]
+    fn a_time_outside_the_clocks_range_is_no_time() {
+        let at =
+            |t: &str| EventTime::At(DateTime::parse_from_rfc3339(t).unwrap().with_timezone(&Utc));
+        let first = "1677-09-21T00:12:43.145224192Z";
+        let last = "2262-04-11T23:47:16.854775807Z";
+        // The ends of the range, in each form.
+        for (json, time) in [
+            (format!(r#"{{"@timestamp": "{first}"}}"#), at(first)),
+            (format!(r#"{{"@timestamp": "{last}"}}"#), at(last)),
+            (format!(r#"{{"timestamp": "{last}"}}"#), at(last)),
+            (format!(r#"{{"TimeCreated": "{first}"}}"#), at(first)),
+            (
+                r#"{"UtcTime": "2262-04-11 23:47:16.854775807"}"#.to_string(),
+                at(last),
+            ),
+            (
+                r#"{"UtcTime": "1677-09-21 00:12:43.145224192"}"#.to_string(),
+                at(first),
+            ),
+            (
+                r#"{"ts": 9223372036854}"#.to_string(),
+                at("2262-04-11T23:47:16.854Z"),
+            ),
+            (
+                r#"{"timestamp": -9223372036854}"#.to_string(),
+                at("1677-09-21T00:12:43.146Z"),
+            ),
+            (r#"{"ts": -1000}"#.to_string(), at("1969-12-31T23:59:59Z")),
+        ] {
+            assert_eq!(time_of(&json), time, "{json}");
+        }
+        // One step past them, and further.
+        for json in [
+            r#"{"@timestamp": "2262-04-11T23:47:16.854775808Z"}"#,
+            r#"{"@timestamp": "1677-09-21T00:12:43.145224191Z"}"#,
+            r#"{"@timestamp": "9999-12-31T23:59:59Z"}"#,
+            r#"{"@timestamp": "0000-01-01T00:00:00Z"}"#,
+            r#"{"timestamp": "3000-01-01T00:00:00+02:00"}"#,
+            r#"{"TimeCreated": "1600-01-01T00:00:00Z"}"#,
+            r#"{"UtcTime": "2262-04-11 23:47:16.854775808"}"#,
+            r#"{"UtcTime": "1677-09-21 00:12:43.145224191"}"#,
+            r#"{"UtcTime": "9999-12-31 23:59:59"}"#,
+            r#"{"ts": 9223372036855}"#,
+            r#"{"ts": -9223372036855}"#,
+            r#"{"timestamp": 8210298412799999}"#,
+            r#"{"timestamp": -8334632851200000}"#,
+            r#"{"ts": 9223372036854775807}"#,
+            r#"{"ts": -9223372036854775808}"#,
+        ] {
+            assert_eq!(time_of(json), EventTime::Unreadable, "{json}");
+        }
+        // A field outside the range leaves the next one to give the time.
+        assert_eq!(
+            time_of(r#"{"ts": 9223372036855, "timestamp": 2000}"#),
+            EventTime::At(DateTime::from_timestamp_millis(2000).unwrap())
+        );
     }
 
     #[test]

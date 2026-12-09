@@ -1293,8 +1293,11 @@ fn execute_op_common(
                     // (both share `window_ms`), so the count/sum below stay scoped
                     // to exactly the window Hamlet reports trends over.
                     if config.window_ms > 0 {
-                        let cutoff = event.timestamp
-                            - chrono::Duration::milliseconds(config.window_ms as i64);
+                        let window = i64::try_from(config.window_ms)
+                            .ok()
+                            .and_then(chrono::TimeDelta::try_milliseconds)
+                            .unwrap_or(chrono::TimeDelta::MAX);
+                        let cutoff = varpulis_core::time_range::sub(event.timestamp, window);
                         config.accumulated.retain(|e| e.timestamp >= cutoff);
                     }
                     if config.accumulated.len() > MAX_TREND_ACCUMULATED {
@@ -1470,7 +1473,7 @@ fn execute_op_common(
                 let mut forecast_results = Vec::new();
                 if let Some(ref raw) = last_raw_event {
                     let event_type = raw.event_type.to_string();
-                    let event_ts = raw.timestamp.timestamp_nanos_opt().unwrap_or(0);
+                    let event_ts = varpulis_core::time_range::nanos(raw.timestamp);
 
                     if let Some(forecast) = pmc.process(&event_type, event_ts, &run_snapshots) {
                         if forecast.probability >= config.confidence_threshold {

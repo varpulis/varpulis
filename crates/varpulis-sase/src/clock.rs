@@ -70,17 +70,20 @@ impl Timestamp {
         Self(dt)
     }
 
-    /// Returns nanoseconds since epoch (for snapshot export).
+    /// Returns nanoseconds since epoch (for snapshot export), held to what
+    /// an `i64` holds ([`varpulis_core::time_range::nanos`]).
     pub fn as_nanos_since_epoch(&self) -> i64 {
-        self.0.timestamp_nanos_opt().unwrap_or(0)
+        varpulis_core::time_range::nanos(self.0)
     }
 }
 
 impl std::ops::Add<Duration> for Timestamp {
     type Output = Timestamp;
 
+    /// Held to the range of the engine's clocks: past their last instant,
+    /// that instant ([`varpulis_core::time_range::add_std`]).
     fn add(self, rhs: Duration) -> Timestamp {
-        Timestamp(self.0 + chrono::Duration::from_std(rhs).unwrap_or(chrono::Duration::zero()))
+        Timestamp(varpulis_core::time_range::add_std(self.0, rhs))
     }
 }
 

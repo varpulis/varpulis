@@ -151,8 +151,11 @@ stream Beat = timer(1m, initial_delay: 10s)
 Under `TimerClock::EventTime` the clock only moves forward. One event
 stamped far in the future (a wrong clock on one machine) moves it there at
 once: the timers fire once for that time, and then fire no more until the
-data's time catches up with it. An event stamped outside the years 1677 to
-2262 does not move the clock; `fire_due` refuses such a time with an error.
+data's time catches up with it. A time outside the years 1677 to 2262 is no
+time ([The time of an event](syntax.md#the-time-of-an-event)): the event does
+not move the clock, and `fire_due` refuses such a time with an error. A timer
+whose next deadline would be past 2262 does not fire again, and
+`next_deadline` leaves it out.
 
 A period or delay that is not a duration the engine reads at load (a number
 with no unit, a `var`), or a period of zero, is refused (E102) whatever the

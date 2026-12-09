@@ -144,8 +144,21 @@ impl EventFileParser {
             // preserve the parsed timestamp when no explicit timing directive is used.
             let mut event = event;
             if has_explicit_timing {
-                event.timestamp = chrono::DateTime::UNIX_EPOCH
-                    + chrono::Duration::milliseconds(time_offset as i64);
+                // A time outside the range of the engine's clocks is no
+                // time, as in a time field: the event is marked, and the
+                // engine places it.
+                match i64::try_from(time_offset)
+                    .ok()
+                    .and_then(chrono::TimeDelta::try_milliseconds)
+                    .and_then(|offset| chrono::DateTime::UNIX_EPOCH.checked_add_signed(offset))
+                    .filter(|at| varpulis_core::time_range::holds(*at))
+                {
+                    Some(at) => event.timestamp = at,
+                    None => varpulis_core::event_time::stamp(
+                        &mut event,
+                        varpulis_core::event_time::EventTime::Unreadable,
+                    ),
+                }
             }
 
             events.push(TimedEvent {
@@ -1319,6 +1332,49 @@ mod tests {
             at(r#"{"type": "A", "ts": 1577836801000, "@time_unreadable": "yes"}"#),
             1_577_836_801_000
         );
+    }
+
+    #[test]
+    fn a_time_outside_the_clocks_range_is_no_time_in_an_event_file() {
+        // In a JSON line's time fields, as every decoder reads them.
+        for line in [
+            r#"{"type": "A", "ts": 9223372036855}"#,
+            r#"{"type": "A", "timestamp": "3000-01-01T00:00:00Z"}"#,
+            r#"{"type": "A", "@timestamp": "1600-01-01T00:00:00Z"}"#,
+        ] {
+            let event = EventFileParser::parse_jsonl_line(line).unwrap();
+            assert!(event.time_unreadable(), "{line}");
+        }
+        // In an `@` time or a `BATCH`: the last millisecond the clocks hold
+        // is a time, the next one is none, as is one past what a date holds
+        // and one past what an i64 holds.
+        let events = EventFileParser::parse(
+            "@9223372036854 A { n: 1 }\n\
+             @9223372036855 A { n: 2 }\n\
+             @300000000000s A { n: 3 }\n\
+             @18446744073709551615ms A { n: 4 }\n\
+             BATCH 9223372036855\n\
+             A { n: 5 }\n\
+             BATCH 1000\n\
+             A { n: 6 }\n",
+        )
+        .unwrap();
+        let read: Vec<(i64, bool, i64)> = events
+            .iter()
+            .map(|t| {
+                let e = &t.event;
+                (
+                    e.get_int("n").unwrap(),
+                    e.time_unreadable(),
+                    e.timestamp.timestamp_millis(),
+                )
+            })
+            .collect();
+        assert_eq!(read[0], (1, false, 9_223_372_036_854));
+        assert_eq!(read[5], (6, false, 1_000));
+        for (n, unreadable, _) in &read[1..5] {
+            assert!(unreadable, "event {n}: {read:?}");
+        }
     }
 
     #[test]

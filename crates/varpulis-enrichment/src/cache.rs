@@ -14,7 +14,8 @@ const MAX_ENTRIES: usize = 100_000;
 #[derive(Debug)]
 struct CacheEntry {
     fields: HashMap<String, Value>,
-    expires_at: Instant,
+    /// `None` for a TTL longer than an `Instant` reaches: it never expires.
+    expires_at: Option<Instant>,
 }
 
 /// Thread-safe TTL cache for enrichment results.
@@ -44,7 +45,7 @@ impl EnrichmentCache {
     pub fn get(&self, key: &str) -> Option<HashMap<String, Value>> {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = entries.get(key) {
-            if entry.expires_at > Instant::now() {
+            if entry.expires_at.is_none_or(|at| at > Instant::now()) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Some(entry.fields.clone());
             }
@@ -65,7 +66,7 @@ impl EnrichmentCache {
             let now = Instant::now();
             let mut keys_to_remove: Vec<String> = Vec::with_capacity(to_remove);
             for (k, v) in entries.iter() {
-                if v.expires_at <= now || keys_to_remove.len() < to_remove {
+                if v.expires_at.is_some_and(|at| at <= now) || keys_to_remove.len() < to_remove {
                     keys_to_remove.push(k.clone());
                 }
                 if keys_to_remove.len() >= to_remove {
@@ -80,7 +81,7 @@ impl EnrichmentCache {
             key,
             CacheEntry {
                 fields,
-                expires_at: Instant::now() + self.ttl,
+                expires_at: Instant::now().checked_add(self.ttl),
             },
         );
     }

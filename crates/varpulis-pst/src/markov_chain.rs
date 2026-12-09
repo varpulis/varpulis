@@ -199,7 +199,7 @@ impl PatternMarkovChain {
 
         // Update inter-event timing
         if let Some(last_ns) = self.last_event_ns {
-            let delta = (event_timestamp_ns - last_ns).max(0) as f64;
+            let delta = event_timestamp_ns.saturating_sub(last_ns).max(0) as f64;
             // Exponential moving average
             if self.avg_inter_event_ns == 0.0 {
                 self.avg_inter_event_ns = delta;

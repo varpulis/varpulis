@@ -135,8 +135,7 @@ impl EventTimeManager {
                     .to_std()
                     .unwrap_or(Duration::from_secs(u64::MAX));
 
-                let allowed = chrono::Duration::from_std(self.config.allowed_lateness)
-                    .unwrap_or(chrono::Duration::zero());
+                let allowed = varpulis_core::time_range::delta(self.config.allowed_lateness);
 
                 if lateness_chrono > allowed {
                     // Too late, reject
@@ -175,10 +174,8 @@ impl EventTimeManager {
     /// Update the watermark based on max_timestamp
     fn update_watermark(&mut self) {
         if let Some(max_ts) = self.max_timestamp {
-            let out_of_orderness = chrono::Duration::from_std(self.config.max_out_of_orderness)
-                .unwrap_or(chrono::Duration::zero());
-
-            let new_watermark = max_ts - out_of_orderness;
+            let new_watermark =
+                varpulis_core::time_range::sub_std(max_ts, self.config.max_out_of_orderness);
 
             // Watermark never recedes
             match self.watermark {
@@ -207,8 +204,10 @@ impl EventTimeManager {
         }
     }
 
-    /// Compute a deadline in event-time, handling overflow safely
+    /// Compute a deadline in event-time, held to the range of the engine's
+    /// clocks: past their last instant, that instant
+    /// ([`varpulis_core::time_range::add_std`]). Always `Some`.
     pub fn compute_deadline(start: DateTime<Utc>, timeout: Duration) -> Option<DateTime<Utc>> {
-        chrono::Duration::from_std(timeout).ok().map(|d| start + d)
+        Some(varpulis_core::time_range::add_std(start, timeout))
     }
 }

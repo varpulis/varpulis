@@ -54,7 +54,7 @@ pub use types::{
 // Re-export internal types for use within the engine module
 use types::{RuntimeOp, RuntimeSource, StreamDefinition, WindowType};
 use varpulis_core::ast::{ConfigItem, Program, Stmt};
-use varpulis_core::Value;
+use varpulis_core::{time_range, Value};
 
 #[cfg(feature = "async-runtime")]
 use crate::connector;
@@ -2431,24 +2431,19 @@ impl Engine {
             distinct_states: std::collections::HashMap::new(),
             limit_states: std::collections::HashMap::new(),
             source_offsets,
+            // Held to what nanoseconds in an `i64` hold, so that no clock is
+            // dropped: every time read is inside that range.
             source_clocks: self
                 .source_clocks
                 .iter()
-                .filter_map(|(source, clock)| {
-                    clock.timestamp_nanos_opt().map(|ns| (source.clone(), ns))
-                })
+                .map(|(source, clock)| (source.clone(), time_range::nanos(*clock)))
                 .collect(),
             timers: None,
-            latest_event_time: self
-                .latest_event_time
-                .and_then(|at| at.timestamp_nanos_opt()),
+            latest_event_time: self.latest_event_time.map(time_range::nanos),
             latest_event_time_by_type: self
                 .latest_event_time_by_type
                 .iter()
-                .filter_map(|(event_type, at)| {
-                    at.timestamp_nanos_opt()
-                        .map(|ns| (event_type.to_string(), ns))
-                })
+                .map(|(event_type, at)| (event_type.to_string(), time_range::nanos(*at)))
                 .collect(),
         }
     }
@@ -2764,7 +2759,11 @@ impl Engine {
         source_context: &str,
         watermark_ms: i64,
     ) -> Result<(), error::EngineError> {
-        if let Some(wm) = DateTime::from_timestamp_millis(watermark_ms) {
+        // One outside the clocks' range moves no clock, as an event stamped
+        // there.
+        if let Some(wm) =
+            DateTime::from_timestamp_millis(watermark_ms).filter(|wm| time_range::holds(*wm))
+        {
             if let Some(ref mut tracker) = self.watermark_tracker {
                 tracker.advance_source_watermark(source_context, wm);
             }

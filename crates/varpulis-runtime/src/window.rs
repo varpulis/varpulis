@@ -295,6 +295,11 @@ impl EventTimeWindow for TumblingWindow {
             return None;
         }
         self.closed_through = Some(end);
+        // An end past what a date holds is held at its latest time: the
+        // window holds every event left, which no later window can.
+        if end == DateTime::<Utc>::MAX_UTC {
+            return Some(self.pending.take_all());
+        }
         Some(self.pending.take_before(end))
     }
 
@@ -448,6 +453,13 @@ impl EventTimeWindow for SlidingWindow {
             return None;
         }
         self.pending.drop_before(start);
+        // An end past what a date holds is held at its latest time: the
+        // series' last window, with every event left.
+        if end == DateTime::<Utc>::MAX_UTC {
+            self.next_start = None;
+            self.closed_through = Some(end);
+            return Some(self.pending.take_all());
+        }
         let events = self.pending.before(end);
         let next = later(start, self.slide_interval);
         self.pending.drop_before(next);
@@ -595,7 +607,7 @@ impl SessionWindow {
         let gap = self.gap;
         let idx = self.sessions.partition_point(|s| later(s.end, gap) < ts);
         match self.sessions.get_mut(idx) {
-            Some(session) if ts >= session.start - gap => {
+            Some(session) if ts >= earlier(session.start, gap) => {
                 session.start = session.start.min(ts);
                 session.end = session.end.max(ts);
                 session.events.insert(event);
@@ -638,7 +650,7 @@ impl EventTimeWindow for SessionWindow {
         let joins = self
             .sessions
             .get(self.sessions.partition_point(|s| later(s.end, gap) < ts))
-            .is_some_and(|s| ts >= s.start - gap);
+            .is_some_and(|s| ts >= earlier(s.start, gap));
         if !joins && clock.is_some_and(|clock| clock > later(ts, gap)) {
             return false;
         }
@@ -648,7 +660,9 @@ impl EventTimeWindow for SessionWindow {
 
     fn close_next(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
         let closes = later(self.sessions.first()?.end, self.gap);
-        if wm <= closes {
+        // The latest time a date holds, the end of a bounded input, closes
+        // every session, one whose close is held there too.
+        if wm <= closes && wm != DateTime::<Utc>::MAX_UTC {
             return None;
         }
         let mut session = self.sessions.remove(0);
@@ -1573,7 +1587,7 @@ impl IncrementalSlidingWindow {
         self.events.push_back((event, value));
 
         // Remove old events
-        let cutoff = event_time - self.window_size;
+        let cutoff = earlier(event_time, self.window_size);
         while let Some((front_event, front_value)) = self.events.front() {
             if front_event.timestamp >= cutoff {
                 break;
@@ -1592,7 +1606,7 @@ impl IncrementalSlidingWindow {
         // Check if we should emit
         let should_emit = match self.last_emit {
             None => true,
-            Some(last) => event_time >= last + self.slide_interval,
+            Some(last) => event_time >= later(last, self.slide_interval),
         };
 
         should_emit.then(|| {
@@ -1660,6 +1674,46 @@ mod tests {
     use varpulis_core::Value;
 
     use super::*;
+
+    /// A window whose end is past what a date holds is held at its latest
+    /// time. The end of a bounded input closes it there with every event it
+    /// holds, the ones stamped at that time too, and closing again finds
+    /// nothing.
+    #[test]
+    fn a_window_whose_end_is_held_at_the_latest_date_closes_with_every_event() {
+        let last = DateTime::<Utc>::MAX_UTC;
+        let at = |t: DateTime<Utc>, k: &str| {
+            Event::new("T")
+                .with_timestamp(t)
+                .with_field("k", Value::Str(k.into()))
+        };
+        let near = last - Duration::seconds(1);
+        let count = |closed: Vec<Vec<SharedEvent>>| closed.iter().map(Vec::len).sum::<usize>();
+
+        let mut tumbling = TumblingWindow::new(Duration::minutes(1));
+        tumbling.add(at(near, "a"));
+        tumbling.add(at(last, "a"));
+        assert_eq!(count(tumbling.close_through(last)), 2);
+        assert!(tumbling.close_through(last).is_empty());
+
+        let mut sliding = SlidingWindow::new(Duration::minutes(5), Duration::minutes(1));
+        sliding.add(at(near, "a"));
+        sliding.add(at(last, "a"));
+        let windows = sliding.close_through(last);
+        assert_eq!(windows.last().map(Vec::len), Some(2), "{windows:?}");
+        assert!(sliding.close_through(last).is_empty());
+
+        let mut session = SessionWindow::new(Duration::minutes(1));
+        session.add(at(last, "a"));
+        assert_eq!(count(session.close_through(last)), 1);
+
+        let mut keyed = PartitionedSessionWindow::new("k".to_string(), Duration::minutes(1));
+        keyed.add(at(near, "a"));
+        keyed.add(at(last, "b"));
+        let closed: usize = keyed.close_through(last).iter().map(|(_, e)| e.len()).sum();
+        assert_eq!(closed, 2);
+        assert!(keyed.close_through(last).is_empty());
+    }
 
     #[test]
     fn test_count_window() {

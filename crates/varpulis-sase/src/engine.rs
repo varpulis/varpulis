@@ -1110,8 +1110,14 @@ impl SaseEngine {
     /// dropped instead of completing. The constraint is the step's, with the
     /// run's deadline, as entering the step built it; a step in the middle of
     /// the pattern also forbids the negated steps right after it, and has no
-    /// deadline. The run watches them from the time it began to, which the
-    /// checkpoint keeps ([`Run::absences_from`]), not from its latest event.
+    /// deadline.
+    ///
+    /// The run watches them from the time it began to ([`Run::absences_from`]).
+    /// On a negated step, that is its latest event: the step before took
+    /// it, and the run takes none while it waits, so watching again gives
+    /// the time back. After a closure, it is the closure's first event,
+    /// which the run's times do not give: the checkpoint keeps it, and an
+    /// older checkpoint, written without it, gives the run's earliest event.
     fn restore_pending_negations(&mut self) {
         let nfa = &self.nfa;
         for run in self.runs.iter_mut().chain(
@@ -1125,15 +1131,15 @@ impl SaseEngine {
             let absences_from = run.absences_from;
             // A closure followed by a negated step watches it from inside.
             super::advance::watch_absence_after_closure(nfa, run);
-            if run.pending_negations.is_empty()
-                && nfa
-                    .states
-                    .get(run.current_state)
-                    .is_some_and(|state| state.state_type == StateType::Negation)
+            if !run.pending_negations.is_empty() {
+                run.absences_from = absences_from;
+            } else if nfa
+                .states
+                .get(run.current_state)
+                .is_some_and(|state| state.state_type == StateType::Negation)
             {
                 super::advance::watch_negations(nfa, run, run.current_state);
             }
-            run.absences_from = absences_from;
         }
     }
 
@@ -1229,8 +1235,7 @@ impl SaseEngine {
                 current_state: run.current_state,
                 started_at_ns: run
                     .event_time_started_at
-                    .map(|t| t.timestamp_nanos_opt().unwrap_or(0))
-                    .unwrap_or(0),
+                    .map_or(0, varpulis_core::time_range::nanos),
             });
         }
         // Also include partitioned runs
@@ -1240,8 +1245,7 @@ impl SaseEngine {
                     current_state: run.current_state,
                     started_at_ns: run
                         .event_time_started_at
-                        .map(|t| t.timestamp_nanos_opt().unwrap_or(0))
-                        .unwrap_or(0),
+                        .map_or(0, varpulis_core::time_range::nanos),
                 });
             }
         }
@@ -2956,7 +2960,7 @@ impl SaseEngine {
                 Held::Unread => return,
             };
             let new_watermark =
-                clock - chrono::Duration::from_std(self.max_out_of_orderness).unwrap_or_default();
+                varpulis_core::time_range::sub_std(clock, self.max_out_of_orderness);
             self.watermark = Some(new_watermark);
         }
     }

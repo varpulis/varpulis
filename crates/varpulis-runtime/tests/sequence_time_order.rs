@@ -571,6 +571,41 @@ async fn the_operands_of_an_and_come_in_any_order_after_the_step_before() {
     assert_eq!(losses.sequence_steps_out_of_order, 1);
 }
 
+/// An event `secs` before the last instant the clocks hold, carrying
+/// `n: -secs`.
+fn before_last(kind: &str, secs: i64) -> Event {
+    Event::new(kind)
+        .with_timestamp(varpulis_core::time_range::LAST - chrono::TimeDelta::seconds(secs))
+        .with_field("n", Value::Int(-secs))
+}
+
+#[tokio::test]
+async fn an_and_that_reaches_back_keeps_its_within_when_the_end_is_held_at_the_last_instant() {
+    // B, 30 s before the last instant, opens the run: its end, a minute
+    // on, is held at the last instant. C, 70 s before it, is 40 s before
+    // B, inside the minute, and moves the run's start back: the run ends a
+    // minute after C, 10 s before the last instant. The span read back from
+    // the held end was 30 s, and C did not fit.
+    let code = "
+pattern P = (B as b and C as c) -> D as d within 1m
+
+stream S = P
+    .emit(b: b.n, c: c.n, d: d.n)
+";
+    let events = |d: i64| {
+        vec![
+            before_last("B", 30),
+            before_last("C", 70),
+            before_last("D", d),
+        ]
+    };
+    let (out, _) = run(code, events(20)).await;
+    assert_eq!(ints(&out, "c"), vec![-70]);
+    assert_eq!(ints(&out, "d"), vec![-20]);
+    let (out, _) = run(code, events(5)).await;
+    assert!(out.is_empty(), "{out:?}");
+}
+
 // =========================================================================
 // Partitions
 // =========================================================================
@@ -845,6 +880,41 @@ async fn an_older_checkpoint_watches_an_absence_from_the_runs_earliest_event() {
         second.restore_checkpoint(&checkpoint).expect("restore");
         feed(&mut second, vec![ev("B", b), ev("C", 30)]).await;
         assert_eq!(ints(&drain(&mut rx), "n"), expected, "B@{b}");
+    }
+}
+
+#[tokio::test]
+async fn an_older_checkpoint_watches_a_middle_absence_from_the_step_before_it() {
+    // A checkpoint written before the run times were kept. The run is on
+    // the negated step, after B@10, and watches the absence from B, as the
+    // run that never stopped does: X@5 is before it, X@15 inside it. The
+    // earliest event, A@0, is where an absence after a closure is watched
+    // from, which this one is not.
+    let code = "
+pattern P = A as a -> B as b -> NOT X -> C as c within 1m
+
+stream S = P
+    .emit(a: a.n, c: c.n)
+";
+    for (x, expected) in [(5, vec![20]), (15, vec![])] {
+        let (mut first, _rx) = engine(code);
+        feed(&mut first, vec![ev("A", 0), ev("B", 10)]).await;
+        let mut checkpoint = first.create_checkpoint();
+        for sase in checkpoint.sase_states.values_mut() {
+            sase.total_steps_out_of_order = 0;
+            for run in &mut sase.active_runs {
+                run.latest_event_ns = None;
+                run.and_after_ns = None;
+                run.earliest_event_ns = None;
+                run.forbidden_let_pass_ns = None;
+                run.absences_from_ns = None;
+                run.event_time_within_ns = None;
+            }
+        }
+        let (mut second, mut rx) = engine(code);
+        second.restore_checkpoint(&checkpoint).expect("restore");
+        feed(&mut second, vec![ev("X", x), ev("C", 20)]).await;
+        assert_eq!(ints(&drain(&mut rx), "c"), expected, "X@{x}");
     }
 }
 

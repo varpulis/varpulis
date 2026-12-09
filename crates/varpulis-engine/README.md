@@ -78,7 +78,11 @@ for payload in my_bus.next_batch() {
   the next deadline stays on the schedule, so a late host never makes it
   drift. A timer's event is never late for a `.watermark()`. A snapshot
   keeps the timers' clock and each one's next deadline. `fire_due` refuses a
-  time outside the years 1677 to 2262 (`Error::Time`).
+  time outside the years 1677 to 2262 (`Error::Time`), and a timer whose next
+  deadline would be past 2262 does not fire again. An event fed with a time
+  outside those years, from its payload or stamped by the host, has no usable
+  time: it is marked `@time_unreadable` and counted in
+  `losses().times_unreadable`.
 - **`Program::max_runs` / `set_max_runs`** — the cap on concurrent runs of
   each pattern, 10 000 by default. A partitioned pattern applies it to each
   partition, so its memory grows with partitions × `max_runs`.

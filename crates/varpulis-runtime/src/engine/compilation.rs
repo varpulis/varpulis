@@ -45,6 +45,12 @@ fn filters_only(stream: &StreamDefinition) -> bool {
     matches!(stream.operations.as_slice(), [] | [RuntimeOp::WhereExpr(_)])
 }
 
+/// A duration of the program, in nanoseconds, as a span, exact however
+/// long: `as i64` turned one past 292 years into a negative span.
+fn span(ns: u64) -> Duration {
+    varpulis_core::time_range::delta(std::time::Duration::from_nanos(ns))
+}
+
 /// An argument `at_load::resolve` leaves as a literal that is not one: a
 /// host that built the operators itself. Refused, where a default used to
 /// stand in for it.
@@ -117,7 +123,7 @@ impl Engine {
                     for arg in args {
                         if arg.name == "out_of_order" {
                             if let varpulis_core::ast::Expr::Duration(ns) = &arg.value {
-                                max_ooo = Duration::nanoseconds(*ns as i64);
+                                max_ooo = span(*ns);
                             }
                         }
                     }
@@ -139,14 +145,14 @@ impl Engine {
                 }
                 StreamOp::AllowedLateness(expr) => {
                     // Configure late-data handling for this stream
-                    let lateness_ns = match expr {
-                        varpulis_core::ast::Expr::Duration(ns) => *ns as i64,
-                        _ => 0,
+                    let lateness = match expr {
+                        varpulis_core::ast::Expr::Duration(ns) => span(*ns),
+                        _ => Duration::zero(),
                     };
                     self.late_data_configs.insert(
                         name.to_string(),
                         super::types::LateDataConfig {
-                            allowed_lateness: Duration::nanoseconds(lateness_ns),
+                            allowed_lateness: lateness,
                             side_output_stream: None,
                         },
                     );
@@ -831,7 +837,7 @@ impl Engine {
                         let varpulis_core::ast::Expr::Duration(gap_ns) = *gap_expr else {
                             return Err(not_read(".window(session: ...)", gap_expr));
                         };
-                        let gap = Duration::nanoseconds(gap_ns as i64);
+                        let gap = span(gap_ns);
                         if let Some(ref key) = partition_key {
                             let w = PartitionedSessionWindow::new(key.clone(), gap);
                             runtime_ops.push(RuntimeOp::Window(WindowType::PartitionedSession(w)));
@@ -910,12 +916,10 @@ impl Engine {
                             }
                             varpulis_core::ast::Expr::Duration(ns) => {
                                 // Time-based window
-                                let duration = Duration::nanoseconds(*ns as i64);
+                                let duration = span(*ns);
                                 let sliding = match args.sliding.as_ref() {
                                     None => None,
-                                    Some(varpulis_core::ast::Expr::Duration(ns)) => {
-                                        Some(Duration::nanoseconds(*ns as i64))
-                                    }
+                                    Some(varpulis_core::ast::Expr::Duration(ns)) => Some(span(*ns)),
                                     Some(other) => {
                                         return Err(not_read(".window(sliding: ...)", other))
                                     }
@@ -2148,9 +2152,7 @@ impl Engine {
             _ => None,
         })?;
         match (&window.duration, &window.sliding, &window.session_gap) {
-            (varpulis_core::ast::Expr::Duration(ns), None, None) => {
-                Some(Duration::nanoseconds(*ns as i64))
-            }
+            (varpulis_core::ast::Expr::Duration(ns), None, None) => Some(span(*ns)),
             _ => None,
         }
     }

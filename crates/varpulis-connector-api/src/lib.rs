@@ -93,6 +93,29 @@ pub mod decode {
             assert_equivalent("null");
             assert_equivalent(r#"{"esc\"aped": "va\"lue", "ts": 3}"#);
         }
+
+        /// A time outside the range of the engine's clocks is no time on
+        /// both sides, in each form, and the next field is read.
+        #[test]
+        fn a_time_outside_the_clocks_range_is_no_time_on_both_sides() {
+            let outside = [
+                r#"{"ts": 9223372036855, "k": 1}"#,
+                r#"{"@timestamp": "3000-01-01T00:00:00Z", "k": 1}"#,
+                r#"{"UtcTime": "1600-01-01 00:00:00.000", "k": 1}"#,
+            ];
+            for payload in outside {
+                assert_equivalent(payload);
+                let json: serde_json::Value = serde_json::from_str(payload).unwrap();
+                assert!(decode(payload).time_unreadable(), "{payload}");
+                assert!(
+                    json_to_event("KafkaEvent", &json).time_unreadable(),
+                    "{payload}"
+                );
+            }
+            let falls_through = r#"{"ts": 9223372036855, "timestamp": 2000}"#;
+            assert_equivalent(falls_through);
+            assert_eq!(decode(falls_through).timestamp.timestamp_millis(), 2000);
+        }
     }
 }
 pub mod helpers;

@@ -226,17 +226,26 @@ an accepted form, and in no other form:
 | `TimeCreated` | RFC 3339 |
 
 No other form is guessed: not a date without an offset, epoch seconds,
-nanoseconds, a float, or a number in a string. An event with none of these
-fields is placed at its arrival time. An event with one, but none in an
-accepted form, is placed at the latest time the engine has read of its
-type, else at the latest time it has read of any type, else at its
-arrival time. Its own type comes first because windows and the
+nanoseconds, a float, or a number in a string.
+
+A time in an accepted form counts only inside the range of the engine's
+clocks, nanoseconds since the epoch in a 64-bit integer: from
+`1677-09-21T00:12:43.145224192Z` to `2262-04-11T23:47:16.854775807Z`.
+Outside it, in any form (epoch milliseconds, RFC 3339 up to the year 9999,
+`UtcTime`), the field gives no time, as a form that is not accepted does,
+and the next field is read. Earlier releases took such a time: an
+`@timestamp` in the year 3000 moved the clocks to the year 3000.
+
+An event with none of these fields is placed at its arrival time. An event
+with one, but none in an accepted form, is placed at the latest time the
+engine has read of its type, else at the latest time it has read of any
+type, else at its arrival time. Its own type comes first because windows and the
 watermark go by type: at a later time of another type, it would make the
 next events of its type late. Only the event types the program reads
 count, and a `timer()` fire does not. `timestamp` has no value on it, and
 it counts in the `times_unreadable` loss counter. In an event file,
-`@5s` gives the time. Naming the field that holds the time, or its
-format, is not possible yet.
+`@5s` gives the time, and an `@` time past 2262 gives none. Naming the
+field that holds the time, or its format, is not possible yet.
 
 The event moves no type's clock, no watermark and no sequence's
 watermark, so a replay does not jump to the present, and the runs and

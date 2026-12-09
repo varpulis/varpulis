@@ -405,6 +405,48 @@ changes.
   pass. A run restored from an older snapshot goes by the times of its
   events, and watches its absences from its earliest event.
 
+### Changed (breaking): a time outside the clocks' range is no time (H46)
+
+The engine's clocks count nanoseconds since the epoch in a 64-bit integer,
+from 1677-09-21 to 2262-04-11. A time field that held a time outside that
+range, in an accepted form, was taken: an `@timestamp` in the year 1600 or
+3000, a `ts` in epoch milliseconds past 2262.
+
+Now such a time is no time, as a form that is not accepted: the next time
+field is read, and an event with none left has no usable time. It is marked
+`@time_unreadable: true`, placed at a time the engine has read, counted in
+`times_unreadable`, and moves no clock. This holds for every accepted form
+(`ts` and `timestamp` in epoch milliseconds, RFC 3339 up to the year 9999,
+`UtcTime`) and every decoder that reads them: the JSON decoder, the
+connector helper and event files, where an `@` time past 2262 gives no time
+either. An event a host builds and stamps outside the range
+(`Program::feed`, `Engine::process`) is read the same way. A `TimeHint`
+outside the range was already ignored.
+
+- Deadline and clock arithmetic is checked: a `.within()` or absence
+  deadline, a watermark, a lateness bound, a join's window, a session's gap
+  and a sliding window's slide. A deadline past 2262 is the last instant of
+  the range, which no time read is after, so the run does not expire; a
+  snapshot keeps it there and restores it there. A `timer()` whose next
+  deadline would be past 2262 does not fire again, and
+  `Program::next_deadline` leaves it out; it fired at the last instant.
+- A run keeps the `.within()` it was given. An `and` operand stamped before
+  the run's first event moves the deadline back by that span, also when the
+  deadline was held at the last instant; the span used to be read back from
+  the deadline.
+- A duration past 292 years in `.window()`, `.window(session: ...)`,
+  `.allowed_lateness()` or `.watermark(out_of_order: ...)` is read as
+  written. It became a negative span.
+- A snapshot drops none of the engine's clocks or a run's times: each is
+  held to the range.
+- A run restored from a snapshot written before H45 watches a middle
+  absence, `A -> B -> NOT X -> C`, from the step before it, as the run that
+  never stopped does. It watched from the run's earliest event, so an X
+  stamped between A and B cancelled it. An absence after a closure is still
+  watched from the run's earliest event.
+- A restore counts, in `runs_dropped`, the runs it drops for a partition key
+  their first event does not hold. The snapshot's count replaced them.
+
 ### Changed (breaking): results that change, in windows
 
 What a program gave before, and what it gives now, as the docs say. Every
