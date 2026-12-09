@@ -93,7 +93,10 @@ fn an_override_with_an_unreadable_field_gives_a_usable_time_and_no_mark() {
         assert_eq!(one(&emits), (t0(), false), "{json}");
     }
     let losses = program.losses();
-    assert_eq!(losses.times_unreadable, 0, "the fields were not read for a time");
+    assert_eq!(
+        losses.times_unreadable, 0,
+        "the fields were not read for a time"
+    );
     assert_eq!(losses.times_unreadable_replaced, 0);
 }
 
@@ -295,7 +298,12 @@ fn an_override_is_the_time_a_sequence_within_judges() {
     let mut program = Program::compile(BURST).unwrap();
     step(&mut program, "Login", login, TimeHint::None);
     assert_eq!(
-        step(&mut program, "Fail", fail, TimeHint::Override(t0() + secs(30))),
+        step(
+            &mut program,
+            "Fail",
+            fail,
+            TimeHint::Override(t0() + secs(30))
+        ),
         [(ms(t0()), ms(t0() + secs(30)))]
     );
 }
@@ -314,13 +322,24 @@ fn a_fallback_is_the_time_a_sequence_within_judges() {
     // arrive.
     let mut program = Program::compile(BURST).unwrap();
     step(&mut program, "Login", login, TimeHint::Fallback(t0()));
-    assert!(step(&mut program, "Fail", fail, TimeHint::Fallback(t0() + secs(120))).is_empty());
+    assert!(step(
+        &mut program,
+        "Fail",
+        fail,
+        TimeHint::Fallback(t0() + secs(120))
+    )
+    .is_empty());
 
     // Thirty seconds apart: a match, at those times.
     let mut program = Program::compile(BURST).unwrap();
     step(&mut program, "Login", login, TimeHint::Fallback(t0()));
     assert_eq!(
-        step(&mut program, "Fail", fail, TimeHint::Fallback(t0() + secs(30))),
+        step(
+            &mut program,
+            "Fail",
+            fail,
+            TimeHint::Fallback(t0() + secs(30))
+        ),
         [(ms(t0()), ms(t0() + secs(30)))]
     );
 
@@ -361,13 +380,25 @@ fn a_snapshot_keeps_the_hinted_times_of_the_sequences_it_holds() {
     let mut after = Program::compile(BURST).unwrap();
     after.restore(&bytes).unwrap();
     assert_eq!(
-        step(&mut after, "Fail", fail, TimeHint::Fallback(t0() + secs(30))).len(),
+        step(
+            &mut after,
+            "Fail",
+            fail,
+            TimeHint::Fallback(t0() + secs(30))
+        )
+        .len(),
         1
     );
     // And not two minutes on: its deadline came from the hint's time.
     let mut later = Program::compile(BURST).unwrap();
     later.restore(&bytes).unwrap();
-    assert!(step(&mut later, "Fail", fail, TimeHint::Fallback(t0() + secs(120))).is_empty());
+    assert!(step(
+        &mut later,
+        "Fail",
+        fail,
+        TimeHint::Fallback(t0() + secs(120))
+    )
+    .is_empty());
 
     // Twice through: the restored program's own snapshot holds the run at
     // the same time.
@@ -378,7 +409,13 @@ fn a_snapshot_keeps_the_hinted_times_of_the_sequences_it_holds() {
         let mut last = Program::compile(BURST).unwrap();
         last.restore(&again).unwrap();
         assert_eq!(
-            step(&mut last, "Fail", fail, TimeHint::Fallback(t0() + secs(offset))).len(),
+            step(
+                &mut last,
+                "Fail",
+                fail,
+                TimeHint::Fallback(t0() + secs(offset))
+            )
+            .len(),
             matches,
             "{offset} s after the login"
         );
@@ -405,4 +442,128 @@ fn the_count_of_replaced_times_is_kept_across_a_restore() {
     let mut fresh = Program::compile(LOGINS).unwrap();
     fresh.restore(&snapshot).unwrap();
     assert_eq!(fresh.losses().times_unreadable_replaced, 0);
+}
+
+/// Not a test: what a hint costs against `feed_json`, run by hand.
+/// `cargo test -p varpulis-engine --release --test time_hint -- --ignored --nocapture hint_cost_probe`
+///
+/// Each payload is fed through `feed_json` and through
+/// `feed_json_with_time` with each hint, and decoded alone through
+/// `EventDecoder::decode` and `decode_with_time`; the entry points take
+/// turns within each round, and each line is the median of the rounds.
+#[test]
+#[ignore]
+fn hint_cost_probe() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    use varpulis_engine::EventDecoder;
+
+    const N: usize = 50_000;
+    const ROUNDS: usize = 11;
+    const PROGRAM: &str = r#"
+event Login:
+    user: str
+    host: str
+    outcome: str
+
+stream Failed = Login
+    .where(outcome == "failure" and user == "nobody")
+    .emit(user: user, host: host)
+"#;
+    const FIELDS: &str = r#""user": "ana", "host": "ws-12", "outcome": "success", "src_ip": "10.0.0.12", "process": "sshd", "pid": 4242, "session": "a1b2c3d4""#;
+    let payloads = [
+        (
+            "@timestamp",
+            format!(r#"{{"@timestamp": "2026-12-01T10:00:00.123Z", {FIELDS}}}"#),
+        ),
+        ("no time field", format!("{{{FIELDS}}}")),
+        (
+            "unreadable time",
+            format!(r#"{{"timestamp": "2026-12-01 10:00:00", {FIELDS}}}"#),
+        ),
+    ];
+    // `None` is `feed_json`, or `decode`.
+    let entries: [(&str, Option<fn(DateTime<Utc>) -> TimeHint>); 4] = [
+        ("feed_json / decode", None),
+        ("with_time(None)", Some(|_| TimeHint::None)),
+        ("with_time(Fallback)", Some(TimeHint::Fallback)),
+        ("with_time(Override)", Some(TimeHint::Override)),
+    ];
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+
+    eprintln!("hint_cost_probe: {N} events a round, median of {ROUNDS} rounds, ns an event");
+    eprintln!(
+        "{:<16} {:<22} {:>8} {:>8}",
+        "payload", "entry", "feed", "decode"
+    );
+    for (name, payload) in &payloads {
+        let payload = payload.as_bytes();
+        let mut programs: Vec<Program> = entries
+            .iter()
+            .map(|_| Program::compile(PROGRAM).unwrap())
+            .collect();
+        let mut decoders: Vec<EventDecoder> = entries.iter().map(|_| EventDecoder::new()).collect();
+        let mut feed_ns = vec![Vec::new(); entries.len()];
+        let mut decode_ns = vec![Vec::new(); entries.len()];
+        for round in 0..=ROUNDS {
+            for (e, (_, hint)) in entries.iter().enumerate() {
+                let program = &mut programs[e];
+                let start = Instant::now();
+                for i in 0..N {
+                    let at = t0() + TimeDelta::milliseconds((round * N + i) as i64);
+                    let emits = match hint {
+                        None => program.feed_json("Login", black_box(payload)),
+                        Some(hint) => program.feed_json_with_time(
+                            "Login",
+                            black_box(payload),
+                            hint(black_box(at)),
+                        ),
+                    };
+                    black_box(emits.unwrap());
+                }
+                let feed = start.elapsed().as_nanos() as f64 / N as f64;
+
+                let decoder = &mut decoders[e];
+                let start = Instant::now();
+                for i in 0..N {
+                    let at = t0() + TimeDelta::milliseconds((round * N + i) as i64);
+                    match hint {
+                        None => {
+                            black_box(decoder.decode("Login", black_box(payload)).unwrap());
+                        }
+                        Some(hint) => {
+                            black_box(
+                                decoder
+                                    .decode_with_time(
+                                        "Login",
+                                        black_box(payload),
+                                        hint(black_box(at)),
+                                    )
+                                    .unwrap(),
+                            );
+                        }
+                    }
+                }
+                let decode = start.elapsed().as_nanos() as f64 / N as f64;
+                // Round 0 warms the caches and is not counted.
+                if round > 0 {
+                    feed_ns[e].push(feed);
+                    decode_ns[e].push(decode);
+                }
+            }
+        }
+        for (e, (entry, _)) in entries.iter().enumerate() {
+            eprintln!(
+                "{:<16} {:<22} {:>8.0} {:>8.0}",
+                name,
+                entry,
+                median(feed_ns[e].clone()),
+                median(decode_ns[e].clone())
+            );
+        }
+    }
 }
