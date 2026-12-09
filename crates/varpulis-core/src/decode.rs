@@ -36,6 +36,7 @@ use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess,
 use serde::Deserialize;
 use tracing::warn;
 
+use crate::event_time::{EventTime, TimeHint, TimeTaken};
 use crate::{limits, Event, Value};
 
 /// Interning caches stop growing past this many distinct entries to bound
@@ -125,14 +126,32 @@ impl EventDecoder {
         default_event_type: &str,
         payload: &[u8],
     ) -> Result<Event, serde_json::Error> {
+        self.decode_with_time(default_event_type, payload, TimeHint::None)
+            .map(|(event, _)| event)
+    }
+
+    /// [`EventDecoder::decode`], with a time the host knows for the event.
+    ///
+    /// The hint is weighed with the event's time fields in the same pass
+    /// ([`crate::event_time::take_time`]): the payload is read once. With
+    /// [`TimeHint::None`] the event is the one [`EventDecoder::decode`]
+    /// gives. A payload that is not a JSON object has no time field.
+    /// Returns the event and where its time came from.
+    pub fn decode_with_time(
+        &mut self,
+        default_event_type: &str,
+        payload: &[u8],
+        hint: TimeHint,
+    ) -> Result<(Event, TimeTaken), serde_json::Error> {
         let mut de = serde_json::Deserializer::from_slice(payload);
-        let event = EventSeed {
+        let decoded = EventSeed {
             decoder: self,
             default_event_type,
+            hint,
         }
         .deserialize(&mut de)?;
         de.end()?;
-        Ok(event)
+        Ok(decoded)
     }
 
     fn intern_key(&mut self, raw: &str) -> (Arc<str>, KeyTag) {
@@ -166,12 +185,13 @@ impl EventDecoder {
 struct EventSeed<'a, 'b> {
     decoder: &'a mut EventDecoder,
     default_event_type: &'b str,
+    hint: TimeHint,
 }
 
 impl<'de> DeserializeSeed<'de> for EventSeed<'_, '_> {
-    type Value = Event;
+    type Value = (Event, TimeTaken);
 
-    fn deserialize<D>(self, deserializer: D) -> Result<Event, D::Error>
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -180,7 +200,7 @@ impl<'de> DeserializeSeed<'de> for EventSeed<'_, '_> {
 }
 
 impl<'de> Visitor<'de> for EventSeed<'_, '_> {
-    type Value = Event;
+    type Value = (Event, TimeTaken);
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("a JSON value")
@@ -188,26 +208,26 @@ impl<'de> Visitor<'de> for EventSeed<'_, '_> {
 
     // Non-object payloads decode to an empty event with the default type,
     // matching `json_to_event`'s `as_object() else Event::new(..)` fallback.
-    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Event, E> {
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
         Ok(self.empty_event())
     }
-    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Event, E> {
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
         Ok(self.empty_event())
     }
-    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Event, E> {
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
         Ok(self.empty_event())
     }
-    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Event, E> {
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
         Ok(self.empty_event())
     }
-    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Event, E> {
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
         Ok(self.empty_event())
     }
-    fn visit_unit<E: serde::de::Error>(self) -> Result<Event, E> {
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
         Ok(self.empty_event())
     }
 
-    fn visit_seq<A>(self, mut seq: A) -> Result<Event, A::Error>
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
     where
         A: SeqAccess<'de>,
     {
@@ -215,7 +235,7 @@ impl<'de> Visitor<'de> for EventSeed<'_, '_> {
         Ok(self.empty_event())
     }
 
-    fn visit_map<A>(self, mut map: A) -> Result<Event, A::Error>
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
     where
         A: MapAccess<'de>,
     {
@@ -273,38 +293,56 @@ impl<'de> Visitor<'de> for EventSeed<'_, '_> {
 
         self.decoder.capacity_hint = data.len().clamp(4, limits::MAX_FIELDS_PER_EVENT);
 
-        // The time fields, read as every decoder reads them, and the field
-        // an engine writes on an event it read no time for.
+        // The time fields, read as every decoder reads them, the field an
+        // engine writes on an event it read no time for, and the host's
+        // hint. The fields are read once the payload is, and only when the
+        // hint leaves the time to them.
         let flag = flag_slot
             .and_then(|i| data.get_index(i))
             .is_some_and(|(_, v)| matches!(v, crate::Value::Bool(true)));
-        let time = crate::event_time::flagged(
-            flag,
+        let taken = crate::event_time::take_time(self.hint, flag, || {
             crate::event_time::event_time(|i, _| {
                 let (_, value) = data.get_index(time_slots[i]?)?;
                 Some(crate::event_time::TimeValue::of(value))
-            }),
-        );
+            })
+        });
 
         let event_type =
             event_type.unwrap_or_else(|| self.decoder.intern_type(self.default_event_type));
 
-        Ok(match time {
-            crate::event_time::EventTime::At(ts) => {
+        let event = match taken {
+            TimeTaken::Fields(EventTime::At(ts)) => {
                 Event::from_fields_with_timestamp(event_type, ts, data)
             }
-            other => {
+            TimeTaken::Fields(other) => {
                 let mut event = Event::from_fields(event_type, data);
                 crate::event_time::stamp(&mut event, other);
                 event
             }
-        })
+            TimeTaken::Hint(t) | TimeTaken::HintForUnreadable(t) => {
+                // The event has the hint's time: a mark it came in with,
+                // which only an override passes over, would take it away.
+                if let Some(i) = flag_slot.filter(|_| flag) {
+                    data.shift_remove_index(i);
+                }
+                Event::from_fields_with_timestamp(event_type, t, data)
+            }
+        };
+        Ok((event, taken))
     }
 }
 
 impl EventSeed<'_, '_> {
-    fn empty_event(self) -> Event {
-        Event::new(self.decoder.intern_type(self.default_event_type))
+    /// The event of a payload that is not a JSON object: no field, so no
+    /// time field.
+    fn empty_event(self) -> (Event, TimeTaken) {
+        let event_type = self.decoder.intern_type(self.default_event_type);
+        let taken = crate::event_time::take_time(self.hint, false, || EventTime::Absent);
+        let event = match taken {
+            TimeTaken::Hint(t) | TimeTaken::HintForUnreadable(t) => Event::new_at(event_type, t),
+            TimeTaken::Fields(_) => Event::new(event_type),
+        };
+        (event, taken)
     }
 }
 
@@ -591,6 +629,179 @@ mod tests {
         // the event is marked all the same.
         let e = decode(r#"{"@time_unreadable": "no", "timestamp": "yesterday"}"#);
         assert!(e.time_unreadable());
+    }
+
+    fn decode_with(payload: &str, hint: TimeHint) -> (Event, TimeTaken) {
+        EventDecoder::new()
+            .decode_with_time("KafkaEvent", payload.as_bytes(), hint)
+            .unwrap()
+    }
+
+    fn hinted() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339("2026-12-01T10:00:00Z")
+            .unwrap()
+            .to_utc()
+    }
+
+    fn keys(e: &Event) -> Vec<&str> {
+        e.data.keys().map(|k| k.as_ref()).collect()
+    }
+
+    /// An override is the event's time whatever its fields hold: they are
+    /// not read for a time, and a mark the event came in with is dropped.
+    /// The fields stay fields.
+    #[test]
+    fn an_override_is_the_time_whatever_the_fields_hold() {
+        let hint = TimeHint::Override(hinted());
+        for (payload, fields) in [
+            (
+                r#"{"@timestamp": "2020-01-01T00:00:01Z", "k": 1}"#,
+                ["@timestamp", "k"],
+            ),
+            (r#"{"ts": 2000, "k": 1}"#, ["ts", "k"]),
+            (r#"{"timestamp": "yesterday", "k": 1}"#, ["timestamp", "k"]),
+        ] {
+            let (e, taken) = decode_with(payload, hint);
+            assert_eq!(taken, TimeTaken::Hint(hinted()), "{payload}");
+            assert_eq!(e.timestamp, hinted(), "{payload}");
+            assert!(!e.time_unreadable(), "{payload}");
+            assert_eq!(keys(&e), fields, "{payload}");
+        }
+        let (e, _) = decode_with(r#"{"k": 1}"#, hint);
+        assert_eq!(e.timestamp, hinted());
+
+        let (e, _) = decode_with(r#"{"@timestamp": "2020-01-01T00:00:01Z", "k": 1}"#, hint);
+        assert_eq!(
+            e.data.get("@timestamp"),
+            Some(&Value::Str("2020-01-01T00:00:01Z".into()))
+        );
+
+        // A mark the event came in with does not apply: it is dropped, and
+        // the other fields keep their order.
+        let (e, taken) = decode_with(
+            r#"{"a": 1, "@time_unreadable": true, "ts": 2000, "b": 2}"#,
+            hint,
+        );
+        assert_eq!(taken, TimeTaken::Hint(hinted()));
+        assert_eq!(e.timestamp, hinted());
+        assert!(!e.time_unreadable());
+        assert_eq!(keys(&e), ["a", "ts", "b"]);
+        // Another value marks nothing, with a hint as without one.
+        let (e, _) = decode_with(r#"{"a": 1, "@time_unreadable": "yes"}"#, hint);
+        assert!(!e.time_unreadable());
+        assert_eq!(keys(&e), ["a", "@time_unreadable"]);
+
+        // A payload that is not an object.
+        let (e, taken) = decode_with("[1, 2]", hint);
+        assert_eq!(taken, TimeTaken::Hint(hinted()));
+        assert_eq!(e.timestamp, hinted());
+        assert_eq!(&*e.event_type, "KafkaEvent");
+    }
+
+    /// A fallback is the event's time when its fields give none, and they
+    /// come first when they do. An event whose fields hold no time in an
+    /// accepted form takes it, unmarked; one that came in marked stays
+    /// marked.
+    #[test]
+    fn a_fallback_stands_in_when_the_fields_give_no_time() {
+        let hint = TimeHint::Fallback(hinted());
+
+        let (e, taken) = decode_with(r#"{"ts": 2000, "k": 1}"#, hint);
+        assert_eq!(e.timestamp.timestamp_millis(), 2000);
+        assert!(matches!(taken, TimeTaken::Fields(EventTime::At(_))));
+        let (e, _) = decode_with(r#"{"@timestamp": "2020-01-01T00:00:01Z"}"#, hint);
+        assert_eq!(e.timestamp.timestamp_millis(), 1_577_836_801_000);
+        // A field that gives no time leaves the next one to give it.
+        let (e, _) = decode_with(r#"{"ts": "late", "timestamp": 3000}"#, hint);
+        assert_eq!(e.timestamp.timestamp_millis(), 3000);
+
+        // No time field.
+        for payload in [r#"{"k": 1}"#, "[1, 2]", r#""text""#, "null"] {
+            let (e, taken) = decode_with(payload, hint);
+            assert_eq!(taken, TimeTaken::Hint(hinted()), "{payload}");
+            assert_eq!(e.timestamp, hinted(), "{payload}");
+            assert!(!e.time_unreadable(), "{payload}");
+        }
+
+        // Time fields, none in an accepted form.
+        for payload in [
+            r#"{"timestamp": "yesterday", "k": 1}"#,
+            r#"{"ts": "late", "@timestamp": "2026-13-01T00:00:00Z"}"#,
+            r#"{"UtcTime": "18/10/2020"}"#,
+        ] {
+            let (e, taken) = decode_with(payload, hint);
+            assert_eq!(taken, TimeTaken::HintForUnreadable(hinted()), "{payload}");
+            assert_eq!(e.timestamp, hinted(), "{payload}");
+            assert!(!e.time_unreadable(), "{payload}");
+            assert!(
+                !e.data
+                    .contains_key(crate::event_time::TIME_UNREADABLE_FIELD),
+                "{payload}"
+            );
+        }
+
+        // Marked on input: no usable time, as without a hint, and the
+        // event is at its arrival time.
+        for payload in [
+            r#"{"ts": 2000, "@time_unreadable": true}"#,
+            r#"{"@time_unreadable": true, "k": 1}"#,
+            r#"{"timestamp": "yesterday", "@time_unreadable": true}"#,
+        ] {
+            let (e, taken) = decode_with(payload, hint);
+            assert_eq!(taken, TimeTaken::Fields(EventTime::Unreadable), "{payload}");
+            assert!(e.time_unreadable(), "{payload}");
+            assert!(e.timestamp > hinted(), "{payload}");
+        }
+    }
+
+    /// With no hint, `decode_with_time` gives the event `decode` gives.
+    #[test]
+    fn no_hint_decodes_as_decode_does() {
+        for payload in [
+            r#"{"ts": 2000, "k": 1}"#,
+            r#"{"@timestamp": "2020-01-01T00:00:01Z", "event_type": "Tick"}"#,
+            r#"{"k": 1}"#,
+            r#"{"timestamp": "yesterday"}"#,
+            r#"{"ts": 2000, "@time_unreadable": true}"#,
+            r#"{"ts": 2000, "@time_unreadable": "yes"}"#,
+            r#"{"@time_unreadable": "no", "timestamp": "yesterday"}"#,
+            "[1, 2]",
+        ] {
+            let plain = decode(payload);
+            let (hinted, taken) = decode_with(payload, TimeHint::None);
+            assert_eq!(hinted.event_type, plain.event_type, "{payload}");
+            assert_eq!(hinted.data, plain.data, "{payload}");
+            assert_eq!(
+                hinted.time_unreadable(),
+                plain.time_unreadable(),
+                "{payload}"
+            );
+            match taken {
+                TimeTaken::Fields(EventTime::At(t)) => {
+                    assert_eq!(hinted.timestamp, t, "{payload}");
+                    assert_eq!(plain.timestamp, t, "{payload}");
+                }
+                TimeTaken::Fields(EventTime::Unreadable) => assert!(hinted.time_unreadable()),
+                TimeTaken::Fields(EventTime::Absent) => assert!(!hinted.time_unreadable()),
+                other => panic!("{payload}: no hint, and {other:?}"),
+            }
+        }
+    }
+
+    /// A hint the engine's clocks cannot hold (before 1677, after 2262) is
+    /// no hint.
+    #[test]
+    fn a_hint_outside_the_clocks_range_is_ignored() {
+        let far = chrono::DateTime::parse_from_rfc3339("2300-01-01T00:00:00Z")
+            .unwrap()
+            .to_utc();
+        let (e, taken) = decode_with(r#"{"ts": 2000}"#, TimeHint::Override(far));
+        assert_eq!(e.timestamp.timestamp_millis(), 2000);
+        assert!(matches!(taken, TimeTaken::Fields(EventTime::At(_))));
+        let (e, taken) = decode_with(r#"{"timestamp": "yesterday"}"#, TimeHint::Fallback(far));
+        assert_eq!(taken, TimeTaken::Fields(EventTime::Unreadable));
+        assert!(e.time_unreadable());
+        assert!(e.timestamp < far);
     }
 
     #[test]

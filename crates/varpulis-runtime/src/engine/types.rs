@@ -126,6 +126,15 @@ pub struct LossCounters {
     /// engine had read of its type, else of any type, else left at its
     /// arrival time, and `timestamp` has no value on it.
     pub times_unreadable: u64,
+    /// Events whose time fields gave no time in an accepted form, and that
+    /// took the time their host gave for them instead (a fallback time
+    /// hint, `varpulis-engine`'s `Program::feed_json_with_time`). Each has
+    /// a usable time, so it is not counted in
+    /// [`LossCounters::times_unreadable`]; the time is only as right as the
+    /// host's, and the fields need fixing. Counted by `varpulis-engine`'s
+    /// `Program`, which takes the hint; an [`crate::Engine`] takes none and
+    /// leaves it at 0.
+    pub times_unreadable_replaced: u64,
     /// Events dropped for coming too late: by a stream that declares
     /// `.allowed_lateness()`, before it reads them, when they are stamped
     /// before its clock less that lateness (the other streams of their
@@ -170,6 +179,7 @@ impl LossCounters {
             calls_cut,
             values_left_out,
             times_unreadable,
+            times_unreadable_replaced,
             late_events,
             streams_reset,
         } = *self;
@@ -181,6 +191,7 @@ impl LossCounters {
             ("calls_cut", calls_cut),
             ("values_left_out", values_left_out),
             ("times_unreadable", times_unreadable),
+            ("times_unreadable_replaced", times_unreadable_replaced),
             ("late_events", late_events),
             ("streams_reset", streams_reset),
         ]
@@ -199,6 +210,7 @@ impl LossCounters {
             calls_cut,
             values_left_out,
             times_unreadable,
+            times_unreadable_replaced,
             late_events,
             streams_reset,
         } = self;
@@ -210,6 +222,10 @@ impl LossCounters {
             calls_cut: f(calls_cut, other.calls_cut),
             values_left_out: f(values_left_out, other.values_left_out),
             times_unreadable: f(times_unreadable, other.times_unreadable),
+            times_unreadable_replaced: f(
+                times_unreadable_replaced,
+                other.times_unreadable_replaced,
+            ),
             late_events: f(late_events, other.late_events),
             streams_reset: f(streams_reset, other.streams_reset),
         }
@@ -1620,8 +1636,9 @@ mod loss_counters_tests {
             calls_cut: 5,
             values_left_out: 6,
             times_unreadable: 7,
-            late_events: 8,
-            streams_reset: 9,
+            times_unreadable_replaced: 8,
+            late_events: 9,
+            streams_reset: 10,
         }
     }
 
@@ -1642,9 +1659,9 @@ mod loss_counters_tests {
         }
         assert_eq!(kinds.len(), debug.matches(": ").count(), "{debug}");
         let counts: Vec<u64> = kinds.iter().map(|(_, count)| *count).collect();
-        assert_eq!(counts, (1..=9).collect::<Vec<u64>>());
+        assert_eq!(counts, (1..=10).collect::<Vec<u64>>());
         assert!(LossCounters::default().iter().all(|(_, count)| count == 0));
-        assert_eq!(LossCounters::default().iter().count(), 9);
+        assert_eq!(LossCounters::default().iter().count(), 10);
     }
 
     /// `zip_with` combines two counters kind by kind.
@@ -1663,7 +1680,7 @@ mod loss_counters_tests {
         let since = counters.zip_with(base, u64::saturating_sub);
         assert_eq!(
             since.iter().map(|(_, count)| count).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 3, 6, 7, 0, 9]
+            vec![1, 2, 3, 4, 3, 6, 7, 8, 0, 10]
         );
     }
 }
