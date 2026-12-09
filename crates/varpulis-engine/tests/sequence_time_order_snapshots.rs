@@ -1,0 +1,264 @@
+//! H45 across a snapshot: a run restored from a snapshot hides, takes,
+//! counts and cancels as the run that never stopped.
+//!
+//! The random sweeps run a tenth of their inputs by default, and the sweep
+//! over twelve patterns is ignored: it compiles a program per cut, and takes
+//! about 45 s in a debug build even so. All of them, in full:
+//!
+//! ```text
+//! VARPULIS_FULL_SWEEPS=1 cargo test --release -p varpulis-engine \
+//!     --test sequence_time_order_snapshots -- --include-ignored
+//! ```
+
+use varpulis_engine::{CompileOptions, Program, TimerClock};
+
+const SHIPPED: &str =
+    "event Order:\n    id: str\nevent Shipment:\n    id: str\n    carrier: str\n\n\
+    pattern Shipped =\n    Order as o\n    -> Shipment where id == o.id as s\n    within 1h\n\n\
+    stream Out = Shipped\n    .emit(order: o.id, carrier: s.carrier)\n";
+
+fn detect(src: &str) -> Program {
+    Program::compile_with(src, &CompileOptions::new().timer_clock(TimerClock::Host)).unwrap()
+}
+
+fn ship(p: &mut Program, id: &str, ts: &str) -> Vec<String> {
+    let json = format!(r#"{{"id": "{id}", "carrier": "rail", "@timestamp": "{ts}"}}"#);
+    p.feed_json("Shipment", json.as_bytes())
+        .unwrap()
+        .iter()
+        .map(|e| {
+            format!(
+                "{}:{}",
+                e.stream,
+                e.to_json()["order"].as_str().unwrap_or("?")
+            )
+        })
+        .collect()
+}
+
+/// A snapshot `Program::snapshot` wrote at 9f11a927, before runs kept
+/// their times, from [`SHIPPED`] after two orders, o1@09:00:00 and
+/// o2@09:00:01, both waiting for their shipment. Restored, the runs take
+/// their times from the events they hold.
+#[test]
+fn a_snapshot_written_before_runs_kept_their_times_hides_and_takes() {
+    let old = include_bytes!("fixtures/snapshot_before_run_times.json");
+    assert!(
+        !old.windows(15).any(|w| w == b"latest_event_ns"),
+        "the fixture is the older format"
+    );
+    let mut p = detect(SHIPPED);
+    p.restore(old).unwrap();
+    // Before its order: hidden, counted.
+    assert!(ship(&mut p, "o1", "2026-09-23T08:59:59Z").is_empty());
+    assert_eq!(p.losses().sequence_steps_out_of_order, 1);
+    // o2's order is at 09:00:01: a shipment half a second before is hidden.
+    assert!(ship(&mut p, "o2", "2026-09-23T09:00:00.500Z").is_empty());
+    assert_eq!(p.losses().sequence_steps_out_of_order, 2);
+    // At the same time as its order: taken.
+    assert_eq!(ship(&mut p, "o1", "2026-09-23T09:00:00Z"), ["Out:o1"]);
+    assert_eq!(ship(&mut p, "o2", "2026-09-23T09:10:00Z"), ["Out:o2"]);
+    // A snapshot of the restored program carries the times.
+    let mut p2 = detect(SHIPPED);
+    p2.restore(old).unwrap();
+    let snap = p2.snapshot().unwrap();
+    let text = String::from_utf8_lossy(&snap);
+    assert!(text.contains("latest_event_ns"), "{text}");
+    let mut p3 = detect(SHIPPED);
+    p3.restore(&snap).unwrap();
+    assert!(ship(&mut p3, "o1", "2026-09-23T08:59:59Z").is_empty());
+    assert_eq!(p3.losses().sequence_steps_out_of_order, 1);
+    assert_eq!(ship(&mut p3, "o1", "2026-09-23T09:00:00Z"), ["Out:o1"]);
+}
+
+// ---------------------------------------------------------------------------
+// Whole run vs. snapshot at every cut, on random out-of-order inputs
+// ---------------------------------------------------------------------------
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+type Ev = (&'static str, String);
+
+fn gen(rng: &mut Rng, kinds: &[&'static str], len: usize) -> Vec<Ev> {
+    (0..len)
+        .map(|i| {
+            let kind = kinds[rng.below(kinds.len() as u64) as usize];
+            let s = rng.below(30);
+            let ms = rng.below(3) * 250; // sub-second stamps
+            let key = if rng.below(2) == 0 { "x" } else { "y" };
+            (
+                kind,
+                format!(
+                    r#"{{"@timestamp": "2026-11-29T10:00:{s:02}.{ms:03}Z", "id": {i}, "n": {s}, "k": "{key}"}}"#
+                ),
+            )
+        })
+        .collect()
+}
+
+fn feed(p: &mut Program, events: &[Ev]) -> Vec<Vec<String>> {
+    events
+        .iter()
+        .map(|(kind, json)| {
+            p.feed_json(kind, json.as_bytes())
+                .unwrap()
+                .iter()
+                .map(|e| format!("{} {}", e.stream, e.to_json()))
+                .collect()
+        })
+        .collect()
+}
+
+/// How many of a sweep's `all` inputs to run: a tenth, unless
+/// `VARPULIS_FULL_SWEEPS` is set.
+fn inputs(all: usize) -> usize {
+    if std::env::var_os("VARPULIS_FULL_SWEEPS").is_some() {
+        all
+    } else {
+        all / 10
+    }
+}
+
+/// Feed random inputs to `src` whole, and again with a snapshot and a
+/// restore after each event: what the restored program emits after the
+/// cut, and how many steps it counts out of order, is what the whole run
+/// did. The inputs that differ, at most two.
+fn differential(name: &str, src: &str, kinds: &[&'static str], iters: usize) -> Vec<String> {
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03 ^ ((name.len() as u64) << 7));
+    let mut differ = Vec::new();
+    let mut outputs = 0;
+    for _ in 0..inputs(iters) {
+        let len = 6 + rng.below(6) as usize;
+        let events = gen(&mut rng, kinds, len);
+        let mut whole = Program::compile(src).unwrap();
+        let mut counts = Vec::new();
+        let mut all = Vec::new();
+        for e in &events {
+            all.extend(feed(&mut whole, std::slice::from_ref(e)));
+            counts.push(whole.losses().sequence_steps_out_of_order);
+        }
+        outputs += all.iter().flatten().count();
+        for cut in 1..len {
+            let mut first = Program::compile(src).unwrap();
+            feed(&mut first, &events[..cut]);
+            let snap = first.snapshot().unwrap();
+            let mut second = Program::compile(src).unwrap();
+            second.restore(&snap).unwrap();
+            let resumed = feed(&mut second, &events[cut..]);
+            let counted = second.losses().sequence_steps_out_of_order;
+            let expected_count = counts[len - 1] - counts[cut - 1];
+            if resumed != all[cut..] || counted != expected_count {
+                differ.push(format!(
+                    "{name}: cut {cut}\n  events {:?}\n  whole   {:?} (counted {expected_count})\n  resumed {:?} (counted {counted})",
+                    events.iter().map(|(k, j)| format!("{k} {j}")).collect::<Vec<_>>(),
+                    &all[cut..],
+                    resumed
+                ));
+                break;
+            }
+        }
+        if differ.len() >= 2 {
+            break;
+        }
+    }
+    eprintln!("{name}: {outputs} outputs in whole runs");
+    differ
+}
+
+#[test]
+#[ignore = "slow in a debug build: see the module's doc"]
+fn a_snapshot_at_every_cut_resumes_as_the_run_that_never_stopped() {
+    let cases: &[(&str, &str, &[&'static str])] = &[
+        (
+            "plain",
+            "stream S = A as a -> B as b -> C as c .within(20s) .emit(a: a.id, b: b.id, c: c.id)",
+            &["A", "B", "C"],
+        ),
+        (
+            "plain-part",
+            "stream S = A as a -> B as b -> C as c .within(20s) .partition_by(k) .emit(a: a.id, b: b.id, c: c.id)",
+            &["A", "B", "C"],
+        ),
+        (
+            "not",
+            "stream S = A as a -> B as b -> C as c .within(20s) .not(X) .emit(a: a.id, b: b.id, c: c.id)",
+            &["A", "B", "C", "X"],
+        ),
+        (
+            "not-part",
+            "stream S = A as a -> B as b -> C as c .within(20s) .partition_by(k) .not(X) .emit(a: a.id, b: b.id, c: c.id)",
+            &["A", "B", "C", "X"],
+        ),
+        (
+            "closure-longest",
+            "stream S = A as a -> all B as b -> C as c .within(20s) .longest() .emit(a: a.id, bs: collect(b.id), c: c.id)",
+            &["A", "B", "B", "C"],
+        ),
+        (
+            "closure-each-part",
+            "stream S = A as a -> all B as b -> C as c .within(20s) .partition_by(k) .each() .emit(a: a.id, bs: collect(b.id), c: c.id)",
+            &["A", "B", "B", "C"],
+        ),
+        (
+            "closure-subsets",
+            "stream S = A as a -> all B as b -> C as c .within(20s) .subsets() .emit(a: a.id, bs: collect(b.id), c: c.id)",
+            &["A", "B", "B", "C"],
+        ),
+        (
+            "and-mid",
+            "pattern P = A as a -> (B as b and C as c) within 20s\n\nstream S = P\n    .emit(a: a.id, b: b.id, c: c.id)",
+            &["A", "B", "C"],
+        ),
+        (
+            "and-lead-not",
+            "pattern P = (A as a and B as b) -> C as c within 20s\n\nstream S = P\n    .not(X)\n    .emit(a: a.id, b: b.id, c: c.id)",
+            &["A", "B", "C", "X"],
+        ),
+        (
+            "absence-mid",
+            "pattern P = A as a -> NOT X -> B as b within 20s\n\nstream S = P\n    .emit(a: a.id, b: b.id)",
+            &["A", "B", "X"],
+        ),
+        (
+            "strict",
+            "stream S = A as a -> B as b -> C as c .within(20s) .strict() .emit(a: a.id, b: b.id, c: c.id)",
+            &["A", "B", "C"],
+        ),
+        (
+            "or",
+            "pattern P = A as a -> (B as b or C as c) -> D as d within 20s\n\nstream S = P\n    .emit(a: a.id, b: b.id, c: c.id, d: d.id)",
+            &["A", "B", "C", "D"],
+        ),
+    ];
+    let mut all = Vec::new();
+    for (name, src, kinds) in cases {
+        all.extend(differential(name, src, kinds, 400));
+    }
+    assert!(all.is_empty(), "{}", all.join("\n"));
+}
+
+/// An absence after a closure is watched from the closure's first event,
+/// which the snapshot keeps.
+#[test]
+fn a_snapshot_keeps_where_an_absence_after_a_closure_is_watched_from() {
+    let differ = differential(
+        "closure-absence",
+        "pattern P = A as a -> all Y as y -> NOT X -> C as c within 20s\n\nstream S = P\n    .longest()\n    .emit(a: a.id, ys: collect(y.id), c: c.id)",
+        &["A", "Y", "Y", "X", "C"],
+        400,
+    );
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
