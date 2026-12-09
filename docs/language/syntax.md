@@ -243,9 +243,10 @@ watermark, so a replay does not jump to the present, and the runs and
 windows it does not join keep their times. The ones it joins go by the
 time it was given, which is a guess. At another type's time, or at its
 arrival when nothing has been read yet, it can be hours off, and a
-`.within()`, the order of a sequence's steps, an absence or a window
-judges the event on it. A time window
-files it at that time and moves no clock: when the time is ahead of the
+`.within()`, an absence or a window judges the event on it. The order of
+a sequence's steps does not: a run takes the event, and a `.not()` judges
+it, in the order it arrives, and the event moves no run's time. A time
+window files it at that time and moves no clock: when the time is ahead of the
 others, its window closes when the clock gets there, or at the end of
 the input. A join that takes the event moves its own clock to that time,
 and evicts the events it holds that the time puts outside its window.
