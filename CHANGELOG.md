@@ -708,7 +708,8 @@ follows are an absence, `A as a -> NOT B where k == a.k within 5m`.
 - `Program::feed_json_with_time(default_event_type, json, hint)` feeds a
   payload as `feed_json` does, with a time the host knows for it, such as
   when the log that carried it wrote it (`TimeHint`, re-exported with
-  `TimeTaken`). `TimeHint::Fallback(t)` comes after the payload's time
+  `TimeTaken`; both `#[non_exhaustive]`, as the engine's other public
+  enums are). `TimeHint::Fallback(t)` comes after the payload's time
   fields. An event with no time field takes `t` instead of its arrival
   time, so a backlog read after an outage keeps its order and spacing. An
   event whose time fields hold none in an accepted form takes `t` too, and

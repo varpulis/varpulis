@@ -135,6 +135,7 @@ pub fn event_time<'a>(mut field: impl FnMut(usize, &str) -> Option<TimeValue<'a>
 /// `i64` (years 1677 to 2262), the range of the engine's clocks, is no
 /// hint ([`TimeHint::in_range`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TimeHint {
     /// No time from the host: the event's time is read from its fields,
     /// and an event with no time field is placed at its arrival time.
@@ -180,6 +181,7 @@ impl TimeHint {
 /// Where an event's time came from, once a [`TimeHint`] is weighed with
 /// its time fields ([`take_time`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TimeTaken {
     /// From its fields, as with no hint. [`EventTime::Unreadable`] is an
     /// event with no usable time: its time fields hold none in an accepted
