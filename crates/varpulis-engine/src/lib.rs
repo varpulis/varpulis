@@ -527,7 +527,9 @@ impl Program {
     /// 2. the time the payload's time fields give, read as
     ///    [`Program::feed_json`] reads it;
     /// 3. the time of a [`TimeHint::Fallback`];
-    /// 4. its arrival time.
+    /// 4. as under [`Program::feed_json`]: its arrival time when it has no
+    ///    time field, no usable time when its time fields hold none in an
+    ///    accepted form.
     ///
     /// Under a fallback, an event whose time fields hold no time in an
     /// accepted form takes the hint's time. It has a usable time, so it

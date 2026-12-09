@@ -703,6 +703,33 @@ follows are an absence, `A as a -> NOT B where k == a.k within 5m`.
   not apply. A `.partition_by()` that nothing after it reads is a setting,
   as `.watermark()` is.
 
+### Added: a time the host gives with a payload
+
+- `Program::feed_json_with_time(default_event_type, json, hint)` feeds a
+  payload as `feed_json` does, with a time the host knows for it, such as
+  when the log that carried it wrote it (`TimeHint`, re-exported with
+  `TimeTaken`). `TimeHint::Fallback(t)` comes after the payload's time
+  fields. An event with no time field takes `t` instead of its arrival
+  time, so a backlog read after an outage keeps its order and spacing. An
+  event whose time fields hold none in an accepted form takes `t` too, and
+  has no `@time_unreadable` mark. A payload that comes in with
+  `@time_unreadable: true` keeps the mark: the time a log wrote an
+  engine's output says nothing of when the event happened.
+  `TimeHint::Override(t)` is the event's time whatever its fields hold:
+  they are not read for a time, and an `@time_unreadable: true` on input is
+  dropped. A hint outside years 1677 to 2262 is ignored. `feed_json` is
+  unchanged.
+- A new loss counter, `times_unreadable_replaced`, counts the events whose
+  time fields held no time in an accepted form and that took a fallback
+  time. They have a usable time, so `times_unreadable` does not count them;
+  their fields still need fixing. `LossCounters::iter()` gives it with the
+  other kinds.
+- The decoder weighs the hint with the time fields in the same pass
+  (`EventDecoder::decode_with_time`, `event_time::take_time`), so the
+  payload is still read once. With any hint, a payload costs what it costs
+  through `feed_json`, within the noise of the measure (`hint_cost_probe`
+  in `crates/varpulis-engine/tests/time_hint.rs`).
+
 ### Fixed: an output names its `event_type` once
 
 An `.emit()` that names an `event_type` field, as the SIEM labs' alerts do

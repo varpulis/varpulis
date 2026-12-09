@@ -88,7 +88,10 @@ assert_eq!(emits[0].to_json()["rule"], "lateral_movement");
 
 A payload's `@timestamp` (RFC 3339), else `ts` or `timestamp` (epoch
 milliseconds), is the event's time; a string `event_type` names its type,
-else the one you pass. `program.snapshot()` gives you the engine's state as
+else the one you pass. If your bus knows when it wrote each payload,
+`program.feed_json_with_time(event_type, payload, TimeHint::Fallback(written))`
+gives that time to a payload whose fields give none.
+`program.snapshot()` gives you the engine's state as
 bytes — open sequences with their deadlines, windows, joins — and
 `restore()` puts it back into a fresh program.
 

@@ -40,6 +40,14 @@ for payload in my_bus.next_batch() {
 - **`Program::feed` / `feed_json` / `feed_batch`** — events in, `Emit`s out.
   Time is **event time**: a payload's `timestamp` (or `ts`, `@timestamp`) is
   the event's time, so a replay reproduces the same emits.
+- **`Program::feed_json_with_time`** — `feed_json` with a time the host
+  knows for the payload, such as when the log that carried it wrote it.
+  `TimeHint::Fallback(t)` comes after the payload's time fields: an event
+  with no time field takes `t` instead of its arrival time, so a backlog
+  keeps its order and spacing. An event whose time fields hold no time in
+  an accepted form takes `t` too, and is counted in
+  `times_unreadable_replaced`. `TimeHint::Override(t)` is the time whatever
+  the fields hold. The payload is still read once.
 - **`Emit::to_json`** — the exact payload the Varpulis NATS sink publishes,
   `{"event_type", "timestamp", …fields}`.
 - **`Program::end_of_input`** — close open windows, for bounded input.
