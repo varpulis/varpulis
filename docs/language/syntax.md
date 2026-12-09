@@ -268,6 +268,22 @@ engine's output keeps the state: an event that comes in with
 hold, and is treated as an event whose time fields gave none. Any other
 value of this reserved field is ignored, and an output drops it.
 
+A host that embeds the engine can give each payload a time it knows
+(`Program::feed_json_with_time`, with a `TimeHint`): when the log that
+carried the payload wrote it, or a time it read from a field its operator
+named. As a fallback, that time comes after the time fields. An event
+with no time field takes it instead of its arrival time, so a backlog read
+after an outage keeps its order and spacing. An event whose time fields
+hold none in an accepted form takes it too: it then has a usable time and
+no mark, and it counts in the `times_unreadable_replaced` loss counter
+instead of `times_unreadable`, since its fields still need fixing. An
+event that comes in with `@time_unreadable: true` keeps the mark and has
+no usable time: the time a log wrote an engine's output says nothing of
+when the event happened. As an override, the host's time is the event's
+whatever its time fields hold. They are not read for a time, and an
+`@time_unreadable: true` the event comes in with is dropped. A time before
+1677 or after 2262 is no time: the event is read as with no hint.
+
 A `timestamp` field that differs from the event's time, as epoch seconds
 next to `@timestamp`, is shadowed: `timestamp` reads the event's time, and
 the field cannot be read under that name.

@@ -36,7 +36,10 @@
 //!   rules as every Varpulis connector, decoded by the same
 //!   [`varpulis_core::decode::EventDecoder`]; none of them means "now". Every
 //!   `.within()` and window is evaluated against it, so replaying the same
-//!   events yields the same emits.
+//!   events yields the same emits. A host that knows a time for a payload,
+//!   such as when its log wrote it, gives it with
+//!   [`Program::feed_json_with_time`]: the time of a payload whose fields
+//!   give none, or the time whatever they hold ([`TimeHint`]).
 //! - **`.from()` and `.to()` are declarations, not connections.** They are
 //!   reported through [`Program::sources`] and [`Program::sinks`] for the
 //!   host to honour. Nothing in this crate opens a socket.
@@ -69,6 +72,7 @@ mod timers;
 pub use chrono::{DateTime, Utc};
 pub use timers::TimerClock;
 pub use varpulis_core::decode::EventDecoder;
+pub use varpulis_core::event_time::{TimeHint, TimeTaken};
 use varpulis_core::validate::support::{check_engine_support, EngineSupport};
 pub use varpulis_core::{Event, Value};
 use varpulis_runtime::Engine;
@@ -152,6 +156,9 @@ pub struct Program {
     /// carried here and the engine's value at the restore is the new base.
     losses_carried: LossCounters,
     losses_base: LossCounters,
+    /// Events whose time fields held no time in an accepted form, given the
+    /// host's fallback time ([`LossCounters::times_unreadable_replaced`]).
+    times_unreadable_replaced: u64,
     /// The `timer()` sources and their schedules.
     timers: timers::Timers,
     /// What [`CompileOptions::timer_clock`] said.
@@ -283,6 +290,7 @@ impl Program {
             decoder: EventDecoder::new(),
             losses_carried: LossCounters::default(),
             losses_base: LossCounters::default(),
+            times_unreadable_replaced: 0,
             timers,
             timer_clock: options.timer_clock,
             warnings,
@@ -345,6 +353,9 @@ impl Program {
     /// an aggregate because their expression had none (`values_left_out`),
     /// timer periods skipped because the timers' clock jumped past them (see
     /// [`Program::fire_due`]), events with no usable time (`times_unreadable`),
+    /// events whose time fields held no time in an accepted form and that
+    /// took the host's time instead (`times_unreadable_replaced`, see
+    /// [`Program::feed_json_with_time`]),
     /// and events dropped for coming too late (`late_events`).
     /// Plain counters, cheap to read on every batch; a host publishes them,
     /// since each one is a detection that may have been missed.
@@ -361,6 +372,7 @@ impl Program {
             u64::saturating_add,
         );
         losses.timer_periods_skipped = self.timers.periods_skipped;
+        losses.times_unreadable_replaced = self.times_unreadable_replaced;
         losses
     }
 
@@ -499,6 +511,68 @@ impl Program {
             .decoder
             .decode(default_event_type, json)
             .map_err(|e| Error::Event(e.to_string()))?;
+        self.feed(event)
+    }
+
+    /// [`Program::feed_json`], with a time the host knows for the event:
+    /// when the log it reads wrote the payload, or a time it read from a
+    /// field its operator named. The payload is still read once.
+    ///
+    /// The event's time is, in this order:
+    ///
+    /// 1. the time of a [`TimeHint::Override`], whatever the payload's time
+    ///    fields hold. They are not read for a time, so they cannot make it
+    ///    unreadable, and an `@time_unreadable: true` the payload carries
+    ///    is dropped;
+    /// 2. the time the payload's time fields give, read as
+    ///    [`Program::feed_json`] reads it;
+    /// 3. the time of a [`TimeHint::Fallback`];
+    /// 4. as under [`Program::feed_json`]: its arrival time when it has no
+    ///    time field, no usable time when its time fields hold none in an
+    ///    accepted form.
+    ///
+    /// Under a fallback, an event whose time fields hold no time in an
+    /// accepted form takes the hint's time. It has a usable time, so it
+    /// carries no `@time_unreadable` mark and is not counted in
+    /// `times_unreadable`; it is counted in
+    /// [`LossCounters::times_unreadable_replaced`], since its fields still
+    /// need fixing. A payload that carries `@time_unreadable: true` keeps
+    /// the mark and has no usable time, as under [`Program::feed_json`]:
+    /// the mark is how one engine tells the next that an event has no
+    /// usable time, and the time a log wrote an engine's output says
+    /// nothing of when the event happened.
+    ///
+    /// A hint whose time is outside the range [`Program::fire_due`]
+    /// accepts (years 1677 to 2262) is ignored: the event is fed as
+    /// [`Program::feed_json`] feeds it, which is also what
+    /// [`TimeHint::None`] does.
+    ///
+    /// ```
+    /// use varpulis_engine::{DateTime, Program, TimeHint};
+    ///
+    /// let mut program = Program::compile(
+    ///     "event Login:\n    user: str\n\nstream Logins = Login\n    .emit(user: user)\n",
+    /// )
+    /// .unwrap();
+    /// let written = DateTime::from_timestamp_millis(1_764_583_200_000).unwrap();
+    /// let emits = program
+    ///     .feed_json_with_time("Login", br#"{"user": "ana"}"#, TimeHint::Fallback(written))
+    ///     .unwrap();
+    /// assert_eq!(emits[0].event.timestamp, written, "no time field: the log's time");
+    /// ```
+    pub fn feed_json_with_time(
+        &mut self,
+        default_event_type: &str,
+        json: &[u8],
+        hint: TimeHint,
+    ) -> Result<Vec<Emit>, Error> {
+        let (event, taken) = self
+            .decoder
+            .decode_with_time(default_event_type, json, hint)
+            .map_err(|e| Error::Event(e.to_string()))?;
+        if matches!(taken, TimeTaken::HintForUnreadable(_)) {
+            self.times_unreadable_replaced += 1;
+        }
         self.feed(event)
     }
 

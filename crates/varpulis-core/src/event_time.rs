@@ -1,6 +1,10 @@
 //! An event's time, read from its fields the same way by every decoder: the
 //! JSON decoder ([`crate::decode`]), the connector helper and event files.
 //!
+//! A host that knows a time for the event, such as when its log wrote it,
+//! gives it to the JSON decoder as a [`TimeHint`], weighed with the fields
+//! by [`take_time`].
+//!
 //! The accepted forms are the documented ones and no others: no guess of
 //! seconds or milliseconds, of a timezone, or of a format.
 
@@ -118,6 +122,107 @@ pub fn event_time<'a>(mut field: impl FnMut(usize, &str) -> Option<TimeValue<'a>
         EventTime::Unreadable
     } else {
         EventTime::Absent
+    }
+}
+
+/// A time the host knows for an event, given with its payload to
+/// [`crate::decode::EventDecoder::decode_with_time`].
+///
+/// A host that reads events off a log knows when each one was written: with
+/// that time, a backlog read after an outage keeps its order and spacing,
+/// where the arrival time would put a day of events into a few seconds.
+///
+/// [`take_time`] says how it is weighed with the event's time fields. A
+/// hint whose time is outside what nanoseconds since the epoch hold in an
+/// `i64` (years 1677 to 2262), the range of the engine's clocks, is no
+/// hint ([`TimeHint::in_range`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TimeHint {
+    /// No time from the host: the event's time is read from its fields,
+    /// and an event with no time field is placed at its arrival time.
+    #[default]
+    None,
+    /// The time an event takes when its fields give none: it has no time
+    /// field, or none of its time fields holds a time in an accepted form.
+    /// A time the fields give comes first.
+    ///
+    /// An event whose time fields hold no time in an accepted form then
+    /// has a usable time, and no `@time_unreadable` mark. The fields still
+    /// need fixing, so the host counts it ([`TimeTaken::HintForUnreadable`]).
+    ///
+    /// An event that comes in with `@time_unreadable: true` keeps the mark
+    /// and has no usable time, as with no hint: the mark is how one engine
+    /// tells the next that an event has no usable time, and the time a host
+    /// knows for an engine's output is when it was written, which says
+    /// nothing of when the event happened.
+    Fallback(DateTime<Utc>),
+    /// The event's time, whatever its fields hold. They are not read for a
+    /// time, so they cannot make it unreadable, and an
+    /// `@time_unreadable: true` the event comes in with is dropped. For a
+    /// host whose operator named where the time is.
+    Override(DateTime<Utc>),
+}
+
+impl TimeHint {
+    /// The hint, or [`TimeHint::None`] when its time is outside what
+    /// nanoseconds since the epoch hold in an `i64` (years 1677 to 2262):
+    /// the timers cannot take such a time, and a host that gives one has
+    /// read it wrong.
+    #[must_use]
+    pub fn in_range(self) -> Self {
+        match self {
+            Self::Fallback(t) | Self::Override(t) if t.timestamp_nanos_opt().is_none() => {
+                Self::None
+            }
+            hint => hint,
+        }
+    }
+}
+
+/// Where an event's time came from, once a [`TimeHint`] is weighed with
+/// its time fields ([`take_time`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TimeTaken {
+    /// From its fields, as with no hint. [`EventTime::Unreadable`] is an
+    /// event with no usable time: its time fields hold none in an accepted
+    /// form, or it came in with `@time_unreadable: true`.
+    Fields(EventTime),
+    /// The hint's time: a [`TimeHint::Override`], or a
+    /// [`TimeHint::Fallback`] for an event with no time field.
+    Hint(DateTime<Utc>),
+    /// A [`TimeHint::Fallback`]'s time, for an event whose time fields hold
+    /// none in an accepted form. Without the hint it would have had no
+    /// usable time. Its host counts it: the time is only as right as the
+    /// hint, and the fields need fixing.
+    HintForUnreadable(DateTime<Utc>),
+}
+
+/// The time an event takes, from the host's `hint` and the event's time
+/// fields.
+///
+/// `flag` says whether the event came in with `@time_unreadable: true`.
+/// `fields` reads its time fields, and is called only when the hint leaves
+/// the time to them. The time is, in this order:
+///
+/// 1. a [`TimeHint::Override`]'s time;
+/// 2. no usable time, for an event that came in marked;
+/// 3. the time the fields give;
+/// 4. a [`TimeHint::Fallback`]'s time;
+/// 5. its arrival time when it has no time field, no usable time when its
+///    time fields hold none in an accepted form.
+///
+/// A hint outside years 1677 to 2262 is no hint ([`TimeHint::in_range`]).
+pub fn take_time(hint: TimeHint, flag: bool, fields: impl FnOnce() -> EventTime) -> TimeTaken {
+    match hint.in_range() {
+        TimeHint::Override(t) => TimeTaken::Hint(t),
+        TimeHint::Fallback(t) if !flag => match fields() {
+            EventTime::Absent => TimeTaken::Hint(t),
+            EventTime::Unreadable => TimeTaken::HintForUnreadable(t),
+            at @ EventTime::At(_) => TimeTaken::Fields(at),
+        },
+        TimeHint::Fallback(_) | TimeHint::None => TimeTaken::Fields(flagged(flag, fields())),
     }
 }
 
@@ -272,6 +377,78 @@ mod tests {
         let at = EventTime::At(DateTime::from_timestamp_millis(1000).unwrap());
         assert_eq!(time_of(r#"{"ts": 1000, "@time_unreadable": "yes"}"#), at);
         assert_eq!(time_of(r#"{"ts": 1000, "@time_unreadable": false}"#), at);
+    }
+
+    #[test]
+    fn a_hint_is_weighed_with_the_fields_in_order() {
+        let hinted = DateTime::from_timestamp_millis(5_000).unwrap();
+        let read = EventTime::At(DateTime::from_timestamp_millis(1_000).unwrap());
+        let unread = || -> EventTime { panic!("an override does not read the fields") };
+
+        // An override wins over the fields, which it does not read, and
+        // over the mark.
+        for flag in [false, true] {
+            assert_eq!(
+                take_time(TimeHint::Override(hinted), flag, unread),
+                TimeTaken::Hint(hinted)
+            );
+        }
+
+        // A fallback comes after a time the fields give, and stands in
+        // when they give none.
+        let fallback = TimeHint::Fallback(hinted);
+        assert_eq!(take_time(fallback, false, || read), TimeTaken::Fields(read));
+        assert_eq!(
+            take_time(fallback, false, || EventTime::Absent),
+            TimeTaken::Hint(hinted)
+        );
+        assert_eq!(
+            take_time(fallback, false, || EventTime::Unreadable),
+            TimeTaken::HintForUnreadable(hinted)
+        );
+        // A marked event keeps its mark.
+        for fields in [read, EventTime::Absent, EventTime::Unreadable] {
+            assert_eq!(
+                take_time(fallback, true, || fields),
+                TimeTaken::Fields(EventTime::Unreadable),
+                "{fields:?}"
+            );
+        }
+
+        // No hint: the fields and the mark, as `flagged` reads them.
+        for flag in [false, true] {
+            for fields in [read, EventTime::Absent, EventTime::Unreadable] {
+                assert_eq!(
+                    take_time(TimeHint::None, flag, || fields),
+                    TimeTaken::Fields(flagged(flag, fields)),
+                    "{flag} {fields:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_hint_outside_the_clocks_range_is_no_hint() {
+        let first = DateTime::from_timestamp_nanos(i64::MIN);
+        let last = DateTime::from_timestamp_nanos(i64::MAX);
+        let nano = chrono::TimeDelta::nanoseconds(1);
+        for t in [first, last] {
+            assert_eq!(TimeHint::Override(t).in_range(), TimeHint::Override(t));
+            assert_eq!(TimeHint::Fallback(t).in_range(), TimeHint::Fallback(t));
+        }
+        let read = EventTime::At(DateTime::from_timestamp_millis(1_000).unwrap());
+        for t in [first - nano, last + nano] {
+            assert_eq!(TimeHint::Override(t).in_range(), TimeHint::None);
+            assert_eq!(TimeHint::Fallback(t).in_range(), TimeHint::None);
+            assert_eq!(
+                take_time(TimeHint::Override(t), false, || read),
+                TimeTaken::Fields(read)
+            );
+            assert_eq!(
+                take_time(TimeHint::Fallback(t), false, || EventTime::Unreadable),
+                TimeTaken::Fields(EventTime::Unreadable)
+            );
+        }
     }
 
     #[test]
