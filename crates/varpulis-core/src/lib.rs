@@ -66,6 +66,7 @@ pub mod partition_key;
 pub mod plan;
 pub mod security;
 pub mod span;
+pub mod time_range;
 pub mod types;
 pub mod validate;
 pub mod value;

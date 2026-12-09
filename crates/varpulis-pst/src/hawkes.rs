@@ -76,7 +76,7 @@ impl HawkesIntensity {
             return;
         }
 
-        let dt = (timestamp_ns - self.last_time_ns).max(0) as f64;
+        let dt = timestamp_ns.saturating_sub(self.last_time_ns).max(0) as f64;
 
         // EMA update of inter-event statistics
         if self.event_count == 1 {
@@ -107,7 +107,7 @@ impl HawkesIntensity {
         if self.event_count == 0 {
             return self.mu;
         }
-        let dt = (now_ns - self.last_time_ns).max(0) as f64;
+        let dt = now_ns.saturating_sub(self.last_time_ns).max(0) as f64;
         let decay = (-self.beta * dt).exp();
         (self.intensity - self.mu).mul_add(decay, self.mu)
     }

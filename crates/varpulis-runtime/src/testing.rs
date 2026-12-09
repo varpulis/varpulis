@@ -21,8 +21,9 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Utc};
 use tokio::sync::mpsc;
+use varpulis_core::time_range;
 
 use crate::engine::Engine;
 use crate::event::Event;
@@ -63,9 +64,10 @@ impl SimulatedScheduler {
     pub fn register_timers(&mut self, configs: Vec<(u64, Option<u64>, String)>) {
         for (interval_ns, initial_delay_ns, event_type) in configs {
             let delay_ns = initial_delay_ns.unwrap_or(0);
-            let first_fire = self.current_time
-                + ChronoDuration::nanoseconds(delay_ns as i64)
-                + ChronoDuration::nanoseconds(interval_ns as i64);
+            let first_fire = time_range::add_std(
+                time_range::add_std(self.current_time, Duration::from_nanos(delay_ns)),
+                Duration::from_nanos(interval_ns),
+            );
 
             self.timers.push(TimerState {
                 interval_ns,
@@ -80,12 +82,19 @@ impl SimulatedScheduler {
     /// Events are returned in chronological order. Multiple events from the
     /// same timer are generated if the advance spans multiple intervals.
     pub fn advance(&mut self, duration: Duration) -> Vec<Event> {
-        let target_time =
-            self.current_time + ChronoDuration::nanoseconds(duration.as_nanos() as i64);
+        let target_time = time_range::add_std(self.current_time, duration);
         let mut events = Vec::new();
 
         for timer in &mut self.timers {
-            while timer.next_fire <= target_time {
+            // A fire held at the clocks' last instant does not come, as in
+            // the engine's timers: no time read is after the one it stands
+            // for. A fire that does not move on comes once.
+            let mut last_fire = None;
+            while timer.next_fire <= target_time
+                && timer.next_fire != time_range::LAST
+                && last_fire != Some(timer.next_fire)
+            {
+                last_fire = Some(timer.next_fire);
                 let mut event = Event::new(timer.event_type.clone());
                 event.timestamp = timer.next_fire;
                 event.data.insert(
@@ -93,7 +102,8 @@ impl SimulatedScheduler {
                     varpulis_core::Value::Int(timer.next_fire.timestamp_millis()),
                 );
                 events.push((timer.next_fire, event));
-                timer.next_fire += ChronoDuration::nanoseconds(timer.interval_ns as i64);
+                timer.next_fire =
+                    time_range::add_std(timer.next_fire, Duration::from_nanos(timer.interval_ns));
             }
         }
 
@@ -209,6 +219,22 @@ impl TestUniverse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fire_past_the_clocks_range_is_held_and_does_not_come() {
+        let start = time_range::LAST - chrono::TimeDelta::seconds(25);
+        let mut scheduler = SimulatedScheduler::new(start);
+        scheduler.register_timers(vec![(10_000_000_000, None, "Beat".to_string())]);
+        // At 10 s and 20 s; the next one, at 30 s, is past the last instant.
+        let fired = scheduler.advance(Duration::from_hours(1));
+        let at: Vec<i64> = fired
+            .iter()
+            .map(|e| (e.timestamp - start).num_seconds())
+            .collect();
+        assert_eq!(at, [10, 20]);
+        assert_eq!(scheduler.now(), time_range::LAST);
+        assert!(scheduler.advance(Duration::from_hours(1)).is_empty());
+    }
 
     #[test]
     fn test_simulated_scheduler_basic() {

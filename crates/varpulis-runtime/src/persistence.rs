@@ -1560,12 +1560,22 @@ pub struct RunCheckpoint {
     /// The time from which the run watches the absences it waits out, to
     /// the nanosecond, or [`ABSENCES_FROM_NO_TIME`] when it watches them
     /// from no known time: a forbidden event it hides is inside them when
-    /// stamped at or after it (H45). Absent from older checkpoints, whose
-    /// runs watch them from their earliest event: a forbidden event stamped
+    /// stamped at or after it (H45). A restore reads it for an absence
+    /// after a closure, watched from the closure's first event; a run on a
+    /// negated step watches from its latest event, as when it took the step
+    /// before. Absent from older checkpoints, whose runs watch an absence
+    /// after a closure from their earliest event: a forbidden event stamped
     /// before the run is not inside it, and one stamped after it cancels
     /// the run.
     #[serde(default)]
     pub absences_from_ns: Option<i64>,
+    /// The event-time WITHIN the run's deadline was set from, in
+    /// nanoseconds, held at `u64::MAX`. A deadline held at the last instant
+    /// the clocks hold does not give it back, and a run whose start moves
+    /// earlier needs it. Absent from older checkpoints, whose runs take the
+    /// span from their start to their deadline.
+    #[serde(default)]
+    pub event_time_within_ns: Option<u64>,
 }
 
 /// [`RunCheckpoint::absences_from_ns`] of a run that watches its absences

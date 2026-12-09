@@ -1903,6 +1903,7 @@ fn a_run_restored_from_an_untyped_snapshot_keeps_the_partition_of_its_key() {
     let runs = serde_json::to_value(&runs).expect("serializes");
     let runs = serde_json::from_value(strip_field(runs, "k")).expect("deserializes");
     cp_none.partitioned_runs.insert(String::new(), runs);
+    cp_none.total_runs_dropped = 5;
     let mut fresh = SaseEngine::new(pattern()).with_partition_by("k".to_string());
     fresh.restore(&cp_none);
     let restored: usize = fresh
@@ -1912,6 +1913,8 @@ fn a_run_restored_from_an_untyped_snapshot_keeps_the_partition_of_its_key() {
         .map(Vec::len)
         .sum();
     assert_eq!(restored, 0);
+    // It is counted as dropped, after the ones the snapshot counted.
+    assert_eq!(fresh.checkpoint().total_runs_dropped, 6);
     assert!(fresh.process(&make_event("B", vec![])).is_empty());
 }
 

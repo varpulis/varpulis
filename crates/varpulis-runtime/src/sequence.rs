@@ -125,8 +125,9 @@ impl ActiveCorrelation {
         }
     }
 
+    /// A timeout past what an `Instant` holds never comes.
     pub fn set_timeout(&mut self, duration: Duration) {
-        self.step_timeout = Some(Instant::now() + duration);
+        self.step_timeout = Instant::now().checked_add(duration);
     }
 }
 

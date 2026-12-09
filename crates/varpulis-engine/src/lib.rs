@@ -396,6 +396,11 @@ impl Program {
     }
 
     /// Feed one event and return everything it caused to be emitted.
+    ///
+    /// An event stamped outside the range the clocks hold (years 1677 to
+    /// 2262) has no usable time, as a payload whose time is there has none:
+    /// it is marked `@time_unreadable`, counted in
+    /// [`LossCounters::times_unreadable`] and placed by the engine.
     pub fn feed(&mut self, event: Event) -> Result<Vec<Emit>, Error> {
         self.feed_batch(vec![event])
     }
@@ -404,9 +409,10 @@ impl Program {
     ///
     /// Under [`TimerClock::EventTime`], each event moves the timers' clock to
     /// its time when later, and a timer due at or before that time fires
-    /// just before the event, what it emits coming first. An event stamped
-    /// outside the range [`Program::fire_due`] accepts (years 1677 to 2262)
-    /// does not move the clock, nor does an event with no usable time.
+    /// just before the event, what it emits coming first. An event with no
+    /// usable time does not move the clock, nor does an event stamped
+    /// outside the range [`Program::fire_due`] accepts (years 1677 to 2262),
+    /// which has none (see [`Program::feed`]).
     pub fn feed_batch(&mut self, events: Vec<Event>) -> Result<Vec<Emit>, Error> {
         if !self.timers.follows_events() {
             let out = self.engine.process_batch_sync_collect(events)?;
@@ -443,10 +449,11 @@ impl Program {
     }
 
     /// When the next `timer()` of this program is due: the time to give
-    /// [`Program::fire_due`] next. `None` when the program has no timer, or
+    /// [`Program::fire_due`] next. `None` when the program has no timer,
     /// when its timers have not started, which they do the first time
     /// [`Program::fire_due`] is called (or, under [`TimerClock::EventTime`],
-    /// the first event is fed).
+    /// the first event is fed), or when each timer's next deadline is past
+    /// the range the clocks hold (2262), where it never fires.
     pub fn next_deadline(&self) -> Option<DateTime<Utc>> {
         self.timers.next_deadline()
     }

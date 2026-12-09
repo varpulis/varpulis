@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use rustc_hash::FxHashMap;
-use varpulis_core::Value;
+use varpulis_core::{time_range, Value};
 
 use super::and_op::AndState;
 use super::kleene::KleeneCapture;
@@ -30,8 +30,19 @@ pub struct Run {
     pub deadline: Option<Timestamp>,
     /// Event timestamp when this run started (for event-time processing)
     pub event_time_started_at: Option<DateTime<Utc>>,
-    /// Deadline in event-time (for watermark-based timeout)
+    /// Deadline in event-time (for watermark-based timeout): the run's
+    /// start plus [`Run::event_time_within`], held to the range of the
+    /// engine's clocks ([`varpulis_core::time_range`]). Past their last
+    /// instant it is that instant, which no time read is after, so the run
+    /// does not expire.
     pub event_time_deadline: Option<DateTime<Utc>>,
+    /// The event-time WITHIN the deadline was set from. An event stamped
+    /// before the run's start moves the start, and the deadline with it;
+    /// a deadline held at the clocks' last instant no longer gives the
+    /// WITHIN back, so it is kept. A run restored from a checkpoint written
+    /// without it takes the span from its start to its deadline
+    /// ([`Run::event_time_span`]).
+    pub event_time_within: Option<Duration>,
     /// Partition key (for SASEXT optimization)
     pub partition_key: Option<Value>,
     /// Is this run invalidated by negation?
@@ -128,6 +139,7 @@ impl Default for Run {
             deadline: None,
             event_time_started_at: None,
             event_time_deadline: None,
+            event_time_within: None,
             partition_key: None,
             invalidated: false,
             pending_negations: Vec::new(),
@@ -160,6 +172,7 @@ impl Run {
             deadline: None,
             event_time_started_at: None,
             event_time_deadline: None,
+            event_time_within: None,
             partition_key: None,
             invalidated: false,
             pending_negations: Vec::new(),
@@ -184,6 +197,7 @@ impl Run {
             deadline: None,
             event_time_started_at: Some(event_timestamp),
             event_time_deadline: None,
+            event_time_within: None,
             partition_key: None,
             invalidated: false,
             pending_negations: Vec::new(),
@@ -298,13 +312,24 @@ impl Run {
         self
     }
 
-    /// Set event-time deadline based on timeout duration
+    /// Set event-time deadline based on timeout duration. A deadline past
+    /// the last instant the clocks hold is that instant
+    /// ([`varpulis_core::time_range::add_std`]).
     pub fn with_event_time_deadline(mut self, timeout: Duration) -> Self {
         if let Some(started_at) = self.event_time_started_at {
-            self.event_time_deadline =
-                Some(started_at + chrono::Duration::from_std(timeout).unwrap_or_default());
+            self.event_time_within = Some(timeout);
+            self.event_time_deadline = Some(time_range::add_std(started_at, timeout));
         }
         self
+    }
+
+    /// The run's event-time WITHIN as a span: the one its deadline was set
+    /// from, else the span from its start to its deadline.
+    pub fn event_time_span(&self) -> Option<TimeDelta> {
+        match self.event_time_within {
+            Some(within) => Some(time_range::delta(within)),
+            None => Some(self.event_time_deadline? - self.event_time_started_at?),
+        }
     }
 
     /// Push a matched event onto the run's stack and update captured aliases.

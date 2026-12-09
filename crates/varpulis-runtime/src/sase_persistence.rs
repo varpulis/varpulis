@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use chrono::DateTime;
-use varpulis_core::PartitionKey;
+use varpulis_core::{time_range, PartitionKey};
 use varpulis_sase::{
     AndState, KleeneCapture, OrFamily, Run, SaseEngine, SharedEvent, StackEntry, Timestamp,
 };
@@ -85,22 +85,23 @@ impl RunCheckpointExt for Run {
                 .kleene_capture
                 .as_ref()
                 .map_or(0, KleeneCapture::truncated),
-            latest_event_ns: self.latest_event_time.and_then(|t| t.timestamp_nanos_opt()),
+            // Held to what nanoseconds in an `i64` hold, so that none is
+            // dropped: every time read is inside that range.
+            latest_event_ns: self.latest_event_time.map(time_range::nanos),
             and_after_ns: self
                 .and_state
                 .as_ref()
                 .and_then(|a| a.after)
-                .and_then(|t| t.timestamp_nanos_opt()),
-            earliest_event_ns: self
-                .earliest_event_time
-                .and_then(|t| t.timestamp_nanos_opt()),
-            forbidden_let_pass_ns: self
-                .forbidden_let_pass
-                .and_then(|t| t.timestamp_nanos_opt()),
-            absences_from_ns: match self.absences_from {
-                Some(t) => t.timestamp_nanos_opt(),
-                None => Some(persistence::ABSENCES_FROM_NO_TIME),
-            },
+                .map(time_range::nanos),
+            earliest_event_ns: self.earliest_event_time.map(time_range::nanos),
+            forbidden_let_pass_ns: self.forbidden_let_pass.map(time_range::nanos),
+            absences_from_ns: Some(
+                self.absences_from
+                    .map_or(persistence::ABSENCES_FROM_NO_TIME, time_range::nanos),
+            ),
+            event_time_within_ns: self
+                .event_time_within
+                .map(|within| u64::try_from(within.as_nanos()).unwrap_or(u64::MAX)),
         }
     }
 
@@ -149,6 +150,11 @@ impl RunCheckpointExt for Run {
             .earliest_event_ns
             .map(DateTime::from_timestamp_nanos)
             .or_else(|| read_times().min());
+        // An older checkpoint does not say from when its run watches an
+        // absence. The restore reads it only for an absence after a closure,
+        // which then watches from the run's earliest event: it sees more,
+        // never less. A run on a negated step watches from its latest event
+        // (`SaseEngine::restore_pending_negations`).
         let absences_from = match rc.absences_from_ns {
             Some(persistence::ABSENCES_FROM_NO_TIME) => None,
             Some(ns) => Some(DateTime::from_timestamp_nanos(ns)),
@@ -163,21 +169,22 @@ impl RunCheckpointExt for Run {
             // offsets, so they survive a restart verbatim. Resetting them to
             // `now()` restarted the WITHIN clock on every restore, which made
             // a restored partial match immortal under processing time.
+            //
+            // A time kept in milliseconds comes back held to the clocks'
+            // range: a deadline held at their last instant comes back there
+            // and still does not expire (`time_range::from_millis`).
             started_at: rc
                 .started_at_ns
                 .map(DateTime::from_timestamp_nanos)
-                .or_else(|| rc.started_at_ms.and_then(DateTime::from_timestamp_millis))
+                .or_else(|| rc.started_at_ms.map(time_range::from_millis))
                 .map_or_else(Timestamp::now, Timestamp::from_datetime),
             deadline: rc
                 .deadline_ms
-                .and_then(DateTime::from_timestamp_millis)
+                .map(time_range::from_millis)
                 .map(Timestamp::from_datetime),
-            event_time_started_at: rc
-                .event_time_started_at_ms
-                .and_then(DateTime::from_timestamp_millis),
-            event_time_deadline: rc
-                .event_time_deadline_ms
-                .and_then(DateTime::from_timestamp_millis),
+            event_time_started_at: rc.event_time_started_at_ms.map(time_range::from_millis),
+            event_time_deadline: rc.event_time_deadline_ms.map(time_range::from_millis),
+            event_time_within: rc.event_time_within_ns.map(std::time::Duration::from_nanos),
             partition_key: rc
                 .partition_key
                 .as_ref()
@@ -296,6 +303,7 @@ impl SaseCheckpointExt for SaseEngine {
         let field = self.partition_by().map(str::to_string);
         let mut partitions: rustc_hash::FxHashMap<PartitionKey, Vec<Run>> =
             rustc_hash::FxHashMap::default();
+        let mut dropped: u64 = 0;
         for (k, runs) in &cp.partitioned_runs {
             for run in runs.iter().map(Run::from_checkpoint) {
                 let opened_by = run.stack.first().map(|entry| Arc::clone(&entry.event));
@@ -303,7 +311,7 @@ impl SaseCheckpointExt for SaseEngine {
                     (Some(field), Some(event)) => match event.get(field) {
                         Some(value) => PartitionKey::of(value),
                         None => {
-                            self.total_runs_dropped += 1;
+                            dropped += 1;
                             continue;
                         }
                     },
@@ -320,13 +328,13 @@ impl SaseCheckpointExt for SaseEngine {
             })
             .collect();
 
-        self.watermark = cp.watermark_ms.and_then(DateTime::from_timestamp_millis);
-        self.max_timestamp = cp
-            .max_timestamp_ms
-            .and_then(DateTime::from_timestamp_millis);
+        self.watermark = cp.watermark_ms.map(time_range::from_millis);
+        self.max_timestamp = cp.max_timestamp_ms.map(time_range::from_millis);
         self.total_runs_created = cp.total_runs_created;
         self.total_runs_completed = cp.total_runs_completed;
-        self.total_runs_dropped = cp.total_runs_dropped;
+        // The runs dropped before the snapshot, and those this restore
+        // dropped.
+        self.total_runs_dropped = cp.total_runs_dropped.saturating_add(dropped);
         self.total_runs_evicted = cp.total_runs_evicted;
         self.total_steps_out_of_order = cp.total_steps_out_of_order;
         // `None` from a snapshot written before: the program seeds them.
@@ -334,9 +342,7 @@ impl SaseCheckpointExt for SaseEngine {
             .type_clocks_ms
             .iter()
             .flatten()
-            .filter_map(|(ty, ms)| {
-                DateTime::from_timestamp_millis(*ms).map(|clock| (Arc::from(ty.as_str()), clock))
-            })
+            .map(|(ty, ms)| (Arc::from(ty.as_str()), time_range::from_millis(*ms)))
             .collect();
         // Not in the checkpoint: rebuilt from the runs.
         self.resume_after_restore();

@@ -1691,7 +1691,7 @@ fn fits_event_time(run: &Run, event: &SharedEvent) -> bool {
     if event.timestamp >= start {
         return true;
     }
-    let within = deadline - start;
+    let within = run.event_time_span().unwrap_or(deadline - start);
     let latest = run
         .stack
         .iter()
@@ -1709,9 +1709,9 @@ fn admit_event_time(run: &mut Run, event: &SharedEvent) -> bool {
     }
     if let (Some(start), Some(deadline)) = (run.event_time_started_at, run.event_time_deadline) {
         if event.timestamp < start {
-            let within = deadline - start;
+            let within = run.event_time_span().unwrap_or(deadline - start);
             run.event_time_started_at = Some(event.timestamp);
-            run.event_time_deadline = Some(event.timestamp + within);
+            run.event_time_deadline = Some(varpulis_core::time_range::add(event.timestamp, within));
         }
     }
     true

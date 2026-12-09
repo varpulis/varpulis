@@ -6,6 +6,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use rustc_hash::FxHashMap;
+use varpulis_core::time_range;
 
 use crate::persistence::{SourceWatermarkCheckpoint, WatermarkCheckpoint};
 
@@ -66,7 +67,7 @@ impl PerSourceWatermarkTracker {
             // Recompute source watermark: max_timestamp - max_out_of_orderness
             if updated {
                 if let Some(max_ts) = sw.max_timestamp {
-                    let new_wm = max_ts - sw.max_out_of_orderness;
+                    let new_wm = time_range::sub(max_ts, sw.max_out_of_orderness);
                     // Watermark never recedes
                     match sw.watermark {
                         Some(wm) if new_wm > wm => sw.watermark = Some(new_wm),
@@ -165,18 +166,16 @@ impl PerSourceWatermarkTracker {
                 .or_insert_with(|| SourceWatermark {
                     watermark: None,
                     max_timestamp: None,
-                    max_out_of_orderness: Duration::milliseconds(scp.max_out_of_orderness_ms),
+                    max_out_of_orderness: Duration::zero(),
                 });
-            sw.watermark = scp.watermark_ms.and_then(DateTime::from_timestamp_millis);
-            sw.max_timestamp = scp
-                .max_timestamp_ms
-                .and_then(DateTime::from_timestamp_millis);
-            sw.max_out_of_orderness = Duration::milliseconds(scp.max_out_of_orderness_ms);
+            // Held to the clocks' range, as they were kept.
+            sw.watermark = scp.watermark_ms.map(time_range::from_millis);
+            sw.max_timestamp = scp.max_timestamp_ms.map(time_range::from_millis);
+            sw.max_out_of_orderness =
+                Duration::try_milliseconds(scp.max_out_of_orderness_ms).unwrap_or(Duration::MAX);
         }
 
-        self.effective_watermark = cp
-            .effective_watermark_ms
-            .and_then(DateTime::from_timestamp_millis);
+        self.effective_watermark = cp.effective_watermark_ms.map(time_range::from_millis);
     }
 
     /// Check if any sources are registered.

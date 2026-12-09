@@ -10,6 +10,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, Utc};
 use rustc_hash::FxHashMap;
 use tracing::{debug, warn};
+use varpulis_core::time_range;
 
 use super::trace::TraceEntry;
 use super::types::{
@@ -157,11 +158,13 @@ impl Upstream {
 
     /// Take in what reaches `other`, held back a further `behind`.
     fn add(&mut self, other: &Self, behind: Duration) {
+        // Held at the longest span a `Duration` holds.
+        let further = |b: &Duration| b.checked_add(&behind).unwrap_or(Duration::MAX);
         for (name, b) in &other.types {
-            Self::note(&mut self.types, name, *b + behind);
+            Self::note(&mut self.types, name, further(b));
         }
         for (name, b) in &other.held_by {
-            Self::note(&mut self.held_by, name, *b + behind);
+            Self::note(&mut self.held_by, name, further(b));
         }
     }
 }
@@ -207,7 +210,10 @@ impl<'a> Graph<'a> {
             let span = Engine::window_span(stream).unwrap_or_default();
             let out_of_order = self.out_of_order.get(name).copied().unwrap_or_default();
             let input = self.input_of(name);
-            output.add(&input, out_of_order + span);
+            output.add(
+                &input,
+                out_of_order.checked_add(&span).unwrap_or(Duration::MAX),
+            );
             if Engine::completes_on_time(stream) {
                 Upstream::note(&mut output.held_by, name, Duration::zero());
             }
@@ -268,10 +274,28 @@ impl Engine {
         self.router.get_routes(event_type).is_some() && !self.is_timer_event(event_type)
     }
 
+    /// Whether an input event is stamped outside the clocks' range, where a
+    /// time is no time, whatever gave it: a payload's time fields
+    /// ([`varpulis_core::event_time`]) or a host that stamped the event.
+    #[inline]
+    fn outside_the_clocks(event: &Event) -> bool {
+        !time_range::holds(event.timestamp)
+    }
+
+    /// Mark such an event as one with no usable time, at its arrival, for
+    /// [`Self::place`] to place.
+    fn mark_outside_the_clocks(event: &mut Event) {
+        varpulis_core::event_time::stamp(event, varpulis_core::event_time::EventTime::Unreadable);
+        event.timestamp = Utc::now();
+    }
+
     /// [`Self::place`] an owned input event. Returns whether its time was
     /// usable.
     #[inline]
     fn note_time(&mut self, event: &mut Event) -> bool {
+        if Self::outside_the_clocks(event) {
+            Self::mark_outside_the_clocks(event);
+        }
         match self.place(event) {
             Placed::AtItsTime => true,
             Placed::Unreadable(at) => {
@@ -288,6 +312,9 @@ impl Engine {
     #[cfg(feature = "async-runtime")]
     #[inline]
     fn note_time_shared(&mut self, event: &mut SharedEvent) -> bool {
+        if Self::outside_the_clocks(event) {
+            Self::mark_outside_the_clocks(Arc::make_mut(event));
+        }
         match self.place(event) {
             Placed::AtItsTime => true,
             Placed::Unreadable(at) => {
@@ -568,7 +595,7 @@ impl Engine {
             let Some(clock) = self.lateness_clock(stream, feeding) else {
                 continue;
             };
-            if event.timestamp >= clock - cfg.allowed_lateness {
+            if event.timestamp >= before(clock, cfg.allowed_lateness) {
                 continue;
             }
             match cfg.side_output_stream.clone() {
@@ -1022,10 +1049,7 @@ impl Engine {
             let Some(beyond) = silent.checked_sub(grace) else {
                 continue;
             };
-            let Ok(beyond) = chrono::Duration::from_std(beyond) else {
-                continue;
-            };
-            let moved = *latest + beyond;
+            let moved = time_range::add_std(*latest, beyond);
             match self.source_clocks.get_mut(source) {
                 Some(clock) => {
                     if moved > *clock {
@@ -1040,7 +1064,7 @@ impl Engine {
         // A type not read yet has been quiet since the first event read.
         self.unread_clock = self.first_read.and_then(|(first, read_at)| {
             let beyond = now.saturating_duration_since(read_at).checked_sub(grace)?;
-            Some(first + chrono::Duration::from_std(beyond).ok()?)
+            Some(time_range::add_std(first, beyond))
         });
     }
 
