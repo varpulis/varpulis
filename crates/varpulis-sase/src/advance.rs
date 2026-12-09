@@ -7,7 +7,9 @@ use super::enumeration::enumerate_with_filter;
 use super::kleene::{KleeneCapture, KleeneLimits};
 use super::negation::NegationConstraint;
 use super::nfa::{Nfa, State, StateType};
-use super::predicate::{eval_predicate, event_matches_state, predicate_references_alias, takes};
+use super::predicate::{
+    eval_predicate, event_matches_state, predicate_references_alias, takes, would_take,
+};
 use super::types::{Predicate, StackEntry};
 
 /// Checks whether `prev` carries every field referenced by `alias.X` in `pred`.
@@ -226,6 +228,7 @@ fn constraint_for(nfa: &Nfa, info: &NegationInfo, run: &Run) -> NegationConstrai
         },
         next_state: info.continue_state,
         until_next,
+        watched_from: run.latest_event_time,
     }
 }
 
@@ -1079,6 +1082,55 @@ pub(crate) fn passes_over(
             .all(|&t| other_type(&nfa.states[t], event))
 }
 
+/// Whether `run` could have taken `event` in a step, had the run not hidden
+/// it for being stamped before its latest event ([`Run::hides`], H45): a
+/// step open to the run, the next of its closure or a step after it, would
+/// take the event, its type and its `where` (judged quietly, see
+/// [`would_take`]), or an `and` branch the run has not completed is of the
+/// event's type. An event it says yes to counts in
+/// `SaseEngine::total_steps_out_of_order`. A run at a closure, an `and`, an
+/// absence or under strict contiguity is offered every event
+/// ([`passes_over`]), and a run waits for the event of its own key in a
+/// `where`: an `A` hidden from a run at `all B`, a `C` hidden as an
+/// absence, an event hidden instead of breaking a run's contiguity, or a
+/// process start for another host would not have been a step of the run,
+/// and is no loss.
+pub(crate) fn could_take(
+    nfa: &Nfa,
+    run: &Run,
+    event: &SharedEvent,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
+    let takes = |id: usize| {
+        let state = &nfa.states[id];
+        !other_type(state, event)
+            && (matches!(state.state_type, StateType::Negation | StateType::And)
+                || would_take(nfa, event, state, &run.captured, evaluator))
+    };
+    let steps_from = |split: usize| nfa.states[split].transitions.iter().any(|&t| takes(t));
+    let state = &nfa.states[run.current_state];
+    match state.state_type {
+        StateType::And => state.and_config.as_ref().is_none_or(|config| {
+            config.branches.iter().enumerate().any(|(i, branch)| {
+                !run.and_state
+                    .as_ref()
+                    .is_some_and(|and| and.is_branch_completed(i))
+                    && branch.accepts_type(&event.event_type)
+            })
+        }),
+        StateType::Negation => state
+            .negation_info
+            .as_ref()
+            .is_some_and(|info| negation_in_middle(nfa, info) && steps_from(info.continue_state)),
+        StateType::Normal | StateType::Kleene => {
+            (state.self_loop && takes(run.current_state))
+                || steps_from(run.current_state)
+                || state.epsilon_transitions.iter().any(|&e| steps_from(e))
+        }
+        StateType::Start | StateType::Accept => false,
+    }
+}
+
 /// Whether `state` is a step for another event type than `event`'s, which
 /// [`enter`] would refuse: checked first, it spares the call (and, at an
 /// `or`, the copy of the run) for most of the runs an event visits. A
@@ -1329,7 +1381,11 @@ pub(crate) fn offer_to_and(
     let Some(config) = nfa.states[and_id].and_config.as_ref() else {
         return AndOffer::NotTaken;
     };
-    let mut and_state = run.and_state.take().unwrap_or_default();
+    // Entering the `and`: its branches come after the run's latest event.
+    let mut and_state = run
+        .and_state
+        .take()
+        .unwrap_or_else(|| AndState::after(run.latest_event_time));
 
     let mut taken = false;
     let mut waits = false;

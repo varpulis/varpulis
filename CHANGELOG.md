@@ -352,6 +352,43 @@ last step (`.where(x > 1)`), which reads the match and has no value
 events no run takes (W035). `.partition_by(a.user)` reads `user` on every
 step's event, as documented.
 
+### Changed (breaking): a sequence's steps go forward in time (H45)
+
+`A -> B .within(1m)` matched a B stamped before its A, by any amount: the
+distance between them went negative and passed the window. The events of a
+sequence often arrive out of time order (sources merged in arrival order,
+partitions read interleaved), so a pattern raised matches for sequences
+that did not happen in that order.
+
+Now, under event time, an open run does not see an event stamped before the
+latest event it holds: the event does not take a step of the run, does not
+break its `.strict()` contiguity, and its `.within()` does not judge it. Two
+events at the same time are in order, by arrival. The event can still open
+a run, and a run whose latest event is not later than it can still take
+it. Under processing time (`VARPULIS_SASE_TIME=processing`) nothing
+changes.
+
+- A closure, `A -> all B -> C`, takes no B stamped before A or before its
+  previous B, in every emission mode: over A at 10 s, B at 5 s, 20 s and
+  25 s, then C, `.each()` gives 2 matches where it gave 3, `.longest()`
+  holds 2 Bs, and `.subsets()` gives 3 matches where it gave 7.
+- An absence is not cancelled by an event stamped before it began:
+  `A -> NOT C -> B` by a C stamped before A, a `.not(C)` by a C stamped
+  before the run's first event. An absence after a closure is watched from
+  the closure's first event, and a `.not()` from the run's first event: a C
+  stamped inside the run still cancels it, even when it arrives after a
+  later step.
+- The operands of an `and` come in any order, all at or after the step
+  before the `and`.
+- Events are not reordered: a step that arrives before the run that needs
+  it is opened is still not matched, and an absence the run has passed is
+  not cancelled by an event that arrives after.
+- `LossCounters::sequence_steps_out_of_order` counts each event a run did
+  not take for this reason and could have taken in a step (its type and its
+  `where`), once per event at each pattern. A host that reports the kinds
+  of `LossCounters::iter()` reports it with no change; the playground shows
+  it. A snapshot keeps it, and the time each run goes by.
+
 ### Changed (breaking): results that change, in windows
 
 What a program gave before, and what it gives now, as the docs say. Every

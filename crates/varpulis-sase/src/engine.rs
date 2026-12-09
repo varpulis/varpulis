@@ -9,8 +9,8 @@ use rustc_hash::FxHashMap;
 use varpulis_core::PartitionKey;
 
 use super::advance::{
-    advance_run_shared, complete_at_deadline, holds_on_first_entry, passes_over, OrEffects, OrLeft,
-    RunAdvanceResult,
+    advance_run_shared, complete_at_deadline, could_take, holds_on_first_entry, passes_over,
+    OrEffects, OrLeft, RunAdvanceResult,
 };
 use super::backpressure::{
     BackpressureStrategy, ProcessResult, ProcessStats, ProcessWarning, SaseExtendedStats,
@@ -114,6 +114,12 @@ pub struct SaseEngine {
     /// take it. One per event, however many runs or steps it was offered
     /// to; not kept in a checkpoint.
     pub total_events_without_value: u64,
+    /// Cumulative count of events an open run hid for being stamped before
+    /// the latest event it took ([`Run::hides`], H45), and could have taken
+    /// in a step (`advance::could_take`): under event time, a step out of
+    /// order. One per event, however many runs hid it. Kept in a
+    /// checkpoint.
+    pub total_steps_out_of_order: u64,
     /// Optional expression evaluator for Expr predicates
     evaluator: Option<Arc<dyn ExprEvaluator>>,
     /// IDX-01: Event type index for O(1) state lookup
@@ -226,6 +232,7 @@ impl std::fmt::Debug for SaseEngine {
                 "total_events_without_value",
                 &self.total_events_without_value,
             )
+            .field("total_steps_out_of_order", &self.total_steps_out_of_order)
             .field("instrumentation_enabled", &self.instrumentation_enabled)
             .field("max_kleene_events", &self.max_kleene_events)
             .field("max_enumeration_results", &self.max_enumeration_results)
@@ -533,6 +540,7 @@ impl SaseEngine {
             total_runs_created: 0,
             total_runs_completed: 0,
             total_events_without_value: 0,
+            total_steps_out_of_order: 0,
             event_type_index,
             event_time_manager: None,
             event_time_config: EventTimeConfig::default(),
@@ -1925,6 +1933,9 @@ impl SaseEngine {
         let now = Timestamp::now();
         let mode = self.resolved_emission_mode();
         let processing_time = self.time_semantics == TimeSemantics::ProcessingTime;
+        // H45: whether some run hid the event, one that could have taken
+        // it in a step (`Run::hides`, `could_take`).
+        let mut hidden = false;
 
         let mut pass = OrPass::default();
         // Filled only by a run at an `or`; reused across the pass.
@@ -2025,6 +2036,20 @@ impl SaseEngine {
                     i += 1;
                     continue;
                 }
+                // H45: hidden from a run whose latest event is later, as
+                // in `process_runs_shared`.
+                if !processing_time && run.hides(event.timestamp) {
+                    if run.absence_sees(&event, evaluator) {
+                        if !run.or_families.is_empty() {
+                            pass.release(nfa, run);
+                        }
+                        partition.runs.swap_remove(i);
+                        continue;
+                    }
+                    hidden = hidden || could_take(nfa, run, &event, evaluator);
+                    i += 1;
+                    continue;
+                }
 
                 if !advance(run, &mut pass) {
                     partition.runs.swap_remove(i);
@@ -2053,10 +2078,11 @@ impl SaseEngine {
                 if run.is_timed_out() || run.invalidated {
                     continue;
                 }
-                if run.event_time_excludes(event.timestamp)
-                    || passes_over(nfa, strategy, &run, &event)
-                    || advance(&mut run, &mut pass)
-                {
+                let passed = run.event_time_excludes(event.timestamp)
+                    || passes_over(nfa, strategy, &run, &event);
+                let hides = !passed && !processing_time && run.hides(event.timestamp);
+                hidden = hidden || (hides && could_take(nfa, &run, &event, evaluator));
+                if passed || hides || advance(&mut run, &mut pass) {
                     partition.file_run(run);
                 }
             }
@@ -2092,6 +2118,9 @@ impl SaseEngine {
         // own matches keep their order (stable sort).
         if !completed_seq.is_sorted() {
             completed = in_creation_order(completed_seq.into_iter().zip(completed).collect());
+        }
+        if hidden {
+            self.total_steps_out_of_order += 1;
         }
 
         (completed, consumed)
@@ -2184,6 +2213,10 @@ impl SaseEngine {
         let limits = self.kleene_limits();
         let now = Timestamp::now();
         let mode = self.resolved_emission_mode();
+        // H45: whether some run hid the event, one that could have taken
+        // it in a step (`Run::hides`, `could_take`).
+        let event_time = self.time_semantics == TimeSemantics::EventTime;
+        let mut hidden = false;
 
         // IDX-02: the parked runs this event may advance leave the index
         // before anything is filed in it, so a run this pass files is not
@@ -2226,6 +2259,24 @@ impl SaseEngine {
             if self.runs[i].event_time_excludes(event.timestamp)
                 || passes_over(&self.nfa, self.strategy, &self.runs[i], &event)
             {
+                i += 1;
+                continue;
+            }
+            // H45: stamped before the run's latest event, the event is not
+            // after it in time. Hidden from the run, it neither extends nor
+            // breaks it, nor cancels it unless an absence the run watches
+            // since before its time forbids it; it may still open a run
+            // below.
+            if event_time && self.runs[i].hides(event.timestamp) {
+                if self.runs[i].absence_sees(&event, self.evaluator.as_deref()) {
+                    if !self.runs[i].or_families.is_empty() {
+                        pass.release(&self.nfa, &self.runs[i]);
+                    }
+                    self.runs.swap_remove(i);
+                    continue;
+                }
+                hidden = hidden
+                    || could_take(&self.nfa, &self.runs[i], &event, self.evaluator.as_deref());
                 i += 1;
                 continue;
             }
@@ -2281,6 +2332,11 @@ impl SaseEngine {
                 self.file_run(run);
                 continue;
             }
+            if event_time && run.hides(event.timestamp) {
+                hidden = hidden || could_take(&self.nfa, &run, &event, self.evaluator.as_deref());
+                self.file_run(run);
+                continue;
+            }
             let seq = run.seq;
             let advanced = advance_run_shared(
                 &self.nfa,
@@ -2330,6 +2386,9 @@ impl SaseEngine {
         // sort).
         if !completed_seq.is_sorted() {
             completed = in_creation_order(completed_seq.into_iter().zip(completed).collect());
+        }
+        if hidden {
+            self.total_steps_out_of_order += 1;
         }
 
         (completed, consumed)
@@ -2896,9 +2955,10 @@ impl SaseEngine {
             // Invalidate runs where the predicate matches (or all runs if no
             // predicate). An event stamped past a run's deadline is not
             // inside the run, as for its steps: it may arrive while the run
-            // waits for the clocks of the types that can cancel it.
+            // waits for the clocks of the types that can cancel it. Nor is
+            // one stamped before the run's first event (H45).
             for run in &mut self.runs {
-                if run.event_time_excludes(event.timestamp) {
+                if run.event_time_excludes(event.timestamp) || run.began_after(event.timestamp) {
                     continue;
                 }
                 let should_invalidate = match &negation.predicate {
@@ -2934,7 +2994,9 @@ impl SaseEngine {
                 // of the partition is parked.
                 if let Some(partition) = self.partitioned_runs.get_mut(&key) {
                     for run in &mut partition.runs {
-                        if run.event_time_excludes(event.timestamp) {
+                        if run.event_time_excludes(event.timestamp)
+                            || run.began_after(event.timestamp)
+                        {
                             continue;
                         }
                         let should_invalidate = match &negation.predicate {
@@ -2951,7 +3013,9 @@ impl SaseEngine {
             } else {
                 for partition in self.partitioned_runs.values_mut() {
                     for run in &mut partition.runs {
-                        if run.event_time_excludes(event.timestamp) {
+                        if run.event_time_excludes(event.timestamp)
+                            || run.began_after(event.timestamp)
+                        {
                             continue;
                         }
                         let should_invalidate = match &negation.predicate {

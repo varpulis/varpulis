@@ -13,6 +13,7 @@ use super::kleene::KleeneCapture;
 use super::negation::NegationConstraint;
 use super::types::{SharedEvent, StackEntry};
 use crate::clock::Timestamp;
+use crate::ExprEvaluator;
 
 /// An active pattern run (partial match in progress)
 #[derive(Debug, Clone)]
@@ -50,6 +51,10 @@ pub struct Run {
     /// [`crate::nfa::OrGroup`]). Empty unless the run is following an `or`
     /// whose alternatives it forked into.
     pub or_families: Vec<OrFamily>,
+    /// The time of the latest event the run has taken. Under event time an
+    /// event stamped before it is hidden from the run ([`Run::hides`]). A
+    /// restored run takes it from its stack.
+    pub latest_event_time: Option<DateTime<Utc>>,
 }
 
 /// A run's place in the family of runs following one `or`.
@@ -110,6 +115,7 @@ impl Default for Run {
             kleene_capture: None,
             seq: Self::next_seq(),
             or_families: Vec::new(),
+            latest_event_time: None,
         }
     }
 }
@@ -138,6 +144,7 @@ impl Run {
             kleene_capture: None,
             seq: Self::next_seq(),
             or_families: Vec::new(),
+            latest_event_time: None,
         }
     }
 
@@ -158,6 +165,66 @@ impl Run {
             kleene_capture: None,
             seq: Self::next_seq(),
             or_families: Vec::new(),
+            latest_event_time: None,
+        }
+    }
+
+    /// Whether an event stamped `event_ts` is hidden from this run, under
+    /// event time (H45): it is stamped before the latest event the run has
+    /// taken, so in time it does not come after that event. Offered to the
+    /// run, it would extend it backwards in time, break its contiguity,
+    /// cancel it as an absence it is not inside, and pass its `within` with
+    /// a negative distance. It may still open a run, and be taken by a run
+    /// whose latest event is not later than it. An event at the same time is
+    /// not hidden: arrival order decides between the two.
+    ///
+    /// Inside an `and`, whose events come in any order, the bound is the
+    /// latest event the run took before the `and`.
+    #[inline]
+    pub fn hides(&self, event_ts: DateTime<Utc>) -> bool {
+        let latest = match &self.and_state {
+            Some(and) => and.after,
+            None => self.latest_event_time,
+        };
+        latest.is_some_and(|t| event_ts < t)
+    }
+
+    /// The time of the latest event on the stack, which a restored run
+    /// takes as its [`Run::latest_event_time`].
+    pub fn latest_on_stack(&self) -> Option<DateTime<Utc>> {
+        self.stack.iter().map(|e| e.event.timestamp).max()
+    }
+
+    /// Whether `event`, which the run hides ([`Run::hides`]), still cancels
+    /// it: an absence the run watches since before the event's time forbids
+    /// it. The run hides an event stamped before its latest event, and an
+    /// absence after a closure is watched from the closure's first event
+    /// (`A -> all X -> NOT B -> C`): a B stamped between two Xs is inside
+    /// it. After a single step the absence starts at the run's latest
+    /// event, and no hidden event is inside it.
+    pub fn absence_sees(
+        &self,
+        event: &varpulis_core::Event,
+        evaluator: Option<&dyn ExprEvaluator>,
+    ) -> bool {
+        self.pending_negations.iter().any(|n| {
+            n.watched_from.is_none_or(|from| event.timestamp >= from)
+                && n.is_violated_by(event, &self.captured, evaluator)
+        })
+    }
+
+    /// Whether the run's first event is stamped after `event_ts`, under
+    /// event time: an event stamped before the run began is not inside it,
+    /// and a `.not()` clause does not cancel the run for it (H45).
+    #[inline]
+    pub fn began_after(&self, event_ts: DateTime<Utc>) -> bool {
+        self.event_time_started_at.is_some_and(|s| event_ts < s)
+    }
+
+    #[inline]
+    fn took(&mut self, event: &SharedEvent) {
+        if self.latest_event_time.is_none_or(|t| event.timestamp > t) {
+            self.latest_event_time = Some(event.timestamp);
         }
     }
 
@@ -184,6 +251,7 @@ impl Run {
 
     /// Push a matched event onto the run's stack and update captured aliases.
     pub fn push(&mut self, event: SharedEvent, alias: Option<String>) {
+        self.took(&event);
         if let Some(ref a) = alias {
             self.captured.insert(a.clone(), Arc::clone(&event));
         }
@@ -197,6 +265,7 @@ impl Run {
     /// PERF(Opt2): Push with a pre-captured timestamp to avoid per-event Timestamp::now()
     #[inline]
     pub fn push_at(&mut self, event: SharedEvent, alias: Option<String>, ts: Timestamp) {
+        self.took(&event);
         if let Some(ref a) = alias {
             self.captured.insert(a.clone(), Arc::clone(&event));
         }
@@ -211,6 +280,7 @@ impl Run {
     /// Updates existing captured value via get_mut (no key allocation) and borrows alias.
     #[inline]
     pub fn push_at_kleene(&mut self, event: SharedEvent, alias: &Option<String>, ts: Timestamp) {
+        self.took(&event);
         if let Some(ref a) = alias {
             if let Some(entry) = self.captured.get_mut(a.as_str()) {
                 *entry = Arc::clone(&event);

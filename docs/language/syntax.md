@@ -154,6 +154,12 @@ each window; a late event sent to a side output does not count. A count
 window takes every event, late or not. See
 [When windows close](../reference/windows-aggregations.md#when-windows-close).
 
+An event that a sequence's open run does not take because it is stamped
+before the latest event the run holds counts in
+`sequence_steps_out_of_order`, when the run could have taken it in a step:
+once per event at each pattern, however many of its runs hid it. See
+[Sequence](../guides/sase-patterns.md#sequence).
+
 An expression without a value outside a condition leaves its value out,
 and counts in `values_left_out`: each field an `.emit()`, a `.select()` or
 an `emit` statement leaves out, a field the event does not carry
@@ -237,7 +243,8 @@ watermark, so a replay does not jump to the present, and the runs and
 windows it does not join keep their times. The ones it joins go by the
 time it was given, which is a guess. At another type's time, or at its
 arrival when nothing has been read yet, it can be hours off, and a
-`.within()`, an absence or a window judges the event on it. A time window
+`.within()`, the order of a sequence's steps, an absence or a window
+judges the event on it. A time window
 files it at that time and moves no clock: when the time is ahead of the
 others, its window closes when the clock gets there, or at the end of
 the input. A join that takes the event moves its own clock to that time,

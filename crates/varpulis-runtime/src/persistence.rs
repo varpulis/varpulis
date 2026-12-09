@@ -1455,6 +1455,10 @@ pub struct SaseCheckpoint {
     /// was kept: the program's source clocks then stand in for it.
     #[serde(default)]
     pub type_clocks_ms: Option<HashMap<String, i64>>,
+    /// Cumulative events a run hid as steps out of order (H45). Absent from
+    /// older checkpoints, which restore it as 0.
+    #[serde(default)]
+    pub total_steps_out_of_order: u64,
 }
 
 /// Checkpoint for a single SASE+ run (partial match).
@@ -1528,6 +1532,17 @@ pub struct RunCheckpoint {
     /// which restore with none dropped.
     #[serde(default)]
     pub kleene_truncated: u32,
+    /// The time of the latest event the run took, to the nanosecond: an
+    /// event stamped before it is hidden from the run (H45). Absent from
+    /// older checkpoints, which take the latest time of the run's events.
+    #[serde(default)]
+    pub latest_event_ns: Option<i64>,
+    /// For a run inside an `and`: the time of the latest event it took
+    /// before the `and`, to the nanosecond, which the `and`'s events must
+    /// not be stamped before. Absent from older checkpoints, whose `and`
+    /// takes its events whatever their time.
+    #[serde(default)]
+    pub and_after_ns: Option<i64>,
 }
 
 /// A run's membership of an `or` family, in a [`RunCheckpoint`].

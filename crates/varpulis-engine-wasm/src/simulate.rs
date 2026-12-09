@@ -73,6 +73,10 @@ pub struct Losses {
     /// whose end the clock had already passed. Once per event at each place
     /// that drops it.
     pub late_events: u64,
+    /// Events a sequence's open run did not take because they are stamped
+    /// before the latest event the run had taken, when the run could have
+    /// taken them in a step. Once per event at each pattern.
+    pub sequence_steps_out_of_order: u64,
 }
 
 /// The result of one run.
@@ -238,6 +242,7 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
         values_left_out: l.values_left_out,
         times_unreadable: l.times_unreadable,
         late_events: l.late_events,
+        sequence_steps_out_of_order: l.sequence_steps_out_of_order,
     };
     let ok = failed.is_none();
     if let Some(e) = failed {

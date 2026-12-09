@@ -1022,3 +1022,22 @@ states nothing: the output is a forecast from a model learned online ("The
   PST learns online from the event stream", Pattern Forecasting), filtered
   on `forecast_probability > 0.8`; no page fixes that probability, nor
   whether a completed match passes through the stream.
+
+example: stream LoginThenTransfer = Login as l
+says: Sequence, In time order: "A transfer stamped 10:02 that arrives after
+  a login stamped 10:05 is not that login's transfer: nothing matches, and
+  the counter is 1."
+events:
+@5m Login { user: "u1" }
+@2m Transfer { user: "u1", amount: 500 }
+expect: nothing
+losses: sequence_steps_out_of_order 1
+
+example: stream LoginThenTransfer = Login as l
+says: Sequence, In time order: "Stamped 10:06, it matches."
+events:
+@5m Login { user: "u1" }
+@6m Transfer { user: "u1", amount: 500 }
+expect:
+LoginThenTransfer { user: "u1", amount: 500 }
+losses: none

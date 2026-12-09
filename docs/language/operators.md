@@ -258,7 +258,9 @@ comes late, but stamped inside the `within`, still cancels the run. A type
 not read yet holds the deadline too, since its first event may still come
 stamped inside the `within`. A `.not()` clause holds the deadline the same
 way, on the clock of the type it reads, and an event of that type stamped
-past the deadline cancels nothing. In `A -> NOT B -> NOT C`, the clocks of
+past the deadline cancels nothing, nor does one stamped before the run's
+first event. A trailing `-> NOT B` is not cancelled by a B stamped before
+the step it follows. In `A -> NOT B -> NOT C`, the clocks of
 B and C both hold it. The alert is dated at the deadline, whichever event
 moved the clock past it.
 
@@ -312,8 +314,10 @@ pattern ShippedUnpaid =
   `A -> NOT B -> B where id == "k1"` reads "the next B for k1, with no other
   B in between": a B for k2 first cancels the run, a B for k1 completes it.
 - Events are judged in the order they arrive, as for every step: a late B
-  that arrives between A and C cancels the run, unless its stamp is past the
-  run's deadline, in which case the run does not see it.
+  that arrives between A and C cancels the run, unless it is stamped before
+  the absence began (A's time, or the closure's first event after a
+  closure) or past the run's deadline, in which case the run does not see
+  it (see [Sequence](../guides/sase-patterns.md#sequence)).
 - The match comes out when C arrives, so the event-time tolerance
   (`max_out_of_orderness`) does not apply to it: a late B that arrives after
   C retracts nothing. A trailing `-> NOT B` is different: it waits for the
