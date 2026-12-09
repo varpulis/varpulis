@@ -40,7 +40,7 @@ for payload in my_bus.next_batch() {
 - **`Program::feed` / `feed_json` / `feed_batch`** — events in, `Emit`s out.
   Time is **event time**: a payload's `timestamp` (or `ts`, `@timestamp`) is
   the event's time, so a replay reproduces the same emits.
-- **`Program::feed_json_with_time`** — `feed_json` with a time the host
+- **`Program::feed_json_with_time`**: `feed_json` with a time the host
   knows for the payload, such as when the log that carried it wrote it.
   `TimeHint::Fallback(t)` comes after the payload's time fields: an event
   with no time field takes `t` instead of its arrival time, so a backlog

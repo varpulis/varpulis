@@ -1,5 +1,6 @@
 //! An event's time, read from its fields the same way by every decoder: the
 //! JSON decoder ([`crate::decode`]), the connector helper and event files.
+//!
 //! A host that knows a time for the event, such as when its log wrote it,
 //! gives it to the JSON decoder as a [`TimeHint`], weighed with the fields
 //! by [`take_time`].
@@ -125,10 +126,11 @@ pub fn event_time<'a>(mut field: impl FnMut(usize, &str) -> Option<TimeValue<'a>
 }
 
 /// A time the host knows for an event, given with its payload to
-/// [`crate::decode::EventDecoder::decode_with_time`]. A host that reads
-/// events off a log knows when each one was written: with that time, a
-/// backlog read after an outage keeps its order and spacing, where the
-/// arrival time would put a day of events into a few seconds.
+/// [`crate::decode::EventDecoder::decode_with_time`].
+///
+/// A host that reads events off a log knows when each one was written: with
+/// that time, a backlog read after an outage keeps its order and spacing,
+/// where the arrival time would put a day of events into a few seconds.
 ///
 /// [`take_time`] says how it is weighed with the event's time fields. A
 /// hint whose time is outside what nanoseconds since the epoch hold in an
@@ -197,10 +199,12 @@ pub enum TimeTaken {
     HintForUnreadable(DateTime<Utc>),
 }
 
-/// The time an event takes, given the host's `hint`, whether the event
-/// came in with `@time_unreadable: true` (`flag`), and what its time fields
-/// give (`fields`, called only when the hint leaves the time to them). In
-/// this order:
+/// The time an event takes, from the host's `hint` and the event's time
+/// fields.
+///
+/// `flag` says whether the event came in with `@time_unreadable: true`.
+/// `fields` reads its time fields, and is called only when the hint leaves
+/// the time to them. The time is, in this order:
 ///
 /// 1. a [`TimeHint::Override`]'s time;
 /// 2. no usable time, for an event that came in marked;

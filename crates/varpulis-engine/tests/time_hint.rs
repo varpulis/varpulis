@@ -8,17 +8,17 @@ use chrono::TimeDelta;
 use serde_json::Value;
 use varpulis_engine::{DateTime, Emit, Program, TimeHint, Utc};
 
-const LOGINS: &str = r#"
+const LOGINS: &str = r"
 event Login:
     user: str
 
 stream Logins = Login
     .emit(user: user)
-"#;
+";
 
 /// A sequence over two types, its `.within()` judged in event time, and
 /// the time of each step in the match.
-const BURST: &str = r#"
+const BURST: &str = r"
 event Login:
     user: str
 
@@ -29,7 +29,7 @@ stream Burst = Login as l
     -> Fail where user == l.user as f
     .within(1m)
     .emit(user: l.user, login_at: l.timestamp, fail_at: f.timestamp)
-"#;
+";
 
 /// 2026-12-01T10:00:00Z, the time the host gives in these tests.
 fn t0() -> DateTime<Utc> {
@@ -484,7 +484,8 @@ stream Failed = Login
         ),
     ];
     // `None` is `feed_json`, or `decode`.
-    let entries: [(&str, Option<fn(DateTime<Utc>) -> TimeHint>); 4] = [
+    type Hint = fn(DateTime<Utc>) -> TimeHint;
+    let entries: [(&str, Option<Hint>); 4] = [
         ("feed_json / decode", None),
         ("with_time(None)", Some(|_| TimeHint::None)),
         ("with_time(Fallback)", Some(TimeHint::Fallback)),
