@@ -6,8 +6,18 @@
 # PreToolUse event. For every Bash invocation in this project the hook
 # script is spawned with the tool input on stdin (JSON). If the command
 # contains `git push`, we run the verify suite (`bash scripts/verify.sh`)
-# and emit a `permissionDecision: "deny"` JSON if it fails — blocking the
-# push at the harness level. Otherwise we emit `allow` immediately.
+# of the repository the push runs in, and emit a
+# `permissionDecision: "deny"` JSON if it fails — blocking the push at the
+# harness level. Otherwise we emit `allow` immediately.
+#
+# The repository the push runs in: the directory of a `git -C <dir> push`,
+# else the last `cd <dir>` before the push, else the hook input's `cwd`,
+# else this process's directory; then that directory's
+# `git rev-parse --show-toplevel`. A push from a worktree is verified in the
+# worktree, not in the main checkout. A repository that does not carry
+# this gate and scripts/verify.sh is not gated here.
+# `PUSH_GATE_RESOLVE_ONLY=1` prints the repository a push would be
+# verified in, and runs nothing.
 #
 # Why this exists: the verify suite already exists, CI runs it, CLAUDE.md
 # documents it, the rust-core skill explains it, and memory says "always
@@ -23,19 +33,19 @@
 
 set -uo pipefail
 
-REPO_ROOT="/home/cpo/cep"
-
 # Read the hook input from stdin. Claude Code sends a JSON object with
-# `tool_name` and `tool_input.command` for Bash tool calls. Tolerate
-# missing/empty stdin (manual invocation) by allowing through.
+# `cwd`, `tool_name` and `tool_input.command` for Bash tool calls.
+# Tolerate missing/empty stdin (manual invocation) by allowing through.
 input_json=""
 if ! [ -t 0 ]; then
     input_json=$(cat)
 fi
 
 command=""
+hook_cwd=""
 if [ -n "$input_json" ]; then
     command=$(printf '%s' "$input_json" | jq -r '.tool_input.command // empty' 2>/dev/null || true)
+    hook_cwd=$(printf '%s' "$input_json" | jq -r '.cwd // empty' 2>/dev/null || true)
 fi
 
 emit_allow() {
@@ -48,20 +58,81 @@ emit_deny() {
         '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":$r}}'
 }
 
-# Fast-path: only gate `git push`. Everything else is allowed without
-# even spawning verify.sh. Substring match catches chained commands
-# like `git commit -m '...' && git push origin main`.
-case "$command" in
-    *"git push"*) ;;  # fall through to gating below
-    *)
-        emit_allow
-        exit 0
-        ;;
-esac
+# Fast-path: only gate `git push` and `git -C <dir> push`. Everything else
+# is allowed without even spawning verify.sh. A match anywhere catches
+# chained commands like `git commit -m '...' && git push origin main`.
+word='("[^"]*"|'"'"'[^'"'"']*'"'"'|[^[:space:];&|]+)'
+push_re="git[[:space:]]+(-C[[:space:]]+$word[[:space:]]+)?push"
+if ! [[ $command =~ $push_re ]]; then
+    emit_allow
+    exit 0
+fi
+push_words=${BASH_REMATCH[0]}
+dash_c_dir=${BASH_REMATCH[2]}
+
+# Strip one pair of surrounding quotes, expand a leading `~`.
+unquote() {
+    local w=$1
+    if [[ $w == \"*\" || $w == \'*\' ]]; then
+        w=${w:1:${#w}-2}
+    fi
+    if [[ $w == "~" || $w == "~/"* ]]; then
+        w=$HOME${w:1}
+    fi
+    printf '%s' "$w"
+}
+
+# `$2` taken from directory `$1`.
+resolve_from() {
+    case $2 in
+        /*) printf '%s' "$2" ;;
+        *) printf '%s/%s' "$1" "$2" ;;
+    esac
+}
+
+# The directory the push runs in (see the header): from the hook's `cwd`,
+# each `cd` before the push in turn, then the push's own `-C`.
+push_directory() {
+    local dir=$hook_cwd
+    if [ -z "$dir" ] || ! [ -d "$dir" ]; then
+        dir=$PWD
+    fi
+    local before=${command%%"$push_words"*}
+    local cd_re="^(cd|pushd)[[:space:]]+$word"
+    local segment
+    while IFS= read -r segment; do
+        segment=${segment#"${segment%%[![:space:](]*}"}
+        if [[ $segment =~ $cd_re ]]; then
+            dir=$(resolve_from "$dir" "$(unquote "${BASH_REMATCH[2]}")")
+        fi
+    done < <(printf '%s\n' "$before" | sed -E 's/(&&|\|\||;)/\n/g')
+    if [ -n "$dash_c_dir" ]; then
+        dir=$(resolve_from "$dir" "$(unquote "$dash_c_dir")")
+    fi
+    printf '%s' "$dir"
+}
+
+push_dir=$(push_directory)
+repo_root=$(git -C "$push_dir" rev-parse --show-toplevel 2>/dev/null) || {
+    emit_deny "git-push-gate: cannot tell which repository this push runs in ($push_dir is not in one) — aborting push"
+    exit 0
+}
+
+if [ "${PUSH_GATE_RESOLVE_ONLY:-}" = "1" ]; then
+    printf '%s\n' "$repo_root"
+    exit 0
+fi
+
+# A repository that does not carry this gate and its verify suite is not
+# this gate's push.
+if ! [ -f "$repo_root/scripts/git-push-gate.sh" ] || ! [ -f "$repo_root/scripts/verify.sh" ]; then
+    emit_allow
+    exit 0
+fi
 
 # This IS a git-push. Determine WHAT is being pushed.
-cd "$REPO_ROOT" || {
-    emit_deny "git-push-gate: cannot cd $REPO_ROOT — aborting push"
+cd "$repo_root" || {
+    emit_deny "git-push-gate: cannot cd $repo_root — aborting push"
     exit 0
 }
 
