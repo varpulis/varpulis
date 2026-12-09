@@ -57,9 +57,10 @@ for payload in my_bus.next_batch() {
   had no value (`filters_without_value`), evaluations that failed because
   a user-function call nested more than 256 deep, 64 in WebAssembly
   (`calls_cut`), values left out of an `.emit()` or an aggregate because
-  their expression had none (`values_left_out`), and timer
-  periods skipped
-  because the clock jumped past them (`timer_periods_skipped`). Counted since the `Program` was
+  their expression had none (`values_left_out`), timer periods skipped
+  because the clock jumped past them (`timer_periods_skipped`), and events
+  a sequence's open run did not take because they are stamped before the
+  run's latest event (`sequence_steps_out_of_order`). Counted since the `Program` was
   built, across restores. Publish them; each is a detection that may have
   been missed.
 - **`Program::compile_with` / `next_deadline` / `fire_due`**: `timer()`

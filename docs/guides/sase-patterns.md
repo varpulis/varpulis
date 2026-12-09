@@ -358,6 +358,44 @@ stream ThreeStep = A -> B -> C
 [Start] -> [Match A] -> [Match B] -> [Match C] -> [Accept]
 ```
 
+**In time order.** The order is the order of the events' times. A run
+takes a step only with an event stamped at or after the latest event it
+holds; two events at the same time follow each other in the order they
+arrive. An event stamped earlier is hidden from the run: it does not take
+the step, it does not end a `.strict()` run, it does not cancel an absence
+it is stamped before, and the run's `within` does not judge it. It can
+still open a run, and be taken by a run whose latest event is not later
+than it. A closure takes its events in time order too, and the operands
+of an `and` come in any order, all at or after the step before the `and`.
+An absence after a closure is watched from the closure's first event, and
+a `.not()` from the run's earliest event: a forbidden event stamped inside
+the run cancels it, even when it arrives after a later step. One stamped
+before the run's earliest event is let pass, and cancels the run if an
+operand of an `and` that starts the pattern, stamped at or before it,
+comes later. A forbidden event that arrives while the run is open, stamped
+after the event that will end the run, still cancels it: that event has
+not arrived to tell. An event whose time could not be read was placed at a
+time already read and moves no clock: a run takes it, and a `.not()`
+judges it, in the order it arrives.
+
+Events are not reordered. A step that arrives before the run that needs
+it is opened is not matched, and an absence the run has already passed is
+not cancelled by an event that arrives after. An event that a run hides,
+and could have taken in a step, counts once in the
+`sequence_steps_out_of_order` loss counter; one hidden only from an
+absence is no step, and is not counted.
+
+```vpl
+stream LoginThenTransfer = Login as l
+    -> Transfer where user == l.user as t
+    .within(10m)
+    .emit(user: l.user, amount: t.amount)
+```
+
+A transfer stamped 10:02 that arrives after a login stamped 10:05 is not
+that login's transfer: nothing matches, and the counter is 1. Stamped
+10:06, it matches.
+
 ### Kleene Plus (`all`)
 
 One or more occurrences of an event type. `all X` is the only closure: there is

@@ -13,6 +13,7 @@ use super::kleene::KleeneCapture;
 use super::negation::NegationConstraint;
 use super::types::{SharedEvent, StackEntry};
 use crate::clock::Timestamp;
+use crate::ExprEvaluator;
 
 /// An active pattern run (partial match in progress)
 #[derive(Debug, Clone)]
@@ -50,6 +51,30 @@ pub struct Run {
     /// [`crate::nfa::OrGroup`]). Empty unless the run is following an `or`
     /// whose alternatives it forked into.
     pub or_families: Vec<OrFamily>,
+    /// The time of the latest event the run has taken whose time was read:
+    /// under event time an event stamped before it is hidden from the run
+    /// ([`Run::hides`]). An event with no usable time does not move it, as
+    /// it moves no clock. A run restored from a checkpoint written before
+    /// it was kept takes the latest time of its events.
+    pub latest_event_time: Option<DateTime<Utc>>,
+    /// The time of the earliest event the run has taken whose time was
+    /// read: a `.not()` clause does not cancel the run for an event stamped
+    /// before it ([`Run::began_after`]). Kept as the latest is.
+    pub earliest_event_time: Option<DateTime<Utc>>,
+    /// The time of the latest event a `.not()` clause forbids that the run
+    /// let pass for being stamped before its earliest event
+    /// ([`Run::let_pass`]). The operands of an `and` that starts the
+    /// pattern come in any order: should the run take one stamped at or
+    /// before it, that event is inside the run after all, and the run is
+    /// cancelled.
+    pub forbidden_let_pass: Option<DateTime<Utc>>,
+    /// The time from which the run watches the absences it waits out
+    /// ([`Run::pending_negations`]): its latest event's time when it began
+    /// to watch them, the first event of the closure for an absence after a
+    /// closure (`A -> all X -> NOT B -> C`). A forbidden event the run
+    /// hides is inside them when stamped at or after it
+    /// ([`Run::absence_sees`]).
+    pub absences_from: Option<DateTime<Utc>>,
 }
 
 /// A run's place in the family of runs following one `or`.
@@ -110,6 +135,10 @@ impl Default for Run {
             kleene_capture: None,
             seq: Self::next_seq(),
             or_families: Vec::new(),
+            latest_event_time: None,
+            earliest_event_time: None,
+            forbidden_let_pass: None,
+            absences_from: None,
         }
     }
 }
@@ -138,6 +167,10 @@ impl Run {
             kleene_capture: None,
             seq: Self::next_seq(),
             or_families: Vec::new(),
+            latest_event_time: None,
+            earliest_event_time: None,
+            forbidden_let_pass: None,
+            absences_from: None,
         }
     }
 
@@ -158,6 +191,98 @@ impl Run {
             kleene_capture: None,
             seq: Self::next_seq(),
             or_families: Vec::new(),
+            latest_event_time: None,
+            earliest_event_time: None,
+            forbidden_let_pass: None,
+            absences_from: None,
+        }
+    }
+
+    /// Whether an event stamped `event_ts` is hidden from this run, under
+    /// event time (H45): it is stamped before the latest event the run has
+    /// taken, so in time it does not come after that event. Offered to the
+    /// run, it would extend it backwards in time, break its contiguity,
+    /// cancel it as an absence it is not inside, and pass its `within` with
+    /// a negative distance. It may still open a run, and be taken by a run
+    /// whose latest event is not later than it. An event at the same time is
+    /// not hidden: arrival order decides between the two. The caller asks
+    /// only for an event whose time was read: one placed at a guessed time
+    /// is taken in the order it arrives.
+    ///
+    /// Inside an `and`, whose events come in any order, the bound is the
+    /// latest event the run took before the `and`.
+    #[inline]
+    pub fn hides(&self, event_ts: DateTime<Utc>) -> bool {
+        let latest = match &self.and_state {
+            Some(and) => and.after,
+            None => self.latest_event_time,
+        };
+        latest.is_some_and(|t| event_ts < t)
+    }
+
+    /// Whether `event`, which the run hides ([`Run::hides`]), still cancels
+    /// it: an absence the run watches since before the event's time
+    /// ([`Run::absences_from`]) forbids it. The run hides an event stamped
+    /// before its latest event, and an absence after a closure is watched
+    /// from the closure's first event (`A -> all X -> NOT B -> C`): a B
+    /// stamped between two Xs is inside it. After a single step the absence
+    /// starts at the run's latest event, and no hidden event is inside it.
+    pub fn absence_sees(
+        &self,
+        event: &varpulis_core::Event,
+        evaluator: Option<&dyn ExprEvaluator>,
+    ) -> bool {
+        self.absences_from
+            .is_none_or(|from| event.timestamp >= from)
+            && self
+                .pending_negations
+                .iter()
+                .any(|n| n.is_violated_by(event, &self.captured, evaluator))
+    }
+
+    /// Whether the earliest event the run has taken whose time was read is
+    /// stamped after `event_ts`, under event time: an event stamped before
+    /// the run began is not inside it, and a `.not()` clause does not cancel
+    /// the run for it (H45), unless the run later takes an event stamped at
+    /// or before it ([`Run::let_pass`]). A run that holds no such event
+    /// began at no known time, and this is false. As for [`Run::hides`],
+    /// the caller asks only for an event whose time was read.
+    #[inline]
+    pub fn began_after(&self, event_ts: DateTime<Utc>) -> bool {
+        self.earliest_event_time
+            .is_some_and(|first| event_ts < first)
+    }
+
+    /// A `.not()` clause forbids an event stamped `event_ts`, which it
+    /// does not hold against the run for now: the run began after it
+    /// ([`Run::began_after`]). Should the run take an event stamped at or
+    /// before it, the run is cancelled ([`Run::forbidden_let_pass`]).
+    pub fn let_pass(&mut self, event_ts: DateTime<Utc>) {
+        if self.forbidden_let_pass.is_none_or(|t| event_ts > t) {
+            self.forbidden_let_pass = Some(event_ts);
+        }
+    }
+
+    /// Keep the latest and the earliest time of the events the run has
+    /// taken. An event with no usable time was given a time already read,
+    /// or its arrival, and moves neither. An earliest time at or before an
+    /// event a `.not()` clause let pass puts that event inside the run,
+    /// which is cancelled ([`Run::let_pass`]).
+    #[inline]
+    fn took(&mut self, event: &SharedEvent) {
+        let ts = event.timestamp;
+        let later = self.latest_event_time.is_none_or(|t| ts > t);
+        let earlier = self.earliest_event_time.is_none_or(|t| ts < t);
+        if (later || earlier) && !event.time_unreadable() {
+            if later {
+                self.latest_event_time = Some(ts);
+            }
+            if earlier {
+                self.earliest_event_time = Some(ts);
+                if self.forbidden_let_pass.is_some_and(|t| ts <= t) {
+                    self.invalidated = true;
+                }
+            }
         }
     }
 
@@ -184,6 +309,7 @@ impl Run {
 
     /// Push a matched event onto the run's stack and update captured aliases.
     pub fn push(&mut self, event: SharedEvent, alias: Option<String>) {
+        self.took(&event);
         if let Some(ref a) = alias {
             self.captured.insert(a.clone(), Arc::clone(&event));
         }
@@ -197,6 +323,7 @@ impl Run {
     /// PERF(Opt2): Push with a pre-captured timestamp to avoid per-event Timestamp::now()
     #[inline]
     pub fn push_at(&mut self, event: SharedEvent, alias: Option<String>, ts: Timestamp) {
+        self.took(&event);
         if let Some(ref a) = alias {
             self.captured.insert(a.clone(), Arc::clone(&event));
         }
@@ -211,6 +338,7 @@ impl Run {
     /// Updates existing captured value via get_mut (no key allocation) and borrows alias.
     #[inline]
     pub fn push_at_kleene(&mut self, event: SharedEvent, alias: &Option<String>, ts: Timestamp) {
+        self.took(&event);
         if let Some(ref a) = alias {
             if let Some(entry) = self.captured.get_mut(a.as_str()) {
                 *entry = Arc::clone(&event);

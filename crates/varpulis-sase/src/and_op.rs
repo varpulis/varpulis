@@ -1,5 +1,7 @@
 //! AND operator state tracking (AND-01)
 
+use chrono::{DateTime, Utc};
+
 use super::types::{Predicate, SharedEvent};
 
 /// One event an AND branch accepts: `A where x > 1 as a`. A branch made of
@@ -61,6 +63,10 @@ pub struct AndState {
     /// The waiting event that opened this run, when an AND at the start of
     /// the pattern opened it with one (see `offer_to_and`).
     pub anchor: Option<SharedEvent>,
+    /// The time of the latest event the run took before this `and`: its
+    /// branches come in any order, but after that event (`Run::hides`).
+    /// `None` for an `and` that starts the pattern.
+    pub after: Option<DateTime<Utc>>,
 }
 
 impl AndState {
@@ -72,6 +78,16 @@ impl AndState {
             waiting: Vec::new(),
             waiting_dropped: 0,
             anchor: None,
+            after: None,
+        }
+    }
+
+    /// An AND state for a run whose latest event, before the `and`, is at
+    /// `after`.
+    pub fn after(after: Option<DateTime<Utc>>) -> Self {
+        Self {
+            after,
+            ..Self::new()
         }
     }
 
@@ -100,6 +116,7 @@ impl AndState {
             waiting: Vec::new(),
             waiting_dropped: 0,
             anchor: None,
+            after: None,
         }
     }
 

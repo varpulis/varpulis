@@ -356,7 +356,9 @@ impl Program {
     /// events whose time fields held no time in an accepted form and that
     /// took the host's time instead (`times_unreadable_replaced`, see
     /// [`Program::feed_json_with_time`]),
-    /// and events dropped for coming too late (`late_events`).
+    /// events dropped for coming too late (`late_events`), and events a
+    /// sequence's open run did not take because they are stamped before
+    /// the run's latest event (`sequence_steps_out_of_order`).
     /// Plain counters, cheap to read on every batch; a host publishes them,
     /// since each one is a detection that may have been missed.
     ///

@@ -31,6 +31,19 @@ pub(crate) fn take_without_value() -> bool {
     WITHOUT_VALUE.with(|c| c.replace(false))
 }
 
+/// What `judge` says, without noting the event when a condition cannot
+/// judge it: a run that asks whether it could have taken an event does not
+/// judge the event (see `advance::could_take`).
+pub(crate) fn quietly(judge: impl FnOnce() -> bool) -> bool {
+    let noted = take_without_value();
+    let verdict = judge();
+    take_without_value();
+    if noted {
+        note_without_value();
+    }
+    verdict
+}
+
 pub(crate) fn event_matches_state(
     _nfa: &Nfa,
     event: &Event,

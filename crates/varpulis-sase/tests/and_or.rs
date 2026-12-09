@@ -809,15 +809,17 @@ fn a_fork_evicts_no_member_of_its_own_family() {
 
 #[test]
 fn a_fork_past_the_run_cap_keeps_its_deadline_in_a_partition() {
-    // A -> ((B and C) or D) -> NOT F within 10s, one run per partition. C@5
-    // moves the window to [5, 15]; B@12 completes the `and` in the copy that
-    // replaces its parent at the cap. The absence must be confirmed once the
-    // watermark passes 15, which only a filed deadline makes the sweep visit.
-    // The F of another key moves F's clock, which holds the absence until
-    // then.
+    // (A and E) -> ((B and C) or D) -> NOT F within 10s, one run per
+    // partition. E@5 moves the window to [5, 15]: the events of an `and`
+    // that starts the pattern come in any order. B@12 completes the `and`
+    // in the copy that replaces its parent at the cap. The absence must be
+    // confirmed once the watermark passes 15, which only a filed deadline
+    // makes the sweep visit. The F of another key moves F's clock, which
+    // holds the absence until then. (The window used to move with a C@5
+    // after A@10, which a step after A no longer takes: H45.)
     let p = within(
         SasePattern::Seq(vec![
-            step("A", "a"),
+            and(step("A", "a"), step("E", "e")),
             or(and(step("B", "b"), step("C", "c")), step("D", "d")),
             SasePattern::Not(Box::new(step("F", "f"))),
         ]),
@@ -831,12 +833,13 @@ fn a_fork_past_the_run_cap_keeps_its_deadline_in_a_partition() {
         &mut e,
         &[
             at(keyed("A", 1, 1), 10),
-            at(keyed("C", 2, 1), 5),
+            at(keyed("E", 5, 1), 5),
+            at(keyed("C", 2, 1), 11),
             at(keyed("B", 3, 1), 12),
             at(keyed("F", 4, 2), 17),
         ],
     );
-    assert_eq!(got, ["a=1,b=3,c=2"]);
+    assert_eq!(got, ["a=1,b=3,c=2,e=5"]);
 }
 
 #[test]

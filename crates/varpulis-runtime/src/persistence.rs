@@ -1455,6 +1455,10 @@ pub struct SaseCheckpoint {
     /// was kept: the program's source clocks then stand in for it.
     #[serde(default)]
     pub type_clocks_ms: Option<HashMap<String, i64>>,
+    /// Cumulative events a run hid as steps out of order (H45). Absent from
+    /// older checkpoints, which restore it as 0.
+    #[serde(default)]
+    pub total_steps_out_of_order: u64,
 }
 
 /// Checkpoint for a single SASE+ run (partial match).
@@ -1528,7 +1532,45 @@ pub struct RunCheckpoint {
     /// which restore with none dropped.
     #[serde(default)]
     pub kleene_truncated: u32,
+    /// The time of the latest event the run took whose time was read, to
+    /// the nanosecond: an event stamped before it is hidden from the run
+    /// (H45). Absent from older checkpoints, which take the latest time of
+    /// the run's events.
+    #[serde(default)]
+    pub latest_event_ns: Option<i64>,
+    /// For a run inside an `and`: the time of the latest event it took
+    /// before the `and`, to the nanosecond, which the `and`'s events must
+    /// not be stamped before. Absent from older checkpoints, whose `and`
+    /// takes its events whatever their time.
+    #[serde(default)]
+    pub and_after_ns: Option<i64>,
+    /// The time of the earliest event the run took whose time was read, to
+    /// the nanosecond: a `.not()` clause does not cancel the run for an
+    /// event stamped before it (H45). Absent from older checkpoints, which
+    /// take the earliest time of the run's events.
+    #[serde(default)]
+    pub earliest_event_ns: Option<i64>,
+    /// The time of the latest event a `.not()` clause forbids that the run
+    /// let pass for being stamped before its earliest event, to the
+    /// nanosecond: should the run take an event stamped at or before it,
+    /// the run is cancelled (H45). Absent from older checkpoints, written
+    /// by an engine that cancelled the run for such an event.
+    #[serde(default)]
+    pub forbidden_let_pass_ns: Option<i64>,
+    /// The time from which the run watches the absences it waits out, to
+    /// the nanosecond, or [`ABSENCES_FROM_NO_TIME`] when it watches them
+    /// from no known time: a forbidden event it hides is inside them when
+    /// stamped at or after it (H45). Absent from older checkpoints, whose
+    /// runs watch them from their earliest event: a forbidden event stamped
+    /// before the run is not inside it, and one stamped after it cancels
+    /// the run.
+    #[serde(default)]
+    pub absences_from_ns: Option<i64>,
 }
+
+/// [`RunCheckpoint::absences_from_ns`] of a run that watches its absences
+/// from no known time, which an older checkpoint's `None` cannot say.
+pub const ABSENCES_FROM_NO_TIME: i64 = i64::MIN;
 
 /// A run's membership of an `or` family, in a [`RunCheckpoint`].
 #[derive(Debug, Clone, Serialize, Deserialize)]

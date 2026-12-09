@@ -85,6 +85,22 @@ impl RunCheckpointExt for Run {
                 .kleene_capture
                 .as_ref()
                 .map_or(0, KleeneCapture::truncated),
+            latest_event_ns: self.latest_event_time.and_then(|t| t.timestamp_nanos_opt()),
+            and_after_ns: self
+                .and_state
+                .as_ref()
+                .and_then(|a| a.after)
+                .and_then(|t| t.timestamp_nanos_opt()),
+            earliest_event_ns: self
+                .earliest_event_time
+                .and_then(|t| t.timestamp_nanos_opt()),
+            forbidden_let_pass_ns: self
+                .forbidden_let_pass
+                .and_then(|t| t.timestamp_nanos_opt()),
+            absences_from_ns: match self.absences_from {
+                Some(t) => t.timestamp_nanos_opt(),
+                None => Some(persistence::ABSENCES_FROM_NO_TIME),
+            },
         }
     }
 
@@ -92,7 +108,7 @@ impl RunCheckpointExt for Run {
     fn from_checkpoint(rc: &persistence::RunCheckpoint) -> Self {
         use crate::event::Event;
 
-        let stack = rc
+        let stack: Vec<StackEntry> = rc
             .stack
             .iter()
             .map(|se| StackEntry {
@@ -116,6 +132,28 @@ impl RunCheckpointExt for Run {
             }
             kc.with_truncated(rc.kleene_truncated)
         });
+
+        // A checkpoint written before the fields: the latest and the
+        // earliest of its events whose time was read, to the millisecond.
+        let read_times = || {
+            stack
+                .iter()
+                .filter(|e| !e.event.time_unreadable())
+                .map(|e| e.event.timestamp)
+        };
+        let latest_event_time = rc
+            .latest_event_ns
+            .map(DateTime::from_timestamp_nanos)
+            .or_else(|| read_times().max());
+        let earliest_event_time = rc
+            .earliest_event_ns
+            .map(DateTime::from_timestamp_nanos)
+            .or_else(|| read_times().min());
+        let absences_from = match rc.absences_from_ns {
+            Some(persistence::ABSENCES_FROM_NO_TIME) => None,
+            Some(ns) => Some(DateTime::from_timestamp_nanos(ns)),
+            None => earliest_event_time,
+        };
 
         Self {
             current_state: rc.current_state,
@@ -166,6 +204,10 @@ impl RunCheckpointExt for Run {
                     }
                 })
                 .collect(),
+            latest_event_time,
+            earliest_event_time,
+            forbidden_let_pass: rc.forbidden_let_pass_ns.map(DateTime::from_timestamp_nanos),
+            absences_from,
         }
     }
 }
@@ -187,6 +229,7 @@ fn restore_and_state(rc: &persistence::RunCheckpoint) -> Option<AndState> {
     if rc.and_anchored {
         and_state.anchor = and_state.waiting.first().cloned();
     }
+    and_state.after = rc.and_after_ns.map(DateTime::from_timestamp_nanos);
     Some(and_state)
 }
 
@@ -234,6 +277,7 @@ impl SaseCheckpointExt for SaseEngine {
                     .map(|(ty, clock)| (ty.to_string(), clock.timestamp_millis()))
                     .collect(),
             ),
+            total_steps_out_of_order: self.total_steps_out_of_order,
         }
     }
 
@@ -284,6 +328,7 @@ impl SaseCheckpointExt for SaseEngine {
         self.total_runs_completed = cp.total_runs_completed;
         self.total_runs_dropped = cp.total_runs_dropped;
         self.total_runs_evicted = cp.total_runs_evicted;
+        self.total_steps_out_of_order = cp.total_steps_out_of_order;
         // `None` from a snapshot written before: the program seeds them.
         self.type_clocks = cp
             .type_clocks_ms

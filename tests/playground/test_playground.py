@@ -37,6 +37,7 @@ LOSSES = [
     "values_left_out",
     "times_unreadable",
     "late_events",
+    "sequence_steps_out_of_order",
 ]
 
 

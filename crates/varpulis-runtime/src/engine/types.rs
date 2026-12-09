@@ -52,9 +52,10 @@ pub struct EngineMetrics {
 /// Each number is a detection the engine may have missed, so a host
 /// publishes them: before these counters, every one of them was silent.
 ///
-/// On an [`crate::Engine`], the run counters are part of a checkpoint and
-/// restoring one sets them to the checkpoint's values, while
-/// `filters_without_value` is not and keeps counting. `varpulis-engine`'s
+/// On an [`crate::Engine`], the run counters and
+/// `sequence_steps_out_of_order` are part of a checkpoint and restoring one
+/// sets them to the checkpoint's values, while `filters_without_value` is
+/// not and keeps counting. `varpulis-engine`'s
 /// `Program::losses` evens this out: there all of them count since the
 /// `Program` was built, whatever is restored.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -159,6 +160,20 @@ pub struct LossCounters {
     /// events (a filter) is not counted. `varpulis-engine`'s `Program` does
     /// not reload and leaves it at 0.
     pub streams_reset: u64,
+    /// Events a sequence's open run did not take because they are stamped
+    /// before the latest event the run had taken, when the run could have
+    /// taken them in a step: a `B` stamped before its run's `A` does not
+    /// follow it. Such an event can still start a run, and be taken by a
+    /// run whose latest event is not later than it, so a count here is a
+    /// match the sequence may have missed because its events came out of
+    /// order.
+    ///
+    /// Counted once per event at each pattern that hid it, however many of
+    /// its runs did. An event that a run hid only as an absence it is
+    /// stamped before (`-> NOT C`, `.not(C)`), or that would have broken
+    /// its `.strict()` contiguity, is not counted: the run is right to
+    /// ignore it. A pattern under processing time hides nothing.
+    pub sequence_steps_out_of_order: u64,
 }
 
 impl LossCounters {
@@ -182,6 +197,7 @@ impl LossCounters {
             times_unreadable_replaced,
             late_events,
             streams_reset,
+            sequence_steps_out_of_order,
         } = *self;
         [
             ("runs_dropped", runs_dropped),
@@ -194,6 +210,7 @@ impl LossCounters {
             ("times_unreadable_replaced", times_unreadable_replaced),
             ("late_events", late_events),
             ("streams_reset", streams_reset),
+            ("sequence_steps_out_of_order", sequence_steps_out_of_order),
         ]
         .into_iter()
     }
@@ -213,6 +230,7 @@ impl LossCounters {
             times_unreadable_replaced,
             late_events,
             streams_reset,
+            sequence_steps_out_of_order,
         } = self;
         Self {
             runs_dropped: f(runs_dropped, other.runs_dropped),
@@ -228,6 +246,10 @@ impl LossCounters {
             ),
             late_events: f(late_events, other.late_events),
             streams_reset: f(streams_reset, other.streams_reset),
+            sequence_steps_out_of_order: f(
+                sequence_steps_out_of_order,
+                other.sequence_steps_out_of_order,
+            ),
         }
     }
 }
@@ -1639,6 +1661,7 @@ mod loss_counters_tests {
             times_unreadable_replaced: 8,
             late_events: 9,
             streams_reset: 10,
+            sequence_steps_out_of_order: 11,
         }
     }
 
@@ -1659,9 +1682,9 @@ mod loss_counters_tests {
         }
         assert_eq!(kinds.len(), debug.matches(": ").count(), "{debug}");
         let counts: Vec<u64> = kinds.iter().map(|(_, count)| *count).collect();
-        assert_eq!(counts, (1..=10).collect::<Vec<u64>>());
+        assert_eq!(counts, (1..=11).collect::<Vec<u64>>());
         assert!(LossCounters::default().iter().all(|(_, count)| count == 0));
-        assert_eq!(LossCounters::default().iter().count(), 10);
+        assert_eq!(LossCounters::default().iter().count(), 11);
     }
 
     /// `zip_with` combines two counters kind by kind.
@@ -1680,7 +1703,7 @@ mod loss_counters_tests {
         let since = counters.zip_with(base, u64::saturating_sub);
         assert_eq!(
             since.iter().map(|(_, count)| count).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 3, 6, 7, 8, 0, 10]
+            vec![1, 2, 3, 4, 3, 6, 7, 8, 0, 10, 11]
         );
     }
 }

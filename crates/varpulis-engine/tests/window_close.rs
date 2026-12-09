@@ -440,8 +440,9 @@ fn a_window_fed_directly_and_through_a_window_waits_for_the_longer_path() {
 /// R10: a sequence takes results in the order they come out. A result of
 /// W2 comes out once the clock is an hour past its window, after W1's
 /// results of that hour, so a sequence over both pairs a result with what
-/// comes out after it, and the results of a batch come out at its end, W1's
-/// before W2's. The windows give the same results in every cut.
+/// comes out after it and is not dated before it (H45), and the results of
+/// a batch come out at its end, W1's before W2's. The windows give the same
+/// results in every cut.
 #[test]
 fn a_sequence_over_a_window_and_the_window_over_it_pairs_them_as_they_come_out() {
     const CHAIN: &str = "stream W1 = A.window(1h).aggregate(n: count()).emit(n: n)\n\
@@ -466,20 +467,21 @@ fn a_sequence_over_a_window_and_the_window_over_it_pairs_them_as_they_come_out()
         (
             "stream P = W1 as x -> W2 as y .within(2h)\n    \
              .emit(n: x.n, s: y.s, xt: x.timestamp, yt: y.timestamp)\n",
-            // W1's result of 61 minutes takes W2's of 30 minutes, dated
-            // before it, and W1's of 125 minutes W2's of 61 minutes.
+            // W2's result of 30 minutes comes out after W1's of 61
+            // minutes, and is dated before it: W1's of 61 minutes takes W2's
+            // of 61 minutes, and W1's of 125 minutes W2's of 125 minutes.
             &[
                 r#"1800 {"n":2,"s":2.0,"xt":1800000,"yt":1800000}"#,
-                r#"3660 {"n":1,"s":2.0,"xt":3660000,"yt":1800000}"#,
-                r#"7500 {"n":1,"s":1.0,"xt":7500000,"yt":3660000}"#,
+                r#"3660 {"n":1,"s":1.0,"xt":3660000,"yt":3660000}"#,
+                r#"7500 {"n":1,"s":1.0,"xt":7500000,"yt":7500000}"#,
                 r#"12000 {"n":1,"s":1.0,"xt":12000000,"yt":12000000}"#,
             ],
-            // In one batch, W1's results of 30, 61 and 125 minutes all
-            // take W2's of 30 minutes.
+            // In one batch the same: W1's results of 61 and 125 minutes
+            // used to take W2's of 30 minutes, dated before them.
             &[
                 r#"1800 {"n":2,"s":2.0,"xt":1800000,"yt":1800000}"#,
-                r#"3660 {"n":1,"s":2.0,"xt":3660000,"yt":1800000}"#,
-                r#"7500 {"n":1,"s":2.0,"xt":7500000,"yt":1800000}"#,
+                r#"3660 {"n":1,"s":1.0,"xt":3660000,"yt":3660000}"#,
+                r#"7500 {"n":1,"s":1.0,"xt":7500000,"yt":7500000}"#,
                 r#"12000 {"n":1,"s":1.0,"xt":12000000,"yt":12000000}"#,
             ],
         ),

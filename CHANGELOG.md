@@ -352,6 +352,59 @@ last step (`.where(x > 1)`), which reads the match and has no value
 events no run takes (W035). `.partition_by(a.user)` reads `user` on every
 step's event, as documented.
 
+### Changed (breaking): a sequence's steps go forward in time (H45)
+
+`A -> B .within(1m)` matched a B stamped before its A, by any amount: the
+distance between them went negative and passed the window. The events of a
+sequence often arrive out of time order (sources merged in arrival order,
+partitions read interleaved), so a pattern raised matches for sequences
+that did not happen in that order.
+
+Now, under event time, an open run does not see an event stamped before the
+latest event it holds: the event does not take a step of the run, does not
+break its `.strict()` contiguity, and its `.within()` does not judge it. Two
+events at the same time are in order, by arrival. The event can still open
+a run, and a run whose latest event is not later than it can still take
+it. Under processing time (`VARPULIS_SASE_TIME=processing`) nothing
+changes.
+
+- A closure, `A -> all B -> C`, takes no B stamped before A or before its
+  previous B, in every emission mode: over A at 10 s, B at 5 s, 20 s and
+  25 s, then C, `.each()` gives 2 matches where it gave 3, `.longest()`
+  holds 2 Bs, and `.subsets()` gives 3 matches where it gave 7.
+- An absence is not cancelled by an event stamped before it began:
+  `A -> NOT C -> B` by a C stamped before A, a `.not(C)` by a C stamped
+  before the run's first event. An absence after a closure is watched from
+  the closure's first event, and a `.not()` from the run's first event: a C
+  stamped inside the run still cancels it, even when it arrives after a
+  later step.
+- The operands of an `and` come in any order, all at or after the step
+  before the `and`. An `and` that starts the pattern has no step before it,
+  and a `.not()` goes by its earliest event: a forbidden event stamped
+  before the run's earliest event is let pass, and cancels the run if an
+  operand stamped at or before it comes later.
+- A `.not()` still cancels a run for a forbidden event that arrives while
+  the run is open, stamped after the event that will end the run, as before:
+  the run's last event has not arrived to tell.
+- An event whose time could not be read was placed at a time already read,
+  which moves no clock. It is taken, and a `.not()` judges it, in the order
+  it arrives, and it moves no run's time.
+- A sequence over a window's results and the window over them pairs a
+  result only with one dated at or after it.
+- Events are not reordered: a step that arrives before the run that needs
+  it is opened is still not matched, and an absence the run has passed is
+  not cancelled by an event that arrives after.
+- `LossCounters::sequence_steps_out_of_order` counts each event a run did
+  not take for this reason and could have taken in a step (its type and its
+  `where`, an operand's of an `and`, the first event of a closure compared
+  with the step before as the closure compares it), once per event at each
+  pattern. An event hidden only from an absence is not counted. A host that
+  reports the kinds of `LossCounters::iter()` reports it with no change; the
+  playground shows it. A snapshot keeps it, the times each run goes by, the
+  time it watches its absences from and the latest event a `.not()` let
+  pass. A run restored from an older snapshot goes by the times of its
+  events, and watches its absences from its earliest event.
+
 ### Changed (breaking): results that change, in windows
 
 What a program gave before, and what it gives now, as the docs say. Every
