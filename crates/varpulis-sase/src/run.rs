@@ -51,10 +51,16 @@ pub struct Run {
     /// [`crate::nfa::OrGroup`]). Empty unless the run is following an `or`
     /// whose alternatives it forked into.
     pub or_families: Vec<OrFamily>,
-    /// The time of the latest event the run has taken. Under event time an
-    /// event stamped before it is hidden from the run ([`Run::hides`]). A
-    /// restored run takes it from its stack.
+    /// The time of the latest event the run has taken whose time was read:
+    /// under event time an event stamped before it is hidden from the run
+    /// ([`Run::hides`]). An event with no usable time does not move it, as
+    /// it moves no clock. A run restored from a checkpoint written before
+    /// it was kept takes the latest time of its events.
     pub latest_event_time: Option<DateTime<Utc>>,
+    /// The time of the earliest event the run has taken whose time was
+    /// read: a `.not()` clause does not cancel the run for an event stamped
+    /// before it ([`Run::began_after`]). Kept as the latest is.
+    pub earliest_event_time: Option<DateTime<Utc>>,
 }
 
 /// A run's place in the family of runs following one `or`.
@@ -116,6 +122,7 @@ impl Default for Run {
             seq: Self::next_seq(),
             or_families: Vec::new(),
             latest_event_time: None,
+            earliest_event_time: None,
         }
     }
 }
@@ -145,6 +152,7 @@ impl Run {
             seq: Self::next_seq(),
             or_families: Vec::new(),
             latest_event_time: None,
+            earliest_event_time: None,
         }
     }
 
@@ -166,6 +174,7 @@ impl Run {
             seq: Self::next_seq(),
             or_families: Vec::new(),
             latest_event_time: None,
+            earliest_event_time: None,
         }
     }
 
@@ -176,7 +185,9 @@ impl Run {
     /// cancel it as an absence it is not inside, and pass its `within` with
     /// a negative distance. It may still open a run, and be taken by a run
     /// whose latest event is not later than it. An event at the same time is
-    /// not hidden: arrival order decides between the two.
+    /// not hidden: arrival order decides between the two. The caller asks
+    /// only for an event whose time was read: one placed at a guessed time
+    /// is taken in the order it arrives.
     ///
     /// Inside an `and`, whose events come in any order, the bound is the
     /// latest event the run took before the `and`.
@@ -187,12 +198,6 @@ impl Run {
             None => self.latest_event_time,
         };
         latest.is_some_and(|t| event_ts < t)
-    }
-
-    /// The time of the latest event on the stack, which a restored run
-    /// takes as its [`Run::latest_event_time`].
-    pub fn latest_on_stack(&self) -> Option<DateTime<Utc>> {
-        self.stack.iter().map(|e| e.event.timestamp).max()
     }
 
     /// Whether `event`, which the run hides ([`Run::hides`]), still cancels
@@ -213,18 +218,33 @@ impl Run {
         })
     }
 
-    /// Whether the run's first event is stamped after `event_ts`, under
-    /// event time: an event stamped before the run began is not inside it,
-    /// and a `.not()` clause does not cancel the run for it (H45).
+    /// Whether the earliest event the run has taken whose time was read is
+    /// stamped after `event_ts`, under event time: an event stamped before
+    /// the run began is not inside it, and a `.not()` clause does not cancel
+    /// the run for it (H45). A run that holds no such event began at no
+    /// known time, and this is false. As for [`Run::hides`], the caller
+    /// asks only for an event whose time was read.
     #[inline]
     pub fn began_after(&self, event_ts: DateTime<Utc>) -> bool {
-        self.event_time_started_at.is_some_and(|s| event_ts < s)
+        self.earliest_event_time
+            .is_some_and(|first| event_ts < first)
     }
 
+    /// Keep the latest and the earliest time of the events the run has
+    /// taken. An event with no usable time was given a time already read,
+    /// or its arrival, and moves neither.
     #[inline]
     fn took(&mut self, event: &SharedEvent) {
-        if self.latest_event_time.is_none_or(|t| event.timestamp > t) {
-            self.latest_event_time = Some(event.timestamp);
+        let ts = event.timestamp;
+        let later = self.latest_event_time.is_none_or(|t| ts > t);
+        let earlier = self.earliest_event_time.is_none_or(|t| ts < t);
+        if (later || earlier) && !event.time_unreadable() {
+            if later {
+                self.latest_event_time = Some(ts);
+            }
+            if earlier {
+                self.earliest_event_time = Some(ts);
+            }
         }
     }
 

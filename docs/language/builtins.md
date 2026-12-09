@@ -376,8 +376,8 @@ forbid an event after the last step, end a pattern with an absence,
 [Absence](operators.md#absence-not-b)).
 
 "In between" is in time: a `cancellation` stamped at or after the run's
-first event cancels the run whenever it arrives while the run is open, and
-one stamped before the run's first event does not (see
+earliest event cancels the run whenever it arrives while the run is open,
+and one stamped before it does not (see
 [Sequence](../guides/sase-patterns.md#sequence)).
 
 ---

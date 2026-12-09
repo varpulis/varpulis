@@ -379,7 +379,13 @@ changes.
   stamped inside the run still cancels it, even when it arrives after a
   later step.
 - The operands of an `and` come in any order, all at or after the step
-  before the `and`.
+  before the `and`. An `and` that starts the pattern has no step before it,
+  and a `.not()` goes by its earliest event.
+- An event whose time could not be read was placed at a time already read,
+  which moves no clock. It is taken, and a `.not()` judges it, in the order
+  it arrives, and it moves no run's time.
+- A sequence over a window's results and the window over them pairs a
+  result only with one dated at or after it.
 - Events are not reordered: a step that arrives before the run that needs
   it is opened is still not matched, and an absence the run has passed is
   not cancelled by an event that arrives after.

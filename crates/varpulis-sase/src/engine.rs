@@ -1934,8 +1934,10 @@ impl SaseEngine {
         let mode = self.resolved_emission_mode();
         let processing_time = self.time_semantics == TimeSemantics::ProcessingTime;
         // H45: whether some run hid the event, one that could have taken
-        // it in a step (`Run::hides`, `could_take`).
+        // it in a step (`Run::hides`, `could_take`). An event placed at a
+        // guessed time is taken in the order it arrives.
         let mut hidden = false;
+        let ordered = !processing_time && !event.time_unreadable();
 
         let mut pass = OrPass::default();
         // Filled only by a run at an `or`; reused across the pass.
@@ -2038,7 +2040,7 @@ impl SaseEngine {
                 }
                 // H45: hidden from a run whose latest event is later, as
                 // in `process_runs_shared`.
-                if !processing_time && run.hides(event.timestamp) {
+                if ordered && run.hides(event.timestamp) {
                     if run.absence_sees(&event, evaluator) {
                         if !run.or_families.is_empty() {
                             pass.release(nfa, run);
@@ -2080,7 +2082,7 @@ impl SaseEngine {
                 }
                 let passed = run.event_time_excludes(event.timestamp)
                     || passes_over(nfa, strategy, &run, &event);
-                let hides = !passed && !processing_time && run.hides(event.timestamp);
+                let hides = !passed && ordered && run.hides(event.timestamp);
                 hidden = hidden || (hides && could_take(nfa, &run, &event, evaluator));
                 if passed || hides || advance(&mut run, &mut pass) {
                     partition.file_run(run);
@@ -2214,8 +2216,10 @@ impl SaseEngine {
         let now = Timestamp::now();
         let mode = self.resolved_emission_mode();
         // H45: whether some run hid the event, one that could have taken
-        // it in a step (`Run::hides`, `could_take`).
-        let event_time = self.time_semantics == TimeSemantics::EventTime;
+        // it in a step (`Run::hides`, `could_take`). An event placed at a
+        // guessed time is taken in the order it arrives.
+        let event_time =
+            self.time_semantics == TimeSemantics::EventTime && !event.time_unreadable();
         let mut hidden = false;
 
         // IDX-02: the parked runs this event may advance leave the index
@@ -2946,6 +2950,10 @@ impl SaseEngine {
         if self.global_negations.is_empty() {
             return;
         }
+        // H45: under event time, an event stamped before a run's first
+        // event is not inside the run. One placed at a guessed time is
+        // judged in the order it arrives.
+        let ordered = self.time_semantics == TimeSemantics::EventTime && !event.time_unreadable();
         for negation in &self.global_negations {
             // Check if event type matches the negation
             if *event.event_type != negation.event_type {
@@ -2958,7 +2966,9 @@ impl SaseEngine {
             // waits for the clocks of the types that can cancel it. Nor is
             // one stamped before the run's first event (H45).
             for run in &mut self.runs {
-                if run.event_time_excludes(event.timestamp) || run.began_after(event.timestamp) {
+                if run.event_time_excludes(event.timestamp)
+                    || (ordered && run.began_after(event.timestamp))
+                {
                     continue;
                 }
                 let should_invalidate = match &negation.predicate {
@@ -2995,7 +3005,7 @@ impl SaseEngine {
                 if let Some(partition) = self.partitioned_runs.get_mut(&key) {
                     for run in &mut partition.runs {
                         if run.event_time_excludes(event.timestamp)
-                            || run.began_after(event.timestamp)
+                            || (ordered && run.began_after(event.timestamp))
                         {
                             continue;
                         }
@@ -3014,7 +3024,7 @@ impl SaseEngine {
                 for partition in self.partitioned_runs.values_mut() {
                     for run in &mut partition.runs {
                         if run.event_time_excludes(event.timestamp)
-                            || run.began_after(event.timestamp)
+                            || (ordered && run.began_after(event.timestamp))
                         {
                             continue;
                         }

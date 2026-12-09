@@ -528,8 +528,14 @@ fn bench_partitioned_waiting_runs(c: &mut Criterion) {
     let mut group = c.benchmark_group("partitioned_waiting_runs");
     group.throughput(Throughput::Elements(2));
 
+    // One time for every event. The pairs are fed again and again, so with
+    // the time of their creation a `B` would come after the `A` that
+    // reopened its run while stamped before it, and a run does not take an
+    // event stamped before its latest one (H45): the runs would pile up.
+    let at = chrono::DateTime::from_timestamp(1_790_000_000, 0).expect("in range");
     let event = |event_type: &str, r: i64, partitions: i64| {
         Event::new(event_type)
+            .with_timestamp(at)
             .with_field("part", r % partitions)
             .with_field("ref", r)
     };

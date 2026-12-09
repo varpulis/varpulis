@@ -368,8 +368,11 @@ still open a run, and be taken by a run whose latest event is not later
 than it. A closure takes its events in time order too, and the operands
 of an `and` come in any order, all at or after the step before the `and`.
 An absence after a closure is watched from the closure's first event, and
-a `.not()` from the run's first event: a forbidden event stamped inside
-the run cancels it, even when it arrives after a later step.
+a `.not()` from the run's earliest event: a forbidden event stamped inside
+the run cancels it, even when it arrives after a later step. An event
+whose time could not be read was placed at a time already read and moves
+no clock: a run takes it, and a `.not()` judges it, in the order it
+arrives.
 
 Events are not reordered. A step that arrives before the run that needs
 it is opened is not matched, and an absence the run has already passed is

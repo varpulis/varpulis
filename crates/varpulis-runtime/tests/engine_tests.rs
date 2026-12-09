@@ -1036,8 +1036,10 @@ async fn test_engine_derived_stream_filters_applied() {
     // Still no output - waiting for second step
     assert!(rx.try_recv().is_err(), "Should wait for second step");
 
-    // Send any transaction
-    engine.process(low_tx).await.unwrap();
+    // Send any transaction. A new one: `low_tx` is stamped before the
+    // high-value one, and a sequence's steps go forward in time (H45).
+    let later_tx = Event::new("Transaction").with_field("amount", 50.0);
+    engine.process(later_tx).await.unwrap();
 
     // Should get output now
     let output = rx

@@ -454,18 +454,18 @@ fn an_and_after_the_absence() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn out_of_order_events_are_judged_in_the_order_they_arrive() {
-    // A sequence is the order events arrive in; their stamps bound the
-    // `within`. A forbidden event that arrives between A and C cancels the
-    // run whatever its stamp, and one that arrives after C, even stamped
-    // before it, cancels nothing.
+fn out_of_order_events_are_judged_by_their_stamps() {
+    // A sequence's steps go forward in time (H45): the absence between A
+    // and C is between them in time. A forbidden event stamped before A,
+    // arriving after it, is not inside the run and cancels nothing; one that
+    // arrives after C, even stamped before it, cancels nothing either.
     let mut p = program(A_NOT_B_C, "a: a.id");
     id(&mut p, "A", 5_000, "o1");
     id(&mut p, "A", 5_000, "o2");
     // Late: stamped before o1's A, arriving after it.
     id(&mut p, "B", 4_000, "o1");
     let out = id(&mut p, "C", 6_000, "c");
-    assert_eq!(of(&out, "Out", "a"), ["o2"]);
+    assert_eq!(of(&out, "Out", "a"), ["o1", "o2"]);
 
     id(&mut p, "A", 7_000, "o3");
     // C stamped later than the B that follows it.

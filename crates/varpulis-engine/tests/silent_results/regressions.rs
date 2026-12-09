@@ -1872,7 +1872,9 @@ fn lateness_applies_through_a_stream_that_only_filters() {
                 ("A", 5, r#""x":5"#),
                 ("A", 9, r#""x":6"#),
             ],
-            serde_json::json!([[{"b": 1, "x": 6}, {"b": 2, "x": 6}], [{"b": 1, "x": 5}, {"b": 2, "x": 5}]]),
+            // Without the lateness, A@5 is stamped before B@8: the run of
+            // B@8 takes A@9 (H45).
+            serde_json::json!([[{"b": 1, "x": 6}, {"b": 2, "x": 6}], [{"b": 1, "x": 5}, {"b": 2, "x": 6}]]),
         ),
         (
             "a .not()",
@@ -1886,7 +1888,9 @@ fn lateness_applies_through_a_stream_that_only_filters() {
                 ("A", 2, r#""x":5"#),
                 ("C", 9, ""),
             ],
-            serde_json::json!([[{"b": 1}, {"b": 2}], []]),
+            // Without the lateness, A@2 is inside the run of B@0 and stamped
+            // before the run of B@4 (H45).
+            serde_json::json!([[{"b": 1}, {"b": 2}], [{"b": 2}]]),
         ),
         (
             "the first step",

@@ -259,7 +259,7 @@ not read yet holds the deadline too, since its first event may still come
 stamped inside the `within`. A `.not()` clause holds the deadline the same
 way, on the clock of the type it reads, and an event of that type stamped
 past the deadline cancels nothing, nor does one stamped before the run's
-first event. A trailing `-> NOT B` is not cancelled by a B stamped before
+earliest event. A trailing `-> NOT B` is not cancelled by a B stamped before
 the step it follows. In `A -> NOT B -> NOT C`, the clocks of
 B and C both hold it. The alert is dated at the deadline, whichever event
 moved the clock past it.

@@ -16,6 +16,7 @@
 
 use chrono::{DateTime, TimeZone, Utc};
 use tokio::sync::mpsc;
+use varpulis_core::event_time::TIME_UNREADABLE_FIELD;
 use varpulis_core::Value;
 use varpulis_parser::parse;
 use varpulis_runtime::engine::Engine;
@@ -407,6 +408,25 @@ async fn a_not_clause_sees_a_c_stamped_inside_the_run() {
     assert!(out.is_empty(), "{out:?}");
 }
 
+#[tokio::test]
+async fn a_not_clause_goes_by_the_earliest_event_of_an_and_that_starts_the_run() {
+    // The events of an `and` that starts the pattern come in any order:
+    // with B@10 and C@5 the run began at 5, and an X stamped 7 is inside
+    // it. One stamped 3 is not.
+    let code = "
+pattern P = (B as b and C as c) -> D as d
+
+stream S = P
+    .not(X)
+    .emit(b: b.n, c: c.n, d: d.n)
+";
+    let events = |x: i64| vec![ev("B", 10), ev("C", 5), ev("X", x), ev("D", 12)];
+    let (out, _) = run(code, events(7)).await;
+    assert!(out.is_empty(), "{out:?}");
+    let (out, _) = run(code, events(3)).await;
+    assert_eq!(ints(&out, "d"), vec![12]);
+}
+
 // =========================================================================
 // `and`
 // =========================================================================
@@ -490,6 +510,53 @@ stream S = A as a -> all B as b -> C as c
     .await;
     assert_eq!(ints(&out, "n"), vec![2, 2]);
     assert_eq!(losses.sequence_steps_out_of_order, 2);
+}
+
+// =========================================================================
+// Times that could not be read
+// =========================================================================
+
+/// An event of type `kind` whose time could not be read, as the reader
+/// marks it, carrying `n: secs`. The engine places it at the latest time
+/// read of its type, or else of any type, or else leaves it at `secs`.
+fn unread(kind: &str, secs: i64) -> Event {
+    ev(kind, secs).with_field(TIME_UNREADABLE_FIELD, Value::Bool(true))
+}
+
+#[tokio::test]
+async fn a_step_with_no_usable_time_is_taken_in_the_order_it_arrives() {
+    // B@5 sets B's time, so the B whose time could not be read goes at 5,
+    // behind A@10. Its time is a guess that moves no clock: A's run takes
+    // it, as before H45, and nothing is counted.
+    let (out, losses) = run(A_THEN_B, vec![ev("B", 5), ev("A", 10), unread("B", 99)]).await;
+    assert_eq!(ints(&out, "b"), vec![99]);
+    assert_eq!(losses.sequence_steps_out_of_order, 0);
+}
+
+#[tokio::test]
+async fn an_event_with_no_usable_time_moves_no_runs_time() {
+    // No time was read before the A whose time could not be read: it stays
+    // where it was put, at 100. B@50 still follows it.
+    let (out, _) = run(A_THEN_B, vec![unread("A", 100), ev("B", 50)]).await;
+    assert_eq!(ints(&out, "b"), vec![50]);
+}
+
+#[tokio::test]
+async fn a_not_clause_sees_an_event_with_no_usable_time_in_the_order_it_arrives() {
+    // C@5 sets C's time, so the C whose time could not be read goes at 5,
+    // before the run's A@10. It arrives inside the run, and cancels it.
+    let (out, _) = run(
+        A_B_D_NOT_C,
+        vec![
+            ev("C", 5),
+            ev("A", 10),
+            unread("C", 99),
+            ev("B", 20),
+            ev("D", 30),
+        ],
+    )
+    .await;
+    assert!(out.is_empty(), "{out:?}");
 }
 
 // =========================================================================

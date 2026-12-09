@@ -1532,9 +1532,10 @@ pub struct RunCheckpoint {
     /// which restore with none dropped.
     #[serde(default)]
     pub kleene_truncated: u32,
-    /// The time of the latest event the run took, to the nanosecond: an
-    /// event stamped before it is hidden from the run (H45). Absent from
-    /// older checkpoints, which take the latest time of the run's events.
+    /// The time of the latest event the run took whose time was read, to
+    /// the nanosecond: an event stamped before it is hidden from the run
+    /// (H45). Absent from older checkpoints, which take the latest time of
+    /// the run's events.
     #[serde(default)]
     pub latest_event_ns: Option<i64>,
     /// For a run inside an `and`: the time of the latest event it took
@@ -1543,6 +1544,12 @@ pub struct RunCheckpoint {
     /// takes its events whatever their time.
     #[serde(default)]
     pub and_after_ns: Option<i64>,
+    /// The time of the earliest event the run took whose time was read, to
+    /// the nanosecond: a `.not()` clause does not cancel the run for an
+    /// event stamped before it (H45). Absent from older checkpoints, which
+    /// take the earliest time of the run's events.
+    #[serde(default)]
+    pub earliest_event_ns: Option<i64>,
 }
 
 /// A run's membership of an `or` family, in a [`RunCheckpoint`].

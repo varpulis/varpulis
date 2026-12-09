@@ -91,6 +91,9 @@ impl RunCheckpointExt for Run {
                 .as_ref()
                 .and_then(|a| a.after)
                 .and_then(|t| t.timestamp_nanos_opt()),
+            earliest_event_ns: self
+                .earliest_event_time
+                .and_then(|t| t.timestamp_nanos_opt()),
         }
     }
 
@@ -123,12 +126,22 @@ impl RunCheckpointExt for Run {
             kc.with_truncated(rc.kleene_truncated)
         });
 
-        // A checkpoint written before the field: the latest of its events,
-        // to the millisecond.
+        // A checkpoint written before the fields: the latest and the
+        // earliest of its events whose time was read, to the millisecond.
+        let read_times = || {
+            stack
+                .iter()
+                .filter(|e| !e.event.time_unreadable())
+                .map(|e| e.event.timestamp)
+        };
         let latest_event_time = rc
             .latest_event_ns
             .map(DateTime::from_timestamp_nanos)
-            .or_else(|| stack.iter().map(|e| e.event.timestamp).max());
+            .or_else(|| read_times().max());
+        let earliest_event_time = rc
+            .earliest_event_ns
+            .map(DateTime::from_timestamp_nanos)
+            .or_else(|| read_times().min());
 
         Self {
             current_state: rc.current_state,
@@ -180,6 +193,7 @@ impl RunCheckpointExt for Run {
                 })
                 .collect(),
             latest_event_time,
+            earliest_event_time,
         }
     }
 }
