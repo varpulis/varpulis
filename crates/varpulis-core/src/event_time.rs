@@ -297,6 +297,24 @@ fn needs_output_form(event: &Event) -> bool {
         .is_some_and(|v| !matches!(v, Value::Bool(true)))
 }
 
+/// `event` in its output form ([`as_output`]), taken out of its `Arc` when
+/// nothing else holds it, and copied only when something does.
+pub fn into_output_event(event: SharedEvent) -> Event {
+    let mut out = Arc::try_unwrap(event).unwrap_or_else(|shared| (*shared).clone());
+    as_output(&mut out);
+    out
+}
+
+/// [`into_output_event`], shared: `event` itself when it is its own output
+/// form.
+pub fn into_output(event: SharedEvent) -> SharedEvent {
+    if needs_output_form(&event) {
+        Arc::new(into_output_event(event))
+    } else {
+        event
+    }
+}
+
 /// [`as_output`] on a copy of `event`; `None` when the event is its own
 /// output form.
 pub fn output_copy(event: &Event) -> Option<SharedEvent> {
@@ -529,6 +547,39 @@ mod tests {
             r#"{"TimeCreated": "2026-11-29 10:00:01"}"#,
         ] {
             assert_eq!(time_of(json), EventTime::Unreadable, "{json}");
+        }
+    }
+
+    #[test]
+    fn an_output_event_is_moved_when_nothing_else_holds_it() {
+        let text = |e: &Event| match e.data.get("a") {
+            Some(Value::Str(s)) => s.as_ptr(),
+            _ => std::ptr::null(),
+        };
+        for unreadable in [None, Some(false), Some(true)] {
+            let mut event = Event::new("T").with_field("a", "x".repeat(1000));
+            if let Some(flag) = unreadable {
+                event = event.with_field(TIME_UNREADABLE_FIELD, flag);
+            }
+            let mut expected = event.clone();
+            as_output(&mut expected);
+            // Held once: moved, its text where it was.
+            let shared = Arc::new(event);
+            let at = text(&shared);
+            let out = into_output_event(shared);
+            assert_eq!(text(&out), at);
+            assert_eq!(out.data, expected.data);
+            // Held twice: copied, the other holder's left as it is.
+            let shared = Arc::new(out);
+            let other = Arc::clone(&shared);
+            let out = into_output_event(shared);
+            assert_ne!(text(&out), text(&other));
+            assert_eq!(out.data, expected.data);
+            // Shared, it stays the same event when it is its own output
+            // form.
+            let shared = Arc::new(out);
+            let kept = into_output(Arc::clone(&shared));
+            assert!(Arc::ptr_eq(&kept, &shared));
         }
     }
 }

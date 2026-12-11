@@ -503,7 +503,7 @@ impl Engine {
                     // Send emitted events to output channel (non-blocking)
                     // PERF: Use send_output_shared for zero-copy when using SharedEvent channel
                     if self.output_channel.is_some() {
-                        for emitted in &result.emitted_events {
+                        for emitted in result.emitted_events {
                             self.output_events_emitted += 1;
                             if let Some(ref m) = self.metrics {
                                 m.record_output_event("pipeline", &emitted.event_type);
@@ -516,7 +516,7 @@ impl Engine {
                                 if let Some(ref m) = self.metrics {
                                     m.record_output_event("pipeline", &output.event_type);
                                 }
-                                self.send_output_shared_async(output).await;
+                                self.send_output_shared_async(Arc::clone(output)).await;
                             }
                         }
                     } else {
@@ -879,18 +879,18 @@ impl Engine {
             }
         }
 
-        // Send all emitted events in batch (non-blocking to avoid async overhead)
-        // PERF: Use send_output_shared to avoid cloning in benchmark mode
-        for emitted in &emitted_batch {
-            self.send_output_shared_async(emitted).await;
-        }
-
         // Update Prometheus output metrics
         if let Some(ref m) = self.metrics {
             for emitted in &emitted_batch {
                 m.record_output_event("pipeline", &emitted.event_type);
             }
             m.set_stream_count(self.streams.len());
+        }
+
+        // Send all emitted events in batch (non-blocking to avoid async
+        // overhead), each moved out of the batch.
+        for emitted in emitted_batch {
+            self.send_output_shared_async(emitted).await;
         }
 
         // Then the windows the batch moved the clocks past close.
@@ -974,9 +974,9 @@ impl Engine {
         }
         self.close_windows_into(CloseAt::Clock, &mut emitted_batch)?;
 
-        // Send all emitted events in batch (non-blocking to avoid async overhead)
-        // PERF: Use send_output_shared to avoid cloning in benchmark mode
-        for emitted in &emitted_batch {
+        // Send all emitted events in batch (non-blocking to avoid async
+        // overhead), each moved out of the batch.
+        for emitted in emitted_batch {
             self.send_output_shared(emitted);
         }
 
@@ -1219,7 +1219,7 @@ impl Engine {
     ) -> Result<(), super::error::EngineError> {
         let mut emitted_batch = Vec::new();
         self.close_windows_into(at, &mut emitted_batch)?;
-        for emitted in &emitted_batch {
+        for emitted in emitted_batch {
             self.send_output_shared(emitted);
         }
         Ok(())
@@ -1419,14 +1419,14 @@ impl Engine {
         )
         .await?;
         let forward_outputs = result.emitted_events.is_empty() && forwards;
-        for emitted in &result.emitted_events {
+        for emitted in result.emitted_events {
             self.output_events_emitted += 1;
             self.send_output_shared_async(emitted).await;
         }
         if forward_outputs {
             for output in &result.output_events {
                 self.output_events_emitted += 1;
-                self.send_output_shared_async(output).await;
+                self.send_output_shared_async(Arc::clone(output)).await;
             }
         } else {
             self.output_events_emitted += result.sink_events_sent;
@@ -1852,17 +1852,17 @@ impl Engine {
             }
         }
 
-        // PERF: Use send_output_shared to avoid cloning in benchmark mode
-        for emitted in &emitted_batch {
-            self.send_output_shared_async(emitted).await;
-        }
-
         // Update Prometheus output metrics
         if let Some(ref m) = self.metrics {
             for emitted in &emitted_batch {
                 m.record_output_event("pipeline", &emitted.event_type);
             }
             m.set_stream_count(self.streams.len());
+        }
+
+        // Send the emitted events, each moved out of the batch.
+        for emitted in emitted_batch {
+            self.send_output_shared_async(emitted).await;
         }
 
         // Then the windows the batch moved the clocks past close.

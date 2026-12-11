@@ -116,6 +116,11 @@ names the variable and the reason; `Program::check` gives the same
 verdict. A value a program keeps from one event to the next was built by an
 evaluation, so it is bounded by the budget of the one that built it.
 
+An emitted event goes to the engine's output as the evaluation built it:
+it is moved to the output channel, or into what `Program::feed` returns,
+and copied only when something else holds it, as when the stream also
+forwards it to another.
+
 ### Ranges are counted through
 
 `for i in 0..n`, `for i in 0..=n`, `for i in range(a, b)` and `for i in n`

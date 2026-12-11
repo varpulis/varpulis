@@ -496,6 +496,9 @@ condition, a top-level variable's initial value, an alert's message.
   `Program::eval_budget` and `Program::set_eval_budget` in
   `varpulis-engine`, `Engine::eval_budget` and `Engine::set_eval_budget` in
   `varpulis-runtime`. A hot reload keeps it.
+- An emitted event goes to the output channel, or into what
+  `Program::feed` returns, as the evaluation built it: it is copied only
+  when something else holds it.
 
 ### Changed (breaking): results that change, in windows
 

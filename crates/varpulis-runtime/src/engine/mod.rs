@@ -474,17 +474,17 @@ impl Engine {
     /// drains the channel while this loop yields.
     ///
     /// In benchmark mode (no output channel), this is a no-op to avoid cloning.
-    /// PERF: Uses zero-copy for SharedEvent channels, clones only for legacy Owned.
+    /// A SharedEvent channel gets the event in its output form, the same
+    /// `Arc` when it already is; the legacy Owned channel and the buffer of
+    /// `sync_collect` take it out of its `Arc`, and copy it only when
+    /// something else still holds it.
     #[cfg(feature = "async-runtime")]
     #[inline]
-    pub(super) fn send_output_shared(&mut self, event: &SharedEvent) {
-        let output = varpulis_core::event_time::output_copy(event);
-        let event = output.as_ref().unwrap_or(event);
+    pub(super) fn send_output_shared(&mut self, event: SharedEvent) {
         use tokio::sync::mpsc::error::TrySendError;
         match &self.output_channel {
             Some(OutputChannel::Shared(tx)) => {
-                // PERF: Zero-copy - just increment Arc refcount
-                let mut item = Arc::clone(event);
+                let mut item = varpulis_core::event_time::into_output(event);
                 loop {
                     match tx.try_send(item) {
                         Ok(()) => break,
@@ -502,8 +502,7 @@ impl Engine {
                 }
             }
             Some(OutputChannel::Owned(tx)) => {
-                // Legacy path: must clone the Event
-                let mut item = (**event).clone();
+                let mut item = varpulis_core::event_time::into_output_event(event);
                 loop {
                     match tx.try_send(item) {
                         Ok(()) => break,
@@ -521,7 +520,8 @@ impl Engine {
             Some(OutputChannel::Discard) => {}
             None => {
                 // No channel: collect into buffer for sync_collect
-                self.collected_outputs.push((**event).clone());
+                self.collected_outputs
+                    .push(varpulis_core::event_time::into_output_event(event));
             }
         }
     }
@@ -535,13 +535,11 @@ impl Engine {
     /// allow the drain task to be polled.
     #[cfg(feature = "async-runtime")]
     #[inline]
-    pub(super) async fn send_output_shared_async(&mut self, event: &SharedEvent) {
-        let output = varpulis_core::event_time::output_copy(event);
-        let event = output.as_ref().unwrap_or(event);
+    pub(super) async fn send_output_shared_async(&mut self, event: SharedEvent) {
         use tokio::sync::mpsc::error::TrySendError;
         match &self.output_channel {
             Some(OutputChannel::Shared(tx)) => {
-                let mut item = Arc::clone(event);
+                let mut item = varpulis_core::event_time::into_output(event);
                 loop {
                     match tx.try_send(item) {
                         Ok(()) => break,
@@ -557,7 +555,7 @@ impl Engine {
                 }
             }
             Some(OutputChannel::Owned(tx)) => {
-                let mut item = (**event).clone();
+                let mut item = varpulis_core::event_time::into_output_event(event);
                 loop {
                     match tx.try_send(item) {
                         Ok(()) => break,
@@ -574,7 +572,8 @@ impl Engine {
             }
             Some(OutputChannel::Discard) => {}
             None => {
-                self.collected_outputs.push((**event).clone());
+                self.collected_outputs
+                    .push(varpulis_core::event_time::into_output_event(event));
             }
         }
     }
@@ -630,13 +629,14 @@ impl Engine {
         }
     }
 
-    /// Collect output event into internal buffer (WASM/sync-only mode).
+    /// Collect output event into internal buffer (WASM/sync-only mode):
+    /// taken out of its `Arc`, and copied only when something else still
+    /// holds it.
     #[cfg(not(feature = "async-runtime"))]
     #[inline]
-    pub(super) fn send_output_shared(&mut self, event: &SharedEvent) {
-        let output = varpulis_core::event_time::output_copy(event);
-        let event = output.as_ref().unwrap_or(event);
-        self.collected_outputs.push((**event).clone());
+    pub(super) fn send_output_shared(&mut self, event: SharedEvent) {
+        self.collected_outputs
+            .push(varpulis_core::event_time::into_output_event(event));
     }
 
     /// Send an output event to the output channel (if configured).
