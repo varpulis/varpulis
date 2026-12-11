@@ -1,17 +1,23 @@
 //! What one evaluation of VPL may spend (ADR-009).
 //!
 //! An outermost evaluation is one expression or one call the engine
-//! evaluates: a `.where()` on an event, a field of an `.emit()`, the call of
-//! a `.process()` function, a sequence step's condition, a top-level
-//! variable's initial value. Each one starts with a full [`EvalBudget`]:
+//! evaluates: a `.where()` on an event, a field of an `.emit()` or of a
+//! `.select()`, the call of a `.process()` function, a sequence step's
+//! condition, a top-level variable's initial value, an alert's message.
+//! Each one starts with a full [`EvalBudget`]:
 //!
-//! - **steps**: each statement run, loop pass and user-function call is a
-//!   step, and so is each element a built-in function works through (an
-//!   element of a list or a map, 256 bytes of a string);
-//! - **bytes**: the size of every value the evaluation builds, paid before
-//!   it is allocated: a string's bytes, a list's slots, a map's entries.
-//!   The evaluator copies a value when it reads one it keeps, and pays for
-//!   the copy.
+//! - **steps**: a step is a unit of work bounded by a constant, whatever
+//!   the size of the program and of its input: a node of an expression
+//!   evaluated, a statement run, a loop pass, a user-function call, an
+//!   element a built-in function works through (an element of a list or a
+//!   map, a comparison `unique` makes), or 256 bytes read, hashed, compared
+//!   or copied. Matching a regular expression is the one exception;
+//! - **bytes**: what every value the evaluation builds allocates, paid
+//!   before it is allocated: a string's bytes, a list's own allocation and
+//!   its slots, a map's own allocation, its table and its entries, an
+//!   emitted event at the size it takes once emitted, the scratch space of
+//!   `unique` and `sort`. The evaluator copies a value when it reads one it
+//!   keeps, and pays for the copy.
 //!
 //! The lists and maps an evaluation builds nest at most
 //! [`MAX_VALUE_DEPTH`] levels. An evaluation that runs out of either budget,
@@ -25,20 +31,23 @@ use std::cell::Cell;
 /// values it builds.
 ///
 /// An outermost evaluation is a `.where()` on one event, one field of an
-/// `.emit()`, the call of a `.process()` function, a sequence step's
-/// condition or a top-level variable's initial value; the calls it makes
-/// share its budget. A step is a statement run, a loop pass, a
-/// user-function call, or an element a built-in function works through (an
-/// element of a list or a map, 256 bytes of a string). The bytes are those
-/// of each value it builds, paid before the value is allocated. An
-/// evaluation that goes past either is cut: it has no value, and it counts
-/// in [`LossCounters::calls_cut`](crate::LossCounters::calls_cut).
+/// `.emit()` or of a `.select()`, the call of a `.process()` function, a
+/// sequence step's condition, a top-level variable's initial value or an
+/// alert's message; the calls it makes share its budget. A step is a unit
+/// of work bounded by a constant: a node of an expression, a statement run,
+/// a loop pass, a user-function call, an element a built-in function works
+/// through, or 256 bytes read, hashed, compared or copied (matching a
+/// regular expression is the one exception). The bytes are what each value
+/// it builds allocates, paid before the value is allocated. An evaluation
+/// that goes past either is cut: it has no value, and it counts in
+/// [`LossCounters::calls_cut`](crate::LossCounters::calls_cut).
 ///
 /// [`EvalBudget::DEFAULT`] sits far above what the rules of the
-/// repository's tests, examples and documentation take: one million steps
-/// where the most any of them takes is under 600, and 64 MiB where the
-/// most any of them builds is about 300 KB. An engine evaluates under its
-/// own budget ([`Engine::set_eval_budget`](crate::Engine::set_eval_budget)).
+/// repository's tests, examples and documentation take on the inputs the
+/// tests give them: one million steps where the most any of them takes is
+/// 10 045, and 64 MiB where the most any of them builds is about 470 KB.
+/// An engine evaluates under its own budget
+/// ([`Engine::set_eval_budget`](crate::Engine::set_eval_budget)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EvalBudget {
     steps: u64,
@@ -288,8 +297,9 @@ fn why(reason: Cut, budget: EvalBudget) -> String {
             super::evaluator::MAX_CALL_DEPTH
         ),
         Cut::Steps => format!(
-            "it took more than its {} steps (a statement, a loop pass, a call, or an element a \
-             built-in function works through, each take one)",
+            "it took more than its {} steps (a node of an expression, a statement, a loop pass, a \
+             call, an element a built-in function works through, or 256 bytes read or copied, \
+             each take one)",
             budget.steps
         ),
         Cut::Bytes => format!(

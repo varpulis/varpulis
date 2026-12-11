@@ -534,11 +534,12 @@ same in every build; 64 in WebAssembly (the browser playground, wasm
 embedders). A call nested deeper is cut, and the cut
 fails the whole evaluation that made it, not only that call: no
 `coalesce`, `is_null` or `??` sees it as a value, and no `:=` keeps an old
-value in its place. The `.where()` drops its event, the `.emit()` emits
-nothing, a `.process()` call emits none of what it had emitted, an
-`.enrich(..., key: ...)` looks nothing up, and the evaluation counts in
-the `calls_cut` loss counter. An evaluation that spends its budget is cut
-the same way (see [What an evaluation may spend](#what-an-evaluation-may-spend)).
+value in its place. The `.where()` and the `.select()` drop their event,
+the `.emit()` emits nothing, a `.process()` call emits none of what it had
+emitted, an `.enrich(..., key: ...)` looks nothing up, and the evaluation
+counts in the `calls_cut` loss counter. An evaluation that spends its
+budget is cut the same way (see
+[What an evaluation may spend](#what-an-evaluation-may-spend)).
 WebAssembly has the lower limit because its frames also run on the
 JavaScript engine's stack, which wasm code cannot grow.
 
@@ -596,26 +597,33 @@ one that runs past the budget is cut.
 ### What an evaluation may spend
 
 Each evaluation the engine makes (a `.where()` on one event, one field of
-an `.emit()`, the call of a `.process()` function, a sequence step's
-condition, a top-level variable's initial value) runs under a budget:
+an `.emit()` or of a `.select()`, the call of a `.process()` function, a
+sequence step's condition, a top-level variable's initial value, an
+alert's message) runs under a budget:
 
-- **steps**: each statement run, loop pass and user-function call takes
-  one, and so does each element a built-in function works through (an
-  element of a list or a map, 256 bytes of a string). 1 000 000 by default.
-- **bytes**: each value it builds pays its size before it is built: a
-  string its bytes, a list 24 bytes a slot, a map an entry for each key. A
-  name it reads and keeps (`let ys = xs`, `push(xs, v)`) is copied and
-  pays for the copy; a name it only reads (`len(xs)`, the list in `xs[i]`,
-  `a == b`) is not copied. 64 MiB by default.
+- **steps**: a step is a unit of work bounded by a constant. Each node of
+  an expression evaluated, statement run, loop pass and user-function call
+  takes one, and so does each element a built-in function works through
+  (an element of a list or a map) and each 256 bytes read, hashed,
+  compared or copied. Matching a regular expression is the one exception.
+  1 000 000 by default.
+- **bytes**: each value it builds pays what it allocates before it is
+  built: a string its bytes, a list its own allocation and 24 bytes a
+  slot, a map its own allocation and an entry for each key, an emitted
+  event the size it takes once emitted. A name it reads and keeps
+  (`let ys = xs`, `push(xs, v)`) is copied and pays for the copy; a name
+  it only reads (`len(xs)`, the list in `xs[i]`, `a == b`) is not copied.
+  64 MiB by default.
 
 The lists and maps it builds nest at most 64 levels (a list of numbers is
 one level, a list of such lists two); a decoded message nests 32 at most.
 
 An evaluation that goes past its steps or its bytes, or would build a value
 nested deeper, is cut as a call nested too deep is: it has no value, the
-`.where()` drops its event, the `.emit()` emits nothing, and it counts in
-`calls_cut`. The engine logs why, at most every ten seconds per thread. A
-top-level variable whose initial value is cut refuses the program at load.
+`.where()` and the `.select()` drop their event, the `.emit()` emits
+nothing, an alert's message is not sent, and it counts in `calls_cut`. The
+engine logs why, at most every ten seconds per thread. A top-level
+variable whose initial value is cut refuses the program at load.
 Each evaluation starts with its whole budget. An embedding host sets it per
 program (`CompileOptions::eval_budget`, `Program::set_eval_budget` in
 `varpulis-engine`; `Engine::set_eval_budget` in `varpulis-runtime`).

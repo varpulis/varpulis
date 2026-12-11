@@ -450,24 +450,31 @@ outside the range was already ignored.
 ### Changed (breaking): each evaluation runs under a budget
 
 Each evaluation of VPL the engine makes runs under a budget, `EvalBudget`
-(ADR-009): a `.where()` on one event, one field of an `.emit()`, the call of
-a `.process()` function, a sequence step's condition, a top-level
-variable's initial value.
+(ADR-009): a `.where()` on one event, one field of an `.emit()` or of a
+`.select()`, the call of a `.process()` function, a sequence step's
+condition, a top-level variable's initial value, an alert's message.
 
-- Steps: each statement run, loop pass and user-function call takes one,
-  and so does each element a built-in function works through (an element
-  of a list or a map, 256 bytes of a string). Bytes: each value the
-  evaluation builds pays its size before it is built, a string its bytes, a
-  list 24 bytes a slot, a map an entry per key; a value it reads and keeps
-  is copied, and pays for the copy. The defaults are 1 000 000 steps and
-  64 MiB per evaluation (`EvalBudget::DEFAULT`). Over the repository's
-  tests, examples and documented programs, the most one evaluation took
-  is 562 steps and about 300 KB.
+- Steps: a step is a unit of work bounded by a constant. Each node of an
+  expression evaluated, statement run, loop pass and user-function call
+  takes one, and so does each element a built-in function works through
+  (an element of a list or a map, a comparison `unique` makes) and each
+  256 bytes read, hashed, compared or copied. Matching a regular
+  expression is the one exception, priced by a later change. Bytes: each
+  value the evaluation builds pays what it allocates before it is built: a
+  string its bytes, a list its own allocation and 24 bytes a slot, a map
+  its own allocation, its table and an entry per key, an emitted event the
+  size it takes once emitted, and the scratch space of `unique` and `sort`.
+  A value it reads and keeps is copied, and pays for the copy. The
+  defaults are 1 000 000 steps and 64 MiB per evaluation
+  (`EvalBudget::DEFAULT`). Over the repository's tests, examples and
+  documented programs, run on the inputs the tests use, the most one
+  evaluation took is 10 045 steps and about 470 KB.
 - An evaluation that goes past its budget is cut, as one whose calls nest
-  too deep is: it has no value, and it counts in `calls_cut`. That counter
-  counts the evaluations cut for any reason: calls nested too deep, steps
-  or bytes spent, a value nested too deep. The engine logs the reason, at
-  most once every ten seconds per thread.
+  too deep is: it has no value, the `.where()` and the `.select()` drop
+  their event, and it counts in `calls_cut`. That counter counts the
+  evaluations cut for any reason: calls nested too deep, steps or bytes
+  spent, a value nested too deep. The engine logs the reason, at most once
+  every ten seconds per thread.
 - Lists and maps nest at most 64 levels (`MAX_VALUE_DEPTH`). An evaluation
   that would build one deeper is cut.
 - A `while` loop has no cap of its own: it runs until it ends or the
@@ -482,7 +489,9 @@ variable's initial value.
   `unique` hashes the values it keeps (the first of each group of equal
   values, in order): each takes time in proportion to its list.
 - An `.alert()` message puts each field's text in place of its `{field}` in
-  one pass over the template: the text put in is not read again.
+  one pass over the template: the text put in is not read again. The
+  message is built under the budget: past it, it is cut and counted, and
+  the alert is not sent.
 - A host sets the budget per program: `CompileOptions::eval_budget`,
   `Program::eval_budget` and `Program::set_eval_budget` in
   `varpulis-engine`, `Engine::eval_budget` and `Engine::set_eval_budget` in

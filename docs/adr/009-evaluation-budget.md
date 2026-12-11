@@ -29,48 +29,64 @@ loops nested, each under a cap, multiply their caps.
 ### A budget per evaluation
 
 An outermost evaluation is one expression or one call the engine
-evaluates: a `.where()` on one event, one field of an `.emit()`, the call
-of a `.process()` function, a sequence step's condition, a top-level
-variable's initial value. Each starts with a full `EvalBudget`, which the
-evaluations nested in it (the calls it makes) share:
+evaluates: a `.where()` on one event, one field of an `.emit()` or of a
+`.select()`, the call of a `.process()` function, a sequence step's
+condition, a top-level variable's initial value, an alert's message. Each
+starts with a full `EvalBudget`, which the evaluations nested in it (the
+calls it makes) share:
 
-- **Steps.** Each statement run, each loop pass and each user-function
-  call takes one, and so does each element a built-in function works
-  through: an element of a list or a map, 256 bytes of a string. `filter`,
-  `map`, `unique`, `sort`, `range`, `replace`, `split`, `join`, `contains`,
-  `==` on lists, and the others all pay for the elements they go through.
-- **Bytes.** Each value the evaluation builds pays its size before it is
-  allocated: a string its bytes, a list a slot per element (the size of a
-  `Value`, 24 bytes on 64-bit targets), a map an entry per key. A list
+- **Steps.** A step is a unit of work bounded by a constant, whatever the
+  size of the program and of its input: a node of an expression
+  evaluated, a statement run, a loop pass, a user-function call, an
+  element a built-in function works through (an element of a list or a
+  map, a comparison `unique` makes), or 256 bytes read, hashed, compared
+  or copied (a string, a name, a map key). A node may pay for the nodes
+  it reads at once, as a call does for its arguments. `filter`, `map`,
+  `unique`, `sort`, `range`, `replace`, `split`, `join`, `contains`, `==`
+  on lists, and the others all pay for the elements they go through. The
+  one exception is matching a regular expression, which a later change
+  prices.
+- **Bytes.** Each value the evaluation builds pays what it allocates,
+  before it is allocated: a string its bytes, a list its own allocation
+  and a slot per element (the size of a `Value`, 24 bytes on 64-bit
+  targets), a map its own allocation, its table and an entry per key with
+  the key's bytes, an emitted event the size it takes once emitted. The
+  scratch space `unique` and `sort` take is paid the same way. A list
   built from values the evaluation already holds (moved, not copied) pays
-  its slots only. A value the evaluation reads and keeps (a name bound to
-  a list, a field of the event) is copied and pays for the copy; a name it
-  only reads (`len(xs)`, the list in `xs[i]`, `a == b`, the receiver of a
-  method) is borrowed and pays nothing.
+  its own allocation and its slots. A value the evaluation reads and keeps
+  (a name bound to a list, a field of the event) is copied and pays for
+  the copy; a name it only reads (`len(xs)`, the list in `xs[i]`,
+  `a == b`, the receiver of a method) is borrowed: nothing is copied.
 
 The defaults are one million steps and 64 MiB per evaluation
 (`EvalBudget::DEFAULT`). They sit far above what the repository's rules
-take. Over the workspace's tests, the examples and the documented
-programs, leaving out the tests of the limits themselves, the most one
-evaluation took was 562 steps (a loop that computes a fractal tile) and
-308 890 bytes (a constant list of 10 000 strings, which `in` reads as a
-literal built at each evaluation). The examples took at most 4 steps and
-172 bytes, and the documented programs at most 22 steps and 1 024 bytes.
+take on the inputs the repository gives them. Over the workspace's tests,
+the examples and the documented programs, run on the inputs the tests and
+the examples' event files give them, and leaving out the tests of the
+limits themselves, the most one evaluation took was 10 045 steps and
+468 946 bytes: a constant list of 10 000 strings that `in` reads, which
+builds the list as a literal at each evaluation. Next came 1 521 steps, a
+loop that computes a fractal tile. The examples took at most 11 steps and
+372 bytes, and the documented programs at most 98 steps and 297 bytes. A
+rule may take more on other input.
 
 An embedding host sets the budget per engine: `Engine::set_eval_budget`
 in `varpulis-runtime`, `CompileOptions::eval_budget` and
 `Program::set_eval_budget` in `varpulis-engine`. An engine enters its
 budget at each of its entry points (and, on the asynchronous path, each
 time its future is polled), so two engines on one thread each evaluate
-under theirs.
+under theirs. An evaluation that unwinds, out of a host function that
+fails inside it, puts its thread back as it found it: the next evaluation
+there starts with its whole budget and counts its own cuts.
 
 ### Past the budget, the evaluation is cut
 
 An evaluation that goes past its steps or its bytes is cut, as one whose
 calls nest too deep is: it has no value, nothing in it turns it into one
-(`coalesce`, `is_null`, `??`), the `.where()` drops its event, the
-`.emit()` emits nothing, a `.process()` call emits none of what it had
-emitted, and it counts in `LossCounters::calls_cut`. That counter is the
+(`coalesce`, `is_null`, `??`), the `.where()` and the `.select()` drop
+their event, the `.emit()` emits nothing, a `.process()` call emits none
+of what it had emitted, an alert whose message is cut is not sent, and it
+counts in `LossCounters::calls_cut`. That counter is the
 count of evaluations cut, for any of four reasons: calls nested too deep,
 steps spent, bytes spent, a value nested too deep. The engine logs the
 reason in words, at most once every ten seconds per thread, with the
@@ -86,8 +102,9 @@ The lists and maps an evaluation builds nest at most 64 levels
 (`MAX_VALUE_DEPTH`; a list of numbers is one level). The check is made
 where a list or a map is built, on what it takes in, never by walking the
 list it extends: a value copied in is checked as it is copied, and a value
-the evaluation built is checked down to the depth left, which costs at
-most what building it cost. Past it, the evaluation is cut. A decoded
+the evaluation built is checked down to the depth left. A value is wrapped
+at most 64 times before it is too deep, so the checks cost at most 64
+times what building it cost. Past it, the evaluation is cut. A decoded
 message nests 32 levels at most, so a message's values can be wrapped
 in the lists and maps of a rule and still be carried.
 
@@ -108,10 +125,12 @@ it is built, so one past the budget is cut before anything is allocated.
 
 ### Built-in functions pay for what they do
 
-`filter` and `map` copy the bindings their lambda reads once for the list,
-and none it does not read. `unique` hashes the values it keeps: it keeps
-the first of each group of equal values (`==` as VPL compares, `1` and
-`1.0` equal), in order. `substring`, slices and indexing count characters
+`filter` and `map` find the names their lambda reads in one walk of its
+body, paid in steps, and copy those bindings once for the list, and none
+it does not read. `unique` hashes the values it keeps: it keeps the first
+of each group of equal values (`==` as VPL compares, `1` and `1.0` equal),
+in order, and pays a step for each value it compares with among those of
+the same hash. `substring`, slices and indexing count characters
 without building an array of them. `replace`, `split`, `join`, `lower` and
 `upper` work out the size of what they build, and pay it, before building
 it.
@@ -120,8 +139,13 @@ it.
 
 `.alert(message: "... {field} ...")` puts each field's text in place of its
 `{field}` in one pass over the template: the text put in is not read again.
-A message is at most the template and one field's text per placeholder.
-This is no evaluation of VPL and needs no budget.
+Building a message is an evaluation under the same budget. It pays its
+bytes before it is built (the template, and one field's text per
+placeholder), a step for each placeholder and a step for each 256 bytes
+of the template and of the text put in. A message past the budget is cut
+and counted as an evaluation is, and the alert is not sent; the event
+goes on down the stream. An alert with no template writes the event's
+fields, paid for the same way.
 
 ## Alternatives Considered
 
@@ -143,7 +167,7 @@ This is no evaluation of VPL and needs no budget.
 - **A depth stored in each list and map.** It would make the nesting check
   constant, but it changes the layout of `Value`, which every crate shares
   and every snapshot holds. Checking what a new list takes in, down to the
-  depth left, costs no more than building it.
+  depth left, costs at most 64 times what building it cost.
 - **Running each evaluation on its own thread under a watchdog.** A thread
   hop per evaluation costs more than most evaluations do.
 
@@ -157,8 +181,10 @@ This is no evaluation of VPL and needs no budget.
 - One counter and one log line tell a host that an evaluation was cut and
   why.
 - Reading a name copies nothing: `len(xs)` and `xs[i]` in a loop over `xs`
-  cost a step each. `filter`, `map` and `unique` take time in proportion
-  to their list.
+  cost a step or two each, whatever the size of `xs`. `filter`, `map` and
+  `unique` take time in proportion to their list.
+- The work of one step is bounded by a constant, so the step budget bounds
+  the time of an evaluation, regular expressions apart.
 
 ### Negative
 
@@ -167,13 +193,14 @@ This is no evaluation of VPL and needs no budget.
 - A list or map nested past 64 levels cannot be built in VPL, although the
   parser accepts expressions nested up to 256 levels.
 - A loop that copies a growing list on each pass (`xs := push(xs, v)`)
-  pays for each copy: under the default budget it is cut near 2 300
-  elements.
-- Steps do not measure time: a step that matches a regular expression
-  against 256 bytes takes longer than one that adds two numbers.
-- Every statement, pass and call decrements a thread-local counter. The
-  engine's benchmarks measure the cost (see the pull request that brought
-  the budget in).
+  pays a step for each element of each copy: under the default budget it
+  is cut near 1 400 elements.
+- Steps bound time without measuring it: a step that hashes 256 bytes
+  takes longer than one that adds two numbers. Matching a regular
+  expression is not bounded by a step yet.
+- Every node, statement, pass and call decrements a thread-local counter.
+  The engine's benchmarks measure the cost (see the pull request that
+  brought the budget in).
 
 ## References
 
