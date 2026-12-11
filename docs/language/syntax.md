@@ -605,10 +605,11 @@ alert's message) runs under a budget:
   an expression evaluated, statement run, condition of an `if` or of an
   `elif` evaluated, loop pass and user-function call takes one, and so
   does each element a built-in function works through (an element of a
-  list or a map, a part `split` makes) and each 256 bytes read, hashed,
-  compared or copied, the pattern of `split` or `replace` included each
-  time it is searched for. Matching a regular expression is the one
-  exception. 1 000 000 by default.
+  list or a map, a part `split` makes, a match `replace` replaces, a
+  comparison `unique` makes) and each 256 bytes read, hashed, compared or
+  copied, the pattern of a search included each time it is searched for.
+  Matching a regular expression is the one exception. 1 000 000 by
+  default.
 - **bytes**: each value it builds pays what it allocates before it is
   built: a string its bytes, a list its own allocation and 24 bytes a
   slot, a map its own allocation and an entry for each key, an emitted

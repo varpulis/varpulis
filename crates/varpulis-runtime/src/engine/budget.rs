@@ -307,7 +307,7 @@ fn why(reason: Cut, budget: EvalBudget) -> String {
         Cut::Steps => format!(
             "it took more than its {} steps (a node of an expression, a statement, a condition of \
              an if or an elif, a loop pass, a call, an element a built-in function works through, \
-             or 256 bytes read or copied, each take one)",
+             or 256 bytes read, hashed, compared or copied, each take one)",
             budget.steps
         ),
         Cut::Bytes => format!(

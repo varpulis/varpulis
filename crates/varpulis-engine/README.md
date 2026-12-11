@@ -68,7 +68,7 @@ for payload in my_bus.next_batch() {
   each evaluation of the program may spend: 1 000 000 steps (a node of an
   expression, a statement, a condition of an `if` or an `elif`, a loop
   pass, a call, an element a built-in function works through, 256 bytes
-  read or copied) and 64 MiB of values
+  read, hashed, compared or copied) and 64 MiB of values
   built, by default (`EvalBudget::DEFAULT`). One that goes
   past it is cut and counted in `calls_cut`; a top-level variable whose
   initial value is cut refuses the program.
