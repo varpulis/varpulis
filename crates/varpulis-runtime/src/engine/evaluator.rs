@@ -953,29 +953,41 @@ fn copy_within(value: &Value, levels: usize) -> Option<Value> {
     }
 }
 
-/// Whether `value` nests at most `levels` lists and maps deep. Walks no
-/// deeper than that.
-fn nests_within(value: &Value, levels: usize) -> bool {
+/// Check that `value` nests at most `levels` lists and maps deep, walking
+/// it no deeper than that: a step for each element of a list and each
+/// entry of a map, paid before they are visited. `None`, and the
+/// evaluation cut, when the steps run out or the value nests deeper.
+fn nests_within(value: &Value, levels: usize) -> Option<()> {
+    let len = match value {
+        Value::Array(items) => items.len(),
+        Value::Map(entries) => entries.len(),
+        _ => return Some(()),
+    };
+    if levels == 0 {
+        cut(Cut::Nesting);
+        return None;
+    }
+    pay_steps(len as u64)?;
     match value {
-        Value::Array(items) => levels > 0 && items.iter().all(|i| nests_within(i, levels - 1)),
-        Value::Map(entries) => levels > 0 && entries.values().all(|i| nests_within(i, levels - 1)),
-        _ => true,
+        Value::Array(items) => items
+            .iter()
+            .try_for_each(|item| nests_within(item, levels - 1)),
+        Value::Map(entries) => entries
+            .values()
+            .try_for_each(|item| nests_within(item, levels - 1)),
+        _ => Some(()),
     }
 }
 
 /// Check that `value` may go `wrapping` levels inside a new list or map:
-/// that the new one nests at most [`MAX_VALUE_DEPTH`] levels. Cut the
-/// evaluation otherwise.
+/// that the new one nests at most [`MAX_VALUE_DEPTH`] levels. A scalar
+/// answers at once; a list or a map is walked by [`nests_within`], a step
+/// for each element and entry. Cut the evaluation otherwise.
 #[inline]
 fn fits_inside(value: &Value, wrapping: usize) -> Option<()> {
     match value {
         Value::Array(_) | Value::Map(_) => {
-            if nests_within(value, MAX_VALUE_DEPTH.saturating_sub(wrapping)) {
-                Some(())
-            } else {
-                cut(Cut::Nesting);
-                None
-            }
+            nests_within(value, MAX_VALUE_DEPTH.saturating_sub(wrapping))
         }
         _ => Some(()),
     }
@@ -1459,24 +1471,7 @@ fn written_len(text: std::fmt::Arguments<'_>) -> Option<usize> {
 /// by a walk that recurses once per level, it nests at most two levels past
 /// [`MAX_VALUE_DEPTH`]: the evaluation is cut otherwise.
 fn writable(value: &Value) -> Option<()> {
-    fn walk(value: &Value, levels: usize) -> Option<()> {
-        let len = match value {
-            Value::Array(items) => items.len(),
-            Value::Map(entries) => entries.len(),
-            _ => return Some(()),
-        };
-        if levels == 0 {
-            cut(Cut::Nesting);
-            return None;
-        }
-        pay_steps(len as u64)?;
-        match value {
-            Value::Array(items) => items.iter().try_for_each(|item| walk(item, levels - 1)),
-            Value::Map(entries) => entries.values().try_for_each(|item| walk(item, levels - 1)),
-            _ => Some(()),
-        }
-    }
-    walk(value, MAX_VALUE_DEPTH + 2)
+    nests_within(value, MAX_VALUE_DEPTH + 2)
 }
 
 /// An event's fields as `{:?}` writes a map of them, in their output form:
@@ -2438,9 +2433,10 @@ fn arg<'v>(args: &'v [Cow<'_, Value>], i: usize) -> Option<&'v Value> {
     args.get(i).map(|v| &**v)
 }
 
-/// A value a list or map being built is to hold: copied and paid for when
-/// it is read, taken as it is when the evaluation built it, and in either
-/// case nested one level less than the most.
+/// A value a list or map being built is to hold, nested one level less
+/// than the most: copied and paid for when it is read; taken as it is when
+/// the evaluation built it, once [`fits_inside`] has checked its depth, a
+/// step for each element and entry of the lists and maps in it.
 fn held(value: Cow<'_, Value>) -> Option<Value> {
     match value {
         Cow::Borrowed(v) => copy_within(v, MAX_VALUE_DEPTH - 1),
@@ -4532,6 +4528,69 @@ mod tests {
         let a = Value::Str("a".into());
         let (_, steps, bytes) = spent(|| set(Cow::Owned(four_keys()), &a));
         assert_eq!((steps, bytes), (0, 0));
+    }
+
+    #[test]
+    fn a_list_the_evaluation_built_pays_for_its_elements_each_time_a_list_takes_it() {
+        let _budget = budget::enter(budget::EvalBudget::new(1_000_000, 1 << 30));
+        let call = |name: &str, args: Vec<Expr>| Expr::Call {
+            func: Box::new(Expr::Ident(name.to_string())),
+            args: args
+                .into_iter()
+                .map(varpulis_core::ast::Arg::Positional)
+                .collect(),
+        };
+        // `first([first([... range(0, n) ...])])`: the list `range` builds,
+        // put in a new list and taken out of it `k` times.
+        let wrapped = |n: i64, k: usize| {
+            (0..k).fold(
+                call("range", vec![Expr::Int(0), Expr::Int(n)]),
+                |list, _| call("first", vec![Expr::Array(vec![list])]),
+            )
+        };
+        let event = Event::new("T");
+        let functions = FxHashMap::default();
+        let bindings = FxHashMap::default();
+        let run = |n: i64, k: usize| {
+            let expr = wrapped(n, k);
+            eval_inner(
+                &expr,
+                &event,
+                SequenceContext::empty(),
+                &functions,
+                &bindings,
+            )
+        };
+        let steps = |n: i64, k: usize| {
+            let (list, steps, _) = spent(|| run(n, k));
+            assert!(matches!(list, Some(Value::Array(items)) if items.len() == n as usize));
+            steps
+        };
+        // Each list that takes it walks it, a step for each element, beside
+        // the steps of the nodes that put it in and take it out.
+        let nodes = steps(0, 1) - steps(0, 0);
+        for (n, k) in [(10, 1), (10, 8), (100, 8), (100, 32)] {
+            assert_eq!(steps(n, k) - steps(n, 0), k as u64 * (n as u64 + nodes));
+        }
+        // A map is walked the same way, a step for each entry: three maps
+        // of four entries in a list take 3 + 12 steps.
+        let four_keys = || {
+            let mut entries = IndexMap::with_capacity_and_hasher(4, FxBuildHasher);
+            for key in ["a", "b", "c", "d"] {
+                entries.insert(Arc::from(key), Value::Int(1));
+            }
+            Value::map(entries)
+        };
+        let maps = Value::array(vec![four_keys(), four_keys(), four_keys()]);
+        let (held_maps, steps, bytes) = spent(|| held(Cow::Owned(maps.clone())));
+        assert_eq!(held_maps, Some(maps));
+        assert_eq!((steps, bytes), (15, 0));
+        // Under a small budget, it is cut.
+        let _small = budget::enter(budget::EvalBudget::new(2_000, 1 << 30));
+        budget::refill();
+        assert_eq!(run(100, 32), None);
+        assert!(CUT.with(std::cell::Cell::get));
+        CUT.with(|c| c.set(false));
     }
 
     #[test]

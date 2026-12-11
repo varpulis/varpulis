@@ -10,11 +10,11 @@
 //!   the size of the program and of its input: a node of an expression
 //!   evaluated, a statement run, a condition of an `if` or of an `elif`
 //!   evaluated, a loop pass, a user-function call, an element a built-in
-//!   function works through (an element of a list or a map, a part `split`
-//!   makes, a match `replace` replaces, a comparison `unique` makes), or
-//!   256 bytes read, hashed, compared or copied (the pattern of a search
-//!   each time it is searched for). Matching a regular expression is the
-//!   one exception;
+//!   function or the nesting check works through (an element of a list or a
+//!   map, a part `split` makes, a match `replace` replaces, a comparison
+//!   `unique` makes), or 256 bytes read, hashed, compared or copied (the
+//!   pattern of a search each time it is searched for). Matching a regular
+//!   expression is the one exception;
 //! - **bytes**: what every value the evaluation builds allocates, paid
 //!   before it is allocated: a string's bytes, a list's own allocation and
 //!   its slots, a map's own allocation, its table and its entries, an
@@ -43,11 +43,11 @@ use std::cell::Cell;
 /// alert's message; the calls it makes share its budget. A step is a unit
 /// of work bounded by a constant: a node of an expression, a statement run,
 /// a condition of an `if` or of an `elif`, a loop pass, a user-function
-/// call, an element a built-in function works through, or 256 bytes read,
-/// hashed, compared or copied (matching a regular expression is the one
-/// exception). The bytes are what each value
-/// it builds allocates, paid before the value is allocated. An evaluation
-/// that goes past either is cut: it has no value, and it counts in
+/// call, an element a built-in function or the nesting check works through,
+/// or 256 bytes read, hashed, compared or copied (matching a regular
+/// expression is the one exception). The bytes are what each value it
+/// builds allocates, paid before the value is allocated. An evaluation that
+/// goes past either is cut: it has no value, and it counts in
 /// [`LossCounters::calls_cut`](crate::LossCounters::calls_cut).
 ///
 /// [`EvalBudget::DEFAULT`] sits far above what the rules of the
@@ -306,8 +306,8 @@ fn why(reason: Cut, budget: EvalBudget) -> String {
         ),
         Cut::Steps => format!(
             "it took more than its {} steps (a node of an expression, a statement, a condition of \
-             an if or an elif, a loop pass, a call, an element a built-in function works through, \
-             or 256 bytes read, hashed, compared or copied, each take one)",
+             an if or an elif, a loop pass, a call, an element a built-in function or the nesting \
+             check works through, or 256 bytes read, hashed, compared or copied, each take one)",
             budget.steps
         ),
         Cut::Bytes => format!(

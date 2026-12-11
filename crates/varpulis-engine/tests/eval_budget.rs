@@ -106,6 +106,34 @@ fn a_list_or_a_map_nests_64_levels_at_most() {
 }
 
 #[test]
+fn a_built_list_pays_for_its_elements_each_time_a_list_takes_it() {
+    on_stack(2, || {
+        // Each of ten passes builds a list of `n` numbers, then puts it in
+        // a list and takes it out again, `k` times: each list that takes it
+        // walks it, a step for each element.
+        let wrapping = |k: usize| {
+            emitting(&format!(
+                "    var c = 0\n    for i in 0..10:\n        c := c + len({}range(0, n){})\n    return c\n",
+                "[".repeat(k),
+                "].first()".repeat(k)
+            ))
+        };
+        let mut program = compile_with(&wrapping(8), steps(3_000));
+        assert_eq!(emitted(&mut program, 10), Some(Value::Int(100)));
+        assert_eq!(program.losses().calls_cut, 0);
+        // Ten times the elements is past the budget, and so are twice the
+        // lists.
+        assert_eq!(emitted(&mut program, 100), None);
+        assert_eq!(program.losses().calls_cut, 1);
+        let mut program = compile_with(&wrapping(4), steps(3_000));
+        assert_eq!(emitted(&mut program, 40), Some(Value::Int(400)));
+        let mut program = compile_with(&wrapping(8), steps(3_000));
+        assert_eq!(emitted(&mut program, 40), None);
+        assert_eq!(program.losses().calls_cut, 1);
+    });
+}
+
+#[test]
 fn a_loop_past_the_step_budget_is_cut_and_counted() {
     on_stack(2, || {
         let mut program = compile_with(&emitting(FOR_LOOP), steps(10_000));

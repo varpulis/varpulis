@@ -412,9 +412,9 @@ impl Program {
 
     /// Change [`Program::eval_budget`], from the next evaluation on. Each
     /// statement run, loop pass, user-function call, and element a built-in
-    /// function works through takes a step; each value built pays its
-    /// bytes. An evaluation that goes past either is cut: it has no value,
-    /// its `.emit()` emits nothing, and it counts in
+    /// function or the nesting check works through takes a step; each value
+    /// built pays its bytes. An evaluation that goes past either is cut: it has
+    /// no value, its `.emit()` emits nothing, and it counts in
     /// [`LossCounters::calls_cut`].
     pub fn set_eval_budget(&mut self, budget: EvalBudget) {
         self.engine.set_eval_budget(budget);

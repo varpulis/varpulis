@@ -36,18 +36,18 @@ starts with a full `EvalBudget`, which the evaluations nested in it (the
 calls it makes) share:
 
 - **Steps.** A step is a unit of work bounded by a constant, whatever the
-  size of the program and of its input: a node of an expression
-  evaluated, a statement run, a condition of an `if` or of an `elif`
-  evaluated, a loop pass, a user-function call, an element a built-in
-  function works through (an element of a list or a map, a part `split`
-  makes, a match `replace` replaces, a comparison `unique` makes), or 256
-  bytes read, hashed, compared or copied (a string, a name, a map key, the
-  pattern of a search each time it is searched for). A node may pay for
-  the nodes it reads at once, as a call does for its arguments. `filter`,
-  `map`, `unique`, `sort`, `range`, `replace`, `split`, `join`,
-  `to_string`, `contains`, `==` on lists, and the others all pay for the
-  elements they go through. The one exception is matching a regular
-  expression, which a later change prices.
+  size of the program and of its input: a node of an expression evaluated, a
+  statement run, a condition of an `if` or of an `elif` evaluated, a loop
+  pass, a user-function call, an element a built-in function or the nesting
+  check works through (an element of a list or a map, a part `split` makes,
+  a match `replace` replaces, a comparison `unique` makes), or 256 bytes
+  read, hashed, compared or copied (a string, a name, a map key, the pattern
+  of a search each time it is searched for). A node may pay for the nodes it
+  reads at once, as a call does for its arguments. `filter`, `map`,
+  `unique`, `sort`, `range`, `replace`, `split`, `join`, `to_string`,
+  `contains`, `==` on lists, and the others all pay for the elements they go
+  through. The one exception is matching a regular expression, which a later
+  change prices.
 - **Bytes.** Each value the evaluation builds pays what it allocates,
   before it is allocated: a string its bytes, a list its own allocation
   and a slot per element (the size of a `Value`, 24 bytes on 64-bit
@@ -111,14 +111,14 @@ until the step budget is spent.
 ### Values nest 64 levels at most
 
 The lists and maps an evaluation builds nest at most 64 levels
-(`MAX_VALUE_DEPTH`; a list of numbers is one level). The check is made
-where a list or a map is built, on what it takes in, never by walking the
-list it extends: a value copied in is checked as it is copied, and a value
-the evaluation built is checked down to the depth left. A value is wrapped
-at most 64 times before it is too deep, so the checks cost at most 64
-times what building it cost. Past it, the evaluation is cut. A decoded
-message nests 32 levels at most, so a message's values can be wrapped
-in the lists and maps of a rule and still be carried.
+(`MAX_VALUE_DEPTH`; a list of numbers is one level). The check is made where
+a list or a map is built, on what it takes in, never by walking the list it
+extends: a value copied in is checked as it is copied, and a value the
+evaluation built is walked down to the depth left. The walk pays a step for
+each element and each entry it visits, before it visits them; a number, a
+string or another scalar is not walked. Past 64 levels, the evaluation is
+cut. A decoded message nests 32 levels at most, so a message's values can be
+wrapped in the lists and maps of a rule and still be carried.
 
 ### Values that outlive an evaluation
 
@@ -189,8 +189,9 @@ fields, paid for the same way.
   Bytes built bound the work as well as the memory.
 - **A depth stored in each list and map.** It would make the nesting check
   constant, but it changes the layout of `Value`, which every crate shares
-  and every snapshot holds. Checking what a new list takes in, down to the
-  depth left, costs at most 64 times what building it cost.
+  and every snapshot holds. The check walks what a new list or map takes
+  in, down to the depth left, and pays a step for each element and entry
+  it visits.
 - **Running each evaluation on its own thread under a watchdog.** A thread
   hop per evaluation costs more than most evaluations do.
 

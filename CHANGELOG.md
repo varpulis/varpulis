@@ -455,24 +455,23 @@ Each evaluation of VPL the engine makes runs under a budget, `EvalBudget`
 condition, a top-level variable's initial value, an alert's message.
 
 - Steps: a step is a unit of work bounded by a constant. Each node of an
-  expression evaluated, statement run, condition of an `if` or of an
-  `elif` evaluated, loop pass and user-function call takes one, and so
-  does each element a built-in function works through (an element of a
-  list or a map, a part `split` makes, a match `replace` replaces, a
+  expression evaluated, statement run, condition of an `if` or of an `elif`
+  evaluated, loop pass and user-function call takes one, and so does each
+  element a built-in function or the nesting check works through (an element
+  of a list or a map, a part `split` makes, a match `replace` replaces, a
   comparison `unique` makes) and each 256 bytes read, hashed, compared or
   copied, the pattern of a search included each time it is searched for.
   Matching a regular expression is the one exception, priced by a later
   change. Bytes: each value the evaluation builds pays what it allocates
   before it is built: a string its bytes, a list its own allocation and 24
-  bytes a slot, a map its own allocation, its table and an entry per key,
-  an emitted event the size it takes once emitted, each allocation a
-  list, a map or a text grows into, and the scratch space of `unique`,
-  `sort` and the functions that read a list's numbers. A value it reads
-  and keeps is copied, and pays for the copy. The
-  defaults are 1 000 000 steps and 64 MiB per evaluation
-  (`EvalBudget::DEFAULT`). Over the repository's tests, examples and
-  documented programs, run on the inputs the tests use, the most one
-  evaluation took is 10 045 steps and about 470 KB.
+  bytes a slot, a map its own allocation, its table and an entry per key, an
+  emitted event the size it takes once emitted, each allocation a list, a
+  map or a text grows into, and the scratch space of `unique`, `sort` and
+  the functions that read a list's numbers. A value it reads and keeps is
+  copied, and pays for the copy. The defaults are 1 000 000 steps and 64 MiB
+  per evaluation (`EvalBudget::DEFAULT`). Over the repository's tests,
+  examples and documented programs, run on the inputs the tests use, the
+  most one evaluation took is 10 045 steps and about 470 KB.
 - An evaluation that goes past its budget is cut, as one whose calls nest
   too deep is: it has no value, the `.where()` and the `.select()` drop
   their event, and it counts in `calls_cut`. That counter counts the
@@ -480,7 +479,9 @@ condition, a top-level variable's initial value, an alert's message.
   spent, a value nested too deep. The engine logs the reason, at most once
   every ten seconds per thread.
 - Lists and maps nest at most 64 levels (`MAX_VALUE_DEPTH`). An evaluation
-  that would build one deeper is cut.
+  that would build one deeper is cut. A list or a map the evaluation built
+  is walked when a new one takes it in, down to the depth left, a step for
+  each element and entry.
 - A `while` loop has no cap of its own: it runs until it ends or the
   budget is spent, as a `for` loop does.
 - A top-level variable whose initial value is cut refuses the program at

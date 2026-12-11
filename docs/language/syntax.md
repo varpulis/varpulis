@@ -604,12 +604,12 @@ alert's message) runs under a budget:
 - **steps**: a step is a unit of work bounded by a constant. Each node of
   an expression evaluated, statement run, condition of an `if` or of an
   `elif` evaluated, loop pass and user-function call takes one, and so
-  does each element a built-in function works through (an element of a
-  list or a map, a part `split` makes, a match `replace` replaces, a
-  comparison `unique` makes) and each 256 bytes read, hashed, compared or
-  copied, the pattern of a search included each time it is searched for.
-  Matching a regular expression is the one exception. 1 000 000 by
-  default.
+  does each element a built-in function or the nesting check works
+  through (an element of a list or a map, a part `split` makes, a match
+  `replace` replaces, a comparison `unique` makes) and each 256 bytes
+  read, hashed, compared or copied, the pattern of a search included each
+  time it is searched for. Matching a regular expression is the one
+  exception. 1 000 000 by default.
 - **bytes**: each value it builds pays what it allocates before it is
   built: a string its bytes, a list its own allocation and 24 bytes a
   slot, a map its own allocation and an entry for each key, an emitted
@@ -622,6 +622,8 @@ alert's message) runs under a budget:
 
 The lists and maps it builds nest at most 64 levels (a list of numbers is
 one level, a list of such lists two); a decoded message nests 32 at most.
+A list or a map put in a new one is checked down to the depth left, a step
+for each element and entry.
 
 An evaluation that goes past its steps or its bytes, or would build a value
 nested deeper, is cut as a call nested too deep is: it has no value, the
