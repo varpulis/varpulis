@@ -1092,10 +1092,10 @@ impl Expr {
     /// Every name [`Expr::mentions_name`] holds for, found in one walk:
     /// each name the expression reads, and for `a.b.c` also `a` and `a.b`.
     /// They are pushed on `names`, a name once for each place that reads
-    /// it. Returns the nodes walked.
+    /// it. Returns the nodes walked, counted without overflow.
     pub fn read_names<'e>(&'e self, names: &mut Vec<&'e str>) -> usize {
         let walk = |e: &'e Self, names: &mut Vec<&'e str>| e.read_names(names);
-        1 + match self {
+        1usize.saturating_add(match self {
             Self::Ident(ident) => {
                 names.push(ident);
                 names.extend(ident.match_indices('.').map(|(at, _)| &ident[..at]));
@@ -1108,43 +1108,50 @@ impl Expr {
             | Self::Str(_)
             | Self::Duration(_)
             | Self::Timestamp(_) => 0,
-            Self::Array(items) => items.iter().map(|e| walk(e, names)).sum(),
-            Self::Map(entries) => entries.iter().map(|(_, e)| walk(e, names)).sum(),
-            Self::Binary { left, right, .. } => walk(left, names) + walk(right, names),
+            Self::Array(items) => items
+                .iter()
+                .map(|e| walk(e, names))
+                .fold(0, usize::saturating_add),
+            Self::Map(entries) => entries
+                .iter()
+                .map(|(_, e)| walk(e, names))
+                .fold(0, usize::saturating_add),
+            Self::Binary { left, right, .. } => {
+                walk(left, names).saturating_add(walk(right, names))
+            }
             Self::Unary { expr, .. }
             | Self::Member { expr, .. }
             | Self::OptionalMember { expr, .. } => walk(expr, names),
-            Self::Index { expr, index } => walk(expr, names) + walk(index, names),
-            Self::Slice { expr, start, end } => {
-                walk(expr, names)
-                    + start.as_deref().map_or(0, |e| walk(e, names))
-                    + end.as_deref().map_or(0, |e| walk(e, names))
-            }
+            Self::Index { expr, index } => walk(expr, names).saturating_add(walk(index, names)),
+            Self::Slice { expr, start, end } => walk(expr, names)
+                .saturating_add(start.as_deref().map_or(0, |e| walk(e, names)))
+                .saturating_add(end.as_deref().map_or(0, |e| walk(e, names))),
             Self::Call { func, args } => {
-                walk(func, names)
-                    + args
-                        .iter()
-                        .map(|a| match a {
-                            Arg::Positional(e) | Arg::Named(_, e) => walk(e, names),
-                        })
-                        .sum::<usize>()
+                let func = walk(func, names);
+                args.iter()
+                    .map(|a| match a {
+                        Arg::Positional(e) | Arg::Named(_, e) => walk(e, names),
+                    })
+                    .fold(func, usize::saturating_add)
             }
             Self::Lambda { body, .. } => walk(body, names),
             Self::If {
                 cond,
                 then_branch,
                 else_branch,
-            } => walk(cond, names) + walk(then_branch, names) + walk(else_branch, names),
-            Self::Coalesce { expr, default } => walk(expr, names) + walk(default, names),
-            Self::Range { start, end, .. } => walk(start, names) + walk(end, names),
-            Self::Block { stmts, result } => {
-                stmts
-                    .iter()
-                    .map(|(_, _, e, _)| walk(e, names))
-                    .sum::<usize>()
-                    + walk(result, names)
+            } => walk(cond, names)
+                .saturating_add(walk(then_branch, names))
+                .saturating_add(walk(else_branch, names)),
+            Self::Coalesce { expr, default } => {
+                walk(expr, names).saturating_add(walk(default, names))
             }
-        }
+            Self::Range { start, end, .. } => walk(start, names).saturating_add(walk(end, names)),
+            Self::Block { stmts, result } => stmts
+                .iter()
+                .map(|(_, _, e, _)| walk(e, names))
+                .fold(0, usize::saturating_add)
+                .saturating_add(walk(result, names)),
+        })
     }
 }
 

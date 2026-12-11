@@ -441,7 +441,10 @@ fn eval_stmt_inner(
 /// for each 256 bytes of the names it copies.
 fn pay_emitted(event_type: &str, fields: &[varpulis_core::ast::NamedArg]) -> Option<()> {
     const EVENT: u64 = std::mem::size_of::<Event>() as u64;
-    let names: usize = event_type.len() + fields.iter().map(|f| f.name.len()).sum::<usize>();
+    let names = fields
+        .iter()
+        .map(|f| f.name.len())
+        .fold(event_type.len(), usize::saturating_add);
     pay_steps(fields.len() as u64)?;
     pay_walk(names)?;
     let table = if fields.is_empty() {
@@ -470,7 +473,7 @@ fn for_pass(
     functions: &FxHashMap<String, UserFunction>,
     bindings: &mut FxHashMap<String, Value>,
 ) -> Option<(StmtResult, Option<Value>)> {
-    if pay_steps(1 + (var.len() / WALK) as u64).is_none() {
+    if pay_steps(1u64.saturating_add((var.len() / WALK) as u64)).is_none() {
         return Some((StmtResult::Continue, None));
     }
     match bindings.get_mut(var) {
@@ -514,7 +517,7 @@ fn lazy_range(
             Expr::Ident(name)
                 if name == "range" && !args.is_empty() && !functions.contains_key(name) =>
             {
-                if pay_steps(1 + args.len() as u64).is_none() {
+                if pay_steps(1u64.saturating_add(args.len() as u64)).is_none() {
                     return Some(None);
                 }
                 let values = eval_args(args, event, ctx, functions, bindings);
@@ -872,10 +875,22 @@ fn pay_map(n: usize) -> Option<()> {
     pay_bytes(MAP.saturating_add((n as u64).saturating_mul(ENTRY)))
 }
 
+/// `bytes` as the size of one allocation, or the evaluation cut on bytes
+/// when it is past what one allocation can take.
+fn allocatable(bytes: u64) -> Option<usize> {
+    let size = usize::try_from(bytes)
+        .ok()
+        .filter(|&size| isize::try_from(size).is_ok());
+    if size.is_none() {
+        cut(Cut::Bytes);
+    }
+    size
+}
+
 /// Pay for a new string of `len` bytes.
 #[inline]
 fn pay_string(len: usize) -> Option<()> {
-    pay_bytes(len as u64 + ALLOC)
+    pay_bytes((len as u64).saturating_add(ALLOC))
 }
 
 /// The bytes a string that starts with room for `start` bytes allocates
@@ -883,10 +898,10 @@ fn pay_string(len: usize) -> Option<()> {
 /// as a string grows.
 fn grown_bytes(start: usize, len: usize) -> u64 {
     let mut room = start;
-    let mut total = room as u64 + ALLOC;
+    let mut total = (room as u64).saturating_add(ALLOC);
     while room < len {
         room = room.saturating_mul(2).max(8);
-        total = total.saturating_add(room as u64 + ALLOC);
+        total = total.saturating_add((room as u64).saturating_add(ALLOC));
     }
     total
 }
@@ -900,7 +915,10 @@ fn pay_entries(entries: &FxIndexMap<Arc<str>, Value>) -> Option<()> {
 /// [`pay_entries`] for a map with room for `room` more entries.
 fn pay_entries_with_room(entries: &FxIndexMap<Arc<str>, Value>, room: usize) -> Option<()> {
     pay_steps(entries.len() as u64)?;
-    let key_bytes: usize = entries.keys().map(|key| key.len()).sum();
+    let key_bytes = entries
+        .keys()
+        .map(|key| key.len())
+        .fold(0, usize::saturating_add);
     pay_walk(key_bytes)?;
     pay_map(entries.len().saturating_add(room))
 }
@@ -1049,8 +1067,15 @@ fn mentioned_bindings(
 ) -> Option<FxHashMap<String, Value>> {
     let mut names = Vec::new();
     let nodes = expr.read_names(&mut names);
-    let name_bytes: usize = names.iter().map(|name| name.len()).sum();
-    pay_steps(nodes as u64 + own.len() as u64 + (name_bytes / WALK) as u64)?;
+    let name_bytes = names
+        .iter()
+        .map(|name| name.len())
+        .fold(0, usize::saturating_add);
+    pay_steps(
+        (nodes as u64)
+            .saturating_add(own.len() as u64)
+            .saturating_add((name_bytes / WALK) as u64),
+    )?;
     let mut local = FxHashMap::with_capacity_and_hasher(own.len() + 1, Default::default());
     // Each name once: its own names are not looked up.
     let mut seen: rustc_hash::FxHashSet<&str> = own.iter().copied().collect();
@@ -1233,8 +1258,15 @@ fn call_user_function_inner<'v>(
     if CUT.with(std::cell::Cell::get) {
         return None;
     }
-    let names: usize = func.params.iter().map(|(name, _)| name.len()).sum();
-    pay_steps(1 + func.params.len() as u64 + (names / WALK) as u64)?;
+    let names = func
+        .params
+        .iter()
+        .map(|(name, _)| name.len())
+        .fold(0, usize::saturating_add);
+    pay_steps(
+        1u64.saturating_add(func.params.len() as u64)
+            .saturating_add((names / WALK) as u64),
+    )?;
     let Some(_level) = CallLevel::enter() else {
         debug!(
             "call to {} cut: more than {MAX_CALL_DEPTH} calls open",
@@ -1523,7 +1555,7 @@ fn template_pieces<'t, 'e>(
         };
         let name = &template[open + 1..end];
         if paid {
-            pay_steps(1 + (name.len() / WALK) as u64)?;
+            pay_steps(1u64.saturating_add((name.len() / WALK) as u64))?;
         }
         match event.data.get(name) {
             Some(value) => {
@@ -1568,7 +1600,7 @@ pub(crate) fn alert_message(template: Option<&str>, event: &Event) -> Option<Str
             if let Piece::Field(value) = piece {
                 let text = match value {
                     // Written quoted.
-                    Value::Str(s) => s.len() + 2,
+                    Value::Str(s) => s.len().saturating_add(2),
                     other => {
                         writable(other)?;
                         written_len(format_args!("{other}"))?
@@ -1665,7 +1697,11 @@ fn unique(mut items: Vec<Value>) -> Option<Vec<Value>> {
     /// No element kept before with the same hash.
     const NONE: usize = usize::MAX;
     let n = items.len();
-    pay_bytes((n as u64).saturating_mul(UNIQUE_PER_ITEM) + TABLE + 2 * ALLOC)?;
+    pay_bytes(
+        (n as u64)
+            .saturating_mul(UNIQUE_PER_ITEM)
+            .saturating_add(TABLE + 2 * ALLOC),
+    )?;
     // For each hash, the latest element kept with it; for each element
     // kept, the one kept before it with the same hash.
     let mut latest: FxHashMap<u64, usize> =
@@ -1737,7 +1773,7 @@ fn closure_aggregate(
     if member == "timestamp" {
         return None;
     }
-    pay_walk(alias.len() + member.len())?;
+    pay_walk(alias.len().saturating_add(member.len()))?;
     let Some(Value::Array(taken)) = event.get(format!("_events_{alias}").as_str()) else {
         return None;
     };
@@ -1745,15 +1781,15 @@ fn closure_aggregate(
     // the aggregate looks up in each; a step for each node of the other
     // arguments, which the aggregate is built from.
     let mut names = Vec::new();
-    let nodes: usize = rest
+    let nodes = rest
         .iter()
         .map(|arg| match arg {
             Arg::Positional(e) | Arg::Named(_, e) => e.read_names(&mut names),
         })
-        .sum();
+        .fold(0, usize::saturating_add);
     pay_steps(
         (taken.len() as u64)
-            .saturating_mul(1 + (member.len() / WALK) as u64)
+            .saturating_mul(1u64.saturating_add((member.len() / WALK) as u64))
             .saturating_add(nodes as u64),
     )?;
     // A percentile sorts the numbers: a step for each on each of the
@@ -2049,14 +2085,14 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
             }
             // A step per element on each of the log2(n) levels a sort goes
             // through, and the bytes of the strings it compares.
-            let levels = 1 + u64::from(n.max(1).ilog2());
-            let compared: u64 = n + items
+            let levels = 1u64.saturating_add(u64::from(n.max(1).ilog2()));
+            let compared = items
                 .iter()
                 .map(|x| match x {
                     Value::Str(s) => (s.len() / WALK) as u64,
                     _ => 0,
                 })
-                .sum::<u64>();
+                .fold(n, u64::saturating_add);
             pay_steps(compared.saturating_mul(levels))?;
             // The scratch a stable sort takes: up to a slot per element.
             pay_bytes(n.saturating_mul(SLOT).saturating_add(ALLOC))?;
@@ -2084,7 +2120,7 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
             // Widens as `==` does: `contains([3.0], 3)` holds.
             (Value::Array(items), val) => Some(Value::Bool(contains_value(items, val)?)),
             (Value::Str(s), Value::Str(sub)) => {
-                pay_walk(s.len() + sub.len())?;
+                pay_walk(s.len().saturating_add(sub.len()))?;
                 Some(Value::Bool(s.contains(&**sub)))
             }
             (Value::Map(m), Value::Str(key)) => {
@@ -2096,10 +2132,12 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
         "keys" => match a? {
             Value::Map(m) => {
                 pay_steps(m.len() as u64)?;
-                let key_bytes: usize = m.keys().map(|k| k.len()).sum();
+                let key_bytes = m.keys().map(|k| k.len()).fold(0, usize::saturating_add);
                 pay_walk(key_bytes)?;
                 pay_list(m.len())?;
-                pay_bytes(key_bytes as u64 + (m.len() as u64).saturating_mul(ALLOC))?;
+                pay_bytes(
+                    (key_bytes as u64).saturating_add((m.len() as u64).saturating_mul(ALLOC)),
+                )?;
                 Some(Value::array(
                     m.keys().map(|k| Value::Str((&**k).into())).collect(),
                 ))
@@ -2158,11 +2196,13 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
                     let val = held(val)?;
                     if held_key {
                         let mut entries = own_entries(container)?;
-                        *entries.get_mut(&**key)? = val;
+                        if let Some(slot) = entries.get_mut(&**key) {
+                            *slot = val;
+                        }
                         return Some(Value::map(entries));
                     }
                     let mut entries = own_entries_with_room(container, 1)?;
-                    pay_bytes(KEY + key.len() as u64)?;
+                    pay_bytes(KEY.saturating_add(key.len() as u64))?;
                     entries.insert((&**key).into(), val);
                     Some(Value::map(entries))
                 }
@@ -2226,14 +2266,22 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
                     pay_string(s.len())?;
                 } else {
                     pay_walk(s.len())?;
-                    let len: usize = if lower {
+                    let len = if lower {
                         s.chars()
-                            .map(|c| c.to_lowercase().map(char::len_utf8).sum::<usize>())
-                            .sum()
+                            .map(|c| {
+                                c.to_lowercase()
+                                    .map(char::len_utf8)
+                                    .fold(0, usize::saturating_add)
+                            })
+                            .fold(0, usize::saturating_add)
                     } else {
                         s.chars()
-                            .map(|c| c.to_uppercase().map(char::len_utf8).sum::<usize>())
-                            .sum()
+                            .map(|c| {
+                                c.to_uppercase()
+                                    .map(char::len_utf8)
+                                    .fold(0, usize::saturating_add)
+                            })
+                            .fold(0, usize::saturating_add)
                     };
                     pay_bytes(grown_bytes(s.len(), len))?;
                 }
@@ -2259,7 +2307,7 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
                     pay_string(s.len())?;
                     return Some(Value::array(vec![Value::Str(s.clone())]));
                 }
-                let walk = s.len() + sep.len();
+                let walk = s.len().saturating_add(sep.len());
                 pay_walk(walk)?;
                 let parts = s.split(&**sep).count();
                 pay_steps(parts as u64)?;
@@ -2301,7 +2349,7 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
                     pay_string(s.len())?;
                     return Some(Value::Str(s.clone()));
                 }
-                let walk = s.len() + from.len();
+                let walk = s.len().saturating_add(from.len());
                 pay_walk(walk)?;
                 let found = s.matches(&**from).count() as u64;
                 pay_steps(found)?;
@@ -2309,11 +2357,12 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
                     .saturating_sub(found.saturating_mul(from.len() as u64))
                     .saturating_add(found.saturating_mul(to.len() as u64));
                 pay_bytes(len.saturating_add(ALLOC))?;
+                let len = allocatable(len)?;
                 // Built in place, at its length: a step for each 256 bytes
                 // put in.
-                pay_walk(usize::try_from(len).unwrap_or(usize::MAX))?;
+                pay_walk(len)?;
                 pay_walk(walk)?;
-                let mut replaced = String::with_capacity(usize::try_from(len).ok()?);
+                let mut replaced = String::with_capacity(len);
                 let mut last = 0;
                 for (at, piece) in s.match_indices(&**from) {
                     replaced.push_str(&s[last..at]);
@@ -2341,7 +2390,7 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
         },
         "regex_match" if args.len() == 2 => match (a?, b?) {
             (Value::Str(s), Value::Str(pattern)) => {
-                pay_walk(s.len() + pattern.len())?;
+                pay_walk(s.len().saturating_add(pattern.len()))?;
                 regex_is_match(pattern, s).map(Value::Bool)
             }
             _ => None,
@@ -2548,13 +2597,13 @@ fn flatten(list: Cow<'_, Value>) -> Option<Value> {
         return None;
     };
     pay_steps(items.len() as u64)?;
-    let len: usize = items
+    let len = items
         .iter()
         .map(|item| match item {
             Value::Array(inner) => inner.len(),
             _ => 1,
         })
-        .sum();
+        .fold(0, usize::saturating_add);
     pay_steps(len as u64)?;
     pay_list(len)?;
     let mut flat = Vec::with_capacity(len);
@@ -2716,8 +2765,12 @@ impl Lambda<'_> {
     /// evaluation built, copied from one it reads. A step per element, and
     /// one more for each 256 bytes of the parameters' names it binds.
     fn each(&self, list: Cow<'_, Value>, mut each: impl FnMut(Value) -> Option<()>) -> Option<()> {
-        let names: usize = self.params.iter().map(String::len).sum();
-        let per_element = 1 + (names / WALK) as u64;
+        let names = self
+            .params
+            .iter()
+            .map(String::len)
+            .fold(0, usize::saturating_add);
+        let per_element = 1u64.saturating_add((names / WALK) as u64);
         match list {
             Cow::Owned(Value::Array(items)) => {
                 for item in *items {
@@ -2849,7 +2902,7 @@ fn eval_with_udfs_inner(
         if let E::Ident(func_name) = func.as_ref() {
             pay_walk(func_name.len())?;
             if let Some(udf) = udf_registry.get_scalar(func_name) {
-                pay_steps(1 + args.len() as u64)?;
+                pay_steps(1u64.saturating_add(args.len() as u64))?;
                 let arg_values = eval_args(args, event, ctx, functions, bindings)
                     .into_iter()
                     .map(own)
@@ -2992,7 +3045,7 @@ fn eval_inner(
         // Array literal: [1, 2, 3]. An element with no value leaves the
         // list without one: dropping it moved every element after it.
         Expr::Array(items) => {
-            pay_steps(1 + items.len() as u64)?;
+            pay_steps(1u64.saturating_add(items.len() as u64))?;
             pay_list(items.len())?;
             let mut values = Vec::with_capacity(items.len());
             for item in items {
@@ -3003,8 +3056,14 @@ fn eval_inner(
 
         // Map literal: { "key": value, ... }. Each key is copied and hashed.
         Expr::Map(entries) => {
-            let keys: usize = entries.iter().map(|(key, _)| key.len()).sum();
-            pay_steps(1 + entries.len() as u64 + (keys / WALK) as u64)?;
+            let keys = entries
+                .iter()
+                .map(|(key, _)| key.len())
+                .fold(0, usize::saturating_add);
+            pay_steps(
+                1u64.saturating_add(entries.len() as u64)
+                    .saturating_add((keys / WALK) as u64),
+            )?;
             pay_map(entries.len())?;
             pay_bytes((keys as u64).saturating_add((entries.len() as u64).saturating_mul(KEY)))?;
             let mut map: IndexMap<std::sync::Arc<str>, Value, FxBuildHasher> =
@@ -3142,7 +3201,7 @@ fn eval_inner(
             member,
         } => member_of(object, member, event, ctx, functions, bindings),
         Expr::Call { func, args } => {
-            pay_steps(1 + args.len() as u64)?;
+            pay_steps(1u64.saturating_add(args.len() as u64))?;
             if let Expr::Ident(func_name) = func.as_ref() {
                 pay_walk(func_name.len())?;
                 if CLOSURE_AGGREGATES.contains(&func_name.as_str()) {
@@ -3167,7 +3226,7 @@ fn eval_inner(
                     let names = match arg_expr {
                         Expr::Ident(alias) => alias.len(),
                         Expr::Member { expr: obj, member } => match obj.as_ref() {
-                            Expr::Ident(alias) => alias.len() + member.len(),
+                            Expr::Ident(alias) => alias.len().saturating_add(member.len()),
                             _ => 0,
                         },
                         _ => 0,
@@ -3240,10 +3299,9 @@ fn eval_inner(
                                         // A step for each event, and for
                                         // each 256 bytes of the name looked
                                         // up in it.
-                                        pay_steps(
-                                            (events_arr.len() as u64)
-                                                .saturating_mul(1 + (field.len() / WALK) as u64),
-                                        )?;
+                                        pay_steps((events_arr.len() as u64).saturating_mul(
+                                            1u64.saturating_add((field.len() / WALK) as u64),
+                                        ))?;
                                         pay_list(events_arr.len())?;
                                         let mut collected = Vec::with_capacity(events_arr.len());
                                         for ev in events_arr.iter() {
@@ -3416,7 +3474,7 @@ fn eval_inner(
         } => member_of(object, member, event, ctx, functions, bindings),
         // The block reads the bindings it names, copied once.
         Expr::Block { stmts, result } => {
-            pay_steps(1 + stmts.len() as u64)?;
+            pay_steps(1u64.saturating_add(stmts.len() as u64))?;
             let mut local = mentioned_bindings(expr, bindings, &[])?;
             for (name, _ty, value, _mutable) in stmts {
                 pay_walk(name.len())?;
@@ -3530,8 +3588,8 @@ fn binary(op: varpulis_core::ast::BinOp, left_val: &Value, right_val: &Value) ->
         | BinOp::Shl
         | BinOp::Shr => {
             if let (BinOp::Add, Value::Str(a), Value::Str(b)) = (op, left_val, right_val) {
-                pay_walk(a.len() + b.len())?;
-                pay_string(a.len() + b.len())?;
+                pay_walk(a.len().saturating_add(b.len()))?;
+                pay_string(a.len().saturating_add(b.len()))?;
             }
             varpulis_core::arith::binary(op, left_val, right_val)
         }
@@ -3602,7 +3660,7 @@ fn binary(op: varpulis_core::ast::BinOp, left_val: &Value, right_val: &Value) ->
                     m.contains_key(&**key)
                 }
                 (Value::Str(sub), Value::Str(s)) => {
-                    pay_walk(s.len() + sub.len())?;
+                    pay_walk(s.len().saturating_add(sub.len()))?;
                     s.contains(&**sub)
                 }
                 _ => return None,
@@ -4590,6 +4648,24 @@ mod tests {
         budget::refill();
         assert_eq!(run(100, 32), None);
         assert!(CUT.with(std::cell::Cell::get));
+        CUT.with(|c| c.set(false));
+    }
+
+    #[test]
+    fn a_size_no_allocation_can_take_is_cut_on_bytes() {
+        let _budget = budget::enter(budget::EvalBudget::new(1000, u64::MAX));
+        budget::refill();
+        assert_eq!(allocatable(1 << 20), Some(1 << 20));
+        assert!(!CUT.with(std::cell::Cell::get));
+        assert_eq!(allocatable(u64::MAX), None);
+        assert!(CUT.with(std::cell::Cell::get));
+        assert_eq!(
+            budget::reason_text(),
+            Some(format!(
+                "the values it built took more than its {} bytes",
+                u64::MAX
+            ))
+        );
         CUT.with(|c| c.set(false));
     }
 
