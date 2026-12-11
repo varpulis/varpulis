@@ -447,6 +447,47 @@ outside the range was already ignored.
 - A restore counts, in `runs_dropped`, the runs it drops for a partition key
   their first event does not hold. The snapshot's count replaced them.
 
+### Changed (breaking): each evaluation runs under a budget
+
+Each evaluation of VPL the engine makes runs under a budget, `EvalBudget`
+(ADR-009): a `.where()` on one event, one field of an `.emit()`, the call of
+a `.process()` function, a sequence step's condition, a top-level
+variable's initial value.
+
+- Steps: each statement run, loop pass and user-function call takes one,
+  and so does each element a built-in function works through (an element
+  of a list or a map, 256 bytes of a string). Bytes: each value the
+  evaluation builds pays its size before it is built, a string its bytes, a
+  list 24 bytes a slot, a map an entry per key; a value it reads and keeps
+  is copied, and pays for the copy. The defaults are 1 000 000 steps and
+  64 MiB per evaluation (`EvalBudget::DEFAULT`). Over the repository's
+  tests, examples and documented programs, the most one evaluation took
+  is 562 steps and about 300 KB.
+- An evaluation that goes past its budget is cut, as one whose calls nest
+  too deep is: it has no value, and it counts in `calls_cut`. That counter
+  counts the evaluations cut for any reason: calls nested too deep, steps
+  or bytes spent, a value nested too deep. The engine logs the reason, at
+  most once every ten seconds per thread.
+- Lists and maps nest at most 64 levels (`MAX_VALUE_DEPTH`). An evaluation
+  that would build one deeper is cut.
+- A `while` loop has no cap of its own: it runs until it ends or the
+  budget is spent, as a `for` loop does.
+- A top-level variable whose initial value is cut refuses the program at
+  load, in `Program::compile` and `Program::check`, with the variable's
+  name and the reason.
+- `for` over `a..b`, `a..=b`, `range(a, b)` or an integer counts through it
+  without building a list. A range used as a value pays its steps and its
+  bytes before it is built.
+- `filter` and `map` copy the names their lambda reads once per list, and
+  `unique` hashes the values it keeps (the first of each group of equal
+  values, in order): each takes time in proportion to its list.
+- An `.alert()` message puts each field's text in place of its `{field}` in
+  one pass over the template: the text put in is not read again.
+- A host sets the budget per program: `CompileOptions::eval_budget`,
+  `Program::eval_budget` and `Program::set_eval_budget` in
+  `varpulis-engine`, `Engine::eval_budget` and `Engine::set_eval_budget` in
+  `varpulis-runtime`. A hot reload keeps it.
+
 ### Changed (breaking): results that change, in windows
 
 What a program gave before, and what it gives now, as the docs say. Every

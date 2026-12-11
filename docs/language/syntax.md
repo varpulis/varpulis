@@ -110,10 +110,13 @@ An event dropped for want of a value counts in the `filters_without_value`
 loss counter: each event a `.where()` or a `.pattern()` matcher drops, and
 each event the condition of a sequence step (`-> B where ...`, `-> NOT B
 where ...`, `.not(B where ...)`) cannot judge for a run waiting there, once
-however many runs it is offered to. An evaluation cut by a user-function
-call nested too deep counts in `calls_cut` the same way, once per event at
-each operator. Both count judgments: one event that several operators
-judge (the `.where()` of two streams) can count at each of them. An event
+however many runs it is offered to. An evaluation that is cut (a
+user-function call nested too deep, its budget of steps or bytes spent, a
+list or map nested past 64 levels; see
+[What an evaluation may spend](#what-an-evaluation-may-spend)) counts in
+`calls_cut` the same way, once per event at each operator. Both count
+judgments: one event that several operators judge (the `.where()` of two
+streams) can count at each of them. An event
 whose time fields hold no time in an accepted form counts once in
 `times_unreadable` (see [The time of an event](#the-time-of-an-event)).
 An event dropped for coming too late counts in `late_events`. Two places
@@ -534,7 +537,8 @@ fails the whole evaluation that made it, not only that call: no
 value in its place. The `.where()` drops its event, the `.emit()` emits
 nothing, a `.process()` call emits none of what it had emitted, an
 `.enrich(..., key: ...)` looks nothing up, and the evaluation counts in
-the `calls_cut` loss counter.
+the `calls_cut` loss counter. An evaluation that spends its budget is cut
+the same way (see [What an evaluation may spend](#what-an-evaluation-may-spend)).
 WebAssembly has the lower limit because its frames also run on the
 JavaScript engine's stack, which wasm code cannot grow.
 
@@ -583,6 +587,38 @@ while condition:
     if should_stop:
         break
 ```
+
+`for` over a range (`0..n`, `0..=n`, `range(a, b)`) or over an integer `n`
+(0 to `n - 1`) counts through it without building a list. Each pass of a
+loop is a step of the evaluation's budget, and a loop has no other bound:
+one that runs past the budget is cut.
+
+### What an evaluation may spend
+
+Each evaluation the engine makes (a `.where()` on one event, one field of
+an `.emit()`, the call of a `.process()` function, a sequence step's
+condition, a top-level variable's initial value) runs under a budget:
+
+- **steps**: each statement run, loop pass and user-function call takes
+  one, and so does each element a built-in function works through (an
+  element of a list or a map, 256 bytes of a string). 1 000 000 by default.
+- **bytes**: each value it builds pays its size before it is built: a
+  string its bytes, a list 24 bytes a slot, a map an entry for each key. A
+  name it reads and keeps (`let ys = xs`, `push(xs, v)`) is copied and
+  pays for the copy; a name it only reads (`len(xs)`, the list in `xs[i]`,
+  `a == b`) is not copied. 64 MiB by default.
+
+The lists and maps it builds nest at most 64 levels (a list of numbers is
+one level, a list of such lists two); a decoded message nests 32 at most.
+
+An evaluation that goes past its steps or its bytes, or would build a value
+nested deeper, is cut as a call nested too deep is: it has no value, the
+`.where()` drops its event, the `.emit()` emits nothing, and it counts in
+`calls_cut`. The engine logs why, at most every ten seconds per thread. A
+top-level variable whose initial value is cut refuses the program at load.
+Each evaluation starts with its whole budget. An embedding host sets it per
+program (`CompileOptions::eval_budget`, `Program::set_eval_budget` in
+`varpulis-engine`; `Engine::set_eval_budget` in `varpulis-runtime`).
 
 ## Connectors
 

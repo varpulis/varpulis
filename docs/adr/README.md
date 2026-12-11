@@ -14,6 +14,7 @@ This directory contains Architecture Decision Records (ADRs) for the Varpulis CE
 | [006](006-emission-modes.md) | Emission Modes (Each / Longest / Subsets) | Accepted | 2026-04-08 |
 | [007](007-jetstream-cluster-substrate.md) | JetStream as the Durable Substrate for Cluster Event Paths | Superseded by [008](008-engine-only-platform-retired.md) | 2026-09-10 |
 | [008](008-engine-only-platform-retired.md) | Varpulis Is Its Engine — the Platform Is Retired in Favour of Vejas | Accepted | 2026-09-22 |
+| [009](009-evaluation-budget.md) | A Budget for Each Evaluation of VPL | Accepted | 2026-12-11 |
 
 ---
 

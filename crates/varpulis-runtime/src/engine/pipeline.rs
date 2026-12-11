@@ -303,6 +303,36 @@ const fn should_skip_op(op: &RuntimeOp, flags: SkipFlags) -> bool {
     }
 }
 
+/// An alert's message: `template` with each `{field}` in it replaced by the
+/// text of the event's field of that name, in one pass. A name the event
+/// does not carry is left as written, and the text put in is not read
+/// again: the message is at most the template and one field's text per
+/// `{field}` in it.
+fn alert_message(template: &str, event: &Event) -> String {
+    use std::fmt::Write;
+    let mut message = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        message.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let field = after
+            .find('}')
+            .and_then(|close| Some((close, event.data.get(&after[..close])?)));
+        match field {
+            Some((close, value)) => {
+                let _ = write!(message, "{value}");
+                rest = &after[close + 1..];
+            }
+            None => {
+                message.push('{');
+                rest = after;
+            }
+        }
+    }
+    message.push_str(rest);
+    message
+}
+
 /// Execute a single RuntimeOp on the current event batch (async version).
 ///
 /// Handles `RuntimeOp::To` and `RuntimeOp::Enrich` (which require `.await`),
@@ -536,11 +566,7 @@ async fn execute_op(
     if let RuntimeOp::Alert(config) = op {
         for event in current_events.iter() {
             let message = if let Some(ref template) = config.message_template {
-                let mut msg = template.clone();
-                for (key, value) in &event.data {
-                    msg = msg.replace(&format!("{{{key}}}"), &value.to_string());
-                }
-                msg
+                alert_message(template, event)
             } else {
                 format!(
                     "{:?}",
@@ -1571,11 +1597,7 @@ fn execute_op_common(
             if config.webhook_url.is_none() {
                 for event in current_events.iter() {
                     let message = if let Some(ref template) = config.message_template {
-                        let mut msg = template.clone();
-                        for (key, value) in &event.data {
-                            msg = msg.replace(&format!("{{{key}}}"), &value.to_string());
-                        }
-                        msg
+                        alert_message(template, event)
                     } else {
                         format!(
                             "{:?}",

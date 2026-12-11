@@ -54,15 +54,22 @@ for payload in my_bus.next_batch() {
 - **`Program::losses`** — what the program let go of without an error:
   pattern runs not opened because a pattern was at its cap
   (`runs_dropped`), and events a `.where()` discarded because its predicate
-  had no value (`filters_without_value`), evaluations that failed because
-  a user-function call nested more than 256 deep, 64 in WebAssembly
-  (`calls_cut`), values left out of an `.emit()` or an aggregate because
-  their expression had none (`values_left_out`), timer periods skipped
+  had no value (`filters_without_value`), evaluations cut because a
+  user-function call nested more than 256 deep (64 in WebAssembly), because
+  they went past their budget of steps or bytes, or because a list or map
+  nested past 64 levels (`calls_cut`), values left out of an `.emit()` or
+  an aggregate because their expression had none (`values_left_out`), timer periods skipped
   because the clock jumped past them (`timer_periods_skipped`), and events
   a sequence's open run did not take because they are stamped before the
   run's latest event (`sequence_steps_out_of_order`). Counted since the `Program` was
   built, across restores. Publish them; each is a detection that may have
   been missed.
+- **`CompileOptions::eval_budget` / `Program::set_eval_budget`** — what
+  each evaluation of the program may spend: 1 000 000 steps (a statement, a
+  loop pass, a call, an element a built-in function works through) and
+  64 MiB of values built, by default (`EvalBudget::DEFAULT`). One that goes
+  past it is cut and counted in `calls_cut`; a top-level variable whose
+  initial value is cut refuses the program.
 - **`Program::compile_with` / `next_deadline` / `fire_due`**: `timer()`
   sources, on a clock the host names at load. `Program::compile` refuses a
   timer (E102): nothing would fire it. Compile with

@@ -338,7 +338,8 @@ impl Engine {
         self.events_processed += 1;
         let readable = self.note_time(&mut event);
         self.observe_pause_on_ingest(1);
-        self.process_inner(Arc::new(event), readable).await
+        let budget = self.eval_budget;
+        super::budget::scoped(budget, self.process_inner(Arc::new(event), readable)).await
     }
 
     /// Process a pre-wrapped SharedEvent (async-runtime only).
@@ -356,7 +357,8 @@ impl Engine {
         self.events_processed += 1;
         let readable = self.note_time_shared(&mut event);
         self.observe_pause_on_ingest(1);
-        self.process_inner(event, readable).await
+        let budget = self.eval_budget;
+        super::budget::scoped(budget, self.process_inner(event, readable)).await
     }
 
     /// Hot-path check for the source pause flag.
@@ -704,6 +706,16 @@ impl Engine {
     #[tracing::instrument(level = "trace", skip(self))]
     pub async fn process_batch(
         &mut self,
+        events: Vec<Event>,
+    ) -> Result<(), super::error::EngineError> {
+        let budget = self.eval_budget;
+        super::budget::scoped(budget, self.process_batch_unscoped(events)).await
+    }
+
+    /// [`Self::process_batch`], under the budget its caller entered.
+    #[cfg(feature = "async-runtime")]
+    async fn process_batch_unscoped(
+        &mut self,
         mut events: Vec<Event>,
     ) -> Result<(), super::error::EngineError> {
         // A fenced engine has lost ownership of its partition: refuse before
@@ -891,6 +903,7 @@ impl Engine {
         &mut self,
         events: Vec<Event>,
     ) -> Result<(), super::error::EngineError> {
+        let _budget = super::budget::enter(self.eval_budget);
         // A fenced engine has lost ownership of its partition: refuse before
         // anything is emitted, mutated or acknowledged. See `Engine::fence`.
         if self.is_fenced() {
@@ -1078,6 +1091,7 @@ impl Engine {
         &mut self,
         now: std::time::Instant,
     ) -> Result<(), super::error::EngineError> {
+        let _budget = super::budget::enter(self.eval_budget);
         self.advance_quiet_sources(now);
         self.close_windows_sync(CloseAt::Clock)
     }
@@ -1717,6 +1731,16 @@ impl Engine {
     #[tracing::instrument(level = "trace", skip(self))]
     pub async fn process_batch_shared(
         &mut self,
+        events: Vec<SharedEvent>,
+    ) -> Result<(), super::error::EngineError> {
+        let budget = self.eval_budget;
+        super::budget::scoped(budget, self.process_batch_shared_unscoped(events)).await
+    }
+
+    /// [`Self::process_batch_shared`], under the budget its caller entered.
+    #[cfg(feature = "async-runtime")]
+    async fn process_batch_shared_unscoped(
+        &mut self,
         mut events: Vec<SharedEvent>,
     ) -> Result<(), super::error::EngineError> {
         // A fenced engine has lost ownership of its partition: refuse before
@@ -2138,6 +2162,13 @@ impl Engine {
     #[cfg(feature = "async-runtime")]
     #[tracing::instrument(skip(self))]
     pub async fn flush_expired_sessions(&mut self) -> Result<(), super::error::EngineError> {
+        let budget = self.eval_budget;
+        super::budget::scoped(budget, self.flush_expired_sessions_unscoped()).await
+    }
+
+    /// [`Self::flush_expired_sessions`], under the budget its caller entered.
+    #[cfg(feature = "async-runtime")]
+    async fn flush_expired_sessions_unscoped(&mut self) -> Result<(), super::error::EngineError> {
         let now = chrono::Utc::now();
         let stream_names: Vec<String> = self.streams.keys().cloned().collect();
 
