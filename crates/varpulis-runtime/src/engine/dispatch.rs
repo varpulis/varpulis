@@ -502,8 +502,11 @@ impl Engine {
 
                     // Send emitted events to output channel (non-blocking)
                     // PERF: Use send_output_shared for zero-copy when using SharedEvent channel
+                    // The stream's output events, queued below for the
+                    // streams that read them, hold each emitted event: it is
+                    // lent, and the Owned channel takes a copy.
                     if self.output_channel.is_some() {
-                        for emitted in result.emitted_events {
+                        for emitted in &result.emitted_events {
                             self.output_events_emitted += 1;
                             if let Some(ref m) = self.metrics {
                                 m.record_output_event("pipeline", &emitted.event_type);
@@ -516,7 +519,7 @@ impl Engine {
                                 if let Some(ref m) = self.metrics {
                                     m.record_output_event("pipeline", &output.event_type);
                                 }
-                                self.send_output_shared_async(Arc::clone(output)).await;
+                                self.send_output_shared_async(output).await;
                             }
                         }
                     } else {
@@ -1419,14 +1422,16 @@ impl Engine {
         )
         .await?;
         let forward_outputs = result.emitted_events.is_empty() && forwards;
-        for emitted in result.emitted_events {
+        // The output events, run through the streams below, hold each
+        // emitted event: it is lent, and the Owned channel takes a copy.
+        for emitted in &result.emitted_events {
             self.output_events_emitted += 1;
             self.send_output_shared_async(emitted).await;
         }
         if forward_outputs {
             for output in &result.output_events {
                 self.output_events_emitted += 1;
-                self.send_output_shared_async(Arc::clone(output)).await;
+                self.send_output_shared_async(output).await;
             }
         } else {
             self.output_events_emitted += result.sink_events_sent;
