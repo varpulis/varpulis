@@ -131,18 +131,19 @@ impl Drop for Entered {
 
 /// `future`, run with `budget` in force on whichever thread polls it: an
 /// asynchronous entry point may resume on another thread at each `.await`.
+/// The future stays where its caller pinned it: an entry point's future is
+/// large, and is not copied.
 #[cfg(feature = "async-runtime")]
-pub(crate) async fn scoped<F: std::future::Future>(budget: EvalBudget, future: F) -> F::Output {
-    Scoped {
-        budget,
-        future: std::pin::pin!(future),
-    }
-    .await
+pub(crate) const fn scoped<F: std::future::Future>(
+    budget: EvalBudget,
+    future: std::pin::Pin<&mut F>,
+) -> Scoped<'_, F> {
+    Scoped { budget, future }
 }
 
 /// A future that enters its budget each time it is polled.
 #[cfg(feature = "async-runtime")]
-struct Scoped<'f, F> {
+pub(crate) struct Scoped<'f, F> {
     budget: EvalBudget,
     future: std::pin::Pin<&'f mut F>,
 }

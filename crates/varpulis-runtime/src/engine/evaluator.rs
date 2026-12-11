@@ -1040,14 +1040,15 @@ pub fn call_user_function(
     functions: &FxHashMap<String, UserFunction>,
 ) -> Option<Value> {
     evaluation(None, || {
-        let args = args.iter().map(copy).collect::<Option<Vec<_>>>()?;
-        call_user_function_inner(func, args, event, ctx, functions)
+        call_user_function_inner(func, args.iter().map(Cow::Borrowed), event, ctx, functions)
     })
 }
 
-fn call_user_function_inner(
+/// A call of `func`: a step, a level, then its body. Each argument the
+/// evaluation reads is copied, and paid for, as its parameter takes it.
+fn call_user_function_inner<'v>(
     func: &UserFunction,
-    args: Vec<Value>,
+    args: impl IntoIterator<Item = Cow<'v, Value>>,
     event: &Event,
     ctx: &SequenceContext,
     functions: &FxHashMap<String, UserFunction>,
@@ -1069,9 +1070,9 @@ fn call_user_function_inner(
     on_enough_stack(|| call_body(func, args, event, ctx, functions))
 }
 
-fn call_body(
+fn call_body<'v>(
     func: &UserFunction,
-    args: Vec<Value>,
+    args: impl IntoIterator<Item = Cow<'v, Value>>,
     event: &Event,
     ctx: &SequenceContext,
     functions: &FxHashMap<String, UserFunction>,
@@ -1080,7 +1081,7 @@ fn call_body(
     let mut bindings =
         FxHashMap::with_capacity_and_hasher(func.params.len() + 8, Default::default());
     for ((param_name, _), val) in func.params.iter().zip(args) {
-        bindings.insert(param_name.clone(), val);
+        bindings.insert(param_name.clone(), own(val)?);
     }
 
     // Execute function body
@@ -2754,10 +2755,6 @@ fn eval_inner(
 
                 // Check user-defined functions first - use full statement evaluation
                 if let Some(user_fn) = functions.get(func_name) {
-                    let arg_values = arg_values
-                        .into_iter()
-                        .map(own)
-                        .collect::<Option<Vec<_>>>()?;
                     return call_user_function_inner(user_fn, arg_values, event, ctx, functions);
                 }
 

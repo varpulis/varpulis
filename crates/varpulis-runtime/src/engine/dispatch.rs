@@ -339,7 +339,8 @@ impl Engine {
         let readable = self.note_time(&mut event);
         self.observe_pause_on_ingest(1);
         let budget = self.eval_budget;
-        super::budget::scoped(budget, self.process_inner(Arc::new(event), readable)).await
+        let inner = std::pin::pin!(self.process_inner(Arc::new(event), readable));
+        super::budget::scoped(budget, inner).await
     }
 
     /// Process a pre-wrapped SharedEvent (async-runtime only).
@@ -358,7 +359,8 @@ impl Engine {
         let readable = self.note_time_shared(&mut event);
         self.observe_pause_on_ingest(1);
         let budget = self.eval_budget;
-        super::budget::scoped(budget, self.process_inner(event, readable)).await
+        let inner = std::pin::pin!(self.process_inner(event, readable));
+        super::budget::scoped(budget, inner).await
     }
 
     /// Hot-path check for the source pause flag.
@@ -709,7 +711,8 @@ impl Engine {
         events: Vec<Event>,
     ) -> Result<(), super::error::EngineError> {
         let budget = self.eval_budget;
-        super::budget::scoped(budget, self.process_batch_unscoped(events)).await
+        let inner = std::pin::pin!(self.process_batch_unscoped(events));
+        super::budget::scoped(budget, inner).await
     }
 
     /// [`Self::process_batch`], under the budget its caller entered.
@@ -1734,7 +1737,8 @@ impl Engine {
         events: Vec<SharedEvent>,
     ) -> Result<(), super::error::EngineError> {
         let budget = self.eval_budget;
-        super::budget::scoped(budget, self.process_batch_shared_unscoped(events)).await
+        let inner = std::pin::pin!(self.process_batch_shared_unscoped(events));
+        super::budget::scoped(budget, inner).await
     }
 
     /// [`Self::process_batch_shared`], under the budget its caller entered.
@@ -2163,7 +2167,8 @@ impl Engine {
     #[tracing::instrument(skip(self))]
     pub async fn flush_expired_sessions(&mut self) -> Result<(), super::error::EngineError> {
         let budget = self.eval_budget;
-        super::budget::scoped(budget, self.flush_expired_sessions_unscoped()).await
+        let inner = std::pin::pin!(self.flush_expired_sessions_unscoped());
+        super::budget::scoped(budget, inner).await
     }
 
     /// [`Self::flush_expired_sessions`], under the budget its caller entered.

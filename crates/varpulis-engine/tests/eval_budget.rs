@@ -242,6 +242,21 @@ fn replace_is_cut_before_it_builds_a_string_past_the_byte_budget() {
 }
 
 #[test]
+fn a_process_function_that_emits_past_the_budget_is_cut_and_emits_nothing() {
+    on_stack(2, || {
+        let mut program = compile(&format!(
+            "{HEAD}event Out:\n    i: int\n\nfn burst(n: int):\n    for i in 0..n:\n        emit Out(i: i)\n\nstream P = T\n    .process(burst(n))\n"
+        ));
+        assert_eq!(program.feed_json("T", br#"{"n": 3}"#).unwrap().len(), 3);
+        let started = Instant::now();
+        let emits = program.feed_json("T", br#"{"n": 1000000000000}"#).unwrap();
+        assert!(emits.is_empty(), "{}", emits.len());
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(program.losses().calls_cut, 1);
+    });
+}
+
+#[test]
 fn an_alert_message_reads_each_placeholder_of_its_template_once() {
     on_stack(2, || {
         let mut program = compile(

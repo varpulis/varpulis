@@ -2825,7 +2825,8 @@ impl Engine {
             self.advance_quiet_sources(std::time::Instant::now());
         }
         let budget = self.eval_budget;
-        budget::scoped(budget, self.close_windows_async(dispatch::CloseAt::Clock)).await
+        let inner = std::pin::pin!(self.close_windows_async(dispatch::CloseAt::Clock));
+        budget::scoped(budget, inner).await
     }
 
     /// Sync sibling of [`Self::flush_watermark`].
@@ -2859,11 +2860,8 @@ impl Engine {
     #[cfg(feature = "async-runtime")]
     pub async fn flush_end_of_input(&mut self) -> Result<(), error::EngineError> {
         let budget = self.eval_budget;
-        budget::scoped(
-            budget,
-            self.close_windows_async(dispatch::CloseAt::EndOfInput),
-        )
-        .await
+        let inner = std::pin::pin!(self.close_windows_async(dispatch::CloseAt::EndOfInput));
+        budget::scoped(budget, inner).await
     }
 
     /// Sync sibling of [`Self::flush_final_watermark`].
