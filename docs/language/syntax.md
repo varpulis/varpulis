@@ -602,15 +602,19 @@ sequence step's condition, a top-level variable's initial value, an
 alert's message) runs under a budget:
 
 - **steps**: a step is a unit of work bounded by a constant. Each node of
-  an expression evaluated, statement run, loop pass and user-function call
-  takes one, and so does each element a built-in function works through
-  (an element of a list or a map) and each 256 bytes read, hashed,
-  compared or copied. Matching a regular expression is the one exception.
-  1 000 000 by default.
+  an expression evaluated, statement run, condition of an `if` or of an
+  `elif` evaluated, loop pass and user-function call takes one, and so
+  does each element a built-in function works through (an element of a
+  list or a map, a part `split` makes) and each 256 bytes read, hashed,
+  compared or copied, the pattern of `split` or `replace` included each
+  time it is searched for. Matching a regular expression is the one
+  exception. 1 000 000 by default.
 - **bytes**: each value it builds pays what it allocates before it is
   built: a string its bytes, a list its own allocation and 24 bytes a
   slot, a map its own allocation and an entry for each key, an emitted
-  event the size it takes once emitted. A name it reads and keeps
+  event the size it takes once emitted. A list, a map or a text that
+  grows (`push`, `set`, `to_string`, `join`) pays for each allocation it
+  grows into. A name it reads and keeps
   (`let ys = xs`, `push(xs, v)`) is copied and pays for the copy; a name
   it only reads (`len(xs)`, the list in `xs[i]`, `a == b`) is not copied.
   64 MiB by default.

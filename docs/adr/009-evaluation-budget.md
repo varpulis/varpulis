@@ -37,26 +37,37 @@ calls it makes) share:
 
 - **Steps.** A step is a unit of work bounded by a constant, whatever the
   size of the program and of its input: a node of an expression
-  evaluated, a statement run, a loop pass, a user-function call, an
-  element a built-in function works through (an element of a list or a
-  map, a comparison `unique` makes), or 256 bytes read, hashed, compared
-  or copied (a string, a name, a map key). A node may pay for the nodes
-  it reads at once, as a call does for its arguments. `filter`, `map`,
-  `unique`, `sort`, `range`, `replace`, `split`, `join`, `contains`, `==`
-  on lists, and the others all pay for the elements they go through. The
-  one exception is matching a regular expression, which a later change
-  prices.
+  evaluated, a statement run, a condition of an `if` or of an `elif`
+  evaluated, a loop pass, a user-function call, an element a built-in
+  function works through (an element of a list or a map, a part `split`
+  makes, a match `replace` replaces, a comparison `unique` makes), or 256
+  bytes read, hashed, compared or copied (a string, a name, a map key, the
+  pattern of a search each time it is searched for). A node may pay for
+  the nodes it reads at once, as a call does for its arguments. `filter`,
+  `map`, `unique`, `sort`, `range`, `replace`, `split`, `join`,
+  `to_string`, `contains`, `==` on lists, and the others all pay for the
+  elements they go through. The one exception is matching a regular
+  expression, which a later change prices.
 - **Bytes.** Each value the evaluation builds pays what it allocates,
   before it is allocated: a string its bytes, a list its own allocation
   and a slot per element (the size of a `Value`, 24 bytes on 64-bit
   targets), a map its own allocation, its table and an entry per key with
-  the key's bytes, an emitted event the size it takes once emitted. The
-  scratch space `unique` and `sort` take is paid the same way. A list
-  built from values the evaluation already holds (moved, not copied) pays
-  its own allocation and its slots. A value the evaluation reads and keeps
-  (a name bound to a list, a field of the event) is copied and pays for
-  the copy; a name it only reads (`len(xs)`, the list in `xs[i]`,
-  `a == b`, the receiver of a method) is borrowed: nothing is copied.
+  the key's bytes, an emitted event the size it takes once emitted. A
+  list, a map or a text that grows pays for each allocation it grows
+  into: `push` on a full list, `set` of a new key, the text `to_string`,
+  `join`, `lower` and `upper` write. The text of a number, a time or a
+  duration pays its length. The scratch space that `unique`, `sort`, the
+  functions reading a list's numbers (`sum`, `avg`, `min`, `max`,
+  `variance`) and the aggregates over a Kleene closure's events take is
+  paid the same way. A list built from values the evaluation already
+  holds (moved, not copied) pays its own allocation and its slots. A
+  value the evaluation reads and keeps (a name bound to a list, a field of
+  the event) is copied and pays for the copy; a name it only reads
+  (`len(xs)`, the list in `xs[i]`, `a == b`, the receiver of a method) is
+  borrowed: nothing is copied. What the evaluator allocates for its own
+  work on a node, whose size follows the program and not its input (the
+  arguments of a call, a function's table of bindings, a name it looks
+  up), is freed when the node ends; the node's steps pay for it.
 
 The defaults are one million steps and 64 MiB per evaluation
 (`EvalBudget::DEFAULT`). They sit far above what the repository's rules
@@ -65,10 +76,11 @@ the examples and the documented programs, run on the inputs the tests and
 the examples' event files give them, and leaving out the tests of the
 limits themselves, the most one evaluation took was 10 045 steps and
 468 946 bytes: a constant list of 10 000 strings that `in` reads, which
-builds the list as a literal at each evaluation. Next came 1 521 steps, a
-loop that computes a fractal tile. The examples took at most 11 steps and
-372 bytes, and the documented programs at most 98 steps and 297 bytes. A
-rule may take more on other input.
+builds the list as a literal at each evaluation. Next came 1 680 steps, a
+recursive Fibonacci, and 1 571 steps, a loop that computes a fractal tile.
+The examples took at most 11 steps and 372 bytes, and the documented
+programs at most 98 steps and 297 bytes. A rule may take more on other
+input.
 
 An embedding host sets the budget per engine: `Engine::set_eval_budget`
 in `varpulis-runtime`, `CompileOptions::eval_budget` and
@@ -136,9 +148,14 @@ it does not read. `unique` hashes the values it keeps: it keeps the first
 of each group of equal values (`==` as VPL compares, `1` and `1.0` equal),
 in order, and pays a step for each value it compares with among those of
 the same hash. `substring`, slices and indexing count characters
-without building an array of them. `replace`, `split`, `join`, `lower` and
-`upper` work out the size of what they build, and pay it, before building
-it.
+without building an array of them. `replace`, `split`, `lower` and `upper`
+work out the size of what they build, and pay it, before building it;
+`join` and `to_string` pay for each allocation of their text before it is
+made, and a step for each element of a list or a map they write.
+`split` and `replace` search their string twice, to count what they build
+and then to build it. Each search pays for the string and for the
+pattern, which a search walks however short the string is; a pattern
+longer than the string is not searched for.
 
 ### Alert messages
 
@@ -146,8 +163,9 @@ it.
 `{field}` in one pass over the template: the text put in is not read again.
 Building a message is an evaluation under the same budget. It pays its
 bytes before it is built (the template, and one field's text per
-placeholder), a step for each placeholder and a step for each 256 bytes
-of the template and of the text put in. A message past the budget is cut
+placeholder), a step for each placeholder, a step for each element of a
+list or a map it writes, and a step for each 256 bytes of the template
+and of the text put in. A message past the budget is cut
 and counted as an evaluation is, and the alert is not sent; the event
 goes on down the stream. An alert with no template writes the event's
 fields, paid for the same way.
@@ -203,6 +221,8 @@ fields, paid for the same way.
 - Steps bound time without measuring it: a step that hashes 256 bytes
   takes longer than one that adds two numbers. Matching a regular
   expression is not bounded by a step yet.
+- A host's scalar function pays a step for its call and one for each
+  argument; the work it does inside is the host's to bound.
 - Every node, statement, pass and call decrements a thread-local counter.
   The engine's benchmarks measure the cost (see the pull request that
   brought the budget in).

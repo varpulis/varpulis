@@ -8,16 +8,23 @@
 //!
 //! - **steps**: a step is a unit of work bounded by a constant, whatever
 //!   the size of the program and of its input: a node of an expression
-//!   evaluated, a statement run, a loop pass, a user-function call, an
-//!   element a built-in function works through (an element of a list or a
-//!   map, a comparison `unique` makes), or 256 bytes read, hashed, compared
-//!   or copied. Matching a regular expression is the one exception;
+//!   evaluated, a statement run, a condition of an `if` or of an `elif`
+//!   evaluated, a loop pass, a user-function call, an element a built-in
+//!   function works through (an element of a list or a map, a part `split`
+//!   makes, a match `replace` replaces, a comparison `unique` makes), or
+//!   256 bytes read, hashed, compared or copied (the pattern of a search
+//!   each time it is searched for). Matching a regular expression is the
+//!   one exception;
 //! - **bytes**: what every value the evaluation builds allocates, paid
 //!   before it is allocated: a string's bytes, a list's own allocation and
 //!   its slots, a map's own allocation, its table and its entries, an
-//!   emitted event at the size it takes once emitted, the scratch space of
-//!   `unique` and `sort`. The evaluator copies a value when it reads one it
-//!   keeps, and pays for the copy.
+//!   emitted event at the size it takes once emitted, each allocation a
+//!   list, a map or a text grows into, the scratch space of `unique`,
+//!   `sort`, the functions that read a list's numbers and the aggregates
+//!   over a Kleene closure's events. The evaluator copies a value when it
+//!   reads one it keeps, and pays for the copy. What it allocates for its
+//!   own work on a node, whose size follows the program and not its input,
+//!   is freed when the node ends and paid for by the node's steps.
 //!
 //! The lists and maps an evaluation builds nest at most
 //! [`MAX_VALUE_DEPTH`] levels. An evaluation that runs out of either budget,
@@ -35,9 +42,10 @@ use std::cell::Cell;
 /// sequence step's condition, a top-level variable's initial value or an
 /// alert's message; the calls it makes share its budget. A step is a unit
 /// of work bounded by a constant: a node of an expression, a statement run,
-/// a loop pass, a user-function call, an element a built-in function works
-/// through, or 256 bytes read, hashed, compared or copied (matching a
-/// regular expression is the one exception). The bytes are what each value
+/// a condition of an `if` or of an `elif`, a loop pass, a user-function
+/// call, an element a built-in function works through, or 256 bytes read,
+/// hashed, compared or copied (matching a regular expression is the one
+/// exception). The bytes are what each value
 /// it builds allocates, paid before the value is allocated. An evaluation
 /// that goes past either is cut: it has no value, and it counts in
 /// [`LossCounters::calls_cut`](crate::LossCounters::calls_cut).
@@ -297,9 +305,9 @@ fn why(reason: Cut, budget: EvalBudget) -> String {
             super::evaluator::MAX_CALL_DEPTH
         ),
         Cut::Steps => format!(
-            "it took more than its {} steps (a node of an expression, a statement, a loop pass, a \
-             call, an element a built-in function works through, or 256 bytes read or copied, \
-             each take one)",
+            "it took more than its {} steps (a node of an expression, a statement, a condition of \
+             an if or an elif, a loop pass, a call, an element a built-in function works through, \
+             or 256 bytes read or copied, each take one)",
             budget.steps
         ),
         Cut::Bytes => format!(
