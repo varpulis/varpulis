@@ -4821,11 +4821,12 @@ mod tests {
         assert!(!CUT.with(std::cell::Cell::get));
         assert_eq!(allocatable(u64::MAX), None);
         assert!(CUT.with(std::cell::Cell::get));
+        // Bytes past what one allocation may take are taken as that.
         assert_eq!(
             budget::reason_text(),
             Some(format!(
                 "the values it built took more than its {} bytes",
-                u64::MAX
+                isize::MAX
             ))
         );
         CUT.with(|c| c.set(false));
