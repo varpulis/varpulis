@@ -487,9 +487,9 @@ evaluations it causes.
   that a sweep of the wall clock finds expired are one input event. On the
   asynchronous path the budget left goes with the input event across each
   point where it waits. The defaults are 128 000 000 steps and 256 MiB per
-  input event (`EvalBudget::EVENT_DEFAULT`). Over the repository's tests, examples and
-  documented programs, the most one input event took is 1 004 500 steps
-  and 226 916 bytes of emitted events.
+  input event (`EvalBudget::EVENT_DEFAULT`). Over the repository's tests,
+  examples and documented programs, the most one input event took is
+  1 004 500 steps and 226 916 bytes of emitted events.
 - An evaluation that goes past its budget, or past what its input event
   has left, is cut, as one whose calls nest too deep is: it has no value,
   the `.where()` and the `.select()` drop their event, a value `.print()`

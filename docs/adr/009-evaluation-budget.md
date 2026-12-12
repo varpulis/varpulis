@@ -55,26 +55,26 @@ evaluations nested in it (the calls it makes) share:
   `contains`, `==` on lists, and the others all pay for the elements they go
   through. The one exception is matching a regular expression, which a later
   change prices.
-- **Bytes.** Each value the evaluation builds pays what it allocates,
-  before it is allocated: a string its bytes, a list its own allocation
-  and a slot per element (the size of a `Value`, 24 bytes on 64-bit
-  targets), a map its own allocation, its table and an entry per key with
-  the key's bytes, an emitted event the size it takes once emitted. A
-  list, a map or a text that grows pays for each allocation it grows
-  into: `push` on a full list, `set` of a new key, the text `to_string`,
-  `join`, `lower` and `upper` write, and the text `.print()` and `.log()`
-  write. The text of a number, a time or a duration pays its length. The scratch space that `unique`, `sort`, the
+- **Bytes.** Each value the evaluation builds pays what it allocates, before
+  it is allocated: a string its bytes, a list its own allocation and a slot
+  per element (the size of a `Value`, 24 bytes on 64-bit targets), a map its
+  own allocation, its table and an entry per key with the key's bytes, an
+  emitted event the size it takes once emitted. A list, a map or a text that
+  grows pays for each allocation it grows into: `push` on a full list, `set`
+  of a new key, the text `to_string`, `join`, `lower` and `upper` write, and
+  the text `.print()` and `.log()` write. The text of a number, a time or a
+  duration pays its length. The scratch space that `unique`, `sort`, the
   functions reading a list's numbers (`sum`, `avg`, `min`, `max`,
-  `variance`) and the aggregates over a Kleene closure's events take is
-  paid the same way. A list built from values the evaluation already
-  holds (moved, not copied) pays its own allocation and its slots. A
-  value the evaluation reads and keeps (a name bound to a list, a field of
-  the event) is copied and pays for the copy; a name it only reads
-  (`len(xs)`, the list in `xs[i]`, `a == b`, the receiver of a method) is
-  borrowed: nothing is copied. What the evaluator allocates for its own
-  work on a node, whose size follows the program and not its input (the
-  arguments of a call, a function's table of bindings, a name it looks
-  up), is freed when the node ends; the node's steps pay for it.
+  `variance`) and the aggregates over a Kleene closure's events take is paid
+  the same way. A list built from values the evaluation already holds
+  (moved, not copied) pays its own allocation and its slots. A value the
+  evaluation reads and keeps (a name bound to a list, a field of the event)
+  is copied and pays for the copy; a name it only reads (`len(xs)`, the list
+  in `xs[i]`, `a == b`, the receiver of a method) is borrowed: nothing is
+  copied. What the evaluator allocates for its own work on a node, whose
+  size follows the program and not its input (the arguments of a call, a
+  function's table of bindings, a name it looks up), is freed when the node
+  ends; the node's steps pay for it.
 
 The defaults are one million steps and 64 MiB per evaluation
 (`EvalBudget::DEFAULT`). They sit far above what the repository's rules

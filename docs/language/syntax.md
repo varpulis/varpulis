@@ -616,10 +616,10 @@ text `.log()` writes) runs under a budget:
   slot, a map its own allocation and an entry for each key, an emitted
   event the size it takes once emitted. A list, a map or a text that
   grows (`push`, `set`, `to_string`, `join`, the text `.print()` and
-  `.log()` write) pays for each allocation it grows into. A name it reads and keeps
-  (`let ys = xs`, `push(xs, v)`) is copied and pays for the copy; a name
-  it only reads (`len(xs)`, the list in `xs[i]`, `a == b`) is not copied.
-  64 MiB by default.
+  `.log()` write) pays for each allocation it grows into. A name it reads
+  and keeps (`let ys = xs`, `push(xs, v)`) is copied and pays for the
+  copy; a name it only reads (`len(xs)`, the list in `xs[i]`, `a == b`) is
+  not copied. 64 MiB by default.
 
 The lists and maps it builds nest at most 64 levels (a list of numbers is
 one level, a list of such lists two); a decoded message nests 32 at most.
