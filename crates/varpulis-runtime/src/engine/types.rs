@@ -90,14 +90,17 @@ pub struct LossCounters {
     /// Events an evaluation was cut for: a user-function call in it nested
     /// deeper than the runtime's limit (`MAX_CALL_DEPTH`: 256 calls, 64 in
     /// WebAssembly), it went past its budget of steps or bytes
-    /// ([`crate::EvalBudget`]), or a list or map it built nested deeper than
-    /// [`crate::MAX_VALUE_DEPTH`] levels. A `.where()` or a `.pattern()`
-    /// matcher that dropped its events, an `.emit()` or a `.process()` that
-    /// emitted nothing, an `.enrich()` key that looked nothing up, a
-    /// sequence step's condition that matched nothing. The whole evaluation
-    /// fails, not only the part that was cut, so no `coalesce` or `is_null`
-    /// turns it into a value. A line in the log says why, at most every ten
-    /// seconds per thread.
+    /// ([`crate::EvalBudget`]) or past what the budget of the input event
+    /// that caused it had left (ADR-009), or a list or map it built nested
+    /// deeper than [`crate::MAX_VALUE_DEPTH`] levels. A `.where()` or a
+    /// `.pattern()` matcher that dropped its events, an `.emit()` or a
+    /// `.process()` that emitted nothing, an `.enrich()` key that looked
+    /// nothing up, a sequence step's condition that matched nothing, an
+    /// alert not sent, a `.print()` value and each after it in its line, or
+    /// a `.log()` text, written as `null`. The whole evaluation fails, not
+    /// only the part that was cut, so no `coalesce` or `is_null` turns it
+    /// into a value. A line in the log says why, at most every ten seconds
+    /// per thread.
     ///
     /// It counts too each event the engine did not copy because the copy
     /// went past the bytes its input event had left (ADR-009): an event a

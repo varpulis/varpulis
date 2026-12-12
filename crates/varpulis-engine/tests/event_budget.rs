@@ -97,15 +97,44 @@ fn values_count_against_the_input_events_bytes(op: &'static str) {
         // ten fit in the input event's 64 KiB.
         assert_eq!(fed(&mut program, "T", &t(10), "r").len(), 10, "{op}");
         assert_eq!(program.losses().calls_cut, 0, "{op}");
-        // Thirty from `S` fit, with their values. Those of `R` after them go
-        // past the input event's bytes: they are cut, and emit nothing.
+        // Thirty from `S` fit, with their values, about 51 KB. Eight of
+        // `R`'s fit the rest; the 22 after them go past the input event's
+        // bytes: they are cut, and emit nothing.
         let emitted = fed(&mut program, "T", &t(30), "r").len();
-        assert!((1..30).contains(&emitted), "{op}: {emitted}");
-        let cut = program.losses().calls_cut;
-        assert_eq!(emitted + cut as usize, 30, "{op}");
+        assert_eq!((emitted, program.losses().calls_cut), (8, 22), "{op}");
         // The next input event has its whole budget.
         assert_eq!(fed(&mut program, "T", &t(10), "r").len(), 10, "{op}");
-        assert_eq!(program.losses().calls_cut, cut, "{op}");
+        assert_eq!(program.losses().calls_cut, 22, "{op}");
+    });
+}
+
+/// The events `R` emits, with `op`, for one `T` whose `s` takes 1 000 bytes
+/// and whose `n` is 30, under 64 KiB for the input event.
+fn r_emits(op: &str) -> usize {
+    let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 64 << 10);
+    let mut program = compile_with(&held_values(op), &per_event(budget));
+    let json = format!(r#"{{"n": 30, "s": "{}"}}"#, "x".repeat(1000));
+    let out = program.feed_json("T", json.as_bytes()).unwrap();
+    out.iter()
+        .filter(|e| matches!(&*e.event.event_type, "R" | "F"))
+        .count()
+}
+
+#[test]
+fn fewer_events_holding_a_string_fit_the_input_events_bytes_than_holding_a_number() {
+    on_stack(2, || {
+        // Each of `R`'s events holds its value against the input event's
+        // bytes, whether an `.emit()` computes it or copies it, or an `emit`
+        // statement builds it: fewer than half as many fit when it is a
+        // string of 1 000 bytes as when it is a number.
+        let number = r_emits(".emit(r: i)");
+        for op in [".emit(r: upper(s))", ".emit(r: s)", ".process(one(s))"] {
+            let string = r_emits(op);
+            assert!(
+                2 * string < number,
+                "{op}: {string} events, against {number} for a number"
+            );
+        }
     });
 }
 
@@ -293,6 +322,9 @@ fn a_print_whose_text_passes_the_byte_budget_is_cut_and_counted() {
     });
 }
 
+/// An evaluation cut on its own steps takes no more of the input event's
+/// than they are: the input event's other evaluations go on with the rest,
+/// and the next input event has its whole budget.
 #[test]
 fn an_evaluation_cut_on_its_own_budget_leaves_the_rest_to_the_other_streams() {
     on_stack(2, || {
@@ -314,6 +346,29 @@ fn an_evaluation_cut_on_its_own_budget_leaves_the_rest_to_the_other_streams() {
             fed(&mut program, "T", r#"{"n": 10}"#, "v"),
             vec![Value::Int(1), Value::Int(2)]
         );
+    });
+}
+
+#[test]
+fn an_evaluation_cut_takes_from_the_input_event_only_the_steps_it_took() {
+    on_stack(2, || {
+        let source = format!(
+            "event T:\n    n: int\n\n{SPIN}\nstream First = T\n    .where(len(range(0, n)) > 0)\n    .emit(v: 1)\n\nstream Second = T\n    .where(spin(300) > 0)\n    .emit(v: 2)\n"
+        );
+        // `First` pays for its list of 100 000 numbers at once: it is cut on
+        // its own 1 000 steps, with nearly all of them left, and takes from
+        // the input event's 1 500 only the few it took. `Second` needs about
+        // 900 steps, more than the 500 that taking the whole 1 000 would
+        // have left.
+        let options = CompileOptions::new()
+            .eval_budget(EvalBudget::new(1_000, 1 << 20))
+            .event_budget(EvalBudget::new(1_500, 1 << 20));
+        let mut program = compile_with(&source, &options);
+        assert_eq!(
+            fed(&mut program, "T", r#"{"n": 100000}"#, "v"),
+            vec![Value::Int(2)]
+        );
+        assert_eq!(program.losses().calls_cut, 1);
     });
 }
 
@@ -409,6 +464,41 @@ fn a_stream_alone_emits_its_twenty_events_within_the_input_events_bytes() {
             20
         );
         assert_eq!(program.losses().calls_cut, 0);
+    });
+}
+
+/// `A` passes each `T` on when `gate(n, s)` holds; `B` emits `n` events of
+/// type `E` for each of `A`'s, each with the `T`'s string `s`.
+fn gated(gate: &str) -> String {
+    format!(
+        "{}\nevent F:\n    i: int\n    s: str\n\n{gate}\nstream A = T\n    .where(gate(n, s))\n\nstream B = A\n    .process(many(n, s))\n",
+        emits_without_s()
+    )
+}
+
+#[test]
+fn an_emit_statement_outside_a_process_call_holds_no_bytes_of_the_input_event() {
+    on_stack(2, || {
+        // `B`'s twenty events, about 1.7 KB each, fit the input event's 64
+        // KiB. The second gate, called from `A`'s `.where()`, builds twenty
+        // events of `F` as large: no `.process()` call collects them, so
+        // they are dropped, and hold none of the input event's bytes.
+        let quiet = "fn gate(n: int, s: str) -> bool:\n    return n > 0\n";
+        let noisy = "fn gate(n: int, s: str) -> bool:\n    for i in 0..n:\n        emit F(i: i, s: s)\n    return n > 0\n";
+        let options = CompileOptions::new()
+            .eval_budget(EvalBudget::new(50_000, 1 << 20))
+            .event_budget(EvalBudget::new(1_000_000, 64 << 10));
+        let json = format!(r#"{{"n": 20, "s": "{}"}}"#, "x".repeat(1000));
+        for gate in [quiet, noisy] {
+            let mut program = compile_with(&gated(gate), &options);
+            let out = program.feed_json("T", json.as_bytes()).unwrap();
+            let of_type = |t: &str| out.iter().filter(|e| &*e.event.event_type == t).count();
+            assert_eq!(
+                (of_type("E"), of_type("F"), program.losses().calls_cut),
+                (20, 0, 0),
+                "{gate}"
+            );
+        }
     });
 }
 

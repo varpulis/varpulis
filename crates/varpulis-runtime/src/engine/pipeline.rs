@@ -41,30 +41,6 @@ fn empty_vars() -> &'static FxHashMap<String, Value> {
     &EMPTY_VARS
 }
 
-/// What a value, or a text, cut short is written as: what a value it does
-/// not have is written as.
-const CUT_TEXT: &str = "null";
-
-/// The line `.print()` writes for `event`: the text of each of `exprs`,
-/// separated by a space, or the stream's name, the event's type and its
-/// fields when it names none. Each text is written under an evaluation's
-/// budget, and one cut short reads `null`, as a value cut short does.
-fn print_line(exprs: &[varpulis_core::ast::Expr], stream_name: &str, event: &Event) -> String {
-    if exprs.is_empty() {
-        let fields = evaluator::print_fields_text(event);
-        return format!(
-            "[{stream_name}] {}: {}",
-            event.event_type,
-            fields.as_deref().unwrap_or(CUT_TEXT)
-        );
-    }
-    let mut parts = Vec::with_capacity(exprs.len());
-    for expr in exprs {
-        parts.push(evaluator::print_text(expr, event).unwrap_or_else(|| CUT_TEXT.to_string()));
-    }
-    parts.join(" ")
-}
-
 /// Build the capped `_events_{alias}` array for a Kleene alias: one
 /// `Value::Map` per captured event (fields deep-cloned), truncated to at most
 /// `cap` elements.
@@ -1452,7 +1428,10 @@ fn execute_op_common(
         RuntimeOp::Print(config) => {
             for (i, event) in current_events.iter().enumerate() {
                 let _input = meters.lend(i);
-                println!("[PRINT] {}", print_line(&config.exprs, stream_name, event));
+                println!(
+                    "[PRINT] {}",
+                    evaluator::print_line(&config.exprs, stream_name, event)
+                );
             }
         }
 
@@ -1469,7 +1448,7 @@ fn execute_op_common(
                 // Written under an evaluation's budget: a text cut short
                 // reads `null`, as a value cut short does.
                 let data = evaluator::log_text(event, config.data_field.as_deref())
-                    .unwrap_or_else(|| CUT_TEXT.to_string());
+                    .unwrap_or_else(|| evaluator::CUT_TEXT.to_string());
 
                 match config.level.as_str() {
                     "error" => {
@@ -1988,21 +1967,22 @@ mod tests {
     use varpulis_core::ast::Expr;
     use varpulis_core::Value;
 
-    use super::{build_events_array, evaluator, print_line};
+    use super::build_events_array;
+    use super::evaluator::{self, print_line};
     use crate::event::Event;
     use crate::EvalBudget;
 
     #[test]
     fn a_print_whose_text_passes_the_byte_budget_writes_null_and_is_counted() {
         // A hundred floats of 309 digits: the copy of the list takes about
-        // 2.5 KB, its text 31 KB, paid with each allocation it grows into.
-        // Its fields as `{:?}` writes them take about 1.5 KB.
+        // 2.5 KB, its text 31 KB, measured and paid at its length. Its
+        // fields as `{:?}` writes them take about 1.5 KB.
         let xs = Value::array((0..100).map(|_| Value::Float(1e308)).collect());
         let event = Event::new("T").with_field("xs", xs);
         let exprs = [Expr::Ident("xs".to_string())];
         let cuts = evaluator::calls_cut();
         {
-            let _budget = super::super::budget::enter(EvalBudget::new(1_000_000, 64 << 10));
+            let _budget = super::super::budget::enter(EvalBudget::new(1_000_000, 32 << 10));
             assert_eq!(print_line(&exprs, "S", &event), "null");
             assert_eq!(evaluator::calls_cut(), cuts + 1);
         }
@@ -2021,6 +2001,34 @@ mod tests {
             "{}",
             &line[..40]
         );
+        assert_eq!(evaluator::calls_cut(), cuts + 2);
+    }
+
+    #[test]
+    fn a_print_of_several_values_writes_its_line_in_one_evaluation() {
+        // Each value copies a string of 2 000 bytes, then writes its text
+        // into the line, which grows to twice its room as it fills. One
+        // value takes about 4 KB of an evaluation's 16 KiB: it fits alone,
+        // and eight do not.
+        let event = Event::new("T").with_field("s", "x".repeat(2000));
+        let text = format!("\"{}\"", "x".repeat(2000));
+        let eight = vec![Expr::Ident("s".to_string()); 8];
+        let budget = EvalBudget::new(1_000_000, 16 << 10);
+        let _budget = super::super::budget::enter(budget);
+        let cuts = evaluator::calls_cut();
+        assert_eq!(print_line(&eight[..1], "S", &event), text);
+        assert_eq!(evaluator::calls_cut(), cuts);
+        // Two values are written. The third is cut, where the line would
+        // grow to 8 KB: it reads `null`, as does each after it, and the cut
+        // counts once.
+        let line = print_line(&eight, "S", &event);
+        let nulls = ["null"; 6].join(" ");
+        assert_eq!(line, format!("{text} {text} {nulls}"));
+        assert_eq!(evaluator::calls_cut(), cuts + 1);
+        assert!(line.len() as u64 <= budget.bytes());
+        // Under 2 KiB, the first value is cut: each reads `null`.
+        let _small = super::super::budget::enter(EvalBudget::new(1_000_000, 2 << 10));
+        assert_eq!(print_line(&eight, "S", &event), ["null"; 8].join(" "));
         assert_eq!(evaluator::calls_cut(), cuts + 2);
     }
 

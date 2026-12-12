@@ -599,7 +599,7 @@ one that runs past the budget is cut.
 Each evaluation the engine makes (a `.where()` on one event, the fields of
 an `.emit()` or of a `.select()` on one event, the call of a `.process()`
 function, a sequence step's condition, a top-level variable's initial
-value, an alert's message, a value `.print()` writes with its text, the
+value, an alert's message, the line `.print()` writes for one event, the
 text `.log()` writes) runs under a budget:
 
 - **steps**: a step is a unit of work bounded by a constant. Each node of
@@ -615,11 +615,11 @@ text `.log()` writes) runs under a budget:
   built: a string its bytes, a list its own allocation and 24 bytes a
   slot, a map its own allocation and an entry for each key, an emitted
   event the size it takes once emitted. A list, a map or a text that
-  grows (`push`, `set`, `to_string`, `join`, the text `.print()` and
-  `.log()` write) pays for each allocation it grows into. A name it reads
-  and keeps (`let ys = xs`, `push(xs, v)`) is copied and pays for the
-  copy; a name it only reads (`len(xs)`, the list in `xs[i]`, `a == b`) is
-  not copied. 64 MiB by default.
+  grows (`push`, `set`, `to_string`, `join`, the line `.print()` writes,
+  the text `.log()` writes) pays for each allocation it grows into. A name
+  it reads and keeps (`let ys = xs`, `push(xs, v)`) is copied and pays for
+  the copy; a name it only reads (`len(xs)`, the list in `xs[i]`,
+  `a == b`) is not copied. 64 MiB by default.
 
 The lists and maps it builds nest at most 64 levels (a list of numbers is
 one level, a list of such lists two); a decoded message nests 32 at most.
@@ -637,7 +637,9 @@ an `.enrich()` or a `.score()` adds its fields to, the event a
 `.forecast()` makes with the fields of the event it forecasts on, the copy
 of a late event a side output takes. Every event emitted counts once until
 the input event is done, even if a later operator drops it; the events of
-an evaluation that is cut are not emitted and do not count. An input event
+an evaluation that is cut are not emitted and do not count. An `emit`
+statement emits only in a `.process()` call: elsewhere it builds its event
+under the evaluation's budget alone, and drops it. An input event
 is an event given to the engine, a window or a session that time closes,
 or the matches a pattern's absences complete at once: 128 000 000 steps
 and 256 MiB by default.
@@ -648,12 +650,12 @@ An evaluation that goes past its steps or its bytes, past what its input
 event has left, or would build a value nested deeper, is cut as a call
 nested too deep is: it has no value, the `.where()` and the `.select()`
 drop their event, the `.emit()` emits nothing, an alert's message is not
-sent, a value `.print()` writes or a text `.log()` writes is written as
-`null`, and it counts in `calls_cut`. A copy past the bytes its input
-event has left is not made: the event goes no further, and it counts in
-`calls_cut` too. The engine logs why, at most every ten seconds per
-thread. A top-level variable whose initial value is cut
-refuses the program at load. An embedding host sets both budgets per
+sent, a text `.log()` writes is written as `null`, as are the value a
+`.print()` was writing and each after it in its line, and it counts in
+`calls_cut`. A copy past the bytes its input event has left is not made:
+the event goes no further, and it counts in `calls_cut` too. The engine
+logs why, at most every ten seconds per thread. A top-level variable whose
+initial value is cut refuses the program at load. An embedding host sets both budgets per
 program (`CompileOptions::eval_budget`, `CompileOptions::event_budget`,
 `Program::set_eval_budget`, `Program::set_event_budget` in
 `varpulis-engine`; `Engine::set_eval_budget`, `Engine::set_event_budget`

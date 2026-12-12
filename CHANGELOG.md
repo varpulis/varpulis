@@ -453,7 +453,7 @@ Each evaluation of VPL the engine makes runs under a budget, `EvalBudget`
 (ADR-009): a `.where()` on one event, the fields of an `.emit()` or of a
 `.select()` on one event, the call of a `.process()` function, a sequence
 step's condition, a top-level variable's initial value, an alert's
-message, a value `.print()` writes with its text, the text `.log()`
+message, the line `.print()` writes for one event, the text `.log()`
 writes. Each input event runs under a budget too, across all the
 evaluations it causes.
 
@@ -469,48 +469,49 @@ evaluations it causes.
   before it is built: a string its bytes, a list its own allocation and 24
   bytes a slot, a map its own allocation, its table and an entry per key, an
   emitted event the size it takes once emitted, each allocation a list, a
-  map or a text grows into, the text `.print()` and `.log()` write, and
-  the scratch space of `unique`, `sort` and the functions that read a
-  list's numbers. A value it reads and keeps is
-  copied, and pays for the copy. The defaults are 1 000 000 steps and 64 MiB
-  per evaluation (`EvalBudget::DEFAULT`). Over the repository's tests,
-  examples and documented programs, run on the inputs the tests use, the
-  most one evaluation took is 10 045 steps and about 470 KB.
+  map or a text grows into, the line `.print()` writes and the text `.log()`
+  writes, and the scratch space of `unique`, `sort` and the functions that
+  read a list's numbers. A value it reads and keeps is copied, and pays for
+  the copy. The defaults are 1 000 000 steps and 64 MiB per evaluation
+  (`EvalBudget::DEFAULT`). Over the repository's tests, examples and
+  documented programs, run on the inputs the tests use, the most one
+  evaluation took is 10 045 steps and about 470 KB.
 - Each input event runs under a budget of its own across the evaluations it
   causes, in every stream, stage and run of a pattern it reaches: their
   steps come off its steps, and the events they emit, held until it is done,
   off its bytes, each at its whole size, the values in its fields included.
-  So do the copies of events the engine makes and holds until it is done:
-  an event a stream passes on under its own name, the output's copy of an
-  event that something else still holds, the copy an `.enrich()` or a
-  `.score()` adds its fields to, the event a `.forecast()` makes with the
-  fields of the event it forecasts on, the copy of a late event a side
-  output takes. Every event emitted counts once until the input event is
-  done, even if a later operator drops it; the events of an evaluation
-  that is cut are not emitted and do not count. An evaluation starts with
-  the lesser of its own budget and what the input event has left. An input
-  event is an event given to the engine, each event of a batch included,
-  each window or session that time closes, and the matches a pattern's
-  absences complete at once; the sessions of a stream that a sweep of the
-  wall clock finds expired are one input event. On the asynchronous path
-  the budget left goes with the input event across each point where it
-  waits: the future that handles it carries its meter and lends it on each
-  poll, so a handling dropped where it waits leaves the thread's meter as
-  it found it. The defaults are 128 000 000 steps and 256 MiB per
-  input event (`EvalBudget::EVENT_DEFAULT`). Over the repository's tests,
-  examples and documented programs, the most one input event took is
-  1 004 500 steps and 237 140 bytes of emitted events and of the copies
-  it held, their values included.
-- An evaluation that goes past its budget, or past what its input event
-  has left, is cut, as one whose calls nest too deep is: it has no value,
-  the `.where()` and the `.select()` drop their event, a value `.print()`
-  writes or a text `.log()` writes is written as `null`, and it counts in
-  `calls_cut`. A copy past the bytes its input event has left is not made:
-  the event goes no further, and it counts in `calls_cut` too. That counter
-  counts the evaluations cut for any reason (calls nested too deep, steps
-  or bytes spent, a value nested too deep, the input event's budget spent)
-  and the copies not made. The engine logs the reason, at most once every
-  ten seconds per thread.
+  So do the copies of events the engine makes and holds until it is done: an
+  event a stream passes on under its own name, the output's copy of an event
+  that something else still holds, the copy an `.enrich()` or a `.score()`
+  adds its fields to, the event a `.forecast()` makes with the fields of the
+  event it forecasts on, the copy of a late event a side output takes. Every
+  event emitted counts once until the input event is done, even if a later
+  operator drops it; the events of an evaluation that is cut are not emitted
+  and do not count. An `emit` statement emits only in a `.process()` call:
+  elsewhere it builds its event under the evaluation's budget alone, and
+  drops it. An evaluation starts with the lesser of its own budget and what
+  the input event has left. An input event is an event given to the engine,
+  each event of a batch included, each window or session that time closes,
+  and the matches a pattern's absences complete at once; the sessions of a
+  stream that a sweep of the wall clock finds expired are one input event.
+  On the asynchronous path the budget left goes with the input event across
+  each point where it waits: the future that handles it carries its meter
+  and lends it on each poll, so a handling dropped where it waits leaves the
+  thread's meter as it found it. The defaults are 128 000 000 steps and
+  256 MiB per input event (`EvalBudget::EVENT_DEFAULT`). Over the
+  repository's tests, examples and documented programs, the most one input
+  event took is 1 004 500 steps and 237 140 bytes of emitted events and of
+  the copies it held, their values included.
+- An evaluation that goes past its budget, or past what its input event has
+  left, is cut, as one whose calls nest too deep is: it has no value, the
+  `.where()` and the `.select()` drop their event, a text `.log()` writes is
+  written as `null`, as are the value a `.print()` was writing and each
+  after it in its line, and it counts in `calls_cut`. A copy past the bytes
+  its input event has left is not made: the event goes no further, and it
+  counts in `calls_cut` too. That counter counts the evaluations cut for any
+  reason (calls nested too deep, steps or bytes spent, a value nested too
+  deep, the input event's budget spent) and the copies not made. The engine
+  logs the reason, at most once every ten seconds per thread.
 - Lists and maps nest at most 64 levels (`MAX_VALUE_DEPTH`). An evaluation
   that would build one deeper is cut. A list or a map the evaluation built
   is walked when a new one takes it in, down to the depth left, a step for

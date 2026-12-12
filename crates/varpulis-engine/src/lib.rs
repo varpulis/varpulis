@@ -427,7 +427,7 @@ impl Program {
     /// What each evaluation of the program's expressions may spend: a
     /// `.where()` on an event, the fields of an `.emit()` or of a
     /// `.select()` on an event, a `.process()` call, a sequence step's
-    /// condition, a value `.print()` writes with its text, the text `.log()`
+    /// condition, the line `.print()` writes for an event, the text `.log()`
     /// writes. [`EvalBudget::DEFAULT`] unless
     /// [`CompileOptions::eval_budget`] or [`Program::set_eval_budget`]
     /// changed it.

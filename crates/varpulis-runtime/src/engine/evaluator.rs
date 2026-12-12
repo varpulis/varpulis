@@ -124,6 +124,13 @@ fn give_back_since(held: u64) {
     budget::give_back(held.saturating_sub(budget::input_bytes()));
 }
 
+/// Whether an emit collector is installed: a `.process()` call is under
+/// way, which emits the events an `emit` statement builds.
+#[inline]
+fn collecting() -> bool {
+    EMIT_COLLECTOR.with(|c| c.borrow().is_some())
+}
+
 /// Push an event to the active emit collector (no-op if none installed).
 fn collect_emitted_event(event: Event) {
     EMIT_COLLECTOR.with(|c| {
@@ -421,7 +428,11 @@ fn eval_stmt_inner(
         Stmt::Emit { event_type, fields } => {
             // The event is paid for, as any value built, at the size it
             // takes once emitted; its fields' values as they are built.
-            if pay_emitted(event_type, fields).is_none() {
+            // Only a `.process()` call collects it, and holds it until the
+            // input event is done: there, its bytes come off the input
+            // event's too, and so do its values'. Elsewhere it is dropped.
+            let collected = collecting();
+            if pay_emitted(event_type, fields, collected).is_none() {
                 return (StmtResult::Continue, None);
             }
             let mut new_event =
@@ -438,12 +449,12 @@ fn eval_stmt_inner(
                     count_left_out(1);
                 }
             }
-            // Held with the event until the input event is done, its values
-            // come off the input event's bytes too.
-            if is_cut() || (takes && hold_values(new_event.data.values()).is_none()) {
+            if is_cut() || (collected && takes && hold_values(new_event.data.values()).is_none()) {
                 return (StmtResult::Continue, None);
             }
-            collect_emitted_event(new_event);
+            if collected {
+                collect_emitted_event(new_event);
+            }
             (StmtResult::Continue, None)
         }
 
@@ -452,9 +463,25 @@ fn eval_stmt_inner(
     }
 }
 
-/// Pay for an event an `emit` statement builds (see [`pay_event`]).
-fn pay_emitted(event_type: &str, fields: &[varpulis_core::ast::NamedArg]) -> Option<()> {
-    pay_event(event_type, fields.iter().map(|f| f.name.as_str()))
+/// Pay for an event an `emit` statement builds (see [`pay_event`]). When no
+/// `.process()` call collects it, nothing holds it once the statement is
+/// done: it is paid for the same, under the evaluation's budget alone.
+fn pay_emitted(
+    event_type: &str,
+    fields: &[varpulis_core::ast::NamedArg],
+    collected: bool,
+) -> Option<()> {
+    let names = fields.iter().map(|f| f.name.as_str());
+    if collected {
+        return pay_event(event_type, names);
+    }
+    let fields = names.len();
+    let names = names
+        .map(str::len)
+        .fold(event_type.len(), usize::saturating_add);
+    pay_steps(fields as u64)?;
+    pay_walk(names)?;
+    pay_bytes(emitted_size(fields, names))
 }
 
 /// Pay for an event emitted with fields named `names`, at the size it takes
@@ -848,10 +875,10 @@ pub fn reset_open_calls() {
 ///
 /// An evaluation (an expression, a filter, a call) is cut when a
 /// user-function call in it went past [`MAX_CALL_DEPTH`], when it went past
-/// its budget of steps or bytes ([`EvalBudget`](crate::EvalBudget)), or
-/// when a list or map in
-/// it nested past [`MAX_VALUE_DEPTH`]. Monotonic; a caller counts the
-/// difference across the work it attributes.
+/// its budget of steps or bytes ([`EvalBudget`](crate::EvalBudget)) or past
+/// what the budget of the input event that caused it had left, or when a
+/// list or map in it nested past [`MAX_VALUE_DEPTH`]. Monotonic; a caller
+/// counts the difference across the work it attributes.
 pub fn calls_cut() -> u64 {
     CUTS.with(std::cell::Cell::get)
 }
@@ -1750,17 +1777,25 @@ struct PaidText(String);
 impl std::fmt::Write for PaidText {
     fn write_str(&mut self, piece: &str) -> std::fmt::Result {
         pay_steps(walked(self.0.len(), piece.len())).ok_or(std::fmt::Error)?;
-        let needed = self.0.len().saturating_add(piece.len());
-        if needed > self.0.capacity() {
-            let room = needed
-                .max(self.0.capacity().saturating_mul(2))
-                .max(TEXT_ROOM);
-            pay_string(room).ok_or(std::fmt::Error)?;
-            self.0.reserve_exact(room - self.0.len());
-        }
+        grow_paid(&mut self.0, piece.len(), 0).ok_or(std::fmt::Error)?;
         self.0.push_str(piece);
         Ok(())
     }
+}
+
+/// Make room in `text` for `more` bytes after it and `keep` after those,
+/// paid for before it is taken: each allocation it makes as it grows, to
+/// twice its room or to what it needs. `None`, and the evaluation cut,
+/// when the bytes run out.
+#[inline]
+fn grow_paid(text: &mut String, more: usize, keep: usize) -> Option<()> {
+    let needed = text.len().saturating_add(more).saturating_add(keep);
+    if needed > text.capacity() {
+        let room = needed.max(text.capacity().saturating_mul(2)).max(TEXT_ROOM);
+        pay_string(room)?;
+        text.reserve_exact(room - text.len());
+    }
+    Some(())
 }
 
 /// The steps that writing `more` bytes after `written` takes: one each time
@@ -1903,36 +1938,103 @@ pub(crate) fn eval_fields(
     evaluated
 }
 
-/// The text `.print()` writes for `expr` on `event`: its value as `Display`
-/// writes it, `null` when it has none, in one evaluation that pays for the
-/// text as `to_string` pays for its own. User functions are not called
-/// there. `None` when the evaluation was cut, which counts in
-/// [`calls_cut`]: the value prints as `null`, as one with no value does.
-pub(crate) fn print_text(expr: &Expr, event: &Event) -> Option<String> {
+/// What a value, or a text, cut short is written as: what a value it does
+/// not have is written as.
+pub(crate) const CUT_TEXT: &str = "null";
+
+/// The line `.print()` writes for `event`, in one evaluation: the text of
+/// each of `exprs` as `Display` writes it, `null` for one with no value, a
+/// space between two; or, when it names none, the stream's name, the
+/// event's type and its fields as `{:?}` writes them. User functions are
+/// not called there.
+///
+/// The line is one text, paid for as it grows, as `to_string` pays for its
+/// own: each value's text is measured, then written into it. It keeps room,
+/// paid with it, for `null` in place of each value still to write. When
+/// the evaluation is cut, the value it was on reads `null`, and so does
+/// each value after it, written in that room, and the cut counts once in
+/// [`calls_cut`]. The line takes no more than the evaluation's bytes, or,
+/// when they cannot hold it with a `null` for each value, that line.
+pub(crate) fn print_line(exprs: &[Expr], stream_name: &str, event: &Event) -> String {
+    use std::fmt::Write as _;
     thread_local! {
         static EMPTY_FUNCTIONS: FxHashMap<String, UserFunction> = FxHashMap::default();
         static EMPTY_BINDINGS: FxHashMap<String, Value> = FxHashMap::default();
     }
+    /// What a `null` after the first takes in the line, with its space.
+    const NULL: usize = CUT_TEXT.len() + 1;
+    /// With no value named, the line starts with the stream's name and the
+    /// event's type: its one value is the event's fields.
+    fn write_head(line: &mut String, stream_name: &str, event: &Event) {
+        line.push('[');
+        line.push_str(stream_name);
+        line.push_str("] ");
+        line.push_str(&event.event_type);
+        line.push_str(": ");
+    }
+    let head = if exprs.is_empty() {
+        stream_name.len() + event.event_type.len() + "[] : ".len()
+    } else {
+        0
+    };
+    let values = exprs.len().max(1);
+    let mut line = String::new();
+    // The values written whole, and where the line ends after them.
+    let (mut whole, mut end) = (0, 0);
     evaluation(None, || {
-        let value = EMPTY_FUNCTIONS.with(|functions| {
-            EMPTY_BINDINGS.with(|bindings| {
-                eval_inner(expr, event, SequenceContext::empty(), functions, bindings)
-            })
-        });
-        match value {
-            Some(value) => display_paid(&value),
-            None if is_cut() => None,
-            None => display_paid(&Value::Null),
+        // Room for the line with a `null` for each value.
+        let least = head + values * NULL - 1;
+        pay_string(least)?;
+        line.reserve_exact(least);
+        if exprs.is_empty() {
+            pay_walk(head)?;
+            write_head(&mut line, stream_name, event);
+            end = line.len();
+            event.data.values().try_for_each(writable)?;
+            let len = written_len(format_args!("{:?}", event.data))?;
+            grow_paid(&mut line, len, 0)?;
+            write!(line, "{:?}", event.data).ok()?;
+            (whole, end) = (1, line.len());
+            return Some(());
         }
-    })
-}
-
-/// The text `.print()` writes for `event` when it names no value: its
-/// fields as `{:?}` writes them, in one evaluation that pays for the text
-/// (see [`debug_paid`]). `None` when it was cut, which counts in
-/// [`calls_cut`].
-pub(crate) fn print_fields_text(event: &Event) -> Option<String> {
-    evaluation(None, || debug_paid(event.data.values(), &event.data))
+        for (i, expr) in exprs.iter().enumerate() {
+            let value = EMPTY_FUNCTIONS.with(|functions| {
+                EMPTY_BINDINGS.with(|bindings| {
+                    eval_inner(expr, event, SequenceContext::empty(), functions, bindings)
+                })
+            });
+            if is_cut() {
+                return None;
+            }
+            let value = value.unwrap_or(Value::Null);
+            if matches!(value, Value::Array(_) | Value::Map(_)) {
+                writable(&value)?;
+            }
+            let space = usize::from(i > 0);
+            let len = written_len(format_args!("{value}"))?;
+            grow_paid(&mut line, space + len, (values - 1 - i) * NULL)?;
+            if i > 0 {
+                line.push(' ');
+            }
+            write!(line, "{value}").ok()?;
+            (whole, end) = (i + 1, line.len());
+        }
+        Some(())
+    });
+    if whole < values {
+        // Cut: the value it was on, and each after it, read `null`.
+        line.truncate(end);
+        if end == 0 && exprs.is_empty() {
+            write_head(&mut line, stream_name, event);
+        }
+        for i in whole..values {
+            if i > 0 {
+                line.push(' ');
+            }
+            line.push_str(CUT_TEXT);
+        }
+    }
+    line
 }
 
 /// The text `.log()` writes for `event`: the value of its field `field` as

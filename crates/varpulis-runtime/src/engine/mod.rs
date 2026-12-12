@@ -1852,7 +1852,7 @@ impl Engine {
     /// What each evaluation of the program's expressions may spend: a
     /// `.where()`, the fields of an `.emit()` or of a `.select()`, a
     /// `.process()` call, a sequence step's condition, a top-level
-    /// variable's initial value, a value `.print()` writes with its text,
+    /// variable's initial value, the line `.print()` writes for an event,
     /// the text `.log()` writes. [`EvalBudget::DEFAULT`] unless
     /// [`Self::set_eval_budget`] changed it.
     pub const fn eval_budget(&self) -> EvalBudget {

@@ -38,7 +38,7 @@ An outermost evaluation is what the engine evaluates for one operator on
 one event, or once: a `.where()` on one event, the fields of an `.emit()`
 or of a `.select()` on one event, the call of a `.process()` function, a
 sequence step's condition, a top-level variable's initial value, an
-alert's message, a value `.print()` writes with its text, the text
+alert's message, the line `.print()` writes for one event, the text
 `.log()` writes. Each starts with a full `EvalBudget`, which the
 evaluations nested in it (the calls it makes) share:
 
@@ -61,18 +61,18 @@ evaluations nested in it (the calls it makes) share:
   own allocation, its table and an entry per key with the key's bytes, an
   emitted event the size it takes once emitted. A list, a map or a text that
   grows pays for each allocation it grows into: `push` on a full list, `set`
-  of a new key, the text `to_string`, `join`, `lower` and `upper` write, and
-  the text `.print()` and `.log()` write. The text of a number, a time or a
-  duration pays its length. The scratch space that `unique`, `sort`, the
-  functions reading a list's numbers (`sum`, `avg`, `min`, `max`,
+  of a new key, the text `to_string`, `join`, `lower` and `upper` write, the
+  line `.print()` writes and the text `.log()` writes. The text of a number,
+  a time or a duration pays its length. The scratch space that `unique`,
+  `sort`, the functions reading a list's numbers (`sum`, `avg`, `min`, `max`,
   `variance`) and the aggregates over a Kleene closure's events take is paid
-  the same way. A list built from values the evaluation already holds
-  (moved, not copied) pays its own allocation and its slots. A value the
-  evaluation reads and keeps (a name bound to a list, a field of the event)
-  is copied and pays for the copy; a name it only reads (`len(xs)`, the list
-  in `xs[i]`, `a == b`, the receiver of a method) is borrowed: nothing is
-  copied. What the evaluator allocates for its own work on a node, whose
-  size follows the program and not its input (the arguments of a call, a
+  the same way. A list built from values the evaluation already holds (moved,
+  not copied) pays its own allocation and its slots. A value the evaluation
+  reads and keeps (a name bound to a list, a field of the event) is copied
+  and pays for the copy; a name it only reads (`len(xs)`, the list in
+  `xs[i]`, `a == b`, the receiver of a method) is borrowed: nothing is
+  copied. What the evaluator allocates for its own work on a node, whose size
+  follows the program and not its input (the arguments of a call, a
   function's table of bindings, a name it looks up), is freed when the node
   ends; the node's steps pay for it.
 
@@ -112,26 +112,28 @@ both:
   in every stream and every stage it reaches and in every run of a
   pattern it is offered to. An evaluation cut on its own budget takes the
   steps it had taken.
-- **Bytes.** An event emitted while the input event is handled, by an
-  `emit` statement, an `.emit()` or a `.select()`, is held until the input
-  event is done: in the lists between the stages, in the output, in what
-  `Program::feed` returns. Its whole size comes off the input event's
-  bytes: the event, its table of fields and their names, as an emitted
-  event is paid for, and the values in its fields, at the bytes a copy of
-  them is paid. The evaluation that emits it pays for the values as it
-  builds them, and holds them against the input event's bytes once they
-  are built, a step for each element and entry of a list or a map among
-  them. Each copy of an event that the engine makes while it handles the
+- **Bytes.** An event emitted while the input event is handled, by an `emit`
+  statement, an `.emit()` or a `.select()`, is held until the input event is
+  done: in the lists between the stages, in the output, in what
+  `Program::feed` returns. Its whole size comes off the input event's bytes:
+  the event, its table of fields and their names, as an emitted event is
+  paid for, and the values in its fields, at the bytes a copy of them is
+  paid. The evaluation that emits it pays for the values as it builds them,
+  and holds them against the input event's bytes once they are built, a step
+  for each element and entry of a list or a map among them. An `emit`
+  statement emits only in a `.process()` call, which collects its event:
+  elsewhere it builds its event under the evaluation's budget alone, and
+  drops it. Each copy of an event that the engine makes while it handles the
   input event, and holds until the input event is done, comes off its bytes
   too, at its whole size, before it is made: an event a stream passes on
   under its own name, the output's copy of an event that something else
   still holds, the copy an `.enrich()` or a `.score()` adds its fields to,
-  the event a `.forecast()` makes with the fields of the event it
-  forecasts on, the copy of a late event a side output takes. Every event
-  emitted counts once until the input event is done, even if a later
-  operator drops it; the events of an evaluation that is cut are not
-  emitted and do not count. What an evaluation builds and frees along the
-  way is bounded by its own bytes.
+  the event a `.forecast()` makes with the fields of the event it forecasts
+  on, the copy of a late event a side output takes. Every event emitted
+  counts once until the input event is done, even if a later operator drops
+  it; the events of an evaluation that is cut are not emitted and do not
+  count. What an evaluation builds and frees along the way is bounded by its
+  own bytes.
 
 An evaluation starts with the lesser of its own budget and what the input
 event has left. One that goes past what the input event has left is cut,
@@ -187,13 +189,13 @@ An evaluation that goes past its steps or its bytes is cut, as one whose
 calls nest too deep is: it has no value, nothing in it turns it into one
 (`coalesce`, `is_null`, `??`), the `.where()` and the `.select()` drop
 their event, the `.emit()` emits nothing, a `.process()` call emits none
-of what it had emitted, an alert whose message is cut is not sent, a value
-`.print()` writes or a text `.log()` writes is written as `null`, and it
-counts in `LossCounters::calls_cut`. That counter is the count of
-evaluations cut, for any of five reasons: calls nested too deep, steps
-spent, bytes spent, a value nested too deep, the input event's budget
-spent. The engine logs the reason in words, at most once every ten
-seconds per thread, with the
+of what it had emitted, an alert whose message is cut is not sent, a text
+`.log()` writes is written as `null`, as are the value a `.print()` was
+writing and each after it in its line, and it counts in
+`LossCounters::calls_cut`. That counter is the count of evaluations cut,
+for any of five reasons: calls nested too deep, steps spent, bytes spent,
+a value nested too deep, the input event's budget spent. The engine logs
+the reason in words, at most once every ten seconds per thread, with the
 number of evaluations cut since the previous line (WebAssembly, which has
 no clock there, logs the 1st, 2nd, 4th, 8th...).
 
@@ -325,8 +327,9 @@ fields, paid for the same way.
 - The input event's bytes count the events that an `emit` statement, an
   `.emit()` or a `.select()` emits, with their values, and the copies of
   events the engine holds until the input event is done. The events an
-  aggregate, a join or a sequence match makes are not counted against
-  them, nor the topic a `.to()` computes.
+  aggregate, a join or a sequence match makes are not counted against them,
+  nor the copies a `.to()` hands its sink and the topics it computes for
+  them.
 - A list or map nested past 64 levels cannot be built in VPL, although the
   parser accepts expressions nested up to 256 levels.
 - A loop that copies a growing list on each pass (`xs := push(xs, v)`)

@@ -3,10 +3,14 @@
 //! engine keeps its own, and each event of a batch has its own, in a run
 //! through a batch-safe stream too. A handling dropped where it waits
 //! leaves the meter of the handling it runs inside as it found it. The
-//! copies of events the engine outputs come off the input event's bytes.
-//! A hot reload keeps the budget.
+//! copies of events the engine outputs come off the input event's bytes,
+//! and so do the copy a side output takes of a late event and the copy an
+//! `.enrich()` passes on. A hot reload keeps the budget.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 
 use async_trait::async_trait;
 use tokio::sync::{mpsc, Mutex};
@@ -102,6 +106,40 @@ async fn an_input_event_keeps_what_it_spent_across_a_wait_and_each_engine_its_ow
     b.unwrap();
     assert!(output(&mut first_out, "S", "v").is_empty());
     assert_eq!(first.loss_counters().calls_cut, 2);
+    assert_eq!(output(&mut second_out, "S", "v"), vec![Value::Int(100)]);
+    assert_eq!(second.loss_counters().calls_cut, 0);
+}
+
+/// Poll `future` once.
+async fn poll_once<F: Future + ?Sized>(future: &mut Pin<Box<F>>) -> Poll<F::Output> {
+    std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_engine_resumed_while_another_waits_goes_on_with_its_own_input_events_budget() {
+    // About 600 steps before the sink and 600 after it for n = 200, of the
+    // input event's 1 000; about 300 and 300 for n = 100.
+    let source = format!(
+        "connector Out = console()\n\nevent T:\n    n: int\n\n{SPIN}\nstream S = T\n    .where(spin(n) > 0)\n    .to(Out)\n    .where(spin(n) > 0)\n    .emit(v: n)\n"
+    );
+    let budget = EvalBudget::new(1_000, 1 << 20);
+    let (mut first, mut first_out) = engine(&source, budget);
+    let (mut second, mut second_out) = engine(&source, budget);
+    // Each engine's handling waits at its sink, the first's suspended
+    // before the second's starts; the first then resumes and ends while
+    // the second still waits.
+    {
+        let mut a = Box::pin(first.process(t(200)));
+        let mut b = Box::pin(second.process(t(100)));
+        assert!(poll_once(&mut a).await.is_pending());
+        assert!(poll_once(&mut b).await.is_pending());
+        a.await.unwrap();
+        b.await.unwrap();
+    }
+    // The first input event has 400 steps left after its sink: its second
+    // `.where()` is cut. The second's has 700, and passes.
+    assert!(output(&mut first_out, "S", "v").is_empty());
+    assert_eq!(first.loss_counters().calls_cut, 1);
     assert_eq!(output(&mut second_out, "S", "v"), vec![Value::Int(100)]);
     assert_eq!(second.loss_counters().calls_cut, 0);
 }
@@ -279,22 +317,25 @@ async fn another_engines_handling_dropped_inside_a_sink_leaves_the_input_events_
     assert_eq!(handled_inside_a_sink(true).await, (vec![], 1));
 }
 
+/// `S` emits `n` events for each `T`, each with a copy of the `T`'s `s`.
+const EMITS: &str = "event T:\n    n: int\n    s: str\n\nevent E:\n    i: int\n    s: str\n\nfn many(n: int, s: str):\n    for i in 0..n:\n        emit E(i: i, s: s)\n\nstream S = T\n    .process(many(n, s))\n";
+
+/// A `T` with `n` and a string `s` of 1 000 bytes.
+fn with_string(n: i64) -> Event {
+    Event::new("T")
+        .with_field("n", n)
+        .with_field("s", "x".repeat(1000))
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn the_copies_the_engine_outputs_come_off_the_input_events_bytes() {
     // `S` emits `n` events, each with a string of 1 000 bytes, about 1.7 KB
-    // with the rest of it; three streams pass them on to a sink, each with a
-    // copy of every event. The output takes a copy of each event it sends,
-    // `S`'s and the three streams'.
-    let mut source = String::from(
-        "connector Out = console()\n\nevent T:\n    n: int\n    s: str\n\nevent E:\n    i: int\n    s: str\n\nfn many(n: int, s: str):\n    for i in 0..n:\n        emit E(i: i, s: s)\n\nstream S = T\n    .process(many(n, s))\n",
-    );
-    for k in 1..=3 {
-        source.push_str(&format!(
-            "\nstream P{k} = S\n    .where(i >= 0)\n    .to(Out)\n"
-        ));
-    }
+    // with the rest of it. The stream's output, queued for the streams that
+    // read it, holds each one, and the channel takes a copy of each event
+    // it is sent. No stream passes an event on: the output's copies are
+    // the only ones.
     let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 64 << 10);
-    let (mut engine, mut out) = engine(&source, budget);
+    let (mut engine, mut out) = engine(EMITS, budget);
     let held = |engine_out: &mut mpsc::Receiver<Event>| {
         let (mut events, mut bytes) = (0, 0);
         while let Ok(event) = engine_out.try_recv() {
@@ -305,26 +346,66 @@ async fn the_copies_the_engine_outputs_come_off_the_input_events_bytes() {
         }
         (events, bytes)
     };
-    let with_string = |n: i64| {
-        Event::new("T")
-            .with_field("n", n)
-            .with_field("s", "x".repeat(1000))
-    };
-    // Four events of `S`, the streams' twelve copies and the output's
-    // sixteen fit in 64 KiB.
+    // Four events of `S` and their four copies fit in 64 KiB.
     engine.process(with_string(4)).await.unwrap();
-    assert_eq!(held(&mut out), (16, 16_000));
+    assert_eq!(held(&mut out), (4, 4_000));
     assert_eq!(engine.loss_counters().calls_cut, 0);
-    // Thirty events of `S` fit, with their values, and some of the copies:
-    // those past the input event's bytes are not made, and each event left
-    // without its copy goes no further and counts in `calls_cut`.
+    // Thirty events of `S` fit, with their values, about 51 KB, and some
+    // of their copies: those past the input event's bytes are not made,
+    // and each event left without its copy is not sent, counted in
+    // `calls_cut`.
     engine.process(with_string(30)).await.unwrap();
     let (events, bytes) = held(&mut out);
     let cut = engine.loss_counters().calls_cut;
-    assert!(cut > 0, "{events} events, {bytes} bytes");
-    assert!(
-        bytes as u64 <= budget.bytes(),
-        "{events} events, {bytes} bytes"
-    );
-    assert_eq!(events + cut as usize, 120);
+    assert!((1..30).contains(&events), "{events} events, {bytes} bytes");
+    assert_eq!(events + cut as usize, 30);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_copy_a_side_output_takes_of_a_late_event_comes_off_its_bytes() {
+    // A `T` at 0.5 s comes after the clock reached 2 s, past the stream's
+    // second of lateness: the side output takes a copy of it, about 4.7 KB
+    // with its string of 4 000 bytes. The window the event at 2 s closes
+    // emits an event of about 0.6 KB, which its own input event holds with
+    // the output's copy.
+    let source = "event T:\n    s: str\n\nstream W = T\n    .watermark(out_of_order: 0s)\n    .allowed_lateness(1s)\n    .window(1s)\n    .aggregate(n: count())\n    .emit(n: n)\n";
+    let at = |ms: i64| {
+        let time = chrono::DateTime::from_timestamp_millis(1_700_000_000_000 + ms).unwrap();
+        Event::new("T").with_timestamp(time)
+    };
+    for (bytes, sent) in [(64 << 10, 1), (2 << 10, 0)] {
+        let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), bytes);
+        let (mut engine, mut out) = engine(source, budget);
+        engine.set_late_data_side_output("W", "Late");
+        engine.process(at(0)).await.unwrap();
+        engine.process(at(2_000)).await.unwrap();
+        assert_eq!(output(&mut out, "W", "n"), vec![Value::Int(1)], "{bytes}");
+        let late = at(500).with_field("s", "x".repeat(4000));
+        engine.process(late).await.unwrap();
+        // Past the input event's 2 KiB, the copy is not made, and counts.
+        let side = output(&mut out, "Late", "s");
+        assert_eq!(side, vec![Value::str("x".repeat(4000)); sent], "{bytes}");
+        assert_eq!(engine.loss_counters().calls_cut, 1 - sent as u64, "{bytes}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_copy_an_enrich_passes_on_comes_off_the_input_events_bytes() {
+    // Nothing listens there: each lookup fails, and the `.enrich()` passes
+    // on a copy of the event with its fallback, about 4.7 KB with the
+    // event's string of 4 000 bytes. The event the `.emit()` makes of it,
+    // with the output's copy, takes about 1.2 KB.
+    let source = "connector Api = http(url: \"http://127.0.0.1:9\")\n\nevent T:\n    n: int\n    s: str\n\nstream S = T\n    .enrich(Api, key: n, fields: [name], timeout: 1s, fallback: \"none\")\n    .emit(name: name)\n";
+    for (bytes, sent) in [(64 << 10, 1), (2 << 10, 0)] {
+        let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), bytes);
+        let (mut engine, mut out) = engine(source, budget);
+        let event = Event::new("T")
+            .with_field("n", 1)
+            .with_field("s", "x".repeat(4000));
+        engine.process(event).await.unwrap();
+        // Past the input event's 2 KiB, the copy is not made, and counts.
+        let names = output(&mut out, "S", "name");
+        assert_eq!(names, vec![Value::str("none"); sent], "{bytes}");
+        assert_eq!(engine.loss_counters().calls_cut, 1 - sent as u64, "{bytes}");
+    }
 }

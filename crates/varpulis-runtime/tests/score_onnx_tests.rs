@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 use varpulis_parser::parse;
 use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
+use varpulis_runtime::EvalBudget;
 
 const MODEL_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -97,6 +98,43 @@ async fn test_score_enriches_event_with_fraud_probability() {
         "Suspicious tx fraud_prob should be > 0.9, got {}",
         fraud_prob
     );
+}
+
+/// The `.score()` passes on a copy of its event with the model's output,
+/// about 4.7 KB with the event's string of 4 000 bytes, held until its
+/// input event is done. The event the `.emit()` makes of it, with the
+/// output's copy, takes about 1.2 KB. Past the input event's 2 KiB, the
+/// copy is not made, the event goes no further, and it counts in
+/// `calls_cut`.
+#[tokio::test]
+async fn the_copy_a_score_passes_on_comes_off_the_input_events_bytes() {
+    let program = parse(&format!(
+        r#"stream Scored = TradeEvent
+    .score(model: "{MODEL_PATH}", inputs: [amount, velocity, distance], outputs: [fraud_prob])
+    .emit(fraud_prob: fraud_prob)"#
+    ))
+    .expect("Failed to parse program");
+    for (bytes, sent) in [(64 << 10, 1), (2 << 10, 0)] {
+        let (tx, mut rx) = mpsc::channel::<Event>(100);
+        let mut engine = Engine::new(tx);
+        engine.load(&program).expect("Failed to load program");
+        engine.set_event_budget(EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), bytes));
+        let event = Event::new("TradeEvent")
+            .with_field("amount", 50.0f64)
+            .with_field("velocity", 2.0f64)
+            .with_field("distance", 10.0f64)
+            .with_field("note", "x".repeat(4000));
+        engine
+            .process(event)
+            .await
+            .expect("Failed to process event");
+        let mut results = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            results.push(event);
+        }
+        assert_eq!(results.len(), sent, "{bytes}");
+        assert_eq!(engine.loss_counters().calls_cut, 1 - sent as u64, "{bytes}");
+    }
 }
 
 #[tokio::test]
