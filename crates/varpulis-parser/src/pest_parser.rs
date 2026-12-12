@@ -2746,7 +2746,7 @@ fn parse_config_value(pair: pest::iterators::Pair<Rule>) -> ParseResult<ConfigVa
             Ok(ConfigValue::Array(values))
         }
         Rule::integer => Ok(ConfigValue::Int(inner.as_str().parse().unwrap_or(0))),
-        Rule::float => Ok(ConfigValue::Float(inner.as_str().parse().unwrap_or(0.0))),
+        Rule::float => float_literal(&inner).map(ConfigValue::Float),
         Rule::string => Ok(ConfigValue::Str(string_literal_value(inner.as_str()))),
         Rule::duration => Ok(ConfigValue::Duration(
             parse_duration(inner.as_str()).map_err(ParseError::InvalidDuration)?,
@@ -3687,6 +3687,26 @@ fn parse_if_expr(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr> {
     })
 }
 
+/// A float literal as written, or the error that names it when it is past
+/// the floats (`1.0e999`): a float is finite. Expressions, operator
+/// arguments and config values read their floats through it.
+fn float_literal(pair: &pest::iterators::Pair<Rule>) -> ParseResult<f64> {
+    let written = pair.as_str();
+    match written.parse::<f64>() {
+        Ok(f) if f.is_finite() => Ok(f),
+        _ => Err(ParseError::Located {
+            line: 0,
+            column: 0,
+            position: source_span(pair).start,
+            message: format!("`{written}` is past the floats"),
+            hint: Some(
+                "a float is finite, from -1.7976931348623157e308 to 1.7976931348623157e308"
+                    .to_string(),
+            ),
+        }),
+    }
+}
+
 fn parse_literal(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr> {
     let inner = pair.into_inner().expect_next("literal value")?;
 
@@ -3696,11 +3716,7 @@ fn parse_literal(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr> {
             .parse::<i64>()
             .map(Expr::Int)
             .map_err(|e| ParseError::InvalidNumber(format!("'{}': {}", inner.as_str(), e))),
-        Rule::float => inner
-            .as_str()
-            .parse::<f64>()
-            .map(Expr::Float)
-            .map_err(|e| ParseError::InvalidNumber(format!("'{}': {}", inner.as_str(), e))),
+        Rule::float => float_literal(&inner).map(Expr::Float),
         Rule::string => Ok(Expr::Str(string_literal_value(inner.as_str()))),
         Rule::duration => parse_duration(inner.as_str())
             .map(Expr::Duration)

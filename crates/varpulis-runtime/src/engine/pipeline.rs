@@ -1731,9 +1731,16 @@ fn execute_op_common(
                                     }
                                     _ => 0.0,
                                 };
-                                trend_event
-                                    .data
-                                    .insert(info.output_alias.clone().into(), Value::Float(result));
+                                // A result past the floats has no value: left
+                                // out, and counted, as a window's aggregate.
+                                match varpulis_core::arith::finite(result) {
+                                    Some(value) => {
+                                        trend_event
+                                            .data
+                                            .insert(info.output_alias.clone().into(), value);
+                                    }
+                                    None => super::evaluator::count_left_out(1),
+                                }
                             }
                         }
 

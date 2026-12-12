@@ -164,11 +164,14 @@ impl Value {
         Self::Str(s.as_ref().into())
     }
 
-    /// Extracts an integer value, coercing floats by truncation.
+    /// Extracts an integer value. A float gives the integer it truncates
+    /// to, toward zero, when it is finite and within the integers (2.9
+    /// gives 2), and `None` otherwise: a NaN, an infinity, 9.3e18
+    /// ([`crate::arith::whole`]).
     pub const fn as_int(&self) -> Option<i64> {
         match self {
             Self::Int(n) => Some(*n),
-            Self::Float(n) => Some(*n as i64),
+            Self::Float(f) => crate::arith::whole(*f),
             _ => None,
         }
     }
@@ -511,6 +514,15 @@ mod tests {
     #[test]
     fn test_as_int_from_float() {
         assert_eq!(Value::Float(3.7).as_int(), Some(3));
+        assert_eq!(Value::Float(2.9).as_int(), Some(2));
+        assert_eq!(Value::Float(-2.9).as_int(), Some(-2));
+    }
+
+    #[test]
+    fn as_int_has_no_value_for_a_float_that_is_not_an_integer() {
+        for f in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 9.3e18, -9.3e18] {
+            assert_eq!(Value::Float(f).as_int(), None, "{f}");
+        }
     }
 
     #[test]

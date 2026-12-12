@@ -572,7 +572,9 @@ total > 5 then "alert" else "ok"`.
 
 The `if` statement of a function body is not an expression: on such a
 condition it takes its `else` block (or the next `elif` whose condition is
-`true`), and a `while` loop stops. Neither is counted.
+`true`), and a `while` loop stops. A `for` over a range whose bound has no
+value runs no pass, and a `:=` whose value has none keeps the variable's
+value. None of these is counted.
 
 ### Loops
 

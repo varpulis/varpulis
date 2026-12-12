@@ -889,11 +889,13 @@ impl AggregateFunc for P99 {
     }
 }
 
-/// Put `value` in `result` under `alias`, unless it is no value
-/// ([`NO_VALUE`], NaN): that one is left out, and counted in
-/// `values_left_out`.
-fn put(result: &mut AggResult, alias: &str, value: Value) {
-    if matches!(value, Value::Float(f) if f.is_nan()) {
+/// Put `value` in `result` under `alias`, unless it is a float that is not
+/// finite: no value ([`NO_VALUE`], NaN), or a result past the floats (a
+/// `sum` or an `avg` of large numbers). That one is left out of the
+/// window's result, and counted in `values_left_out`. The columnar path
+/// puts its results here too.
+pub(crate) fn put(result: &mut AggResult, alias: &str, value: Value) {
+    if matches!(value, Value::Float(f) if !f.is_finite()) {
         crate::engine::evaluator::count_left_out(1);
     } else {
         result.insert(alias.to_string(), value);

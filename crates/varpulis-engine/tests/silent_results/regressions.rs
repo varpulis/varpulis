@@ -1382,7 +1382,7 @@ fn a_float_with_no_integer_is_not_rounded_to_one() {
     for f in ["floor", "ceil", "round", "to_int"] {
         for arg in [
             "sqrt(-1.0)",
-            "10.0 ** 400",
+            "y ** 2000",
             "y * 10.0 ** 300",
             "-y * 10.0 ** 300",
         ] {

@@ -1494,6 +1494,66 @@ mod arrow_parity_tests {
         }
     }
 
+    /// 40 readings of 1e308, past the batch the columnar path takes: their
+    /// sum and their average are past the floats. Each path leaves both out
+    /// of the result and counts them; `min`, `max` and `count` stay.
+    #[test]
+    fn np_a_sum_past_the_floats_is_left_out_on_both_paths() {
+        use crate::engine::evaluator::values_left_out;
+        let events: Vec<SharedEvent> = (0..40)
+            .map(|_| Arc::new(Event::new("Reading").with_field("value", Value::Float(1e308))))
+            .collect();
+        let before = values_left_out();
+        let col = make_np_state()
+            .apply_columnar(&events)
+            .expect("columnar path should succeed");
+        assert_eq!(values_left_out() - before, 2);
+        let before = values_left_out();
+        let row = make_np_state().apply_row(&events);
+        assert_eq!(values_left_out() - before, 2);
+        for out in [&col, &row] {
+            assert!(!out.contains_key("s") && !out.contains_key("a"), "{out:?}");
+            assert_eq!(out.get("mx"), Some(&Value::Float(1e308)));
+            assert_eq!(out.get("c"), Some(&Value::Int(40)));
+        }
+    }
+
+    /// As above, in two groups of 20: each group's sum and average are left
+    /// out and counted.
+    #[test]
+    fn a_sum_past_the_floats_is_left_out_of_each_group_on_both_paths() {
+        use crate::engine::evaluator::values_left_out;
+        let events: Vec<SharedEvent> = (0..40)
+            .map(|i| {
+                Arc::new(
+                    Event::new("Reading")
+                        .with_field("device_id", Value::Str(format!("d{}", i % 2).into()))
+                        .with_field("value", Value::Float(1e308)),
+                )
+            })
+            .collect();
+        let before = values_left_out();
+        let col = normalise(
+            make_state()
+                .apply_columnar(&events)
+                .expect("columnar path should succeed"),
+        );
+        assert_eq!(values_left_out() - before, 4);
+        let before = values_left_out();
+        let row = normalise(make_state().apply_row(&events));
+        assert_eq!(values_left_out() - before, 4);
+        for out in [&col, &row] {
+            assert_eq!(out.len(), 2);
+            for group in out.values() {
+                assert!(
+                    !group.contains_key("s") && !group.contains_key("a"),
+                    "{group:?}"
+                );
+                assert_eq!(group.get("c"), Some(&Value::Int(20)));
+            }
+        }
+    }
+
     #[test]
     fn np_persistent_schema_cache() {
         // Phase 3a-specific: two successive `apply()` calls must re-use

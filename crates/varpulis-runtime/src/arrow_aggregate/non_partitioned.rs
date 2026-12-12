@@ -66,12 +66,13 @@ impl NonPartitionedColumnarAggregator {
     }
 
     /// Drain the single-group result into the `IndexMap<alias, Value>` shape
-    /// the `Aggregate` op returns.
+    /// the `Aggregate` op returns. A result that is not finite is left out
+    /// and counted, as on the row path ([`crate::aggregation::put`]).
     pub(crate) fn drain(mut self) -> IndexMap<String, Value> {
         let mut out = IndexMap::with_capacity(self.specs.len());
         for spec in &mut self.specs {
             let arr = spec.accumulator.evaluate();
-            out.insert(spec.alias.clone(), array_value_at(arr.as_ref(), 0));
+            crate::aggregation::put(&mut out, &spec.alias, array_value_at(arr.as_ref(), 0));
         }
         out
     }

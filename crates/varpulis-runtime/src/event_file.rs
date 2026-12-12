@@ -23,6 +23,12 @@
 //! BATCH 200
 //! Payment { order_id: 1, amount: 15000.0 }
 //! ```
+//!
+//! A value is `true`, `false`, `null` (or `nil`), a quoted string, an
+//! integer, a float, a list `[...]`, or else the text as written. A number
+//! is finite: text that reads as a float past the floats or not a number
+//! (`inf`, `-inf`, `nan`, `Infinity`, `1e400`) is read as that text, a
+//! string.
 
 use std::cell::RefCell;
 #[cfg(feature = "async-runtime")]
@@ -389,9 +395,12 @@ impl EventFileParser {
             return Ok(Value::Int(i));
         }
 
-        // Float
+        // Float, when finite. One past the floats or not a number (`inf`,
+        // `nan`, `1e400`) is read as the text it is, below.
         if let Ok(f) = s.parse::<f64>() {
-            return Ok(Value::Float(f));
+            if f.is_finite() {
+                return Ok(Value::Float(f));
+            }
         }
 
         // Array [v1, v2, ...]
@@ -1031,6 +1040,32 @@ mod tests {
         let events = EventFileParser::parse(source).unwrap();
         assert_eq!(events[0].event.get("temp"), Some(&Value::Int(-15)));
         assert_eq!(events[0].event.get("delta"), Some(&Value::Float(-2.5)));
+    }
+
+    /// A value that reads as a float past the floats or not a number is
+    /// read as its text, in both forms of a line; a finite float as one.
+    #[test]
+    fn a_number_that_is_not_finite_is_read_as_its_text() {
+        for word in ["inf", "-inf", "nan", "NaN", "Infinity", "1e400", "-1e400"] {
+            let events =
+                EventFileParser::parse(&format!("Data {{ v: {word}, w: 1e300 }}\nData({word})"))
+                    .unwrap();
+            assert_eq!(
+                events[0].event.get("v"),
+                Some(&Value::Str(word.into())),
+                "{word}"
+            );
+            assert_eq!(
+                events[0].event.get("w"),
+                Some(&Value::Float(1e300)),
+                "{word}"
+            );
+            assert_eq!(
+                events[1].event.get("field_0"),
+                Some(&Value::Str(word.into())),
+                "{word}"
+            );
+        }
     }
 
     #[test]

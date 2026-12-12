@@ -745,3 +745,46 @@ fn an_alias_qualified_trend_aggregate_still_compiles() {
         "the documented form must still compile"
     );
 }
+
+// ===========================================================================
+// A field aggregate past the floats has no value
+// ===========================================================================
+
+/// `sum_trends(rising.price)` over prices of 1.0e308 is past the floats
+/// from the second one on: such a result has no `total`, counted once in
+/// `values_left_out`; `cnt` stays. The `.emit()` reads `total` with `is
+/// null` and `coalesce`, which have a value either way.
+#[tokio::test]
+async fn a_trend_sum_past_the_floats_is_left_out_and_counted() {
+    let program = r"
+        stream Big = StockTick as first
+            -> all StockTick as rising
+            .within(60s)
+            .trend_aggregate(
+                cnt: count_trends(),
+                total: sum_trends(rising.price)
+            )
+            .emit(cnt: cnt, total_left_out: total is null, total: coalesce(total, 0.0))
+    ";
+    let events = r#"
+        StockTick { symbol: "AAA", price: 1.0e308 }
+        StockTick { symbol: "AAA", price: 1.0e308 }
+        StockTick { symbol: "AAA", price: 1.0e308 }
+    "#;
+    let before = crate::engine::evaluator::values_left_out();
+    let results = run_scenario(program, events).await;
+    let left_out = crate::engine::evaluator::values_left_out() - before;
+    let without_total = results
+        .iter()
+        .filter(|r| r.data.get("total_left_out") == Some(&Value::Bool(true)))
+        .count();
+    assert!(without_total > 0, "{results:?}");
+    assert_eq!(left_out, without_total as u64, "{results:?}");
+    for result in &results {
+        assert!(result.data.contains_key("cnt"), "{result:?}");
+        match result.data.get("total") {
+            Some(Value::Float(total)) => assert!(total.is_finite(), "{result:?}"),
+            other => panic!("{other:?} in {result:?}"),
+        }
+    }
+}

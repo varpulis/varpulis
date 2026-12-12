@@ -2,6 +2,11 @@
 //!
 //! Parses CSV payloads into events. Each row becomes one event.
 //! The first row is expected to contain column headers that map to event field names.
+//!
+//! A value is an integer, a float, `true` or `false` in any case, null for
+//! an empty value, or else the text as written. A number is finite: text
+//! that reads as a float past the floats or not a number (`inf`, `-inf`,
+//! `nan`, `Infinity`, `1e400`) is read as that text, a string.
 
 #[cfg(feature = "csv-converter")]
 use varpulis_core::Event;
@@ -102,9 +107,11 @@ fn parse_csv_value(s: &str) -> varpulis_core::Value {
     if let Ok(i) = s.parse::<i64>() {
         return varpulis_core::Value::Int(i);
     }
-    // Try float
+    // Try float, when finite: one past the floats or not a number is text.
     if let Ok(f) = s.parse::<f64>() {
-        return varpulis_core::Value::Float(f);
+        if f.is_finite() {
+            return varpulis_core::Value::Float(f);
+        }
     }
     // Try boolean
     match s.to_lowercase().as_str() {
@@ -129,5 +136,39 @@ impl CsvConverter {
     /// Create a new CSV converter stub.
     pub const fn new() -> Self {
         Self
+    }
+}
+
+#[cfg(all(test, feature = "csv-converter"))]
+mod tests {
+    use varpulis_core::Value;
+
+    use super::*;
+
+    /// A value that reads as a float past the floats or not a number is
+    /// read as its text; a finite float, an integer and a bool as
+    /// themselves.
+    #[test]
+    fn a_number_that_is_not_finite_is_read_as_its_text() {
+        for word in ["inf", "-inf", "nan", "NaN", "Infinity", "1e400", "-1e400"] {
+            assert_eq!(parse_csv_value(word), Value::Str(word.into()), "{word}");
+        }
+        assert_eq!(parse_csv_value("1e300"), Value::Float(1e300));
+        assert_eq!(parse_csv_value("-2.5"), Value::Float(-2.5));
+        assert_eq!(parse_csv_value("42"), Value::Int(42));
+        assert_eq!(parse_csv_value("TRUE"), Value::Bool(true));
+        assert_eq!(parse_csv_value(""), Value::Null);
+    }
+
+    #[test]
+    fn a_row_carries_the_text_of_a_number_that_is_not_finite() {
+        let events = CsvConverter::new()
+            .deserialize("Reading", b"v,w\ninf,1.5\n1e400,-nan\n")
+            .unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].get("v"), Some(&Value::Str("inf".into())));
+        assert_eq!(events[0].get("w"), Some(&Value::Float(1.5)));
+        assert_eq!(events[1].get("v"), Some(&Value::Str("1e400".into())));
+        assert_eq!(events[1].get("w"), Some(&Value::Str("-nan".into())));
     }
 }

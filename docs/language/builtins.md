@@ -29,6 +29,12 @@ These functions work within `.aggregate()` blocks on windowed streams.
 | `p95(expr)` | 95th percentile | `p95(latency)` | Implemented |
 | `p99(expr)` | 99th percentile | `p99(latency)` | Implemented |
 
+A float is finite: an aggregate whose result is past the floats (the
+`sum` or the `avg` of two readings of 1.0e308, the `stddev` of 1.0e200 and
+-1.0e200) has no value for that window. Its field is left out of the
+window's result and counted in `values_left_out`; the other aggregates of
+the window keep theirs.
+
 An aggregate field can also be a literal (`kind: "stats"`), or combine
 aggregates and numbers with `+`, `-`, `*` and `/`:
 `octets: (max(ifInOctets) - min(ifInOctets)) * 8`, `total: sum(x) + 1`.
@@ -164,10 +170,11 @@ Available as both functions and methods: `len(s)` or `s.len()`.
 
 A list function computes from the whole list or has no value. `sum`, `avg`,
 `min`, `max` and `variance` have none for a list that holds anything but
-numbers (a string, a null, a nested list) or a NaN, and `avg`, `min`, `max`
-and `variance` none for an empty list either: `variance([])`,
-`variance(["a"])`, `variance([1, "x", 3])` and `min([1, "a"])` have no
-value. `map` has none when the result for an element has none, or, with
+numbers (a string, a null, a nested list) or a NaN, `sum`, `avg` and
+`variance` none when a sum they take is past the floats
+(`sum([1.0e308, 1.0e308])`), and `avg`, `min`, `max` and `variance` none
+for an empty list either: `variance([])`, `variance(["a"])`,
+`variance([1, "x", 3])` and `min([1, "a"])` have no value. `map` has none when the result for an element has none, or, with
 `(a, b) => expr`, when an element is not a pair of two; `filter` when its
 condition has no value for an element. Neither leaves an element out in
 silence. `sort` has none for a list that mixes strings and numbers, holds
@@ -198,15 +205,17 @@ and count it in `values_left_out`.
 | `min(a, b)` / `max(a, b)` | Min/max of two values: an integer for two integers, a float otherwise |
 | `clamp(x, lo, hi)` | Clamp to range |
 
-`round(x)`, `floor(x)`, `ceil(x)` and `to_int(x)` have no value for a NaN,
-an infinity or a float past the 64-bit integers, which they used to make 0
-or the nearest end. `round(x, n)` computes `x` times 10 to the `n` as a
-float, rounds that half away from zero, and divides back. A float holds
-most decimals approximately, and so does the product, so the result
-follows neither the decimals as written nor the float exactly:
-`round(2.675, 2)` is 2.68, as 2.675 times 100 comes to 267.5 exactly, and
-`round(1.005, 2)` is 1.0. `round(x, n)` has no value when the product is
-past the floats (`round(1e300, 15)`). `min` and `max` have no value when
+A math function has no value when its result is past the floats or is not
+a number: `sqrt(-1.0)`, `log(0.0)`, `log10(0.0)`, `exp(1000.0)` and
+`pow(10.0, 400.0)` have none. `round(x)`, `floor(x)`, `ceil(x)` and
+`to_int(x)` have no value for a NaN, an infinity or a float past the 64-bit
+integers. `round(x, n)` computes `x` times 10 to the `n` as a float, rounds
+that half away from zero, and divides back. A float holds most decimals
+approximately, and so does the product, so the result follows neither the
+decimals as written nor the float exactly: `round(2.675, 2)` is 2.68, as
+2.675 times 100 comes to 267.5 exactly, and `round(1.005, 2)` is 1.0.
+`round(x, n)` has no value when the product is past the floats
+(`round(1.0e300, 15)`). `min` and `max` have no value when
 one side is a NaN, and `abs` none for the least integer.
 
 ### Type Functions (Implemented)
@@ -217,6 +226,11 @@ one side is a NaN, and `abs` none for the least integer.
 | `to_string(x)` / `to_int(x)` / `to_float(x)` | Type conversions; `to_string` writes a string as it is and a duration as `5s` |
 | `is_null(x)` / `is_int(x)` / `is_float(x)` | Type checks |
 | `is_string(x)` / `is_bool(x)` / `is_array(x)` / `is_map(x)` | Type checks |
+
+`to_int(x)` of a float truncates toward zero (`to_int(2.9)` is 2,
+`to_int(-2.9)` is -2). `to_float(s)` of text has no value when the text
+does not read as a finite float: `to_float("inf")`, `to_float("NaN")` and
+`to_float("1e400")` have none.
 
 ### Utility Functions (Implemented)
 
@@ -333,6 +347,11 @@ where it holds something else (a string, NaN) is skipped and counted in
 the last row had no value, and the `.emit()` left their field out.
 `collect(alias.field)` counts each event it leaves out of its list for want
 of the field.
+
+A float is finite here too: `sum(t.amount)` of two amounts of 1.0e308, or
+`stddev(t.amount)` of 1.0e200 and -1.0e200, has no value. The `.emit()`
+leaves its field out and counts it in `values_left_out`, and a `.where()`
+that reads it drops the match and counts it in `filters_without_value`.
 
 ### Kleene Aggregate Example
 

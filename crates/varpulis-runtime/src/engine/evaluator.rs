@@ -24,6 +24,7 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use tracing::debug;
+use varpulis_core::arith::finite;
 use varpulis_core::ast::Expr;
 use varpulis_core::span::Spanned;
 use varpulis_core::value::FxIndexMap;
@@ -1714,6 +1715,51 @@ fn finite_order(value: &Value) -> Option<f64> {
     }
 }
 
+/// `f` of a number, as a float: `None` for anything but a number, and when
+/// the result is not finite (`sqrt(-1.0)`, `log(0)`, `exp(1000)`).
+#[inline]
+fn number_to_float(value: &Value, f: impl Fn(f64) -> f64) -> Option<Value> {
+    match value {
+        Value::Int(n) => finite(f(*n as f64)),
+        Value::Float(x) => finite(f(*x)),
+        _ => None,
+    }
+}
+
+/// The element `i` names in a list of `len`: from the start for 0 and up,
+/// from the end below 0 (`-1` is the last). `None` outside the list, for
+/// `i >= len` and `i < -len`. An index, `get` and `set` read it.
+#[inline]
+fn position(i: i64, len: usize) -> Option<usize> {
+    let len = i64::try_from(len).ok()?;
+    let at = if i < 0 { i.checked_add(len)? } else { i };
+    if (0..len).contains(&at) {
+        usize::try_from(at).ok()
+    } else {
+        None
+    }
+}
+
+/// The elements a slice `[start:end]` of a list or a string of `len` takes,
+/// by the rule of Python slices: a bound below 0 counts from the end, as an
+/// index does, and one past either end stops there; a bound not written is
+/// the start or the end. A start at or past the end takes none (`start ==
+/// end`).
+fn slice_bounds(start: Option<i64>, end: Option<i64>, len: usize) -> (usize, usize) {
+    let n = i64::try_from(len).unwrap_or(i64::MAX);
+    let at = |bound: i64| {
+        let from_start = if bound < 0 {
+            bound.saturating_add(n)
+        } else {
+            bound
+        };
+        usize::try_from(from_start.clamp(0, n)).unwrap_or(len)
+    };
+    let start = start.map_or(0, at);
+    let end = end.map_or(len, at);
+    (start, end.max(start))
+}
+
 /// The bytes chrono writes a time into, as RFC 3339: one allocation of
 /// that size, whatever the time.
 const TIME_TEXT: usize = 38;
@@ -2340,7 +2386,12 @@ fn closure_aggregate(
             events.push(e);
         }
     }
-    Some(aggregate.apply(&events, field.as_deref()))
+    // No value ([`crate::aggregation::NO_VALUE`]) and a result past the
+    // floats are not finite: the call has none, as a window leaves them out.
+    match aggregate.apply(&events, field.as_deref()) {
+        Value::Float(f) if !f.is_finite() => None,
+        value => Some(value),
+    }
 }
 
 /// Evaluate a built-in function call.
@@ -2365,13 +2416,9 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
     match func_name {
         // Math functions
         "abs" => a.and_then(varpulis_core::arith::abs),
-        "sqrt" => a.and_then(|v| match v {
-            Value::Int(n) => Some(Value::Float((*n as f64).sqrt())),
-            Value::Float(f) => Some(Value::Float(f.sqrt())),
-            _ => None,
-        }),
+        "sqrt" => a.and_then(|v| number_to_float(v, f64::sqrt)),
         // To a whole number, an integer: none for a NaN, an infinity or a
-        // float past the integers, which the cast made 0 or the nearest end.
+        // float past the integers.
         "floor" => a.and_then(|v| match v {
             Value::Float(f) => varpulis_core::arith::whole(f.floor()).map(Value::Int),
             Value::Int(n) => Some(Value::Int(*n)),
@@ -2408,50 +2455,26 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
         "pow" if args.len() == 2 => {
             varpulis_core::arith::binary(varpulis_core::ast::BinOp::Pow, a?, b?)
         }
-        "log" => a.and_then(|v| match v {
-            Value::Int(n) => Some(Value::Float((*n as f64).ln())),
-            Value::Float(f) => Some(Value::Float(f.ln())),
-            _ => None,
-        }),
-        "log10" => a.and_then(|v| match v {
-            Value::Int(n) => Some(Value::Float((*n as f64).log10())),
-            Value::Float(f) => Some(Value::Float(f.log10())),
-            _ => None,
-        }),
-        "exp" => a.and_then(|v| match v {
-            Value::Int(n) => Some(Value::Float((*n as f64).exp())),
-            Value::Float(f) => Some(Value::Float(f.exp())),
-            _ => None,
-        }),
-        "sin" => a.and_then(|v| match v {
-            Value::Int(n) => Some(Value::Float((*n as f64).sin())),
-            Value::Float(f) => Some(Value::Float(f.sin())),
-            _ => None,
-        }),
-        "cos" => a.and_then(|v| match v {
-            Value::Int(n) => Some(Value::Float((*n as f64).cos())),
-            Value::Float(f) => Some(Value::Float(f.cos())),
-            _ => None,
-        }),
-        "tan" => a.and_then(|v| match v {
-            Value::Int(n) => Some(Value::Float((*n as f64).tan())),
-            Value::Float(f) => Some(Value::Float(f.tan())),
-            _ => None,
-        }),
+        "log" => a.and_then(|v| number_to_float(v, f64::ln)),
+        "log10" => a.and_then(|v| number_to_float(v, f64::log10)),
+        "exp" => a.and_then(|v| number_to_float(v, f64::exp)),
+        "sin" => a.and_then(|v| number_to_float(v, f64::sin)),
+        "cos" => a.and_then(|v| number_to_float(v, f64::cos)),
+        "tan" => a.and_then(|v| number_to_float(v, f64::tan)),
         // Of two numbers. A NaN has no order, so neither has a least or a
         // greatest with it: `f64::min` answered the other number.
         "min" if args.len() == 2 => match (a?, b?) {
             (Value::Int(x), Value::Int(y)) => Some(Value::Int(*x.min(y))),
             (x, y) => {
                 let (x, y) = (finite_order(x)?, finite_order(y)?);
-                Some(Value::Float(x.min(y)))
+                finite(x.min(y))
             }
         },
         "max" if args.len() == 2 => match (a?, b?) {
             (Value::Int(x), Value::Int(y)) => Some(Value::Int(*x.max(y))),
             (x, y) => {
                 let (x, y) = (finite_order(x)?, finite_order(y)?);
-                Some(Value::Float(x.max(y)))
+                finite(x.max(y))
             }
         },
 
@@ -2461,22 +2484,21 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
             let min = some_array_numbers(a?)?
                 .into_iter()
                 .fold(f64::INFINITY, f64::min);
-            Some(Value::Float(min))
+            finite(min)
         }
         "max" if args.len() == 1 => {
             let max = some_array_numbers(a?)?
                 .into_iter()
                 .fold(f64::NEG_INFINITY, f64::max);
-            Some(Value::Float(max))
+            finite(max)
         }
-        // The population variance of an array of numbers.
+        // The population variance of an array of numbers: none when a sum
+        // it takes is past the floats.
         "variance" => {
             let nums = some_array_numbers(a?)?;
             let n = nums.len() as f64;
             let mean = nums.iter().sum::<f64>() / n;
-            Some(Value::Float(
-                nums.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n,
-            ))
+            finite(nums.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n)
         }
 
         // Array/Collection functions
@@ -2677,9 +2699,10 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
             let mut args = args.into_iter();
             let (container, key) = (args.next()?, args.next()?);
             match &*key {
+                // As an index: below 0 from the end, none outside the list.
                 Value::Int(idx) if matches!(&*container, Value::Array(_)) => {
-                    let idx = *idx as usize;
-                    take_item(container, |items| (idx < items.len()).then_some(idx))
+                    let idx = *idx;
+                    take_item(container, |items| position(idx, items.len()))
                 }
                 Value::Str(key) if matches!(&*container, Value::Map(_)) => {
                     pay_walk(key.len())?;
@@ -2692,12 +2715,16 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
             let mut args = args.into_iter();
             let (container, key, val) = (args.next()?, args.next()?, args.next()?);
             match &*key {
+                // As an index: below 0 from the end. A position outside the
+                // list has no value.
                 Value::Int(idx) if matches!(&*container, Value::Array(_)) => {
-                    let idx = *idx as usize;
+                    let len = match &*container {
+                        Value::Array(items) => items.len(),
+                        _ => return None,
+                    };
+                    let at = position(*idx, len)?;
                     let mut items = own_items(container)?;
-                    if idx < items.len() {
-                        items[idx] = held(val)?;
-                    }
+                    items[at] = held(val)?;
                     Some(Value::array(items))
                 }
                 // A key the map holds takes the new value in place; a new
@@ -2725,15 +2752,16 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
             let (start, end) = range_bounds(&args)?;
             range_list(start, end, false)
         }
-        // The sum of an array of numbers; 0 for an empty list.
+        // The sum of an array of numbers; 0 for an empty list. A sum past
+        // the floats has no value, nor has an average that takes one.
         "sum" => {
             // `fold` from 0.0: `Iterator::sum` of no float is -0.0.
             let nums = array_numbers(a?)?;
-            Some(Value::Float(nums.iter().fold(0.0, |total, n| total + n)))
+            finite(nums.iter().fold(0.0, |total, n| total + n))
         }
         "avg" => {
             let nums = some_array_numbers(a?)?;
-            Some(Value::Float(nums.iter().sum::<f64>() / nums.len() as f64))
+            finite(nums.iter().sum::<f64>() / nums.len() as f64)
         }
 
         // String functions
@@ -2748,12 +2776,14 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
             Value::Bool(b) => Some(Value::Int(i64::from(*b))),
             _ => None,
         }),
+        // Text that reads as a float past the floats or not a number
+        // (`"inf"`, `"NaN"`, `"1e400"`) has none.
         "to_float" => a.and_then(|v| match v {
             Value::Int(n) => Some(Value::Float(*n as f64)),
-            Value::Float(f) => Some(Value::Float(*f)),
+            Value::Float(f) => finite(*f),
             Value::Str(s) => {
                 pay_walk(s.len())?;
-                s.parse::<f64>().ok().map(Value::Float)
+                finite(s.parse::<f64>().ok()?)
             }
             _ => None,
         }),
@@ -2980,7 +3010,11 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
                     _ => None,
                 };
                 let (x, lo, hi) = (number(x)?, number(lo)?, number(hi)?);
-                (lo <= hi).then(|| Value::Float(x.clamp(lo, hi)))
+                if lo <= hi {
+                    finite(x.clamp(lo, hi))
+                } else {
+                    None
+                }
             }
         },
 
@@ -3595,6 +3629,10 @@ fn eval_inner(
                     map.insert(key.as_str().into(), held(value)?);
                 } else if is_cut() {
                     return None;
+                } else {
+                    // A key whose value has none is left out, and counted
+                    // as an `.emit()` field is.
+                    count_left_out(1);
                 }
             }
             Some(Value::map(map))
@@ -3621,26 +3659,18 @@ fn eval_inner(
             let index_val = eval_ref(index, event, ctx, functions, bindings)?;
 
             match (&*container_val, &*index_val) {
-                (Value::Array(arr), Value::Int(idx)) => {
-                    let idx = if *idx < 0 {
-                        (arr.len() as i64 + idx) as usize
-                    } else {
-                        *idx as usize
-                    };
-                    copy(arr.get(idx)?)
-                }
+                (Value::Array(arr), Value::Int(idx)) => copy(&arr[position(*idx, arr.len())?]),
                 (Value::Map(m), Value::Str(key)) => {
                     pay_walk(key.len())?;
                     copy(m.get(&**key)?)
                 }
                 (Value::Str(s), Value::Int(idx)) => {
                     pay_walk(s.len())?;
-                    let idx = if *idx < 0 {
-                        (s.chars().count() as i64 + idx) as usize
-                    } else {
-                        *idx as usize
+                    let at = match usize::try_from(*idx) {
+                        Ok(at) => at,
+                        Err(_) => position(*idx, s.chars().count())?,
                     };
-                    let c = s.chars().nth(idx)?;
+                    let c = s.chars().nth(at)?;
                     pay_string(c.len_utf8())?;
                     Some(Value::Str(c.to_string().into()))
                 }
@@ -3648,7 +3678,9 @@ fn eval_inner(
             }
         }
 
-        // Slice: arr[1:3] or str[0:5]
+        // Slice: arr[1:3] or str[0:5], by the rule of Python slices
+        // (`slice_bounds`). A bound written has a value that is an integer,
+        // or a float `as_int` reads, or the slice has none.
         Expr::Slice {
             expr: container,
             start,
@@ -3656,19 +3688,22 @@ fn eval_inner(
         } => {
             pay_steps(1)?;
             let container_val = eval_ref(container, event, ctx, functions, bindings)?;
-            let bound = |e: &Option<Box<Expr>>| {
-                e.as_ref()
-                    .and_then(|e| eval_ref(e, event, ctx, functions, bindings))
-                    .and_then(|v| v.as_int())
+            let bound = |e: &Option<Box<Expr>>| -> Option<Option<i64>> {
+                match e {
+                    Some(e) => eval_ref(e, event, ctx, functions, bindings)?
+                        .as_int()
+                        .map(Some),
+                    None => Some(None),
+                }
             };
-            let start_val = bound(start).unwrap_or(0) as usize;
+            let start_at = bound(start)?;
+            let end_at = bound(end)?;
 
             match &*container_val {
                 Value::Array(arr) => {
-                    let end_val = bound(end).unwrap_or(arr.len() as i64) as usize;
-                    let end_val = end_val.min(arr.len());
-                    if start_val <= end_val {
-                        Some(Value::array(copy_items(&arr[start_val..end_val])?))
+                    let (from, to) = slice_bounds(start_at, end_at, arr.len());
+                    if from < to {
+                        Some(Value::array(copy_items(&arr[from..to])?))
                     } else {
                         pay_list(0)?;
                         Some(Value::array(vec![]))
@@ -3676,16 +3711,10 @@ fn eval_inner(
                 }
                 Value::Str(s) => {
                     pay_walk(s.len())?;
-                    let chars = s.chars().count();
-                    let end_val = bound(end).unwrap_or(chars as i64) as usize;
-                    let end_val = end_val.min(chars);
-                    if start_val <= end_val {
-                        let piece = char_slice(s, start_val, end_val);
-                        pay_string(piece.len())?;
-                        Some(Value::Str(piece.into()))
-                    } else {
-                        Some(Value::Str("".into()))
-                    }
+                    let (from, to) = slice_bounds(start_at, end_at, s.chars().count());
+                    let piece = char_slice(s, from, to);
+                    pay_string(piece.len())?;
+                    Some(Value::Str(piece.into()))
                 }
                 _ => None,
             }
@@ -3770,6 +3799,11 @@ fn eval_inner(
                                         let skipped = format!("_agg_skipped_{alias}_{field}");
                                         if let Some(Value::Int(n)) = event.get(&skipped) {
                                             count_left_out(u64::try_from(*n).unwrap_or(0));
+                                        }
+                                        // A sum or an average past the
+                                        // floats has no value.
+                                        if matches!(val, Value::Float(f) if !f.is_finite()) {
+                                            return None;
                                         }
                                         return copy(val);
                                     }

@@ -639,12 +639,14 @@ mod pattern_expr_tests {
             matches!(sum, Some(Value::Float(f)) if f == 0.0 && f.is_sign_positive()),
             "{sum:?}"
         );
-        // An infinity is a number.
+        // An infinity is a number: the least of [inf, 1] is 1. Their
+        // greatest is not finite, and has no value.
         let vars = vars_with_arr(vec![Value::Float(f64::INFINITY), Value::Int(1)]);
         assert_eq!(
-            eval_p(&call_fn("max", make_array_expr("arr")), &vars),
-            Some(Value::Float(f64::INFINITY))
+            eval_p(&call_fn("min", make_array_expr("arr")), &vars),
+            Some(Value::Float(1.0))
         );
+        assert_eq!(eval_p(&call_fn("max", make_array_expr("arr")), &vars), None);
     }
 
     #[test]

@@ -13,15 +13,19 @@
 | `-` (unary) | Negation | `-a` |
 
 Two integers give an integer, and it is exact: `+`, `-`, `*` and `**` have
-no value past the 64-bit integers. On literals they used to wrap
-(`9223372036854775807 + 1` was negative, `2 ** 70` was 0), and on a field
-`**` stopped at the largest integer (`x ** 53` was 9223372036854775807 for
-an `x` of 3). `/` truncates
-toward zero (`-7 / 2` is -3), `%` takes the sign of its left side (`-7 % 3`
-is -1), and both have no value when they divide by zero. `a ** b` of two
-integers is an integer when `b` is 0 or more and a float when `b` is below
-zero (`2 ** -1` is 0.5). An integer and a float give a float. `-` and
-`abs()` of the least integer have no value. `+` also joins two strings.
+no value past the 64-bit integers (`9223372036854775807 + 1`, `2 ** 70`,
+`x ** 53` for an `x` of 3). `/` truncates toward zero (`-7 / 2` is -3), `%`
+takes the sign of its left side (`-7 % 3` is -1), and both have no value
+when they divide by zero. `a ** b` of two integers is an integer when `b`
+is 0 or more and a float when `b` is below zero (`2 ** -1` is 0.5). An
+integer and a float give a float. `-` and `abs()` of the least integer have
+no value. `+` also joins two strings.
+
+A float is finite. An operation on floats has no value when its result is
+past the floats, about 1.8e308 on either side of zero (`1.0e200 * 1.0e200`,
+`2.0 ** 4294967297`), or is not a number (`(-8.0) ** 0.5`), as it has none
+when it divides by zero. The built-ins and the aggregates follow the same
+rule (see [Built-in Functions](builtins.md)).
 
 Durations add to durations and subtract from them (`1s + 500ms`), and
 multiply or divide by a number (`2 * 5s`, `10s / 4`); a duration divided by
@@ -30,7 +34,9 @@ value.
 
 An operation on literals that has no value is refused when the program
 loads (E062), with why: `9223372036854775807 + 1`, `1 / 0`, `1 << 64`,
-`5s + 1`. The check reads the operators, not the calls: `pow(2, 70)` and
+`1.0e200 * 1.0e200`, `5s + 1`. A float literal past the floats, such as
+`1.0e999`, is refused at load too, with the error naming it. The check
+reads the operators, not the calls: `pow(2, 70)` and
 `abs(-9223372036854775807 - 1)` load, and have no value on any event. On a
 field an operation has no value on the events where it has none, as any
 expression (see [Conditions without a value](syntax.md#conditions-without-a-value)).
@@ -120,12 +126,32 @@ has no value.
 `in` and `not in` compare as `==` does: `x in [3.0]` holds for `x = 3`, as
 `x == 3.0` does.
 
+An index of a list or a string is an integer. It counts from 0 at the
+start, and from -1 at the end: `xs[-1]` is the last element, and `s[-1]`
+the last character of a string. An index outside (`i >= len` or
+`i < -len`) has no value. `get(xs, i)` and `set(xs, i, v)` read a position
+of a list the same way.
+
+A slice `xs[a:b]` follows the rule of Python slices. A bound below zero
+counts from the end, a bound past either end stops at that end, and a start
+at or past the end gives an empty slice: `"abc"[:-1]` is `"ab"`, `xs[-2:]`
+is the last two elements, `xs[3:1]` is `[]` and `xs[:99]` is all of `xs`.
+A bound left out is the start or the end. A bound written is an integer, or
+a float within the integers, truncated toward zero; a bound with no value,
+or that is not a number, gives the slice no value. A string slices by
+character.
+
 ## Range Operators
 
 | Operator | Description | Example |
 |----------|-------------|---------|
 | `..` | Exclusive range | `0..10` (0 to 9) |
 | `..=` | Inclusive range | `0..=10` (0 to 10) |
+
+A bound is an integer, or a float within the integers, truncated toward
+zero (`0..2.9` is `[0, 1]`). A range with a bound that has no value, or
+that is not a number, has no value, and a `for` over it runs no pass (see
+[Conditions without a value](syntax.md#conditions-without-a-value)).
 
 ## Lambda Operators
 
