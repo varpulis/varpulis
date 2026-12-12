@@ -78,7 +78,7 @@ async fn an_input_event_keeps_what_it_spent_across_a_wait_and_each_engine_its_ow
     // `spin(n)` before the sink and after it: about 300 steps each for
     // n = 100, about 600 each for n = 200, of the input event's 1 000.
     let source = format!(
-        "connector Out = kafka(brokers: \"localhost:9092\")\n\nevent T:\n    n: int\n\n{SPIN}\nstream S = T\n    .where(spin(n) > 0)\n    .to(Out)\n    .where(spin(n) > 0)\n    .emit(v: n)\n"
+        "connector Out = console()\n\nevent T:\n    n: int\n\n{SPIN}\nstream S = T\n    .where(spin(n) > 0)\n    .to(Out)\n    .where(spin(n) > 0)\n    .emit(v: n)\n"
     );
     let budget = EvalBudget::new(1_000, 1 << 20);
     let (mut first, mut first_out) = engine(&source, budget);
