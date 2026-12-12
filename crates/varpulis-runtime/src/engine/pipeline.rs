@@ -2032,6 +2032,32 @@ mod tests {
         assert_eq!(evaluator::calls_cut(), cuts + 2);
     }
 
+    #[test]
+    fn the_nulls_after_a_cut_are_written_in_the_room_the_line_kept_for_them() {
+        // Two lists of 100 floats of 309 digits, each written as 31 100
+        // bytes, under 40 KiB. The first is written, with room kept for a
+        // `null` after it. The second would grow the line past the budget:
+        // it is cut, and its `null` is written in that room. The line does
+        // not grow again, and its allocation stays within the evaluation's
+        // bytes.
+        let xs = Value::array((0..100).map(|_| Value::Float(1e308)).collect());
+        let event = Event::new("T").with_field("xs", xs);
+        let two = vec![Expr::Ident("xs".to_string()); 2];
+        let budget = EvalBudget::new(1_000_000, 40 << 10);
+        let _budget = super::super::budget::enter(budget);
+        let cuts = evaluator::calls_cut();
+        let line = print_line(&two, "S", &event);
+        assert_eq!(line.len(), 31_105);
+        assert!(line.ends_with("] null"));
+        assert_eq!(evaluator::calls_cut(), cuts + 1);
+        assert!(
+            line.capacity() as u64 <= budget.bytes(),
+            "{} bytes allocated for the line, for an evaluation's {}",
+            line.capacity(),
+            budget.bytes()
+        );
+    }
+
     fn tick(price: f64) -> Event {
         Event::new("Tick").with_field("price", price)
     }

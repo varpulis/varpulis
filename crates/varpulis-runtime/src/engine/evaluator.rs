@@ -1953,8 +1953,9 @@ pub(crate) const CUT_TEXT: &str = "null";
 /// paid with it, for `null` in place of each value still to write. When
 /// the evaluation is cut, the value it was on reads `null`, and so does
 /// each value after it, written in that room, and the cut counts once in
-/// [`calls_cut`]. The line takes no more than the evaluation's bytes, or,
-/// when they cannot hold it with a `null` for each value, that line.
+/// [`calls_cut`]. The line takes no more than the evaluation's bytes,
+/// unless they cannot hold the line with a `null` for each value: that line
+/// is written all the same.
 pub(crate) fn print_line(exprs: &[Expr], stream_name: &str, event: &Event) -> String {
     use std::fmt::Write as _;
     thread_local! {

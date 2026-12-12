@@ -476,28 +476,53 @@ fn gated(gate: &str) -> String {
     )
 }
 
+/// A gate that emits nothing.
+const QUIET: &str = "fn gate(n: int, s: str) -> bool:\n    return n > 0\n";
+
+/// A gate that builds `n` events of type `F`, each with the string `s`.
+/// Called from `A`'s `.where()`, where no `.process()` call collects them,
+/// it drops them.
+const NOISY: &str = "fn gate(n: int, s: str) -> bool:\n    for i in 0..n:\n        emit F(i: i, s: s)\n    return n > 0\n";
+
+/// What `gated(gate)` emits for one `T` whose `n` is 20 and whose `s` takes
+/// 1 000 bytes, under `bytes` for the input event: the events of type `E`
+/// and of type `F`, and the evaluations cut.
+fn gated_emits(gate: &str, bytes: u64) -> (usize, usize, u64) {
+    let options = CompileOptions::new()
+        .eval_budget(EvalBudget::new(50_000, 1 << 20))
+        .event_budget(EvalBudget::new(1_000_000, bytes));
+    let mut program = compile_with(&gated(gate), &options);
+    let json = format!(r#"{{"n": 20, "s": "{}"}}"#, "x".repeat(1000));
+    let out = program.feed_json("T", json.as_bytes()).unwrap();
+    let of_type = |t: &str| out.iter().filter(|e| &*e.event.event_type == t).count();
+    (of_type("E"), of_type("F"), program.losses().calls_cut)
+}
+
 #[test]
 fn an_emit_statement_outside_a_process_call_holds_no_bytes_of_the_input_event() {
     on_stack(2, || {
         // `B`'s twenty events, about 1.7 KB each, fit the input event's 64
-        // KiB. The second gate, called from `A`'s `.where()`, builds twenty
+        // KiB. The noisy gate, called from `A`'s `.where()`, builds twenty
         // events of `F` as large: no `.process()` call collects them, so
         // they are dropped, and hold none of the input event's bytes.
-        let quiet = "fn gate(n: int, s: str) -> bool:\n    return n > 0\n";
-        let noisy = "fn gate(n: int, s: str) -> bool:\n    for i in 0..n:\n        emit F(i: i, s: s)\n    return n > 0\n";
-        let options = CompileOptions::new()
-            .eval_budget(EvalBudget::new(50_000, 1 << 20))
-            .event_budget(EvalBudget::new(1_000_000, 64 << 10));
-        let json = format!(r#"{{"n": 20, "s": "{}"}}"#, "x".repeat(1000));
-        for gate in [quiet, noisy] {
-            let mut program = compile_with(&gated(gate), &options);
-            let out = program.feed_json("T", json.as_bytes()).unwrap();
-            let of_type = |t: &str| out.iter().filter(|e| &*e.event.event_type == t).count();
-            assert_eq!(
-                (of_type("E"), of_type("F"), program.losses().calls_cut),
-                (20, 0, 0),
-                "{gate}"
-            );
+        for gate in [QUIET, NOISY] {
+            assert_eq!(gated_emits(gate, 64 << 10), (20, 0, 0), "{gate}");
+        }
+    });
+}
+
+#[test]
+fn the_values_an_emit_statement_builds_outside_a_process_call_hold_no_bytes_of_the_input_event() {
+    on_stack(2, || {
+        // Under 44 KiB for the input event, `A`'s copy of the `T` and `B`'s
+        // twenty events, about 36 KB, fit. The strings in the twenty events
+        // the noisy gate builds, about 20 KB, would not fit beside them:
+        // none of their bytes come off the input event's, and `B` emits its
+        // twenty as it does below the quiet gate. The gate's evaluation
+        // spends about 35 KB, within the lesser of its own 1 MiB and what
+        // the input event has left.
+        for gate in [QUIET, NOISY] {
+            assert_eq!(gated_emits(gate, 44 << 10), (20, 0, 0), "{gate}");
         }
     });
 }
