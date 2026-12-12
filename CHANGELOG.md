@@ -544,6 +544,64 @@ evaluations it causes.
   when something else holds it, and the copy comes off its input event's
   bytes.
 
+### Changed (breaking): a restore reads back what the snapshot holds
+
+A snapshot reads back as it was written: each float, each value as deep as
+the engine holds values, an event's fields in their order. The format is
+the same but for a float that is not finite: a snapshot written by an
+earlier version, whose floats are numbers, reads at this one and resumes
+as the run that never stopped.
+
+- In JSON, a float that is not finite is written as the string `"NaN"`,
+  `"inf"` or `"-inf"`; MessagePack (`binary-codec`) writes it as a float.
+  The reader takes a number or one of the three strings, in either format,
+  and refuses anything else. Every float reads back bit for bit, but a
+  NaN written as `"NaN"`, which reads back as `f64::NAN`. The engine treats
+  every NaN as one value: `==`, hashing, partition keys, the aggregates
+  (which skip a NaN), `sort()` (which has no value for a list holding one),
+  the predicate index, `min` and `max`, display and JSON output.
+- serde_json's `float_roundtrip` feature is on in the workspace: every JSON
+  number Varpulis reads is read correctly rounded, in event payloads, in
+  `Emit::to_json` and in snapshots, and so is every number a host's build
+  parses with serde_json, as Cargo unifies features. `Emit::to_json`,
+  which reads the payload back, holds each float as the payload writes it.
+- A list or a map in a snapshot nests at most 64 levels
+  (`MAX_VALUE_DEPTH`), as in the engine. Writing a state that holds a
+  deeper value, which only a host can bring, is refused with `a list or a
+  map nested deeper than 64 levels` (`codec::serialize`, so
+  `Program::snapshot` and the checkpoint stores);
+  `Engine::create_checkpoint` copies such a value down to 65 levels, `Null`
+  below. A restore refuses such a value with the same error, and a
+  partition key nested deeper than 64 levels with `a partition key nested
+  deeper than 64 levels`.
+- A snapshot document nests at most 203 levels in JSON: 10 levels of
+  structs, from the checkpoint down to the fields of an event an open run
+  holds, 3 for each of 64 nested maps, and 1 for the value at the bottom.
+  It is 205 in a store's `Checkpoint`. A deeper document is refused with
+  `a document nested deeper than 203 levels`. The reader first reads a
+  document under serde_json's own limit of 128 levels. A document this
+  read refuses is checked in one pass that skips strings, and, within the
+  bound, read again with no limit of serde_json's own, which gives the
+  value or the error. With `binary-codec`, the MessagePack reader has the
+  same bound, 138 levels (140 in a `Checkpoint`), a map taking 2 levels
+  there and the value at the bottom none.
+- A restore refused for any of these leaves the engine as it was.
+- An event's fields, and the events an open run holds under its aliases,
+  are written and read back in their order. The JSON is still an object, so
+  a snapshot written by an earlier version reads in the order its file
+  has. In memory a run holds its aliases in an `FxHashMap`, so the order of
+  a match's alias fields after a restore can still differ, in rare cases,
+  from the run that never stopped.
+- `SerializableEvent::fields` is an `IndexMap<String, SerializableValue,
+  FxBuildHasher>`, and `RunCheckpoint::captured` an `IndexMap<String,
+  SerializableEvent, FxBuildHasher>`. `PartitionKey::from_snapshot_text`
+  takes the depth it reads and returns `Result<PartitionKey, KeyTooDeep>`.
+  `codec::deserialize` reads a type that implements `codec::Snapshot`,
+  `EngineCheckpoint` or `Checkpoint`, which gives the depth it can reach.
+  `EngineCheckpoint::check_partition_texts` reads each partition key a
+  checkpoint holds as text; `Engine::restore_checkpoint` calls it before it
+  changes anything.
+
 ### Changed (breaking): results that change, in windows
 
 What a program gave before, and what it gives now, as the docs say. Every

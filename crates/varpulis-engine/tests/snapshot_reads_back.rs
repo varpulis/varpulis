@@ -1,5 +1,8 @@
-//! A snapshot written at the base reads at this head, and the program it
-//! restores resumes as the run that never stopped, each float bit for bit.
+//! A restore reads back what the snapshot holds: each float, values nested
+//! as deep as the engine holds them, the order of an event's fields and of
+//! a match's aliases. A document, a value or a partition key nested deeper
+//! is refused with an error, and the program is left as it was. The depth
+//! tests run on a thread with a 2 MiB stack.
 //!
 //! The snapshot in `fixtures/snapshot_with_float_nested_key.json` was
 //! written by `Program::snapshot` at e5e06031, from [`READINGS`] after the
@@ -86,9 +89,13 @@ fn compile(source: &str) -> Program {
     Program::compile(source).unwrap_or_else(|e| panic!("{e}"))
 }
 
+/// What a program gives for each event, and then at the end of input: each
+/// emit as its stream and its payload.
+type Outputs = Vec<Vec<(String, String)>>;
+
 /// What each event gives: its emits, each as its stream and its payload.
-fn outputs(program: &mut Program, events: &[Event]) -> Vec<Vec<(String, String)>> {
-    let mut lists: Vec<Vec<(String, String)>> = events
+fn outputs(program: &mut Program, events: &[Event]) -> Outputs {
+    let mut lists: Outputs = events
         .iter()
         .map(|event| {
             program
@@ -120,6 +127,72 @@ fn outputs(program: &mut Program, events: &[Event]) -> Vec<Vec<(String, String)>
     lists
 }
 
+/// What the events after the first `cut` give, to the program that never
+/// stopped, and to one restored from a snapshot taken after them; and the
+/// snapshot.
+fn across_a_snapshot(source: &str, events: &[Event], cut: usize) -> (Outputs, Outputs, Vec<u8>) {
+    let mut never_stopped = compile(source);
+    let mut stopped = compile(source);
+    for event in &events[..cut] {
+        never_stopped.feed(event.clone()).unwrap();
+        stopped.feed(event.clone()).unwrap();
+    }
+    let snapshot = stopped.snapshot().unwrap();
+    let mut restored = compile(source);
+    restored.restore(&snapshot).unwrap();
+    let expected = outputs(&mut never_stopped, &events[cut..]);
+    let got = outputs(&mut restored, &events[cut..]);
+    (expected, got, snapshot)
+}
+
+/// Runs `f` on a thread with a 2 MiB stack.
+fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// The most objects and arrays a JSON document opens one inside another.
+fn json_depth(document: &[u8]) -> usize {
+    let (mut open, mut most) = (0usize, 0usize);
+    let (mut in_string, mut escaped) = (false, false);
+    for &byte in document {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                open += 1;
+                most = most.max(open);
+            }
+            b'}' | b']' => open = open.saturating_sub(1),
+            _ => {}
+        }
+    }
+    most
+}
+
+fn nested_list(levels: usize) -> Value {
+    (0..levels).fold(Value::Int(7), |inner, _| Value::array(vec![inner]))
+}
+
+fn nested_map(levels: usize) -> Value {
+    (0..levels).fold(Value::Int(7), |inner, _| {
+        Value::map(std::iter::once((Arc::<str>::from("k"), inner)).collect())
+    })
+}
+
 #[test]
 fn a_snapshot_written_at_the_base_resumes_as_the_run_that_never_stopped() {
     let fixture = include_bytes!("fixtures/snapshot_with_float_nested_key.json");
@@ -146,4 +219,373 @@ fn a_snapshot_written_at_the_base_resumes_as_the_run_that_never_stopped() {
         outputs(&mut restored, &events[3..]),
         outputs(&mut never_stopped, &events[3..])
     );
+}
+
+/// NaN, inf and -inf in a window, under its aggregates, and in an open
+/// run: the snapshot holds them, a restore reads them back, and the
+/// program gives what the program that never stopped gives.
+#[test]
+fn a_float_that_is_not_finite_comes_back_and_gives_the_same_results() {
+    const SOURCE: &str = "
+event M:
+    k: str
+    v: float
+    seq: int
+
+stream W = M
+    .window(4)
+    .aggregate(n: count(), top: max(v), low: min(v), total: sum(v), mean: avg(v))
+    .emit(n: n, top: top, low: low, total: total, mean: mean)
+
+pattern Up =
+    M as a
+    -> M where seq > a.seq as b
+    within 1h
+
+stream Ups = Up
+    .emit(from: a.v, to: b.v)
+";
+    let m = |second: u32, v: f64, seq: i64| {
+        Event::new_at(
+            "M",
+            Utc.with_ymd_and_hms(2026, 11, 29, 10, 0, second).unwrap(),
+        )
+        .with_field("k", "x")
+        .with_field("v", v)
+        .with_field("seq", seq)
+    };
+    let events = [
+        m(1, f64::NAN, 1),
+        m(2, f64::INFINITY, 2),
+        m(3, f64::NEG_INFINITY, 3),
+        m(4, 2.5, 4),
+        m(5, f64::NAN, 5),
+        m(6, 1.0, 6),
+    ];
+    let mut written = String::new();
+    for cut in 1..events.len() {
+        let (expected, got, snapshot) = across_a_snapshot(SOURCE, &events, cut);
+        assert_eq!(got, expected, "cut after {cut}");
+        written.push_str(&String::from_utf8(snapshot).unwrap());
+    }
+    for float in [
+        r#"{"Float":"NaN"}"#,
+        r#"{"Float":"inf"}"#,
+        r#"{"Float":"-inf"}"#,
+    ] {
+        assert!(written.contains(float), "{float} in {written}");
+    }
+}
+
+#[test]
+fn values_nested_as_deep_as_values_go_come_back_from_a_window() {
+    on_small_stack(|| {
+        const SOURCE: &str = "
+event D:
+    k: str
+    seq: int
+
+stream W = D
+    .window(3)
+    .aggregate(n: count())
+    .emit(n: n)
+";
+        let d = |second: u32, deep: Value, seq: i64| {
+            Event::new_at(
+                "D",
+                Utc.with_ymd_and_hms(2026, 11, 29, 10, 0, second).unwrap(),
+            )
+            .with_field("k", "x")
+            .with_field("deep", deep)
+            .with_field("seq", seq)
+        };
+        let events = [
+            d(1, nested_list(64), 1),
+            d(2, nested_map(64), 2),
+            d(3, nested_list(1), 3),
+            d(4, nested_map(64), 4),
+        ];
+        for cut in 1..events.len() {
+            let (expected, got, snapshot) = across_a_snapshot(SOURCE, &events, cut);
+            assert_eq!(got, expected, "cut after {cut}");
+            // Restored, the program writes the same snapshot again.
+            let mut restored = compile(SOURCE);
+            restored.restore(&snapshot).unwrap();
+            assert_eq!(
+                String::from_utf8(restored.snapshot().unwrap()).unwrap(),
+                String::from_utf8(snapshot).unwrap(),
+                "cut after {cut}"
+            );
+        }
+    });
+}
+
+/// The deepest document a snapshot makes: a value of 64 maps held in the
+/// event that opened a partitioned run, 203 levels of JSON. It comes back,
+/// and the run goes on.
+#[test]
+fn the_deepest_snapshot_comes_back() {
+    on_small_stack(|| {
+        const SOURCE: &str = "
+event D:
+    k: str
+    seq: int
+
+pattern Twice =
+    D as a
+    -> D where seq > a.seq as b
+    within 1h
+    partition by k
+
+stream Pairs = Twice
+    .emit(k: a.k, first: a.seq, second: b.seq)
+";
+        let d = |second: u32, seq: i64| {
+            Event::new_at(
+                "D",
+                Utc.with_ymd_and_hms(2026, 11, 29, 10, 0, second).unwrap(),
+            )
+            .with_field("k", "x")
+            .with_field("deep", nested_map(64))
+            .with_field("seq", seq)
+        };
+        let events = [d(1, 1), d(2, 2)];
+        let (expected, got, snapshot) = across_a_snapshot(SOURCE, &events, 1);
+        assert_eq!(got, expected);
+        assert_eq!(json_depth(&snapshot), 203);
+    });
+}
+
+/// A value nested one level past the deepest a value goes is refused on
+/// writing, with an error that names the depth: a snapshot holds only what
+/// a restore reads back.
+#[test]
+fn a_value_nested_past_the_deepest_a_value_goes_is_refused_on_writing() {
+    on_small_stack(|| {
+        const SOURCE: &str = "
+event D:
+    k: str
+
+stream W = D
+    .window(3)
+    .aggregate(n: count())
+    .emit(n: n)
+";
+        for deep in [nested_list(65), nested_map(65)] {
+            let mut program = compile(SOURCE);
+            program
+                .feed(
+                    Event::new_at("D", Utc.with_ymd_and_hms(2026, 11, 29, 10, 0, 1).unwrap())
+                        .with_field("k", "x")
+                        .with_field("deep", deep),
+                )
+                .unwrap();
+            let err = program.snapshot().unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "snapshot: Serialization error: a list or a map nested deeper than 64 levels"
+            );
+        }
+    });
+}
+
+/// The JSON of a snapshot whose variable `x` holds `levels` lists one
+/// inside another.
+fn document_with_variable(levels: usize) -> String {
+    let mut value = String::new();
+    for _ in 0..levels {
+        value.push_str(r#"{"Array":["#);
+    }
+    value.push_str(r#"{"Int":1}"#);
+    for _ in 0..levels {
+        value.push_str("]}");
+    }
+    format!(
+        r#"{{"version":2,"window_states":{{}},"sase_states":{{}},"join_states":{{}},"variables":{{"x":{value}}},"events_processed":0,"output_events_emitted":0}}"#
+    )
+}
+
+/// The JSON of a snapshot of a partitioned count window holding one
+/// partition, empty, filed under a key of `levels` lists one inside
+/// another.
+fn document_with_partition(levels: usize) -> String {
+    let mut text = String::from("\\u0001v");
+    for _ in 0..levels {
+        text.push_str("a1:");
+    }
+    text.push_str("i7;");
+    format!(
+        r#"{{"version":2,"window_states":{{"W":{{"events":[],"window_start_ms":null,"last_emit_ms":null,"partitions":{{"{text}":{{"events":[],"window_start_ms":null}}}}}}}},"sase_states":{{}},"join_states":{{}},"variables":{{}},"events_processed":0,"output_events_emitted":0}}"#
+    )
+}
+
+const WINDOW: &str = "
+event D:
+    k: str
+    seq: int
+
+stream W = D
+    .window(2)
+    .aggregate(n: count(), last: max(seq))
+    .emit(n: n, last: last)
+";
+
+const PARTITIONED: &str = "
+event D:
+    k: str
+    seq: int
+
+stream W = D
+    .partition_by(k)
+    .window(2)
+    .aggregate(n: count(), last: max(seq))
+    .emit(n: n, last: last)
+";
+
+fn d(second: u32, seq: i64) -> Event {
+    Event::new_at(
+        "D",
+        Utc.with_ymd_and_hms(2026, 11, 29, 10, 0, second).unwrap(),
+    )
+    .with_field("k", "x")
+    .with_field("seq", seq)
+}
+
+/// A refused restore leaves the program as it was: it goes on as a
+/// program that was never given the snapshot.
+fn left_as_it_was(source: &str, program: &mut Program) {
+    let events = [d(1, 1), d(2, 2), d(3, 3)];
+    assert_eq!(
+        outputs(program, &events),
+        outputs(&mut compile(source), &events)
+    );
+}
+
+#[test]
+fn a_document_nested_ten_thousand_levels_deep_is_refused() {
+    on_small_stack(|| {
+        let document = document_with_variable(5_000);
+        let mut program = compile(WINDOW);
+        program.feed(d(0, 0)).unwrap();
+        let mut fresh = compile(WINDOW);
+        fresh.feed(d(0, 0)).unwrap();
+        let err = program.restore(document.as_bytes()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "snapshot: Serialization error: a document nested deeper than 203 levels"
+        );
+        let events = [d(1, 1), d(2, 2), d(3, 3)];
+        assert_eq!(outputs(&mut program, &events), outputs(&mut fresh, &events));
+    });
+}
+
+#[test]
+fn a_value_nested_past_the_deepest_a_value_goes_is_refused_on_reading() {
+    on_small_stack(|| {
+        let mut program = compile(WINDOW);
+        program
+            .restore(document_with_variable(64).as_bytes())
+            .unwrap();
+        let mut program = compile(WINDOW);
+        let err = program
+            .restore(document_with_variable(65).as_bytes())
+            .unwrap_err();
+        assert!(
+            err.to_string().starts_with(
+                "snapshot: Serialization error: a list or a map nested deeper than 64 levels"
+            ),
+            "{err}"
+        );
+        left_as_it_was(WINDOW, &mut program);
+    });
+}
+
+#[test]
+fn a_partition_key_nested_past_the_deepest_a_value_goes_is_refused() {
+    on_small_stack(|| {
+        let mut program = compile(PARTITIONED);
+        program
+            .restore(document_with_partition(64).as_bytes())
+            .unwrap();
+        let mut program = compile(PARTITIONED);
+        let err = program
+            .restore(document_with_partition(65).as_bytes())
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "snapshot: Serialization error: a partition key nested deeper than 64 levels"
+        );
+        left_as_it_was(PARTITIONED, &mut program);
+    });
+}
+
+/// An event's fields come out of a restored program in the order the
+/// program that never stopped gives them: the snapshot writes them, and
+/// reads them back, in order. A stream with a `.to()` and no `.emit()`
+/// passes on the events a window held as they are, and each match with the
+/// fields of the events its run holds.
+#[test]
+fn an_events_fields_keep_their_order_through_a_snapshot() {
+    const SOURCE: &str = "
+connector Out = console()
+
+event M:
+    zone: str
+    alpha: int
+    mid: int
+    seq: int
+
+stream Held = M
+    .window(3)
+    .to(Out)
+
+pattern Three =
+    M as first
+    -> M where seq > first.seq as second
+    -> M where seq > second.seq as third
+    within 1h
+
+stream Matches = Three
+    .to(Out)
+";
+    let m = |second: u32, seq: i64| {
+        Event::new_at(
+            "M",
+            Utc.with_ymd_and_hms(2026, 11, 29, 10, 0, second).unwrap(),
+        )
+        .with_field("zone", "z9")
+        .with_field("seq", seq)
+        .with_field("mid", 5)
+        .with_field("alpha", 1)
+        .with_field("omega", 26)
+        .with_field("beta", 2)
+    };
+    let events = [m(1, 1), m(2, 2), m(3, 3), m(4, 4), m(5, 5), m(6, 6)];
+    for cut in 1..events.len() {
+        let (expected, got, snapshot) = across_a_snapshot(SOURCE, &events, cut);
+        // The window's events go on under their type, the matches as
+        // `SequenceMatch`.
+        for kind in ["M", "SequenceMatch"] {
+            assert!(
+                expected.iter().flatten().any(|(name, _)| name == kind),
+                "cut after {cut}: no {kind} in {expected:?}"
+            );
+        }
+        assert_eq!(got, expected, "cut after {cut}");
+        // Each event the snapshot holds lists its fields in its order.
+        let text = String::from_utf8(snapshot).unwrap();
+        let held: Vec<&str> = text.split(r#""fields":{"#).skip(1).collect();
+        assert!(!held.is_empty(), "cut after {cut}: {text}");
+        for fields in held {
+            let after_seq = fields
+                .strip_prefix(r#""zone":{"String":"z9"},"seq":{"Int":"#)
+                .map(|rest| rest.trim_start_matches(|c: char| c.is_ascii_digit()));
+            assert!(
+                after_seq.is_some_and(|rest| rest.starts_with(
+                    r#"},"mid":{"Int":5},"alpha":{"Int":1},"omega":{"Int":26},"beta":{"Int":2}}"#
+                )),
+                "cut after {cut}: {fields}"
+            );
+        }
+    }
 }

@@ -307,6 +307,8 @@ impl SaseCheckpointExt for SaseEngine {
         for (k, runs) in &cp.partitioned_runs {
             for run in runs.iter().map(Run::from_checkpoint) {
                 let opened_by = run.stack.first().map(|entry| Arc::clone(&entry.event));
+                // `EngineCheckpoint::check_partition_texts` refuses a text
+                // naming a key nested too deep before a restore.
                 let key = match (&field, opened_by) {
                     (Some(field), Some(event)) => match event.get(field) {
                         Some(value) => PartitionKey::of(value),
@@ -315,7 +317,13 @@ impl SaseCheckpointExt for SaseEngine {
                             continue;
                         }
                     },
-                    _ => PartitionKey::from_snapshot_text(k),
+                    _ => match persistence::partition_key_from_text(k) {
+                        Ok(key) => key,
+                        Err(_) => {
+                            dropped += 1;
+                            continue;
+                        }
+                    },
                 };
                 partitions.entry(key).or_default().push(run);
             }

@@ -2412,6 +2412,11 @@ impl Engine {
     }
 
     /// Create a checkpoint of the engine state (windows, SASE engines, joins, variables).
+    ///
+    /// A value nested past [`MAX_VALUE_DEPTH`] levels, which only a host can
+    /// bring, is copied to one level past it, with `Null` below.
+    /// [`codec::serialize`](crate::codec::serialize) refuses a checkpoint
+    /// holding one.
     pub fn create_checkpoint(&self) -> crate::persistence::EngineCheckpoint {
         use crate::persistence::{EngineCheckpoint, WindowCheckpoint};
 
@@ -2554,6 +2559,7 @@ impl Engine {
     ) -> Result<(), crate::persistence::StoreError> {
         let mut migrated = cp.clone();
         migrated.validate_and_migrate()?;
+        cp.check_partition_texts()?;
 
         self.events_processed = cp.events_processed;
         self.output_events_emitted = cp.output_events_emitted;

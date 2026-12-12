@@ -458,10 +458,16 @@ impl JoinBuffer {
                         continue;
                     };
                     let event = Event::from(se.clone());
-                    let key = field
+                    // `EngineCheckpoint::check_partition_texts` refuses a
+                    // text naming a key nested too deep before a restore.
+                    let Some(key) = field
                         .as_deref()
                         .and_then(|field| event.get(field))
-                        .map_or_else(|| PartitionKey::from_snapshot_text(text), PartitionKey::of);
+                        .map(PartitionKey::of)
+                        .or_else(|| crate::persistence::partition_key_from_text(text).ok())
+                    else {
+                        continue;
+                    };
                     let expiry_time = time_range::add(ts, self.window_duration);
                     self.expiry_queue
                         .push(Reverse((expiry_time, source.clone(), key.clone())));

@@ -718,6 +718,13 @@ impl Program {
     ///
     /// Not in it: trend aggregates (`.trend_aggregate()`) and forecasts
     /// (`.forecast()`), which start empty after a restore.
+    ///
+    /// Every value reads back as it was written, an event's fields in their
+    /// order. In JSON, a float that is not finite is written as `"NaN"`,
+    /// `"inf"` or `"-inf"`, and every NaN reads back as `f64::NAN`, as the
+    /// engine treats every NaN as one value. A state that holds a list or a
+    /// map nested past 64 levels, which only the host can bring, is refused
+    /// ([`Error::Snapshot`]).
     pub fn snapshot(&self) -> Result<Vec<u8>, Error> {
         let mut checkpoint = self.engine.create_checkpoint();
         checkpoint.timers = self.timers.checkpoint();
@@ -733,6 +740,11 @@ impl Program {
     /// position the snapshot stands for; what it feeds again is judged as if
     /// for the first time, so a sequence opened before the snapshot closes
     /// on the event that arrives after the restart.
+    ///
+    /// A snapshot nested deeper than any snapshot can be, a value or a
+    /// partition key in it nested past 64 levels, and a float written as
+    /// anything but a number, `"NaN"`, `"inf"` or `"-inf"` are refused
+    /// ([`Error::Snapshot`]); the program is left as it was.
     pub fn restore(&mut self, snapshot: &[u8]) -> Result<(), Error> {
         let checkpoint: varpulis_runtime::persistence::EngineCheckpoint =
             varpulis_runtime::codec::deserialize(snapshot)

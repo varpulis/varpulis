@@ -685,15 +685,15 @@ fn checkpoint_with_events_round_trip() {
     let se = SerializableEvent {
         event_type: "TestEvent".to_string(),
         timestamp_ms: 42000,
-        fields: {
-            let mut f = HashMap::new();
-            f.insert("x".to_string(), SerializableValue::Int(10));
-            f.insert(
+        fields: [
+            ("x".to_string(), SerializableValue::Int(10)),
+            (
                 "y".to_string(),
                 SerializableValue::String("hello".to_string()),
-            );
-            f
-        },
+            ),
+        ]
+        .into_iter()
+        .collect(),
     };
 
     let cp = Checkpoint {
