@@ -127,6 +127,45 @@ async fn each_event_of_a_batch_has_its_own_budget_in_a_run_too() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn in_a_run_each_event_keeps_its_input_event_past_the_events_an_op_drops() {
+    // `S` emits four events for each input event; `R`, batch-safe, takes the
+    // eight as one run. Its first op drops some of them, and its `.where()`
+    // then takes about `3 * n` steps an event, of each input event's 1 000.
+    let tagged = |tag: i64, cost: i64| {
+        Event::new("T")
+            .with_field("tag", tag)
+            .with_field("cost", cost)
+    };
+    let head = format!(
+        "event T:\n    tag: int\n    cost: int\n\nevent E:\n    i: int\n    tag: int\n    cost: int\n\n{SPIN}\nfn four(tag: int, cost: int):\n    for i in 0..4:\n        emit E(i: i, tag: tag, cost: cost)\n\nstream S = T\n    .process(four(tag, cost))\n\nstream R = S\n"
+    );
+    // A `.where()` keeps two events of each input event, about 300 steps
+    // each: 600 of each input event's 1 000, where four would take 1 200.
+    // A `.select()` keeps the four events of the second input event, about
+    // 150 steps each; the first input event is spent on the `.select()`s
+    // it cuts.
+    for (op, n, batch, kept) in [
+        (
+            "    .where(i >= 2)\n",
+            100,
+            vec![tagged(1, 0), tagged(2, 0)],
+            vec![Value::Int(1), Value::Int(1), Value::Int(2), Value::Int(2)],
+        ),
+        (
+            "    .select(tag: tag, w: spin(cost))\n",
+            50,
+            vec![tagged(1, 400), tagged(2, 0)],
+            vec![Value::Int(2); 4],
+        ),
+    ] {
+        let source = format!("{head}{op}    .where(spin({n}) > 0)\n    .emit(tag: tag)\n");
+        let (mut engine, mut out) = engine(&source, EvalBudget::new(1_000, 1 << 20));
+        engine.process_batch(batch).await.unwrap();
+        assert_eq!(output(&mut out, "R", "tag"), kept, "{op}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_hot_reload_keeps_the_event_budget() {
     let source = format!(
         "event T:\n    n: int\n\n{SPIN}\nstream S = T\n    .where(spin(n) > 0)\n    .emit(v: n)\n"

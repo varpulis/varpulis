@@ -809,7 +809,7 @@ impl Engine {
             // so batching stays safe (and beneficial) there. Each event keeps
             // its input event.
             let mut run: Vec<SharedEvent> = vec![current_event];
-            let mut owners: Vec<InputId> = vec![input];
+            let mut owners: smallvec::SmallVec<[InputId; 1]> = smallvec::smallvec![input];
             if stream_names.len() == 1 && late_for.is_none() {
                 while let Some((next, next_depth, next_late_for, _)) = pending_events.front() {
                     if *next_depth == depth
@@ -845,7 +845,7 @@ impl Engine {
                     if run.len() > 1 && Self::stream_is_batch_safe(stream) {
                         // Stateless run: one pipeline pass over the whole run,
                         // each event under its input event's meter.
-                        let mut run_owners = owners.clone();
+                        let mut run_owners = owners.to_vec();
                         let result = Self::process_stream_run(
                             stream,
                             run.clone(),
@@ -1928,8 +1928,9 @@ impl Engine {
     /// semantics.
     ///
     /// True only when every operator treats a batch exactly like a sequence
-    /// of single events: filters (`retain`), projections (per-event map),
-    /// sinks and logging. Stateful operators whose
+    /// of single events, each under its input event's meter: filters
+    /// (`retain`), projections (per-event map), sinks and logging (see
+    /// `pipeline::treats_events_one_by_one`). Stateful operators whose
     /// output depends on call granularity (aggregations fire once per call,
     /// `Pattern` matches over the current set, `Forecast` samples the first
     /// event of the call, windows/sequences interleave with derived events)
@@ -1942,20 +1943,10 @@ impl Engine {
         ) {
             return false;
         }
-        stream.operations.iter().all(|op| {
-            matches!(
-                op,
-                RuntimeOp::WhereExpr(_)
-                    | RuntimeOp::WhereClosure(_)
-                    | RuntimeOp::Emit(_)
-                    | RuntimeOp::EmitExpr(_)
-                    | RuntimeOp::Select(_)
-                    | RuntimeOp::To(_)
-                    | RuntimeOp::Print(_)
-                    | RuntimeOp::Log(_)
-                    | RuntimeOp::Alert(_)
-            )
-        })
+        stream
+            .operations
+            .iter()
+            .all(super::pipeline::treats_events_one_by_one)
     }
 
     /// Run a whole same-type event run through a batch-safe stream, each
