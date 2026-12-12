@@ -48,14 +48,22 @@
 //!   event is done, in the lists between the stages and in the output. Its
 //!   whole size comes off the input event's bytes: the event, its table of
 //!   fields and their names, and its fields' values at the bytes a copy of
-//!   them is paid. What an evaluation builds and frees along the way is
+//!   them is paid. So does each copy of an event that the engine makes and
+//!   holds until the input event is done: an event a stream passes on
+//!   under its own name, the output's copy of an event that something else
+//!   still holds, the copy an `.enrich()` or a `.score()` adds its fields
+//!   to, the copy of a late event a side output takes. Every event emitted
+//!   counts once until the input event is done, even if a later operator
+//!   drops it; the events of an evaluation that is cut are not emitted and
+//!   do not count. What an evaluation builds and frees along the way is
 //!   bounded by its own bytes.
 //!
 //! An evaluation starts with the lesser of its own budget and what the
 //! input event has left. One that goes past what the input event has left is
 //! cut, for the input event's budget. An `.emit()` that computes no field,
 //! whose event would go past the bytes the input event has left, emits
-//! nothing, and counts as a cut too.
+//! nothing, and counts as a cut too. A copy past the bytes the input event
+//! has left is not made: the event goes no further, and counts as a cut.
 //!
 //! An input event is an event given to the engine, each event of a batch
 //! included, or a result that time gives: what a time window or a session
@@ -64,7 +72,9 @@
 //! expired run through the stream as one batch, and are one input event.
 //! Each starts with a whole budget. On the asynchronous path, the budget an
 //! input event has left goes with its handling across each point where it
-//! waits, on whichever thread it resumes.
+//! waits, on whichever thread it resumes: the future that handles it
+//! carries its meter and lends it on each poll, and no guard of a meter
+//! lives across an `.await`.
 
 use std::cell::Cell;
 
@@ -304,6 +314,7 @@ pub(crate) type InputId = usize;
 
 impl Inputs {
     /// Not an index: the input event whose meter is in force already.
+    #[cfg(feature = "async-runtime")]
     pub(crate) const CURRENT: InputId = InputId::MAX;
 
     /// No input event yet; each one added starts with a whole `budget`.
@@ -321,10 +332,19 @@ impl Inputs {
     }
 
     /// Handle the events of input `id` under its meter while the guard
-    /// returned lives; nothing changes for [`Self::CURRENT`].
+    /// returned lives; nothing changes for an `id` past the input events,
+    /// such as `CURRENT`.
     #[inline]
     pub(crate) fn lend(&mut self, id: InputId) -> Option<Lent<'_>> {
         self.meters.get_mut(id).map(Lent::new)
+    }
+
+    /// The meter of input `id`, for a future that lends it on each poll
+    /// (see [`lending`]); `None` for [`Self::CURRENT`].
+    #[cfg(feature = "async-runtime")]
+    #[inline]
+    pub(crate) fn meter(&mut self, id: InputId) -> Option<&mut Meter> {
+        self.meters.get_mut(id)
     }
 }
 
@@ -374,10 +394,46 @@ impl<F: std::future::Future> std::future::Future for Scoped<'_, F> {
     }
 }
 
+/// `future`, with `meter` lent to the evaluations on whichever thread polls
+/// it, from the start of each poll to its end (see [`Lent`]); with `None`,
+/// under the meter in force. No guard of the meter lives across an
+/// `.await`: a future dropped between two polls leaves the thread's meter
+/// as it found it, and `meter` holds what was spent until then.
+#[cfg(feature = "async-runtime")]
+pub(crate) const fn lending<'a, F: std::future::Future>(
+    meter: Option<&'a mut Meter>,
+    future: std::pin::Pin<&'a mut F>,
+) -> Lending<'a, F> {
+    Lending { meter, future }
+}
+
+/// A future that lends its input event's meter each time it is polled
+/// (see [`lending`]).
+#[cfg(feature = "async-runtime")]
+pub(crate) struct Lending<'a, F> {
+    meter: Option<&'a mut Meter>,
+    future: std::pin::Pin<&'a mut F>,
+}
+
+#[cfg(feature = "async-runtime")]
+impl<F: std::future::Future> std::future::Future for Lending<'_, F> {
+    type Output = F::Output;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        let Self { meter, future } = self.get_mut();
+        let _input = meter.as_deref_mut().map(Lent::new);
+        future.as_mut().poll(cx)
+    }
+}
+
 /// Handle what follows, while the guard lives, as an input event with a
-/// whole `budget` of its own (a result time gives), or, with `None`,
-/// outside any input event, where each evaluation has its own budget alone.
-/// Dropped, it puts back the input event before.
+/// whole `budget` of its own, or, with `None`, outside any input event,
+/// where each evaluation has its own budget alone. Dropped, it puts back
+/// the input event before. A synchronous entry point holds it; no guard of
+/// a meter lives across an `.await` (see [`lending`]).
 pub(crate) fn begin_input(budget: Option<EvalBudget>) -> Begun {
     let meter = budget.map_or(Meter::NONE, Meter::full);
     Begun {
@@ -527,8 +583,9 @@ pub(crate) fn input_bytes() -> u64 {
     INPUT.with(|i| i.get().bytes)
 }
 
-/// Give back to the input event `n` bytes that [`keep`] took for an event
-/// which is not emitted after all.
+/// Give back to the input event `n` bytes taken for events which are not
+/// emitted after all: by [`keep`], or by [`take_kept`] and [`take_held`]
+/// in an evaluation that was cut.
 #[cold]
 pub(crate) fn give_back(n: u64) {
     INPUT.with(|i| {

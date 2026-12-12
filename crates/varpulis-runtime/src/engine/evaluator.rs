@@ -84,8 +84,9 @@ thread_local! {
 /// Supports nested calls (saves/restores previous collector).
 ///
 /// When an evaluation in `f` was cut (see [`calls_cut`]), it failed and
-/// nothing it emitted is returned. When `f` unwinds, the collector before
-/// it is put back.
+/// nothing it emitted is returned: the bytes its events took from the
+/// input event's are given back. When `f` unwinds, the collector before it
+/// is put back.
 pub fn with_emit_collector<F, R>(f: F) -> (R, Vec<Event>)
 where
     F: FnOnce() -> R,
@@ -101,6 +102,7 @@ where
 
     let before = Before(EMIT_COLLECTOR.with(|c| c.replace(Some(Vec::new()))));
     let cuts = calls_cut();
+    let held = budget::input_bytes();
     let result = f();
     let mut events = EMIT_COLLECTOR
         .with(|c| c.borrow_mut().take())
@@ -108,8 +110,18 @@ where
     drop(before);
     if calls_cut() != cuts {
         events.clear();
+        give_back_since(held);
     }
     (result, events)
+}
+
+/// Give back to the input event the bytes taken from it since it had
+/// `held` left: those of the events an evaluation emitted, and of their
+/// values, when the evaluation was cut and they are not emitted. Only an
+/// emitted event takes bytes from the input event's.
+#[cold]
+fn give_back_since(held: u64) {
+    budget::give_back(held.saturating_sub(budget::input_bytes()));
 }
 
 /// Push an event to the active emit collector (no-op if none installed).
@@ -470,8 +482,8 @@ fn pay_event<'n>(event_type: &str, names: impl ExactSizeIterator<Item = &'n str>
 /// holds it, beside its fields' values, when its type's name and its
 /// fields' names take `names` bytes: the event in the list that collects
 /// it, which takes up to three times its events as it grows, and in the
-/// copy the stream passes on; its type's name; its table of fields, and
-/// each field's entry and name.
+/// `Arc` that shares it; its type's name; its table of fields, and each
+/// field's entry and name.
 pub(crate) const fn emitted_size(fields: usize, names: usize) -> u64 {
     const EVENT: u64 = std::mem::size_of::<Event>() as u64;
     let table = if fields == 0 {
@@ -572,8 +584,46 @@ impl Held {
     }
 }
 
-/// Count an event emitted outside any evaluation that the bytes its input
-/// event has left could not hold.
+/// Hold a copy of `event` that the engine makes as it handles an input
+/// event and keeps until that input event is done: an event a stream
+/// passes on under its own name, the output's copy of an event that
+/// something else still holds. Its size, as [`Held`] sizes an emitted
+/// event of its type, fields and values, comes off the input event's bytes
+/// before the copy is made; sizing it pays no step. `false` past the bytes
+/// the input event has left: the copy is not made, the event goes no
+/// further, and it counts in [`calls_cut`] as an evaluation cut for the
+/// input event's budget does.
+pub(crate) fn hold_copy(event: &Event) -> bool {
+    hold_copy_with(event, &[])
+}
+
+/// [`hold_copy`] of `event` with the fields of `added` too, as the copy an
+/// `.enrich()` makes holds them.
+pub(crate) fn hold_copy_with(event: &Event, added: &[(Arc<str>, Value)]) -> bool {
+    let names = event
+        .data
+        .keys()
+        .chain(added.iter().map(|(name, _)| name))
+        .map(|name| name.len())
+        .fold(event.event_type.len(), usize::saturating_add);
+    let shell = emitted_size(event.data.len().saturating_add(added.len()), names);
+    let values = event
+        .data
+        .values()
+        .chain(added.iter().map(|(_, value)| value))
+        .filter(|value| takes_bytes(value));
+    let left = budget::input_bytes();
+    match held_bytes_of(values, shell, usize::MAX, left, &mut |_| true) {
+        Ok(bytes) if budget::keep(bytes) => true,
+        _ => {
+            refuse_emitted();
+            false
+        }
+    }
+}
+
+/// Count an event emitted outside any evaluation, or a copy of an event,
+/// that the bytes its input event has left could not hold.
 #[cold]
 fn refuse_emitted() {
     CUTS.with(|c| c.set(c.get() + 1));
@@ -1784,8 +1834,9 @@ fn template_pieces<'t, 'e>(
 /// budget, and the event is paid for as an `emit` statement pays for its
 /// own, its bytes and its values' held against the input event's. A field
 /// with no value is left out, and counts in [`values_left_out`]. `None`
-/// when the evaluation was cut: the event is not to be emitted, and the cut
-/// counts once in [`calls_cut`].
+/// when the evaluation was cut: the event is not to be emitted, the bytes
+/// it took from the input event's are given back, and the cut counts once
+/// in [`calls_cut`].
 pub(crate) fn eval_fields(
     fields: &[(Arc<str>, Expr)],
     event: &Event,
@@ -1793,7 +1844,8 @@ pub(crate) fn eval_fields(
     bindings: &FxHashMap<String, Value>,
     into: &mut Event,
 ) -> Option<()> {
-    evaluation(None, || {
+    let held = budget::input_bytes();
+    let evaluated = evaluation(None, || {
         pay_event(&into.event_type, fields.iter().map(|(name, _)| &**name))?;
         let mut left_out = 0;
         let mut takes = false;
@@ -1812,7 +1864,11 @@ pub(crate) fn eval_fields(
         }
         count_left_out(left_out);
         Some(())
-    })
+    });
+    if evaluated.is_none() {
+        give_back_since(held);
+    }
+    evaluated
 }
 
 /// The text `.print()` writes for `expr` on `event`: its value as `Display`

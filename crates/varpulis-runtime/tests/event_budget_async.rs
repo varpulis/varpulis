@@ -1,12 +1,15 @@
 //! An input event's budget on the asynchronous path (ADR-009): what it has
 //! left goes with its handling across the points where it waits, each
 //! engine keeps its own, and each event of a batch has its own, in a run
-//! through a batch-safe stream too. A hot reload keeps the budget.
+//! through a batch-safe stream too. A handling dropped where it waits
+//! leaves the meter of the handling it runs inside as it found it. The
+//! copies of events the engine outputs come off the input event's bytes.
+//! A hot reload keeps the budget.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex};
 use varpulis_core::Value;
 use varpulis_parser::parse;
 use varpulis_runtime::engine::Engine;
@@ -180,4 +183,148 @@ async fn a_hot_reload_keeps_the_event_budget() {
     assert!(output(&mut out, "S", "v").is_empty());
     engine.process(t(100)).await.unwrap();
     assert_eq!(output(&mut out, "S", "v"), vec![Value::Int(100)]);
+}
+
+/// A sink that hands each batch to another engine, as a `U`: it waits for
+/// that engine to be done, or, when `gives_up`, drops its handling at the
+/// first point where it waits, as a timeout or a `select!` does.
+struct Forward {
+    other: Mutex<Engine>,
+    gives_up: bool,
+}
+
+impl std::fmt::Debug for Forward {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Forward")
+    }
+}
+
+#[async_trait]
+impl Sink for Forward {
+    fn name(&self) -> &str {
+        "Forward"
+    }
+
+    async fn send(&self, _event: &Event) -> Result<(), SinkError> {
+        self.send_batch(&[]).await
+    }
+
+    async fn send_batch(&self, _events: &[Arc<Event>]) -> Result<(), SinkError> {
+        let mut other = self.other.lock().await;
+        let batch = vec![Event::new("U").with_field("n", 1i64)];
+        if self.gives_up {
+            tokio::select! {
+                biased;
+                _ = other.process_batch(batch) => {}
+                () = std::future::ready(()) => {}
+            }
+        } else {
+            other.process_batch(batch).await.unwrap();
+        }
+        Ok(())
+    }
+
+    async fn flush(&self) -> Result<(), SinkError> {
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<(), SinkError> {
+        Ok(())
+    }
+}
+
+/// Engine `A` takes about 600 steps before its sink and 600 after it, of
+/// an input event's 1 000. Its sink hands a `U` to engine `B`, whose stream
+/// is not batch-safe (a `.process()`), and whose own sink waits. What `A`
+/// output, and the cuts it counted.
+async fn handled_inside_a_sink(gives_up: bool) -> (Vec<Value>, u64) {
+    let (b_tx, _b_rx) = mpsc::channel(4096);
+    let mut b = Engine::new(b_tx);
+    b.load(
+        &parse(
+            "connector Out = console()\n\nevent U:\n    n: int\n\nevent V:\n    n: int\n\nfn one(n: int):\n    emit V(n: n)\n\nstream X = U\n    .process(one(n))\n    .to(Out)\n",
+        )
+        .expect("parse"),
+    )
+    .expect("load");
+    b.inject_sink("Out", Arc::new(Waiting) as Arc<dyn Sink>);
+
+    let source = format!(
+        "connector Out = console()\n\nevent T:\n    n: int\n\n{SPIN}\nstream S = T\n    .where(spin(n) > 0)\n    .to(Out)\n    .where(spin(n) > 0)\n    .emit(v: n)\n"
+    );
+    let (a_tx, mut a_out) = mpsc::channel(4096);
+    let mut a = Engine::new(a_tx);
+    a.load(&parse(&source).expect("parse")).expect("load");
+    let forward = Forward {
+        other: Mutex::new(b),
+        gives_up,
+    };
+    a.inject_sink("Out", Arc::new(forward) as Arc<dyn Sink>);
+    a.set_event_budget(EvalBudget::new(1_000, 1 << 20));
+    a.process(t(200)).await.unwrap();
+    (output(&mut a_out, "S", "v"), a.loss_counters().calls_cut)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn another_engines_handling_run_inside_a_sink_leaves_the_input_events_budget() {
+    // `B` runs to its end inside `A`'s sink: `A`'s second `.where()` goes
+    // past what its input event has left, and is cut.
+    assert_eq!(handled_inside_a_sink(false).await, (vec![], 1));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn another_engines_handling_dropped_inside_a_sink_leaves_the_input_events_budget() {
+    // `B`'s handling is dropped where its sink waits: `A`'s input event
+    // goes on with what it has left, and its second `.where()` is cut.
+    assert_eq!(handled_inside_a_sink(true).await, (vec![], 1));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_copies_the_engine_outputs_come_off_the_input_events_bytes() {
+    // `S` emits `n` events, each with a string of 1 000 bytes, about 1.7 KB
+    // with the rest of it; three streams pass them on to a sink, each with a
+    // copy of every event. The output takes a copy of each event it sends,
+    // `S`'s and the three streams'.
+    let mut source = String::from(
+        "connector Out = console()\n\nevent T:\n    n: int\n    s: str\n\nevent E:\n    i: int\n    s: str\n\nfn many(n: int, s: str):\n    for i in 0..n:\n        emit E(i: i, s: s)\n\nstream S = T\n    .process(many(n, s))\n",
+    );
+    for k in 1..=3 {
+        source.push_str(&format!(
+            "\nstream P{k} = S\n    .where(i >= 0)\n    .to(Out)\n"
+        ));
+    }
+    let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 64 << 10);
+    let (mut engine, mut out) = engine(&source, budget);
+    let held = |engine_out: &mut mpsc::Receiver<Event>| {
+        let (mut events, mut bytes) = (0, 0);
+        while let Ok(event) = engine_out.try_recv() {
+            events += 1;
+            if let Some(Value::Str(s)) = event.data.get("s") {
+                bytes += s.len();
+            }
+        }
+        (events, bytes)
+    };
+    let with_string = |n: i64| {
+        Event::new("T")
+            .with_field("n", n)
+            .with_field("s", "x".repeat(1000))
+    };
+    // Four events of `S`, the streams' twelve copies and the output's
+    // sixteen fit in 64 KiB.
+    engine.process(with_string(4)).await.unwrap();
+    assert_eq!(held(&mut out), (16, 16_000));
+    assert_eq!(engine.loss_counters().calls_cut, 0);
+    // Thirty events of `S` fit, with their values, and some of the copies:
+    // those past the input event's bytes are not made, and each event left
+    // without its copy goes no further and counts in `calls_cut`.
+    engine.process(with_string(30)).await.unwrap();
+    let (events, bytes) = held(&mut out);
+    let cut = engine.loss_counters().calls_cut;
+    assert!(cut > 0, "{events} events, {bytes} bytes");
+    assert!(
+        bytes as u64 <= budget.bytes(),
+        "{events} events, {bytes} bytes"
+    );
+    assert_eq!(events + cut as usize, 120);
 }

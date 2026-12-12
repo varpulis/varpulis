@@ -99,6 +99,12 @@ pub struct LossCounters {
     /// turns it into a value. A line in the log says why, at most every ten
     /// seconds per thread.
     ///
+    /// It counts too each event the engine did not copy because the copy
+    /// went past the bytes its input event had left (ADR-009): an event a
+    /// stream passes on under its own name, the output's copy, the copy an
+    /// `.enrich()` or a `.score()` makes, the copy a side output takes. That
+    /// event goes no further.
+    ///
     /// Counted once per event per operator, however many evaluations the
     /// operator made for it: one per run a sequence offered the event to,
     /// one per field of an `.emit()` or a `.select()`.
