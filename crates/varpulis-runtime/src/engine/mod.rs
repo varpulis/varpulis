@@ -1888,7 +1888,8 @@ impl Engine {
     /// left is cut, and counts in [`LossCounters::calls_cut`]. Each event
     /// given to the engine is an input event, as is each result time gives:
     /// a time window or a session it closes, the matches a pattern's
-    /// absences complete at once.
+    /// absences complete at once. The sessions of a stream that
+    /// `flush_expired_sessions` finds expired are one input event.
     pub fn set_event_budget(&mut self, budget: EvalBudget) {
         self.event_budget = budget;
     }

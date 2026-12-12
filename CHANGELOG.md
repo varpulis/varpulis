@@ -482,11 +482,12 @@ evaluations it causes.
   done, off its bytes, each at its size as an emitted event. An evaluation
   starts with the lesser of its own budget and what the input event has
   left. An input event is an event given to the engine, each event of a
-  batch included, or each window or session that time closes, and the
-  matches a pattern's absences complete at once. On the asynchronous path
-  the budget left goes with the input event across each point where it
-  waits. The defaults are 128 000 000 steps and 256 MiB per input event
-  (`EvalBudget::EVENT_DEFAULT`). Over the repository's tests, examples and
+  batch included, each window or session that time closes, and the
+  matches a pattern's absences complete at once; the sessions of a stream
+  that a sweep of the wall clock finds expired are one input event. On the
+  asynchronous path the budget left goes with the input event across each
+  point where it waits. The defaults are 128 000 000 steps and 256 MiB per
+  input event (`EvalBudget::EVENT_DEFAULT`). Over the repository's tests, examples and
   documented programs, the most one input event took is 1 004 500 steps
   and 226 916 bytes of emitted events.
 - An evaluation that goes past its budget, or past what its input event

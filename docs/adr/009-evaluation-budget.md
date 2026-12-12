@@ -128,14 +128,16 @@ field names computes nothing; its event is held all the same, and one past
 the bytes the input event has left is not emitted and counts as cut.
 
 An input event is an event given to the engine (`Engine::process`, each
-event of a batch, each payload `Program::feed` decodes, each event a timer
+event of a batch, each event a `Program` is fed, each event a timer
 fires), or a result that time gives: each window or session closed, by the
 clock, a watermark, a flush or the end of the input, is an input event of
 its own, however many close at once, and so are the matches a pattern's
-absences complete at once. Each starts with its whole budget. On the
-asynchronous path, what an input event has left goes with its handling
-across each point where it waits, on whichever thread it resumes; two
-engines on one thread each handle theirs under their own.
+absences complete at once. The sessions of a stream that a sweep of the
+wall clock finds expired (`Engine::flush_expired_sessions`) run through
+the stream as one batch, and are one input event. Each starts with its
+whole budget. On the asynchronous path, what an input event has left goes
+with its handling across each point where it waits, on whichever thread it
+resumes; two engines on one thread each handle theirs under their own.
 
 The defaults are 128 000 000 steps and 256 MiB per input event
 (`EvalBudget::EVENT_DEFAULT`), more than a hundred times what an input

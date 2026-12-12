@@ -631,8 +631,7 @@ evaluations it causes, in every stream, stage and run of a pattern it
 reaches: their steps come off its steps, and the events they emit, held
 until it is done, come off its bytes at their size as emitted events. An
 input event is an event given to the engine, or a window or a session that
-time closes (each is its own, however many close at once): 128 000 000
-steps and 256 MiB by default.
+time closes: 128 000 000 steps and 256 MiB by default.
 An evaluation starts with the lesser of its own budget and what its input
 event has left.
 
