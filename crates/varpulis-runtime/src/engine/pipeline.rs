@@ -535,20 +535,10 @@ async fn execute_op(
     // Handle alert webhook (async fire-and-forget)
     if let RuntimeOp::Alert(config) = op {
         for event in current_events.iter() {
-            let message = if let Some(ref template) = config.message_template {
-                let mut msg = template.clone();
-                for (key, value) in &event.data {
-                    msg = msg.replace(&format!("{{{key}}}"), &value.to_string());
-                }
-                msg
-            } else {
-                format!(
-                    "{:?}",
-                    varpulis_core::event_time::output_copy(event)
-                        .as_deref()
-                        .unwrap_or(&**event)
-                        .data
-                )
+            // A message cut is not sent, and counts in `calls_cut`.
+            let Some(message) = evaluator::alert_message(config.message_template.as_deref(), event)
+            else {
+                continue;
             };
 
             if let Some(ref url) = config.webhook_url {
@@ -1052,7 +1042,7 @@ fn execute_op_common(
         RuntimeOp::Select(config) => {
             *current_events = current_events
                 .iter()
-                .map(|event| {
+                .filter_map(|event| {
                     let mut new_event = Event::with_capacity_at(
                         event.event_type.clone(),
                         config.fields.len(),
@@ -1074,13 +1064,15 @@ fn execute_op_common(
                             left_out += 1;
                         }
                     }
-                    // An event counts once, however many fields were cut;
-                    // a field cut short is not counted as left out.
-                    if evaluator::calls_cut() == cuts {
-                        evaluator::count_left_out(left_out);
+                    // A field cut short is an error of the select, not a
+                    // missing field: the event goes no further, counted
+                    // once in `calls_cut` however many fields were cut.
+                    if evaluator::calls_cut() != cuts {
+                        evaluator::count_cuts_as(cuts, 1);
+                        return None;
                     }
-                    evaluator::count_cuts_as(cuts, 1);
-                    Arc::new(new_event)
+                    evaluator::count_left_out(left_out);
+                    Some(Arc::new(new_event))
                 })
                 .collect();
         }
@@ -1570,22 +1562,12 @@ fn execute_op_common(
             // Webhook HTTP POST is handled by the async execute_op path only.
             if config.webhook_url.is_none() {
                 for event in current_events.iter() {
-                    let message = if let Some(ref template) = config.message_template {
-                        let mut msg = template.clone();
-                        for (key, value) in &event.data {
-                            msg = msg.replace(&format!("{{{key}}}"), &value.to_string());
-                        }
-                        msg
-                    } else {
-                        format!(
-                            "{:?}",
-                            varpulis_core::event_time::output_copy(event)
-                                .as_deref()
-                                .unwrap_or(&**event)
-                                .data
-                        )
-                    };
-                    tracing::info!(stream = %stream_name, "Alert: {message}");
+                    // A message cut is not logged, and counts in `calls_cut`.
+                    if let Some(message) =
+                        evaluator::alert_message(config.message_template.as_deref(), event)
+                    {
+                        tracing::info!(stream = %stream_name, "Alert: {message}");
+                    }
                 }
             }
             // Events continue downstream (not consumed)

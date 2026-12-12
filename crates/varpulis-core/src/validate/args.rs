@@ -200,24 +200,36 @@ fn eval(expr: &Expr) -> Result<Quantity, NotADuration> {
 
 /// `ns` written with the largest unit that divides it: `5s`, `1500ms`.
 pub fn format_duration(ns: u64) -> String {
-    const UNITS: [(u64, &str); 7] = [
-        (86_400_000_000_000, "d"),
-        (3_600_000_000_000, "h"),
-        (60_000_000_000, "m"),
-        (1_000_000_000, "s"),
-        (1_000_000, "ms"),
-        (1_000, "us"),
-        (1, "ns"),
-    ];
-    if ns == 0 {
-        return "0s".to_string();
-    }
-    for (size, unit) in UNITS {
-        if ns.is_multiple_of(size) {
-            return format!("{}{unit}", ns / size);
+    DurationText(ns).to_string()
+}
+
+/// A duration in nanoseconds, written as [`format_duration`] writes it,
+/// without building a string: what writes it can measure it first.
+#[derive(Debug, Clone, Copy)]
+pub struct DurationText(pub u64);
+
+impl std::fmt::Display for DurationText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const UNITS: [(u64, &str); 7] = [
+            (86_400_000_000_000, "d"),
+            (3_600_000_000_000, "h"),
+            (60_000_000_000, "m"),
+            (1_000_000_000, "s"),
+            (1_000_000, "ms"),
+            (1_000, "us"),
+            (1, "ns"),
+        ];
+        let ns = self.0;
+        if ns == 0 {
+            return f.write_str("0s");
         }
+        for (size, unit) in UNITS {
+            if ns.is_multiple_of(size) {
+                return write!(f, "{}{unit}", ns / size);
+            }
+        }
+        write!(f, "{ns}ns")
     }
-    format!("{ns}ns")
 }
 
 /// A stream source, shortened for a message: `merge(...)`, `T.from(...)`,

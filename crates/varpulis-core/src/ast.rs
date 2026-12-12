@@ -1088,6 +1088,71 @@ impl Expr {
             }
         }
     }
+
+    /// Every name [`Expr::mentions_name`] holds for, found in one walk:
+    /// each name the expression reads, and for `a.b.c` also `a` and `a.b`.
+    /// They are pushed on `names`, a name once for each place that reads
+    /// it. Returns the nodes walked, counted without overflow.
+    pub fn read_names<'e>(&'e self, names: &mut Vec<&'e str>) -> usize {
+        let walk = |e: &'e Self, names: &mut Vec<&'e str>| e.read_names(names);
+        1usize.saturating_add(match self {
+            Self::Ident(ident) => {
+                names.push(ident);
+                names.extend(ident.match_indices('.').map(|(at, _)| &ident[..at]));
+                0
+            }
+            Self::Null
+            | Self::Bool(_)
+            | Self::Int(_)
+            | Self::Float(_)
+            | Self::Str(_)
+            | Self::Duration(_)
+            | Self::Timestamp(_) => 0,
+            Self::Array(items) => items
+                .iter()
+                .map(|e| walk(e, names))
+                .fold(0, usize::saturating_add),
+            Self::Map(entries) => entries
+                .iter()
+                .map(|(_, e)| walk(e, names))
+                .fold(0, usize::saturating_add),
+            Self::Binary { left, right, .. } => {
+                walk(left, names).saturating_add(walk(right, names))
+            }
+            Self::Unary { expr, .. }
+            | Self::Member { expr, .. }
+            | Self::OptionalMember { expr, .. } => walk(expr, names),
+            Self::Index { expr, index } => walk(expr, names).saturating_add(walk(index, names)),
+            Self::Slice { expr, start, end } => walk(expr, names)
+                .saturating_add(start.as_deref().map_or(0, |e| walk(e, names)))
+                .saturating_add(end.as_deref().map_or(0, |e| walk(e, names))),
+            Self::Call { func, args } => {
+                let func = walk(func, names);
+                args.iter()
+                    .map(|a| match a {
+                        Arg::Positional(e) | Arg::Named(_, e) => walk(e, names),
+                    })
+                    .fold(func, usize::saturating_add)
+            }
+            Self::Lambda { body, .. } => walk(body, names),
+            Self::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => walk(cond, names)
+                .saturating_add(walk(then_branch, names))
+                .saturating_add(walk(else_branch, names)),
+            Self::Coalesce { expr, default } => {
+                walk(expr, names).saturating_add(walk(default, names))
+            }
+            Self::Range { start, end, .. } => walk(start, names).saturating_add(walk(end, names)),
+            Self::Block { stmts, result } => stmts
+                .iter()
+                .map(|(_, _, e, _)| walk(e, names))
+                .fold(0, usize::saturating_add)
+                .saturating_add(walk(result, names)),
+        })
+    }
 }
 
 /// Function argument
@@ -1276,6 +1341,74 @@ impl ConfigValue {
         match self {
             Self::Bool(b) => Some(*b),
             _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ident(name: &str) -> Expr {
+        Expr::Ident(name.to_string())
+    }
+
+    #[test]
+    fn read_names_finds_the_names_mentions_name_holds_for() {
+        let expr = Expr::Call {
+            func: Box::new(ident("f")),
+            args: vec![
+                Arg::Positional(Expr::Member {
+                    expr: Box::new(ident("a.b")),
+                    member: "c".to_string(),
+                }),
+                Arg::Named(
+                    "k".to_string(),
+                    Expr::Lambda {
+                        params: vec!["x".to_string()],
+                        body: Box::new(Expr::Binary {
+                            op: BinOp::Add,
+                            left: Box::new(ident("x")),
+                            right: Box::new(Expr::Index {
+                                expr: Box::new(ident("m")),
+                                index: Box::new(Expr::Str("s".to_string())),
+                            }),
+                        }),
+                    },
+                ),
+                Arg::Positional(Expr::Block {
+                    stmts: vec![("v".to_string(), None, ident(".w"), false)],
+                    result: Box::new(Expr::If {
+                        cond: Box::new(ident("p")),
+                        then_branch: Box::new(Expr::Slice {
+                            expr: Box::new(ident("q")),
+                            start: Some(Box::new(ident("r"))),
+                            end: None,
+                        }),
+                        else_branch: Box::new(Expr::Coalesce {
+                            expr: Box::new(ident("t")),
+                            default: Box::new(Expr::Range {
+                                start: Box::new(ident("u")),
+                                end: Box::new(Expr::Int(1)),
+                                inclusive: false,
+                            }),
+                        }),
+                    }),
+                }),
+            ],
+        };
+        let mut names = Vec::new();
+        let nodes = expr.read_names(&mut names);
+        assert_eq!(nodes, 22);
+        for name in [
+            "f", "a", "a.b", "c", "k", "x", "m", "s", "v", "w", "", "p", "q", "r", "t", "u", "b",
+            "zz",
+        ] {
+            assert_eq!(
+                names.contains(&name),
+                expr.mentions_name(name),
+                "{name:?} in {names:?}"
+            );
         }
     }
 }

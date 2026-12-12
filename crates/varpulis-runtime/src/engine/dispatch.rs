@@ -338,7 +338,9 @@ impl Engine {
         self.events_processed += 1;
         let readable = self.note_time(&mut event);
         self.observe_pause_on_ingest(1);
-        self.process_inner(Arc::new(event), readable).await
+        let budget = self.eval_budget;
+        let inner = std::pin::pin!(self.process_inner(Arc::new(event), readable));
+        super::budget::scoped(budget, inner).await
     }
 
     /// Process a pre-wrapped SharedEvent (async-runtime only).
@@ -356,7 +358,9 @@ impl Engine {
         self.events_processed += 1;
         let readable = self.note_time_shared(&mut event);
         self.observe_pause_on_ingest(1);
-        self.process_inner(event, readable).await
+        let budget = self.eval_budget;
+        let inner = std::pin::pin!(self.process_inner(event, readable));
+        super::budget::scoped(budget, inner).await
     }
 
     /// Hot-path check for the source pause flag.
@@ -498,6 +502,9 @@ impl Engine {
 
                     // Send emitted events to output channel (non-blocking)
                     // PERF: Use send_output_shared for zero-copy when using SharedEvent channel
+                    // The stream's output events, queued below for the
+                    // streams that read them, hold each emitted event: it is
+                    // lent, and the Owned channel takes a copy.
                     if self.output_channel.is_some() {
                         for emitted in &result.emitted_events {
                             self.output_events_emitted += 1;
@@ -704,6 +711,17 @@ impl Engine {
     #[tracing::instrument(level = "trace", skip(self))]
     pub async fn process_batch(
         &mut self,
+        events: Vec<Event>,
+    ) -> Result<(), super::error::EngineError> {
+        let budget = self.eval_budget;
+        let inner = std::pin::pin!(self.process_batch_unscoped(events));
+        super::budget::scoped(budget, inner).await
+    }
+
+    /// [`Self::process_batch`], under the budget its caller entered.
+    #[cfg(feature = "async-runtime")]
+    async fn process_batch_unscoped(
+        &mut self,
         mut events: Vec<Event>,
     ) -> Result<(), super::error::EngineError> {
         // A fenced engine has lost ownership of its partition: refuse before
@@ -864,18 +882,18 @@ impl Engine {
             }
         }
 
-        // Send all emitted events in batch (non-blocking to avoid async overhead)
-        // PERF: Use send_output_shared to avoid cloning in benchmark mode
-        for emitted in &emitted_batch {
-            self.send_output_shared_async(emitted).await;
-        }
-
         // Update Prometheus output metrics
         if let Some(ref m) = self.metrics {
             for emitted in &emitted_batch {
                 m.record_output_event("pipeline", &emitted.event_type);
             }
             m.set_stream_count(self.streams.len());
+        }
+
+        // Send all emitted events in batch (non-blocking to avoid async
+        // overhead), each moved out of the batch.
+        for emitted in emitted_batch {
+            self.send_output_shared_async(emitted).await;
         }
 
         // Then the windows the batch moved the clocks past close.
@@ -891,6 +909,7 @@ impl Engine {
         &mut self,
         events: Vec<Event>,
     ) -> Result<(), super::error::EngineError> {
+        let _budget = super::budget::enter(self.eval_budget);
         // A fenced engine has lost ownership of its partition: refuse before
         // anything is emitted, mutated or acknowledged. See `Engine::fence`.
         if self.is_fenced() {
@@ -958,9 +977,9 @@ impl Engine {
         }
         self.close_windows_into(CloseAt::Clock, &mut emitted_batch)?;
 
-        // Send all emitted events in batch (non-blocking to avoid async overhead)
-        // PERF: Use send_output_shared to avoid cloning in benchmark mode
-        for emitted in &emitted_batch {
+        // Send all emitted events in batch (non-blocking to avoid async
+        // overhead), each moved out of the batch.
+        for emitted in emitted_batch {
             self.send_output_shared(emitted);
         }
 
@@ -1078,6 +1097,7 @@ impl Engine {
         &mut self,
         now: std::time::Instant,
     ) -> Result<(), super::error::EngineError> {
+        let _budget = super::budget::enter(self.eval_budget);
         self.advance_quiet_sources(now);
         self.close_windows_sync(CloseAt::Clock)
     }
@@ -1202,7 +1222,7 @@ impl Engine {
     ) -> Result<(), super::error::EngineError> {
         let mut emitted_batch = Vec::new();
         self.close_windows_into(at, &mut emitted_batch)?;
-        for emitted in &emitted_batch {
+        for emitted in emitted_batch {
             self.send_output_shared(emitted);
         }
         Ok(())
@@ -1402,6 +1422,8 @@ impl Engine {
         )
         .await?;
         let forward_outputs = result.emitted_events.is_empty() && forwards;
+        // The output events, run through the streams below, hold each
+        // emitted event: it is lent, and the Owned channel takes a copy.
         for emitted in &result.emitted_events {
             self.output_events_emitted += 1;
             self.send_output_shared_async(emitted).await;
@@ -1717,6 +1739,17 @@ impl Engine {
     #[tracing::instrument(level = "trace", skip(self))]
     pub async fn process_batch_shared(
         &mut self,
+        events: Vec<SharedEvent>,
+    ) -> Result<(), super::error::EngineError> {
+        let budget = self.eval_budget;
+        let inner = std::pin::pin!(self.process_batch_shared_unscoped(events));
+        super::budget::scoped(budget, inner).await
+    }
+
+    /// [`Self::process_batch_shared`], under the budget its caller entered.
+    #[cfg(feature = "async-runtime")]
+    async fn process_batch_shared_unscoped(
+        &mut self,
         mut events: Vec<SharedEvent>,
     ) -> Result<(), super::error::EngineError> {
         // A fenced engine has lost ownership of its partition: refuse before
@@ -1824,17 +1857,17 @@ impl Engine {
             }
         }
 
-        // PERF: Use send_output_shared to avoid cloning in benchmark mode
-        for emitted in &emitted_batch {
-            self.send_output_shared_async(emitted).await;
-        }
-
         // Update Prometheus output metrics
         if let Some(ref m) = self.metrics {
             for emitted in &emitted_batch {
                 m.record_output_event("pipeline", &emitted.event_type);
             }
             m.set_stream_count(self.streams.len());
+        }
+
+        // Send the emitted events, each moved out of the batch.
+        for emitted in emitted_batch {
+            self.send_output_shared_async(emitted).await;
         }
 
         // Then the windows the batch moved the clocks past close.
@@ -2138,6 +2171,14 @@ impl Engine {
     #[cfg(feature = "async-runtime")]
     #[tracing::instrument(skip(self))]
     pub async fn flush_expired_sessions(&mut self) -> Result<(), super::error::EngineError> {
+        let budget = self.eval_budget;
+        let inner = std::pin::pin!(self.flush_expired_sessions_unscoped());
+        super::budget::scoped(budget, inner).await
+    }
+
+    /// [`Self::flush_expired_sessions`], under the budget its caller entered.
+    #[cfg(feature = "async-runtime")]
+    async fn flush_expired_sessions_unscoped(&mut self) -> Result<(), super::error::EngineError> {
         let now = chrono::Utc::now();
         let stream_names: Vec<String> = self.streams.keys().cloned().collect();
 

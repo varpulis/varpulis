@@ -6,6 +6,7 @@
 mod at_load;
 #[cfg(feature = "async-runtime")]
 mod barrier;
+mod budget;
 #[cfg(feature = "async-runtime")]
 mod builder;
 mod compilation;
@@ -34,6 +35,7 @@ use std::sync::Arc;
 
 #[cfg(feature = "async-runtime")]
 pub use barrier::{BarrierError, SourceCommitCoordinator};
+pub use budget::{EvalBudget, MAX_VALUE_DEPTH};
 #[cfg(feature = "async-runtime")]
 pub use builder::EngineBuilder;
 use chrono::{DateTime, Duration, Utc};
@@ -85,6 +87,49 @@ pub(super) enum OutputChannel {
     Discard,
 }
 
+/// An event on its way to the output, in the form each output takes:
+/// moved out of its `Arc` when the engine holds it alone (a `SharedEvent`
+/// passed by value), copied when something else still holds it (one
+/// passed by reference, as the stream's output events hold what it
+/// emits).
+pub(super) trait ToOutput {
+    /// The event for a SharedEvent channel, in its output form.
+    #[cfg(feature = "async-runtime")]
+    fn shared(self) -> SharedEvent;
+    /// The event for the Owned channel and the buffer of `sync_collect`,
+    /// in its output form.
+    fn owned(self) -> Event;
+}
+
+impl ToOutput for SharedEvent {
+    #[cfg(feature = "async-runtime")]
+    #[inline]
+    fn shared(self) -> SharedEvent {
+        varpulis_core::event_time::into_output(self)
+    }
+
+    #[inline]
+    fn owned(self) -> Event {
+        varpulis_core::event_time::into_output_event(self)
+    }
+}
+
+impl ToOutput for &SharedEvent {
+    #[cfg(feature = "async-runtime")]
+    #[inline]
+    fn shared(self) -> SharedEvent {
+        varpulis_core::event_time::output_copy(self).unwrap_or_else(|| Arc::clone(self))
+    }
+
+    #[inline]
+    fn owned(self) -> Event {
+        match varpulis_core::event_time::output_copy(self) {
+            Some(output) => varpulis_core::event_time::into_output_event(output),
+            None => (**self).clone(),
+        }
+    }
+}
+
 /// The main Varpulis engine
 pub struct Engine {
     /// Registered stream definitions
@@ -101,6 +146,8 @@ pub struct Engine {
     pub(super) variables: FxHashMap<String, Value>,
     /// Tracks which variables are declared as mutable (var vs let)
     pub(super) mutable_vars: FxHashSet<String>,
+    /// What each evaluation of the program's expressions may spend.
+    pub(super) eval_budget: EvalBudget,
     /// Declared connectors from VPL (async-runtime only)
     #[cfg(feature = "async-runtime")]
     pub(super) connectors: FxHashMap<String, connector::ConnectorConfig>,
@@ -336,6 +383,7 @@ impl Engine {
             configs: FxHashMap::default(),
             variables: FxHashMap::default(),
             mutable_vars: FxHashSet::default(),
+            eval_budget: EvalBudget::DEFAULT,
             connectors: FxHashMap::default(),
             source_bindings: Vec::new(),
             sinks: sink_factory::SinkRegistry::new(),
@@ -403,6 +451,7 @@ impl Engine {
                 configs: FxHashMap::default(),
                 variables: FxHashMap::default(),
                 mutable_vars: FxHashSet::default(),
+                eval_budget: EvalBudget::DEFAULT,
                 source_bindings: Vec::new(),
                 collected_outputs: Vec::new(),
                 events_processed: 0,
@@ -468,17 +517,17 @@ impl Engine {
     /// drains the channel while this loop yields.
     ///
     /// In benchmark mode (no output channel), this is a no-op to avoid cloning.
-    /// PERF: Uses zero-copy for SharedEvent channels, clones only for legacy Owned.
+    /// A SharedEvent channel gets the event in its output form, the same
+    /// `Arc` when it already is; the legacy Owned channel and the buffer of
+    /// `sync_collect` take it out of its `Arc` when the engine holds it
+    /// alone, and a copy otherwise (see [`ToOutput`]).
     #[cfg(feature = "async-runtime")]
     #[inline]
-    pub(super) fn send_output_shared(&mut self, event: &SharedEvent) {
-        let output = varpulis_core::event_time::output_copy(event);
-        let event = output.as_ref().unwrap_or(event);
+    pub(super) fn send_output_shared(&mut self, event: impl ToOutput) {
         use tokio::sync::mpsc::error::TrySendError;
         match &self.output_channel {
             Some(OutputChannel::Shared(tx)) => {
-                // PERF: Zero-copy - just increment Arc refcount
-                let mut item = Arc::clone(event);
+                let mut item = event.shared();
                 loop {
                     match tx.try_send(item) {
                         Ok(()) => break,
@@ -496,8 +545,7 @@ impl Engine {
                 }
             }
             Some(OutputChannel::Owned(tx)) => {
-                // Legacy path: must clone the Event
-                let mut item = (**event).clone();
+                let mut item = event.owned();
                 loop {
                     match tx.try_send(item) {
                         Ok(()) => break,
@@ -515,7 +563,7 @@ impl Engine {
             Some(OutputChannel::Discard) => {}
             None => {
                 // No channel: collect into buffer for sync_collect
-                self.collected_outputs.push((**event).clone());
+                self.collected_outputs.push(event.owned());
             }
         }
     }
@@ -529,13 +577,11 @@ impl Engine {
     /// allow the drain task to be polled.
     #[cfg(feature = "async-runtime")]
     #[inline]
-    pub(super) async fn send_output_shared_async(&mut self, event: &SharedEvent) {
-        let output = varpulis_core::event_time::output_copy(event);
-        let event = output.as_ref().unwrap_or(event);
+    pub(super) async fn send_output_shared_async(&mut self, event: impl ToOutput) {
         use tokio::sync::mpsc::error::TrySendError;
         match &self.output_channel {
             Some(OutputChannel::Shared(tx)) => {
-                let mut item = Arc::clone(event);
+                let mut item = event.shared();
                 loop {
                     match tx.try_send(item) {
                         Ok(()) => break,
@@ -551,7 +597,7 @@ impl Engine {
                 }
             }
             Some(OutputChannel::Owned(tx)) => {
-                let mut item = (**event).clone();
+                let mut item = event.owned();
                 loop {
                     match tx.try_send(item) {
                         Ok(()) => break,
@@ -568,7 +614,7 @@ impl Engine {
             }
             Some(OutputChannel::Discard) => {}
             None => {
-                self.collected_outputs.push((**event).clone());
+                self.collected_outputs.push(event.owned());
             }
         }
     }
@@ -624,13 +670,13 @@ impl Engine {
         }
     }
 
-    /// Collect output event into internal buffer (WASM/sync-only mode).
+    /// Collect output event into internal buffer (WASM/sync-only mode):
+    /// taken out of its `Arc` when the engine holds it alone, and a copy
+    /// otherwise (see [`ToOutput`]).
     #[cfg(not(feature = "async-runtime"))]
     #[inline]
-    pub(super) fn send_output_shared(&mut self, event: &SharedEvent) {
-        let output = varpulis_core::event_time::output_copy(event);
-        let event = output.as_ref().unwrap_or(event);
-        self.collected_outputs.push((**event).clone());
+    pub(super) fn send_output_shared(&mut self, event: impl ToOutput) {
+        self.collected_outputs.push(event.owned());
     }
 
     /// Send an output event to the output channel (if configured).
@@ -1012,6 +1058,7 @@ impl Engine {
     }
 
     fn load_program(&mut self, program: &Program) -> Result<(), error::EngineError> {
+        let _budget = budget::enter(self.eval_budget);
         // Streams that read each other in a circle would pass an event round
         // it for ever: refused, before anything is registered. With no
         // circle, a chain passes its event on whatever its length
@@ -1242,9 +1289,15 @@ impl Engine {
                         &self.variables,
                     )
                     .ok_or_else(|| {
-                        error::EngineError::Compilation(format!(
-                            "Failed to evaluate initial value for variable '{name}'"
-                        ))
+                        error::EngineError::Compilation(match budget::reason_text() {
+                            Some(why) => format!(
+                                "Failed to evaluate initial value for variable '{name}': \
+                                 its evaluation was cut, {why}"
+                            ),
+                            None => {
+                                format!("Failed to evaluate initial value for variable '{name}'")
+                            }
+                        })
                     })?;
 
                     info!(
@@ -1270,9 +1323,13 @@ impl Engine {
                         &self.variables,
                     )
                     .ok_or_else(|| {
-                        error::EngineError::Compilation(format!(
-                            "Failed to evaluate assignment value for '{name}'"
-                        ))
+                        error::EngineError::Compilation(match budget::reason_text() {
+                            Some(why) => format!(
+                                "Failed to evaluate assignment value for '{name}': \
+                                 its evaluation was cut, {why}"
+                            ),
+                            None => format!("Failed to evaluate assignment value for '{name}'"),
+                        })
                     })?;
 
                     if self.variables.contains_key(name) && !self.mutable_vars.contains(name) {
@@ -1792,6 +1849,23 @@ impl Engine {
         }
     }
 
+    /// What each evaluation of the program's expressions may spend: a
+    /// `.where()`, a field of an `.emit()`, a `.process()` call, a sequence
+    /// step's condition, a top-level variable's initial value.
+    /// [`EvalBudget::DEFAULT`] unless [`Self::set_eval_budget`] changed it.
+    pub const fn eval_budget(&self) -> EvalBudget {
+        self.eval_budget
+    }
+
+    /// Set what each evaluation of the program's expressions may spend,
+    /// from the next one on. An evaluation that goes past its steps or its
+    /// bytes is cut: it has no value, and counts in
+    /// [`LossCounters::calls_cut`]. Set it before loading a program to
+    /// bound the evaluation of its top-level variables too.
+    pub fn set_eval_budget(&mut self, budget: EvalBudget) {
+        self.eval_budget = budget;
+    }
+
     /// The cap on concurrent runs of the program's patterns: on each
     /// pattern, or on each partition of a partitioned pattern. `None` when
     /// the program has no pattern. 10 000 unless [`Self::set_max_runs`]
@@ -2023,6 +2097,7 @@ impl Engine {
         let mut new_engine = Self::new_internal(self.clone_output_channel());
         new_engine.credentials_store = self.credentials_store.clone();
         new_engine.udf_registry = self.udf_registry.clone();
+        new_engine.eval_budget = self.eval_budget;
         new_engine.load_program(program)?;
 
         let new_streams: FxHashSet<String> = new_engine.streams.keys().cloned().collect();
@@ -2789,11 +2864,14 @@ impl Engine {
         if self.idle_grace.is_some() {
             self.advance_quiet_sources(std::time::Instant::now());
         }
-        self.close_windows_async(dispatch::CloseAt::Clock).await
+        let budget = self.eval_budget;
+        let inner = std::pin::pin!(self.close_windows_async(dispatch::CloseAt::Clock));
+        budget::scoped(budget, inner).await
     }
 
     /// Sync sibling of [`Self::flush_watermark`].
     pub fn flush_watermark_sync(&mut self) -> Result<(), error::EngineError> {
+        let _budget = budget::enter(self.eval_budget);
         if self.idle_grace.is_some() {
             self.advance_quiet_sources(std::time::Instant::now());
         }
@@ -2821,8 +2899,9 @@ impl Engine {
     /// window that has not closed is simply still filling.
     #[cfg(feature = "async-runtime")]
     pub async fn flush_end_of_input(&mut self) -> Result<(), error::EngineError> {
-        self.close_windows_async(dispatch::CloseAt::EndOfInput)
-            .await
+        let budget = self.eval_budget;
+        let inner = std::pin::pin!(self.close_windows_async(dispatch::CloseAt::EndOfInput));
+        budget::scoped(budget, inner).await
     }
 
     /// Sync sibling of [`Self::flush_final_watermark`].
@@ -2833,6 +2912,7 @@ impl Engine {
     /// Sync sibling of [`Self::flush_end_of_input`], for the synchronous
     /// dispatch path that `simulate`, `detect` and `analyze` take by default.
     pub fn flush_end_of_input_sync(&mut self) -> Result<(), error::EngineError> {
+        let _budget = budget::enter(self.eval_budget);
         self.close_windows_sync(dispatch::CloseAt::EndOfInput)
     }
 

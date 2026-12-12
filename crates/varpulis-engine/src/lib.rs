@@ -76,7 +76,7 @@ pub use varpulis_core::event_time::{TimeHint, TimeTaken};
 use varpulis_core::validate::support::{check_engine_support, EngineSupport};
 pub use varpulis_core::{Event, Value};
 use varpulis_runtime::Engine;
-pub use varpulis_runtime::{EngineError, LossCounters, SinkBinding, SourceBinding};
+pub use varpulis_runtime::{EngineError, EvalBudget, LossCounters, SinkBinding, SourceBinding};
 
 /// What can go wrong between a VPL string and an emit.
 #[derive(Debug, thiserror::Error)]
@@ -120,6 +120,10 @@ pub struct CompileOptions {
     /// What drives the program's `timer()` sources. `None`, the default,
     /// refuses a program with a timer (E102): nothing would fire it.
     pub timer_clock: Option<TimerClock>,
+    /// What each evaluation of the program's expressions may spend, the
+    /// initial values of its top-level variables included:
+    /// [`EvalBudget::DEFAULT`] unless set.
+    pub eval_budget: EvalBudget,
 }
 
 impl CompileOptions {
@@ -133,6 +137,14 @@ impl CompileOptions {
     /// the events it feeds move the timers too).
     pub fn timer_clock(mut self, clock: TimerClock) -> Self {
         self.timer_clock = Some(clock);
+        self
+    }
+
+    /// Evaluate the program's expressions under `budget` (see
+    /// [`Program::set_eval_budget`]). A top-level variable whose initial
+    /// value goes past it refuses the program.
+    pub fn eval_budget(mut self, budget: EvalBudget) -> Self {
+        self.eval_budget = budget;
         self
     }
 }
@@ -266,6 +278,7 @@ impl Program {
             return Err(Error::Invalid(refused.format(vpl).trim_end().to_string()));
         }
         let mut engine = Engine::new_sync();
+        engine.set_eval_budget(options.eval_budget);
         let loaded = engine.load(&program);
         if unsupported.has_errors() {
             // The load still ran, so a program refused for a construct is
@@ -348,8 +361,10 @@ impl Program {
     /// opened because a pattern held [`Program::max_runs`] runs already,
     /// events a `.where()`, a `.pattern()` matcher or a sequence step
     /// discarded because a condition had no value,
-    /// evaluations that failed because a user-function call nested past the
-    /// runtime's limit (`calls_cut`), values left out of an `.emit()` or
+    /// evaluations cut because a user-function call nested past the
+    /// runtime's limit, because they went past their budget of steps or
+    /// bytes ([`Program::eval_budget`]) or because a list or map nested
+    /// too deep (`calls_cut`), values left out of an `.emit()` or
     /// an aggregate because their expression had none (`values_left_out`),
     /// timer periods skipped because the timers' clock jumped past them (see
     /// [`Program::fire_due`]), events with no usable time (`times_unreadable`),
@@ -384,6 +399,25 @@ impl Program {
     /// pattern the cap is per partition.
     pub fn max_runs(&self) -> Option<usize> {
         self.engine.max_runs()
+    }
+
+    /// What each evaluation of the program's expressions may spend: a
+    /// `.where()` on an event, a field of an `.emit()`, a `.process()` call,
+    /// a sequence step's condition. [`EvalBudget::DEFAULT`] unless
+    /// [`CompileOptions::eval_budget`] or [`Program::set_eval_budget`]
+    /// changed it.
+    pub fn eval_budget(&self) -> EvalBudget {
+        self.engine.eval_budget()
+    }
+
+    /// Change [`Program::eval_budget`], from the next evaluation on. Each
+    /// statement run, loop pass, user-function call, and element a built-in
+    /// function or the nesting check works through takes a step; each value
+    /// built pays its bytes. An evaluation that goes past either is cut: it has
+    /// no value, its `.emit()` emits nothing, and it counts in
+    /// [`LossCounters::calls_cut`].
+    pub fn set_eval_budget(&mut self, budget: EvalBudget) {
+        self.engine.set_eval_budget(budget);
     }
 
     /// Change [`Program::max_runs`]. Each open run costs memory (about

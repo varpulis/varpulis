@@ -109,12 +109,20 @@ fn a_constant_nested_past_the_limit_is_refused_where_it_is_declared() {
 #[test]
 fn a_constant_that_makes_a_stream_too_deep_is_refused_there() {
     on_worker_stack(|| {
-        let consts = chain(250, "{a: K}");
-        // 250 fits, alone and in a shallow expression.
-        let src = format!("{consts}\nstream R = T\n    .emit(v: k250)\n");
+        // A map nested 60 levels is a value, and is emitted.
+        let src = format!("{}\nstream R = T\n    .emit(v: k60)\n", chain(60, "{a: K}"));
         let mut program = Program::compile(&src).unwrap_or_else(|e| panic!("{e}"));
         let emits = program.feed_json("T", br#"{"x": 1}"#).unwrap();
         assert_eq!(emits.len(), 1);
+        let consts = chain(250, "{a: K}");
+        // 250 fits, alone and in a shallow expression, as an expression: the
+        // map it builds nests past the 64 levels a value may, so its
+        // evaluation is cut and counted.
+        let src = format!("{consts}\nstream R = T\n    .emit(v: k250)\n");
+        let mut program = Program::compile(&src).unwrap_or_else(|e| panic!("{e}"));
+        let emits = program.feed_json("T", br#"{"x": 1}"#).unwrap();
+        assert!(emits.is_empty());
+        assert_eq!(program.losses().calls_cut, 1);
         // Ten levels further down, it does not.
         let deep = format!("{}k250", "1 ** ".repeat(10));
         let src = format!("{consts}\nstream R = T\n    .emit(v: {deep})\n");

@@ -87,13 +87,17 @@ pub struct LossCounters {
     /// `varpulis-engine`'s `Program`, which fires the timers; an
     /// [`crate::Engine`] fires none and leaves it at 0.
     pub timer_periods_skipped: u64,
-    /// Events an evaluation failed for because a user-function call in it
-    /// nested deeper than the runtime's limit (`MAX_CALL_DEPTH`: 256 calls,
-    /// 64 in WebAssembly): a `.where()` or a `.pattern()` matcher that
-    /// dropped its events, an `.emit()` or a `.process()` that emitted
-    /// nothing, an `.enrich()` key that looked nothing up, a sequence step's
-    /// condition that matched nothing. The whole evaluation fails, not only
-    /// the call, so no `coalesce` or `is_null` turns it into a value.
+    /// Events an evaluation was cut for: a user-function call in it nested
+    /// deeper than the runtime's limit (`MAX_CALL_DEPTH`: 256 calls, 64 in
+    /// WebAssembly), it went past its budget of steps or bytes
+    /// ([`crate::EvalBudget`]), or a list or map it built nested deeper than
+    /// [`crate::MAX_VALUE_DEPTH`] levels. A `.where()` or a `.pattern()`
+    /// matcher that dropped its events, an `.emit()` or a `.process()` that
+    /// emitted nothing, an `.enrich()` key that looked nothing up, a
+    /// sequence step's condition that matched nothing. The whole evaluation
+    /// fails, not only the part that was cut, so no `coalesce` or `is_null`
+    /// turns it into a value. A line in the log says why, at most every ten
+    /// seconds per thread.
     ///
     /// Counted once per event per operator, however many evaluations the
     /// operator made for it: one per run a sequence offered the event to,

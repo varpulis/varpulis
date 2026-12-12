@@ -438,8 +438,8 @@ column. The same holds for `avg`, `min`, `max`, `stddev`, the percentiles, and
 above or below the stream: with `fn sq(v: int) -> int`, `max(sq(x))` is the
 greatest square. It was `null` on every window, the expression evaluated
 with no function. An event where the expression has no value is skipped and
-counted in `values_left_out`; one where a call in it is cut short counts in
-`calls_cut`.
+counted in `values_left_out`; one where its evaluation is cut (a call nested
+too deep, its budget spent) counts in `calls_cut`.
 
 Aggregates combine with `+`, `-`, `*` and `/` and with numbers, as in
 `(max(x) - min(x)) * 8` or `count() / count_distinct(k)`, computed as
