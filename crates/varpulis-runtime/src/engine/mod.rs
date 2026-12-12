@@ -1875,7 +1875,8 @@ impl Engine {
 
     /// What each input event may spend across the evaluations it causes, in
     /// every stream and every run of a pattern it reaches: their steps, and
-    /// the bytes of the events they emit, held until it is done.
+    /// the bytes of the events they emit, the values in their fields
+    /// included, held until it is done.
     /// [`EvalBudget::EVENT_DEFAULT`] unless [`Self::set_event_budget`]
     /// changed it.
     pub const fn event_budget(&self) -> EvalBudget {

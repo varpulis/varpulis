@@ -46,9 +46,10 @@
 //! - **bytes**: an event emitted while the input event is handled (by an
 //!   `emit` statement, an `.emit()` or a `.select()`) is held until the input
 //!   event is done, in the lists between the stages and in the output. Its
-//!   size, as an emitted event is paid for, comes off the input event's
-//!   bytes. What an evaluation builds and frees along the way is bounded by
-//!   its own bytes.
+//!   whole size comes off the input event's bytes: the event, its table of
+//!   fields and their names, and its fields' values at the bytes a copy of
+//!   them is paid. What an evaluation builds and frees along the way is
+//!   bounded by its own bytes.
 //!
 //! An evaluation starts with the lesser of its own budget and what the
 //! input event has left. One that goes past what the input event has left is
@@ -85,8 +86,8 @@ use std::cell::Cell;
 /// [`LossCounters::calls_cut`](crate::LossCounters::calls_cut).
 ///
 /// An input event's budget bounds the steps of all the evaluations it
-/// causes, and the bytes of the events they emit, which are held until it
-/// is done.
+/// causes, and the bytes of the events they emit, their values included,
+/// which are held until it is done.
 ///
 /// [`EvalBudget::DEFAULT`] sits far above what the rules of the
 /// repository's tests, examples and documentation take on the inputs the
@@ -488,6 +489,55 @@ pub(super) fn take_kept(n: u64) -> bool {
     true
 }
 
+/// Take `n` bytes from the input event's alone, for the values of an event
+/// the evaluation emits, which it paid for as it built them; or none and
+/// `false` when fewer are left. The evaluation then has no more bytes than
+/// the input event has left, so that one check still does for both in
+/// [`take_kept`].
+#[inline]
+pub(super) fn take_held(n: u64) -> bool {
+    let left = INPUT.with(|i| {
+        let mut input = i.get();
+        if n > input.bytes {
+            return None;
+        }
+        input.bytes -= n;
+        i.set(input);
+        Some(input.bytes)
+    });
+    let Some(left) = left else {
+        return false;
+    };
+    BYTES.with(|b| {
+        if b.get() > left {
+            b.set(left);
+            START.with(|s| {
+                let mut start = s.get();
+                start.bytes_by_input = true;
+                s.set(start);
+            });
+        }
+    });
+    true
+}
+
+/// The bytes the input event handled on this thread has left.
+#[inline]
+pub(crate) fn input_bytes() -> u64 {
+    INPUT.with(|i| i.get().bytes)
+}
+
+/// Give back to the input event `n` bytes that [`keep`] took for an event
+/// which is not emitted after all.
+#[cold]
+pub(crate) fn give_back(n: u64) {
+    INPUT.with(|i| {
+        let mut input = i.get();
+        input.bytes = input.bytes.saturating_add(n);
+        i.set(input);
+    });
+}
+
 /// Take `n` bytes from the input event's for an event emitted outside any
 /// evaluation, or none and `false` when fewer are left.
 #[inline]
@@ -747,11 +797,44 @@ mod tests {
             let _input = Lent::new(&mut meter);
             assert!(keep(60));
             assert!(!keep(41));
-            assert!(keep(40));
+            // An event not emitted after all gives back what it took.
+            give_back(60);
+            assert!(keep(100));
         }
         assert_eq!(meter.bytes, 0);
         // Without an input event, nothing bounds it.
         assert!(keep(u64::MAX / 2));
+    }
+
+    #[test]
+    fn the_values_an_evaluation_holds_come_off_the_input_events_bytes_alone() {
+        let _budget = enter(EvalBudget::new(10, 100));
+        let mut meter = Meter::full(EvalBudget::new(10, 1000));
+        {
+            let _input = Lent::new(&mut meter);
+            refill();
+            // 60 bytes built, then held: the evaluation has 40 left, the
+            // input event 940.
+            assert!(take_bytes(60));
+            assert!(take_held(60));
+            assert!(!take_held(941));
+            assert!(take_bytes(40));
+            assert!(!take_bytes(1));
+            settle();
+            // Held past what it built, the evaluation keeps no more than
+            // the input event has left: 10 built, 900 held, 40 left.
+            refill();
+            assert!(take_bytes(10));
+            assert!(take_held(900));
+            assert!(!take_bytes(41));
+            exhaust(Cut::Bytes);
+            assert!(reason_text().unwrap().contains("input event's budget"));
+            settle();
+        }
+        assert_eq!(meter.bytes, 40);
+        // Without an input event, nothing bounds it.
+        refill();
+        assert!(take_held(u64::MAX / 2));
     }
 
     #[test]

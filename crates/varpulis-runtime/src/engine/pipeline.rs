@@ -1256,48 +1256,61 @@ fn execute_op_common(
                 .as_ref()
                 .map_or_else(|| Arc::clone(stream_name), Arc::clone);
             // Each event is held until the input event that caused it is
-            // done; past the bytes that input event has left, it is not
-            // emitted, and counts in `calls_cut`.
-            let size = evaluator::emitted_size(
-                config.fields.len(),
-                config
-                    .fields
-                    .iter()
-                    .map(|(name, _)| name.len())
-                    .fold(event_type.len(), usize::saturating_add),
+            // done, its values included; past the bytes that input event has
+            // left, it is not emitted, and counts in `calls_cut`. Its size as
+            // an emitted event and its literals' are the same for each event.
+            let (names, literals) = config.fields.iter().fold(
+                (event_type.len(), 0u64),
+                |(names, literals), (name, source)| {
+                    let literal = match source {
+                        crate::engine::types::EmitSource::Literal(v) => evaluator::literal_bytes(v),
+                        crate::engine::types::EmitSource::Field(_) => 0,
+                    };
+                    (
+                        names.saturating_add(name.len()),
+                        literals.saturating_add(literal),
+                    )
+                },
             );
+            let shell =
+                evaluator::emitted_size(config.fields.len(), names).saturating_add(literals);
             let emitted = meters.filter_map(current_events, |event| {
-                if !evaluator::hold_emitted(size) {
-                    return None;
-                }
+                let mut held = evaluator::Held::start(shell)?;
                 let mut new_event = Event::with_capacity_at(
                     Arc::clone(&event_type),
                     config.fields.len(),
                     event.timestamp,
                 );
                 varpulis_core::event_time::inherit(&mut new_event, event);
+                let mut left_out = 0;
                 for (out_name, source) in &config.fields {
-                    match source {
+                    let value = match source {
                         // A literal is a literal. It is never looked up as a
                         // field, so `.emit(severity: "critical")` cannot be
                         // replaced by the value of a field named `critical`.
-                        crate::engine::types::EmitSource::Literal(v) => {
-                            new_event.data.insert(Arc::clone(out_name), v.clone());
-                        }
-                        // A field reference that finds nothing emits nothing,
-                        // as a field `EmitExpr` cannot evaluate does: on an
-                        // event without `k`, `.emit(k: k)` emits no `k`.
+                        crate::engine::types::EmitSource::Literal(v) => Some(v.clone()),
                         crate::engine::types::EmitSource::Field(name) => {
-                            let value = evaluator::event_time_field(event, name)
-                                .unwrap_or_else(|| event.get(name).cloned());
-                            if let Some(value) = value {
-                                new_event.data.insert(Arc::clone(out_name), value);
-                            } else {
-                                evaluator::count_left_out(1);
+                            match evaluator::event_time_field(event, name) {
+                                Some(time) => time,
+                                // Held before it is copied.
+                                None => match event.get(name) {
+                                    Some(value) if !held.add(value) => return None,
+                                    found => found.cloned(),
+                                },
                             }
                         }
+                    };
+                    // A field reference that finds nothing emits nothing, as
+                    // a field `EmitExpr` cannot evaluate does: on an event
+                    // without `k`, `.emit(k: k)` emits no `k`.
+                    match value {
+                        Some(value) => {
+                            new_event.data.insert(Arc::clone(out_name), value);
+                        }
+                        None => left_out += 1,
                     }
                 }
+                evaluator::count_left_out(left_out);
                 Some(Arc::new(new_event))
             });
             emitted_events.extend(emitted.iter().map(Arc::clone));

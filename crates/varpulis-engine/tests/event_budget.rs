@@ -1,12 +1,12 @@
 //! One input event may spend so much across all the evaluations it causes,
 //! in every stream and every run of a pattern it reaches: the steps of
-//! those evaluations, and the bytes of the events they emit (ADR-009). An
-//! evaluation starts with the lesser of its own budget and what the input
-//! event has left; one that goes past what the input event has left is cut
-//! and counted in `calls_cut`. Each event fed is an input event, as is each
-//! window time closes. The tests set small budgets, so that what they feed
-//! stays small. Everything runs on a 2 MB thread, a tokio worker's stack,
-//! debug builds included.
+//! those evaluations, and the bytes of the events they emit, the values in
+//! their fields included (ADR-009). An evaluation starts with the lesser of
+//! its own budget and what the input event has left; one that goes past
+//! what the input event has left is cut and counted in `calls_cut`. Each
+//! event fed is an input event, as is each window time closes. The tests
+//! set small budgets, so that what they feed stays small. Everything runs
+//! on a 2 MB thread, a tokio worker's stack, debug builds included.
 
 use varpulis_engine::{CompileOptions, EvalBudget, Program, Value};
 
@@ -70,6 +70,48 @@ fn chained_process_stages_past_the_input_events_budget_are_cut() {
             // The next input event has its whole budget.
             assert_eq!(fed(&mut program, "T", r#"{"n": 10}"#, "i").len(), 110);
             assert_eq!(program.losses().calls_cut, cut, "{budget:?}");
+        }
+    });
+}
+
+/// Stage `S` emits `n` events for each `T`, each with a copy of the `T`'s
+/// `s`, and stage `R` one for each of those, with a value of the same size
+/// in `r`, as `op` gives it.
+fn held_values(op: &str) -> String {
+    format!(
+        "event T:\n    n: int\n    s: str\n\nevent E:\n    i: int\n    s: str\n\nevent F:\n    r: str\n\nfn many(n: int, s: str):\n    for i in 0..n:\n        emit E(i: i, s: s)\n\nfn one(s: str):\n    emit F(r: s)\n\nstream S = T\n    .process(many(n, s))\n\nstream R = S\n    {op}\n"
+    )
+}
+
+#[test]
+fn the_values_of_the_events_emitted_count_against_the_input_events_bytes() {
+    on_stack(2, || {
+        let t = |n: usize| format!(r#"{{"n": {n}, "s": "{}"}}"#, "x".repeat(1000));
+        for op in [
+            // An `.emit()` that computes its field, one that copies it, and
+            // an `emit` statement.
+            ".emit(r: upper(s))",
+            ".emit(r: s)",
+            ".process(one(s))",
+        ] {
+            let source = held_values(op);
+            let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 64 << 10);
+            let mut program = compile_with(&source, &per_event(budget));
+            // Each event emitted holds a value of 1 000 bytes, beside the
+            // event, its table and its names, which take less: the twenty
+            // events of ten fit in the input event's 64 KiB.
+            assert_eq!(fed(&mut program, "T", &t(10), "r").len(), 10, "{op}");
+            assert_eq!(program.losses().calls_cut, 0, "{op}");
+            // Thirty from `S` fit, with their values. Those of `R` after
+            // them go past the input event's bytes: they are cut, and emit
+            // nothing.
+            let emitted = fed(&mut program, "T", &t(30), "r").len();
+            assert!((1..30).contains(&emitted), "{op}: {emitted}");
+            let cut = program.losses().calls_cut;
+            assert_eq!(emitted + cut as usize, 30, "{op}");
+            // The next input event has its whole budget.
+            assert_eq!(fed(&mut program, "T", &t(10), "r").len(), 10, "{op}");
+            assert_eq!(program.losses().calls_cut, cut, "{op}");
         }
     });
 }

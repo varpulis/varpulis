@@ -415,14 +415,21 @@ fn eval_stmt_inner(
             let mut new_event =
                 Event::with_capacity_at(event_type.as_str(), fields.len(), event.timestamp);
             varpulis_core::event_time::inherit(&mut new_event, event);
+            let mut takes = false;
             for arg in fields {
                 if let Some(value) = eval_inner(&arg.value, event, ctx, functions, bindings) {
+                    takes |= takes_bytes(&value);
                     new_event.data.insert(Arc::from(arg.name.as_str()), value);
                 } else if !CUT.with(std::cell::Cell::get) {
                     // A cut call fails the whole evaluation, which emits
                     // nothing and counts in `calls_cut`.
                     count_left_out(1);
                 }
+            }
+            // Held with the event until the input event is done, its values
+            // come off the input event's bytes too.
+            if is_cut() || (takes && hold_values(new_event.data.values()).is_none()) {
+                return (StmtResult::Continue, None);
             }
             collect_emitted_event(new_event);
             (StmtResult::Continue, None)
@@ -442,7 +449,8 @@ fn pay_emitted(event_type: &str, fields: &[varpulis_core::ast::NamedArg]) -> Opt
 /// as the engine holds it (see [`emitted_size`]), beside its fields'
 /// values. A step for each field, and for each 256 bytes of the names it
 /// copies. The event is held until the input event that caused it is done:
-/// its bytes come off the input event's too.
+/// its bytes come off the input event's too, and so do its values' once
+/// they are built (see [`hold_values`]).
 fn pay_event<'n>(event_type: &str, names: impl ExactSizeIterator<Item = &'n str>) -> Option<()> {
     let fields = names.len();
     let names = names
@@ -476,18 +484,101 @@ pub(crate) const fn emitted_size(fields: usize, names: usize) -> u64 {
         .saturating_add(table)
 }
 
-/// Hold an event emitted outside any evaluation, `size` bytes (see
-/// [`emitted_size`]), until the input event that caused it is done: its
-/// bytes come off the input event's. `false` when fewer are left: the event
-/// is not emitted, and counts in [`calls_cut`] as an evaluation cut for the
-/// input event's budget does.
-pub(crate) fn hold_emitted(size: u64) -> bool {
-    if budget::keep(size) {
-        return true;
+/// Hold the values of an event the evaluation emits, some of which take
+/// bytes (see [`takes_bytes`]), until the input event that caused it is
+/// done: their bytes, as a copy of them is paid (see [`held_bytes_of`]),
+/// come off the input event's. The evaluation paid for
+/// them as it built them, and started with no more bytes than the input
+/// event had left. A step for each element and entry of the lists and maps
+/// among them. `None`, and the evaluation cut, when its steps run out, or
+/// for the input event's budget when fewer bytes are left.
+fn hold_values<'v>(values: impl Iterator<Item = &'v Value>) -> Option<()> {
+    let values = values.filter(|v| takes_bytes(v));
+    let left = budget::input_bytes();
+    let held = held_bytes_of(values, 0, MAX_VALUE_DEPTH, left, &mut |n| {
+        pay_steps(n).is_some()
+    });
+    match held {
+        Ok(0) => Some(()),
+        Ok(bytes) if budget::take_held(bytes) => Some(()),
+        // `pay_steps` cut the evaluation already.
+        Err(Cut::Steps) => None,
+        Ok(_) => {
+            cut(Cut::Input);
+            None
+        }
+        Err(reason) => {
+            cut(reason);
+            None
+        }
     }
+}
+
+/// Whether a copy of `value` allocates: a string, a list or a map.
+#[inline]
+fn takes_bytes(value: &Value) -> bool {
+    matches!(value, Value::Str(_) | Value::Array(_) | Value::Map(_))
+}
+
+/// An event emitted outside any evaluation, held until the input event that
+/// caused it is done: its size as an emitted event (see [`emitted_size`])
+/// and the bytes of the values it copies, as a copy of them is paid (see
+/// [`held_bytes_of`]), come off the input event's, the event's before it is
+/// built and each value's before it is copied. Sizing a value pays no
+/// step: it visits no more elements and entries than the bytes it charges
+/// allow, and stops past the bytes the input event has left. Past them,
+/// the event is not emitted, what it took is given back, and it counts in
+/// [`calls_cut`] as an evaluation cut for the input event's budget does.
+pub(crate) struct Held {
+    /// The bytes taken so far.
+    bytes: u64,
+}
+
+impl Held {
+    /// Hold an event of `shell` bytes, its size as an emitted event and its
+    /// literals': `None`, and counted as cut, when the input event has
+    /// fewer left.
+    #[inline]
+    pub(crate) fn start(shell: u64) -> Option<Self> {
+        if budget::keep(shell) {
+            Some(Self { bytes: shell })
+        } else {
+            refuse_emitted();
+            None
+        }
+    }
+
+    /// Hold `value`, which the event copies, before it is copied: `false`,
+    /// with what the event took given back and counted as cut, past the
+    /// bytes the input event has left.
+    #[inline]
+    pub(crate) fn add(&mut self, value: &Value) -> bool {
+        !takes_bytes(value) || self.add_bytes(value)
+    }
+
+    fn add_bytes(&mut self, value: &Value) -> bool {
+        let left = budget::input_bytes();
+        // As deep as the copy that follows goes.
+        match held_bytes_of(std::iter::once(value), 0, usize::MAX, left, &mut |_| true) {
+            Ok(bytes) if budget::keep(bytes) => {
+                self.bytes = self.bytes.saturating_add(bytes);
+                true
+            }
+            _ => {
+                budget::give_back(self.bytes);
+                refuse_emitted();
+                false
+            }
+        }
+    }
+}
+
+/// Count an event emitted outside any evaluation that the bytes its input
+/// event has left could not hold.
+#[cold]
+fn refuse_emitted() {
     CUTS.with(|c| c.set(c.get() + 1));
     budget::report_cut(Cut::Input);
-    false
 }
 
 /// One pass of a `for` loop: `var` bound to `item`, the body run. Each
@@ -1009,6 +1100,80 @@ fn copy_within(value: &Value, levels: usize) -> Option<Value> {
         }
         scalar => Some(scalar.clone()),
     }
+}
+
+/// `bytes`, and the bytes each of `values` takes as a copy of it is paid
+/// (see [`copy`]): a string its bytes and their allocation, a list its own
+/// allocation and a slot for each element, a map its own allocation and an
+/// entry for each key, and what each of them holds; any other value
+/// nothing beside its slot. Each value nests at most `levels` lists and
+/// maps deep. `pay` takes a step for each element and entry of a list or a
+/// map visited, as the nesting check does, or refuses. `Err` as soon as the
+/// sum passes `limit` ([`Cut::Input`]), when `pay` refuses
+/// ([`Cut::Steps`]), or when a value nests deeper ([`Cut::Nesting`]).
+fn held_bytes_of<'v>(
+    values: impl Iterator<Item = &'v Value>,
+    mut bytes: u64,
+    levels: usize,
+    limit: u64,
+    pay: &mut impl FnMut(u64) -> bool,
+) -> Result<u64, Cut> {
+    for value in values {
+        if bytes > limit {
+            return Err(Cut::Input);
+        }
+        let room = limit - bytes;
+        bytes = bytes.saturating_add(match value {
+            Value::Str(s) => (s.len() as u64).saturating_add(ALLOC),
+            Value::Array(items) => held_bytes_in(items.iter(), LIST, SLOT, levels, room, pay)?,
+            Value::Map(entries) => held_bytes_in(entries.values(), MAP, ENTRY, levels, room, pay)?,
+            _ => 0,
+        });
+    }
+    if bytes > limit {
+        Err(Cut::Input)
+    } else {
+        Ok(bytes)
+    }
+}
+
+/// [`held_bytes_of`] for a list or a map that holds `items`: its own
+/// allocation, `own` bytes, a slot or an entry of `each` bytes for each
+/// item, and the items, nested at most `levels - 1` deep.
+fn held_bytes_in<'v>(
+    items: impl ExactSizeIterator<Item = &'v Value>,
+    own: u64,
+    each: u64,
+    levels: usize,
+    limit: u64,
+    pay: &mut impl FnMut(u64) -> bool,
+) -> Result<u64, Cut> {
+    if levels == 0 {
+        return Err(Cut::Nesting);
+    }
+    let len = items.len() as u64;
+    let bytes = own.saturating_add(len.saturating_mul(each));
+    if bytes > limit {
+        return Err(Cut::Input);
+    }
+    if !pay(len) {
+        return Err(Cut::Steps);
+    }
+    held_bytes_of(items, bytes, levels - 1, limit, pay)
+}
+
+/// The bytes a literal an `.emit()` copies into each event takes, as a
+/// copy of it is paid (see [`held_bytes_of`]): a string's bytes and their
+/// allocation, nothing for a number or a boolean.
+pub(crate) fn literal_bytes(literal: &Value) -> u64 {
+    held_bytes_of(
+        std::iter::once(literal),
+        0,
+        usize::MAX,
+        u64::MAX,
+        &mut |_| true,
+    )
+    .unwrap_or(u64::MAX)
 }
 
 /// Check that `value` nests at most `levels` lists and maps deep, walking
@@ -1618,10 +1783,10 @@ fn template_pieces<'t, 'e>(
 /// Evaluate the fields of the event an `.emit()` or a `.select()` builds
 /// from `event` into `into`, in one evaluation: the fields share its
 /// budget, and the event is paid for as an `emit` statement pays for its
-/// own, its bytes held against the input event's. A field with no value is
-/// left out, and counts in [`values_left_out`]. `None` when the evaluation
-/// was cut: the event is not to be emitted, and the cut counts once in
-/// [`calls_cut`].
+/// own, its bytes and its values' held against the input event's. A field
+/// with no value is left out, and counts in [`values_left_out`]. `None`
+/// when the evaluation was cut: the event is not to be emitted, and the cut
+/// counts once in [`calls_cut`].
 pub(crate) fn eval_fields(
     fields: &[(Arc<str>, Expr)],
     event: &Event,
@@ -1632,14 +1797,19 @@ pub(crate) fn eval_fields(
     evaluation(None, || {
         pay_event(&into.event_type, fields.iter().map(|(name, _)| &**name))?;
         let mut left_out = 0;
+        let mut takes = false;
         for (name, expr) in fields {
             match eval_inner(expr, event, SequenceContext::empty(), functions, bindings) {
                 Some(value) => {
+                    takes |= takes_bytes(&value);
                     into.data.insert(Arc::clone(name), value);
                 }
                 None if is_cut() => return None,
                 None => left_out += 1,
             }
+        }
+        if takes {
+            hold_values(into.data.values())?;
         }
         count_left_out(left_out);
         Some(())
@@ -4688,6 +4858,52 @@ mod tests {
             assert_eq!(out, Some(value));
             assert_eq!((steps, bytes), (100, 100 * 8 + ALLOC));
         }
+    }
+
+    #[test]
+    fn a_value_is_held_at_the_bytes_a_copy_of_it_pays() {
+        let _budget = budget::enter(budget::EvalBudget::new(1 << 20, 1 << 30));
+        let text = Value::str("x".repeat(1000).as_str());
+        let list = Value::array(vec![
+            text.clone(),
+            Value::Int(1),
+            Value::array(vec![text.clone(), Value::Null]),
+        ]);
+        let mut entries = IndexMap::with_capacity_and_hasher(2, FxBuildHasher);
+        entries.insert(Arc::from("a"), list.clone());
+        entries.insert(Arc::from("b"), Value::Float(1.0));
+        let map = Value::map(entries);
+        for value in [Value::Int(1), text, list, map] {
+            let (copied, _, bytes) = spent(|| copy(&value));
+            assert!(copied.is_some());
+            let mut steps = 0;
+            let held = held_bytes_of(
+                std::iter::once(&value),
+                0,
+                MAX_VALUE_DEPTH,
+                u64::MAX,
+                &mut |n| {
+                    steps += n;
+                    true
+                },
+            );
+            assert_eq!(held, Ok(bytes), "{value:?}");
+            // A step for each element and entry of a list or a map.
+            let elements = match &value {
+                Value::Array(_) => 3 + 2,
+                Value::Map(_) => 2 + 3 + 2,
+                _ => 0,
+            };
+            assert_eq!(steps, elements, "{value:?}");
+        }
+        // Sizing stops past the limit, and below the depth allowed.
+        let nested = Value::array(vec![Value::array(vec![])]);
+        let size = |levels, limit| {
+            held_bytes_of(std::iter::once(&nested), 0, levels, limit, &mut |_| true)
+        };
+        assert_eq!(size(2, u64::MAX), Ok(2 * LIST + SLOT));
+        assert_eq!(size(2, 2 * LIST + SLOT - 1), Err(Cut::Input));
+        assert_eq!(size(1, u64::MAX), Err(Cut::Nesting));
     }
 
     #[test]
