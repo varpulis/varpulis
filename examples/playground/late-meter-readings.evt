@@ -1,11 +1,11 @@
 # Lines are in arrival order; the @ time is when the meter measured.
 # Feeder F-12, minute 0: five readings, two of them arrive after minute 1 began.
-@0s   MeterReading { feeder: "F-12", meter: "M-01", kwh: 2.4 }
-@12s  MeterReading { feeder: "F-12", meter: "M-02", kwh: 2.1 }
+@0s   MeterReading { feeder: "F-12", meter: "M-01", kwh: 2.5 }
+@12s  MeterReading { feeder: "F-12", meter: "M-02", kwh: 2.0 }
 @20s  MeterReading { feeder: "F-07", meter: "M-31", kwh: 1.1 }
-@30s  MeterReading { feeder: "F-12", meter: "M-03", kwh: 2.2 }
+@30s  MeterReading { feeder: "F-12", meter: "M-03", kwh: 2.25 }
 @62s  MeterReading { feeder: "F-12", meter: "M-01", kwh: 1.0 }
-@41s  MeterReading { feeder: "F-12", meter: "M-04", kwh: 2.6 }
+@41s  MeterReading { feeder: "F-12", meter: "M-04", kwh: 2.75 }
 @70s  MeterReading { feeder: "F-07", meter: "M-31", kwh: 1.2 }
 @55s  MeterReading { feeder: "F-12", meter: "M-05", kwh: 2.5 }
 @80s  MeterReading { feeder: "F-12", meter: "M-02", kwh: 0.9 }
