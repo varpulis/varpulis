@@ -12,6 +12,7 @@ use rustc_hash::FxHashMap;
 use tracing::{debug, warn};
 use varpulis_core::time_range;
 
+use super::budget::{InputId, Inputs};
 use super::trace::TraceEntry;
 use super::types::{
     RuntimeOp, RuntimeSource, StreamDefinition, StreamProcessResult, UserFunction, WindowType,
@@ -59,8 +60,14 @@ enum Placed {
 type LateFor = Option<Box<[String]>>;
 
 /// An event waiting for the streams that read its type: how many streams
-/// it has passed through, and the streams it came too late for.
-type Queued = (SharedEvent, usize, LateFor);
+/// it has passed through, the streams it came too late for, and the input
+/// event that caused it, an index in its batch's [`Inputs`]
+/// (`Inputs::CURRENT` when the input event's meter is in force already).
+type Queued = (SharedEvent, usize, LateFor, InputId);
+
+/// An event on its way to the output, with its input event: a copy the
+/// output takes of it comes off that input event's bytes.
+type Emitted = (SharedEvent, InputId);
 
 /// What the lateness of the streams of its type leaves of an input event.
 enum Lateness {
@@ -339,8 +346,9 @@ impl Engine {
         let readable = self.note_time(&mut event);
         self.observe_pause_on_ingest(1);
         let budget = self.eval_budget;
+        let input = super::budget::Meter::full(self.event_budget);
         let inner = std::pin::pin!(self.process_inner(Arc::new(event), readable));
-        super::budget::scoped(budget, inner).await
+        super::budget::scoped(budget, input, inner).await
     }
 
     /// Process a pre-wrapped SharedEvent (async-runtime only).
@@ -359,8 +367,9 @@ impl Engine {
         let readable = self.note_time_shared(&mut event);
         self.observe_pause_on_ingest(1);
         let budget = self.eval_budget;
+        let input = super::budget::Meter::full(self.event_budget);
         let inner = std::pin::pin!(self.process_inner(event, readable));
-        super::budget::scoped(budget, inner).await
+        super::budget::scoped(budget, input, inner).await
     }
 
     /// Hot-path check for the source pause flag.
@@ -408,7 +417,7 @@ impl Engine {
             self.observe_source_clock(&event);
         }
 
-        self.run_async_chain(VecDeque::from([(event, 0, late_for)]))
+        self.run_async_chain(VecDeque::from([(event, 0, late_for, Inputs::CURRENT)]))
             .await?;
 
         // Then the windows the event moved the clocks past close.
@@ -424,7 +433,8 @@ impl Engine {
 
     /// Run events through the streams that read their type, and what those
     /// streams output through the streams below, in order (async-runtime
-    /// only). Each event carries how many streams it has passed through.
+    /// only), all under the input event's meter in force. Each event carries
+    /// how many streams it has passed through.
     #[cfg(feature = "async-runtime")]
     async fn run_async_chain(
         &mut self,
@@ -435,7 +445,7 @@ impl Engine {
         let max_chain_depth = self.max_chain_depth();
 
         // Process events iteratively, feeding output to dependent streams
-        while let Some((current_event, depth, late_for)) = pending_events.pop_front() {
+        while let Some((current_event, depth, late_for, _)) = pending_events.pop_front() {
             if depth >= max_chain_depth {
                 warn!(
                     "an event of type {} went round a circle of streams the load could not see \
@@ -538,7 +548,7 @@ impl Engine {
 
                     // Queue output events for processing by dependent streams
                     for output_event in result.output_events {
-                        pending_events.push_back((output_event, depth + 1, None));
+                        pending_events.push_back((output_event, depth + 1, None, Inputs::CURRENT));
                     }
                 }
             }
@@ -586,6 +596,22 @@ impl Engine {
         lateness
     }
 
+    /// [`Self::pre_dispatch_watermark`] for input `id` of a batch, under its
+    /// meter: the copy a late event's side output takes comes off its
+    /// bytes.
+    fn pre_dispatch_input(
+        &mut self,
+        event: &SharedEvent,
+        inputs: &mut Inputs,
+        id: InputId,
+    ) -> Lateness {
+        if self.late_data_configs.is_empty() {
+            return self.pre_dispatch_watermark(event);
+        }
+        let _input = inputs.lend(id);
+        self.pre_dispatch_watermark(event)
+    }
+
     /// Drop an input event for each stream of its type that it comes too
     /// late for: send it to that stream's side output, or count it.
     fn drop_late(&mut self, event: &SharedEvent) -> Lateness {
@@ -611,9 +637,16 @@ impl Engine {
                         "Routing late event to side-output '{}' type={} ts={}",
                         side_stream, event.event_type, event.timestamp
                     );
-                    let mut late_event = (**event).clone();
-                    late_event.event_type = side_stream.into();
-                    self.send_output(late_event);
+                    // A copy, held in the output until the input event is
+                    // done: past the bytes it has left, the copy is not
+                    // made, and counts in `calls_cut`.
+                    match pipeline::copied(event) {
+                        Some(mut late_event) => {
+                            late_event.event_type = side_stream.into();
+                            self.send_output(late_event);
+                        }
+                        None => self.copies_cut += 1,
+                    }
                 }
                 None => {
                     debug!(
@@ -715,7 +748,7 @@ impl Engine {
     ) -> Result<(), super::error::EngineError> {
         let budget = self.eval_budget;
         let inner = std::pin::pin!(self.process_batch_unscoped(events));
-        super::budget::scoped(budget, inner).await
+        super::budget::scoped(budget, super::budget::Meter::NONE, inner).await
     }
 
     /// [`Self::process_batch`], under the budget its caller entered.
@@ -752,28 +785,32 @@ impl Engine {
         // Use VecDeque so we can process in FIFO order (push_back + pop_front)
         let mut pending_events: VecDeque<Queued> =
             VecDeque::with_capacity(batch_size + batch_size / 4);
+        // Each event of the batch is an input event with a budget of its own.
+        let mut inputs = Inputs::new(self.event_budget, batch_size);
 
         // Convert to SharedEvents; drop / side-output late events via the shared
         // watermark pre-pass (previously only process_inner ran this, so batch
         // ingestion ignored allowed_lateness / side-outputs entirely).
         for (event, readable) in events.into_iter().zip(readable) {
             let shared = Arc::new(event);
-            let Lateness::Read(late_for) = self.pre_dispatch_watermark(&shared) else {
+            let input = inputs.add();
+            let Lateness::Read(late_for) = self.pre_dispatch_input(&shared, &mut inputs, input)
+            else {
                 continue;
             };
             if readable {
                 self.observe_source_clock(&shared);
             }
-            pending_events.push_back((shared, 0, late_for));
+            pending_events.push_back((shared, 0, late_for, input));
         }
 
         let max_chain_depth = self.max_chain_depth();
 
-        // Collect emitted events to send in batch
-        let mut emitted_batch: Vec<SharedEvent> = Vec::with_capacity(batch_size / 10);
+        // Collect emitted events to send in batch, each with its input event.
+        let mut emitted_batch: Vec<Emitted> = Vec::with_capacity(batch_size / 10);
 
         // Process all events in FIFO order (critical for sequence patterns!)
-        while let Some((current_event, depth, late_for)) = pending_events.pop_front() {
+        while let Some((current_event, depth, late_for, input)) = pending_events.pop_front() {
             if depth >= max_chain_depth {
                 warn!(
                     "an event of type {} went round a circle of streams the load could not see \
@@ -798,18 +835,21 @@ impl Engine {
             // [S,T,S,T]; a downstream merge/sequence consuming both S and T
             // would then observe a different event order depending on batch
             // boundaries. Single-target runs have no cross-stream interleave,
-            // so batching stays safe (and beneficial) there.
+            // so batching stays safe (and beneficial) there. Each event keeps
+            // its input event.
             let mut run: Vec<SharedEvent> = vec![current_event];
+            let mut owners: smallvec::SmallVec<[InputId; 1]> = smallvec::smallvec![input];
             if stream_names.len() == 1 && late_for.is_none() {
-                while let Some((next, next_depth, next_late_for)) = pending_events.front() {
+                while let Some((next, next_depth, next_late_for, _)) = pending_events.front() {
                     if *next_depth == depth
                         && next_late_for.is_none()
                         && next.event_type == run[0].event_type
                     {
-                        let (event, _, _) = pending_events
+                        let (event, _, _, owner) = pending_events
                             .pop_front()
                             .expect("front() just returned Some");
                         run.push(event);
+                        owners.push(owner);
                     } else {
                         break;
                     }
@@ -832,10 +872,16 @@ impl Engine {
                     let start = std::time::Instant::now();
 
                     if run.len() > 1 && Self::stream_is_batch_safe(stream) {
-                        // Stateless run: one pipeline pass over the whole run.
+                        // Stateless run: one pipeline pass over the whole run,
+                        // each event under its input event's meter.
+                        let mut run_owners = owners.to_vec();
+                        let mut emitted_owners = Vec::new();
                         let result = Self::process_stream_run(
                             stream,
                             run.clone(),
+                            &mut run_owners,
+                            &mut emitted_owners,
+                            &mut inputs,
                             &self.functions,
                             self.sinks.cache(),
                         )
@@ -849,18 +895,22 @@ impl Engine {
                             &mut emitted_batch,
                             &mut pending_events,
                             depth,
+                            |i| emitted_owners[i],
+                            |i| run_owners[i],
                         );
                     } else {
-                        // Stateful/order-sensitive stream: per-event, exactly
-                        // as before.
-                        for event in &run {
-                            let result = Self::process_stream_with_functions(
-                                stream,
-                                Arc::clone(event),
-                                &self.functions,
-                                self.sinks.cache(),
-                            )
-                            .await?;
+                        // Stateful/order-sensitive stream: per-event, each
+                        // under its input event's meter, lent on each poll.
+                        for (event, &owner) in run.iter().zip(&owners) {
+                            let result = {
+                                let handled = std::pin::pin!(Self::process_stream_with_functions(
+                                    stream,
+                                    Arc::clone(event),
+                                    &self.functions,
+                                    self.sinks.cache(),
+                                ));
+                                super::budget::lending(inputs.meter(owner), handled).await?
+                            };
                             Self::fold_stream_result(
                                 stream,
                                 stream_name,
@@ -870,6 +920,8 @@ impl Engine {
                                 &mut emitted_batch,
                                 &mut pending_events,
                                 depth,
+                                |_| owner,
+                                |_| owner,
                             );
                         }
                     }
@@ -884,16 +936,18 @@ impl Engine {
 
         // Update Prometheus output metrics
         if let Some(ref m) = self.metrics {
-            for emitted in &emitted_batch {
+            for (emitted, _) in &emitted_batch {
                 m.record_output_event("pipeline", &emitted.event_type);
             }
             m.set_stream_count(self.streams.len());
         }
 
         // Send all emitted events in batch (non-blocking to avoid async
-        // overhead), each moved out of the batch.
-        for emitted in emitted_batch {
-            self.send_output_shared_async(emitted).await;
+        // overhead), each moved out of the batch, under its input event's
+        // meter: a copy the output takes comes off its bytes.
+        for (emitted, owner) in emitted_batch {
+            let send = std::pin::pin!(self.send_output_shared_async(emitted));
+            super::budget::lending(inputs.meter(owner), send).await;
         }
 
         // Then the windows the batch moved the clocks past close.
@@ -910,6 +964,7 @@ impl Engine {
         events: Vec<Event>,
     ) -> Result<(), super::error::EngineError> {
         let _budget = super::budget::enter(self.eval_budget);
+        let _outside = super::budget::begin_input(None);
         // A fenced engine has lost ownership of its partition: refuse before
         // anything is emitted, mutated or acknowledged. See `Engine::fence`.
         if self.is_fenced() {
@@ -927,6 +982,8 @@ impl Engine {
         // Use VecDeque so we can process in FIFO order (push_back + pop_front)
         let mut pending_events: VecDeque<Queued> =
             VecDeque::with_capacity(batch_size + batch_size / 4);
+        // Each event of the batch is an input event with a budget of its own.
+        let mut inputs = Inputs::new(self.event_budget, batch_size);
 
         // Place each event, then convert it to a SharedEvent; drop /
         // side-output late events via the shared watermark pre-pass
@@ -936,22 +993,25 @@ impl Engine {
         for mut event in events {
             let readable = self.note_time(&mut event);
             let shared = Arc::new(event);
-            let Lateness::Read(late_for) = self.pre_dispatch_watermark(&shared) else {
+            let input = inputs.add();
+            let Lateness::Read(late_for) = self.pre_dispatch_input(&shared, &mut inputs, input)
+            else {
                 continue;
             };
             if readable {
                 self.observe_source_clock(&shared);
             }
-            pending_events.push_back((shared, 0, late_for));
+            pending_events.push_back((shared, 0, late_for, input));
         }
 
         let max_chain_depth = self.max_chain_depth();
 
-        // Collect emitted events to send in batch
-        let mut emitted_batch: Vec<SharedEvent> = Vec::with_capacity(batch_size / 10);
+        // Collect emitted events to send in batch, each with its input event.
+        let mut emitted_batch: Vec<Emitted> = Vec::with_capacity(batch_size / 10);
 
-        // Process all events in FIFO order (critical for sequence patterns!)
-        while let Some((current_event, depth, late_for)) = pending_events.pop_front() {
+        // Process all events in FIFO order (critical for sequence patterns!),
+        // each under its input event's meter.
+        while let Some((current_event, depth, late_for, input)) = pending_events.pop_front() {
             if depth >= max_chain_depth {
                 warn!(
                     "an event of type {} went round a circle of streams the load could not see \
@@ -960,10 +1020,12 @@ impl Engine {
                 );
                 continue;
             }
+            let _input = inputs.lend(input);
             self.dispatch_sync_event(
                 current_event,
                 depth,
                 late_for.as_deref(),
+                input,
                 &mut pending_events,
                 &mut emitted_batch,
             )?;
@@ -975,15 +1037,24 @@ impl Engine {
         if self.idle_grace.is_some() {
             self.advance_quiet_sources(std::time::Instant::now());
         }
-        self.close_windows_into(CloseAt::Clock, &mut emitted_batch)?;
+        self.close_windows_into(CloseAt::Clock, &mut inputs, &mut emitted_batch)?;
 
         // Send all emitted events in batch (non-blocking to avoid async
-        // overhead), each moved out of the batch.
-        for emitted in emitted_batch {
-            self.send_output_shared(emitted);
-        }
+        // overhead), each moved out of the batch, under its input event's
+        // meter: a copy the output takes comes off its bytes.
+        self.send_emitted(emitted_batch, &mut inputs);
 
         Ok(())
+    }
+
+    /// Send what a batch emitted, each event moved out of it under its input
+    /// event's meter: a copy the output takes comes off that input event's
+    /// bytes.
+    fn send_emitted(&mut self, emitted_batch: Vec<Emitted>, inputs: &mut Inputs) {
+        for (emitted, input) in emitted_batch {
+            let _input = inputs.lend(input);
+            self.send_output_shared(emitted);
+        }
     }
 
     /// Move the clock of an input event's type to its timestamp when later.
@@ -1098,6 +1169,7 @@ impl Engine {
         now: std::time::Instant,
     ) -> Result<(), super::error::EngineError> {
         let _budget = super::budget::enter(self.eval_budget);
+        let _outside = super::budget::begin_input(None);
         self.advance_quiet_sources(now);
         self.close_windows_sync(CloseAt::Clock)
     }
@@ -1220,20 +1292,22 @@ impl Engine {
         &mut self,
         at: CloseAt,
     ) -> Result<(), super::error::EngineError> {
+        let mut inputs = Inputs::new(self.event_budget, 0);
         let mut emitted_batch = Vec::new();
-        self.close_windows_into(at, &mut emitted_batch)?;
-        for emitted in emitted_batch {
-            self.send_output_shared(emitted);
-        }
+        self.close_windows_into(at, &mut inputs, &mut emitted_batch)?;
+        self.send_emitted(emitted_batch, &mut inputs);
         Ok(())
     }
 
     /// [`Self::close_windows_sync`], collecting what is emitted into
     /// `emitted_batch` so it goes out in order with the batch's own output.
+    /// Each close is an input event of `inputs`, whose meter holds until
+    /// what it emitted is sent.
     fn close_windows_into(
         &mut self,
         at: CloseAt,
-        emitted_batch: &mut Vec<SharedEvent>,
+        inputs: &mut Inputs,
+        emitted_batch: &mut Vec<Emitted>,
     ) -> Result<(), super::error::EngineError> {
         let order = self.window_close_order();
         for closer in order.iter() {
@@ -1246,11 +1320,15 @@ impl Engine {
                     continue;
                 };
                 if let Some((sequence_idx, matches)) = Self::collect_absences(stream, absences_at) {
+                    // The matches completed at once are one input event.
+                    let input = inputs.add();
+                    let _input = inputs.lend(input);
                     self.run_closed(
                         stream_name,
                         matches,
                         sequence_idx + 1,
                         pipeline::SkipFlags::none(),
+                        input,
                         emitted_batch,
                     )?;
                 }
@@ -1261,12 +1339,16 @@ impl Engine {
             let Some((window_idx, emissions)) = Self::collect_clock_closes(stream, wm) else {
                 continue;
             };
+            // Each window closed is an input event.
             for expired in emissions {
+                let input = inputs.add();
+                let _input = inputs.lend(input);
                 self.run_closed(
                     stream_name,
                     expired,
                     window_idx + 1,
                     pipeline::SkipFlags::for_post_window(),
+                    input,
                     emitted_batch,
                 )?;
             }
@@ -1371,13 +1453,16 @@ impl Engine {
                     continue;
                 };
                 if let Some((sequence_idx, matches)) = Self::collect_absences(stream, absences_at) {
-                    self.run_closed_async(
+                    // The matches completed at once are one input event,
+                    // whose meter is lent on each poll.
+                    let mut input = super::budget::Meter::full(self.event_budget);
+                    let run = std::pin::pin!(self.run_closed_async(
                         stream_name,
                         matches,
                         sequence_idx + 1,
                         pipeline::SkipFlags::none(),
-                    )
-                    .await?;
+                    ));
+                    super::budget::lending(Some(&mut input), run).await?;
                 }
             }
             let Some(stream) = self.streams.get_mut(stream_name) else {
@@ -1386,14 +1471,17 @@ impl Engine {
             let Some((window_idx, emissions)) = Self::collect_clock_closes(stream, wm) else {
                 continue;
             };
+            // Each window closed is an input event, whose meter is lent on
+            // each poll.
             for expired in emissions {
-                self.run_closed_async(
+                let mut input = super::budget::Meter::full(self.event_budget);
+                let run = std::pin::pin!(self.run_closed_async(
                     stream_name,
                     expired,
                     window_idx + 1,
                     pipeline::SkipFlags::for_post_window(),
-                )
-                .await?;
+                ));
+                super::budget::lending(Some(&mut input), run).await?;
             }
         }
         Ok(())
@@ -1439,7 +1527,7 @@ impl Engine {
         let downstream: VecDeque<Queued> = result
             .output_events
             .into_iter()
-            .map(|e| (e, 1, None))
+            .map(|e| (e, 1, None, Inputs::CURRENT))
             .collect();
         self.run_async_chain(downstream).await
     }
@@ -1455,14 +1543,16 @@ impl Engine {
 
     /// Run what a close took from a stream through the rest of its pipeline,
     /// from `start_idx`: send what it emits, and pass what it outputs to the
-    /// streams below.
+    /// streams below, all under the meter in force of its input event,
+    /// `input`.
     fn run_closed(
         &mut self,
         stream_name: &str,
         events: Vec<SharedEvent>,
         start_idx: usize,
         skip_flags: pipeline::SkipFlags,
-        emitted_batch: &mut Vec<SharedEvent>,
+        input: InputId,
+        emitted_batch: &mut Vec<Emitted>,
     ) -> Result<(), super::error::EngineError> {
         let max_chain_depth = self.max_chain_depth();
         let Some(stream) = self.streams.get_mut(stream_name) else {
@@ -1480,14 +1570,14 @@ impl Engine {
         )?;
         self.output_events_emitted += result.emitted_events.len() as u64;
         let has_emitted = !result.emitted_events.is_empty();
-        emitted_batch.extend(result.emitted_events);
+        emitted_batch.extend(result.emitted_events.into_iter().map(|e| (e, input)));
         // Outputs reach the output channel as on the dispatch path: from a
         // `.process()` or `.to()` stream without an `.emit()`. A stream with
         // none of the three outputs nothing, whatever closes its window.
         let forward_outputs = !has_emitted && forwards;
         if forward_outputs {
             self.output_events_emitted += result.output_events.len() as u64;
-            emitted_batch.extend(result.output_events.iter().map(Arc::clone));
+            emitted_batch.extend(result.output_events.iter().map(|e| (Arc::clone(e), input)));
         } else {
             self.output_events_emitted += result.sink_events_sent;
         }
@@ -1495,13 +1585,20 @@ impl Engine {
             let mut downstream: VecDeque<Queued> = result
                 .output_events
                 .into_iter()
-                .map(|e| (e, 1, None))
+                .map(|e| (e, 1, None, input))
                 .collect();
-            while let Some((event, depth, _)) = downstream.pop_front() {
+            while let Some((event, depth, _, input)) = downstream.pop_front() {
                 if depth >= max_chain_depth {
                     continue;
                 }
-                self.dispatch_sync_event(event, depth, None, &mut downstream, emitted_batch)?;
+                self.dispatch_sync_event(
+                    event,
+                    depth,
+                    None,
+                    input,
+                    &mut downstream,
+                    emitted_batch,
+                )?;
             }
         }
         Ok(())
@@ -1572,14 +1669,15 @@ impl Engine {
 
     /// Route one event to the streams that read its type, except those it
     /// came too late for, run each of them, and queue what they output for
-    /// the streams below.
+    /// the streams below, as caused by the same input event, `input`.
     fn dispatch_sync_event(
         &mut self,
         current_event: SharedEvent,
         depth: usize,
         late_for: Option<&[String]>,
+        input: InputId,
         pending_events: &mut VecDeque<Queued>,
-        emitted_batch: &mut Vec<SharedEvent>,
+        emitted_batch: &mut Vec<Emitted>,
     ) -> Result<(), super::error::EngineError> {
         // Get stream names (Arc clone is O(1))
         let stream_names: Arc<[String]> = self
@@ -1626,7 +1724,7 @@ impl Engine {
                 // Collect emitted events for batch sending
                 self.output_events_emitted += result.emitted_events.len() as u64;
                 let has_emitted = !result.emitted_events.is_empty();
-                emitted_batch.extend(result.emitted_events);
+                emitted_batch.extend(result.emitted_events.into_iter().map(|e| (e, input)));
 
                 // If .process() or .to() was used but no .emit(), send output_events
                 // to the output channel so they appear in the live event stream.
@@ -1637,7 +1735,8 @@ impl Engine {
                         .any(|op| matches!(op, RuntimeOp::Process(_) | RuntimeOp::To(_)));
                 if forward_outputs {
                     self.output_events_emitted += result.output_events.len() as u64;
-                    emitted_batch.extend(result.output_events.iter().map(Arc::clone));
+                    emitted_batch
+                        .extend(result.output_events.iter().map(|e| (Arc::clone(e), input)));
                 }
 
                 // Count sink events only when not already counted via forwarded outputs
@@ -1651,7 +1750,7 @@ impl Engine {
                 // causing a loop until the chain bound.
                 if !skip_rename {
                     for output_event in result.output_events {
-                        pending_events.push_back((output_event, depth + 1, None));
+                        pending_events.push_back((output_event, depth + 1, None, input));
                     }
                 }
             }
@@ -1743,7 +1842,7 @@ impl Engine {
     ) -> Result<(), super::error::EngineError> {
         let budget = self.eval_budget;
         let inner = std::pin::pin!(self.process_batch_shared_unscoped(events));
-        super::budget::scoped(budget, inner).await
+        super::budget::scoped(budget, super::budget::Meter::NONE, inner).await
     }
 
     /// [`Self::process_batch_shared`], under the budget its caller entered.
@@ -1780,22 +1879,27 @@ impl Engine {
         let mut pending_events: VecDeque<Queued> =
             VecDeque::with_capacity(batch_size + batch_size / 4);
 
+        // Each event of the batch is an input event with a budget of its own.
+        let mut inputs = Inputs::new(self.event_budget, batch_size);
         for (event, readable) in events.into_iter().zip(readable) {
-            let Lateness::Read(late_for) = self.pre_dispatch_watermark(&event) else {
+            let input = inputs.add();
+            let Lateness::Read(late_for) = self.pre_dispatch_input(&event, &mut inputs, input)
+            else {
                 continue;
             };
             if readable {
                 self.observe_source_clock(&event);
             }
-            pending_events.push_back((event, 0, late_for));
+            pending_events.push_back((event, 0, late_for, input));
         }
 
         let max_chain_depth = self.max_chain_depth();
 
-        let mut emitted_batch: Vec<SharedEvent> = Vec::with_capacity(batch_size / 10);
+        let mut emitted_batch: Vec<Emitted> = Vec::with_capacity(batch_size / 10);
 
-        // Process all events in FIFO order
-        while let Some((current_event, depth, late_for)) = pending_events.pop_front() {
+        // Process all events in FIFO order, each under its input event's
+        // meter.
+        while let Some((current_event, depth, late_for, input)) = pending_events.pop_front() {
             if depth >= max_chain_depth {
                 warn!(
                     "an event of type {} went round a circle of streams the load could not see \
@@ -1817,13 +1921,16 @@ impl Engine {
                 }
                 if let Some(stream) = self.streams.get_mut(stream_name) {
                     let start = std::time::Instant::now();
-                    let result = Self::process_stream_with_functions(
-                        stream,
-                        Arc::clone(&current_event),
-                        &self.functions,
-                        self.sinks.cache(),
-                    )
-                    .await?;
+                    // Under its input event's meter, lent on each poll.
+                    let result = {
+                        let handled = std::pin::pin!(Self::process_stream_with_functions(
+                            stream,
+                            Arc::clone(&current_event),
+                            &self.functions,
+                            self.sinks.cache(),
+                        ));
+                        super::budget::lending(inputs.meter(input), handled).await?
+                    };
 
                     if let Some(ref m) = self.metrics {
                         m.record_processing(stream_name, start.elapsed().as_secs_f64());
@@ -1831,7 +1938,7 @@ impl Engine {
 
                     self.output_events_emitted += result.emitted_events.len() as u64;
                     let has_emitted = !result.emitted_events.is_empty();
-                    emitted_batch.extend(result.emitted_events);
+                    emitted_batch.extend(result.emitted_events.into_iter().map(|e| (e, input)));
 
                     // If .process() or .to() was used but no .emit(), send output_events
                     // to the output channel so they appear in the live event stream.
@@ -1842,7 +1949,8 @@ impl Engine {
                             .any(|op| matches!(op, RuntimeOp::Process(_) | RuntimeOp::To(_)));
                     if forward_outputs {
                         self.output_events_emitted += result.output_events.len() as u64;
-                        emitted_batch.extend(result.output_events.iter().map(Arc::clone));
+                        emitted_batch
+                            .extend(result.output_events.iter().map(|e| (Arc::clone(e), input)));
                     }
 
                     // Count sink events only when not already counted via forwarded outputs
@@ -1851,7 +1959,7 @@ impl Engine {
                     }
 
                     for output_event in result.output_events {
-                        pending_events.push_back((output_event, depth + 1, None));
+                        pending_events.push_back((output_event, depth + 1, None, input));
                     }
                 }
             }
@@ -1859,15 +1967,17 @@ impl Engine {
 
         // Update Prometheus output metrics
         if let Some(ref m) = self.metrics {
-            for emitted in &emitted_batch {
+            for (emitted, _) in &emitted_batch {
                 m.record_output_event("pipeline", &emitted.event_type);
             }
             m.set_stream_count(self.streams.len());
         }
 
-        // Send the emitted events, each moved out of the batch.
-        for emitted in emitted_batch {
-            self.send_output_shared_async(emitted).await;
+        // Send the emitted events, each moved out of the batch under its
+        // input event's meter: a copy the output takes comes off its bytes.
+        for (emitted, owner) in emitted_batch {
+            let send = std::pin::pin!(self.send_output_shared_async(emitted));
+            super::budget::lending(inputs.meter(owner), send).await;
         }
 
         // Then the windows the batch moved the clocks past close.
@@ -1881,8 +1991,9 @@ impl Engine {
     /// semantics.
     ///
     /// True only when every operator treats a batch exactly like a sequence
-    /// of single events: filters (`retain`), projections (per-event map),
-    /// sinks and logging. Stateful operators whose
+    /// of single events, each under its input event's meter: filters
+    /// (`retain`), projections (per-event map), sinks and logging (see
+    /// `pipeline::treats_events_one_by_one`). Stateful operators whose
     /// output depends on call granularity (aggregations fire once per call,
     /// `Pattern` matches over the current set, `Forecast` samples the first
     /// event of the call, windows/sequences interleave with derived events)
@@ -1895,37 +2006,38 @@ impl Engine {
         ) {
             return false;
         }
-        stream.operations.iter().all(|op| {
-            matches!(
-                op,
-                RuntimeOp::WhereExpr(_)
-                    | RuntimeOp::WhereClosure(_)
-                    | RuntimeOp::Emit(_)
-                    | RuntimeOp::EmitExpr(_)
-                    | RuntimeOp::Select(_)
-                    | RuntimeOp::To(_)
-                    | RuntimeOp::Print(_)
-                    | RuntimeOp::Log(_)
-                    | RuntimeOp::Alert(_)
-            )
-        })
+        stream
+            .operations
+            .iter()
+            .all(super::pipeline::treats_events_one_by_one)
     }
 
-    /// Run a whole same-type event run through a batch-safe stream.
+    /// Run a whole same-type event run through a batch-safe stream, each
+    /// event under the meter of its input event, `owners` holding the input
+    /// event of each, then of each output event, and `emitted` that of each
+    /// event emitted.
     ///
     /// Mirrors [`Self::process_stream_with_functions`] minus the join
     /// handling (join streams are never batch-safe).
     #[cfg(feature = "async-runtime")]
+    #[allow(clippy::too_many_arguments)]
     async fn process_stream_run(
         stream: &mut StreamDefinition,
         mut events: Vec<SharedEvent>,
+        owners: &mut Vec<InputId>,
+        emitted: &mut Vec<InputId>,
+        inputs: &mut Inputs,
         functions: &FxHashMap<String, UserFunction>,
         sinks: &FxHashMap<String, Arc<dyn crate::sink::Sink>>,
     ) -> Result<StreamProcessResult, super::error::EngineError> {
         if let RuntimeSource::Merge(ref sources) = stream.source {
             let mut without_value = 0u64;
             let cuts = evaluator::calls_cut();
+            let mut owner = owners.iter();
+            let mut kept = Vec::with_capacity(owners.len());
             events.retain(|event| {
+                let input = *owner.next().expect("an input event for each event");
+                let _input = inputs.lend(input);
                 let mut dropped_without_value = false;
                 let keep = sources.iter().any(|ms| {
                     ms.event_type == *event.event_type
@@ -1945,8 +2057,12 @@ impl Engine {
                 if !keep && dropped_without_value {
                     without_value += 1;
                 }
+                if keep {
+                    kept.push(input);
+                }
                 keep
             });
+            *owners = kept;
             stream.filters_without_value += without_value;
             stream.calls_cut += evaluator::calls_cut() - cuts;
             if events.is_empty() {
@@ -1958,20 +2074,14 @@ impl Engine {
             }
         }
 
-        pipeline::execute_pipeline(
-            stream,
-            events,
-            0,
-            pipeline::SkipFlags::none(),
-            functions,
-            sinks,
-        )
-        .await
+        pipeline::execute_run(stream, events, owners, emitted, inputs, functions, sinks).await
     }
 
     /// Fold one pipeline result into the batch accumulator state: trace
     /// entries, emitted/output counters, the emitted batch, and the pending
-    /// queue for downstream streams. Shared by the batched and per-event
+    /// queue for downstream streams, each emitted event with its input
+    /// event, `emitted_owner` of its index, and each output event with its
+    /// own, `owner` of its index. Shared by the batched and per-event
     /// dispatch paths so their bookkeeping cannot drift.
     #[cfg(feature = "async-runtime")]
     #[allow(clippy::too_many_arguments)]
@@ -1981,9 +2091,11 @@ impl Engine {
         result: StreamProcessResult,
         trace_collector: &mut super::trace::TraceCollector,
         output_events_emitted: &mut u64,
-        emitted_batch: &mut Vec<SharedEvent>,
+        emitted_batch: &mut Vec<Emitted>,
         pending_events: &mut VecDeque<Queued>,
         depth: usize,
+        emitted_owner: impl Fn(usize) -> InputId,
+        owner: impl Fn(usize) -> InputId,
     ) {
         // Record trace: pipeline result
         if trace_collector.is_enabled() {
@@ -1993,7 +2105,13 @@ impl Engine {
         // Collect emitted events for batch sending
         *output_events_emitted += result.emitted_events.len() as u64;
         let has_emitted = !result.emitted_events.is_empty();
-        emitted_batch.extend(result.emitted_events);
+        emitted_batch.extend(
+            result
+                .emitted_events
+                .into_iter()
+                .enumerate()
+                .map(|(i, e)| (e, emitted_owner(i))),
+        );
 
         // If .process() or .to() was used but no .emit(), send output_events
         // to the output channel so they appear in the live event stream.
@@ -2004,7 +2122,13 @@ impl Engine {
                 .any(|op| matches!(op, RuntimeOp::Process(_) | RuntimeOp::To(_)));
         if forward_outputs {
             *output_events_emitted += result.output_events.len() as u64;
-            emitted_batch.extend(result.output_events.iter().map(Arc::clone));
+            emitted_batch.extend(
+                result
+                    .output_events
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| (Arc::clone(e), owner(i))),
+            );
         }
 
         // Count sink events only when not already counted via forwarded outputs
@@ -2013,8 +2137,8 @@ impl Engine {
         }
 
         // Queue output events (push_back to maintain order)
-        for output_event in result.output_events {
-            pending_events.push_back((output_event, depth + 1, None));
+        for (i, output_event) in result.output_events.into_iter().enumerate() {
+            pending_events.push_back((output_event, depth + 1, None, owner(i)));
         }
     }
 
@@ -2173,7 +2297,7 @@ impl Engine {
     pub async fn flush_expired_sessions(&mut self) -> Result<(), super::error::EngineError> {
         let budget = self.eval_budget;
         let inner = std::pin::pin!(self.flush_expired_sessions_unscoped());
-        super::budget::scoped(budget, inner).await
+        super::budget::scoped(budget, super::budget::Meter::NONE, inner).await
     }
 
     /// [`Self::flush_expired_sessions`], under the budget its caller entered.
@@ -2224,24 +2348,43 @@ impl Engine {
                 None => continue,
             };
 
-            // Step 2: Process expired events through the post-window pipeline
-            let result = Self::process_post_window(
-                self.streams.get_mut(&stream_name).unwrap(),
-                expired,
-                window_idx,
-                &self.functions,
-                self.sinks.cache(),
-            )
-            .await?;
-
-            // Step 3: Send emitted events to output channel
-            for emitted in &result.emitted_events {
-                self.output_events_emitted += 1;
-                let owned = (**emitted).clone();
-                self.send_output_async(owned).await;
-            }
+            // Step 2: Process expired events through the post-window
+            // pipeline, and send what it emits, as an input event of their
+            // own whose meter is lent on each poll.
+            let mut input = super::budget::Meter::full(self.event_budget);
+            let swept = std::pin::pin!(self.run_swept(&stream_name, expired, window_idx));
+            super::budget::lending(Some(&mut input), swept).await?;
         }
 
+        Ok(())
+    }
+
+    /// Run the sessions of a stream that a sweep found expired through its
+    /// pipeline after its window, the op at `window_idx`, and send what it
+    /// emits: the output's copy of an event comes off the bytes of the
+    /// input event in force (async-runtime only).
+    #[cfg(feature = "async-runtime")]
+    async fn run_swept(
+        &mut self,
+        stream_name: &str,
+        expired: Vec<SharedEvent>,
+        window_idx: usize,
+    ) -> Result<(), super::error::EngineError> {
+        let Some(stream) = self.streams.get_mut(stream_name) else {
+            return Ok(());
+        };
+        let result = Self::process_post_window(
+            stream,
+            expired,
+            window_idx,
+            &self.functions,
+            self.sinks.cache(),
+        )
+        .await?;
+        for emitted in &result.emitted_events {
+            self.output_events_emitted += 1;
+            self.send_output_shared_async(emitted).await;
+        }
         Ok(())
     }
 

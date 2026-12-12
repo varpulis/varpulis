@@ -288,6 +288,12 @@ pub fn as_output(event: &mut Event) {
     }
 }
 
+/// Whether `event` is its own output form: [`as_output`] leaves it as it
+/// is.
+pub fn is_output_form(event: &Event) -> bool {
+    !needs_output_form(event)
+}
+
 /// Whether the event carries the reserved field with a value other than
 /// `true`, which [`as_output`] drops.
 fn needs_output_form(event: &Event) -> bool {

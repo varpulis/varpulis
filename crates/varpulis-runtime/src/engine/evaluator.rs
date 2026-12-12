@@ -84,8 +84,9 @@ thread_local! {
 /// Supports nested calls (saves/restores previous collector).
 ///
 /// When an evaluation in `f` was cut (see [`calls_cut`]), it failed and
-/// nothing it emitted is returned. When `f` unwinds, the collector before
-/// it is put back.
+/// nothing it emitted is returned: the bytes its events took from the
+/// input event's are given back. When `f` unwinds, the collector before it
+/// is put back.
 pub fn with_emit_collector<F, R>(f: F) -> (R, Vec<Event>)
 where
     F: FnOnce() -> R,
@@ -101,6 +102,7 @@ where
 
     let before = Before(EMIT_COLLECTOR.with(|c| c.replace(Some(Vec::new()))));
     let cuts = calls_cut();
+    let held = budget::input_bytes();
     let result = f();
     let mut events = EMIT_COLLECTOR
         .with(|c| c.borrow_mut().take())
@@ -108,8 +110,25 @@ where
     drop(before);
     if calls_cut() != cuts {
         events.clear();
+        give_back_since(held);
     }
     (result, events)
+}
+
+/// Give back to the input event the bytes taken from it since it had
+/// `held` left: those of the events an evaluation emitted, and of their
+/// values, when the evaluation was cut and they are not emitted. Only an
+/// emitted event takes bytes from the input event's.
+#[cold]
+fn give_back_since(held: u64) {
+    budget::give_back(held.saturating_sub(budget::input_bytes()));
+}
+
+/// Whether an emit collector is installed: a `.process()` call is under
+/// way, which emits the events an `emit` statement builds.
+#[inline]
+fn collecting() -> bool {
+    EMIT_COLLECTOR.with(|c| c.borrow().is_some())
 }
 
 /// Push an event to the active emit collector (no-op if none installed).
@@ -409,14 +428,20 @@ fn eval_stmt_inner(
         Stmt::Emit { event_type, fields } => {
             // The event is paid for, as any value built, at the size it
             // takes once emitted; its fields' values as they are built.
-            if pay_emitted(event_type, fields).is_none() {
+            // Only a `.process()` call collects it, and holds it until the
+            // input event is done: there, its bytes come off the input
+            // event's too, and so do its values'. Elsewhere it is dropped.
+            let collected = collecting();
+            if pay_emitted(event_type, fields, collected).is_none() {
                 return (StmtResult::Continue, None);
             }
             let mut new_event =
                 Event::with_capacity_at(event_type.as_str(), fields.len(), event.timestamp);
             varpulis_core::event_time::inherit(&mut new_event, event);
+            let mut takes = false;
             for arg in fields {
                 if let Some(value) = eval_inner(&arg.value, event, ctx, functions, bindings) {
+                    takes |= takes_bytes(&value);
                     new_event.data.insert(Arc::from(arg.name.as_str()), value);
                 } else if !CUT.with(std::cell::Cell::get) {
                     // A cut call fails the whole evaluation, which emits
@@ -424,7 +449,12 @@ fn eval_stmt_inner(
                     count_left_out(1);
                 }
             }
-            collect_emitted_event(new_event);
+            if is_cut() || (collected && takes && hold_values(new_event.data.values()).is_none()) {
+                return (StmtResult::Continue, None);
+            }
+            if collected {
+                collect_emitted_event(new_event);
+            }
             (StmtResult::Continue, None)
         }
 
@@ -433,30 +463,230 @@ fn eval_stmt_inner(
     }
 }
 
-/// Pay for an event an `emit` statement builds, at the size it takes as
-/// the engine holds it, beside its fields' values: the event in the list
-/// the evaluation fills, which takes up to three times its events as it
-/// grows, and in the copy the stream passes on; its type's name; its table
-/// of fields, and each field's entry and name. A step for each field, and
-/// for each 256 bytes of the names it copies.
-fn pay_emitted(event_type: &str, fields: &[varpulis_core::ast::NamedArg]) -> Option<()> {
-    const EVENT: u64 = std::mem::size_of::<Event>() as u64;
-    let names = fields
-        .iter()
-        .map(|f| f.name.len())
+/// Pay for an event an `emit` statement builds (see [`pay_event`]). When no
+/// `.process()` call collects it, nothing holds it once the statement is
+/// done: it is paid for the same, under the evaluation's budget alone.
+fn pay_emitted(
+    event_type: &str,
+    fields: &[varpulis_core::ast::NamedArg],
+    collected: bool,
+) -> Option<()> {
+    let names = fields.iter().map(|f| f.name.as_str());
+    if collected {
+        return pay_event(event_type, names);
+    }
+    let fields = names.len();
+    let names = names
+        .map(str::len)
         .fold(event_type.len(), usize::saturating_add);
-    pay_steps(fields.len() as u64)?;
+    pay_steps(fields as u64)?;
     pay_walk(names)?;
-    let table = if fields.is_empty() {
+    pay_bytes(emitted_size(fields, names))
+}
+
+/// Pay for an event emitted with fields named `names`, at the size it takes
+/// as the engine holds it (see [`emitted_size`]), beside its fields'
+/// values. A step for each field, and for each 256 bytes of the names it
+/// copies. The event is held until the input event that caused it is done:
+/// its bytes come off the input event's too, and so do its values' once
+/// they are built (see [`hold_values`]).
+fn pay_event<'n>(event_type: &str, names: impl ExactSizeIterator<Item = &'n str>) -> Option<()> {
+    let fields = names.len();
+    let names = names
+        .map(str::len)
+        .fold(event_type.len(), usize::saturating_add);
+    pay_steps(fields as u64)?;
+    pay_walk(names)?;
+    if budget::take_kept(emitted_size(fields, names)) {
+        Some(())
+    } else {
+        cut(Cut::Bytes);
+        None
+    }
+}
+
+/// The bytes an emitted event with `fields` fields takes as the engine
+/// holds it, beside its fields' values, when its type's name and its
+/// fields' names take `names` bytes: the event in the list that collects
+/// it, which takes up to three times its events as it grows, and in the
+/// `Arc` that shares it; its type's name; its table of fields, and each
+/// field's entry and name.
+pub(crate) const fn emitted_size(fields: usize, names: usize) -> u64 {
+    const EVENT: u64 = std::mem::size_of::<Event>() as u64;
+    let table = if fields == 0 {
         0
     } else {
-        TABLE.saturating_add((fields.len() as u64).saturating_mul(ENTRY + KEY))
+        TABLE.saturating_add((fields as u64).saturating_mul(ENTRY + KEY))
     };
-    pay_bytes(
-        (4 * EVENT + 3 * ALLOC + KEY)
-            .saturating_add(names as u64)
-            .saturating_add(table),
-    )
+    (4 * EVENT + 3 * ALLOC + KEY)
+        .saturating_add(names as u64)
+        .saturating_add(table)
+}
+
+/// Hold the values of an event the evaluation emits, some of which take bytes
+/// (see [`takes_bytes`]), until the input event that caused it is done: their
+/// bytes, as a copy of them is paid (see [`held_bytes_of`]), come off the input
+/// event's. The evaluation paid for them as it built them, and started with no
+/// more bytes than the input event had left. A step for each element and entry
+/// of the lists and maps among them. `None`, and the evaluation cut, when its
+/// steps run out, or for the input event's budget when fewer bytes are left.
+fn hold_values<'v>(values: impl Iterator<Item = &'v Value>) -> Option<()> {
+    let values = values.filter(|v| takes_bytes(v));
+    let left = budget::input_bytes();
+    let held = held_bytes_of(values, 0, MAX_VALUE_DEPTH, left, &mut |n| {
+        pay_steps(n).is_some()
+    });
+    match held {
+        Ok(0) => Some(()),
+        Ok(bytes) if budget::take_held(bytes) => Some(()),
+        // `pay_steps` cut the evaluation already.
+        Err(Cut::Steps) => None,
+        Ok(_) => {
+            cut(Cut::Input);
+            None
+        }
+        Err(reason) => {
+            cut(reason);
+            None
+        }
+    }
+}
+
+/// Whether a copy of `value` allocates: a string, a list or a map.
+#[inline]
+fn takes_bytes(value: &Value) -> bool {
+    matches!(value, Value::Str(_) | Value::Array(_) | Value::Map(_))
+}
+
+/// An event emitted outside any evaluation, held until the input event that
+/// caused it is done: its size as an emitted event (see [`emitted_size`])
+/// and the bytes of the values it copies, as a copy of them is paid (see
+/// [`held_bytes_of`]), come off the input event's, the event's before it is
+/// built and each value's before it is copied. Sizing a value pays no
+/// step: it visits no more elements and entries than the bytes it charges
+/// allow, and stops past the bytes the input event has left. Past them,
+/// the event is not emitted, what it took is given back, and it counts in
+/// [`calls_cut`] as an evaluation cut for the input event's budget does.
+pub(crate) struct Held {
+    /// The bytes taken so far.
+    bytes: u64,
+}
+
+impl Held {
+    /// Hold an event of `shell` bytes, its size as an emitted event and its
+    /// literals': `None`, and counted as cut, when the input event has
+    /// fewer left.
+    #[inline]
+    pub(crate) fn start(shell: u64) -> Option<Self> {
+        if budget::keep(shell) {
+            Some(Self { bytes: shell })
+        } else {
+            refuse_emitted();
+            None
+        }
+    }
+
+    /// Hold `value`, which the event copies, before it is copied: `false`,
+    /// with what the event took given back and counted as cut, past the
+    /// bytes the input event has left.
+    #[inline]
+    pub(crate) fn add(&mut self, value: &Value) -> bool {
+        !takes_bytes(value) || self.add_bytes(value)
+    }
+
+    fn add_bytes(&mut self, value: &Value) -> bool {
+        let left = budget::input_bytes();
+        // As deep as the copy that follows goes.
+        match held_bytes_of(std::iter::once(value), 0, usize::MAX, left, &mut |_| true) {
+            Ok(bytes) if budget::keep(bytes) => {
+                self.bytes = self.bytes.saturating_add(bytes);
+                true
+            }
+            _ => {
+                budget::give_back(self.bytes);
+                refuse_emitted();
+                false
+            }
+        }
+    }
+}
+
+/// Hold a copy of `event` that the engine makes as it handles an input
+/// event and keeps until that input event is done: an event a stream
+/// passes on under its own name, the output's copy of an event that
+/// something else still holds. Its size, as [`Held`] sizes an emitted
+/// event of its type, fields and values, comes off the input event's bytes
+/// before the copy is made; sizing it pays no step. `false` past the bytes
+/// the input event has left: the copy is not made, the event goes no
+/// further, and it counts in [`calls_cut`] as an evaluation cut for the
+/// input event's budget does.
+pub(crate) fn hold_copy(event: &Event) -> bool {
+    hold_copy_with(event, &[])
+}
+
+/// [`hold_copy`] of `event` with the fields of `added` too, as the copy an
+/// `.enrich()` makes holds them.
+pub(crate) fn hold_copy_with(event: &Event, added: &[(Arc<str>, Value)]) -> bool {
+    let names = event
+        .data
+        .keys()
+        .chain(added.iter().map(|(name, _)| name))
+        .map(|name| name.len())
+        .fold(event.event_type.len(), usize::saturating_add);
+    let shell = emitted_size(event.data.len().saturating_add(added.len()), names);
+    let values = event
+        .data
+        .values()
+        .chain(added.iter().map(|(_, value)| value))
+        .filter(|value| takes_bytes(value));
+    let left = budget::input_bytes();
+    match held_bytes_of(values, shell, usize::MAX, left, &mut |_| true) {
+        Ok(bytes) if budget::keep(bytes) => true,
+        _ => {
+            refuse_emitted();
+            false
+        }
+    }
+}
+
+/// [`hold_copy`] of `made` with the fields of `event` that `made` does not
+/// name, as the event a `.forecast()` makes takes them from the event it
+/// forecasts on, sized before they are copied.
+pub(crate) fn hold_copy_into(made: &Event, event: &Event) -> bool {
+    let copied = || {
+        event
+            .data
+            .iter()
+            .filter(|(name, _)| !made.data.contains_key(*name))
+    };
+    let mut fields = 0_usize;
+    let mut names = made.event_type.len();
+    for name in made.data.keys().chain(copied().map(|(name, _)| name)) {
+        fields = fields.saturating_add(1);
+        names = names.saturating_add(name.len());
+    }
+    let shell = emitted_size(fields, names);
+    let values = made
+        .data
+        .values()
+        .chain(copied().map(|(_, value)| value))
+        .filter(|value| takes_bytes(value));
+    let left = budget::input_bytes();
+    match held_bytes_of(values, shell, usize::MAX, left, &mut |_| true) {
+        Ok(bytes) if budget::keep(bytes) => true,
+        _ => {
+            refuse_emitted();
+            false
+        }
+    }
+}
+
+/// Count an event emitted outside any evaluation, or a copy of an event,
+/// that the bytes its input event has left could not hold.
+#[cold]
+fn refuse_emitted() {
+    CUTS.with(|c| c.set(c.get() + 1));
+    budget::report_cut(Cut::Input);
 }
 
 /// One pass of a `for` loop: `var` bound to `item`, the body run. Each
@@ -621,7 +851,8 @@ thread_local! {
     static SEGMENT_LEFT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-/// Forget the calls this thread had open.
+/// Forget the calls this thread had open, and the input event it was
+/// handling.
 ///
 /// For an entry point of a wasm instance after a trap (a `RangeError` on
 /// the JavaScript engine's stack, a panic), which unwinds without running
@@ -632,6 +863,7 @@ pub fn reset_open_calls() {
     CUT.with(|c| c.set(false));
     EVALUATIONS.with(|e| e.set(0));
     SEGMENT_LEFT.with(|s| s.set((0, 0)));
+    budget::reset_input();
     EMIT_COLLECTOR.with(|c| {
         if let Ok(mut collector) = c.try_borrow_mut() {
             *collector = None;
@@ -643,10 +875,10 @@ pub fn reset_open_calls() {
 ///
 /// An evaluation (an expression, a filter, a call) is cut when a
 /// user-function call in it went past [`MAX_CALL_DEPTH`], when it went past
-/// its budget of steps or bytes ([`EvalBudget`](crate::EvalBudget)), or
-/// when a list or map in
-/// it nested past [`MAX_VALUE_DEPTH`]. Monotonic; a caller counts the
-/// difference across the work it attributes.
+/// its budget of steps or bytes ([`EvalBudget`](crate::EvalBudget)) or past
+/// what the budget of the input event that caused it had left, or when a
+/// list or map in it nested past [`MAX_VALUE_DEPTH`]. Monotonic; a caller
+/// counts the difference across the work it attributes.
 pub fn calls_cut() -> u64 {
     CUTS.with(std::cell::Cell::get)
 }
@@ -719,9 +951,10 @@ fn uncounted<R>(f: impl FnOnce() -> R) -> R {
 
 /// Run one evaluation, `cut` in place of its result if it was cut.
 ///
-/// The outermost evaluation starts with a full budget, which the
-/// evaluations nested in it share. Nested evaluations pass a cut outwards;
-/// only the outermost counts it, and logs why (at most every few seconds).
+/// The outermost evaluation starts with a full budget, or what the input
+/// event has left when that is less, which the evaluations nested in it
+/// share. Nested evaluations pass a cut outwards; only the outermost counts
+/// it, and logs why (at most every few seconds).
 fn evaluation<R>(cut: R, run: impl FnOnce() -> R) -> R {
     let open = Open::enter();
     let result = run();
@@ -752,7 +985,8 @@ struct Open {
 }
 
 impl Open {
-    /// Open an evaluation: a whole budget for an outermost one.
+    /// Open an evaluation: a whole budget for an outermost one, or what the
+    /// input event has left when that is less.
     #[inline]
     fn enter() -> Self {
         let outer = EVALUATIONS.with(|e| e.replace(e.get() + 1));
@@ -765,11 +999,16 @@ impl Open {
 
     /// Close the evaluation, which ran to its end: the evaluations it was
     /// nested in, and whether the one it was nested in was cut before it.
+    /// An outermost one gives the steps it took to the input event's
+    /// account.
     #[inline]
     fn close(self) -> (usize, bool) {
         let (outer, earlier) = (self.outer, self.earlier);
         std::mem::forget(self);
         EVALUATIONS.with(|e| e.set(outer));
+        if outer == 0 {
+            budget::settle();
+        }
         (outer, earlier)
     }
 }
@@ -971,6 +1210,80 @@ fn copy_within(value: &Value, levels: usize) -> Option<Value> {
     }
 }
 
+/// `bytes`, and the bytes each of `values` takes as a copy of it is paid
+/// (see [`copy`]): a string its bytes and their allocation, a list its own
+/// allocation and a slot for each element, a map its own allocation and an
+/// entry for each key, and what each of them holds; any other value
+/// nothing beside its slot. Each value nests at most `levels` lists and
+/// maps deep. `pay` takes a step for each element and entry of a list or a
+/// map visited, as the nesting check does, or refuses. `Err` as soon as the
+/// sum passes `limit` ([`Cut::Input`]), when `pay` refuses
+/// ([`Cut::Steps`]), or when a value nests deeper ([`Cut::Nesting`]).
+fn held_bytes_of<'v>(
+    values: impl Iterator<Item = &'v Value>,
+    mut bytes: u64,
+    levels: usize,
+    limit: u64,
+    pay: &mut impl FnMut(u64) -> bool,
+) -> Result<u64, Cut> {
+    for value in values {
+        if bytes > limit {
+            return Err(Cut::Input);
+        }
+        let room = limit - bytes;
+        bytes = bytes.saturating_add(match value {
+            Value::Str(s) => (s.len() as u64).saturating_add(ALLOC),
+            Value::Array(items) => held_bytes_in(items.iter(), LIST, SLOT, levels, room, pay)?,
+            Value::Map(entries) => held_bytes_in(entries.values(), MAP, ENTRY, levels, room, pay)?,
+            _ => 0,
+        });
+    }
+    if bytes > limit {
+        Err(Cut::Input)
+    } else {
+        Ok(bytes)
+    }
+}
+
+/// [`held_bytes_of`] for a list or a map that holds `items`: its own
+/// allocation, `own` bytes, a slot or an entry of `each` bytes for each
+/// item, and the items, nested at most `levels - 1` deep.
+fn held_bytes_in<'v>(
+    items: impl ExactSizeIterator<Item = &'v Value>,
+    own: u64,
+    each: u64,
+    levels: usize,
+    limit: u64,
+    pay: &mut impl FnMut(u64) -> bool,
+) -> Result<u64, Cut> {
+    if levels == 0 {
+        return Err(Cut::Nesting);
+    }
+    let len = items.len() as u64;
+    let bytes = own.saturating_add(len.saturating_mul(each));
+    if bytes > limit {
+        return Err(Cut::Input);
+    }
+    if !pay(len) {
+        return Err(Cut::Steps);
+    }
+    held_bytes_of(items, bytes, levels - 1, limit, pay)
+}
+
+/// The bytes a literal an `.emit()` copies into each event takes, as a
+/// copy of it is paid (see [`held_bytes_of`]): a string's bytes and their
+/// allocation, nothing for a number or a boolean.
+pub(crate) fn literal_bytes(literal: &Value) -> u64 {
+    held_bytes_of(
+        std::iter::once(literal),
+        0,
+        usize::MAX,
+        u64::MAX,
+        &mut |_| true,
+    )
+    .unwrap_or(u64::MAX)
+}
+
 /// Check that `value` nests at most `levels` lists and maps deep, walking
 /// it no deeper than that: a step for each element of a list and each
 /// entry of a map, paid before they are visited. `None`, and the
@@ -986,12 +1299,16 @@ fn nests_within(value: &Value, levels: usize) -> Option<()> {
         return None;
     }
     pay_steps(len as u64)?;
+    // A scalar nests nothing: only the lists and maps in it are visited.
+    let nests = |item: &&Value| matches!(item, Value::Array(_) | Value::Map(_));
     match value {
         Value::Array(items) => items
             .iter()
+            .filter(nests)
             .try_for_each(|item| nests_within(item, levels - 1)),
         Value::Map(entries) => entries
             .values()
+            .filter(nests)
             .try_for_each(|item| nests_within(item, levels - 1)),
         _ => Some(()),
     }
@@ -1460,17 +1777,25 @@ struct PaidText(String);
 impl std::fmt::Write for PaidText {
     fn write_str(&mut self, piece: &str) -> std::fmt::Result {
         pay_steps(walked(self.0.len(), piece.len())).ok_or(std::fmt::Error)?;
-        let needed = self.0.len().saturating_add(piece.len());
-        if needed > self.0.capacity() {
-            let room = needed
-                .max(self.0.capacity().saturating_mul(2))
-                .max(TEXT_ROOM);
-            pay_string(room).ok_or(std::fmt::Error)?;
-            self.0.reserve_exact(room - self.0.len());
-        }
+        grow_paid(&mut self.0, piece.len(), 0).ok_or(std::fmt::Error)?;
         self.0.push_str(piece);
         Ok(())
     }
+}
+
+/// Make room in `text` for `more` bytes after it and `keep` after those,
+/// paid for before it is taken: each allocation it makes as it grows, to
+/// twice its room or to what it needs. `None`, and the evaluation cut,
+/// when the bytes run out.
+#[inline]
+fn grow_paid(text: &mut String, more: usize, keep: usize) -> Option<()> {
+    let needed = text.len().saturating_add(more).saturating_add(keep);
+    if needed > text.capacity() {
+        let room = needed.max(text.capacity().saturating_mul(2)).max(TEXT_ROOM);
+        pay_string(room)?;
+        text.reserve_exact(room - text.len());
+    }
+    Some(())
 }
 
 /// The steps that writing `more` bytes after `written` takes: one each time
@@ -1569,6 +1894,193 @@ fn template_pieces<'t, 'e>(
         }
     }
     each(Piece::Text(&template[at..]))
+}
+
+/// Evaluate the fields of the event an `.emit()` or a `.select()` builds
+/// from `event` into `into`, in one evaluation: the fields share its
+/// budget, and the event is paid for as an `emit` statement pays for its
+/// own, its bytes and its values' held against the input event's. A field
+/// with no value is left out, and counts in [`values_left_out`]. `None`
+/// when the evaluation was cut: the event is not to be emitted, the bytes
+/// it took from the input event's are given back, and the cut counts once
+/// in [`calls_cut`].
+pub(crate) fn eval_fields(
+    fields: &[(Arc<str>, Expr)],
+    event: &Event,
+    functions: &FxHashMap<String, UserFunction>,
+    bindings: &FxHashMap<String, Value>,
+    into: &mut Event,
+) -> Option<()> {
+    let held = budget::input_bytes();
+    let evaluated = evaluation(None, || {
+        pay_event(&into.event_type, fields.iter().map(|(name, _)| &**name))?;
+        let mut left_out = 0;
+        let mut takes = false;
+        for (name, expr) in fields {
+            match eval_inner(expr, event, SequenceContext::empty(), functions, bindings) {
+                Some(value) => {
+                    takes |= takes_bytes(&value);
+                    into.data.insert(Arc::clone(name), value);
+                }
+                None if is_cut() => return None,
+                None => left_out += 1,
+            }
+        }
+        if takes {
+            hold_values(into.data.values())?;
+        }
+        count_left_out(left_out);
+        Some(())
+    });
+    if evaluated.is_none() {
+        give_back_since(held);
+    }
+    evaluated
+}
+
+/// What a value, or a text, cut short is written as: what a value it does
+/// not have is written as.
+pub(crate) const CUT_TEXT: &str = "null";
+
+/// The line `.print()` writes for `event`, in one evaluation: the text of
+/// each of `exprs` as `Display` writes it, `null` for one with no value, a
+/// space between two; or, when it names none, the stream's name, the
+/// event's type and its fields as `{:?}` writes them. User functions are
+/// not called there.
+///
+/// The line is one text, paid for as it grows, as `to_string` pays for its
+/// own: each value's text is measured, then written into it. It keeps room,
+/// paid with it, for `null` in place of each value still to write. When
+/// the evaluation is cut, the value it was on reads `null`, and so does
+/// each value after it, written in that room, and the cut counts once in
+/// [`calls_cut`]. The line takes no more than the evaluation's bytes,
+/// unless they cannot hold the line with a `null` for each value: that line
+/// is written all the same.
+pub(crate) fn print_line(exprs: &[Expr], stream_name: &str, event: &Event) -> String {
+    use std::fmt::Write as _;
+    thread_local! {
+        static EMPTY_FUNCTIONS: FxHashMap<String, UserFunction> = FxHashMap::default();
+        static EMPTY_BINDINGS: FxHashMap<String, Value> = FxHashMap::default();
+    }
+    /// What a `null` after the first takes in the line, with its space.
+    const NULL: usize = CUT_TEXT.len() + 1;
+    /// With no value named, the line starts with the stream's name and the
+    /// event's type: its one value is the event's fields.
+    fn write_head(line: &mut String, stream_name: &str, event: &Event) {
+        line.push('[');
+        line.push_str(stream_name);
+        line.push_str("] ");
+        line.push_str(&event.event_type);
+        line.push_str(": ");
+    }
+    let head = if exprs.is_empty() {
+        stream_name.len() + event.event_type.len() + "[] : ".len()
+    } else {
+        0
+    };
+    let values = exprs.len().max(1);
+    let mut line = String::new();
+    // The values written whole, and where the line ends after them.
+    let (mut whole, mut end) = (0, 0);
+    evaluation(None, || {
+        // Room for the line with a `null` for each value.
+        let least = head + values * NULL - 1;
+        pay_string(least)?;
+        line.reserve_exact(least);
+        if exprs.is_empty() {
+            pay_walk(head)?;
+            write_head(&mut line, stream_name, event);
+            end = line.len();
+            event.data.values().try_for_each(writable)?;
+            let len = written_len(format_args!("{:?}", event.data))?;
+            grow_paid(&mut line, len, 0)?;
+            write!(line, "{:?}", event.data).ok()?;
+            (whole, end) = (1, line.len());
+            return Some(());
+        }
+        for (i, expr) in exprs.iter().enumerate() {
+            let value = EMPTY_FUNCTIONS.with(|functions| {
+                EMPTY_BINDINGS.with(|bindings| {
+                    eval_inner(expr, event, SequenceContext::empty(), functions, bindings)
+                })
+            });
+            if is_cut() {
+                return None;
+            }
+            let value = value.unwrap_or(Value::Null);
+            if matches!(value, Value::Array(_) | Value::Map(_)) {
+                writable(&value)?;
+            }
+            let space = usize::from(i > 0);
+            let len = written_len(format_args!("{value}"))?;
+            grow_paid(&mut line, space + len, (values - 1 - i) * NULL)?;
+            if i > 0 {
+                line.push(' ');
+            }
+            write!(line, "{value}").ok()?;
+            (whole, end) = (i + 1, line.len());
+        }
+        Some(())
+    });
+    if whole < values {
+        // Cut: the value it was on, and each after it, read `null`.
+        line.truncate(end);
+        if end == 0 && exprs.is_empty() {
+            write_head(&mut line, stream_name, event);
+        }
+        for i in whole..values {
+            if i > 0 {
+                line.push(' ');
+            }
+            line.push_str(CUT_TEXT);
+        }
+    }
+    line
+}
+
+/// The text `.log()` writes for `event`: the value of its field `field` as
+/// `Display` writes it, nothing when it has no such field, or its fields in
+/// their output form as `{:?}` writes them when no field is named. One
+/// evaluation pays for the text, as `to_string` pays for its own. `None`
+/// when it was cut, which counts in [`calls_cut`].
+pub(crate) fn log_text(event: &Event, field: Option<&str>) -> Option<String> {
+    evaluation(None, || match field {
+        Some(field) => event.get(field).map_or(Some(String::new()), display_paid),
+        None => debug_paid(event.data.values(), OutputFields(event)),
+    })
+}
+
+/// `value` as `Display` writes it, paid for as [`text_paid`] pays for a
+/// text: a list or a map walked first, a step for each element and entry,
+/// then each allocation of its text as it grows; anything else measured,
+/// then paid at its length.
+fn display_paid(value: &Value) -> Option<String> {
+    match value {
+        Value::Array(_) | Value::Map(_) => {
+            writable(value)?;
+            let mut out = PaidText::default();
+            std::fmt::Write::write_fmt(&mut out, format_args!("{value}")).ok()?;
+            Some(out.0)
+        }
+        other => written(format_args!("{other}")),
+    }
+}
+
+/// `fields` as `{:?}` writes them, `values` being their values: each value
+/// walked first, a step for each element and entry, then the text
+/// measured, a step for each 256 bytes, and paid at its length.
+fn debug_paid<'v>(
+    mut values: impl Iterator<Item = &'v Value>,
+    fields: impl std::fmt::Debug,
+) -> Option<String> {
+    use std::fmt::Write as _;
+    values.try_for_each(writable)?;
+    let len = written_len(format_args!("{fields:?}"))?;
+    pay_steps(walked(0, len))?;
+    pay_string(len)?;
+    let mut text = String::with_capacity(len);
+    write!(text, "{fields:?}").ok()?;
+    Some(text)
 }
 
 /// An alert's message, built as an evaluation is, under its budget:
@@ -3049,7 +3561,17 @@ fn eval_inner(
             pay_list(items.len())?;
             let mut values = Vec::with_capacity(items.len());
             for item in items {
-                values.push(held(eval_ref(item, event, ctx, functions, bindings)?)?);
+                values.push(match item {
+                    // A name may be borrowed: `held` copies it.
+                    Expr::Ident(_) => held(eval_ref(item, event, ctx, functions, bindings)?)?,
+                    // Anything else the evaluation builds, and the list
+                    // takes it as it is, once its depth is checked.
+                    _ => {
+                        let value = eval_inner(item, event, ctx, functions, bindings)?;
+                        fits_inside(&value, 1)?;
+                        value
+                    }
+                });
             }
             Some(Value::array(values))
         }
@@ -4529,6 +5051,52 @@ mod tests {
     }
 
     #[test]
+    fn a_value_is_held_at_the_bytes_a_copy_of_it_pays() {
+        let _budget = budget::enter(budget::EvalBudget::new(1 << 20, 1 << 30));
+        let text = Value::str("x".repeat(1000).as_str());
+        let list = Value::array(vec![
+            text.clone(),
+            Value::Int(1),
+            Value::array(vec![text.clone(), Value::Null]),
+        ]);
+        let mut entries = IndexMap::with_capacity_and_hasher(2, FxBuildHasher);
+        entries.insert(Arc::from("a"), list.clone());
+        entries.insert(Arc::from("b"), Value::Float(1.0));
+        let map = Value::map(entries);
+        for value in [Value::Int(1), text, list, map] {
+            let (copied, _, bytes) = spent(|| copy(&value));
+            assert!(copied.is_some());
+            let mut steps = 0;
+            let held = held_bytes_of(
+                std::iter::once(&value),
+                0,
+                MAX_VALUE_DEPTH,
+                u64::MAX,
+                &mut |n| {
+                    steps += n;
+                    true
+                },
+            );
+            assert_eq!(held, Ok(bytes), "{value:?}");
+            // A step for each element and entry of a list or a map.
+            let elements = match &value {
+                Value::Array(_) => 3 + 2,
+                Value::Map(_) => 2 + 3 + 2,
+                _ => 0,
+            };
+            assert_eq!(steps, elements, "{value:?}");
+        }
+        // Sizing stops past the limit, and past the depth it is given.
+        let nested = Value::array(vec![Value::array(vec![])]);
+        let size = |levels, limit| {
+            held_bytes_of(std::iter::once(&nested), 0, levels, limit, &mut |_| true)
+        };
+        assert_eq!(size(2, u64::MAX), Ok(2 * LIST + SLOT));
+        assert_eq!(size(2, 2 * LIST + SLOT - 1), Err(Cut::Input));
+        assert_eq!(size(1, u64::MAX), Err(Cut::Nesting));
+    }
+
+    #[test]
     fn a_list_or_a_map_that_grows_pays_for_its_room() {
         let _budget = budget::enter(budget::EvalBudget::new(1000, 1 << 20));
         let four = Value::array(vec![Value::Int(1); 4]);
@@ -4659,11 +5227,12 @@ mod tests {
         assert!(!CUT.with(std::cell::Cell::get));
         assert_eq!(allocatable(u64::MAX), None);
         assert!(CUT.with(std::cell::Cell::get));
+        // Bytes past what one allocation may take are taken as that.
         assert_eq!(
             budget::reason_text(),
             Some(format!(
                 "the values it built took more than its {} bytes",
-                u64::MAX
+                isize::MAX
             ))
         );
         CUT.with(|c| c.set(false));

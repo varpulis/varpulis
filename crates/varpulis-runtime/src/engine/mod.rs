@@ -91,42 +91,56 @@ pub(super) enum OutputChannel {
 /// moved out of its `Arc` when the engine holds it alone (a `SharedEvent`
 /// passed by value), copied when something else still holds it (one
 /// passed by reference, as the stream's output events hold what it
-/// emits).
+/// emits). Each copy is held until the event's input event is done, and
+/// comes off its bytes (see `evaluator::hold_copy`): `None` past them, and
+/// the event is not sent.
 pub(super) trait ToOutput {
     /// The event for a SharedEvent channel, in its output form.
     #[cfg(feature = "async-runtime")]
-    fn shared(self) -> SharedEvent;
+    fn shared(self) -> Option<SharedEvent>;
     /// The event for the Owned channel and the buffer of `sync_collect`,
     /// in its output form.
-    fn owned(self) -> Event;
+    fn owned(self) -> Option<Event>;
 }
 
 impl ToOutput for SharedEvent {
     #[cfg(feature = "async-runtime")]
     #[inline]
-    fn shared(self) -> SharedEvent {
-        varpulis_core::event_time::into_output(self)
+    fn shared(self) -> Option<SharedEvent> {
+        if varpulis_core::event_time::is_output_form(&self) {
+            Some(self)
+        } else {
+            self.owned().map(Arc::new)
+        }
     }
 
     #[inline]
-    fn owned(self) -> Event {
-        varpulis_core::event_time::into_output_event(self)
+    fn owned(self) -> Option<Event> {
+        let mut output = match Arc::try_unwrap(self) {
+            Ok(output) => output,
+            Err(shared) => pipeline::copied(&shared)?,
+        };
+        varpulis_core::event_time::as_output(&mut output);
+        Some(output)
     }
 }
 
 impl ToOutput for &SharedEvent {
     #[cfg(feature = "async-runtime")]
     #[inline]
-    fn shared(self) -> SharedEvent {
-        varpulis_core::event_time::output_copy(self).unwrap_or_else(|| Arc::clone(self))
+    fn shared(self) -> Option<SharedEvent> {
+        if varpulis_core::event_time::is_output_form(self) {
+            Some(Arc::clone(self))
+        } else {
+            self.owned().map(Arc::new)
+        }
     }
 
     #[inline]
-    fn owned(self) -> Event {
-        match varpulis_core::event_time::output_copy(self) {
-            Some(output) => varpulis_core::event_time::into_output_event(output),
-            None => (**self).clone(),
-        }
+    fn owned(self) -> Option<Event> {
+        let mut output = pipeline::copied(self)?;
+        varpulis_core::event_time::as_output(&mut output);
+        Some(output)
     }
 }
 
@@ -148,6 +162,8 @@ pub struct Engine {
     pub(super) mutable_vars: FxHashSet<String>,
     /// What each evaluation of the program's expressions may spend.
     pub(super) eval_budget: EvalBudget,
+    /// What each input event may spend across the evaluations it causes.
+    pub(super) event_budget: EvalBudget,
     /// Declared connectors from VPL (async-runtime only)
     #[cfg(feature = "async-runtime")]
     pub(super) connectors: FxHashMap<String, connector::ConnectorConfig>,
@@ -179,6 +195,10 @@ pub struct Engine {
     pub(super) late_events: u64,
     /// Streams a reload started over ([`LossCounters::streams_reset`]).
     pub(super) streams_reset: u64,
+    /// Events the output, or a side output, did not take because the copy
+    /// they needed was past the bytes their input event had left
+    /// ([`LossCounters::calls_cut`]); the streams count their own.
+    pub(super) copies_cut: u64,
     pub(super) output_events_emitted: u64,
     /// Prometheus metrics (async-runtime only)
     #[cfg(feature = "async-runtime")]
@@ -384,6 +404,7 @@ impl Engine {
             variables: FxHashMap::default(),
             mutable_vars: FxHashSet::default(),
             eval_budget: EvalBudget::DEFAULT,
+            event_budget: EvalBudget::EVENT_DEFAULT,
             connectors: FxHashMap::default(),
             source_bindings: Vec::new(),
             sinks: sink_factory::SinkRegistry::new(),
@@ -420,6 +441,7 @@ impl Engine {
             latest_event_time_by_type: FxHashMap::default(),
             late_events: 0,
             streams_reset: 0,
+            copies_cut: 0,
             trace_collector: trace::TraceCollector::new(),
             collected_outputs: Vec::new(),
             source_offsets: std::sync::Arc::new(std::sync::Mutex::new(
@@ -452,6 +474,7 @@ impl Engine {
                 variables: FxHashMap::default(),
                 mutable_vars: FxHashSet::default(),
                 eval_budget: EvalBudget::DEFAULT,
+                event_budget: EvalBudget::EVENT_DEFAULT,
                 source_bindings: Vec::new(),
                 collected_outputs: Vec::new(),
                 events_processed: 0,
@@ -481,6 +504,7 @@ impl Engine {
                 latest_event_time_by_type: FxHashMap::default(),
                 late_events: 0,
                 streams_reset: 0,
+                copies_cut: 0,
                 trace_collector: trace::TraceCollector::new(),
                 source_offsets: std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::HashMap::new(),
@@ -520,14 +544,19 @@ impl Engine {
     /// A SharedEvent channel gets the event in its output form, the same
     /// `Arc` when it already is; the legacy Owned channel and the buffer of
     /// `sync_collect` take it out of its `Arc` when the engine holds it
-    /// alone, and a copy otherwise (see [`ToOutput`]).
+    /// alone, and a copy otherwise (see [`ToOutput`]). A copy past the
+    /// bytes the event's input event has left is not made: the event is
+    /// not sent, and counts in `calls_cut`.
     #[cfg(feature = "async-runtime")]
     #[inline]
     pub(super) fn send_output_shared(&mut self, event: impl ToOutput) {
         use tokio::sync::mpsc::error::TrySendError;
         match &self.output_channel {
             Some(OutputChannel::Shared(tx)) => {
-                let mut item = event.shared();
+                let Some(mut item) = event.shared() else {
+                    self.copies_cut += 1;
+                    return;
+                };
                 loop {
                     match tx.try_send(item) {
                         Ok(()) => break,
@@ -545,7 +574,10 @@ impl Engine {
                 }
             }
             Some(OutputChannel::Owned(tx)) => {
-                let mut item = event.owned();
+                let Some(mut item) = event.owned() else {
+                    self.copies_cut += 1;
+                    return;
+                };
                 loop {
                     match tx.try_send(item) {
                         Ok(()) => break,
@@ -563,8 +595,19 @@ impl Engine {
             Some(OutputChannel::Discard) => {}
             None => {
                 // No channel: collect into buffer for sync_collect
-                self.collected_outputs.push(event.owned());
+                self.collect_output(event);
             }
+        }
+    }
+
+    /// Collect `event` into the buffer of `sync_collect`, or count it in
+    /// `calls_cut` when the copy it needs is past the bytes its input
+    /// event has left (see [`ToOutput`]).
+    #[inline]
+    fn collect_output(&mut self, event: impl ToOutput) {
+        match event.owned() {
+            Some(output) => self.collected_outputs.push(output),
+            None => self.copies_cut += 1,
         }
     }
 
@@ -581,7 +624,10 @@ impl Engine {
         use tokio::sync::mpsc::error::TrySendError;
         match &self.output_channel {
             Some(OutputChannel::Shared(tx)) => {
-                let mut item = event.shared();
+                let Some(mut item) = event.shared() else {
+                    self.copies_cut += 1;
+                    return;
+                };
                 loop {
                     match tx.try_send(item) {
                         Ok(()) => break,
@@ -597,7 +643,10 @@ impl Engine {
                 }
             }
             Some(OutputChannel::Owned(tx)) => {
-                let mut item = event.owned();
+                let Some(mut item) = event.owned() else {
+                    self.copies_cut += 1;
+                    return;
+                };
                 loop {
                     match tx.try_send(item) {
                         Ok(()) => break,
@@ -613,70 +662,19 @@ impl Engine {
                 }
             }
             Some(OutputChannel::Discard) => {}
-            None => {
-                self.collected_outputs.push(event.owned());
-            }
-        }
-    }
-
-    /// Async variant of [`send_output`], for the same reason as
-    /// [`send_output_shared_async`]: the sync version parks the OS thread with
-    /// `std::thread::yield_now()`, which never lets the tokio task that drains
-    /// the channel be polled. Emitting more events from one call than the
-    /// channel holds therefore deadlocks the runtime rather than applying
-    /// backpressure.
-    #[cfg(feature = "async-runtime")]
-    #[inline]
-    pub(super) async fn send_output_async(&mut self, mut event: Event) {
-        varpulis_core::event_time::as_output(&mut event);
-        use tokio::sync::mpsc::error::TrySendError;
-        match &self.output_channel {
-            Some(OutputChannel::Shared(tx)) => {
-                let mut item = Arc::new(event);
-                loop {
-                    match tx.try_send(item) {
-                        Ok(()) => break,
-                        Err(TrySendError::Full(returned)) => {
-                            item = returned;
-                            tokio::task::yield_now().await;
-                        }
-                        Err(TrySendError::Closed(_)) => {
-                            warn!("output channel closed; dropping output event");
-                            break;
-                        }
-                    }
-                }
-            }
-            Some(OutputChannel::Owned(tx)) => {
-                let mut item = event;
-                loop {
-                    match tx.try_send(item) {
-                        Ok(()) => break,
-                        Err(TrySendError::Full(returned)) => {
-                            item = returned;
-                            tokio::task::yield_now().await;
-                        }
-                        Err(TrySendError::Closed(_)) => {
-                            warn!("output channel closed; dropping output event");
-                            break;
-                        }
-                    }
-                }
-            }
-            Some(OutputChannel::Discard) => {}
-            None => {
-                self.collected_outputs.push(event);
-            }
+            None => self.collect_output(event),
         }
     }
 
     /// Collect output event into internal buffer (WASM/sync-only mode):
     /// taken out of its `Arc` when the engine holds it alone, and a copy
-    /// otherwise (see [`ToOutput`]).
+    /// otherwise (see [`ToOutput`]). A copy past the bytes the event's
+    /// input event has left is not made: the event is not collected, and
+    /// counts in `calls_cut`.
     #[cfg(not(feature = "async-runtime"))]
     #[inline]
     pub(super) fn send_output_shared(&mut self, event: impl ToOutput) {
-        self.collected_outputs.push(event.owned());
+        self.collect_output(event);
     }
 
     /// Send an output event to the output channel (if configured).
@@ -1059,6 +1057,7 @@ impl Engine {
 
     fn load_program(&mut self, program: &Program) -> Result<(), error::EngineError> {
         let _budget = budget::enter(self.eval_budget);
+        let _outside = budget::begin_input(None);
         // Streams that read each other in a circle would pass an event round
         // it for ever: refused, before anything is registered. With no
         // circle, a chain passes its event on whatever its length
@@ -1795,6 +1794,7 @@ impl Engine {
             times_unreadable: self.times_unreadable,
             late_events: self.late_events,
             streams_reset: self.streams_reset,
+            calls_cut: self.copies_cut,
             ..LossCounters::default()
         };
         for stream in self.streams.values() {
@@ -1850,9 +1850,11 @@ impl Engine {
     }
 
     /// What each evaluation of the program's expressions may spend: a
-    /// `.where()`, a field of an `.emit()`, a `.process()` call, a sequence
-    /// step's condition, a top-level variable's initial value.
-    /// [`EvalBudget::DEFAULT`] unless [`Self::set_eval_budget`] changed it.
+    /// `.where()`, the fields of an `.emit()` or of a `.select()`, a
+    /// `.process()` call, a sequence step's condition, a top-level
+    /// variable's initial value, the line `.print()` writes for an event,
+    /// the text `.log()` writes. [`EvalBudget::DEFAULT`] unless
+    /// [`Self::set_eval_budget`] changed it.
     pub const fn eval_budget(&self) -> EvalBudget {
         self.eval_budget
     }
@@ -1864,6 +1866,28 @@ impl Engine {
     /// bound the evaluation of its top-level variables too.
     pub fn set_eval_budget(&mut self, budget: EvalBudget) {
         self.eval_budget = budget;
+    }
+
+    /// What each input event may spend across the evaluations it causes, in
+    /// every stream and every run of a pattern it reaches: their steps, and
+    /// the bytes of the events they emit, the values in their fields
+    /// included, held until it is done.
+    /// [`EvalBudget::EVENT_DEFAULT`] unless [`Self::set_event_budget`]
+    /// changed it.
+    pub const fn event_budget(&self) -> EvalBudget {
+        self.event_budget
+    }
+
+    /// Set what each input event may spend, from the next one on. An
+    /// evaluation starts with the lesser of its own budget and what its
+    /// input event has left; one that goes past what the input event has
+    /// left is cut, and counts in [`LossCounters::calls_cut`]. Each event
+    /// given to the engine is an input event, as is each result time gives:
+    /// a time window or a session it closes, the matches a pattern's
+    /// absences complete at once. The sessions of a stream that
+    /// `flush_expired_sessions` finds expired are one input event.
+    pub fn set_event_budget(&mut self, budget: EvalBudget) {
+        self.event_budget = budget;
     }
 
     /// The cap on concurrent runs of the program's patterns: on each
@@ -2866,12 +2890,13 @@ impl Engine {
         }
         let budget = self.eval_budget;
         let inner = std::pin::pin!(self.close_windows_async(dispatch::CloseAt::Clock));
-        budget::scoped(budget, inner).await
+        budget::scoped(budget, budget::Meter::NONE, inner).await
     }
 
     /// Sync sibling of [`Self::flush_watermark`].
     pub fn flush_watermark_sync(&mut self) -> Result<(), error::EngineError> {
         let _budget = budget::enter(self.eval_budget);
+        let _outside = budget::begin_input(None);
         if self.idle_grace.is_some() {
             self.advance_quiet_sources(std::time::Instant::now());
         }
@@ -2901,7 +2926,7 @@ impl Engine {
     pub async fn flush_end_of_input(&mut self) -> Result<(), error::EngineError> {
         let budget = self.eval_budget;
         let inner = std::pin::pin!(self.close_windows_async(dispatch::CloseAt::EndOfInput));
-        budget::scoped(budget, inner).await
+        budget::scoped(budget, budget::Meter::NONE, inner).await
     }
 
     /// Sync sibling of [`Self::flush_final_watermark`].
@@ -2913,6 +2938,7 @@ impl Engine {
     /// dispatch path that `simulate`, `detect` and `analyze` take by default.
     pub fn flush_end_of_input_sync(&mut self) -> Result<(), error::EngineError> {
         let _budget = budget::enter(self.eval_budget);
+        let _outside = budget::begin_input(None);
         self.close_windows_sync(dispatch::CloseAt::EndOfInput)
     }
 
