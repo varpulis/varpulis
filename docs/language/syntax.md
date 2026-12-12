@@ -633,10 +633,11 @@ until it is done, come off its bytes at their whole size, the values in
 their fields included. So do the copies of events the engine makes and
 holds until it is done: an event a stream passes on under its own name,
 the output's copy of an event that something else still holds, the copy
-an `.enrich()` or a `.score()` adds its fields to, the copy of a late
-event a side output takes. Every event emitted counts once until the
-input event is done, even if a later operator drops it; the events of an
-evaluation that is cut are not emitted and do not count. An input event
+an `.enrich()` or a `.score()` adds its fields to, the event a
+`.forecast()` makes with the fields of the event it forecasts on, the copy
+of a late event a side output takes. Every event emitted counts once until
+the input event is done, even if a later operator drops it; the events of
+an evaluation that is cut are not emitted and do not count. An input event
 is an event given to the engine, a window or a session that time closes,
 or the matches a pattern's absences complete at once: 128 000 000 steps
 and 256 MiB by default.

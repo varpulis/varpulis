@@ -1729,6 +1729,7 @@ fn execute_op_common(
                     };
 
                 let mut forecast_results = Vec::new();
+                let mut refused = false;
                 if let Some(ref raw) = last_raw_event {
                     let event_type = raw.event_type.to_string();
                     let event_ts = varpulis_core::time_range::nanos(raw.timestamp);
@@ -1771,18 +1772,29 @@ fn execute_op_common(
                                 "forecast_confidence".into(),
                                 Value::Float(forecast.forecast_confidence),
                             );
-                            for (k, v) in &raw.data {
-                                if !forecast_event.data.contains_key(k) {
-                                    forecast_event.data.insert(k.clone(), v.clone());
+                            // Held until the input event is done, with the
+                            // fields it copies from the event it forecasts
+                            // on: past the bytes that input event has left,
+                            // it is not made, nothing goes on from here, and
+                            // it counts in `calls_cut`.
+                            if evaluator::hold_copy_into(&forecast_event, raw) {
+                                for (k, v) in &raw.data {
+                                    if !forecast_event.data.contains_key(k) {
+                                        forecast_event.data.insert(k.clone(), v.clone());
+                                    }
                                 }
+                                forecast_event.timestamp = raw.timestamp;
+                                forecast_results.push(Arc::new(forecast_event));
+                            } else {
+                                refused = true;
                             }
-                            forecast_event.timestamp = raw.timestamp;
-                            forecast_results.push(Arc::new(forecast_event));
                         }
                     }
                 }
 
-                if !forecast_results.is_empty() {
+                if refused {
+                    current_events.clear();
+                } else if !forecast_results.is_empty() {
                     *current_events = forecast_results;
                 }
             }

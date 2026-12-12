@@ -622,6 +622,38 @@ pub(crate) fn hold_copy_with(event: &Event, added: &[(Arc<str>, Value)]) -> bool
     }
 }
 
+/// [`hold_copy`] of `made` with the fields of `event` that `made` does not
+/// name, as the event a `.forecast()` makes takes them from the event it
+/// forecasts on, sized before they are copied.
+pub(crate) fn hold_copy_into(made: &Event, event: &Event) -> bool {
+    let copied = || {
+        event
+            .data
+            .iter()
+            .filter(|(name, _)| !made.data.contains_key(*name))
+    };
+    let mut fields = 0_usize;
+    let mut names = made.event_type.len();
+    for name in made.data.keys().chain(copied().map(|(name, _)| name)) {
+        fields = fields.saturating_add(1);
+        names = names.saturating_add(name.len());
+    }
+    let shell = emitted_size(fields, names);
+    let values = made
+        .data
+        .values()
+        .chain(copied().map(|(_, value)| value))
+        .filter(|value| takes_bytes(value));
+    let left = budget::input_bytes();
+    match held_bytes_of(values, shell, usize::MAX, left, &mut |_| true) {
+        Ok(bytes) if budget::keep(bytes) => true,
+        _ => {
+            refuse_emitted();
+            false
+        }
+    }
+}
+
 /// Count an event emitted outside any evaluation, or a copy of an event,
 /// that the bytes its input event has left could not hold.
 #[cold]

@@ -494,3 +494,44 @@ fn each_event_of_a_fed_batch_has_its_own_budget() {
         assert_eq!(program.losses().calls_cut, 0);
     });
 }
+
+/// `A` then `B`, whose forecaster, with no threshold and no warmup,
+/// forecasts on the events it learns from. The event it makes copies the
+/// fields of the event it forecasts on, a string of 1 000 bytes among them.
+/// The `.where()` lets the forecasts through, and not the matches, and the
+/// `.emit()` holds one number.
+const FORECAST: &str = "stream F = A as a\n    -> B as b\n    .within(5m)\n    .forecast(warmup: 0, max_depth: 1, confidence: 0.0)\n    .where(forecast_probability >= 0.0)\n    .emit(p: forecast_probability)\n";
+
+/// The forecasts `FORECAST` makes on sixty events a second apart, under
+/// `bytes` for an input event, and the copies it counts as cut.
+fn forecasts(bytes: u64) -> (usize, u64) {
+    let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), bytes);
+    let mut program = compile_with(FORECAST, &per_event(budget));
+    let types = "CCBAAACACAABBACABAACABACACCBCACCACCAAACBBCBBCCCCCACBCBCAABCC";
+    let s = "x".repeat(1000);
+    let mut made = 0;
+    for (i, event_type) in types.char_indices() {
+        let json = format!(r#"{{"ts": {}, "s": "{s}"}}"#, 1_700_000_000_000 + i * 1000);
+        made += program
+            .feed_json(&event_type.to_string(), json.as_bytes())
+            .unwrap()
+            .iter()
+            .filter(|e| e.event.data.contains_key("p"))
+            .count();
+    }
+    (made, program.losses().calls_cut)
+}
+
+#[test]
+fn the_event_a_forecast_makes_comes_off_the_input_events_bytes() {
+    on_stack(2, || {
+        // Under 64 KiB, each forecast holds its copy of the string, and its
+        // `.emit()` its number.
+        let (made, cut) = forecasts(64 << 10);
+        assert!(made > 0);
+        assert_eq!(cut, 0);
+        // Under 1 KiB, the `.emit()` would fit, and no forecast does: none is
+        // made, nothing is emitted, and each counts.
+        assert_eq!(forecasts(1 << 10), (0, made as u64));
+    });
+}

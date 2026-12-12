@@ -483,11 +483,12 @@ evaluations it causes.
   So do the copies of events the engine makes and holds until it is done:
   an event a stream passes on under its own name, the output's copy of an
   event that something else still holds, the copy an `.enrich()` or a
-  `.score()` adds its fields to, the copy of a late event a side output
-  takes. Every event emitted counts once until the input event is done,
-  even if a later operator drops it; the events of an evaluation that is
-  cut are not emitted and do not count. An evaluation starts with the
-  lesser of its own budget and what the input event has left. An input
+  `.score()` adds its fields to, the event a `.forecast()` makes with the
+  fields of the event it forecasts on, the copy of a late event a side
+  output takes. Every event emitted counts once until the input event is
+  done, even if a later operator drops it; the events of an evaluation
+  that is cut are not emitted and do not count. An evaluation starts with
+  the lesser of its own budget and what the input event has left. An input
   event is an event given to the engine, each event of a batch included,
   each window or session that time closes, and the matches a pattern's
   absences complete at once; the sessions of a stream that a sweep of the

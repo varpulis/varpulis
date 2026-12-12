@@ -126,11 +126,12 @@ both:
   too, at its whole size, before it is made: an event a stream passes on
   under its own name, the output's copy of an event that something else
   still holds, the copy an `.enrich()` or a `.score()` adds its fields to,
-  the copy of a late event a side output takes. Every event emitted counts
-  once until the input event is done, even if a later operator drops it;
-  the events of an evaluation that is cut are not emitted and do not
-  count. What an evaluation builds and frees along the way is bounded by
-  its own bytes.
+  the event a `.forecast()` makes with the fields of the event it
+  forecasts on, the copy of a late event a side output takes. Every event
+  emitted counts once until the input event is done, even if a later
+  operator drops it; the events of an evaluation that is cut are not
+  emitted and do not count. What an evaluation builds and frees along the
+  way is bounded by its own bytes.
 
 An evaluation starts with the lesser of its own budget and what the input
 event has left. One that goes past what the input event has left is cut,
