@@ -986,12 +986,16 @@ fn nests_within(value: &Value, levels: usize) -> Option<()> {
         return None;
     }
     pay_steps(len as u64)?;
+    // A scalar nests nothing: only the lists and maps in it are visited.
+    let nests = |item: &&Value| matches!(item, Value::Array(_) | Value::Map(_));
     match value {
         Value::Array(items) => items
             .iter()
+            .filter(nests)
             .try_for_each(|item| nests_within(item, levels - 1)),
         Value::Map(entries) => entries
             .values()
+            .filter(nests)
             .try_for_each(|item| nests_within(item, levels - 1)),
         _ => Some(()),
     }
@@ -3049,7 +3053,17 @@ fn eval_inner(
             pay_list(items.len())?;
             let mut values = Vec::with_capacity(items.len());
             for item in items {
-                values.push(held(eval_ref(item, event, ctx, functions, bindings)?)?);
+                values.push(match item {
+                    // A name may be borrowed: `held` copies it.
+                    Expr::Ident(_) => held(eval_ref(item, event, ctx, functions, bindings)?)?,
+                    // Anything else the evaluation builds, and the list
+                    // takes it as it is, once its depth is checked.
+                    _ => {
+                        let value = eval_inner(item, event, ctx, functions, bindings)?;
+                        fits_inside(&value, 1)?;
+                        value
+                    }
+                });
             }
             Some(Value::array(values))
         }
