@@ -42,7 +42,9 @@ pub struct JoinBuffer {
     gc_interval: Duration,
     /// Join type (Inner, Left, Right, Full)
     join_type: JoinType,
-    /// Events dropped for want of their join key field.
+    /// Events dropped for want of their join key field, and those a
+    /// restore dropped as their field gave no key, nor the text a snapshot
+    /// filed them under.
     without_key: u64,
     /// The second name of a source, the event type its stream reads, which
     /// `.on()` also takes for it: the result gives the source's fields under
@@ -384,7 +386,9 @@ impl JoinBuffer {
         &self.join_keys
     }
 
-    /// Events dropped for want of their join key field.
+    /// Events dropped for want of their join key field, and those
+    /// [`Self::restore`] dropped as their field gave no key, nor the text a
+    /// snapshot filed them under.
     pub const fn events_without_key(&self) -> u64 {
         self.without_key
     }
@@ -458,10 +462,18 @@ impl JoinBuffer {
                         continue;
                     };
                     let event = Event::from(se.clone());
-                    let key = field
+                    // `EngineCheckpoint::check_partition_texts` refuses a
+                    // text naming a key nested too deep before a restore.
+                    let Some(key) = field
                         .as_deref()
                         .and_then(|field| event.get(field))
-                        .map_or_else(|| PartitionKey::from_snapshot_text(text), PartitionKey::of);
+                        .map(PartitionKey::of)
+                        .or_else(|| crate::persistence::partition_key_from_text(text).ok())
+                    else {
+                        // Counted as a live event without the key is.
+                        self.without_key += 1;
+                        continue;
+                    };
                     let expiry_time = time_range::add(ts, self.window_duration);
                     self.expiry_queue
                         .push(Reverse((expiry_time, source.clone(), key.clone())));
@@ -760,6 +772,44 @@ mod tests {
                 .unwrap_or_else(|| panic!("{seven:?} joins"));
             assert_eq!(joined.get("A.x"), Some(&Value::Int(x)), "{seven:?}");
         }
+    }
+
+    /// An event a snapshot filed under a text that names a key nested past
+    /// 64 levels: a restore files it under the key its own field gives,
+    /// and drops one whose field gives none, counted with the events that
+    /// came without their key field.
+    #[test]
+    fn a_restored_event_whose_key_nothing_gives_is_counted_without_its_key() {
+        let typed = char::from(1u8);
+        let text = format!("{typed}v{}i7;", "a1:".repeat(65));
+        let without = Event::new("A").with_field("x", 1_i64);
+        let with = Event::new("A")
+            .with_field("x", 2_i64)
+            .with_field("k", 7_i64);
+        let ts = 1_795_946_401_000_i64;
+        let cp = crate::persistence::JoinCheckpoint {
+            buffers: std::iter::once((
+                "A".to_string(),
+                std::iter::once((
+                    text,
+                    vec![
+                        (ts, crate::persistence::SerializableEvent::from(&without)),
+                        (ts, crate::persistence::SerializableEvent::from(&with)),
+                    ],
+                ))
+                .collect(),
+            ))
+            .collect(),
+            sources: vec!["A".to_string()],
+            join_keys: std::iter::once(("A".to_string(), "k".to_string())).collect(),
+            window_duration_ms: 3_600_000,
+        };
+        let mut join_keys = FxHashMap::default();
+        join_keys.insert("A".to_string(), "k".to_string());
+        let mut buffer = JoinBuffer::new(vec!["A".to_string()], join_keys, Duration::hours(1));
+        buffer.restore(&cp);
+        assert_eq!(buffer.stats().total_events, 1);
+        assert_eq!(buffer.events_without_key(), 1);
     }
 
     /// A source the join has no key for is never keyed by a field guessed

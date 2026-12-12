@@ -76,7 +76,10 @@ varpulis-hamlet = { version = "0.11.0", path = "../varpulis-hamlet" }
 varpulis-simd = { version = "0.11.0", path = "../varpulis-simd" }
 varpulis-dead-letter = { version = "0.11.0", path = "../varpulis-dead-letter" }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# `unbounded_depth`: a snapshot past serde_json's own limit of 128 levels
+# is read again with no limit, once the reader has checked its nesting
+# itself (codec.rs).
+serde_json = { workspace = true, features = ["unbounded_depth"] }
 regex = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

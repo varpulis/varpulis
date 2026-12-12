@@ -80,6 +80,11 @@ pub struct LossCounters {
     /// `.where()` too, and leaves its count to the stream, which judges the
     /// same events. As [`LossCounters::calls_cut`], it counts judgments per
     /// operator, so one event can count at several operators.
+    ///
+    /// A partitioned window or aggregate, and a join, count here each event
+    /// they drop for want of its key field. A join counts too each event a
+    /// restore drops as its field gives no key, nor the text the snapshot
+    /// filed it under.
     pub filters_without_value: u64,
     /// Periods of a `timer()` that passed without firing because its clock
     /// jumped past more than one deadline at once: the timer fired once, for
@@ -134,6 +139,17 @@ pub struct LossCounters {
     /// `.select()` field that a later `.emit()` reads again counts at
     /// both, and an event in two sliding windows at each aggregate that
     /// skips it.
+    ///
+    /// It counts too the fields a pattern's match leaves out of the maps it
+    /// builds of the events it took, which `first(a)`, `last(a)`, `a[i]`
+    /// and `collect(a.f)` read. So that no value the engine builds nests
+    /// past [`crate::MAX_VALUE_DEPTH`] levels, a field nests at most 63
+    /// levels in the map of `first(a)` or `last(a)`, and 62 in a map of
+    /// `a[i]`, which `collect(a.f)` reads too: a deeper one is left out, and
+    /// reading it there has no value, while `a.f` reads it on the match. A
+    /// field counts once for each event the match took, when a map the
+    /// match builds of that event leaves it out, whether an event or time
+    /// completed the match.
     pub values_left_out: u64,
     /// Events whose time fields (`@timestamp`, `ts`, `timestamp`, `UtcTime`,
     /// `TimeCreated`) gave no time in an accepted form, or that came in with
