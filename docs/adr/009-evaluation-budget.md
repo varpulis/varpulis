@@ -121,15 +121,25 @@ both:
   them is paid. The evaluation that emits it pays for the values as it
   builds them, and holds them against the input event's bytes once they
   are built, a step for each element and entry of a list or a map among
-  them. What an evaluation builds and frees along the way is bounded by its
-  own bytes.
+  them. Each copy of an event that the engine makes while it handles the
+  input event, and holds until the input event is done, comes off its bytes
+  too, at its whole size, before it is made: an event a stream passes on
+  under its own name, the output's copy of an event that something else
+  still holds, the copy an `.enrich()` or a `.score()` adds its fields to,
+  the copy of a late event a side output takes. Every event emitted counts
+  once until the input event is done, even if a later operator drops it;
+  the events of an evaluation that is cut are not emitted and do not
+  count. What an evaluation builds and frees along the way is bounded by
+  its own bytes.
 
 An evaluation starts with the lesser of its own budget and what the input
 event has left. One that goes past what the input event has left is cut,
 for the input event's budget, and emits nothing. An `.emit()` whose fields
 are literals and field names computes nothing; its event is held all the
 same, with the values it copies, before they are copied, and one past the
-bytes the input event has left is not emitted and counts as cut.
+bytes the input event has left is not emitted and counts as cut. A copy
+past the bytes the input event has left is not made: the event goes no
+further, and counts as cut.
 
 An input event is an event given to the engine (`Engine::process`, each
 event of a batch, each event a `Program` is fed, each event a timer
@@ -141,7 +151,11 @@ wall clock finds expired (`Engine::flush_expired_sessions`) run through
 the stream as one batch, and are one input event. Each starts with its
 whole budget. On the asynchronous path, what an input event has left goes
 with its handling across each point where it waits, on whichever thread it
-resumes; two engines on one thread each handle theirs under their own.
+resumes; two engines on one thread each handle theirs under their own. The
+future that handles an input event carries its meter and lends it to the
+thread on each poll, from the start of the poll to its end: no guard of a
+meter lives across an `.await`, so a handling dropped where it waits, by a
+timeout or a `select!`, leaves the thread's meter as it found it.
 
 The defaults are 128 000 000 steps and 256 MiB per input event
 (`EvalBudget::EVENT_DEFAULT`), more than a hundred times what an input
@@ -150,7 +164,7 @@ over the workspace's tests (leaving out the tests of the limits
 themselves), the examples and the documented programs, on the inputs
 their tests and event files give them:
 
-| programs | most steps | most bytes of emitted events, their values included |
+| programs | most steps | most bytes of emitted events and of the copies held, their values included |
 |---|---:|---:|
 | the workspace's tests | 1 004 500 | 237 140 |
 | the examples | 78 | 9 420 |
@@ -287,7 +301,9 @@ fields, paid for the same way.
   its input.
 - The evaluations one input event causes take at most 128 million steps
   in all, by default, however many streams, stages and runs it reaches,
-  and the events they emit take at most 256 MiB, their values included.
+  and the events they emit, with the copies of events the engine holds
+  until the input event is done, take at most 256 MiB, their values
+  included.
 - One counter and one log line tell a host that an evaluation was cut and
   why.
 - Reading a name copies nothing: `len(xs)` and `xs[i]` in a loop over `xs`
@@ -306,7 +322,8 @@ fields, paid for the same way.
   streams in the order they read the event, the runs of a pattern in the
   order they were opened.
 - The input event's bytes count the events that an `emit` statement, an
-  `.emit()` or a `.select()` emits, with their values. The events an
+  `.emit()` or a `.select()` emits, with their values, and the copies of
+  events the engine holds until the input event is done. The events an
   aggregate, a join or a sequence match makes are not counted against
   them, nor the topic a `.to()` computes.
 - A list or map nested past 64 levels cannot be built in VPL, although the
@@ -334,5 +351,6 @@ fields, paid for the same way.
 - `crates/varpulis-engine/tests/event_budget.rs` and
   `crates/varpulis-runtime/tests/event_budget_async.rs`: the input event's
   budget, across chained stages, open runs, windows closed at once, the
-  points where an input event waits, and the events of a batch.
+  copies of events, the evaluations cut, the points where an input event
+  waits, a handling dropped where it waits, and the events of a batch.
 - [Syntax: What an evaluation may spend](../language/syntax.md#what-an-evaluation-may-spend)

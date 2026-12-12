@@ -630,9 +630,16 @@ Each input event runs under a budget of its own across all the
 evaluations it causes, in every stream, stage and run of a pattern it
 reaches: their steps come off its steps, and the events they emit, held
 until it is done, come off its bytes at their whole size, the values in
-their fields included. An input event is an event given to the engine, or
-a window or a session that time closes: 128 000 000 steps and 256 MiB by
-default.
+their fields included. So do the copies of events the engine makes and
+holds until it is done: an event a stream passes on under its own name,
+the output's copy of an event that something else still holds, the copy
+an `.enrich()` or a `.score()` adds its fields to, the copy of a late
+event a side output takes. Every event emitted counts once until the
+input event is done, even if a later operator drops it; the events of an
+evaluation that is cut are not emitted and do not count. An input event
+is an event given to the engine, a window or a session that time closes,
+or the matches a pattern's absences complete at once: 128 000 000 steps
+and 256 MiB by default.
 An evaluation starts with the lesser of its own budget and what its input
 event has left.
 
@@ -641,8 +648,10 @@ event has left, or would build a value nested deeper, is cut as a call
 nested too deep is: it has no value, the `.where()` and the `.select()`
 drop their event, the `.emit()` emits nothing, an alert's message is not
 sent, a value `.print()` writes or a text `.log()` writes is written as
-`null`, and it counts in `calls_cut`. The engine logs why, at most every
-ten seconds per thread. A top-level variable whose initial value is cut
+`null`, and it counts in `calls_cut`. A copy past the bytes its input
+event has left is not made: the event goes no further, and it counts in
+`calls_cut` too. The engine logs why, at most every ten seconds per
+thread. A top-level variable whose initial value is cut
 refuses the program at load. An embedding host sets both budgets per
 program (`CompileOptions::eval_budget`, `CompileOptions::event_budget`,
 `Program::set_eval_budget`, `Program::set_event_budget` in

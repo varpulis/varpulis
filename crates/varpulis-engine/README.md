@@ -74,11 +74,13 @@ for payload in my_bus.next_batch() {
   past it is cut and counted in `calls_cut`; a top-level variable whose
   initial value is cut refuses the program. `CompileOptions::event_budget`
   and `Program::set_event_budget` set what one input event (an event fed,
-  or a window time closes) may spend across all the evaluations it causes:
-  128 000 000 steps and 256 MiB of emitted events, the values in their
-  fields included, by default (`EvalBudget::EVENT_DEFAULT`). An evaluation
-  starts with the lesser of its own budget and what its input event has
-  left.
+  a window time closes, or the matches a pattern's absences complete at
+  once) may spend across all the evaluations it causes: 128 000 000 steps,
+  and 256 MiB of emitted events, the values in their fields included, and
+  of the copies of events held until it is done, by default
+  (`EvalBudget::EVENT_DEFAULT`). An evaluation starts with the lesser of
+  its own budget and what its input event has left. A copy past the bytes
+  its input event has left is not made, and counts in `calls_cut`.
 - **`Program::compile_with` / `next_deadline` / `fire_due`**: `timer()`
   sources, on a clock the host names at load. `Program::compile` refuses a
   timer (E102): nothing would fire it. Compile with
