@@ -208,12 +208,12 @@ pub async fn execute_pipeline(
 
 /// [`execute_pipeline`] over a run of events of a batch-safe stream that
 /// several input events caused: `owners` holds the input event of each
-/// event, an index in `inputs`. Each op runs on one event at a time, under
-/// the meter of that event's input event; a batch-safe stream's ops treat a
-/// batch as a sequence of single events, so they give the same result. A
-/// `.to()` sends the run as one batch, and computes a topic for each event
-/// under its input event's meter. On return, `owners` holds the input
-/// event of each output event.
+/// event, an index in `inputs`. Each op runs on the events of one input
+/// event at a time, under that input event's meter; a batch-safe stream's
+/// ops treat a batch as a sequence of single events, so they give the same
+/// result. A `.to()` sends the run as one batch, and computes a topic for
+/// each event under its input event's meter. On return, `owners` holds the
+/// input event of each output event.
 #[cfg(feature = "async-runtime")]
 pub async fn execute_run(
     stream: &mut StreamDefinition,
@@ -316,37 +316,62 @@ async fn execute_pipeline_by(
                 )
                 .await?;
             }
-            // Each event under its input event's meter.
+            // The events of each input event under its meter, a stretch of
+            // consecutive events at a time.
             Some((owners, inputs)) => {
                 let mut next = Vec::with_capacity(current_events.len());
                 let mut next_owners = Vec::with_capacity(owners.len());
-                let mut one = Vec::with_capacity(1);
-                let events = std::mem::take(&mut current_events);
-                for (event, owner) in events.into_iter().zip(owners.drain(..)) {
-                    one.push(event);
+                let mut some = Vec::new();
+                let mut events = std::mem::take(&mut current_events).into_iter();
+                let mut from = 0;
+                while from < owners.len() {
+                    let owner = owners[from];
+                    let to = owners[from..]
+                        .iter()
+                        .position(|&o| o != owner)
+                        .map_or(owners.len(), |n| from + n);
+                    some.extend(events.by_ref().take(to - from));
+                    from = to;
                     let input = inputs.lend(owner);
-                    execute_op(
-                        op,
-                        &stream.name_arc,
-                        &mut stream.sase_engine,
-                        &mut stream.hamlet_aggregator,
-                        &stream.shared_hamlet_ref,
-                        &mut stream.pst_forecaster,
-                        &stream.last_raw_event,
-                        &stream.enrichment,
-                        &mut one,
-                        &mut emitted_events,
-                        functions,
-                        sinks,
-                        &mut sink_events_sent,
-                        &mut stream.filters_without_value,
-                        &mut stream.calls_cut,
-                        None,
-                    )
-                    .await?;
+                    if matches!(op, RuntimeOp::Alert(_)) {
+                        execute_op(
+                            op,
+                            &stream.name_arc,
+                            &mut stream.sase_engine,
+                            &mut stream.hamlet_aggregator,
+                            &stream.shared_hamlet_ref,
+                            &mut stream.pst_forecaster,
+                            &stream.last_raw_event,
+                            &stream.enrichment,
+                            &mut some,
+                            &mut emitted_events,
+                            functions,
+                            sinks,
+                            &mut sink_events_sent,
+                            &mut stream.filters_without_value,
+                            &mut stream.calls_cut,
+                            None,
+                        )
+                        .await?;
+                    } else {
+                        // Neither `.to()` nor `.enrich()`: nothing to await.
+                        execute_op_common(
+                            op,
+                            &stream.name_arc,
+                            &mut stream.sase_engine,
+                            &mut stream.hamlet_aggregator,
+                            &stream.shared_hamlet_ref,
+                            &mut stream.pst_forecaster,
+                            &stream.last_raw_event,
+                            &mut some,
+                            &mut emitted_events,
+                            functions,
+                            &mut stream.filters_without_value,
+                        )?;
+                    }
                     drop(input);
-                    next_owners.extend(std::iter::repeat_n(owner, one.len()));
-                    next.append(&mut one);
+                    next_owners.extend(std::iter::repeat_n(owner, some.len()));
+                    next.append(&mut some);
                 }
                 current_events = next;
                 **owners = next_owners;
@@ -1856,7 +1881,11 @@ mod tests {
         assert_eq!(line.len(), 31_100);
         assert!(line.starts_with("[1000"), "{}", &line[..20]);
         let line = print_line(&[], "S", &event);
-        assert!(line.starts_with("[S] T: {\"xs\": Array([Float(1e308), "), "{}", &line[..40]);
+        assert!(
+            line.starts_with("[S] T: {\"xs\": Array([Float(1e308), "),
+            "{}",
+            &line[..40]
+        );
         assert_eq!(evaluator::calls_cut(), cuts + 2);
     }
 
