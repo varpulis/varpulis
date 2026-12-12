@@ -56,8 +56,9 @@ for payload in my_bus.next_batch() {
   (`runs_dropped`), and events a `.where()` discarded because its predicate
   had no value (`filters_without_value`), evaluations cut because a
   user-function call nested more than 256 deep (64 in WebAssembly), because
-  they went past their budget of steps or bytes, or because a list or map
-  nested past 64 levels (`calls_cut`), values left out of an `.emit()` or
+  they went past their budget of steps or bytes or past what their input
+  event had left, or because a list or map nested past 64 levels
+  (`calls_cut`), values left out of an `.emit()` or
   an aggregate because their expression had none (`values_left_out`), timer periods skipped
   because the clock jumped past them (`timer_periods_skipped`), and events
   a sequence's open run did not take because they are stamped before the
@@ -71,7 +72,13 @@ for payload in my_bus.next_batch() {
   through, 256 bytes read, hashed, compared or copied) and 64 MiB of values
   built, by default (`EvalBudget::DEFAULT`). One that goes
   past it is cut and counted in `calls_cut`; a top-level variable whose
-  initial value is cut refuses the program.
+  initial value is cut refuses the program. `CompileOptions::event_budget`
+  and `Program::set_event_budget` set what one input event (an event fed,
+  or a window time closes) may spend across all the evaluations it causes:
+  128 000 000 steps and 256 MiB of emitted events, by default
+  (`EvalBudget::EVENT_DEFAULT`). An evaluation
+  starts with the lesser of its own budget and what its input event has
+  left.
 - **`Program::compile_with` / `next_deadline` / `fire_due`**: `timer()`
   sources, on a clock the host names at load. `Program::compile` refuses a
   timer (E102): nothing would fire it. Compile with

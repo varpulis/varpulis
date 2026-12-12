@@ -385,7 +385,8 @@ impl Program {
     /// discarded because a condition had no value,
     /// evaluations cut because a user-function call nested past the
     /// runtime's limit, because they went past their budget of steps or
-    /// bytes ([`Program::eval_budget`]) or because a list or map nested
+    /// bytes ([`Program::eval_budget`]) or past what their input event had
+    /// left ([`Program::event_budget`]), or because a list or map nested
     /// too deep (`calls_cut`), values left out of an `.emit()` or
     /// an aggregate because their expression had none (`values_left_out`),
     /// timer periods skipped because the timers' clock jumped past them (see
@@ -424,8 +425,10 @@ impl Program {
     }
 
     /// What each evaluation of the program's expressions may spend: a
-    /// `.where()` on an event, the fields of an `.emit()`, a `.process()`
-    /// call, a sequence step's condition. [`EvalBudget::DEFAULT`] unless
+    /// `.where()` on an event, the fields of an `.emit()` or of a
+    /// `.select()` on an event, a `.process()` call, a sequence step's
+    /// condition, a value `.print()` writes with its text, the text `.log()`
+    /// writes. [`EvalBudget::DEFAULT`] unless
     /// [`CompileOptions::eval_budget`] or [`Program::set_eval_budget`]
     /// changed it.
     pub fn eval_budget(&self) -> EvalBudget {
@@ -433,7 +436,7 @@ impl Program {
     }
 
     /// What each input event may spend across the evaluations it causes:
-    /// each payload fed, each timer's fire, each time window or session time
+    /// each event fed, each event a timer fires, each window or session time
     /// closes. [`EvalBudget::EVENT_DEFAULT`] unless
     /// [`CompileOptions::event_budget`] or [`Program::set_event_budget`]
     /// changed it.
@@ -457,7 +460,8 @@ impl Program {
     /// function or the nesting check works through takes a step; each value
     /// built pays its bytes. An evaluation that goes past either is cut: it has
     /// no value, its `.emit()` emits nothing, and it counts in
-    /// [`LossCounters::calls_cut`].
+    /// [`LossCounters::calls_cut`]. Bytes past `isize::MAX`, the most one
+    /// allocation may take, are taken as `isize::MAX`.
     pub fn set_eval_budget(&mut self, budget: EvalBudget) {
         self.engine.set_eval_budget(budget);
     }

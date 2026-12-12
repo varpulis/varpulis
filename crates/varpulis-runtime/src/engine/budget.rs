@@ -111,10 +111,10 @@ impl EvalBudget {
         bytes: 64 << 20,
     };
 
-    /// Eight million steps and 256 MiB: what one input event may spend
+    /// 128 million steps and 256 MiB: what one input event may spend
     /// across the evaluations it causes.
     pub const EVENT_DEFAULT: Self = Self {
-        steps: 8_000_000,
+        steps: 128_000_000,
         bytes: 256 << 20,
     };
 

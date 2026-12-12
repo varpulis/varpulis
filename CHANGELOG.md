@@ -447,12 +447,15 @@ outside the range was already ignored.
 - A restore counts, in `runs_dropped`, the runs it drops for a partition key
   their first event does not hold. The snapshot's count replaced them.
 
-### Changed (breaking): each evaluation runs under a budget
+### Changed (breaking): each evaluation, and each input event, runs under a budget
 
 Each evaluation of VPL the engine makes runs under a budget, `EvalBudget`
-(ADR-009): a `.where()` on one event, one field of an `.emit()` or of a
-`.select()`, the call of a `.process()` function, a sequence step's
-condition, a top-level variable's initial value, an alert's message.
+(ADR-009): a `.where()` on one event, the fields of an `.emit()` or of a
+`.select()` on one event, the call of a `.process()` function, a sequence
+step's condition, a top-level variable's initial value, an alert's
+message, a value `.print()` writes with its text, the text `.log()`
+writes. Each input event runs under a budget too, across all the
+evaluations it causes.
 
 - Steps: a step is a unit of work bounded by a constant. Each node of an
   expression evaluated, statement run, condition of an `if` or of an `elif`
@@ -466,17 +469,33 @@ condition, a top-level variable's initial value, an alert's message.
   before it is built: a string its bytes, a list its own allocation and 24
   bytes a slot, a map its own allocation, its table and an entry per key, an
   emitted event the size it takes once emitted, each allocation a list, a
-  map or a text grows into, and the scratch space of `unique`, `sort` and
-  the functions that read a list's numbers. A value it reads and keeps is
+  map or a text grows into, the text `.print()` and `.log()` write, and
+  the scratch space of `unique`, `sort` and the functions that read a
+  list's numbers. A value it reads and keeps is
   copied, and pays for the copy. The defaults are 1 000 000 steps and 64 MiB
   per evaluation (`EvalBudget::DEFAULT`). Over the repository's tests,
   examples and documented programs, run on the inputs the tests use, the
   most one evaluation took is 10 045 steps and about 470 KB.
-- An evaluation that goes past its budget is cut, as one whose calls nest
-  too deep is: it has no value, the `.where()` and the `.select()` drop
-  their event, and it counts in `calls_cut`. That counter counts the
-  evaluations cut for any reason: calls nested too deep, steps or bytes
-  spent, a value nested too deep. The engine logs the reason, at most once
+- Each input event runs under a budget of its own across the evaluations
+  it causes, in every stream, stage and run of a pattern it reaches: their
+  steps come off its steps, and the events they emit, held until it is
+  done, off its bytes, each at its size as an emitted event. An evaluation
+  starts with the lesser of its own budget and what the input event has
+  left. An input event is an event given to the engine, each event of a
+  batch included, or each window or session that time closes, and the
+  matches a pattern's absences complete at once. On the asynchronous path
+  the budget left goes with the input event across each point where it
+  waits. The defaults are 128 000 000 steps and 256 MiB per input event
+  (`EvalBudget::EVENT_DEFAULT`). Over the repository's tests, examples and
+  documented programs, the most one input event took is 1 004 500 steps
+  and 226 916 bytes of emitted events.
+- An evaluation that goes past its budget, or past what its input event
+  has left, is cut, as one whose calls nest too deep is: it has no value,
+  the `.where()` and the `.select()` drop their event, a value `.print()`
+  writes or a text `.log()` writes is written as `null`, and it counts in
+  `calls_cut`. That counter counts the evaluations cut for any reason:
+  calls nested too deep, steps or bytes spent, a value nested too deep, the
+  input event's budget spent. The engine logs the reason, at most once
   every ten seconds per thread.
 - Lists and maps nest at most 64 levels (`MAX_VALUE_DEPTH`). An evaluation
   that would build one deeper is cut. A list or a map the evaluation built
@@ -497,10 +516,14 @@ condition, a top-level variable's initial value, an alert's message.
   one pass over the template: the text put in is not read again. The
   message is built under the budget: past it, it is cut and counted, and
   the alert is not sent.
-- A host sets the budget per program: `CompileOptions::eval_budget`,
-  `Program::eval_budget` and `Program::set_eval_budget` in
-  `varpulis-engine`, `Engine::eval_budget` and `Engine::set_eval_budget` in
-  `varpulis-runtime`. A hot reload keeps it.
+- A host sets the budgets per program: `CompileOptions::eval_budget`,
+  `CompileOptions::event_budget`, `Program::eval_budget`,
+  `Program::set_eval_budget`, `Program::event_budget` and
+  `Program::set_event_budget` in `varpulis-engine`, `Engine::eval_budget`,
+  `Engine::set_eval_budget`, `Engine::event_budget` and
+  `Engine::set_event_budget` in `varpulis-runtime`. A hot reload keeps
+  them. Bytes past `isize::MAX`, the most one allocation may take, are
+  taken as `isize::MAX`.
 - An emitted event goes to the output channel, or into what
   `Program::feed` returns, as the evaluation built it: it is copied only
   when something else holds it.
