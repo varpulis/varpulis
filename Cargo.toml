@@ -45,7 +45,11 @@ tokio = { version = "1.50", features = ["full"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive", "rc"] }
-serde_json = "1.0"
+# `float_roundtrip`: serde_json reads each number correctly rounded, so a
+# finite float a snapshot writes reads back bit for bit. Features unify:
+# every JSON number Varpulis reads is read so, in event payloads, in
+# `Emit::to_json` and in snapshots.
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 schemars = { version = "1", features = ["indexmap2"] }
 
 # Error handling

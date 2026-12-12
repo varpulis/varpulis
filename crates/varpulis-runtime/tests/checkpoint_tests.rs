@@ -766,3 +766,55 @@ async fn a_partitioned_window_is_checkpointed_in_every_build() {
         .map(|p| p.events.len());
     assert_eq!(held, Some(3), "{:?}", cp.window_states.get("DeviceAgg"));
 }
+
+/// A variable that holds NaN, inf or -inf comes back from a checkpoint a
+/// store wrote, in a new engine.
+#[tokio::test]
+async fn a_variable_that_holds_a_float_that_is_not_finite_comes_back() {
+    use varpulis_core::Value;
+
+    let code = "
+        var x = 1.0
+        var y = 2.0
+        var z = 3.0
+
+        event Reading:
+            temperature: float
+
+        stream Readings = Reading
+            .emit(t: temperature)
+    ";
+    let program = parse(code).expect("parse");
+    let (mut engine, _rx) = create_engine();
+    engine.load(&program).expect("load");
+    engine.set_variable("x", Value::Float(f64::NAN)).unwrap();
+    engine
+        .set_variable("y", Value::Float(f64::INFINITY))
+        .unwrap();
+    engine
+        .set_variable("z", Value::Float(f64::NEG_INFINITY))
+        .unwrap();
+
+    let mut manager =
+        CheckpointManager::new(Arc::new(MemoryStore::new()), CheckpointConfig::default())
+            .expect("manager");
+    persist_engine_checkpoint(&mut manager, engine.create_checkpoint());
+    let cp = recover_engine_checkpoint(&manager);
+
+    let (mut restored, _rx) = create_engine();
+    restored.load(&program).expect("load");
+    restored.restore_checkpoint(&cp).expect("restore");
+    assert!(
+        matches!(restored.get_variable("x"), Some(Value::Float(f)) if f.is_nan()),
+        "{:?}",
+        restored.get_variable("x")
+    );
+    assert_eq!(
+        restored.get_variable("y"),
+        Some(&Value::Float(f64::INFINITY))
+    );
+    assert_eq!(
+        restored.get_variable("z"),
+        Some(&Value::Float(f64::NEG_INFINITY))
+    );
+}

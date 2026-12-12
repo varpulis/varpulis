@@ -2143,12 +2143,9 @@ fn a_window_aggregate_reads_the_events_a_closure_took() {
     );
     assert_eq!(
         out,
-        // `sd`: the square root of 200 as `Emit::to_json` writes it, one
-        // bit off (L19): it reads the payload back with serde_json's
-        // default float parser, and the payload has 14.142135623730951.
-        // The fix of L19 makes this value and the one below ...951.
+        // `sd`: the square root of 200.
         vec![
-            json!({"t": 80.0, "cd": 3, "sd": 14.142135623730953, "md": 20.0, "p": 30.0, "xs": [10, "s", 30]})
+            json!({"t": 80.0, "cd": 3, "sd": 14.142135623730951, "md": 20.0, "p": 30.0, "xs": [10, "s", 30]})
         ]
     );
     // "s", skipped by `sum`, `stddev`, `median` and `percentile`.
@@ -2164,8 +2161,8 @@ fn a_window_aggregate_reads_the_events_a_closure_took() {
             ("C", 5, r#""x":5"#),
         ],
     );
-    // The same value, one bit off the same way (L19).
-    assert_eq!(out, vec![json!({"sd": 14.142135623730953})]);
+    // `sd`: the square root of 200.
+    assert_eq!(out, vec![json!({"sd": 14.142135623730951})]);
 }
 
 /// A closure's aggregate in a `.where()` counts what it skips, as in an

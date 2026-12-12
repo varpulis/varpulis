@@ -170,6 +170,9 @@ impl Default for EvalBudget {
 /// How deep the lists and maps an evaluation builds or reads may nest: a
 /// list of numbers is one level, a list of such lists two. A message's
 /// values nest 32 levels at most when they are decoded.
+///
+/// The maps a pattern's match builds of its events nest no deeper: a field
+/// that would is left out of them.
 pub const MAX_VALUE_DEPTH: usize = 64;
 
 /// Why an evaluation was cut.

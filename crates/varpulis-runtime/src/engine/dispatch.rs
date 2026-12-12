@@ -1632,9 +1632,12 @@ impl Engine {
                     RuntimeOp::Sequence(seq_cfg) => Some((idx, seq_cfg)),
                     _ => None,
                 })?;
+        let left_out = &mut stream.values_left_out;
         let matches = completed
             .iter()
-            .map(|m| pipeline::sequence_match_event(&stream.name_arc, seq_cfg, m, wm, false))
+            .map(|m| {
+                pipeline::sequence_match_event(&stream.name_arc, seq_cfg, m, wm, false, left_out)
+            })
             .collect();
         Some((sequence_idx, matches))
     }

@@ -95,14 +95,18 @@ impl PartitionKey {
     /// The key [`Self::snapshot_text`] wrote. A text without the mark is a
     /// string key: a snapshot written before keys had a kind filed every
     /// key by its text.
-    pub fn from_snapshot_text(text: &str) -> Self {
+    ///
+    /// A key whose lists and maps nest deeper than `max_depth` levels (a
+    /// list of numbers is one level) is refused. The text is read one level
+    /// at a time, and no further than `max_depth + 1` levels.
+    pub fn from_snapshot_text(text: &str, max_depth: usize) -> Result<Self, KeyTooDeep> {
         let Some(rest) = text.strip_prefix(TYPED) else {
-            return Self(Value::str(text));
+            return Ok(Self(Value::str(text)));
         };
         let mut chars = rest.chars();
         let kind = chars.next();
         let body = chars.as_str();
-        match kind {
+        Ok(match kind {
             Some('s') => Self(Value::str(body)),
             Some('n') => body
                 .parse::<i64>()
@@ -115,13 +119,43 @@ impl PartitionKey {
             Some('b') if body == "true" => Self(Value::Bool(true)),
             Some('b') if body == "false" => Self(Value::Bool(false)),
             Some('z') if body.is_empty() => Self(Value::Null),
-            Some('v') => match read_whole(body) {
-                Some((value, "")) => Self::from_value(value),
-                _ => Self(Value::str(text)),
+            Some('v') => match read_whole(body, max_depth) {
+                Ok((value, "")) => Self::from_value(value),
+                Err(Unread::TooDeep) => return Err(KeyTooDeep { max_depth }),
+                Ok(_) | Err(Unread::NotAValue) => Self(Value::str(text)),
             },
             _ => Self(Value::str(text)),
-        }
+        })
     }
+}
+
+/// A snapshot's text names a key whose lists and maps nest deeper than the
+/// reader takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyTooDeep {
+    /// The most levels the reader takes.
+    pub max_depth: usize,
+}
+
+impl fmt::Display for KeyTooDeep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "a partition key nested deeper than {} levels",
+            self.max_depth
+        )
+    }
+}
+
+impl std::error::Error for KeyTooDeep {}
+
+/// Why [`read_whole`] read no value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unread {
+    /// The text does not start with a value written whole.
+    NotAValue,
+    /// It does, nested deeper than the levels left.
+    TooDeep,
 }
 
 /// Write `value` whole at the end of `text`, each part with a letter for
@@ -163,67 +197,73 @@ fn write_whole(value: &Value, text: &mut String) {
 }
 
 /// The value [`write_whole`] wrote at the start of `text`, and the text
-/// after it; `None` when `text` does not start with one.
-fn read_whole(text: &str) -> Option<(Value, &str)> {
-    let (kind, rest) = text.split_at_checked(1)?;
-    fn ended(rest: &str) -> Option<(&str, &str)> {
-        rest.split_once(';')
+/// after it. `room` is the levels of lists and maps the value may nest: a
+/// list or a map with no room left is not read.
+fn read_whole(text: &str, room: usize) -> Result<(Value, &str), Unread> {
+    fn ended(rest: &str) -> Result<(&str, &str), Unread> {
+        rest.split_once(';').ok_or(Unread::NotAValue)
     }
+    fn parsed<T: std::str::FromStr>(text: &str) -> Result<T, Unread> {
+        text.parse().map_err(|_| Unread::NotAValue)
+    }
+    let (kind, rest) = text.split_at_checked(1).ok_or(Unread::NotAValue)?;
     match kind {
-        "z" => Some((Value::Null, rest)),
+        "z" => Ok((Value::Null, rest)),
         "b" => {
             let (bit, rest) = ended(rest)?;
             let b = match bit {
                 "1" => true,
                 "0" => false,
-                _ => return None,
+                _ => return Err(Unread::NotAValue),
             };
-            Some((Value::Bool(b), rest))
+            Ok((Value::Bool(b), rest))
         }
         "i" => {
             let (n, rest) = ended(rest)?;
-            Some((Value::Int(n.parse().ok()?), rest))
+            Ok((Value::Int(parsed(n)?), rest))
         }
         "f" => {
             let (f, rest) = ended(rest)?;
-            Some((Value::Float(f.parse().ok()?), rest))
+            Ok((Value::Float(parsed(f)?), rest))
         }
         "t" => {
             let (ns, rest) = ended(rest)?;
-            Some((Value::Timestamp(ns.parse().ok()?), rest))
+            Ok((Value::Timestamp(parsed(ns)?), rest))
         }
         "d" => {
             let (ns, rest) = ended(rest)?;
-            Some((Value::Duration(ns.parse().ok()?), rest))
+            Ok((Value::Duration(parsed(ns)?), rest))
         }
         "s" => {
-            let (s, rest) = read_sized(rest)?;
-            Some((Value::str(s), rest))
+            let (s, rest) = read_sized(rest).ok_or(Unread::NotAValue)?;
+            Ok((Value::str(s), rest))
         }
         "a" => {
-            let (count, mut rest) = rest.split_once(':')?;
-            let count: usize = count.parse().ok()?;
+            let room = room.checked_sub(1).ok_or(Unread::TooDeep)?;
+            let (count, mut rest) = rest.split_once(':').ok_or(Unread::NotAValue)?;
+            let count: usize = parsed(count)?;
             let mut items = Vec::new();
             for _ in 0..count {
-                let (item, after) = read_whole(rest)?;
+                let (item, after) = read_whole(rest, room)?;
                 items.push(item);
                 rest = after;
             }
-            Some((Value::array(items), rest))
+            Ok((Value::array(items), rest))
         }
         "m" => {
-            let (count, mut rest) = rest.split_once(':')?;
-            let count: usize = count.parse().ok()?;
+            let room = room.checked_sub(1).ok_or(Unread::TooDeep)?;
+            let (count, mut rest) = rest.split_once(':').ok_or(Unread::NotAValue)?;
+            let count: usize = parsed(count)?;
             let mut map = FxIndexMap::default();
             for _ in 0..count {
-                let (name, after) = read_sized(rest)?;
-                let (value, after) = read_whole(after)?;
+                let (name, after) = read_sized(rest).ok_or(Unread::NotAValue)?;
+                let (value, after) = read_whole(after, room)?;
                 map.insert(Arc::from(name), value);
                 rest = after;
             }
-            Some((Value::map(map), rest))
+            Ok((Value::map(map), rest))
         }
-        _ => None,
+        _ => Err(Unread::NotAValue),
     }
 }
 
@@ -389,6 +429,9 @@ fn compare_int_float(i: i64, f: f64) -> Ordering {
 mod tests {
     use super::*;
 
+    /// The levels a snapshot's reader takes in a key.
+    const DEPTH: usize = 64;
+
     fn map(entries: &[(&str, Value)]) -> Value {
         let mut m = FxIndexMap::default();
         for (k, v) in entries {
@@ -517,15 +560,15 @@ mod tests {
         ] {
             let key = PartitionKey::of(&value);
             assert_eq!(
-                PartitionKey::from_snapshot_text(&key.snapshot_text()),
-                key,
+                PartitionKey::from_snapshot_text(&key.snapshot_text(), DEPTH),
+                Ok(key),
                 "{value:?}"
             );
         }
         // Text written before keys had a kind is a string.
         assert_eq!(
-            PartitionKey::from_snapshot_text("7"),
-            PartitionKey::of(&Value::str("7"))
+            PartitionKey::from_snapshot_text("7", DEPTH),
+            Ok(PartitionKey::of(&Value::str("7")))
         );
         assert_eq!(PartitionKey::of(&Value::str("u")).snapshot_text(), "u");
     }
@@ -567,14 +610,80 @@ mod tests {
         for a in &keys {
             let text = a.snapshot_text();
             assert_eq!(
-                &PartitionKey::from_snapshot_text(&text),
-                a,
+                PartitionKey::from_snapshot_text(&text, DEPTH).as_ref(),
+                Ok(a),
                 "{a:?} written {text:?}"
             );
             for b in &keys {
                 assert_eq!(text == b.snapshot_text(), a == b, "{a:?} and {b:?}");
             }
         }
+    }
+
+    /// A key `levels` lists deep, or maps of one entry, around a number.
+    fn nested(levels: usize, maps: bool) -> PartitionKey {
+        let mut value = Value::Int(7);
+        for _ in 0..levels {
+            value = if maps {
+                map(&[("k", value)])
+            } else {
+                Value::array(vec![value])
+            };
+        }
+        PartitionKey::of(&value)
+    }
+
+    #[test]
+    fn a_key_nested_as_deep_as_the_reader_takes_comes_back_from_its_text() {
+        for maps in [false, true] {
+            let key = nested(DEPTH, maps);
+            assert_eq!(
+                PartitionKey::from_snapshot_text(&key.snapshot_text(), DEPTH),
+                Ok(key)
+            );
+        }
+        let key = nested(3, true);
+        assert_eq!(
+            PartitionKey::from_snapshot_text(&key.snapshot_text(), 3),
+            Ok(key)
+        );
+    }
+
+    #[test]
+    fn a_key_nested_deeper_than_the_reader_takes_is_refused() {
+        let refused = Err(KeyTooDeep { max_depth: DEPTH });
+        for maps in [false, true] {
+            for levels in [DEPTH + 1, DEPTH + 2] {
+                let text = nested(levels, maps).snapshot_text();
+                assert_eq!(PartitionKey::from_snapshot_text(&text, DEPTH), refused);
+            }
+        }
+        let text = nested(3, false).snapshot_text();
+        assert_eq!(
+            PartitionKey::from_snapshot_text(&text, 2),
+            Err(KeyTooDeep { max_depth: 2 })
+        );
+        assert_eq!(
+            KeyTooDeep { max_depth: DEPTH }.to_string(),
+            "a partition key nested deeper than 64 levels"
+        );
+    }
+
+    /// The reader stops at the first list past its room: what follows it,
+    /// here a text that is no value, is not read.
+    #[test]
+    fn the_reader_reads_no_list_past_its_room() {
+        let text = format!("{TYPED}v{}not a value", "a1:".repeat(DEPTH + 1));
+        assert_eq!(
+            PartitionKey::from_snapshot_text(&text, DEPTH),
+            Err(KeyTooDeep { max_depth: DEPTH })
+        );
+        // With room for every list, the text is read to its end, and is
+        // no key: a string, as a text that is no value is.
+        assert_eq!(
+            PartitionKey::from_snapshot_text(&text, DEPTH + 1),
+            Ok(PartitionKey::of(&Value::str(&text)))
+        );
     }
 
     #[test]
