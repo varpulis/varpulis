@@ -548,9 +548,11 @@ evaluations it causes.
 
 A snapshot reads back as it was written: each float, each value as deep as
 the engine holds values, an event's fields in their order. The format is
-the same but for a float that is not finite: a snapshot written by an
-earlier version, whose floats are numbers, reads at this one and resumes
-as the run that never stopped.
+the same but for a float that is not finite. A snapshot written by an
+earlier version reads at this one, and resumes as the run that never
+stopped, when its floats are numbers and its lists and maps nest at most
+64 levels. One holding a list or a map nested deeper is refused with a
+depth error (below), and the engine is left as it was.
 
 - In JSON, a float that is not finite is written as the string `"NaN"`,
   `"inf"` or `"-inf"`; MessagePack (`binary-codec`) writes it as a float.
@@ -579,7 +581,7 @@ as the run that never stopped.
   `Program::snapshot` and the checkpoint stores);
   `Engine::create_checkpoint` copies such a value down to 65 levels, `Null`
   below. A restore refuses such a value with the same error, read from a
-  document or held by a checkpoint made in memory
+  document within the bound below or held by a checkpoint made in memory
   (`Engine::restore_checkpoint`), and a partition key nested deeper than 64
   levels with `a partition key nested deeper than 64 levels`.
   `JoinBuffer::restore` drops an event filed under such a key when its own
@@ -589,23 +591,26 @@ as the run that never stopped.
   `first(a)`, `last(a)`, `a[i]` and `collect(a.f)` read, nest at most 64
   levels: a field nests at most 63 levels in the map of `first(a)` or
   `last(a)`, and 62 in a map of `a[i]`, which `collect(a.f)` reads too. A
-  deeper field is left out of the map, and reading it there has no value;
-  `a.f` reads it on the match. A field left out counts in
-  `values_left_out`, once for each event the match took when a map the
-  match builds of that event leaves it out, whether an event or time
-  completed the match. A field 63 levels deep has no value through `a[i].f`
-  and `collect(a.f)`.
-- A snapshot document nests at most 203 levels in JSON: 10 levels of
+  deeper field is left out of the map: reading it there has no value, and
+  `collect(a.f)` leaves it out of its list; `a.f` reads it on the match. A
+  field left out counts in `values_left_out`, once for each event the
+  match took when a map the match builds of that event leaves it out,
+  whether an event or time completed the match. For a field 63 levels
+  deep, `a[i].f` has no value and `collect(a.f)` leaves the field out of
+  its list.
+- A snapshot's checkpoint nests at most 203 levels in JSON: 10 levels of
   structs, from the checkpoint down to the fields of an event an open run
   holds, 3 for each of 64 nested maps, and 1 for the value at the bottom.
-  It is 205 in a store's `Checkpoint`. A deeper document is refused with
-  `a document nested deeper than 203 levels`. The reader first reads a
-  document under serde_json's own limit of 128 levels. A document this
-  read refuses is checked in one pass that skips strings, and, within the
-  bound, read again with no limit of serde_json's own, which gives the
-  value or the error. With `binary-codec`, the MessagePack reader has the
-  same bound, 138 levels (140 in a `Checkpoint`), a map taking 2 levels
-  there and the value at the bottom none.
+  It is 205 in a store's `Checkpoint`. A checkpoint nested deeper is
+  refused with `a document nested deeper than 203 levels`. The reader
+  first reads a document under serde_json's own limit of 128 levels. A
+  document this read refuses is checked in one pass that skips strings,
+  and, within the bound, read again with no limit of serde_json's own,
+  which gives the value or the error. With `binary-codec`, the MessagePack
+  reader has the same bound, 138 levels (140 in a `Checkpoint`), a map
+  taking 2 levels there and the value at the bottom none; a checkpoint
+  nested deeper holds a value nested past 64 levels, and is refused with
+  `a list or a map nested deeper than 64 levels`.
 - A restore refused for any of these leaves the engine as it was.
 - An event's fields, and the events an open run holds under its aliases,
   are written and read back in their order. The JSON is an object, so a

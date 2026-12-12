@@ -742,10 +742,10 @@ impl Program {
     /// for the first time, so a sequence opened before the snapshot closes
     /// on the event that arrives after the restart.
     ///
-    /// A snapshot nested deeper than any snapshot can be, a value or a
-    /// partition key in it nested past 64 levels, and a float written as
-    /// anything but a number, `"NaN"`, `"inf"` or `"-inf"` are refused
-    /// ([`Error::Snapshot`]); the program is left as it was.
+    /// A snapshot whose checkpoint nests deeper than any checkpoint can, a
+    /// value or a partition key in it nested past 64 levels, and a float
+    /// written as anything but a number, `"NaN"`, `"inf"` or `"-inf"` are
+    /// refused ([`Error::Snapshot`]); the program is left as it was.
     pub fn restore(&mut self, snapshot: &[u8]) -> Result<(), Error> {
         let checkpoint: varpulis_runtime::persistence::EngineCheckpoint =
             varpulis_runtime::codec::deserialize(snapshot)

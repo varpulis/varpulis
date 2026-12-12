@@ -4,7 +4,8 @@
 //! numbers is one). A field nests at most 63 levels in the map of
 //! `first(a)` or `last(a)`, and 62 in a map of `a[i]`, which
 //! `collect(a.f)` reads too. A field that would nest deeper is left out of
-//! the map, and reading it there has no value; `a.f` reads it on the match.
+//! the map: reading it there has no value, and `collect(a.f)` leaves it out
+//! of its list; `a.f` reads it on the match.
 //!
 //! Each field left out counts in `values_left_out` once for each event the
 //! match took, when a map the match builds of that event leaves it out,
@@ -139,9 +140,10 @@ fn three_readings(source: &str, levels: usize) -> (Vec<Event>, u64) {
 
 /// Read by position, a closure builds a map of each event it took, with a
 /// field nested at most 62 levels. 62 is kept. 63 is left out of each map,
-/// counted once for each event, and `b[0].deep` and `collect(b.deep)` have
-/// none of it, while `first(b)` keeps it. 64 is left out of `first(b)`
-/// too, and counted once for each event as well.
+/// counted once for each event: `b[0].deep` has no value and
+/// `collect(b.deep)` leaves it out of its list, while `first(b)` keeps it.
+/// 64 is left out of `first(b)` too, and counted once for each event as
+/// well.
 #[test]
 fn a_closure_read_by_position_keeps_a_field_62_levels_deep_and_leaves_out_one_deeper() {
     let (out, left_out) = three_readings(CLOSURE, 62);

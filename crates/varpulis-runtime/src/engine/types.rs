@@ -145,11 +145,11 @@ pub struct LossCounters {
     /// and `collect(a.f)` read. So that no value the engine builds nests
     /// past [`crate::MAX_VALUE_DEPTH`] levels, a field nests at most 63
     /// levels in the map of `first(a)` or `last(a)`, and 62 in a map of
-    /// `a[i]`, which `collect(a.f)` reads too: a deeper one is left out, and
-    /// reading it there has no value, while `a.f` reads it on the match. A
-    /// field counts once for each event the match took, when a map the
-    /// match builds of that event leaves it out, whether an event or time
-    /// completed the match.
+    /// `a[i]`, which `collect(a.f)` reads too. A deeper one is left out:
+    /// reading it there has no value, and `collect(a.f)` leaves it out of
+    /// its list, while `a.f` reads it on the match. A field counts once for
+    /// each event the match took, when a map the match builds of that event
+    /// leaves it out, whether an event or time completed the match.
     pub values_left_out: u64,
     /// Events whose time fields (`@timestamp`, `ts`, `timestamp`, `UtcTime`,
     /// `TimeCreated`) gave no time in an accepted form, or that came in with

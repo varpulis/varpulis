@@ -2860,9 +2860,14 @@ mod tests {
     }
 
     /// A float reads from a number, an integer too, or from "NaN", "inf"
-    /// or "-inf". Any other string is refused.
+    /// or "-inf", in JSON and, with `binary-codec`, in MessagePack. Any
+    /// other string is refused.
     #[test]
     fn a_float_reads_from_a_number_or_one_of_three_strings() {
+        let float = |value: SerializableValue| match value {
+            SerializableValue::Float(f) => f,
+            other => panic!("{other:?}"),
+        };
         let read = |text: &str| serde_json::from_str::<SerializableValue>(text);
         assert_eq!(
             read(r#"{"Float":3}"#).unwrap(),
@@ -2871,6 +2876,12 @@ mod tests {
         assert_eq!(
             read(r#"{"Float":-3}"#).unwrap(),
             SerializableValue::Float(-3.0)
+        );
+        assert!(float(read(r#"{"Float":"NaN"}"#).unwrap()).is_nan());
+        assert_eq!(float(read(r#"{"Float":"inf"}"#).unwrap()), f64::INFINITY);
+        assert_eq!(
+            float(read(r#"{"Float":"-inf"}"#).unwrap()),
+            f64::NEG_INFINITY
         );
         for text in ["nan", "NAN", "Infinity", "+inf", "-NaN", "1.5", ""] {
             let err = read(&format!(r#"{{"Float":"{text}"}}"#)).unwrap_err();
@@ -2882,6 +2893,22 @@ mod tests {
         }
         assert!(read(r#"{"Float":null}"#).is_err());
         assert!(read(r#"{"Float":true}"#).is_err());
+        #[cfg(feature = "binary-codec")]
+        {
+            // A map of one entry, the variant's name, then the string.
+            let read = |text: &str| {
+                let mut bytes = vec![0x81, 0xa5, b'F', b'l', b'o', b'a', b't'];
+                bytes.push(0xa0 | text.len() as u8);
+                bytes.extend_from_slice(text.as_bytes());
+                rmp_serde::from_slice::<SerializableValue>(&bytes)
+            };
+            assert!(float(read("NaN").unwrap()).is_nan());
+            assert_eq!(float(read("inf").unwrap()), f64::INFINITY);
+            assert_eq!(float(read("-inf").unwrap()), f64::NEG_INFINITY);
+            for text in ["nan", "Infinity", "1.5"] {
+                assert!(read(text).is_err(), "{text}");
+            }
+        }
     }
 
     /// In JSON, the map serde_json hands a number over as with its

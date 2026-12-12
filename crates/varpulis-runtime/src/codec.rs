@@ -8,9 +8,12 @@
 //! so checkpoints written in either format can always be read back regardless of
 //! which feature is currently enabled.
 //!
-//! A document is read only as deep as the deepest checkpoint of its type
-//! ([`Snapshot`]): a deeper one is refused with an error that names the
-//! depth.
+//! A checkpoint is read no deeper than the deepest of its type
+//! ([`Snapshot`]), and one nested deeper is refused. A JSON checkpoint
+//! nested past 203 levels (205 for a [`Checkpoint`]) is refused with `a
+//! document nested deeper than 203 levels`. Otherwise, in either format, a
+//! value nested past 64 levels is refused with `a list or a map nested
+//! deeper than 64 levels`.
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -100,8 +103,11 @@ pub fn serialize<T: Serialize>(value: &T, format: CheckpointFormat) -> Result<Ve
 /// - Bytes starting with `{` (0x7B) or `[` (0x5B) → JSON
 /// - Everything else → MessagePack (if feature enabled), otherwise try JSON
 ///
-/// A document nested deeper than `T`'s deepest
-/// ([`Snapshot::JSON_DEPTH`], [`Snapshot::MSGPACK_DEPTH`]) is refused.
+/// A checkpoint nested deeper than `T`'s deepest ([`Snapshot::JSON_DEPTH`],
+/// [`Snapshot::MSGPACK_DEPTH`]) is refused. A JSON one is refused with `a
+/// document nested deeper than 203 levels` (205 for a [`Checkpoint`]). A
+/// MessagePack one holds a value nested past 64 levels, and is refused with
+/// `a list or a map nested deeper than 64 levels`.
 pub fn deserialize<T: Snapshot>(data: &[u8]) -> Result<T, StoreError> {
     if data.is_empty() {
         return Err(StoreError::SerializationError(
