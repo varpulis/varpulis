@@ -1,10 +1,12 @@
-//! What one evaluation of VPL may spend (ADR-009).
+//! What one evaluation of VPL may spend, and what one input event may
+//! spend across the evaluations it causes (ADR-009).
 //!
 //! An outermost evaluation is one expression or one call the engine
-//! evaluates: a `.where()` on an event, a field of an `.emit()` or of a
-//! `.select()`, the call of a `.process()` function, a sequence step's
-//! condition, a top-level variable's initial value, an alert's message.
-//! Each one starts with a full [`EvalBudget`]:
+//! evaluates: a `.where()` on an event, the fields of an `.emit()` or of a
+//! `.select()` on an event, the call of a `.process()` function, a sequence
+//! step's condition, a top-level variable's initial value, an alert's
+//! message, a value `.print()` writes with its text, the text `.log()`
+//! writes. Each one starts with a full [`EvalBudget`]:
 //!
 //! - **steps**: a step is a unit of work bounded by a constant, whatever
 //!   the size of the program and of its input: a node of an expression
@@ -31,31 +33,71 @@
 //! or would build a value nested deeper, is cut, as one whose user-function
 //! calls nest past `MAX_CALL_DEPTH` is: it has no value, and it counts in
 //! `LossCounters::calls_cut`.
+//!
+//! # The input event's budget
+//!
+//! One input event may cause any number of evaluations: in each stream that
+//! reads it and in each stream below, in each run of a pattern it is offered
+//! to. Each of them spends from the input event's budget too (an
+//! [`EvalBudget`], [`EvalBudget::EVENT_DEFAULT`] unless the engine sets its
+//! own):
+//!
+//! - **steps**: the steps each evaluation takes come off the input event's;
+//! - **bytes**: an event emitted while the input event is handled (by an
+//!   `emit` statement, an `.emit()` or a `.select()`) is held until the input
+//!   event is done, in the lists between the stages and in the output. Its
+//!   size, as an emitted event is paid for, comes off the input event's
+//!   bytes. What an evaluation builds and frees along the way is bounded by
+//!   its own bytes.
+//!
+//! An evaluation starts with the lesser of its own budget and what the
+//! input event has left. One that goes past what the input event has left is
+//! cut, for the input event's budget. An `.emit()` that computes no field,
+//! whose event would go past the bytes the input event has left, emits
+//! nothing, and counts as a cut too.
+//!
+//! An input event is an event given to the engine, each event of a batch
+//! included, or a result that time gives: what a time window or a session
+//! holds when time closes it, or the matches a pattern's absences complete
+//! at once. Each starts with a whole budget. On the asynchronous path, the
+//! budget an input event has left goes with its handling across each point
+//! where it waits, on whichever thread it resumes.
 
 use std::cell::Cell;
 
-/// What one outermost evaluation may spend: its steps and the bytes of the
-/// values it builds.
+/// What one outermost evaluation may spend, or one input event across the
+/// evaluations it causes: steps, and bytes.
 ///
-/// An outermost evaluation is a `.where()` on one event, one field of an
-/// `.emit()` or of a `.select()`, the call of a `.process()` function, a
-/// sequence step's condition, a top-level variable's initial value or an
-/// alert's message; the calls it makes share its budget. A step is a unit
-/// of work bounded by a constant: a node of an expression, a statement run,
-/// a condition of an `if` or of an `elif`, a loop pass, a user-function
-/// call, an element a built-in function or the nesting check works through,
-/// or 256 bytes read, hashed, compared or copied (matching a regular
-/// expression is the one exception). The bytes are what each value it
-/// builds allocates, paid before the value is allocated. An evaluation that
-/// goes past either is cut: it has no value, and it counts in
+/// An outermost evaluation is a `.where()` on one event, the fields of an
+/// `.emit()` or of a `.select()` on one event, the call of a `.process()`
+/// function, a sequence step's condition, a top-level variable's initial
+/// value, an alert's message, a value `.print()` writes with its text, or
+/// the text `.log()` writes; the calls it makes share its budget. A step is
+/// a unit of work bounded by a constant: a node of an expression, a
+/// statement run, a condition of an `if` or of an `elif`, a loop pass, a
+/// user-function call, an element a built-in function or the nesting check
+/// works through, or 256 bytes read, hashed, compared or copied (matching a
+/// regular expression is the one exception). The bytes are what each value
+/// it builds allocates, paid before the value is allocated. An evaluation
+/// that goes past either is cut: it has no value, and it counts in
 /// [`LossCounters::calls_cut`](crate::LossCounters::calls_cut).
+///
+/// An input event's budget bounds the steps of all the evaluations it
+/// causes, and the bytes of the events they emit, which are held until it
+/// is done.
 ///
 /// [`EvalBudget::DEFAULT`] sits far above what the rules of the
 /// repository's tests, examples and documentation take on the inputs the
 /// tests give them: one million steps where the most any of them takes is
 /// 10 045, and 64 MiB where the most any of them builds is about 470 KB.
 /// An engine evaluates under its own budget
-/// ([`Engine::set_eval_budget`](crate::Engine::set_eval_budget)).
+/// ([`Engine::set_eval_budget`](crate::Engine::set_eval_budget)), and
+/// handles each input event under its own
+/// ([`Engine::set_event_budget`](crate::Engine::set_event_budget)).
+///
+/// No value takes more than `isize::MAX` bytes, the most one allocation
+/// may take: bytes past it are taken as `isize::MAX`. A budget past the
+/// memory the host has bounds nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EvalBudget {
     steps: u64,
@@ -63,25 +105,45 @@ pub struct EvalBudget {
 }
 
 impl EvalBudget {
-    /// One million steps and 64 MiB.
+    /// One million steps and 64 MiB: what one evaluation may spend.
     pub const DEFAULT: Self = Self {
         steps: 1_000_000,
         bytes: 64 << 20,
     };
 
-    /// A budget of `steps` steps and `bytes` bytes per evaluation.
+    /// Eight million steps and 256 MiB: what one input event may spend
+    /// across the evaluations it causes.
+    pub const EVENT_DEFAULT: Self = Self {
+        steps: 8_000_000,
+        bytes: 256 << 20,
+    };
+
+    /// A budget of `steps` steps and `bytes` bytes.
     pub const fn new(steps: u64, bytes: u64) -> Self {
         Self { steps, bytes }
     }
 
-    /// The steps one evaluation may take.
+    /// The steps it allows.
     pub const fn steps(self) -> u64 {
         self.steps
     }
 
-    /// The bytes of values one evaluation may build.
+    /// The bytes it allows.
     pub const fn bytes(self) -> u64 {
         self.bytes
+    }
+
+    /// The budget, with bytes past what one allocation may take
+    /// (`isize::MAX`) taken as that.
+    const fn allocatable(self) -> Self {
+        Self {
+            steps: self.steps,
+            bytes: if self.bytes > isize::MAX as u64 {
+                isize::MAX as u64
+            } else {
+                self.bytes
+            },
+        }
     }
 }
 
@@ -107,6 +169,49 @@ pub(crate) enum Cut {
     Bytes,
     /// A value nested past [`MAX_VALUE_DEPTH`].
     Nesting,
+    /// It went past what the input event that caused it had left: the
+    /// steps of its evaluations, or the bytes of the events they emit.
+    Input,
+}
+
+/// What an input event has left of its budget: the steps its evaluations
+/// may still take, and the bytes the events they emit may still hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Meter {
+    steps: u64,
+    bytes: u64,
+    /// The budget it started with.
+    budget: EvalBudget,
+}
+
+impl Meter {
+    /// No input event: an evaluation has its own budget alone (a program's
+    /// load, a host that calls the evaluator itself).
+    pub(crate) const NONE: Self = Self {
+        steps: u64::MAX,
+        bytes: u64::MAX,
+        budget: EvalBudget::new(u64::MAX, u64::MAX),
+    };
+
+    /// A whole `budget`, for an input event.
+    pub(crate) const fn full(budget: EvalBudget) -> Self {
+        let budget = budget.allocatable();
+        Self {
+            steps: budget.steps,
+            bytes: budget.bytes,
+            budget,
+        }
+    }
+}
+
+/// The steps an outermost evaluation started with, and whether its steps,
+/// and its bytes, were what the input event had left rather than its own
+/// budget.
+#[derive(Clone, Copy)]
+struct Start {
+    steps: u64,
+    steps_by_input: bool,
+    bytes_by_input: bool,
 }
 
 thread_local! {
@@ -119,6 +224,18 @@ thread_local! {
     static BYTES: Cell<u64> = const { Cell::new(EvalBudget::DEFAULT.bytes) };
     /// Why the evaluation under way was cut, the first reason only.
     static REASON: Cell<Option<Cut>> = const { Cell::new(None) };
+    /// What the evaluation under way started with.
+    static START: Cell<Start> = const {
+        Cell::new(Start {
+            steps: EvalBudget::DEFAULT.steps,
+            steps_by_input: false,
+            bytes_by_input: false,
+        })
+    };
+    /// The steps it had left when it was cut: those before were taken.
+    static LEFT_AT_CUT: Cell<u64> = const { Cell::new(0) };
+    /// What the input event handled on this thread has left.
+    static INPUT: Cell<Meter> = const { Cell::new(Meter::NONE) };
 }
 
 /// Make `budget` the one each outermost evaluation on this thread starts
@@ -128,7 +245,7 @@ thread_local! {
 #[inline]
 pub(crate) fn enter(budget: EvalBudget) -> Entered {
     Entered {
-        before: LIMIT.with(|l| l.replace(budget)),
+        before: LIMIT.with(|l| l.replace(budget.allocatable())),
     }
 }
 
@@ -146,22 +263,92 @@ impl Drop for Entered {
     }
 }
 
-/// `future`, run with `budget` in force on whichever thread polls it: an
-/// asynchronous entry point may resume on another thread at each `.await`.
-/// The future stays where its caller pinned it: an entry point's future is
-/// large, and is not copied.
+/// While it lives, the meter it lends is the input event's on this thread:
+/// the evaluations made meanwhile spend from it. Dropped, it gives the
+/// meter back with what was spent, and puts back the one before.
+#[must_use]
+pub(crate) struct Lent<'m> {
+    meter: &'m mut Meter,
+    before: Meter,
+}
+
+impl<'m> Lent<'m> {
+    /// Lend `meter` to the evaluations on this thread.
+    #[inline]
+    pub(crate) fn new(meter: &'m mut Meter) -> Self {
+        let before = INPUT.with(|i| i.replace(*meter));
+        Self { meter, before }
+    }
+}
+
+impl Drop for Lent<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        *self.meter = INPUT.with(|i| i.replace(self.before));
+    }
+}
+
+/// The input events of a batch, each with what it has left. The events
+/// they cause carry the index of their input event, and are handled under
+/// its meter.
+pub(crate) struct Inputs {
+    budget: EvalBudget,
+    meters: Vec<Meter>,
+}
+
+/// The index of an input event in its batch's [`Inputs`].
+pub(crate) type InputId = usize;
+
+impl Inputs {
+    /// Not an index: the input event whose meter is in force already.
+    pub(crate) const CURRENT: InputId = InputId::MAX;
+
+    /// No input event yet; each one added starts with a whole `budget`.
+    pub(crate) fn new(budget: EvalBudget, capacity: usize) -> Self {
+        Self {
+            budget,
+            meters: Vec::with_capacity(capacity),
+        }
+    }
+
+    /// One more input event, with a whole budget.
+    pub(crate) fn add(&mut self) -> InputId {
+        self.meters.push(Meter::full(self.budget));
+        self.meters.len() - 1
+    }
+
+    /// Handle the events of input `id` under its meter while the guard
+    /// returned lives; nothing changes for [`Self::CURRENT`].
+    #[inline]
+    pub(crate) fn lend(&mut self, id: InputId) -> Option<Lent<'_>> {
+        self.meters.get_mut(id).map(Lent::new)
+    }
+}
+
+/// `future`, run with `budget` in force on whichever thread polls it, and
+/// with `input` as what the input event it handles has left: an
+/// asynchronous entry point may resume on another thread at each `.await`,
+/// and what it spent goes with it. The future stays where its caller
+/// pinned it: an entry point's future is large, and is not copied.
 #[cfg(feature = "async-runtime")]
 pub(crate) const fn scoped<F: std::future::Future>(
     budget: EvalBudget,
+    input: Meter,
     future: std::pin::Pin<&mut F>,
 ) -> Scoped<'_, F> {
-    Scoped { budget, future }
+    Scoped {
+        budget,
+        input,
+        future,
+    }
 }
 
-/// A future that enters its budget each time it is polled.
+/// A future that enters its budget, and lends its input event's meter,
+/// each time it is polled.
 #[cfg(feature = "async-runtime")]
 pub(crate) struct Scoped<'f, F> {
     budget: EvalBudget,
+    input: Meter,
     future: std::pin::Pin<&'f mut F>,
 }
 
@@ -170,12 +357,49 @@ impl<F: std::future::Future> std::future::Future for Scoped<'_, F> {
     type Output = F::Output;
 
     fn poll(
-        mut self: std::pin::Pin<&mut Self>,
+        self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<F::Output> {
-        let _budget = enter(self.budget);
-        self.future.as_mut().poll(cx)
+        let Self {
+            budget,
+            input,
+            future,
+        } = self.get_mut();
+        let _budget = enter(*budget);
+        let _input = Lent::new(input);
+        future.as_mut().poll(cx)
     }
+}
+
+/// Handle what follows, while the guard lives, as an input event with a
+/// whole `budget` of its own (a result time gives), or, with `None`,
+/// outside any input event, where each evaluation has its own budget alone.
+/// Dropped, it puts back the input event before.
+pub(crate) fn begin_input(budget: Option<EvalBudget>) -> Begun {
+    let meter = budget.map_or(Meter::NONE, Meter::full);
+    Begun {
+        before: INPUT.with(|i| i.replace(meter)),
+    }
+}
+
+/// An input event begun by [`begin_input`], handled while it lives.
+#[must_use]
+pub(crate) struct Begun {
+    before: Meter,
+}
+
+impl Drop for Begun {
+    #[inline]
+    fn drop(&mut self) {
+        INPUT.with(|i| i.set(self.before));
+    }
+}
+
+/// Forget the input event this thread was handling: for an entry point of
+/// a wasm instance after a trap, which unwinds without running a
+/// destructor.
+pub(crate) fn reset_input() {
+    INPUT.with(|i| i.set(Meter::NONE));
 }
 
 /// The budget the next outermost evaluation on this thread starts with.
@@ -183,13 +407,38 @@ pub(crate) fn limit() -> EvalBudget {
     LIMIT.with(Cell::get)
 }
 
-/// Start an outermost evaluation: a full budget, no reason to cut.
+/// Start an outermost evaluation: its whole budget, or what the input event
+/// has left when that is less; no reason to cut.
 #[inline]
 pub(super) fn refill() {
     let budget = LIMIT.with(Cell::get);
-    STEPS.with(|s| s.set(budget.steps));
-    BYTES.with(|b| b.set(budget.bytes));
+    let input = INPUT.with(Cell::get);
+    let start = Start {
+        steps: budget.steps.min(input.steps),
+        steps_by_input: input.steps < budget.steps,
+        bytes_by_input: input.bytes < budget.bytes,
+    };
+    STEPS.with(|s| s.set(start.steps));
+    BYTES.with(|b| b.set(budget.bytes.min(input.bytes)));
+    START.with(|s| s.set(start));
     REASON.with(|r| r.set(None));
+}
+
+/// End an outermost evaluation: the steps it took come off the input
+/// event's. A cut one took those it had taken when it was cut.
+#[inline]
+pub(super) fn settle() {
+    let left = if REASON.with(Cell::get).is_some() {
+        LEFT_AT_CUT.with(Cell::get)
+    } else {
+        STEPS.with(Cell::get)
+    };
+    let taken = START.with(Cell::get).steps.saturating_sub(left);
+    INPUT.with(|i| {
+        let mut input = i.get();
+        input.steps = input.steps.saturating_sub(taken);
+        i.set(input);
+    });
 }
 
 /// Take `n` steps, or none and `false` when fewer are left.
@@ -220,17 +469,58 @@ pub(super) fn take_bytes(n: u64) -> bool {
     })
 }
 
+/// Take `n` bytes for an event the evaluation emits, from its own bytes and
+/// from the input event's, or none and `false` when fewer are left. The
+/// evaluation never has more bytes than the input event, so one check
+/// does for both.
+#[inline]
+pub(super) fn take_kept(n: u64) -> bool {
+    if !take_bytes(n) {
+        return false;
+    }
+    INPUT.with(|i| {
+        let mut input = i.get();
+        input.bytes = input.bytes.saturating_sub(n);
+        i.set(input);
+    });
+    true
+}
+
+/// Take `n` bytes from the input event's for an event emitted outside any
+/// evaluation, or none and `false` when fewer are left.
+#[inline]
+pub(crate) fn keep(n: u64) -> bool {
+    INPUT.with(|i| {
+        let mut input = i.get();
+        if n <= input.bytes {
+            input.bytes -= n;
+            i.set(input);
+            true
+        } else {
+            false
+        }
+    })
+}
+
 /// The evaluation under way is cut, for `reason` unless it was already:
 /// nothing more of it may be paid for, so every loop and built-in stops at
-/// its next step.
+/// its next step. Out of steps, or of bytes, that were what the input event
+/// had left, it is cut for the input event's budget.
 pub(super) fn exhaust(reason: Cut) {
-    STEPS.with(|s| s.set(0));
-    BYTES.with(|b| b.set(0));
     REASON.with(|r| {
         if r.get().is_none() {
+            let start = START.with(Cell::get);
+            let reason = match reason {
+                Cut::Steps if start.steps_by_input => Cut::Input,
+                Cut::Bytes if start.bytes_by_input => Cut::Input,
+                other => other,
+            };
+            LEFT_AT_CUT.with(|l| l.set(STEPS.with(Cell::get)));
             r.set(Some(reason));
         }
     });
+    STEPS.with(|s| s.set(0));
+    BYTES.with(|b| b.set(0));
 }
 
 /// What [`report`] logs once in a while: the evaluations cut on this thread
@@ -264,8 +554,11 @@ const REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 /// per thread, with the number cut since the last line. WebAssembly has no
 /// clock to read here: it logs the 1st, 2nd, 4th, 8th... cut.
 pub(super) fn report() {
-    let reason = REASON.with(Cell::get).unwrap_or(Cut::Calls);
-    let budget = limit();
+    report_cut(REASON.with(Cell::get).unwrap_or(Cut::Calls));
+}
+
+/// [`report`], for `reason`.
+pub(super) fn report_cut(reason: Cut) {
     UNREPORTED.with(|u| {
         let mut state = u.get();
         state.cuts += 1;
@@ -289,7 +582,7 @@ pub(super) fn report() {
             tracing::warn!(
                 "an evaluation was cut ({} on this thread since the last such line): {}",
                 state.cuts,
-                why(reason, budget)
+                why(reason)
             );
             state.cuts = 0;
         }
@@ -297,8 +590,8 @@ pub(super) fn report() {
     });
 }
 
-/// What `reason` means, in words, under `budget`.
-fn why(reason: Cut, budget: EvalBudget) -> String {
+/// What `reason` means, in words, under the budgets in force.
+fn why(reason: Cut) -> String {
     match reason {
         Cut::Calls => format!(
             "user-function calls nested deeper than {}",
@@ -308,20 +601,28 @@ fn why(reason: Cut, budget: EvalBudget) -> String {
             "it took more than its {} steps (a node of an expression, a statement, a condition of \
              an if or an elif, a loop pass, a call, an element a built-in function or the nesting \
              check works through, or 256 bytes read, hashed, compared or copied, each take one)",
-            budget.steps
+            limit().steps
         ),
         Cut::Bytes => format!(
             "the values it built took more than its {} bytes",
-            budget.bytes
+            limit().bytes
         ),
         Cut::Nesting => format!("a list or map in it nested deeper than {MAX_VALUE_DEPTH} levels"),
+        Cut::Input => {
+            let budget = INPUT.with(Cell::get).budget;
+            format!(
+                "the input event's budget ran out: {} steps across the evaluations it causes, \
+                 {} bytes of the events they emit",
+                budget.steps, budget.bytes
+            )
+        }
     }
 }
 
 /// Why the latest outermost evaluation on this thread was cut, in words,
 /// for an error that names it: `None` when it was not cut.
 pub(crate) fn reason_text() -> Option<String> {
-    REASON.with(Cell::get).map(|reason| why(reason, limit()))
+    REASON.with(Cell::get).map(why)
 }
 
 #[cfg(test)]
@@ -363,5 +664,104 @@ mod tests {
         assert!(reason_text().unwrap().contains("bytes"));
         refill();
         assert!(reason_text().is_none());
+    }
+
+    #[test]
+    fn bytes_past_one_allocation_are_taken_as_the_most_it_may_take() {
+        let _budget = enter(EvalBudget::new(u64::MAX, u64::MAX));
+        refill();
+        assert!(!take_bytes(u64::MAX));
+        refill();
+        assert!(take_bytes(isize::MAX as u64));
+        let mut meter = Meter::full(EvalBudget::new(u64::MAX, u64::MAX));
+        let _input = Lent::new(&mut meter);
+        refill();
+        assert!(!take_kept(u64::MAX));
+        refill();
+        assert!(take_kept(isize::MAX as u64));
+    }
+
+    #[test]
+    fn an_evaluation_starts_with_what_the_input_event_has_left_when_less() {
+        let _budget = enter(EvalBudget::new(10, 100));
+        let mut meter = Meter::full(EvalBudget::new(25, 150));
+        {
+            let _input = Lent::new(&mut meter);
+            for _ in 0..2 {
+                refill();
+                assert!(take_steps(10));
+                assert!(take_kept(60));
+                settle();
+            }
+            // 5 steps and 30 bytes left: the third evaluation has those.
+            refill();
+            assert!(take_steps(5));
+            assert!(!take_steps(1));
+            assert!(reason_text().is_none());
+            exhaust(Cut::Steps);
+            assert!(reason_text().unwrap().contains("input event's budget"));
+            settle();
+            refill();
+            assert!(!take_steps(1));
+            settle();
+        }
+        assert_eq!(meter.steps, 0);
+        assert_eq!(meter.bytes, 30);
+        // Without an input event, an evaluation has its own budget.
+        refill();
+        assert!(take_steps(10));
+        assert!(take_bytes(100));
+    }
+
+    #[test]
+    fn an_evaluation_cut_takes_from_the_input_event_only_the_steps_it_took() {
+        let _budget = enter(EvalBudget::new(10, 100));
+        let mut meter = Meter::full(EvalBudget::new(100, 1000));
+        {
+            let _input = Lent::new(&mut meter);
+            refill();
+            assert!(take_steps(4));
+            // Cut on its own bytes: 4 steps taken.
+            assert!(!take_bytes(101));
+            exhaust(Cut::Bytes);
+            assert!(reason_text().unwrap().contains("bytes"));
+            assert!(!reason_text().unwrap().contains("input"));
+            settle();
+            // Cut on its own steps: all 10.
+            refill();
+            assert!(take_steps(10));
+            assert!(!take_steps(1));
+            exhaust(Cut::Steps);
+            assert!(!reason_text().unwrap().contains("input"));
+            settle();
+        }
+        assert_eq!(meter.steps, 86);
+    }
+
+    #[test]
+    fn an_event_emitted_outside_an_evaluation_takes_from_the_input_events_bytes() {
+        let mut meter = Meter::full(EvalBudget::new(10, 100));
+        {
+            let _input = Lent::new(&mut meter);
+            assert!(keep(60));
+            assert!(!keep(41));
+            assert!(keep(40));
+        }
+        assert_eq!(meter.bytes, 0);
+        // Without an input event, nothing bounds it.
+        assert!(keep(u64::MAX / 2));
+    }
+
+    #[test]
+    fn an_input_begun_holds_until_its_guard_is_dropped() {
+        let mut meter = Meter::full(EvalBudget::new(10, 100));
+        let _outer = Lent::new(&mut meter);
+        {
+            let _begun = begin_input(Some(EvalBudget::new(1, 1)));
+            assert!(!keep(2));
+            let _outside = begin_input(None);
+            assert!(keep(1 << 40));
+        }
+        assert!(keep(100));
     }
 }

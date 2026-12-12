@@ -148,6 +148,8 @@ pub struct Engine {
     pub(super) mutable_vars: FxHashSet<String>,
     /// What each evaluation of the program's expressions may spend.
     pub(super) eval_budget: EvalBudget,
+    /// What each input event may spend across the evaluations it causes.
+    pub(super) event_budget: EvalBudget,
     /// Declared connectors from VPL (async-runtime only)
     #[cfg(feature = "async-runtime")]
     pub(super) connectors: FxHashMap<String, connector::ConnectorConfig>,
@@ -384,6 +386,7 @@ impl Engine {
             variables: FxHashMap::default(),
             mutable_vars: FxHashSet::default(),
             eval_budget: EvalBudget::DEFAULT,
+            event_budget: EvalBudget::EVENT_DEFAULT,
             connectors: FxHashMap::default(),
             source_bindings: Vec::new(),
             sinks: sink_factory::SinkRegistry::new(),
@@ -452,6 +455,7 @@ impl Engine {
                 variables: FxHashMap::default(),
                 mutable_vars: FxHashSet::default(),
                 eval_budget: EvalBudget::DEFAULT,
+                event_budget: EvalBudget::EVENT_DEFAULT,
                 source_bindings: Vec::new(),
                 collected_outputs: Vec::new(),
                 events_processed: 0,
@@ -1059,6 +1063,7 @@ impl Engine {
 
     fn load_program(&mut self, program: &Program) -> Result<(), error::EngineError> {
         let _budget = budget::enter(self.eval_budget);
+        let _outside = budget::begin_input(None);
         // Streams that read each other in a circle would pass an event round
         // it for ever: refused, before anything is registered. With no
         // circle, a chain passes its event on whatever its length
@@ -1850,8 +1855,8 @@ impl Engine {
     }
 
     /// What each evaluation of the program's expressions may spend: a
-    /// `.where()`, a field of an `.emit()`, a `.process()` call, a sequence
-    /// step's condition, a top-level variable's initial value.
+    /// `.where()`, the fields of an `.emit()`, a `.process()` call, a
+    /// sequence step's condition, a top-level variable's initial value.
     /// [`EvalBudget::DEFAULT`] unless [`Self::set_eval_budget`] changed it.
     pub const fn eval_budget(&self) -> EvalBudget {
         self.eval_budget
@@ -1864,6 +1869,26 @@ impl Engine {
     /// bound the evaluation of its top-level variables too.
     pub fn set_eval_budget(&mut self, budget: EvalBudget) {
         self.eval_budget = budget;
+    }
+
+    /// What each input event may spend across the evaluations it causes, in
+    /// every stream and every run of a pattern it reaches: their steps, and
+    /// the bytes of the events they emit, held until it is done.
+    /// [`EvalBudget::EVENT_DEFAULT`] unless [`Self::set_event_budget`]
+    /// changed it.
+    pub const fn event_budget(&self) -> EvalBudget {
+        self.event_budget
+    }
+
+    /// Set what each input event may spend, from the next one on. An
+    /// evaluation starts with the lesser of its own budget and what its
+    /// input event has left; one that goes past what the input event has
+    /// left is cut, and counts in [`LossCounters::calls_cut`]. Each event
+    /// given to the engine is an input event, as is each result time gives:
+    /// a time window or a session it closes, the matches a pattern's
+    /// absences complete at once.
+    pub fn set_event_budget(&mut self, budget: EvalBudget) {
+        self.event_budget = budget;
     }
 
     /// The cap on concurrent runs of the program's patterns: on each
@@ -2098,6 +2123,7 @@ impl Engine {
         new_engine.credentials_store = self.credentials_store.clone();
         new_engine.udf_registry = self.udf_registry.clone();
         new_engine.eval_budget = self.eval_budget;
+        new_engine.event_budget = self.event_budget;
         new_engine.load_program(program)?;
 
         let new_streams: FxHashSet<String> = new_engine.streams.keys().cloned().collect();
@@ -2866,12 +2892,13 @@ impl Engine {
         }
         let budget = self.eval_budget;
         let inner = std::pin::pin!(self.close_windows_async(dispatch::CloseAt::Clock));
-        budget::scoped(budget, inner).await
+        budget::scoped(budget, budget::Meter::NONE, inner).await
     }
 
     /// Sync sibling of [`Self::flush_watermark`].
     pub fn flush_watermark_sync(&mut self) -> Result<(), error::EngineError> {
         let _budget = budget::enter(self.eval_budget);
+        let _outside = budget::begin_input(None);
         if self.idle_grace.is_some() {
             self.advance_quiet_sources(std::time::Instant::now());
         }
@@ -2901,7 +2928,7 @@ impl Engine {
     pub async fn flush_end_of_input(&mut self) -> Result<(), error::EngineError> {
         let budget = self.eval_budget;
         let inner = std::pin::pin!(self.close_windows_async(dispatch::CloseAt::EndOfInput));
-        budget::scoped(budget, inner).await
+        budget::scoped(budget, budget::Meter::NONE, inner).await
     }
 
     /// Sync sibling of [`Self::flush_final_watermark`].
@@ -2913,6 +2940,7 @@ impl Engine {
     /// dispatch path that `simulate`, `detect` and `analyze` take by default.
     pub fn flush_end_of_input_sync(&mut self) -> Result<(), error::EngineError> {
         let _budget = budget::enter(self.eval_budget);
+        let _outside = budget::begin_input(None);
         self.close_windows_sync(dispatch::CloseAt::EndOfInput)
     }
 

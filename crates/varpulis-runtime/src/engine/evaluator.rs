@@ -433,30 +433,61 @@ fn eval_stmt_inner(
     }
 }
 
-/// Pay for an event an `emit` statement builds, at the size it takes as
-/// the engine holds it, beside its fields' values: the event in the list
-/// the evaluation fills, which takes up to three times its events as it
-/// grows, and in the copy the stream passes on; its type's name; its table
-/// of fields, and each field's entry and name. A step for each field, and
-/// for each 256 bytes of the names it copies.
+/// Pay for an event an `emit` statement builds (see [`pay_event`]).
 fn pay_emitted(event_type: &str, fields: &[varpulis_core::ast::NamedArg]) -> Option<()> {
-    const EVENT: u64 = std::mem::size_of::<Event>() as u64;
-    let names = fields
-        .iter()
-        .map(|f| f.name.len())
+    pay_event(event_type, fields.iter().map(|f| f.name.as_str()))
+}
+
+/// Pay for an event emitted with fields named `names`, at the size it takes
+/// as the engine holds it (see [`emitted_size`]), beside its fields'
+/// values. A step for each field, and for each 256 bytes of the names it
+/// copies. The event is held until the input event that caused it is done:
+/// its bytes come off the input event's too.
+fn pay_event<'n>(event_type: &str, names: impl ExactSizeIterator<Item = &'n str>) -> Option<()> {
+    let fields = names.len();
+    let names = names
+        .map(str::len)
         .fold(event_type.len(), usize::saturating_add);
-    pay_steps(fields.len() as u64)?;
+    pay_steps(fields as u64)?;
     pay_walk(names)?;
-    let table = if fields.is_empty() {
+    if budget::take_kept(emitted_size(fields, names)) {
+        Some(())
+    } else {
+        cut(Cut::Bytes);
+        None
+    }
+}
+
+/// The bytes an emitted event with `fields` fields takes as the engine
+/// holds it, beside its fields' values, when its type's name and its
+/// fields' names take `names` bytes: the event in the list that collects
+/// it, which takes up to three times its events as it grows, and in the
+/// copy the stream passes on; its type's name; its table of fields, and
+/// each field's entry and name.
+pub(crate) const fn emitted_size(fields: usize, names: usize) -> u64 {
+    const EVENT: u64 = std::mem::size_of::<Event>() as u64;
+    let table = if fields == 0 {
         0
     } else {
-        TABLE.saturating_add((fields.len() as u64).saturating_mul(ENTRY + KEY))
+        TABLE.saturating_add((fields as u64).saturating_mul(ENTRY + KEY))
     };
-    pay_bytes(
-        (4 * EVENT + 3 * ALLOC + KEY)
-            .saturating_add(names as u64)
-            .saturating_add(table),
-    )
+    (4 * EVENT + 3 * ALLOC + KEY)
+        .saturating_add(names as u64)
+        .saturating_add(table)
+}
+
+/// Hold an event emitted outside any evaluation, `size` bytes (see
+/// [`emitted_size`]), until the input event that caused it is done: its
+/// bytes come off the input event's. `false` when fewer are left: the event
+/// is not emitted, and counts in [`calls_cut`] as an evaluation cut for the
+/// input event's budget does.
+pub(crate) fn hold_emitted(size: u64) -> bool {
+    if budget::keep(size) {
+        return true;
+    }
+    CUTS.with(|c| c.set(c.get() + 1));
+    budget::report_cut(Cut::Input);
+    false
 }
 
 /// One pass of a `for` loop: `var` bound to `item`, the body run. Each
@@ -621,7 +652,8 @@ thread_local! {
     static SEGMENT_LEFT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-/// Forget the calls this thread had open.
+/// Forget the calls this thread had open, and the input event it was
+/// handling.
 ///
 /// For an entry point of a wasm instance after a trap (a `RangeError` on
 /// the JavaScript engine's stack, a panic), which unwinds without running
@@ -632,6 +664,7 @@ pub fn reset_open_calls() {
     CUT.with(|c| c.set(false));
     EVALUATIONS.with(|e| e.set(0));
     SEGMENT_LEFT.with(|s| s.set((0, 0)));
+    budget::reset_input();
     EMIT_COLLECTOR.with(|c| {
         if let Ok(mut collector) = c.try_borrow_mut() {
             *collector = None;
@@ -719,9 +752,10 @@ fn uncounted<R>(f: impl FnOnce() -> R) -> R {
 
 /// Run one evaluation, `cut` in place of its result if it was cut.
 ///
-/// The outermost evaluation starts with a full budget, which the
-/// evaluations nested in it share. Nested evaluations pass a cut outwards;
-/// only the outermost counts it, and logs why (at most every few seconds).
+/// The outermost evaluation starts with a full budget, or what the input
+/// event has left when that is less, which the evaluations nested in it
+/// share. Nested evaluations pass a cut outwards; only the outermost counts
+/// it, and logs why (at most every few seconds).
 fn evaluation<R>(cut: R, run: impl FnOnce() -> R) -> R {
     let open = Open::enter();
     let result = run();
@@ -752,7 +786,8 @@ struct Open {
 }
 
 impl Open {
-    /// Open an evaluation: a whole budget for an outermost one.
+    /// Open an evaluation: a whole budget for an outermost one, or what the
+    /// input event has left when that is less.
     #[inline]
     fn enter() -> Self {
         let outer = EVALUATIONS.with(|e| e.replace(e.get() + 1));
@@ -765,11 +800,16 @@ impl Open {
 
     /// Close the evaluation, which ran to its end: the evaluations it was
     /// nested in, and whether the one it was nested in was cut before it.
+    /// An outermost one gives the steps it took to the input event's
+    /// account.
     #[inline]
     fn close(self) -> (usize, bool) {
         let (outer, earlier) = (self.outer, self.earlier);
         std::mem::forget(self);
         EVALUATIONS.with(|e| e.set(outer));
+        if outer == 0 {
+            budget::settle();
+        }
         (outer, earlier)
     }
 }
@@ -1573,6 +1613,114 @@ fn template_pieces<'t, 'e>(
         }
     }
     each(Piece::Text(&template[at..]))
+}
+
+/// Evaluate the fields of the event an `.emit()` or a `.select()` builds
+/// from `event` into `into`, in one evaluation: the fields share its
+/// budget, and the event is paid for as an `emit` statement pays for its
+/// own, its bytes held against the input event's. A field with no value is
+/// left out, and counts in [`values_left_out`]. `None` when the evaluation
+/// was cut: the event is not to be emitted, and the cut counts once in
+/// [`calls_cut`].
+pub(crate) fn eval_fields(
+    fields: &[(Arc<str>, Expr)],
+    event: &Event,
+    functions: &FxHashMap<String, UserFunction>,
+    bindings: &FxHashMap<String, Value>,
+    into: &mut Event,
+) -> Option<()> {
+    evaluation(None, || {
+        pay_event(&into.event_type, fields.iter().map(|(name, _)| &**name))?;
+        let mut left_out = 0;
+        for (name, expr) in fields {
+            match eval_inner(expr, event, SequenceContext::empty(), functions, bindings) {
+                Some(value) => {
+                    into.data.insert(Arc::clone(name), value);
+                }
+                None if is_cut() => return None,
+                None => left_out += 1,
+            }
+        }
+        count_left_out(left_out);
+        Some(())
+    })
+}
+
+/// The text `.print()` writes for `expr` on `event`: its value as `Display`
+/// writes it, `null` when it has none, in one evaluation that pays for the
+/// text as `to_string` pays for its own. User functions are not called
+/// there. `None` when the evaluation was cut, which counts in
+/// [`calls_cut`]: the value prints as `null`, as one with no value does.
+pub(crate) fn print_text(expr: &Expr, event: &Event) -> Option<String> {
+    thread_local! {
+        static EMPTY_FUNCTIONS: FxHashMap<String, UserFunction> = FxHashMap::default();
+        static EMPTY_BINDINGS: FxHashMap<String, Value> = FxHashMap::default();
+    }
+    evaluation(None, || {
+        let value = EMPTY_FUNCTIONS.with(|functions| {
+            EMPTY_BINDINGS.with(|bindings| {
+                eval_inner(expr, event, SequenceContext::empty(), functions, bindings)
+            })
+        });
+        match value {
+            Some(value) => display_paid(&value),
+            None if is_cut() => None,
+            None => display_paid(&Value::Null),
+        }
+    })
+}
+
+/// The text `.print()` writes for `event` when it names no value: its
+/// fields as `{:?}` writes them, in one evaluation that pays for the text
+/// (see [`debug_paid`]). `None` when it was cut, which counts in
+/// [`calls_cut`].
+pub(crate) fn print_fields_text(event: &Event) -> Option<String> {
+    evaluation(None, || debug_paid(event.data.values(), &event.data))
+}
+
+/// The text `.log()` writes for `event`: the value of its field `field` as
+/// `Display` writes it, nothing when it has no such field, or its fields in
+/// their output form as `{:?}` writes them when no field is named. One
+/// evaluation pays for the text, as `to_string` pays for its own. `None`
+/// when it was cut, which counts in [`calls_cut`].
+pub(crate) fn log_text(event: &Event, field: Option<&str>) -> Option<String> {
+    evaluation(None, || match field {
+        Some(field) => event.get(field).map_or(Some(String::new()), display_paid),
+        None => debug_paid(event.data.values(), OutputFields(event)),
+    })
+}
+
+/// `value` as `Display` writes it, paid for as [`text_paid`] pays for a
+/// text: a list or a map walked first, a step for each element and entry,
+/// then each allocation of its text as it grows; anything else measured,
+/// then paid at its length.
+fn display_paid(value: &Value) -> Option<String> {
+    match value {
+        Value::Array(_) | Value::Map(_) => {
+            writable(value)?;
+            let mut out = PaidText::default();
+            std::fmt::Write::write_fmt(&mut out, format_args!("{value}")).ok()?;
+            Some(out.0)
+        }
+        other => written(format_args!("{other}")),
+    }
+}
+
+/// `fields` as `{:?}` writes them, `values` being their values: each value
+/// walked first, a step for each element and entry, then the text
+/// measured, a step for each 256 bytes, and paid at its length.
+fn debug_paid<'v>(
+    mut values: impl Iterator<Item = &'v Value>,
+    fields: impl std::fmt::Debug,
+) -> Option<String> {
+    use std::fmt::Write as _;
+    values.try_for_each(writable)?;
+    let len = written_len(format_args!("{fields:?}"))?;
+    pay_steps(walked(0, len))?;
+    pay_string(len)?;
+    let mut text = String::with_capacity(len);
+    write!(text, "{fields:?}").ok()?;
+    Some(text)
 }
 
 /// An alert's message, built as an evaluation is, under its budget:

@@ -11,6 +11,8 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use tracing::warn;
 use varpulis_core::Value;
 
+#[cfg(feature = "async-runtime")]
+use super::budget::{InputId, Inputs};
 use super::evaluator;
 use super::types::*;
 use crate::event::{Event, SharedEvent};
@@ -38,6 +40,30 @@ pub(super) static AGGREGATION_RESULT_TYPE: std::sync::LazyLock<Arc<str>> =
 #[inline]
 fn empty_vars() -> &'static FxHashMap<String, Value> {
     &EMPTY_VARS
+}
+
+/// What a value, or a text, cut short is written as: what a value it does
+/// not have is written as.
+const CUT_TEXT: &str = "null";
+
+/// The line `.print()` writes for `event`: the text of each of `exprs`,
+/// separated by a space, or the stream's name, the event's type and its
+/// fields when it names none. Each text is written under an evaluation's
+/// budget, and one cut short reads `null`, as a value cut short does.
+fn print_line(exprs: &[varpulis_core::ast::Expr], stream_name: &str, event: &Event) -> String {
+    if exprs.is_empty() {
+        let fields = evaluator::print_fields_text(event);
+        return format!(
+            "[{stream_name}] {}: {}",
+            event.event_type,
+            fields.as_deref().unwrap_or(CUT_TEXT)
+        );
+    }
+    let mut parts = Vec::with_capacity(exprs.len());
+    for expr in exprs {
+        parts.push(evaluator::print_text(expr, event).unwrap_or_else(|| CUT_TEXT.to_string()));
+    }
+    parts.join(" ")
 }
 
 /// Build the capped `_events_{alias}` array for a Kleene alias: one
@@ -168,6 +194,59 @@ pub async fn execute_pipeline(
     functions: &FxHashMap<String, UserFunction>,
     sinks: &FxHashMap<String, Arc<dyn crate::sink::Sink>>,
 ) -> Result<StreamProcessResult, super::error::EngineError> {
+    execute_pipeline_by(
+        stream,
+        initial_events,
+        None,
+        start_idx,
+        skip_flags,
+        functions,
+        sinks,
+    )
+    .await
+}
+
+/// [`execute_pipeline`] over a run of events of a batch-safe stream that
+/// several input events caused: `owners` holds the input event of each
+/// event, an index in `inputs`. Each op runs on one event at a time, under
+/// the meter of that event's input event; a batch-safe stream's ops treat a
+/// batch as a sequence of single events, so they give the same result. A
+/// `.to()` sends the run as one batch, and computes a topic for each event
+/// under its input event's meter. On return, `owners` holds the input
+/// event of each output event.
+#[cfg(feature = "async-runtime")]
+pub async fn execute_run(
+    stream: &mut StreamDefinition,
+    events: Vec<SharedEvent>,
+    owners: &mut Vec<InputId>,
+    inputs: &mut Inputs,
+    functions: &FxHashMap<String, UserFunction>,
+    sinks: &FxHashMap<String, Arc<dyn crate::sink::Sink>>,
+) -> Result<StreamProcessResult, super::error::EngineError> {
+    execute_pipeline_by(
+        stream,
+        events,
+        Some((owners, inputs)),
+        0,
+        SkipFlags::none(),
+        functions,
+        sinks,
+    )
+    .await
+}
+
+/// [`execute_pipeline`], with the input event of each event when they are
+/// several (see [`execute_run`]).
+#[cfg(feature = "async-runtime")]
+async fn execute_pipeline_by(
+    stream: &mut StreamDefinition,
+    initial_events: Vec<SharedEvent>,
+    mut by_input: Option<(&mut Vec<InputId>, &mut Inputs)>,
+    start_idx: usize,
+    skip_flags: SkipFlags,
+    functions: &FxHashMap<String, UserFunction>,
+    sinks: &FxHashMap<String, Arc<dyn crate::sink::Sink>>,
+) -> Result<StreamProcessResult, super::error::EngineError> {
     // Store the raw event for the Forecast op (it needs to learn from every
     // event, even when the Sequence op clears current_events on non-match).
     if stream.pst_forecaster.is_some() {
@@ -193,24 +272,86 @@ pub async fn execute_pipeline(
         let counts_cuts = !matches!(op, RuntimeOp::To(_) | RuntimeOp::Enrich(_));
         let cuts = evaluator::calls_cut();
         let left_out = leaves_values_out(op).then(evaluator::values_left_out);
-        execute_op(
-            op,
-            &stream.name_arc,
-            &mut stream.sase_engine,
-            &mut stream.hamlet_aggregator,
-            &stream.shared_hamlet_ref,
-            &mut stream.pst_forecaster,
-            &stream.last_raw_event,
-            &stream.enrichment,
-            &mut current_events,
-            &mut emitted_events,
-            functions,
-            sinks,
-            &mut sink_events_sent,
-            &mut stream.filters_without_value,
-            &mut stream.calls_cut,
-        )
-        .await?;
+        match &mut by_input {
+            // One input event, or a `.to()`, which sends the run at once.
+            None => {
+                execute_op(
+                    op,
+                    &stream.name_arc,
+                    &mut stream.sase_engine,
+                    &mut stream.hamlet_aggregator,
+                    &stream.shared_hamlet_ref,
+                    &mut stream.pst_forecaster,
+                    &stream.last_raw_event,
+                    &stream.enrichment,
+                    &mut current_events,
+                    &mut emitted_events,
+                    functions,
+                    sinks,
+                    &mut sink_events_sent,
+                    &mut stream.filters_without_value,
+                    &mut stream.calls_cut,
+                    None,
+                )
+                .await?;
+            }
+            Some((owners, inputs)) if matches!(op, RuntimeOp::To(_)) => {
+                execute_op(
+                    op,
+                    &stream.name_arc,
+                    &mut stream.sase_engine,
+                    &mut stream.hamlet_aggregator,
+                    &stream.shared_hamlet_ref,
+                    &mut stream.pst_forecaster,
+                    &stream.last_raw_event,
+                    &stream.enrichment,
+                    &mut current_events,
+                    &mut emitted_events,
+                    functions,
+                    sinks,
+                    &mut sink_events_sent,
+                    &mut stream.filters_without_value,
+                    &mut stream.calls_cut,
+                    Some((owners.as_slice(), &mut **inputs)),
+                )
+                .await?;
+            }
+            // Each event under its input event's meter.
+            Some((owners, inputs)) => {
+                let mut next = Vec::with_capacity(current_events.len());
+                let mut next_owners = Vec::with_capacity(owners.len());
+                let mut one = Vec::with_capacity(1);
+                let events = std::mem::take(&mut current_events);
+                for (event, owner) in events.into_iter().zip(owners.drain(..)) {
+                    one.push(event);
+                    let input = inputs.lend(owner);
+                    execute_op(
+                        op,
+                        &stream.name_arc,
+                        &mut stream.sase_engine,
+                        &mut stream.hamlet_aggregator,
+                        &stream.shared_hamlet_ref,
+                        &mut stream.pst_forecaster,
+                        &stream.last_raw_event,
+                        &stream.enrichment,
+                        &mut one,
+                        &mut emitted_events,
+                        functions,
+                        sinks,
+                        &mut sink_events_sent,
+                        &mut stream.filters_without_value,
+                        &mut stream.calls_cut,
+                        None,
+                    )
+                    .await?;
+                    drop(input);
+                    next_owners.extend(std::iter::repeat_n(owner, one.len()));
+                    next.append(&mut one);
+                }
+                current_events = next;
+                **owners = next_owners;
+            }
+        }
         if counts_cuts {
             stream.calls_cut += evaluator::calls_cut().saturating_sub(cuts);
         }
@@ -328,6 +469,7 @@ async fn execute_op(
     sink_sent: &mut u64,
     filters_without_value: &mut u64,
     calls_cut: &mut u64,
+    mut topic_inputs: Option<(&[InputId], &mut Inputs)>,
 ) -> Result<(), super::error::EngineError> {
     // Handle async-requiring ops here; everything else is sync.
     if let RuntimeOp::To(config) = op {
@@ -352,7 +494,12 @@ async fn execute_op(
                     let mut groups: rustc_hash::FxHashMap<String, Vec<SharedEvent>> =
                         rustc_hash::FxHashMap::default();
                     let mut sent = 0u64;
-                    for event in current_events.iter() {
+                    for (i, event) in current_events.iter().enumerate() {
+                        // In a run, each topic is computed under its event's
+                        // input event's meter.
+                        let _input = topic_inputs
+                            .as_mut()
+                            .and_then(|(owners, inputs)| inputs.lend(owners[i]));
                         // A topic cut short is no topic: the event is not
                         // sent, to "null" or anywhere.
                         let Ok(topic_val) = evaluator::eval_unless_cut(
@@ -1049,29 +1196,16 @@ fn execute_op_common(
                         event.timestamp,
                     );
                     varpulis_core::event_time::inherit(&mut new_event, event);
-                    let cuts = evaluator::calls_cut();
-                    let mut left_out = 0;
-                    for (out_name, expr) in &config.fields {
-                        if let Some(value) = evaluator::eval_expr_with_functions(
-                            expr,
-                            event.as_ref(),
-                            SequenceContext::empty(),
-                            functions,
-                            empty_vars(),
-                        ) {
-                            new_event.data.insert(Arc::clone(out_name), value);
-                        } else {
-                            left_out += 1;
-                        }
-                    }
-                    // A field cut short is an error of the select, not a
-                    // missing field: the event goes no further, counted
-                    // once in `calls_cut` however many fields were cut.
-                    if evaluator::calls_cut() != cuts {
-                        evaluator::count_cuts_as(cuts, 1);
-                        return None;
-                    }
-                    evaluator::count_left_out(left_out);
+                    // The fields are one evaluation. Cut short, the select
+                    // fails: the event goes no further, counted once in
+                    // `calls_cut`.
+                    evaluator::eval_fields(
+                        &config.fields,
+                        event.as_ref(),
+                        functions,
+                        empty_vars(),
+                        &mut new_event,
+                    )?;
                     Some(Arc::new(new_event))
                 })
                 .collect();
@@ -1079,12 +1213,27 @@ fn execute_op_common(
 
         RuntimeOp::Emit(config) => {
             let mut emitted: Vec<SharedEvent> = Vec::with_capacity(current_events.len());
+            let event_type = config
+                .event_type
+                .as_ref()
+                .map_or_else(|| Arc::clone(stream_name), Arc::clone);
+            // Each event is held until the input event that caused it is
+            // done; past the bytes that input event has left, it is not
+            // emitted, and counts in `calls_cut`.
+            let size = evaluator::emitted_size(
+                config.fields.len(),
+                config
+                    .fields
+                    .iter()
+                    .map(|(name, _)| name.len())
+                    .fold(event_type.len(), usize::saturating_add),
+            );
             for event in current_events.iter() {
+                if !evaluator::hold_emitted(size) {
+                    continue;
+                }
                 let mut new_event = Event::with_capacity_at(
-                    config
-                        .event_type
-                        .as_ref()
-                        .map_or_else(|| Arc::clone(stream_name), Arc::clone),
+                    Arc::clone(&event_type),
                     config.fields.len(),
                     event.timestamp,
                 );
@@ -1135,29 +1284,19 @@ fn execute_op_common(
                     event.timestamp,
                 );
                 varpulis_core::event_time::inherit(&mut new_event, event);
-                let cuts = evaluator::calls_cut();
-                let mut left_out = 0;
-                for (out_name, expr) in &config.fields {
-                    if let Some(value) = evaluator::eval_expr_with_functions(
-                        expr,
-                        event.as_ref(),
-                        SequenceContext::empty(),
-                        functions,
-                        empty_vars(),
-                    ) {
-                        new_event.data.insert(Arc::clone(out_name), value);
-                    } else {
-                        left_out += 1;
-                    }
-                }
-                // A field cut short is an error of the emit, not a
-                // missing field: emit nothing, counted once in
-                // `calls_cut` however many fields were cut.
-                if evaluator::calls_cut() != cuts {
-                    evaluator::count_cuts_as(cuts, 1);
+                // The fields are one evaluation. Cut short, the emit fails:
+                // nothing is emitted, counted once in `calls_cut`.
+                if evaluator::eval_fields(
+                    &config.fields,
+                    event.as_ref(),
+                    functions,
+                    empty_vars(),
+                    &mut new_event,
+                )
+                .is_none()
+                {
                     continue;
                 }
-                evaluator::count_left_out(left_out);
                 emitted.push(Arc::new(new_event));
             }
 
@@ -1167,19 +1306,7 @@ fn execute_op_common(
 
         RuntimeOp::Print(config) => {
             for event in current_events.iter() {
-                let mut parts = Vec::with_capacity(config.exprs.len());
-                for expr in &config.exprs {
-                    let value =
-                        evaluator::eval_filter_expr(expr, event.as_ref(), SequenceContext::empty())
-                            .unwrap_or(Value::Null);
-                    parts.push(format!("{value}"));
-                }
-                let output = if parts.is_empty() {
-                    format!("[{}] {}: {:?}", stream_name, event.event_type, event.data)
-                } else {
-                    parts.join(" ")
-                };
-                println!("[PRINT] {output}");
+                println!("[PRINT] {}", print_line(&config.exprs, stream_name, event));
             }
         }
 
@@ -1192,17 +1319,10 @@ fn execute_op_common(
                     fallback = event.event_type.to_string();
                     &fallback
                 };
-                let data = if let Some(ref field) = config.data_field {
-                    event.get(field).map(|v| format!("{v}")).unwrap_or_default()
-                } else {
-                    format!(
-                        "{:?}",
-                        varpulis_core::event_time::output_copy(event)
-                            .as_deref()
-                            .unwrap_or(&**event)
-                            .data
-                    )
-                };
+                // Written under an evaluation's budget: a text cut short
+                // reads `null`, as a value cut short does.
+                let data = evaluator::log_text(event, config.data_field.as_deref())
+                    .unwrap_or_else(|| CUT_TEXT.to_string());
 
                 match config.level.as_str() {
                     "error" => {
@@ -1705,10 +1825,40 @@ fn execute_op_sync(
 
 #[cfg(test)]
 mod tests {
+    use varpulis_core::ast::Expr;
     use varpulis_core::Value;
 
-    use super::build_events_array;
+    use super::{build_events_array, evaluator, print_line};
     use crate::event::Event;
+    use crate::EvalBudget;
+
+    #[test]
+    fn a_print_whose_text_passes_the_byte_budget_writes_null_and_is_counted() {
+        // A hundred floats of 309 digits: the copy of the list takes about
+        // 2.5 KB, its text 31 KB, paid with each allocation it grows into.
+        // Its fields as `{:?}` writes them take about 1.5 KB.
+        let xs = Value::array((0..100).map(|_| Value::Float(1e308)).collect());
+        let event = Event::new("T").with_field("xs", xs);
+        let exprs = [Expr::Ident("xs".to_string())];
+        let cuts = evaluator::calls_cut();
+        {
+            let _budget = super::super::budget::enter(EvalBudget::new(1_000_000, 64 << 10));
+            assert_eq!(print_line(&exprs, "S", &event), "null");
+            assert_eq!(evaluator::calls_cut(), cuts + 1);
+        }
+        {
+            let _budget = super::super::budget::enter(EvalBudget::new(1_000_000, 1 << 10));
+            assert_eq!(print_line(&[], "S", &event), "[S] T: null");
+            assert_eq!(evaluator::calls_cut(), cuts + 2);
+        }
+        let _budget = super::super::budget::enter(EvalBudget::new(1_000_000, 256 << 10));
+        let line = print_line(&exprs, "S", &event);
+        assert_eq!(line.len(), 31_100);
+        assert!(line.starts_with("[1000"), "{}", &line[..20]);
+        let line = print_line(&[], "S", &event);
+        assert!(line.starts_with("[S] T: {\"xs\": Array([Float(1e308), "), "{}", &line[..40]);
+        assert_eq!(evaluator::calls_cut(), cuts + 2);
+    }
 
     fn tick(price: f64) -> Event {
         Event::new("Tick").with_field("price", price)

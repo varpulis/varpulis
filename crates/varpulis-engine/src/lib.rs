@@ -114,7 +114,7 @@ pub enum Error {
 /// let program = Program::compile_with("stream Beat = timer(5s)\n", &options).unwrap();
 /// assert_eq!(program.timer_clock(), Some(TimerClock::Host));
 /// ```
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CompileOptions {
     /// What drives the program's `timer()` sources. `None`, the default,
@@ -124,10 +124,24 @@ pub struct CompileOptions {
     /// initial values of its top-level variables included:
     /// [`EvalBudget::DEFAULT`] unless set.
     pub eval_budget: EvalBudget,
+    /// What each input event may spend across the evaluations it causes:
+    /// [`EvalBudget::EVENT_DEFAULT`] unless set.
+    pub event_budget: EvalBudget,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self {
+            timer_clock: None,
+            eval_budget: EvalBudget::DEFAULT,
+            event_budget: EvalBudget::EVENT_DEFAULT,
+        }
+    }
 }
 
 impl CompileOptions {
-    /// The defaults: no timer clock.
+    /// The defaults: no timer clock, [`EvalBudget::DEFAULT`] for each
+    /// evaluation and [`EvalBudget::EVENT_DEFAULT`] for each input event.
     pub fn new() -> Self {
         Self::default()
     }
@@ -145,6 +159,13 @@ impl CompileOptions {
     /// value goes past it refuses the program.
     pub fn eval_budget(mut self, budget: EvalBudget) -> Self {
         self.eval_budget = budget;
+        self
+    }
+
+    /// Handle each input event under `budget` (see
+    /// [`Program::set_event_budget`]).
+    pub fn event_budget(mut self, budget: EvalBudget) -> Self {
+        self.event_budget = budget;
         self
     }
 }
@@ -279,6 +300,7 @@ impl Program {
         }
         let mut engine = Engine::new_sync();
         engine.set_eval_budget(options.eval_budget);
+        engine.set_event_budget(options.event_budget);
         let loaded = engine.load(&program);
         if unsupported.has_errors() {
             // The load still ran, so a program refused for a construct is
@@ -402,12 +424,32 @@ impl Program {
     }
 
     /// What each evaluation of the program's expressions may spend: a
-    /// `.where()` on an event, a field of an `.emit()`, a `.process()` call,
-    /// a sequence step's condition. [`EvalBudget::DEFAULT`] unless
+    /// `.where()` on an event, the fields of an `.emit()`, a `.process()`
+    /// call, a sequence step's condition. [`EvalBudget::DEFAULT`] unless
     /// [`CompileOptions::eval_budget`] or [`Program::set_eval_budget`]
     /// changed it.
     pub fn eval_budget(&self) -> EvalBudget {
         self.engine.eval_budget()
+    }
+
+    /// What each input event may spend across the evaluations it causes:
+    /// each payload fed, each timer's fire, each time window or session time
+    /// closes. [`EvalBudget::EVENT_DEFAULT`] unless
+    /// [`CompileOptions::event_budget`] or [`Program::set_event_budget`]
+    /// changed it.
+    pub fn event_budget(&self) -> EvalBudget {
+        self.engine.event_budget()
+    }
+
+    /// Change [`Program::event_budget`], from the next input event on. Each
+    /// evaluation an input event causes, in every stream it reaches, takes
+    /// its steps from the input event's too, and each event they emit, held
+    /// until the input event is done, its bytes. An evaluation starts with
+    /// the lesser of its own budget and what the input event has left; one
+    /// that goes past what the input event has left is cut, and counts in
+    /// [`LossCounters::calls_cut`].
+    pub fn set_event_budget(&mut self, budget: EvalBudget) {
+        self.engine.set_event_budget(budget);
     }
 
     /// Change [`Program::eval_budget`], from the next evaluation on. Each
