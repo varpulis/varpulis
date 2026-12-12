@@ -4,6 +4,11 @@
 //! is refused with an error, and the program is left as it was. The depth
 //! tests run on a thread with a 2 MiB stack.
 //!
+//! The tests run in a build that writes JSON and in one that writes
+//! MessagePack (`--features varpulis-runtime/binary-codec`). A test that
+//! reads the snapshot's text reads its JSON: in the second build, the
+//! snapshot read and written again as JSON ([`json_of`]).
+//!
 //! The snapshot in `fixtures/snapshot_with_float_nested_key.json` was
 //! written by `Program::snapshot` at e5e06031, from [`READINGS`] after the
 //! first three events of [`readings`], in a build of `varpulis-engine`
@@ -13,6 +18,8 @@ use std::sync::Arc;
 
 use chrono::{TimeZone, Utc};
 use varpulis_engine::{Event, Program, Value};
+use varpulis_runtime::codec::{self, CheckpointFormat};
+use varpulis_runtime::persistence::EngineCheckpoint;
 
 /// The program the fixture was written from.
 const READINGS: &str = "
@@ -183,6 +190,19 @@ fn json_depth(document: &[u8]) -> usize {
     most
 }
 
+/// The snapshot's JSON: the snapshot itself in a build that writes JSON,
+/// and in one that writes MessagePack, the checkpoint it holds written as
+/// JSON.
+fn json_of(snapshot: &[u8]) -> String {
+    let json = if CheckpointFormat::active() == CheckpointFormat::Json {
+        snapshot.to_vec()
+    } else {
+        let checkpoint: EngineCheckpoint = codec::deserialize(snapshot).unwrap();
+        codec::serialize(&checkpoint, CheckpointFormat::Json).unwrap()
+    };
+    String::from_utf8(json).unwrap()
+}
+
 fn nested_list(levels: usize) -> Value {
     (0..levels).fold(Value::Int(7), |inner, _| Value::array(vec![inner]))
 }
@@ -266,7 +286,7 @@ stream Ups = Up
     for cut in 1..events.len() {
         let (expected, got, snapshot) = across_a_snapshot(SOURCE, &events, cut);
         assert_eq!(got, expected, "cut after {cut}");
-        written.push_str(&String::from_utf8(snapshot).unwrap());
+        written.push_str(&json_of(&snapshot));
     }
     for float in [
         r#"{"Float":"NaN"}"#,
@@ -311,10 +331,12 @@ stream W = D
             // Restored, the program writes the same snapshot again.
             let mut restored = compile(SOURCE);
             restored.restore(&snapshot).unwrap();
-            assert_eq!(
-                String::from_utf8(restored.snapshot().unwrap()).unwrap(),
-                String::from_utf8(snapshot).unwrap(),
-                "cut after {cut}"
+            let again = restored.snapshot().unwrap();
+            assert!(
+                again == snapshot,
+                "cut after {cut}: {} against {}",
+                String::from_utf8_lossy(&again),
+                String::from_utf8_lossy(&snapshot)
             );
         }
     });
@@ -352,7 +374,7 @@ stream Pairs = Twice
         let events = [d(1, 1), d(2, 2)];
         let (expected, got, snapshot) = across_a_snapshot(SOURCE, &events, 1);
         assert_eq!(got, expected);
-        assert_eq!(json_depth(&snapshot), 203);
+        assert_eq!(json_depth(json_of(&snapshot).as_bytes()), 203);
     });
 }
 
@@ -573,7 +595,7 @@ stream Matches = Three
         }
         assert_eq!(got, expected, "cut after {cut}");
         // Each event the snapshot holds lists its fields in its order.
-        let text = String::from_utf8(snapshot).unwrap();
+        let text = json_of(&snapshot);
         let held: Vec<&str> = text.split(r#""fields":{"#).skip(1).collect();
         assert!(!held.is_empty(), "cut after {cut}: {text}");
         for fields in held {
@@ -588,4 +610,168 @@ stream Matches = Three
             );
         }
     }
+}
+
+/// What a program over matches gives across a snapshot taken after each of
+/// `events`: the restored program gives what the program that never
+/// stopped gives, and something is given after some cut.
+fn matches_come_back(source: &str, events: &[Event]) {
+    let mut given = 0;
+    for cut in 1..events.len() {
+        let (expected, got, _) = across_a_snapshot(source, events, cut);
+        assert_eq!(got, expected, "cut after {cut}");
+        given += expected.iter().map(Vec::len).sum::<usize>();
+    }
+    assert!(given > 0, "nothing given after any cut");
+}
+
+/// A pattern's matches of events that hold a value 64 levels deep, passed
+/// on whole to a window. The map each match builds of an event leaves out a
+/// field nested past 63 levels, so the window holds nothing nested past 64:
+/// the snapshot is written, and the program comes back from it.
+#[test]
+fn matches_of_events_64_levels_deep_come_back_from_a_window() {
+    on_small_stack(|| {
+        const SOURCE: &str = "
+event D:
+    k: str
+    seq: int
+
+pattern Twice =
+    D as a
+    -> D where seq > a.seq as b
+    within 1h
+
+stream W = Twice
+    .window(3)
+    .aggregate(n: count())
+    .emit(n: n)
+";
+        let events: Vec<Event> = (1..=6)
+            .map(|i| d(i, i64::from(i)).with_field("deep", nested_list(64)))
+            .collect();
+        matches_come_back(SOURCE, &events);
+    });
+}
+
+/// The same, with the value 64 levels deep built by the program: `nest(63)`
+/// is 63 lists around an empty one.
+#[test]
+fn matches_of_a_value_the_program_built_come_back_from_a_window() {
+    on_small_stack(|| {
+        const SOURCE: &str = "
+event D:
+    k: str
+    seq: int
+
+fn nest(n: int) -> any:
+    var x = []
+    for i in 0..n:
+        x := [x]
+    return x
+
+stream E = D
+    .emit(k: k, seq: seq, deep: nest(63))
+
+pattern Twice =
+    E as a
+    -> E where seq > a.seq as b
+    within 1h
+
+stream W = Twice
+    .window(3)
+    .aggregate(n: count())
+    .emit(n: n)
+";
+        let events: Vec<Event> = (1..=6).map(|i| d(i, i64::from(i))).collect();
+        matches_come_back(SOURCE, &events);
+    });
+}
+
+/// Patterns over the matches of patterns over a value the program built 64
+/// levels deep: each match holds the maps of the matches it took, and none
+/// nests past 64 levels.
+#[test]
+fn a_chain_of_patterns_over_a_value_the_program_built_comes_back() {
+    on_small_stack(|| {
+        const SOURCE: &str = "
+event D:
+    k: str
+    seq: int
+
+fn nest(n: int) -> any:
+    var x = []
+    for i in 0..n:
+        x := [x]
+    return x
+
+stream E = D
+    .emit(k: k, seq: seq, deep: nest(63))
+
+pattern Twice =
+    E as a
+    -> E where seq > a.seq as b
+    within 1h
+
+stream M1 = Twice
+
+pattern Again =
+    M1 as x
+    -> M1 as y
+    within 1h
+
+stream M2 = Again
+
+pattern Third =
+    M2 as p
+    -> M2 as q
+    within 1h
+
+stream W = Third
+    .window(3)
+    .aggregate(n: count())
+    .emit(n: n)
+";
+        let events: Vec<Event> = (1..=6).map(|i| d(i, i64::from(i))).collect();
+        matches_come_back(SOURCE, &events);
+    });
+}
+
+/// A checkpoint made in memory, with no bytes between
+/// `Engine::create_checkpoint` and `Engine::restore_checkpoint`, of an
+/// engine holding a variable a host set 100 levels deep. The restore
+/// refuses it with the error writing it gives, before it changes anything:
+/// the variable, the count of events and the window are those of an engine
+/// that was never given it.
+#[test]
+fn an_in_memory_checkpoint_holding_a_value_past_64_levels_is_refused() {
+    on_small_stack(|| {
+        let program = varpulis_parser::parse(
+            "var x = 1\n\nevent D:\n    k: str\n\nstream W = D\n    .window(2)\n    .aggregate(n: count())\n    .emit(n: n)\n",
+        )
+        .unwrap();
+        let mut engine = varpulis_runtime::Engine::new_sync();
+        engine.load(&program).unwrap();
+        engine.process_batch_sync_collect(vec![d(1, 1)]).unwrap();
+        engine.set_variable("x", nested_list(100)).unwrap();
+        let checkpoint = engine.create_checkpoint();
+        let written = codec::serialize(&checkpoint, CheckpointFormat::active()).unwrap_err();
+
+        let mut restored = varpulis_runtime::Engine::new_sync();
+        restored.load(&program).unwrap();
+        let refused = restored.restore_checkpoint(&checkpoint).unwrap_err();
+        assert_eq!(refused.to_string(), written.to_string());
+        assert_eq!(
+            refused.to_string(),
+            "Serialization error: a list or a map nested deeper than 64 levels"
+        );
+        assert_eq!(restored.get_variable("x"), Some(&Value::Int(1)));
+        assert_eq!(restored.metrics().events_processed, 0);
+        // The window holds no event: the first fills half of it.
+        let first = restored.process_batch_sync_collect(vec![d(2, 2)]).unwrap();
+        assert!(first.is_empty(), "{first:?}");
+        let second = restored.process_batch_sync_collect(vec![d(3, 3)]).unwrap();
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert_eq!(second[0].get("n"), Some(&Value::Int(2)));
+    });
 }

@@ -365,6 +365,11 @@ jobs:
       # — with only half the combination on, the item is compiled out and
       # clippy lints nothing there and reports success.
       - run: cargo clippy ${{ matrix.packages }} --all-targets --features ${{ matrix.feature }} -- -D warnings
+      # Under `binary-codec` a snapshot is written in MessagePack: the
+      # engine's snapshot tests take one and restore it in this format too,
+      # and read its JSON where they read its text.
+      - if: ${{ matrix.feature == 'binary-codec' }}
+        run: cargo test -p varpulis-engine --features varpulis-runtime/binary-codec --test snapshot_reads_back --test older_snapshots
 
   wasm:
     name: WASM Build

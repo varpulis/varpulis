@@ -2413,10 +2413,11 @@ impl Engine {
 
     /// Create a checkpoint of the engine state (windows, SASE engines, joins, variables).
     ///
-    /// A value nested past [`MAX_VALUE_DEPTH`] levels, which only a host can
-    /// bring, is copied to one level past it, with `Null` below.
-    /// [`codec::serialize`](crate::codec::serialize) refuses a checkpoint
-    /// holding one.
+    /// No value the engine builds nests past [`MAX_VALUE_DEPTH`] levels. One
+    /// a host brought deeper, in an event or a variable, is copied to one
+    /// level past it, with `Null` below, and
+    /// [`codec::serialize`](crate::codec::serialize) and
+    /// [`Self::restore_checkpoint`] refuse a checkpoint holding one.
     pub fn create_checkpoint(&self) -> crate::persistence::EngineCheckpoint {
         use crate::persistence::{EngineCheckpoint, WindowCheckpoint};
 
@@ -2553,6 +2554,12 @@ impl Engine {
     }
 
     /// Restore engine state from a checkpoint.
+    ///
+    /// A checkpoint that holds a list or a map nested past
+    /// [`MAX_VALUE_DEPTH`] levels, or files a partition under a key nested
+    /// that deep, is refused before anything changes. A value is refused
+    /// with the error [`codec::serialize`](crate::codec::serialize) gives
+    /// for it.
     pub fn restore_checkpoint(
         &mut self,
         cp: &crate::persistence::EngineCheckpoint,
@@ -2560,6 +2567,7 @@ impl Engine {
         let mut migrated = cp.clone();
         migrated.validate_and_migrate()?;
         cp.check_partition_texts()?;
+        cp.check_value_depths()?;
 
         self.events_processed = cp.events_processed;
         self.output_events_emitted = cp.output_events_emitted;

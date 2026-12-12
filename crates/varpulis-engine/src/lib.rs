@@ -722,8 +722,9 @@ impl Program {
     /// Every value reads back as it was written, an event's fields in their
     /// order. In JSON, a float that is not finite is written as `"NaN"`,
     /// `"inf"` or `"-inf"`, and every NaN reads back as `f64::NAN`, as the
-    /// engine treats every NaN as one value. A state that holds a list or a
-    /// map nested past 64 levels, which only the host can bring, is refused
+    /// engine treats every NaN as one value. No value the program builds
+    /// nests past 64 levels of lists and maps. A state that holds a deeper
+    /// one, which only an event the host feeds can bring, is refused
     /// ([`Error::Snapshot`]).
     pub fn snapshot(&self) -> Result<Vec<u8>, Error> {
         let mut checkpoint = self.engine.create_checkpoint();

@@ -555,8 +555,13 @@ as the run that never stopped.
 - In JSON, a float that is not finite is written as the string `"NaN"`,
   `"inf"` or `"-inf"`; MessagePack (`binary-codec`) writes it as a float.
   The reader takes a number or one of the three strings, in either format,
-  and refuses anything else. Every float reads back bit for bit, but a
-  NaN written as `"NaN"`, which reads back as `f64::NAN`. The engine treats
+  and refuses anything else. A build where serde_json has its
+  `arbitrary_precision` feature, which Cargo turns on for every crate once
+  one crate asks for it, hands a number it does not read as a 64-bit
+  integer over as a map holding its text: the reader reads it as the
+  number, and refuses one past the floats, such as `1e400`, as a build
+  without the feature does. Every float reads back bit for bit, but a NaN
+  written as `"NaN"`, which reads back as `f64::NAN`. The engine treats
   every NaN as one value: `==`, hashing, partition keys, the aggregates
   (which skip a NaN), `sort()` (which has no value for a list holding one),
   the predicate index, `min` and `max`, display and JSON output.
@@ -566,14 +571,30 @@ as the run that never stopped.
   parses with serde_json, as Cargo unifies features. `Emit::to_json`,
   which reads the payload back, holds each float as the payload writes it.
 - A list or a map in a snapshot nests at most 64 levels
-  (`MAX_VALUE_DEPTH`), as in the engine. Writing a state that holds a
-  deeper value, which only a host can bring, is refused with `a list or a
+  (`MAX_VALUE_DEPTH`), as in the engine, where no value the engine builds
+  nests deeper, the maps a match builds of its events included (below).
+  Writing a state that holds a deeper value, which only a host can bring,
+  in an event it feeds or a variable it sets, is refused with `a list or a
   map nested deeper than 64 levels` (`codec::serialize`, so
   `Program::snapshot` and the checkpoint stores);
   `Engine::create_checkpoint` copies such a value down to 65 levels, `Null`
-  below. A restore refuses such a value with the same error, and a
-  partition key nested deeper than 64 levels with `a partition key nested
-  deeper than 64 levels`.
+  below. A restore refuses such a value with the same error, read from a
+  document or held by a checkpoint made in memory
+  (`Engine::restore_checkpoint`), and a partition key nested deeper than 64
+  levels with `a partition key nested deeper than 64 levels`.
+  `JoinBuffer::restore` drops an event filed under such a key when its own
+  field gives no key either, and counts it in `events_without_key`, which
+  an engine adds to `filters_without_value`.
+- The maps a pattern's match builds of the events it took, which
+  `first(a)`, `last(a)`, `a[i]` and `collect(a.f)` read, nest at most 64
+  levels: a field nests at most 63 levels in the map of `first(a)` or
+  `last(a)`, and 62 in a map of `a[i]`, which `collect(a.f)` reads too. A
+  deeper field is left out of the map, and reading it there has no value;
+  `a.f` reads it on the match. A field left out counts in
+  `values_left_out`, once for each event the match took when a map the
+  match builds of that event leaves it out, whether an event or time
+  completed the match. A field 63 levels deep has no value through `a[i].f`
+  and `collect(a.f)`.
 - A snapshot document nests at most 203 levels in JSON: 10 levels of
   structs, from the checkpoint down to the fields of an event an open run
   holds, 3 for each of 64 nested maps, and 1 for the value at the bottom.
@@ -587,11 +608,11 @@ as the run that never stopped.
   there and the value at the bottom none.
 - A restore refused for any of these leaves the engine as it was.
 - An event's fields, and the events an open run holds under its aliases,
-  are written and read back in their order. The JSON is still an object, so
-  a snapshot written by an earlier version reads in the order its file
-  has. In memory a run holds its aliases in an `FxHashMap`, so the order of
-  a match's alias fields after a restore can still differ, in rare cases,
-  from the run that never stopped.
+  are written and read back in their order. The JSON is an object, so a
+  snapshot written by an earlier version reads in the order its file has.
+  In memory a run holds its aliases in an `FxHashMap`, so the order of a
+  match's alias fields after a restore can differ, in rare cases, from the
+  run that never stopped.
 - `SerializableEvent::fields` is an `IndexMap<String, SerializableValue,
   FxBuildHasher>`, and `RunCheckpoint::captured` an `IndexMap<String,
   SerializableEvent, FxBuildHasher>`. `PartitionKey::from_snapshot_text`

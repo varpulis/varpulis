@@ -109,7 +109,7 @@ pub enum SerializableValue {
 ///
 /// A list or a map nested past [`MAX_VALUE_DEPTH`](crate::MAX_VALUE_DEPTH)
 /// is copied to one level past it, with `Null` below: the copy goes no
-/// deeper, and writing it is refused.
+/// deeper, and writing it, or restoring it, is refused.
 fn value_to_serializable(v: &varpulis_core::Value) -> SerializableValue {
     serializable_within(v, crate::MAX_VALUE_DEPTH + 1)
 }
@@ -220,7 +220,7 @@ mod value_format {
         "Map",
     ];
 
-    fn too_deep() -> String {
+    pub(super) fn too_deep() -> String {
         format!("a list or a map nested deeper than {MAX_VALUE_DEPTH} levels")
     }
 
@@ -529,7 +529,40 @@ mod value_format {
         }
     }
 
-    impl de::Visitor<'_> for FloatSeed {
+    /// The name serde_json gives the one entry of the map it hands a number
+    /// over as, when a crate in the build turns on its `arbitrary_precision`
+    /// feature: the entry's value is the number's text.
+    const NUMBER: &str = "$serde_json::private::Number";
+
+    /// Whether `text` is a number as JSON writes one:
+    /// `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`.
+    fn is_json_number(text: &str) -> bool {
+        let digits = |s: &str| s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let rest = text.strip_prefix('-').unwrap_or(text);
+        let whole = digits(rest);
+        if whole == 0 || (whole > 1 && rest.starts_with('0')) {
+            return false;
+        }
+        let mut rest = &rest[whole..];
+        if let Some(fraction) = rest.strip_prefix('.') {
+            let n = digits(fraction);
+            if n == 0 {
+                return false;
+            }
+            rest = &fraction[n..];
+        }
+        if let Some(exponent) = rest.strip_prefix(['e', 'E']) {
+            let exponent = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+            let n = digits(exponent);
+            if n == 0 {
+                return false;
+            }
+            rest = &exponent[n..];
+        }
+        rest.is_empty()
+    }
+
+    impl<'de> de::Visitor<'de> for FloatSeed {
         type Value = f64;
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -554,6 +587,94 @@ mod value_format {
                 "inf" => Ok(f64::INFINITY),
                 "-inf" => Ok(f64::NEG_INFINITY),
                 _ => Err(E::invalid_value(Unexpected::Str(v), &self)),
+            }
+        }
+
+        /// A number as serde_json hands it over with `arbitrary_precision`
+        /// ([`NUMBER`]): it reads as a number does without it. Its text must
+        /// be a JSON number and give a finite float; `1e400` is refused, as
+        /// it is without the feature. Any other map is refused.
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<f64, A::Error> {
+            if map.next_key::<String>()?.as_deref() != Some(NUMBER) {
+                return Err(de::Error::invalid_type(Unexpected::Map, &self));
+            }
+            let text: String = map.next_value()?;
+            if map.next_key::<de::IgnoredAny>()?.is_some() {
+                return Err(de::Error::invalid_type(Unexpected::Map, &self));
+            }
+            if !is_json_number(&text) {
+                return Err(de::Error::invalid_value(
+                    Unexpected::Str(&text),
+                    &"a JSON number",
+                ));
+            }
+            match text.parse::<f64>() {
+                Ok(f) if f.is_finite() => Ok(f),
+                _ => Err(de::Error::custom("number out of range")),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use serde::de::value::{Error, MapDeserializer};
+        use serde::de::DeserializeSeed;
+
+        use super::{FloatSeed, NUMBER};
+
+        /// A map of `entries`, handed over as serde_json hands a number over
+        /// with `arbitrary_precision`: its names as text, its values as
+        /// owned text.
+        fn map(entries: &[(&'static str, &str)]) -> Result<f64, Error> {
+            let entries = entries.iter().map(|(name, text)| (*name, text.to_string()));
+            FloatSeed.deserialize(MapDeserializer::new(entries))
+        }
+
+        fn number(text: &str) -> Result<f64, Error> {
+            map(&[(NUMBER, text)])
+        }
+
+        /// The map serde_json hands a number over as reads as the number.
+        /// Its text must be a JSON number and give a finite float: `1e400`
+        /// is refused as it is without the feature. Any other map is
+        /// refused.
+        #[test]
+        fn a_float_reads_from_the_map_serde_json_hands_a_number_over_as() {
+            for (text, float) in [
+                ("1.5", 1.5),
+                ("-0", -0.0),
+                ("7", 7.0),
+                ("0.013000000000000001", 0.013_000_000_000_000_001),
+                ("18446744073709551616", 18_446_744_073_709_551_616.0),
+                ("-1e-300", -1e-300),
+                ("2E+3", 2000.0),
+            ] {
+                assert_eq!(
+                    number(text).unwrap().to_bits(),
+                    f64::to_bits(float),
+                    "{text}"
+                );
+            }
+            for text in ["1e400", "-1e400"] {
+                assert_eq!(
+                    number(text).unwrap_err().to_string(),
+                    "number out of range",
+                    "{text}"
+                );
+            }
+            for text in [
+                "NaN", "inf", "-inf", "+1", ".5", "1.", "01", "-", "1e", "1e+", "", " 1", "0x10",
+            ] {
+                let err = number(text).unwrap_err().to_string();
+                assert!(err.ends_with("expected a JSON number"), "{text}: {err}");
+            }
+            for entries in [
+                &[("n", "1.5")][..],
+                &[(NUMBER, "1.5"), ("n", "2.5")][..],
+                &[][..],
+            ] {
+                let err = map(entries).unwrap_err().to_string();
+                assert!(err.starts_with("invalid type: map"), "{entries:?}: {err}");
             }
         }
     }
@@ -1856,6 +1977,162 @@ impl EngineCheckpoint {
         }
         Ok(())
     }
+
+    /// Refuses a checkpoint that holds a list or a map nested deeper than
+    /// [`MAX_VALUE_DEPTH`](crate::MAX_VALUE_DEPTH) levels, with the error
+    /// writing it gives. A checkpoint read from bytes holds none, as reading
+    /// refuses them; one made in memory can. A restore calls it before it
+    /// changes anything.
+    pub(crate) fn check_value_depths(&self) -> Result<(), StoreError> {
+        // Every field is named, so that a field added to hold values is
+        // checked here or said to hold none.
+        let Self {
+            version: _,
+            window_states,
+            sase_states,
+            join_states,
+            variables,
+            events_processed: _,
+            output_events_emitted: _,
+            watermark_state: _,
+            distinct_states: _,
+            limit_states: _,
+            source_offsets: _,
+            source_clocks: _,
+            timers: _,
+            latest_event_time: _,
+            latest_event_time_by_type: _,
+        } = self;
+        let windows = window_states.values().all(window_within);
+        let patterns = sase_states.values().all(|pattern| {
+            let SaseCheckpoint {
+                active_runs,
+                partitioned_runs,
+                watermark_ms: _,
+                max_timestamp_ms: _,
+                total_runs_created: _,
+                total_runs_completed: _,
+                total_runs_dropped: _,
+                total_runs_evicted: _,
+                type_clocks_ms: _,
+                total_steps_out_of_order: _,
+            } = pattern;
+            active_runs
+                .iter()
+                .chain(partitioned_runs.values().flatten())
+                .all(run_within)
+        });
+        let joins = join_states.values().all(|join| {
+            let JoinCheckpoint {
+                buffers,
+                sources: _,
+                join_keys: _,
+                window_duration_ms: _,
+            } = join;
+            buffers
+                .values()
+                .flat_map(HashMap::values)
+                .flatten()
+                .all(|(_, event)| event_within(event))
+        });
+        if windows && patterns && joins && variables.values().all(value_within) {
+            Ok(())
+        } else {
+            Err(StoreError::SerializationError(value_format::too_deep()))
+        }
+    }
+}
+
+/// Whether `value` nests at most `room` levels of lists and maps (a list of
+/// numbers is one). No level past `room + 1` is visited.
+fn nests_within(value: &SerializableValue, room: usize) -> bool {
+    match value {
+        SerializableValue::Array(items) => room
+            .checked_sub(1)
+            .is_some_and(|room| items.iter().all(|item| nests_within(item, room))),
+        SerializableValue::Map(entries) => room
+            .checked_sub(1)
+            .is_some_and(|room| entries.iter().all(|(_, item)| nests_within(item, room))),
+        SerializableValue::Int(_)
+        | SerializableValue::Float(_)
+        | SerializableValue::Bool(_)
+        | SerializableValue::String(_)
+        | SerializableValue::Null
+        | SerializableValue::Timestamp(_)
+        | SerializableValue::Duration(_) => true,
+    }
+}
+
+/// [`EngineCheckpoint::check_value_depths`]'s test for one value.
+fn value_within(value: &SerializableValue) -> bool {
+    nests_within(value, crate::MAX_VALUE_DEPTH)
+}
+
+fn event_within(event: &SerializableEvent) -> bool {
+    let SerializableEvent {
+        event_type: _,
+        timestamp_ms: _,
+        fields,
+    } = event;
+    fields.values().all(value_within)
+}
+
+fn window_within(window: &WindowCheckpoint) -> bool {
+    let WindowCheckpoint {
+        events,
+        window_start_ms: _,
+        last_emit_ms: _,
+        partitions,
+        closed_through_ms: _,
+        clock_ms: _,
+        since_emit: _,
+    } = window;
+    events.iter().all(event_within)
+        && partitions.values().all(|partition| {
+            let PartitionedWindowCheckpoint {
+                events,
+                window_start_ms: _,
+                closed_through_ms: _,
+                since_emit: _,
+                key,
+            } = partition;
+            events.iter().all(event_within) && key.iter().all(value_within)
+        })
+}
+
+fn run_within(run: &RunCheckpoint) -> bool {
+    let RunCheckpoint {
+        current_state: _,
+        stack,
+        captured,
+        event_time_started_at_ms: _,
+        event_time_deadline_ms: _,
+        deadline_ms: _,
+        started_at_ms: _,
+        partition_key,
+        invalidated: _,
+        pending_negation_count: _,
+        kleene_events,
+        and_completed: _,
+        and_waiting,
+        and_anchored: _,
+        or_families: _,
+        started_at_ns: _,
+        kleene_truncated: _,
+        latest_event_ns: _,
+        and_after_ns: _,
+        earliest_event_ns: _,
+        forbidden_let_pass_ns: _,
+        absences_from_ns: _,
+        event_time_within_ns: _,
+    } = run;
+    stack.iter().all(|entry| {
+        let StackEntryCheckpoint { event, alias: _ } = entry;
+        event_within(event)
+    }) && captured.values().all(event_within)
+        && partition_key.iter().all(value_within)
+        && kleene_events.iter().flatten().all(event_within)
+        && and_waiting.iter().all(event_within)
 }
 
 /// The key a snapshot filed a partition under `text`, nested at most
@@ -2605,6 +2882,25 @@ mod tests {
         }
         assert!(read(r#"{"Float":null}"#).is_err());
         assert!(read(r#"{"Float":true}"#).is_err());
+    }
+
+    /// In JSON, the map serde_json hands a number over as with its
+    /// `arbitrary_precision` feature reads as the number, and a number past
+    /// the floats is refused in either form.
+    #[test]
+    fn a_float_past_the_floats_is_refused_as_a_number_and_as_its_map() {
+        let read = |text: &str| serde_json::from_str::<SerializableValue>(text);
+        assert_eq!(
+            read(r#"{"Float":{"$serde_json::private::Number":"1.5"}}"#).unwrap(),
+            SerializableValue::Float(1.5)
+        );
+        for text in [
+            r#"{"Float":1e400}"#,
+            r#"{"Float":{"$serde_json::private::Number":"1e400"}}"#,
+        ] {
+            let err = read(text).unwrap_err().to_string();
+            assert!(err.starts_with("number out of range"), "{text}: {err}");
+        }
     }
 
     /// A value nests at most `MAX_VALUE_DEPTH` levels: one more is refused

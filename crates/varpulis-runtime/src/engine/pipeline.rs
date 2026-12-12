@@ -41,36 +41,103 @@ fn empty_vars() -> &'static FxHashMap<String, Value> {
     &EMPTY_VARS
 }
 
+/// The levels of lists and maps a field may nest in the map a match builds
+/// of an event for `first(alias)` and `last(alias)`: the map takes one, so
+/// that no value the engine builds nests past
+/// [`MAX_VALUE_DEPTH`](crate::MAX_VALUE_DEPTH).
+const FIRST_LAST_ROOM: usize = crate::MAX_VALUE_DEPTH - 1;
+
+/// The same for a map in `_events_{alias}`: the list and the map take two.
+const EVENTS_ROOM: usize = crate::MAX_VALUE_DEPTH - 2;
+
 /// Build the capped `_events_{alias}` array for a Kleene alias: one
-/// `Value::Map` per captured event (fields deep-cloned), truncated to at most
-/// `cap` elements.
+/// `Value::Map` per captured event, truncated to at most `cap` elements, and
+/// the fields its maps left out ([`event_map`], with [`EVENTS_ROOM`]).
 ///
 /// Extracted from the `Sequence` arm so the cap is unit-testable: a Kleene
 /// closure is bounded by SASE's `MAX_KLEENE_EVENTS` (20), which is far below
 /// `crate::limits::MAX_ARRAY_ELEMENTS`, so the truncation cannot be exercised
 /// end-to-end through the normal VPL path. The cap is a defensive backstop for
 /// any code path that groups more entries under one alias.
-fn build_events_array(events: &[&Event], cap: usize, wants_type: bool) -> Vec<Value> {
-    events
+fn build_events_array(events: &[&Event], cap: usize, wants_type: bool) -> (Vec<Value>, u64) {
+    let mut left_out = 0;
+    let maps = events
         .iter()
         .take(cap)
-        .map(|ev| Value::Map(Box::new(event_map(ev, true, wants_type))))
-        .collect()
+        .map(|ev| {
+            let (map, left) = event_map(ev, true, wants_type, EVENTS_ROOM);
+            left_out += left.fields;
+            Value::Map(Box::new(map))
+        })
+        .collect();
+    (maps, left_out)
 }
+
+/// The fields a map [`event_map`] built left out.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct LeftOut {
+    /// How many.
+    fields: u64,
+    /// One of them is `timestamp`. A map built with `time` holds the
+    /// event's time under that name, and leaves no such field out.
+    timestamp: bool,
+}
+
+impl LeftOut {
+    /// The fields to count for a map of `first(alias)` or `last(alias)`.
+    /// `listed`: the event has a map in `_events_{alias}` too, which
+    /// counted the fields it left out. That map leaves less room, so it
+    /// leaves out every field this one does but `timestamp`, which it
+    /// holds as the event's time.
+    fn not_listed(self, listed: bool) -> u64 {
+        if listed {
+            u64::from(self.timestamp)
+        } else {
+            self.fields
+        }
+    }
+}
+
+// [`LeftOut::not_listed`] counts on it.
+const _: () = assert!(EVENTS_ROOM < FIRST_LAST_ROOM);
 
 /// A captured event's fields as a map, for `first(alias)`, `last(alias)` and
 /// `alias[i]`; with `time`, its `timestamp` is the event's time (one clock),
 /// whatever field of that name it carries, and with `ty` its `event_type`
 /// the event's type.
-fn event_map(ev: &Event, time: bool, ty: bool) -> IndexMap<Arc<str>, Value, FxBuildHasher> {
+///
+/// A field nests at most `room` levels of lists and maps in the map, so that
+/// the map, and a list that holds it, nest no deeper than a value the engine
+/// holds. A field that would nest deeper is left out, as reading a field the
+/// event lacks has no value, and counted in the [`LeftOut`] returned. Each
+/// field is checked as it is copied: a scalar costs its clone.
+fn event_map(
+    ev: &Event,
+    time: bool,
+    ty: bool,
+    room: usize,
+) -> (IndexMap<Arc<str>, Value, FxBuildHasher>, LeftOut) {
     let mut map = IndexMap::with_capacity_and_hasher(ev.data.len() + 2, FxBuildHasher);
+    let mut left = LeftOut::default();
     // The reserved field stays out (a map can reach an output): with
     // `time`, an absent `timestamp` says the time is unreadable.
     for (k, v) in &ev.data {
         if varpulis_core::event_time::is_reserved(k) {
             continue;
         }
-        map.insert(k.clone(), v.clone());
+        match cloned_within(v, room) {
+            Some(value) => {
+                map.insert(k.clone(), value);
+            }
+            // The event's time or type takes its place below.
+            None if (time && &**k == "timestamp") || (ty && &**k == "event_type") => {
+                map.insert(k.clone(), Value::Null);
+            }
+            None => {
+                left.fields += 1;
+                left.timestamp |= &**k == "timestamp";
+            }
+        }
     }
     if time {
         match ev.time_millis() {
@@ -85,7 +152,32 @@ fn event_map(ev: &Event, time: bool, ty: bool) -> IndexMap<Arc<str>, Value, FxBu
     if ty {
         map.insert("event_type".into(), Value::str(&ev.event_type));
     }
-    map
+    (map, left)
+}
+
+/// `value` cloned, in the same walk that checks it nests at most `room`
+/// levels of lists and maps (a list of numbers is one). `None` when it nests
+/// deeper: no level past `room + 1` is visited.
+fn cloned_within(value: &Value, room: usize) -> Option<Value> {
+    match value {
+        Value::Array(items) => {
+            let room = room.checked_sub(1)?;
+            let mut copied = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                copied.push(cloned_within(item, room)?);
+            }
+            Some(Value::array(copied))
+        }
+        Value::Map(entries) => {
+            let room = room.checked_sub(1)?;
+            let mut copied = IndexMap::with_capacity_and_hasher(entries.len(), FxBuildHasher);
+            for (name, item) in entries.iter() {
+                copied.insert(Arc::clone(name), cloned_within(item, room)?);
+            }
+            Some(Value::map(copied))
+        }
+        scalar => Some(scalar.clone()),
+    }
 }
 
 /// `sum`, `avg`, `min` and `max` of a field over the events an alias took,
@@ -296,6 +388,7 @@ async fn execute_pipeline_by(
             sinks,
             &mut sink_events_sent,
             &mut stream.filters_without_value,
+            &mut stream.values_left_out,
             &mut stream.calls_cut,
             &mut meters,
         )
@@ -610,6 +703,7 @@ async fn execute_op(
     sinks: &FxHashMap<String, Arc<dyn crate::sink::Sink>>,
     sink_sent: &mut u64,
     filters_without_value: &mut u64,
+    values_left_out: &mut u64,
     calls_cut: &mut u64,
     meters: &mut Meters<'_>,
 ) -> Result<(), super::error::EngineError> {
@@ -841,6 +935,7 @@ async fn execute_op(
         emitted_events,
         functions,
         filters_without_value,
+        values_left_out,
         meters,
     )
 }
@@ -854,12 +949,17 @@ async fn execute_op(
 /// `time_unreadable`: the event that completed it had no usable time. The
 /// match event has none either then, nor when one of its events has none:
 /// the `within` judged that event on the time it was given, a guess.
+///
+/// `left_out` counts the fields the maps of the match's events left out
+/// ([`event_map`]): a field once for each event the match took, when a map
+/// the match builds of that event leaves it out.
 pub(super) fn sequence_match_event(
     stream_name: &Arc<str>,
     seq_cfg: &SequenceMatchConfig,
     match_result: &crate::sase::MatchResult,
     timestamp: chrono::DateTime<chrono::Utc>,
     time_unreadable: bool,
+    left_out: &mut u64,
 ) -> SharedEvent {
     let mut seq_event = Event::new("SequenceMatch");
     let (timestamp, time_unreadable) = match match_result.completed_at {
@@ -970,6 +1070,8 @@ pub(super) fn sequence_match_event(
             .data
             .insert(format!("_count_{alias}").into(), Value::Int(count as i64));
 
+        // How many of the events have a map in `_events_{alias}`.
+        let mut listed = 0;
         // _events_alias: Value::Array of Value::Map (one map
         // per captured event). The evaluator reads it only for
         // positional access (`alias[i]`) and `collect(alias…)`,
@@ -993,22 +1095,31 @@ pub(super) fn sequence_match_event(
                      to the cap (the _count_ field still reports the true count)"
                 );
             }
-            seq_event.data.insert(
-                format!("_events_{alias}").into(),
-                Value::array(build_events_array(events, cap, wants_type)),
-            );
+            let (maps, left) = build_events_array(events, cap, wants_type);
+            listed = maps.len();
+            *left_out += left;
+            seq_event
+                .data
+                .insert(format!("_events_{alias}").into(), Value::array(maps));
         }
 
         // first(alias) and last(alias) as Value::Map (cheap:
         // one map each) — always built.
+        // A field they leave out counts once for its event: not again
+        // when the event's map in `_events_{alias}` counted it.
         if let Some(first_ev) = events.first() {
-            let map = event_map(first_ev, wants_time, wants_type);
+            let (map, left) = event_map(first_ev, wants_time, wants_type, FIRST_LAST_ROOM);
+            *left_out += left.not_listed(listed > 0);
             seq_event
                 .data
                 .insert(format!("_first_{alias}").into(), Value::Map(Box::new(map)));
         }
         if let Some(last_ev) = events.last() {
-            let map = event_map(last_ev, wants_time, wants_type);
+            let (map, left) = event_map(last_ev, wants_time, wants_type, FIRST_LAST_ROOM);
+            // One event is the first and the last: its fields count once.
+            if count > 1 {
+                *left_out += left.not_listed(listed == count);
+            }
             seq_event
                 .data
                 .insert(format!("_last_{alias}").into(), Value::Map(Box::new(map)));
@@ -1163,6 +1274,7 @@ fn execute_op_common(
     emitted_events: &mut Vec<SharedEvent>,
     functions: &FxHashMap<String, UserFunction>,
     filters_without_value: &mut u64,
+    values_left_out: &mut u64,
     meters: &mut Meters<'_>,
 ) -> Result<(), super::error::EngineError> {
     match op {
@@ -1488,6 +1600,7 @@ fn execute_op_common(
                             &match_result,
                             event.timestamp,
                             event.time_unreadable(),
+                            values_left_out,
                         ));
                     }
                 }
@@ -1890,6 +2003,7 @@ pub fn execute_pipeline_sync(
             &mut emitted_events,
             functions,
             &mut stream.filters_without_value,
+            &mut stream.values_left_out,
         )?;
         stream.calls_cut += evaluator::calls_cut() - cuts;
         if let Some(before) = left_out {
@@ -1945,6 +2059,7 @@ fn execute_op_sync(
     emitted_events: &mut Vec<SharedEvent>,
     functions: &FxHashMap<String, UserFunction>,
     filters_without_value: &mut u64,
+    values_left_out: &mut u64,
 ) -> Result<(), super::error::EngineError> {
     execute_op_common(
         op,
@@ -1958,6 +2073,7 @@ fn execute_op_sync(
         emitted_events,
         functions,
         filters_without_value,
+        values_left_out,
         &mut Meters::InForce,
     )
 }
@@ -1967,8 +2083,10 @@ mod tests {
     use varpulis_core::ast::Expr;
     use varpulis_core::Value;
 
-    use super::build_events_array;
     use super::evaluator::{self, print_line};
+    use super::{
+        build_events_array, cloned_within, event_map, LeftOut, EVENTS_ROOM, FIRST_LAST_ROOM,
+    };
     use crate::event::Event;
     use crate::EvalBudget;
 
@@ -2074,7 +2192,7 @@ mod tests {
         let cap = crate::limits::MAX_ARRAY_ELEMENTS;
         let evs: Vec<Event> = (0..(cap + 5)).map(|i| tick(i as f64)).collect();
         let refs: Vec<&Event> = evs.iter().collect();
-        let arr = build_events_array(&refs, cap, false);
+        let (arr, _) = build_events_array(&refs, cap, false);
         assert_eq!(arr.len(), cap, "array must be capped at MAX_ARRAY_ELEMENTS");
         // Truncation keeps the FIRST `cap` events so positional access (alias[i]
         // for small i) stays valid.
@@ -2089,7 +2207,78 @@ mod tests {
     fn build_events_array_keeps_all_under_cap() {
         let evs: Vec<Event> = (0..5).map(|i| tick(i as f64)).collect();
         let refs: Vec<&Event> = evs.iter().collect();
-        let arr = build_events_array(&refs, crate::limits::MAX_ARRAY_ELEMENTS, false);
+        let (arr, _) = build_events_array(&refs, crate::limits::MAX_ARRAY_ELEMENTS, false);
         assert_eq!(arr.len(), 5);
+    }
+
+    fn nested(levels: usize) -> Value {
+        (0..levels).fold(Value::Int(7), |inner, _| Value::array(vec![inner]))
+    }
+
+    /// A field nests in a match's map of an event at most the room the map
+    /// leaves it, 63 levels for `first(alias)` and `last(alias)`, 62 for
+    /// `_events_{alias}`: one level more is left out, and counted.
+    #[test]
+    fn a_match_map_keeps_a_field_as_deep_as_its_room_and_leaves_out_one_deeper() {
+        assert_eq!((FIRST_LAST_ROOM, EVENTS_ROOM), (63, 62));
+        for room in [FIRST_LAST_ROOM, EVENTS_ROOM] {
+            let ev = Event::new("D")
+                .with_field("k", "x")
+                .with_field("fits", nested(room))
+                .with_field("past", nested(room + 1));
+            let (map, left) = event_map(&ev, false, false, room);
+            assert_eq!(map.get("k"), Some(&Value::str("x")));
+            assert_eq!(map.get("fits"), Some(&nested(room)));
+            assert!(map.get("past").is_none(), "{room}");
+            assert_eq!(
+                left,
+                LeftOut {
+                    fields: 1,
+                    timestamp: false
+                }
+            );
+        }
+        let (maps, left_out) = build_events_array(
+            &[
+                &Event::new("D").with_field("past", nested(EVENTS_ROOM + 1)),
+                &Event::new("D").with_field("fits", nested(EVENTS_ROOM)),
+            ],
+            8,
+            false,
+        );
+        assert_eq!((maps.len(), left_out), (2, 1));
+        assert_eq!(cloned_within(&nested(3), 3), Some(nested(3)));
+        assert_eq!(cloned_within(&nested(4), 3), None);
+    }
+
+    /// A `timestamp` field too deep for a map built without the event's time
+    /// is left out, and said to be. A map built with it, as each map in
+    /// `_events_{alias}` is, holds the event's time instead: it leaves no
+    /// such field out, and the map of `first(alias)` or `last(alias)` counts
+    /// it for the event when the event has a map in `_events_{alias}`.
+    #[test]
+    fn a_timestamp_field_too_deep_gives_way_to_the_events_time() {
+        let ev = Event::new("D").with_field("timestamp", nested(FIRST_LAST_ROOM + 1));
+        let (map, left) = event_map(&ev, false, false, FIRST_LAST_ROOM);
+        assert!(map.get("timestamp").is_none());
+        let first = LeftOut {
+            fields: 1,
+            timestamp: true,
+        };
+        assert_eq!(left, first);
+        let (map, left) = event_map(&ev, true, false, EVENTS_ROOM);
+        assert_eq!(
+            map.get("timestamp").cloned(),
+            ev.time_millis().map(Value::Int)
+        );
+        assert_eq!(left, LeftOut::default());
+        assert_eq!(first.not_listed(true), 1);
+        assert_eq!(first.not_listed(false), 1);
+        let other = LeftOut {
+            fields: 2,
+            timestamp: false,
+        };
+        assert_eq!(other.not_listed(true), 0);
+        assert_eq!(other.not_listed(false), 2);
     }
 }
