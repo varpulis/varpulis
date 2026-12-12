@@ -476,20 +476,21 @@ evaluations it causes.
   per evaluation (`EvalBudget::DEFAULT`). Over the repository's tests,
   examples and documented programs, run on the inputs the tests use, the
   most one evaluation took is 10 045 steps and about 470 KB.
-- Each input event runs under a budget of its own across the evaluations
-  it causes, in every stream, stage and run of a pattern it reaches: their
-  steps come off its steps, and the events they emit, held until it is
-  done, off its bytes, each at its size as an emitted event. An evaluation
-  starts with the lesser of its own budget and what the input event has
-  left. An input event is an event given to the engine, each event of a
-  batch included, each window or session that time closes, and the
+- Each input event runs under a budget of its own across the evaluations it
+  causes, in every stream, stage and run of a pattern it reaches: their
+  steps come off its steps, and the events they emit, held until it is done,
+  off its bytes, each at its whole size, the values in its fields included.
+  An evaluation starts with the lesser of its own budget and what the input
+  event has left. An input event is an event given to the engine, each event
+  of a batch included, each window or session that time closes, and the
   matches a pattern's absences complete at once; the sessions of a stream
   that a sweep of the wall clock finds expired are one input event. On the
   asynchronous path the budget left goes with the input event across each
   point where it waits. The defaults are 128 000 000 steps and 256 MiB per
   input event (`EvalBudget::EVENT_DEFAULT`). Over the repository's tests,
   examples and documented programs, the most one input event took is
-  1 004 500 steps and 226 916 bytes of emitted events.
+  1 004 500 steps and 237 140 bytes of emitted events, their values
+  included.
 - An evaluation that goes past its budget, or past what its input event
   has left, is cut, as one whose calls nest too deep is: it has no value,
   the `.where()` and the `.select()` drop their event, a value `.print()`

@@ -85,7 +85,7 @@ limits themselves, the most one evaluation took was 10 045 steps and
 468 946 bytes: a constant list of 10 000 strings that `in` reads, which
 builds the list as a literal at each evaluation. Next came 1 681 steps, a
 recursive Fibonacci, and 1 571 steps, a loop that computes a fractal tile.
-The examples took at most 70 steps and 4 631 bytes, and the documented
+The examples took at most 78 steps and 4 631 bytes, and the documented
 programs at most 98 steps and 2 300 bytes. A rule may take more on other
 input.
 
@@ -115,17 +115,21 @@ both:
 - **Bytes.** An event emitted while the input event is handled, by an
   `emit` statement, an `.emit()` or a `.select()`, is held until the input
   event is done: in the lists between the stages, in the output, in what
-  `Program::feed` returns. Its size, as an emitted event is paid for (the
-  event, its table of fields and their names), comes off the input event's
-  bytes. The values in its fields are paid by the evaluation that builds
-  them. What an evaluation builds and frees along the way is bounded by
-  its own bytes.
+  `Program::feed` returns. Its whole size comes off the input event's
+  bytes: the event, its table of fields and their names, as an emitted
+  event is paid for, and the values in its fields, at the bytes a copy of
+  them is paid. The evaluation that emits it pays for the values as it
+  builds them, and holds them against the input event's bytes once they
+  are built, a step for each element and entry of a list or a map among
+  them. What an evaluation builds and frees along the way is bounded by its
+  own bytes.
 
 An evaluation starts with the lesser of its own budget and what the input
 event has left. One that goes past what the input event has left is cut,
-for the input event's budget. An `.emit()` whose fields are literals and
-field names computes nothing; its event is held all the same, and one past
-the bytes the input event has left is not emitted and counts as cut.
+for the input event's budget, and emits nothing. An `.emit()` whose fields
+are literals and field names computes nothing; its event is held all the
+same, with the values it copies, before they are copied, and one past the
+bytes the input event has left is not emitted and counts as cut.
 
 An input event is an event given to the engine (`Engine::process`, each
 event of a batch, each event a `Program` is fed, each event a timer
@@ -146,11 +150,11 @@ over the workspace's tests (leaving out the tests of the limits
 themselves), the examples and the documented programs, on the inputs
 their tests and event files give them:
 
-| programs | most steps | most bytes of emitted events |
+| programs | most steps | most bytes of emitted events, their values included |
 |---|---:|---:|
-| the workspace's tests | 1 004 500 | 226 916 |
-| the examples | 70 | 8 978 |
-| the documented programs | 2 309 | 7 686 |
+| the workspace's tests | 1 004 500 | 237 140 |
+| the examples | 78 | 9 420 |
+| the documented programs | 2 309 | 7 758 |
 
 The most steps came from one event read by 100 streams, each of which
 reads a constant list of 10 000 strings with `in`, 10 045 steps each; the
@@ -283,8 +287,7 @@ fields, paid for the same way.
   its input.
 - The evaluations one input event causes take at most 128 million steps
   in all, by default, however many streams, stages and runs it reaches,
-  and the events they emit take at most 256 MiB as emitted events are
-  paid for.
+  and the events they emit take at most 256 MiB, their values included.
 - One counter and one log line tell a host that an evaluation was cut and
   why.
 - Reading a name copies nothing: `len(xs)` and `xs[i]` in a loop over `xs`
@@ -302,9 +305,10 @@ fields, paid for the same way.
   evaluations are cut follows the order the engine makes them in: the
   streams in the order they read the event, the runs of a pattern in the
   order they were opened.
-- The input event's bytes count each emitted event at its size as an
-  emitted event (the event, its table, its names). The values in its fields
-  are bounded by the evaluation that builds them.
+- The input event's bytes count the events that an `emit` statement, an
+  `.emit()` or a `.select()` emits, with their values. The events an
+  aggregate, a join or a sequence match makes are not counted against
+  them, nor the topic a `.to()` computes.
 - A list or map nested past 64 levels cannot be built in VPL, although the
   parser accepts expressions nested up to 256 levels.
 - A loop that copies a growing list on each pass (`xs := push(xs, v)`)

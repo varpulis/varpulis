@@ -629,9 +629,10 @@ for each element and entry.
 Each input event runs under a budget of its own across all the
 evaluations it causes, in every stream, stage and run of a pattern it
 reaches: their steps come off its steps, and the events they emit, held
-until it is done, come off its bytes at their size as emitted events. An
-input event is an event given to the engine, or a window or a session that
-time closes: 128 000 000 steps and 256 MiB by default.
+until it is done, come off its bytes at their whole size, the values in
+their fields included. An input event is an event given to the engine, or
+a window or a session that time closes: 128 000 000 steps and 256 MiB by
+default.
 An evaluation starts with the lesser of its own budget and what its input
 event has left.
 

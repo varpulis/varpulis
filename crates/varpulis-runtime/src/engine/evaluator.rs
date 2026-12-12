@@ -484,14 +484,13 @@ pub(crate) const fn emitted_size(fields: usize, names: usize) -> u64 {
         .saturating_add(table)
 }
 
-/// Hold the values of an event the evaluation emits, some of which take
-/// bytes (see [`takes_bytes`]), until the input event that caused it is
-/// done: their bytes, as a copy of them is paid (see [`held_bytes_of`]),
-/// come off the input event's. The evaluation paid for
-/// them as it built them, and started with no more bytes than the input
-/// event had left. A step for each element and entry of the lists and maps
-/// among them. `None`, and the evaluation cut, when its steps run out, or
-/// for the input event's budget when fewer bytes are left.
+/// Hold the values of an event the evaluation emits, some of which take bytes
+/// (see [`takes_bytes`]), until the input event that caused it is done: their
+/// bytes, as a copy of them is paid (see [`held_bytes_of`]), come off the input
+/// event's. The evaluation paid for them as it built them, and started with no
+/// more bytes than the input event had left. A step for each element and entry
+/// of the lists and maps among them. `None`, and the evaluation cut, when its
+/// steps run out, or for the input event's budget when fewer bytes are left.
 fn hold_values<'v>(values: impl Iterator<Item = &'v Value>) -> Option<()> {
     let values = values.filter(|v| takes_bytes(v));
     let left = budget::input_bytes();
@@ -4896,7 +4895,7 @@ mod tests {
             };
             assert_eq!(steps, elements, "{value:?}");
         }
-        // Sizing stops past the limit, and below the depth allowed.
+        // Sizing stops past the limit, and past the depth it is given.
         let nested = Value::array(vec![Value::array(vec![])]);
         let size = |levels, limit| {
             held_bytes_of(std::iter::once(&nested), 0, levels, limit, &mut |_| true)

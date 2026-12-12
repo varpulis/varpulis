@@ -75,8 +75,8 @@ for payload in my_bus.next_batch() {
   initial value is cut refuses the program. `CompileOptions::event_budget`
   and `Program::set_event_budget` set what one input event (an event fed,
   or a window time closes) may spend across all the evaluations it causes:
-  128 000 000 steps and 256 MiB of emitted events, by default
-  (`EvalBudget::EVENT_DEFAULT`). An evaluation
+  128 000 000 steps and 256 MiB of emitted events, the values in their
+  fields included, by default (`EvalBudget::EVENT_DEFAULT`). An evaluation
   starts with the lesser of its own budget and what its input event has
   left.
 - **`Program::compile_with` / `next_deadline` / `fire_due`**: `timer()`
