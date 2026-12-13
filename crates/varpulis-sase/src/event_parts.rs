@@ -36,6 +36,12 @@ use crate::predicate::{expr_references_alias, takes};
 use crate::run::Run;
 use crate::run_index::{collect_conjuncts, RunIndex};
 use crate::types::{GlobalNegation, Predicate, SharedEvent};
+
+/// What a run reads of a condition for the event being processed: `None`
+/// when the parts read once per event do not hold, and neither does the
+/// condition; else what is left to read (`None`: nothing, it holds).
+#[allow(clippy::option_option)] // refused, or what is left if anything
+pub(crate) type Reading<'a> = Option<Option<&'a Predicate>>;
 use crate::ExprEvaluator;
 
 /// A condition with parts that read the event alone.
@@ -193,6 +199,7 @@ impl EventParts {
     /// `read_for`: when the engine reads it before the runs, the event type
     /// it is read for (`None`: every type); a `.not()` clause is read where
     /// it is judged. `waited`: a run can wait on it.
+    #[allow(clippy::option_option)] // before the runs or not, and for which type
     fn site(
         &mut self,
         predicate: &Predicate,
@@ -233,6 +240,7 @@ impl EventParts {
     /// or not), or one `index` files. They spend from the input event's
     /// budget before any run reads anything, in the order of the sites,
     /// and count what they leave out once.
+    #[allow(clippy::inline_always)] // an event with nothing to read costs no call
     #[inline(always)]
     pub(crate) fn read_before_runs(
         &mut self,
@@ -387,6 +395,7 @@ impl EventParts {
     /// per event hold: `whole` when it has no site, else what the site
     /// leaves (`None`: nothing). `None` when those parts do not hold: the
     /// condition does not, and the run reads nothing.
+    #[allow(clippy::inline_always)] // a condition without a site costs a run no call
     #[inline(always)]
     fn reading<'a>(
         &'a self,
@@ -395,7 +404,7 @@ impl EventParts {
         event: &Event,
         evaluator: Option<&dyn ExprEvaluator>,
         checked: bool,
-    ) -> Option<Option<&'a Predicate>> {
+    ) -> Reading<'a> {
         match site {
             None => Some(whole),
             Some(site) => self.rest_of(site, event, evaluator, checked),
@@ -415,7 +424,7 @@ impl EventParts {
         event: &Event,
         evaluator: Option<&dyn ExprEvaluator>,
         checked: bool,
-    ) -> Option<Option<&Predicate>> {
+    ) -> Reading<'_> {
         let holds = match self.verdict(site) {
             Some(holds) => holds,
             None => {
@@ -435,6 +444,7 @@ impl EventParts {
     }
 
     /// [`EventParts::reading`] of the condition of the step at `state`.
+    #[allow(clippy::inline_always)] // as `reading`
     #[inline(always)]
     pub(crate) fn step<'a>(
         &'a self,
@@ -442,7 +452,7 @@ impl EventParts {
         event: &Event,
         evaluator: Option<&dyn ExprEvaluator>,
         checked: bool,
-    ) -> Option<Option<&'a Predicate>> {
+    ) -> Reading<'a> {
         let site = self.step.get(state.id).copied().flatten();
         self.reading(site, state.predicate.as_ref(), event, evaluator, checked)
     }
@@ -460,7 +470,7 @@ impl EventParts {
         event: &Event,
         evaluator: Option<&dyn ExprEvaluator>,
         checked: bool,
-    ) -> Option<Option<&'a Predicate>> {
+    ) -> Reading<'a> {
         let site = self
             .options
             .get(state)
@@ -481,7 +491,7 @@ impl EventParts {
         event: &Event,
         evaluator: Option<&dyn ExprEvaluator>,
         checked: bool,
-    ) -> Option<Option<&'a Predicate>> {
+    ) -> Reading<'a> {
         let site = self.absence.get(next).copied().flatten();
         self.reading(site, whole, event, evaluator, checked)
     }
@@ -496,7 +506,7 @@ impl EventParts {
         whole: Option<&'a Predicate>,
         event: &Event,
         evaluator: Option<&dyn ExprEvaluator>,
-    ) -> Option<Option<&'a Predicate>> {
+    ) -> Reading<'a> {
         let Some(site) = self.clauses.get(clause).copied().flatten() else {
             return Some(whole);
         };
@@ -522,7 +532,7 @@ impl EventParts {
 /// against the event notes the event, as a step's condition does.
 #[inline]
 pub(crate) fn rest_holds(
-    reading: Option<Option<&Predicate>>,
+    reading: Reading<'_>,
     event: &Event,
     captured: &FxHashMap<String, SharedEvent>,
     evaluator: Option<&dyn ExprEvaluator>,
