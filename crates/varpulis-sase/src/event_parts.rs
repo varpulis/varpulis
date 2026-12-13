@@ -73,6 +73,9 @@ pub(crate) struct EventParts {
     every_type: usize,
     /// Whether a run can wait on some site, for some event type.
     waits: bool,
+    /// Whether a step, an operand of an `and` or an absence has a site:
+    /// without one, a run reads each condition whole and looks up nothing.
+    sited: bool,
     /// By state: the site of the state's own condition.
     step: Vec<Option<usize>>,
     /// By the state an absence confirms the run to
@@ -128,14 +131,20 @@ impl EventParts {
         let before = aliases_before(nfa);
         let waited = waited_steps(nfa);
         for (id, state) in nfa.states.iter().enumerate() {
+            // A step that only the start state leads to is read afresh at a
+            // start. When every part of its condition reads the event alone,
+            // it needs no site: the start reads the condition whole, in the
+            // same order.
             if let Some(predicate) = &state.predicate {
-                parts.step[id] = parts.site(
-                    predicate,
-                    &before[id],
-                    evaluator,
-                    Some(state.event_type.as_deref()),
-                    waited[id],
-                );
+                if waited[id] || !every_part_reads_the_event(predicate, &before[id], evaluator) {
+                    parts.step[id] = parts.site(
+                        predicate,
+                        &before[id],
+                        evaluator,
+                        Some(state.event_type.as_deref()),
+                        waited[id],
+                    );
+                }
             }
             if let Some(info) = &state.negation_info {
                 if let Some(predicate) = &info.predicate {
@@ -192,6 +201,13 @@ impl EventParts {
         parts.marks = vec![0; parts.sites.len()];
         parts.plain = vec![None; states * parts.types.len()];
         parts.waits = parts.every_type > 0 || parts.types.iter().any(|&(_, count)| count > 0);
+        parts.sited = parts.step.iter().chain(&parts.absence).any(Option::is_some)
+            || parts
+                .options
+                .iter()
+                .flatten()
+                .flatten()
+                .any(Option::is_some);
         parts
     }
 
@@ -240,7 +256,8 @@ impl EventParts {
     /// condition a run waits on: a run of `runs` the event visits (hidden
     /// or not), or one `index` files. They spend from the input event's
     /// budget before any run reads anything, in the order of the sites,
-    /// and count what they leave out once.
+    /// and count what they leave out once. The engine calls it for each
+    /// event when a run can wait on a site ([`EventParts::waits`]).
     #[allow(clippy::inline_always)] // an event with nothing to read costs no call
     #[inline(always)]
     pub(crate) fn read_before_runs(
@@ -256,11 +273,6 @@ impl EventParts {
         #[cfg(debug_assertions)]
         {
             self.pass = true;
-        }
-        // When no run can wait on a site read for this type, there is
-        // nothing to read: a start reads its condition afresh.
-        if !self.waits {
-            return;
         }
         let typed = self
             .types
@@ -381,6 +393,15 @@ impl EventParts {
         }
     }
 
+    /// Whether a run can wait on a site. Without one, there is nothing to
+    /// read before the runs and no verdict for the predicate index to look
+    /// at: the engine calls neither [`EventParts::read_before_runs`] nor
+    /// [`EventParts::refuses_step`].
+    #[inline]
+    pub(crate) const fn waits(&self) -> bool {
+        self.waits
+    }
+
     /// The pass over the runs is over: a condition read from here on (a
     /// start) may not have been read before. Nothing to do in a release
     /// build.
@@ -465,6 +486,9 @@ impl EventParts {
         evaluator: Option<&dyn ExprEvaluator>,
         checked: bool,
     ) -> Reading<'a> {
+        if !self.sited {
+            return Some(state.predicate.as_ref());
+        }
         let site = self.step.get(state.id).copied().flatten();
         self.reading(site, state.predicate.as_ref(), event, evaluator, checked)
     }
@@ -483,6 +507,9 @@ impl EventParts {
         evaluator: Option<&dyn ExprEvaluator>,
         checked: bool,
     ) -> Reading<'a> {
+        if !self.sited {
+            return Some(whole);
+        }
         let site = self
             .options
             .get(state)
@@ -504,6 +531,9 @@ impl EventParts {
         evaluator: Option<&dyn ExprEvaluator>,
         checked: bool,
     ) -> Reading<'a> {
+        if !self.sited {
+            return Some(whole);
+        }
         let site = self.absence.get(next).copied().flatten();
         self.reading(site, whole, event, evaluator, checked)
     }
@@ -554,6 +584,20 @@ pub(crate) fn rest_holds(
         Some(None) => true,
         Some(Some(rest)) => takes(rest, event, captured, evaluator),
     }
+}
+
+/// Whether every part of `predicate` joined by `and` reads the event alone
+/// ([`reads_event_alone`]).
+fn every_part_reads_the_event(
+    predicate: &Predicate,
+    names: &[String],
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
+    let mut conjuncts = Vec::new();
+    collect_conjuncts(predicate, &mut conjuncts);
+    conjuncts
+        .into_iter()
+        .all(|part| reads_event_alone(part, names, evaluator))
 }
 
 /// Whether `part`, a conjunct of a condition that finds earlier events

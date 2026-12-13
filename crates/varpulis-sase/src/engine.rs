@@ -2262,20 +2262,26 @@ impl SaseEngine {
             }
             // The parts of each condition that read the event alone, once
             // in this partition, before any run.
-            parts.read_before_runs(
-                nfa,
-                &partition.runs,
-                partition.index.as_deref(),
-                &event,
-                now,
-                evaluator,
-            );
+            if parts.waits() {
+                parts.read_before_runs(
+                    nfa,
+                    &partition.runs,
+                    partition.index.as_deref(),
+                    &event,
+                    now,
+                    evaluator,
+                );
+            }
             let parts = &*parts;
             // The parked runs this event may advance, judged where they are
             // filed after the listed runs.
             let mut woken = Vec::new();
             if let Some(index) = partition.index.as_mut() {
-                index.candidates(&event, |state| refuses_after(nfa, parts, state), &mut woken);
+                if parts.waits() {
+                    index.candidates(&event, |state| refuses_after(nfa, parts, state), &mut woken);
+                } else {
+                    index.candidates(&event, |_| false, &mut woken);
+                }
             }
             // A closure that ends the pattern gives its match as its `within`
             // ends it, before the pass below drops it (the index parks no
@@ -2453,9 +2459,10 @@ impl SaseEngine {
             if partition.is_empty() && pass.forks.is_empty() {
                 self.partitioned_runs.remove(partition_key);
             }
-        } else {
-            // No run waits in this partition: nothing to read before the
-            // runs, but a start reads this event afresh.
+        } else if parts.waits() {
+            // No run waits in this partition: nothing is read before the
+            // runs. The call opens this event's pass, so that a start finds
+            // no verdict of an earlier event.
             parts.read_before_runs(nfa, &[], None, &event, now, evaluator);
         }
         self.parts.end_pass();
@@ -2581,20 +2588,26 @@ impl SaseEngine {
 
         // The parts of each condition that read the event alone, once,
         // before any run.
-        self.parts.read_before_runs(
-            &self.nfa,
-            &self.runs,
-            self.run_index.as_ref(),
-            &event,
-            now,
-            self.evaluator.as_deref(),
-        );
+        if self.parts.waits() {
+            self.parts.read_before_runs(
+                &self.nfa,
+                &self.runs,
+                self.run_index.as_ref(),
+                &event,
+                now,
+                self.evaluator.as_deref(),
+            );
+        }
         // IDX-02: the parked runs this event may advance, judged where they
         // are filed after the listed runs.
         let mut woken = Vec::new();
         if let Some(index) = self.run_index.as_mut() {
             let (nfa, parts) = (&self.nfa, &self.parts);
-            index.candidates(&event, |state| refuses_after(nfa, parts, state), &mut woken);
+            if parts.waits() {
+                index.candidates(&event, |state| refuses_after(nfa, parts, state), &mut woken);
+            } else {
+                index.candidates(&event, |_| false, &mut woken);
+            }
         }
         let mut pass = OrPass::default();
         // Filled only by a run at an `or`; reused across the pass.
