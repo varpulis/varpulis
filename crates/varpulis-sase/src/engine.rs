@@ -161,6 +161,9 @@ pub struct SaseEngine {
     /// IDX-03: how the partitions' indexes file runs, planned once for all
     /// of them when the first partition needs one.
     partition_plan: Option<Arc<IndexPlan>>,
+    /// The runs leaving the list during a pass, kept from one pass to the
+    /// next with their room.
+    leaving: Leaving,
 }
 
 /// IDX-02: in `Auto` mode, the number of non-partitioned runs from which the
@@ -488,6 +491,7 @@ fn in_start_order(runs: &mut [Run]) {
 /// The listed runs that leave the list, by position in increasing order,
 /// each ended or filed in the index under its key. They are taken out
 /// together once the list has been visited, so the list keeps its order.
+/// The engine keeps one from pass to pass, and its room with it.
 #[derive(Default)]
 struct Leaving {
     at: Vec<usize>,
@@ -508,8 +512,9 @@ impl Leaving {
     }
 
     /// Take the runs out of `runs`, the others keeping their order, and file
-    /// in `index` those that have a key.
-    fn take_out(self, runs: &mut Vec<Run>, mut index: Option<&mut RunIndex>) {
+    /// in `index` those that have a key. Leaves `self` empty, with its room,
+    /// for the next pass.
+    fn take_out(&mut self, runs: &mut Vec<Run>, mut index: Option<&mut RunIndex>) {
         let Self { at, keys } = self;
         if at.is_empty() {
             return;
@@ -521,19 +526,19 @@ impl Leaving {
             position += 1;
             leaves
         });
-        for (run, key) in taken.zip(keys) {
+        for (run, key) in taken.zip(keys.drain(..)) {
             if let (Some(key), Some(index)) = (key, index.as_deref_mut()) {
                 index.insert(run, key);
             }
         }
+        at.clear();
     }
 }
 
 /// IDX-02: file in `index` the runs that left an `or` during the pass that
 /// has just settled their families (`left`, sorted by `seq`), each that has
 /// a key. The others keep their place in `runs`.
-fn file_settled(runs: &mut Vec<Run>, index: &mut RunIndex, left: &[u64]) {
-    let mut leaving = Leaving::default();
+fn file_settled(runs: &mut Vec<Run>, index: &mut RunIndex, left: &[u64], leaving: &mut Leaving) {
     for (at, run) in runs.iter().enumerate() {
         if left.binary_search(&run.seq).is_ok() {
             if let Some(key) = index.key_for(run) {
@@ -633,6 +638,7 @@ impl SaseEngine {
             index_unplannable: false,
             run_index: None,
             partition_plan: None,
+            leaving: Leaving::default(),
         }
     }
 
@@ -2118,6 +2124,7 @@ impl SaseEngine {
         let strategy = self.strategy;
         let evaluator = self.evaluator.as_deref();
         let partition_deadlines = &mut self.partition_deadlines;
+        let leaving = &mut self.leaving;
         let metrics = &self.metrics;
         if let Some(partition) = self.partitioned_runs.get_mut(partition_key) {
             // IDX-03: the partition's own index, under the same thresholds as
@@ -2197,7 +2204,6 @@ impl SaseEngine {
             // The listed runs first, then the woken runs, each in the order
             // they started, as in `process_runs_shared`.
             debug_assert!(partition.runs.is_sorted_by_key(|r| r.seq));
-            let mut leaving = Leaving::default();
             for i in 0..partition.runs.len() {
                 let run = &mut partition.runs[i];
                 if run.is_timed_out() || run.invalidated {
@@ -2284,7 +2290,7 @@ impl SaseEngine {
                 // IDX-03: the runs that left an `or` and won are filed now,
                 // as any other run that waits on a step the index plans.
                 if let Some(index) = partition.index.as_deref_mut() {
-                    file_settled(&mut partition.runs, index, &left);
+                    file_settled(&mut partition.runs, index, &left, leaving);
                 }
             }
             // A partition whose runs are all gone leaves the map now: the
@@ -2432,7 +2438,7 @@ impl SaseEngine {
         // leaves it here (ended, or filed in the index) is taken out once
         // every listed run has been visited.
         debug_assert!(self.runs.is_sorted_by_key(|r| r.seq));
-        let mut leaving = Leaving::default();
+        let mut leaving = std::mem::take(&mut self.leaving);
         for i in 0..self.runs.len() {
             let run = &mut self.runs[i];
             if run.is_timed_out() || run.invalidated {
@@ -2587,13 +2593,14 @@ impl SaseEngine {
                 // IDX-02: the runs that left an `or` and won are filed now,
                 // as any other run that waits on a step the index plans.
                 if let Some(index) = self.run_index.as_mut() {
-                    file_settled(&mut self.runs, index, &left);
+                    file_settled(&mut self.runs, index, &left, &mut leaving);
                 }
             }
             for (fork, parent) in in_parent_order(std::mem::take(&mut pass.forks)) {
                 self.admit_fork(fork, parent, None);
             }
         }
+        self.leaving = leaving;
 
         // Emit in run creation order. The listed runs and the woken runs are
         // each visited in that order, one after the other; the copies an
