@@ -722,8 +722,9 @@ An operation has a value or none. An expression without a value makes a
   `price > a.limit * 1.5`, `tag != a.tag`), then the rest, each group in
   the order written. A run stops at the first part that does not hold. The
   same order holds for a closure, an absence (`-> NOT B where ...`), an
-  operand of an `and` and a `.not()`. Whether a run takes an event does
-  not depend on the order.
+  operand of an `and` and a `.not()`. The order does not change whether a
+  run takes an event, unless the input event's budget runs out: it changes
+  the steps each run spends, and so which evaluation is cut.
 - The rest is read after the comparisons: in
   `-> B where region == "eu" and price > a.limit`, a B whose `region` is
   `"us"` and that has no `price` counts once in `filters_without_value`.
