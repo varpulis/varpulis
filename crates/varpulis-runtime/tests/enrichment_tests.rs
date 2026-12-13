@@ -416,3 +416,125 @@ fn an_enrich_from_a_connector_it_does_not_read_is_refused() {
         );
     }
 }
+
+// ============================================================================
+// A key without a value
+// ============================================================================
+
+/// A lookup service on a port the system picks, for the tests that count
+/// lookups: it answers each request with `{"name": "found"}`, and keeps the
+/// key each request asked for.
+async fn lookup_service() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}/", listener.local_addr().expect("address"));
+    let keys = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let asked = std::sync::Arc::clone(&keys);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            // The request line and its headers, at most 4 KiB.
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|end| end == b"\r\n\r\n") && request.len() < 4096 {
+                match socket.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&chunk[..n]),
+                }
+            }
+            // `GET /?key=<key> HTTP/1.1`
+            let request = String::from_utf8_lossy(&request);
+            let key = request
+                .split_whitespace()
+                .nth(1)
+                .and_then(|target| target.split_once("key="))
+                .map_or("", |(_, key)| key);
+            asked.lock().unwrap().push(key.to_string());
+            let body = r#"{"name": "found"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    (url, keys)
+}
+
+/// Four events through `.enrich(Api, key: user, ...)`, the first and the
+/// third with a `user`, `a` and `b`, the second and the fourth without:
+/// the keys the lookup service was asked for, the `n`, `name` and
+/// `enrich_status` of each event the stream emits, and the values it left
+/// out.
+async fn enrich_four(fallback: &str) -> (Vec<String>, Vec<[Option<Value>; 3]>, u64) {
+    use tokio::sync::mpsc;
+    use varpulis_runtime::engine::Engine;
+    use varpulis_runtime::Event;
+
+    let (url, keys) = lookup_service().await;
+    let code = format!(
+        "connector Api = http(url: \"{url}\")\n\nstream S = Input\n    \
+         .enrich(Api, key: user, fields: [name], timeout: 1s{fallback})\n    \
+         .emit(n: n, name: name, status: enrich_status)\n"
+    );
+    let program = parse(&code).expect("parse");
+    let (tx, mut rx) = mpsc::channel(16);
+    let mut engine = Engine::new(tx);
+    engine.load(&program).expect("load");
+    for (n, user) in [(1, Some("a")), (2, None), (3, Some("b")), (4, None)] {
+        let mut event = Event::new("Input").with_field("n", Value::Int(n));
+        if let Some(user) = user {
+            event = event.with_field("user", Value::str(user));
+        }
+        engine.process(event).await.expect("process");
+    }
+    let mut emitted = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        emitted.push(["n", "name", "status"].map(|field| event.get(field).cloned()));
+    }
+    let asked = keys.lock().unwrap().clone();
+    (asked, emitted, engine.loss_counters().values_left_out)
+}
+
+/// A key without a value looks nothing up and caches nothing: each event
+/// without a `user` goes on as after a failed lookup, with the fallback
+/// and `enrich_status` "error", the second of them as the first. The
+/// service is asked for `a` and `b` alone, and each key without a value
+/// counts once in `values_left_out`.
+#[tokio::test]
+async fn a_key_without_a_value_takes_the_fallback_and_looks_nothing_up() {
+    let (asked, emitted, left_out) = enrich_four(", fallback: \"none\"").await;
+    assert_eq!(asked, ["a", "b"]);
+    let event = |n: i64, name: &str, status: &str| {
+        [
+            Some(Value::Int(n)),
+            Some(Value::str(name)),
+            Some(Value::str(status)),
+        ]
+    };
+    assert_eq!(
+        emitted,
+        [
+            event(1, "found", "ok"),
+            event(2, "none", "error"),
+            event(3, "found", "ok"),
+            event(4, "none", "error"),
+        ]
+    );
+    assert_eq!(left_out, 2);
+}
+
+/// Without a fallback, an event whose key has no value goes no further, as
+/// after a failed lookup, and nothing is looked up for it.
+#[tokio::test]
+async fn a_key_without_a_value_drops_its_event_without_a_fallback() {
+    let (asked, emitted, left_out) = enrich_four("").await;
+    assert_eq!(asked, ["a", "b"]);
+    let numbers: Vec<_> = emitted.iter().map(|[n, _, _]| n.clone()).collect();
+    assert_eq!(numbers, [Some(Value::Int(1)), Some(Value::Int(3))]);
+    assert_eq!(left_out, 2);
+}

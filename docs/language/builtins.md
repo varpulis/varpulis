@@ -483,7 +483,7 @@ These variables are available after `.enrich()`:
 | Variable | Type | Description | Status |
 |----------|------|-------------|--------|
 | `enrich_status` | str | `"ok"`, `"error"`, `"cached"`, or `"timeout"` | Implemented |
-| `enrich_latency_ms` | int | Lookup latency in ms (0 for cache hits) | Implemented |
+| `enrich_latency_ms` | int | Lookup latency in ms (0 for cache hits, and for a key without a value) | Implemented |
 
 ### Enrichment Example
 

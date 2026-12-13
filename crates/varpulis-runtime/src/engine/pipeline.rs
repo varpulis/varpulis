@@ -715,10 +715,13 @@ async fn execute_op(
                         // Each topic is computed under its event's input
                         // event's meter.
                         let _input = meters.lend(i);
-                        // A topic cut short is no topic: the event is not
-                        // sent, to "null" or anywhere. The values the
+                        // A topic cut short, or without a value, is no
+                        // topic: the event is not sent to this connector,
+                        // and goes on down the stream. The values the
                         // evaluation left out are counted here, on the
-                        // thread that evaluated it.
+                        // thread that evaluated it, and so is a topic
+                        // without a value, in `values_left_out`; a cut
+                        // counts in `calls_cut`.
                         let left_out = evaluator::values_left_out();
                         let topic = evaluator::eval_unless_cut(
                             expr,
@@ -728,11 +731,17 @@ async fn execute_op(
                             empty_vars(),
                         );
                         *values_left_out += evaluator::values_left_out() - left_out;
-                        let Ok(topic_val) = topic else {
-                            *calls_cut += 1;
-                            continue;
+                        let topic_val = match topic {
+                            Ok(Some(topic_val)) => topic_val,
+                            Ok(None) => {
+                                *values_left_out += 1;
+                                continue;
+                            }
+                            Err(_) => {
+                                *calls_cut += 1;
+                                continue;
+                            }
                         };
-                        let topic_val = topic_val.unwrap_or(Value::Null);
                         sent += 1;
                         let topic_str = match topic_val {
                             Value::Str(s) => s.to_string(),
@@ -775,9 +784,8 @@ async fn execute_op(
                 let start = std::time::Instant::now();
 
                 // Evaluate key expression. A key cut short is no key: the
-                // event is dropped, not looked up under `null`. The values
-                // the evaluation left out are counted here, on the thread
-                // that evaluated it.
+                // event is dropped. The values the evaluation left out are
+                // counted here, on the thread that evaluated it.
                 let left_out = evaluator::values_left_out();
                 let key = evaluator::eval_unless_cut(
                     &config.key_expr,
@@ -791,9 +799,6 @@ async fn execute_op(
                     *calls_cut += 1;
                     continue;
                 };
-                let key_value = key_value.unwrap_or(Value::Null);
-
-                let cache_key = format!("{}:{:?}", config.connector_name, key_value);
 
                 // Each event an `.enrich()` passes on is a copy of its own,
                 // held until its input event is done: past the bytes that
@@ -803,6 +808,24 @@ async fn execute_op(
                     Some(enriched_event) => enriched.push(Arc::new(enriched_event)),
                     None => *calls_cut += 1,
                 };
+
+                // A key without a value is no key either: nothing is looked
+                // up or cached, and the event goes on as after a failed
+                // lookup, with the fallback or not at all. The key counts in
+                // `values_left_out`.
+                let Some(key_value) = key_value else {
+                    *values_left_out += 1;
+                    if let Some(ref fallback) = config.fallback {
+                        pass_on(enriched_fields(
+                            config.fields.iter().map(|name| (name, fallback.clone())),
+                            "error",
+                            0,
+                        ));
+                    }
+                    continue;
+                };
+
+                let cache_key = format!("{}:{:?}", config.connector_name, key_value);
 
                 // Check cache first
                 if let Some(cached_fields) = cache.get(&cache_key) {

@@ -685,6 +685,15 @@ An operation has a value or none. An expression without a value makes a
   value: the forecast leaves `forecast_time` out and counts it in
   `values_left_out`. `ForecastResult::expected_time_ns` of `varpulis-pst`
   (`varpulis_runtime::pst`) is an `f64`, the wait as computed.
+- An event whose `.to()` topic has no value is not sent to that connector,
+  and counts in `values_left_out`: `topic: region` on an event without
+  `region`, or `topic: "events-" + region` where `region` is missing or is
+  not a string. The stream outputs the event, and the operators after the
+  `.to()` read it.
+- An `.enrich()` key without a value looks nothing up and caches nothing,
+  and counts in `values_left_out`. The event goes on as after a failed
+  lookup: with the fallback, `enrich_status` `"error"` and
+  `enrich_latency_ms` 0, or, without a fallback, no further.
 - The `.evt` reader and the CSV converter read a number as a finite float.
   Text that reads as a float past the floats or not a number (`inf`,
   `-inf`, `nan`, `NaN`, `Infinity`, `1e400`, `-1e400`) is read as that

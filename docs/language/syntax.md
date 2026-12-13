@@ -177,7 +177,11 @@ operation without one (`count() / count_distinct(k)` over no `k`), or a
 float past the floats (`sum(x)` over two readings of 1e308, and
 `1.0 / sum(x)` with it), is left out of the result and counted. A
 forecast whose expected wait is past the 64-bit integers leaves
-`forecast_time` out, and counts it. After a sequence, in an `.emit()` or
+`forecast_time` out, and counts it. An event whose `.to()` topic has no
+value is not sent to that connector (see
+[Output Routing](#output-routing)), and an `.enrich()` key without a
+value looks nothing up (see [Enrich Parameters](#enrich-parameters)):
+each counts once. After a sequence, in an `.emit()` or
 a `.where()`, `collect(b.x)` counts each event of `b` it leaves out of its
 list for want of `x`, and `sum(b.x)` and the other numeric aggregates of
 a closure each value they skip. It counts at each operator, so one event can count at several: a `.select()` field that a
@@ -839,11 +843,11 @@ stream Enriched = Temperature as t
 | Parameter | Required | Default | Description |
 |-----------|----------|---------|-------------|
 | `connector` | Yes | — | Connector name (first positional arg) |
-| `key` | Yes | — | Expression used as lookup key |
+| `key` | Yes | — | Expression used as lookup key. A key without a value looks nothing up and caches nothing, and counts in `values_left_out`: the event goes on as after a failed lookup |
 | `fields` | Yes | — | List of fields to extract from response |
 | `cache_ttl` | No | none | TTL for caching results (e.g., `5m`, `1h`) |
 | `timeout` | No | `5s` | Max time to wait for response |
-| `fallback` | No | none | Default value when lookup fails |
+| `fallback` | No | none | Value of each of `fields` when there is no result: the lookup failed (`enrich_status` `"error"`) or timed out (`"timeout"`), or the key has no value (`"error"`). Without a fallback, such an event goes no further |
 
 `timeout` and `cache_ttl` are durations, read once when the program loads,
 as a `.within()` is: a number with no unit, a `var` or a field is refused
@@ -859,7 +863,7 @@ Available in `.where()` and `.emit()` after `.enrich()`:
 | Variable | Type | Description |
 |----------|------|-------------|
 | `enrich_status` | `str` | `"ok"`, `"error"`, `"cached"`, or `"timeout"` |
-| `enrich_latency_ms` | `int` | Lookup latency in ms (0 for cache hits) |
+| `enrich_latency_ms` | `int` | Lookup latency in ms (0 for cache hits, and for a key without a value) |
 
 The asynchronous engine looks the key up in an `http` connector, the one
 type `.enrich()` reads: a connector of another type is refused when the
@@ -912,3 +916,13 @@ stream Alerts = DetectedPatterns
     )
     .to(AlertKafka)
 ```
+
+A `.to()` can name a topic. A string (`topic: "alerts.high"`) is the
+topic of every event. A field (`topic: region`) or a concatenation of
+strings and fields (`topic: "events-" + region`) is computed for each
+event: a string gives the topic as it is, and another value is written
+out (`topic: shard` on a `shard` of 3 gives `"3"`). A concatenation joins
+strings, so a part that the event does not carry, or that holds something
+other than a string, gives the topic no value. An event whose topic has
+no value is not sent to that connector, and counts in `values_left_out`.
+The stream still outputs it, and the operators after the `.to()` read it.

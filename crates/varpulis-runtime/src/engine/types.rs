@@ -133,6 +133,11 @@ pub struct LossCounters {
     /// `1.0 / sum(x)` with it), and each `forecast_time` a forecast left
     /// out because its expected wait is past the 64-bit integers.
     ///
+    /// It counts too each `.to()` topic without a value, whose event is not
+    /// sent to that connector, and each `.enrich()` key without a value,
+    /// which looks nothing up and caches nothing: its event goes on with the
+    /// fallback, or no further.
+    ///
     /// It counts in the stream whose operator evaluated the expression,
     /// whatever that operator is: a `.where()`, a `.having()`, a sequence
     /// step's condition, a `.pattern()` matcher, a `merge()` source's
@@ -682,7 +687,8 @@ pub struct EnrichConfig {
     pub cache_ttl_ns: Option<u64>,
     /// Timeout in nanoseconds (default 5s)
     pub timeout_ns: u64,
-    /// Fallback value when lookup fails (None = skip event)
+    /// Fallback value when there is no lookup result: the lookup failed or
+    /// timed out, or the key had no value (None = skip event)
     pub fallback: Option<varpulis_core::Value>,
 }
 
