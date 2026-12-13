@@ -9,6 +9,7 @@ use rustc_hash::FxHashMap;
 use varpulis_core::{time_range, Value};
 
 use super::and_op::AndState;
+use super::event_parts::EventParts;
 use super::kleene::KleeneCapture;
 use super::negation::NegationConstraint;
 use super::types::{SharedEvent, StackEntry};
@@ -252,6 +253,23 @@ impl Run {
                 .pending_negations
                 .iter()
                 .any(|n| n.is_violated_by(event, &self.captured, evaluator))
+    }
+
+    /// [`Run::absence_sees`], the parts of each forbidden event's condition
+    /// that read the event alone being those the engine read once for the
+    /// event (`EventParts`).
+    pub(crate) fn absence_sees_in(
+        &self,
+        event: &varpulis_core::Event,
+        evaluator: Option<&dyn ExprEvaluator>,
+        parts: &EventParts,
+    ) -> bool {
+        self.absences_from
+            .is_none_or(|from| event.timestamp >= from)
+            && self
+                .pending_negations
+                .iter()
+                .any(|n| n.violated_in(event, &self.captured, evaluator, parts))
     }
 
     /// Whether the earliest event the run has taken whose time was read is

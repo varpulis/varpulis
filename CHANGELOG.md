@@ -726,26 +726,44 @@ An operation has a value or none. An expression without a value makes a
 ### Changed: a step reads its condition in one order
 
 - A sequence step reads the parts of its condition joined by `and` in one
-  order: the `.where()` of the stream it names, then each equality between
-  a field of the event and a field of an earlier event (`id == a.id`),
-  then its other comparisons of that kind (`price > a.limit`,
-  `price > a.limit * 1.5`, `price > a.limit * -1.5`, `tag != a.tag`), then
-  the rest, each group in the order written. A run stops at the first part
-  that does not hold. The same order holds for a closure, an absence
-  (`-> NOT B where ...`), an operand of an `and` and a `.not()`. The order
-  does not change whether a run takes an event, unless the input event's
-  budget runs out: it changes the steps each run spends, and so which
-  evaluation is cut.
+  order. First, once per event and before any run reads anything, the
+  `.where()` of the stream it names, then each part that reads the event
+  alone (`region == "eu"`, `len(tags) > 3`), in the order written: when
+  one does not hold, no run reads more. Then each run reads each equality
+  between a field of the event and a field of an earlier event
+  (`id == a.id`), then its other comparisons of that kind
+  (`price > a.limit`, `price > a.limit * 1.5`, `price > a.limit * -1.5`,
+  `tag != a.tag`), then the rest, each group in the order written. A run
+  stops at the first part that does not hold. The same order holds for a
+  closure, an absence (`-> NOT B where ...`), an operand of an `and` and a
+  `.not()`. The order does not change whether a run takes an event, unless
+  the input event's budget runs out: it changes the steps each run spends,
+  and so which evaluation is cut. The parts read once per event spend
+  from that budget before any run, and a cut there cuts the step for
+  every run.
 - An earlier event is one that a step before this one took, named by its
   alias. A step that binds the same alias again still reads that event
   under it. Any other `name.field` reads the event (`m.user`, a field of a
-  map `m` the event carries) and is part of the rest.
+  map `m` the event carries).
+- A part reads the event alone when it names no earlier event and calls
+  only built-in functions, `.filter()` and `.map()` included when their
+  lambda names no earlier event. Every run waiting at the step would give
+  it the same verdict. A part that calls a function the program defines
+  (`fn`), or whose lambda names an earlier event, is read by each run. An
+  operand of an `and` that waits for a sibling holds the event unread:
+  once the sibling has matched, each run reads the whole condition of the
+  event it holds, the parts that read the event alone with the rest. A
+  host that gives the engine its own evaluator (`SaseEngine::set_evaluator`)
+  tells it which expressions read nothing but events through
+  `ExprEvaluator::reads_only_events`. By default it answers `false`, and
+  each run reads every part.
 - A closure whose condition reads its own alias
   (`all B where v > b.v as b`) reads its first event once. When the event
   the step before took carries every field the condition reads through
   the alias, the condition reads that event under the alias. Otherwise,
   and when no step comes before, the condition is read in three values
-  only, in the order above, a read of the alias unknown, and the event is
+  only, in the order above (the parts that read the event alone first,
+  once per event), a read of the alias unknown, and the event is
   taken unless the condition is false whatever the alias would hold:
   `not (if b.v > 1.0 then true else true)` takes no first event. An
   arithmetic, bitwise, comparison or membership operator other than `is`
@@ -763,16 +781,23 @@ An operation has a value or none. An expression without a value makes a
   without a value that makes the condition false counts the event once in
   `filters_without_value`, as at the closure's later events, and a part
   that reads the alias counts nothing else.
-- The rest is read after the comparisons: in
-  `-> B where region == "eu" and price > a.limit`, a B whose `region` is
-  `"us"` and that has no `price` counts once in `filters_without_value`.
-  The stream's `.where()` counts nothing at the step.
+- In `-> B where region == "eu" and price > a.limit`, the step reads
+  `region == "eu"` once per event, then each run reads `price > a.limit`:
+  a B whose `region` is `"us"` counts nothing, with or without `price`,
+  and a B in `"eu"` without `price` counts once in `filters_without_value`.
+  A part read once per event counts a value it leaves out once per event
+  in `values_left_out`, however many runs wait; a part of the rest counts
+  it once for each run that reads it. The stream's `.where()` counts
+  nothing at the step.
 - While the input event's budget lasts, what a step's condition counts
   in `values_left_out` and `filters_without_value` is the same with 7 runs
   waiting as with 8, where the engine files the runs by these
   comparisons. An event that gives one of them no value (a missing field,
   a string against numbers) is offered to every run that reads it, and a
-  run for which one of them has no value is not filed.
+  run for which one of them has no value is not filed. An event that the
+  parts read once per event refuse is offered to no run of the step. A
+  run the engine finds in its files is judged where it is filed, and
+  leaves them only when it takes the event or ends.
 - A snapshot records whether each predicate index was on, the pattern's
   and each partition's, and a restore puts each back so. A snapshot
   without that record restores each index on when it holds 8 runs or

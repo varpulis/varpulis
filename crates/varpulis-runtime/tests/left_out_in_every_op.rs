@@ -270,14 +270,15 @@ async fn an_aggregate_field_past_the_floats_is_left_out_and_counted() {
     }
 }
 
-/// A step reads its comparison with `a.k` before the map, through
-/// `Engine::process` and the batch path: a Y below every run's bound leaves
-/// nothing out, with seven runs waiting and with eight, where the predicate
-/// index files them.
+/// A step reads its comparison with `a.k` before the map, which reads the
+/// X (`a.k`), through `Engine::process` and the batch path: a Y below every
+/// run's bound leaves nothing out, with seven runs waiting and with eight,
+/// where the predicate index files them.
 #[tokio::test]
 async fn a_step_condition_reads_its_comparison_first_with_seven_runs_and_eight() {
     let code = format!(
-        "{TYPES}stream S = X as a\n    -> Y where {MAP} == 1 and k > a.k as b\n    \
+        "{TYPES}stream S = X as a\n    \
+         -> Y where len({{\"gone\": missing, \"kept\": a.k}}) == 1 and k > a.k as b\n    \
          .within(1m)\n    .emit(k: b.k)\n"
     );
     let mut counts = Vec::new();
@@ -294,5 +295,35 @@ async fn a_step_condition_reads_its_comparison_first_with_seven_runs_and_eight()
         counts,
         [(7, 0, 0), (8, 0, 0)],
         "(runs, by process, by batch)"
+    );
+}
+
+/// The map reads the event alone: the step reads it once per event, before
+/// any run, through `Engine::process` and the batch path. A Y below every
+/// run's bound and a Y above every bound each leave `gone` out once, with
+/// seven runs waiting and with eight.
+#[tokio::test]
+async fn a_part_that_reads_the_event_alone_is_read_once_per_event_with_seven_runs_and_eight() {
+    let code = format!(
+        "{TYPES}stream S = X as a\n    -> Y where {MAP} == 1 and k > a.k as b\n    \
+         .within(1m)\n    .emit(k: b.k)\n"
+    );
+    let mut counts = Vec::new();
+    for k in [1, 1000] {
+        for runs in [7, 8] {
+            let mut events: Vec<Event> = (0..runs).map(|_| x(100)).collect();
+            events.push(y(k));
+            counts.push((
+                k,
+                runs,
+                by_process(&code, &events).await.0,
+                by_batch(&code, &events).0,
+            ));
+        }
+    }
+    assert_eq!(
+        counts,
+        [(1, 7, 1, 1), (1, 8, 1, 1), (1000, 7, 1, 1), (1000, 8, 1, 1)],
+        "(k, runs, by process, by batch)"
     );
 }

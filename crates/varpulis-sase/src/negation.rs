@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap;
 use varpulis_core::Event;
 
+use super::event_parts::{rest_holds, EventParts};
 use super::predicate::takes;
 use super::types::{Predicate, SharedEvent};
 use crate::clock::Timestamp;
@@ -50,6 +51,30 @@ impl NegationConstraint {
         match &self.predicate {
             Some(pred) => takes(pred, event, captured, evaluator),
             None => true, // No predicate means any event of this type violates
+        }
+    }
+
+    /// [`Self::is_violated_by`], the parts of the forbidden event's
+    /// condition that read the event alone being those the engine read once
+    /// for the event (`EventParts`).
+    pub(crate) fn violated_in(
+        &self,
+        event: &Event,
+        captured: &FxHashMap<String, SharedEvent>,
+        evaluator: Option<&dyn ExprEvaluator>,
+        parts: &EventParts,
+    ) -> bool {
+        if *event.event_type != self.forbidden_type {
+            return false;
+        }
+        match &self.predicate {
+            Some(whole) => rest_holds(
+                parts.absence(self.next_state, Some(whole), event, evaluator, true),
+                event,
+                captured,
+                evaluator,
+            ),
+            None => true,
         }
     }
 

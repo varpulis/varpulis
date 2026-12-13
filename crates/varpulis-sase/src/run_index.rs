@@ -32,8 +32,8 @@
 //! # Narrowing only
 //!
 //! Every run the index hands back is still advanced by `advance_run_shared`,
-//! which evaluates the whole predicate. Candidates may be a superset of the
-//! runs the event advances (hash collisions, `<` searched as `<=`, integers
+//! which reads the step's condition as it would without the index.
+//! Candidates may be a superset of the runs the event advances (hash collisions, `<` searched as `<=`, integers
 //! compared as `f64`), never a subset. A run is filed only when that
 //! guarantee is plain to see:
 //!
@@ -54,15 +54,17 @@
 //!
 //! # Nothing to count in the runs left behind
 //!
-//! A step reads its condition in one order: the `.where()` of the stream it
-//! names, then its equalities with fields of earlier events, then its other
-//! comparisons with them, then the rest ([`in_reading_order`]). The
-//! stream's `.where()` reads the event alone and counts nothing at the step.
-//! A run the index leaves behind stops, in that order, at that `.where()` or
-//! at a comparison that has a value and does not hold: had the event visited
-//! it, it would have read nothing more and counted nothing. So, while the
-//! input event's budget lasts, what a condition counts does not depend on
-//! the index (a run left behind spends none of that budget):
+//! A step reads its condition in one order. The parts that read the event
+//! alone (the `.where()` of the stream it names, then the parts that name
+//! no earlier step, in the order written) are read once per event, before
+//! any run (`crate::event_parts`): when they do not all hold, the index
+//! looks up no run of the step. Each run then reads its equalities with
+//! fields of earlier events, then its other comparisons with them, then
+//! the rest ([`in_reading_order`]). A run the index leaves behind stops, in
+//! that order, at a comparison that has a value and does not hold: had the
+//! event visited it, it would have read nothing more and counted nothing.
+//! So, while the input event's budget lasts, what a condition counts does
+//! not depend on the index (a run left behind spends none of that budget):
 //!
 //! - a run is filed only when each comparison with an earlier event has a
 //!   value on the run's side: present, computed, and a number or a string
@@ -73,8 +75,8 @@
 //! - otherwise it wakes the runs that would read a comparison without a
 //!   value: those of the bucket its equalities find, or every run of the
 //!   state when an equality is the one without a value. They judge the event
-//!   as they would without the index. Each woken run leaves the index and is
-//!   filed again, which costs more than a visit without the index.
+//!   as they would without the index, where they are filed: a run leaves
+//!   the index only when it takes the event or ends.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -358,7 +360,8 @@ impl Bucket {
     }
 }
 
-/// A run in the index, with what is needed to take it out again.
+/// A run in the index, with what is needed to take it out again: where it
+/// was filed, which it keeps while an event leaves it where it is.
 #[derive(Debug)]
 struct Parked {
     run: Run,
@@ -369,6 +372,10 @@ struct Parked {
     plain_pos: usize,
     /// See [`ParkKey::text_bounds`].
     text_bounds: u64,
+    /// The deadlines it was filed under, in `RunIndex::deadlines` and
+    /// `RunIndex::event_time_deadlines`.
+    deadline: Option<Timestamp>,
+    event_time_deadline: Option<DateTime<Utc>>,
 }
 
 /// The runs filed in one NFA state, and the kind of their bounds.
@@ -529,7 +536,8 @@ impl RunIndex {
             .min_by(|a, b| a.0.cmp(&b.0))
     }
 
-    /// Take out the run at `slot`, as returned by [`RunIndex::min_by_key`].
+    /// Take out the run at `slot`, as returned by [`RunIndex::min_by_key`]
+    /// or [`RunIndex::candidates`].
     pub(crate) fn remove(&mut self, slot: Slot) -> Run {
         self.take(slot)
     }
@@ -633,6 +641,8 @@ impl RunIndex {
             range: range.clone(),
             plain_pos: 0,
             text_bounds,
+            deadline,
+            event_time_deadline,
         });
         self.filed[state].add(text_bounds);
 
@@ -685,12 +695,18 @@ impl RunIndex {
         self.len += 1;
     }
 
-    /// Take out every parked run that `event` might advance, appending them
-    /// to `out`, and every run that would read a comparison without a value
-    /// on it. A run left behind reads its comparisons in their order
-    /// ([`in_reading_order`]) and stops at one that has a value and does
-    /// not hold, so the event neither moves it nor leaves it anything to
-    /// count.
+    /// Wake every parked run that `event` might advance, and every run that
+    /// would read a comparison without a value on it: append the slot of
+    /// each to `out`, with the run's creation number (`Run::seq`). The runs
+    /// stay filed where they are; one leaves the index only when it takes
+    /// the event or ends ([`RunIndex::remove`]).
+    ///
+    /// No run of a state for which `refuses` holds is woken: the parts of
+    /// the condition of the step its runs wait for that read the event
+    /// alone do not hold, and no run reads further. A run left behind
+    /// otherwise reads its comparisons in their order ([`in_reading_order`])
+    /// and stops at one that has a value and does not hold, so the event
+    /// neither moves it nor leaves it anything to count.
     ///
     /// An event for which a comparison of a state's plan has no value (its
     /// field missing, or for an ordering a kind the filed bounds do not
@@ -698,7 +714,12 @@ impl RunIndex {
     /// bucket its equalities find, and every run of the state when one of
     /// the equalities is the comparison without a value. They judge it as
     /// they would without the index.
-    pub(crate) fn take_candidates(&mut self, event: &Event, out: &mut Vec<Run>) {
+    pub(crate) fn candidates(
+        &mut self,
+        event: &Event,
+        refuses: impl Fn(usize) -> bool,
+        out: &mut Vec<(u64, Slot)>,
+    ) {
         if self.len == 0 {
             return;
         }
@@ -713,7 +734,7 @@ impl RunIndex {
                 continue;
             };
             let filed = &self.filed[state];
-            if filed.runs == 0 {
+            if filed.runs == 0 || refuses(state) {
                 continue;
             }
             let buckets = &self.buckets[state];
@@ -799,10 +820,37 @@ impl RunIndex {
         }
 
         out.reserve(slots.len());
-        for &slot in &slots {
-            out.push(self.take(slot));
-        }
+        out.extend(slots.iter().map(|&slot| (self.run(slot).seq, slot)));
         self.scratch = slots;
+    }
+
+    /// The states whose filed runs wait for an event of type `event_type`.
+    pub(crate) fn filed_states<'a>(&'a self, event_type: &str) -> impl Iterator<Item = usize> + 'a {
+        self.plan
+            .by_type
+            .get(event_type)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&state| self.filed[state].runs > 0)
+    }
+
+    /// The run filed at `slot`, as [`RunIndex::candidates`] hands it.
+    pub(crate) fn run(&self, slot: Slot) -> &Run {
+        &self.slab[slot as usize]
+            .as_ref()
+            .expect("index refers to an empty slot")
+            .run
+    }
+
+    /// The run filed at `slot`, judged where it is. A run that the event
+    /// leaves as it was stays filed; one that takes the event or ends
+    /// leaves ([`RunIndex::remove`]).
+    pub(crate) fn run_mut(&mut self, slot: Slot) -> &mut Run {
+        &mut self.slab[slot as usize]
+            .as_mut()
+            .expect("index refers to an empty slot")
+            .run
     }
 
     /// Drop the runs whose wall-clock deadline has passed (`Run::is_timed_out`),
@@ -929,7 +977,7 @@ impl RunIndex {
             buckets.remove(&parked.eq_hash);
             // A map keeps its room when its entries leave. After a burst of
             // keys it would keep the burst's for good, and the wake scan in
-            // `take_candidates` walks all of it. Shrinking only once it is
+            // `candidates` walks all of it. Shrinking only once it is
             // an eighth full, to twice the entries left, rehashes fewer
             // entries than were removed since the map last changed size.
             if buckets.capacity() > MIN_BUCKET_ROOM && buckets.len() * 8 < buckets.capacity() {
@@ -937,10 +985,10 @@ impl RunIndex {
             }
         }
 
-        if let Some(deadline) = parked.run.deadline {
+        if let Some(deadline) = parked.deadline {
             self.deadlines.remove(&(deadline, slot));
         }
-        if let Some(deadline) = parked.run.event_time_deadline {
+        if let Some(deadline) = parked.event_time_deadline {
             self.event_time_deadlines.remove(&(deadline, slot));
         }
         parked.run
@@ -1037,18 +1085,22 @@ fn reading(conjunct: &Predicate, step: Earlier<'_>) -> Reading {
     }
 }
 
-/// A step's condition as the engine reads it: the `.where()` of the stream
-/// it names first ([`Predicate::inherited`]), then its equalities with
-/// fields of the run's earlier events, then its other comparisons with
-/// them, then the rest, each group in the order written. A run reads a
-/// conjunct only while the ones before it hold.
+/// A step's condition in the order the engine reads it: the `.where()` of
+/// the stream it names first ([`Predicate::inherited`]), then its
+/// equalities with fields of the run's earlier events, then its other
+/// comparisons with them, then the rest, each group in the order written.
+/// A conjunct is read only while the ones before it hold. The parts that
+/// read the event alone, the stream's `.where()` and those of the rest
+/// that name no earlier step, give every run the same verdict: the engine
+/// reads them once per event, before any run, in this order, and each run
+/// reads what is left (`crate::event_parts`).
 ///
 /// So, while the input event's budget lasts, what a run's condition counts
 /// does not depend on which runs an event visits. The stream's `.where()`
-/// reads the event alone, the same for every run, and counts nothing at the
-/// step. The rest is read only by a run whose comparisons all hold, which
-/// the predicate index always hands back, and the comparisons themselves
-/// leave no value out.
+/// counts nothing at the step, and the other parts read once per event
+/// count once. The rest is read only by a run whose comparisons all hold,
+/// which the predicate index always hands back, and the comparisons
+/// themselves leave no value out.
 ///
 /// A comparison with an earlier event names the alias of a step before this
 /// one (`step`), as the evaluator reads that name: it finds there the event
@@ -1361,7 +1413,7 @@ fn plan_state(
 /// the event alone, so its `m.user` is a field of the event's own map `m`,
 /// not of the event a run captured as `m`. Filing runs by it found the
 /// wrong runs, and the event advanced none of those that waited for it.
-fn collect_conjuncts<'p>(predicate: &'p Predicate, out: &mut Vec<&'p Predicate>) {
+pub(crate) fn collect_conjuncts<'p>(predicate: &'p Predicate, out: &mut Vec<&'p Predicate>) {
     match predicate {
         Predicate::And(left, right) if predicate.as_inherited().is_none() => {
             collect_conjuncts(left, out);
@@ -1577,10 +1629,14 @@ mod tests {
         index.insert(run, key);
     }
 
+    /// The runs `event` wakes, taken out of the index.
     fn candidates(index: &mut RunIndex, event: &Event) -> Vec<Run> {
-        let mut out = Vec::new();
-        index.take_candidates(event, &mut out);
-        out
+        let mut woken = Vec::new();
+        index.candidates(event, |_| false, &mut woken);
+        woken
+            .into_iter()
+            .map(|(_, slot)| index.remove(slot))
+            .collect()
     }
 
     #[test]

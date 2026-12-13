@@ -2,15 +2,20 @@
 //! forced off, partitioned or not, its expressions evaluated by the
 //! runtime's evaluator as in a compiled program: the values it leaves out
 //! (`values_left_out`) and the events it cannot judge
-//! (`total_events_without_value`) are the same either way.
+//! (`total_events_without_value`) are the same either way. The parts that
+//! read the event alone are read once per event, before any run.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
+use rustc_hash::FxHashMap;
 use varpulis_core::ast::{Arg, BinOp, Expr, UnaryOp};
 use varpulis_core::{Event, Value};
 use varpulis_runtime::engine::evaluator::{values_left_out, RuntimeExprEvaluator};
-use varpulis_runtime::sase::{CompareOp, Predicate, SaseEngine, SasePattern};
+use varpulis_runtime::sase::{
+    CompareOp, ExprEvaluator, Predicate, SaseEngine, SasePattern, SharedEvent,
+};
 
 fn and(left: Predicate, right: Predicate) -> Predicate {
     Predicate::And(Box::new(left), Box::new(right))
@@ -27,11 +32,26 @@ fn cref(field: &str, op: CompareOp, captured: &str) -> Predicate {
 }
 
 /// `len({"gone": missing, "kept": k}) == 1`: the map leaves `gone` out each
-/// time it is evaluated, and the comparison holds.
+/// time it is evaluated, and the comparison holds. It reads the event
+/// alone.
 fn map_leaves_one_out() -> Predicate {
+    map_keeping(Expr::Ident("k".into()))
+}
+
+/// `len({"gone": missing, "kept": a.limit}) == 1`: as
+/// [`map_leaves_one_out`], reading the A.
+fn map_of_a_leaves_one_out() -> Predicate {
+    map_keeping(Expr::Member {
+        expr: Box::new(Expr::Ident("a".into())),
+        member: "limit".into(),
+    })
+}
+
+/// `len({"gone": missing, "kept": kept}) == 1`.
+fn map_keeping(kept: Expr) -> Predicate {
     let map = Expr::Map(vec![
         ("gone".into(), Expr::Ident("missing".into())),
-        ("kept".into(), Expr::Ident("k".into())),
+        ("kept".into(), kept),
     ]);
     Predicate::Expr(Box::new(Expr::Binary {
         op: BinOp::Eq,
@@ -43,13 +63,26 @@ fn map_leaves_one_out() -> Predicate {
     }))
 }
 
-/// `missing > 0.0`, without a value for any event.
+/// `missing > 0.0`, without a value for any event. It reads the event
+/// alone.
 fn without_value() -> Predicate {
     Predicate::Compare {
         field: "missing".into(),
         op: CompareOp::Gt,
         value: Value::Float(0.0),
     }
+}
+
+/// `a.missing > 0.0`, without a value for any run.
+fn without_value_in_a() -> Predicate {
+    Predicate::Expr(Box::new(Expr::Binary {
+        op: BinOp::Gt,
+        left: Box::new(Expr::Member {
+            expr: Box::new(Expr::Ident("a".into())),
+            member: "missing".into(),
+        }),
+        right: Box::new(Expr::Float(0.0)),
+    }))
 }
 
 /// `kind == "big"`, the `.where()` of a stream the step names.
@@ -119,7 +152,15 @@ fn limit_100(_: i64) -> Vec<(&'static str, Value)> {
 
 fn cases() -> Vec<Case> {
     let map_then_limit = || and(map_leaves_one_out(), cref("price", CompareOp::Gt, "limit"));
+    let map_of_a_then_limit = || {
+        and(
+            map_of_a_leaves_one_out(),
+            cref("price", CompareOp::Gt, "limit"),
+        )
+    };
     let without_value_then_limit = || and(without_value(), cref("price", CompareOp::Gt, "limit"));
+    let without_value_in_a_then_limit =
+        || and(without_value_in_a(), cref("price", CompareOp::Gt, "limit"));
     let limit_then_id = || {
         and(
             cref("price", CompareOp::Gt, "limit"),
@@ -130,26 +171,26 @@ fn cases() -> Vec<Case> {
     let b = |fields: &[(&str, Value)]| event("B", 30, fields);
     vec![
         Case {
-            name: "a map after a comparison that fails",
+            name: "a map of the event, before a comparison that fails",
             condition: map_then_limit(),
             opened: &[0, 1, 2],
             a: limit_100,
             b: b(&[("price", Value::Float(1.0)), ("k", Value::Int(1))]),
-            counts: (0, 0),
+            counts: (1, 0),
             filed: true,
         },
         Case {
-            name: "a map after a comparison that holds",
+            name: "a map of the event, before a comparison that holds",
             condition: map_then_limit(),
             opened: &[0, 1, 2],
             a: limit_100,
             b: b(&[("price", Value::Float(1000.0)), ("k", Value::Int(1))]),
-            counts: (3, 0),
+            counts: (1, 0),
             filed: true,
         },
         Case {
-            name: "no value after a comparison that fails",
-            condition: without_value_then_limit(),
+            name: "a map of the A, after a comparison that fails",
+            condition: map_of_a_then_limit(),
             opened: &[0, 1, 2],
             a: limit_100,
             b: b(&[("price", Value::Float(1.0))]),
@@ -157,8 +198,44 @@ fn cases() -> Vec<Case> {
             filed: true,
         },
         Case {
-            name: "no value after a comparison that holds",
+            name: "a map of the A, after a comparison that holds",
+            condition: map_of_a_then_limit(),
+            opened: &[0, 1, 2],
+            a: limit_100,
+            b: b(&[("price", Value::Float(1000.0))]),
+            counts: (3, 0),
+            filed: true,
+        },
+        Case {
+            name: "no value in a part of the event, before a comparison that fails",
             condition: without_value_then_limit(),
+            opened: &[0, 1, 2],
+            a: limit_100,
+            b: b(&[("price", Value::Float(1.0))]),
+            counts: (0, 1),
+            filed: true,
+        },
+        Case {
+            name: "no value in a part of the event, before a comparison that holds",
+            condition: without_value_then_limit(),
+            opened: &[0, 1, 2],
+            a: limit_100,
+            b: b(&[("price", Value::Float(1000.0))]),
+            counts: (0, 1),
+            filed: true,
+        },
+        Case {
+            name: "no value in a part of the A, after a comparison that fails",
+            condition: without_value_in_a_then_limit(),
+            opened: &[0, 1, 2],
+            a: limit_100,
+            b: b(&[("price", Value::Float(1.0))]),
+            counts: (0, 0),
+            filed: true,
+        },
+        Case {
+            name: "no value in a part of the A, after a comparison that holds",
+            condition: without_value_in_a_then_limit(),
             opened: &[0, 1, 2],
             a: limit_100,
             b: b(&[("price", Value::Float(1000.0))]),
@@ -318,10 +395,11 @@ fn times_negative(op: BinOp, factor: Expr) -> Predicate {
 
 /// `map and price op a.limit * -factor`, for runs whose limits are 1, 2
 /// and 3, so that `a.limit * -factor` is `-factor`, `-2 * factor` and
-/// `-3 * factor`. A number with a minus sign is a number: the step reads
-/// the comparison before the map, and the index files the runs by it. A B
-/// that no run's comparison passes reads no map; one that some pass is
-/// taken by those runs alone, each reading the map once.
+/// `-3 * factor`, the map reading the A. A number with a minus sign is a
+/// number: the step reads the comparison before the map, and the index
+/// files the runs by it. A B that no run's comparison passes reads no map;
+/// one that some pass is taken by those runs alone, each reading the map
+/// once.
 #[test]
 fn a_comparison_with_a_negative_number_counts_the_same_with_the_index_forced_on_and_off() {
     let ints = (
@@ -347,7 +425,7 @@ fn a_comparison_with_a_negative_number_counts_the_same_with_the_index_forced_on_
     for (factor, number, price) in [ints, floats] {
         for &(op, passed, away) in &ops {
             let pattern = pattern(and(
-                map_leaves_one_out(),
+                map_of_a_leaves_one_out(),
                 times_negative(op, factor.clone()),
             ));
             for partitioned in [false, true] {
@@ -376,6 +454,125 @@ fn a_comparison_with_a_negative_number_counts_the_same_with_the_index_forced_on_
                             ));
                         }
                     }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The map reads the event alone: the step reads it once per event, before
+/// any run, and it leaves `gone` out once for a B below every run's bound
+/// and for one above, with one run waiting, seven or eight, the index
+/// forced on and off, partitioned or not.
+#[test]
+fn a_part_that_reads_the_event_alone_counts_once_per_event_with_the_index_forced_on_and_off() {
+    let pattern = pattern(and(
+        map_leaves_one_out(),
+        cref("price", CompareOp::Gt, "limit"),
+    ));
+    let mut wrong = Vec::new();
+    for runs in [1, 7, 8] {
+        for partitioned in [false, true] {
+            for index in [true, false] {
+                for price in [1.0, 1000.0] {
+                    let mut engine = engine(&pattern, index, partitioned);
+                    for secs in 0..runs {
+                        engine.process(&event("A", secs, &limit_100(secs)));
+                    }
+                    let filed = engine.parked_run_count() > 0;
+                    let left_out = values_left_out();
+                    let judged = engine.total_events_without_value;
+                    let b = event(
+                        "B",
+                        30,
+                        &[("price", Value::Float(price)), ("k", Value::Int(1))],
+                    );
+                    let matches = engine.process(&b).len();
+                    let counts = (
+                        values_left_out() - left_out,
+                        engine.total_events_without_value - judged,
+                    );
+                    let expected_matches = if price > 100.0 { runs as usize } else { 0 };
+                    // A partition builds its index at its next event: the
+                    // run that opened it is filed at the second.
+                    let expected_filed = index && !(partitioned && runs == 1);
+                    if counts != (1, 0) || matches != expected_matches || filed != expected_filed {
+                        wrong.push(format!(
+                            "{runs} runs, price {price} (index {index}, partitioned \
+                             {partitioned}): counts {counts:?}, {matches} matches, filed \
+                             {filed}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An evaluator with a function of its own, `rate`, which holds, and the
+/// runtime's evaluator for every other expression. It does not say which
+/// expressions read nothing but events
+/// (`ExprEvaluator::reads_only_events`), so each run reads every one.
+#[derive(Default)]
+struct HostFunctions {
+    calls: AtomicUsize,
+}
+
+impl ExprEvaluator for HostFunctions {
+    fn eval(
+        &self,
+        expr: &Expr,
+        event: &Event,
+        captured: &FxHashMap<String, SharedEvent>,
+    ) -> Option<Value> {
+        if let Expr::Call { func, .. } = expr {
+            if matches!(func.as_ref(), Expr::Ident(name) if name == "rate") {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                return Some(Value::Bool(true));
+            }
+        }
+        RuntimeExprEvaluator.eval(expr, event, captured)
+    }
+
+    fn indexable_comparisons(&self) -> bool {
+        true
+    }
+}
+
+/// `rate(price) and price > a.limit`, with three runs: `rate` is called by
+/// each run whose comparison holds, for a B above every bound, and by none
+/// for a B below, the index forced on and off, partitioned or not.
+#[test]
+fn a_part_that_calls_a_function_of_the_host_is_read_by_each_run() {
+    let rate = Predicate::Expr(Box::new(Expr::Call {
+        func: Box::new(Expr::Ident("rate".into())),
+        args: vec![Arg::Positional(Expr::Ident("price".into()))],
+    }));
+    let pattern = pattern(and(rate, cref("price", CompareOp::Gt, "limit")));
+    let mut wrong = Vec::new();
+    for partitioned in [false, true] {
+        for index in [true, false] {
+            for (price, calls) in [(1.0, 0), (1000.0, 3)] {
+                let host = Arc::new(HostFunctions::default());
+                let mut engine = SaseEngine::new(pattern.clone())
+                    .with_event_time()
+                    .with_predicate_index(index);
+                if partitioned {
+                    engine = engine.with_partition_by("part".into());
+                }
+                engine.set_evaluator(host.clone());
+                for secs in 0..3 {
+                    engine.process(&event("A", secs, &limit_100(secs)));
+                }
+                engine.process(&event("B", 30, &[("price", Value::Float(price))]));
+                let called = host.calls.load(Ordering::Relaxed);
+                if called != calls {
+                    wrong.push(format!(
+                        "price {price} (index {index}, partitioned {partitioned}): \
+                         {called} calls, expected {calls}"
+                    ));
                 }
             }
         }

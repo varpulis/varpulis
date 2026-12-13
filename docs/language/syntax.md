@@ -190,39 +190,54 @@ sliding windows hold counts at the aggregate of each. It counts in the
 stream whose operator evaluated the expression, whatever that operator
 is: a `.having()`, a sequence step's condition, a `.pattern()` matcher, a
 `merge()` source's `.where()` and an `.enrich()` key included. A step's
-condition counts a value it leaves out once for each run that reads the
-part that leaves it out, in the order below.
+condition counts a value it leaves out in the order below: once per event
+in a part that reads the event alone, and once for each run that reads
+any other part that leaves it out.
 
 A step reads the parts of its condition joined by `and` in one order, and
-a run stops at the first part that does not hold:
+stops at the first part that does not hold:
 
-1. the `.where()` of the stream the step names, when it names one;
-2. each equality between a field of the event and a field of an earlier
-   event (`id == a.id`);
+1. once per event, before any run reads anything: the `.where()` of the
+   stream the step names, when it names one, then each part that reads
+   the event alone (`region == "eu"`, `len(tags) > 3`), in the order
+   written. When one does not hold, no run reads more;
+2. then each run: each equality between a field of the event and a field
+   of an earlier event (`id == a.id`);
 3. its other comparisons of that kind (`price > a.limit`,
    `price > a.limit * 1.5`, `price > a.limit * -1.5`, `tag != a.tag`);
-4. the rest: a part that reads the event alone (`region == "eu"`), an
-   `or`, a `not`, any other part.
+4. the rest: each other part, an `or` or a `not` that reads an earlier
+   event among them.
 
 An earlier event is one that a step before this one took: `a.id` names
 the alias `a` of such a step. A step that binds the same alias again
 still reads that event under it. Any other `name.field` reads the event
-(`m.user`, a field of a map `m` the event carries) and is part of the
-rest.
+(`m.user`, a field of a map `m` the event carries).
+
+A part reads the event alone when it names no earlier event and calls
+only [built-in functions](builtins.md): `len`, `contains`, `abs` and the
+others, `.filter()` and `.map()` among them when their lambda names no
+earlier event. It gives every run waiting at the step the same verdict,
+so the step reads it once. A part that calls a function the program
+defines (`fn`) is read by each run, as one whose lambda names an earlier
+event (`tags.filter(t => t == a.tag)`). An operand of an `and` that waits
+for a sibling holds the event unread: once the sibling has matched, each
+run reads the whole condition of the event it holds, the parts that read
+the event alone with the rest.
 
 Each group keeps the order written. In
-`-> B where region == "eu" and price > a.limit`, a run reads
-`price > a.limit` first. A B below every run's limit counts nothing, with
-or without `region`. A B above a run's limit and without `region` counts
-once in `filters_without_value`, and so does a B whose `region` is `"us"`
-and that has no `price`: the step reads `price > a.limit` before
-`region == "eu"`. The stream's `.where()` counts nothing at the step (see
-below). With many runs waiting, the engine looks up the runs whose
-comparisons an event passes, and visits every run for which one of them
-has no value: while the input event's budget lasts, what a step's
-condition counts is the same with 7 runs waiting as with 8. A run the
-engine does not visit spends none of that budget, so what the budget cuts
-can differ with the number of runs waiting.
+`-> B where region == "eu" and price > a.limit`, the step reads
+`region == "eu"` once per event, then each run reads `price > a.limit`.
+A B whose `region` is `"us"` counts nothing, with or without `price`. A B
+without `region` counts once in `filters_without_value`, however many
+runs wait, and so does a B in `"eu"` without `price`. The stream's
+`.where()` counts nothing at the step (see below). With many runs waiting,
+the engine looks up the runs whose comparisons an event passes, and
+visits every run for which one of them has no value: while the input
+event's budget lasts, what a step's condition counts is the same with 7
+runs waiting as with 8. The parts read once per event spend from the
+input event's budget before any run. A run the engine does not visit
+spends none of that budget, so what the budget cuts can differ with the
+number of runs waiting.
 
 In event time, a sequence restored from a snapshot gives what the
 sequence that never stopped gives, under any budget: the same matches, in
@@ -270,13 +285,14 @@ both branches are when they agree, and unknown otherwise. Read for its
 value, an `and` is false when an operand has none. For an event without
 `flag`, `if flag > 0 then v > x.v else true` has no value, and
 `if flag > 0 and v > 0.0 then v > x.v else true` takes `else`. The parts
-are read in the order a step reads them: `and` stops at its first part
-that is false whatever `x` holds, and `or` at its first true one. The
-event is taken unless the condition is false whatever `x` holds. Any
-other expression that reads `x`, a function call among them, is unknown
-as a whole, and counts nothing. A part without a value that makes the
-condition false counts the event once in `filters_without_value`, as at
-the closure's later events.
+are read in the order a step reads them, those that read the event alone
+first, once per event: `and` stops at its first part that is false
+whatever `x` holds, and `or` at its first true one. The event is taken
+unless the condition is false whatever `x` holds. Any other expression
+that reads `x`, a function call among them, is unknown as a whole, and
+counts nothing. A part without a value that makes the condition false
+counts the event once in `filters_without_value`, as at the closure's
+later events.
 
 ### The time of an event
 
