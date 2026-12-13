@@ -807,31 +807,20 @@ fn advance_inner(
     }
 
     // KLEENE SELF-LOOP: accumulate additional events matching the Kleene state.
-    // The first event enters via the transitions loop; subsequent events match here.
-    //
-    // For self-referencing predicates (e.g., val > rising.val where "rising" is
-    // the Kleene alias), the first event has no previous value to compare against.
-    // We skip the predicate only when:
-    // 1. The Kleene alias is not yet in captured (first entry)
-    // 2. The predicate actually references the Kleene's own alias (self-reference)
+    // The first event enters via the transitions loop, which reads the
+    // closure's condition once (`step_takes`) and captures the closure's
+    // alias; subsequent events match here, the condition reading the event
+    // captured under it.
     let kleene_matches =
         current_state.state_type == StateType::Kleene && current_state.self_loop && {
-            let is_self_ref_first_entry = current_state.alias.as_ref().is_some_and(|a| {
-                !run.captured.contains_key(a.as_str())
-                    && current_state
-                        .predicate
-                        .as_ref()
-                        .is_some_and(|p| predicate_references_alias(p, a))
-            });
-            if is_self_ref_first_entry {
-                // First Kleene entry with self-ref: check event type only
+            debug_assert!(
                 current_state
-                    .event_type
+                    .alias
                     .as_ref()
-                    .is_none_or(|et| *event.event_type == *et)
-            } else {
-                event_matches_state(nfa, &event, current_state, &run.captured, evaluator)
-            }
+                    .is_none_or(|a| run.captured.contains_key(a.as_str())),
+                "a run at a closure's self-loop has captured the closure's alias"
+            );
+            event_matches_state(nfa, &event, current_state, &run.captured, evaluator)
         };
     if kleene_matches {
         // Safety: check Kleene cap before accumulating (prevents 2^n blowup).
