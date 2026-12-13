@@ -635,14 +635,16 @@ fn a_closures_first_event_is_not_taken_when_its_condition_is_false_whatever_the_
     }
 }
 
+/// The event types of [`first_b_of`] and [`later_b`].
+const TYPES: &str = "event A:\n    id: int\n    v: float\n\
+                     event B:\n    v: float\n    w: float\n    k: int\n    flag: int\n\
+                     event C:\n    id: int\n\n";
+
 /// A program of A, B and C with `sequences` after the three types: for an
 /// A with a `v` and one without, what a first B with the fields `b` counts,
 /// and how many matches the C after it completes.
 fn first_b_of(sequences: &str, b: &str) -> Vec<(&'static str, (u64, u64, u64), usize)> {
-    let vpl = format!(
-        "event A:\n    id: int\n    v: float\nevent B:\n    v: float\n    w: float\n    k: int\n    \
-         flag: int\nevent C:\n    id: int\n\n{sequences}"
-    );
+    let vpl = format!("{TYPES}{sequences}");
     [
         ("A with v", r#""id": 1, "v": 1.0, "#),
         ("A without v", r#""id": 1, "#),
@@ -658,17 +660,37 @@ fn first_b_of(sequences: &str, b: &str) -> Vec<(&'static str, (u64, u64, u64), u
     .collect()
 }
 
-/// [`first_b_of`] for `A as a -> all B where <condition> as b -> C`, in a
-/// `pattern` declaration (a stream's `where` takes no `if`).
-fn first_b(condition: &str, b: &str) -> Vec<(&'static str, (u64, u64, u64), usize)> {
-    first_b_of(
-        &format!(
-            "pattern P =\n    A as a\n    -> all B where {condition} as b\n    -> C as c\n    \
-             within 1m\n\nstream Out = P\n    .emit(n: 1)\n"
-        ),
-        b,
+/// `A as a -> <closure> -> C as c`, within a minute, in a `pattern`
+/// declaration (a stream's `where` takes no `if`).
+fn after_a(closure: &str) -> String {
+    format!(
+        "pattern P =\n    A as a\n    -> {closure}\n    -> C as c\n    within 1m\n\n\
+         stream Out = P\n    .emit(n: 1)\n"
     )
 }
+
+/// [`first_b_of`] for `A as a -> all B where <condition> as b -> C`.
+fn first_b(condition: &str, b: &str) -> Vec<(&'static str, (u64, u64, u64), usize)> {
+    first_b_of(&after_a(&format!("all B where {condition} as b")), b)
+}
+
+/// A program of A, B and C with `sequences` after the three types: what a
+/// B with the fields `b` counts at the closure's later events, after an A
+/// with `v == 1.0` and a first B with the fields `first`, and how many
+/// matches the C after it completes.
+fn later_b(sequences: &str, first: &str, b: &str) -> ((u64, u64, u64), usize) {
+    let mut program = compile(&format!("{TYPES}{sequences}"));
+    feed(&mut program, "A", &a_at(0, r#""id": 1, "v": 1.0, "#));
+    feed(&mut program, "B", &a_at(1, first));
+    let later = counts(&mut program, "B", &a_at(2, b));
+    let (emits, _) = outcome(&mut program, "C", &a_at(3, r#""id": 1, "#));
+    (later, emits.len())
+}
+
+/// A later B that the closure does not take, counted once in
+/// `filters_without_value`: the C completes the match of the A and the
+/// first B.
+const LATER_NOT_TAKEN_COUNTED: ((u64, u64, u64), usize) = ((0, 1, 0), 1);
 
 /// The first B is not taken, after an A with a `v` and after one without,
 /// and counts once in `filters_without_value`: the C completes nothing.
@@ -755,6 +777,102 @@ fn a_closures_first_event_without_the_field_it_computes_with_is_not_taken() {
     }
 }
 
+/// A bit operator has no value when an operand has none, as an arithmetic
+/// operator has none: the closure's later events do not take a B without
+/// `k`, and count it. Its first event does not take one either, whether
+/// the A before it has a `v` or not, and counts it.
+#[test]
+fn a_bit_operator_without_an_operand_has_no_value_at_the_first_event() {
+    for condition in [
+        "(k & b.k) == 0",
+        "(k | b.k) > 0",
+        "(k << b.k) >= 0",
+        "~(k + b.k) < 0",
+    ] {
+        let pattern = after_a(&format!("all B where {condition} as b"));
+        assert_eq!(
+            later_b(&pattern, r#""k": 1, "v": 2.0, "#, r#""v": 3.0, "#),
+            LATER_NOT_TAKEN_COUNTED,
+            "later: {condition}"
+        );
+        assert_eq!(
+            first_b(condition, r#""v": 2.0, "#),
+            NOT_TAKEN_COUNTED,
+            "first: {condition}"
+        );
+    }
+}
+
+/// `in` has no value when its left operand has none: `k in [b.k, 2]` has
+/// none for a B without `k`, at the closure's later events and at its
+/// first.
+#[test]
+fn a_membership_without_its_operand_has_no_value_at_the_first_event() {
+    let pattern = after_a("all B where k in [b.k, 2] as b");
+    assert_eq!(
+        later_b(&pattern, r#""k": 1, "v": 2.0, "#, r#""v": 3.0, "#),
+        LATER_NOT_TAKEN_COUNTED,
+        "later"
+    );
+    assert_eq!(
+        first_b("k in [b.k, 2]", r#""v": 2.0, "#),
+        NOT_TAKEN_COUNTED,
+        "first"
+    );
+}
+
+/// An ordering or an arithmetic operator has no value with `null`,
+/// whatever the other side holds: the closure's later events do not take a
+/// B whose `v` is `null`, and count it. Its first event does not take one
+/// either, whether the A before it has a `v` or not, and counts it.
+#[test]
+fn an_ordering_with_null_has_no_value_at_the_first_event() {
+    for closure in [
+        "all B where v > b.v as b",
+        "all B where (v - b.v) > 0.0 as b",
+        "all B.increasing(v) as b",
+    ] {
+        let pattern = after_a(closure);
+        assert_eq!(
+            later_b(&pattern, r#""v": 2.0, "#, r#""v": null, "#),
+            LATER_NOT_TAKEN_COUNTED,
+            "later: {closure}"
+        );
+        assert_eq!(
+            first_b_of(&pattern, r#""v": null, "#),
+            NOT_TAKEN_COUNTED,
+            "first: {closure}"
+        );
+    }
+}
+
+/// `==` has a value with `null` (`null == null` holds): a first B whose `v`
+/// is `null` reads the A with a `v` under `b`, which makes `v == b.v` false
+/// with a value, and after the A without one the equality is unknown and
+/// the B is taken.
+#[test]
+fn an_equality_with_null_stays_unknown_at_the_first_event() {
+    assert_eq!(
+        first_b("v == b.v", r#""v": null, "#),
+        [("A with v", (0, 0, 0), 0), ("A without v", (0, 0, 0), 1)]
+    );
+}
+
+/// For a closure that opens the pattern (`SaseEngine::start_at`): what a
+/// first B with the fields `b` counts, and how many matches the C after it
+/// completes.
+fn opening_b(closure: &str, b: &str) -> ((u64, u64, u64), usize) {
+    let vpl = format!(
+        "event B:\n    v: float\n    k: int\nevent C:\n    id: int\n\n\
+         pattern P =\n    {closure}\n    -> C as c\n    within 1m\n\n\
+         stream Out = P\n    .emit(n: 1)\n"
+    );
+    let mut program = compile(&vpl);
+    let first = counts(&mut program, "B", &a_at(1, b));
+    let (emits, _) = outcome(&mut program, "C", &a_at(2, r#""id": 1, "#));
+    (first, emits.len())
+}
+
 /// A closure that opens the pattern has no event before its first, and its
 /// condition is read in three values (`SaseEngine::start_at`). A B without
 /// `v` gives the comparison no value whatever `b` holds: it opens no run,
@@ -767,21 +885,43 @@ fn a_closure_that_opens_the_pattern_takes_no_first_event_without_the_field_it_co
         "all B where v > b.v * 1.0 as b",
         "all B.increasing(v) as b",
     ] {
-        let vpl = format!(
-            "event B:\n    v: float\n    k: int\nevent C:\n    id: int\n\n\
-             pattern P =\n    {closure}\n    -> C as c\n    within 1m\n\n\
-             stream Out = P\n    .emit(n: 1)\n"
+        assert_eq!(
+            [
+                opening_b(closure, r#""k": 1, "#),
+                opening_b(closure, r#""v": 2.0, "#)
+            ],
+            [((0, 1, 0), 0), ((0, 0, 0), 1)],
+            "{closure}"
         );
-        let got: Vec<_> = [r#""k": 1, "#, r#""v": 2.0, "#]
-            .into_iter()
-            .map(|b| {
-                let mut program = compile(&vpl);
-                let first = counts(&mut program, "B", &a_at(1, b));
-                let (emits, _) = outcome(&mut program, "C", &a_at(2, r#""id": 1, "#));
-                (first, emits.len())
-            })
-            .collect();
-        assert_eq!(got, [((0, 1, 0), 0), ((0, 0, 0), 1)], "{closure}");
+    }
+}
+
+/// The same for a bit operator, for a B without `k`, and for an ordering
+/// and an arithmetic operator with `null`, for a B whose `v` is `null`.
+#[test]
+fn a_closure_that_opens_the_pattern_takes_no_first_event_whose_operand_has_no_value() {
+    for (closure, without, with) in [
+        (
+            "all B where (k & b.k) == 0 as b",
+            r#""v": 2.0, "#,
+            r#""k": 1, "#,
+        ),
+        (
+            "all B where v > b.v as b",
+            r#""v": null, "#,
+            r#""v": 2.0, "#,
+        ),
+        (
+            "all B where (v - b.v) > 0.0 as b",
+            r#""v": null, "#,
+            r#""v": 2.0, "#,
+        ),
+    ] {
+        assert_eq!(
+            [opening_b(closure, without), opening_b(closure, with)],
+            [((0, 1, 0), 0), ((0, 0, 0), 1)],
+            "{closure}"
+        );
     }
 }
 

@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use varpulis_core::Value;
+
 use super::and_op::{AndConfig, AndOption, AndState, NegationInfo};
 use super::enumeration::enumerate_with_filter;
 use super::kleene::{KleeneCapture, KleeneLimits};
@@ -11,7 +13,7 @@ use super::predicate::{
     eval_predicate, event_matches_state, expr_references_alias, note_without_value,
     predicate_references_alias, predicate_value, predicate_verdict, quietly, takes,
 };
-use super::types::{Predicate, StackEntry};
+use super::types::{CompareOp, Predicate, StackEntry};
 
 /// Whether `prev` carries every field the condition reads through `alias`:
 /// a closure's first event then reads its condition with the alias bound to
@@ -98,11 +100,12 @@ enum Reading {
 ///
 /// A part that does not read the alias is read as a step reads it
 /// ([`predicate_verdict`]), or by its value ([`predicate_value`]): `true`,
-/// `false`, or no value for anything else. A comparison, an arithmetic
-/// operator or a minus sign that reads the alias has no value whatever the
-/// alias holds when an operand has none ([`has_no_value`]): `v > x.v` has
-/// none for an event without `v`, and is false for want of one. Any other
-/// part that reads the alias is unknown, and counts nothing.
+/// `false`, or no value for anything else. An operator that reads the
+/// alias has no value whatever the alias holds when the evaluator gives it
+/// none for an operand without a value, or for a `null` one
+/// ([`has_no_value`]): `v > x.v` has none for an event without `v` or whose
+/// `v` is `null`, and is false for want of one. Any other part that reads
+/// the alias is unknown, and counts nothing.
 ///
 /// `and` stops at its first false operand and `or` at its first true one,
 /// unknown operands left behind; read for their value, they have one. `not`
@@ -180,20 +183,36 @@ fn first_entry_verdict(
             _ if has_no_value(expr, event, captured, alias, evaluator) => WITHOUT_VALUE,
             _ => UNKNOWN,
         },
-        // `v > x.v` has no value for an event without `v`.
-        Predicate::CompareRef { field, .. } if event.get(field).is_none() => WITHOUT_VALUE,
-        // A comparison that reads the alias.
+        // `v > x.v` has no value for an event without `v`, and an ordering
+        // has none for an event whose `v` is `null`, whatever the alias
+        // holds: `truth` (predicate.rs) gives `Missing` without the field,
+        // and `compare` gives it for an ordering with `null`, which
+        // `values_compare` does not order.
+        Predicate::CompareRef { field, op, .. } => match event.get(field) {
+            None => WITHOUT_VALUE,
+            Some(Value::Null)
+                if matches!(
+                    op,
+                    CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge
+                ) =>
+            {
+                WITHOUT_VALUE
+            }
+            Some(_) => UNKNOWN,
+        },
+        // A comparison with a literal reads no alias: read above.
         _ => UNKNOWN,
     }
 }
 
 /// Whether `expr`, which reads the alias, has no value whatever the alias
-/// holds, as the evaluator reads it: a comparison, an arithmetic operator
-/// or a minus sign has none when one of its operands has none. An operand
-/// that does not read the alias has none when the evaluator gives it none
-/// (`v` for an event without `v`), read without counting anything; one
-/// that reads the alias, when it is such a part without a value
-/// (`v - x.v`). Without an evaluator, an operand's value cannot be read.
+/// holds, as the evaluator reads it. An operator other than `and`, `or`,
+/// `xor`, `is` and `not` has none when an operand has none, and an
+/// ordering, an arithmetic or a bit operator has none when an operand is
+/// `null`. An operand that does not read the alias is read without counting
+/// anything (`v` for an event without `v` has no value); one that reads it
+/// has none when it is such a part without a value (`v - x.v`). Without an
+/// evaluator, an operand's value cannot be read.
 fn has_no_value(
     expr: &varpulis_core::ast::Expr,
     event: &varpulis_core::Event,
@@ -202,38 +221,67 @@ fn has_no_value(
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> bool {
     use varpulis_core::ast::{BinOp, Expr, UnaryOp};
-    let (first, second) = match expr {
-        Expr::Binary {
-            op:
-                BinOp::Eq
-                | BinOp::NotEq
-                | BinOp::Lt
-                | BinOp::Le
-                | BinOp::Gt
-                | BinOp::Ge
-                | BinOp::Add
-                | BinOp::Sub
-                | BinOp::Mul
-                | BinOp::Div
-                | BinOp::Mod
-                | BinOp::Pow,
-            left,
-            right,
-        } => (left.as_ref(), Some(right.as_ref())),
-        Expr::Unary {
-            op: UnaryOp::Neg,
-            expr: operand,
-        } => (operand.as_ref(), None),
+    // The evaluator's generic arms (`eval_inner` in the runtime's
+    // evaluator.rs) read every operand first and have no value when one has
+    // none: `Expr::Binary` (`let left_val = eval_ref(left, ..)?;`, then
+    // `right`) and `Expr::Unary` (`let val = eval_ref(inner, ..)?;`).
+    // `and`, `or`, `xor`, `is` and `not` have arms of their own, which give
+    // a value without one. An operator added later falls where those arms
+    // put it.
+    let (first, second, null_gives_none) = match expr {
+        Expr::Binary { op, left, right }
+            if !matches!(op, BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Is) =>
+        {
+            (left.as_ref(), Some(right.as_ref()), none_with_null(*op))
+        }
+        // `arith::negate` and `arith::bit_not` give `null` no value.
+        Expr::Unary { op, expr: operand } if !matches!(op, UnaryOp::Not) => (
+            operand.as_ref(),
+            None,
+            matches!(op, UnaryOp::Neg | UnaryOp::BitNot),
+        ),
         _ => return false,
     };
     let without_value = |operand: &Expr| {
         if expr_references_alias(operand, alias) {
             has_no_value(operand, event, captured, alias, evaluator)
         } else {
-            evaluator.is_some_and(|eval| eval.eval_uncounted(operand, event, captured).is_none())
+            evaluator.is_some_and(|eval| match eval.eval_uncounted(operand, event, captured) {
+                None => true,
+                Some(Value::Null) => null_gives_none,
+                Some(_) => false,
+            })
         }
     };
     without_value(first) || second.is_some_and(without_value)
+}
+
+/// Whether `op` has no value when an operand is `null`, whatever the other
+/// holds. The evaluator's `binary` (evaluator.rs) orders two numbers, two
+/// strings, two timestamps or two durations and nothing else, and gives
+/// the arithmetic and bit operators to `varpulis_core::arith::binary`,
+/// which combines nothing with `null`. `==` and `!=` have a value with
+/// `null`, and so may `in` and `not in`: `null in [x.k, 2]` turns on `x.k`.
+fn none_with_null(op: varpulis_core::ast::BinOp) -> bool {
+    use varpulis_core::ast::BinOp;
+    matches!(
+        op,
+        BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Mod
+            | BinOp::Pow
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr
+    )
 }
 
 /// `left and right` in three values: `right` is read only when `left` is

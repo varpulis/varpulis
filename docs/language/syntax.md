@@ -255,17 +255,20 @@ the closure gives `x` a value). When the event the step before took
 carries every field the condition reads through `x`, the condition reads
 that event under `x`: `.increasing()` and `.decreasing()` compare the
 first event with it. Otherwise, and when no step comes before, a read of
-`x` is unknown. A comparison, an arithmetic operator or a minus sign has
-no value when an operand has none, whatever `x` holds: `v > x.v` and
-`(v - x.v) > 0.0` have none for an event without `v`, and such an event
-is not taken, as at the closure's later events. `and`, `or`, `not` and
-`if` combine in three-valued logic. An `if` reads its condition and its
-branches by their value, as at the closure's later events: a condition
-that is true or false takes its branch, one without a value gives the
-`if` none, and under an unknown one the `if` is what both branches are
-when they agree, and unknown otherwise. Read for its value, an `and` is
-false when an operand has none. For an event without `flag`,
-`if flag > 0 then v > x.v else true` has no value, and
+`x` is unknown. An arithmetic, bitwise, comparison or membership operator
+other than `is` has no value when an operand has none, whatever `x`
+holds, and `<`, `<=`, `>`, `>=` and the arithmetic and bitwise operators
+have none when an operand is `null`: `v > x.v` and `(v - x.v) > 0.0`
+have none for an event without `v` and for one whose `v` is `null`, and
+`(k & x.k) == 0` and `k in [x.k, 2]` have none for an event without `k`.
+Such an event is not taken, as at the closure's later events. `and`,
+`or`, `not` and `if` combine in three-valued logic. An `if` reads its
+condition and its branches by their value, as at the closure's later
+events: a condition that is true or false takes its branch, one without
+a value gives the `if` none, and under an unknown one the `if` is what
+both branches are when they agree, and unknown otherwise. Read for its
+value, an `and` is false when an operand has none. For an event without
+`flag`, `if flag > 0 then v > x.v else true` has no value, and
 `if flag > 0 and v > 0.0 then v > x.v else true` takes `else`. The parts
 are read in the order a step reads them: `and` stops at its first part
 that is false whatever `x` holds, and `or` at its first true one. The

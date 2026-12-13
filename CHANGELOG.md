@@ -747,19 +747,22 @@ An operation has a value or none. An expression without a value makes a
   and when no step comes before, the condition is read in three values
   only, in the order above, a read of the alias unknown, and the event is
   taken unless the condition is false whatever the alias would hold:
-  `not (if b.v > 1.0 then true else true)` takes no first event. A
-  comparison, an arithmetic operator or a minus sign has no value when an
-  operand has none, whatever the alias holds, so `v > b.v` and
-  `.increasing(v)` take no first event without `v`, as at the closure's
-  later events. An `if` reads its condition and its branches by their
-  value, as at the closure's later events: `true` and `false` take their
-  branch, any other value, or none, gives the `if` none, and an `and`
-  read for its value is false when an operand has none.
-  `if flag > 0 then v > b.v else true` takes no first event without
-  `flag`, and `if flag > 0 and v > 0.0 then v > b.v else true` takes
-  `else`. A part without a value that makes the condition false counts
-  the event once in `filters_without_value`, as at the closure's later
-  events, and a part that reads the alias counts nothing else.
+  `not (if b.v > 1.0 then true else true)` takes no first event. An
+  arithmetic, bitwise, comparison or membership operator other than `is`
+  has no value when an operand has none, whatever the alias holds, and
+  `<`, `<=`, `>`, `>=` and the arithmetic and bitwise operators have none
+  when an operand is `null`, so `v > b.v` and `.increasing(v)` take no
+  first event without `v` or whose `v` is `null`, and `(k & b.k) == 0`
+  none without `k`, as at the closure's later events. An `if` reads its
+  condition and its branches by their value, as at the closure's later
+  events: `true` and `false` take their branch, any other value, or none,
+  gives the `if` none, and an `and` read for its value is false when an
+  operand has none. `if flag > 0 then v > b.v else true` takes no first
+  event without `flag`, and
+  `if flag > 0 and v > 0.0 then v > b.v else true` takes `else`. A part
+  without a value that makes the condition false counts the event once in
+  `filters_without_value`, as at the closure's later events, and a part
+  that reads the alias counts nothing else.
 - The rest is read after the comparisons: in
   `-> B where region == "eu" and price > a.limit`, a B whose `region` is
   `"us"` and that has no `price` counts once in `filters_without_value`.
