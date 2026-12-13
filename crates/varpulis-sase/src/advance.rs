@@ -9,7 +9,7 @@ use super::negation::NegationConstraint;
 use super::nfa::{Nfa, State, StateType};
 use super::predicate::{
     eval_predicate, event_matches_state, expr_references_alias, note_without_value,
-    predicate_references_alias, predicate_verdict, quietly, takes,
+    predicate_references_alias, predicate_value, predicate_verdict, quietly, takes,
 };
 use super::types::{Predicate, StackEntry};
 
@@ -53,7 +53,7 @@ fn prev_event_has_referenced_fields(
 /// ([`first_entry_verdict`]). When a part without a value made it false,
 /// the event is noted ([`note_without_value`]). In
 /// `(v > x.v * 1.1 and ok == 1) or flag == 2`, an event with `ok == 0` and
-/// `flag == 1` is not taken.
+/// `flag == 1` is not taken, nor is one without `v` and with `flag == 1`.
 pub(crate) fn takes_on_first_entry(
     pred: &Predicate,
     event: &varpulis_core::Event,
@@ -61,7 +61,8 @@ pub(crate) fn takes_on_first_entry(
     alias: &str,
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> bool {
-    let (truth, without_value) = first_entry_verdict(pred, event, captured, alias, evaluator);
+    let (truth, without_value) =
+        first_entry_verdict(pred, event, captured, alias, evaluator, Reading::Condition);
     if without_value {
         note_without_value();
     }
@@ -72,85 +73,167 @@ pub(crate) fn takes_on_first_entry(
 /// (`None`), and whether a part without a value made it false.
 type Verdict = (Option<bool>, bool);
 
-/// [`takes_on_first_entry`]'s reading, once, in the condition's order. A
-/// part that does not read the alias is read as a step reads it
-/// ([`predicate_verdict`]). One that reads it is unknown, and counts
-/// nothing: `and` stops at its first false operand and `or` at its first
-/// true one, unknown operands left behind; `not` turns true into false and
-/// false into true. An `if` reads a condition that does not read the alias
-/// by its value, as the evaluator reads an `if`'s condition
-/// ([`if_condition`]): with no `true` or `false` there, the `if` has no
-/// value, and is false for want of one. An `if` whose condition reads the
-/// alias and is unknown is what both its branches are when they agree, and
-/// unknown otherwise.
+/// A part false for want of a value; read for its value, a part without
+/// one.
+const WITHOUT_VALUE: Verdict = (Some(false), true);
+
+/// A part that reads the alias, whose value turns on what the alias holds.
+const UNKNOWN: Verdict = (None, false);
+
+/// How the evaluator reads a part, and [`first_entry_verdict`] with it.
+#[derive(Clone, Copy)]
+enum Reading {
+    /// As the top of a step's condition (the evaluator's `filter_verdict`):
+    /// an `and` or an `or` that an operand without a value decides is false
+    /// for want of a value.
+    Condition,
+    /// For its value, as the evaluator reads an `if`'s condition and
+    /// branches and the operand of a `not`: `and`, `or` and `xor` always
+    /// have one there, an operand without a value counting as false.
+    Value,
+}
+
+/// [`takes_on_first_entry`]'s reading, once, in the condition's order, each
+/// part in the context the evaluator reads it in ([`Reading`]).
+///
+/// A part that does not read the alias is read as a step reads it
+/// ([`predicate_verdict`]), or by its value ([`predicate_value`]): `true`,
+/// `false`, or no value for anything else. A comparison, an arithmetic
+/// operator or a minus sign that reads the alias has no value whatever the
+/// alias holds when an operand has none ([`has_no_value`]): `v > x.v` has
+/// none for an event without `v`, and is false for want of one. Any other
+/// part that reads the alias is unknown, and counts nothing.
+///
+/// `and` stops at its first false operand and `or` at its first true one,
+/// unknown operands left behind; read for their value, they have one. `not`
+/// reads its operand for its value, and turns true into false, and false or
+/// no value into true. An `if` reads its condition and its branches for
+/// their value: a condition true or false picks its branch, one without a
+/// value gives the `if` none, and under an unknown one the `if` is what both
+/// branches are when they agree, and unknown otherwise.
 fn first_entry_verdict(
     pred: &Predicate,
     event: &varpulis_core::Event,
     captured: &rustc_hash::FxHashMap<String, SharedEvent>,
     alias: &str,
     evaluator: Option<&dyn ExprEvaluator>,
+    reading: Reading,
 ) -> Verdict {
     use varpulis_core::ast::{BinOp, Expr, UnaryOp};
     if pred.as_inherited().is_some() || !predicate_references_alias(pred, alias) {
-        let (holds, without_value) = predicate_verdict(pred, event, captured, evaluator);
-        return (Some(holds), without_value);
+        return match reading {
+            Reading::Condition => {
+                let (holds, without_value) = predicate_verdict(pred, event, captured, evaluator);
+                (Some(holds), without_value)
+            }
+            Reading::Value => predicate_value(pred, event, captured, evaluator)
+                .map_or(WITHOUT_VALUE, |holds| (Some(holds), false)),
+        };
     }
-    let part = |p: &Predicate| first_entry_verdict(p, event, captured, alias, evaluator);
-    let sub = |e: &Expr| part(&Predicate::Expr(Box::new(e.clone())));
+    let part =
+        |p: &Predicate, reading| first_entry_verdict(p, event, captured, alias, evaluator, reading);
+    let sub = |e: &Expr, reading| part(&Predicate::Expr(Box::new(e.clone())), reading);
+    // Read for its value, an `and` or an `or` has one.
+    let logical = |(truth, without_value): Verdict| match reading {
+        Reading::Condition => (truth, without_value),
+        Reading::Value => (truth, false),
+    };
     match pred {
-        Predicate::And(l, r) => both(part(l), || part(r)),
-        Predicate::Or(l, r) => either(part(l), || part(r)),
-        Predicate::Not(inner) => negated(part(inner)),
+        Predicate::And(l, r) => logical(both(part(l, reading), || part(r, reading))),
+        Predicate::Or(l, r) => logical(either(part(l, reading), || part(r, reading))),
+        Predicate::Not(inner) => negated(part(inner, Reading::Value)),
         Predicate::Expr(expr) => match expr.as_ref() {
             Expr::Binary {
                 op: BinOp::And,
                 left,
                 right,
-            } => both(sub(left), || sub(right)),
+            } => logical(both(sub(left, reading), || sub(right, reading))),
             Expr::Binary {
                 op: BinOp::Or,
                 left,
                 right,
-            } => either(sub(left), || sub(right)),
+            } => logical(either(sub(left, reading), || sub(right, reading))),
             Expr::Unary {
                 op: UnaryOp::Not,
                 expr: inner,
-            } => negated(sub(inner)),
-            // A known condition picks its branch, and one that does not
-            // read the alias and has no value gives the `if` none. Under an
-            // unknown one, a part without a value made both branches false
-            // only when it did in each.
+            } => negated(sub(inner, Reading::Value)),
             Expr::If {
                 cond,
                 then_branch,
                 else_branch,
-            } => {
-                let known = if expr_references_alias(cond, alias) {
-                    sub(cond).0
-                } else {
-                    let Some(holds) = if_condition(cond, event, captured, evaluator) else {
-                        return (Some(false), true);
-                    };
-                    Some(holds)
-                };
-                match known {
-                    Some(true) => sub(then_branch),
-                    Some(false) => sub(else_branch),
-                    None => {
-                        let (then, other) = (sub(then_branch), sub(else_branch));
-                        if then.0 == other.0 {
-                            (then.0, then.1 && other.1)
-                        } else {
-                            (None, false)
-                        }
+            } => match sub(cond, Reading::Value) {
+                (Some(true), _) => sub(then_branch, Reading::Value),
+                (Some(false), false) => sub(else_branch, Reading::Value),
+                (Some(false), true) => WITHOUT_VALUE,
+                // Under an unknown condition, a part without a value made
+                // both branches false only when it did in each.
+                (None, _) => {
+                    let then = sub(then_branch, Reading::Value);
+                    let other = sub(else_branch, Reading::Value);
+                    if then.0 == other.0 {
+                        (then.0, then.1 && other.1)
+                    } else {
+                        UNKNOWN
                     }
                 }
-            }
-            _ => (None, false),
+            },
+            _ if has_no_value(expr, event, captured, alias, evaluator) => WITHOUT_VALUE,
+            _ => UNKNOWN,
         },
+        // `v > x.v` has no value for an event without `v`.
+        Predicate::CompareRef { field, .. } if event.get(field).is_none() => WITHOUT_VALUE,
         // A comparison that reads the alias.
-        _ => (None, false),
+        _ => UNKNOWN,
     }
+}
+
+/// Whether `expr`, which reads the alias, has no value whatever the alias
+/// holds, as the evaluator reads it: a comparison, an arithmetic operator
+/// or a minus sign has none when one of its operands has none. An operand
+/// that does not read the alias has none when the evaluator gives it none
+/// (`v` for an event without `v`), read without counting anything; one
+/// that reads the alias, when it is such a part without a value
+/// (`v - x.v`). Without an evaluator, an operand's value cannot be read.
+fn has_no_value(
+    expr: &varpulis_core::ast::Expr,
+    event: &varpulis_core::Event,
+    captured: &rustc_hash::FxHashMap<String, SharedEvent>,
+    alias: &str,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
+    use varpulis_core::ast::{BinOp, Expr, UnaryOp};
+    let (first, second) = match expr {
+        Expr::Binary {
+            op:
+                BinOp::Eq
+                | BinOp::NotEq
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Mod
+                | BinOp::Pow,
+            left,
+            right,
+        } => (left.as_ref(), Some(right.as_ref())),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr: operand,
+        } => (operand.as_ref(), None),
+        _ => return false,
+    };
+    let without_value = |operand: &Expr| {
+        if expr_references_alias(operand, alias) {
+            has_no_value(operand, event, captured, alias, evaluator)
+        } else {
+            evaluator.is_some_and(|eval| eval.eval_uncounted(operand, event, captured).is_none())
+        }
+    };
+    without_value(first) || second.is_some_and(without_value)
 }
 
 /// `left and right` in three values: `right` is read only when `left` is
@@ -162,7 +245,7 @@ fn both(left: Verdict, right: impl FnOnce() -> Verdict) -> Verdict {
     let right = right();
     match (left.0, right.0) {
         (Some(true), _) | (_, Some(false)) => right,
-        _ => (None, false),
+        _ => UNKNOWN,
     }
 }
 
@@ -177,32 +260,14 @@ fn either(left: Verdict, right: impl FnOnce() -> Verdict) -> Verdict {
     match (left.0, right.0) {
         (_, Some(true)) => right,
         (Some(false), Some(false)) => (Some(false), left.1 || right.1),
-        _ => (None, false),
+        _ => UNKNOWN,
     }
 }
 
-/// `not part` in three values. A part without a value makes `not` true,
-/// as in a step's condition.
+/// `not part`, its operand read for its value, in three values. A part
+/// without a value makes `not` true, as in a step's condition.
 fn negated((truth, _): Verdict) -> Verdict {
     (truth.map(|holds| !holds), false)
-}
-
-/// An `if`'s condition read as the evaluator reads it, by its value: `true`
-/// or `false`, and `None` for any other value or none. There `and` and `or`
-/// always have a value: `flag > 0 and v > 0.0` is false for an event
-/// without `flag`, where `flag > 0` alone has none. A literal needs no
-/// evaluator; without one, any other expression has no value.
-fn if_condition(
-    cond: &varpulis_core::ast::Expr,
-    event: &varpulis_core::Event,
-    captured: &rustc_hash::FxHashMap<String, SharedEvent>,
-    evaluator: Option<&dyn ExprEvaluator>,
-) -> Option<bool> {
-    match (cond, evaluator) {
-        (varpulis_core::ast::Expr::Bool(holds), _) => Some(*holds),
-        (_, Some(eval)) => eval.eval(cond, event, captured)?.as_bool(),
-        (_, None) => None,
-    }
 }
 use super::run::{OrFamily, Run};
 use super::types::{EmissionMode, MatchResult, SelectionStrategy, SharedEvent};

@@ -255,19 +255,23 @@ the closure gives `x` a value). When the event the step before took
 carries every field the condition reads through `x`, the condition reads
 that event under `x`: `.increasing()` and `.decreasing()` compare the
 first event with it. Otherwise, and when no step comes before, a read of
-`x` is unknown. `and`, `or`, `not` and `if` combine in three-valued
-logic: an `if` whose condition is known takes its branch, one whose
-condition has no value has none, and one whose condition is unknown is
-unknown unless both branches agree. An `if` reads a condition that does
-not read `x` by its value, as at the closure's later events. For an
-event without `flag`, `if flag > 0 then v > x.v else true` has no value,
-and `if flag > 0 and v > 0.0 then v > x.v else true` takes `else`: an
-`and` read for its value is false when an operand has none. The parts are
-read in the order a step reads them: `and` stops at its first part that
-is false whatever `x` holds, and `or` at its first true one. The event is
-taken unless the condition is false whatever `x` holds. Any other
-expression that reads `x`, a function call among them, is unknown as a
-whole, and counts nothing. A part without a value that makes the
+`x` is unknown. A comparison, an arithmetic operator or a minus sign has
+no value when an operand has none, whatever `x` holds: `v > x.v` and
+`(v - x.v) > 0.0` have none for an event without `v`, and such an event
+is not taken, as at the closure's later events. `and`, `or`, `not` and
+`if` combine in three-valued logic. An `if` reads its condition and its
+branches by their value, as at the closure's later events: a condition
+that is true or false takes its branch, one without a value gives the
+`if` none, and under an unknown one the `if` is what both branches are
+when they agree, and unknown otherwise. Read for its value, an `and` is
+false when an operand has none. For an event without `flag`,
+`if flag > 0 then v > x.v else true` has no value, and
+`if flag > 0 and v > 0.0 then v > x.v else true` takes `else`. The parts
+are read in the order a step reads them: `and` stops at its first part
+that is false whatever `x` holds, and `or` at its first true one. The
+event is taken unless the condition is false whatever `x` holds. Any
+other expression that reads `x`, a function call among them, is unknown
+as a whole, and counts nothing. A part without a value that makes the
 condition false counts the event once in `filters_without_value`, as at
 the closure's later events.
 

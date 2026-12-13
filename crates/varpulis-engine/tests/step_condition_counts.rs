@@ -635,18 +635,13 @@ fn a_closures_first_event_is_not_taken_when_its_condition_is_false_whatever_the_
     }
 }
 
-/// `A as a -> all B where (if <condition> then v > b.v else true) as b ->
-/// C`, in a `pattern` declaration (a stream's `where` takes no `if`). For
-/// an A with a `v` and one without: what a first B with a `v` and no `flag`
-/// counts, and how many matches the C after it completes.
-fn first_b_without_flag(condition: &str) -> Vec<(&'static str, (u64, u64, u64), usize)> {
+/// A program of A, B and C with `sequences` after the three types: for an
+/// A with a `v` and one without, what a first B with the fields `b` counts,
+/// and how many matches the C after it completes.
+fn first_b_of(sequences: &str, b: &str) -> Vec<(&'static str, (u64, u64, u64), usize)> {
     let vpl = format!(
-        "event A:\n    id: int\n    v: float\nevent B:\n    v: float\n    flag: int\n\
-         event C:\n    id: int\n\n\
-         pattern P =\n    A as a\n    \
-         -> all B where (if {condition} then v > b.v else true) as b\n    \
-         -> C as c\n    within 1m\n\n\
-         stream Out = P\n    .emit(n: 1)\n"
+        "event A:\n    id: int\n    v: float\nevent B:\n    v: float\n    w: float\n    k: int\n    \
+         flag: int\nevent C:\n    id: int\n\n{sequences}"
     );
     [
         ("A with v", r#""id": 1, "v": 1.0, "#),
@@ -656,12 +651,29 @@ fn first_b_without_flag(condition: &str) -> Vec<(&'static str, (u64, u64, u64), 
     .map(|(label, a)| {
         let mut program = compile(&vpl);
         feed(&mut program, "A", &a_at(0, a));
-        let first = counts(&mut program, "B", &a_at(1, r#""v": 2.0, "#));
+        let first = counts(&mut program, "B", &a_at(1, b));
         let (emits, _) = outcome(&mut program, "C", &a_at(2, r#""id": 1, "#));
         (label, first, emits.len())
     })
     .collect()
 }
+
+/// [`first_b_of`] for `A as a -> all B where <condition> as b -> C`, in a
+/// `pattern` declaration (a stream's `where` takes no `if`).
+fn first_b(condition: &str, b: &str) -> Vec<(&'static str, (u64, u64, u64), usize)> {
+    first_b_of(
+        &format!(
+            "pattern P =\n    A as a\n    -> all B where {condition} as b\n    -> C as c\n    \
+             within 1m\n\nstream Out = P\n    .emit(n: 1)\n"
+        ),
+        b,
+    )
+}
+
+/// The first B is not taken, after an A with a `v` and after one without,
+/// and counts once in `filters_without_value`: the C completes nothing.
+const NOT_TAKEN_COUNTED: [(&str, (u64, u64, u64), usize); 2] =
+    [("A with v", (0, 1, 0), 0), ("A without v", (0, 1, 0), 0)];
 
 /// `if flag > 0 then v > b.v else true`: a B without `flag` gives the `if`
 /// no value whatever `b` holds, as the evaluator reads an `if` at the
@@ -671,8 +683,8 @@ fn first_b_without_flag(condition: &str) -> Vec<(&'static str, (u64, u64, u64), 
 #[test]
 fn a_closures_first_event_whose_if_condition_has_no_value_is_not_taken() {
     assert_eq!(
-        first_b_without_flag("flag > 0"),
-        [("A with v", (0, 1, 0), 0), ("A without v", (0, 1, 0), 0)],
+        first_b("(if flag > 0 then v > b.v else true)", r#""v": 2.0, "#),
+        NOT_TAKEN_COUNTED,
         "(A, the first B's counts, matches)"
     );
 }
@@ -685,9 +697,133 @@ fn a_closures_first_event_whose_if_condition_has_no_value_is_not_taken() {
 #[test]
 fn a_closures_first_event_reads_its_if_condition_by_its_value() {
     assert_eq!(
-        first_b_without_flag("flag > 0 and v > 0.0"),
+        first_b(
+            "(if flag > 0 and v > 0.0 then v > b.v else true)",
+            r#""v": 2.0, "#
+        ),
         [("A with v", (0, 0, 0), 1), ("A without v", (0, 0, 0), 1)],
         "(A, the first B's counts, matches)"
+    );
+}
+
+/// `v > b.v` has no value for a B without `v`, whatever `b` holds. The
+/// closure's later events do not take such a B, and its first event is not
+/// taken either, whether the A before it has a `v` (the condition reads the
+/// A under `b`) or not (three values): it counts once in
+/// `filters_without_value`, in a stream as in a `pattern` declaration.
+#[test]
+fn a_closures_first_event_without_the_field_it_compares_is_not_taken() {
+    let stream = "stream S = A as a\n    -> all B where v > b.v as b\n    -> C as c\n    \
+                  .within(1m)\n    .emit(n: 1)\n";
+    assert_eq!(
+        first_b_of(stream, r#""k": 1, "#),
+        NOT_TAKEN_COUNTED,
+        "stream"
+    );
+    assert_eq!(
+        first_b("v > b.v", r#""k": 1, "#),
+        NOT_TAKEN_COUNTED,
+        "pattern"
+    );
+}
+
+/// The same through `.increasing(v)`.
+#[test]
+fn an_increasing_closures_first_event_without_its_field_is_not_taken() {
+    let pattern = "pattern P =\n    A as a\n    -> all B.increasing(v) as b\n    -> C as c\n    \
+                   within 1m\n\nstream Out = P\n    .emit(n: 1)\n";
+    assert_eq!(first_b_of(pattern, r#""k": 1, "#), NOT_TAKEN_COUNTED);
+}
+
+/// An arithmetic operator and a minus sign have no value when an operand
+/// has none, as a comparison has none: `v > b.v * 1.0`, `(v - b.v) > 0.0`
+/// and `-v < -b.v` have none for a B without `v`, whatever `b` holds, and
+/// the first B is not taken. A B with a `v` is taken.
+#[test]
+fn a_closures_first_event_without_the_field_it_computes_with_is_not_taken() {
+    for condition in ["v > b.v * 1.0", "(v - b.v) > 0.0", "-v < -b.v"] {
+        assert_eq!(
+            first_b(condition, r#""k": 1, "#),
+            NOT_TAKEN_COUNTED,
+            "{condition}"
+        );
+        assert_eq!(
+            first_b(condition, r#""v": 2.0, "#),
+            [("A with v", (0, 0, 0), 1), ("A without v", (0, 0, 0), 1)],
+            "{condition}"
+        );
+    }
+}
+
+/// A closure that opens the pattern has no event before its first, and its
+/// condition is read in three values (`SaseEngine::start_at`). A B without
+/// `v` gives the comparison no value whatever `b` holds: it opens no run,
+/// counts once in `filters_without_value`, and the C after it completes
+/// nothing. A B with a `v` opens one.
+#[test]
+fn a_closure_that_opens_the_pattern_takes_no_first_event_without_the_field_it_compares() {
+    for closure in [
+        "all B where v > b.v as b",
+        "all B where v > b.v * 1.0 as b",
+        "all B.increasing(v) as b",
+    ] {
+        let vpl = format!(
+            "event B:\n    v: float\n    k: int\nevent C:\n    id: int\n\n\
+             pattern P =\n    {closure}\n    -> C as c\n    within 1m\n\n\
+             stream Out = P\n    .emit(n: 1)\n"
+        );
+        let got: Vec<_> = [r#""k": 1, "#, r#""v": 2.0, "#]
+            .into_iter()
+            .map(|b| {
+                let mut program = compile(&vpl);
+                let first = counts(&mut program, "B", &a_at(1, b));
+                let (emits, _) = outcome(&mut program, "C", &a_at(2, r#""id": 1, "#));
+                (first, emits.len())
+            })
+            .collect();
+        assert_eq!(got, [((0, 1, 0), 0), ((0, 0, 0), 1)], "{closure}");
+    }
+}
+
+/// `if v > b.v then true else true`: for a B without `v`, the condition has
+/// no value whatever `b` holds, and the `if` has none, as the evaluator
+/// reads it at the closure's later events. The first B is not taken, and
+/// counts once in `filters_without_value`.
+#[test]
+fn an_if_whose_condition_has_no_value_whatever_the_alias_holds_has_none() {
+    assert_eq!(
+        first_b("(if v > b.v then true else true)", r#""k": 1, "#),
+        NOT_TAKEN_COUNTED
+    );
+}
+
+/// `if flag > 0 and b.v > 1.0 then v > 0.0 else true`: an `if` reads its
+/// condition by its value, where an `and` with an operand without a value
+/// is false. A B without `flag` takes `else` and counts nothing, and the C
+/// completes the match.
+#[test]
+fn an_if_reads_an_and_in_its_condition_by_its_value() {
+    assert_eq!(
+        first_b(
+            "(if flag > 0 and b.v > 1.0 then v > 0.0 else true)",
+            r#""v": 2.0, "#
+        ),
+        [("A with v", (0, 0, 0), 1), ("A without v", (0, 0, 0), 1)]
+    );
+}
+
+/// `if k > 0 then (w > 0.0 and v > b.v) else true`: an `if` reads its
+/// branches by their value, where `w > 0.0 and v > b.v` is false for a B
+/// without `w`. The first B is not taken and counts nothing, as at the
+/// closure's later events.
+#[test]
+fn an_if_reads_its_branch_by_its_value() {
+    assert_eq!(
+        first_b(
+            "(if k > 0 then (w > 0.0 and v > b.v) else true)",
+            r#""k": 1, "v": 2.0, "#
+        ),
+        [("A with v", (0, 0, 0), 0), ("A without v", (0, 0, 0), 0)]
     );
 }
 
