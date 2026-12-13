@@ -101,7 +101,8 @@ pub(crate) struct EventParts {
     marked: Vec<usize>,
     /// Between [`EventParts::read_before_runs`] and
     /// [`EventParts::end_pass`]: every condition a run reads was read
-    /// before the runs. Checked in debug builds.
+    /// before the runs. Kept and checked in debug builds only.
+    #[cfg(debug_assertions)]
     pass: bool,
 }
 
@@ -252,7 +253,10 @@ impl EventParts {
         evaluator: Option<&dyn ExprEvaluator>,
     ) {
         self.generation += 1;
-        self.pass = true;
+        #[cfg(debug_assertions)]
+        {
+            self.pass = true;
+        }
         // When no run can wait on a site read for this type, there is
         // nothing to read: a start reads its condition afresh.
         if !self.waits {
@@ -378,9 +382,14 @@ impl EventParts {
     }
 
     /// The pass over the runs is over: a condition read from here on (a
-    /// start) may not have been read before.
+    /// start) may not have been read before. Nothing to do in a release
+    /// build.
+    #[inline]
     pub(crate) fn end_pass(&mut self) {
-        self.pass = false;
+        #[cfg(debug_assertions)]
+        {
+            self.pass = false;
+        }
     }
 
     /// What the parts read once per event gave `site` for the event being
@@ -428,10 +437,13 @@ impl EventParts {
         let holds = match self.verdict(site) {
             Some(holds) => holds,
             None => {
-                debug_assert!(
+                #[cfg(debug_assertions)]
+                assert!(
                     !(checked && self.pass),
                     "a condition a run reads was not read before the runs"
                 );
+                #[cfg(not(debug_assertions))]
+                let _ = checked;
                 takes(
                     &self.sites[site].event,
                     event,
