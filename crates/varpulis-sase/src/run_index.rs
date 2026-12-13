@@ -372,10 +372,6 @@ struct Parked {
     plain_pos: usize,
     /// See [`ParkKey::text_bounds`].
     text_bounds: u64,
-    /// The deadlines it was filed under, in `RunIndex::deadlines` and
-    /// `RunIndex::event_time_deadlines`.
-    deadline: Option<Timestamp>,
-    event_time_deadline: Option<DateTime<Utc>>,
 }
 
 /// The runs filed in one NFA state, and the kind of their bounds.
@@ -544,6 +540,13 @@ impl RunIndex {
 
     /// Where `run` would be filed, or `None` if it has to stay with the
     /// runs every event visits.
+    ///
+    /// A filed run keeps its deadlines while it is filed, and leaves the
+    /// index under them ([`RunIndex::remove`]). Only an `and` moves them
+    /// (`advance::admit_event_time`, for an event stamped before the run's
+    /// first), and no run in an `and` is filed here. The event that takes
+    /// a filed run into an `and` is stamped at or after the run's latest
+    /// event, as the run hides any other, so it moves neither.
     pub(crate) fn key_for(&self, run: &Run) -> Option<ParkKey> {
         let plan = self.plan.plans.get(run.current_state)?.as_ref()?;
         if run.invalidated
@@ -641,8 +644,6 @@ impl RunIndex {
             range: range.clone(),
             plain_pos: 0,
             text_bounds,
-            deadline,
-            event_time_deadline,
         });
         self.filed[state].add(text_bounds);
 
@@ -985,11 +986,18 @@ impl RunIndex {
             }
         }
 
-        if let Some(deadline) = parked.deadline {
-            self.deadlines.remove(&(deadline, slot));
+        // The run leaves under the deadlines it was filed under, which are
+        // its own (see `RunIndex::key_for`).
+        if let Some(deadline) = parked.run.deadline {
+            let found = self.deadlines.remove(&(deadline, slot));
+            debug_assert!(found, "a filed run's deadline moved while it was filed");
         }
-        if let Some(deadline) = parked.event_time_deadline {
-            self.event_time_deadlines.remove(&(deadline, slot));
+        if let Some(deadline) = parked.run.event_time_deadline {
+            let found = self.event_time_deadlines.remove(&(deadline, slot));
+            debug_assert!(
+                found,
+                "a filed run's event-time deadline moved while it was filed"
+            );
         }
         parked.run
     }
