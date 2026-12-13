@@ -747,10 +747,14 @@ An operation has a value or none. An expression without a value makes a
   and when no step comes before, the condition is read in three values
   only, in the order above, a read of the alias unknown, and the event is
   taken unless the condition is false whatever the alias would hold:
-  `not (if b.v > 1.0 then true else true)` takes no first event. A part
-  without a value that makes the condition false counts the event once in
-  `filters_without_value`, as at the closure's later events, and a part
-  that reads the alias counts nothing.
+  `not (if b.v > 1.0 then true else true)` takes no first event. An `if`
+  whose condition does not read the alias reads it by its value, as at
+  the closure's later events: `true` and `false` take their branch, and
+  any other value, or none, gives the `if` none, so
+  `if flag > 0 then v > b.v else true` takes no first event without
+  `flag`. A part without a value that makes the condition false counts
+  the event once in `filters_without_value`, as at the closure's later
+  events, and a part that reads the alias counts nothing.
 - The rest is read after the comparisons: in
   `-> B where region == "eu" and price > a.limit`, a B whose `region` is
   `"us"` and that has no `price` counts once in `filters_without_value`.

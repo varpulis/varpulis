@@ -256,8 +256,13 @@ carries every field the condition reads through `x`, the condition reads
 that event under `x`: `.increasing()` and `.decreasing()` compare the
 first event with it. Otherwise, and when no step comes before, a read of
 `x` is unknown. `and`, `or`, `not` and `if` combine in three-valued
-logic: an `if` whose condition is known takes its branch, and one whose
-condition is unknown is unknown unless both branches agree. The parts are
+logic: an `if` whose condition is known takes its branch, one whose
+condition has no value has none, and one whose condition is unknown is
+unknown unless both branches agree. An `if` reads a condition that does
+not read `x` by its value, as at the closure's later events. For an
+event without `flag`, `if flag > 0 then v > x.v else true` has no value,
+and `if flag > 0 and v > 0.0 then v > x.v else true` takes `else`: an
+`and` read for its value is false when an operand has none. The parts are
 read in the order a step reads them: `and` stops at its first part that
 is false whatever `x` holds, and `or` at its first true one. The event is
 taken unless the condition is false whatever `x` holds. Any other

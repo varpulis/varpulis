@@ -635,6 +635,62 @@ fn a_closures_first_event_is_not_taken_when_its_condition_is_false_whatever_the_
     }
 }
 
+/// `A as a -> all B where (if <condition> then v > b.v else true) as b ->
+/// C`, in a `pattern` declaration (a stream's `where` takes no `if`). For
+/// an A with a `v` and one without: what a first B with a `v` and no `flag`
+/// counts, and how many matches the C after it completes.
+fn first_b_without_flag(condition: &str) -> Vec<(&'static str, (u64, u64, u64), usize)> {
+    let vpl = format!(
+        "event A:\n    id: int\n    v: float\nevent B:\n    v: float\n    flag: int\n\
+         event C:\n    id: int\n\n\
+         pattern P =\n    A as a\n    \
+         -> all B where (if {condition} then v > b.v else true) as b\n    \
+         -> C as c\n    within 1m\n\n\
+         stream Out = P\n    .emit(n: 1)\n"
+    );
+    [
+        ("A with v", r#""id": 1, "v": 1.0, "#),
+        ("A without v", r#""id": 1, "#),
+    ]
+    .into_iter()
+    .map(|(label, a)| {
+        let mut program = compile(&vpl);
+        feed(&mut program, "A", &a_at(0, a));
+        let first = counts(&mut program, "B", &a_at(1, r#""v": 2.0, "#));
+        let (emits, _) = outcome(&mut program, "C", &a_at(2, r#""id": 1, "#));
+        (label, first, emits.len())
+    })
+    .collect()
+}
+
+/// `if flag > 0 then v > b.v else true`: a B without `flag` gives the `if`
+/// no value whatever `b` holds, as the evaluator reads an `if` at the
+/// closure's later events. The first B is not taken, whether the A before
+/// it has a `v` (the condition reads the A under `b`) or not (three
+/// values), and counts once in `filters_without_value`.
+#[test]
+fn a_closures_first_event_whose_if_condition_has_no_value_is_not_taken() {
+    assert_eq!(
+        first_b_without_flag("flag > 0"),
+        [("A with v", (0, 1, 0), 0), ("A without v", (0, 1, 0), 0)],
+        "(A, the first B's counts, matches)"
+    );
+}
+
+/// `if flag > 0 and v > 0.0 then v > b.v else true`: an `if` reads its
+/// condition by its value, where an `and` has one even when an operand has
+/// none. A B without `flag` makes the condition false: the first B takes
+/// `else`, counts nothing, and the C completes the match, whether the A
+/// before it has a `v` or not.
+#[test]
+fn a_closures_first_event_reads_its_if_condition_by_its_value() {
+    assert_eq!(
+        first_b_without_flag("flag > 0 and v > 0.0"),
+        [("A with v", (0, 0, 0), 1), ("A without v", (0, 0, 0), 1)],
+        "(A, the first B's counts, matches)"
+    );
+}
+
 /// An absence and a `.not()` read `id == a.id` before the map: a B of
 /// another `id` leaves nothing out, and one of the run's `id` leaves
 /// `gone` out and cancels the run.

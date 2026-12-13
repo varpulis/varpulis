@@ -8,8 +8,8 @@ use super::kleene::{KleeneCapture, KleeneLimits};
 use super::negation::NegationConstraint;
 use super::nfa::{Nfa, State, StateType};
 use super::predicate::{
-    eval_predicate, event_matches_state, note_without_value, predicate_references_alias,
-    predicate_verdict, quietly, takes,
+    eval_predicate, event_matches_state, expr_references_alias, note_without_value,
+    predicate_references_alias, predicate_verdict, quietly, takes,
 };
 use super::types::{Predicate, StackEntry};
 
@@ -77,8 +77,12 @@ type Verdict = (Option<bool>, bool);
 /// ([`predicate_verdict`]). One that reads it is unknown, and counts
 /// nothing: `and` stops at its first false operand and `or` at its first
 /// true one, unknown operands left behind; `not` turns true into false and
-/// false into true; an `if` whose condition is unknown is what both its
-/// branches are when they agree, and unknown otherwise.
+/// false into true. An `if` reads a condition that does not read the alias
+/// by its value, as the evaluator reads an `if`'s condition
+/// ([`if_condition`]): with no `true` or `false` there, the `if` has no
+/// value, and is false for want of one. An `if` whose condition reads the
+/// alias and is unknown is what both its branches are when they agree, and
+/// unknown otherwise.
 fn first_entry_verdict(
     pred: &Predicate,
     event: &varpulis_core::Event,
@@ -112,25 +116,36 @@ fn first_entry_verdict(
                 op: UnaryOp::Not,
                 expr: inner,
             } => negated(sub(inner)),
-            // A known condition picks its branch. Under an unknown one, a
-            // part without a value made both branches false only when it
-            // did in each.
+            // A known condition picks its branch, and one that does not
+            // read the alias and has no value gives the `if` none. Under an
+            // unknown one, a part without a value made both branches false
+            // only when it did in each.
             Expr::If {
                 cond,
                 then_branch,
                 else_branch,
-            } => match sub(cond).0 {
-                Some(true) => sub(then_branch),
-                Some(false) => sub(else_branch),
-                None => {
-                    let (then, other) = (sub(then_branch), sub(else_branch));
-                    if then.0 == other.0 {
-                        (then.0, then.1 && other.1)
-                    } else {
-                        (None, false)
+            } => {
+                let known = if expr_references_alias(cond, alias) {
+                    sub(cond).0
+                } else {
+                    let Some(holds) = if_condition(cond, event, captured, evaluator) else {
+                        return (Some(false), true);
+                    };
+                    Some(holds)
+                };
+                match known {
+                    Some(true) => sub(then_branch),
+                    Some(false) => sub(else_branch),
+                    None => {
+                        let (then, other) = (sub(then_branch), sub(else_branch));
+                        if then.0 == other.0 {
+                            (then.0, then.1 && other.1)
+                        } else {
+                            (None, false)
+                        }
                     }
                 }
-            },
+            }
             _ => (None, false),
         },
         // A comparison that reads the alias.
@@ -170,6 +185,24 @@ fn either(left: Verdict, right: impl FnOnce() -> Verdict) -> Verdict {
 /// as in a step's condition.
 fn negated((truth, _): Verdict) -> Verdict {
     (truth.map(|holds| !holds), false)
+}
+
+/// An `if`'s condition read as the evaluator reads it, by its value: `true`
+/// or `false`, and `None` for any other value or none. There `and` and `or`
+/// always have a value: `flag > 0 and v > 0.0` is false for an event
+/// without `flag`, where `flag > 0` alone has none. A literal needs no
+/// evaluator; without one, any other expression has no value.
+fn if_condition(
+    cond: &varpulis_core::ast::Expr,
+    event: &varpulis_core::Event,
+    captured: &rustc_hash::FxHashMap<String, SharedEvent>,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> Option<bool> {
+    match (cond, evaluator) {
+        (varpulis_core::ast::Expr::Bool(holds), _) => Some(*holds),
+        (_, Some(eval)) => eval.eval(cond, event, captured)?.as_bool(),
+        (_, None) => None,
+    }
 }
 use super::run::{OrFamily, Run};
 use super::types::{EmissionMode, MatchResult, SelectionStrategy, SharedEvent};
