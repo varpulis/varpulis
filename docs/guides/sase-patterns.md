@@ -752,9 +752,9 @@ The deadline is judged in event time, as an absence's is (see
 [Absence](../language/operators.md#absence-not-b)). When the clock passes
 the deadlines of several partitions at once, their matches come out
 partition by partition, in the order of the earliest deadline each
-partition's runs hold, and each partition's in the order its runs
-started. A run that completed or was cancelled before its deadline holds
-none, and a window below the pattern does not wait for it.
+partition's runs hold, and each partition's in the order the engine
+created its runs. A run that completed or was cancelled before its
+deadline holds none, and a window below the pattern does not wait for it.
 
 ---
 
@@ -883,12 +883,12 @@ them in its own predicate index once it holds 8 runs, and lets them go under
 advance, and those for which one of the step's comparisons with an earlier
 event has no value, not every run of its partition. A partition of a run
 or two never builds one. A snapshot records which indexes were on, and a
-restore puts them back. In event time, a program restored from a snapshot
-gives what the program that never stopped gives, under any budget: the
-same matches, in the same order, and the same counts. Under processing
-time (`VARPULIS_SASE_TIME=processing`), deadlines follow the wall clock,
-and a restore can give other matches. `VARPULIS_SASE_INDEX=1` forces the
-index, `0` disables it.
+restore puts them back. In event time, a sequence restored from a
+snapshot gives what the sequence that never stopped gives, under any
+budget: the same matches, in the same order, and the same counts. Under
+processing time (`VARPULIS_SASE_TIME=processing`), deadlines follow the
+wall clock, and a restore can give other matches. `VARPULIS_SASE_INDEX=1`
+forces the index, `0` disables it.
 
 ### Without Partitioning
 

@@ -59,11 +59,13 @@ pub struct EngineMetrics {
 /// `Program::losses` evens this out: there all of them count since the
 /// `Program` was built, whatever is restored.
 ///
-/// In event time, a program restored from a snapshot goes on as the program
-/// that never stopped, under any budget: each later event adds the same to
-/// each counter, and gives the same matches in the same order. Sequences
-/// under processing time (`VARPULIS_SASE_TIME=processing`) follow the wall
-/// clock, which goes on while a program is stopped, and are left out.
+/// In event time, a sequence restored from a snapshot goes on as the
+/// sequence that never stopped, under any budget: each later event adds the
+/// same to each counter the sequence counts in, and gives the same matches
+/// in the same order. A window and a join keep their own times in
+/// milliseconds in a snapshot. Sequences under processing time
+/// (`VARPULIS_SASE_TIME=processing`) follow the wall clock, which goes on
+/// while a program is stopped, and are left out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LossCounters {

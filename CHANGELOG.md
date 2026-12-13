@@ -348,10 +348,11 @@ What a program gave before, and what it gives now, as the docs say.
 - Absences, and closures that end the pattern under `.longest()` or
   `.subsets()`, of several partitions that one watermark passes complete
   partition by partition, in the order of the earliest deadline each
-  partition's runs hold, and each partition's in the order its runs
-  started. A run that completed or was cancelled before its deadline
-  holds none, and a window below the pattern does not wait for it. A
-  restored program completes them in the same order.
+  partition's runs hold, and each partition's in the order the engine
+  created its runs. A run that completed or was cancelled before its
+  deadline holds none, and a window below the pattern does not wait for
+  it. A sequence restored from a snapshot completes them in the same
+  order.
 
 Results unchanged, now warned about: a bare name in an operator after the
 last step (`.where(x > 1)`), which reads the match and has no value
@@ -749,16 +750,20 @@ An operation has a value or none. An expression without a value makes a
   and each partition's, and a restore puts each back so. A snapshot
   without that record restores each index on when it holds 8 runs or
   more.
-- In event time, a program restored from a snapshot gives what the
-  program that never stopped gives, under any budget: the same matches,
+- In event time, a sequence restored from a snapshot gives what the
+  sequence that never stopped gives, under any budget: the same matches,
   in the same order, and the same counts. An event visits the runs the
-  engine lists, then the runs the index wakes, each in the order they
-  started. A run that leaves an `or` is filed in the index when the pass
-  that settles its families ends.
+  engine lists, then the runs the index wakes, each in the order the
+  engine created them. A run that leaves an `or` is filed in the index
+  when the pass that settles its families ends.
 - A snapshot keeps a pattern's times to the nanosecond: its watermark, its
   latest time, its clock per event type, and each run's start and
-  deadline, in `_ns` fields beside the millisecond ones, which stay. A
-  restore reads the nanosecond fields when present.
+  deadline, in `_ns` fields beside the millisecond ones, which stay. Each
+  event a snapshot holds keeps its time in `timestamp_ns` beside
+  `timestamp_ms`, when that time is between the years 1677 and 2262, so
+  `match_duration_ms` and `match_rate` read the same after a restore. A
+  restore reads the nanosecond fields when present. A window and a join
+  keep their own times in milliseconds.
 - Under processing time (`VARPULIS_SASE_TIME=processing`), deadlines
   follow the wall clock, which goes on while a program is stopped: a
   restore can give other matches there.

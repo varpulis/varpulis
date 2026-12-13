@@ -5,11 +5,11 @@
 //! seven runs waiting and with eight, where the predicate index files the
 //! runs.
 //!
-//! In event time, a program restored from a snapshot gives what the
-//! program that never stopped gives, under any budget: the same matches,
+//! In event time, a sequence restored from a snapshot gives what the
+//! sequence that never stopped gives, under any budget: the same matches,
 //! in the same order, and the same counts. An event visits the runs the
-//! engine lists, then the runs the index wakes, each in the order they
-//! started.
+//! engine lists, then the runs the index wakes, each in the order the
+//! engine created them.
 
 use varpulis_engine::{EvalBudget, LossCounters, Program};
 
@@ -256,7 +256,7 @@ fn a_restore_inside_the_band_gives_what_a_program_that_never_stopped_gives() {
 }
 
 /// Four runs and no index: the B at 09:00:10 completes the first run, and
-/// the three left keep the order they started in. Restored, under budgets
+/// the three left keep the order they were created in. Restored, under budgets
 /// that cut, they give the same matches and counts.
 #[test]
 fn a_restore_without_an_index_gives_what_a_program_that_never_stopped_gives() {
@@ -620,8 +620,8 @@ fn then_a_step_the_index_does_not_plan(partition: &str) -> String {
 /// with a low one. The B at 09:00:20 wakes the nine others, which take it
 /// and wait at C, listed; the B at 09:00:21 wakes the first, which goes
 /// back to the end of the list. The list is put back in the order the runs
-/// started, as a restore writes it: under budgets that cut, the Cs after a
-/// snapshot give the same matches and counts in both programs.
+/// were created, as a restore writes it: under budgets that cut, the Cs
+/// after a snapshot give the same matches and counts in both programs.
 #[test]
 fn a_woken_run_that_goes_back_to_the_list_takes_its_place_in_it() {
     let opened = |program: &mut Program| {
@@ -674,7 +674,7 @@ fn two_bs_or_x_then_y(partition: &str) -> String {
 
 /// Three runs at most, at an `or`: the B at 09:00:10 takes the first into
 /// an alternative, and with no room for the copy, the copy takes the run's
-/// place. The list is put back in the order the runs started, as a restore
+/// place. The list is put back in the order the runs were created, as a restore
 /// writes it: under budgets that cut, the Bs after a snapshot give the same
 /// matches and counts in both programs.
 #[test]

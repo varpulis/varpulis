@@ -223,12 +223,13 @@ condition counts is the same with 7 runs waiting as with 8. A run the
 engine does not visit spends none of that budget, so what the budget cuts
 can differ with the number of runs waiting.
 
-In event time, a program restored from a snapshot gives what the program
-that never stopped gives, under any budget: the same matches, in the same
-order, and the same counts. An event visits the runs the engine lists,
-then the runs the index wakes, each in the order they started, and a
-snapshot keeps the runs in that order, with their start and their
-deadline to the nanosecond. Under processing time
+In event time, a sequence restored from a snapshot gives what the
+sequence that never stopped gives, under any budget: the same matches, in
+the same order, and the same counts. An event visits the runs the engine
+lists, then the runs the index wakes, each in the order the engine created
+them, and a snapshot keeps the runs in that order, with their start, their
+deadline and the time of each event they hold to the nanosecond. A window
+and a join keep their own times in milliseconds. Under processing time
 (`VARPULIS_SASE_TIME=processing`), a deadline follows the wall clock,
 which goes on while the program is stopped, so a restore can give other
 matches.
