@@ -192,7 +192,10 @@ is: a `.having()`, a sequence step's condition, a `.pattern()` matcher, a
 `merge()` source's `.where()` and an `.enrich()` key included. A step's
 condition counts a value it leaves out in the order below: once per event
 in a part that reads the event alone, and once for each run that reads
-any other part that leaves it out.
+any other part that leaves it out. The step reads the parts that read the
+event alone whenever a run waits there, even when every run waiting hides
+the event (see [Sequence](../guides/sase-patterns.md#sequence)). A step
+after the first that no run waits at reads nothing and counts nothing.
 
 A step reads the parts of its condition joined by `and` in one order, and
 stops at the first part that does not hold:
@@ -228,8 +231,9 @@ Each group keeps the order written. In
 `-> B where region == "eu" and price > a.limit`, the step reads
 `region == "eu"` once per event, then each run reads `price > a.limit`.
 A B whose `region` is `"us"` counts nothing, with or without `price`. A B
-without `region` counts once in `filters_without_value`, however many
-runs wait, and so does a B in `"eu"` without `price`. The stream's
+without `region` counts once in `filters_without_value` when a run waits
+at the step, however many wait, even if each hides it. A B in `"eu"`
+without `price` counts once when a run reads `price > a.limit`. The stream's
 `.where()` counts nothing at the step (see below). With many runs waiting,
 the engine looks up the runs whose comparisons an event passes, and
 visits every run for which one of them has no value: while the input

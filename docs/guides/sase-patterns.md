@@ -396,6 +396,19 @@ A transfer stamped 10:02 that arrives after a login stamped 10:05 is not
 that login's transfer: nothing matches, and the counter is 1. Stamped
 10:06, it matches.
 
+The parts of a step's condition that read the event alone are read once
+per event, before any run (see
+[Conditions without a value](../language/syntax.md#conditions-without-a-value)).
+The step reads them whenever a run waits there, even when every run
+waiting hides the event: what they leave out counts once in
+`values_left_out`, and an event they cannot judge counts once in
+`filters_without_value`, though no run reads the rest of the condition.
+An absence reads them whenever a run watches it, and a `.not()` whenever
+the sequence holds a run. In a partitioned sequence, these are the runs
+of the event's partition. A step after the first, an absence or a
+`.not()` that has no run to read for reads nothing and counts nothing.
+The first step reads its condition for each event that could open a run.
+
 ### Kleene Plus (`all`)
 
 One or more occurrences of an event type. `all X` is the only closure: there is
