@@ -805,38 +805,40 @@ impl RunIndex {
         self.scratch = slots;
     }
 
-    /// Drop the runs whose wall-clock deadline has passed (`Run::is_timed_out`).
-    pub(crate) fn expire_processing_time(&mut self, now: Timestamp) -> usize {
-        let mut expired = 0;
+    /// Drop the runs whose wall-clock deadline has passed (`Run::is_timed_out`),
+    /// each handed to `expired` first.
+    pub(crate) fn expire_processing_time(
+        &mut self,
+        now: Timestamp,
+        mut expired: impl FnMut(Run),
+    ) -> usize {
+        let mut count = 0;
         while let Some(&(deadline, slot)) = self.deadlines.first() {
             if now <= deadline {
                 break;
             }
-            drop(self.take(slot));
-            expired += 1;
+            expired(self.take(slot));
+            count += 1;
         }
-        expired
+        count
     }
 
-    /// Whether a parked run has the event-time deadline `deadline`.
-    pub(crate) fn holds_event_time_deadline(&self, deadline: DateTime<Utc>) -> bool {
-        self.event_time_deadlines
-            .range((deadline, Slot::MIN)..=(deadline, Slot::MAX))
-            .next()
-            .is_some()
-    }
-
-    /// Drop the runs the watermark has passed (`Run::is_timed_out_event_time`).
-    pub(crate) fn expire_event_time(&mut self, watermark: DateTime<Utc>) -> usize {
-        let mut expired = 0;
+    /// Drop the runs the watermark has passed (`Run::is_timed_out_event_time`),
+    /// each handed to `expired` first.
+    pub(crate) fn expire_event_time(
+        &mut self,
+        watermark: DateTime<Utc>,
+        mut expired: impl FnMut(Run),
+    ) -> usize {
+        let mut count = 0;
         while let Some(&(deadline, slot)) = self.event_time_deadlines.first() {
             if watermark <= deadline {
                 break;
             }
-            drop(self.take(slot));
-            expired += 1;
+            expired(self.take(slot));
+            count += 1;
         }
-        expired
+        count
     }
 
     /// Take every run out, leaving the index empty.
@@ -1803,7 +1805,7 @@ mod tests {
             park(&mut index, run);
         }
         assert_eq!(
-            index.expire_event_time(base + chrono::Duration::seconds(4)),
+            index.expire_event_time(base + chrono::Duration::seconds(4), drop),
             4
         );
         assert_eq!(index.len(), 6);

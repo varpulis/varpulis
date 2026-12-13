@@ -8,8 +8,6 @@
 //! non-partitioned one, counted on the partition's runs: a partition of two
 //! runs never builds one, a partition of a thousand does.
 
-use chrono::{DateTime, Utc};
-
 use crate::run::Run;
 use crate::run_index::RunIndex;
 
@@ -67,18 +65,6 @@ impl Partition {
         self.runs.iter().chain(self.parked_runs())
     }
 
-    /// Whether a run of the partition, visited or parked, has the event-time
-    /// deadline `deadline`.
-    pub(crate) fn holds_deadline(&self, deadline: DateTime<Utc>) -> bool {
-        self.runs
-            .iter()
-            .any(|run| run.event_time_deadline == Some(deadline))
-            || self
-                .index
-                .as_ref()
-                .is_some_and(|index| index.holds_event_time_deadline(deadline))
-    }
-
     /// File `run` in the index if it can be, else with the visited runs.
     pub(crate) fn file_run(&mut self, run: Run) {
         if let Some(index) = self.index.as_mut() {
@@ -91,7 +77,7 @@ impl Partition {
     }
 
     /// Put the index's runs back with the visited runs, in the order they
-    /// started, and drop the index.
+    /// were created, and drop the index.
     pub(crate) fn release_index(&mut self) {
         if let Some(mut index) = self.index.take() {
             self.runs.extend(index.drain());
