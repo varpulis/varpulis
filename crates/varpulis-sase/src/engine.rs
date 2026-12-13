@@ -25,7 +25,7 @@ use super::predicate::{
     event_matches_state, predicate_references_alias, take_without_value, takes,
 };
 use super::run::{OrFamily, Run};
-use super::run_index::{IndexPlan, RunIndex};
+use super::run_index::{in_reading_order, IndexPlan, RunIndex};
 use super::types::{
     EmissionMode, GlobalNegation, MatchResult, Predicate, SasePattern, SaseStats,
     SelectionStrategy, SharedEvent, TimeSemantics, MAX_ENUMERATION_RESULTS, MAX_KLEENE_EVENTS,
@@ -112,7 +112,9 @@ pub struct SaseEngine {
     /// the pattern), and the condition had no true/false value for it (a
     /// missing field, a type mismatch, a failed call), so the run did not
     /// take it. One per event, however many runs or steps it was offered
-    /// to; not kept in a checkpoint.
+    /// to; not kept in a checkpoint. The predicate index hands back every
+    /// run that would read a comparison without a value, so the count is
+    /// the same with the index and without (`run_index`).
     pub total_events_without_value: u64,
     /// Cumulative count of events an open run hid for being stamped before
     /// the latest event it took ([`Run::hides`], H45), and could have taken
@@ -644,6 +646,61 @@ impl SaseEngine {
             && self.global_negations.is_empty()
     }
 
+    /// IDX-02: whether the runs not partitioned are filed in the predicate
+    /// index now (under `partition by`, see [`Partition::is_indexed`]). A
+    /// checkpoint keeps it, and [`SaseEngine::restore_predicate_indexes`]
+    /// puts it back.
+    pub fn is_indexed(&self) -> bool {
+        self.run_index.is_some()
+    }
+
+    /// IDX-02: once a restore has put the runs back
+    /// ([`SaseEngine::resume_after_restore`]), put the predicate indexes
+    /// back as the checkpoint had them: the index of the runs not
+    /// partitioned as `listed` says, and each partition's as `partition`
+    /// says for its key. An index that was on is on again below
+    /// [`INDEX_ON_RUNS`] runs, as it stays on in an engine that never
+    /// stopped.
+    ///
+    /// What the checkpoint does not say (`None`) follows the number of runs,
+    /// as when they come one by one: an index from [`INDEX_ON_RUNS`] runs
+    /// on. An index forced on or off ([`SaseEngine::with_predicate_index`])
+    /// stays so, and an engine whose shape allows none has none.
+    pub fn restore_predicate_indexes(
+        &mut self,
+        listed: Option<bool>,
+        partition: impl Fn(&PartitionKey) -> Option<bool>,
+    ) {
+        let mode = self.index_mode;
+        let wanted = |recorded: Option<bool>, runs: usize| match mode {
+            IndexMode::Auto => recorded.unwrap_or_else(|| mode.wants(runs, false)),
+            forced => forced.wants(runs, false),
+        };
+        if self.partition_by.is_none() {
+            let runs = self.runs.len() + self.listed_parked_count();
+            let on = self.index_usable() && wanted(listed, runs);
+            self.set_run_index(on);
+            return;
+        }
+        let shape_allows = self.strategy != SelectionStrategy::StrictContiguous
+            && self.global_negations.is_empty();
+        let expressions = self
+            .evaluator
+            .as_deref()
+            .is_some_and(ExprEvaluator::indexable_comparisons);
+        for (key, part) in &mut self.partitioned_runs {
+            let on = shape_allows && !self.index_unplannable && wanted(partition(key), part.len());
+            sync_partition_index(
+                part,
+                on,
+                &mut self.partition_plan,
+                &mut self.index_unplannable,
+                &self.nfa,
+                expressions,
+            );
+        }
+    }
+
     /// IDX-02: build the index if it was asked for and the engine allows it;
     /// release it if the engine no longer does.
     fn sync_run_index(&mut self) {
@@ -653,6 +710,12 @@ impl SaseEngine {
                 self.runs.len() + self.listed_parked_count(),
                 self.run_index.is_some(),
             );
+        self.set_run_index(wanted);
+    }
+
+    /// IDX-02: build the index of the runs not partitioned, the waiting runs
+    /// moving in as far as they can, or release it.
+    fn set_run_index(&mut self, wanted: bool) {
         if !wanted {
             self.release_run_index();
         } else if self.run_index.is_none() {
@@ -1143,13 +1206,16 @@ impl SaseEngine {
         }
     }
 
-    /// Add a global negation condition that invalidates active runs
+    /// Add a global negation condition that invalidates active runs. Its
+    /// condition is read as a step reads its own: the `.where()` of the
+    /// stream it names first, then the equalities with fields of the run's
+    /// earlier events, then the other comparisons with them, then the rest.
     pub fn add_negation(&mut self, event_type: String, predicate: Option<Predicate>) {
         // A global negation must see every run: none may stay parked.
         self.release_run_index();
         self.global_negations.push(GlobalNegation {
             event_type,
-            predicate,
+            predicate: predicate.map(|p| in_reading_order(p, None)),
         });
         self.holding = None;
     }

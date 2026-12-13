@@ -46,6 +46,13 @@ impl Partition {
         self.index.as_ref().map_or(0, |index| index.len())
     }
 
+    /// IDX-03: whether the partition files its runs in its own index now.
+    /// A checkpoint keeps it, and a restore puts it back
+    /// (`SaseEngine::restore_predicate_indexes`).
+    pub fn is_indexed(&self) -> bool {
+        self.index.is_some()
+    }
+
     /// The runs held by the partition's index, in no particular order. A
     /// checkpoint must include them: they are not in `runs`.
     pub fn parked_runs(&self) -> impl Iterator<Item = &Run> {

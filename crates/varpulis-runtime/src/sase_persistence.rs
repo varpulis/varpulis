@@ -285,13 +285,24 @@ impl SaseCheckpointExt for SaseEngine {
                     .collect(),
             ),
             total_steps_out_of_order: self.total_steps_out_of_order,
+            run_index_on: Some(self.is_indexed()),
+            indexed_partitions: Some({
+                let mut indexed: Vec<String> = self
+                    .partitioned_runs
+                    .iter()
+                    .filter(|(_, partition)| partition.is_indexed())
+                    .map(|(k, _)| k.snapshot_text())
+                    .collect();
+                indexed.sort_unstable();
+                indexed
+            }),
         }
     }
 
     /// Restore engine state from a checkpoint.
     fn restore(&mut self, cp: &persistence::SaseCheckpoint) {
-        // Every run is replaced; the next event files the restored ones in
-        // the predicate index again.
+        // Every run is replaced. The predicate indexes are put back as the
+        // checkpoint had them, once the runs are.
         self.discard_parked_runs();
         self.runs = cp.active_runs.iter().map(Run::from_checkpoint).collect();
 
@@ -354,5 +365,15 @@ impl SaseCheckpointExt for SaseEngine {
             .collect();
         // Not in the checkpoint: rebuilt from the runs.
         self.resume_after_restore();
+        // Each index on or off as it was, whatever the number of runs now.
+        let indexed: Option<rustc_hash::FxHashSet<&str>> = cp
+            .indexed_partitions
+            .as_ref()
+            .map(|texts| texts.iter().map(String::as_str).collect());
+        self.restore_predicate_indexes(cp.run_index_on, |key| {
+            indexed
+                .as_ref()
+                .map(|texts| texts.contains(key.snapshot_text().as_str()))
+        });
     }
 }

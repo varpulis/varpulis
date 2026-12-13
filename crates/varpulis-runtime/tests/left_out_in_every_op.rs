@@ -269,3 +269,30 @@ async fn an_aggregate_field_past_the_floats_is_left_out_and_counted() {
         }
     }
 }
+
+/// A step reads its comparison with `a.k` before the map, through
+/// `Engine::process` and the batch path: a Y below every run's bound leaves
+/// nothing out, with seven runs waiting and with eight, where the predicate
+/// index files them.
+#[tokio::test]
+async fn a_step_condition_reads_its_comparison_first_with_seven_runs_and_eight() {
+    let code = format!(
+        "{TYPES}stream S = X as a\n    -> Y where {MAP} == 1 and k > a.k as b\n    \
+         .within(1m)\n    .emit(k: b.k)\n"
+    );
+    let mut counts = Vec::new();
+    for runs in [7, 8] {
+        let mut events: Vec<Event> = (0..runs).map(|_| x(100)).collect();
+        events.push(y(1));
+        counts.push((
+            runs,
+            by_process(&code, &events).await.0,
+            by_batch(&code, &events).0,
+        ));
+    }
+    assert_eq!(
+        counts,
+        [(7, 0, 0), (8, 0, 0)],
+        "(runs, by process, by batch)"
+    );
+}

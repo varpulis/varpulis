@@ -2016,6 +2016,8 @@ impl EngineCheckpoint {
                 total_runs_evicted: _,
                 type_clocks_ms: _,
                 total_steps_out_of_order: _,
+                run_index_on: _,
+                indexed_partitions: _,
             } = pattern;
             active_runs
                 .iter()
@@ -2173,6 +2175,20 @@ pub struct SaseCheckpoint {
     /// older checkpoints, which restore it as 0.
     #[serde(default)]
     pub total_steps_out_of_order: u64,
+    // New fields go last: the binary codec writes this struct as a
+    // positional array.
+    /// Whether the runs not partitioned were filed in the predicate index. A
+    /// restore files them so again, whatever their number. Absent from
+    /// older checkpoints, whose restore files them by their number (from 8
+    /// on).
+    #[serde(default)]
+    pub run_index_on: Option<bool>,
+    /// The partitions, named as in `partitioned_runs`, that filed their runs
+    /// in their own predicate index; a restore files theirs so again. Absent
+    /// from older checkpoints, whose restore decides each partition by its
+    /// number of runs.
+    #[serde(default)]
+    pub indexed_partitions: Option<Vec<String>>,
 }
 
 /// Checkpoint for a single SASE+ run (partial match).

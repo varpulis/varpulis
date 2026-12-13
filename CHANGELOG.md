@@ -681,8 +681,8 @@ An operation has a value or none. An expression without a value makes a
   operator evaluated it, whatever that operator is: a `.having()`, a
   sequence step's condition, a `.pattern()` matcher, `.print()`, a
   `merge()` source's `.where()` and an `.enrich()` key included. A step's
-  condition counts what it leaves out once for each run that evaluates
-  it.
+  condition counts a value it leaves out once for each run that reads the
+  part that leaves it out, in the order the next section gives.
 - A forecast's `forecast_time` is its expected wait in nanoseconds, an
   integer. A wait past the 64-bit integers, more than 292 years, has no
   value: the forecast leaves `forecast_time` out and counts it in
@@ -712,6 +712,32 @@ An operation has a value or none. An expression without a value makes a
   `-inf`, `nan`, `NaN`, `Infinity`, `1e400`, `-1e400`) is read as that
   text, a string: compared with a number in a `.where()`, or computed with
   in an `.emit()`, it has no value.
+
+### Changed: a step reads its condition in one order
+
+- A sequence step reads the parts of its condition joined by `and` in one
+  order: the `.where()` of the stream it names, then each equality between
+  a field of the event and a field of an earlier event (`id == a.id`),
+  then its other comparisons of that kind (`price > a.limit`,
+  `price > a.limit * 1.5`, `tag != a.tag`), then the rest, each group in
+  the order written. A run stops at the first part that does not hold. The
+  same order holds for a closure, an absence (`-> NOT B where ...`), an
+  operand of an `and` and a `.not()`. Whether a run takes an event does
+  not depend on the order.
+- The rest is read after the comparisons: in
+  `-> B where region == "eu" and price > a.limit`, a B whose `region` is
+  `"us"` and that has no `price` counts once in `filters_without_value`.
+  The stream's `.where()` counts nothing at the step.
+- What a step's condition counts in `values_left_out` and
+  `filters_without_value` is the same with 7 runs waiting as with 8, where
+  the engine files the runs by these comparisons. An event that gives one
+  of them no value (a missing field, a string against numbers) is offered
+  to every run that reads it, and a run for which one of them has no value
+  is not filed.
+- A snapshot records whether each predicate index was on, the pattern's
+  and each partition's, and a restore puts each back so. A snapshot
+  without that record restores each index on when it holds 8 runs or
+  more.
 
 ### Changed (breaking): results that change, in windows
 

@@ -76,6 +76,13 @@ pub struct LossCounters {
     /// matcher discarded, and for each event a sequence step's condition
     /// (a `where` on a step, a `-> NOT` step, a `.not()`) could not judge
     /// for a run waiting there, once however many runs it was offered to. A
+    /// step reads the `.where()` of the stream it names first, then its
+    /// equalities with fields of earlier events, then its other comparisons
+    /// with them, then the rest, up to the first part that does not hold:
+    /// an event that a part of the rest would reject, and that lacks a
+    /// compared field, counts. Every run that would read a comparison
+    /// without a value is offered the event, so the count does not depend
+    /// on how many runs wait, nor on how the engine finds them. A
     /// step that names a stream which only filters takes that stream's
     /// `.where()` too, and leaves its count to the stream, which judges the
     /// same events. As [`LossCounters::calls_cut`], it counts judgments per
@@ -144,8 +151,12 @@ pub struct LossCounters {
     /// It counts in the stream whose operator evaluated the expression,
     /// whatever that operator is: a `.where()`, a `.having()`, a sequence
     /// step's condition, a `.pattern()` matcher, a `merge()` source's
-    /// `.where()`, an `.enrich()` key. A step's condition counts what it
-    /// leaves out once for each run that evaluates it.
+    /// `.where()`, an `.enrich()` key. A step's condition counts a value it
+    /// leaves out once for each run that reads the part that leaves it out,
+    /// in the order the step reads its parts (see
+    /// [`LossCounters::filters_without_value`]): a part read after the
+    /// comparisons with earlier events counts only for the runs whose
+    /// comparisons hold.
     ///
     /// The causes are those of a condition without a value: a field the
     /// event does not carry, a division by zero, an integer past 64 bits, a

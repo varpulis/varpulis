@@ -140,13 +140,17 @@ pub trait ExprEvaluator: Send + Sync {
     /// `+ - * /` on integers and floats follow the runtime evaluator
     /// (checked integer arithmetic, `f64` otherwise, no division by zero,
     /// no value for a float that is not finite);
-    /// `== < <= > >=` hold only between values of comparable kinds, with
-    /// integers widened to `f64` against floats, and equality is
-    /// `Value::vpl_eq`.
+    /// `==` and `!=` have a value between any two values, equality being
+    /// `Value::vpl_eq`; `< <= > >=` have one between two numbers, with
+    /// integers widened to `f64` against floats and a NaN comparing false,
+    /// and between two strings, and none between a number or a string and
+    /// a value of another kind.
     ///
     /// When `true`, the index also files runs under comparisons written as
     /// expressions (`a.id == id`, `price > a.p * 1.05`). The default,
-    /// `false`, leaves such comparisons to the visited list.
+    /// `false`, files no run waiting for a step that compares an expression
+    /// with an earlier event: the index could not tell when the comparison
+    /// has no value, and every such run is visited.
     fn indexable_comparisons(&self) -> bool {
         false
     }

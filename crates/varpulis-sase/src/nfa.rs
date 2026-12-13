@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use super::and_op::{AndBranch, AndConfig, AndOption, NegationInfo};
+use super::run_index::in_reading_order;
 use super::types::{Predicate, SasePattern};
 
 // ============================================================================
@@ -359,7 +360,7 @@ impl NfaCompiler {
             } => {
                 let mut state = State::new(0, StateType::Normal).with_event(event_type.clone());
                 if let Some(p) = predicate {
-                    state = state.with_predicate(p.clone());
+                    state = state.with_predicate(in_reading_order(p.clone(), alias.as_deref()));
                 }
                 if let Some(a) = alias {
                     state = state.with_alias(a.clone());
@@ -661,14 +662,20 @@ impl Default for NfaCompiler {
     }
 }
 
-/// Extract event type and predicate from a pattern (for AND/NOT compilation)
+/// Extract event type and predicate from a pattern (for AND/NOT compilation),
+/// the predicate in the order a step reads it.
 fn extract_event_info(pattern: &SasePattern) -> (Option<String>, Option<Predicate>) {
     match pattern {
         SasePattern::Event {
             event_type,
             predicate,
-            ..
-        } => (Some(event_type.clone()), predicate.clone()),
+            alias,
+        } => (
+            Some(event_type.clone()),
+            predicate
+                .clone()
+                .map(|p| in_reading_order(p, alias.as_deref())),
+        ),
         SasePattern::Seq(patterns) if !patterns.is_empty() => extract_event_info(&patterns[0]),
         _ => (None, None),
     }

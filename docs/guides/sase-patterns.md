@@ -875,8 +875,11 @@ partition. When one partition holds many waiting runs (a key of low
 cardinality, or many orders waiting under the same key), that partition files
 them in its own predicate index once it holds 8 runs, and lets them go under
 4, as the non-partitioned runs do: an event then visits the runs it can
-advance, not every run of its partition. A partition of a run or two never
-builds one. `VARPULIS_SASE_INDEX=1` forces the index, `0` disables it.
+advance, and those for which one of the step's comparisons with an earlier
+event has no value, not every run of its partition. A partition of a run
+or two never builds one. A snapshot records which indexes were on, and a
+restore puts them back. `VARPULIS_SASE_INDEX=1` forces the index, `0`
+disables it.
 
 ### Without Partitioning
 

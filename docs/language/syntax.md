@@ -190,7 +190,31 @@ sliding windows hold counts at the aggregate of each. It counts in the
 stream whose operator evaluated the expression, whatever that operator
 is: a `.having()`, a sequence step's condition, a `.pattern()` matcher, a
 `merge()` source's `.where()` and an `.enrich()` key included. A step's
-condition counts what it leaves out once for each run that evaluates it.
+condition counts a value it leaves out once for each run that reads the
+part that leaves it out, in the order below.
+
+A step reads the parts of its condition joined by `and` in one order, and
+a run stops at the first part that does not hold:
+
+1. the `.where()` of the stream the step names, when it names one;
+2. each equality between a field of the event and a field of an earlier
+   event (`id == a.id`);
+3. its other comparisons of that kind (`price > a.limit`,
+   `price > a.limit * 1.5`, `tag != a.tag`);
+4. the rest: a part that reads the event alone (`region == "eu"`), an
+   `or`, a `not`, any other part.
+
+Each group keeps the order written. In
+`-> B where region == "eu" and price > a.limit`, a run reads
+`price > a.limit` first. A B below every run's limit counts nothing, with
+or without `region`. A B above a run's limit and without `region` counts
+once in `filters_without_value`, and so does a B whose `region` is `"us"`
+and that has no `price`: the step reads `price > a.limit` before
+`region == "eu"`. The stream's `.where()` counts nothing at the step (see
+below). With many runs waiting, the engine looks up the runs whose
+comparisons an event passes, and visits every run for which one of them
+has no value: what a step's condition counts is the same with 7 runs
+waiting as with 8, and after a restore from a snapshot.
 
 A `.pattern(name: events => condition)` matcher is such a condition, on the
 events it sees: `events` (or the lambda's own parameter) is a list of maps,

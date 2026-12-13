@@ -49,6 +49,29 @@
 //! `SaseEngine::with_predicate_index`. Under `partition by`, each partition
 //! that holds enough runs has its own index, on one plan the engine computes
 //! once ([`IndexPlan`], IDX-03).
+//!
+//! # Nothing to count in the runs left behind
+//!
+//! A step reads its condition in one order: the `.where()` of the stream it
+//! names, then its equalities with fields of earlier events, then its other
+//! comparisons with them, then the rest ([`in_reading_order`]). The
+//! stream's `.where()` reads the event alone and counts nothing at the step.
+//! A run the index leaves behind stops, in that order, at that `.where()` or
+//! at a comparison that has a value and does not hold: had the event visited
+//! it, it would have read nothing more and counted nothing. So what a
+//! condition counts does not depend on the index:
+//!
+//! - a run is filed only when each comparison with an earlier event has a
+//!   value on the run's side: present, computed, and a number or a string
+//!   for an ordering;
+//! - an event looks up as planned only when it gives each of them a value:
+//!   its field present and, for an ordering, of the kind the runs are filed
+//!   under (each state counts, per ordering, its runs filed under a string);
+//! - otherwise it wakes the runs that would read a comparison without a
+//!   value: those of the bucket its equalities find, or every run of the
+//!   state when an equality is the one without a value. They judge the event
+//!   as they would without the index. Each woken run leaves the index and is
+//!   filed again, which costs more than a visit without the index.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -97,7 +120,8 @@ impl CapturedRef {
     /// The value, computed exactly as the predicate computes it: a plain
     /// lookup as `eval_predicate` does it, arithmetic as the expression
     /// evaluator does it. `None` when the predicate would see no value, in
-    /// which case it is false for every event.
+    /// which case the comparison has none for any event, and the run is not
+    /// filed.
     fn value<'r>(&self, run: &'r Run) -> Option<Cow<'r, Value>> {
         let base = run
             .captured
@@ -169,9 +193,26 @@ enum Bounds {
 struct RangePlan {
     event_field: String,
     bounds: Bounds,
-    lower: Option<CapturedRef>,
-    upper: Option<CapturedRef>,
+    /// The lower bound: its place in [`StatePlan::others`].
+    lower: Option<usize>,
+    /// The upper bound: its place in [`StatePlan::others`].
+    upper: Option<usize>,
 }
+
+/// A comparison of the step with a field of an earlier event that is not
+/// an equality: `!=`, or an ordering, the range's own bounds among them.
+#[derive(Debug, Clone)]
+struct OtherTerm {
+    event_field: String,
+    /// `<`, `<=`, `>` or `>=`; else `!=`, which has a value for any two
+    /// values.
+    ordering: bool,
+    captured: CapturedRef,
+}
+
+/// The most comparisons other than equalities a planned step may make: a
+/// run keeps which of its bounds are strings in one `u64`.
+const MAX_OTHER_TERMS: usize = 64;
 
 /// How the runs waiting in one NFA state are filed.
 #[derive(Debug, Clone)]
@@ -180,6 +221,10 @@ struct StatePlan {
     eq: Vec<EqTerm>,
     /// At most one ordered dimension, searched inside the bucket.
     range: Option<RangePlan>,
+    /// Every other comparison with an earlier event, in the order the step
+    /// reads them. The index files no run without a value for each, and an
+    /// event looks up as planned only when it gives each a value.
+    others: Vec<OtherTerm>,
 }
 
 /// An `f64` that is never NaN and never `-0.0`, so `total_cmp` agrees with
@@ -222,6 +267,9 @@ pub(crate) struct ParkKey {
     /// An interval's upper bound. The parked run keeps only the lower one,
     /// which is all it takes to find it in the tree again.
     hi: Option<Hi>,
+    /// Bit `i` set: the run's bound for the ordering `others[i]` of its
+    /// state's plan is a string (else a number).
+    text_bounds: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -263,15 +311,13 @@ impl BucketBody {
             && self.text_intervals.is_empty()
     }
 
-    /// One of the runs filed here, if any.
-    fn any(&self) -> Option<Slot> {
-        self.plain
-            .first()
-            .copied()
-            .or_else(|| self.num.first().map(|&(_, slot)| slot))
-            .or_else(|| self.text.first().map(|(_, slot)| *slot))
-            .or_else(|| self.num_intervals.any())
-            .or_else(|| self.text_intervals.any())
+    /// Append the slot of every run filed here.
+    fn slots(&self, out: &mut Vec<Slot>) {
+        out.extend_from_slice(&self.plain);
+        out.extend(self.num.iter().map(|&(_, slot)| slot));
+        out.extend(self.text.iter().map(|(_, slot)| *slot));
+        self.num_intervals.slots(out);
+        self.text_intervals.slots(out);
     }
 }
 
@@ -285,11 +331,11 @@ enum Bucket {
 }
 
 impl Bucket {
-    /// One of the runs filed here, if any.
-    fn any(&self) -> Option<Slot> {
+    /// Append the slot of every run filed here.
+    fn slots(&self, out: &mut Vec<Slot>) {
         match self {
-            Self::One(slot) => Some(*slot),
-            Self::Many(body) => body.any(),
+            Self::One(slot) => out.push(*slot),
+            Self::Many(body) => body.slots(out),
         }
     }
 
@@ -318,6 +364,49 @@ struct Parked {
     range: RangeKey,
     /// Position in `BucketBody::plain`, for `RangeKey::None`.
     plain_pos: usize,
+    /// See [`ParkKey::text_bounds`].
+    text_bounds: u64,
+}
+
+/// The runs filed in one NFA state, and the kind of their bounds.
+#[derive(Debug, Default)]
+struct Filed {
+    runs: usize,
+    /// For each ordering of the state's plan (`StatePlan::others`), the
+    /// runs filed under a string bound for it; the other runs are filed
+    /// under a number.
+    text: Box<[usize]>,
+}
+
+impl Filed {
+    fn add(&mut self, text_bounds: u64) {
+        self.runs += 1;
+        for_each_bit(text_bounds, |at| self.text[at] += 1);
+    }
+
+    fn remove(&mut self, text_bounds: u64) {
+        self.runs -= 1;
+        for_each_bit(text_bounds, |at| self.text[at] -= 1);
+    }
+
+    /// Whether an ordering of the plan, `others[at]`, has a value for every
+    /// run filed here, with `value` on the event's side: numbers order with
+    /// numbers, strings with strings, and nothing else with either.
+    fn orders(&self, at: usize, value: &Value) -> bool {
+        match value {
+            Value::Int(_) | Value::Float(_) => self.text[at] == 0,
+            Value::Str(_) => self.text[at] == self.runs,
+            _ => false,
+        }
+    }
+}
+
+/// `f` of the position of each bit set in `bits`.
+fn for_each_bit(mut bits: u64, mut f: impl FnMut(usize)) {
+    while bits != 0 {
+        f(bits.trailing_zeros() as usize);
+        bits &= bits - 1;
+    }
 }
 
 /// A state's map of buckets is not shrunk below this many entries' room.
@@ -331,6 +420,8 @@ pub(crate) struct RunIndex {
     plan: Arc<IndexPlan>,
     /// Per NFA state: equality key -> bucket.
     buckets: Vec<FxHashMap<u64, Bucket>>,
+    /// Per NFA state: the runs filed there, and the kinds of their bounds.
+    filed: Vec<Filed>,
     slab: Vec<Option<Parked>>,
     free: Vec<Slot>,
     len: usize,
@@ -358,7 +449,9 @@ impl IndexPlan {
     ///
     /// `expressions`: whether comparisons written as expressions may be
     /// planned, which the engine's evaluator decides
-    /// (`ExprEvaluator::indexable_comparisons`).
+    /// (`ExprEvaluator::indexable_comparisons`). Without it, a step that
+    /// compares an expression with an earlier event is not planned: what
+    /// the comparison gives each run cannot be told from here.
     pub(crate) fn new(nfa: &Nfa, expressions: bool) -> Option<Arc<Self>> {
         let mut plans = Vec::with_capacity(nfa.states.len());
         let mut by_type: FxHashMap<String, Vec<usize>> = FxHashMap::default();
@@ -391,6 +484,14 @@ impl RunIndex {
         Self {
             buckets: (0..plan.plans.len())
                 .map(|_| FxHashMap::default())
+                .collect(),
+            filed: plan
+                .plans
+                .iter()
+                .map(|state| Filed {
+                    runs: 0,
+                    text: vec![0; state.as_ref().map_or(0, |plan| plan.others.len())].into(),
+                })
                 .collect(),
             plan,
             slab: Vec::new(),
@@ -452,17 +553,35 @@ impl RunIndex {
         }
         let eq_hash = hasher.finish();
 
+        // Each other comparison needs the run's side to have a value, and
+        // an ordering one that orders: a number or a string. A run without
+        // one would judge an event that reaches that comparison as one
+        // without a value, whatever the event.
+        let mut text_bounds = 0;
+        let (mut lower, mut upper) = (None, None);
+        for (at, term) in plan.others.iter().enumerate() {
+            let value = term.captured.value(run)?;
+            if !term.ordering {
+                continue;
+            }
+            match &*value {
+                Value::Int(_) | Value::Float(_) => {}
+                Value::Str(_) => text_bounds |= 1 << at,
+                _ => return None,
+            }
+            if let Some(range) = &plan.range {
+                if range.lower == Some(at) {
+                    lower = Some(ord_key(&value)?);
+                }
+                if range.upper == Some(at) {
+                    upper = Some(ord_key(&value)?);
+                }
+            }
+        }
+
         let (range, hi) = match &plan.range {
             None => (RangeKey::None, None),
-            Some(range) => {
-                let lower = match &range.lower {
-                    Some(c) => Some(ord_key(&*c.value(run)?)?),
-                    None => None,
-                };
-                let upper = match &range.upper {
-                    Some(c) => Some(ord_key(&*c.value(run)?)?),
-                    None => None,
-                };
+            Some(_) => {
                 match (lower, upper) {
                     // An empty interval (lo > hi) holds no value: no search
                     // finds it, and the predicate would refuse every event.
@@ -484,7 +603,12 @@ impl RunIndex {
                 }
             }
         };
-        Some(ParkKey { eq_hash, range, hi })
+        Some(ParkKey {
+            eq_hash,
+            range,
+            hi,
+            text_bounds,
+        })
     }
 
     /// File `run` under `key`, which `key_for` computed for this same run.
@@ -492,14 +616,21 @@ impl RunIndex {
         let state = run.current_state;
         let deadline = run.deadline;
         let event_time_deadline = run.event_time_deadline;
-        let ParkKey { eq_hash, range, hi } = key;
+        let ParkKey {
+            eq_hash,
+            range,
+            hi,
+            text_bounds,
+        } = key;
         let slot = self.alloc(Parked {
             run,
             state,
             eq_hash,
             range: range.clone(),
             plain_pos: 0,
+            text_bounds,
         });
+        self.filed[state].add(text_bounds);
 
         let buckets = &mut self.buckets[state];
         let mut plain_pos = 0;
@@ -551,7 +682,18 @@ impl RunIndex {
     }
 
     /// Take out every parked run that `event` might advance, appending them
-    /// to `out`. Runs left behind are runs the event cannot move.
+    /// to `out`, and every run that would read a comparison without a value
+    /// on it. A run left behind reads its comparisons in their order
+    /// ([`in_reading_order`]) and stops at one that has a value and does
+    /// not hold, so the event neither moves it nor leaves it anything to
+    /// count.
+    ///
+    /// An event for which a comparison of a state's plan has no value (its
+    /// field missing, or for an ordering a kind the filed bounds do not
+    /// order) wakes the runs that would read that comparison: those of the
+    /// bucket its equalities find, and every run of the state when one of
+    /// the equalities is the comparison without a value. They judge it as
+    /// they would without the index.
     pub(crate) fn take_candidates(&mut self, event: &Event, out: &mut Vec<Run>) {
         if self.len == 0 {
             return;
@@ -566,58 +708,89 @@ impl RunIndex {
             let Some(plan) = self.plan.plans[state].as_ref() else {
                 continue;
             };
+            let filed = &self.filed[state];
+            if filed.runs == 0 {
+                continue;
+            }
+            let buckets = &self.buckets[state];
+
+            // The equalities, read first. One without a value on the event
+            // is one every run of the state reads without a value.
             let mut hasher = FxHasher::default();
-            let hashed = plan.eq.iter().all(|term| {
-                event
-                    .get(&term.event_field)
-                    .is_some_and(|value| hash_eq_value(value, &mut hasher))
-            });
-            // A missing or unhashable field fails its equality conjunct for
-            // every run of this state. A missing one has no value, which the
-            // condition counts (`SaseEngine::total_events_without_value`):
-            // one run is woken to judge the event and say so, as it would
-            // have without the index. The others would not move either.
-            if !hashed {
-                if plan
-                    .eq
-                    .iter()
-                    .any(|term| event.get(&term.event_field).is_none())
-                {
-                    slots.extend(self.buckets[state].values().find_map(Bucket::any));
+            let mut hashed = true;
+            if plan
+                .eq
+                .iter()
+                .any(|term| match event.get(&term.event_field) {
+                    None => true,
+                    Some(value) => {
+                        hashed = hashed && hash_eq_value(value, &mut hasher);
+                        false
+                    }
+                })
+            {
+                for bucket in buckets.values() {
+                    bucket.slots(&mut slots);
                 }
                 continue;
             }
-            let body = match self.buckets[state].get(&hasher.finish()) {
-                None => continue,
-                Some(Bucket::One(slot)) => {
+            // A value that equals no filed run's (a list, a null, a time)
+            // makes an equality false for every run: none reads further.
+            if !hashed {
+                continue;
+            }
+            let Some(bucket) = buckets.get(&hasher.finish()) else {
+                continue;
+            };
+
+            // The other comparisons, read by the runs whose equalities
+            // hold, which this bucket holds: one without a value on the
+            // event for some run filed here wakes them all.
+            let mut range_value = None;
+            let judged = plan.others.iter().enumerate().all(|(at, term)| {
+                let Some(value) = event.get(&term.event_field) else {
+                    return false;
+                };
+                if !term.ordering {
+                    return true;
+                }
+                if plan
+                    .range
+                    .as_ref()
+                    .is_some_and(|range| range.lower == Some(at) || range.upper == Some(at))
+                {
+                    range_value = Some(value);
+                }
+                filed.orders(at, value)
+            });
+            if !judged {
+                bucket.slots(&mut slots);
+                continue;
+            }
+
+            let body = match bucket {
+                Bucket::One(slot) => {
                     // A lone run is in a plain bucket: no ordered dimension.
                     slots.push(*slot);
                     continue;
                 }
-                Some(Bucket::Many(body)) => body,
+                Bucket::Many(body) => body,
             };
-
             let Some(range) = &plan.range else {
                 slots.extend_from_slice(&body.plain);
                 continue;
             };
-            // A missing field, or a value no bound orders, has no value: as
-            // above, one run is woken to judge the event and count it. (A
-            // number against a run filed under a string bound, or the other
-            // way round, has none either; that run stays, uncounted.)
-            let Some(value) = event.get(&range.event_field) else {
-                slots.extend(body.any());
-                continue;
-            };
-            match value {
-                Value::Int(_) | Value::Float(_) => {
-                    let Some(OrdKey::Num(x)) = ord_key(value) else {
-                        continue; // NaN compares false with everything
-                    };
-                    collect_num(body, range.bounds, x, &mut slots);
+            match range_value {
+                Some(Value::Str(x)) => collect_text(body, range.bounds, x, &mut slots),
+                // NaN compares false with every number.
+                Some(value) => {
+                    if let Some(OrdKey::Num(x)) = ord_key(value) {
+                        collect_num(body, range.bounds, x, &mut slots);
+                    }
                 }
-                Value::Str(x) => collect_text(body, range.bounds, x, &mut slots),
-                _ => slots.extend(body.any()),
+                // A range's bounds are among the others, so this is not
+                // reached; waking the bucket would still be exact.
+                None => body.slots(&mut slots),
             }
         }
 
@@ -665,6 +838,10 @@ impl RunIndex {
         for buckets in &mut self.buckets {
             buckets.clear();
         }
+        for filed in &mut self.filed {
+            filed.runs = 0;
+            filed.text.fill(0);
+        }
         self.free.clear();
         self.deadlines.clear();
         self.event_time_deadlines.clear();
@@ -702,6 +879,7 @@ impl RunIndex {
             .expect("index refers to an empty slot");
         self.free.push(slot);
         self.len -= 1;
+        self.filed[parked.state].remove(parked.text_bounds);
 
         let buckets = &mut self.buckets[parked.state];
         let now_empty = match buckets.get_mut(&parked.eq_hash) {
@@ -799,6 +977,85 @@ struct Comparison<'p> {
     captured: CapturedRef,
 }
 
+/// Where a step reads a conjunct of its condition: see [`in_reading_order`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reading {
+    /// The `.where()` of the stream the step names
+    /// ([`Predicate::inherited`]).
+    Inherited,
+    /// `field == alias.f`, with a field of an earlier event.
+    Equality,
+    /// `!=`, `<`, `<=`, `>` or `>=` with a field of an earlier event.
+    Comparison,
+    /// Everything else.
+    Rest,
+}
+
+/// Where a step whose own alias is `step_alias` reads `conjunct`.
+fn reading(conjunct: &Predicate, step_alias: Option<&str>) -> Reading {
+    if conjunct.as_inherited().is_some() {
+        return Reading::Inherited;
+    }
+    match comparison(conjunct, step_alias) {
+        Some(Comparison {
+            op: CompareOp::Eq, ..
+        }) => Reading::Equality,
+        Some(_) => Reading::Comparison,
+        None => Reading::Rest,
+    }
+}
+
+/// A step's condition as the engine reads it: the `.where()` of the stream
+/// it names first ([`Predicate::inherited`]), then its equalities with
+/// fields of the run's earlier events, then its other comparisons with
+/// them, then the rest, each group in the order written. A run reads a
+/// conjunct only while the ones before it hold.
+///
+/// So what a run's condition counts does not depend on which runs an event
+/// visits. The stream's `.where()` reads the event alone, the same for
+/// every run, and counts nothing at the step. The rest is read only by a
+/// run whose comparisons all hold, which the predicate index always hands
+/// back, and the comparisons themselves leave no value out. `step_alias` is
+/// the alias the step binds: a comparison with it reads no earlier event.
+///
+/// The groups are fixed by the condition alone, whatever evaluator the
+/// engine has. A condition that is not a conjunction, and the stream's
+/// `.where()` alone, are returned as they are; the stream's `.where()` is
+/// never taken apart.
+pub(crate) fn in_reading_order(predicate: Predicate, step_alias: Option<&str>) -> Predicate {
+    let mut conjuncts = Vec::new();
+    collect_conjuncts(&predicate, &mut conjuncts);
+    if conjuncts.iter().map(|c| reading(c, step_alias)).is_sorted() {
+        return predicate;
+    }
+    let mut ordered: Vec<(Reading, Predicate)> = Vec::with_capacity(conjuncts.len());
+    take_conjuncts(predicate, &mut ordered, step_alias);
+    // Stable: each group keeps the order written.
+    ordered.sort_by_key(|(reading, _)| *reading);
+    let mut ordered = ordered.into_iter().map(|(_, conjunct)| conjunct);
+    let first = ordered.next().expect("a conjunction has conjuncts");
+    ordered.fold(first, |left, right| {
+        Predicate::And(Box::new(left), Box::new(right))
+    })
+}
+
+/// [`collect_conjuncts`], taking the conjuncts out of `predicate`, each
+/// with where the step reads it.
+fn take_conjuncts(
+    predicate: Predicate,
+    out: &mut Vec<(Reading, Predicate)>,
+    step_alias: Option<&str>,
+) {
+    if predicate.as_inherited().is_none() {
+        if let Predicate::And(left, right) = predicate {
+            take_conjuncts(*left, out, step_alias);
+            take_conjuncts(*right, out, step_alias);
+            return;
+        }
+    }
+    out.push((reading(&predicate, step_alias), predicate));
+}
+
 /// `cmp` read the other way round: `a op b` is `b flip(op) a`.
 fn flip(op: CompareOp) -> CompareOp {
     match op {
@@ -813,11 +1070,11 @@ fn flip(op: CompareOp) -> CompareOp {
 /// The comparison a conjunct makes between the event and a captured value,
 /// if it is one the index understands. `step_alias` is the alias the step
 /// binds, which its own predicate cannot read yet.
-fn comparison<'p>(
-    conjunct: &'p Predicate,
-    step_alias: Option<&str>,
-    expressions: bool,
-) -> Option<Comparison<'p>> {
+///
+/// One written as an expression is recognized whatever the evaluator; the
+/// plan files runs by it only under an evaluator that reads it as the index
+/// does ([`IndexPlan::new`]).
+fn comparison<'p>(conjunct: &'p Predicate, step_alias: Option<&str>) -> Option<Comparison<'p>> {
     match conjunct {
         Predicate::CompareRef {
             field,
@@ -833,12 +1090,13 @@ fn comparison<'p>(
                 arith: None,
             },
         }),
-        Predicate::Expr(expr) if expressions => {
+        Predicate::Expr(expr) => {
             let Expr::Binary { op, left, right } = expr.as_ref() else {
                 return None;
             };
             let op = match op {
                 BinOp::Eq => CompareOp::Eq,
+                BinOp::NotEq => CompareOp::NotEq,
                 BinOp::Lt => CompareOp::Lt,
                 BinOp::Le => CompareOp::Le,
                 BinOp::Gt => CompareOp::Gt,
@@ -961,16 +1219,20 @@ fn plan_state(nfa: &Nfa, state_id: usize, expressions: bool) -> Option<(String, 
     collect_conjuncts(next.predicate.as_ref()?, &mut conjuncts);
 
     let mut eq = Vec::new();
+    let mut others = Vec::new();
     let mut ranges: Vec<RangePlan> = Vec::new();
     for conjunct in conjuncts {
         let Some(Comparison {
             field,
             op,
             captured,
-        }) = comparison(conjunct, next.alias.as_deref(), expressions)
+        }) = comparison(conjunct, next.alias.as_deref())
         else {
             continue;
         };
+        if !expressions && matches!(conjunct, Predicate::Expr(_)) {
+            return None;
+        }
         let is_lower = match op {
             CompareOp::Eq => {
                 eq.push(EqTerm {
@@ -979,10 +1241,23 @@ fn plan_state(nfa: &Nfa, state_id: usize, expressions: bool) -> Option<(String, 
                 });
                 continue;
             }
-            CompareOp::NotEq => continue,
+            CompareOp::NotEq => {
+                others.push(OtherTerm {
+                    event_field: field.to_string(),
+                    ordering: false,
+                    captured,
+                });
+                continue;
+            }
             CompareOp::Gt | CompareOp::Ge => true,
             CompareOp::Lt | CompareOp::Le => false,
         };
+        let at = others.len();
+        others.push(OtherTerm {
+            event_field: field.to_string(),
+            ordering: true,
+            captured,
+        });
         let range = if let Some(i) = ranges.iter().position(|r| r.event_field == field) {
             &mut ranges[i]
         } else {
@@ -1001,8 +1276,11 @@ fn plan_state(nfa: &Nfa, state_id: usize, expressions: bool) -> Option<(String, 
         };
         // Any one bound per side narrows correctly; keep the first.
         if side.is_none() {
-            *side = Some(captured);
+            *side = Some(at);
         }
+    }
+    if others.len() > MAX_OTHER_TERMS {
+        return None;
     }
 
     for range in &mut ranges {
@@ -1022,7 +1300,7 @@ fn plan_state(nfa: &Nfa, state_id: usize, expressions: bool) -> Option<(String, 
     if eq.is_empty() && range.is_none() {
         return None;
     }
-    Some((event_type, StatePlan { eq, range }))
+    Some((event_type, StatePlan { eq, range, others }))
 }
 
 /// The top-level conjuncts of `predicate`: a run that satisfies it satisfies
@@ -1272,10 +1550,10 @@ mod tests {
         // Wrong type: nothing.
         assert!(candidates(&mut index, &ev("C", &[("key", Value::Int(7))])).is_empty());
         assert_eq!(index.len(), 99);
-        // The field missing: one run, whose condition judges the event and
-        // counts it as one it could not judge.
-        assert_eq!(candidates(&mut index, &ev("B", &[])).len(), 1);
-        assert_eq!(index.len(), 98);
+        // The field missing: every run, each of whose conditions judges the
+        // event, as without the index.
+        assert_eq!(candidates(&mut index, &ev("B", &[])).len(), 99);
+        assert_eq!(index.len(), 0);
     }
 
     #[test]
@@ -1443,8 +1721,12 @@ mod tests {
             candidates(&mut index, &ev("B", &[("name", Value::Str("e".into()))])).len(),
             2
         );
-        // A number never orders against a string.
-        assert!(candidates(&mut index, &ev("B", &[("name", Value::Int(1))])).is_empty());
+        // A number does not order against a string: the run left ("f") has
+        // no value for its comparison, and judges the event.
+        assert_eq!(
+            candidates(&mut index, &ev("B", &[("name", Value::Int(1))])).len(),
+            1
+        );
     }
 
     #[test]
@@ -1541,11 +1823,13 @@ mod tests {
         }
         assert_eq!(index.len(), 10);
         assert!(room(&index) <= Some(MIN_BUCKET_ROOM), "{:?}", room(&index));
-        // Those ten are still found, by key and by the wake scan.
-        assert_eq!(candidates(&mut index, &ev("B", &[])).len(), 1);
-        for k in 9_990..10_000 {
-            assert!(candidates(&mut index, &ev("B", &[("key", Value::Int(k))])).len() <= 1);
+        // Those ten are still found: by key, and when an event without the
+        // key wakes every run of the state.
+        for k in 9_990..9_995 {
+            let hit = candidates(&mut index, &ev("B", &[("key", Value::Int(k))]));
+            assert_eq!(hit.len(), 1);
         }
+        assert_eq!(candidates(&mut index, &ev("B", &[])).len(), 5);
         assert_eq!(index.len(), 0);
     }
 
@@ -1566,5 +1850,267 @@ mod tests {
         .is_none());
         // Inequality says nothing about where to look.
         assert!(RunIndex::new_test(&seq(cref("k", CompareOp::NotEq, "a", "k"))).is_none());
+    }
+
+    fn member(alias: &str, name: &str) -> varpulis_core::ast::Expr {
+        varpulis_core::ast::Expr::Member {
+            expr: Box::new(varpulis_core::ast::Expr::Ident(alias.into())),
+            member: name.into(),
+        }
+    }
+
+    /// `field op right`, as an expression.
+    fn expr_cmp(
+        op: varpulis_core::ast::BinOp,
+        field: &str,
+        right: varpulis_core::ast::Expr,
+    ) -> Predicate {
+        Predicate::Expr(Box::new(varpulis_core::ast::Expr::Binary {
+            op,
+            left: Box::new(varpulis_core::ast::Expr::Ident(field.into())),
+            right: Box::new(right),
+        }))
+    }
+
+    /// `p0 and p1 and ...`, as the parser nests it.
+    fn chain(conjuncts: Vec<Predicate>) -> Predicate {
+        conjuncts
+            .into_iter()
+            .reduce(and)
+            .expect("at least one conjunct")
+    }
+
+    /// The conjuncts of `predicate` in the order a step bound to `alias`
+    /// reads them.
+    fn reading_order(predicate: Predicate, alias: Option<&str>) -> Vec<String> {
+        let ordered = in_reading_order(predicate, alias);
+        let mut conjuncts = Vec::new();
+        collect_conjuncts(&ordered, &mut conjuncts);
+        conjuncts.iter().map(|c| format!("{c:?}")).collect()
+    }
+
+    fn written(conjuncts: &[&Predicate]) -> Vec<String> {
+        conjuncts.iter().map(|c| format!("{c:?}")).collect()
+    }
+
+    #[test]
+    fn a_step_reads_its_stream_then_its_equalities_then_its_comparisons_then_the_rest() {
+        use varpulis_core::ast::{BinOp, Expr};
+        let rest = Predicate::Compare {
+            field: "x".into(),
+            op: CompareOp::Gt,
+            value: Value::Int(0),
+        };
+        // The step's own alias is no earlier event.
+        let own = cref("v", CompareOp::Gt, "b", "v");
+        let above = cref("price", CompareOp::Gt, "a", "limit");
+        let other = expr_cmp(BinOp::NotEq, "tag", member("a", "tag"));
+        let key = cref("key", CompareOp::Eq, "a", "key");
+        let twice = expr_cmp(
+            BinOp::Eq,
+            "id",
+            Expr::Binary {
+                op: BinOp::Mul,
+                left: Box::new(member("a", "id")),
+                right: Box::new(Expr::Int(2)),
+            },
+        );
+        let condition = chain(vec![
+            rest.clone(),
+            own.clone(),
+            above.clone(),
+            other.clone(),
+            key.clone(),
+            twice.clone(),
+        ]);
+        assert_eq!(
+            reading_order(condition, Some("b")),
+            written(&[&key, &twice, &above, &other, &rest, &own])
+        );
+
+        // Neither a disjunction nor a condition taken from a stream is
+        // taken apart. The latter is read first, before the step's own
+        // conjuncts, wherever it is written.
+        let either = Predicate::Or(Box::new(rest.clone()), Box::new(key.clone()));
+        assert_eq!(
+            reading_order(either.clone(), Some("b")),
+            written(&[&either])
+        );
+        let inherited = Predicate::inherited(and(rest.clone(), key.clone()));
+        assert_eq!(
+            reading_order(inherited.clone(), Some("b")),
+            written(&[&inherited])
+        );
+        assert_eq!(
+            reading_order(
+                chain(vec![inherited.clone(), rest.clone(), key.clone()]),
+                Some("b")
+            ),
+            written(&[&inherited, &key, &rest])
+        );
+        assert_eq!(
+            reading_order(
+                chain(vec![rest.clone(), above.clone(), inherited.clone()]),
+                Some("b")
+            ),
+            written(&[&inherited, &above, &rest])
+        );
+    }
+
+    /// `key == a.key and price > a.lo and qty > a.min and tag != a.tag`:
+    /// filed by `key` and `price`, with `qty` and `tag` read too.
+    fn four_comparisons() -> Nfa {
+        seq(chain(vec![
+            cref("key", CompareOp::Eq, "a", "key"),
+            cref("price", CompareOp::Gt, "a", "lo"),
+            cref("qty", CompareOp::Gt, "a", "min"),
+            cref("tag", CompareOp::NotEq, "a", "tag"),
+        ]))
+    }
+
+    #[test]
+    fn a_run_is_filed_only_with_a_value_for_each_comparison() {
+        let nfa = four_comparisons();
+        let index = RunIndex::new(&nfa, true).expect("plannable");
+        let run = |change: (&str, Option<Value>)| {
+            let mut fields = vec![
+                ("key", Value::Int(1)),
+                ("lo", Value::Int(0)),
+                ("min", Value::Int(0)),
+                ("tag", Value::Str("t".into())),
+            ];
+            fields.retain(|(name, _)| *name != change.0);
+            if let Some(value) = change.1 {
+                fields.push((change.0, value));
+            }
+            run_after(&nfa, ev("A", &fields))
+        };
+        assert!(index.key_for(&run(("", None))).is_some());
+        // Without `min`, `qty > a.min` has no value for any event.
+        assert!(index.key_for(&run(("min", None))).is_none());
+        // A bool orders with nothing.
+        assert!(index
+            .key_for(&run(("min", Some(Value::Bool(true)))))
+            .is_none());
+        // `!=` has no value without `tag`, and one with a null.
+        assert!(index.key_for(&run(("tag", None))).is_none());
+        assert!(index.key_for(&run(("tag", Some(Value::Null)))).is_some());
+        // A string bound is filed, as one.
+        assert!(index
+            .key_for(&run(("min", Some(Value::Str("m".into())))))
+            .is_some_and(|key| key.text_bounds == 0b10));
+    }
+
+    #[test]
+    fn an_event_without_a_value_for_a_comparison_wakes_the_runs_that_read_it() {
+        let nfa = four_comparisons();
+        // Five runs for each of four keys, bounded by `lo` 0 to 4.
+        let filled = || {
+            let mut index = RunIndex::new(&nfa, true).expect("plannable");
+            for key in 0..4 {
+                for lo in 0..5 {
+                    park(
+                        &mut index,
+                        run_after(
+                            &nfa,
+                            ev(
+                                "A",
+                                &[
+                                    ("key", Value::Int(key)),
+                                    ("lo", Value::Int(lo)),
+                                    ("min", Value::Int(0)),
+                                    ("tag", Value::Str("t".into())),
+                                ],
+                            ),
+                        ),
+                    );
+                }
+            }
+            index
+        };
+        let b = |change: (&str, Option<Value>)| {
+            let mut fields = vec![
+                ("key", Value::Int(2)),
+                ("price", Value::Int(1)),
+                ("qty", Value::Int(1)),
+                ("tag", Value::Str("u".into())),
+            ];
+            fields.retain(|(name, _)| *name != change.0);
+            if let Some(value) = change.1 {
+                fields.push((change.0, value));
+            }
+            ev("B", &fields)
+        };
+        let woken = |event: Event| candidates(&mut filled(), &event).len();
+        // A value for each: the plan narrows to key 2 and `lo` up to 1.
+        assert_eq!(woken(b(("", None))), 2);
+        // `qty` or `tag` missing, or `price` a string against numeric
+        // bounds: the five runs of key 2 read it.
+        assert_eq!(woken(b(("qty", None))), 5);
+        assert_eq!(woken(b(("tag", None))), 5);
+        assert_eq!(woken(b(("price", Some(Value::Str("1".into()))))), 5);
+        assert_eq!(woken(b(("price", None))), 5);
+        // A NaN compares false, with a value: nothing.
+        assert_eq!(woken(b(("price", Some(Value::Float(f64::NAN))))), 0);
+        // `key` missing: every run reads it.
+        assert_eq!(woken(b(("key", None))), 20);
+        // A `key` no filed one equals (a list) stops every run at the
+        // equality, whatever comes after.
+        let list = Value::array(vec![Value::Int(2)]);
+        assert_eq!(woken(b(("key", Some(list.clone())))), 0);
+        assert_eq!(
+            woken(ev("B", &[("key", list), ("price", Value::Int(1))])),
+            0
+        );
+    }
+
+    #[test]
+    fn bounds_of_both_kinds_wake_every_run_the_bucket_holds() {
+        let nfa = seq(cref("name", CompareOp::Ge, "a", "from"));
+        let mut index = RunIndex::new(&nfa, true).expect("plannable");
+        for from in [
+            Value::Str("b".into()),
+            Value::Str("d".into()),
+            Value::Int(1),
+            Value::Int(2),
+        ] {
+            park(&mut index, run_after(&nfa, ev("A", &[("from", from)])));
+        }
+        // A string orders against two of them and not the other two: all
+        // four judge it.
+        assert_eq!(
+            candidates(&mut index, &ev("B", &[("name", Value::Str("c".into()))])).len(),
+            4
+        );
+        // Strings alone: a string looks up as planned.
+        for from in ["b", "d", "f"] {
+            park(
+                &mut index,
+                run_after(&nfa, ev("A", &[("from", Value::Str(from.into()))])),
+            );
+        }
+        assert_eq!(
+            candidates(&mut index, &ev("B", &[("name", Value::Str("e".into()))])).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_step_comparing_an_expression_is_planned_only_by_an_evaluator_that_reads_it() {
+        use varpulis_core::ast::{BinOp, Expr};
+        let nfa = seq(and(
+            cref("key", CompareOp::Eq, "a", "key"),
+            expr_cmp(
+                BinOp::Gt,
+                "price",
+                Expr::Binary {
+                    op: BinOp::Mul,
+                    left: Box::new(member("a", "lo")),
+                    right: Box::new(Expr::Int(2)),
+                },
+            ),
+        ));
+        assert!(RunIndex::new(&nfa, false).is_none());
+        assert!(RunIndex::new(&nfa, true).is_some());
     }
 }
