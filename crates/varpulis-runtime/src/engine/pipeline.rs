@@ -182,6 +182,9 @@ fn cloned_within(value: &Value, room: usize) -> Option<Value> {
 
 /// `sum`, `avg`, `min` and `max` of a field over the events an alias took,
 /// as the match event carries them for `sum(alias.field)` and the others.
+/// One past the floats is not stored: the match carries finite floats
+/// only. A read of one it does not carry, when it carries another of the
+/// four, has no value.
 fn insert_number_aggregates(seq_event: &mut Event, alias: &str, field: &str, vals: &[f64]) {
     if vals.is_empty() {
         return;
@@ -191,10 +194,11 @@ fn insert_number_aggregates(seq_event: &mut Event, alias: &str, field: &str, val
     let min = vals.iter().copied().fold(f64::INFINITY, f64::min);
     let max = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     for (name, value) in [("sum", sum), ("avg", avg), ("min", min), ("max", max)] {
-        seq_event.data.insert(
-            format!("_agg_{name}_{alias}_{field}").into(),
-            Value::Float(value),
-        );
+        if let Some(value) = varpulis_core::arith::finite(value) {
+            seq_event
+                .data
+                .insert(format!("_agg_{name}_{alias}_{field}").into(), value);
+        }
     }
 }
 
@@ -717,11 +721,14 @@ async fn execute_op(
                         let _input = meters.lend(i);
                         // A topic cut short, or without a value, is no
                         // topic: the event is not sent to this connector,
-                        // and goes on down the stream. The values the
-                        // evaluation left out are counted here, on the
-                        // thread that evaluated it, and so is a topic
-                        // without a value, in `values_left_out`; a cut
-                        // counts in `calls_cut`.
+                        // and goes on down the stream. A topic is text: a
+                        // string, or a number or a boolean as `to_string`
+                        // writes it. Null, a list, a map, a timestamp and a
+                        // duration give none, and are a topic without a
+                        // value. The values the evaluation left out are
+                        // counted here, on the thread that evaluated it,
+                        // and so is a topic without a value, in
+                        // `values_left_out`; a cut counts in `calls_cut`.
                         let left_out = evaluator::values_left_out();
                         let topic = evaluator::eval_unless_cut(
                             expr,
@@ -731,24 +738,16 @@ async fn execute_op(
                             empty_vars(),
                         );
                         *values_left_out += evaluator::values_left_out() - left_out;
-                        let topic_val = match topic {
-                            Ok(Some(topic_val)) => topic_val,
-                            Ok(None) => {
-                                *values_left_out += 1;
-                                continue;
-                            }
-                            Err(_) => {
-                                *calls_cut += 1;
-                                continue;
-                            }
+                        let Ok(topic_val) = topic else {
+                            *calls_cut += 1;
+                            continue;
+                        };
+                        let Some(topic) = topic_val.as_ref().and_then(Value::key_text) else {
+                            *values_left_out += 1;
+                            continue;
                         };
                         sent += 1;
-                        let topic_str = match topic_val {
-                            Value::Str(s) => s.to_string(),
-                            Value::Int(i) => i.to_string(),
-                            other => format!("{other}"),
-                        };
-                        groups.entry(topic_str).or_default().push(
+                        groups.entry(topic.into_owned()).or_default().push(
                             varpulis_core::event_time::output_copy(event)
                                 .unwrap_or_else(|| Arc::clone(event)),
                         );
@@ -811,9 +810,14 @@ async fn execute_op(
 
                 // A key without a value is no key either: nothing is looked
                 // up or cached, and the event goes on as after a failed
-                // lookup, with the fallback or not at all. The key counts in
-                // `values_left_out`.
-                let Some(key_value) = key_value else {
+                // lookup, with the fallback or not at all. A key is text, as
+                // a topic is: null, a list, a map, a timestamp and a
+                // duration give none, and are a key without a value. The
+                // key counts in `values_left_out`.
+                let key = key_value
+                    .as_ref()
+                    .and_then(|value| Some((value, value.key_text()?)));
+                let Some((key_value, key_text)) = key else {
                     *values_left_out += 1;
                     if let Some(ref fallback) = config.fallback {
                         pass_on(enriched_fields(
@@ -825,7 +829,9 @@ async fn execute_op(
                     continue;
                 };
 
-                let cache_key = format!("{}:{:?}", config.connector_name, key_value);
+                // The key is its text: two values that give the same text
+                // are one key, looked up and cached once.
+                let cache_key = format!("{}:{key_text}", config.connector_name);
 
                 // Check cache first
                 if let Some(cached_fields) = cache.get(&cache_key) {
@@ -842,7 +848,7 @@ async fn execute_op(
                 // Perform async lookup with timeout
                 let lookup_result = tokio::time::timeout(
                     timeout_duration,
-                    provider.lookup(&key_value, &config.fields),
+                    provider.lookup(key_value, &config.fields),
                 )
                 .await;
 

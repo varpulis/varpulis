@@ -843,7 +843,7 @@ stream Enriched = Temperature as t
 | Parameter | Required | Default | Description |
 |-----------|----------|---------|-------------|
 | `connector` | Yes | — | Connector name (first positional arg) |
-| `key` | Yes | — | Expression used as lookup key. A key without a value looks nothing up and caches nothing, and counts in `values_left_out`: the event goes on as after a failed lookup |
+| `key` | Yes | — | Expression used as lookup key. A key is text, as a `.to()` topic is: a string as it is, and an integer, a float or a boolean as `to_string` writes it, so `7` and `"7"` are one key. Null, a list, a map, a timestamp and a duration give no text. A key without a value looks nothing up and caches nothing, and counts in `values_left_out`: the event goes on as after a failed lookup |
 | `fields` | Yes | — | List of fields to extract from response |
 | `cache_ttl` | No | none | TTL for caching results (e.g., `5m`, `1h`) |
 | `timeout` | No | `5s` | Max time to wait for response |
@@ -920,9 +920,12 @@ stream Alerts = DetectedPatterns
 A `.to()` can name a topic. A string (`topic: "alerts.high"`) is the
 topic of every event. A field (`topic: region`) or a concatenation of
 strings and fields (`topic: "events-" + region`) is computed for each
-event: a string gives the topic as it is, and another value is written
-out (`topic: shard` on a `shard` of 3 gives `"3"`). A concatenation joins
-strings, so a part that the event does not carry, or that holds something
-other than a string, gives the topic no value. An event whose topic has
-no value is not sent to that connector, and counts in `values_left_out`.
-The stream still outputs it, and the operators after the `.to()` read it.
+event. A topic is text: a string gives it as it is, and an integer, a
+float or a boolean gives the text `to_string` writes for it
+(`topic: shard` on a `shard` of 3 gives `"3"`). Null, a list, a map, a
+timestamp and a duration give no text, and the topic has no value. A
+concatenation joins strings, so a part that the event does not carry, or
+that holds something other than a string, gives the topic no value. An
+event whose topic has no value is not sent to that connector, and counts
+in `values_left_out`. The stream still outputs it, and the operators after
+the `.to()` read it.

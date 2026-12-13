@@ -2300,6 +2300,18 @@ fn unique(mut items: Vec<Value>) -> Option<Vec<Value>> {
 /// which holds the old table while it grows (31).
 const AGGREGATE_SCRATCH: u64 = 48;
 
+/// Whether a match computed `sum`, `avg`, `min` and `max` of
+/// `alias.field`: it carries one of them. It computes the four together,
+/// when a number of the field is among the events the alias took, and
+/// carries those that are finite.
+fn carries_number_aggregates(event: &Event, alias: &str, field: &str) -> bool {
+    ["sum", "avg", "min", "max"].iter().any(|name| {
+        event
+            .get(format!("_agg_{name}_{alias}_{field}").as_str())
+            .is_some()
+    })
+}
+
 /// The window aggregates a match does not carry for a closure's alias,
 /// which [`closure_aggregate`] computes over the events the alias took.
 pub(crate) const CLOSURE_AGGREGATES: &[&str] = &[
@@ -3795,7 +3807,21 @@ fn eval_inner(
                             {
                                 if let Expr::Ident(alias) = obj.as_ref() {
                                     let key = format!("_agg_{}_{alias}_{field}", func_name);
-                                    if let Some(val) = event.get(&key) {
+                                    let val = event.get(&key);
+                                    // The match computes the four together,
+                                    // and carries those that are finite: one
+                                    // it does not carry, when it carries
+                                    // another, is past the floats. It has no
+                                    // value, and no call of that name on
+                                    // `alias.field` stands in for it.
+                                    let computed = match val {
+                                        Some(_) => true,
+                                        None => {
+                                            pay_walk(names)?;
+                                            carries_number_aggregates(event, alias, field)
+                                        }
+                                    };
+                                    if computed {
                                         // The events whose field held no
                                         // number, skipped: counted, as a
                                         // window's aggregate counts them.
@@ -3803,8 +3829,7 @@ fn eval_inner(
                                         if let Some(Value::Int(n)) = event.get(&skipped) {
                                             count_left_out(u64::try_from(*n).unwrap_or(0));
                                         }
-                                        // A sum or an average past the
-                                        // floats has no value.
+                                        let val = val?;
                                         if matches!(val, Value::Float(f) if !f.is_finite()) {
                                             return None;
                                         }

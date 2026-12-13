@@ -1791,7 +1791,7 @@ fn a_refusal_quotes_the_expression_as_it_reads() {
     for (expr, quoted, why) in [
         (
             "-(-9223372036854775807 - 1)",
-            "`-(-9223372036854775808)`",
+            "`-(-9223372036854775807 - 1)`",
             "the least integer has no negation",
         ),
         ("10s / 0s", "`10s / 0s`", "a division by zero"),

@@ -217,6 +217,23 @@ impl Value {
         }
     }
 
+    /// The text a `.to()` topic or an `.enrich()` key is: a string as it is,
+    /// and an integer, a float and a boolean as VPL's `to_string` writes
+    /// them. Any other value gives none: null, a list, a map, a timestamp
+    /// and a duration are no topic and no key.
+    pub fn key_text(&self) -> Option<std::borrow::Cow<'_, str>> {
+        use std::borrow::Cow;
+        match self {
+            Self::Str(s) => Some(Cow::Borrowed(&**s)),
+            Self::Int(n) => Some(Cow::Owned(n.to_string())),
+            Self::Float(f) => Some(Cow::Owned(f.to_string())),
+            Self::Bool(b) => Some(Cow::Borrowed(if *b { "true" } else { "false" })),
+            Self::Null | Self::Timestamp(_) | Self::Duration(_) | Self::Array(_) | Self::Map(_) => {
+                None
+            }
+        }
+    }
+
     /// The text a key was filed under before keys had a kind: `7` and `"7"`
     /// give the same text. The engine no longer reads it.
     #[deprecated(note = "use `PartitionKey`, which keeps the kind of the key")]
@@ -919,5 +936,34 @@ mod tests {
         assert_ne!(Value::Int(0), Value::Bool(false));
         assert_ne!(Value::Int(0), Value::Null);
         assert_ne!(Value::Str("1".into()), Value::Int(1));
+    }
+
+    /// A topic or a key is a string as it is, and a number or a boolean as
+    /// `Display` writes it, as `to_string` does. Any other value gives none.
+    #[test]
+    fn a_key_is_a_string_a_number_or_a_boolean() {
+        assert_eq!(Value::str("eu").key_text().as_deref(), Some("eu"));
+        assert_eq!(Value::Int(-7).key_text().as_deref(), Some("-7"));
+        assert_eq!(Value::Float(2.5).key_text().as_deref(), Some("2.5"));
+        assert_eq!(Value::Bool(true).key_text().as_deref(), Some("true"));
+        for value in [
+            Value::Int(i64::MIN),
+            Value::Float(2.0),
+            Value::Float(-0.0),
+            Value::Float(1e-7),
+            Value::Bool(false),
+        ] {
+            let written = value.to_string();
+            assert_eq!(value.key_text().as_deref(), Some(written.as_str()));
+        }
+        for value in [
+            Value::Null,
+            Value::array(vec![Value::Int(1)]),
+            Value::map(FxIndexMap::default()),
+            Value::Timestamp(0),
+            Value::Duration(1),
+        ] {
+            assert_eq!(value.key_text(), None, "{value:?}");
+        }
     }
 }

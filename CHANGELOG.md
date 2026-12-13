@@ -641,7 +641,9 @@ An operation has a value or none. An expression without a value makes a
   math functions (`sqrt(-1.0)`, `log(0.0)`, `log10(0.0)`, `exp(1000.0)`,
   `pow(10.0, 400.0)`), in `sum`, `avg` and `variance` of a list, and in
   `to_float` of text that reads as such a float (`"inf"`, `"NaN"`,
-  `"1e400"`).
+  `"1e400"`). The floats a `.forecast()` adds (`forecast_probability` and
+  the others), the outputs of `.score()` and the result of a scalar
+  function a host registers are not held to this rule.
 - An aggregate whose result is past the floats has no value: a window's
   aggregate for that window, on the row path and the columnar path alike,
   and an aggregate of the events a closure took (`sum(b.v)`,
@@ -657,7 +659,8 @@ An operation has a value or none. An expression without a value makes a
   value is refused at load (E062), with why, and quoted as VPL reads it
   back: `1.0e200 * 1.0e200`, "the result is past the floats";
   `(-8.0) ** 0.5`, "a number below zero to a power that is not whole is
-  not a number".
+  not a number". A name keeps its backticks (`` sum(`cs-uri`) / 0 ``), and
+  the least integer is written `(-9223372036854775807 - 1)`.
 - A float reads as an integer when it is finite and within the 64-bit
   integers, truncated toward zero: 2.9 gives 2 and -2.9 gives -2.
   `Value::as_int` and `ConfigValue::as_int` change to this rule, and give
@@ -685,15 +688,25 @@ An operation has a value or none. An expression without a value makes a
   value: the forecast leaves `forecast_time` out and counts it in
   `values_left_out`. `ForecastResult::expected_time_ns` of `varpulis-pst`
   (`varpulis_runtime::pst`) is an `f64`, the wait as computed.
+- A `.to()` topic and an `.enrich()` key are text, which `Value::key_text`
+  writes: a string as it is, and an integer, a float or a boolean as
+  `to_string` writes it. Null, a list, a map, a timestamp and a duration
+  give no text, and the topic or the key has no value. Two values with the
+  same text are one key.
 - An event whose `.to()` topic has no value is not sent to that connector,
   and counts in `values_left_out`: `topic: region` on an event without
-  `region`, or `topic: "events-" + region` where `region` is missing or is
-  not a string. The stream outputs the event, and the operators after the
-  `.to()` read it.
+  `region`, or where `region` holds null, or `topic: "events-" + region`
+  where `region` is missing or is not a string. The stream outputs the
+  event, and the operators after the `.to()` read it.
 - An `.enrich()` key without a value looks nothing up and caches nothing,
   and counts in `values_left_out`. The event goes on as after a failed
   lookup: with the fallback, `enrich_status` `"error"` and
   `enrich_latency_ms` 0, or, without a fallback, no further.
+- A duration divided by an integer is exact, rounded to the nanosecond, a
+  half away from zero, as a duration divided by a float is rounded:
+  `(1ns * k) / 1` is `1ns * k` for every `k`, the largest duration
+  included. A divisor of zero, and a result below zero or past 292 years,
+  have no value.
 - The `.evt` reader and the CSV converter read a number as a finite float.
   Text that reads as a float past the floats or not a number (`inf`,
   `-inf`, `nan`, `NaN`, `Infinity`, `1e400`, `-1e400`) is read as that

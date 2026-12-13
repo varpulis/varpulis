@@ -61,7 +61,8 @@ pub fn binary(op: BinOp, left: &Value, right: &Value) -> Option<Value> {
 /// number).
 ///
 /// Every float that the operators of this module, the evaluator's
-/// built-ins and a trend's aggregates compute goes through it. The other
+/// built-ins, a trend's aggregates and the `sum`, `avg`, `min` and `max` a
+/// match carries of a closure's events compute goes through it. The other
 /// aggregates are held to the same rule where they are given: a window
 /// leaves a float that is not finite out of its result, an aggregate field
 /// that combines aggregates has no value when one of them is not finite,
@@ -211,6 +212,22 @@ fn rounded(ns: f64) -> Option<Value> {
         .map(Value::Duration)
 }
 
+/// `a / b` rounded to the nearest integer, a half away from zero, as
+/// [`f64::round`] rounds: none for a divisor of zero. Exact: neither side
+/// goes through a float.
+pub(crate) fn rounded_quotient(a: i128, b: i128) -> Option<i128> {
+    let quotient = a.checked_div(b)?;
+    let remainder = a.checked_rem(b)?;
+    // Half the divisor or more left over: one further from zero.
+    if remainder.unsigned_abs().checked_mul(2)? < b.unsigned_abs() {
+        Some(quotient)
+    } else if (a < 0) == (b < 0) {
+        quotient.checked_add(1)
+    } else {
+        quotient.checked_sub(1)
+    }
+}
+
 /// A duration from nanoseconds: none below zero or past what the engine
 /// holds.
 fn exact(ns: Option<i128>) -> Option<Value> {
@@ -220,11 +237,6 @@ fn exact(ns: Option<i128>) -> Option<Value> {
 }
 
 fn durations(op: BinOp, left: &Value, right: &Value) -> Option<Value> {
-    let number = |v: &Value| match v {
-        Value::Int(n) => Some(*n as f64),
-        Value::Float(f) => Some(*f),
-        _ => None,
-    };
     match (op, left, right) {
         (BinOp::Add, Value::Duration(a), Value::Duration(b)) => {
             exact(i128::from(*a).checked_add(i128::from(*b)))
@@ -241,10 +253,12 @@ fn durations(op: BinOp, left: &Value, right: &Value) -> Option<Value> {
         (BinOp::Div, Value::Duration(a), Value::Duration(b)) if *b != 0 => {
             finite(*a as f64 / *b as f64)
         }
-        (BinOp::Div, Value::Duration(d), divisor) => match number(divisor) {
-            Some(by) if by != 0.0 => rounded(*d as f64 / by),
-            _ => None,
-        },
+        // By an integer, exact: rounded to the nanosecond as a float
+        // divisor's result is.
+        (BinOp::Div, Value::Duration(d), Value::Int(n)) => {
+            exact(rounded_quotient(i128::from(*d), i128::from(*n)))
+        }
+        (BinOp::Div, Value::Duration(d), Value::Float(by)) if *by != 0.0 => rounded(*d as f64 / by),
         _ => None,
     }
 }
@@ -413,6 +427,36 @@ mod tests {
         );
         assert_eq!(binary(BinOp::Div, &d(S), &Value::Float(-2.0)), None);
         assert_eq!(binary(BinOp::Div, &d(S), &Value::Float(f64::NAN)), None);
+    }
+
+    /// A duration divided by an integer is exact, rounded to the
+    /// nanosecond, a half away from zero: 2^53 + 1 ns, which no float
+    /// holds, and the largest duration, which a float rounds past, divide
+    /// by 1 into themselves. A divisor of zero, and a result below zero,
+    /// have no value.
+    #[test]
+    fn a_duration_divided_by_an_integer_is_exact() {
+        let d = |ns: u64| Value::Duration(ns);
+        let div = |ns: u64, by: i64| binary(BinOp::Div, &d(ns), &Value::Int(by));
+        let past_floats = (1 << 53) + 1;
+        assert_eq!(div(past_floats, 1), Some(d(past_floats)));
+        assert_eq!(div(MAX_DURATION_NS, 1), Some(d(MAX_DURATION_NS)));
+        assert_eq!(div(MAX_DURATION_NS, 2), Some(d(1 << 62)));
+        // 3 / 2 is 1.5, and 5 / 2 is 2.5: up, away from zero. 5 / 4 is
+        // 1.25, down.
+        assert_eq!(div(3, 2), Some(d(2)));
+        assert_eq!(div(5, 2), Some(d(3)));
+        assert_eq!(div(5, 4), Some(d(1)));
+        assert_eq!(div(10, -2), None);
+        assert_eq!(div(1, -2), None);
+        assert_eq!(div(10, 0), None);
+        assert_eq!(div(0, 0), None);
+        assert_eq!(div(0, -5), Some(d(0)));
+        // A result past the largest has no value: 2^64 - 1 ns, which no
+        // arithmetic makes, divided by 2 rounds up to 2^63.
+        assert_eq!(div(u64::MAX, 1), None);
+        assert_eq!(div(u64::MAX, 2), None);
+        assert_eq!(div(u64::MAX, 4), Some(d(1 << 62)));
     }
 
     /// `whole`, and `Value::as_int` and `ConfigValue::as_int`, which read a

@@ -136,7 +136,10 @@ pub struct LossCounters {
     /// It counts too each `.to()` topic without a value, whose event is not
     /// sent to that connector, and each `.enrich()` key without a value,
     /// which looks nothing up and caches nothing: its event goes on with the
-    /// fallback, or no further.
+    /// fallback, or no further. A topic and a key are text: a string as it
+    /// is, and an integer, a float or a boolean as `to_string` writes it.
+    /// Null, a list, a map, a timestamp and a duration give none, and are a
+    /// topic or a key without a value.
     ///
     /// It counts in the stream whose operator evaluated the expression,
     /// whatever that operator is: a `.where()`, a `.having()`, a sequence
@@ -146,9 +149,13 @@ pub struct LossCounters {
     ///
     /// The causes are those of a condition without a value: a field the
     /// event does not carry, a division by zero, an integer past 64 bits, a
-    /// call that fails, an `if` whose condition has no value. An aggregate
-    /// of a bare field (`sum(x)`) reads the events that carry it and
-    /// counts none. A field whose call was cut is counted in
+    /// float past the floats or not a number (`1.0e200 * 1.0e200`,
+    /// `sqrt(-1.0)`), a duration below zero or past 292 years, a float
+    /// read as an integer that is not finite or is past 64 bits (a slice
+    /// or a range bound), a position outside a list (`get(xs, 5)` on five
+    /// elements), a call that fails, an `if` whose condition has no value.
+    /// An aggregate of a bare field (`sum(x)`) reads the events that carry
+    /// it and counts none. A field whose call was cut is counted in
     /// [`LossCounters::calls_cut`] alone.
     ///
     /// Counted once per value at each operator that leaves it out: a

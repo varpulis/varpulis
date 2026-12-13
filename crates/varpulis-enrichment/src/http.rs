@@ -39,16 +39,20 @@ impl EnrichmentProvider for HttpEnrichmentProvider {
         key: &Value,
         fields: &[String],
     ) -> Result<EnrichmentResult, EnrichmentError> {
-        let key_str = match key {
-            Value::Str(s) => s.to_string(),
-            Value::Int(i) => i.to_string(),
-            Value::Float(f) => f.to_string(),
-            other => format!("{other:?}"),
+        // A key is text: a string, or a number or a boolean as VPL writes
+        // it. Null, a list, a map, a timestamp and a duration give none,
+        // and nothing is asked for them.
+        let Some(key_str) = key.key_text() else {
+            return Err(EnrichmentError::NotFound(format!(
+                "a key of type {} has no text",
+                key.type_name()
+            )));
         };
 
         // Use reqwest's query parameter builder for proper URL encoding
-        let request_url = reqwest::Url::parse_with_params(&self.base_url, &[("key", &key_str)])
-            .map_err(|e| EnrichmentError::Connection(format!("invalid URL: {e}")))?;
+        let request_url =
+            reqwest::Url::parse_with_params(&self.base_url, &[("key", key_str.as_ref())])
+                .map_err(|e| EnrichmentError::Connection(format!("invalid URL: {e}")))?;
 
         let response = match self.method.to_uppercase().as_str() {
             "POST" => self

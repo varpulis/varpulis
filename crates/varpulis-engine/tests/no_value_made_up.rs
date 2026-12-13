@@ -342,6 +342,65 @@ fn a_closure_aggregate_past_the_floats_has_no_value() {
     assert_eq!(program.losses().filters_without_value, 1);
 }
 
+/// A match carries the `sum`, `avg`, `min` and `max` of a closure's field
+/// that are finite, and no other. With `.to()` and no `.emit()`, the match
+/// of two readings of 1e308 is the stream's output, and none of its fields
+/// is past the floats. Where the match carries `max(b.v)` and not
+/// `sum(b.v)`, past the floats, `sum(b.v)` has no value, and is counted: a
+/// function of the program named `sum` does not stand in for it, nor does
+/// the built-in `sum` of a list the last event holds.
+#[test]
+fn a_match_carries_no_aggregate_past_the_floats() {
+    const EVENTS: &str = "event A:\n    k: str\n\nevent B:\n    v: float\n\n\
+                          event C:\n    k: str\n\n";
+    const SEQUENCE: &str = "stream S = A as a -> all B as b -> C as c\n    .within(1m)\n";
+    let matches = |vpl: &str, readings: &[&str]| {
+        let mut program = compile(vpl);
+        program.feed_json("A", br#"{"k": "a"}"#).unwrap();
+        for v in readings {
+            program
+                .feed_json("B", format!(r#"{{"v": {v}}}"#).as_bytes())
+                .unwrap();
+        }
+        let emits = program.feed_json("C", br#"{"k": "c"}"#).unwrap();
+        (emits, program.losses())
+    };
+
+    let to = format!(
+        "connector Out = console()\n\n{EVENTS}{SEQUENCE}    .where(max(b.v) > 0.0)\n    .to(Out)\n"
+    );
+    let (emits, _) = matches(&to, &["1e308", "1e308"]);
+    assert_eq!(emits.len(), 2, "{emits:?}");
+    for emit in &emits {
+        for (name, value) in &emit.event.data {
+            assert!(
+                !matches!(value, Value::Float(f) if !f.is_finite()),
+                "{name}: {value:?}"
+            );
+        }
+    }
+
+    let emit = "    .emit(n: count(b), s: sum(b.v))\n";
+    let own_sum =
+        format!("fn sum(x: float) -> float:\n    return 42.0\n\n{EVENTS}{SEQUENCE}{emit}");
+    let builtin = format!("{EVENTS}{SEQUENCE}{emit}");
+    // Left out: `s` of the match of the two readings, and of the match of
+    // the three, where the list is skipped and counted too.
+    for (vpl, readings, left_out) in [
+        (own_sum, &["1e308", "1e308"][..], 1),
+        (builtin, &["1e308", "1e308", "[1.0, 2.0]"][..], 3),
+    ] {
+        let (emits, losses) = matches(&vpl, readings);
+        let last = emits
+            .iter()
+            .map(varpulis_engine::Emit::to_json)
+            .find(|e| e["n"] == readings.len())
+            .unwrap_or_else(|| panic!("{emits:?}"));
+        assert_eq!(last.get("s"), None, "{readings:?}: {last}");
+        assert_eq!(losses.values_left_out, left_out, "{readings:?}: {emits:?}");
+    }
+}
+
 /// A step's condition whose bound is past the floats has no value, and the
 /// sequence counts each event it judges, with one run waiting and with ten:
 /// from eight runs on, a predicate index files the runs by their bound, and
@@ -413,8 +472,10 @@ fn a_float_operation_on_literals_past_the_floats_is_refused_at_load() {
 /// whatever its spacing and its redundant parentheses: put in place of the
 /// operation, the quoted text is refused for the same reason. A float is
 /// quoted as the shortest float literal that gives it (`1.0e200`,
-/// `2.5e-7`), and an operand in parentheses where the grammar needs them
-/// (`(-8.0) ** 0.5`).
+/// `2.5e-7`), an operand in parentheses where the grammar needs them
+/// (`(-8.0) ** 0.5`), a name, and a member's, between backticks where the
+/// grammar reads it only that way (`` `cs-uri` ``, `` `if` ``), and the
+/// least integer, which has no literal, as `(-9223372036854775807 - 1)`.
 #[test]
 fn a_refusal_at_load_quotes_the_operation_as_it_reads_back() {
     let emit: fn(&str) -> String = |e| format!("{X}stream S = X\n    .emit(r: {e})\n");
@@ -431,7 +492,21 @@ fn a_refusal_at_load_quotes_the_operation_as_it_reads_back() {
         (emit, "0.00000025 / 0.0", "2.5e-7 / 0.0"),
         (aggregate, "count()/0", "count() / 0"),
         (aggregate, "((sum(x) + 1)) / 0.0", "(sum(x) + 1) / 0.0"),
+        (aggregate, "sum(`cs-uri`) / 0", "sum(`cs-uri`) / 0"),
+        (aggregate, "sum(`if`)/0", "sum(`if`) / 0"),
+        (aggregate, "max(r.`sc-status`)/0", "max(r.`sc-status`) / 0"),
+        (
+            emit,
+            "-9223372036854775807 - 1 - 1",
+            "(-9223372036854775807 - 1) - 1",
+        ),
     ];
+    // The quote: from the first backtick to the one before " has no value".
+    let quote = |refusal: &str| -> Option<String> {
+        let (_, rest) = refusal.split_once('`')?;
+        let (quoted, _) = rest.split_once("` has no value")?;
+        Some(quoted.to_string())
+    };
     let mut wrong = Vec::new();
     for (program, expr, quoted) in cases {
         let refusal = |e: &str| {
@@ -441,13 +516,12 @@ fn a_refusal_at_load_quotes_the_operation_as_it_reads_back() {
                 .unwrap_or_default()
         };
         let first = refusal(expr);
-        let got = first.split('`').nth(1).unwrap_or_default();
-        if got != quoted || !first.contains("E062") {
+        let Some(got) = quote(&first).filter(|got| got == quoted && first.contains("E062")) else {
             wrong.push(format!("{expr}: {first}"));
             continue;
-        }
-        let again = refusal(got);
-        if !again.contains("E062") || again.split('`').nth(1) != Some(got) {
+        };
+        let again = refusal(&got);
+        if !again.contains("E062") || quote(&again).as_deref() != Some(got.as_str()) {
             wrong.push(format!("{expr}: quoted `{got}`, which gives {again}"));
         }
     }
@@ -524,6 +598,50 @@ fn a_duration_past_the_integers_has_no_value() {
     );
     assert_eq!(names(&fields), ["below"]);
     assert_eq!(losses.values_left_out, 1);
+}
+
+/// A duration divided by an integer is exact, rounded to the nanosecond, a
+/// half away from zero: `(1ns * k) / 1` is `1ns * k` for k = 2^53 + 1,
+/// which no float holds, and for the largest integer, the largest
+/// duration. `/ 2` rounds 2^52 + 0.5 up and 2^62 - 0.5 up. A result below
+/// zero, and a divisor of zero, have no value: left out and counted.
+#[test]
+fn a_duration_divided_by_an_integer_is_exact() {
+    let (emits, losses) = run(
+        &format!(
+            "{X}stream S = X\n    .emit(d: 1ns * k, q: (1ns * k) / 1, h: (1ns * k) / 2, \
+             below: (1ns * k) / -1, zero: (1ns * k) / z)\n"
+        ),
+        &[
+            r#"{"k": 9007199254740993, "z": 0}"#,
+            r#"{"k": 9223372036854775807, "z": 0}"#,
+        ],
+    );
+    let got: Vec<_> = emits
+        .iter()
+        .map(|fields| {
+            (
+                names(fields),
+                fields["d"].clone(),
+                fields["q"].clone(),
+                fields["h"].clone(),
+            )
+        })
+        .collect();
+    let want = [
+        (9_007_199_254_740_993_u64, 4_503_599_627_370_497_u64),
+        (9_223_372_036_854_775_807, 4_611_686_018_427_387_904),
+    ]
+    .map(|(d, h)| {
+        (
+            vec!["d", "h", "q"],
+            serde_json::json!(d),
+            serde_json::json!(d),
+            serde_json::json!(h),
+        )
+    });
+    assert_eq!(got, want);
+    assert_eq!(losses.values_left_out, 4);
 }
 
 // ---------------------------------------------------------------------------

@@ -465,12 +465,14 @@ async fn lookup_service() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String
     (url, keys)
 }
 
-/// Four events through `.enrich(Api, key: user, ...)`, the first and the
-/// third with a `user`, `a` and `b`, the second and the fourth without:
-/// the keys the lookup service was asked for, the `n`, `name` and
-/// `enrich_status` of each event the stream emits, and the values it left
-/// out.
-async fn enrich_four(fallback: &str) -> (Vec<String>, Vec<[Option<Value>; 3]>, u64) {
+/// Events through `.enrich(Api, key: user, ...)`, numbered `n` from 1, each
+/// with its `user` or without one: the keys the lookup service was asked
+/// for, the `n`, `name` and `enrich_status` of each event the stream emits,
+/// and the values it left out.
+async fn enrich_each(
+    fallback: &str,
+    users: Vec<Option<Value>>,
+) -> (Vec<String>, Vec<[Option<Value>; 3]>, u64) {
     use tokio::sync::mpsc;
     use varpulis_runtime::engine::Engine;
     use varpulis_runtime::Event;
@@ -485,10 +487,12 @@ async fn enrich_four(fallback: &str) -> (Vec<String>, Vec<[Option<Value>; 3]>, u
     let (tx, mut rx) = mpsc::channel(16);
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
-    for (n, user) in [(1, Some("a")), (2, None), (3, Some("b")), (4, None)] {
+    let mut n = 0;
+    for user in users {
+        n += 1;
         let mut event = Event::new("Input").with_field("n", Value::Int(n));
         if let Some(user) = user {
-            event = event.with_field("user", Value::str(user));
+            event = event.with_field("user", user);
         }
         engine.process(event).await.expect("process");
     }
@@ -500,6 +504,22 @@ async fn enrich_four(fallback: &str) -> (Vec<String>, Vec<[Option<Value>; 3]>, u
     (asked, emitted, engine.loss_counters().values_left_out)
 }
 
+/// Four events, the first and the third with a `user`, `a` and `b`, the
+/// second and the fourth without.
+async fn enrich_four(fallback: &str) -> (Vec<String>, Vec<[Option<Value>; 3]>, u64) {
+    let users = vec![Some(Value::str("a")), None, Some(Value::str("b")), None];
+    enrich_each(fallback, users).await
+}
+
+/// The `n`, `name` and `enrich_status` of an event an `.enrich()` emits.
+fn enriched(n: i64, name: &str, status: &str) -> [Option<Value>; 3] {
+    [
+        Some(Value::Int(n)),
+        Some(Value::str(name)),
+        Some(Value::str(status)),
+    ]
+}
+
 /// A key without a value looks nothing up and caches nothing: each event
 /// without a `user` goes on as after a failed lookup, with the fallback
 /// and `enrich_status` "error", the second of them as the first. The
@@ -509,20 +529,13 @@ async fn enrich_four(fallback: &str) -> (Vec<String>, Vec<[Option<Value>; 3]>, u
 async fn a_key_without_a_value_takes_the_fallback_and_looks_nothing_up() {
     let (asked, emitted, left_out) = enrich_four(", fallback: \"none\"").await;
     assert_eq!(asked, ["a", "b"]);
-    let event = |n: i64, name: &str, status: &str| {
-        [
-            Some(Value::Int(n)),
-            Some(Value::str(name)),
-            Some(Value::str(status)),
-        ]
-    };
     assert_eq!(
         emitted,
         [
-            event(1, "found", "ok"),
-            event(2, "none", "error"),
-            event(3, "found", "ok"),
-            event(4, "none", "error"),
+            enriched(1, "found", "ok"),
+            enriched(2, "none", "error"),
+            enriched(3, "found", "ok"),
+            enriched(4, "none", "error"),
         ]
     );
     assert_eq!(left_out, 2);
@@ -537,4 +550,49 @@ async fn a_key_without_a_value_drops_its_event_without_a_fallback() {
     let numbers: Vec<_> = emitted.iter().map(|[n, _, _]| n.clone()).collect();
     assert_eq!(numbers, [Some(Value::Int(1)), Some(Value::Int(3))]);
     assert_eq!(left_out, 2);
+}
+
+/// A key is text, as a topic is: a string as it is, and an integer, a float
+/// and a boolean as `to_string` writes them. Null, as a JSON `null`
+/// decodes, a list, a map, a timestamp and a duration are a key without a
+/// value: nothing is looked up or cached for them, each goes on with the
+/// fallback and `enrich_status` "error", and counts once in
+/// `values_left_out`. Two values with the same text are one key: the
+/// string `"-7"` after the integer -7 is read from the cache.
+#[tokio::test]
+async fn a_key_is_text_and_another_value_looks_nothing_up() {
+    let users = vec![
+        Some(Value::Null),
+        Some(Value::str("a")),
+        Some(Value::Int(-7)),
+        Some(Value::Float(2.5)),
+        Some(Value::Bool(true)),
+        Some(Value::array(vec![Value::str("a")])),
+        Some(Value::map(
+            std::iter::once((std::sync::Arc::from("a"), Value::Int(1))).collect(),
+        )),
+        Some(Value::Timestamp(0)),
+        Some(Value::Duration(1_000_000_000)),
+        Some(Value::str("-7")),
+        Some(Value::Null),
+    ];
+    let (asked, emitted, left_out) = enrich_each(", fallback: \"none\"", users).await;
+    assert_eq!(asked, ["a", "-7", "2.5", "true"]);
+    assert_eq!(
+        emitted,
+        [
+            enriched(1, "none", "error"),
+            enriched(2, "found", "ok"),
+            enriched(3, "found", "ok"),
+            enriched(4, "found", "ok"),
+            enriched(5, "found", "ok"),
+            enriched(6, "none", "error"),
+            enriched(7, "none", "error"),
+            enriched(8, "none", "error"),
+            enriched(9, "none", "error"),
+            enriched(10, "found", "cached"),
+            enriched(11, "none", "error"),
+        ]
+    );
+    assert_eq!(left_out, 6);
 }

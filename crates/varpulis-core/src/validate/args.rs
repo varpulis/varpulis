@@ -178,7 +178,10 @@ fn eval(expr: &Expr) -> Result<Quantity, NotADuration> {
                 (BinOp::Mul, Duration(d), Float(f)) | (BinOp::Mul, Float(f), Duration(d)) => {
                     rounded(d as f64 * f)
                 }
-                (BinOp::Div, Duration(d), Int(n)) if n != 0 => rounded(d as f64 / n as f64),
+                // By an integer, exact, as the engine divides a duration.
+                (BinOp::Div, Duration(d), Int(n)) => Ok(Duration(
+                    crate::arith::rounded_quotient(d, n).ok_or(NotADuration::NotConstant)?,
+                )),
                 (BinOp::Div, Duration(d), Float(f)) if f != 0.0 => rounded(d as f64 / f),
                 (BinOp::Div, Duration(a), Duration(b)) if b != 0 => Ok(Float(a as f64 / b as f64)),
                 (_, Duration(_), _) | (_, _, Duration(_)) => Err(NotADuration::NotConstant),
@@ -252,19 +255,26 @@ pub fn source_text(source: &StreamSource) -> String {
 ///
 /// A float is a float literal (`1.0e200`), and an operand is in
 /// parentheses where the grammar would read it otherwise
-/// (`(-8.0) ** 0.5`, `(a + b) * c`). A lambda, a block, a range and a
-/// coalescing are `...`.
+/// (`(-8.0) ** 0.5`, `(a + b) * c`). A name is between backticks where the
+/// grammar reads it only that way (`` `cs-uri` ``, `` x.`if` ``), and the
+/// least integer, which has no literal, is `(-9223372036854775807 - 1)`. A
+/// lambda, a block, a range and a coalescing are `...`.
 pub fn render(expr: &Expr) -> String {
     match expr {
+        Expr::Int(i64::MIN) => "(-9223372036854775807 - 1)".to_string(),
         Expr::Int(n) => n.to_string(),
         Expr::Float(f) => float_literal(*f),
         Expr::Duration(ns) => format_duration(*ns),
         Expr::Str(s) => string_literal(s),
         Expr::Bool(b) => b.to_string(),
         Expr::Null => "null".to_string(),
-        Expr::Ident(name) => name.clone(),
-        Expr::Member { expr, member } => format!("{}.{member}", operand(expr, ATOM)),
-        Expr::OptionalMember { expr, member } => format!("{}?.{member}", operand(expr, ATOM)),
+        Expr::Ident(name) => name_literal(name),
+        Expr::Member { expr, member } => {
+            format!("{}.{}", operand(expr, ATOM), name_literal(member))
+        }
+        Expr::OptionalMember { expr, member } => {
+            format!("{}?.{}", operand(expr, ATOM), name_literal(member))
+        }
         Expr::Index { expr, index } => format!("{}[{}]", operand(expr, ATOM), render(index)),
         Expr::Slice { expr, start, end } => {
             let bound = |b: &Option<Box<Expr>>| {
@@ -401,6 +411,8 @@ fn tightness(e: &Expr) -> u8 {
             op: UnaryOp::Not, ..
         } => NOT,
         Expr::Unary { .. } => UNARY,
+        // In parentheses of its own.
+        Expr::Int(i64::MIN) => ATOM,
         Expr::Int(n) if *n < 0 => UNARY,
         Expr::Float(f) if f.is_sign_negative() => UNARY,
         Expr::If { .. }
@@ -431,6 +443,28 @@ fn float_literal(f: f64) -> String {
             format!("{mantissa}.0e{exponent}")
         }
         _ => text,
+    }
+}
+
+/// `name` as an expression reads it: as it is when it is an identifier,
+/// and between backticks when it is not one (`` `cs-uri` ``), or when the
+/// grammar reads the word as something else: `if`, `then` and `else`, the
+/// literals `true`, `false` and `null`, and the operators `not`, `and`,
+/// `or`, `in` and `is`.
+fn name_literal(name: &str) -> String {
+    let mut chars = name.chars();
+    let identifier = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let word = matches!(
+        name,
+        "if" | "then" | "else" | "true" | "false" | "null" | "not" | "and" | "or" | "in" | "is"
+    );
+    if identifier && !word {
+        name.to_string()
+    } else {
+        format!("`{name}`")
     }
 }
 
@@ -480,6 +514,14 @@ mod tests {
         assert_eq!(duration_ns(&quarter), Ok(900 * S));
         let half = bin(BinOp::Mul, Expr::Float(0.5), Expr::Duration(S));
         assert_eq!(duration_ns(&half), Ok(S / 2));
+        // By an integer, exact: 2^53 + 1 ns, which no float holds, and the
+        // largest duration, which a float rounds past.
+        for ns in [(1 << 53) + 1, MAX_DURATION_NS] {
+            let by_one = bin(BinOp::Div, Expr::Duration(ns), Expr::Int(1));
+            assert_eq!(duration_ns(&by_one), Ok(ns));
+        }
+        let rounded = bin(BinOp::Div, Expr::Duration(3), Expr::Int(2));
+        assert_eq!(duration_ns(&rounded), Ok(2));
     }
 
     #[test]
@@ -504,6 +546,10 @@ mod tests {
         );
         let huge = bin(BinOp::Mul, Expr::Duration(MAX_DURATION_NS), Expr::Int(2));
         assert_eq!(duration_ns(&huge), Err(NotADuration::TooLarge));
+        let by_negative = bin(BinOp::Div, Expr::Duration(S), Expr::Int(-2));
+        assert_eq!(duration_ns(&by_negative), Err(NotADuration::Negative));
+        let by_zero = bin(BinOp::Div, Expr::Duration(S), Expr::Int(0));
+        assert_eq!(duration_ns(&by_zero), Err(NotADuration::NotConstant));
     }
 
     #[test]
@@ -656,6 +702,49 @@ mod tests {
             // A quote alone, or a backslash at the end, needs single quotes.
             (Expr::Str("a\"b".to_string()), "'a\"b'"),
             (Expr::Str("it's\\".to_string()), "'it''s\\'"),
+            // A name that is not an identifier, or that the grammar reads
+            // as something else, is between backticks; one that is an
+            // identifier is as it is.
+            (name("cs-uri"), "`cs-uri`"),
+            (name("if"), "`if`"),
+            (name("true"), "`true`"),
+            (name("not"), "`not`"),
+            (name("éte"), "`éte`"),
+            (name("input"), "input"),
+            (name("_x2"), "_x2"),
+            (
+                call("sum", vec![Arg::Positional(name("cs-uri"))]),
+                "sum(`cs-uri`)",
+            ),
+            (
+                Expr::Member {
+                    expr: Box::new(name("r")),
+                    member: "sc-status".to_string(),
+                },
+                "r.`sc-status`",
+            ),
+            (
+                Expr::Member {
+                    expr: Box::new(name("r")),
+                    member: "else".to_string(),
+                },
+                "r.`else`",
+            ),
+            (
+                Expr::OptionalMember {
+                    expr: Box::new(name("r")),
+                    member: "cs-uri".to_string(),
+                },
+                "r?.`cs-uri`",
+            ),
+            // The least integer has no literal: 9223372036854775808 is past
+            // the integers.
+            (Expr::Int(i64::MIN), "(-9223372036854775807 - 1)"),
+            (
+                bin(BinOp::Sub, Expr::Int(i64::MIN), Expr::Int(1)),
+                "(-9223372036854775807 - 1) - 1",
+            ),
+            (neg(Expr::Int(i64::MIN)), "-(-9223372036854775807 - 1)"),
         ];
         for (expr, written) in cases {
             assert_eq!(render(&expr), written, "{expr:?}");
