@@ -204,6 +204,11 @@ a run stops at the first part that does not hold:
 4. the rest: a part that reads the event alone (`region == "eu"`), an
    `or`, a `not`, any other part.
 
+An earlier event is one that a step before this one took: `a.id` names
+the alias `a` of such a step. Any other `name.field` reads the event
+(`m.user`, a field of a map `m` the event carries) and is part of the
+rest.
+
 Each group keeps the order written. In
 `-> B where region == "eu" and price > a.limit`, a run reads
 `price > a.limit` first. A B below every run's limit counts nothing, with
@@ -216,8 +221,17 @@ comparisons an event passes, and visits every run for which one of them
 has no value: while the input event's budget lasts, what a step's
 condition counts is the same with 7 runs waiting as with 8. A run the
 engine does not visit spends none of that budget, so what the budget cuts
-can differ with the number of runs waiting. What a step's condition
-counts is the same after a restore from a snapshot.
+can differ with the number of runs waiting.
+
+In event time, a program restored from a snapshot gives what the program
+that never stopped gives, under any budget: the same matches, in the same
+order, and the same counts. An event visits the runs the engine lists,
+then the runs the index wakes, each in the order they started, and a
+snapshot keeps the runs in that order, with their start and their
+deadline to the nanosecond. Under processing time
+(`VARPULIS_SASE_TIME=processing`), a deadline follows the wall clock,
+which goes on while the program is stopped, so a restore can give other
+matches.
 
 A `.pattern(name: events => condition)` matcher is such a condition, on the
 events it sees: `events` (or the lambda's own parameter) is a list of maps,

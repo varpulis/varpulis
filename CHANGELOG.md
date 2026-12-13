@@ -345,6 +345,13 @@ What a program gave before, and what it gives now, as the docs say.
   may be waiting for those clocks. So `A -> B .within(10s) .not(C)
   .watermark(out_of_order: 30s)` over A at 0 s, C at 12 s, then B at 5 s
   now matches: the C, past the ten seconds, cancels nothing.
+- Absences, and closures that end the pattern under `.longest()` or
+  `.subsets()`, of several partitions that one watermark passes complete
+  partition by partition, in the order of the earliest deadline each
+  partition's runs hold, and each partition's in the order its runs
+  started. A run that completed or was cancelled before its deadline
+  holds none, and a window below the pattern does not wait for it. A
+  restored program completes them in the same order.
 
 Results unchanged, now warned about: a bare name in an operator after the
 last step (`.where(x > 1)`), which reads the match and has no value
@@ -725,20 +732,36 @@ An operation has a value or none. An expression without a value makes a
   operand of an `and` and a `.not()`. The order does not change whether a
   run takes an event, unless the input event's budget runs out: it changes
   the steps each run spends, and so which evaluation is cut.
+- An earlier event is one that a step before this one took, named by its
+  alias. Any other `name.field` reads the event (`m.user`, a field of a
+  map `m` the event carries) and is part of the rest.
 - The rest is read after the comparisons: in
   `-> B where region == "eu" and price > a.limit`, a B whose `region` is
   `"us"` and that has no `price` counts once in `filters_without_value`.
   The stream's `.where()` counts nothing at the step.
 - While the input event's budget lasts, what a step's condition counts
   in `values_left_out` and `filters_without_value` is the same with 7 runs
-  waiting as with 8, where the engine files the runs by these comparisons. An event that gives one
-  of them no value (a missing field, a string against numbers) is offered
-  to every run that reads it, and a run for which one of them has no value
-  is not filed.
+  waiting as with 8, where the engine files the runs by these
+  comparisons. An event that gives one of them no value (a missing field,
+  a string against numbers) is offered to every run that reads it, and a
+  run for which one of them has no value is not filed.
 - A snapshot records whether each predicate index was on, the pattern's
   and each partition's, and a restore puts each back so. A snapshot
   without that record restores each index on when it holds 8 runs or
   more.
+- In event time, a program restored from a snapshot gives what the
+  program that never stopped gives, under any budget: the same matches,
+  in the same order, and the same counts. An event visits the runs the
+  engine lists, then the runs the index wakes, each in the order they
+  started. A run that leaves an `or` is filed in the index when the pass
+  that settles its families ends.
+- A snapshot keeps a pattern's times to the nanosecond: its watermark, its
+  latest time, its clock per event type, and each run's start and
+  deadline, in `_ns` fields beside the millisecond ones, which stay. A
+  restore reads the nanosecond fields when present.
+- Under processing time (`VARPULIS_SASE_TIME=processing`), deadlines
+  follow the wall clock, which goes on while a program is stopped: a
+  restore can give other matches there.
 
 ### Changed (breaking): results that change, in windows
 
