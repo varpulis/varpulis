@@ -205,7 +205,8 @@ a run stops at the first part that does not hold:
    `or`, a `not`, any other part.
 
 An earlier event is one that a step before this one took: `a.id` names
-the alias `a` of such a step. Any other `name.field` reads the event
+the alias `a` of such a step. A step that binds the same alias again
+still reads that event under it. Any other `name.field` reads the event
 (`m.user`, a field of a map `m` the event carries) and is part of the
 rest.
 

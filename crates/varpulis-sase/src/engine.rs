@@ -1394,10 +1394,7 @@ impl SaseEngine {
         self.release_run_index();
         // It judges a run wherever it waits: every step's alias is earlier.
         let aliases = super::nfa::all_aliases(&self.nfa);
-        let step = Earlier {
-            own: None,
-            before: &aliases,
-        };
+        let step = Earlier { before: &aliases };
         self.global_negations.push(GlobalNegation {
             event_type,
             predicate: predicate.map(|p| in_reading_order(p, step)),

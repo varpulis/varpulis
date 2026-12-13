@@ -754,18 +754,11 @@ impl Nfa {
         let before = aliases_before(self);
         for (state, before) in self.states.iter_mut().zip(&before) {
             if let Some(predicate) = state.predicate.take() {
-                state.predicate = Some(in_reading_order(
-                    predicate,
-                    Earlier {
-                        own: state.alias.as_deref(),
-                        before,
-                    },
-                ));
+                state.predicate = Some(in_reading_order(predicate, Earlier { before }));
             }
             if let Some(info) = state.negation_info.as_mut() {
                 if let Some(predicate) = info.predicate.take() {
-                    info.predicate =
-                        Some(in_reading_order(predicate, Earlier { own: None, before }));
+                    info.predicate = Some(in_reading_order(predicate, Earlier { before }));
                 }
             }
             if let Some(config) = state.and_config.as_mut() {
@@ -789,13 +782,8 @@ impl Nfa {
                     }
                     for option in &mut branch.options {
                         if let Some(predicate) = option.predicate.take() {
-                            option.predicate = Some(in_reading_order(
-                                predicate,
-                                Earlier {
-                                    own: option.alias.as_deref(),
-                                    before: &names,
-                                },
-                            ));
+                            option.predicate =
+                                Some(in_reading_order(predicate, Earlier { before: &names }));
                         }
                     }
                 }

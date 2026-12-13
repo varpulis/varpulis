@@ -737,7 +737,8 @@ An operation has a value or none. An expression without a value makes a
   budget runs out: it changes the steps each run spends, and so which
   evaluation is cut.
 - An earlier event is one that a step before this one took, named by its
-  alias. Any other `name.field` reads the event (`m.user`, a field of a
+  alias. A step that binds the same alias again still reads that event
+  under it. Any other `name.field` reads the event (`m.user`, a field of a
   map `m` the event carries) and is part of the rest.
 - A closure whose condition reads its own alias
   (`all B where v > b.v as b`) reads its first event once. When the event

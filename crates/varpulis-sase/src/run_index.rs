@@ -1007,12 +1007,11 @@ enum Reading {
 
 /// The names under which a step's condition reads an earlier event: the
 /// aliases of the steps a run can have taken before it, the events the
-/// evaluator finds a run captured under them. The step's own alias is not
-/// one: its condition cannot read it yet.
+/// evaluator finds a run captured under them. A step that binds one of them
+/// again still reads an earlier event under it: the run captures the
+/// step's own event once the step's condition holds.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Earlier<'a> {
-    /// The alias the step binds.
-    pub(crate) own: Option<&'a str>,
     /// The aliases of the steps before it ([`crate::nfa::aliases_before`]).
     pub(crate) before: &'a [String],
 }
@@ -1020,7 +1019,7 @@ pub(crate) struct Earlier<'a> {
 impl Earlier<'_> {
     /// Whether `name.field` reads an event a run captured before the step.
     fn reads(&self, name: &str) -> bool {
-        self.own != Some(name) && self.before.iter().any(|alias| alias == name)
+        self.before.iter().any(|alias| alias == name)
     }
 }
 
@@ -1275,7 +1274,6 @@ fn plan_state(
         }) = comparison(
             conjunct,
             Earlier {
-                own: next.alias.as_deref(),
                 before: &before[next_id],
             },
         )
@@ -1932,17 +1930,11 @@ mod tests {
             .expect("at least one conjunct")
     }
 
-    /// The conjuncts of `predicate` in the order a step bound to `alias`
-    /// reads them, after steps bound to `a` and `b`.
-    fn reading_order(predicate: Predicate, alias: Option<&str>) -> Vec<String> {
+    /// The conjuncts of `predicate` in the order a step reads them, after
+    /// steps bound to `a` and `b`.
+    fn reading_order(predicate: Predicate) -> Vec<String> {
         let before = ["a".to_string(), "b".to_string()];
-        let ordered = in_reading_order(
-            predicate,
-            Earlier {
-                own: alias,
-                before: &before,
-            },
-        );
+        let ordered = in_reading_order(predicate, Earlier { before: &before });
         let mut conjuncts = Vec::new();
         collect_conjuncts(&ordered, &mut conjuncts);
         conjuncts.iter().map(|c| format!("{c:?}")).collect()
@@ -1960,8 +1952,9 @@ mod tests {
             op: CompareOp::Gt,
             value: Value::Int(0),
         };
-        // The step's own alias is no earlier event.
-        let own = cref("v", CompareOp::Gt, "b", "v");
+        // The step's own alias, `c`, is no earlier event: no step before
+        // it binds `c`.
+        let own = cref("v", CompareOp::Gt, "c", "v");
         let above = cref("price", CompareOp::Gt, "a", "limit");
         let other = expr_cmp(BinOp::NotEq, "tag", member("a", "tag"));
         let key = cref("key", CompareOp::Eq, "a", "key");
@@ -1983,7 +1976,7 @@ mod tests {
             twice.clone(),
         ]);
         assert_eq!(
-            reading_order(condition, Some("b")),
+            reading_order(condition),
             written(&[&key, &twice, &above, &other, &rest, &own])
         );
 
@@ -1991,27 +1984,15 @@ mod tests {
         // taken apart. The latter is read first, before the step's own
         // conjuncts, wherever it is written.
         let either = Predicate::Or(Box::new(rest.clone()), Box::new(key.clone()));
-        assert_eq!(
-            reading_order(either.clone(), Some("b")),
-            written(&[&either])
-        );
+        assert_eq!(reading_order(either.clone()), written(&[&either]));
         let inherited = Predicate::inherited(and(rest.clone(), key.clone()));
+        assert_eq!(reading_order(inherited.clone()), written(&[&inherited]));
         assert_eq!(
-            reading_order(inherited.clone(), Some("b")),
-            written(&[&inherited])
-        );
-        assert_eq!(
-            reading_order(
-                chain(vec![inherited.clone(), rest.clone(), key.clone()]),
-                Some("b")
-            ),
+            reading_order(chain(vec![inherited.clone(), rest.clone(), key.clone()])),
             written(&[&inherited, &key, &rest])
         );
         assert_eq!(
-            reading_order(
-                chain(vec![rest.clone(), above.clone(), inherited.clone()]),
-                Some("b")
-            ),
+            reading_order(chain(vec![rest.clone(), above.clone(), inherited.clone()])),
             written(&[&inherited, &above, &rest])
         );
     }
@@ -2031,15 +2012,12 @@ mod tests {
         let later = cref("v", CompareOp::Gt, "d", "v");
         let key = cref("key", CompareOp::Eq, "a", "key");
         assert_eq!(
-            reading_order(
-                chain(vec![
-                    rest.clone(),
-                    map_field.clone(),
-                    later.clone(),
-                    key.clone()
-                ]),
-                Some("c")
-            ),
+            reading_order(chain(vec![
+                rest.clone(),
+                map_field.clone(),
+                later.clone(),
+                key.clone()
+            ])),
             written(&[&key, &rest, &map_field, &later])
         );
     }

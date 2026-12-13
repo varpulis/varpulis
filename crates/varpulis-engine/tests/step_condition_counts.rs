@@ -882,6 +882,38 @@ fn a_comparison_with_a_negative_number_is_read_before_the_rest() {
     assert_eq!(counted, [("1.5", (0, 1, 0)), ("-1.5", (0, 1, 0))]);
 }
 
+/// `A as x -> B where … v > x.v as x`: a step that binds `x` again still
+/// reads, under `x`, the A the run captured, as under `as y`, and reads
+/// the comparison before the map: a B without `v` leaves nothing out, and
+/// a B above the A's `v` is taken.
+#[test]
+fn a_step_that_binds_an_earlier_alias_again_reads_its_comparison_first() {
+    let vpl = |alias: &str| {
+        format!(
+            "event A:\n    v: float\n    k: int\nevent B:\n    v: float\n    k: int\n\n\
+             stream S = A as x\n    \
+             -> B where len({{\"gone\": missing, \"kept\": k}}) == 1 and v > x.v as {alias}\n    \
+             .within(1m)\n    .emit(n: 1)\n"
+        )
+    };
+    let counted: Vec<_> = ["y", "x"]
+        .into_iter()
+        .map(|alias| {
+            let mut program = compile(&vpl(alias));
+            feed(&mut program, "A", &a_at(0, r#""v": 1.0, "k": 1, "#));
+            let without_v = counts(&mut program, "B", &a_at(1, r#""k": 1, "#));
+            let (emits, _) = outcome(&mut program, "B", &a_at(2, r#""v": 2.0, "k": 1, "#));
+            (alias, without_v, emits)
+        })
+        .collect();
+    let matched =
+        vec![r#"{"event_type":"S","n":1,"timestamp":"2026-12-01T09:00:02Z"}"#.to_string()];
+    assert_eq!(
+        counted,
+        [("y", (0, 1, 0), matched.clone()), ("x", (0, 1, 0), matched)]
+    );
+}
+
 /// `A as a -> NOT B where id == a.id`, within a second, by part. `Spend`
 /// reads each B before the sequence does, and its `.where()` takes more
 /// than 6 steps.
