@@ -887,10 +887,12 @@ pub fn calls_cut() -> u64 {
 /// Values left out on this thread since it started.
 ///
 /// Each field an `.emit()`, a `.select()` or an `emit` statement left out
-/// because its expression had no value, and each event an aggregate
-/// skipped because its input expression had none. Monotonic; a caller
-/// counts the difference across the work it attributes, as with
-/// [`calls_cut`].
+/// because its expression had no value, each event an aggregate skipped
+/// because its input expression had none, each aggregate a window's or a
+/// trend's result left out, and each key a map literal left out, whatever
+/// evaluated it. Monotonic; a caller counts the difference across the work
+/// it attributes, as with [`calls_cut`]: a stream counts it around each of
+/// its operators.
 pub fn values_left_out() -> u64 {
     LEFT_OUT.with(std::cell::Cell::get)
 }
@@ -940,13 +942,15 @@ pub fn eval_unless_cut(
     }
 }
 
-/// Run `f` and forget the cuts in it: for an evaluation that another
-/// operator makes and counts too (a stream's `.where()` that a sequence
-/// step re-reads).
+/// Run `f` and forget the cuts in it and the values it left out: for an
+/// evaluation that another operator makes and counts too (a stream's
+/// `.where()` that a sequence step re-reads).
 fn uncounted<R>(f: impl FnOnce() -> R) -> R {
     let cuts = calls_cut();
+    let left_out = values_left_out();
     let result = f();
     CUTS.with(|c| c.set(cuts));
+    LEFT_OUT.with(|c| c.set(left_out));
     result
 }
 
@@ -2444,8 +2448,7 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
                 _ => return None,
             };
             let scale = 10f64.powi(decimals);
-            let rounded = (x * scale).round() / scale;
-            rounded.is_finite().then_some(Value::Float(rounded))
+            finite((x * scale).round() / scale)
         }
         "round" => a.and_then(|v| match v {
             Value::Float(f) => varpulis_core::arith::whole(f.round()).map(Value::Int),
@@ -2779,7 +2782,7 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
         // Text that reads as a float past the floats or not a number
         // (`"inf"`, `"NaN"`, `"1e400"`) has none.
         "to_float" => a.and_then(|v| match v {
-            Value::Int(n) => Some(Value::Float(*n as f64)),
+            Value::Int(n) => finite(*n as f64),
             Value::Float(f) => finite(*f),
             Value::Str(s) => {
                 pay_walk(s.len())?;

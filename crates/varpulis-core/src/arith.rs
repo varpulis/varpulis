@@ -58,7 +58,14 @@ pub fn binary(op: BinOp, left: &Value, right: &Value) -> Option<Value> {
 }
 
 /// A float as a value: none when it is not finite (an infinity or not a
-/// number). Every float VPL computes goes through it.
+/// number).
+///
+/// Every float that the operators of this module, the evaluator's
+/// built-ins and a trend's aggregates compute goes through it. The other
+/// aggregates are held to the same rule where they are given: a window
+/// leaves a float that is not finite out of its result, an aggregate field
+/// that combines aggregates has no value when one of them is not finite,
+/// and an aggregate of a closure's events has none either.
 #[allow(clippy::inline_always)]
 #[inline(always)]
 pub fn finite(f: f64) -> Option<Value> {
@@ -128,7 +135,7 @@ pub fn abs(value: &Value) -> Option<Value> {
 pub fn int_pow(base: i64, exponent: i64) -> Option<Value> {
     if exponent < 0 {
         let power = (base as f64).powf(exponent as f64);
-        return power.is_finite().then_some(Value::Float(power));
+        return finite(power);
     }
     match u32::try_from(exponent) {
         Ok(e) => base.checked_pow(e).map(Value::Int),
@@ -195,11 +202,13 @@ fn floats(op: BinOp, a: f64, b: f64) -> Option<Value> {
 }
 
 /// A duration from nanoseconds computed as a float, rounded: none below
-/// zero, past what the engine holds, or not a number.
+/// zero, past what the engine holds ([`MAX_DURATION_NS`], the largest
+/// 64-bit integer), or not a number. Read through [`whole`]: 2^63, which
+/// `MAX_DURATION_NS as f64` rounds up to, is past it.
 fn rounded(ns: f64) -> Option<Value> {
-    let ns = ns.round();
-    (ns.is_finite() && ns >= 0.0 && ns <= MAX_DURATION_NS as f64)
-        .then(|| Value::Duration(ns as u64))
+    whole(ns.round())
+        .and_then(|ns| u64::try_from(ns).ok())
+        .map(Value::Duration)
 }
 
 /// A duration from nanoseconds: none below zero or past what the engine
@@ -230,7 +239,7 @@ fn durations(op: BinOp, left: &Value, right: &Value) -> Option<Value> {
         (BinOp::Mul, Value::Duration(d), Value::Float(f))
         | (BinOp::Mul, Value::Float(f), Value::Duration(d)) => rounded(*d as f64 * f),
         (BinOp::Div, Value::Duration(a), Value::Duration(b)) if *b != 0 => {
-            Some(Value::Float(*a as f64 / *b as f64))
+            finite(*a as f64 / *b as f64)
         }
         (BinOp::Div, Value::Duration(d), divisor) => match number(divisor) {
             Some(by) if by != 0.0 => rounded(*d as f64 / by),
@@ -384,25 +393,68 @@ mod tests {
             binary(BinOp::Mul, &d(MAX_DURATION_NS), &Value::Int(2)),
             None
         );
+        // Times a float, rounded to the nanosecond through `whole`: 2^63 ns
+        // is past the largest duration, and the float below it is one.
+        assert_eq!(
+            binary(
+                BinOp::Mul,
+                &d(1),
+                &Value::Float(9_223_372_036_854_775_808.0)
+            ),
+            None
+        );
+        assert_eq!(
+            binary(
+                BinOp::Mul,
+                &d(1),
+                &Value::Float(9_223_372_036_854_774_784.0)
+            ),
+            Some(d(9_223_372_036_854_774_784))
+        );
+        assert_eq!(binary(BinOp::Div, &d(S), &Value::Float(-2.0)), None);
+        assert_eq!(binary(BinOp::Div, &d(S), &Value::Float(f64::NAN)), None);
     }
 
+    /// `whole`, and `Value::as_int` and `ConfigValue::as_int`, which read a
+    /// float through it, at the edges of the integers: -2^63 is the least
+    /// integer, 2^63 is past the largest (a cast would make it that), the
+    /// float below 2^63 and its negative are integers, the float below
+    /// -2^63 is past the least, and a fraction truncates toward zero.
     #[test]
     fn a_float_is_whole_within_the_integers() {
-        assert_eq!(whole(2.0), Some(2));
-        assert_eq!(whole(2.9), Some(2));
-        assert_eq!(whole(-2.9), Some(-2));
-        assert_eq!(whole(f64::NAN), None);
-        assert_eq!(whole(f64::INFINITY), None);
-        assert_eq!(whole(f64::NEG_INFINITY), None);
-        assert_eq!(whole(9.3e18), None);
-        assert_eq!(whole(-9.3e18), None);
-        assert_eq!(whole(-9_223_372_036_854_775_808.0), Some(i64::MIN));
-        // 2^63, one past the largest integer: a cast would make it that.
-        assert_eq!(whole(9_223_372_036_854_775_808.0), None);
-        assert_eq!(
-            whole(9_223_372_036_854_774_784.0),
-            Some(9_223_372_036_854_774_784)
-        );
+        let two_63 = 9_223_372_036_854_775_808.0_f64;
+        let below = f64::from_bits(two_63.to_bits() - 1);
+        let past_least = f64::from_bits((-two_63).to_bits() + 1);
+        assert_eq!(below, 9_223_372_036_854_774_784.0);
+        assert!(past_least < -two_63);
+        let cases: [(f64, Option<i64>); 16] = [
+            (2.0, Some(2)),
+            (2.9, Some(2)),
+            (-2.9, Some(-2)),
+            (0.0, Some(0)),
+            (-0.0, Some(0)),
+            (0.9999, Some(0)),
+            (-0.9999, Some(0)),
+            (f64::NAN, None),
+            (f64::INFINITY, None),
+            (f64::NEG_INFINITY, None),
+            (9.3e18, None),
+            (-9.3e18, None),
+            (-two_63, Some(i64::MIN)),
+            (two_63, None),
+            (below, Some(9_223_372_036_854_774_784)),
+            (-below, Some(-9_223_372_036_854_774_784)),
+        ];
+        for (f, integer) in cases {
+            assert_eq!(whole(f), integer, "whole({f:e})");
+            assert_eq!(Value::Float(f).as_int(), integer, "Value::as_int({f:e})");
+            assert_eq!(
+                crate::ast::ConfigValue::Float(f).as_int(),
+                integer,
+                "ConfigValue::as_int({f:e})"
+            );
+        }
+        assert_eq!(whole(past_least), None);
     }
 
     #[test]

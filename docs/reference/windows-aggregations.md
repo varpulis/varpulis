@@ -445,7 +445,8 @@ Aggregates combine with `+`, `-`, `*` and `/` and with numbers, as in
 `(max(x) - min(x)) * 8` or `count() / count_distinct(k)`, computed as
 [operators](../language/operators.md) says: two integers give an integer,
 `/` truncating (`5 / 3` is 1; `count() * 1.0 / count_distinct(k)` is
-1.67). A division by zero, an integer past 64 bits or a `null` side has no
+1.67). A division by zero, an integer past 64 bits, a `null` side or a
+side past the floats (`1.0 / sum(x)` over two readings of 1.0e308) has no
 value: the field is left out of the result and counted in
 `values_left_out`. A division by an integer zero was 0, and by a float
 zero NaN. A division by a literal zero, `sum(x) / 0`, is refused when the

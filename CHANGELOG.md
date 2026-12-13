@@ -634,26 +634,30 @@ An operation has a value or none. An expression without a value makes a
 `.where()` drop the event, counted in `filters_without_value`, and an
 `.emit()` leave the field out, counted in `values_left_out`.
 
-- A float VPL computes is finite. A result past the floats, about 1.8e308
-  on either side of zero, or one that is not a number, has no value: in
-  arithmetic (`1.0e200 * 1.0e200`, `2.0 ** 4294967297`, `(-8.0) ** 0.5`),
-  in the math functions (`sqrt(-1.0)`, `log(0.0)`, `log10(0.0)`,
-  `exp(1000.0)`, `pow(10.0, 400.0)`), in `sum`, `avg` and `variance` of a
-  list, and in `to_float` of text that reads as such a float (`"inf"`,
-  `"NaN"`, `"1e400"`).
+- A float that an operator, a built-in function or an aggregate computes
+  is finite. A result past the floats, about 1.8e308 on either side of
+  zero, or one that is not a number, has no value: in arithmetic
+  (`1.0e200 * 1.0e200`, `2.0 ** 4294967297`, `(-8.0) ** 0.5`), in the
+  math functions (`sqrt(-1.0)`, `log(0.0)`, `log10(0.0)`, `exp(1000.0)`,
+  `pow(10.0, 400.0)`), in `sum`, `avg` and `variance` of a list, and in
+  `to_float` of text that reads as such a float (`"inf"`, `"NaN"`,
+  `"1e400"`).
 - An aggregate whose result is past the floats has no value: a window's
   aggregate for that window, on the row path and the columnar path alike,
   and an aggregate of the events a closure took (`sum(b.v)`,
   `stddev(b.v)`) for that match. A window leaves the field out of its
   result and counts it in `values_left_out`, and its other aggregates keep
   theirs. The state an aggregate keeps may hold such a float while its
-  window runs.
+  window runs. An aggregate field that combines aggregates has no value
+  when one of them is past the floats: `1.0 / sum(x)` over two readings
+  of 1e308 is left out and counted once, as `sum(x)` is.
 - A float literal past the floats, such as `1.0e999`, is refused at load
   with an error that names it, in an expression, an operator's argument
   and a config value. An operation on literals whose float result has no
-  value is refused at load (E062), with why: `1.0e200 * 1.0e200`, "the
-  result is past the floats"; `(-8.0) ** 0.5`, "a number below zero to a
-  power that is not whole is not a number".
+  value is refused at load (E062), with why, and quoted as VPL reads it
+  back: `1.0e200 * 1.0e200`, "the result is past the floats";
+  `(-8.0) ** 0.5`, "a number below zero to a power that is not whole is
+  not a number".
 - A float reads as an integer when it is finite and within the 64-bit
   integers, truncated toward zero: 2.9 gives 2 and -2.9 gives -2.
   `Value::as_int` and `ConfigValue::as_int` change to this rule, and give
@@ -665,11 +669,22 @@ An operation has a value or none. An expression without a value makes a
   from the end, a bound past either end stops at that end, and a start at
   or past the end gives an empty slice: `"abc"[:-1]` is `"ab"`, `xs[-2:]`
   is the last two elements.
-- An index, `get(xs, i)` and `set(xs, i, v)` count a position below zero
-  from the end (`xs[-1]` is the last element), and have no value outside
-  the list, for `i >= len` and `i < -len`.
+- `get(xs, i)` and `set(xs, i, v)` count a position below zero from the
+  end, as an index does (`get(xs, -1)` is the last element), and have no
+  value outside the list, for `i >= len` and `i < -len`.
 - A map literal leaves out a key whose value has none, and counts it in
   `values_left_out`: `{"a": missing, "b": 1}` is `{"b": 1}`.
+- A value left out counts in the `values_left_out` of the stream whose
+  operator evaluated it, whatever that operator is: a `.having()`, a
+  sequence step's condition, a `.pattern()` matcher, `.print()`, a
+  `merge()` source's `.where()` and an `.enrich()` key included. A step's
+  condition counts what it leaves out once for each run that evaluates
+  it.
+- A forecast's `forecast_time` is its expected wait in nanoseconds, an
+  integer. A wait past the 64-bit integers, more than 292 years, has no
+  value: the forecast leaves `forecast_time` out and counts it in
+  `values_left_out`. `ForecastResult::expected_time_ns` of `varpulis-pst`
+  (`varpulis_runtime::pst`) is an `f64`, the wait as computed.
 - The `.evt` reader and the CSV converter read a number as a finite float.
   Text that reads as a float past the floats or not a number (`inf`,
   `-inf`, `nan`, `NaN`, `Infinity`, `1e400`, `-1e400`) is read as that

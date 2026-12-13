@@ -196,6 +196,92 @@ fn a_window_aggregate_past_the_floats_is_left_out_and_counted() {
     assert_eq!(losses.values_left_out, 1);
 }
 
+/// An aggregate field that combines aggregates has no value when one of
+/// them is past the floats. Over two readings of 1e308, `1.0 / sum(x)`,
+/// `count() / sum(x)` and `max(x) / sum(x)` are each left out of the
+/// window's result and counted once, and `count()` stays; over 1e200 and
+/// -1e200, so is `1.0 / stddev(x)`.
+#[test]
+fn an_aggregate_field_that_combines_one_past_the_floats_has_no_value() {
+    let (emits, losses) = run(
+        &format!(
+            "{X}stream S = X\n    .window(2)\n    \
+             .aggregate(r: 1.0 / sum(x), q: count() / sum(x), m: max(x) / sum(x), n: count())\n    \
+             .emit(r_none: r is null, q_none: q is null, m_none: m is null, n: n)\n"
+        ),
+        &[r#"{"x": 1e308}"#, r#"{"x": 1e308}"#],
+    );
+    assert_eq!(emits.len(), 1, "{emits:?}");
+    for name in ["r_none", "q_none", "m_none"] {
+        assert_eq!(emits[0][name], serde_json::json!(true), "{name}: {emits:?}");
+    }
+    assert_eq!(emits[0]["n"], serde_json::json!(2));
+    assert_eq!(losses.values_left_out, 3);
+
+    let (emits, losses) = run(
+        &format!(
+            "{X}stream S = X\n    .window(2)\n    .aggregate(r: 1.0 / stddev(x), n: count())\n    \
+             .emit(r_none: r is null, n: n)\n"
+        ),
+        &[r#"{"x": 1e200}"#, r#"{"x": -1e200}"#],
+    );
+    assert_eq!(emits.len(), 1, "{emits:?}");
+    assert_eq!(emits[0]["r_none"], serde_json::json!(true), "{emits:?}");
+    assert_eq!(losses.values_left_out, 1);
+}
+
+/// As above over 40 readings of 1e308, alone and by key: `1.0 / sum(x)` is
+/// left out of the window's result and counted once.
+#[test]
+fn an_aggregate_field_past_the_floats_has_no_value_alone_and_by_key() {
+    let events = [r#"{"x": 1e308, "k": 1}"#; 40];
+    for partition in ["", "    .partition_by(k)\n"] {
+        let (emits, losses) = run(
+            &format!(
+                "{X}stream S = X\n{partition}    .window(40)\n    \
+                 .aggregate(r: 1.0 / sum(x), n: count())\n    .emit(r_none: r is null, n: n)\n"
+            ),
+            &events,
+        );
+        assert_eq!(emits.len(), 1, "{partition:?}: {emits:?}");
+        assert_eq!(emits[0]["r_none"], serde_json::json!(true), "{partition:?}");
+        assert_eq!(emits[0]["n"], serde_json::json!(40), "{partition:?}");
+        assert_eq!(losses.values_left_out, 1, "{partition:?}");
+    }
+}
+
+/// A sliding window whose sum is past the floats has a sum again once the
+/// large readings have left it: over 1e308, 1e308, 1.0 and 2.0 in windows
+/// of two, the sum of the first two is left out, and the last is 3.0.
+#[test]
+fn a_sliding_sum_has_a_value_again_once_the_large_readings_leave() {
+    let (emits, _) = run(
+        &format!(
+            "{X}stream S = X\n    .window(2, sliding: 1)\n    .aggregate(s: sum(x), n: count())\n    \
+             .emit(s_none: s is null, s: coalesce(s, -1.0), n: n)\n"
+        ),
+        &[
+            r#"{"x": 1e308}"#,
+            r#"{"x": 1e308}"#,
+            r#"{"x": 1.0}"#,
+            r#"{"x": 2.0}"#,
+        ],
+    );
+    let sums: Vec<(serde_json::Value, serde_json::Value)> = emits
+        .iter()
+        .map(|e| (e["s_none"].clone(), e["s"].clone()))
+        .collect();
+    assert!(
+        sums.contains(&(serde_json::json!(true), serde_json::json!(-1.0))),
+        "{sums:?}"
+    );
+    assert_eq!(
+        sums.last(),
+        Some(&(serde_json::json!(false), serde_json::json!(3.0))),
+        "{sums:?}"
+    );
+}
+
 /// The aggregates of the events a closure took: `sum(b.v)` and `avg(b.v)`
 /// of two 1e308 are past the floats, and so is `stddev(b.v)` of 1e200 and
 /// -1e200. Each has no value: the `.emit()` leaves it out and counts it,
@@ -323,6 +409,51 @@ fn a_float_operation_on_literals_past_the_floats_is_refused_at_load() {
     }
 }
 
+/// A refusal at load (E062) quotes the operation as VPL reads it back,
+/// whatever its spacing and its redundant parentheses: put in place of the
+/// operation, the quoted text is refused for the same reason. A float is
+/// quoted as the shortest float literal that gives it (`1.0e200`,
+/// `2.5e-7`), and an operand in parentheses where the grammar needs them
+/// (`(-8.0) ** 0.5`).
+#[test]
+fn a_refusal_at_load_quotes_the_operation_as_it_reads_back() {
+    let emit: fn(&str) -> String = |e| format!("{X}stream S = X\n    .emit(r: {e})\n");
+    let aggregate: fn(&str) -> String =
+        |e| format!("{X}stream S = X\n    .window(2)\n    .aggregate(r: {e})\n    .emit(r: r)\n");
+    // Each operation as written, and as quoted.
+    let cases = [
+        (emit, "(-8.0)**0.5", "(-8.0) ** 0.5"),
+        (
+            emit,
+            "1.0e+200 * 100000000000000000000.0e180",
+            "1.0e200 * 1.0e200",
+        ),
+        (emit, "0.00000025 / 0.0", "2.5e-7 / 0.0"),
+        (aggregate, "count()/0", "count() / 0"),
+        (aggregate, "((sum(x) + 1)) / 0.0", "(sum(x) + 1) / 0.0"),
+    ];
+    let mut wrong = Vec::new();
+    for (program, expr, quoted) in cases {
+        let refusal = |e: &str| {
+            Program::compile(&program(e))
+                .err()
+                .map(|err| err.to_string())
+                .unwrap_or_default()
+        };
+        let first = refusal(expr);
+        let got = first.split('`').nth(1).unwrap_or_default();
+        if got != quoted || !first.contains("E062") {
+            wrong.push(format!("{expr}: {first}"));
+            continue;
+        }
+        let again = refusal(got);
+        if !again.contains("E062") || again.split('`').nth(1) != Some(got) {
+            wrong.push(format!("{expr}: quoted `{got}`, which gives {again}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 // ---------------------------------------------------------------------------
 // Floats as integers
 // ---------------------------------------------------------------------------
@@ -381,13 +512,83 @@ fn an_assignment_without_a_value_keeps_the_variable() {
     assert_eq!(losses.values_left_out, 0);
 }
 
+/// A duration times a float is rounded to the nanosecond, and read
+/// through `whole`: 2^63 ns is past the largest duration, so `1ns * x` has
+/// no value for x = 2^63, left out and counted, and is a duration for the
+/// float below it.
+#[test]
+fn a_duration_past_the_integers_has_no_value() {
+    let (fields, losses) = one(
+        &format!("{X}stream S = X\n    .emit(past: 1ns * x, below: 1ns * y)\n"),
+        r#"{"x": 9223372036854775808.0, "y": 9223372036854774784.0}"#,
+    );
+    assert_eq!(names(&fields), ["below"]);
+    assert_eq!(losses.values_left_out, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Forecasts
+// ---------------------------------------------------------------------------
+
+/// A forecast's `forecast_time` is its expected wait in nanoseconds, an
+/// integer: a wait past the 64-bit integers has none. Here the events come
+/// about 150 years apart. The first forecast, with no time between events
+/// yet, waits 0; the three after it wait past the integers, and each
+/// leaves `forecast_time` out, counted where the forecast leaves it out and
+/// again where the `.emit()` reads it. The match of the first user's
+/// pattern carries no forecast, and the `.emit()` leaves out `p` and `t`.
+#[test]
+fn a_forecast_wait_past_the_integers_has_no_value() {
+    let vpl = "event Login:\n    user_id: str\n\nevent PasswordChange:\n    user_id: str\n\n\
+               event Transaction:\n    user_id: str\n    amount: float\n\n\
+               stream P = Login as login\n    \
+               -> PasswordChange where user_id == login.user_id as pwd\n    \
+               -> Transaction where user_id == login.user_id as tx\n    \
+               .within(100000d)\n    \
+               .forecast(confidence: 0.0, horizon: 1d, warmup: 1)\n    \
+               .emit(p: forecast_probability, t: forecast_time)\n";
+    let mut program = compile(vpl);
+    let at = |ms: i64| varpulis_engine::DateTime::from_timestamp_millis(ms).unwrap();
+    let user = |ty: &str, id: &str, ms: i64| {
+        varpulis_engine::Event::new_at(ty, at(ms)).with_field("user_id", Value::str(id))
+    };
+    let events = [
+        user("Login", "u1", 0),
+        user("PasswordChange", "u1", 4_730_000_000_000),
+        user("Transaction", "u1", 4_730_000_000_001).with_field("amount", Value::Float(1.0)),
+        user("Login", "u2", 4_730_000_000_002),
+        user("PasswordChange", "u2", 4_730_000_000_003),
+    ];
+    let mut got = Vec::new();
+    for event in events {
+        for emit in program.feed(event).unwrap() {
+            let json = emit.to_json();
+            got.push((json.get("p").is_some(), json.get("t").cloned()));
+        }
+    }
+    assert_eq!(
+        got,
+        [
+            (true, Some(serde_json::json!(0))),
+            (true, None),
+            (false, None),
+            (true, None),
+            (true, None),
+        ]
+    );
+    assert_eq!(program.losses().values_left_out, 3 * 2 + 2);
+}
+
 // ---------------------------------------------------------------------------
 // Slices and positions
 // ---------------------------------------------------------------------------
 
-/// Each expression on s = "abcde", xs = [1, 2, 3, 4, 5] and u = "héllo",
-/// with what Python gives for it, as JSON; `None` where Python raises an
-/// `IndexError`, and the expression has no value.
+/// Each expression on s = "abcde", xs = [1, 2, 3, 4, 5], u = "héllo", the
+/// empty string e and list es, w = "日本語" and z = "a😀b" (characters of
+/// three and four bytes), and lo and hi, the least and the greatest
+/// integers, with what Python gives for it, as JSON; `None` where Python
+/// raises an `IndexError`, and the expression has no value. `get(xs, i)` is
+/// Python's `xs[i]`, and `set(xs, i, v)` a copy of `xs` with `v` at `i`.
 const PYTHON: &[(&str, Option<&str>)] = &[
     ("s[:-1]", Some("\"abcd\"")),
     ("s[-2:]", Some("\"de\"")),
@@ -447,6 +648,67 @@ const PYTHON: &[(&str, Option<&str>)] = &[
     ("s[-5]", Some("\"a\"")),
     ("s[5]", None),
     ("s[-6]", None),
+    ("e[0:]", Some("\"\"")),
+    ("e[:0]", Some("\"\"")),
+    ("e[-1:]", Some("\"\"")),
+    ("e[:-1]", Some("\"\"")),
+    ("e[1:]", Some("\"\"")),
+    ("e[-1:1]", Some("\"\"")),
+    ("e[0]", None),
+    ("e[-1]", None),
+    ("es[0:]", Some("[]")),
+    ("es[-1:]", Some("[]")),
+    ("es[:-1]", Some("[]")),
+    ("es[1:2]", Some("[]")),
+    ("es[0]", None),
+    ("es[-1]", None),
+    ("set(es, 0, 9)", None),
+    ("set(es, -1, 9)", None),
+    ("get(es, 0)", None),
+    ("get(es, -1)", None),
+    ("s[-5:]", Some("\"abcde\"")),
+    ("s[:5]", Some("\"abcde\"")),
+    ("s[:-5]", Some("\"\"")),
+    ("s[-5:5]", Some("\"abcde\"")),
+    ("s[5:5]", Some("\"\"")),
+    ("xs[-5:]", Some("[1, 2, 3, 4, 5]")),
+    ("xs[:5]", Some("[1, 2, 3, 4, 5]")),
+    ("xs[:-5]", Some("[]")),
+    ("xs[-5:5]", Some("[1, 2, 3, 4, 5]")),
+    ("w[0]", Some("\"日\"")),
+    ("w[-1]", Some("\"語\"")),
+    ("w[1:]", Some("\"本語\"")),
+    ("w[:-1]", Some("\"日本\"")),
+    ("w[-3:]", Some("\"日本語\"")),
+    ("w[-4:]", Some("\"日本語\"")),
+    ("w[3]", None),
+    ("w[-3]", Some("\"日\"")),
+    ("w[-4]", None),
+    ("z[1]", Some("\"😀\"")),
+    ("z[-2]", Some("\"😀\"")),
+    ("z[1:2]", Some("\"😀\"")),
+    ("z[:-1]", Some("\"a😀\"")),
+    ("z[2:]", Some("\"b\"")),
+    ("z[-1]", Some("\"b\"")),
+    ("u[-4]", Some("\"é\"")),
+    ("u[1]", Some("\"é\"")),
+    ("u[:-4]", Some("\"h\"")),
+    ("u[-4:-2]", Some("\"él\"")),
+    ("s[lo:]", Some("\"abcde\"")),
+    ("s[:lo]", Some("\"\"")),
+    ("s[hi:]", Some("\"\"")),
+    ("s[:hi]", Some("\"abcde\"")),
+    ("s[lo:hi]", Some("\"abcde\"")),
+    ("xs[lo:hi]", Some("[1, 2, 3, 4, 5]")),
+    ("xs[hi:lo]", Some("[]")),
+    ("s[lo]", None),
+    ("s[hi]", None),
+    ("xs[lo]", None),
+    ("xs[hi]", None),
+    ("get(xs, lo)", None),
+    ("get(xs, hi)", None),
+    ("set(xs, lo, 9)", None),
+    ("set(xs, hi, 9)", None),
 ];
 
 #[test]
@@ -459,12 +721,17 @@ fn slices_and_positions_give_what_python_gives() {
     let vpl = format!("{X}stream S = X\n    .emit({})\n", fields.join(", "));
     let (got, losses) = one(
         &vpl,
-        r#"{"s": "abcde", "xs": [1, 2, 3, 4, 5], "u": "héllo"}"#,
+        r#"{"s": "abcde", "xs": [1, 2, 3, 4, 5], "u": "héllo", "e": "", "es": [], "w": "日本語", "z": "a😀b", "lo": -9223372036854775808, "hi": 9223372036854775807}"#,
     );
+    let mut wrong = Vec::new();
     for (i, (expr, python)) in PYTHON.iter().enumerate() {
         let expected = python.map(|json| serde_json::from_str::<serde_json::Value>(json).unwrap());
-        assert_eq!(got.get(&format!("f{i}")), expected.as_ref(), "{expr}");
+        let field = got.get(&format!("f{i}"));
+        if field != expected.as_ref() {
+            wrong.push(format!("{expr}: {field:?}, Python gives {expected:?}"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     let none = PYTHON.iter().filter(|(_, python)| python.is_none()).count();
     assert_eq!(losses.values_left_out, none as u64);
 }
@@ -494,6 +761,41 @@ fn a_map_literal_leaves_out_a_key_without_a_value_and_counts_it() {
     );
     assert_eq!(fields["m"], serde_json::json!({"b": 1}));
     assert_eq!(losses.values_left_out, 1);
+}
+
+/// Nested, in a `.where()` and in an `.emit()`: the inner literal leaves
+/// its key out and counts it, and the outer one keeps the inner map, empty.
+/// Each literal is evaluated once, and counts once.
+#[test]
+fn a_nested_map_literal_counts_the_key_it_leaves_out_once() {
+    let (fields, losses) = one(
+        &format!(
+            "{X}stream S = X\n    .where(len({{\"o\": {{\"a\": missing}}, \"b\": 1}}) == 2)\n    \
+             .emit(m: {{\"o\": {{\"a\": missing}}}})\n"
+        ),
+        r#"{"k": 1}"#,
+    );
+    assert_eq!(fields["m"], serde_json::json!({"o": {}}));
+    assert_eq!(losses.values_left_out, 2);
+    assert_eq!(losses.filters_without_value, 0);
+}
+
+/// A map's keys are not positions: an integer index, and `get` or `set`
+/// with an integer, on a map has no value, left out and counted; a key
+/// reads its value.
+#[test]
+fn a_map_key_is_not_a_position() {
+    let (fields, losses) = one(
+        &format!(
+            "{X}stream S = X\n    .emit(a: m[0], b: m[-1], c: get(m, -1), d: set(m, 0, 9), \
+             e: m[\"a\"], f: get(m, \"a\"))\n"
+        ),
+        r#"{"m": {"a": 1}}"#,
+    );
+    assert_eq!(names(&fields), ["e", "f"]);
+    assert_eq!(fields["e"], serde_json::json!(1));
+    assert_eq!(fields["f"], serde_json::json!(1));
+    assert_eq!(losses.values_left_out, 4);
 }
 
 // ---------------------------------------------------------------------------
@@ -555,4 +857,40 @@ fn a_number_read_as_text_has_no_value_where_it_is_used() {
     }
     assert_eq!(emits, [serde_json::json!(2.5)]);
     assert_eq!(sum.losses().values_left_out, 1);
+}
+
+/// The `.evt` reader reads a word as text wherever a value goes: a field
+/// of either form of a line, and an item of a list. A word that reads as a
+/// float past the floats or not a number is text; a finite float is a
+/// float, one that rounds to zero included. A JSON line holds JSON, which
+/// has no float past the floats: the file is refused at that line.
+#[test]
+fn an_evt_word_past_the_floats_is_text_wherever_a_value_goes() {
+    use varpulis_runtime::event_file::EventFileParser;
+    let events = EventFileParser::parse(
+        "X { v: +inf, w: INFINITY, l: [inf, 1e400, 2.5], z: 1e-400, n: -nan }\n\
+         X(+inf, 1E400, 1e-400)\n",
+    )
+    .unwrap();
+    let text = |t: &str| Value::Str(t.into());
+    let named = &events[0].event;
+    assert_eq!(named.get("v"), Some(&text("+inf")));
+    assert_eq!(named.get("w"), Some(&text("INFINITY")));
+    assert_eq!(named.get("n"), Some(&text("-nan")));
+    assert_eq!(named.get("z"), Some(&Value::Float(0.0)));
+    assert_eq!(
+        named.get("l"),
+        Some(&Value::array(vec![
+            text("inf"),
+            text("1e400"),
+            Value::Float(2.5)
+        ]))
+    );
+    let positional = &events[1].event;
+    assert_eq!(positional.get("field_0"), Some(&text("+inf")));
+    assert_eq!(positional.get("field_1"), Some(&text("1E400")));
+    assert_eq!(positional.get("field_2"), Some(&Value::Float(0.0)));
+    let err =
+        EventFileParser::parse("{\"event_type\": \"X\", \"data\": {\"v\": 1e400}}\n").unwrap_err();
+    assert!(err.contains("line 1"), "{err}");
 }

@@ -124,9 +124,20 @@ pub struct LossCounters {
     pub calls_cut: u64,
     /// Values left out because their expression had none: each field an
     /// `.emit()`, a `.select()` or an `emit` statement of a `.process()`
-    /// function left out, and each event an aggregate skipped because the
-    /// expression it aggregates had no value on it (`max(x ** 2)` on an
-    /// `x` whose square is past the 64-bit integers).
+    /// function left out, each key a map literal left out
+    /// (`{"a": missing, "b": 1}` is `{"b": 1}`), each event an aggregate
+    /// skipped because the expression it aggregates had no value on it
+    /// (`max(x ** 2)` on an `x` whose square is past the 64-bit integers),
+    /// each aggregate a window left out of its result because it is past
+    /// the floats or has no value (`sum(x)` over two readings of 1e308, and
+    /// `1.0 / sum(x)` with it), and each `forecast_time` a forecast left
+    /// out because its expected wait is past the 64-bit integers.
+    ///
+    /// It counts in the stream whose operator evaluated the expression,
+    /// whatever that operator is: a `.where()`, a `.having()`, a sequence
+    /// step's condition, a `.pattern()` matcher, a `merge()` source's
+    /// `.where()`, an `.enrich()` key. A step's condition counts what it
+    /// leaves out once for each run that evaluates it.
     ///
     /// The causes are those of a condition without a value: a field the
     /// event does not carry, a division by zero, an integer past 64 bits, a

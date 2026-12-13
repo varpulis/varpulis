@@ -34,9 +34,10 @@ value.
 
 An operation on literals that has no value is refused when the program
 loads (E062), with why: `9223372036854775807 + 1`, `1 / 0`, `1 << 64`,
-`1.0e200 * 1.0e200`, `5s + 1`. A float literal past the floats, such as
-`1.0e999`, is refused at load too, with the error naming it. The check
-reads the operators, not the calls: `pow(2, 70)` and
+`1.0e200 * 1.0e200`, `5s + 1`. The error quotes the operation as VPL
+reads it back, `(-8.0) ** 0.5` with its parentheses. A float literal past
+the floats, such as `1.0e999`, is refused at load too, with the error
+naming it. The check reads the operators, not the calls: `pow(2, 70)` and
 `abs(-9223372036854775807 - 1)` load, and have no value on any event. On a
 field an operation has no value on the events where it has none, as any
 expression (see [Conditions without a value](syntax.md#conditions-without-a-value)).

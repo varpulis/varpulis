@@ -22,6 +22,14 @@ fn parse_program(source: &str) -> Program {
 }
 
 async fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
+    run_counted(program_source, events_source).await.0
+}
+
+/// [`run_scenario`], with the engine's loss counters once the events are in.
+async fn run_counted(
+    program_source: &str,
+    events_source: &str,
+) -> (Vec<Event>, super::LossCounters) {
     let (tx, mut rx) = mpsc::channel::<Event>(1000);
 
     let program = parse(program_source).expect("Failed to parse program");
@@ -42,7 +50,7 @@ async fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
     while let Ok(event) = rx.try_recv() {
         results.push(event);
     }
-    results
+    (results, engine.loss_counters())
 }
 
 /// The engine's own load error for `program_source`, without the check.
@@ -752,8 +760,8 @@ fn an_alias_qualified_trend_aggregate_still_compiles() {
 
 /// `sum_trends(rising.price)` over prices of 1.0e308 is past the floats
 /// from the second one on: such a result has no `total`, counted once in
-/// `values_left_out`; `cnt` stays. The `.emit()` reads `total` with `is
-/// null` and `coalesce`, which have a value either way.
+/// the stream's `values_left_out`; `cnt` stays. The `.emit()` reads
+/// `total` with `is null` and `coalesce`, which have a value either way.
 #[tokio::test]
 async fn a_trend_sum_past_the_floats_is_left_out_and_counted() {
     let program = r"
@@ -771,15 +779,13 @@ async fn a_trend_sum_past_the_floats_is_left_out_and_counted() {
         StockTick { symbol: "AAA", price: 1.0e308 }
         StockTick { symbol: "AAA", price: 1.0e308 }
     "#;
-    let before = crate::engine::evaluator::values_left_out();
-    let results = run_scenario(program, events).await;
-    let left_out = crate::engine::evaluator::values_left_out() - before;
+    let (results, losses) = run_counted(program, events).await;
     let without_total = results
         .iter()
         .filter(|r| r.data.get("total_left_out") == Some(&Value::Bool(true)))
         .count();
     assert!(without_total > 0, "{results:?}");
-    assert_eq!(left_out, without_total as u64, "{results:?}");
+    assert_eq!(losses.values_left_out, without_total as u64, "{results:?}");
     for result in &results {
         assert!(result.data.contains_key("cnt"), "{result:?}");
         match result.data.get("total") {

@@ -17,7 +17,7 @@
 //! `var`, whose value can change at run time, or an event field), a value
 //! below zero or past what the engine holds, and anything else.
 
-use crate::ast::{BinOp, Expr, StreamSource, UnaryOp};
+use crate::ast::{Arg, BinOp, Expr, StreamSource, UnaryOp};
 
 /// The longest duration the engine holds, in nanoseconds: an `i64`, about
 /// 292 years. Several places compute with signed nanoseconds.
@@ -248,18 +248,61 @@ pub fn source_text(source: &StreamSource) -> String {
     }
 }
 
-/// A short rendering of `expr` for a message: literals, names, and
-/// arithmetic between them. Anything else is `...`.
+/// `expr` as VPL reads it back, for a message.
+///
+/// A float is a float literal (`1.0e200`), and an operand is in
+/// parentheses where the grammar would read it otherwise
+/// (`(-8.0) ** 0.5`, `(a + b) * c`). A lambda, a block, a range and a
+/// coalescing are `...`.
 pub fn render(expr: &Expr) -> String {
     match expr {
         Expr::Int(n) => n.to_string(),
-        Expr::Float(f) => format!("{f:?}"),
+        Expr::Float(f) => float_literal(*f),
         Expr::Duration(ns) => format_duration(*ns),
-        Expr::Str(s) => format!("\"{s}\""),
+        Expr::Str(s) => string_literal(s),
         Expr::Bool(b) => b.to_string(),
         Expr::Null => "null".to_string(),
         Expr::Ident(name) => name.clone(),
-        Expr::Member { expr, member } => format!("{}.{member}", render(expr)),
+        Expr::Member { expr, member } => format!("{}.{member}", operand(expr, ATOM)),
+        Expr::OptionalMember { expr, member } => format!("{}?.{member}", operand(expr, ATOM)),
+        Expr::Index { expr, index } => format!("{}[{}]", operand(expr, ATOM), render(index)),
+        Expr::Slice { expr, start, end } => {
+            let bound = |b: &Option<Box<Expr>>| {
+                b.as_deref().map_or(String::new(), |b| operand(b, ADDITIVE))
+            };
+            format!("{}[{}:{}]", operand(expr, ATOM), bound(start), bound(end))
+        }
+        Expr::Call { func, args } => {
+            let args: Vec<String> = args
+                .iter()
+                .map(|arg| match arg {
+                    Arg::Positional(e) => render(e),
+                    Arg::Named(name, e) => format!("{name}: {}", render(e)),
+                })
+                .collect();
+            format!("{}({})", operand(func, ATOM), args.join(", "))
+        }
+        Expr::Array(items) => {
+            let items: Vec<String> = items.iter().map(render).collect();
+            format!("[{}]", items.join(", "))
+        }
+        Expr::Map(entries) => {
+            let entries: Vec<String> = entries
+                .iter()
+                .map(|(key, value)| format!("{}: {}", string_literal(key), render(value)))
+                .collect();
+            format!("{{{}}}", entries.join(", "))
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => format!(
+            "if {} then {} else {}",
+            render(cond),
+            render(then_branch),
+            render(else_branch)
+        ),
         // `is not` is `not (... is ...)`.
         Expr::Unary {
             op: UnaryOp::Not,
@@ -269,13 +312,17 @@ pub fn render(expr: &Expr) -> String {
                 op: BinOp::Is,
                 left,
                 right,
-            } => format!("{} is not {}", render(left), render(right)),
-            inner => format!("not {}", render(inner)),
+            } => format!(
+                "{} is not {}",
+                operand(left, COMPARISON + 1),
+                operand(right, COMPARISON + 1)
+            ),
+            inner => format!("not {}", operand(inner, COMPARISON)),
         },
         // `-(-1)`, `-(a + b)`: as the operator reads them.
         Expr::Unary { op, expr } => {
             let inner = render(expr);
-            if inner.starts_with('-') || matches!(**expr, Expr::Binary { .. }) {
+            if inner.starts_with('-') || tightness(expr) < ATOM {
                 format!("{}({inner})", op.as_str())
             } else {
                 format!("{}{inner}", op.as_str())
@@ -283,10 +330,128 @@ pub fn render(expr: &Expr) -> String {
         }
         Expr::Timestamp(ns) => crate::Value::Timestamp(*ns).to_string(),
         Expr::Binary { op, left, right } => {
-            format!("{} {} {}", render(left), op.as_str(), render(right))
+            // How tightly each side must hold: `**` takes a postfix
+            // expression on its left and a unary one on its right, a
+            // comparison takes no comparison on either side, and the other
+            // operators read from left to right.
+            let at = op_tightness(*op);
+            let (on_left, on_right) = match at {
+                POWER => (ATOM, UNARY),
+                COMPARISON => (COMPARISON + 1, COMPARISON + 1),
+                _ => (at, at + 1),
+            };
+            format!(
+                "{} {} {}",
+                operand(left, on_left),
+                op.as_str(),
+                operand(right, on_right)
+            )
         }
-        Expr::Call { func, .. } => format!("{}(...)", render(func)),
         _ => "...".to_string(),
+    }
+}
+
+// How tightly an expression holds together as the grammar reads it, from
+// the loosest to an operand that needs nothing around it.
+const LOOSEST: u8 = 0;
+const OR: u8 = 1;
+const AND: u8 = 2;
+const NOT: u8 = 3;
+const COMPARISON: u8 = 4;
+const BIT_OR: u8 = 5;
+const BIT_XOR: u8 = 6;
+const BIT_AND: u8 = 7;
+const SHIFT: u8 = 8;
+const ADDITIVE: u8 = 9;
+const MULTIPLICATIVE: u8 = 10;
+const UNARY: u8 = 11;
+const POWER: u8 = 12;
+const ATOM: u8 = 13;
+
+const fn op_tightness(op: BinOp) -> u8 {
+    match op {
+        BinOp::Or | BinOp::Xor => OR,
+        BinOp::And => AND,
+        BinOp::Eq
+        | BinOp::NotEq
+        | BinOp::Lt
+        | BinOp::Le
+        | BinOp::Gt
+        | BinOp::Ge
+        | BinOp::In
+        | BinOp::NotIn
+        | BinOp::Is => COMPARISON,
+        BinOp::BitOr => BIT_OR,
+        BinOp::BitXor => BIT_XOR,
+        BinOp::BitAnd => BIT_AND,
+        BinOp::Shl | BinOp::Shr => SHIFT,
+        BinOp::Add | BinOp::Sub => ADDITIVE,
+        BinOp::Mul | BinOp::Div | BinOp::Mod => MULTIPLICATIVE,
+        BinOp::Pow => POWER,
+        BinOp::FollowedBy => LOOSEST,
+    }
+}
+
+/// How tightly `e` holds together: a number below zero is written with its
+/// sign, so it holds as a `-` before a number does.
+fn tightness(e: &Expr) -> u8 {
+    match e {
+        Expr::Binary { op, .. } => op_tightness(*op),
+        Expr::Unary {
+            op: UnaryOp::Not, ..
+        } => NOT,
+        Expr::Unary { .. } => UNARY,
+        Expr::Int(n) if *n < 0 => UNARY,
+        Expr::Float(f) if f.is_sign_negative() => UNARY,
+        Expr::If { .. }
+        | Expr::Lambda { .. }
+        | Expr::Range { .. }
+        | Expr::Block { .. }
+        | Expr::Coalesce { .. } => LOOSEST,
+        _ => ATOM,
+    }
+}
+
+/// `e` rendered, in parentheses when it holds less tightly than `at`.
+fn operand(e: &Expr, at: u8) -> String {
+    let text = render(e);
+    if tightness(e) < at {
+        format!("({text})")
+    } else {
+        text
+    }
+}
+
+/// `f` as a float literal: the shortest digits that give `f` back, with a
+/// point before an exponent (`1.0e200`; `1e200` does not parse).
+fn float_literal(f: f64) -> String {
+    let text = format!("{f:?}");
+    match text.split_once('e') {
+        Some((mantissa, exponent)) if !mantissa.contains('.') => {
+            format!("{mantissa}.0e{exponent}")
+        }
+        _ => text,
+    }
+}
+
+/// `s` as a string literal: in double quotes, which keep a backslash and
+/// the character after it as written; in single quotes, with `''` for a
+/// quote, when double quotes would not give `s` back (a `"` alone, a
+/// backslash at the end).
+fn string_literal(s: &str) -> String {
+    let mut chars = s.chars();
+    let mut double = true;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.next().is_none() => double = false,
+            '"' => double = false,
+            _ => {}
+        }
+    }
+    if double {
+        format!("\"{s}\"")
+    } else {
+        format!("'{}'", s.replace('\'', "''"))
     }
 }
 
@@ -362,5 +527,138 @@ mod tests {
         assert_eq!(format_duration(5 * S), "5s");
         assert_eq!(format_duration(1_500_000_000), "1500ms");
         assert_eq!(format_duration(120 * S), "2m");
+    }
+
+    fn name(n: &str) -> Expr {
+        Expr::Ident(n.to_string())
+    }
+
+    fn call(f: &str, args: Vec<Arg>) -> Expr {
+        Expr::Call {
+            func: Box::new(name(f)),
+            args,
+        }
+    }
+
+    /// An expression is written as VPL reads it back: a float as a float
+    /// literal, and an operand in parentheses where the grammar would
+    /// otherwise read it differently.
+    #[test]
+    fn an_expression_is_written_as_it_reads_back() {
+        let neg = |e: Expr| Expr::Unary {
+            op: UnaryOp::Neg,
+            expr: Box::new(e),
+        };
+        let not = |e: Expr| Expr::Unary {
+            op: UnaryOp::Not,
+            expr: Box::new(e),
+        };
+        let cases = [
+            (Expr::Float(1e200), "1.0e200"),
+            (Expr::Float(-1e200), "-1.0e200"),
+            (Expr::Float(1.5e-7), "1.5e-7"),
+            (Expr::Float(0.1), "0.1"),
+            (Expr::Float(100.0), "100.0"),
+            (
+                bin(BinOp::Mul, Expr::Float(1e200), Expr::Float(1e200)),
+                "1.0e200 * 1.0e200",
+            ),
+            // `-8.0 ** 0.5` is `-(8.0 ** 0.5)`.
+            (
+                bin(BinOp::Pow, Expr::Float(-8.0), Expr::Float(0.5)),
+                "(-8.0) ** 0.5",
+            ),
+            (bin(BinOp::Pow, Expr::Int(2), Expr::Int(-1)), "2 ** -1"),
+            (
+                bin(
+                    BinOp::Pow,
+                    bin(BinOp::Pow, Expr::Int(2), Expr::Int(3)),
+                    Expr::Int(2),
+                ),
+                "(2 ** 3) ** 2",
+            ),
+            (
+                bin(
+                    BinOp::Pow,
+                    Expr::Int(2),
+                    bin(BinOp::Pow, Expr::Int(3), Expr::Int(2)),
+                ),
+                "2 ** 3 ** 2",
+            ),
+            (bin(BinOp::Pow, neg(name("x")), Expr::Int(2)), "(-x) ** 2"),
+            (neg(bin(BinOp::Pow, name("x"), Expr::Int(2))), "-(x ** 2)"),
+            (
+                bin(BinOp::Mul, bin(BinOp::Add, name("a"), name("b")), name("c")),
+                "(a + b) * c",
+            ),
+            (
+                bin(BinOp::Sub, bin(BinOp::Sub, name("a"), name("b")), name("c")),
+                "a - b - c",
+            ),
+            (
+                bin(BinOp::Sub, name("a"), bin(BinOp::Sub, name("b"), name("c"))),
+                "a - (b - c)",
+            ),
+            (
+                bin(BinOp::Lt, bin(BinOp::Lt, name("a"), name("b")), name("c")),
+                "(a < b) < c",
+            ),
+            (
+                bin(BinOp::And, bin(BinOp::Or, name("a"), name("b")), name("c")),
+                "(a or b) and c",
+            ),
+            (not(bin(BinOp::And, name("a"), name("b"))), "not (a and b)"),
+            (
+                bin(BinOp::Div, call("count", Vec::new()), Expr::Int(0)),
+                "count() / 0",
+            ),
+            (
+                call(
+                    "round",
+                    vec![
+                        Arg::Positional(name("x")),
+                        Arg::Named("n".to_string(), Expr::Int(2)),
+                    ],
+                ),
+                "round(x, n: 2)",
+            ),
+            (
+                Expr::Member {
+                    expr: Box::new(bin(BinOp::Add, name("a"), name("b"))),
+                    member: "x".to_string(),
+                },
+                "(a + b).x",
+            ),
+            (
+                Expr::Index {
+                    expr: Box::new(name("xs")),
+                    index: Box::new(Expr::Int(-1)),
+                },
+                "xs[-1]",
+            ),
+            (
+                Expr::Slice {
+                    expr: Box::new(name("s")),
+                    start: None,
+                    end: Some(Box::new(Expr::Int(-1))),
+                },
+                "s[:-1]",
+            ),
+            (
+                Expr::Map(vec![("a".to_string(), Expr::Int(1))]),
+                "{\"a\": 1}",
+            ),
+            (
+                Expr::Array(vec![Expr::Int(1), Expr::Float(2.5)]),
+                "[1, 2.5]",
+            ),
+            (Expr::Str("ab".to_string()), "\"ab\""),
+            // A quote alone, or a backslash at the end, needs single quotes.
+            (Expr::Str("a\"b".to_string()), "'a\"b'"),
+            (Expr::Str("it's\\".to_string()), "'it''s\\'"),
+        ];
+        for (expr, written) in cases {
+            assert_eq!(render(&expr), written, "{expr:?}");
+        }
     }
 }

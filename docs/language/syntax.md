@@ -166,19 +166,27 @@ once per event at each pattern, however many of its runs hid it. See
 An expression without a value outside a condition leaves its value out,
 and counts in `values_left_out`: each field an `.emit()`, a `.select()` or
 an `emit` statement leaves out, a field the event does not carry
-included, and each event an aggregate skips because the expression it
+included, each key a map literal leaves out (`{"a": missing, "b": 1}` is
+`{"b": 1}`), and each event an aggregate skips because the expression it
 aggregates has no value there (`max(x ** 2)` skips an `x` whose square is
 past the integers, and says so). An aggregate of a bare field (`sum(x)`)
 reads the events that carry it with a value other than null, and counts
 each one it skips because that value is not a number (a string, a bool,
 NaN); it skipped those without a word. An aggregate whose value is an
-operation without one (`count() / count_distinct(k)` over no `k`) is
-left out of the result and counted. After a sequence, in an `.emit()` or
+operation without one (`count() / count_distinct(k)` over no `k`), or a
+float past the floats (`sum(x)` over two readings of 1e308, and
+`1.0 / sum(x)` with it), is left out of the result and counted. A
+forecast whose expected wait is past the 64-bit integers leaves
+`forecast_time` out, and counts it. After a sequence, in an `.emit()` or
 a `.where()`, `collect(b.x)` counts each event of `b` it leaves out of its
 list for want of `x`, and `sum(b.x)` and the other numeric aggregates of
 a closure each value they skip. It counts at each operator, so one event can count at several: a `.select()` field that a
 later `.emit()` reads again counts at both, and an event that several
-sliding windows hold counts at the aggregate of each.
+sliding windows hold counts at the aggregate of each. It counts in the
+stream whose operator evaluated the expression, whatever that operator
+is: a `.having()`, a sequence step's condition, a `.pattern()` matcher, a
+`merge()` source's `.where()` and an `.enrich()` key included. A step's
+condition counts what it leaves out once for each run that evaluates it.
 
 A `.pattern(name: events => condition)` matcher is such a condition, on the
 events it sees: `events` (or the lambda's own parameter) is a list of maps,
@@ -807,7 +815,7 @@ Available in `.where()` and `.emit()` after `.forecast()`:
 |----------|------|-------------|
 | `forecast_probability` | `float` | Pattern completion probability (0.0–1.0) |
 | `forecast_confidence` | `float` | Prediction stability (0.0–1.0) — high = converged |
-| `forecast_time` | `int` | Expected time to completion (nanoseconds) |
+| `forecast_time` | `int` | Expected time to completion (nanoseconds); none for a wait past the 64-bit integers, more than 292 years |
 | `forecast_state` | `str` | Current NFA state label |
 | `forecast_context_depth` | `int` | PST context depth used for prediction |
 | `forecast_lower` | `float` | Lower bound of conformal prediction interval (0.0–1.0) |

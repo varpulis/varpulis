@@ -40,10 +40,11 @@ varpulis simulate -p examples/playground/missed-pickup.vpl -e examples/playgroun
 
 An `.evt` file is one event per line — `Type { field: value, ... }` — with
 `BATCH <ms>` lines advancing the clock and `#` comments; the examples
-directory is full of them. A value is `true`, `false`, `null`, a quoted
-string, an integer, a float, a list `[...]`, or else the text as written. A
-number is finite: text that reads as a float past the floats or not a
-number (`inf`, `nan`, `Infinity`, `1e400`) is read as that text, a string.
+directory is full of them. A value is `true`, `false`, `null` (or `nil`),
+a quoted string, an integer, a float, a list `[...]`, or else the text as
+written. A number is finite: text that reads as a float past the floats or
+not a number (`inf`, `nan`, `Infinity`, `1e400`) is read as that text, a
+string.
 Time is the events' own: `.within()` and windows are judged against the
 event time, never against the wall clock, so the same file gives the same
 emits every run.

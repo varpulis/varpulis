@@ -59,8 +59,10 @@ impl Default for PMCConfig {
 pub struct ForecastResult {
     /// Probability that the pattern will complete.
     pub probability: f64,
-    /// Estimated time to completion in nanoseconds.
-    pub expected_time_ns: u64,
+    /// Estimated time to completion in nanoseconds, as a float: it can be
+    /// past the 64-bit integers (an expected wait of more than 292 years),
+    /// which a reader that wants an integer has no value for.
+    pub expected_time_ns: f64,
     /// Label describing current state (e.g., "state_2_of_4").
     pub state_label: String,
     /// Depth of PST context used for this prediction.
@@ -484,21 +486,22 @@ impl PatternMarkovChain {
     }
 
     /// Estimate expected waiting time (nanoseconds) to pattern completion
-    /// using Monte Carlo simulation on the PMC.
-    fn estimate_waiting_time(&self, current_state: usize, context: &[SymbolId]) -> u64 {
+    /// using Monte Carlo simulation on the PMC. A float, kept as computed:
+    /// it is past the 64-bit integers when the events come far apart.
+    fn estimate_waiting_time(&self, current_state: usize, context: &[SymbolId]) -> f64 {
         if self.accept_states.contains(&current_state) {
-            return 0;
+            return 0.0;
         }
 
         if self.avg_inter_event_ns <= 0.0 {
-            return 0;
+            return 0.0;
         }
 
         // Simple estimate: remaining states * avg inter-event time
         // Count minimum transitions to accept state via BFS
         let remaining = self.min_transitions_to_accept(current_state);
         if remaining == 0 {
-            return 0;
+            return 0.0;
         }
 
         // Weight by probability of progressing (higher probability = faster)
@@ -514,7 +517,7 @@ impl PatternMarkovChain {
 
         // Expected time = (remaining transitions / progress probability) * avg inter-event
         let expected_events = remaining as f64 / context_prob;
-        (expected_events * self.avg_inter_event_ns) as u64
+        expected_events * self.avg_inter_event_ns
     }
 
     /// BFS to find minimum transitions from a state to any accept state.
@@ -670,7 +673,7 @@ mod tests {
         // Forecast with active run
         let result = pmc.process("A", 10_000_000_000, &runs).unwrap();
         assert!(
-            result.expected_time_ns > 0 || result.probability > 0.9,
+            result.expected_time_ns > 0.0 || result.probability > 0.9,
             "Should have positive expected time or near-certain probability"
         );
     }

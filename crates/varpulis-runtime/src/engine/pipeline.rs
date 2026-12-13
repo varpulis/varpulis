@@ -358,11 +358,12 @@ async fn execute_pipeline_by(
         }
 
         // Every op but `.to()` and `.enrich()` runs without suspending, so
-        // on this thread: count the evaluations it had cut. Those two count
-        // their own, around each evaluation, never across an `.await`.
-        let counts_cuts = !matches!(op, RuntimeOp::To(_) | RuntimeOp::Enrich(_));
+        // on this thread: count the evaluations it had cut and the values
+        // it left out, whatever it evaluated. Those two count their own,
+        // around each evaluation, never across an `.await`.
+        let on_this_thread = !matches!(op, RuntimeOp::To(_) | RuntimeOp::Enrich(_));
         let cuts = evaluator::calls_cut();
-        let left_out = leaves_values_out(op).then(evaluator::values_left_out);
+        let left_out = evaluator::values_left_out();
         let mut meters = match &mut by_input {
             None => Meters::InForce,
             Some(run) => {
@@ -393,11 +394,9 @@ async fn execute_pipeline_by(
             &mut meters,
         )
         .await?;
-        if counts_cuts {
+        if on_this_thread {
             stream.calls_cut += evaluator::calls_cut().saturating_sub(cuts);
-        }
-        if let Some(before) = left_out {
-            stream.values_left_out += evaluator::values_left_out() - before;
+            stream.values_left_out += evaluator::values_left_out().saturating_sub(left_out);
         }
 
         // Don't exit early if the Forecast op hasn't run yet — it needs to
@@ -501,24 +500,6 @@ fn enriched_fields<'n>(
     added.push((Arc::from("enrich_status"), Value::str(status)));
     added.push((Arc::from("enrich_latency_ms"), Value::Int(latency_ms)));
     added
-}
-
-/// Whether `op` can leave a value out, counted in
-/// [`evaluator::values_left_out`]: a field of an `.emit()`, a `.select()`
-/// or a `.process()`'s `emit`, an input of an aggregate, a value a
-/// closure's `collect(b.x)` or `sum(b.x)` skips in a `.where()`. None of
-/// them suspends, so the count is read on one thread around it.
-const fn leaves_values_out(op: &RuntimeOp) -> bool {
-    matches!(
-        op,
-        RuntimeOp::Select(_)
-            | RuntimeOp::Emit(_)
-            | RuntimeOp::EmitExpr(_)
-            | RuntimeOp::WhereExpr(_)
-            | RuntimeOp::Aggregate(_)
-            | RuntimeOp::PartitionedAggregate(_)
-            | RuntimeOp::Process(_)
-    )
 }
 
 /// Whether `op` treats a batch exactly as a sequence of single events, each
@@ -735,14 +716,19 @@ async fn execute_op(
                         // event's meter.
                         let _input = meters.lend(i);
                         // A topic cut short is no topic: the event is not
-                        // sent, to "null" or anywhere.
-                        let Ok(topic_val) = evaluator::eval_unless_cut(
+                        // sent, to "null" or anywhere. The values the
+                        // evaluation left out are counted here, on the
+                        // thread that evaluated it.
+                        let left_out = evaluator::values_left_out();
+                        let topic = evaluator::eval_unless_cut(
                             expr,
                             event.as_ref(),
                             SequenceContext::empty(),
                             functions,
                             empty_vars(),
-                        ) else {
+                        );
+                        *values_left_out += evaluator::values_left_out() - left_out;
+                        let Ok(topic_val) = topic else {
                             *calls_cut += 1;
                             continue;
                         };
@@ -789,14 +775,19 @@ async fn execute_op(
                 let start = std::time::Instant::now();
 
                 // Evaluate key expression. A key cut short is no key: the
-                // event is dropped, not looked up under `null`.
-                let Ok(key_value) = evaluator::eval_unless_cut(
+                // event is dropped, not looked up under `null`. The values
+                // the evaluation left out are counted here, on the thread
+                // that evaluated it.
+                let left_out = evaluator::values_left_out();
+                let key = evaluator::eval_unless_cut(
                     &config.key_expr,
                     event.as_ref(),
                     SequenceContext::empty(),
                     functions,
                     empty_vars(),
-                ) else {
+                );
+                *values_left_out += evaluator::values_left_out() - left_out;
+                let Ok(key_value) = key else {
                     *calls_cut += 1;
                     continue;
                 };
@@ -1843,10 +1834,15 @@ fn execute_op_common(
                                 "forecast_probability".into(),
                                 Value::Float(forecast.probability),
                             );
-                            forecast_event.data.insert(
-                                "forecast_time".into(),
-                                Value::Int(forecast.expected_time_ns as i64),
-                            );
+                            // A wait past the 64-bit integers has no value:
+                            // `forecast_time` is left out, and not taken
+                            // from the event either.
+                            let time = varpulis_core::arith::whole(forecast.expected_time_ns);
+                            if let Some(ns) = time {
+                                forecast_event
+                                    .data
+                                    .insert("forecast_time".into(), Value::Int(ns));
+                            }
                             forecast_event.data.insert(
                                 "forecast_state".into(),
                                 Value::Str(forecast.state_label.into()),
@@ -1878,12 +1874,19 @@ fn execute_op_common(
                             // it counts in `calls_cut`.
                             if evaluator::hold_copy_into(&forecast_event, raw) {
                                 for (k, v) in &raw.data {
-                                    if !forecast_event.data.contains_key(k) {
+                                    if !forecast_event.data.contains_key(k)
+                                        && (time.is_some() || &**k != "forecast_time")
+                                    {
                                         forecast_event.data.insert(k.clone(), v.clone());
                                     }
                                 }
                                 forecast_event.timestamp = raw.timestamp;
                                 forecast_results.push(Arc::new(forecast_event));
+                                // Counted in `values_left_out`, as an
+                                // `.emit()` field without a value.
+                                if time.is_none() {
+                                    evaluator::count_left_out(1);
+                                }
                             } else {
                                 refused = true;
                             }
@@ -1996,8 +1999,10 @@ pub fn execute_pipeline_sync(
             continue;
         }
 
+        // The evaluations it had cut and the values it left out, whatever
+        // it evaluated.
         let cuts = evaluator::calls_cut();
-        let left_out = leaves_values_out(op).then(evaluator::values_left_out);
+        let left_out = evaluator::values_left_out();
         execute_op_sync(
             op,
             &stream.name_arc,
@@ -2013,9 +2018,7 @@ pub fn execute_pipeline_sync(
             &mut stream.values_left_out,
         )?;
         stream.calls_cut += evaluator::calls_cut() - cuts;
-        if let Some(before) = left_out {
-            stream.values_left_out += evaluator::values_left_out() - before;
-        }
+        stream.values_left_out += evaluator::values_left_out() - left_out;
 
         // Don't exit early if the Forecast op hasn't run yet
         if current_events.is_empty() && !(has_forecast && matches!(op, RuntimeOp::Sequence(_))) {

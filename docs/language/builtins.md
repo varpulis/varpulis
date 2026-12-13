@@ -31,9 +31,10 @@ These functions work within `.aggregate()` blocks on windowed streams.
 
 A float is finite: an aggregate whose result is past the floats (the
 `sum` or the `avg` of two readings of 1.0e308, the `stddev` of 1.0e200 and
--1.0e200) has no value for that window. Its field is left out of the
-window's result and counted in `values_left_out`; the other aggregates of
-the window keep theirs.
+-1.0e200) has no value for that window, and neither has a field that
+combines it (`1.0 / sum(x)`). Each such field is left out of the window's
+result and counted in `values_left_out`; the other aggregates of the
+window keep theirs.
 
 An aggregate field can also be a literal (`kind: "stats"`), or combine
 aggregates and numbers with `+`, `-`, `*` and `/`:
@@ -412,7 +413,7 @@ These variables are available in streams that use the `.forecast()` operator aft
 |----------|------|-------------|
 | `forecast_probability` | `float` | Pattern completion probability (0.0–1.0) |
 | `forecast_confidence` | `float` | Prediction stability (0.0–1.0) — high values mean the model has converged |
-| `forecast_time` | `int` | Expected time to completion (nanoseconds) |
+| `forecast_time` | `int` | Expected time to completion (nanoseconds); none for a wait past the 64-bit integers, more than 292 years |
 | `forecast_state` | `str` | Current NFA state label |
 | `forecast_context_depth` | `int` | PST context depth used for prediction |
 | `forecast_lower` | `float` | Lower bound of conformal prediction interval (0.0–1.0) |

@@ -502,10 +502,11 @@ pub enum AggBinOp {
 /// What an aggregate gives for no value.
 ///
 /// An [`ExprAggregate`] whose operation has none gives it, as
-/// `count() / count_distinct(k)` over no `k`. The [`Aggregator`] leaves an
-/// aggregate whose value is NaN out of its result, and counts it in
-/// `values_left_out`, as an `.emit()` leaves out a field without a value.
-/// NaN is no value anywhere: an operation on it is NaN.
+/// `count() / count_distinct(k)` over no `k`, and so does one with a side
+/// that is not finite, as `1.0 / sum(x)` with a sum past the floats. The
+/// [`Aggregator`] leaves an aggregate whose value is NaN out of its result,
+/// and counts it in `values_left_out`, as an `.emit()` leaves out a field
+/// without a value. NaN is no value anywhere: an operation on it is NaN.
 pub const NO_VALUE: Value = Value::Float(f64::NAN);
 
 /// Field name under which [`ProjectedAggregate`] stores the value of the
@@ -724,10 +725,17 @@ impl AggregateFunc for ExprAggregate {
             AggBinOp::Mul => varpulis_core::ast::BinOp::Mul,
             AggBinOp::Div => varpulis_core::ast::BinOp::Div,
         };
-        // As the evaluator computes it: a division by zero, an integer past
-        // 64 bits, or a side that is null has no value (M18). A division by
-        // an integer zero was 0, and by a float zero NaN, and integers
-        // wrapped past 64 bits.
+        // A side that is a float past the floats, or no value (NaN), gives
+        // the field none: `1.0 / sum(x)` with a sum past the floats has no
+        // value, as the sum has none. Otherwise as the evaluator computes
+        // it: a division by zero, an integer past 64 bits, or a side that
+        // is null has no value (M18).
+        if [&left, &right]
+            .into_iter()
+            .any(|side| matches!(side, Value::Float(f) if !f.is_finite()))
+        {
+            return NO_VALUE;
+        }
         varpulis_core::arith::binary(op, &left, &right).unwrap_or(NO_VALUE)
     }
 }
