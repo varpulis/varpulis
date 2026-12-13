@@ -30,14 +30,30 @@ fn feed(program: &mut Program, event_type: &str, json: &str) {
 /// What one event adds to (`values_left_out`, `filters_without_value`,
 /// `calls_cut`).
 fn counts(program: &mut Program, event_type: &str, json: &str) -> (u64, u64, u64) {
+    matches_and_counts(program, event_type, json).1
+}
+
+/// How many matches one event completes, and what it adds to
+/// (`values_left_out`, `filters_without_value`, `calls_cut`).
+fn matches_and_counts(
+    program: &mut Program,
+    event_type: &str,
+    json: &str,
+) -> (usize, (u64, u64, u64)) {
     let before = program.losses();
-    feed(program, event_type, json);
+    let matches = program
+        .feed_json(event_type, json.as_bytes())
+        .unwrap_or_else(|e| panic!("{e}: {json}"))
+        .len();
     let after = program.losses();
     let delta = |f: fn(&LossCounters) -> u64| f(&after) - f(&before);
     (
-        delta(|l| l.values_left_out),
-        delta(|l| l.filters_without_value),
-        delta(|l| l.calls_cut),
+        matches,
+        (
+            delta(|l| l.values_left_out),
+            delta(|l| l.filters_without_value),
+            delta(|l| l.calls_cut),
+        ),
     )
 }
 
@@ -1298,7 +1314,11 @@ fn a_sweep_under_a_spent_budget_ends_every_run_that_holds_its_pair() {
     }
 }
 
-/// `A as a -> B where <map> and price > a.limit as b`, with `partition`
+/// A map of the event that holds, and leaves `gone` out each time it is
+/// read: `missing` has no value.
+const MAP: &str = "len({\"gone\": missing, \"kept\": k}) == 1";
+
+/// `A as a -> B where <MAP> and price > a.limit as b`, with `partition`
 /// before its `.emit()`. The map reads the event alone: the step reads it
 /// once per event, before any run.
 fn map_of_the_event(partition: &str) -> String {
@@ -1306,7 +1326,7 @@ fn map_of_the_event(partition: &str) -> String {
         "event A:\n    limit: float\n    part: int\n\n\
          event B:\n    price: float\n    k: int\n    part: int\n\n\
          stream S = A as a\n    \
-         -> B where len({{\"gone\": missing, \"kept\": k}}) == 1 and price > a.limit as b\n    \
+         -> B where {MAP} and price > a.limit as b\n    \
          .within(1m)\n{partition}    .emit(p: b.price)\n"
     )
 }
@@ -1409,25 +1429,14 @@ fn a_part_whose_lambda_names_an_earlier_step_is_read_by_each_run() {
     assert_eq!(counts(&mut program, "B", &above), (3, 0, 0));
 }
 
-/// A closure, an absence in the middle of a pattern and at its end, a
-/// `.not()` and an operand of an `and` read the parts of their condition
-/// that read the event alone once per event, before any run: with three
-/// runs waiting, the map leaves `gone` out once for each B, of an `id` no
-/// run holds, below every bound or above.
-#[test]
-fn every_kind_of_step_reads_the_parts_that_read_the_event_alone_once_per_event() {
-    const MAP: &str = "len({\"gone\": missing, \"kept\": k}) == 1";
+/// Programs of A, B and C in which the B is forbidden: by an absence in the
+/// middle of a pattern, by one at its end, and by a `.not()`, each where
+/// `<MAP> and id == a.id`.
+fn absences_and_not() -> Vec<(&'static str, String)> {
     let types = "event A:\n    id: int\n    limit: float\n\n\
                  event B:\n    id: int\n    price: float\n    k: int\n\n\
                  event C:\n    id: int\n\n";
-    let streams = [
-        (
-            "a closure",
-            format!(
-                "stream S = A as a\n    -> all B where {MAP} and price > a.limit as b\n    \
-                 -> C as c\n    .within(1m)\n    .emit(n: count(b))\n"
-            ),
-        ),
+    [
         (
             "an absence in the middle",
             format!(
@@ -1449,6 +1458,34 @@ fn every_kind_of_step_reads_the_parts_that_read_the_event_alone_once_per_event()
                  .within(1m)\n    .emit(i: c.id)\n"
             ),
         ),
+    ]
+    .into_iter()
+    .map(|(kind, stream)| (kind, format!("{types}{stream}")))
+    .collect()
+}
+
+/// The programs of [`absences_and_not`], then programs of the same types
+/// in which `B where <MAP> and price > a.limit` is a step, a closure and an
+/// operand of an `and`.
+fn every_kind_of_step() -> Vec<(&'static str, String)> {
+    let types = "event A:\n    id: int\n    limit: float\n\n\
+                 event B:\n    id: int\n    price: float\n    k: int\n\n\
+                 event C:\n    id: int\n\n";
+    let others = [
+        (
+            "a step",
+            format!(
+                "stream S = A as a\n    -> B where {MAP} and price > a.limit as b\n    \
+                 .within(1m)\n    .emit(p: b.price)\n"
+            ),
+        ),
+        (
+            "a closure",
+            format!(
+                "stream S = A as a\n    -> all B where {MAP} and price > a.limit as b\n    \
+                 -> C as c\n    .within(1m)\n    .emit(n: count(b))\n"
+            ),
+        ),
         (
             "an operand of an and",
             format!(
@@ -1456,10 +1493,21 @@ fn every_kind_of_step_reads_the_parts_that_read_the_event_alone_once_per_event()
                  within 1m\n\nstream S = P\n    .emit(i: a.id)\n"
             ),
         ),
-    ];
+    ]
+    .into_iter()
+    .map(|(kind, stream)| (kind, format!("{types}{stream}")));
+    absences_and_not().into_iter().chain(others).collect()
+}
+
+/// A step, a closure, an absence in the middle of a pattern and at its
+/// end, a `.not()` and an operand of an `and` read the parts of their
+/// condition that read the event alone once per event, before any run:
+/// with three runs waiting, the map leaves `gone` out once for each B, of
+/// an `id` no run holds, below every bound or above.
+#[test]
+fn every_kind_of_step_reads_the_parts_that_read_the_event_alone_once_per_event() {
     let mut wrong = Vec::new();
-    for (kind, stream) in &streams {
-        let vpl = format!("{types}{stream}");
+    for (kind, vpl) in every_kind_of_step() {
         let mut program = compile(&vpl);
         for id in 1..=3 {
             feed(
@@ -1474,6 +1522,171 @@ fn every_kind_of_step_reads_the_parts_that_read_the_event_alone_once_per_event()
             if counted != (1, 0, 0) {
                 wrong.push(format!("{kind}, price {price}: {counted:?}"));
             }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Three runs, of ids 1, 2 and 2, then a B of `id` 2: the equality of two
+/// runs holds, and each of them reads what is left of the condition of an
+/// absence or a `.not()`. The map is read once per event, before the runs,
+/// and by none of them again.
+#[test]
+fn an_absence_and_a_not_read_the_part_once_when_a_run_reads_the_rest() {
+    let mut wrong = Vec::new();
+    for (kind, vpl) in absences_and_not() {
+        let mut program = compile(&vpl);
+        for (secs, id) in [(1, 1), (2, 2), (3, 2)] {
+            feed(
+                &mut program,
+                "A",
+                &a_at(secs, &format!(r#""id": {id}, "limit": 100.0, "#)),
+            );
+        }
+        let b = a_at(10, r#""id": 2, "price": 1.0, "k": 1, "#);
+        let counted = counts(&mut program, "B", &b);
+        if counted != (1, 0, 0) {
+            wrong.push(format!("{kind}: {counted:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Each kind of step, first with no run waiting, then with three runs
+/// opened after the B's time, which each hide the B. No run waiting, the
+/// step reads nothing and counts nothing. With runs waiting that hide the
+/// B, it reads the parts that read the event alone once and counts what
+/// they leave out, though no run reads more.
+#[test]
+fn a_part_read_once_per_event_counts_when_a_run_waits_even_one_that_hides_the_event() {
+    let mut wrong = Vec::new();
+    for (kind, vpl) in every_kind_of_step() {
+        let b = a_at(5, r#""id": 1, "price": 1000.0, "k": 1, "#);
+        let mut nobody = compile(&vpl);
+        let no_run = matches_and_counts(&mut nobody, "B", &b);
+        let mut program = compile(&vpl);
+        for id in 1..=3 {
+            feed(
+                &mut program,
+                "A",
+                &a_at(20 + id, &format!(r#""id": {id}, "limit": 100.0, "#)),
+            );
+        }
+        let hidden = matches_and_counts(&mut program, "B", &b);
+        if (no_run, hidden) != ((0, (0, 0, 0)), (0, (1, 0, 0))) {
+            wrong.push(format!("{kind}: no run {no_run:?}, hidden {hidden:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An event stamped before the latest event of every run, which each run
+/// hides: the part read once per event counts what it leaves out once,
+/// with 1, 7 and 8 runs, partitioned or not, and after a restore.
+#[test]
+fn a_hidden_event_counts_the_part_read_once_once_whatever_the_runs() {
+    let mut wrong = Vec::new();
+    for partition in PARTITIONS {
+        let vpl = map_of_the_event(partition);
+        for runs in [1, 7, 8] {
+            let mut program = compile(&vpl);
+            for i in 0..runs {
+                feed(&mut program, "A", &at(20 + i, r#""limit": 100.0, "#));
+            }
+            let mut restored = restored_from(&program, &vpl);
+            let b = at(5, r#""price": 1000.0, "k": 1, "#);
+            let never_stopped = matches_and_counts(&mut program, "B", &b);
+            let after_restore = matches_and_counts(&mut restored, "B", &b);
+            if (never_stopped, after_restore) != ((0, (1, 0, 0)), (0, (1, 0, 0))) {
+                wrong.push(format!(
+                    "{runs} runs, partition {partition:?}: {never_stopped:?}, \
+                     restored {after_restore:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The smallest budget, in steps, under which the step reads its map to
+/// the end (it leaves `gone` out) with one run waiting.
+fn steps_of_the_map() -> u64 {
+    let vpl = map_of_the_event("");
+    for steps in 1..=64 {
+        let mut program = compile(&vpl);
+        feed(&mut program, "A", &at(0, r#""limit": 100.0, "#));
+        program.set_event_budget(EvalBudget::new(steps, 1 << 20));
+        let b = at(30, r#""price": 1000.0, "k": 1, "#);
+        if counts(&mut program, "B", &b).0 == 1 {
+            return steps;
+        }
+    }
+    panic!("no budget up to 64 steps reads the map to its end");
+}
+
+/// A budget that runs out inside the part read once per event cuts the
+/// step for every run and counts once in `calls_cut`, with 1, 7 and 8
+/// runs, partitioned or not, and after a restore. Every run still waits
+/// after the cut: a B under the default budget then completes each.
+#[test]
+fn a_cut_in_the_part_read_once_counts_once_whatever_the_runs() {
+    let enough = steps_of_the_map();
+    assert!(enough > 1, "the map costs {enough} steps");
+    let mut wrong = Vec::new();
+    for partition in PARTITIONS {
+        let vpl = map_of_the_event(partition);
+        for runs in [1, 7, 8] {
+            for steps in 1..enough {
+                let mut program = compile(&vpl);
+                for i in 0..runs {
+                    feed(&mut program, "A", &at(i, r#""limit": 100.0, "#));
+                }
+                let restored = restored_from(&program, &vpl);
+                for (how, mut p) in [("never stopped", program), ("restored", restored)] {
+                    p.set_event_budget(EvalBudget::new(steps, 1 << 20));
+                    let b = at(30, r#""price": 1000.0, "k": 1, "#);
+                    let cut = matches_and_counts(&mut p, "B", &b);
+                    p.set_event_budget(EvalBudget::DEFAULT);
+                    let again = at(31, r#""price": 1000.0, "k": 1, "#);
+                    let (taken, _) = matches_and_counts(&mut p, "B", &again);
+                    if cut != (0, (0, 0, 1)) || taken != runs as usize {
+                        wrong.push(format!(
+                            "{runs} runs, {steps} steps, partition {partition:?}, {how}: \
+                             cut B {cut:?}, then {taken} matches"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Under a cap of three runs, eight As: five are dropped. A B then counts
+/// the map once, partitioned or not, and after a restore, and each of the
+/// three runs kept takes it.
+#[test]
+fn a_run_cap_leaves_the_part_read_once_counted_once() {
+    let mut wrong = Vec::new();
+    for partition in PARTITIONS {
+        let vpl = map_of_the_event(partition);
+        let mut program = compile(&vpl);
+        program.set_max_runs(3);
+        for i in 0..8 {
+            feed(&mut program, "A", &at(i, r#""limit": 100.0, "#));
+        }
+        let losses = program.losses();
+        let dropped = losses.runs_dropped + losses.runs_evicted;
+        let mut restored = restored_from(&program, &vpl);
+        restored.set_max_runs(3);
+        let b = at(30, r#""price": 1000.0, "k": 1, "#);
+        let never_stopped = matches_and_counts(&mut program, "B", &b);
+        let after_restore = matches_and_counts(&mut restored, "B", &b);
+        if dropped != 5 || never_stopped != (3, (1, 0, 0)) || after_restore != never_stopped {
+            wrong.push(format!(
+                "partition {partition:?}: {dropped} dropped, {never_stopped:?}, \
+                 restored {after_restore:?}"
+            ));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
