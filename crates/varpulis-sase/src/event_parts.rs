@@ -65,6 +65,8 @@ pub(crate) struct EventParts {
     /// How many sites of steps without an event type a run can wait on:
     /// they are read for every type.
     every_type: usize,
+    /// Whether a run can wait on some site, for some event type.
+    waits: bool,
     /// By state: the site of the state's own condition.
     step: Vec<Option<usize>>,
     /// By the state an absence confirms the run to
@@ -86,6 +88,9 @@ pub(crate) struct EventParts {
     /// and no `or` family was last walked; such runs all wait on the same
     /// conditions.
     walked: Vec<u64>,
+    /// By state, then by event type of `types`: the sites such a run waits
+    /// on for an event of that type, found at the first one walked.
+    plain: Vec<Option<Box<[usize]>>>,
     /// The sites marked for the event being processed.
     marked: Vec<usize>,
     /// Between [`EventParts::read_before_runs`] and
@@ -178,6 +183,8 @@ impl EventParts {
             .collect();
         parts.verdicts = vec![0; parts.sites.len()];
         parts.marks = vec![0; parts.sites.len()];
+        parts.plain = vec![None; states * parts.types.len()];
+        parts.waits = parts.every_type > 0 || parts.types.iter().any(|&(_, count)| count > 0);
         parts
     }
 
@@ -221,18 +228,6 @@ impl EventParts {
         Some(self.sites.len() - 1)
     }
 
-    /// How many sites read for an event of type `event_type` a run can
-    /// wait on.
-    #[inline]
-    fn waited_for(&self, event_type: &str) -> usize {
-        self.every_type
-            + self
-                .types
-                .iter()
-                .find(|(known, _)| known == event_type)
-                .map_or(0, |&(_, count)| count)
-    }
-
     /// Read, once for `event`, the parts that read the event alone of each
     /// condition a run waits on: a run of `runs` the event visits (hidden
     /// or not), or one `index` files. They spend from the input event's
@@ -252,15 +247,23 @@ impl EventParts {
         self.pass = true;
         // When no run can wait on a site read for this type, there is
         // nothing to read: a start reads its condition afresh.
-        let waited = self.waited_for(&event.event_type);
+        if !self.waits {
+            return;
+        }
+        let typed = self
+            .types
+            .iter()
+            .position(|(known, _)| *known == *event.event_type);
+        let waited = self.every_type + typed.map_or(0, |at| self.types[at].1);
         if waited > 0 {
-            self.read_sites(nfa, runs, index, event, now, evaluator, waited);
+            self.read_sites(nfa, runs, index, event, now, evaluator, waited, typed);
         }
     }
 
     /// [`EventParts::read_before_runs`] for an event for which runs can
-    /// wait on `waited` sites: the walk over the runs stops once each of
-    /// them is marked, as the runs left would mark nothing new.
+    /// wait on `waited` sites, of the type at `typed` in `types` if it is
+    /// there: the walk over the runs stops once each of them is marked, as
+    /// the runs left would mark nothing new.
     #[allow(clippy::too_many_arguments)]
     fn read_sites(
         &mut self,
@@ -271,9 +274,11 @@ impl EventParts {
         now: Timestamp,
         evaluator: Option<&dyn ExprEvaluator>,
         waited: usize,
+        typed: Option<usize>,
     ) {
         let ty: &str = &event.event_type;
         let generation = self.generation;
+        let stride = self.types.len();
         let Self {
             sites,
             waited: can_wait,
@@ -283,29 +288,28 @@ impl EventParts {
             verdicts,
             marks,
             walked,
+            plain,
             marked,
             ..
         } = self;
         marked.clear();
+        let site_of = |waiting: Waiting| match waiting {
+            Waiting::Step(state) => step.get(state).copied().flatten(),
+            Waiting::Option(state, branch, option) => options
+                .get(state)
+                .and_then(|branches| branches.get(branch))
+                .and_then(|options| options.get(option))
+                .copied()
+                .flatten(),
+            Waiting::Absence(next) => absence.get(next).copied().flatten(),
+        };
         let found = Cell::new(0);
-        let mut wait = |waiting: Waiting| {
-            let site = match waiting {
-                Waiting::Step(state) => step.get(state).copied().flatten(),
-                Waiting::Option(state, branch, option) => options
-                    .get(state)
-                    .and_then(|branches| branches.get(branch))
-                    .and_then(|options| options.get(option))
-                    .copied()
-                    .flatten(),
-                Waiting::Absence(next) => absence.get(next).copied().flatten(),
-            };
-            if let Some(site) = site {
-                if marks[site] != generation {
-                    marks[site] = generation;
-                    marked.push(site);
-                    if can_wait[site] {
-                        found.set(found.get() + 1);
-                    }
+        let mut mark = |site: usize| {
+            if marks[site] != generation {
+                marks[site] = generation;
+                marked.push(site);
+                if can_wait[site] {
+                    found.set(found.get() + 1);
                 }
             }
         };
@@ -317,16 +321,33 @@ impl EventParts {
             if run.invalidated || run.deadline.is_some_and(|deadline| now > deadline) {
                 continue;
             }
-            let plain = run.pending_negations.is_empty()
+            if run.pending_negations.is_empty()
                 && run.and_state.is_none()
-                && run.or_families.is_empty();
-            if plain {
+                && run.or_families.is_empty()
+            {
                 if walked[run.current_state] == generation {
                     continue;
                 }
                 walked[run.current_state] = generation;
+                if let Some(at) = typed {
+                    let known = plain[run.current_state * stride + at].get_or_insert_with(|| {
+                        let mut known = Vec::new();
+                        waits_at(nfa, run, ty, &mut |waiting| known.extend(site_of(waiting)));
+                        known.sort_unstable();
+                        known.dedup();
+                        known.into_boxed_slice()
+                    });
+                    for &site in known.iter() {
+                        mark(site);
+                    }
+                    continue;
+                }
             }
-            waits_at(nfa, run, ty, &mut wait);
+            waits_at(nfa, run, ty, &mut |waiting| {
+                if let Some(site) = site_of(waiting) {
+                    mark(site);
+                }
+            });
         }
         if let Some(index) = index {
             for state in index.filed_states(ty) {
@@ -334,7 +355,9 @@ impl EventParts {
                     break;
                 }
                 if let [next] = nfa.states[state].transitions[..] {
-                    wait(Waiting::Step(next));
+                    if let Some(site) = site_of(Waiting::Step(next)) {
+                        mark(site);
+                    }
                 }
             }
         }
