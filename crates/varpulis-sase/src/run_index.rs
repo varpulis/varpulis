@@ -58,8 +58,9 @@
 //! stream's `.where()` reads the event alone and counts nothing at the step.
 //! A run the index leaves behind stops, in that order, at that `.where()` or
 //! at a comparison that has a value and does not hold: had the event visited
-//! it, it would have read nothing more and counted nothing. So what a
-//! condition counts does not depend on the index:
+//! it, it would have read nothing more and counted nothing. So, while the
+//! input event's budget lasts, what a condition counts does not depend on
+//! the index (a run left behind spends none of that budget):
 //!
 //! - a run is filed only when each comparison with an earlier event has a
 //!   value on the run's side: present, computed, and a number or a string
@@ -1011,12 +1012,13 @@ fn reading(conjunct: &Predicate, step_alias: Option<&str>) -> Reading {
 /// them, then the rest, each group in the order written. A run reads a
 /// conjunct only while the ones before it hold.
 ///
-/// So what a run's condition counts does not depend on which runs an event
-/// visits. The stream's `.where()` reads the event alone, the same for
-/// every run, and counts nothing at the step. The rest is read only by a
-/// run whose comparisons all hold, which the predicate index always hands
-/// back, and the comparisons themselves leave no value out. `step_alias` is
-/// the alias the step binds: a comparison with it reads no earlier event.
+/// So, while the input event's budget lasts, what a run's condition counts
+/// does not depend on which runs an event visits. The stream's `.where()`
+/// reads the event alone, the same for every run, and counts nothing at the
+/// step. The rest is read only by a run whose comparisons all hold, which
+/// the predicate index always hands back, and the comparisons themselves
+/// leave no value out. `step_alias` is the alias the step binds: a
+/// comparison with it reads no earlier event.
 ///
 /// The groups are fixed by the condition alone, whatever evaluator the
 /// engine has. A condition that is not a conjunction, and the stream's

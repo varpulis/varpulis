@@ -213,8 +213,11 @@ and that has no `price`: the step reads `price > a.limit` before
 `region == "eu"`. The stream's `.where()` counts nothing at the step (see
 below). With many runs waiting, the engine looks up the runs whose
 comparisons an event passes, and visits every run for which one of them
-has no value: what a step's condition counts is the same with 7 runs
-waiting as with 8, and after a restore from a snapshot.
+has no value: while the input event's budget lasts, what a step's
+condition counts is the same with 7 runs waiting as with 8. A run the
+engine does not visit spends none of that budget, so what the budget cuts
+can differ with the number of runs waiting. What a step's condition
+counts is the same after a restore from a snapshot.
 
 A `.pattern(name: events => condition)` matcher is such a condition, on the
 events it sees: `events` (or the lambda's own parameter) is a list of maps,

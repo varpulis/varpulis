@@ -113,8 +113,9 @@ pub struct SaseEngine {
     /// missing field, a type mismatch, a failed call), so the run did not
     /// take it. One per event, however many runs or steps it was offered
     /// to; not kept in a checkpoint. The predicate index hands back every
-    /// run that would read a comparison without a value, so the count is
-    /// the same with the index and without (`run_index`).
+    /// run that would read a comparison without a value, so, while the
+    /// input event's budget lasts, the count is the same with the index and
+    /// without (`run_index`).
     pub total_events_without_value: u64,
     /// Cumulative count of events an open run hid for being stamped before
     /// the latest event it took ([`Run::hides`], H45), and could have taken

@@ -729,9 +729,9 @@ An operation has a value or none. An expression without a value makes a
   `-> B where region == "eu" and price > a.limit`, a B whose `region` is
   `"us"` and that has no `price` counts once in `filters_without_value`.
   The stream's `.where()` counts nothing at the step.
-- What a step's condition counts in `values_left_out` and
-  `filters_without_value` is the same with 7 runs waiting as with 8, where
-  the engine files the runs by these comparisons. An event that gives one
+- While the input event's budget lasts, what a step's condition counts
+  in `values_left_out` and `filters_without_value` is the same with 7 runs
+  waiting as with 8, where the engine files the runs by these comparisons. An event that gives one
   of them no value (a missing field, a string against numbers) is offered
   to every run that reads it, and a run for which one of them has no value
   is not filed.

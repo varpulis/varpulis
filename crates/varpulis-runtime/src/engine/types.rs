@@ -82,8 +82,8 @@ pub struct LossCounters {
     /// has no value. An event counts when a comparison a run reads has no
     /// value on it, even if a part of the rest would reject it. Every run
     /// that would read a comparison without a value is offered the event,
-    /// so the count does not depend on how many runs wait, nor on how the
-    /// engine finds them. A
+    /// so, while the input event's budget lasts, the count does not depend
+    /// on how many runs wait, nor on how the engine finds them. A
     /// step that names a stream which only filters takes that stream's
     /// `.where()` too, and leaves its count to the stream, which judges the
     /// same events. As [`LossCounters::calls_cut`], it counts judgments per
