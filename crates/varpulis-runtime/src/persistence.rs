@@ -2018,6 +2018,9 @@ impl EngineCheckpoint {
                 total_steps_out_of_order: _,
                 run_index_on: _,
                 indexed_partitions: _,
+                watermark_ns: _,
+                max_timestamp_ns: _,
+                type_clocks_ns: _,
             } = pattern;
             active_runs
                 .iter()
@@ -2127,6 +2130,8 @@ fn run_within(run: &RunCheckpoint) -> bool {
         forbidden_let_pass_ns: _,
         absences_from_ns: _,
         event_time_within_ns: _,
+        event_time_started_at_ns: _,
+        event_time_deadline_ns: _,
     } = run;
     stack.iter().all(|entry| {
         let StackEntryCheckpoint { event, alias: _ } = entry;
@@ -2189,6 +2194,22 @@ pub struct SaseCheckpoint {
     /// number of runs.
     #[serde(default)]
     pub indexed_partitions: Option<Vec<String>>,
+    /// `watermark_ms` to the nanosecond, which a restore reads first: a run
+    /// whose deadline falls inside the watermark's millisecond expires
+    /// after a restore as it does without one. Absent from older
+    /// checkpoints, which fall back to the milliseconds.
+    #[serde(default)]
+    pub watermark_ns: Option<i64>,
+    /// `max_timestamp_ms` to the nanosecond, which a restore reads first.
+    /// Absent from older checkpoints, which fall back to the milliseconds.
+    #[serde(default)]
+    pub max_timestamp_ns: Option<i64>,
+    /// `type_clocks_ms` to the nanosecond, which a restore reads first: an
+    /// absence its type's clock completes completes at the same event after
+    /// a restore. Absent from older checkpoints, which fall back to the
+    /// milliseconds.
+    #[serde(default)]
+    pub type_clocks_ns: Option<HashMap<String, i64>>,
 }
 
 /// Checkpoint for a single SASE+ run (partial match).
@@ -2306,6 +2327,17 @@ pub struct RunCheckpoint {
     /// span from their start to their deadline.
     #[serde(default)]
     pub event_time_within_ns: Option<u64>,
+    /// `event_time_started_at_ms` to the nanosecond, which a restore reads
+    /// first. Absent from older checkpoints, which fall back to the
+    /// milliseconds.
+    #[serde(default)]
+    pub event_time_started_at_ns: Option<i64>,
+    /// `event_time_deadline_ms` to the nanosecond, which a restore reads
+    /// first: an event inside the deadline's millisecond, before the
+    /// deadline, still reaches the run after a restore. Absent from older
+    /// checkpoints, which fall back to the milliseconds.
+    #[serde(default)]
+    pub event_time_deadline_ns: Option<i64>,
 }
 
 /// [`RunCheckpoint::absences_from_ns`] of a run that watches its absences

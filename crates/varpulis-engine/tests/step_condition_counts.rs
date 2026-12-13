@@ -3,7 +3,13 @@
 //! earlier events, then its other comparisons with them, then the rest,
 //! each only while the ones before it hold. The counts are the same with
 //! seven runs waiting and with eight, where the predicate index files the
-//! runs, and after a snapshot and a restore.
+//! runs.
+//!
+//! In event time, a program restored from a snapshot gives what the
+//! program that never stopped gives, under any budget: the same matches,
+//! in the same order, and the same counts. An event visits the runs the
+//! engine lists, then the runs the index wakes, each in the order they
+//! started.
 
 use varpulis_engine::{EvalBudget, LossCounters, Program};
 
@@ -35,6 +41,110 @@ fn counts(program: &mut Program, event_type: &str, json: &str) -> (u64, u64, u64
 /// An `A` opening a run at `09:00:<secs>`, with `fields` besides.
 fn a_at(secs: u32, fields: &str) -> String {
     format!(r#"{{{fields}"timestamp": "2026-12-01T09:00:{secs:02}Z"}}"#)
+}
+
+/// An event of part 1 at `09:00:00` plus `secs`, with `fields` besides.
+fn at(secs: u32, fields: &str) -> String {
+    format!(
+        r#"{{{fields}"part": 1, "timestamp": "2026-12-01T09:{:02}:{:02}Z"}}"#,
+        secs / 60,
+        secs % 60
+    )
+}
+
+/// Every count of [`LossCounters`].
+fn every_count(l: &LossCounters) -> [u64; 11] {
+    [
+        l.runs_dropped,
+        l.runs_evicted,
+        l.filters_without_value,
+        l.timer_periods_skipped,
+        l.calls_cut,
+        l.values_left_out,
+        l.times_unreadable,
+        l.times_unreadable_replaced,
+        l.late_events,
+        l.streams_reset,
+        l.sequence_steps_out_of_order,
+    ]
+}
+
+/// What one event gives: its matches, in order, and what it adds to every
+/// count.
+fn outcome(program: &mut Program, event_type: &str, json: &str) -> (Vec<String>, [u64; 11]) {
+    let before = every_count(&program.losses());
+    let emits = program
+        .feed_json(event_type, json.as_bytes())
+        .unwrap_or_else(|e| panic!("{e}: {json}"))
+        .iter()
+        .map(|emit| emit.to_json().to_string())
+        .collect();
+    let after = every_count(&program.losses());
+    (emits, std::array::from_fn(|i| after[i] - before[i]))
+}
+
+/// A program compiled from `vpl` and restored from a snapshot of `program`.
+fn restored_from(program: &Program, vpl: &str) -> Program {
+    let snapshot = program.snapshot().expect("snapshot");
+    let mut restored = compile(vpl);
+    restored.restore(&snapshot).expect("restore");
+    restored
+}
+
+/// `events` fed under `budget` to the program that never stopped and to a
+/// program restored from its snapshot, then one more event under the
+/// default budget, which finds the runs each still holds: the first
+/// difference in matches or counts, if any.
+fn first_difference(
+    program: Program,
+    vpl: &str,
+    budget: EvalBudget,
+    events: &[(&str, String)],
+    last: (&str, String),
+) -> Option<String> {
+    let restored = restored_from(&program, vpl);
+    first_difference_with(program, restored, budget, events, last)
+}
+
+/// [`first_difference`], with `restored` the program restored from a
+/// snapshot of `program`.
+fn first_difference_with(
+    mut program: Program,
+    mut restored: Program,
+    budget: EvalBudget,
+    events: &[(&str, String)],
+    last: (&str, String),
+) -> Option<String> {
+    program.set_event_budget(budget);
+    restored.set_event_budget(budget);
+    for (i, (event_type, json)) in events.iter().chain([&last]).enumerate() {
+        if i == events.len() {
+            program.set_event_budget(EvalBudget::DEFAULT);
+            restored.set_event_budget(EvalBudget::DEFAULT);
+        }
+        let never_stopped = outcome(&mut program, event_type, json);
+        let after_restore = outcome(&mut restored, event_type, json);
+        if never_stopped != after_restore {
+            return Some(format!(
+                "{event_type} {json}: never stopped {never_stopped:?}, restored {after_restore:?}"
+            ));
+        }
+    }
+    None
+}
+
+/// Without a partition, and with one.
+const PARTITIONS: [&str; 2] = ["", "    .partition_by(part)\n"];
+
+/// `A as a -> B where price > a.limit * 1.5`, within a minute, with
+/// `partition` before its `.emit()`.
+fn above_one_and_a_half(partition: &str) -> String {
+    format!(
+        "event A:\n    limit: float\n    id: int\n    part: int\n\n\
+         event B:\n    price: float\n    part: int\n\n\
+         stream S = A as a\n    -> B where price > a.limit * 1.5 as b\n    .within(1m)\n\
+         {partition}    .emit(i: a.id)\n"
+    )
 }
 
 /// `b` fed with seven runs waiting and with eight, each run opened by
@@ -104,33 +214,135 @@ fn a_condition_without_a_value_after_a_comparison_that_fails_counts_nothing() {
     );
 }
 
-/// Ten runs, five of which have expired by the B: the program restored
-/// from a snapshot and the one that never stopped count the same.
+/// Ten runs, then a B below every bound at 09:01:30 that the five opened
+/// at 09:00:0x are past: five runs wait, inside the band where the index
+/// stays on once it was. A snapshot taken there, or after one more B above
+/// every bound that the budget cuts, which files again the runs it woke
+/// and did not complete: under budgets that cut, the Bs above every bound
+/// after it wake the same runs in the same order in both programs, which
+/// give the same matches and counts.
 #[test]
-fn a_step_condition_counts_the_same_after_a_restore() {
-    let mut program = compile(MAP_AFTER_LIMIT);
-    for secs in [0, 1, 2, 3, 4, 40, 41, 42, 43, 44] {
-        feed(&mut program, "A", &limit_100(secs));
+fn a_restore_inside_the_band_gives_what_a_program_that_never_stopped_gives() {
+    let b = |secs| ("B", at(secs, r#""price": 1000.0, "#));
+    let mut differences = Vec::new();
+    for partition in PARTITIONS {
+        let vpl = above_one_and_a_half(partition);
+        for steps in 1..=14 {
+            let budget = EvalBudget::new(steps, 1 << 20);
+            for cut_before in [false, true] {
+                let mut program = compile(&vpl);
+                for secs in [0, 1, 2, 3, 4, 40, 41, 42, 43, 44] {
+                    let fields = format!(r#""limit": 100.0, "id": {secs}, "#);
+                    feed(&mut program, "A", &at(secs, &fields));
+                }
+                feed(&mut program, "B", &at(90, r#""price": 1.0, "#));
+                if cut_before {
+                    program.set_event_budget(budget);
+                    let (event_type, json) = b(91);
+                    feed(&mut program, event_type, &json);
+                }
+                if let Some(difference) =
+                    first_difference(program, &vpl, budget, &[b(92), b(93)], b(94))
+                {
+                    differences.push(format!(
+                        "{partition:?}, {steps} steps, cut before the snapshot: {cut_before}: \
+                         {difference}"
+                    ));
+                }
+            }
+        }
     }
-    let snapshot = program.snapshot().expect("snapshot");
-    let mut restored = compile(MAP_AFTER_LIMIT);
-    restored.restore(&snapshot).expect("restore");
-    for (b, expected) in [
-        (
-            r#"{"price": 1.0, "k": 1, "timestamp": "2026-12-01T09:01:30Z"}"#,
-            0,
-        ),
-        (
-            r#"{"price": 1000.0, "k": 1, "timestamp": "2026-12-01T09:01:31Z"}"#,
-            5,
-        ),
-    ] {
-        assert_eq!(
-            (counts(&mut program, "B", b), counts(&mut restored, "B", b)),
-            ((expected, 0, 0), (expected, 0, 0)),
-            "(never stopped, restored) on {b}"
-        );
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+/// Four runs and no index: the B at 09:00:10 completes the first run, and
+/// the three left keep the order they started in. Restored, under budgets
+/// that cut, they give the same matches and counts.
+#[test]
+fn a_restore_without_an_index_gives_what_a_program_that_never_stopped_gives() {
+    let mut differences = Vec::new();
+    for partition in PARTITIONS {
+        let vpl = above_one_and_a_half(partition);
+        for steps in 1..=14 {
+            let mut program = compile(&vpl);
+            for (id, limit) in [1.0, 100.0, 100.0, 100.0].into_iter().enumerate() {
+                let fields = format!(r#""limit": {limit:?}, "id": {id}, "#);
+                feed(&mut program, "A", &at(id as u32, &fields));
+            }
+            let (first, _) = outcome(&mut program, "B", &at(10, r#""price": 2.0, "#));
+            assert_eq!(
+                first,
+                [r#"{"event_type":"S","i":0,"timestamp":"2026-12-01T09:00:10Z"}"#],
+                "{partition:?}"
+            );
+            let b = |secs| ("B", at(secs, r#""price": 1000.0, "#));
+            if let Some(difference) = first_difference(
+                program,
+                &vpl,
+                EvalBudget::new(steps, 1 << 20),
+                &[b(11)],
+                b(12),
+            ) {
+                differences.push(format!("{partition:?}, {steps} steps: {difference}"));
+            }
+        }
     }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+/// `A -> (B -> C or X -> Y) -> D where price > a.limit * 1.5`, within a
+/// minute, with `partition` before its `.emit()`.
+fn after_an_or(partition: &str) -> String {
+    format!(
+        "event A:\n    limit: float\n    id: int\n    part: int\n\
+         event B:\n    part: int\nevent C:\n    part: int\n\
+         event X:\n    part: int\nevent Y:\n    part: int\n\
+         event D:\n    price: float\n    part: int\n\n\
+         pattern P =\n    A as a\n    -> ((B as b -> C as c) or (X as x -> Y as y))\n    \
+         -> D where price > a.limit * 1.5 as d\n    within 1m\n\n\
+         stream Out = P\n{partition}    .emit(i: a.id)\n"
+    )
+}
+
+/// Ten runs, five of them past by 09:01:05. The five others fork at the
+/// `or`, and the copies that take C leave it for D, a step the index files.
+/// Each is filed when the pass that settles its families ends, as a
+/// restore files it: under budgets that cut, the Ds after a snapshot taken
+/// then give the same matches and counts in both programs.
+#[test]
+fn a_run_that_leaves_an_or_is_filed_as_a_restore_files_it() {
+    let opened = |program: &mut Program| {
+        for (id, secs) in [0, 1, 2, 3, 4, 40, 41, 42, 43, 44].into_iter().enumerate() {
+            let fields = format!(r#""limit": 100.0, "id": {id}, "#);
+            feed(program, "A", &at(secs, &fields));
+        }
+        feed(program, "B", &at(65, ""));
+        feed(program, "C", &at(66, ""));
+    };
+    let d = |secs, price: f64| ("D", at(secs, &format!(r#""price": {price:?}, "#)));
+    let mut differences = Vec::new();
+    for partition in PARTITIONS {
+        let vpl = after_an_or(partition);
+        let mut program = compile(&vpl);
+        opened(&mut program);
+        let (_, above) = d(67, 1000.0);
+        let (matches, _) = outcome(&mut program, "D", &above);
+        assert_eq!(matches.len(), 5, "{partition:?}: {matches:?}");
+        for steps in 1..=14 {
+            let mut program = compile(&vpl);
+            opened(&mut program);
+            if let Some(difference) = first_difference(
+                program,
+                &vpl,
+                EvalBudget::new(steps, 1 << 20),
+                &[d(67, 1.0), d(68, 1000.0)],
+                d(69, 1000.0),
+            ) {
+                differences.push(format!("{partition:?}, {steps} steps: {difference}"));
+            }
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
 
 const ID_AND_LIMIT: &str = "event A:\n    limit: float\n    id: int\n\nevent B:\n    price: float\n    id: int\n\n\
@@ -387,5 +599,137 @@ fn a_restore_inside_the_band_visits_what_a_program_that_never_stopped_visits() {
             ((0, 0, 0), (0, 0, 0)),
             "{partition:?}: (never stopped, restored)"
         );
+    }
+}
+
+/// `A -> B where price > a.limit * 1.5 -> C where v > a.limit * 1.5 or
+/// v < 0.0`, within a minute, with `partition` before its `.emit()`. The
+/// index plans the B step, not the C step, whose condition is an `or`.
+fn then_a_step_the_index_does_not_plan(partition: &str) -> String {
+    format!(
+        "event A:\n    limit: float\n    id: int\n    part: int\n\
+         event B:\n    price: float\n    part: int\n\
+         event C:\n    v: float\n    part: int\n\n\
+         pattern P =\n    A as a\n    -> B where price > a.limit * 1.5 as b\n    \
+         -> C where v > a.limit * 1.5 or v < 0.0 as c\n    within 1m\n\n\
+         stream Out = P\n{partition}    .emit(i: a.id)\n"
+    )
+}
+
+/// Ten runs filed by the index: the first with a high limit, the others
+/// with a low one. The B at 09:00:20 wakes the nine others, which take it
+/// and wait at C, listed; the B at 09:00:21 wakes the first, which goes
+/// back to the end of the list. The list is put back in the order the runs
+/// started, as a restore writes it: under budgets that cut, the Cs after a
+/// snapshot give the same matches and counts in both programs.
+#[test]
+fn a_woken_run_that_goes_back_to_the_list_takes_its_place_in_it() {
+    let opened = |program: &mut Program| {
+        for id in 0..10 {
+            let limit = if id == 0 { 1000.0 } else { 10.0 };
+            let fields = format!(r#""limit": {limit:?}, "id": {id}, "#);
+            feed(program, "A", &at(id, &fields));
+        }
+        feed(program, "B", &at(20, r#""price": 100.0, "#));
+        feed(program, "B", &at(21, r#""price": 2000.0, "#));
+    };
+    let c = |secs| ("C", at(secs, r#""v": 5000.0, "#));
+    let mut differences = Vec::new();
+    for partition in PARTITIONS {
+        let vpl = then_a_step_the_index_does_not_plan(partition);
+        let mut program = compile(&vpl);
+        opened(&mut program);
+        let (matches, _) = outcome(&mut program, "C", &c(22).1);
+        assert_eq!(matches.len(), 10, "{partition:?}: {matches:?}");
+        for steps in 1..=14 {
+            let mut program = compile(&vpl);
+            opened(&mut program);
+            if let Some(difference) = first_difference(
+                program,
+                &vpl,
+                EvalBudget::new(steps, 1 << 20),
+                &[c(22)],
+                c(23),
+            ) {
+                differences.push(format!("{partition:?}, {steps} steps: {difference}"));
+            }
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+/// `A -> ((B -> B) or (X -> Y))`, each B `where v > a.limit * 1.5`,
+/// within a minute, with `partition` before its `.emit()`.
+fn two_bs_or_x_then_y(partition: &str) -> String {
+    format!(
+        "event A:\n    limit: float\n    id: int\n    part: int\n\
+         event B:\n    v: float\n    part: int\n\
+         event X:\n    part: int\nevent Y:\n    part: int\n\n\
+         pattern P =\n    A as a\n    \
+         -> ((B where v > a.limit * 1.5 as b -> B where v > a.limit * 1.5 as c)\n        \
+         or (X as x -> Y as y))\n    within 1m\n\n\
+         stream Out = P\n{partition}    .emit(i: a.id)\n"
+    )
+}
+
+/// Three runs at most, at an `or`: the B at 09:00:10 takes the first into
+/// an alternative, and with no room for the copy, the copy takes the run's
+/// place. The list is put back in the order the runs started, as a restore
+/// writes it: under budgets that cut, the Bs after a snapshot give the same
+/// matches and counts in both programs.
+#[test]
+fn a_copy_that_takes_its_parents_place_takes_its_own_in_the_list() {
+    let opened = |program: &mut Program| {
+        program.set_max_runs(3);
+        for (id, limit) in [(0, 10.0), (1, 1000.0), (2, 1000.0)] {
+            let fields = format!(r#""limit": {limit:?}, "id": {id}, "#);
+            feed(program, "A", &at(id, &fields));
+        }
+        feed(program, "B", &at(10, r#""v": 100.0, "#));
+    };
+    let b = |secs| ("B", at(secs, r#""v": 5000.0, "#));
+    let mut differences = Vec::new();
+    for partition in PARTITIONS {
+        let vpl = two_bs_or_x_then_y(partition);
+        let mut program = compile(&vpl);
+        opened(&mut program);
+        assert_eq!(program.losses().runs_dropped, 1, "{partition:?}");
+        let (matches, _) = outcome(&mut program, "B", &b(11).1);
+        assert_eq!(matches.len(), 1, "{partition:?}: {matches:?}");
+        for steps in 1..=14 {
+            let mut program = compile(&vpl);
+            opened(&mut program);
+            let mut restored = restored_from(&program, &vpl);
+            restored.set_max_runs(3);
+            if let Some(difference) = first_difference_with(
+                program,
+                restored,
+                EvalBudget::new(steps, 1 << 20),
+                &[b(11)],
+                b(12),
+            ) {
+                differences.push(format!("{partition:?}, {steps} steps: {difference}"));
+            }
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+/// `m.user` names no earlier step, so it reads the event: `m` is a map the
+/// B carries, and the part is among the rest, read where it is written,
+/// after `region == "eu"`. A B of another region counts nothing, with `m`
+/// or without.
+#[test]
+fn a_name_no_earlier_step_binds_reads_the_event() {
+    let vpl = "event A:\n    id: int\n\nevent B:\n    region: str\n\n\
+               stream S = A as a\n    -> B where region == \"eu\" and user == m.user as b\n    \
+               .within(1m)\n    .emit(i: a.id)\n";
+    let mut program = Program::compile(vpl).unwrap_or_else(|e| panic!("{e}"));
+    feed(&mut program, "A", &a_at(0, r#""id": 1, "user": "u", "#));
+    for b in [
+        r#"{"region": "us", "m": {"user": "u"}, "timestamp": "2026-12-01T09:00:01Z"}"#,
+        r#"{"region": "us", "timestamp": "2026-12-01T09:00:02Z"}"#,
+    ] {
+        assert_eq!(counts(&mut program, "B", b), (0, 0, 0), "{b}");
     }
 }

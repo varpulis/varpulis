@@ -102,6 +102,8 @@ impl RunCheckpointExt for Run {
             event_time_within_ns: self
                 .event_time_within
                 .map(|within| u64::try_from(within.as_nanos()).unwrap_or(u64::MAX)),
+            event_time_started_at_ns: self.event_time_started_at.map(time_range::nanos),
+            event_time_deadline_ns: self.event_time_deadline.map(time_range::nanos),
         }
     }
 
@@ -182,8 +184,14 @@ impl RunCheckpointExt for Run {
                 .deadline_ms
                 .map(time_range::from_millis)
                 .map(Timestamp::from_datetime),
-            event_time_started_at: rc.event_time_started_at_ms.map(time_range::from_millis),
-            event_time_deadline: rc.event_time_deadline_ms.map(time_range::from_millis),
+            event_time_started_at: rc
+                .event_time_started_at_ns
+                .map(DateTime::from_timestamp_nanos)
+                .or_else(|| rc.event_time_started_at_ms.map(time_range::from_millis)),
+            event_time_deadline: rc
+                .event_time_deadline_ns
+                .map(DateTime::from_timestamp_nanos)
+                .or_else(|| rc.event_time_deadline_ms.map(time_range::from_millis)),
             event_time_within: rc.event_time_within_ns.map(std::time::Duration::from_nanos),
             partition_key: rc
                 .partition_key
@@ -259,9 +267,8 @@ impl SaseCheckpointExt for SaseEngine {
             .partitioned_runs
             .iter()
             .map(|(k, partition)| {
-                // In creation order too: the list order is what swap-removes
-                // left, and a restore numbers the runs in the order written.
-                // A partition's parked runs are active runs of it as well.
+                // In creation order too, the partition's parked runs among
+                // them: a restore numbers the runs in the order written.
                 let mut runs: Vec<&Run> = partition.all_runs().collect();
                 runs.sort_by_key(|r| r.seq);
                 let run_cps = runs.into_iter().map(|r| r.checkpoint()).collect();
@@ -296,6 +303,14 @@ impl SaseCheckpointExt for SaseEngine {
                 indexed.sort_unstable();
                 indexed
             }),
+            watermark_ns: self.watermark.map(time_range::nanos),
+            max_timestamp_ns: self.max_timestamp.map(time_range::nanos),
+            type_clocks_ns: Some(
+                self.type_clocks
+                    .iter()
+                    .map(|(ty, clock)| (ty.to_string(), time_range::nanos(*clock)))
+                    .collect(),
+            ),
         }
     }
 
@@ -347,8 +362,14 @@ impl SaseCheckpointExt for SaseEngine {
             })
             .collect();
 
-        self.watermark = cp.watermark_ms.map(time_range::from_millis);
-        self.max_timestamp = cp.max_timestamp_ms.map(time_range::from_millis);
+        self.watermark = cp
+            .watermark_ns
+            .map(DateTime::from_timestamp_nanos)
+            .or_else(|| cp.watermark_ms.map(time_range::from_millis));
+        self.max_timestamp = cp
+            .max_timestamp_ns
+            .map(DateTime::from_timestamp_nanos)
+            .or_else(|| cp.max_timestamp_ms.map(time_range::from_millis));
         self.total_runs_created = cp.total_runs_created;
         self.total_runs_completed = cp.total_runs_completed;
         // The runs dropped before the snapshot, and those this restore
@@ -357,12 +378,18 @@ impl SaseCheckpointExt for SaseEngine {
         self.total_runs_evicted = cp.total_runs_evicted;
         self.total_steps_out_of_order = cp.total_steps_out_of_order;
         // `None` from a snapshot written before: the program seeds them.
-        self.type_clocks = cp
-            .type_clocks_ms
-            .iter()
-            .flatten()
-            .map(|(ty, ms)| (Arc::from(ty.as_str()), time_range::from_millis(*ms)))
-            .collect();
+        self.type_clocks = match &cp.type_clocks_ns {
+            Some(clocks) => clocks
+                .iter()
+                .map(|(ty, ns)| (Arc::from(ty.as_str()), DateTime::from_timestamp_nanos(*ns)))
+                .collect(),
+            None => cp
+                .type_clocks_ms
+                .iter()
+                .flatten()
+                .map(|(ty, ms)| (Arc::from(ty.as_str()), time_range::from_millis(*ms)))
+                .collect(),
+        };
         // Not in the checkpoint: rebuilt from the runs.
         self.resume_after_restore();
         // Each index on or off as it was, whatever the number of runs now.

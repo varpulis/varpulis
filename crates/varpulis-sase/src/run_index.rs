@@ -16,9 +16,11 @@
 //!   the captured bound; a lower and an upper bound on the same field make an
 //!   interval, kept in an interval tree and found with a stabbing query.
 //!
-//! The captured side may also be `alias.f` combined with a number by `+`,
-//! `-`, `*` or `/` (`price > a.p * 1.05`), and the two sides may come in
-//! either order (`a.id == id`). Such a conjunct reaches the engine as an
+//! `alias` is the alias of a step before the one the run waits for
+//! ([`Earlier`]); any other `name.f` reads the event. The captured side may
+//! also be `alias.f` combined with a number by `+`, `-`, `*` or `/`
+//! (`price > a.p * 1.05`), and the two sides may come in either order
+//! (`a.id == id`). Such a conjunct reaches the engine as an
 //! expression; the index computes the bound exactly as the expression
 //! evaluator does, so it files the run under the very value the predicate
 //! will compare against.
@@ -456,8 +458,9 @@ impl IndexPlan {
     pub(crate) fn new(nfa: &Nfa, expressions: bool) -> Option<Arc<Self>> {
         let mut plans = Vec::with_capacity(nfa.states.len());
         let mut by_type: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let before = crate::nfa::aliases_before(nfa);
         for state_id in 0..nfa.states.len() {
-            match plan_state(nfa, state_id, expressions) {
+            match plan_state(nfa, state_id, expressions, &before) {
                 Some((event_type, plan)) => {
                     by_type.entry(event_type).or_default().push(state_id);
                     plans.push(Some(plan));
@@ -815,6 +818,14 @@ impl RunIndex {
         expired
     }
 
+    /// Whether a parked run has the event-time deadline `deadline`.
+    pub(crate) fn holds_event_time_deadline(&self, deadline: DateTime<Utc>) -> bool {
+        self.event_time_deadlines
+            .range((deadline, Slot::MIN)..=(deadline, Slot::MAX))
+            .next()
+            .is_some()
+    }
+
     /// Drop the runs the watermark has passed (`Run::is_timed_out_event_time`).
     pub(crate) fn expire_event_time(&mut self, watermark: DateTime<Utc>) -> usize {
         let mut expired = 0;
@@ -992,12 +1003,31 @@ enum Reading {
     Rest,
 }
 
-/// Where a step whose own alias is `step_alias` reads `conjunct`.
-fn reading(conjunct: &Predicate, step_alias: Option<&str>) -> Reading {
+/// The names under which a step's condition reads an earlier event: the
+/// aliases of the steps a run can have taken before it, the events the
+/// evaluator finds a run captured under them. The step's own alias is not
+/// one: its condition cannot read it yet.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Earlier<'a> {
+    /// The alias the step binds.
+    pub(crate) own: Option<&'a str>,
+    /// The aliases of the steps before it ([`crate::nfa::aliases_before`]).
+    pub(crate) before: &'a [String],
+}
+
+impl Earlier<'_> {
+    /// Whether `name.field` reads an event a run captured before the step.
+    fn reads(&self, name: &str) -> bool {
+        self.own != Some(name) && self.before.iter().any(|alias| alias == name)
+    }
+}
+
+/// Where a step reads `conjunct`.
+fn reading(conjunct: &Predicate, step: Earlier<'_>) -> Reading {
     if conjunct.as_inherited().is_some() {
         return Reading::Inherited;
     }
-    match comparison(conjunct, step_alias) {
+    match comparison(conjunct, step) {
         Some(Comparison {
             op: CompareOp::Eq, ..
         }) => Reading::Equality,
@@ -1017,21 +1047,25 @@ fn reading(conjunct: &Predicate, step_alias: Option<&str>) -> Reading {
 /// reads the event alone, the same for every run, and counts nothing at the
 /// step. The rest is read only by a run whose comparisons all hold, which
 /// the predicate index always hands back, and the comparisons themselves
-/// leave no value out. `step_alias` is the alias the step binds: a
-/// comparison with it reads no earlier event.
+/// leave no value out.
 ///
-/// The groups are fixed by the condition alone, whatever evaluator the
-/// engine has. A condition that is not a conjunction, and the stream's
-/// `.where()` alone, are returned as they are; the stream's `.where()` is
-/// never taken apart.
-pub(crate) fn in_reading_order(predicate: Predicate, step_alias: Option<&str>) -> Predicate {
+/// A comparison with an earlier event names the alias of a step before this
+/// one (`step`), as the evaluator reads that name: it finds there the event
+/// a run captured. Any other `name.field` reads the event, and the conjunct
+/// is among the rest.
+///
+/// The groups are fixed by the condition and the steps before it, whatever
+/// evaluator the engine has. A condition that is not a conjunction, and the
+/// stream's `.where()` alone, are returned as they are; the stream's
+/// `.where()` is never taken apart.
+pub(crate) fn in_reading_order(predicate: Predicate, step: Earlier<'_>) -> Predicate {
     let mut conjuncts = Vec::new();
     collect_conjuncts(&predicate, &mut conjuncts);
-    if conjuncts.iter().map(|c| reading(c, step_alias)).is_sorted() {
+    if conjuncts.iter().map(|c| reading(c, step)).is_sorted() {
         return predicate;
     }
     let mut ordered: Vec<(Reading, Predicate)> = Vec::with_capacity(conjuncts.len());
-    take_conjuncts(predicate, &mut ordered, step_alias);
+    take_conjuncts(predicate, &mut ordered, step);
     // Stable: each group keeps the order written.
     ordered.sort_by_key(|(reading, _)| *reading);
     let mut ordered = ordered.into_iter().map(|(_, conjunct)| conjunct);
@@ -1043,19 +1077,15 @@ pub(crate) fn in_reading_order(predicate: Predicate, step_alias: Option<&str>) -
 
 /// [`collect_conjuncts`], taking the conjuncts out of `predicate`, each
 /// with where the step reads it.
-fn take_conjuncts(
-    predicate: Predicate,
-    out: &mut Vec<(Reading, Predicate)>,
-    step_alias: Option<&str>,
-) {
+fn take_conjuncts(predicate: Predicate, out: &mut Vec<(Reading, Predicate)>, step: Earlier<'_>) {
     if predicate.as_inherited().is_none() {
         if let Predicate::And(left, right) = predicate {
-            take_conjuncts(*left, out, step_alias);
-            take_conjuncts(*right, out, step_alias);
+            take_conjuncts(*left, out, step);
+            take_conjuncts(*right, out, step);
             return;
         }
     }
-    out.push((reading(&predicate, step_alias), predicate));
+    out.push((reading(&predicate, step), predicate));
 }
 
 /// `cmp` read the other way round: `a op b` is `b flip(op) a`.
@@ -1070,20 +1100,20 @@ fn flip(op: CompareOp) -> CompareOp {
 }
 
 /// The comparison a conjunct makes between the event and a captured value,
-/// if it is one the index understands. `step_alias` is the alias the step
-/// binds, which its own predicate cannot read yet.
+/// if it is one the index understands: the captured side names the alias of
+/// a step before this one (`step`).
 ///
 /// One written as an expression is recognized whatever the evaluator; the
 /// plan files runs by it only under an evaluator that reads it as the index
 /// does ([`IndexPlan::new`]).
-fn comparison<'p>(conjunct: &'p Predicate, step_alias: Option<&str>) -> Option<Comparison<'p>> {
+fn comparison<'p>(conjunct: &'p Predicate, step: Earlier<'_>) -> Option<Comparison<'p>> {
     match conjunct {
         Predicate::CompareRef {
             field,
             op,
             ref_alias,
             ref_field,
-        } => (step_alias != Some(ref_alias.as_str())).then(|| Comparison {
+        } => step.reads(ref_alias).then(|| Comparison {
             field,
             op: *op,
             captured: CapturedRef {
@@ -1113,12 +1143,12 @@ fn comparison<'p>(conjunct: &'p Predicate, step_alias: Option<&str>) -> Option<C
                 (Expr::Ident(field), other) if field != "timestamp" => Some(Comparison {
                     field,
                     op,
-                    captured: captured_term(other, step_alias)?,
+                    captured: captured_term(other, step)?,
                 }),
                 (other, Expr::Ident(field)) if field != "timestamp" => Some(Comparison {
                     field,
                     op: flip(op),
-                    captured: captured_term(other, step_alias)?,
+                    captured: captured_term(other, step)?,
                 }),
                 _ => None,
             }
@@ -1127,9 +1157,9 @@ fn comparison<'p>(conjunct: &'p Predicate, step_alias: Option<&str>) -> Option<C
     }
 }
 
-/// `alias.f`, or `alias.f` and a number joined by `+ - * /`, for an alias
-/// the step has already captured.
-fn captured_term(expr: &Expr, step_alias: Option<&str>) -> Option<CapturedRef> {
+/// `alias.f`, or `alias.f` and a number joined by `+ - * /`, for the alias
+/// of a step before this one (`step`).
+fn captured_term(expr: &Expr, step: Earlier<'_>) -> Option<CapturedRef> {
     let member = |e: &Expr| -> Option<(String, String)> {
         let Expr::Member { expr, member } = e else {
             return None;
@@ -1139,12 +1169,9 @@ fn captured_term(expr: &Expr, step_alias: Option<&str>) -> Option<CapturedRef> {
         };
         // `alias.LEN` reads a Kleene count from the event, `$` the previous
         // event, `alias.timestamp` the captured event's time: none is a
-        // captured field.
-        if member == "LEN"
-            || member == "timestamp"
-            || alias == "$"
-            || step_alias == Some(alias.as_str())
-        {
+        // captured field. A name no step before this one binds reads the
+        // event.
+        if member == "LEN" || member == "timestamp" || alias == "$" || !step.reads(alias) {
             return None;
         }
         Some((alias.clone(), member.clone()))
@@ -1193,7 +1220,12 @@ fn captured_term(expr: &Expr, step_alias: Option<&str>) -> Option<CapturedRef> {
 
 /// How runs waiting in `state_id` can be filed, and the event type they
 /// wait for; `None` when they cannot be.
-fn plan_state(nfa: &Nfa, state_id: usize, expressions: bool) -> Option<(String, StatePlan)> {
+fn plan_state(
+    nfa: &Nfa,
+    state_id: usize,
+    expressions: bool,
+    before: &[Vec<String>],
+) -> Option<(String, StatePlan)> {
     let state = &nfa.states[state_id];
     if state.state_type != StateType::Normal
         || state.self_loop
@@ -1228,7 +1260,13 @@ fn plan_state(nfa: &Nfa, state_id: usize, expressions: bool) -> Option<(String, 
             field,
             op,
             captured,
-        }) = comparison(conjunct, next.alias.as_deref())
+        }) = comparison(
+            conjunct,
+            Earlier {
+                own: next.alias.as_deref(),
+                before: &before[next_id],
+            },
+        )
         else {
             continue;
         };
@@ -1883,9 +1921,16 @@ mod tests {
     }
 
     /// The conjuncts of `predicate` in the order a step bound to `alias`
-    /// reads them.
+    /// reads them, after steps bound to `a` and `b`.
     fn reading_order(predicate: Predicate, alias: Option<&str>) -> Vec<String> {
-        let ordered = in_reading_order(predicate, alias);
+        let before = ["a".to_string(), "b".to_string()];
+        let ordered = in_reading_order(
+            predicate,
+            Earlier {
+                own: alias,
+                before: &before,
+            },
+        );
         let mut conjuncts = Vec::new();
         collect_conjuncts(&ordered, &mut conjuncts);
         conjuncts.iter().map(|c| format!("{c:?}")).collect()
@@ -1956,6 +2001,34 @@ mod tests {
                 Some("b")
             ),
             written(&[&inherited, &above, &rest])
+        );
+    }
+
+    /// A name no step before this one binds reads the event: a map the
+    /// event carries (`m.user`), or a step after it (`d.v`). The part is
+    /// among the rest, in its written place.
+    #[test]
+    fn a_name_no_earlier_step_binds_is_read_with_the_rest() {
+        use varpulis_core::ast::BinOp;
+        let rest = Predicate::Compare {
+            field: "x".into(),
+            op: CompareOp::Gt,
+            value: Value::Int(0),
+        };
+        let map_field = expr_cmp(BinOp::Eq, "user", member("m", "user"));
+        let later = cref("v", CompareOp::Gt, "d", "v");
+        let key = cref("key", CompareOp::Eq, "a", "key");
+        assert_eq!(
+            reading_order(
+                chain(vec![
+                    rest.clone(),
+                    map_field.clone(),
+                    later.clone(),
+                    key.clone()
+                ]),
+                Some("c")
+            ),
+            written(&[&key, &rest, &map_field, &later])
         );
     }
 

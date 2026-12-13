@@ -262,3 +262,23 @@ fn a_snapshot_keeps_where_an_absence_after_a_closure_is_watched_from() {
     );
     assert!(differ.is_empty(), "{}", differ.join("\n"));
 }
+
+/// A deadline inside a millisecond: o1 at 09:00:00.0005 waits until
+/// 10:00:00.0005, and a shipment at 10:00:00.0003 takes it, in the program
+/// restored from a snapshot as in the one that never stopped.
+#[test]
+fn a_deadline_inside_a_millisecond_holds_after_a_restore() {
+    let mut program = detect(SHIPPED);
+    program
+        .feed_json(
+            "Order",
+            br#"{"id": "o1", "@timestamp": "2026-12-01T09:00:00.0005Z"}"#,
+        )
+        .unwrap();
+    let snapshot = program.snapshot().unwrap();
+    let mut restored = detect(SHIPPED);
+    restored.restore(&snapshot).unwrap();
+    for p in [&mut program, &mut restored] {
+        assert_eq!(ship(p, "o1", "2026-12-01T10:00:00.0003Z"), ["Out:o1"]);
+    }
+}

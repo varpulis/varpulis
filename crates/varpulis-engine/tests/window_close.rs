@@ -650,6 +650,86 @@ fn a_window_over_an_absence_keeps_what_time_completes_late() {
     );
 }
 
+/// `A -> all B`, under `.longest()` and `.strict()`, per key, with a
+/// `.not(C)` whose type is never read and so holds every deadline, and a
+/// window below it.
+const CLOSURES_HELD: &str = "event A:\n    u: str\n    x: int\nevent B:\n    u: str\n    x: int\n\
+    event C:\n    u: str\n\n\
+    stream P = A as a\n    -> all B where x > 0 as b\n    .within(5m)\n    \
+    .longest()\n    .strict()\n    .partition_by(u)\n    .not(C)\n    \
+    .emit(n: count(b))\n\n\
+    stream W = P\n    .window(10s)\n    .aggregate(m: count())\n    .emit(m: m)\n";
+
+/// An event of key `u` and field `x` at `secs` seconds after 09:00.
+fn at(secs: u32, u: &str, x: i64) -> String {
+    format!(
+        r#"{{"@timestamp": "2026-12-01T09:{:02}:{:02}Z", "u": "{u}", "x": {x}}}"#,
+        secs / 60,
+        secs % 60
+    )
+}
+
+/// [`CLOSURES_HELD`]: the run of `k1` ends at a B that does not extend it,
+/// before its deadline. The window below waits for the earliest deadline of
+/// the runs still open, `k2`'s, in the program that never stopped as in one
+/// restored from a snapshot: the window of 09:05:00 closes once the clocks
+/// of A and B have passed its end.
+#[test]
+fn a_window_below_a_pattern_waits_only_for_the_runs_still_open() {
+    let mut program = Program::compile(CLOSURES_HELD).unwrap();
+    feed(&mut program, "A", &at(0, "k1", 1));
+    feed(&mut program, "B", &at(10, "k1", 1));
+    assert_eq!(feed(&mut program, "B", &at(20, "k1", 0)).len(), 1);
+    feed(&mut program, "A", &at(30, "k2", 1));
+    let snapshot = program.snapshot().unwrap();
+    let mut restored = Program::compile(CLOSURES_HELD).unwrap();
+    restored.restore(&snapshot).unwrap();
+    let mut last = Vec::new();
+    for (event_type, json) in [
+        ("A", at(200, "k3", 1)),
+        ("B", at(301, "k3", 1)),
+        ("B", at(305, "k3", 0)),
+        ("A", at(320, "k4", 1)),
+        ("B", at(320, "k9", 1)),
+    ] {
+        last = feed(&mut program, event_type, &json);
+        assert_eq!(last, feed(&mut restored, event_type, &json), "{json}");
+    }
+    assert_eq!(last.len(), 1, "{last:?}");
+    assert_eq!(last[0]["m"], 1);
+}
+
+/// [`CLOSURES_HELD`] with one run per key at most: an A of `k1` stamped
+/// before the run `k1` holds is dropped. The window below waits for the
+/// deadlines of the runs there are, `k1`'s at 09:06:00 once `k2`'s run has
+/// ended, in the program that never stopped as in one restored from a
+/// snapshot.
+#[test]
+fn a_window_below_a_pattern_does_not_wait_for_a_run_the_cap_dropped() {
+    let mut program = Program::compile(CLOSURES_HELD).unwrap();
+    program.set_max_runs(1);
+    feed(&mut program, "A", &at(60, "k1", 1));
+    feed(&mut program, "A", &at(0, "k1", 1));
+    feed(&mut program, "A", &at(30, "k2", 1));
+    assert_eq!(program.losses().runs_dropped, 1);
+    let snapshot = program.snapshot().unwrap();
+    let mut restored = Program::compile(CLOSURES_HELD).unwrap();
+    restored.set_max_runs(1);
+    restored.restore(&snapshot).unwrap();
+    let mut last = Vec::new();
+    for (event_type, json) in [
+        ("B", at(301, "k2", 1)),
+        ("B", at(302, "k2", 0)),
+        ("A", at(320, "k3", 1)),
+        ("B", at(320, "k9", 1)),
+    ] {
+        last = feed(&mut program, event_type, &json);
+        assert_eq!(last, feed(&mut restored, event_type, &json), "{json}");
+    }
+    assert_eq!(last.len(), 1, "{last:?}");
+    assert_eq!(last[0]["m"], 1);
+}
+
 /// A session that has given its result takes nothing within its gap: an
 /// event exactly at its last event plus the gap is late. One just after it
 /// joins the next session.

@@ -233,3 +233,34 @@ fn a_restored_absence_on_a_quiet_stream_fires_once_the_grace_has_passed() {
     assert_eq!(out.len(), 1, "{out:?}");
     assert_eq!(out[0]["order"], "o-1");
 }
+
+/// Orders o-2 at 10:00 and o-1 at 10:05, o-1 acknowledged, then o-3 at 10:20
+/// and o-1 again at 10:30: the sweep at the deadlines completes the
+/// partitions in the order of the deadlines their runs hold, o-2's, o-3's,
+/// then o-1's, in the program that never stopped as in one restored from a
+/// snapshot, which rebuilds that order from the runs.
+#[test]
+fn absences_across_partitions_complete_in_the_same_order_after_a_restore() {
+    let mut program = Program::compile(UNACKED).unwrap();
+    order(&mut program, "Order", "10:00:00", "o-2");
+    order(&mut program, "Order", "10:05:00", "o-1");
+    order(&mut program, "Ack", "10:10:00", "o-1");
+    order(&mut program, "Order", "10:20:00", "o-3");
+    order(&mut program, "Order", "10:30:00", "o-1");
+    let snapshot = program.snapshot().unwrap();
+    let mut restored = Program::compile(UNACKED).unwrap();
+    restored.restore(&snapshot).unwrap();
+    for (event_type, time, id) in [
+        ("Ack", "15:00:00", "o-9"),
+        ("Order", "15:01:00", "o-8"),
+        ("Ack", "15:02:00", "o-9"),
+    ] {
+        let never_stopped = order(&mut program, event_type, time, id);
+        let after_restore = order(&mut restored, event_type, time, id);
+        assert_eq!(never_stopped, after_restore, "{event_type} {time}");
+        if time == "15:00:00" {
+            let orders: Vec<_> = never_stopped.iter().map(|alert| &alert["order"]).collect();
+            assert_eq!(orders, ["o-2", "o-3", "o-1"]);
+        }
+    }
+}

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use super::and_op::{AndBranch, AndConfig, AndOption, NegationInfo};
-use super::run_index::in_reading_order;
+use super::run_index::{in_reading_order, Earlier};
 use super::types::{Predicate, SasePattern};
 
 // ============================================================================
@@ -341,6 +341,7 @@ impl NfaCompiler {
         for (id, flag) in greedy_flags {
             self.nfa.states[id].is_greedy = flag;
         }
+        self.nfa.put_conditions_in_reading_order();
         self.nfa
     }
 
@@ -360,7 +361,7 @@ impl NfaCompiler {
             } => {
                 let mut state = State::new(0, StateType::Normal).with_event(event_type.clone());
                 if let Some(p) = predicate {
-                    state = state.with_predicate(in_reading_order(p.clone(), alias.as_deref()));
+                    state = state.with_predicate(p.clone());
                 }
                 if let Some(a) = alias {
                     state = state.with_alias(a.clone());
@@ -662,22 +663,144 @@ impl Default for NfaCompiler {
     }
 }
 
-/// Extract event type and predicate from a pattern (for AND/NOT compilation),
-/// the predicate in the order a step reads it.
+/// Extract event type and predicate from a pattern (for AND/NOT
+/// compilation). [`Nfa::put_conditions_in_reading_order`] orders the
+/// predicate once the pattern is compiled.
 fn extract_event_info(pattern: &SasePattern) -> (Option<String>, Option<Predicate>) {
     match pattern {
         SasePattern::Event {
             event_type,
             predicate,
-            alias,
-        } => (
-            Some(event_type.clone()),
-            predicate
-                .clone()
-                .map(|p| in_reading_order(p, alias.as_deref())),
-        ),
+            alias: _,
+        } => (Some(event_type.clone()), predicate.clone()),
         SasePattern::Seq(patterns) if !patterns.is_empty() => extract_event_info(&patterns[0]),
         _ => (None, None),
+    }
+}
+
+/// The aliases `state` binds: its own, and those of the operands of its
+/// `and`.
+fn aliases_bound(state: &State) -> impl Iterator<Item = &String> {
+    state
+        .alias
+        .iter()
+        .chain(state.and_config.iter().flat_map(|config| {
+            config
+                .branches
+                .iter()
+                .flat_map(|branch| branch.options.iter().filter_map(|o| o.alias.as_ref()))
+        }))
+}
+
+/// For each state, the aliases of the steps a run can have taken before it
+/// reaches that state. Under each of them the evaluator finds the event the
+/// run captured, so a condition the state judges reads an earlier event
+/// only under one of them ([`Earlier`]).
+///
+/// A run moves along the transitions and the epsilon transitions, from a
+/// negated step to the step its absence confirms, and from an `and` to its
+/// join. A loop brings the aliases after it back to its start.
+pub(crate) fn aliases_before(nfa: &Nfa) -> Vec<Vec<String>> {
+    let mut before: Vec<Vec<String>> = vec![Vec::new(); nfa.states.len()];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (id, state) in nfa.states.iter().enumerate() {
+            let mut out = before[id].clone();
+            for alias in aliases_bound(state) {
+                if !out.contains(alias) {
+                    out.push(alias.clone());
+                }
+            }
+            let next = state
+                .transitions
+                .iter()
+                .chain(&state.epsilon_transitions)
+                .copied()
+                .chain(state.negation_info.as_ref().map(|info| info.continue_state))
+                .chain(state.and_config.as_ref().map(|config| config.join_state));
+            for to in next {
+                for alias in &out {
+                    if !before[to].contains(alias) {
+                        before[to].push(alias.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    before
+}
+
+/// Every alias the pattern binds: the names under which a `.not()` clause,
+/// which judges a run wherever it waits, reads an event the run captured.
+pub(crate) fn all_aliases(nfa: &Nfa) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for alias in nfa.states.iter().flat_map(aliases_bound) {
+        if !all.contains(alias) {
+            all.push(alias.clone());
+        }
+    }
+    all
+}
+
+impl Nfa {
+    /// Put each condition in the order a step reads it
+    /// ([`in_reading_order`]), knowing the steps before it
+    /// ([`aliases_before`]): a step's own, a negated step's, and each
+    /// operand's of an `and`, which also reads the other operands it waits
+    /// for.
+    fn put_conditions_in_reading_order(&mut self) {
+        let before = aliases_before(self);
+        for (state, before) in self.states.iter_mut().zip(&before) {
+            if let Some(predicate) = state.predicate.take() {
+                state.predicate = Some(in_reading_order(
+                    predicate,
+                    Earlier {
+                        own: state.alias.as_deref(),
+                        before,
+                    },
+                ));
+            }
+            if let Some(info) = state.negation_info.as_mut() {
+                if let Some(predicate) = info.predicate.take() {
+                    info.predicate =
+                        Some(in_reading_order(predicate, Earlier { own: None, before }));
+                }
+            }
+            if let Some(config) = state.and_config.as_mut() {
+                let operands: Vec<Vec<String>> = config
+                    .branches
+                    .iter()
+                    .map(|branch| {
+                        branch
+                            .options
+                            .iter()
+                            .filter_map(|o| o.alias.clone())
+                            .collect()
+                    })
+                    .collect();
+                for (at, branch) in config.branches.iter_mut().enumerate() {
+                    let mut names = before.clone();
+                    for (other, aliases) in operands.iter().enumerate() {
+                        if other != at {
+                            names.extend(aliases.iter().cloned());
+                        }
+                    }
+                    for option in &mut branch.options {
+                        if let Some(predicate) = option.predicate.take() {
+                            option.predicate = Some(in_reading_order(
+                                predicate,
+                                Earlier {
+                                    own: option.alias.as_deref(),
+                                    before: &names,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -796,6 +919,38 @@ mod tests {
         assert!(nfa.states[0].transitions.contains(&1));
         // A -> B transition
         assert!(nfa.states[1].transitions.contains(&2));
+    }
+
+    /// The steps before a state bind the names its condition reads earlier
+    /// events under, along every way a run can take to it.
+    #[test]
+    fn a_state_knows_the_aliases_of_the_steps_before_it() {
+        let step = |event_type: &str, alias: &str| SasePattern::Event {
+            event_type: event_type.to_string(),
+            predicate: None,
+            alias: Some(alias.to_string()),
+        };
+        let pattern = SasePattern::Seq(vec![
+            step("A", "a"),
+            SasePattern::Or(Box::new(step("B", "b")), Box::new(step("C", "c"))),
+            step("D", "d"),
+        ]);
+        let nfa = NfaCompiler::new().compile(&pattern);
+        let before = aliases_before(&nfa);
+        let names_before = |event_type: &str| {
+            let at = nfa
+                .states
+                .iter()
+                .position(|s| s.event_type.as_deref() == Some(event_type))
+                .expect("a state for each step");
+            let mut names = before[at].clone();
+            names.sort();
+            names
+        };
+        assert!(names_before("A").is_empty());
+        assert_eq!(names_before("B"), ["a"]);
+        assert_eq!(names_before("C"), ["a"]);
+        assert_eq!(names_before("D"), ["a", "b", "c"]);
     }
 
     #[test]

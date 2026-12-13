@@ -25,7 +25,7 @@ use super::predicate::{
     event_matches_state, predicate_references_alias, take_without_value, takes,
 };
 use super::run::{OrFamily, Run};
-use super::run_index::{in_reading_order, IndexPlan, RunIndex};
+use super::run_index::{in_reading_order, Earlier, IndexPlan, ParkKey, RunIndex};
 use super::types::{
     EmissionMode, GlobalNegation, MatchResult, Predicate, SasePattern, SaseStats,
     SelectionStrategy, SharedEvent, TimeSemantics, MAX_ENUMERATION_RESULTS, MAX_KLEENE_EVENTS,
@@ -300,15 +300,13 @@ fn sync_partition_index(
     // half as many again (the threshold is crossed one run at a time).
     let waiting = partition.runs.len();
     index.reserve_exact(waiting + waiting / 2);
-    let mut i = 0;
-    while i < partition.runs.len() {
-        if let Some(key) = index.key_for(&partition.runs[i]) {
-            let run = partition.runs.swap_remove(i);
-            index.insert(run, key);
-        } else {
-            i += 1;
+    let mut leaving = Leaving::default();
+    for (at, run) in partition.runs.iter().enumerate() {
+        if let Some(key) = index.key_for(run) {
+            leaving.file(at, key);
         }
     }
+    leaving.take_out(&mut partition.runs, Some(&mut index));
     // The list keeps its capacity otherwise: as many whole runs again, empty,
     // in every partition that moved its runs in.
     partition.runs.shrink_to(partition.runs.len());
@@ -376,12 +374,19 @@ impl OrPass {
 
     /// Whether the run numbered `seq` left an `or` during this pass. Such a
     /// run stays listed until the pass settles its families: it may lose a
-    /// tie there, and the settle only sweeps the listed runs. It stays listed
-    /// until an event of a type it can take arrives and leaves it waiting,
-    /// which files it in the index; meanwhile each event costs it a type
-    /// check, and no match is lost.
+    /// tie there, and the settle only sweeps the listed runs. The pass then
+    /// files it if it can be (`file_settled`), so that between two events a
+    /// run is filed exactly when its index is on and it has a key, as a
+    /// restore files it.
     fn left_now(&self, seq: u64) -> bool {
         self.left.iter().any(|l| l.seq == seq)
+    }
+
+    /// The `seq` of each run that left an `or` during this pass, sorted.
+    fn left_seqs(&self) -> Vec<u64> {
+        let mut seqs: Vec<u64> = self.left.iter().map(|l| l.seq).collect();
+        seqs.sort_unstable();
+        seqs
     }
 
     /// Note that `run`, a member of `or` families, ended other than by its
@@ -462,12 +467,81 @@ fn in_parent_order(mut forks: Vec<(Run, u64)>) -> Vec<(Run, u64)> {
     forks
 }
 
-/// The matches of several runs, in the order the runs were created: the
-/// order the list holds them in depends on its history and on the predicate
-/// index, the creation order on neither.
+/// The matches of several runs, in the order the runs were created. An
+/// event visits the listed runs and then the woken ones, each in that
+/// order, so their matches need putting together.
 fn in_creation_order(mut keyed: Vec<(u64, MatchResult)>) -> Vec<MatchResult> {
     keyed.sort_by_key(|(seq, _)| *seq);
     keyed.into_iter().map(|(_, m)| m).collect()
+}
+
+/// Put `runs` back in the order they started (`seq`), the order an event
+/// visits them in. A list keeps that order as runs come and go; it loses it
+/// only when the index hands back runs it does not file again, or a copy
+/// takes its parent's place, and one merge (a stable sort) puts it back.
+fn in_start_order(runs: &mut [Run]) {
+    if !runs.is_sorted_by_key(|r| r.seq) {
+        runs.sort_by_key(|r| r.seq);
+    }
+}
+
+/// The listed runs that leave the list, by position in increasing order,
+/// each ended or filed in the index under its key. They are taken out
+/// together once the list has been visited, so the list keeps its order.
+#[derive(Default)]
+struct Leaving {
+    at: Vec<usize>,
+    keys: Vec<Option<ParkKey>>,
+}
+
+impl Leaving {
+    /// The run at `at` ended: it is dropped.
+    fn end(&mut self, at: usize) {
+        self.at.push(at);
+        self.keys.push(None);
+    }
+
+    /// The run at `at` waits on a step the index files it on, under `key`.
+    fn file(&mut self, at: usize, key: ParkKey) {
+        self.at.push(at);
+        self.keys.push(Some(key));
+    }
+
+    /// Take the runs out of `runs`, the others keeping their order, and file
+    /// in `index` those that have a key.
+    fn take_out(self, runs: &mut Vec<Run>, mut index: Option<&mut RunIndex>) {
+        let Self { at, keys } = self;
+        if at.is_empty() {
+            return;
+        }
+        let (mut position, mut next) = (0, 0);
+        let taken = runs.extract_if(.., |_| {
+            let leaves = at.get(next) == Some(&position);
+            next += usize::from(leaves);
+            position += 1;
+            leaves
+        });
+        for (run, key) in taken.zip(keys) {
+            if let (Some(key), Some(index)) = (key, index.as_deref_mut()) {
+                index.insert(run, key);
+            }
+        }
+    }
+}
+
+/// IDX-02: file in `index` the runs that left an `or` during the pass that
+/// has just settled their families (`left`, sorted by `seq`), each that has
+/// a key. The others keep their place in `runs`.
+fn file_settled(runs: &mut Vec<Run>, index: &mut RunIndex, left: &[u64]) {
+    let mut leaving = Leaving::default();
+    for (at, run) in runs.iter().enumerate() {
+        if left.binary_search(&run.seq).is_ok() {
+            if let Some(key) = index.key_for(run) {
+                leaving.file(at, key);
+            }
+        }
+    }
+    leaving.take_out(runs, Some(index));
 }
 
 /// What a watermark completes as it ends runs: an absence whose deadline it
@@ -634,6 +708,7 @@ impl SaseEngine {
     fn release_run_index(&mut self) {
         if let Some(mut index) = self.run_index.take() {
             self.runs.extend(index.drain());
+            in_start_order(&mut self.runs);
         }
         for partition in self.partitioned_runs.values_mut() {
             partition.release_index();
@@ -728,17 +803,16 @@ impl SaseEngine {
             match self.run_index.as_mut() {
                 // No state of this pattern can be planned: stop asking.
                 None => self.index_unplannable = true,
-                // The runs already waiting move in, as far as they can.
+                // The runs already waiting move in, as far as they can; the
+                // others stay listed in the order they started.
                 Some(index) => {
-                    let mut i = 0;
-                    while i < self.runs.len() {
-                        if let Some(key) = index.key_for(&self.runs[i]) {
-                            let run = self.runs.swap_remove(i);
-                            index.insert(run, key);
-                        } else {
-                            i += 1;
+                    let mut leaving = Leaving::default();
+                    for (at, run) in self.runs.iter().enumerate() {
+                        if let Some(key) = index.key_for(run) {
+                            leaving.file(at, key);
                         }
                     }
+                    leaving.take_out(&mut self.runs, Some(index));
                 }
             }
         }
@@ -1030,11 +1104,17 @@ impl SaseEngine {
     /// ([`MatchResult::completed_at`]), so none is dated before it. `None`
     /// when no run has a deadline.
     pub fn earliest_deadline(&self) -> Option<DateTime<Utc>> {
-        // An entry of the partitions' index can outlive its run, which only
-        // makes it earlier.
+        // The first of the partitions' deadlines that a run holds, as after
+        // a restore. The passes keep the deadlines whose run is gone off the
+        // front (`trim_partition_deadlines`).
         let partitioned = self
             .partition_deadlines
-            .first()
+            .iter()
+            .find(|(deadline, key)| {
+                self.partitioned_runs
+                    .get(key)
+                    .is_some_and(|partition| partition.holds_deadline(*deadline))
+            })
             .map(|(deadline, _)| *deadline);
         self.runs
             .iter()
@@ -1139,14 +1219,29 @@ impl SaseEngine {
     fn purge_partition_deadlines(&mut self) {
         let partitions = &self.partitioned_runs;
         self.partition_deadlines.retain(|(deadline, key)| {
-            partitions.get(key).is_some_and(|partition| {
-                partition
-                    .all_runs()
-                    .any(|run| run.event_time_deadline == Some(*deadline))
-            })
+            partitions
+                .get(key)
+                .is_some_and(|partition| partition.holds_deadline(*deadline))
         });
         self.partition_deadlines_compact_at =
             (2 * self.partition_deadlines.len()).max(MIN_DEADLINES_COMPACT_AT);
+    }
+
+    /// Drop the entries at the front of the partitions' deadlines whose run
+    /// is gone, completed or cancelled before its deadline, so that the
+    /// first entry is a run's, as after a restore: the windows below the
+    /// pattern wait for it (`earliest_deadline`). Each entry is dropped once.
+    fn trim_partition_deadlines(&mut self) {
+        while let Some((deadline, key)) = self.partition_deadlines.first() {
+            if self
+                .partitioned_runs
+                .get(key)
+                .is_some_and(|partition| partition.holds_deadline(*deadline))
+            {
+                break;
+            }
+            self.partition_deadlines.pop_first();
+        }
     }
 
     /// Index the deadlines of the partitioned runs there are now, and no
@@ -1214,9 +1309,15 @@ impl SaseEngine {
     pub fn add_negation(&mut self, event_type: String, predicate: Option<Predicate>) {
         // A global negation must see every run: none may stay parked.
         self.release_run_index();
+        // It judges a run wherever it waits: every step's alias is earlier.
+        let aliases = super::nfa::all_aliases(&self.nfa);
+        let step = Earlier {
+            own: None,
+            before: &aliases,
+        };
         self.global_negations.push(GlobalNegation {
             event_type,
-            predicate: predicate.map(|p| in_reading_order(p, None)),
+            predicate: predicate.map(|p| in_reading_order(p, step)),
         });
         self.holding = None;
     }
@@ -1782,9 +1883,8 @@ impl SaseEngine {
                 )
             }
             BackpressureStrategy::EvictOldest => {
-                // Find and evict the oldest run. Ties go to the run created
-                // first (`seq`), not to the first in the list, whose order
-                // depends on its history and on the predicate index.
+                // Find and evict the oldest run, listed or parked. Ties go to
+                // the run created first (`seq`).
                 let evicted = self.evict_min_by_key(|r| (r.started_at, r.seq));
                 self.file_run(run);
                 match evicted {
@@ -1858,7 +1958,7 @@ impl SaseEngine {
         let parked = self.run_index.as_ref().and_then(|ix| ix.min_by_key(&key));
         let victim = match (listed, parked) {
             (Some((lk, _)), Some((pk, slot))) if pk < lk => self.run_index.as_mut()?.remove(slot),
-            (Some((_, i)), _) => self.runs.swap_remove(i),
+            (Some((_, i)), _) => self.runs.remove(i),
             (None, Some((_, slot))) => self.run_index.as_mut()?.remove(slot),
             (None, None) => return None,
         };
@@ -2094,11 +2194,14 @@ impl SaseEngine {
                 keep
             };
 
-            let mut i = 0;
-            while i < partition.runs.len() {
+            // The listed runs first, then the woken runs, each in the order
+            // they started, as in `process_runs_shared`.
+            debug_assert!(partition.runs.is_sorted_by_key(|r| r.seq));
+            let mut leaving = Leaving::default();
+            for i in 0..partition.runs.len() {
                 let run = &mut partition.runs[i];
                 if run.is_timed_out() || run.invalidated {
-                    partition.runs.swap_remove(i);
+                    leaving.end(i);
                     continue;
                 }
 
@@ -2112,7 +2215,6 @@ impl SaseEngine {
                 if run.event_time_excludes(event.timestamp)
                     || passes_over(nfa, strategy, run, &event)
                 {
-                    i += 1;
                     continue;
                 }
                 // H45: hidden from a run whose latest event is later, as
@@ -2122,37 +2224,34 @@ impl SaseEngine {
                         if !run.or_families.is_empty() {
                             pass.release(nfa, run);
                         }
-                        partition.runs.swap_remove(i);
+                        leaving.end(i);
                         continue;
                     }
                     hidden = hidden || could_take(nfa, run, &event, evaluator);
-                    i += 1;
                     continue;
                 }
 
                 if !advance(run, &mut pass) {
-                    partition.runs.swap_remove(i);
+                    leaving.end(i);
                     continue;
                 }
 
                 // IDX-03: a run now waiting on a step the index can plan
-                // moves into it, unless it just left an `or` (`left_now`).
-                // The swap brings an unvisited run to `i`.
-                if let Some(index) = partition
-                    .index
-                    .as_mut()
-                    .filter(|_| !pass.left_now(partition.runs[i].seq))
-                {
-                    if let Some(key) = index.key_for(&partition.runs[i]) {
-                        let run = partition.runs.swap_remove(i);
-                        index.insert(run, key);
-                        continue;
+                // moves into it, unless it just left an `or` (`left_now`):
+                // it is filed once the pass has settled its families.
+                if let Some(index) = partition.index.as_ref().filter(|_| !pass.left_now(run.seq)) {
+                    if let Some(key) = index.key_for(run) {
+                        leaving.file(i, key);
                     }
                 }
-                i += 1;
             }
+            leaving.take_out(&mut partition.runs, partition.index.as_deref_mut());
 
-            // IDX-03: the woken runs, exactly as the pass above treats a run.
+            // IDX-03: the woken runs, exactly as the pass above treats a run,
+            // in the order they started; one the index cannot file again
+            // goes back to the end of the list, put back in that order below.
+            woken.sort_unstable_by_key(|run| run.seq);
+            let listed = partition.runs.len();
             for mut run in woken {
                 if run.is_timed_out() || run.invalidated {
                     continue;
@@ -2165,18 +2264,27 @@ impl SaseEngine {
                     partition.file_run(run);
                 }
             }
+            if partition.runs.len() > listed {
+                in_start_order(&mut partition.runs);
+            }
 
             // Runs of an `or` family stay visited (the index does not park
             // them), so ending a family's other members is a sweep of the
             // visited runs.
             pass.reopen(&mut partition.runs);
             if !pass.left.is_empty() {
+                let left = pass.left_seqs();
                 let losers = pass.settle(&mut partition.runs);
                 partition.runs.retain(|r| !r.invalidated);
                 if !losers.is_empty() {
                     let mut seqs = completed_seq.iter();
                     completed.retain(|_| seqs.next().is_some_and(|s| !losers.contains(s)));
                     completed_seq.retain(|s| !losers.contains(s));
+                }
+                // IDX-03: the runs that left an `or` and won are filed now,
+                // as any other run that waits on a step the index plans.
+                if let Some(index) = partition.index.as_deref_mut() {
+                    file_settled(&mut partition.runs, index, &left);
                 }
             }
             // A partition whose runs are all gone leaves the map now: the
@@ -2188,13 +2296,17 @@ impl SaseEngine {
         for (fork, parent) in in_parent_order(std::mem::take(&mut pass.forks)) {
             self.admit_fork(fork, parent, Some(partition_key));
         }
+        // Only this partition's runs have changed: the first entry can have
+        // lost its run only when it is this partition's.
+        if self
+            .partition_deadlines
+            .first()
+            .is_some_and(|(_, key)| key == partition_key)
+        {
+            self.trim_partition_deadlines();
+        }
 
-        // Emit in run creation order. The visited runs are in an order that
-        // their swap-removes reshuffle, and the index hands runs back in its
-        // own; ordering by creation makes the output independent of both, as
-        // long as creation itself does not follow the visit order: the copies
-        // an `or` forks are numbered by parent (`in_parent_order`). A run's
-        // own matches keep their order (stable sort).
+        // Emit in run creation order, as `process_runs_shared` does.
         if !completed_seq.is_sorted() {
             completed = in_creation_order(completed_seq.into_iter().zip(completed).collect());
         }
@@ -2273,6 +2385,7 @@ impl SaseEngine {
         };
         if let Some(slot) = runs.iter().position(|r| r.seq == parent && !r.invalidated) {
             runs[slot] = fork;
+            in_start_order(runs);
         }
         self.total_runs_dropped += 1;
     }
@@ -2314,16 +2427,21 @@ impl SaseEngine {
         // Filled only by a run at an `or`; reused across the pass.
         let mut effects = OrEffects::default();
 
-        let mut i = 0;
-        while i < self.runs.len() {
-            if self.runs[i].is_timed_out() || self.runs[i].invalidated {
+        // The listed runs first, then the woken runs, each in the order they
+        // started (`seq`): the list is kept in that order, and a run that
+        // leaves it here (ended, or filed in the index) is taken out once
+        // every listed run has been visited.
+        debug_assert!(self.runs.is_sorted_by_key(|r| r.seq));
+        let mut leaving = Leaving::default();
+        for i in 0..self.runs.len() {
+            let run = &mut self.runs[i];
+            if run.is_timed_out() || run.invalidated {
                 // A closure that ends the pattern gives its match as its
                 // `within` ends it (the index parks no run with a closure).
-                let mut run = self.runs.swap_remove(i);
                 if run.is_timed_out() {
                     let done = complete_at_deadline(
                         &self.nfa,
-                        &mut run,
+                        run,
                         limits,
                         self.evaluator.as_deref(),
                         mode,
@@ -2331,6 +2449,7 @@ impl SaseEngine {
                     completed_seq.resize(completed_seq.len() + done.len(), run.seq);
                     completed.extend(done);
                 }
+                leaving.end(i);
                 continue;
             }
 
@@ -2341,10 +2460,9 @@ impl SaseEngine {
             // later-arriving, earlier-stamped event may still complete this
             // run. Culling stays with the watermark, which is the only
             // thing that can promise no such event is coming.
-            if self.runs[i].event_time_excludes(event.timestamp)
-                || passes_over(&self.nfa, self.strategy, &self.runs[i], &event)
+            if run.event_time_excludes(event.timestamp)
+                || passes_over(&self.nfa, self.strategy, run, &event)
             {
-                i += 1;
                 continue;
             }
             // H45: stamped before the run's latest event, the event is not
@@ -2352,25 +2470,23 @@ impl SaseEngine {
             // breaks it, nor cancels it unless an absence the run watches
             // since before its time forbids it; it may still open a run
             // below.
-            if event_time && self.runs[i].hides(event.timestamp) {
-                if self.runs[i].absence_sees(&event, self.evaluator.as_deref()) {
-                    if !self.runs[i].or_families.is_empty() {
-                        pass.release(&self.nfa, &self.runs[i]);
+            if event_time && run.hides(event.timestamp) {
+                if run.absence_sees(&event, self.evaluator.as_deref()) {
+                    if !run.or_families.is_empty() {
+                        pass.release(&self.nfa, run);
                     }
-                    self.runs.swap_remove(i);
+                    leaving.end(i);
                     continue;
                 }
-                hidden = hidden
-                    || could_take(&self.nfa, &self.runs[i], &event, self.evaluator.as_deref());
-                i += 1;
+                hidden = hidden || could_take(&self.nfa, run, &event, self.evaluator.as_deref());
                 continue;
             }
 
-            let seq = self.runs[i].seq;
+            let seq = run.seq;
             let advanced = advance_run_shared(
                 &self.nfa,
                 self.strategy,
-                &mut self.runs[i],
+                run,
                 Arc::clone(&event),
                 limits,
                 now,
@@ -2381,36 +2497,36 @@ impl SaseEngine {
             if !effects.is_empty() {
                 pass.take(&mut effects);
             }
-            if matches!(advanced, RunAdvanceResult::Invalidate)
-                && !self.runs[i].or_families.is_empty()
-            {
-                pass.release(&self.nfa, &self.runs[i]);
+            if matches!(advanced, RunAdvanceResult::Invalidate) && !run.or_families.is_empty() {
+                pass.release(&self.nfa, run);
             }
             // Cancelled by an event a `.not()` clause let pass.
-            if self.runs[i].invalidated {
+            if run.invalidated {
                 self.metrics.record_run_invalidated();
             }
             let keep = Self::apply_advance(advanced, &mut completed, &mut consumed);
             completed_seq.resize(completed.len(), seq);
             if !keep {
-                self.runs.swap_remove(i);
+                leaving.end(i);
                 continue;
             }
 
             // IDX-02: a run now waiting on a step the index can plan moves
-            // into it, unless it just left an `or` (`OrPass::left_now`). The
-            // swap brings an unvisited run to `i`.
-            if let Some(index) = self.run_index.as_mut().filter(|_| !pass.left_now(seq)) {
-                if let Some(key) = index.key_for(&self.runs[i]) {
-                    let run = self.runs.swap_remove(i);
-                    index.insert(run, key);
-                    continue;
+            // into it, unless it just left an `or` (`OrPass::left_now`): it
+            // is filed once the pass has settled its families.
+            if let Some(index) = self.run_index.as_ref().filter(|_| !pass.left_now(seq)) {
+                if let Some(key) = index.key_for(run) {
+                    leaving.file(i, key);
                 }
             }
-            i += 1;
         }
+        leaving.take_out(&mut self.runs, self.run_index.as_mut());
 
-        // IDX-02: the woken runs, exactly as the pass above treats a run.
+        // IDX-02: the woken runs, exactly as the pass above treats a run, in
+        // the order they started. One the index cannot file again goes back
+        // to the end of the list, which is put back in that order below.
+        woken.sort_unstable_by_key(|run| run.seq);
+        let listed = self.runs.len();
         for mut run in woken {
             if run.is_timed_out() || run.invalidated {
                 continue;
@@ -2450,11 +2566,15 @@ impl SaseEngine {
                 self.file_run(run);
             }
         }
+        if self.runs.len() > listed {
+            in_start_order(&mut self.runs);
+        }
         // Runs of an `or` family stay listed (the index does not park them),
         // so ending a family's other members is a sweep of the list.
         if !self.nfa.or_groups.is_empty() {
             pass.reopen(&mut self.runs);
             if !pass.left.is_empty() {
+                let left = pass.left_seqs();
                 let losers = pass.settle(&mut self.runs);
                 self.runs.retain(|r| !r.invalidated);
                 if !losers.is_empty() {
@@ -2464,18 +2584,21 @@ impl SaseEngine {
                     completed.retain(|_| *keep_iter.next().unwrap_or(&true));
                     completed_seq.retain(|s| !losers.contains(s));
                 }
+                // IDX-02: the runs that left an `or` and won are filed now,
+                // as any other run that waits on a step the index plans.
+                if let Some(index) = self.run_index.as_mut() {
+                    file_settled(&mut self.runs, index, &left);
+                }
             }
             for (fork, parent) in in_parent_order(std::mem::take(&mut pass.forks)) {
                 self.admit_fork(fork, parent, None);
             }
         }
 
-        // Emit in run creation order. The list is visited in an order that
-        // its swap-removes reshuffle, and the index hands runs back in its
-        // own; ordering by creation makes the output independent of both,
-        // the copies an `or` forks being numbered by parent
-        // (`in_parent_order`). A run's own matches keep their order (stable
-        // sort).
+        // Emit in run creation order. The listed runs and the woken runs are
+        // each visited in that order, one after the other; the copies an
+        // `or` forks are numbered by parent (`in_parent_order`). A run's own
+        // matches keep their order (stable sort).
         if !completed_seq.is_sorted() {
             completed = in_creation_order(completed_seq.into_iter().zip(completed).collect());
         }
@@ -2828,8 +2951,7 @@ impl SaseEngine {
             end(run, &mut keyed);
         }
         let mut out = in_creation_order(keyed);
-        // Each partition's in creation order too: its visited runs are in
-        // an order the index, among others, reshuffles.
+        // Each partition's in creation order too.
         for partition in self.partitioned_runs.values_mut() {
             let mut keyed = Vec::new();
             for run in &mut partition.runs {
@@ -2903,16 +3025,25 @@ impl SaseEngine {
         // the watermark has passed. Sweeping every partition on every event
         // made an absence over many open keys (orders awaiting an
         // acknowledgement) cost the number of open keys per event.
+        let mut popped = false;
         while let Some((deadline, _)) = self.partition_deadlines.first() {
             if watermark <= *deadline {
                 break;
             }
-            let Some((_, key)) = self.partition_deadlines.pop_first() else {
+            let Some((due, key)) = self.partition_deadlines.pop_first() else {
                 break;
             };
+            popped = true;
             let Some(partition) = self.partitioned_runs.get_mut(&key) else {
                 continue;
             };
+            // An entry whose run is gone (completed, or cancelled before its
+            // deadline) is skipped: the partitions are visited in the order
+            // of the deadlines their runs hold, which a restore rebuilds
+            // (`rebuild_partition_deadlines`).
+            if !partition.holds_deadline(due) {
+                continue;
+            }
             let mut keyed = Vec::new();
             for run in &mut partition.runs {
                 ending.end(run, &mut keyed);
@@ -2929,6 +3060,10 @@ impl SaseEngine {
             if partition.is_empty() {
                 self.partitioned_runs.remove(&key);
             }
+        }
+        // The first entry left can be one whose run is gone.
+        if popped {
+            self.trim_partition_deadlines();
         }
         completed
     }
