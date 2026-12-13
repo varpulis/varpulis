@@ -4483,7 +4483,7 @@ impl varpulis_sase::ExprEvaluator for RuntimeExprEvaluator {
 
     /// With no bindings, a bare name is a field of the event, and
     /// `name.f` reads a captured event only under a name a run captured one
-    /// under; every call is a builtin ([`calls_only_builtins`]).
+    /// under; every call is a builtin (`calls_only_builtins`).
     fn reads_only_events(&self, expr: &varpulis_core::ast::Expr) -> bool {
         calls_only_builtins(expr, &FxHashMap::default())
     }
