@@ -733,3 +733,51 @@ fn a_name_no_earlier_step_binds_reads_the_event() {
         assert_eq!(counts(&mut program, "B", b), (0, 0, 0), "{b}");
     }
 }
+
+/// `A as a -> NOT B where id == a.id`, within a second, by part. `Spend`
+/// reads each B before the sequence does, and its `.where()` takes more
+/// than 6 steps.
+const UNANSWERED: &str = "event A:\n    id: int\n    part: int\n\
+                          event B:\n    id: int\n    part: int\n\n\
+                          stream Spend = B\n    \
+                          .where(id + id + id + id + id + id + id + id < 0)\n\n\
+                          pattern Lone =\n    A as a\n    -> NOT B where id == a.id\n    \
+                          within 1s\n    partition by part\n\n\
+                          stream Out = Lone\n    .emit(i: a.id)\n";
+
+/// Two runs of part 1 hold one deadline, 09:00:01. The B at 09:00:03
+/// passes it under budgets that `Spend` spends before the sequence reads
+/// the B: the sweep takes the pair out and ends both runs, which no
+/// condition decides, then part 2's run due at 09:00:02. Restored from a
+/// snapshot taken after that B, the B at 09:00:05 gives what it gives in
+/// the sequence that never stopped: the absence of the A of 09:00:03
+/// alone.
+#[test]
+fn a_sweep_under_a_spent_budget_ends_every_run_that_holds_its_pair() {
+    let a = |id: u32, part: u32, secs: u32| a_at(secs, &format!(r#""id": {id}, "part": {part}, "#));
+    let b = |secs: u32| a_at(secs, r#""id": 9, "part": 2, "#);
+    for steps in 1..=6 {
+        let mut program = compile(UNANSWERED);
+        for (id, part, secs) in [(1, 1, 0), (2, 1, 0), (3, 2, 1), (4, 2, 3)] {
+            feed(&mut program, "A", &a(id, part, secs));
+        }
+        program.set_event_budget(EvalBudget::new(steps, 1 << 20));
+        // `Spend` reads the B first, and its `.where()` is cut: the
+        // sequence reads the B with no step left, and the `.emit()` of
+        // each absence the sweep completes is cut.
+        assert_eq!(counts(&mut program, "B", &b(3)), (0, 0, 4), "{steps} steps");
+        program.set_event_budget(EvalBudget::DEFAULT);
+        let mut restored = restored_from(&program, UNANSWERED);
+        let never_stopped = outcome(&mut program, "B", &b(5));
+        assert_eq!(
+            never_stopped.0,
+            [r#"{"event_type":"Out","i":4,"timestamp":"2026-12-01T09:00:04Z"}"#],
+            "{steps} steps"
+        );
+        assert_eq!(
+            outcome(&mut restored, "B", &b(5)),
+            never_stopped,
+            "{steps} steps"
+        );
+    }
+}
