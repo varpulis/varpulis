@@ -223,6 +223,7 @@ impl EventParts {
 
     /// How many sites read for an event of type `event_type` a run can
     /// wait on.
+    #[inline]
     fn waited_for(&self, event_type: &str) -> usize {
         self.every_type
             + self
@@ -237,7 +238,7 @@ impl EventParts {
     /// or not), or one `index` files. They spend from the input event's
     /// budget before any run reads anything, in the order of the sites,
     /// and count what they leave out once.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn read_before_runs(
         &mut self,
         nfa: &Nfa,
@@ -363,14 +364,8 @@ impl EventParts {
     /// per event hold: `whole` when it has no site, else what the site
     /// leaves (`None`: nothing). `None` when those parts do not hold: the
     /// condition does not, and the run reads nothing.
-    ///
-    /// Parts not read for this event yet are read now, as `evaluator` reads
-    /// them: at a start, which no run waits on, and when asking whether a
-    /// run could have taken an event it hides, which reads without
-    /// counting. `checked`: a reader the engine reads before the runs, for
-    /// which a debug build checks that it did.
-    #[inline]
-    fn rest_of<'a>(
+    #[inline(always)]
+    fn reading<'a>(
         &'a self,
         site: Option<usize>,
         whole: Option<&'a Predicate>,
@@ -378,9 +373,26 @@ impl EventParts {
         evaluator: Option<&dyn ExprEvaluator>,
         checked: bool,
     ) -> Option<Option<&'a Predicate>> {
-        let Some(site) = site else {
-            return Some(whole);
-        };
+        match site {
+            None => Some(whole),
+            Some(site) => self.rest_of(site, event, evaluator, checked),
+        }
+    }
+
+    /// [`EventParts::reading`] of a condition with a site, `site`.
+    ///
+    /// Parts not read for this event yet are read now, as `evaluator` reads
+    /// them: at a start, which no run waits on, and when asking whether a
+    /// run could have taken an event it hides, which reads without
+    /// counting. `checked`: a reader the engine reads before the runs, for
+    /// which a debug build checks that it did.
+    fn rest_of(
+        &self,
+        site: usize,
+        event: &Event,
+        evaluator: Option<&dyn ExprEvaluator>,
+        checked: bool,
+    ) -> Option<Option<&Predicate>> {
         let holds = match self.verdict(site) {
             Some(holds) => holds,
             None => {
@@ -399,8 +411,8 @@ impl EventParts {
         holds.then_some(self.sites[site].rest.as_ref())
     }
 
-    /// [`EventParts::rest_of`] for the condition of the step at `state`.
-    #[inline]
+    /// [`EventParts::reading`] of the condition of the step at `state`.
+    #[inline(always)]
     pub(crate) fn step<'a>(
         &'a self,
         state: &'a crate::nfa::State,
@@ -409,10 +421,10 @@ impl EventParts {
         checked: bool,
     ) -> Option<Option<&'a Predicate>> {
         let site = self.step.get(state.id).copied().flatten();
-        self.rest_of(site, state.predicate.as_ref(), event, evaluator, checked)
+        self.reading(site, state.predicate.as_ref(), event, evaluator, checked)
     }
 
-    /// [`EventParts::rest_of`] for the `where` of option `option` of branch
+    /// [`EventParts::reading`] of the `where` of option `option` of branch
     /// `branch` of the AND state `state`, `whole`.
     #[allow(clippy::too_many_arguments)]
     #[inline]
@@ -433,10 +445,10 @@ impl EventParts {
             .and_then(|options| options.get(option))
             .copied()
             .flatten();
-        self.rest_of(site, whole, event, evaluator, checked)
+        self.reading(site, whole, event, evaluator, checked)
     }
 
-    /// [`EventParts::rest_of`] for the condition of the negated step whose
+    /// [`EventParts::reading`] of the condition of the negated step whose
     /// absence confirms a run to `next`, `whole`.
     #[inline]
     pub(crate) fn absence<'a>(
@@ -448,7 +460,7 @@ impl EventParts {
         checked: bool,
     ) -> Option<Option<&'a Predicate>> {
         let site = self.absence.get(next).copied().flatten();
-        self.rest_of(site, whole, event, evaluator, checked)
+        self.reading(site, whole, event, evaluator, checked)
     }
 
     /// For the `.not()` clause numbered `clause`, whose `where` is `whole`:
@@ -485,6 +497,7 @@ impl EventParts {
 /// event alone do not hold; else what is left, read with what the run
 /// captured (nothing left: it holds). A part without a value that decides
 /// against the event notes the event, as a step's condition does.
+#[inline]
 pub(crate) fn rest_holds(
     reading: Option<Option<&Predicate>>,
     event: &Event,

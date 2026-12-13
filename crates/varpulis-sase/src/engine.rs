@@ -3528,13 +3528,12 @@ fn partition_of(event: &varpulis_core::Event, field: &str) -> Option<PartitionKe
 /// the run when the event is inside it and the clause's `where` holds. The
 /// parts of the `where` that read the event alone were read once for every
 /// run, and held; the run reads `rest`, what is left (`None`: nothing). An
-/// event
-/// stamped past the run's deadline is not inside the run, as for its steps:
-/// it may arrive while the run waits for the clocks of the types that can
-/// cancel it. Under event time (`ordered`, H45) one stamped before the run's
-/// earliest event is not inside it either, unless the run takes an event
-/// stamped at or before it later: the run lets it pass and keeps its time
-/// ([`Run::let_pass`]). Known limit: an event that arrives while the run is
+/// event stamped past the run's deadline is not inside the run, as for its
+/// steps: it may arrive while the run waits for the clocks of the types
+/// that can cancel it. Under event time (`ordered`, H45) one stamped before
+/// the run's earliest event is not inside it either, unless the run takes
+/// an event stamped at or before it later: the run lets it pass and keeps
+/// its time ([`Run::let_pass`]). Known limit: an event that arrives while the run is
 /// open, stamped after the event that ends the run, still cancels it, as it
 /// did before H45.
 fn judge_not(

@@ -1630,6 +1630,7 @@ fn set_rank(nfa: &Nfa, run: &mut Run, split: usize, next: usize) {
 /// that read the event alone are those the engine read once for the event
 /// ([`EventParts::step`]); the run reads the rest. `checked`: the engine
 /// read them before the runs (see `EventParts::rest_of`).
+#[inline]
 pub(crate) fn step_matches(
     event: &varpulis_core::Event,
     state: &State,
