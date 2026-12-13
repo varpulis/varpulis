@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
-use varpulis_core::ast::{Arg, BinOp, Expr};
+use varpulis_core::ast::{Arg, BinOp, Expr, UnaryOp};
 use varpulis_core::{Event, Value};
 use varpulis_runtime::engine::evaluator::{values_left_out, RuntimeExprEvaluator};
 use varpulis_runtime::sase::{CompareOp, Predicate, SaseEngine, SasePattern};
@@ -290,6 +290,92 @@ fn a_step_condition_counts_the_same_with_the_index_forced_on_and_off() {
                         case.counts,
                         index && case.filed
                     ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// `price op a.limit * -factor`, the factor written with its minus sign.
+fn times_negative(op: BinOp, factor: Expr) -> Predicate {
+    Predicate::Expr(Box::new(Expr::Binary {
+        op,
+        left: Box::new(Expr::Ident("price".into())),
+        right: Box::new(Expr::Binary {
+            op: BinOp::Mul,
+            left: Box::new(Expr::Member {
+                expr: Box::new(Expr::Ident("a".into())),
+                member: "limit".into(),
+            }),
+            right: Box::new(Expr::Unary {
+                op: UnaryOp::Neg,
+                expr: Box::new(factor),
+            }),
+        }),
+    }))
+}
+
+/// `map and price op a.limit * -factor`, for runs whose limits are 1, 2
+/// and 3, so that `a.limit * -factor` is `-factor`, `-2 * factor` and
+/// `-3 * factor`. A number with a minus sign is a number: the step reads
+/// the comparison before the map, and the index files the runs by it. A B
+/// that no run's comparison passes reads no map; one that some pass is
+/// taken by those runs alone, each reading the map once.
+#[test]
+fn a_comparison_with_a_negative_number_counts_the_same_with_the_index_forced_on_and_off() {
+    let ints = (
+        Expr::Int(2),
+        (|i: i64| Value::Int(i)) as fn(i64) -> Value,
+        Value::Int(-4),
+    );
+    let floats = (
+        Expr::Float(1.5),
+        (|i: i64| Value::Float(i as f64)) as fn(i64) -> Value,
+        Value::Float(-3.0),
+    );
+    // How many runs a B priced at the second run's bound passes, and a
+    // price no run passes.
+    let ops = [
+        (BinOp::Eq, 1, 100),
+        (BinOp::Lt, 1, 100),
+        (BinOp::Le, 2, 100),
+        (BinOp::Gt, 1, -100),
+        (BinOp::Ge, 2, -100),
+    ];
+    let mut wrong = Vec::new();
+    for (factor, number, price) in [ints, floats] {
+        for &(op, passed, away) in &ops {
+            let pattern = pattern(and(
+                map_leaves_one_out(),
+                times_negative(op, factor.clone()),
+            ));
+            for partitioned in [false, true] {
+                for index in [true, false] {
+                    for (b_price, expected) in [(number(away), 0), (price.clone(), passed)] {
+                        let mut engine = engine(&pattern, index, partitioned);
+                        for secs in 0..3 {
+                            engine.process(&event("A", secs, &[("limit", number(secs + 1))]));
+                        }
+                        let filed = engine.parked_run_count() > 0;
+                        let left_out = values_left_out();
+                        let judged = engine.total_events_without_value;
+                        let b = event("B", 30, &[("price", b_price.clone()), ("k", Value::Int(1))]);
+                        let matches = engine.process(&b).len();
+                        let counts = (
+                            values_left_out() - left_out,
+                            engine.total_events_without_value - judged,
+                        );
+                        if counts != (expected, 0) || matches != expected as usize || filed != index
+                        {
+                            wrong.push(format!(
+                                "{op:?} {factor:?}, B price {b_price:?} (index {index}, \
+                                 partitioned {partitioned}): counts {counts:?}, {matches} \
+                                 matches, filed {filed}; expected ({expected}, 0), {expected} \
+                                 matches, filed {index}"
+                            ));
+                        }
+                    }
                 }
             }
         }

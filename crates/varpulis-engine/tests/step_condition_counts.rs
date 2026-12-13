@@ -858,6 +858,30 @@ fn a_name_no_earlier_step_binds_reads_the_event() {
     }
 }
 
+/// `price > a.limit * -1.5` compares the event's `price` with a field of
+/// the A, as `price > a.limit * 1.5` does, and is read before the map: a B
+/// without `price` leaves nothing out, and counts once for want of a value.
+#[test]
+fn a_comparison_with_a_negative_number_is_read_before_the_rest() {
+    let vpl = |factor: &str| {
+        format!(
+            "event A:\n    limit: float\nevent B:\n    price: float\n    k: int\n\n\
+             stream S = A as a\n    \
+             -> B where len({{\"gone\": missing, \"kept\": k}}) == 1 and price > a.limit * {factor} as b\n    \
+             .within(1m)\n    .emit(p: b.price)\n"
+        )
+    };
+    let counted: Vec<_> = ["1.5", "-1.5"]
+        .into_iter()
+        .map(|factor| {
+            let mut program = compile(&vpl(factor));
+            feed(&mut program, "A", &a_at(0, r#""limit": 10.0, "#));
+            (factor, counts(&mut program, "B", &a_at(1, r#""k": 1, "#)))
+        })
+        .collect();
+    assert_eq!(counted, [("1.5", (0, 1, 0)), ("-1.5", (0, 1, 0))]);
+}
+
 /// `A as a -> NOT B where id == a.id`, within a second, by part. `Spend`
 /// reads each B before the sequence does, and its `.where()` takes more
 /// than 6 steps.

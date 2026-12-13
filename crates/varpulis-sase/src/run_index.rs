@@ -84,7 +84,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use rustc_hash::{FxHashMap, FxHasher};
-use varpulis_core::ast::{BinOp, Expr};
+use varpulis_core::ast::{BinOp, Expr, UnaryOp};
 use varpulis_core::{Event, Value};
 
 use crate::clock::Timestamp;
@@ -1160,7 +1160,8 @@ fn comparison<'p>(conjunct: &'p Predicate, step: Earlier<'_>) -> Option<Comparis
 }
 
 /// `alias.f`, or `alias.f` and a number joined by `+ - * /`, for the alias
-/// of a step before this one (`step`).
+/// of a step before this one (`step`). The number may carry a minus sign
+/// (`a.limit * -1.5`).
 fn captured_term(expr: &Expr, step: Earlier<'_>) -> Option<CapturedRef> {
     let member = |e: &Expr| -> Option<(String, String)> {
         let Expr::Member { expr, member } = e else {
@@ -1178,10 +1179,19 @@ fn captured_term(expr: &Expr, step: Earlier<'_>) -> Option<CapturedRef> {
         }
         Some((alias.clone(), member.clone()))
     };
-    let literal = |e: &Expr| match e {
+    let number = |e: &Expr| match e {
         Expr::Int(i) => Some(Value::Int(*i)),
         Expr::Float(f) => Some(Value::Float(*f)),
         _ => None,
+    };
+    // A number with its minus sign: the evaluator negates it as here
+    // (`arith::negate`), and one whose negation overflows is no literal.
+    let literal = |e: &Expr| match e {
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => number(expr).and_then(|n| varpulis_core::arith::negate(&n)),
+        _ => number(e),
     };
 
     if let Some((alias, field)) = member(expr) {

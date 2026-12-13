@@ -729,12 +729,13 @@ An operation has a value or none. An expression without a value makes a
   order: the `.where()` of the stream it names, then each equality between
   a field of the event and a field of an earlier event (`id == a.id`),
   then its other comparisons of that kind (`price > a.limit`,
-  `price > a.limit * 1.5`, `tag != a.tag`), then the rest, each group in
-  the order written. A run stops at the first part that does not hold. The
-  same order holds for a closure, an absence (`-> NOT B where ...`), an
-  operand of an `and` and a `.not()`. The order does not change whether a
-  run takes an event, unless the input event's budget runs out: it changes
-  the steps each run spends, and so which evaluation is cut.
+  `price > a.limit * 1.5`, `price > a.limit * -1.5`, `tag != a.tag`), then
+  the rest, each group in the order written. A run stops at the first part
+  that does not hold. The same order holds for a closure, an absence
+  (`-> NOT B where ...`), an operand of an `and` and a `.not()`. The order
+  does not change whether a run takes an event, unless the input event's
+  budget runs out: it changes the steps each run spends, and so which
+  evaluation is cut.
 - An earlier event is one that a step before this one took, named by its
   alias. Any other `name.field` reads the event (`m.user`, a field of a
   map `m` the event carries) and is part of the rest.

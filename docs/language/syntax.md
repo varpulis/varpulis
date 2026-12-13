@@ -200,7 +200,7 @@ a run stops at the first part that does not hold:
 2. each equality between a field of the event and a field of an earlier
    event (`id == a.id`);
 3. its other comparisons of that kind (`price > a.limit`,
-   `price > a.limit * 1.5`, `tag != a.tag`);
+   `price > a.limit * 1.5`, `price > a.limit * -1.5`, `tag != a.tag`);
 4. the rest: a part that reads the event alone (`region == "eu"`), an
    `or`, a `not`, any other part.
 
