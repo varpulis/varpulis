@@ -24,12 +24,14 @@
 //! [`Earlier`]: crate::run_index::Earlier
 //! [`in_reading_order`]: crate::run_index::in_reading_order
 
+use std::cell::Cell;
+
 use rustc_hash::FxHashMap;
 use varpulis_core::Event;
 
 use crate::advance::{waits_at, Waiting};
 use crate::clock::Timestamp;
-use crate::nfa::{aliases_before, all_aliases, operand_names, Nfa};
+use crate::nfa::{aliases_before, all_aliases, operand_names, Nfa, StateType};
 use crate::predicate::{expr_references_alias, takes};
 use crate::run::Run;
 use crate::run_index::{collect_conjuncts, RunIndex};
@@ -53,11 +55,16 @@ struct Site {
 #[derive(Debug, Default)]
 pub(crate) struct EventParts {
     sites: Vec<Site>,
+    /// By site: whether a run can wait on it. A step that only the start
+    /// state leads to is read when a run starts, afresh.
+    waited: Vec<bool>,
     /// The event types a step, an operand of an `and` or an absence with a
-    /// site is read for.
-    types: Vec<String>,
-    /// Whether such a step has no event type: it is read for every type.
-    every_type: bool,
+    /// site is read for, each with how many of those sites a run can wait
+    /// on.
+    types: Vec<(String, usize)>,
+    /// How many sites of steps without an event type a run can wait on:
+    /// they are read for every type.
+    every_type: usize,
     /// By state: the site of the state's own condition.
     step: Vec<Option<usize>>,
     /// By the state an absence confirms the run to
@@ -107,6 +114,7 @@ impl EventParts {
             ..Self::default()
         };
         let before = aliases_before(nfa);
+        let waited = waited_steps(nfa);
         for (id, state) in nfa.states.iter().enumerate() {
             if let Some(predicate) = &state.predicate {
                 parts.step[id] = parts.site(
@@ -114,6 +122,7 @@ impl EventParts {
                     &before[id],
                     evaluator,
                     Some(state.event_type.as_deref()),
+                    waited[id],
                 );
             }
             if let Some(info) = &state.negation_info {
@@ -123,6 +132,7 @@ impl EventParts {
                         &before[id],
                         evaluator,
                         Some(Some(&info.forbidden_type)),
+                        true,
                     );
                     if let Some(slot) = parts.absence.get_mut(info.continue_state) {
                         *slot = site;
@@ -146,6 +156,7 @@ impl EventParts {
                                         names,
                                         evaluator,
                                         Some(Some(&option.event_type)),
+                                        true,
                                     )
                                 })
                             })
@@ -162,7 +173,7 @@ impl EventParts {
                 negation
                     .predicate
                     .as_ref()
-                    .and_then(|predicate| parts.site(predicate, &all, evaluator, None))
+                    .and_then(|predicate| parts.site(predicate, &all, evaluator, None, false))
             })
             .collect();
         parts.verdicts = vec![0; parts.sites.len()];
@@ -174,13 +185,14 @@ impl EventParts {
     /// events under `names`, if some of its parts read the event alone.
     /// `read_for`: when the engine reads it before the runs, the event type
     /// it is read for (`None`: every type); a `.not()` clause is read where
-    /// it is judged.
+    /// it is judged. `waited`: a run can wait on it.
     fn site(
         &mut self,
         predicate: &Predicate,
         names: &[String],
         evaluator: Option<&dyn ExprEvaluator>,
         read_for: Option<Option<&str>>,
+        waited: bool,
     ) -> Option<usize> {
         let mut conjuncts = Vec::new();
         collect_conjuncts(predicate, &mut conjuncts);
@@ -188,20 +200,36 @@ impl EventParts {
             .into_iter()
             .partition(|part| reads_event_alone(part, names, evaluator));
         let event = conjunction(event)?;
+        let waited = waited && read_for.is_some();
         match read_for {
             Some(Some(event_type)) => {
-                if !self.types.iter().any(|known| known == event_type) {
-                    self.types.push(event_type.to_string());
+                match self.types.iter_mut().find(|(known, _)| known == event_type) {
+                    Some((_, count)) => *count += usize::from(waited),
+                    None => self
+                        .types
+                        .push((event_type.to_string(), usize::from(waited))),
                 }
             }
-            Some(None) => self.every_type = true,
+            Some(None) => self.every_type += usize::from(waited),
             None => {}
         }
         self.sites.push(Site {
             event,
             rest: conjunction(rest),
         });
+        self.waited.push(waited);
         Some(self.sites.len() - 1)
+    }
+
+    /// How many sites read for an event of type `event_type` a run can
+    /// wait on.
+    fn waited_for(&self, event_type: &str) -> usize {
+        self.every_type
+            + self
+                .types
+                .iter()
+                .find(|(known, _)| known == event_type)
+                .map_or(0, |&(_, count)| count)
     }
 
     /// Read, once for `event`, the parts that read the event alone of each
@@ -209,6 +237,7 @@ impl EventParts {
     /// or not), or one `index` files. They spend from the input event's
     /// budget before any run reads anything, in the order of the sites,
     /// and count what they leave out once.
+    #[inline]
     pub(crate) fn read_before_runs(
         &mut self,
         nfa: &Nfa,
@@ -220,13 +249,33 @@ impl EventParts {
     ) {
         self.generation += 1;
         self.pass = true;
-        let ty: &str = &event.event_type;
-        if !self.every_type && !self.types.iter().any(|known| known == ty) {
-            return;
+        // When no run can wait on a site read for this type, there is
+        // nothing to read: a start reads its condition afresh.
+        let waited = self.waited_for(&event.event_type);
+        if waited > 0 {
+            self.read_sites(nfa, runs, index, event, now, evaluator, waited);
         }
+    }
+
+    /// [`EventParts::read_before_runs`] for an event for which runs can
+    /// wait on `waited` sites: the walk over the runs stops once each of
+    /// them is marked, as the runs left would mark nothing new.
+    #[allow(clippy::too_many_arguments)]
+    fn read_sites(
+        &mut self,
+        nfa: &Nfa,
+        runs: &[Run],
+        index: Option<&RunIndex>,
+        event: &Event,
+        now: Timestamp,
+        evaluator: Option<&dyn ExprEvaluator>,
+        waited: usize,
+    ) {
+        let ty: &str = &event.event_type;
         let generation = self.generation;
         let Self {
             sites,
+            waited: can_wait,
             step,
             absence,
             options,
@@ -237,6 +286,7 @@ impl EventParts {
             ..
         } = self;
         marked.clear();
+        let found = Cell::new(0);
         let mut wait = |waiting: Waiting| {
             let site = match waiting {
                 Waiting::Step(state) => step.get(state).copied().flatten(),
@@ -252,10 +302,16 @@ impl EventParts {
                 if marks[site] != generation {
                     marks[site] = generation;
                     marked.push(site);
+                    if can_wait[site] {
+                        found.set(found.get() + 1);
+                    }
                 }
             }
         };
         for run in runs {
+            if found.get() == waited {
+                break;
+            }
             // Gone at this pass: the event visits it no more.
             if run.invalidated || run.deadline.is_some_and(|deadline| now > deadline) {
                 continue;
@@ -273,6 +329,9 @@ impl EventParts {
         }
         if let Some(index) = index {
             for state in index.filed_states(ty) {
+                if found.get() == waited {
+                    break;
+                }
                 if let [next] = nfa.states[state].transitions[..] {
                     wait(Waiting::Step(next));
                 }
@@ -294,6 +353,7 @@ impl EventParts {
 
     /// What the parts read once per event gave `site` for the event being
     /// processed, if they were read.
+    #[inline]
     fn verdict(&self, site: usize) -> Option<bool> {
         let verdict = self.verdicts[site];
         (verdict >> 1 == self.generation).then_some(verdict & 1 == 1)
@@ -309,6 +369,7 @@ impl EventParts {
     /// run could have taken an event it hides, which reads without
     /// counting. `checked`: a reader the engine reads before the runs, for
     /// which a debug build checks that it did.
+    #[inline]
     fn rest_of<'a>(
         &'a self,
         site: Option<usize>,
@@ -339,6 +400,7 @@ impl EventParts {
     }
 
     /// [`EventParts::rest_of`] for the condition of the step at `state`.
+    #[inline]
     pub(crate) fn step<'a>(
         &'a self,
         state: &'a crate::nfa::State,
@@ -353,6 +415,7 @@ impl EventParts {
     /// [`EventParts::rest_of`] for the `where` of option `option` of branch
     /// `branch` of the AND state `state`, `whole`.
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub(crate) fn option<'a>(
         &'a self,
         state: usize,
@@ -375,6 +438,7 @@ impl EventParts {
 
     /// [`EventParts::rest_of`] for the condition of the negated step whose
     /// absence confirms a run to `next`, `whole`.
+    #[inline]
     pub(crate) fn absence<'a>(
         &'a self,
         next: usize,
@@ -459,6 +523,36 @@ fn reads_event_alone(
                 && evaluator.is_none_or(|evaluator| evaluator.reads_only_events(expr))
         }
     }
+}
+
+/// By state: whether a run can wait at the step there ([`waits_at`]). A
+/// run waits at the steps that the state it is at leads to, and a closure
+/// at its own step. No run is at the start state: a step that only the
+/// start state leads to is read when a run starts. A state that leads back
+/// to the start state makes the steps the start state leads to ones a run
+/// can wait at too.
+fn waited_steps(nfa: &Nfa) -> Vec<bool> {
+    let start = nfa.start_state;
+    let back_to_start = nfa.states.iter().any(|state| {
+        state.transitions.contains(&start)
+            || state.epsilon_transitions.contains(&start)
+            || state
+                .negation_info
+                .as_ref()
+                .is_some_and(|info| info.continue_state == start)
+    });
+    let mut waited = vec![false; nfa.states.len()];
+    for (id, state) in nfa.states.iter().enumerate() {
+        if id != start || back_to_start {
+            for &next in &state.transitions {
+                waited[next] = true;
+            }
+        }
+        if state.state_type == StateType::Kleene && state.self_loop {
+            waited[id] = true;
+        }
+    }
+    waited
 }
 
 /// `parts` joined by `and`, read in their order; `None` for no part.

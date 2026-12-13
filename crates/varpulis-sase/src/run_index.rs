@@ -33,9 +33,9 @@
 //!
 //! Every run the index hands back is still advanced by `advance_run_shared`,
 //! which reads the step's condition as it would without the index.
-//! Candidates may be a superset of the runs the event advances (hash collisions, `<` searched as `<=`, integers
-//! compared as `f64`), never a subset. A run is filed only when that
-//! guarantee is plain to see:
+//! Candidates may be a superset of the runs the event advances (hash
+//! collisions, `<` searched as `<=`, integers compared as `f64`), never a
+//! subset. A run is filed only when that guarantee is plain to see:
 //!
 //! - its state has exactly one outgoing transition and no epsilon
 //!   transition, to a plain (`Normal` or `Accept`, non-Kleene) step with an
