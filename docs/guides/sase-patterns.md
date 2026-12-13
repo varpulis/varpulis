@@ -800,7 +800,7 @@ pattern StrictlyRising = SensorReading as first
 
 **How it works:** The predicate `temperature > rising.temperature` compares each new event against the **last captured Kleene event** (not the first). The alias `rising` refers to itself — the engine:
 
-1. **First Kleene event**: Compares against the previous step's event (the anchor `first`), or skips if the anchor doesn't carry the field
+1. **First Kleene event**: Compares against the previous step's event (the anchor `first`) when the anchor carries the field. When it does not, `rising.temperature` is unknown and the event is taken: a closure's first event is taken unless its condition is false whatever its alias would hold
 2. **Subsequent events**: Evaluates `temperature > rising.temperature` against the previously captured event
 3. **Terminator**: The final `SensorReading where temperature < first.temperature` closes the pattern
 
