@@ -195,7 +195,7 @@ cargo +nightly fuzz list
 cargo +nightly fuzz run <target> -- -max_total_time=300
 ```
 
-If a fuzzer finds a crash, the reproducing input is saved to `fuzz/artifacts/`. Include it in your bug report or fix PR.
+If a fuzzer finds a crash, the reproducing input is saved to `fuzz/artifacts/`. Report it as [SECURITY.md](SECURITY.md) says, not in a public issue or pull request.
 
 ## Architecture Overview
 

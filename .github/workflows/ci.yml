@@ -400,7 +400,7 @@ jobs:
       # The same runtime configuration on the host target, where a compile
       # error is legible without a wasm toolchain in the way. This is also the
       # configuration `crates/varpulis-runtime/fuzz` builds against, so a break
-      # here is a break in the nightly fuzz run.
+      # here is a break in its fuzz targets.
       - name: Check varpulis-runtime without default features
         run: cargo check -p varpulis-runtime --no-default-features
 
