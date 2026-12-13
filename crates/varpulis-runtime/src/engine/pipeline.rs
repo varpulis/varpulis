@@ -182,6 +182,9 @@ fn cloned_within(value: &Value, room: usize) -> Option<Value> {
 
 /// `sum`, `avg`, `min` and `max` of a field over the events an alias took,
 /// as the match event carries them for `sum(alias.field)` and the others.
+/// One past the floats is not stored: the match carries finite floats
+/// only. A read of one it does not carry, when it carries another of the
+/// four, has no value.
 fn insert_number_aggregates(seq_event: &mut Event, alias: &str, field: &str, vals: &[f64]) {
     if vals.is_empty() {
         return;
@@ -191,10 +194,11 @@ fn insert_number_aggregates(seq_event: &mut Event, alias: &str, field: &str, val
     let min = vals.iter().copied().fold(f64::INFINITY, f64::min);
     let max = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     for (name, value) in [("sum", sum), ("avg", avg), ("min", min), ("max", max)] {
-        seq_event.data.insert(
-            format!("_agg_{name}_{alias}_{field}").into(),
-            Value::Float(value),
-        );
+        if let Some(value) = varpulis_core::arith::finite(value) {
+            seq_event
+                .data
+                .insert(format!("_agg_{name}_{alias}_{field}").into(), value);
+        }
     }
 }
 
@@ -358,11 +362,12 @@ async fn execute_pipeline_by(
         }
 
         // Every op but `.to()` and `.enrich()` runs without suspending, so
-        // on this thread: count the evaluations it had cut. Those two count
-        // their own, around each evaluation, never across an `.await`.
-        let counts_cuts = !matches!(op, RuntimeOp::To(_) | RuntimeOp::Enrich(_));
+        // on this thread: count the evaluations it had cut and the values
+        // it left out, whatever it evaluated. Those two count their own,
+        // around each evaluation, never across an `.await`.
+        let on_this_thread = !matches!(op, RuntimeOp::To(_) | RuntimeOp::Enrich(_));
         let cuts = evaluator::calls_cut();
-        let left_out = leaves_values_out(op).then(evaluator::values_left_out);
+        let left_out = evaluator::values_left_out();
         let mut meters = match &mut by_input {
             None => Meters::InForce,
             Some(run) => {
@@ -393,11 +398,9 @@ async fn execute_pipeline_by(
             &mut meters,
         )
         .await?;
-        if counts_cuts {
+        if on_this_thread {
             stream.calls_cut += evaluator::calls_cut().saturating_sub(cuts);
-        }
-        if let Some(before) = left_out {
-            stream.values_left_out += evaluator::values_left_out() - before;
+            stream.values_left_out += evaluator::values_left_out().saturating_sub(left_out);
         }
 
         // Don't exit early if the Forecast op hasn't run yet — it needs to
@@ -501,24 +504,6 @@ fn enriched_fields<'n>(
     added.push((Arc::from("enrich_status"), Value::str(status)));
     added.push((Arc::from("enrich_latency_ms"), Value::Int(latency_ms)));
     added
-}
-
-/// Whether `op` can leave a value out, counted in
-/// [`evaluator::values_left_out`]: a field of an `.emit()`, a `.select()`
-/// or a `.process()`'s `emit`, an input of an aggregate, a value a
-/// closure's `collect(b.x)` or `sum(b.x)` skips in a `.where()`. None of
-/// them suspends, so the count is read on one thread around it.
-const fn leaves_values_out(op: &RuntimeOp) -> bool {
-    matches!(
-        op,
-        RuntimeOp::Select(_)
-            | RuntimeOp::Emit(_)
-            | RuntimeOp::EmitExpr(_)
-            | RuntimeOp::WhereExpr(_)
-            | RuntimeOp::Aggregate(_)
-            | RuntimeOp::PartitionedAggregate(_)
-            | RuntimeOp::Process(_)
-    )
 }
 
 /// Whether `op` treats a batch exactly as a sequence of single events, each
@@ -734,26 +719,35 @@ async fn execute_op(
                         // Each topic is computed under its event's input
                         // event's meter.
                         let _input = meters.lend(i);
-                        // A topic cut short is no topic: the event is not
-                        // sent, to "null" or anywhere.
-                        let Ok(topic_val) = evaluator::eval_unless_cut(
+                        // A topic cut short, or without a value, is no
+                        // topic: the event is not sent to this connector,
+                        // and goes on down the stream. A topic is text: a
+                        // string, or a number or a boolean as `to_string`
+                        // writes it. Null, a list, a map, a timestamp and a
+                        // duration give none, and are a topic without a
+                        // value. The values the evaluation left out are
+                        // counted here, on the thread that evaluated it,
+                        // and so is a topic without a value, in
+                        // `values_left_out`; a cut counts in `calls_cut`.
+                        let left_out = evaluator::values_left_out();
+                        let topic = evaluator::eval_unless_cut(
                             expr,
                             event.as_ref(),
                             SequenceContext::empty(),
                             functions,
                             empty_vars(),
-                        ) else {
+                        );
+                        *values_left_out += evaluator::values_left_out() - left_out;
+                        let Ok(topic_val) = topic else {
                             *calls_cut += 1;
                             continue;
                         };
-                        let topic_val = topic_val.unwrap_or(Value::Null);
-                        sent += 1;
-                        let topic_str = match topic_val {
-                            Value::Str(s) => s.to_string(),
-                            Value::Int(i) => i.to_string(),
-                            other => format!("{other}"),
+                        let Some(topic) = topic_val.as_ref().and_then(Value::key_text) else {
+                            *values_left_out += 1;
+                            continue;
                         };
-                        groups.entry(topic_str).or_default().push(
+                        sent += 1;
+                        groups.entry(topic.into_owned()).or_default().push(
                             varpulis_core::event_time::output_copy(event)
                                 .unwrap_or_else(|| Arc::clone(event)),
                         );
@@ -789,20 +783,21 @@ async fn execute_op(
                 let start = std::time::Instant::now();
 
                 // Evaluate key expression. A key cut short is no key: the
-                // event is dropped, not looked up under `null`.
-                let Ok(key_value) = evaluator::eval_unless_cut(
+                // event is dropped. The values the evaluation left out are
+                // counted here, on the thread that evaluated it.
+                let left_out = evaluator::values_left_out();
+                let key = evaluator::eval_unless_cut(
                     &config.key_expr,
                     event.as_ref(),
                     SequenceContext::empty(),
                     functions,
                     empty_vars(),
-                ) else {
+                );
+                *values_left_out += evaluator::values_left_out() - left_out;
+                let Ok(key_value) = key else {
                     *calls_cut += 1;
                     continue;
                 };
-                let key_value = key_value.unwrap_or(Value::Null);
-
-                let cache_key = format!("{}:{:?}", config.connector_name, key_value);
 
                 // Each event an `.enrich()` passes on is a copy of its own,
                 // held until its input event is done: past the bytes that
@@ -812,6 +807,31 @@ async fn execute_op(
                     Some(enriched_event) => enriched.push(Arc::new(enriched_event)),
                     None => *calls_cut += 1,
                 };
+
+                // A key without a value is no key either: nothing is looked
+                // up or cached, and the event goes on as after a failed
+                // lookup, with the fallback or not at all. A key is text, as
+                // a topic is: null, a list, a map, a timestamp and a
+                // duration give none, and are a key without a value. The
+                // key counts in `values_left_out`.
+                let key = key_value
+                    .as_ref()
+                    .and_then(|value| Some((value, value.key_text()?)));
+                let Some((key_value, key_text)) = key else {
+                    *values_left_out += 1;
+                    if let Some(ref fallback) = config.fallback {
+                        pass_on(enriched_fields(
+                            config.fields.iter().map(|name| (name, fallback.clone())),
+                            "error",
+                            0,
+                        ));
+                    }
+                    continue;
+                };
+
+                // The key is its text: two values that give the same text
+                // are one key, looked up and cached once.
+                let cache_key = format!("{}:{key_text}", config.connector_name);
 
                 // Check cache first
                 if let Some(cached_fields) = cache.get(&cache_key) {
@@ -828,7 +848,7 @@ async fn execute_op(
                 // Perform async lookup with timeout
                 let lookup_result = tokio::time::timeout(
                     timeout_duration,
-                    provider.lookup(&key_value, &config.fields),
+                    provider.lookup(key_value, &config.fields),
                 )
                 .await;
 
@@ -1731,9 +1751,16 @@ fn execute_op_common(
                                     }
                                     _ => 0.0,
                                 };
-                                trend_event
-                                    .data
-                                    .insert(info.output_alias.clone().into(), Value::Float(result));
+                                // A result past the floats has no value: left
+                                // out, and counted, as a window's aggregate.
+                                match varpulis_core::arith::finite(result) {
+                                    Some(value) => {
+                                        trend_event
+                                            .data
+                                            .insert(info.output_alias.clone().into(), value);
+                                    }
+                                    None => super::evaluator::count_left_out(1),
+                                }
                             }
                         }
 
@@ -1836,10 +1863,15 @@ fn execute_op_common(
                                 "forecast_probability".into(),
                                 Value::Float(forecast.probability),
                             );
-                            forecast_event.data.insert(
-                                "forecast_time".into(),
-                                Value::Int(forecast.expected_time_ns as i64),
-                            );
+                            // A wait past the 64-bit integers has no value:
+                            // `forecast_time` is left out, and not taken
+                            // from the event either.
+                            let time = varpulis_core::arith::whole(forecast.expected_time_ns);
+                            if let Some(ns) = time {
+                                forecast_event
+                                    .data
+                                    .insert("forecast_time".into(), Value::Int(ns));
+                            }
                             forecast_event.data.insert(
                                 "forecast_state".into(),
                                 Value::Str(forecast.state_label.into()),
@@ -1871,12 +1903,19 @@ fn execute_op_common(
                             // it counts in `calls_cut`.
                             if evaluator::hold_copy_into(&forecast_event, raw) {
                                 for (k, v) in &raw.data {
-                                    if !forecast_event.data.contains_key(k) {
+                                    if !forecast_event.data.contains_key(k)
+                                        && (time.is_some() || &**k != "forecast_time")
+                                    {
                                         forecast_event.data.insert(k.clone(), v.clone());
                                     }
                                 }
                                 forecast_event.timestamp = raw.timestamp;
                                 forecast_results.push(Arc::new(forecast_event));
+                                // Counted in `values_left_out`, as an
+                                // `.emit()` field without a value.
+                                if time.is_none() {
+                                    evaluator::count_left_out(1);
+                                }
                             } else {
                                 refused = true;
                             }
@@ -1989,8 +2028,10 @@ pub fn execute_pipeline_sync(
             continue;
         }
 
+        // The evaluations it had cut and the values it left out, whatever
+        // it evaluated.
         let cuts = evaluator::calls_cut();
-        let left_out = leaves_values_out(op).then(evaluator::values_left_out);
+        let left_out = evaluator::values_left_out();
         execute_op_sync(
             op,
             &stream.name_arc,
@@ -2006,9 +2047,7 @@ pub fn execute_pipeline_sync(
             &mut stream.values_left_out,
         )?;
         stream.calls_cut += evaluator::calls_cut() - cuts;
-        if let Some(before) = left_out {
-            stream.values_left_out += evaluator::values_left_out() - before;
-        }
+        stream.values_left_out += evaluator::values_left_out() - left_out;
 
         // Don't exit early if the Forecast op hasn't run yet
         if current_events.is_empty() && !(has_forecast && matches!(op, RuntimeOp::Sequence(_))) {

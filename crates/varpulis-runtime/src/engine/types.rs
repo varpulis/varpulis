@@ -124,15 +124,38 @@ pub struct LossCounters {
     pub calls_cut: u64,
     /// Values left out because their expression had none: each field an
     /// `.emit()`, a `.select()` or an `emit` statement of a `.process()`
-    /// function left out, and each event an aggregate skipped because the
-    /// expression it aggregates had no value on it (`max(x ** 2)` on an
-    /// `x` whose square is past the 64-bit integers).
+    /// function left out, each key a map literal left out
+    /// (`{"a": missing, "b": 1}` is `{"b": 1}`), each event an aggregate
+    /// skipped because the expression it aggregates had no value on it
+    /// (`max(x ** 2)` on an `x` whose square is past the 64-bit integers),
+    /// each aggregate a window left out of its result because it is past
+    /// the floats or has no value (`sum(x)` over two readings of 1e308, and
+    /// `1.0 / sum(x)` with it), and each `forecast_time` a forecast left
+    /// out because its expected wait is past the 64-bit integers.
+    ///
+    /// It counts too each `.to()` topic without a value, whose event is not
+    /// sent to that connector, and each `.enrich()` key without a value,
+    /// which looks nothing up and caches nothing: its event goes on with the
+    /// fallback, or no further. A topic and a key are text: a string as it
+    /// is, and an integer, a float or a boolean as `to_string` writes it.
+    /// Null, a list, a map, a timestamp and a duration give none, and are a
+    /// topic or a key without a value.
+    ///
+    /// It counts in the stream whose operator evaluated the expression,
+    /// whatever that operator is: a `.where()`, a `.having()`, a sequence
+    /// step's condition, a `.pattern()` matcher, a `merge()` source's
+    /// `.where()`, an `.enrich()` key. A step's condition counts what it
+    /// leaves out once for each run that evaluates it.
     ///
     /// The causes are those of a condition without a value: a field the
     /// event does not carry, a division by zero, an integer past 64 bits, a
-    /// call that fails, an `if` whose condition has no value. An aggregate
-    /// of a bare field (`sum(x)`) reads the events that carry it and
-    /// counts none. A field whose call was cut is counted in
+    /// float past the floats or not a number (`1.0e200 * 1.0e200`,
+    /// `sqrt(-1.0)`), a duration below zero or past 292 years, a float
+    /// read as an integer that is not finite or is past 64 bits (a slice
+    /// or a range bound), a position outside a list (`get(xs, 5)` on five
+    /// elements), a call that fails, an `if` whose condition has no value.
+    /// An aggregate of a bare field (`sum(x)`) reads the events that carry
+    /// it and counts none. A field whose call was cut is counted in
     /// [`LossCounters::calls_cut`] alone.
     ///
     /// Counted once per value at each operator that leaves it out: a
@@ -671,7 +694,8 @@ pub struct EnrichConfig {
     pub cache_ttl_ns: Option<u64>,
     /// Timeout in nanoseconds (default 5s)
     pub timeout_ns: u64,
-    /// Fallback value when lookup fails (None = skip event)
+    /// Fallback value when there is no lookup result: the lookup failed or
+    /// timed out, or the key had no value (None = skip event)
     pub fallback: Option<varpulis_core::Value>,
 }
 
@@ -1491,6 +1515,66 @@ mod arrow_parity_tests {
         assert_eq!(values_left_out() - before, 50 * 4);
         if let Some(msg) = diff_single(&row, &out, 0.0) {
             panic!("non-partitioned NaN parity failed: {msg}");
+        }
+    }
+
+    /// 40 readings of 1e308, past the batch the columnar path takes: their
+    /// sum and their average are past the floats. Each path leaves both out
+    /// of the result and counts them; `min`, `max` and `count` stay.
+    #[test]
+    fn np_a_sum_past_the_floats_is_left_out_on_both_paths() {
+        use crate::engine::evaluator::values_left_out;
+        let events: Vec<SharedEvent> = (0..40)
+            .map(|_| Arc::new(Event::new("Reading").with_field("value", Value::Float(1e308))))
+            .collect();
+        let before = values_left_out();
+        let col = make_np_state()
+            .apply_columnar(&events)
+            .expect("columnar path should succeed");
+        assert_eq!(values_left_out() - before, 2);
+        let before = values_left_out();
+        let row = make_np_state().apply_row(&events);
+        assert_eq!(values_left_out() - before, 2);
+        for out in [&col, &row] {
+            assert!(!out.contains_key("s") && !out.contains_key("a"), "{out:?}");
+            assert_eq!(out.get("mx"), Some(&Value::Float(1e308)));
+            assert_eq!(out.get("c"), Some(&Value::Int(40)));
+        }
+    }
+
+    /// As above, in two groups of 20: each group's sum and average are left
+    /// out and counted.
+    #[test]
+    fn a_sum_past_the_floats_is_left_out_of_each_group_on_both_paths() {
+        use crate::engine::evaluator::values_left_out;
+        let events: Vec<SharedEvent> = (0..40)
+            .map(|i| {
+                Arc::new(
+                    Event::new("Reading")
+                        .with_field("device_id", Value::Str(format!("d{}", i % 2).into()))
+                        .with_field("value", Value::Float(1e308)),
+                )
+            })
+            .collect();
+        let before = values_left_out();
+        let col = normalise(
+            make_state()
+                .apply_columnar(&events)
+                .expect("columnar path should succeed"),
+        );
+        assert_eq!(values_left_out() - before, 4);
+        let before = values_left_out();
+        let row = normalise(make_state().apply_row(&events));
+        assert_eq!(values_left_out() - before, 4);
+        for out in [&col, &row] {
+            assert_eq!(out.len(), 2);
+            for group in out.values() {
+                assert!(
+                    !group.contains_key("s") && !group.contains_key("a"),
+                    "{group:?}"
+                );
+                assert_eq!(group.get("c"), Some(&Value::Int(20)));
+            }
         }
     }
 

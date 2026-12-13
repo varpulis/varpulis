@@ -86,7 +86,9 @@ impl ColumnarGroupedAggregator {
         Ok(())
     }
 
-    /// The result of each group, in group-index order.
+    /// The result of each group, in group-index order. A result that is not
+    /// finite is left out and counted, as on the row path
+    /// ([`crate::aggregation::put`]).
     pub(crate) fn drain_as_row_results(mut self) -> Vec<(PartitionKey, IndexMap<String, Value>)> {
         let total = self.encoder.total_groups();
 
@@ -102,7 +104,7 @@ impl ColumnarGroupedAggregator {
         for (gi, display_key) in self.encoder.into_keys() {
             let mut map = IndexMap::with_capacity(evaluated.len());
             for (alias, arr) in &evaluated {
-                map.insert(alias.clone(), array_value_at(arr.as_ref(), gi));
+                crate::aggregation::put(&mut map, alias, array_value_at(arr.as_ref(), gi));
             }
             out.push((display_key, map));
         }

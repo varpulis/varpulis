@@ -628,6 +628,91 @@ depth error (below), and the engine is left as it was.
   checkpoint holds as text; `Engine::restore_checkpoint` calls it before it
   changes anything.
 
+### Changed (breaking): a float is finite, and no value is made up
+
+An operation has a value or none. An expression without a value makes a
+`.where()` drop the event, counted in `filters_without_value`, and an
+`.emit()` leave the field out, counted in `values_left_out`.
+
+- A float that an operator, a built-in function or an aggregate computes
+  is finite. A result past the floats, about 1.8e308 on either side of
+  zero, or one that is not a number, has no value: in arithmetic
+  (`1.0e200 * 1.0e200`, `2.0 ** 4294967297`, `(-8.0) ** 0.5`), in the
+  math functions (`sqrt(-1.0)`, `log(0.0)`, `log10(0.0)`, `exp(1000.0)`,
+  `pow(10.0, 400.0)`), in `sum`, `avg` and `variance` of a list, and in
+  `to_float` of text that reads as such a float (`"inf"`, `"NaN"`,
+  `"1e400"`). The floats a `.forecast()` adds (`forecast_probability` and
+  the others), the outputs of `.score()` and the result of a scalar
+  function a host registers are not held to this rule.
+- An aggregate whose result is past the floats has no value: a window's
+  aggregate for that window, on the row path and the columnar path alike,
+  and an aggregate of the events a closure took (`sum(b.v)`,
+  `stddev(b.v)`) for that match. A window leaves the field out of its
+  result and counts it in `values_left_out`, and its other aggregates keep
+  theirs. The state an aggregate keeps may hold such a float while its
+  window runs. An aggregate field that combines aggregates has no value
+  when one of them is past the floats: `1.0 / sum(x)` over two readings
+  of 1e308 is left out and counted once, as `sum(x)` is.
+- A float literal past the floats, such as `1.0e999`, is refused at load
+  with an error that names it, in an expression, an operator's argument
+  and a config value. An operation on literals whose float result has no
+  value is refused at load (E062), with why, and quoted as VPL reads it
+  back: `1.0e200 * 1.0e200`, "the result is past the floats";
+  `(-8.0) ** 0.5`, "a number below zero to a power that is not whole is
+  not a number". A name keeps its backticks (`` sum(`cs-uri`) / 0 ``), and
+  the least integer is written `(-9223372036854775807 - 1)`.
+- A float reads as an integer when it is finite and within the 64-bit
+  integers, truncated toward zero: 2.9 gives 2 and -2.9 gives -2.
+  `Value::as_int` and `ConfigValue::as_int` change to this rule, and give
+  `None` for a NaN, an infinity and a float past the integers (9.3e18).
+  `Event::get_int` reads through `Value::as_int`. In VPL, a slice bound or
+  a range bound with such a float has no value, and a `for` over such a
+  range runs no pass.
+- A slice follows the rule of Python slices. A bound below zero counts
+  from the end, a bound past either end stops at that end, and a start at
+  or past the end gives an empty slice: `"abc"[:-1]` is `"ab"`, `xs[-2:]`
+  is the last two elements.
+- `get(xs, i)` and `set(xs, i, v)` count a position below zero from the
+  end, as an index does (`get(xs, -1)` is the last element), and have no
+  value outside the list, for `i >= len` and `i < -len`.
+- A map literal leaves out a key whose value has none, and counts it in
+  `values_left_out`: `{"a": missing, "b": 1}` is `{"b": 1}`.
+- A value left out counts in the `values_left_out` of the stream whose
+  operator evaluated it, whatever that operator is: a `.having()`, a
+  sequence step's condition, a `.pattern()` matcher, `.print()`, a
+  `merge()` source's `.where()` and an `.enrich()` key included. A step's
+  condition counts what it leaves out once for each run that evaluates
+  it.
+- A forecast's `forecast_time` is its expected wait in nanoseconds, an
+  integer. A wait past the 64-bit integers, more than 292 years, has no
+  value: the forecast leaves `forecast_time` out and counts it in
+  `values_left_out`. `ForecastResult::expected_time_ns` of `varpulis-pst`
+  (`varpulis_runtime::pst`) is an `f64`, the wait as computed.
+- A `.to()` topic and an `.enrich()` key are text, which `Value::key_text`
+  writes: a string as it is, and an integer, a float or a boolean as
+  `to_string` writes it. Null, a list, a map, a timestamp and a duration
+  give no text, and the topic or the key has no value. Two values with the
+  same text are one key.
+- An event whose `.to()` topic has no value is not sent to that connector,
+  and counts in `values_left_out`: `topic: region` on an event without
+  `region`, or where `region` holds null, or `topic: "events-" + region`
+  where `region` is missing or is not a string. The stream outputs the
+  event, and the operators after the `.to()` read it.
+- An `.enrich()` key without a value looks nothing up and caches nothing,
+  and counts in `values_left_out`. The event goes on as after a failed
+  lookup: with the fallback, `enrich_status` `"error"` and
+  `enrich_latency_ms` 0, or, without a fallback, no further.
+- A duration divided by an integer is exact, rounded to the nanosecond, a
+  half away from zero, as a duration divided by a float is rounded:
+  `(1ns * k) / 1` is `1ns * k` for every `k`, the largest duration
+  included. A divisor of zero, and a result below zero or past 292 years,
+  have no value.
+- The `.evt` reader and the CSV converter read a number as a finite float.
+  Text that reads as a float past the floats or not a number (`inf`,
+  `-inf`, `nan`, `NaN`, `Infinity`, `1e400`, `-1e400`) is read as that
+  text, a string: compared with a number in a `.where()`, or computed with
+  in an `.emit()`, it has no value.
+
 ### Changed (breaking): results that change, in windows
 
 What a program gave before, and what it gives now, as the docs say. Every

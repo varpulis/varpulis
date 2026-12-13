@@ -68,7 +68,7 @@ last a `return`, which returned on every call.
 | Variable | Description |
 |----------|-------------|
 | `forecast_probability` | Pattern completion probability (0.0–1.0) |
-| `forecast_time` | Expected time to completion (nanoseconds) |
+| `forecast_time` | Expected time to completion (nanoseconds); none for a wait past the 64-bit integers |
 | `forecast_state` | Current NFA state label |
 | `forecast_context_depth` | PST context depth used for prediction |
 

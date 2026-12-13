@@ -1318,11 +1318,13 @@ impl ConfigValue {
         }
     }
 
-    /// Get value as i64
+    /// Get value as i64. A float gives the integer it truncates to, toward
+    /// zero, when it is finite and within the integers, and `None`
+    /// otherwise ([`crate::arith::whole`]).
     pub const fn as_int(&self) -> Option<i64> {
         match self {
             Self::Int(i) => Some(*i),
-            Self::Float(f) => Some(*f as i64),
+            Self::Float(f) => crate::arith::whole(*f),
             _ => None,
         }
     }
@@ -1409,6 +1411,16 @@ mod tests {
                 expr.mentions_name(name),
                 "{name:?} in {names:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_config_float_is_an_integer_when_finite_and_within_the_integers() {
+        assert_eq!(ConfigValue::Float(2.9).as_int(), Some(2));
+        assert_eq!(ConfigValue::Float(-2.9).as_int(), Some(-2));
+        assert_eq!(ConfigValue::Int(7).as_int(), Some(7));
+        for f in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 9.3e18, -9.3e18] {
+            assert_eq!(ConfigValue::Float(f).as_int(), None, "{f}");
         }
     }
 }

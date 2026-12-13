@@ -5,12 +5,21 @@
 | Type | Description | Examples |
 |------|-------------|----------|
 | `int` | Signed 64-bit integer | `42`, `-100`, `0` |
-| `float` | 64-bit floating point (IEEE 754) | `3.14`, `-0.5`, `1e10` |
+| `float` | 64-bit floating point (IEEE 754), finite | `3.14`, `-0.5`, `1.0e10` |
 | `bool` | Boolean | `true`, `false` |
 | `str` | UTF-8 string | `"hello"`, `'world'` |
 | `timestamp` | Point in time (ns precision) | `@2026-01-23T10:00:00Z` |
 | `duration` | Time duration | `5s`, `10m`, `1h`, `2d` |
 | `null` | Absence of value | `null` |
+
+A float is finite, from -1.7976931348623157e308 to 1.7976931348623157e308.
+A float literal has a decimal point (`1.0e10`), and one past the floats
+(`1.0e999`) is refused where it is written. An operation whose float result
+is past the floats or is not a number has no value (see
+[Operators](operators.md#arithmetic-operators)). Where an integer is
+needed, as a slice or range bound or in `to_int`, a float gives the integer
+it truncates to when it is within the 64-bit integers: 2.9 gives 2, -2.9
+gives -2, and 9.3e18 has no value.
 
 A timestamp literal is `@YYYY-MM-DD`, or `@YYYY-MM-DDTHH:MM:SS`, which is
 UTC, or followed by `Z` or an offset `+HH:MM` / `-HH:MM`, from

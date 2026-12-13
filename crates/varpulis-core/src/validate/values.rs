@@ -1,11 +1,12 @@
 //! Expressions whose value is known at load to be none.
 //!
 //! An operation on two literals that has no value has none on every event:
-//! `9223372036854775807 + 1` is past the 64-bit integers, `1 / 0` divides by
-//! zero, `1 << 64` shifts out every bit, `5s + 1` adds a number to a
-//! duration. The constant folder leaves it as written, and at run time it
-//! drops every event in a `.where()` and leaves its field out of every
-//! `.emit()`. It is refused here (E062), with why.
+//! `9223372036854775807 + 1` is past the 64-bit integers,
+//! `1.0e200 * 1.0e200` is past the floats, `1 / 0` divides by zero,
+//! `1 << 64` shifts out every bit, `5s + 1` adds a number to a duration.
+//! The constant folder leaves it as written, and at run time it drops every
+//! event in a `.where()` and leaves its field out of every `.emit()`. It is
+//! refused here (E062), with why.
 //!
 //! `is` compares with `null` and nothing else (E063): `x is null` holds when
 //! `x` is null or the event does not carry it. `x == null` and `x != null`
@@ -166,6 +167,15 @@ fn why(op: BinOp, left: &Value, right: &Value) -> &'static str {
         (_, Value::Int(_), Value::Int(_)) => "the result is past the 64-bit integers",
         (BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr, _, _) => {
             "the bit operators take two integers"
+        }
+        // `powf` of a number below zero to a power that is not whole.
+        (BinOp::Pow, base, Value::Float(exponent))
+            if base.as_float().is_some_and(|b| b < 0.0) && exponent.fract() != 0.0 =>
+        {
+            "a number below zero to a power that is not whole is not a number"
+        }
+        (_, Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_)) => {
+            "the result is past the floats"
         }
         (_, Value::Timestamp(_), _) | (_, _, Value::Timestamp(_)) => {
             "a timestamp takes no arithmetic: compare it with another"

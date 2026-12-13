@@ -245,9 +245,10 @@ fn fold_arg(arg: Arg) -> Arg {
 fn fold_binary(op: BinOp, left: Expr, right: Expr) -> Expr {
     // First: try full constant folding (both operands are literals)
     match (&op, &left, &right) {
-        // Int OP Int, as at run time (`varpulis_core::arith`). Left as
-        // written when it has no value: past 64 bits (it used to wrap), by
-        // zero, a shift by 64 or more. The validator refuses it at load.
+        // Two literals, as at run time (`varpulis_core::arith`). Left as
+        // written when the result has no value: an integer past 64 bits, a
+        // float that is not finite, a division by zero, a shift by 64 or
+        // more. The validator refuses it at load (E062).
         (
             BinOp::Add
             | BinOp::Sub
@@ -269,12 +270,12 @@ fn fold_binary(op: BinOp, left: Expr, right: Expr) -> Expr {
             _ => {}
         },
 
-        // Float OP Float
-        (BinOp::Add, Expr::Float(a), Expr::Float(b)) => return Expr::Float(a + b),
-        (BinOp::Sub, Expr::Float(a), Expr::Float(b)) => return Expr::Float(a - b),
-        (BinOp::Mul, Expr::Float(a), Expr::Float(b)) => return Expr::Float(a * b),
-        (BinOp::Div, Expr::Float(a), Expr::Float(b)) if *b != 0.0 => {
-            return Expr::Float(a / b);
+        (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, Expr::Float(a), Expr::Float(b)) => {
+            if let Some(Value::Float(f)) =
+                varpulis_core::arith::binary(op, &Value::Float(*a), &Value::Float(*b))
+            {
+                return Expr::Float(f);
+            }
         }
 
         _ => {}
@@ -364,6 +365,21 @@ mod tests {
     fn fold_float_arithmetic() {
         let expr = bin(BinOp::Mul, Expr::Float(2.0), Expr::Float(3.0));
         assert_eq!(fold_expr(expr), Expr::Float(6.0));
+    }
+
+    /// A float that is not finite has no value: the operation stays as
+    /// written, for the validator to refuse at load.
+    #[test]
+    fn a_float_past_the_floats_is_not_folded() {
+        for (op, a, b) in [
+            (BinOp::Mul, 1e200, 1e200),
+            (BinOp::Add, f64::MAX, f64::MAX),
+            (BinOp::Div, 1e300, 1e-300),
+            (BinOp::Div, 1.0, 0.0),
+        ] {
+            let expr = bin(op, Expr::Float(a), Expr::Float(b));
+            assert_eq!(fold_expr(expr.clone()), expr, "{op:?} {a} {b}");
+        }
     }
 
     #[test]

@@ -282,32 +282,104 @@ async fn dynamic_topic_int_field_coerced_to_string() {
 }
 
 // ===========================================================================
-// 6. Dynamic topic with missing field evaluates to "null"
+// 6. A topic without a value: the event is not sent
 // ===========================================================================
 
+/// Of three events, the second carries no `region`, so its topic has no
+/// value, alone or concatenated. It is sent to no topic, "null" or any
+/// other, and counts once in `values_left_out`; the two others are sent,
+/// and the stream outputs all three.
 #[tokio::test]
-async fn dynamic_topic_missing_field_routes_to_null() {
-    let code = r#"
-        connector Broker = kafka(brokers: "localhost:9092")
-        stream Out = Input.to(Broker, topic: missing_field)
-    "#;
+async fn an_event_whose_topic_has_no_value_is_not_sent() {
+    for (topic, sent_to) in [
+        ("region", ["eu", "us"]),
+        ("\"events-\" + region", ["events-eu", "events-us"]),
+    ] {
+        let code = format!(
+            "connector Broker = kafka(brokers: \"localhost:9092\")\n\
+             stream Out = Input.to(Broker, topic: {topic})\n"
+        );
+        let program = parse(&code).expect("parse");
+        let (tx, mut rx) = mpsc::channel(4096);
+        let mut engine = Engine::new(tx);
+        engine.load(&program).expect("load");
+
+        let sink = Arc::new(CaptureSink::new("Broker"));
+        engine.inject_sink("Broker", sink.clone() as Arc<dyn Sink>);
+
+        for (n, region) in [(1, Some("eu")), (2, None), (3, Some("us"))] {
+            let mut event = Event::new("Input").with_field("n", Value::Int(n));
+            if let Some(region) = region {
+                event = event.with_field("region", Value::Str(region.into()));
+            }
+            engine.process(event).await.unwrap();
+        }
+
+        let expected: HashMap<String, usize> =
+            sent_to.iter().map(|topic| (topic.to_string(), 1)).collect();
+        assert_eq!(sink.topic_counts(), expected, "topic: {topic}");
+        let mut output = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            output.push(event.get("n").cloned());
+        }
+        assert_eq!(
+            output,
+            [
+                Some(Value::Int(1)),
+                Some(Value::Int(2)),
+                Some(Value::Int(3))
+            ],
+            "topic: {topic}"
+        );
+        assert_eq!(engine.loss_counters().values_left_out, 1, "topic: {topic}");
+    }
+}
+
+/// A topic is text: a string as it is, and an integer, a float and a
+/// boolean as `to_string` writes them. Null, as a JSON `null` decodes, a
+/// list, a map, a timestamp and a duration are a topic without a value:
+/// their event is sent to no topic and counts once in `values_left_out`.
+/// The stream outputs every event.
+#[tokio::test]
+async fn a_topic_is_text_and_another_value_is_a_topic_without_a_value() {
+    let code = "connector Broker = kafka(brokers: \"localhost:9092\")\n\
+                stream Out = Input.to(Broker, topic: region)\n";
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(4096);
+    let (tx, mut rx) = mpsc::channel(4096);
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
 
     let sink = Arc::new(CaptureSink::new("Broker"));
     engine.inject_sink("Broker", sink.clone() as Arc<dyn Sink>);
 
-    let events = vec![Event::new("Input").with_field("x", Value::Int(1))];
-
-    for e in events {
-        engine.process(e).await.unwrap();
+    let regions = [
+        Value::Null,
+        Value::str("eu"),
+        Value::Int(-7),
+        Value::Float(2.5),
+        Value::Bool(true),
+        Value::array(vec![Value::str("eu")]),
+        Value::map(std::iter::once((Arc::from("eu"), Value::Int(1))).collect()),
+        Value::Timestamp(0),
+        Value::Duration(1_000_000_000),
+    ];
+    let events = regions.len();
+    for region in regions {
+        let event = Event::new("Input").with_field("region", region);
+        engine.process(event).await.unwrap();
     }
 
-    let counts = sink.topic_counts();
-    // Missing field -> Value::Null -> "null" string
-    assert_eq!(counts.get("null"), Some(&1));
+    let expected: HashMap<String, usize> = ["eu", "-7", "2.5", "true"]
+        .iter()
+        .map(|topic| (topic.to_string(), 1))
+        .collect();
+    assert_eq!(sink.topic_counts(), expected);
+    let mut output = 0;
+    while rx.try_recv().is_ok() {
+        output += 1;
+    }
+    assert_eq!(output, events);
+    assert_eq!(engine.loss_counters().values_left_out, 5);
 }
 
 // ===========================================================================

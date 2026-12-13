@@ -106,6 +106,14 @@ stream CriticalToWebhook = CriticalAlerts
     .to(AlertWebhook)
 ```
 
+A `.to()` can name a topic: a string, or a field or a concatenation of
+strings and fields computed for each event (`topic: "events-" + region`).
+A topic is text: a string as it is, and an integer, a float or a boolean
+as `to_string` writes it. Null, a list, a map, a timestamp and a duration
+give no text. An event whose topic has no value is not sent to that
+connector, and counts in `values_left_out` (see
+[Output Routing](syntax.md#output-routing)).
+
 ---
 
 ## MQTT Connector

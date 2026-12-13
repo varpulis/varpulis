@@ -164,11 +164,14 @@ impl Value {
         Self::Str(s.as_ref().into())
     }
 
-    /// Extracts an integer value, coercing floats by truncation.
+    /// Extracts an integer value. A float gives the integer it truncates
+    /// to, toward zero, when it is finite and within the integers (2.9
+    /// gives 2), and `None` otherwise: a NaN, an infinity, 9.3e18
+    /// ([`crate::arith::whole`]).
     pub const fn as_int(&self) -> Option<i64> {
         match self {
             Self::Int(n) => Some(*n),
-            Self::Float(n) => Some(*n as i64),
+            Self::Float(f) => crate::arith::whole(*f),
             _ => None,
         }
     }
@@ -211,6 +214,23 @@ impl Value {
         match self {
             Self::Array(a) => a.get(idx),
             _ => None,
+        }
+    }
+
+    /// The text a `.to()` topic or an `.enrich()` key is: a string as it is,
+    /// and an integer, a float and a boolean as VPL's `to_string` writes
+    /// them. Any other value gives none: null, a list, a map, a timestamp
+    /// and a duration are no topic and no key.
+    pub fn key_text(&self) -> Option<std::borrow::Cow<'_, str>> {
+        use std::borrow::Cow;
+        match self {
+            Self::Str(s) => Some(Cow::Borrowed(&**s)),
+            Self::Int(n) => Some(Cow::Owned(n.to_string())),
+            Self::Float(f) => Some(Cow::Owned(f.to_string())),
+            Self::Bool(b) => Some(Cow::Borrowed(if *b { "true" } else { "false" })),
+            Self::Null | Self::Timestamp(_) | Self::Duration(_) | Self::Array(_) | Self::Map(_) => {
+                None
+            }
         }
     }
 
@@ -511,6 +531,15 @@ mod tests {
     #[test]
     fn test_as_int_from_float() {
         assert_eq!(Value::Float(3.7).as_int(), Some(3));
+        assert_eq!(Value::Float(2.9).as_int(), Some(2));
+        assert_eq!(Value::Float(-2.9).as_int(), Some(-2));
+    }
+
+    #[test]
+    fn as_int_has_no_value_for_a_float_that_is_not_an_integer() {
+        for f in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 9.3e18, -9.3e18] {
+            assert_eq!(Value::Float(f).as_int(), None, "{f}");
+        }
     }
 
     #[test]
@@ -907,5 +936,34 @@ mod tests {
         assert_ne!(Value::Int(0), Value::Bool(false));
         assert_ne!(Value::Int(0), Value::Null);
         assert_ne!(Value::Str("1".into()), Value::Int(1));
+    }
+
+    /// A topic or a key is a string as it is, and a number or a boolean as
+    /// `Display` writes it, as `to_string` does. Any other value gives none.
+    #[test]
+    fn a_key_is_a_string_a_number_or_a_boolean() {
+        assert_eq!(Value::str("eu").key_text().as_deref(), Some("eu"));
+        assert_eq!(Value::Int(-7).key_text().as_deref(), Some("-7"));
+        assert_eq!(Value::Float(2.5).key_text().as_deref(), Some("2.5"));
+        assert_eq!(Value::Bool(true).key_text().as_deref(), Some("true"));
+        for value in [
+            Value::Int(i64::MIN),
+            Value::Float(2.0),
+            Value::Float(-0.0),
+            Value::Float(1e-7),
+            Value::Bool(false),
+        ] {
+            let written = value.to_string();
+            assert_eq!(value.key_text().as_deref(), Some(written.as_str()));
+        }
+        for value in [
+            Value::Null,
+            Value::array(vec![Value::Int(1)]),
+            Value::map(FxIndexMap::default()),
+            Value::Timestamp(0),
+            Value::Duration(1),
+        ] {
+            assert_eq!(value.key_text(), None, "{value:?}");
+        }
     }
 }

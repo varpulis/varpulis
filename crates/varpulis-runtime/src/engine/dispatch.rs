@@ -1619,7 +1619,10 @@ impl Engine {
         if sase.watermark().is_some_and(|own| own >= wm) {
             return None;
         }
+        // What the deadline evaluates counts in the stream, as on an event.
+        let before = evaluator::values_left_out();
         let completed = sase.advance_watermark(wm);
+        stream.values_left_out += evaluator::values_left_out() - before;
         if completed.is_empty() {
             return None;
         }
@@ -1775,6 +1778,7 @@ impl Engine {
             let mut passes_filter = false;
             let mut dropped_without_value = false;
             let cuts = evaluator::calls_cut();
+            let left_out = evaluator::values_left_out();
             for ms in sources {
                 if ms.event_type == *event.event_type {
                     if let Some(ref filter) = ms.filter {
@@ -1798,6 +1802,7 @@ impl Engine {
                 }
             }
             stream.calls_cut += evaluator::calls_cut() - cuts;
+            stream.values_left_out += evaluator::values_left_out() - left_out;
             if !passes_filter {
                 if dropped_without_value {
                     stream.filters_without_value += 1;
@@ -2036,6 +2041,7 @@ impl Engine {
         if let RuntimeSource::Merge(ref sources) = stream.source {
             let mut without_value = 0u64;
             let cuts = evaluator::calls_cut();
+            let left_out = evaluator::values_left_out();
             let mut owner = owners.iter();
             let mut kept = Vec::with_capacity(owners.len());
             events.retain(|event| {
@@ -2068,6 +2074,7 @@ impl Engine {
             *owners = kept;
             stream.filters_without_value += without_value;
             stream.calls_cut += evaluator::calls_cut() - cuts;
+            stream.values_left_out += evaluator::values_left_out() - left_out;
             if events.is_empty() {
                 return Ok(StreamProcessResult {
                     emitted_events: vec![],
@@ -2158,6 +2165,7 @@ impl Engine {
             let mut dropped_without_value = false;
             let mut matched_source_name = None;
             let cuts = evaluator::calls_cut();
+            let left_out = evaluator::values_left_out();
             for ms in sources {
                 if ms.event_type == *event.event_type {
                     if let Some(ref filter) = ms.filter {
@@ -2184,6 +2192,7 @@ impl Engine {
                 }
             }
             stream.calls_cut += evaluator::calls_cut() - cuts;
+            stream.values_left_out += evaluator::values_left_out() - left_out;
             if !passes_filter {
                 if dropped_without_value {
                     stream.filters_without_value += 1;

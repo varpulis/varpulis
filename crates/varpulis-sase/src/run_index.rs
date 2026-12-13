@@ -119,26 +119,29 @@ impl CapturedRef {
 
 /// The expression evaluator's `+`, `-`, `*` and `/` on numbers, operation
 /// for operation, so the bound the index computes is the bound the predicate
-/// compares against.
+/// compares against. A float result that is not finite has no value, as in
+/// the evaluator ([`varpulis_core::arith::finite`]): the run is not filed,
+/// and its predicate judges each event.
 fn apply_arith(op: ArithOp, left: &Value, right: &Value) -> Option<Value> {
+    use varpulis_core::arith::finite;
     use Value::{Float, Int};
     match (op, left, right) {
         (ArithOp::Add, Int(a), Int(b)) => a.checked_add(*b).map(Int),
-        (ArithOp::Add, Float(a), Float(b)) => Some(Float(a + b)),
-        (ArithOp::Add, Int(a), Float(b)) => Some(Float(*a as f64 + b)),
-        (ArithOp::Add, Float(a), Int(b)) => Some(Float(a + *b as f64)),
+        (ArithOp::Add, Float(a), Float(b)) => finite(a + b),
+        (ArithOp::Add, Int(a), Float(b)) => finite(*a as f64 + b),
+        (ArithOp::Add, Float(a), Int(b)) => finite(a + *b as f64),
         (ArithOp::Sub, Int(a), Int(b)) => a.checked_sub(*b).map(Int),
-        (ArithOp::Sub, Float(a), Float(b)) => Some(Float(a - b)),
-        (ArithOp::Sub, Int(a), Float(b)) => Some(Float(*a as f64 - b)),
-        (ArithOp::Sub, Float(a), Int(b)) => Some(Float(a - *b as f64)),
+        (ArithOp::Sub, Float(a), Float(b)) => finite(a - b),
+        (ArithOp::Sub, Int(a), Float(b)) => finite(*a as f64 - b),
+        (ArithOp::Sub, Float(a), Int(b)) => finite(a - *b as f64),
         (ArithOp::Mul, Int(a), Int(b)) => a.checked_mul(*b).map(Int),
-        (ArithOp::Mul, Float(a), Float(b)) => Some(Float(a * b)),
-        (ArithOp::Mul, Int(a), Float(b)) => Some(Float(*a as f64 * b)),
-        (ArithOp::Mul, Float(a), Int(b)) => Some(Float(a * *b as f64)),
+        (ArithOp::Mul, Float(a), Float(b)) => finite(a * b),
+        (ArithOp::Mul, Int(a), Float(b)) => finite(*a as f64 * b),
+        (ArithOp::Mul, Float(a), Int(b)) => finite(a * *b as f64),
         (ArithOp::Div, Int(a), Int(b)) => a.checked_div(*b).map(Int),
-        (ArithOp::Div, Float(a), Float(b)) if *b != 0.0 => Some(Float(a / b)),
-        (ArithOp::Div, Int(a), Float(b)) if *b != 0.0 => Some(Float(*a as f64 / b)),
-        (ArithOp::Div, Float(a), Int(b)) if *b != 0 => Some(Float(a / *b as f64)),
+        (ArithOp::Div, Float(a), Float(b)) if *b != 0.0 => finite(a / b),
+        (ArithOp::Div, Int(a), Float(b)) if *b != 0.0 => finite(*a as f64 / b),
+        (ArithOp::Div, Float(a), Int(b)) if *b != 0 => finite(a / *b as f64),
         _ => None,
     }
 }
@@ -1198,6 +1201,47 @@ mod tests {
             })));
             assert!(RunIndex::new(&nfa, true).is_none());
         }
+    }
+
+    /// A bound past the floats has no value, as in the evaluator: the run
+    /// is not filed, and stays where its predicate judges each event. A
+    /// bound within the floats is filed.
+    #[test]
+    fn a_bound_past_the_floats_is_not_filed() {
+        use varpulis_core::ast::{BinOp, Expr};
+        let nfa = seq(Predicate::Expr(Box::new(Expr::Binary {
+            op: BinOp::Gt,
+            left: Box::new(Expr::Ident("price".into())),
+            right: Box::new(Expr::Binary {
+                op: BinOp::Mul,
+                left: Box::new(Expr::Member {
+                    expr: Box::new(Expr::Ident("a".into())),
+                    member: "limit".into(),
+                }),
+                right: Box::new(Expr::Float(1.0e300)),
+            }),
+        })));
+        let index = RunIndex::new(&nfa, true).expect("plannable");
+        let run = |limit: f64| run_after(&nfa, ev("A", &[("limit", Value::Float(limit))]));
+        assert!(index.key_for(&run(1.0e10)).is_none());
+        assert!(index.key_for(&run(-1.0e10)).is_none());
+        assert!(index.key_for(&run(1.0)).is_some());
+
+        let float = |a: f64, b: f64| apply_arith(ArithOp::Mul, &Value::Float(a), &Value::Float(b));
+        assert_eq!(float(1.0e200, 1.0e200), None);
+        assert_eq!(float(1.0e200, 2.0), Some(Value::Float(2.0e200)));
+        assert_eq!(
+            apply_arith(ArithOp::Mul, &Value::Int(10), &Value::Float(f64::MAX)),
+            None
+        );
+        assert_eq!(
+            apply_arith(
+                ArithOp::Div,
+                &Value::Float(1.0e300),
+                &Value::Float(1.0e-300)
+            ),
+            None
+        );
     }
 
     fn park(index: &mut RunIndex, run: Run) {

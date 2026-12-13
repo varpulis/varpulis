@@ -139,4 +139,32 @@ mod tests {
         let debug = format!("{result:?}");
         assert!(debug.contains("EnrichmentResult"));
     }
+
+    /// A key is text: null, a list, a map, a timestamp and a duration give
+    /// none, and the HTTP provider answers that nothing is found for them
+    /// before it asks anything.
+    #[test]
+    fn the_http_provider_looks_up_no_key_without_text() {
+        use std::task::{Context, Poll, Waker};
+
+        // Nothing is asked: a request to this address would not connect.
+        let config = varpulis_connectors::ConnectorConfig::new("http", "http://127.0.0.1:9/");
+        let provider = create_provider(&config).expect("an http provider");
+        for key in [
+            Value::Null,
+            Value::array(vec![Value::Int(1)]),
+            Value::map(Default::default()),
+            Value::Timestamp(0),
+            Value::Duration(1),
+        ] {
+            let mut lookup = provider.lookup(&key, &[]);
+            let answer = lookup
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()));
+            assert!(
+                matches!(answer, Poll::Ready(Err(EnrichmentError::NotFound(_)))),
+                "{key:?}: {answer:?}"
+            );
+        }
+    }
 }

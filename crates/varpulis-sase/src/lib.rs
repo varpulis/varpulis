@@ -138,7 +138,8 @@ pub trait ExprEvaluator: Send + Sync {
     /// assumes: a bare name is a field of the event (missing: no value), and
     /// `alias.f` a field of the captured event (missing: no value);
     /// `+ - * /` on integers and floats follow the runtime evaluator
-    /// (checked integer arithmetic, `f64` otherwise, no division by zero);
+    /// (checked integer arithmetic, `f64` otherwise, no division by zero,
+    /// no value for a float that is not finite);
     /// `== < <= > >=` hold only between values of comparable kinds, with
     /// integers widened to `f64` against floats, and equality is
     /// `Value::vpl_eq`.
