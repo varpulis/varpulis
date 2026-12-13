@@ -481,6 +481,45 @@ fn a_run_that_hides_the_event_leaves_the_judgment_to_the_others() {
     assert_eq!(counted, [(7, (0, 1, 0)), (8, (0, 1, 0))]);
 }
 
+/// A run at `b`, which the index files from 8 runs, and a run at the
+/// closure, which it never files, both hide a B stamped before them. The
+/// run at `b`, created first, could have taken the B; whether the closure's
+/// run could have reads its map, which leaves both values out of a B
+/// without `k`. Whichever run answers first, with seven runs waiting or
+/// eight, the check counts its answer alone.
+#[test]
+fn whether_a_run_could_have_taken_a_hidden_event_counts_only_the_answer() {
+    let vpl = "event A:\n    id: int\nevent B:\n    id: int\n    k: int\nevent C:\n    id: int\n\n\
+               stream S = A as a\n    -> B where id == a.id as b\n    \
+               -> all B where len({\"gone\": missing, \"kept\": k}) == 1 as c\n    \
+               -> C as d\n    .within(1m)\n    .emit(i: a.id)\n";
+    let counted: Vec<_> = [7u32, 8]
+        .into_iter()
+        .map(|runs| {
+            let mut program = compile(vpl);
+            feed(&mut program, "A", &a_at(5, r#""id": 1, "#));
+            feed(&mut program, "A", &a_at(6, r#""id": 2, "#));
+            feed(&mut program, "B", &a_at(7, r#""id": 2, "k": 1, "#));
+            for i in 0..runs - 2 {
+                feed(
+                    &mut program,
+                    "A",
+                    &a_at(8 + i, &format!(r#""id": {}, "#, 11 + i)),
+                );
+            }
+            (runs, outcome(&mut program, "B", &a_at(4, r#""id": 1, "#)))
+        })
+        .collect();
+    // Nothing left out, and one step out of order: the B.
+    let mut answer = [0; 11];
+    answer[10] = 1;
+    assert_eq!(
+        counted,
+        [(7, (vec![], answer)), (8, (vec![], answer))],
+        "(runs, (matches, counts))"
+    );
+}
+
 /// A closure reads `price > a.limit` before the map: a B below the bound
 /// leaves nothing out, a B above it leaves `gone` out.
 #[test]

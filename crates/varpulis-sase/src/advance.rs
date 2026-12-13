@@ -1097,11 +1097,14 @@ pub(crate) fn passes_over(
 /// it for being stamped before its latest event ([`Run::hides`], H45): a
 /// step open to the run, the next of its closure or a step after it, would
 /// take the event, its type and its `where` as the step would judge them
-/// (the first event of a closure that reads its own alias is compared with
-/// the step before), or an operand of an `and` the run has not matched
-/// would (see [`could_enter`]). Judged quietly: a condition that cannot
-/// judge the event does not note it ([`quietly`]). An event it says yes to
-/// counts in `SaseEngine::total_steps_out_of_order`. A run at a closure, an
+/// (the first event of a closure that reads its own alias as
+/// [`step_takes`] reads it), or an operand of an `and` the run has not
+/// matched would (see [`could_enter`]). The check counts only its answer:
+/// a condition that cannot judge the event does not note it
+/// ([`quietly`]), and every expression is read through
+/// [`ExprEvaluator::eval_uncounted`] ([`Uncounted`]), so what it counts is
+/// the same whichever run answers first. An event it says yes to counts in
+/// `SaseEngine::total_steps_out_of_order`. A run at a closure, an
 /// `and`, an absence or under strict contiguity is offered every event
 /// ([`passes_over`]), and a run waits for the event of its own key in a
 /// `where`: an `A` hidden from a run at `all B`, a `C` hidden as an
@@ -1114,6 +1117,8 @@ pub(crate) fn could_take(
     event: &SharedEvent,
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> bool {
+    let uncounted = evaluator.map(Uncounted);
+    let evaluator = uncounted.as_ref().map(|e| e as &dyn ExprEvaluator);
     quietly(|| {
         let state = &nfa.states[run.current_state];
         match state.state_type {
@@ -1130,6 +1135,35 @@ pub(crate) fn could_take(
             StateType::Start | StateType::Accept => false,
         }
     })
+}
+
+/// An evaluator that reads every expression as the one it wraps reads an
+/// expression whose losses it does not count
+/// ([`ExprEvaluator::eval_uncounted`]): [`could_take`]'s.
+struct Uncounted<'a>(&'a dyn ExprEvaluator);
+
+impl ExprEvaluator for Uncounted<'_> {
+    fn eval(
+        &self,
+        expr: &varpulis_core::ast::Expr,
+        event: &varpulis_core::Event,
+        captured: &rustc_hash::FxHashMap<String, SharedEvent>,
+    ) -> Option<varpulis_core::Value> {
+        self.0.eval_uncounted(expr, event, captured)
+    }
+
+    fn eval_uncounted(
+        &self,
+        expr: &varpulis_core::ast::Expr,
+        event: &varpulis_core::Event,
+        captured: &rustc_hash::FxHashMap<String, SharedEvent>,
+    ) -> Option<varpulis_core::Value> {
+        self.0.eval_uncounted(expr, event, captured)
+    }
+
+    fn indexable_comparisons(&self) -> bool {
+        self.0.indexable_comparisons()
+    }
 }
 
 /// Whether one of the steps after `split` would take `event` for `run`

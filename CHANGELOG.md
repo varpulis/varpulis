@@ -404,14 +404,16 @@ changes.
   not cancelled by an event that arrives after.
 - `LossCounters::sequence_steps_out_of_order` counts each event a run did
   not take for this reason and could have taken in a step (its type and its
-  `where`, an operand's of an `and`, the first event of a closure compared
-  with the step before as the closure compares it), once per event at each
-  pattern. An event hidden only from an absence is not counted. A host that
-  reports the kinds of `LossCounters::iter()` reports it with no change; the
-  playground shows it. A snapshot keeps it, the times each run goes by, the
-  time it watches its absences from and the latest event a `.not()` let
-  pass. A run restored from an older snapshot goes by the times of its
-  events, and watches its absences from its earliest event.
+  `where`, an operand's of an `and`, the first event of a closure read as
+  the closure reads it), once per event at each pattern. That check counts
+  nothing else: its reading counts no value left out, no event without a
+  value and no call cut, whichever run answers first. An event hidden only
+  from an absence is not counted. A host that reports the kinds of
+  `LossCounters::iter()` reports it with no change; the playground shows
+  it. A snapshot keeps it, the times each run goes by, the time it watches
+  its absences from and the latest event a `.not()` let pass. A run
+  restored from an older snapshot goes by the times of its events, and
+  watches its absences from its earliest event.
 
 ### Changed (breaking): a time outside the clocks' range is no time (H46)
 

@@ -120,10 +120,15 @@ pub trait ExprEvaluator: Send + Sync {
         }
     }
 
-    /// [`ExprEvaluator::eval`] for an expression in a condition a step takes
-    /// from the stream it names ([`Predicate::inherited`]), which the stream
-    /// counts the losses of: an implementation that counts what goes wrong
-    /// in an evaluation (a call cut past a depth limit) counts nothing here.
+    /// [`ExprEvaluator::eval`] for a reading that counts nothing: an
+    /// expression in a condition a step takes from the stream it names
+    /// ([`Predicate::inherited`]), which the stream counts the losses of,
+    /// and every expression read to check whether a run could have taken
+    /// an event it hides for being stamped before the run's latest event,
+    /// a check that counts only its answer
+    /// ([`SaseEngine::total_steps_out_of_order`]).
+    /// An implementation that counts what goes wrong in an evaluation (a
+    /// value left out, a call cut past a depth limit) counts nothing here.
     /// The default is `eval`.
     fn eval_uncounted(
         &self,

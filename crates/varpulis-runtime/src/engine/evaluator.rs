@@ -944,7 +944,8 @@ pub fn eval_unless_cut(
 
 /// Run `f` and forget the cuts in it and the values it left out: for an
 /// evaluation that another operator makes and counts too (a stream's
-/// `.where()` that a sequence step re-reads).
+/// `.where()` that a sequence step re-reads), or one that counts nothing
+/// (whether a sequence's run could have taken an event it hides).
 fn uncounted<R>(f: impl FnOnce() -> R) -> R {
     let cuts = calls_cut();
     let left_out = values_left_out();
