@@ -10,7 +10,7 @@ use rustc_hash::FxHashMap;
 use varpulis_core::PartitionKey;
 
 use super::advance::{
-    advance_run_shared, complete_at_deadline, could_take, holds_on_first_entry, passes_over,
+    advance_run_shared, complete_at_deadline, could_take, passes_over, takes_on_first_entry,
     OrEffects, OrLeft, RunAdvanceResult,
 };
 use super::backpressure::{
@@ -2841,9 +2841,9 @@ impl SaseEngine {
             return self.start_in_and(next_id, event);
         }
 
-        // For Kleene states with self-referencing predicates, the first
-        // event has no previous value to compare against: a read of the alias
-        // is unknown, and the rest of the condition still decides.
+        // A closure whose condition reads its own alias: its first event
+        // has nothing to compare with, and the condition is read in three
+        // values, a read of the alias unknown.
         let matches = if next_state.state_type == StateType::Kleene
             && next_state.self_loop
             && next_state.alias.as_ref().is_some_and(|a| {
@@ -2857,7 +2857,7 @@ impl SaseEngine {
                 .as_ref()
                 .is_none_or(|et| *event.event_type == *et)
                 && next_state.predicate.as_ref().is_none_or(|p| {
-                    holds_on_first_entry(
+                    takes_on_first_entry(
                         p,
                         event,
                         &EMPTY_CAPTURED,

@@ -738,6 +738,17 @@ An operation has a value or none. An expression without a value makes a
 - An earlier event is one that a step before this one took, named by its
   alias. Any other `name.field` reads the event (`m.user`, a field of a
   map `m` the event carries) and is part of the rest.
+- A closure whose condition reads its own alias
+  (`all B where v > b.v as b`) reads its first event once. When the event
+  the step before took carries every field the condition reads through
+  the alias, the condition reads that event under the alias. Otherwise,
+  and when no step comes before, the condition is read in three values
+  only, in the order above, a read of the alias unknown, and the event is
+  taken unless the condition is false whatever the alias would hold:
+  `not (if b.v > 1.0 then true else true)` takes no first event. A part
+  without a value that makes the condition false counts the event once in
+  `filters_without_value`, as at the closure's later events, and a part
+  that reads the alias counts nothing.
 - The rest is read after the comparisons: in
   `-> B where region == "eu" and price > a.limit`, a B whose `region` is
   `"us"` and that has no `price` counts once in `filters_without_value`.

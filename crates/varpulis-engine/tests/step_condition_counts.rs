@@ -548,6 +548,91 @@ fn a_closure_reads_its_comparison_first() {
     );
 }
 
+/// `all B where … v > b.v as b` after an A without `v`: the first B has
+/// nothing to compare `b.v` with, and the condition is read once, in three
+/// values, the comparison unknown. The map leaves `gone` out once, as it
+/// does at the second B, which compares with the first.
+#[test]
+fn a_closures_first_event_reads_its_condition_once() {
+    let vpl =
+        "event A:\n    id: int\nevent B:\n    v: float\n    k: int\nevent C:\n    id: int\n\n\
+               stream S = A as a\n    \
+               -> all B where len({\"gone\": missing, \"kept\": k}) == 1 and v > b.v as b\n    \
+               -> C as c\n    .within(1m)\n    .emit(n: count(b))\n";
+    let mut program = compile(vpl);
+    feed(&mut program, "A", &a_at(0, r#""id": 1, "#));
+    let first = counts(&mut program, "B", &a_at(1, r#""v": 2.0, "k": 1, "#));
+    let second = counts(&mut program, "B", &a_at(2, r#""v": 3.0, "k": 1, "#));
+    assert_eq!([first, second], [(1, 0, 0), (1, 0, 0)]);
+    let (emits, _) = outcome(&mut program, "C", &a_at(3, r#""id": 1, "#));
+    assert_eq!(
+        emits,
+        [r#"{"event_type":"S","n":2,"timestamp":"2026-12-01T09:00:03Z"}"#]
+    );
+}
+
+/// `all B where v > b.v and w > 0.0 as b`: a B without `w` is not taken,
+/// for want of a value, and counts once in `filters_without_value`, at the
+/// closure's first event as at its later ones. When the A before it has a
+/// `v`, the first B compares with it; when it has none, the condition is
+/// read in three values, and `w > 0.0` decides.
+#[test]
+fn a_closures_first_event_counts_a_part_without_a_value() {
+    let vpl = "event A:\n    id: int\n    v: float\nevent B:\n    v: float\n    w: float\n\
+               event C:\n    id: int\n\n\
+               stream S = A as a\n    -> all B where v > b.v and w > 0.0 as b\n    \
+               -> C as c\n    .within(1m)\n    .emit(n: count(b))\n";
+    for a in [r#""id": 1, "v": 1.0, "#, r#""id": 1, "#] {
+        let mut program = compile(vpl);
+        feed(&mut program, "A", &a_at(0, a));
+        let counted: Vec<_> = [
+            r#""v": 2.0, "#,
+            r#""v": 3.0, "w": 1.0, "#,
+            r#""v": 4.0, "#,
+            r#""v": 5.0, "w": 1.0, "#,
+        ]
+        .iter()
+        .zip(1..)
+        .map(|(b, secs)| counts(&mut program, "B", &a_at(secs, b)))
+        .collect();
+        assert_eq!(
+            counted,
+            [(0, 1, 0), (0, 0, 0), (0, 1, 0), (0, 0, 0)],
+            "A {{{a}}}"
+        );
+        let (emits, _) = outcome(&mut program, "C", &a_at(5, r#""id": 1, "#));
+        assert_eq!(
+            emits,
+            [r#"{"event_type":"S","n":2,"timestamp":"2026-12-01T09:00:05Z"}"#],
+            "A {{{a}}}"
+        );
+    }
+}
+
+/// A closure's first event is taken unless its condition is false whatever
+/// the alias would hold. The A before the first B has no `v`, so
+/// `not (if b.v > 1.0 then true else true)`, false whatever `b.v` is,
+/// takes no B, and the C completes nothing; `v > 0.0` takes the B.
+#[test]
+fn a_closures_first_event_is_not_taken_when_its_condition_is_false_whatever_the_alias_holds() {
+    for (condition, matches) in [
+        ("not (if b.v > 1.0 then true else true)", 0),
+        ("v > 0.0", 1),
+    ] {
+        let vpl = format!(
+            "event A:\n    id: int\nevent B:\n    v: float\nevent C:\n    id: int\n\n\
+             pattern P =\n    A as a\n    -> all B where {condition} as b\n    -> C as c\n    \
+             within 1m\n\n\
+             stream Out = P\n    .emit(n: 1)\n"
+        );
+        let mut program = compile(&vpl);
+        feed(&mut program, "A", &a_at(0, r#""id": 1, "#));
+        feed(&mut program, "B", &a_at(1, r#""v": 2.0, "#));
+        let (emits, _) = outcome(&mut program, "C", &a_at(2, r#""id": 1, "#));
+        assert_eq!(emits.len(), matches, "{condition}: {emits:?}");
+    }
+}
+
 /// An absence and a `.not()` read `id == a.id` before the map: a B of
 /// another `id` leaves nothing out, and one of the run's `id` leaves
 /// `gone` out and cancels the run.

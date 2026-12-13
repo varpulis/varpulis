@@ -247,13 +247,21 @@ functions included. A step that names a stream which only filters
 source type, and leaves the count of that `.where()` to the stream, which
 judges the same events.
 
-On a closure's first event (`all B where v > x.v as x`, when nothing
-before it gives `x` a value), a read of `x` is unknown. `and`, `or`,
-`not` and `if` combine in three-valued logic: an `if` whose condition is
-known takes its branch, and one whose condition is unknown is unknown
-unless both branches agree. The event is taken unless the condition is
-false whatever `x` holds. Any other expression that reads `x`, a
-function call among them, is unknown as a whole.
+A closure reads its first event once (`all B where v > x.v as x`, before
+the closure gives `x` a value). When the event the step before took
+carries every field the condition reads through `x`, the condition reads
+that event under `x`: `.increasing()` and `.decreasing()` compare the
+first event with it. Otherwise, and when no step comes before, a read of
+`x` is unknown. `and`, `or`, `not` and `if` combine in three-valued
+logic: an `if` whose condition is known takes its branch, and one whose
+condition is unknown is unknown unless both branches agree. The parts are
+read in the order a step reads them: `and` stops at its first part that
+is false whatever `x` holds, and `or` at its first true one. The event is
+taken unless the condition is false whatever `x` holds. Any other
+expression that reads `x`, a function call among them, is unknown as a
+whole, and counts nothing. A part without a value that makes the
+condition false counts the event once in `filters_without_value`, as at
+the closure's later events.
 
 ### The time of an event
 

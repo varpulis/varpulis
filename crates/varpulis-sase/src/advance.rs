@@ -8,14 +8,14 @@ use super::kleene::{KleeneCapture, KleeneLimits};
 use super::negation::NegationConstraint;
 use super::nfa::{Nfa, State, StateType};
 use super::predicate::{
-    eval_predicate, event_matches_state, predicate_references_alias, quietly, takes,
+    eval_predicate, event_matches_state, note_without_value, predicate_references_alias,
+    predicate_verdict, quietly, takes,
 };
 use super::types::{Predicate, StackEntry};
 
-/// Checks whether `prev` carries every field referenced by `alias.X` in `pred`.
-/// Used to decide whether to fall back to "skip predicate" semantics on the
-/// first Kleene entry when binding the alias to the anchor would fail because
-/// the anchor doesn't have the referenced field.
+/// Whether `prev` carries every field the condition reads through `alias`:
+/// a closure's first event then reads its condition with the alias bound to
+/// `prev`, and otherwise in three values ([`step_takes`]).
 fn prev_event_has_referenced_fields(
     pred: &Predicate,
     prev: &varpulis_core::Event,
@@ -47,84 +47,129 @@ fn prev_event_has_referenced_fields(
     }
 }
 
-/// A closure's condition on its first event, when the alias it reads has
-/// nothing to compare with: a read of the alias is unknown, `and`, `or` and
-/// `not` combine in three-valued logic, and the event is taken unless the
-/// condition is false whatever the alias would hold. In
+/// Whether a closure takes its first event when the alias its condition
+/// reads has nothing to compare with: the event is taken unless the
+/// condition is false whatever the alias would hold, read in three values
+/// ([`first_entry_verdict`]). When a part without a value made it false,
+/// the event is noted ([`note_without_value`]). In
 /// `(v > x.v * 1.1 and ok == 1) or flag == 2`, an event with `ok == 0` and
 /// `flag == 1` is not taken.
-pub(crate) fn holds_on_first_entry(
+pub(crate) fn takes_on_first_entry(
     pred: &Predicate,
     event: &varpulis_core::Event,
     captured: &rustc_hash::FxHashMap<String, SharedEvent>,
     alias: &str,
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> bool {
-    first_entry_truth(pred, event, captured, alias, evaluator) != Some(false)
+    let (truth, without_value) = first_entry_verdict(pred, event, captured, alias, evaluator);
+    if without_value {
+        note_without_value();
+    }
+    truth != Some(false)
 }
 
-/// [`holds_on_first_entry`]'s three-valued judgment: `None` is unknown.
-fn first_entry_truth(
+/// A part's value in [`first_entry_verdict`]: true, false or unknown
+/// (`None`), and whether a part without a value made it false.
+type Verdict = (Option<bool>, bool);
+
+/// [`takes_on_first_entry`]'s reading, once, in the condition's order. A
+/// part that does not read the alias is read as a step reads it
+/// ([`predicate_verdict`]). One that reads it is unknown, and counts
+/// nothing: `and` stops at its first false operand and `or` at its first
+/// true one, unknown operands left behind; `not` turns true into false and
+/// false into true; an `if` whose condition is unknown is what both its
+/// branches are when they agree, and unknown otherwise.
+fn first_entry_verdict(
     pred: &Predicate,
     event: &varpulis_core::Event,
     captured: &rustc_hash::FxHashMap<String, SharedEvent>,
     alias: &str,
     evaluator: Option<&dyn ExprEvaluator>,
-) -> Option<bool> {
+) -> Verdict {
     use varpulis_core::ast::{BinOp, Expr, UnaryOp};
     if pred.as_inherited().is_some() || !predicate_references_alias(pred, alias) {
-        return Some(eval_predicate(pred, event, captured, evaluator));
+        let (holds, without_value) = predicate_verdict(pred, event, captured, evaluator);
+        return (Some(holds), without_value);
     }
-    let and = |l: Option<bool>, r: Option<bool>| match (l, r) {
-        (Some(false), _) | (_, Some(false)) => Some(false),
-        (Some(true), Some(true)) => Some(true),
-        _ => None,
-    };
-    let or = |l: Option<bool>, r: Option<bool>| match (l, r) {
-        (Some(true), _) | (_, Some(true)) => Some(true),
-        (Some(false), Some(false)) => Some(false),
-        _ => None,
-    };
-    let part = |p: &Predicate| first_entry_truth(p, event, captured, alias, evaluator);
+    let part = |p: &Predicate| first_entry_verdict(p, event, captured, alias, evaluator);
     let sub = |e: &Expr| part(&Predicate::Expr(Box::new(e.clone())));
     match pred {
-        Predicate::And(l, r) => and(part(l), part(r)),
-        Predicate::Or(l, r) => or(part(l), part(r)),
-        Predicate::Not(inner) => part(inner).map(|b| !b),
+        Predicate::And(l, r) => both(part(l), || part(r)),
+        Predicate::Or(l, r) => either(part(l), || part(r)),
+        Predicate::Not(inner) => negated(part(inner)),
         Predicate::Expr(expr) => match expr.as_ref() {
             Expr::Binary {
                 op: BinOp::And,
                 left,
                 right,
-            } => and(sub(left), sub(right)),
+            } => both(sub(left), || sub(right)),
             Expr::Binary {
                 op: BinOp::Or,
                 left,
                 right,
-            } => or(sub(left), sub(right)),
+            } => either(sub(left), || sub(right)),
             Expr::Unary {
                 op: UnaryOp::Not,
                 expr: inner,
-            } => sub(inner).map(|b| !b),
-            // A known condition picks its branch; an unknown one gives
-            // unknown, unless both branches agree.
+            } => negated(sub(inner)),
+            // A known condition picks its branch. Under an unknown one, a
+            // part without a value made both branches false only when it
+            // did in each.
             Expr::If {
                 cond,
                 then_branch,
                 else_branch,
-            } => match sub(cond) {
+            } => match sub(cond).0 {
                 Some(true) => sub(then_branch),
                 Some(false) => sub(else_branch),
                 None => {
                     let (then, other) = (sub(then_branch), sub(else_branch));
-                    then.filter(|_| then == other)
+                    if then.0 == other.0 {
+                        (then.0, then.1 && other.1)
+                    } else {
+                        (None, false)
+                    }
                 }
             },
-            _ => None,
+            _ => (None, false),
         },
         // A comparison that reads the alias.
-        _ => None,
+        _ => (None, false),
     }
+}
+
+/// `left and right` in three values: `right` is read only when `left` is
+/// not false.
+fn both(left: Verdict, right: impl FnOnce() -> Verdict) -> Verdict {
+    if left.0 == Some(false) {
+        return left;
+    }
+    let right = right();
+    match (left.0, right.0) {
+        (Some(true), _) | (_, Some(false)) => right,
+        _ => (None, false),
+    }
+}
+
+/// `left or right` in three values: `right` is read only when `left` is
+/// not true. When both are false and one of them for want of a value, the
+/// `or` is false for want of a value, as a step's `or` is.
+fn either(left: Verdict, right: impl FnOnce() -> Verdict) -> Verdict {
+    if left.0 == Some(true) {
+        return left;
+    }
+    let right = right();
+    match (left.0, right.0) {
+        (_, Some(true)) => right,
+        (Some(false), Some(false)) => (Some(false), left.1 || right.1),
+        _ => (None, false),
+    }
+}
+
+/// `not part` in three values. A part without a value makes `not` true,
+/// as in a step's condition.
+fn negated((truth, _): Verdict) -> Verdict {
+    (truth.map(|holds| !holds), false)
 }
 use super::run::{OrFamily, Run};
 use super::types::{EmissionMode, MatchResult, SelectionStrategy, SharedEvent};
@@ -1261,11 +1306,13 @@ fn set_rank(nfa: &Nfa, run: &mut Run, split: usize, next: usize) {
 /// Whether `state`, a step the run could take next, takes `event`: its type
 /// and its `where` ([`event_matches_state`]).
 ///
-/// For Kleene states with self-referencing predicates: the first event
-/// entering the Kleene has no previous value to compare against under the
-/// Kleene's own alias. We temporarily bind the alias to the previous step's
-/// event (run.stack.last()) so .increasing()/.decreasing() compare against
-/// the anchor instead of being silently skipped.
+/// The first event of a closure whose condition reads the closure's own
+/// alias (`v > b.v as b`) has no event of the closure to compare with. When
+/// the event before it carries what the condition reads through the alias,
+/// the condition reads that event under the alias, as a step reads its
+/// condition: `.increasing()` and `.decreasing()` compare the first event
+/// with the step before. Otherwise, and when no event comes before it, the
+/// condition is read in three values ([`takes_on_first_entry`]).
 #[inline]
 fn step_takes(
     nfa: &Nfa,
@@ -1274,53 +1321,34 @@ fn step_takes(
     state: &State,
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> bool {
-    let first_entry = state.state_type == StateType::Kleene
-        && state.self_loop
-        && state.alias.as_ref().is_some_and(|a| {
-            !run.captured.contains_key(a.as_str())
-                && state
-                    .predicate
-                    .as_ref()
-                    .is_some_and(|p| predicate_references_alias(p, a))
-        });
-    if !first_entry {
+    let first_entry = match (&state.alias, &state.predicate) {
+        (Some(alias), Some(predicate))
+            if state.state_type == StateType::Kleene
+                && state.self_loop
+                && !run.captured.contains_key(alias.as_str())
+                && predicate_references_alias(predicate, alias) =>
+        {
+            Some((alias.as_str(), predicate))
+        }
+        _ => None,
+    };
+    let Some((alias, predicate)) = first_entry else {
         return event_matches_state(nfa, event, state, &run.captured, evaluator);
-    }
-    // Check event type first
-    let type_ok = state
+    };
+    if state
         .event_type
         .as_ref()
-        .is_none_or(|et| *event.event_type == *et);
-    if !type_ok {
+        .is_some_and(|et| *event.event_type != *et)
+    {
         return false;
     }
-    // Try to bind the Kleene alias to the previous step's event and evaluate
-    // the predicate. This makes .increasing()/.decreasing() compare against
-    // the anchor on the first Kleene entry. If the previous event doesn't
-    // carry the referenced fields, the conjuncts that read the alias hold
-    // and the others are judged.
-    let alias = state.alias.as_ref().unwrap().clone();
-    if let Some(prev) = run.stack.last() {
-        let mut tmp_captured = run.captured.clone();
-        tmp_captured.insert(alias.clone(), Arc::clone(&prev.event));
-        if let Some(p) = state.predicate.as_ref() {
-            let result = eval_predicate(p, event, &tmp_captured, evaluator);
-            // If false but the previous event lacks the referenced
-            // field(s), treat it as "no comparison possible" → skip.
-            if !result && !prev_event_has_referenced_fields(p, &prev.event, &alias) {
-                holds_on_first_entry(p, event, &tmp_captured, &alias, evaluator)
-            } else {
-                result
-            }
-        } else {
-            true
+    match run.stack.last() {
+        Some(prev) if prev_event_has_referenced_fields(predicate, &prev.event, alias) => {
+            let mut captured = run.captured.clone();
+            captured.insert(alias.to_owned(), Arc::clone(&prev.event));
+            takes(predicate, event, &captured, evaluator)
         }
-    } else {
-        // No previous event: nothing to compare the alias with.
-        state
-            .predicate
-            .as_ref()
-            .is_none_or(|p| holds_on_first_entry(p, event, &run.captured, &alias, evaluator))
+        _ => takes_on_first_entry(predicate, event, &run.captured, alias, evaluator),
     }
 }
 
