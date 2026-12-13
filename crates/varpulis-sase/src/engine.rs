@@ -3108,11 +3108,13 @@ impl SaseEngine {
         }
 
         // Partitioned runs: only the partitions holding a run whose deadline
-        // the watermark has passed, in the order of those deadlines. Sweeping
-        // every partition on every event made an absence over many open keys
-        // (orders awaiting an acknowledgement) cost the number of open keys
-        // per event. A visit ends every run of the partition the watermark
-        // has passed, so the pairs it visited for go with them.
+        // the watermark has passed, in the order of those deadlines, so an
+        // event visits a partition only to end runs there, however many
+        // keys are open (orders awaiting an acknowledgement under an
+        // absence). A partition is visited for the first of its pairs the
+        // watermark has passed. The visit ends every run of the partition
+        // the watermark has passed: those that hold that pair, taken out
+        // before the visit, and the others, whose deadlines it releases.
         let deadlines = &mut self.partition_deadlines;
         let mut visited = false;
         while deadlines

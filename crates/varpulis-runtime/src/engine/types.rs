@@ -65,7 +65,10 @@ pub struct EngineMetrics {
 /// in the same order. A window and a join keep their own times in
 /// milliseconds in a snapshot. Sequences under processing time
 /// (`VARPULIS_SASE_TIME=processing`) follow the wall clock, which goes on
-/// while a program is stopped, and are left out.
+/// while a program is stopped, and are left out. A snapshot does not keep
+/// the state of a `.forecast()`: after a restore into a newly compiled
+/// program, the forecast learns again from the events that follow, its
+/// warm-up first.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LossCounters {

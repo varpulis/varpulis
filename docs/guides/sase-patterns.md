@@ -887,8 +887,10 @@ restore puts them back. In event time, a sequence restored from a
 snapshot gives what the sequence that never stopped gives, under any
 budget: the same matches, in the same order, and the same counts. Under
 processing time (`VARPULIS_SASE_TIME=processing`), deadlines follow the
-wall clock, and a restore can give other matches. `VARPULIS_SASE_INDEX=1`
-forces the index, `0` disables it.
+wall clock, and a restore can give other matches. A snapshot does not keep
+the state of a `.forecast()`: after a restore into a newly compiled
+program, the forecast learns again from the events that follow, its
+warm-up first. `VARPULIS_SASE_INDEX=1` forces the index, `0` disables it.
 
 ### Without Partitioning
 

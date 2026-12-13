@@ -233,7 +233,9 @@ deadline and the time of each event they hold to the nanosecond. A window
 and a join keep their own times in milliseconds. Under processing time
 (`VARPULIS_SASE_TIME=processing`), a deadline follows the wall clock,
 which goes on while the program is stopped, so a restore can give other
-matches.
+matches. A snapshot does not keep the state of a `.forecast()`: after a
+restore into a newly compiled program, the forecast learns again from the
+events that follow, its warm-up first.
 
 A `.pattern(name: events => condition)` matcher is such a condition, on the
 events it sees: `events` (or the lambda's own parameter) is a list of maps,

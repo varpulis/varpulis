@@ -770,7 +770,10 @@ An operation has a value or none. An expression without a value makes a
   in the same order, and the same counts. An event visits the runs the
   engine lists, then the runs the index wakes, each in the order the
   engine created them. A run that leaves an `or` is filed in the index
-  when the pass that settles its families ends.
+  when the pass that settles its families ends. A snapshot does not keep
+  the state of a `.forecast()`: after a restore into a newly compiled
+  program, the forecast learns again from the events that follow, its
+  warm-up first.
 - A snapshot keeps a pattern's times to the nanosecond: its watermark, its
   latest time, its clock per event type, and each run's start and
   deadline, in `_ns` fields beside the millisecond ones, which stay. Each

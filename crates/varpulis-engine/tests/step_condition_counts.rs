@@ -9,7 +9,9 @@
 //! sequence that never stopped gives, under any budget: the same matches,
 //! in the same order, and the same counts. An event visits the runs the
 //! engine lists, then the runs the index wakes, each in the order the
-//! engine created them.
+//! engine created them. A snapshot does not keep the state of a
+//! `.forecast()`: after a restore into a newly compiled program, the
+//! forecast learns again from the events that follow.
 
 use varpulis_engine::{EvalBudget, LossCounters, Program};
 
