@@ -749,7 +749,12 @@ and emits nothing. Two runs are matches then:
 - a run waiting out an absence (`-> NOT B`), which the deadline completes.
 
 The deadline is judged in event time, as an absence's is (see
-[Absence](../language/operators.md#absence-not-b)).
+[Absence](../language/operators.md#absence-not-b)). When the clock passes
+the deadlines of several partitions at once, their matches come out
+partition by partition, in the order of the earliest deadline each
+partition's runs hold, and each partition's in the order the engine
+created its runs. A run that completed or was cancelled before its
+deadline holds none, and a window below the pattern does not wait for it.
 
 ---
 
@@ -795,7 +800,7 @@ pattern StrictlyRising = SensorReading as first
 
 **How it works:** The predicate `temperature > rising.temperature` compares each new event against the **last captured Kleene event** (not the first). The alias `rising` refers to itself — the engine:
 
-1. **First Kleene event**: Compares against the previous step's event (the anchor `first`), or skips if the anchor doesn't carry the field
+1. **First Kleene event**: Compares against the previous step's event (the anchor `first`) when the anchor carries the field. When it does not, `rising.temperature` is unknown, and the event is taken when it carries a `temperature` that is not `null`: a closure's first event is taken unless its condition is false whatever its alias would hold, and `temperature > rising.temperature` has no value for an event without `temperature` or whose `temperature` is `null`
 2. **Subsequent events**: Evaluates `temperature > rising.temperature` against the previously captured event
 3. **Terminator**: The final `SensorReading where temperature < first.temperature` closes the pattern
 
@@ -875,8 +880,17 @@ partition. When one partition holds many waiting runs (a key of low
 cardinality, or many orders waiting under the same key), that partition files
 them in its own predicate index once it holds 8 runs, and lets them go under
 4, as the non-partitioned runs do: an event then visits the runs it can
-advance, not every run of its partition. A partition of a run or two never
-builds one. `VARPULIS_SASE_INDEX=1` forces the index, `0` disables it.
+advance, and those for which one of the step's comparisons with an earlier
+event has no value, not every run of its partition. A partition of a run
+or two never builds one. A snapshot records which indexes were on, and a
+restore puts them back. In event time, a sequence restored from a
+snapshot gives what the sequence that never stopped gives, under any
+budget: the same matches, in the same order, and the same counts. Under
+processing time (`VARPULIS_SASE_TIME=processing`), deadlines follow the
+wall clock, and a restore can give other matches. A snapshot does not keep
+the state of a `.forecast()`: after a restore into a newly compiled
+program, the forecast learns again from the events that follow, its
+warm-up first. `VARPULIS_SASE_INDEX=1` forces the index, `0` disables it.
 
 ### Without Partitioning
 

@@ -10,7 +10,9 @@
 #   each new event must satisfy `field > previous_captured.field`
 #
 # Semantics:
-#   1. First Kleene event: no previous value, captured unconditionally
+#   1. First Kleene event: compared with `first`, the event the step
+#      before took, when that event has a `temperature`; when it has
+#      none, taken when it has a `temperature` that is not `null`
 #   2. Subsequent events: must have a strictly greater value
 #   3. When the predicate fails (next event isn't greater),
 #      the accumulated run emits and a new run starts

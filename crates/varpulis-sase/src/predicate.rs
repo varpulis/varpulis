@@ -237,6 +237,23 @@ pub(crate) fn eval_predicate(
     truth(predicate, event, captured, evaluator, false) == Truth::True
 }
 
+/// The value of `predicate`, as the evaluator reads an `if`'s condition:
+/// `true` or `false`, and `None` for any other value or none. `and`, `or`
+/// and `not` are two-valued there: `flag > 0 and v > 0.0` is false for an
+/// event without `flag`, where `flag > 0` alone has no value.
+pub(crate) fn predicate_value(
+    predicate: &Predicate,
+    event: &Event,
+    captured: &FxHashMap<String, SharedEvent>,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> Option<bool> {
+    match truth(predicate, event, captured, evaluator, false) {
+        Truth::True => Some(true),
+        Truth::False => Some(false),
+        Truth::Missing | Truth::NotBool => None,
+    }
+}
+
 /// A comparison as the evaluator makes it: `==` and `!=` always have a
 /// value (`Value::vpl_eq`), an ordering only between values that compare;
 /// a NaN is a number, and compares false with every number.

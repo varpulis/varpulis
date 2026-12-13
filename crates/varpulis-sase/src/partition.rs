@@ -46,6 +46,13 @@ impl Partition {
         self.index.as_ref().map_or(0, |index| index.len())
     }
 
+    /// IDX-03: whether the partition files its runs in its own index now.
+    /// A checkpoint keeps it, and a restore puts it back
+    /// (`SaseEngine::restore_predicate_indexes`).
+    pub fn is_indexed(&self) -> bool {
+        self.index.is_some()
+    }
+
     /// The runs held by the partition's index, in no particular order. A
     /// checkpoint must include them: they are not in `runs`.
     pub fn parked_runs(&self) -> impl Iterator<Item = &Run> {
@@ -69,10 +76,12 @@ impl Partition {
         self.runs.push(run);
     }
 
-    /// Put the index's runs back with the visited runs and drop the index.
+    /// Put the index's runs back with the visited runs, in the order they
+    /// were created, and drop the index.
     pub(crate) fn release_index(&mut self) {
         if let Some(mut index) = self.index.take() {
             self.runs.extend(index.drain());
+            self.runs.sort_by_key(|r| r.seq);
         }
     }
 
@@ -100,7 +109,7 @@ impl Partition {
         });
         match (listed, parked) {
             (Some((lk, _)), Some((pk, slot))) if pk < lk => Some(self.index.as_mut()?.remove(slot)),
-            (Some((_, i)), _) => Some(self.runs.swap_remove(i)),
+            (Some((_, i)), _) => Some(self.runs.remove(i)),
             (None, Some((_, slot))) => Some(self.index.as_mut()?.remove(slot)),
             (None, None) => None,
         }

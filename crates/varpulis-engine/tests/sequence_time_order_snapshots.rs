@@ -262,3 +262,174 @@ fn a_snapshot_keeps_where_an_absence_after_a_closure_is_watched_from() {
     );
     assert!(differ.is_empty(), "{}", differ.join("\n"));
 }
+
+/// A deadline inside a millisecond: o1 at 09:00:00.0005 waits until
+/// 10:00:00.0005, and a shipment at 10:00:00.0003 takes it, in the program
+/// restored from a snapshot as in the one that never stopped.
+#[test]
+fn a_deadline_inside_a_millisecond_holds_after_a_restore() {
+    let mut program = detect(SHIPPED);
+    program
+        .feed_json(
+            "Order",
+            br#"{"id": "o1", "@timestamp": "2026-12-01T09:00:00.0005Z"}"#,
+        )
+        .unwrap();
+    let snapshot = program.snapshot().unwrap();
+    let mut restored = detect(SHIPPED);
+    restored.restore(&snapshot).unwrap();
+    for p in [&mut program, &mut restored] {
+        assert_eq!(ship(p, "o1", "2026-12-01T10:00:00.0003Z"), ["Out:o1"]);
+    }
+}
+
+/// Feed one event of `kind` and give what it emits, as `stream:field` for
+/// each field `fields` names.
+fn feed_one(p: &mut Program, kind: &str, json: &str, fields: &[&str]) -> Vec<String> {
+    p.feed_json(kind, json.as_bytes())
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let out = e.to_json();
+            let values: Vec<String> = fields.iter().map(|f| out[*f].to_string()).collect();
+            format!("{}:{}", e.stream, values.join(","))
+        })
+        .collect()
+}
+
+/// `program` after a snapshot and a restore.
+fn restored(src: &str, program: &Program) -> Program {
+    let snapshot = program.snapshot().unwrap();
+    let mut restored = detect(src);
+    restored.restore(&snapshot).unwrap();
+    restored
+}
+
+const TIMED: &str = "event Order:\n    id: str\nevent Shipment:\n    id: str\n\n\
+    pattern Shipped =\n    Order as o\n    -> Shipment where id == o.id as s\n    within 1h\n\n\
+    stream Out = Shipped\n    .emit(order: o.id, d: match_duration_ms, r: match_rate)\n";
+
+/// The events a run holds keep their time to the nanosecond: o1 at
+/// 09:00:00.0007 and its shipment at 09:00:01.0002 are 999 ms apart, in
+/// the program restored from a snapshot as in the one that never stopped.
+#[test]
+fn a_match_keeps_its_duration_after_a_restore() {
+    let mut program = detect(TIMED);
+    let order = r#"{"id": "o1", "@timestamp": "2026-12-01T09:00:00.0007Z"}"#;
+    assert!(feed_one(&mut program, "Order", order, &[]).is_empty());
+    let mut restored = restored(TIMED, &program);
+    let shipment = r#"{"id": "o1", "@timestamp": "2026-12-01T09:00:01.0002Z"}"#;
+    for p in [&mut program, &mut restored] {
+        assert_eq!(
+            feed_one(p, "Shipment", shipment, &["order", "d", "r"]),
+            [r#"Out:"o1",999,2.002002002002002"#]
+        );
+    }
+}
+
+/// A `.where()` on `match_duration_ms` lets the same matches through after
+/// a restore: o2 waited 1 s, o1 half a millisecond less.
+#[test]
+fn a_where_on_the_duration_lets_the_same_matches_through_after_a_restore() {
+    let src = "event Order:\n    id: str\nevent Shipment:\n    id: str\n\n\
+        pattern Shipped =\n    Order as o\n    -> Shipment where id == o.id as s\n    within 1h\n\n\
+        stream Out = Shipped\n    .where(match_duration_ms >= 1000)\n    .emit(order: o.id)\n";
+    let mut program = detect(src);
+    for (id, at) in [("o1", "09:00:00.0007"), ("o2", "09:00:00.0002")] {
+        let order = format!(r#"{{"id": "{id}", "@timestamp": "2026-12-01T{at}Z"}}"#);
+        assert!(feed_one(&mut program, "Order", &order, &[]).is_empty());
+    }
+    let mut restored = restored(src, &program);
+    for p in [&mut program, &mut restored] {
+        let mut through = Vec::new();
+        for id in ["o1", "o2"] {
+            let shipment =
+                format!(r#"{{"id": "{id}", "@timestamp": "2026-12-01T09:00:01.0002Z"}}"#);
+            through.extend(feed_one(p, "Shipment", &shipment, &["order"]));
+        }
+        assert_eq!(through, [r#"Out:"o2""#]);
+    }
+}
+
+const LONE: &str = "event Order:\n    id: str\nevent Ack:\n    id: str\n\n\
+    pattern Lone =\n    Order as o\n    -> NOT Ack where id == o.id\n    within 1s\n\n\
+    stream Out = Lone\n    .emit(order: o.id)\n";
+
+/// An absence of [`LONE`] whose deadline falls inside its watermark's
+/// millisecond: an ack at 09:00:05.0007 moves the watermark there, then o1
+/// comes late, at 09:00:04.0003, and waits until 09:00:05.0003.
+fn a_late_order_under_the_watermark() -> Program {
+    let mut program = detect(LONE);
+    let ack = r#"{"id": "x", "@timestamp": "2026-12-01T09:00:05.0007Z"}"#;
+    assert!(feed_one(&mut program, "Ack", ack, &[]).is_empty());
+    let order = r#"{"id": "o1", "@timestamp": "2026-12-01T09:00:04.0003Z"}"#;
+    assert!(feed_one(&mut program, "Order", order, &["order"]).is_empty());
+    program
+}
+
+/// The watermark keeps its nanoseconds: an event with no usable time moves
+/// no watermark, and the next sweep completes o1 at the event that comes
+/// next, after a restore as without one.
+#[test]
+fn a_restored_watermark_completes_an_absence_at_the_same_event() {
+    let mut program = a_late_order_under_the_watermark();
+    let mut restored = restored(LONE, &program);
+    let ack = r#"{"id": "y", "@timestamp": "not a time"}"#;
+    for p in [&mut program, &mut restored] {
+        assert_eq!(feed_one(p, "Ack", ack, &["order"]), [r#"Out:"o1""#]);
+    }
+}
+
+/// The ack clock keeps its nanoseconds: an ack at 09:00:05.0001 leaves it
+/// at 09:00:05.0007, past o1's deadline, after a restore as without one.
+#[test]
+fn a_restored_type_clock_completes_an_absence_at_the_same_event() {
+    let mut program = a_late_order_under_the_watermark();
+    let mut restored = restored(LONE, &program);
+    let ack = r#"{"id": "y", "@timestamp": "2026-12-01T09:00:05.0001Z"}"#;
+    for p in [&mut program, &mut restored] {
+        assert_eq!(feed_one(p, "Ack", ack, &["order"]), [r#"Out:"o1""#]);
+    }
+}
+
+/// The latest time keeps its nanoseconds: a shipment at 09:00:05.0007
+/// takes the watermark there, and o1, late at 09:00:04.0003, has expired
+/// for a shipment at 09:00:05.0001, after a restore as without one.
+#[test]
+fn a_restored_latest_time_expires_a_run_at_the_same_event() {
+    let src = "event Order:\n    id: str\nevent Shipment:\n    id: str\n\n\
+        pattern Shipped =\n    Order as o\n    -> Shipment where id == o.id as s\n    within 1s\n\n\
+        stream Out = Shipped\n    .emit(order: o.id)\n";
+    let mut program = detect(src);
+    let shipment = r#"{"id": "x", "@timestamp": "2026-12-01T09:00:05.0007Z"}"#;
+    assert!(feed_one(&mut program, "Shipment", shipment, &[]).is_empty());
+    let order = r#"{"id": "o1", "@timestamp": "2026-12-01T09:00:04.0003Z"}"#;
+    assert!(feed_one(&mut program, "Order", order, &[]).is_empty());
+    let mut restored = restored(src, &program);
+    let shipment = r#"{"id": "o1", "@timestamp": "2026-12-01T09:00:05.0001Z"}"#;
+    for p in [&mut program, &mut restored] {
+        assert_eq!(feed_one(p, "Shipment", shipment, &["order"]), [""; 0]);
+    }
+}
+
+/// A run's start keeps its nanoseconds: o1 at 09:00:00.0007 opens the
+/// `and`, a payment at 09:00:00.0003 moves its window half a millisecond
+/// earlier, and a shipment at 09:00:01.0005 comes after its end, after a
+/// restore as without one.
+#[test]
+fn a_restored_start_moves_the_window_at_the_same_event() {
+    let src =
+        "event Order:\n    id: str\nevent Payment:\n    id: str\nevent Shipment:\n    id: str\n\n\
+        pattern Paid =\n    (Order as o and Payment as p)\n    -> Shipment as s\n    within 1s\n\n\
+        stream Out = Paid\n    .emit(order: o.id)\n";
+    let mut program = detect(src);
+    let order = r#"{"id": "o1", "@timestamp": "2026-12-01T09:00:00.0007Z"}"#;
+    assert!(feed_one(&mut program, "Order", order, &[]).is_empty());
+    let mut restored = restored(src, &program);
+    let payment = r#"{"id": "o1", "@timestamp": "2026-12-01T09:00:00.0003Z"}"#;
+    let shipment = r#"{"id": "o1", "@timestamp": "2026-12-01T09:00:01.0005Z"}"#;
+    for p in [&mut program, &mut restored] {
+        assert!(feed_one(p, "Payment", payment, &[]).is_empty());
+        assert_eq!(feed_one(p, "Shipment", shipment, &["order"]), [""; 0]);
+    }
+}

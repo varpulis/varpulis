@@ -345,6 +345,14 @@ What a program gave before, and what it gives now, as the docs say.
   may be waiting for those clocks. So `A -> B .within(10s) .not(C)
   .watermark(out_of_order: 30s)` over A at 0 s, C at 12 s, then B at 5 s
   now matches: the C, past the ten seconds, cancels nothing.
+- Absences, and closures that end the pattern under `.longest()` or
+  `.subsets()`, of several partitions that one watermark passes complete
+  partition by partition, in the order of the earliest deadline each
+  partition's runs hold, and each partition's in the order the engine
+  created its runs. A run that completed or was cancelled before its
+  deadline holds none, and a window below the pattern does not wait for
+  it. A sequence restored from a snapshot completes them in the same
+  order.
 
 Results unchanged, now warned about: a bare name in an operator after the
 last step (`.where(x > 1)`), which reads the match and has no value
@@ -396,14 +404,16 @@ changes.
   not cancelled by an event that arrives after.
 - `LossCounters::sequence_steps_out_of_order` counts each event a run did
   not take for this reason and could have taken in a step (its type and its
-  `where`, an operand's of an `and`, the first event of a closure compared
-  with the step before as the closure compares it), once per event at each
-  pattern. An event hidden only from an absence is not counted. A host that
-  reports the kinds of `LossCounters::iter()` reports it with no change; the
-  playground shows it. A snapshot keeps it, the times each run goes by, the
-  time it watches its absences from and the latest event a `.not()` let
-  pass. A run restored from an older snapshot goes by the times of its
-  events, and watches its absences from its earliest event.
+  `where`, an operand's of an `and`, the first event of a closure read as
+  the closure reads it), once per event at each pattern. That check counts
+  nothing else: its reading counts no value left out, no event without a
+  value and no call cut, whichever run answers first. An event hidden only
+  from an absence is not counted. A host that reports the kinds of
+  `LossCounters::iter()` reports it with no change; the playground shows
+  it. A snapshot keeps it, the times each run goes by, the time it watches
+  its absences from and the latest event a `.not()` let pass. A run
+  restored from an older snapshot goes by the times of its events, and
+  watches its absences from its earliest event.
 
 ### Changed (breaking): a time outside the clocks' range is no time (H46)
 
@@ -681,8 +691,8 @@ An operation has a value or none. An expression without a value makes a
   operator evaluated it, whatever that operator is: a `.having()`, a
   sequence step's condition, a `.pattern()` matcher, `.print()`, a
   `merge()` source's `.where()` and an `.enrich()` key included. A step's
-  condition counts what it leaves out once for each run that evaluates
-  it.
+  condition counts a value it leaves out once for each run that reads the
+  part that leaves it out, in the order the next section gives.
 - A forecast's `forecast_time` is its expected wait in nanoseconds, an
   integer. A wait past the 64-bit integers, more than 292 years, has no
   value: the forecast leaves `forecast_time` out and counts it in
@@ -712,6 +722,81 @@ An operation has a value or none. An expression without a value makes a
   `-inf`, `nan`, `NaN`, `Infinity`, `1e400`, `-1e400`) is read as that
   text, a string: compared with a number in a `.where()`, or computed with
   in an `.emit()`, it has no value.
+
+### Changed: a step reads its condition in one order
+
+- A sequence step reads the parts of its condition joined by `and` in one
+  order: the `.where()` of the stream it names, then each equality between
+  a field of the event and a field of an earlier event (`id == a.id`),
+  then its other comparisons of that kind (`price > a.limit`,
+  `price > a.limit * 1.5`, `price > a.limit * -1.5`, `tag != a.tag`), then
+  the rest, each group in the order written. A run stops at the first part
+  that does not hold. The same order holds for a closure, an absence
+  (`-> NOT B where ...`), an operand of an `and` and a `.not()`. The order
+  does not change whether a run takes an event, unless the input event's
+  budget runs out: it changes the steps each run spends, and so which
+  evaluation is cut.
+- An earlier event is one that a step before this one took, named by its
+  alias. A step that binds the same alias again still reads that event
+  under it. Any other `name.field` reads the event (`m.user`, a field of a
+  map `m` the event carries) and is part of the rest.
+- A closure whose condition reads its own alias
+  (`all B where v > b.v as b`) reads its first event once. When the event
+  the step before took carries every field the condition reads through
+  the alias, the condition reads that event under the alias. Otherwise,
+  and when no step comes before, the condition is read in three values
+  only, in the order above, a read of the alias unknown, and the event is
+  taken unless the condition is false whatever the alias would hold:
+  `not (if b.v > 1.0 then true else true)` takes no first event. An
+  arithmetic, bitwise, comparison or membership operator other than `is`
+  has no value when an operand has none, whatever the alias holds, and
+  `<`, `<=`, `>`, `>=` and the arithmetic and bitwise operators have none
+  when an operand is `null`, so `v > b.v` and `.increasing(v)` take no
+  first event without `v` or whose `v` is `null`, and `(k & b.k) == 0`
+  none without `k`, as at the closure's later events. An `if` reads its
+  condition and its branches by their value, as at the closure's later
+  events: `true` and `false` take their branch, any other value, or none,
+  gives the `if` none, and an `and` read for its value is false when an
+  operand has none. `if flag > 0 then v > b.v else true` takes no first
+  event without `flag`, and
+  `if flag > 0 and v > 0.0 then v > b.v else true` takes `else`. A part
+  without a value that makes the condition false counts the event once in
+  `filters_without_value`, as at the closure's later events, and a part
+  that reads the alias counts nothing else.
+- The rest is read after the comparisons: in
+  `-> B where region == "eu" and price > a.limit`, a B whose `region` is
+  `"us"` and that has no `price` counts once in `filters_without_value`.
+  The stream's `.where()` counts nothing at the step.
+- While the input event's budget lasts, what a step's condition counts
+  in `values_left_out` and `filters_without_value` is the same with 7 runs
+  waiting as with 8, where the engine files the runs by these
+  comparisons. An event that gives one of them no value (a missing field,
+  a string against numbers) is offered to every run that reads it, and a
+  run for which one of them has no value is not filed.
+- A snapshot records whether each predicate index was on, the pattern's
+  and each partition's, and a restore puts each back so. A snapshot
+  without that record restores each index on when it holds 8 runs or
+  more.
+- In event time, a sequence restored from a snapshot gives what the
+  sequence that never stopped gives, under any budget: the same matches,
+  in the same order, and the same counts. An event visits the runs the
+  engine lists, then the runs the index wakes, each in the order the
+  engine created them. A run that leaves an `or` is filed in the index
+  when the pass that settles its families ends. A snapshot does not keep
+  the state of a `.forecast()`: after a restore into a newly compiled
+  program, the forecast learns again from the events that follow, its
+  warm-up first.
+- A snapshot keeps a pattern's times to the nanosecond: its watermark, its
+  latest time, its clock per event type, and each run's start and
+  deadline, in `_ns` fields beside the millisecond ones, which stay. Each
+  event a snapshot holds keeps its time in `timestamp_ns` beside
+  `timestamp_ms`, when that time is between the years 1677 and 2262, so
+  `match_duration_ms` and `match_rate` read the same after a restore. A
+  restore reads the nanosecond fields when present. A window and a join
+  keep their own times in milliseconds.
+- Under processing time (`VARPULIS_SASE_TIME=processing`), deadlines
+  follow the wall clock, which goes on while a program is stopped: a
+  restore can give other matches there.
 
 ### Changed (breaking): results that change, in windows
 

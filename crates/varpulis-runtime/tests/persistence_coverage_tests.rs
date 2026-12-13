@@ -694,6 +694,7 @@ fn checkpoint_with_events_round_trip() {
         ]
         .into_iter()
         .collect(),
+        timestamp_ns: None,
     };
 
     let cp = Checkpoint {

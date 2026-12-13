@@ -120,10 +120,15 @@ pub trait ExprEvaluator: Send + Sync {
         }
     }
 
-    /// [`ExprEvaluator::eval`] for an expression in a condition a step takes
-    /// from the stream it names ([`Predicate::inherited`]), which the stream
-    /// counts the losses of: an implementation that counts what goes wrong
-    /// in an evaluation (a call cut past a depth limit) counts nothing here.
+    /// [`ExprEvaluator::eval`] for a reading that counts nothing: an
+    /// expression in a condition a step takes from the stream it names
+    /// ([`Predicate::inherited`]), which the stream counts the losses of,
+    /// and every expression read to check whether a run could have taken
+    /// an event it hides for being stamped before the run's latest event,
+    /// a check that counts only its answer
+    /// ([`SaseEngine::total_steps_out_of_order`]).
+    /// An implementation that counts what goes wrong in an evaluation (a
+    /// value left out, a call cut past a depth limit) counts nothing here.
     /// The default is `eval`.
     fn eval_uncounted(
         &self,
@@ -140,13 +145,17 @@ pub trait ExprEvaluator: Send + Sync {
     /// `+ - * /` on integers and floats follow the runtime evaluator
     /// (checked integer arithmetic, `f64` otherwise, no division by zero,
     /// no value for a float that is not finite);
-    /// `== < <= > >=` hold only between values of comparable kinds, with
-    /// integers widened to `f64` against floats, and equality is
-    /// `Value::vpl_eq`.
+    /// `==` and `!=` have a value between any two values, equality being
+    /// `Value::vpl_eq`; `< <= > >=` have one between two numbers, with
+    /// integers widened to `f64` against floats and a NaN comparing false,
+    /// and between two strings, and none between a number or a string and
+    /// a value of another kind.
     ///
     /// When `true`, the index also files runs under comparisons written as
     /// expressions (`a.id == id`, `price > a.p * 1.05`). The default,
-    /// `false`, leaves such comparisons to the visited list.
+    /// `false`, files no run waiting for a step that compares an expression
+    /// with an earlier event: the index could not tell when the comparison
+    /// has no value, and every such run is visited.
     fn indexable_comparisons(&self) -> bool {
         false
     }

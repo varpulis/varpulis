@@ -944,7 +944,8 @@ pub fn eval_unless_cut(
 
 /// Run `f` and forget the cuts in it and the values it left out: for an
 /// evaluation that another operator makes and counts too (a stream's
-/// `.where()` that a sequence step re-reads).
+/// `.where()` that a sequence step re-reads), or one that counts nothing
+/// (whether a sequence's run could have taken an event it hides).
 fn uncounted<R>(f: impl FnOnce() -> R) -> R {
     let cuts = calls_cut();
     let left_out = values_left_out();
@@ -4474,7 +4475,8 @@ impl varpulis_sase::ExprEvaluator for RuntimeExprEvaluator {
     /// this evaluator's: `eval_filter_expr` with no bindings and no
     /// functions. A change to how it reads names, members, arithmetic or
     /// comparisons must be checked against the predicate index
-    /// (`varpulis-sase` `run_index.rs`, `CapturedRef::value`).
+    /// (`varpulis-sase` `run_index.rs`: `CapturedRef::value`, and
+    /// `Filed::orders` for the kinds an ordering has a value between).
     fn indexable_comparisons(&self) -> bool {
         true
     }

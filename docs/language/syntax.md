@@ -190,7 +190,52 @@ sliding windows hold counts at the aggregate of each. It counts in the
 stream whose operator evaluated the expression, whatever that operator
 is: a `.having()`, a sequence step's condition, a `.pattern()` matcher, a
 `merge()` source's `.where()` and an `.enrich()` key included. A step's
-condition counts what it leaves out once for each run that evaluates it.
+condition counts a value it leaves out once for each run that reads the
+part that leaves it out, in the order below.
+
+A step reads the parts of its condition joined by `and` in one order, and
+a run stops at the first part that does not hold:
+
+1. the `.where()` of the stream the step names, when it names one;
+2. each equality between a field of the event and a field of an earlier
+   event (`id == a.id`);
+3. its other comparisons of that kind (`price > a.limit`,
+   `price > a.limit * 1.5`, `price > a.limit * -1.5`, `tag != a.tag`);
+4. the rest: a part that reads the event alone (`region == "eu"`), an
+   `or`, a `not`, any other part.
+
+An earlier event is one that a step before this one took: `a.id` names
+the alias `a` of such a step. A step that binds the same alias again
+still reads that event under it. Any other `name.field` reads the event
+(`m.user`, a field of a map `m` the event carries) and is part of the
+rest.
+
+Each group keeps the order written. In
+`-> B where region == "eu" and price > a.limit`, a run reads
+`price > a.limit` first. A B below every run's limit counts nothing, with
+or without `region`. A B above a run's limit and without `region` counts
+once in `filters_without_value`, and so does a B whose `region` is `"us"`
+and that has no `price`: the step reads `price > a.limit` before
+`region == "eu"`. The stream's `.where()` counts nothing at the step (see
+below). With many runs waiting, the engine looks up the runs whose
+comparisons an event passes, and visits every run for which one of them
+has no value: while the input event's budget lasts, what a step's
+condition counts is the same with 7 runs waiting as with 8. A run the
+engine does not visit spends none of that budget, so what the budget cuts
+can differ with the number of runs waiting.
+
+In event time, a sequence restored from a snapshot gives what the
+sequence that never stopped gives, under any budget: the same matches, in
+the same order, and the same counts. An event visits the runs the engine
+lists, then the runs the index wakes, each in the order the engine created
+them, and a snapshot keeps the runs in that order, with their start, their
+deadline and the time of each event they hold to the nanosecond. A window
+and a join keep their own times in milliseconds. Under processing time
+(`VARPULIS_SASE_TIME=processing`), a deadline follows the wall clock,
+which goes on while the program is stopped, so a restore can give other
+matches. A snapshot does not keep the state of a `.forecast()`: after a
+restore into a newly compiled program, the forecast learns again from the
+events that follow, its warm-up first.
 
 A `.pattern(name: events => condition)` matcher is such a condition, on the
 events it sees: `events` (or the lambda's own parameter) is a list of maps,
@@ -205,13 +250,33 @@ functions included. A step that names a stream which only filters
 source type, and leaves the count of that `.where()` to the stream, which
 judges the same events.
 
-On a closure's first event (`all B where v > x.v as x`, when nothing
-before it gives `x` a value), a read of `x` is unknown. `and`, `or`,
-`not` and `if` combine in three-valued logic: an `if` whose condition is
-known takes its branch, and one whose condition is unknown is unknown
-unless both branches agree. The event is taken unless the condition is
-false whatever `x` holds. Any other expression that reads `x`, a
-function call among them, is unknown as a whole.
+A closure reads its first event once (`all B where v > x.v as x`, before
+the closure gives `x` a value). When the event the step before took
+carries every field the condition reads through `x`, the condition reads
+that event under `x`: `.increasing()` and `.decreasing()` compare the
+first event with it. Otherwise, and when no step comes before, a read of
+`x` is unknown. An arithmetic, bitwise, comparison or membership operator
+other than `is` has no value when an operand has none, whatever `x`
+holds, and `<`, `<=`, `>`, `>=` and the arithmetic and bitwise operators
+have none when an operand is `null`: `v > x.v` and `(v - x.v) > 0.0`
+have none for an event without `v` and for one whose `v` is `null`, and
+`(k & x.k) == 0` and `k in [x.k, 2]` have none for an event without `k`.
+Such an event is not taken, as at the closure's later events. `and`,
+`or`, `not` and `if` combine in three-valued logic. An `if` reads its
+condition and its branches by their value, as at the closure's later
+events: a condition that is true or false takes its branch, one without
+a value gives the `if` none, and under an unknown one the `if` is what
+both branches are when they agree, and unknown otherwise. Read for its
+value, an `and` is false when an operand has none. For an event without
+`flag`, `if flag > 0 then v > x.v else true` has no value, and
+`if flag > 0 and v > 0.0 then v > x.v else true` takes `else`. The parts
+are read in the order a step reads them: `and` stops at its first part
+that is false whatever `x` holds, and `or` at its first true one. The
+event is taken unless the condition is false whatever `x` holds. Any
+other expression that reads `x`, a function call among them, is unknown
+as a whole, and counts nothing. A part without a value that makes the
+condition false counts the event once in `filters_without_value`, as at
+the closure's later events.
 
 ### The time of an event
 
