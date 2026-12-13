@@ -73,8 +73,15 @@ impl Default for CheckpointConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SerializableEvent {
     pub event_type: String,
+    /// The event's time in milliseconds, read when `timestamp_ns` is absent.
     pub timestamp_ms: i64,
     pub fields: IndexMap<String, SerializableValue, FxBuildHasher>,
+    /// The event's time to the nanosecond, which a restore reads first:
+    /// `match_duration_ms` and `match_rate` read the events a run holds.
+    /// Absent from older checkpoints, and for a time with no `i64` count of
+    /// nanoseconds, which fall back to the milliseconds.
+    #[serde(default)]
+    pub timestamp_ns: Option<i64>,
 }
 
 /// Serializable value type
@@ -176,6 +183,7 @@ impl From<&Event> for SerializableEvent {
                 .iter()
                 .map(|(k, v)| (k.to_string(), value_to_serializable(v)))
                 .collect(),
+            timestamp_ns: event.timestamp.timestamp_nanos_opt(),
         }
     }
 }
@@ -183,8 +191,11 @@ impl From<&Event> for SerializableEvent {
 impl From<SerializableEvent> for Event {
     fn from(se: SerializableEvent) -> Self {
         let mut event = Self::new(se.event_type);
-        event.timestamp = chrono::DateTime::from_timestamp_millis(se.timestamp_ms)
-            .unwrap_or_else(chrono::Utc::now);
+        event.timestamp = match se.timestamp_ns {
+            Some(ns) => chrono::DateTime::from_timestamp_nanos(ns),
+            None => chrono::DateTime::from_timestamp_millis(se.timestamp_ms)
+                .unwrap_or_else(chrono::Utc::now),
+        };
         for (k, v) in se.fields {
             event.data.insert(k.into(), serializable_to_value(v));
         }
@@ -2078,6 +2089,7 @@ fn event_within(event: &SerializableEvent) -> bool {
         event_type: _,
         timestamp_ms: _,
         fields,
+        timestamp_ns: _,
     } = event;
     fields.values().all(value_within)
 }
@@ -3051,6 +3063,34 @@ mod tests {
             .into();
         let names: Vec<&str> = read.data.keys().map(|k| &**k).collect();
         assert_eq!(names, ["zone", "alpha", "mid"]);
+    }
+
+    /// An event's time comes back to the nanosecond. One with no `i64`
+    /// count of nanoseconds, after 2262, comes back to the millisecond.
+    #[test]
+    fn an_events_time_comes_back_to_the_nanosecond() {
+        let back = |time: &str| {
+            let time = chrono::DateTime::parse_from_rfc3339(time)
+                .unwrap()
+                .with_timezone(&chrono::Utc);
+            let text = serde_json::to_string(&SerializableEvent::from(
+                &Event::new("E").with_timestamp(time),
+            ))
+            .unwrap();
+            let read: Event = serde_json::from_str::<SerializableEvent>(&text)
+                .unwrap()
+                .into();
+            read.timestamp
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+        };
+        assert_eq!(
+            back("2026-12-01T09:00:00.000700001Z"),
+            "2026-12-01T09:00:00.000700001Z"
+        );
+        assert_eq!(
+            back("2300-01-01T00:00:00.123456789Z"),
+            "2300-01-01T00:00:00.123000000Z"
+        );
     }
 
     /// In a binary format a float that is not finite is written as the
