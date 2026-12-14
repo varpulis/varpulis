@@ -405,9 +405,17 @@ waiting hides the event: what they leave out counts once in
 `filters_without_value`, though no run reads the rest of the condition.
 An absence reads them whenever a run watches it, and a `.not()` whenever
 the sequence holds a run. In a partitioned sequence, these are the runs
-of the event's partition. A step after the first, an absence or a
-`.not()` that has no run to read for reads nothing and counts nothing.
-The first step reads its condition for each event that could open a run.
+of the event's partition. A run in a closure waits at the closure and at
+the step after it, and a run before an `or` waits at each alternative it
+is still open to (see [Either](#either-or)): each of these steps reads
+its parts that read the event alone, and they count, even when another
+of the steps takes the event. In
+`A as a -> all B where k == 1 -> B where status == "x" and price > a.limit`,
+a run that holds a B waits at both steps, and a B without `status` that
+the closure takes counts once in `filters_without_value` at the step after
+it. A step after the first, an absence or a `.not()` that has no run to
+read for reads nothing and counts nothing. The first step reads its
+condition for each event that could open a run.
 
 ### Kleene Plus (`all`)
 

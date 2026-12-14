@@ -94,21 +94,24 @@ pub struct LossCounters {
     /// when every run waiting hides the event (stamped before a run's latest
     /// event). An absence reads them whenever a run watches it, and a `.not()`
     /// whenever the sequence holds a run; in a partitioned sequence, these are
-    /// the runs of the event's partition. A step after the first, an absence
-    /// or a `.not()` that has no run to read for reads nothing and counts
-    /// nothing. Each run then reads its equalities with fields of earlier
-    /// events (those the steps before it took, named by their aliases), then
-    /// its other comparisons with them, then the rest, up to the first part
-    /// that does not hold or has no value. An event counts when a part read
-    /// once per event has no value on it, or when a comparison a run reads has
-    /// none, even if a part of the rest would reject it. Every run that would
-    /// read a comparison without a value is offered the event, so, while the
-    /// input event's budget lasts, the count does not depend on how many runs
-    /// wait, nor on how the engine finds them. A step that names a stream
-    /// which only filters takes that stream's `.where()` too, and leaves its
-    /// count to the stream, which judges the same events. As
-    /// [`LossCounters::calls_cut`], it counts judgments per operator, so one
-    /// event can count at several operators.
+    /// the runs of the event's partition. A run in a closure waits at the
+    /// closure and at the step after it, and a run before an `or` waits at each
+    /// alternative it is still open to: each of these steps reads its parts
+    /// that read the event alone, and they count, even when another of them
+    /// takes the event. A step after the first, an absence or a `.not()` that
+    /// has no run to read for reads nothing and counts nothing. Each run then
+    /// reads its equalities with fields of earlier events (those the steps
+    /// before it took, named by their aliases), then its other comparisons with
+    /// them, then the rest, up to the first part that does not hold or has no
+    /// value. An event counts when a part read once per event has no value on
+    /// it, or when a comparison a run reads has none, even if a part of the
+    /// rest would reject it. Every run that would read a comparison without a
+    /// value is offered the event, so, while the input event's budget lasts,
+    /// the count does not depend on how many runs wait, nor on how the engine
+    /// finds them. A step that names a stream which only filters takes that
+    /// stream's `.where()` too, and leaves its count to the stream, which
+    /// judges the same events. As [`LossCounters::calls_cut`], it counts
+    /// judgments per operator, so one event can count at several operators.
     ///
     /// A partitioned window or aggregate, and a join, count here each event
     /// they drop for want of its key field. A join counts too each event a
@@ -178,11 +181,14 @@ pub struct LossCounters {
     /// [`LossCounters::filters_without_value`]): once per event in a part that
     /// reads the event alone, which the step reads once per event before any
     /// run whenever a run waits there, even one that hides the event, and once
-    /// for each run that reads any other part that leaves it out. A part read
-    /// after the comparisons with earlier events counts only for the runs
-    /// whose comparisons hold. While the input event's budget lasts, the count
-    /// does not depend on how the engine finds the runs, with the predicate
-    /// index or without.
+    /// for each run that reads any other part that leaves it out. A run in a
+    /// closure waits at the closure and at the step after it, and a run before
+    /// an `or` waits at each alternative it is still open to: the parts read
+    /// once of each of these steps count, even when another of them takes the
+    /// event. A part read after the comparisons with earlier events counts only
+    /// for the runs whose comparisons hold. While the input event's budget
+    /// lasts, the count does not depend on how the engine finds the runs, with
+    /// the predicate index or without.
     ///
     /// The causes are those of a condition without a value: a field the
     /// event does not carry, a division by zero, an integer past 64 bits, a

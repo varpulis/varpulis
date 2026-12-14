@@ -789,11 +789,18 @@ An operation has a value or none. An expression without a value makes a
   value it leaves out once per event in `values_left_out` when a run waits
   at the step, however many wait, even when every run waiting hides the
   event; a part of the rest counts it once for each run that reads it. A
-  step after the first that no run waits at reads nothing and counts
-  nothing, and so does an absence no run watches and a `.not()` while the
-  sequence holds no run. In a partitioned sequence, these runs are those
-  of the event's partition. The stream's `.where()` counts nothing at the
-  step.
+  run in a closure waits at the closure and at the step after it, and a
+  run before an `or` waits at each alternative it is still open to: the
+  parts read once of each of these steps count, even when another of them
+  takes the event. In
+  `A as a -> all B where k == 1 -> B where status == "x" and price > a.limit`,
+  a run that holds a B waits at both steps, and a B without `status` that
+  the closure takes counts once in `filters_without_value` at the step
+  after it. A step after the first that no run waits at reads nothing and
+  counts nothing, and so does an absence no run watches and a `.not()`
+  while the sequence holds no run. In a partitioned sequence, these runs
+  are those of the event's partition. The stream's `.where()` counts
+  nothing at the step.
 - While the input event's budget lasts, what a step's condition counts
   in `values_left_out` and `filters_without_value` is the same with 7 runs
   waiting as with 8, where the engine files the runs by these

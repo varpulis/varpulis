@@ -194,8 +194,17 @@ condition counts a value it leaves out in the order below: once per event
 in a part that reads the event alone, and once for each run that reads
 any other part that leaves it out. The step reads the parts that read the
 event alone whenever a run waits there, even when every run waiting hides
-the event (see [Sequence](../guides/sase-patterns.md#sequence)). A step
-after the first that no run waits at reads nothing and counts nothing.
+the event (see [Sequence](../guides/sase-patterns.md#sequence)). A run in
+a closure waits at the closure and at the step after it, and a run before
+an `or` waits at each alternative it is still open to (see
+[Either](../guides/sase-patterns.md#either-or)): each of these steps reads
+its parts that read the event alone, and they count, even when another of
+the steps takes the event. In
+`A as a -> all B where k == 1 -> B where status == "x" and price > a.limit`,
+a run that holds a B waits at both steps, and a B without `status` that
+the closure takes counts once in `filters_without_value` at the step after
+it. A step after the first that no run waits at reads nothing and counts
+nothing.
 
 A step reads the parts of its condition joined by `and` in one order, and
 stops at the first part that does not hold:
