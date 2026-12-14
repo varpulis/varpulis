@@ -846,15 +846,15 @@ does not keep the state of a `.forecast()` (above).
 
 - A restore replaces the state a program holds, whatever it did since the
   snapshot, but that of a forecast (above): the clock of each event type,
-  the latest time read of each type, each window, sequence and join are
-  the snapshot's. A count window
+  the latest time read of each type, the watermark of each source, and
+  each window, sequence and join are the snapshot's. A count window
   partitioned by a key keeps none of the keys opened since, and a stream
   the snapshot holds nothing of starts afresh. What the host set stays:
   the budgets, the functions, the sinks, the outputs not yet taken, the
-  idle grace and the context name. `Program::losses` counts on: what the
-  program counted before the restore stays counted. A snapshot the restore
-  refuses leaves the program as it was.
-
+  idle grace, the context name and the side outputs of late events.
+  `Program::losses` counts on: what the program counted before the
+  restore stays counted. A snapshot the restore refuses leaves the
+  program as it was.
 - A time window keeps its times to the nanosecond in a snapshot: the end
   of the last window it closed, its clock, and a sliding window's next
   start, in `closed_through_ns`, `clock_ns` and `window_start_ns` beside
