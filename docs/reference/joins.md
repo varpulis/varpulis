@@ -268,10 +268,11 @@ The join holds an event of a source while it is not older than the
 source's bound: the lowest clock among the other sources, never below the
 newest clock less the lag, less the window. A source that has given no
 event yet counts at the newest clock less the lag. So the join keeps the
-events of a source that the slowest of the other sources can still match
-from its clock on, and none older than the newest clock less the lag and
-the window. A clock only moves forward, and so does a bound: when a source
-goes quiet, the bounds of the others follow the newest clock.
+events that an event of the slowest other source can match when it is
+stamped at that source's clock or later, and none older than the newest
+clock less the lag and the window. A clock only moves forward, and so does
+a bound: when a source goes quiet, the bounds of the others follow the
+newest clock.
 
 When an event comes, it moves its source's clock to its time if it is
 later. It is then matched, for each other source, with the event of its key
