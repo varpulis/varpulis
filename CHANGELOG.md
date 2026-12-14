@@ -814,26 +814,65 @@ An operation has a value or none. An expression without a value makes a
   and each partition's, and a restore puts each back so. A snapshot
   without that record restores each index on when it holds 8 runs or
   more.
-- In event time, a sequence restored from a snapshot gives what the
-  sequence that never stopped gives, under any budget: the same matches,
-  in the same order, and the same counts. An event visits the runs the
-  engine lists, then the runs the index wakes, each in the order the
-  engine created them. A run that leaves an `or` is filed in the index
-  when the pass that settles its families ends. A snapshot does not keep
-  the state of a `.forecast()`: after a restore into a newly compiled
-  program, the forecast learns again from the events that follow, its
-  warm-up first.
+- In event time, a program restored from a snapshot gives what the program
+  that never stopped gives, under any budget: the same results, in the
+  same order, and the same counts (for windows and joins, below). An event
+  visits the runs the engine lists, then the runs the index wakes, each in
+  the order the engine created them. A run that leaves an `or` is filed in
+  the index when the pass that settles its families ends. A snapshot does
+  not keep the state of a `.forecast()`: after a restore into a newly
+  compiled program, the forecast learns again from the events that follow,
+  its warm-up first.
 - A snapshot keeps a pattern's times to the nanosecond: its watermark, its
   latest time, its clock per event type, and each run's start and
   deadline, in `_ns` fields beside the millisecond ones, which stay. Each
   event a snapshot holds keeps its time in `timestamp_ns` beside
   `timestamp_ms`, when that time is between the years 1677 and 2262, so
   `match_duration_ms` and `match_rate` read the same after a restore. A
-  restore reads the nanosecond fields when present. A window and a join
-  keep their own times in milliseconds.
+  restore reads the nanosecond fields when present. Windows and joins keep
+  theirs to the nanosecond too (below).
 - Under processing time (`VARPULIS_SASE_TIME=processing`), deadlines
   follow the wall clock, which goes on while a program is stopped: a
   restore can give other matches there.
+
+### Changed (breaking): a restored program goes on as the one that never stopped
+
+In event time, a program restored from a snapshot gives what the program
+that never stopped gives, under any budget: the same results, in the same
+order, and the same counts. This holds for the snapshots this version
+writes. A snapshot does not keep the state of a `.forecast()` (above).
+
+- A time window keeps its times to the nanosecond in a snapshot: the end
+  of the last window it closed, its clock, and a sliding window's next
+  start, in `closed_through_ns`, `clock_ns` and `window_start_ns` beside
+  the millisecond fields, which stay. A restore reads them first. A
+  restored window takes and refuses the events the window that never
+  stopped takes and refuses, gives its results at the same events, and
+  closes the windows of its keys in the same order.
+- A join keeps the last window behind the latest event it has taken. It
+  holds, for each source and key, the events not older than the latest
+  time less the window, and an event joins only those. An event older
+  than that bound joins nothing, gives nothing in an outer join either, is
+  not held, and counts in `late_events`. When a key holds 1,000 events of
+  one source, the join lets go of those older than the bound, then of the
+  first it took. With events in time order, the bound is each event's own
+  time less the window.
+- A snapshot keeps the join's latest time to the nanosecond, in
+  `latest_ns`, and each key's events in the order the join took them. A
+  restore reads each event's time from the event, to the nanosecond.
+- A snapshot written by an earlier version keeps some times to the
+  millisecond, and a restore reads them so: an event inside the
+  millisecond of a window's end can be taken where the program that never
+  stopped refused it, or the other way round, and results of one
+  millisecond can come in another order. It keeps no latest time for a
+  join: the restore takes the latest time of the events it holds. A key
+  that it filed under two texts holds its events in time order.
+- `LossCounters::late_events` counts the events a join drops for coming
+  too late, and `JoinBuffer::late_events` gives the join's count.
+  `JoinCheckpoint` has `latest_ns`, `WindowCheckpoint` has
+  `closed_through_ns`, `clock_ns` and `window_start_ns`, and
+  `PartitionedWindowCheckpoint` has `closed_through_ns` and
+  `window_start_ns`, each last and optional.
 
 ### Changed (breaking): results that change, in windows
 

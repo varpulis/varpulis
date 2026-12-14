@@ -58,9 +58,10 @@ stream Settled = join(Order, Payments)
   fields of a source with no operator, or nothing. Each field is also
   given under its bare name, from the first source that carries it.
 
-When an event comes, it is matched with the latest event of each other source
-that has the same key value. An inner join emits one result per event that
-finds a match on every other source.
+When an event comes, it is matched with the event of each other source that
+has the same key value and that the join took last, among those its window
+holds ([Window Interaction](#window-interaction)). An inner join emits one
+result per event that finds a match on every other source.
 
 ### What a join refuses
 
@@ -85,8 +86,9 @@ join reads such a source by its event type, so the setting did not reach
 the join. Write it on the join, after `join(...)`, where it applies to
 every source.
 
-A `.where()` after the join tests the match the join made, with the latest
-event of each other source; it does not look for another pair in the window.
+A `.where()` after the join tests the match the join made, with the event of
+each other source it took last; it does not look for another pair in the
+window.
 
 A refused form, for reference:
 
@@ -130,9 +132,9 @@ stream Result = join(LeftEvent, RightEvent)
 
 **Behavior:**
 - Events are buffered per source within the window, by key value
-- When a new event arrives, it is matched with the latest buffered event of
-  each other source that has its key
-- Unmatched events expire when the window has passed
+- When a new event arrives, it is matched with the buffered event of each
+  other source that has its key and that the join took last
+- Events older than the latest time less the window are let go
 
 ---
 
@@ -238,21 +240,48 @@ stream Fulfilled = join(Order, Shipment, Invoice)
     .emit(order: Order.order_id, carrier: Shipment.carrier, total: Invoice.total)
 ```
 
-An event is matched with the latest event of each other source that has its
-key value: the join emits once all three have one within the window.
+An event is matched with the event of each other source that has its key
+value and that the join took last: the join emits once all three have one
+within the window.
 
 ---
 
 ## Window Interaction
 
-A join needs a time window, `.window(<duration>)`. When an event comes, it
-is matched with the latest event of each other side that has its key and is
+A join needs a time window, `.window(<duration>)`. The join holds, for each
+source and key, the events not older than the latest time it has taken less
+the window: its bound. When an event comes, it is matched with the event of
+each other side that has its key, is not older than the bound, and that the
+join took last. With events in time order, the bound is the event's own time
+less the window, and a match is
 stamped at most that long before it. Two keys are one when `==` calls them
 equal, as for a partition: `7` and `7.0` join, `7` and `"7"` do not. An event
 without its key field joins nothing, and counts in `filters_without_value`. A join without a window, or with a
 count, a slide or a session gap, is refused when the program loads (E013).
 Without one it kept its events a minute, whatever the program said, and it
 read no count, slide or gap.
+
+### Events Out of Order
+
+An event stamped before the bound comes too late: it joins nothing, gives
+nothing in an outer join either, and is not held. It counts in
+`late_events`, as an event a time window refuses does. An event out of
+order and not older than the bound is held, and is matched as any other: its
+match can be stamped after it.
+
+Each key keeps its events in the order the join took them. When a key holds
+1,000 events of one source, the join lets go of those older than the bound,
+then of the first it took, before it holds the next.
+
+### Snapshots
+
+A snapshot keeps the join's latest time and each event's time to the
+nanosecond, and each key's events in the order the join took them. In event
+time, a join restored from a snapshot this version writes gives what the
+join that never stopped gives: the same results, in the same order, and the
+same counts. A snapshot written by an earlier version keeps no latest time:
+the restore takes the latest time of the events it holds. A key that such a
+snapshot filed under two texts holds its events in time order.
 
 ### Window Time
 

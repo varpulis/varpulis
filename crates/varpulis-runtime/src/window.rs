@@ -140,8 +140,10 @@ fn millis(at: Option<DateTime<Utc>>) -> Option<i64> {
     at.map(|t| t.timestamp_millis())
 }
 
-fn from_millis(ms: Option<i64>) -> Option<DateTime<Utc>> {
-    ms.and_then(DateTime::from_timestamp_millis)
+/// A time to the nanosecond, as a snapshot keeps it beside its
+/// milliseconds: none when an `i64` does not hold it.
+fn nanos(at: Option<DateTime<Utc>>) -> Option<i64> {
+    at.and_then(|t| t.timestamp_nanos_opt())
 }
 
 /// The latest of two clocks.
@@ -267,7 +269,7 @@ impl TumblingWindow {
 
     pub fn restore(&mut self, cp: &WindowCheckpoint) {
         self.restore_partition(&cp.as_partition());
-        self.clock = from_millis(cp.clock_ms);
+        self.clock = cp.clock();
     }
 }
 
@@ -321,12 +323,14 @@ impl EventTimeWindow for TumblingWindow {
             closed_through_ms: millis(self.closed_through),
             since_emit: None,
             key: None,
+            closed_through_ns: nanos(self.closed_through),
+            window_start_ns: nanos(self.pending.first_time()),
         }
     }
 
     fn restore_partition(&mut self, cp: &PartitionedWindowCheckpoint) {
         self.pending = TimeOrdered::restored(&cp.events);
-        self.closed_through = from_millis(cp.closed_through_ms);
+        self.closed_through = cp.closed_through();
     }
 }
 
@@ -414,7 +418,7 @@ impl SlidingWindow {
 
     pub fn restore(&mut self, cp: &WindowCheckpoint) {
         self.restore_partition(&cp.as_partition());
-        self.clock = from_millis(cp.clock_ms);
+        self.clock = cp.clock();
     }
 
     /// Where the next window starts: on the series while the earliest event
@@ -485,13 +489,15 @@ impl EventTimeWindow for SlidingWindow {
             closed_through_ms: millis(self.closed_through),
             since_emit: None,
             key: None,
+            closed_through_ns: nanos(self.closed_through),
+            window_start_ns: nanos(self.next_start),
         }
     }
 
     fn restore_partition(&mut self, cp: &PartitionedWindowCheckpoint) {
         self.pending = TimeOrdered::restored(&cp.events);
-        self.next_start = from_millis(cp.window_start_ms);
-        self.closed_through = from_millis(cp.closed_through_ms);
+        self.next_start = cp.window_start();
+        self.closed_through = cp.closed_through();
     }
 }
 
@@ -597,7 +603,7 @@ impl SessionWindow {
 
     pub fn restore(&mut self, cp: &WindowCheckpoint) {
         self.restore_partition(&cp.as_partition());
-        self.clock = from_millis(cp.clock_ms);
+        self.clock = cp.clock();
     }
 
     /// File an event in the session it falls in, joining the sessions it
@@ -715,6 +721,8 @@ impl EventTimeWindow for SessionWindow {
             closed_through_ms: millis(self.closed_through),
             since_emit: None,
             key: None,
+            closed_through_ns: nanos(self.closed_through),
+            window_start_ns: None,
         }
     }
 
@@ -724,7 +732,7 @@ impl EventTimeWindow for SessionWindow {
         for se in &cp.events {
             self.insert(Arc::new(Event::from(se.clone())));
         }
-        self.closed_through = from_millis(cp.closed_through_ms);
+        self.closed_through = cp.closed_through();
     }
 }
 
@@ -945,6 +953,9 @@ impl<W: EventTimeWindow> Partitioned<W> {
             closed_through_ms: None,
             clock_ms: millis(self.clock),
             since_emit: None,
+            closed_through_ns: None,
+            clock_ns: nanos(self.clock),
+            window_start_ns: None,
         }
     }
 
@@ -967,7 +978,7 @@ impl<W: EventTimeWindow> Partitioned<W> {
                 self.windows.insert(key, window);
             }
         }
-        self.clock = from_millis(cp.clock_ms);
+        self.clock = cp.clock();
     }
 }
 
@@ -1161,6 +1172,9 @@ impl CountWindow {
             closed_through_ms: None,
             clock_ms: None,
             since_emit: None,
+            closed_through_ns: None,
+            clock_ns: None,
+            window_start_ns: None,
         }
     }
 
@@ -1249,6 +1263,9 @@ impl SlidingCountWindow {
             closed_through_ms: None,
             clock_ms: None,
             since_emit: Some(self.events_since_emit),
+            closed_through_ns: None,
+            clock_ns: None,
+            window_start_ns: None,
         }
     }
 

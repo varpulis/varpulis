@@ -146,7 +146,14 @@ fn clocks(program: &Program) -> Value {
         ]),
         "timers": snapshot["timers"].clone(),
         "sequences": each(&snapshot["sase_states"], &["watermark_ms", "max_timestamp_ms", "type_clocks_ms"]),
-        "windows": each(&snapshot["window_states"], &["clock_ms", "window_start_ms", "closed_through_ms"]),
+        "windows": each(&snapshot["window_states"], &[
+            "clock_ms",
+            "clock_ns",
+            "window_start_ms",
+            "window_start_ns",
+            "closed_through_ms",
+            "closed_through_ns",
+        ]),
     })
 }
 

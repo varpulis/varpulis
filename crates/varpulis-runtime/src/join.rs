@@ -7,7 +7,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
 use chrono::{DateTime, Duration, Utc};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{debug, trace};
 use varpulis_core::ast::JoinType;
 use varpulis_core::{time_range, PartitionKey, Value};
@@ -50,6 +50,16 @@ pub struct JoinBuffer {
     /// `.on()` also takes for it: the result gives the source's fields under
     /// both ([`varpulis_core::validate::join::second_names`]).
     second_names: FxHashMap<String, String>,
+    /// The latest time of an event the join has taken. Less the window, it
+    /// is the join's bound: the join holds no event older, and no event
+    /// older joins.
+    latest: Option<DateTime<Utc>>,
+    /// Events dropped for being older than the bound when they came.
+    late_events: u64,
+    /// Whether every key holds its events in time order, as each does
+    /// while no event comes out of order: the events older than a time are
+    /// then the first ones.
+    in_time_order: bool,
 }
 
 impl JoinBuffer {
@@ -85,6 +95,9 @@ impl JoinBuffer {
             join_type: JoinType::Inner,
             without_key: 0,
             second_names: FxHashMap::default(),
+            latest: None,
+            late_events: 0,
+            in_time_order: true,
         }
     }
 
@@ -117,6 +130,11 @@ impl JoinBuffer {
     /// # Returns
     /// If events from all sources with matching keys exist within the window,
     /// returns a correlated event containing fields from all sources.
+    ///
+    /// The join holds, per source and key, the events not older than the
+    /// latest time it has taken less its window, and an event joins only
+    /// those. An event older than that bound comes too late: it joins
+    /// nothing, is not held, and counts in [`Self::late_events`].
     pub fn add_event(&mut self, source_name: &str, event: Event) -> Option<Event> {
         // The field `.on()` keys this source by. The engine resolves one for
         // every source when it loads the join, or refuses it (E016); a
@@ -150,22 +168,41 @@ impl JoinBuffer {
             key_value
         );
 
-        // Clean up expired events (uses expiry queue for O(log n) instead of O(n))
-        self.cleanup_expired(event.timestamp);
+        // The latest time taken, this event's included, less the window.
+        let at = event.timestamp;
+        let latest = self.latest.map_or(at, |latest| latest.max(at));
+        let bound = time_range::sub(latest, self.window_duration);
+        if at < bound {
+            debug!(
+                "JoinBuffer: event from '{}' at {} is older than the bound {}: dropped",
+                source_name, at, bound
+            );
+            self.late_events += 1;
+            return None;
+        }
+        self.latest = Some(latest);
 
-        // Add event to the appropriate buffer
+        // Lets go of old events, for memory only.
+        self.cleanup_expired(latest);
+
         if let Some(source_buffer) = self.buffers.get_mut(source_name) {
             let key_events = source_buffer.entry(key_value.clone()).or_default();
 
-            // Enforce max events limit
+            // The cap counts the events not older than the bound, and lets
+            // go of the first taken.
+            if key_events.len() >= self.max_events_per_key {
+                drop_older(key_events, bound, self.in_time_order);
+            }
             while key_events.len() >= self.max_events_per_key {
                 key_events.remove(0);
             }
-
-            key_events.push((event.timestamp, event.clone()));
+            if key_events.last().is_some_and(|(last, _)| at < *last) {
+                self.in_time_order = false;
+            }
+            key_events.push((at, event));
 
             // Add to expiry queue for efficient GC
-            let expiry_time = time_range::add(event.timestamp, self.window_duration);
+            let expiry_time = time_range::add(at, self.window_duration);
             self.expiry_queue.push(Reverse((
                 expiry_time,
                 source_name.to_string(),
@@ -175,21 +212,22 @@ impl JoinBuffer {
 
         // Try to correlate events
         let source = source_name.to_string();
-        self.try_correlate(&key_value, event.timestamp, Some(&source))
+        self.try_correlate(&key_value, bound, Some(&source))
     }
 
     /// Try to find a matching event set for the given key.
     ///
     /// For inner joins: requires events from all sources.
     /// For outer joins: emits with `Value::Null` for missing source fields.
+    ///
+    /// Each source gives the event of the key it took last among those not
+    /// older than `bound`.
     fn try_correlate(
         &mut self,
         key_value: &PartitionKey,
-        current_time: DateTime<Utc>,
+        bound: DateTime<Utc>,
         triggering_source: Option<&str>,
     ) -> Option<Event> {
-        let cutoff = time_range::sub(current_time, self.window_duration);
-
         // Collect events per source (Some = found, None = missing)
         let mut source_events: Vec<(&str, Option<&Event>)> = Vec::new();
         let mut missing_count = 0;
@@ -200,7 +238,7 @@ impl JoinBuffer {
                     let valid_event = key_events
                         .iter()
                         .rev()
-                        .find(|(ts, _)| *ts >= cutoff)
+                        .find(|(ts, _)| *ts >= bound)
                         .map(|(_, e)| e);
 
                     match valid_event {
@@ -336,48 +374,50 @@ impl JoinBuffer {
         correlated
     }
 
-    /// Remove events that have expired (outside the window)
+    /// Let go of the events older than the bound, the latest time less the
+    /// window, on the keys the expiry queue names.
     ///
-    /// Uses an expiry queue for O(log n) cleanup instead of O(n) iteration over all keys.
-    /// Only runs periodically based on gc_interval to avoid overhead on every event.
-    fn cleanup_expired(&mut self, current_time: DateTime<Utc>) {
+    /// Memory only: such an event joins nothing, and the cap does not count
+    /// it. Runs once per `gc_interval` of event time.
+    fn cleanup_expired(&mut self, latest: DateTime<Utc>) {
         // Check if enough time has passed since last GC
         if let Some(last_gc) = self.last_gc {
-            if current_time - last_gc < self.gc_interval {
+            if latest - last_gc < self.gc_interval {
                 return;
             }
         }
-        self.last_gc = Some(current_time);
+        self.last_gc = Some(latest);
 
-        let cutoff = time_range::sub(current_time, self.window_duration);
+        let bound = time_range::sub(latest, self.window_duration);
 
-        // Process only expired entries from the queue - O(k log n) where k is expired entries
+        // An entry is due once its event is older than the bound. While
+        // every key holds its events in time order, the key of each entry
+        // lets go of its first events; else each key is looked through
+        // once, after the queue.
+        let mut due: FxHashSet<(String, PartitionKey)> = FxHashSet::default();
         while let Some(Reverse((expiry_time, _, _))) = self.expiry_queue.peek() {
-            if *expiry_time > current_time {
-                // No more expired entries
+            if *expiry_time >= latest {
                 break;
             }
-
-            // Pop the expired entry (safe: we just peeked it above)
             let Some(Reverse((_, source, key))) = self.expiry_queue.pop() else {
                 break;
             };
-
-            // Clean up the specific key in the specific source buffer
-            if let Some(source_buffer) = self.buffers.get_mut(&source) {
-                if let Some(key_events) = source_buffer.get_mut(&key) {
-                    // Use binary search to find expired events
-                    let cutoff_idx = key_events.partition_point(|(ts, _)| *ts < cutoff);
-                    if cutoff_idx > 0 {
-                        key_events.drain(..cutoff_idx);
-                    }
-                    // Remove the key entry if empty
-                    if key_events.is_empty() {
-                        source_buffer.remove(&key);
-                    }
-                }
+            if self.in_time_order {
+                drop_older_of(&mut self.buffers, &source, &key, bound, true);
+            } else {
+                due.insert((source, key));
             }
         }
+        for (source, key) in due {
+            drop_older_of(&mut self.buffers, &source, &key, bound, false);
+        }
+    }
+
+    /// Events dropped for being older than the latest time the join had
+    /// taken less its window when they came: each joined nothing, gave
+    /// nothing in an outer join, and was not held.
+    pub const fn late_events(&self) -> u64 {
+        self.late_events
     }
 
     /// The field each source is keyed by.
@@ -413,18 +453,26 @@ impl JoinBuffer {
 }
 
 impl JoinBuffer {
-    /// Create a checkpoint of the join buffer state.
+    /// Create a checkpoint of the join buffer state: its latest time, and
+    /// each key's events not older than the bound, in the order the join
+    /// took them.
     pub fn checkpoint(&self) -> crate::persistence::JoinCheckpoint {
         use crate::persistence::SerializableEvent;
+        let bound = self
+            .latest
+            .map(|latest| time_range::sub(latest, self.window_duration));
         let mut buffers = HashMap::new();
         for (source, keyed_buffer) in &self.buffers {
             let mut keyed = HashMap::new();
             for (key, events) in keyed_buffer {
                 let serialized: Vec<(i64, SerializableEvent)> = events
                     .iter()
+                    .filter(|(ts, _)| bound.is_none_or(|bound| *ts >= bound))
                     .map(|(ts, e)| (ts.timestamp_millis(), SerializableEvent::from(e)))
                     .collect();
-                keyed.insert(key.snapshot_text(), serialized);
+                if !serialized.is_empty() {
+                    keyed.insert(key.snapshot_text(), serialized);
+                }
             }
             buffers.insert(source.clone(), keyed);
         }
@@ -438,10 +486,18 @@ impl JoinBuffer {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             window_duration_ms: self.window_duration.num_milliseconds(),
+            latest_ns: self.latest.and_then(|t| t.timestamp_nanos_opt()),
         }
     }
 
     /// Restore join buffer state from a checkpoint.
+    ///
+    /// Each key holds its events in the order the snapshot wrote them, the
+    /// order the join took them, each at the time the event carries. A
+    /// snapshot written before keys had a kind can file one key under two
+    /// texts: that key holds its events in time order, those of one time in
+    /// the order of the texts. A snapshot written before the join kept its
+    /// latest time gives the latest time of the events it holds.
     pub fn restore(&mut self, cp: &crate::persistence::JoinCheckpoint) {
         use std::cmp::Reverse;
 
@@ -449,6 +505,8 @@ impl JoinBuffer {
 
         self.buffers.clear();
         self.expiry_queue = BinaryHeap::new();
+        self.last_gc = None;
+        let mut latest = cp.latest_ns.map(DateTime::from_timestamp_nanos);
 
         // Each event is filed under the key its own join field gives: a
         // snapshot written before keys had a kind filed `7` and `"7"` under
@@ -456,12 +514,21 @@ impl JoinBuffer {
         for (source, keyed) in &cp.buffers {
             let field = self.join_keys.get(source).cloned();
             let mut keyed_buffer: KeyedEventBuffer = FxHashMap::default();
-            for (text, events) in keyed {
-                for (ts_ms, se) in events {
-                    let Some(ts) = DateTime::from_timestamp_millis(*ts_ms) else {
+            let mut texts: Vec<_> = keyed.iter().collect();
+            texts.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            let mut text_of: FxHashMap<PartitionKey, &str> = FxHashMap::default();
+            let mut under_two: Vec<PartitionKey> = Vec::new();
+            for (text, events) in texts {
+                for (_, se) in events {
+                    let Some(ts) = se
+                        .timestamp_ns
+                        .map(DateTime::from_timestamp_nanos)
+                        .or_else(|| DateTime::from_timestamp_millis(se.timestamp_ms))
+                    else {
                         continue;
                     };
-                    let event = Event::from(se.clone());
+                    let mut event = Event::from(se.clone());
+                    event.timestamp = ts;
                     // `EngineCheckpoint::check_partition_texts` refuses a
                     // text naming a key nested too deep before a restore.
                     let Some(key) = field
@@ -474,17 +541,71 @@ impl JoinBuffer {
                         self.without_key += 1;
                         continue;
                     };
+                    if cp.latest_ns.is_none() {
+                        latest = Some(latest.map_or(ts, |latest| latest.max(ts)));
+                    }
+                    match text_of.get(&key) {
+                        None => {
+                            text_of.insert(key.clone(), text.as_str());
+                        }
+                        Some(first) if *first != text.as_str() && !under_two.contains(&key) => {
+                            under_two.push(key.clone());
+                        }
+                        Some(_) => {}
+                    }
                     let expiry_time = time_range::add(ts, self.window_duration);
                     self.expiry_queue
                         .push(Reverse((expiry_time, source.clone(), key.clone())));
                     keyed_buffer.entry(key).or_default().push((ts, event));
                 }
             }
-            for events in keyed_buffer.values_mut() {
-                events.sort_by_key(|(ts, _)| *ts);
+            // A stable sort: one time keeps the order of the texts.
+            for key in &under_two {
+                if let Some(events) = keyed_buffer.get_mut(key) {
+                    events.sort_by_key(|(ts, _)| *ts);
+                }
             }
             self.buffers.insert(source.clone(), keyed_buffer);
         }
+        for source in &self.sources {
+            self.buffers.entry(source.clone()).or_default();
+        }
+        self.latest = latest;
+        self.in_time_order = self
+            .buffers
+            .values()
+            .flat_map(FxHashMap::values)
+            .all(|events| events.is_sorted_by_key(|(ts, _)| *ts));
+    }
+}
+
+/// Let go of the events of `source` and `key` older than `bound`, and of
+/// the key once it holds none.
+fn drop_older_of(
+    buffers: &mut FxHashMap<String, KeyedEventBuffer>,
+    source: &str,
+    key: &PartitionKey,
+    bound: DateTime<Utc>,
+    in_time_order: bool,
+) {
+    if let Some(source_buffer) = buffers.get_mut(source) {
+        if let Some(key_events) = source_buffer.get_mut(key) {
+            drop_older(key_events, bound, in_time_order);
+            if key_events.is_empty() {
+                source_buffer.remove(key);
+            }
+        }
+    }
+}
+
+/// Let go of a key's events older than `bound`. While every key holds its
+/// events in time order, those are the first ones.
+fn drop_older(events: &mut Vec<(DateTime<Utc>, Event)>, bound: DateTime<Utc>, in_time_order: bool) {
+    if in_time_order {
+        let old = events.partition_point(|(ts, _)| *ts < bound);
+        events.drain(..old);
+    } else {
+        events.retain(|(ts, _)| *ts >= bound);
     }
 }
 
@@ -803,6 +924,7 @@ mod tests {
             sources: vec!["A".to_string()],
             join_keys: std::iter::once(("A".to_string(), "k".to_string())).collect(),
             window_duration_ms: 3_600_000,
+            latest_ns: None,
         };
         let mut join_keys = FxHashMap::default();
         join_keys.insert("A".to_string(), "k".to_string());
@@ -1141,5 +1263,129 @@ mod tests {
         second.insert("Pp".to_string(), "Payment".to_string());
         let named = joined(second);
         assert_eq!(named.get("Payment.value"), Some(&Value::Float(1.0)));
+    }
+
+    /// A join keyed by `k` on `A` and `B`, with a window of a minute.
+    fn keyed_join(max_events: usize) -> JoinBuffer {
+        let sources = vec!["A".to_string(), "B".to_string()];
+        let mut join_keys = FxHashMap::default();
+        join_keys.insert("A".to_string(), "k".to_string());
+        join_keys.insert("B".to_string(), "k".to_string());
+        JoinBuffer::new(sources, join_keys, Duration::minutes(1)).with_max_events(max_events)
+    }
+
+    /// An event of `source` at `ms` past a fixed time, of key `k`.
+    fn at(source: &str, ms: i64, k: Value, x: i64) -> Event {
+        Event::new(source)
+            .with_timestamp(DateTime::from_timestamp_millis(1_775_990_400_000 + ms).unwrap())
+            .with_field("k", k)
+            .with_field("x", x)
+    }
+
+    /// The cap lets go of the event at 70 s, the latest the join took: a
+    /// restore keeps the latest time all the same, and a B at 9.5 s is
+    /// older than the bound, 10 s, before and after it.
+    #[test]
+    fn a_restore_keeps_the_latest_time_of_an_event_the_cap_let_go_of() {
+        let mut join = keyed_join(3);
+        for (s, x) in [(70, 0), (69, 1), (68, 2), (67, 3)] {
+            assert!(join
+                .add_event("A", at("A", s * 1000, Value::Int(1), x))
+                .is_none());
+        }
+        let cp = join.checkpoint();
+        assert_eq!(cp.buffers["A"].values().map(Vec::len).sum::<usize>(), 3);
+        let mut restored = keyed_join(3);
+        restored.restore(&cp);
+        for j in [&mut join, &mut restored] {
+            assert!(j.add_event("B", at("B", 9_500, Value::Int(1), 9)).is_none());
+            assert_eq!(j.late_events(), 1);
+            let joined = j.add_event("B", at("B", 10_000, Value::Int(1), 9));
+            assert_eq!(
+                joined.and_then(|e| e.get("A.x").cloned()),
+                Some(Value::Int(3))
+            );
+        }
+    }
+
+    /// Key 1 took its events at 10 s then at 5 s: a restore keeps that
+    /// order, and a B joins the one taken last. A snapshot written before
+    /// keys had a kind filed `7` and `7.0`, one key, under two texts: that
+    /// key holds its events in time order.
+    #[test]
+    fn a_restore_keeps_the_order_the_join_took_each_keys_events_in() {
+        let mut join = keyed_join(1000);
+        join.add_event("A", at("A", 10_000, Value::Int(1), 1));
+        join.add_event("A", at("A", 5_000, Value::Int(1), 2));
+        let mut cp = join.checkpoint();
+        let side = cp.buffers.get_mut("A").unwrap();
+        for (text, ms, seven, x) in [
+            ("7", 12_000, Value::Int(7), 1),
+            ("7.0", 5_000, Value::Float(7.0), 2),
+        ] {
+            let event = at("A", ms, seven, x);
+            side.insert(
+                text.to_string(),
+                vec![(
+                    event.timestamp.timestamp_millis(),
+                    crate::persistence::SerializableEvent::from(&event),
+                )],
+            );
+        }
+        let mut restored = keyed_join(1000);
+        restored.restore(&cp);
+        let joined = |j: &mut JoinBuffer, k: Value| {
+            j.add_event("B", at("B", 13_000, k, 0))
+                .and_then(|e| e.get("A.x").cloned())
+        };
+        assert_eq!(joined(&mut join, Value::Int(1)), Some(Value::Int(2)));
+        assert_eq!(joined(&mut restored, Value::Int(1)), Some(Value::Int(2)));
+        assert_eq!(joined(&mut restored, Value::Int(7)), Some(Value::Int(1)));
+    }
+
+    /// A snapshot written before the join kept its latest time: the
+    /// restore takes the latest time of the events it holds, 61 s, and a B
+    /// at 0.5 s is older than the bound.
+    #[test]
+    fn a_snapshot_without_the_latest_time_takes_the_latest_its_events_hold() {
+        let mut join = keyed_join(1000);
+        join.add_event("A", at("A", 61_000, Value::Int(1), 1));
+        join.add_event("A", at("A", 30_000, Value::Int(1), 2));
+        let mut cp = join.checkpoint();
+        assert!(cp.latest_ns.is_some());
+        cp.latest_ns = None;
+        let mut restored = keyed_join(1000);
+        restored.restore(&cp);
+        assert!(restored
+            .add_event("B", at("B", 500, Value::Int(1), 0))
+            .is_none());
+        assert_eq!(restored.late_events(), 1);
+        let joined = restored.add_event("B", at("B", 2_000, Value::Int(1), 0));
+        assert_eq!(
+            joined.and_then(|e| e.get("A.x").cloned()),
+            Some(Value::Int(2))
+        );
+    }
+
+    /// Key 1 took its events at 45 s, 30 s and 35 s. At 100 s the bound is
+    /// 40 s: collection lets go of the events at 30 s and 35 s, and keeps
+    /// the one at 45 s, which a B at 100 s joins.
+    #[test]
+    fn collection_lets_go_of_no_event_the_bound_holds() {
+        let mut join = keyed_join(1000);
+        for (s, x) in [(45, 1), (30, 2), (35, 3)] {
+            assert!(join
+                .add_event("A", at("A", s * 1000, Value::Int(1), x))
+                .is_none());
+        }
+        assert!(join
+            .add_event("A", at("A", 100_000, Value::Int(2), 4))
+            .is_none());
+        assert_eq!(join.stats().events_per_source["A"], 2);
+        let joined = join.add_event("B", at("B", 100_000, Value::Int(1), 9));
+        assert_eq!(
+            joined.and_then(|e| e.get("A.x").cloned()),
+            Some(Value::Int(1))
+        );
     }
 }

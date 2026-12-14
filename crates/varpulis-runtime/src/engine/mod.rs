@@ -1803,6 +1803,7 @@ impl Engine {
             c.values_left_out += stream.values_left_out;
             if let Some(join) = &stream.join_buffer {
                 c.filters_without_value += join.events_without_key();
+                c.late_events += join.late_events();
             }
             if let Some(sase) = &stream.sase_engine {
                 c.runs_dropped += sase.total_runs_dropped;

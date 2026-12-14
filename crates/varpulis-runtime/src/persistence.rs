@@ -735,6 +735,18 @@ pub struct WindowCheckpoint {
     /// A sliding count window: the events taken since its last result.
     #[serde(default)]
     pub since_emit: Option<usize>,
+    /// [`Self::closed_through_ms`] to the nanosecond, when an `i64` holds
+    /// it. A restore reads it first.
+    #[serde(default)]
+    pub closed_through_ns: Option<i64>,
+    /// [`Self::clock_ms`] to the nanosecond, when an `i64` holds it. A
+    /// restore reads it first.
+    #[serde(default)]
+    pub clock_ns: Option<i64>,
+    /// [`Self::window_start_ms`] to the nanosecond, when an `i64` holds it.
+    /// A restore reads it first.
+    #[serde(default)]
+    pub window_start_ns: Option<i64>,
 }
 
 impl WindowCheckpoint {
@@ -748,8 +760,17 @@ impl WindowCheckpoint {
             window_start_ms: window.window_start_ms,
             closed_through_ms: window.closed_through_ms,
             clock_ms: clock.map(|t| t.timestamp_millis()),
+            closed_through_ns: window.closed_through_ns,
+            clock_ns: clock.and_then(|t| t.timestamp_nanos_opt()),
+            window_start_ns: window.window_start_ns,
             ..Self::default()
         }
+    }
+
+    /// The window's clock: to the nanosecond, or to the millisecond in a
+    /// snapshot written before it kept the nanoseconds.
+    pub(crate) fn clock(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        time_of(self.clock_ns, self.clock_ms)
     }
 
     /// What [`Self::single`] took.
@@ -760,7 +781,18 @@ impl WindowCheckpoint {
             closed_through_ms: self.closed_through_ms.or(self.last_emit_ms),
             since_emit: None,
             key: None,
+            closed_through_ns: self.closed_through_ns,
+            window_start_ns: self.window_start_ns,
         }
+    }
+}
+
+/// A time a snapshot holds: in nanoseconds when it holds them, else in
+/// milliseconds.
+fn time_of(ns: Option<i64>, ms: Option<i64>) -> Option<chrono::DateTime<chrono::Utc>> {
+    match ns {
+        Some(ns) => Some(chrono::DateTime::from_timestamp_nanos(ns)),
+        None => ms.and_then(chrono::DateTime::from_timestamp_millis),
     }
 }
 
@@ -783,9 +815,26 @@ pub struct PartitionedWindowCheckpoint {
     /// event.
     #[serde(default)]
     pub key: Option<SerializableValue>,
+    /// See [`WindowCheckpoint::closed_through_ns`].
+    #[serde(default)]
+    pub closed_through_ns: Option<i64>,
+    /// See [`WindowCheckpoint::window_start_ns`].
+    #[serde(default)]
+    pub window_start_ns: Option<i64>,
 }
 
 impl PartitionedWindowCheckpoint {
+    /// The end of the last window closed: to the nanosecond, or to the
+    /// millisecond in a snapshot written before it kept the nanoseconds.
+    pub(crate) fn closed_through(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        time_of(self.closed_through_ns, self.closed_through_ms)
+    }
+
+    /// A sliding window's next start, read as [`Self::closed_through`] is.
+    pub(crate) fn window_start(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        time_of(self.window_start_ns, self.window_start_ms)
+    }
+
     /// This checkpoint, filed under `key`.
     pub(crate) fn with_key(self, key: &varpulis_core::PartitionKey) -> Self {
         Self {
@@ -2044,6 +2093,7 @@ impl EngineCheckpoint {
                 sources: _,
                 join_keys: _,
                 window_duration_ms: _,
+                latest_ns: _,
             } = join;
             buffers
                 .values()
@@ -2103,6 +2153,9 @@ fn window_within(window: &WindowCheckpoint) -> bool {
         closed_through_ms: _,
         clock_ms: _,
         since_emit: _,
+        closed_through_ns: _,
+        clock_ns: _,
+        window_start_ns: _,
     } = window;
     events.iter().all(event_within)
         && partitions.values().all(|partition| {
@@ -2112,6 +2165,8 @@ fn window_within(window: &WindowCheckpoint) -> bool {
                 closed_through_ms: _,
                 since_emit: _,
                 key,
+                closed_through_ns: _,
+                window_start_ns: _,
             } = partition;
             events.iter().all(event_within) && key.iter().all(value_within)
         })
@@ -2382,7 +2437,10 @@ pub struct StackEntryCheckpoint {
 /// Checkpoint for a join buffer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JoinCheckpoint {
-    /// Buffered events: source_name -> (key_value -> Vec<(timestamp_ms, event)>)
+    /// Buffered events: source name -> (key text -> the key's events, in the
+    /// order the join took them). The first of each pair is the event's
+    /// time in milliseconds, for older readers: a restore reads the time
+    /// the event carries.
     pub buffers: HashMap<String, HashMap<String, Vec<(i64, SerializableEvent)>>>,
     /// Source stream names
     pub sources: Vec<String>,
@@ -2390,6 +2448,11 @@ pub struct JoinCheckpoint {
     pub join_keys: HashMap<String, String>,
     /// Window duration in milliseconds
     pub window_duration_ms: i64,
+    /// The latest time of an event the join had taken, in nanoseconds. A
+    /// snapshot written before it was kept has none: the restore takes the
+    /// latest time of the events it holds.
+    #[serde(default)]
+    pub latest_ns: Option<i64>,
 }
 
 /// Checkpoint for per-source watermark tracking.

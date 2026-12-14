@@ -88,8 +88,15 @@ host picks up where it was. `varpulis simulate` sets no grace: a replay is
 judged in event time alone, and gives the same alerts however fast it runs.
 
 A snapshot keeps every time window: its events, the windows it has given
-and its stream's clock, so a restored program gives the results of one
-that never stopped.
+and its stream's clock, each time to the nanosecond. In event time, a
+program restored from a snapshot gives what the program that never
+stopped gives: the same results, in the same order, and the same counts.
+This holds for the snapshots this version writes. One written by an
+earlier version keeps these times to the millisecond: after a restore
+from it, an event inside the millisecond of a window's end can be taken
+where the program that never stopped refused it, or the other way round,
+and windows of several keys that close inside one millisecond can give
+their results in another order.
 
 Both execution paths close windows this way: the synchronous one, which
 `varpulis simulate` and a Vejas detect unit run, and the asynchronous one.

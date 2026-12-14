@@ -6,8 +6,8 @@
 //! before it hold. The counts are the same with seven runs waiting and
 //! with eight, where the predicate index files the runs.
 //!
-//! In event time, a sequence restored from a snapshot gives what the
-//! sequence that never stopped gives, under any budget: the same matches,
+//! In event time, a program restored from a snapshot gives what the
+//! program that never stopped gives, under any budget: the same results,
 //! in the same order, and the same counts. An event visits the runs the
 //! engine lists, then the runs the index wakes, each in the order the
 //! engine created them. A snapshot does not keep the state of a
