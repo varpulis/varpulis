@@ -301,9 +301,8 @@ fn a_snapshot_of_a_restored_program_resumes_as_the_program_that_never_stopped() 
                 }
                 let mut mid = compile(src, budget);
                 mid.restore(&never.snapshot().unwrap()).unwrap();
-                for e in &events[cut..cut + 1] {
-                    assert_eq!(feed(&mut mid, e), feed(&mut never, e));
-                }
+                let e = &events[cut];
+                assert_eq!(feed(&mut mid, e), feed(&mut never, e));
                 let mut back = compile(src, budget);
                 back.restore(&mid.snapshot().unwrap()).unwrap();
                 for e in &events[cut + 1..] {
