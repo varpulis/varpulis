@@ -2219,7 +2219,7 @@ pub(crate) fn partition_key_from_text(
 }
 
 /// Checkpoint for SASE+ pattern matching engine state.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SaseCheckpoint {
     /// Non-partitioned active runs
     pub active_runs: Vec<RunCheckpoint>,
@@ -2435,7 +2435,7 @@ pub struct StackEntryCheckpoint {
 }
 
 /// Checkpoint for a join buffer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct JoinCheckpoint {
     /// Buffered events: source name -> (key text -> the key's events, in the
     /// order the join took them). The first of each pair is the event's
@@ -2456,7 +2456,7 @@ pub struct JoinCheckpoint {
 }
 
 /// Checkpoint for per-source watermark tracking.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WatermarkCheckpoint {
     /// Per-source watermark state
     pub sources: HashMap<String, SourceWatermarkCheckpoint>,

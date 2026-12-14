@@ -184,9 +184,9 @@ pub struct Program {
     /// (the same schema on every payload) decode with no key allocations.
     decoder: EventDecoder,
     /// What [`Program::losses`] reports is counted since this `Program` was
-    /// built, across restores: the engine's own counters restart from the
-    /// snapshot's on [`Program::restore`], so what was counted before is
-    /// carried here and the engine's value at the restore is the new base.
+    /// built, across restores: on [`Program::restore`] a pattern's counters
+    /// take the snapshot's values, so what was counted before is carried
+    /// here and the engine's value at the restore is the new base.
     losses_carried: LossCounters,
     losses_base: LossCounters,
     /// Events whose time fields held no time in an accepted form, given the
@@ -716,8 +716,8 @@ impl Program {
     /// gives it to [`Program::restore`] on a `Program` compiled from the
     /// same source.
     ///
-    /// Not in it: trend aggregates (`.trend_aggregate()`) and forecasts
-    /// (`.forecast()`), which start empty after a restore.
+    /// Not in it: the state of a forecast (`.forecast()`), which a restore
+    /// leaves as it is.
     ///
     /// Every value reads back as it was written, an event's fields in their
     /// order. In JSON, a float that is not finite is written as `"NaN"`,
@@ -737,10 +737,18 @@ impl Program {
     }
 
     /// Put back what [`Program::snapshot`] returned, on a program compiled
-    /// from the same source. The host then resumes its input just after the
-    /// position the snapshot stands for; what it feeds again is judged as if
-    /// for the first time, so a sequence opened before the snapshot closes
-    /// on the event that arrives after the restart.
+    /// from the same source: one just compiled, or this one after it went
+    /// on past the snapshot, which then holds nothing of what it did since.
+    /// The host then resumes its input just after the position the snapshot
+    /// stands for; what it feeds again is judged as if for the first time,
+    /// so a sequence opened before the snapshot closes on the event that
+    /// arrives after the restart. [`Program::losses`] counts on: what the
+    /// program counted before the restore stays counted.
+    ///
+    /// A forecast (`.forecast()`) is not in a snapshot, and a restore leaves
+    /// it as it is: in a program just compiled it learns again from the
+    /// events that follow, its warm-up first; in one that ran it keeps what
+    /// it learned.
     ///
     /// A snapshot whose checkpoint nests deeper than any checkpoint can, a
     /// value or a partition key in it nested past 64 levels, and a float

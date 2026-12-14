@@ -157,8 +157,13 @@ impl PerSourceWatermarkTracker {
         }
     }
 
-    /// Restore tracker state from a checkpoint.
+    /// Restore tracker state from a checkpoint. A source it does not name
+    /// keeps its tolerance and has seen nothing.
     pub fn restore(&mut self, cp: &WatermarkCheckpoint) {
+        for sw in self.sources.values_mut() {
+            sw.watermark = None;
+            sw.max_timestamp = None;
+        }
         for (name, scp) in &cp.sources {
             let sw = self
                 .sources

@@ -820,9 +820,10 @@ An operation has a value or none. An expression without a value makes a
   visits the runs the engine lists, then the runs the index wakes, each in
   the order the engine created them. A run that leaves an `or` is filed in
   the index when the pass that settles its families ends. A snapshot does
-  not keep the state of a `.forecast()`: after a restore into a newly
-  compiled program, the forecast learns again from the events that follow,
-  its warm-up first.
+  not keep the state of a `.forecast()`, and a restore leaves it as it is:
+  in a newly compiled program, the forecast learns again from the events
+  that follow, its warm-up first; in one that ran, it keeps what it
+  learned.
 - A snapshot keeps a pattern's times to the nanosecond: its watermark, its
   latest time, its clock per event type, and each run's start and
   deadline, in `_ns` fields beside the millisecond ones, which stay. Each
@@ -839,8 +840,20 @@ An operation has a value or none. An expression without a value makes a
 
 In event time, a program restored from a snapshot gives what the program
 that never stopped gives, under any budget: the same results, in the same
-order, and the same counts. This holds for the snapshots this version
-writes. A snapshot does not keep the state of a `.forecast()` (above).
+order, and the same counts, whether it was just compiled or went on past
+the snapshot. This holds for the snapshots this version writes. A snapshot
+does not keep the state of a `.forecast()` (above).
+
+- A restore replaces the state a program holds, whatever it did since the
+  snapshot, but that of a forecast (above): the clock of each event type,
+  the latest time read of each type, each window, sequence and join are
+  the snapshot's. A count window
+  partitioned by a key keeps none of the keys opened since, and a stream
+  the snapshot holds nothing of starts afresh. What the host set stays:
+  the budgets, the functions, the sinks, the outputs not yet taken, the
+  idle grace and the context name. `Program::losses` counts on: what the
+  program counted before the restore stays counted. A snapshot the restore
+  refuses leaves the program as it was.
 
 - A time window keeps its times to the nanosecond in a snapshot: the end
   of the last window it closed, its clock, and a sliding window's next

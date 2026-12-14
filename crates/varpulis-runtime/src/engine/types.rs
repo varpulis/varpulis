@@ -61,7 +61,8 @@ pub struct EngineMetrics {
 ///
 /// In event time, a program restored from a snapshot goes on as the
 /// program that never stopped, under any budget: each later event adds the
-/// same to each counter, and gives the same results in the same order. This
+/// same to each counter, and gives the same results in the same order,
+/// whether the program was just compiled or went on past the snapshot. This
 /// holds for the snapshots this version writes, which keep the times of
 /// sequences, windows and joins to the nanosecond. One written by an
 /// earlier version keeps some of them to the millisecond, and a restore
@@ -69,9 +70,9 @@ pub struct EngineMetrics {
 /// millisecond. Sequences under processing time
 /// (`VARPULIS_SASE_TIME=processing`) follow the wall clock, which goes on
 /// while a program is stopped, and are left out. A snapshot does not keep
-/// the state of a `.forecast()`: after a restore into a newly compiled
-/// program, the forecast learns again from the events that follow, its
-/// warm-up first.
+/// the state of a `.forecast()`, and a restore leaves it as it is: in a
+/// newly compiled program, the forecast learns again from the events that
+/// follow, its warm-up first; in one that ran, it keeps what it learned.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LossCounters {

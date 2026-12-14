@@ -906,11 +906,13 @@ event has no value, not every run of its partition. A partition of a run or
 two never builds one. A snapshot records which indexes were on, and a restore
 puts them back. In event time, a program restored from a snapshot this
 version writes gives what the program that never stopped gives, under any
-budget: the same matches, in the same order, and the same counts. Under
+budget: the same matches, in the same order, and the same counts, whether
+it was just compiled or went on past the snapshot. Under
 processing time (`VARPULIS_SASE_TIME=processing`), deadlines follow the wall
 clock, and a restore can give other matches. A snapshot does not keep the
-state of a `.forecast()`: after a restore into a newly compiled program, the
-forecast learns again from the events that follow, its warm-up first.
+state of a `.forecast()`, and a restore leaves it as it is: in a newly
+compiled program, the forecast learns again from the events that follow, its
+warm-up first; in one that ran, it keeps what it learned.
 `VARPULIS_SASE_INDEX=1` forces the index, `0` disables it.
 
 ### Without Partitioning
