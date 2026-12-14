@@ -6,12 +6,13 @@ use varpulis_core::Value;
 
 use super::and_op::{AndConfig, AndOption, AndState, NegationInfo};
 use super::enumeration::enumerate_with_filter;
+use super::event_parts::{rest_holds, EventParts};
 use super::kleene::{KleeneCapture, KleeneLimits};
 use super::negation::NegationConstraint;
 use super::nfa::{Nfa, State, StateType};
 use super::predicate::{
-    eval_predicate, event_matches_state, expr_references_alias, note_without_value,
-    predicate_references_alias, predicate_value, predicate_verdict, quietly, takes,
+    eval_predicate, expr_references_alias, note_without_value, predicate_references_alias,
+    predicate_value, predicate_verdict, quietly, takes,
 };
 use super::types::{CompareOp, Predicate, StackEntry};
 
@@ -529,6 +530,7 @@ pub(crate) fn advance_run(
         limits,
         Timestamp::now(),
         evaluator,
+        &EventParts::default(),
         EmissionMode::Each,
         &mut OrEffects::default(),
     )
@@ -706,6 +708,10 @@ fn each_closure_event(run: &mut Run, closure_alias: Option<&str>) -> Vec<MatchRe
 ///
 /// Copies forked into the alternatives of an `or`, and the `or` families
 /// the run left, go to `effects`.
+///
+/// The parts of each condition that read the event alone were read once
+/// for the event, before any run (`parts`, [`EventParts`]): the run reads
+/// the rest.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn advance_run_shared(
     nfa: &Nfa,
@@ -715,12 +721,13 @@ pub(crate) fn advance_run_shared(
     limits: KleeneLimits,
     now: Timestamp,
     evaluator: Option<&dyn ExprEvaluator>,
+    parts: &EventParts,
     mode: EmissionMode,
     effects: &mut OrEffects,
 ) -> RunAdvanceResult {
     let before = run.current_state;
     let result = advance_inner(
-        nfa, strategy, run, event, limits, now, evaluator, mode, effects,
+        nfa, strategy, run, event, limits, now, evaluator, parts, mode, effects,
     );
     // The run took an event stamped at or before one a `.not()` clause let
     // pass (`Run::let_pass`): that event is inside the run, which is
@@ -767,6 +774,7 @@ fn advance_inner(
     limits: KleeneLimits,
     now: Timestamp,
     evaluator: Option<&dyn ExprEvaluator>,
+    parts: &EventParts,
     mode: EmissionMode,
     effects: &mut OrEffects,
 ) -> RunAdvanceResult {
@@ -782,7 +790,7 @@ fn advance_inner(
     // if it does not take it.
     let mut inside_gap = false;
     for neg in &run.pending_negations {
-        if neg.is_violated_by(&event, &run.captured, evaluator) {
+        if neg.violated_in(&event, &run.captured, evaluator, parts) {
             if !neg.until_next {
                 return RunAdvanceResult::Invalidate;
             }
@@ -796,6 +804,7 @@ fn advance_inner(
             limits,
             now,
             evaluator,
+            parts,
             mode,
         };
         // Copies an `or` forked took the event into an alternative; the run
@@ -808,7 +817,16 @@ fn advance_inner(
 
     // AND-01: Handle AND states specially
     if current_state.state_type == StateType::And {
-        return match offer_to_and(nfa, run, run.current_state, &event, now, limits, evaluator) {
+        return match offer_to_and(
+            nfa,
+            run,
+            run.current_state,
+            &event,
+            now,
+            limits,
+            evaluator,
+            parts,
+        ) {
             AndOffer::Completed => finish_and(nfa, run, limits, evaluator, mode),
             AndOffer::Taken => RunAdvanceResult::Continue,
             AndOffer::Refuted => RunAdvanceResult::Invalidate,
@@ -837,6 +855,7 @@ fn advance_inner(
             limits,
             now,
             evaluator,
+            parts,
             mode,
         };
         return match follow_past_negation(&ctx, run, run.current_state, effects) {
@@ -868,7 +887,7 @@ fn advance_inner(
                     .is_none_or(|a| run.captured.contains_key(a.as_str())),
                 "a run at a closure's self-loop has captured the closure's alias"
             );
-            event_matches_state(nfa, &event, current_state, &run.captured, evaluator)
+            step_matches(&event, current_state, &run.captured, evaluator, parts, true)
         };
     if kleene_matches {
         // Safety: check Kleene cap before accumulating (prevents 2^n blowup).
@@ -966,6 +985,7 @@ fn advance_inner(
         limits,
         now,
         evaluator,
+        parts,
         mode,
     };
     match follow(&ctx, run, run.current_state, false, effects) {
@@ -1014,6 +1034,9 @@ struct Step<'a> {
     limits: KleeneLimits,
     now: Timestamp,
     evaluator: Option<&'a dyn ExprEvaluator>,
+    /// The parts of the conditions that read the event alone, read once
+    /// for it.
+    parts: &'a EventParts,
     mode: EmissionMode,
 }
 
@@ -1248,6 +1271,149 @@ fn follow_past_negation(
     followed
 }
 
+/// A condition a run may read for an event: see [`waits_at`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Waiting {
+    /// The condition of the step at this state.
+    Step(usize),
+    /// The `where` of an option of an `and`: the AND state, the branch, the
+    /// option.
+    Option(usize, usize, usize),
+    /// The condition of the negated step whose absence confirms the run to
+    /// this state (`NegationConstraint::next_state`).
+    Absence(usize),
+}
+
+/// Each condition that advancing `run` may read for an event of type
+/// `event_type`, as [`advance_inner`] reads them: each absence the run
+/// watches, then each step its state leads to, as though none took the
+/// event: the closure's own step, the steps after its state and after
+/// each epsilon transition, past a negated step in the middle of the
+/// pattern, and the operands of an `and` the run can match now. An
+/// operand that waits for a sibling holds the event unread, and a
+/// transition a copy of the run follows is not the run's
+/// ([`plan`]). The engine reads the parts of these conditions that read
+/// the event alone before any run ([`EventParts`]).
+pub(crate) fn waits_at(nfa: &Nfa, run: &Run, event_type: &str, wait: &mut impl FnMut(Waiting)) {
+    for neg in &run.pending_negations {
+        if neg.forbidden_type == event_type {
+            wait(Waiting::Absence(neg.next_state));
+        }
+    }
+    let state = &nfa.states[run.current_state];
+    match state.state_type {
+        StateType::And => options_waiting(state, run.and_state.as_ref(), event_type, wait),
+        StateType::Negation => {
+            if let Some(info) = state
+                .negation_info
+                .as_ref()
+                .filter(|info| negation_in_middle(nfa, info))
+            {
+                steps_waiting(nfa, run, info.continue_state, true, event_type, wait, 0);
+            }
+        }
+        StateType::Start | StateType::Accept => {}
+        StateType::Normal | StateType::Kleene => {
+            let closure = state.state_type == StateType::Kleene && state.self_loop;
+            if closure && !other_type_named(state, event_type) {
+                wait(Waiting::Step(run.current_state));
+            }
+            // A closure that ends the pattern reads nothing else.
+            if closure && state.has_epsilon_to_accept {
+                return;
+            }
+            steps_waiting(nfa, run, run.current_state, false, event_type, wait, 0);
+            for &eps_id in &state.epsilon_transitions {
+                if nfa.states[eps_id].state_type == StateType::Accept {
+                    return;
+                }
+                steps_waiting(nfa, run, eps_id, true, event_type, wait, 0);
+            }
+        }
+    }
+}
+
+/// The steps after `split` that [`follow`] offers an event of type
+/// `event_type` to, for [`waits_at`]. `depth` bounds the negated steps
+/// crossed.
+fn steps_waiting(
+    nfa: &Nfa,
+    run: &Run,
+    split: usize,
+    via_epsilon: bool,
+    event_type: &str,
+    wait: &mut impl FnMut(Waiting),
+    depth: usize,
+) {
+    if depth > nfa.states.len() {
+        return;
+    }
+    for &next_id in &nfa.states[split].transitions {
+        let next = &nfa.states[next_id];
+        if via_epsilon && next.state_type == StateType::Negation {
+            if let Some(info) = next
+                .negation_info
+                .as_ref()
+                .filter(|info| negation_in_middle(nfa, info))
+            {
+                steps_waiting(
+                    nfa,
+                    run,
+                    info.continue_state,
+                    true,
+                    event_type,
+                    wait,
+                    depth + 1,
+                );
+            }
+            continue;
+        }
+        if other_type_named(next, event_type)
+            || (!nfa.or_groups.is_empty() && matches!(plan(nfa, run, split, next_id), Plan::Skip))
+        {
+            continue;
+        }
+        match next.state_type {
+            // Entered without reading: its absence is watched.
+            StateType::Negation => {}
+            StateType::And => options_waiting(next, None, event_type, wait),
+            _ => wait(Waiting::Step(next_id)),
+        }
+    }
+}
+
+/// The options of the AND state `state` that [`offer_to_and`] reads an
+/// event of type `event_type` with, the run's `and` being `and_state`
+/// (`None`: entering it): in a branch not matched, each whose siblings
+/// have matched.
+fn options_waiting(
+    state: &State,
+    and_state: Option<&AndState>,
+    event_type: &str,
+    wait: &mut impl FnMut(Waiting),
+) {
+    let Some(config) = state.and_config.as_ref() else {
+        return;
+    };
+    let matched = |i: usize| and_state.is_some_and(|and| and.is_branch_completed(i));
+    for (idx, branch) in config.branches.iter().enumerate() {
+        if matched(idx) {
+            continue;
+        }
+        for (at, option) in branch.options.iter().enumerate() {
+            if option.event_type == event_type && option.sibling_refs.iter().all(|&r| matched(r)) {
+                wait(Waiting::Option(state.id, idx, at));
+            }
+        }
+    }
+}
+
+/// [`other_type`] for an event of type `event_type`.
+fn other_type_named(state: &State, event_type: &str) -> bool {
+    !matches!(state.state_type, StateType::Negation | StateType::And)
+        && state.event_type.as_ref().is_some_and(|et| et != event_type)
+}
+
 /// Whether `event` cannot move, end or complete `run`, which advancing it
 /// would only report as [`RunAdvanceResult::NoMatch`]: the run waits in a
 /// plain step, with no absence to watch and no closure exit, and each step
@@ -1283,7 +1449,9 @@ pub(crate) fn passes_over(
 /// a condition that cannot judge the event does not note it
 /// ([`quietly`]), and every expression is read through
 /// [`ExprEvaluator::eval_uncounted`] ([`Uncounted`]), so what it counts is
-/// the same whichever run answers first. An event it says yes to counts in
+/// the same whichever run answers first. The parts that read the event
+/// alone are those the engine read once for the event ([`EventParts`]),
+/// which counted them, the run hiding the event or not. An event it says yes to counts in
 /// `SaseEngine::total_steps_out_of_order`. A run at a closure, an
 /// `and`, an absence or under strict contiguity is offered every event
 /// ([`passes_over`]), and a run waits for the event of its own key in a
@@ -1296,6 +1464,7 @@ pub(crate) fn could_take(
     run: &Run,
     event: &SharedEvent,
     evaluator: Option<&dyn ExprEvaluator>,
+    parts: &EventParts,
 ) -> bool {
     let uncounted = evaluator.map(Uncounted);
     let evaluator = uncounted.as_ref().map(|e| e as &dyn ExprEvaluator);
@@ -1304,14 +1473,16 @@ pub(crate) fn could_take(
         match state.state_type {
             StateType::Normal | StateType::Kleene => {
                 (state.self_loop
-                    && event_matches_state(nfa, event, state, &run.captured, evaluator))
-                    || steps_from(nfa, run, event, run.current_state, evaluator)
+                    && step_matches(event, state, &run.captured, evaluator, parts, false))
+                    || steps_from(nfa, run, event, run.current_state, evaluator, parts)
                     || state
                         .epsilon_transitions
                         .iter()
-                        .any(|&e| steps_from(nfa, run, event, e, evaluator))
+                        .any(|&e| steps_from(nfa, run, event, e, evaluator, parts))
             }
-            StateType::And | StateType::Negation => could_enter(nfa, run, event, state, evaluator),
+            StateType::And | StateType::Negation => {
+                could_enter(nfa, run, event, state, evaluator, parts)
+            }
             StateType::Start | StateType::Accept => false,
         }
     })
@@ -1344,6 +1515,10 @@ impl ExprEvaluator for Uncounted<'_> {
     fn indexable_comparisons(&self) -> bool {
         self.0.indexable_comparisons()
     }
+
+    fn reads_only_events(&self, expr: &varpulis_core::ast::Expr) -> bool {
+        self.0.reads_only_events(expr)
+    }
 }
 
 /// Whether one of the steps after `split` would take `event` for `run`
@@ -1354,11 +1529,12 @@ fn steps_from(
     event: &SharedEvent,
     split: usize,
     evaluator: Option<&dyn ExprEvaluator>,
+    parts: &EventParts,
 ) -> bool {
     nfa.states[split]
         .transitions
         .iter()
-        .any(|&next| could_enter(nfa, run, event, &nfa.states[next], evaluator))
+        .any(|&next| could_enter(nfa, run, event, &nfa.states[next], evaluator, parts))
 }
 
 /// Whether `state`, where `run` is or could go next, would take `event` in
@@ -1372,11 +1548,12 @@ fn could_enter(
     event: &SharedEvent,
     state: &State,
     evaluator: Option<&dyn ExprEvaluator>,
+    parts: &EventParts,
 ) -> bool {
     match state.state_type {
         StateType::Negation => state.negation_info.as_ref().is_some_and(|info| {
             negation_in_middle(nfa, info)
-                && steps_from(nfa, run, event, info.continue_state, evaluator)
+                && steps_from(nfa, run, event, info.continue_state, evaluator, parts)
         }),
         StateType::And => state.and_config.as_ref().is_some_and(|config| {
             let matched = |i: usize| {
@@ -1386,17 +1563,27 @@ fn could_enter(
             };
             config.branches.iter().enumerate().any(|(i, branch)| {
                 !matched(i)
-                    && branch.options.iter().any(|option| {
+                    && branch.options.iter().enumerate().any(|(at, option)| {
                         *event.event_type == option.event_type
                             && (!option.sibling_refs.iter().all(|&r| matched(r))
-                                || option
-                                    .predicate
-                                    .as_ref()
-                                    .is_none_or(|p| takes(p, event, &run.captured, evaluator)))
+                                || rest_holds(
+                                    parts.option(
+                                        state.id,
+                                        i,
+                                        at,
+                                        option.predicate.as_ref(),
+                                        event,
+                                        evaluator,
+                                        false,
+                                    ),
+                                    event,
+                                    &run.captured,
+                                    evaluator,
+                                ))
                     })
             })
         }),
-        _ => !other_type(state, event) && step_takes(nfa, run, event, state, evaluator),
+        _ => !other_type(state, event) && step_takes(run, event, state, evaluator, parts, false),
     }
 }
 
@@ -1438,23 +1625,55 @@ fn set_rank(nfa: &Nfa, run: &mut Run, split: usize, next: usize) {
     }
 }
 
+/// Whether `state`, a step, takes `event` for a run that captured
+/// `captured`: its type, then its condition. The parts of the condition
+/// that read the event alone are those the engine read once for the event
+/// ([`EventParts::step`]); the run reads the rest. `checked`: the engine
+/// read them before the runs (see `EventParts::rest_of`).
+#[inline]
+pub(crate) fn step_matches(
+    event: &varpulis_core::Event,
+    state: &State,
+    captured: &rustc_hash::FxHashMap<String, SharedEvent>,
+    evaluator: Option<&dyn ExprEvaluator>,
+    parts: &EventParts,
+    checked: bool,
+) -> bool {
+    if state
+        .event_type
+        .as_ref()
+        .is_some_and(|et| *event.event_type != *et)
+    {
+        return false;
+    }
+    rest_holds(
+        parts.step(state, event, evaluator, checked),
+        event,
+        captured,
+        evaluator,
+    )
+}
+
 /// Whether `state`, a step the run could take next, takes `event`: its type
-/// and its `where` ([`event_matches_state`]).
+/// and its `where` ([`step_matches`]).
 ///
 /// The first event of a closure whose condition reads the closure's own
-/// alias (`v > b.v as b`) has no event of the closure to compare with. When
-/// the event before it carries what the condition reads through the alias,
-/// the condition reads that event under the alias, as a step reads its
-/// condition: `.increasing()` and `.decreasing()` compare the first event
-/// with the step before. Otherwise, and when no event comes before it, the
-/// condition is read in three values ([`takes_on_first_entry`]).
+/// alias (`v > b.v as b`) has no event of the closure to compare with. The
+/// parts that read the event alone, read once for the event, decide first:
+/// they read no alias. When the event before it carries what the rest of
+/// the condition reads through the alias, the rest reads that event under
+/// the alias, as a step reads its condition: `.increasing()` and
+/// `.decreasing()` compare the first event with the step before. Otherwise,
+/// and when no event comes before it, the rest is read in three values
+/// ([`takes_on_first_entry`]).
 #[inline]
 fn step_takes(
-    nfa: &Nfa,
     run: &Run,
     event: &SharedEvent,
     state: &State,
     evaluator: Option<&dyn ExprEvaluator>,
+    parts: &EventParts,
+    checked: bool,
 ) -> bool {
     let first_entry = match (&state.alias, &state.predicate) {
         (Some(alias), Some(predicate))
@@ -1463,12 +1682,12 @@ fn step_takes(
                 && !run.captured.contains_key(alias.as_str())
                 && predicate_references_alias(predicate, alias) =>
         {
-            Some((alias.as_str(), predicate))
+            Some(alias.as_str())
         }
         _ => None,
     };
-    let Some((alias, predicate)) = first_entry else {
-        return event_matches_state(nfa, event, state, &run.captured, evaluator);
+    let Some(alias) = first_entry else {
+        return step_matches(event, state, &run.captured, evaluator, parts, checked);
     };
     if state
         .event_type
@@ -1477,6 +1696,13 @@ fn step_takes(
     {
         return false;
     }
+    let Some(rest) = parts.step(state, event, evaluator, checked) else {
+        return false;
+    };
+    // The part that reads the alias is in the rest.
+    let Some(predicate) = rest else {
+        return true;
+    };
     match run.stack.last() {
         Some(prev) if prev_event_has_referenced_fields(predicate, &prev.event, alias) => {
             let mut captured = run.captured.clone();
@@ -1497,6 +1723,7 @@ fn enter(ctx: &Step<'_>, run: &mut Run, next_id: usize) -> Option<RunAdvanceResu
         limits,
         now,
         evaluator,
+        parts,
         mode,
     } = *ctx;
     let next_state = &nfa.states[next_id];
@@ -1513,7 +1740,7 @@ fn enter(ctx: &Step<'_>, run: &mut Run, next_id: usize) -> Option<RunAdvanceResu
     // takes. An event none takes leaves the run where it was, free to
     // follow another transition (an `or` alternative).
     if next_state.state_type == StateType::And {
-        return match offer_to_and(nfa, run, next_id, event, now, limits, evaluator) {
+        return match offer_to_and(nfa, run, next_id, event, now, limits, evaluator, parts) {
             AndOffer::Completed => {
                 run.current_state = next_id;
                 Some(finish_and(nfa, run, limits, evaluator, mode))
@@ -1529,7 +1756,7 @@ fn enter(ctx: &Step<'_>, run: &mut Run, next_id: usize) -> Option<RunAdvanceResu
         };
     }
 
-    if !step_takes(nfa, run, event, next_state, evaluator) {
+    if !step_takes(run, event, next_state, evaluator, parts, true) {
         return None;
     }
     run.current_state = next_id;
@@ -1633,6 +1860,12 @@ pub(crate) enum AndOffer {
 /// Under event time an AND accepts an event stamped before the run's start
 /// (any order is the point of an AND) as long as all its events fit in the
 /// WITHIN; the window then starts at that event.
+///
+/// An option reads the parts of its `where` that read the event alone as
+/// the engine read them once for the event ([`EventParts::option`]), then
+/// the rest. An event held for a sibling is read whole when the sibling
+/// has matched, as the run's own.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn offer_to_and(
     nfa: &Nfa,
     run: &mut Run,
@@ -1641,6 +1874,7 @@ pub(crate) fn offer_to_and(
     now: Timestamp,
     limits: KleeneLimits,
     evaluator: Option<&dyn ExprEvaluator>,
+    parts: &EventParts,
 ) -> AndOffer {
     let Some(config) = nfa.states[and_id].and_config.as_ref() else {
         return AndOffer::NotTaken;
@@ -1657,7 +1891,7 @@ pub(crate) fn offer_to_and(
         if and_state.is_branch_completed(idx) {
             continue;
         }
-        for option in &branch.options {
+        for (at, option) in branch.options.iter().enumerate() {
             if *event.event_type != option.event_type {
                 continue;
             }
@@ -1669,10 +1903,20 @@ pub(crate) fn offer_to_and(
                 waits = true;
                 continue;
             }
-            let pred_matches = option
-                .predicate
-                .as_ref()
-                .is_none_or(|p| takes(p, event, &run.captured, evaluator));
+            let pred_matches = rest_holds(
+                parts.option(
+                    and_id,
+                    idx,
+                    at,
+                    option.predicate.as_ref(),
+                    event,
+                    evaluator,
+                    true,
+                ),
+                event,
+                &run.captured,
+                evaluator,
+            );
             if pred_matches
                 && !refutes_anchor(run, &and_state, config, idx, option, event, evaluator)
                 && admit_event_time(run, event)

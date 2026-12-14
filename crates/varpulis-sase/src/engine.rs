@@ -10,21 +10,20 @@ use rustc_hash::FxHashMap;
 use varpulis_core::PartitionKey;
 
 use super::advance::{
-    advance_run_shared, complete_at_deadline, could_take, passes_over, takes_on_first_entry,
-    OrEffects, OrLeft, RunAdvanceResult,
+    advance_run_shared, complete_at_deadline, could_take, passes_over, step_matches,
+    takes_on_first_entry, OrEffects, OrLeft, RunAdvanceResult,
 };
 use super::backpressure::{
     BackpressureStrategy, ProcessResult, ProcessStats, ProcessWarning, SaseExtendedStats,
 };
 use super::event_index::EventTypeIndex;
+use super::event_parts::{rest_holds, EventParts};
 use super::event_time::{EventTimeConfig, EventTimeManager, EventTimeResult};
 use super::kleene::{KleeneCapture, KleeneLimits};
 use super::metrics::SaseMetrics;
 use super::nfa::{Nfa, NfaCompiler, StateType};
 use super::partition::Partition;
-use super::predicate::{
-    event_matches_state, predicate_references_alias, take_without_value, takes,
-};
+use super::predicate::{predicate_references_alias, take_without_value};
 use super::run::{OrFamily, Run};
 use super::run_index::{in_reading_order, Earlier, IndexPlan, ParkKey, RunIndex};
 use super::types::{
@@ -238,6 +237,9 @@ pub struct SaseEngine {
     /// The runs leaving the list during a pass, kept from one pass to the
     /// next with their room.
     leaving: Leaving,
+    /// The parts of the conditions that read the event alone, read once per
+    /// event before any run ([`EventParts`]).
+    parts: EventParts,
 }
 
 /// IDX-02: in `Auto` mode, the number of non-partitioned runs from which the
@@ -625,6 +627,39 @@ impl Leaving {
     }
 }
 
+/// What visiting a run did to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Visit {
+    /// The event left it as it was (`RunAdvanceResult::NoMatch`): a woken
+    /// run stays where the index filed it.
+    Unmoved,
+    /// It took the event and lives on.
+    Moved,
+    /// It ended.
+    Ended,
+}
+
+impl Visit {
+    /// The visit whose run lives on when `keep`, and was left as it was
+    /// when `unmoved`.
+    const fn of(keep: bool, unmoved: bool) -> Self {
+        if !keep {
+            Self::Ended
+        } else if unmoved {
+            Self::Unmoved
+        } else {
+            Self::Moved
+        }
+    }
+}
+
+/// Whether the runs the index files at `state` wait for a step whose parts
+/// that read the event alone refuse the event ([`EventParts`]): the index
+/// wakes none of them.
+fn refuses_after(nfa: &Nfa, parts: &EventParts, state: usize) -> bool {
+    matches!(nfa.states[state].transitions[..], [next] if parts.refuses_step(next))
+}
+
 /// IDX-02: file in `index` the runs that left an `or` during the pass that
 /// has just settled their families (`left`, sorted by `seq`), each that has
 /// a key. The others keep their place in `runs`.
@@ -686,6 +721,7 @@ impl SaseEngine {
         let nfa = NfaCompiler::new().compile(&pattern);
         // IDX-01: Build event type index from NFA
         let event_type_index = EventTypeIndex::from_nfa(&nfa);
+        let parts = EventParts::new(&nfa, &[], None);
         Self {
             nfa,
             runs: Vec::new(),
@@ -728,6 +764,7 @@ impl SaseEngine {
             run_index: None,
             partition_plan: None,
             leaving: Leaving::default(),
+            parts,
         }
     }
 
@@ -1090,6 +1127,9 @@ impl SaseEngine {
         self.index_unplannable = false;
         self.partition_plan = None;
         self.evaluator = Some(evaluator);
+        // What a condition calls decides which of its parts read the event
+        // alone.
+        self.parts = EventParts::new(&self.nfa, &self.global_negations, self.evaluator.as_deref());
     }
 
     /// Enable event-time processing with watermarks
@@ -1386,9 +1426,10 @@ impl SaseEngine {
     }
 
     /// Add a global negation condition that invalidates active runs. Its
-    /// condition is read as a step reads its own: the `.where()` of the
-    /// stream it names first, then the equalities with fields of the run's
-    /// earlier events, then the other comparisons with them, then the rest.
+    /// condition is read as a step reads its own: once per event, the
+    /// `.where()` of the stream it names, then its other parts that read the
+    /// event alone; then for each run the equalities with fields of the
+    /// run's earlier events, the other comparisons with them, and the rest.
     pub fn add_negation(&mut self, event_type: String, predicate: Option<Predicate>) {
         // A global negation must see every run: none may stay parked.
         self.release_run_index();
@@ -1400,6 +1441,7 @@ impl SaseEngine {
             predicate: predicate.map(|p| in_reading_order(p, step)),
         });
         self.holding = None;
+        self.parts = EventParts::new(&self.nfa, &self.global_negations, self.evaluator.as_deref());
     }
 
     /// Builder method to add a global negation
@@ -2192,6 +2234,7 @@ impl SaseEngine {
         let deadlines = &mut self.partition_deadlines;
         let leaving = &mut self.leaving;
         let metrics = &self.metrics;
+        let parts = &mut self.parts;
         if let Some(partition) = self.partitioned_runs.get_mut(partition_key) {
             // IDX-03: the partition's own index, under the same thresholds as
             // the non-partitioned one, counted on this partition's runs.
@@ -2209,18 +2252,36 @@ impl SaseEngine {
             }
 
             // IDX-03: as for the non-partitioned index, a parked run whose
-            // processing-time deadline has passed leaves at this pass, and
-            // the parked runs this event may advance leave the index before
-            // anything is filed in it, so a run this pass files is not
-            // offered the event that moved it a second time.
-            let mut woken = Vec::new();
-            if let Some(index) = partition.index.as_mut() {
-                if processing_time {
+            // processing-time deadline has passed leaves at this pass.
+            if processing_time {
+                if let Some(index) = partition.index.as_mut() {
                     index.expire_processing_time(now, |run| {
                         release_deadline(deadlines, run.event_time_deadline, partition_key);
                     });
                 }
-                index.take_candidates(&event, &mut woken);
+            }
+            // The parts of each condition that read the event alone, once
+            // in this partition, before any run.
+            if parts.waits() {
+                parts.read_before_runs(
+                    nfa,
+                    &partition.runs,
+                    partition.index.as_deref(),
+                    &event,
+                    now,
+                    evaluator,
+                );
+            }
+            let parts = &*parts;
+            // The parked runs this event may advance, judged where they are
+            // filed after the listed runs.
+            let mut woken = Vec::new();
+            if let Some(index) = partition.index.as_mut() {
+                if parts.waits() {
+                    index.candidates(&event, |state| refuses_after(nfa, parts, state), &mut woken);
+                } else {
+                    index.candidates(&event, |_| false, &mut woken);
+                }
             }
             // A closure that ends the pattern gives its match as its `within`
             // ends it, before the pass below drops it (the index parks no
@@ -2233,11 +2294,11 @@ impl SaseEngine {
                 }
             }
 
-            // Advance one run; `true` if it lives on.
+            // Advance one run: whether it lives on, and moved.
             let mut advance = |run: &mut Run,
                                pass: &mut OrPass,
                                deadlines: &mut PartitionDeadlines|
-             -> bool {
+             -> Visit {
                 // An `and` that takes an event stamped before the run's start
                 // moves the run's window, deadline included, earlier.
                 let deadline_before = run.event_time_deadline;
@@ -2249,6 +2310,7 @@ impl SaseEngine {
                     limits,
                     now,
                     evaluator,
+                    parts,
                     mode,
                     &mut effects,
                 );
@@ -2266,9 +2328,10 @@ impl SaseEngine {
                 if run.invalidated {
                     metrics.record_run_invalidated();
                 }
+                let unmoved = matches!(advanced, RunAdvanceResult::NoMatch);
                 let keep = Self::apply_advance(advanced, &mut completed, &mut consumed);
                 completed_seq.resize(completed.len(), run.seq);
-                keep
+                Visit::of(keep, unmoved)
             };
 
             // The listed runs first, then the woken runs, each in the order
@@ -2296,18 +2359,18 @@ impl SaseEngine {
                 // H45: hidden from a run whose latest event is later, as
                 // in `process_runs_shared`.
                 if ordered && run.hides(event.timestamp) {
-                    if run.absence_sees(&event, evaluator) {
+                    if run.absence_sees_in(&event, evaluator, parts) {
                         if !run.or_families.is_empty() {
                             pass.release(nfa, run);
                         }
                         leaving.end(i);
                         continue;
                     }
-                    hidden = hidden || could_take(nfa, run, &event, evaluator);
+                    hidden = hidden || could_take(nfa, run, &event, evaluator, parts);
                     continue;
                 }
 
-                if !advance(run, &mut pass, deadlines) {
+                if advance(run, &mut pass, deadlines) == Visit::Ended {
                     leaving.end(i);
                     continue;
                 }
@@ -2326,24 +2389,42 @@ impl SaseEngine {
             });
 
             // IDX-03: the woken runs, exactly as the pass above treats a run,
-            // in the order they were created; one the index cannot file again
-            // goes back to the end of the list, put back in that order below.
-            woken.sort_unstable_by_key(|run| run.seq);
+            // in the order they were created, each judged where it is filed.
+            // One that takes the event leaves the index, and is filed again
+            // once they are all judged; one the index cannot file goes back
+            // to the end of the list, put back in that order below.
+            woken.sort_unstable();
             let listed = partition.runs.len();
-            for mut run in woken {
-                if run.is_timed_out() || run.invalidated {
-                    release_deadline(deadlines, run.event_time_deadline, partition_key);
-                    continue;
+            let mut moved = Vec::new();
+            if let Some(index) = partition.index.as_mut() {
+                for &(_, slot) in &woken {
+                    let run = index.run_mut(slot);
+                    if run.is_timed_out() || run.invalidated {
+                        let run = index.remove(slot);
+                        release_deadline(deadlines, run.event_time_deadline, partition_key);
+                        continue;
+                    }
+                    if run.event_time_excludes(event.timestamp)
+                        || passes_over(nfa, strategy, run, &event)
+                    {
+                        continue;
+                    }
+                    if ordered && run.hides(event.timestamp) {
+                        hidden = hidden || could_take(nfa, run, &event, evaluator, parts);
+                        continue;
+                    }
+                    match advance(run, &mut pass, deadlines) {
+                        Visit::Unmoved => {}
+                        Visit::Moved => moved.push(index.remove(slot)),
+                        Visit::Ended => {
+                            let run = index.remove(slot);
+                            release_deadline(deadlines, run.event_time_deadline, partition_key);
+                        }
+                    }
                 }
-                let passed = run.event_time_excludes(event.timestamp)
-                    || passes_over(nfa, strategy, &run, &event);
-                let hides = !passed && ordered && run.hides(event.timestamp);
-                hidden = hidden || (hides && could_take(nfa, &run, &event, evaluator));
-                if passed || hides || advance(&mut run, &mut pass, deadlines) {
-                    partition.file_run(run);
-                } else {
-                    release_deadline(deadlines, run.event_time_deadline, partition_key);
-                }
+            }
+            for run in moved {
+                partition.file_run(run);
             }
             if partition.runs.len() > listed {
                 back_in_creation_order(&mut partition.runs);
@@ -2378,7 +2459,13 @@ impl SaseEngine {
             if partition.is_empty() && pass.forks.is_empty() {
                 self.partitioned_runs.remove(partition_key);
             }
+        } else if parts.waits() {
+            // No run waits in this partition: nothing is read before the
+            // runs. The call opens this event's pass, so that a start finds
+            // no verdict of an earlier event.
+            parts.read_before_runs(nfa, &[], None, &event, now, evaluator);
         }
+        self.parts.end_pass();
         for (fork, parent) in in_parent_order(std::mem::take(&mut pass.forks)) {
             self.admit_fork(fork, parent, Some(partition_key));
         }
@@ -2499,12 +2586,28 @@ impl SaseEngine {
             self.time_semantics == TimeSemantics::EventTime && !event.time_unreadable();
         let mut hidden = false;
 
-        // IDX-02: the parked runs this event may advance leave the index
-        // before anything is filed in it, so a run this pass files is not
-        // offered the event that moved it a second time.
+        // The parts of each condition that read the event alone, once,
+        // before any run.
+        if self.parts.waits() {
+            self.parts.read_before_runs(
+                &self.nfa,
+                &self.runs,
+                self.run_index.as_ref(),
+                &event,
+                now,
+                self.evaluator.as_deref(),
+            );
+        }
+        // IDX-02: the parked runs this event may advance, judged where they
+        // are filed after the listed runs.
         let mut woken = Vec::new();
         if let Some(index) = self.run_index.as_mut() {
-            index.take_candidates(&event, &mut woken);
+            let (nfa, parts) = (&self.nfa, &self.parts);
+            if parts.waits() {
+                index.candidates(&event, |state| refuses_after(nfa, parts, state), &mut woken);
+            } else {
+                index.candidates(&event, |_| false, &mut woken);
+            }
         }
         let mut pass = OrPass::default();
         // Filled only by a run at an `or`; reused across the pass.
@@ -2515,7 +2618,7 @@ impl SaseEngine {
         // leaves it here (ended, or filed in the index) is taken out once
         // every listed run has been visited.
         debug_assert!(self.runs.is_sorted_by_key(|r| r.seq));
-        let mut leaving = std::mem::take(&mut self.leaving);
+        let leaving = &mut self.leaving;
         for i in 0..self.runs.len() {
             let run = &mut self.runs[i];
             if run.is_timed_out() || run.invalidated {
@@ -2554,14 +2657,21 @@ impl SaseEngine {
             // since before its time forbids it; it may still open a run
             // below.
             if event_time && run.hides(event.timestamp) {
-                if run.absence_sees(&event, self.evaluator.as_deref()) {
+                if run.absence_sees_in(&event, self.evaluator.as_deref(), &self.parts) {
                     if !run.or_families.is_empty() {
                         pass.release(&self.nfa, run);
                     }
                     leaving.end(i);
                     continue;
                 }
-                hidden = hidden || could_take(&self.nfa, run, &event, self.evaluator.as_deref());
+                hidden = hidden
+                    || could_take(
+                        &self.nfa,
+                        run,
+                        &event,
+                        self.evaluator.as_deref(),
+                        &self.parts,
+                    );
                 continue;
             }
 
@@ -2574,6 +2684,7 @@ impl SaseEngine {
                 limits,
                 now,
                 self.evaluator.as_deref(),
+                &self.parts,
                 mode,
                 &mut effects,
             );
@@ -2606,48 +2717,66 @@ impl SaseEngine {
         leaving.take_out(&mut self.runs, self.run_index.as_mut(), drop);
 
         // IDX-02: the woken runs, exactly as the pass above treats a run, in
-        // the order they were created. One the index cannot file again goes back
-        // to the end of the list, which is put back in that order below.
-        woken.sort_unstable_by_key(|run| run.seq);
+        // the order they were created, each judged where it is filed. One
+        // that takes the event leaves the index, and is filed again once
+        // they are all judged; one the index cannot file goes back to the
+        // end of the list, which is put back in that order below.
+        woken.sort_unstable();
         let listed = self.runs.len();
-        for mut run in woken {
-            if run.is_timed_out() || run.invalidated {
-                continue;
+        let mut moved = Vec::new();
+        if let Some(index) = self.run_index.as_mut() {
+            for &(seq, slot) in &woken {
+                let run = index.run_mut(slot);
+                if run.is_timed_out() || run.invalidated {
+                    drop(index.remove(slot));
+                    continue;
+                }
+                if run.event_time_excludes(event.timestamp)
+                    || passes_over(&self.nfa, self.strategy, run, &event)
+                {
+                    continue;
+                }
+                if event_time && run.hides(event.timestamp) {
+                    hidden = hidden
+                        || could_take(
+                            &self.nfa,
+                            run,
+                            &event,
+                            self.evaluator.as_deref(),
+                            &self.parts,
+                        );
+                    continue;
+                }
+                let advanced = advance_run_shared(
+                    &self.nfa,
+                    self.strategy,
+                    run,
+                    Arc::clone(&event),
+                    limits,
+                    now,
+                    self.evaluator.as_deref(),
+                    &self.parts,
+                    mode,
+                    &mut effects,
+                );
+                if !effects.is_empty() {
+                    pass.take(&mut effects);
+                }
+                if run.invalidated {
+                    self.metrics.record_run_invalidated();
+                }
+                let unmoved = matches!(advanced, RunAdvanceResult::NoMatch);
+                let keep = Self::apply_advance(advanced, &mut completed, &mut consumed);
+                completed_seq.resize(completed.len(), seq);
+                match Visit::of(keep, unmoved) {
+                    Visit::Unmoved => {}
+                    Visit::Moved => moved.push(index.remove(slot)),
+                    Visit::Ended => drop(index.remove(slot)),
+                }
             }
-            if run.event_time_excludes(event.timestamp)
-                || passes_over(&self.nfa, self.strategy, &run, &event)
-            {
-                self.file_run(run);
-                continue;
-            }
-            if event_time && run.hides(event.timestamp) {
-                hidden = hidden || could_take(&self.nfa, &run, &event, self.evaluator.as_deref());
-                self.file_run(run);
-                continue;
-            }
-            let seq = run.seq;
-            let advanced = advance_run_shared(
-                &self.nfa,
-                self.strategy,
-                &mut run,
-                Arc::clone(&event),
-                limits,
-                now,
-                self.evaluator.as_deref(),
-                mode,
-                &mut effects,
-            );
-            if !effects.is_empty() {
-                pass.take(&mut effects);
-            }
-            if run.invalidated {
-                self.metrics.record_run_invalidated();
-            }
-            let keep = Self::apply_advance(advanced, &mut completed, &mut consumed);
-            completed_seq.resize(completed.len(), seq);
-            if keep {
-                self.file_run(run);
-            }
+        }
+        for run in moved {
+            self.file_run(run);
         }
         if self.runs.len() > listed {
             back_in_creation_order(&mut self.runs);
@@ -2670,14 +2799,14 @@ impl SaseEngine {
                 // IDX-02: the runs that left an `or` and won are filed now,
                 // as any other run that waits on a step the index plans.
                 if let Some(index) = self.run_index.as_mut() {
-                    file_settled(&mut self.runs, index, &left, &mut leaving);
+                    file_settled(&mut self.runs, index, &left, &mut self.leaving);
                 }
             }
             for (fork, parent) in in_parent_order(std::mem::take(&mut pass.forks)) {
                 self.admit_fork(fork, parent, None);
             }
         }
-        self.leaving = leaving;
+        self.parts.end_pass();
 
         // Emit in run creation order. The listed runs and the woken runs are
         // each visited in that order, one after the other; the copies an
@@ -2823,6 +2952,7 @@ impl SaseEngine {
             Timestamp::now(),
             self.kleene_limits(),
             self.evaluator.as_deref(),
+            &self.parts,
         ) {
             super::advance::AndOffer::Taken | super::advance::AndOffer::Completed => Some(run),
             super::advance::AndOffer::NotTaken | super::advance::AndOffer::Refuted => None,
@@ -2839,8 +2969,10 @@ impl SaseEngine {
         }
 
         // A closure whose condition reads its own alias: its first event
-        // has nothing to compare with, and the condition is read in three
-        // values, a read of the alias unknown.
+        // has nothing to compare with. The parts that read the event alone
+        // decide first; the rest is read in three values, a read of the
+        // alias unknown.
+        let evaluator = self.evaluator.as_deref();
         let matches = if next_state.state_type == StateType::Kleene
             && next_state.self_loop
             && next_state.alias.as_ref().is_some_and(|a| {
@@ -2853,22 +2985,25 @@ impl SaseEngine {
                 .event_type
                 .as_ref()
                 .is_none_or(|et| *event.event_type == *et)
-                && next_state.predicate.as_ref().is_none_or(|p| {
-                    takes_on_first_entry(
-                        p,
+                && match self.parts.step(next_state, event, evaluator, true) {
+                    None => false,
+                    Some(None) => true,
+                    Some(Some(rest)) => takes_on_first_entry(
+                        rest,
                         event,
                         &EMPTY_CAPTURED,
                         next_state.alias.as_deref().unwrap_or_default(),
-                        self.evaluator.as_deref(),
-                    )
-                })
+                        evaluator,
+                    ),
+                }
         } else {
-            event_matches_state(
-                &self.nfa,
+            step_matches(
                 event,
                 next_state,
                 &EMPTY_CAPTURED,
-                self.evaluator.as_deref(),
+                evaluator,
+                &self.parts,
+                true,
             )
         };
         if !matches {
@@ -2961,12 +3096,13 @@ impl SaseEngine {
                     continue;
                 }
 
-                if event_matches_state(
-                    &self.nfa,
+                if step_matches(
                     &event,
                     next_state,
                     empty_captured,
                     self.evaluator.as_deref(),
+                    &self.parts,
+                    true,
                 ) {
                     let mut run = self.new_run_at(next_id, &event);
                     run.push(Arc::clone(&event), next_state.alias.clone());
@@ -3277,17 +3413,44 @@ impl SaseEngine {
         // event is not inside the run. One placed at a guessed time is
         // judged in the order it arrives.
         let ordered = self.time_semantics == TimeSemantics::EventTime && !event.time_unreadable();
-        for negation in &self.global_negations {
+        let evaluator = self.evaluator.as_deref();
+        for (clause, negation) in self.global_negations.iter().enumerate() {
             // Check if event type matches the negation
             if *event.event_type != negation.event_type {
                 continue;
             }
+            // Under `partition by`, the partition of the event: `None` when
+            // it does not carry the key.
+            let key = self
+                .partition_by
+                .as_ref()
+                .map(|field| event.get(field.as_str()).map(PartitionKey::of));
+            let judged = !self.runs.is_empty()
+                || match &key {
+                    None => self.partitioned_runs.values().any(|p| !p.runs.is_empty()),
+                    Some(None) => false,
+                    Some(Some(key)) => self
+                        .partitioned_runs
+                        .get(key)
+                        .is_some_and(|p| !p.runs.is_empty()),
+                };
+            if !judged {
+                continue;
+            }
+            // The parts of the clause's `where` that read the event alone,
+            // once for every run it judges: when they do not hold, it
+            // cancels none.
+            let Some(rest) =
+                self.parts
+                    .clause(clause, negation.predicate.as_ref(), event, evaluator)
+            else {
+                continue;
+            };
 
             // Invalidate runs where the predicate matches (or all runs if no
             // predicate), as `judge_not` judges each.
-            let evaluator = self.evaluator.as_deref();
             for run in &mut self.runs {
-                judge_not(run, negation, event, ordered, evaluator);
+                judge_not(run, rest, event, ordered, evaluator);
             }
 
             // Also check partitioned runs — but only the partition this event
@@ -3305,22 +3468,23 @@ impl SaseEngine {
             // including `unwrap_or_default()` for an event that does not carry
             // the partition field, so a negation event lands in the same
             // partition an ordinary event of that shape would.
-            if let Some(ref partition_field) = self.partition_by {
+            match key {
                 // An event without the key is in no partition: it cancels none.
-                let Some(key) = event.get(partition_field.as_str()).map(PartitionKey::of) else {
-                    continue;
-                };
+                Some(None) => {}
                 // IDX-03: global negations keep every index off, so no run
                 // of the partition is parked.
-                if let Some(partition) = self.partitioned_runs.get_mut(&key) {
-                    for run in &mut partition.runs {
-                        judge_not(run, negation, event, ordered, evaluator);
+                Some(Some(key)) => {
+                    if let Some(partition) = self.partitioned_runs.get_mut(&key) {
+                        for run in &mut partition.runs {
+                            judge_not(run, rest, event, ordered, evaluator);
+                        }
                     }
                 }
-            } else {
-                for partition in self.partitioned_runs.values_mut() {
-                    for run in &mut partition.runs {
-                        judge_not(run, negation, event, ordered, evaluator);
+                None => {
+                    for partition in self.partitioned_runs.values_mut() {
+                        for run in &mut partition.runs {
+                            judge_not(run, rest, event, ordered, evaluator);
+                        }
                     }
                 }
             }
@@ -3373,19 +3537,21 @@ fn partition_of(event: &varpulis_core::Event, field: &str) -> Option<PartitionKe
     key
 }
 
-/// Judge `event`, of the type `negation` forbids, for `run`: cancel the run
-/// when the event is inside it and the clause's `where` holds. An event
-/// stamped past the run's deadline is not inside the run, as for its steps:
-/// it may arrive while the run waits for the clocks of the types that can
-/// cancel it. Under event time (`ordered`, H45) one stamped before the run's
-/// earliest event is not inside it either, unless the run takes an event
-/// stamped at or before it later: the run lets it pass and keeps its time
-/// ([`Run::let_pass`]). Known limit: an event that arrives while the run is
+/// Judge `event`, of the type a `.not()` clause forbids, for `run`: cancel
+/// the run when the event is inside it and the clause's `where` holds. The
+/// parts of the `where` that read the event alone were read once for every
+/// run, and held; the run reads `rest`, what is left (`None`: nothing). An
+/// event stamped past the run's deadline is not inside the run, as for its
+/// steps: it may arrive while the run waits for the clocks of the types
+/// that can cancel it. Under event time (`ordered`, H45) one stamped before
+/// the run's earliest event is not inside it either, unless the run takes
+/// an event stamped at or before it later: the run lets it pass and keeps
+/// its time ([`Run::let_pass`]). Known limit: an event that arrives while the run is
 /// open, stamped after the event that ends the run, still cancels it, as it
 /// did before H45.
 fn judge_not(
     run: &mut Run,
-    negation: &GlobalNegation,
+    rest: Option<&Predicate>,
     event: &varpulis_core::Event,
     ordered: bool,
     evaluator: Option<&dyn ExprEvaluator>,
@@ -3393,10 +3559,7 @@ fn judge_not(
     if run.event_time_excludes(event.timestamp) {
         return;
     }
-    let forbids = negation
-        .predicate
-        .as_ref()
-        .is_none_or(|pred| takes(pred, event, &run.captured, evaluator));
+    let forbids = rest_holds(Some(rest), event, &run.captured, evaluator);
     if !forbids {
         return;
     }

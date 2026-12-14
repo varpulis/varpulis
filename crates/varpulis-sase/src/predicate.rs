@@ -5,6 +5,7 @@ use std::cell::Cell;
 use rustc_hash::FxHashMap;
 use varpulis_core::{Event, Value};
 
+#[cfg(test)]
 use super::nfa::{Nfa, State};
 use super::types::{CompareOp, Predicate, SharedEvent};
 use crate::ExprEvaluator;
@@ -44,6 +45,11 @@ pub(crate) fn quietly(judge: impl FnOnce() -> bool) -> bool {
     verdict
 }
 
+/// Whether `state` takes `event` for a run that captured `captured`, its
+/// condition read whole. The engine reads a step's condition through
+/// `advance::step_matches`, which reads the parts that read the event alone
+/// once per event.
+#[cfg(test)]
 pub(crate) fn event_matches_state(
     _nfa: &Nfa,
     event: &Event,

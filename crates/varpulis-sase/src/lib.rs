@@ -29,6 +29,7 @@ pub mod clock;
 mod engine;
 mod enumeration;
 mod event_index;
+mod event_parts;
 mod event_time;
 mod interval_tree;
 mod kleene;
@@ -157,6 +158,21 @@ pub trait ExprEvaluator: Send + Sync {
     /// with an earlier event: the index could not tell when the comparison
     /// has no value, and every such run is visited.
     fn indexable_comparisons(&self) -> bool {
+        false
+    }
+
+    /// Whether `expr` reads nothing but events: the event it is given, and
+    /// under the alias of an earlier step the event a run captured there.
+    /// A call reads more when its result may differ between two calls: a
+    /// function the program or a host defines. A builtin this evaluator
+    /// computes from its arguments alone does not.
+    ///
+    /// A part of a step's condition that names no earlier step, and reads
+    /// nothing but events, gives every run waiting at the step the same
+    /// verdict: the engine reads it once per event, before any run. The
+    /// default, `false`, leaves every expression to each run.
+    fn reads_only_events(&self, expr: &varpulis_core::ast::Expr) -> bool {
+        let _ = expr;
         false
     }
 }

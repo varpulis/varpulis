@@ -1,9 +1,10 @@
-//! What a step's condition counts. A step reads the `.where()` of the
-//! stream it names first, then its equalities with fields of the run's
-//! earlier events, then its other comparisons with them, then the rest,
-//! each only while the ones before it hold. The counts are the same with
-//! seven runs waiting and with eight, where the predicate index files the
-//! runs.
+//! What a step's condition counts. A step reads, once per event before
+//! any run, the `.where()` of the stream it names, then the parts of its
+//! condition that read the event alone, in the order written. Each run then
+//! reads its equalities with fields of the run's earlier events, then its
+//! other comparisons with them, then the rest, each only while the ones
+//! before it hold. The counts are the same with seven runs waiting and
+//! with eight, where the predicate index files the runs.
 //!
 //! In event time, a sequence restored from a snapshot gives what the
 //! sequence that never stopped gives, under any budget: the same matches,
@@ -29,14 +30,30 @@ fn feed(program: &mut Program, event_type: &str, json: &str) {
 /// What one event adds to (`values_left_out`, `filters_without_value`,
 /// `calls_cut`).
 fn counts(program: &mut Program, event_type: &str, json: &str) -> (u64, u64, u64) {
+    matches_and_counts(program, event_type, json).1
+}
+
+/// How many matches one event completes, and what it adds to
+/// (`values_left_out`, `filters_without_value`, `calls_cut`).
+fn matches_and_counts(
+    program: &mut Program,
+    event_type: &str,
+    json: &str,
+) -> (usize, (u64, u64, u64)) {
     let before = program.losses();
-    feed(program, event_type, json);
+    let matches = program
+        .feed_json(event_type, json.as_bytes())
+        .unwrap_or_else(|e| panic!("{e}: {json}"))
+        .len();
     let after = program.losses();
     let delta = |f: fn(&LossCounters) -> u64| f(&after) - f(&before);
     (
-        delta(|l| l.values_left_out),
-        delta(|l| l.filters_without_value),
-        delta(|l| l.calls_cut),
+        matches,
+        (
+            delta(|l| l.values_left_out),
+            delta(|l| l.filters_without_value),
+            delta(|l| l.calls_cut),
+        ),
     )
 }
 
@@ -170,11 +187,11 @@ fn with_seven_runs_and_eight(
 
 const B_AT: &str = r#""timestamp": "2026-12-01T09:00:30Z""#;
 
-/// The map leaves `gone` out each time it is read; the comparison with
-/// `a.limit` is read before it.
+/// The map leaves `gone` out each time it is read. It reads the A
+/// (`a.limit`), so each run reads it, after the comparison with `a.limit`.
 const MAP_AFTER_LIMIT: &str = "event A:\n    limit: float\n\nevent B:\n    price: float\n    k: int\n\n\
                                stream S = A as a\n    \
-                               -> B where len({\"gone\": missing, \"kept\": k}) == 1 and price > a.limit as b\n    \
+                               -> B where len({\"gone\": missing, \"kept\": a.limit}) == 1 and price > a.limit as b\n    \
                                .within(1m)\n    .emit(p: b.price)\n";
 
 fn limit_100(i: u32) -> String {
@@ -197,12 +214,12 @@ fn a_step_condition_reads_its_comparison_first_with_seven_runs_waiting_and_eight
     );
 }
 
-/// `missing > 0.0` has no value; it is read only by a run whose comparison
-/// with `a.limit` holds.
+/// `a.missing > 0.0` has no value; it is read only by a run whose
+/// comparison with `a.limit` holds.
 #[test]
 fn a_condition_without_a_value_after_a_comparison_that_fails_counts_nothing() {
     let vpl = "event A:\n    limit: float\n\nevent B:\n    price: float\n\n\
-               stream S = A as a\n    -> B where missing > 0.0 and price > a.limit as b\n    \
+               stream S = A as a\n    -> B where a.missing > 0.0 and price > a.limit as b\n    \
                .within(1m)\n    .emit(p: b.price)\n";
     let below = format!(r#"{{"price": 1.0, {B_AT}}}"#);
     assert_eq!(
@@ -486,14 +503,14 @@ fn a_run_that_hides_the_event_leaves_the_judgment_to_the_others() {
 /// A run at `b`, which the index files from 8 runs, and a run at the
 /// closure, which it never files, both hide a B stamped before them. The
 /// run at `b`, created first, could have taken the B; whether the closure's
-/// run could have reads its map, which leaves both values out of a B
-/// without `k`. Whichever run answers first, with seven runs waiting or
-/// eight, the check counts its answer alone.
+/// run could have taken it reads its map, which reads the A and leaves two
+/// values out of a B without `k`. Whichever run answers first, with seven runs
+/// waiting or eight, the check counts its answer alone.
 #[test]
 fn whether_a_run_could_have_taken_a_hidden_event_counts_only_the_answer() {
     let vpl = "event A:\n    id: int\nevent B:\n    id: int\n    k: int\nevent C:\n    id: int\n\n\
                stream S = A as a\n    -> B where id == a.id as b\n    \
-               -> all B where len({\"gone\": missing, \"kept\": k}) == 1 as c\n    \
+               -> all B where len({\"gone\": missing, \"kept\": k, \"id\": a.id}) == 1 as c\n    \
                -> C as d\n    .within(1m)\n    .emit(i: a.id)\n";
     let counted: Vec<_> = [7u32, 8]
         .into_iter()
@@ -522,13 +539,13 @@ fn whether_a_run_could_have_taken_a_hidden_event_counts_only_the_answer() {
     );
 }
 
-/// A closure reads `price > a.limit` before the map: a B below the bound
-/// leaves nothing out, a B above it leaves `gone` out.
+/// A closure reads `price > a.limit` before the map, which reads the A: a
+/// B below the bound leaves nothing out, a B above it leaves `gone` out.
 #[test]
 fn a_closure_reads_its_comparison_first() {
     let vpl = "event A:\n    limit: float\n\nevent B:\n    price: float\n    k: int\n\nevent C:\n    k: int\n\n\
                stream S = A as a\n    \
-               -> all B where len({\"gone\": missing, \"kept\": k}) == 1 and price > a.limit as b\n    \
+               -> all B where len({\"gone\": missing, \"kept\": a.limit}) == 1 and price > a.limit as b\n    \
                -> C as c\n    .within(1m)\n    .emit(n: count(b))\n";
     let mut program = compile(vpl);
     feed(&mut program, "A", &limit_100(0));
@@ -967,14 +984,14 @@ fn an_if_reads_its_branch_by_its_value() {
     );
 }
 
-/// An absence and a `.not()` read `id == a.id` before the map: a B of
-/// another `id` leaves nothing out, and one of the run's `id` leaves
-/// `gone` out and cancels the run.
+/// An absence and a `.not()` read `id == a.id` before the map, which reads
+/// the A: a B of another `id` leaves nothing out, and one of the run's `id`
+/// leaves `gone` out and cancels the run.
 #[test]
 fn a_negated_step_reads_its_comparison_first() {
     let types =
         "event A:\n    id: int\n\nevent B:\n    id: int\n    k: int\n\nevent C:\n    id: int\n\n";
-    let condition = "len({\"gone\": missing, \"kept\": k}) == 1 and id == a.id";
+    let condition = "len({\"gone\": missing, \"kept\": a.id}) == 1 and id == a.id";
     for stream in [
         format!(
             "pattern P =\n    A as a\n    -> NOT B where {condition}\n    -> C as c\n    within 1m\n\n\
@@ -1193,15 +1210,16 @@ fn a_name_no_earlier_step_binds_reads_the_event() {
 }
 
 /// `price > a.limit * -1.5` compares the event's `price` with a field of
-/// the A, as `price > a.limit * 1.5` does, and is read before the map: a B
-/// without `price` leaves nothing out, and counts once for want of a value.
+/// the A, as `price > a.limit * 1.5` does, and is read before the map,
+/// which reads the A: a B without `price` leaves nothing out, and counts
+/// once for want of a value.
 #[test]
 fn a_comparison_with_a_negative_number_is_read_before_the_rest() {
     let vpl = |factor: &str| {
         format!(
             "event A:\n    limit: float\nevent B:\n    price: float\n    k: int\n\n\
              stream S = A as a\n    \
-             -> B where len({{\"gone\": missing, \"kept\": k}}) == 1 and price > a.limit * {factor} as b\n    \
+             -> B where len({{\"gone\": missing, \"kept\": a.limit}}) == 1 and price > a.limit * {factor} as b\n    \
              .within(1m)\n    .emit(p: b.price)\n"
         )
     };
@@ -1218,15 +1236,15 @@ fn a_comparison_with_a_negative_number_is_read_before_the_rest() {
 
 /// `A as x -> B where … v > x.v as x`: a step that binds `x` again still
 /// reads, under `x`, the A the run captured, as under `as y`, and reads
-/// the comparison before the map: a B without `v` leaves nothing out, and
-/// a B above the A's `v` is taken.
+/// the comparison before the map, which reads the A: a B without `v`
+/// leaves nothing out, and a B above the A's `v` is taken.
 #[test]
 fn a_step_that_binds_an_earlier_alias_again_reads_its_comparison_first() {
     let vpl = |alias: &str| {
         format!(
             "event A:\n    v: float\n    k: int\nevent B:\n    v: float\n    k: int\n\n\
              stream S = A as x\n    \
-             -> B where len({{\"gone\": missing, \"kept\": k}}) == 1 and v > x.v as {alias}\n    \
+             -> B where len({{\"gone\": missing, \"kept\": x.k}}) == 1 and v > x.v as {alias}\n    \
              .within(1m)\n    .emit(n: 1)\n"
         )
     };
@@ -1294,4 +1312,486 @@ fn a_sweep_under_a_spent_budget_ends_every_run_that_holds_its_pair() {
             "{steps} steps"
         );
     }
+}
+
+/// A map of the event that holds, and leaves `gone` out each time it is
+/// read: `missing` has no value.
+const MAP: &str = "len({\"gone\": missing, \"kept\": k}) == 1";
+
+/// `A as a -> B where <MAP> and price > a.limit as b`, with `partition`
+/// before its `.emit()`. The map reads the event alone: the step reads it
+/// once per event, before any run.
+fn map_of_the_event(partition: &str) -> String {
+    format!(
+        "event A:\n    limit: float\n    part: int\n\n\
+         event B:\n    price: float\n    k: int\n    part: int\n\n\
+         stream S = A as a\n    \
+         -> B where {MAP} and price > a.limit as b\n    \
+         .within(1m)\n{partition}    .emit(p: b.price)\n"
+    )
+}
+
+/// The map leaves `gone` out once per B, whether the runs' comparisons
+/// hold or not: with one run waiting, seven or eight (where the predicate
+/// index files them), partitioned or not, and after a restore.
+#[test]
+fn a_part_that_reads_the_event_alone_counts_once_per_event() {
+    let mut wrong = Vec::new();
+    for partition in PARTITIONS {
+        let vpl = map_of_the_event(partition);
+        for runs in [1, 7, 8] {
+            for price in ["1.0", "1000.0"] {
+                let mut program = compile(&vpl);
+                for i in 0..runs {
+                    feed(&mut program, "A", &at(i, r#""limit": 100.0, "#));
+                }
+                let mut restored = restored_from(&program, &vpl);
+                let b = at(30, &format!(r#""price": {price}, "k": 1, "#));
+                let never_stopped = counts(&mut program, "B", &b);
+                let after_restore = counts(&mut restored, "B", &b);
+                if (never_stopped, after_restore) != ((1, 0, 0), (1, 0, 0)) {
+                    wrong.push(format!(
+                        "{runs} runs, price {price}, partition {partition:?}: \
+                         {never_stopped:?}, restored {after_restore:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The tutorial's `BruteForceDetection` (docs/tutorials/language-tutorial.md,
+/// Sequences with Conditions). `status == "failed"` reads the event alone:
+/// the step reads it once per event, before `user_id == first.user_id`. An
+/// attempt that did not fail and carries no `user_id` counts nothing, with
+/// three runs waiting; one that failed and carries no `user_id` counts once,
+/// for want of a value in the equality.
+#[test]
+fn the_tutorials_brute_force_detection_reads_the_status_before_the_user() {
+    let vpl = "stream BruteForceDetection = LoginAttempt where status == \"failed\" as first\n    \
+               -> LoginAttempt where status == \"failed\" and user_id == first.user_id as second\n    \
+               -> LoginAttempt where status == \"failed\" and user_id == first.user_id as third\n    \
+               .within(5m)\n    \
+               .emit(alert_type: \"BruteForce\", user_id: first.user_id, attempts: 3)\n";
+    let mut program = compile(vpl);
+    for (secs, user) in [(0, "u1"), (1, "u2"), (2, "u3")] {
+        let attempt = a_at(
+            secs,
+            &format!(r#""status": "failed", "user_id": "{user}", "#),
+        );
+        feed(&mut program, "LoginAttempt", &attempt);
+    }
+    let ok = a_at(3, r#""status": "ok", "#);
+    assert_eq!(counts(&mut program, "LoginAttempt", &ok), (0, 0, 0));
+    let failed = a_at(4, r#""status": "failed", "#);
+    assert_eq!(counts(&mut program, "LoginAttempt", &failed), (0, 1, 0));
+}
+
+/// Three runs, then a B below every bound and one above. `spread` builds a
+/// map that leaves `gone` out, a division by zero having no value. A part
+/// that calls a function the program defines is read by each run, after
+/// its comparison: the function's body reads what the run hands it, and
+/// may read the run's earlier events.
+#[test]
+fn a_part_that_calls_a_function_of_the_program_is_read_by_each_run() {
+    let vpl = "fn spread(p: float) -> int:\n    return len({\"gone\": p / 0.0, \"kept\": p})\n\n\
+               event A:\n    limit: float\n\nevent B:\n    price: float\n\n\
+               stream S = A as a\n    -> B where spread(price) == 1 and price > a.limit as b\n    \
+               .within(1m)\n    .emit(p: b.price)\n";
+    let mut program = compile(vpl);
+    for i in 0..3 {
+        feed(&mut program, "A", &limit_100(i));
+    }
+    let below = a_at(10, r#""price": 1.0, "#);
+    assert_eq!(counts(&mut program, "B", &below), (0, 0, 0));
+    let above = a_at(11, r#""price": 1000.0, "#);
+    assert_eq!(counts(&mut program, "B", &above), (3, 0, 0));
+}
+
+/// Three runs, then a B below every bound and one above. The lambda reads
+/// `a.limit`, so its part reads the A: each run reads it, after its
+/// comparison.
+#[test]
+fn a_part_whose_lambda_names_an_earlier_step_is_read_by_each_run() {
+    let vpl = "event A:\n    limit: float\n\nevent B:\n    price: float\n\n\
+               stream S = A as a\n    \
+               -> B where len({\"gone\": missing, \"kept\": range(3).filter(x => x < a.limit)}) == 1 \
+               and price > a.limit as b\n    \
+               .within(1m)\n    .emit(p: b.price)\n";
+    let mut program = compile(vpl);
+    for i in 0..3 {
+        feed(&mut program, "A", &limit_100(i));
+    }
+    let below = a_at(10, r#""price": 1.0, "#);
+    assert_eq!(counts(&mut program, "B", &below), (0, 0, 0));
+    let above = a_at(11, r#""price": 1000.0, "#);
+    assert_eq!(counts(&mut program, "B", &above), (3, 0, 0));
+}
+
+/// Programs of A, B and C in which the B is forbidden: by an absence in the
+/// middle of a pattern, by one at its end, and by a `.not()`, each where
+/// `<MAP> and id == a.id`.
+fn absences_and_not() -> Vec<(&'static str, String)> {
+    let types = "event A:\n    id: int\n    limit: float\n\n\
+                 event B:\n    id: int\n    price: float\n    k: int\n\n\
+                 event C:\n    id: int\n\n";
+    [
+        (
+            "an absence in the middle",
+            format!(
+                "pattern P =\n    A as a\n    -> NOT B where {MAP} and id == a.id\n    \
+                 -> C as c\n    within 1m\n\nstream S = P\n    .emit(i: c.id)\n"
+            ),
+        ),
+        (
+            "an absence at the end",
+            format!(
+                "pattern P =\n    A as a\n    -> NOT B where {MAP} and id == a.id\n    \
+                 within 1m\n\nstream S = P\n    .emit(i: a.id)\n"
+            ),
+        ),
+        (
+            "a .not()",
+            format!(
+                "stream S = A as a\n    -> C as c\n    .not(B where {MAP} and id == a.id)\n    \
+                 .within(1m)\n    .emit(i: c.id)\n"
+            ),
+        ),
+    ]
+    .into_iter()
+    .map(|(kind, stream)| (kind, format!("{types}{stream}")))
+    .collect()
+}
+
+/// The programs of [`absences_and_not`], then programs of the same types
+/// in which `B where <MAP> and price > a.limit` is a step, a closure and an
+/// operand of an `and`.
+fn every_kind_of_step() -> Vec<(&'static str, String)> {
+    let types = "event A:\n    id: int\n    limit: float\n\n\
+                 event B:\n    id: int\n    price: float\n    k: int\n\n\
+                 event C:\n    id: int\n\n";
+    let others = [
+        (
+            "a step",
+            format!(
+                "stream S = A as a\n    -> B where {MAP} and price > a.limit as b\n    \
+                 .within(1m)\n    .emit(p: b.price)\n"
+            ),
+        ),
+        (
+            "a closure",
+            format!(
+                "stream S = A as a\n    -> all B where {MAP} and price > a.limit as b\n    \
+                 -> C as c\n    .within(1m)\n    .emit(n: count(b))\n"
+            ),
+        ),
+        (
+            "an operand of an and",
+            format!(
+                "pattern P =\n    A as a\n    -> B where {MAP} and price > a.limit as b and C as c\n    \
+                 within 1m\n\nstream S = P\n    .emit(i: a.id)\n"
+            ),
+        ),
+    ]
+    .into_iter()
+    .map(|(kind, stream)| (kind, format!("{types}{stream}")));
+    absences_and_not().into_iter().chain(others).collect()
+}
+
+/// A step, a closure, an absence in the middle of a pattern and at its
+/// end, a `.not()` and an operand of an `and` read the parts of their
+/// condition that read the event alone once per event, before any run:
+/// with three runs waiting, the map leaves `gone` out once for each B, of
+/// an `id` no run holds, below every bound or above.
+#[test]
+fn every_kind_of_step_reads_the_parts_that_read_the_event_alone_once_per_event() {
+    let mut wrong = Vec::new();
+    for (kind, vpl) in every_kind_of_step() {
+        let mut program = compile(&vpl);
+        for id in 1..=3 {
+            feed(
+                &mut program,
+                "A",
+                &a_at(id, &format!(r#""id": {id}, "limit": 100.0, "#)),
+            );
+        }
+        for (secs, price) in [(10, "1.0"), (11, "1000.0")] {
+            let b = a_at(secs, &format!(r#""id": 9, "price": {price}, "k": 1, "#));
+            let counted = counts(&mut program, "B", &b);
+            if counted != (1, 0, 0) {
+                wrong.push(format!("{kind}, price {price}: {counted:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Three runs, of ids 1, 2 and 2, then a B of `id` 2: the equality of two
+/// runs holds, and each of them reads what is left of the condition of an
+/// absence or a `.not()`. The map is read once per event, before the runs,
+/// and by none of them again.
+#[test]
+fn an_absence_and_a_not_read_the_part_once_when_a_run_reads_the_rest() {
+    let mut wrong = Vec::new();
+    for (kind, vpl) in absences_and_not() {
+        let mut program = compile(&vpl);
+        for (secs, id) in [(1, 1), (2, 2), (3, 2)] {
+            feed(
+                &mut program,
+                "A",
+                &a_at(secs, &format!(r#""id": {id}, "limit": 100.0, "#)),
+            );
+        }
+        let b = a_at(10, r#""id": 2, "price": 1.0, "k": 1, "#);
+        let counted = counts(&mut program, "B", &b);
+        if counted != (1, 0, 0) {
+            wrong.push(format!("{kind}: {counted:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Each kind of step, first with no run waiting, then with three runs
+/// opened after the B's time, which each hide the B. No run waiting, the
+/// step reads nothing and counts nothing. With runs waiting that hide the
+/// B, it reads the parts that read the event alone once and counts what
+/// they leave out, though no run reads more.
+#[test]
+fn a_part_read_once_per_event_counts_when_a_run_waits_even_one_that_hides_the_event() {
+    let mut wrong = Vec::new();
+    for (kind, vpl) in every_kind_of_step() {
+        let b = a_at(5, r#""id": 1, "price": 1000.0, "k": 1, "#);
+        let mut nobody = compile(&vpl);
+        let no_run = matches_and_counts(&mut nobody, "B", &b);
+        let mut program = compile(&vpl);
+        for id in 1..=3 {
+            feed(
+                &mut program,
+                "A",
+                &a_at(20 + id, &format!(r#""id": {id}, "limit": 100.0, "#)),
+            );
+        }
+        let hidden = matches_and_counts(&mut program, "B", &b);
+        if (no_run, hidden) != ((0, (0, 0, 0)), (0, (1, 0, 0))) {
+            wrong.push(format!("{kind}: no run {no_run:?}, hidden {hidden:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A run in a closure waits at the closure and at the step after it, and a
+/// run before an `or` waits at each alternative it is still open to: each
+/// of these steps reads the parts of its condition that read the event
+/// alone, and they count, even when another of the steps takes the event.
+/// With 1, 7 and 8 runs, a B that the closure takes without `status`
+/// counts once in `filters_without_value` at the step after it, and a B
+/// that the first alternative takes counts once what the map of the second
+/// leaves out. The matches are the pattern's: none for the Bs of the
+/// closure, and one per run for the C after the alternative.
+#[test]
+fn a_step_a_run_waits_at_counts_its_parts_read_once_when_another_step_takes_the_event() {
+    let closure = "event A:\n    id: int\n    limit: float\n\n\
+                   event B:\n    k: int\n    price: float\n    status: str\n\n\
+                   stream S = A as a\n    -> all B where k == 1 as bs\n    \
+                   -> B where status == \"x\" and price > a.limit as c\n    \
+                   .within(1m)\n    .emit(i: a.id, p: c.price)\n";
+    let or = format!(
+        "event A:\n    id: int\n    limit: float\n\n\
+         event B:\n    k: int\n    price: float\n\n\
+         event C:\n    id: int\n\n\
+         pattern P =\n    A as a\n    \
+         -> (B where k == 1 as e or B where {MAP} and price > a.limit as e)\n    \
+         -> C as c\n    within 1m\n\nstream S = P\n    .emit(i: a.id, p: e.price)\n"
+    );
+    let mut wrong = Vec::new();
+    for runs in [1, 7, 8] {
+        let mut program = compile(closure);
+        for i in 0..runs {
+            feed(
+                &mut program,
+                "A",
+                &a_at(i, &format!(r#""id": {i}, "limit": 100.0, "#)),
+            );
+        }
+        let first = a_at(20, r#""k": 1, "price": 1.0, "status": "x", "#);
+        let opened = matches_and_counts(&mut program, "B", &first);
+        let without_status = a_at(21, r#""k": 1, "price": 1.0, "#);
+        let taken = matches_and_counts(&mut program, "B", &without_status);
+        if (opened, taken) != ((0, (0, 0, 0)), (0, (0, 1, 0))) {
+            wrong.push(format!(
+                "a closure, {runs} runs: {opened:?}, then {taken:?}"
+            ));
+        }
+        let mut program = compile(&or);
+        for i in 0..runs {
+            feed(
+                &mut program,
+                "A",
+                &a_at(i, &format!(r#""id": {i}, "limit": 100.0, "#)),
+            );
+        }
+        let b = a_at(20, r#""k": 1, "price": 1000.0, "#);
+        let alternative = matches_and_counts(&mut program, "B", &b);
+        let c = matches_and_counts(&mut program, "C", &a_at(21, r#""id": 1, "#));
+        if (alternative, c) != ((0, (1, 0, 0)), (runs as usize, (0, 0, 0))) {
+            wrong.push(format!(
+                "an or, {runs} runs: {alternative:?}, then the C {c:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An event stamped before the latest event of every run, which each run
+/// hides: the part read once per event counts what it leaves out once,
+/// with 1, 7 and 8 runs, partitioned or not, and after a restore.
+#[test]
+fn a_hidden_event_counts_the_part_read_once_once_whatever_the_runs() {
+    let mut wrong = Vec::new();
+    for partition in PARTITIONS {
+        let vpl = map_of_the_event(partition);
+        for runs in [1, 7, 8] {
+            let mut program = compile(&vpl);
+            for i in 0..runs {
+                feed(&mut program, "A", &at(20 + i, r#""limit": 100.0, "#));
+            }
+            let mut restored = restored_from(&program, &vpl);
+            let b = at(5, r#""price": 1000.0, "k": 1, "#);
+            let never_stopped = matches_and_counts(&mut program, "B", &b);
+            let after_restore = matches_and_counts(&mut restored, "B", &b);
+            if (never_stopped, after_restore) != ((0, (1, 0, 0)), (0, (1, 0, 0))) {
+                wrong.push(format!(
+                    "{runs} runs, partition {partition:?}: {never_stopped:?}, \
+                     restored {after_restore:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The smallest budget, in steps, under which the step reads its map to
+/// the end (it leaves `gone` out) with one run waiting.
+fn steps_of_the_map() -> u64 {
+    let vpl = map_of_the_event("");
+    for steps in 1..=64 {
+        let mut program = compile(&vpl);
+        feed(&mut program, "A", &at(0, r#""limit": 100.0, "#));
+        program.set_event_budget(EvalBudget::new(steps, 1 << 20));
+        let b = at(30, r#""price": 1000.0, "k": 1, "#);
+        if counts(&mut program, "B", &b).0 == 1 {
+            return steps;
+        }
+    }
+    panic!("no budget up to 64 steps reads the map to its end");
+}
+
+/// A budget that runs out inside the part read once per event cuts the
+/// step for every run and counts once in `calls_cut`, with 1, 7 and 8
+/// runs, partitioned or not, and after a restore. Every run still waits
+/// after the cut: a B under the default budget then completes each.
+#[test]
+fn a_cut_in_the_part_read_once_counts_once_whatever_the_runs() {
+    let enough = steps_of_the_map();
+    assert!(enough > 1, "the map costs {enough} steps");
+    let mut wrong = Vec::new();
+    for partition in PARTITIONS {
+        let vpl = map_of_the_event(partition);
+        for runs in [1, 7, 8] {
+            for steps in 1..enough {
+                let mut program = compile(&vpl);
+                for i in 0..runs {
+                    feed(&mut program, "A", &at(i, r#""limit": 100.0, "#));
+                }
+                let restored = restored_from(&program, &vpl);
+                for (how, mut p) in [("never stopped", program), ("restored", restored)] {
+                    p.set_event_budget(EvalBudget::new(steps, 1 << 20));
+                    let b = at(30, r#""price": 1000.0, "k": 1, "#);
+                    let cut = matches_and_counts(&mut p, "B", &b);
+                    p.set_event_budget(EvalBudget::DEFAULT);
+                    let again = at(31, r#""price": 1000.0, "k": 1, "#);
+                    let (taken, _) = matches_and_counts(&mut p, "B", &again);
+                    if cut != (0, (0, 0, 1)) || taken != runs as usize {
+                        wrong.push(format!(
+                            "{runs} runs, {steps} steps, partition {partition:?}, {how}: \
+                             cut B {cut:?}, then {taken} matches"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Under a cap of three runs, eight As: five are dropped. A B then counts
+/// the map once, partitioned or not, and after a restore, and each of the
+/// three runs kept takes it.
+#[test]
+fn a_run_cap_leaves_the_part_read_once_counted_once() {
+    let mut wrong = Vec::new();
+    for partition in PARTITIONS {
+        let vpl = map_of_the_event(partition);
+        let mut program = compile(&vpl);
+        program.set_max_runs(3);
+        for i in 0..8 {
+            feed(&mut program, "A", &at(i, r#""limit": 100.0, "#));
+        }
+        let losses = program.losses();
+        let dropped = losses.runs_dropped + losses.runs_evicted;
+        let mut restored = restored_from(&program, &vpl);
+        restored.set_max_runs(3);
+        let b = at(30, r#""price": 1000.0, "k": 1, "#);
+        let never_stopped = matches_and_counts(&mut program, "B", &b);
+        let after_restore = matches_and_counts(&mut restored, "B", &b);
+        if dropped != 5 || never_stopped != (3, (1, 0, 0)) || after_restore != never_stopped {
+            wrong.push(format!(
+                "partition {partition:?}: {dropped} dropped, {never_stopped:?}, \
+                 restored {after_restore:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Eight runs, then Bs below every bound, without `k` and above every
+/// bound, under budgets that cut the map, which the step reads before any
+/// run, or a run's comparison: a program restored from a snapshot gives
+/// what the program that never stopped gives, the same matches in the
+/// same order and the same counts.
+#[test]
+fn a_restore_under_a_budget_that_cuts_a_part_read_once_per_event_gives_what_the_program_gives() {
+    let mut differences = Vec::new();
+    for partition in PARTITIONS {
+        let vpl = map_of_the_event(partition);
+        for steps in 1..=16 {
+            let mut program = compile(&vpl);
+            for i in 0..8 {
+                feed(&mut program, "A", &at(i, r#""limit": 100.0, "#));
+            }
+            let events: Vec<(&str, String)> = [
+                r#""price": 1.0, "k": 1, "#,
+                r#""price": 1000.0, "#,
+                r#""price": 1000.0, "k": 1, "#,
+            ]
+            .iter()
+            .enumerate()
+            .map(|(i, fields)| ("B", at(30 + i as u32, fields)))
+            .collect();
+            let last = ("B", at(40, r#""price": 1000.0, "k": 1, "#));
+            if let Some(difference) = first_difference(
+                program,
+                &vpl,
+                EvalBudget::new(steps, 1 << 20),
+                &events,
+                last,
+            ) {
+                differences.push(format!(
+                    "{steps} steps, partition {partition:?}: {difference}"
+                ));
+            }
+        }
+    }
+    assert!(differences.is_empty(), "{differences:#?}");
 }

@@ -4480,6 +4480,90 @@ impl varpulis_sase::ExprEvaluator for RuntimeExprEvaluator {
     fn indexable_comparisons(&self) -> bool {
         true
     }
+
+    /// With no bindings, a bare name is a field of the event, and
+    /// `name.f` reads a captured event only under a name a run captured one
+    /// under; every call is a builtin (`calls_only_builtins`).
+    fn reads_only_events(&self, expr: &varpulis_core::ast::Expr) -> bool {
+        calls_only_builtins(expr, &FxHashMap::default())
+    }
+}
+
+/// Whether every function `expr` calls is a builtin that computes its
+/// value from its arguments alone, and none a function of `functions`,
+/// which the evaluator calls first under its name.
+///
+/// The builtins are those `eval_builtin_function` evaluates and the
+/// functions over a sequence's captured events
+/// (`varpulis_core::validate::builtins::BUILTIN_FUNCTIONS`), and the
+/// [`CLOSURE_AGGREGATES`]: none reads a clock, a random source or any
+/// state, so two calls with the same arguments give the same value. A
+/// method calls a builtin with its receiver first, or `filter` and `map`
+/// with a lambda, whose body is walked like the rest. Any other call, a
+/// function a host registers included, is not one of them.
+fn calls_only_builtins(expr: &Expr, functions: &FxHashMap<String, UserFunction>) -> bool {
+    use varpulis_core::ast::Arg;
+    use varpulis_core::validate::builtins::BUILTIN_FUNCTIONS;
+    let walk = |e: &Expr| calls_only_builtins(e, functions);
+    let builtin = |name: &str| {
+        (BUILTIN_FUNCTIONS.contains(&name) || CLOSURE_AGGREGATES.contains(&name))
+            && !functions.contains_key(name)
+    };
+    match expr {
+        Expr::Call { func, args } => {
+            let callee = match func.as_ref() {
+                Expr::Ident(name) => builtin(name),
+                Expr::Member {
+                    expr: receiver,
+                    member,
+                } => {
+                    (member == "filter"
+                        || member == "map"
+                        || BUILTIN_FUNCTIONS.contains(&member.as_str()))
+                        && walk(receiver)
+                }
+                _ => false,
+            };
+            callee
+                && args.iter().all(|arg| match arg {
+                    Arg::Positional(e) | Arg::Named(_, e) => walk(e),
+                })
+        }
+        Expr::Ident(_)
+        | Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::Duration(_)
+        | Expr::Timestamp(_) => true,
+        Expr::Array(items) => items.iter().all(walk),
+        Expr::Map(entries) => entries.iter().all(|(_, e)| walk(e)),
+        Expr::Binary { left, right, .. } => walk(left) && walk(right),
+        Expr::Unary { expr: inner, .. }
+        | Expr::Member { expr: inner, .. }
+        | Expr::OptionalMember { expr: inner, .. }
+        | Expr::Lambda { body: inner, .. } => walk(inner),
+        Expr::Index { expr: inner, index } => walk(inner) && walk(index),
+        Expr::Slice {
+            expr: inner,
+            start,
+            end,
+        } => walk(inner) && start.as_deref().is_none_or(walk) && end.as_deref().is_none_or(walk),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => walk(cond) && walk(then_branch) && walk(else_branch),
+        Expr::Coalesce {
+            expr: inner,
+            default,
+        } => walk(inner) && walk(default),
+        Expr::Range { start, end, .. } => walk(start) && walk(end),
+        Expr::Block { stmts, result } => {
+            stmts.iter().all(|(_, _, value, _)| walk(value)) && walk(result)
+        }
+    }
 }
 
 /// The evaluator of a program's sequence steps: an expression in a step's
@@ -4563,6 +4647,13 @@ impl varpulis_sase::ExprEvaluator for ProgramExprEvaluator {
     /// comparisons are `eval_inner`'s, and the index plans no call.
     fn indexable_comparisons(&self) -> bool {
         true
+    }
+
+    /// As for [`RuntimeExprEvaluator`], and no call names a function of
+    /// the program: its body reads the events the run captured, under any
+    /// alias.
+    fn reads_only_events(&self, expr: &varpulis_core::ast::Expr) -> bool {
+        calls_only_builtins(expr, &self.functions)
     }
 }
 

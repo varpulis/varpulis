@@ -762,34 +762,46 @@ impl Nfa {
                 }
             }
             if let Some(config) = state.and_config.as_mut() {
-                let operands: Vec<Vec<String>> = config
-                    .branches
-                    .iter()
-                    .map(|branch| {
-                        branch
-                            .options
-                            .iter()
-                            .filter_map(|o| o.alias.clone())
-                            .collect()
-                    })
-                    .collect();
-                for (at, branch) in config.branches.iter_mut().enumerate() {
-                    let mut names = before.clone();
-                    for (other, aliases) in operands.iter().enumerate() {
-                        if other != at {
-                            names.extend(aliases.iter().cloned());
-                        }
-                    }
+                let names = operand_names(before, config);
+                for (branch, names) in config.branches.iter_mut().zip(&names) {
                     for option in &mut branch.options {
                         if let Some(predicate) = option.predicate.take() {
                             option.predicate =
-                                Some(in_reading_order(predicate, Earlier { before: &names }));
+                                Some(in_reading_order(predicate, Earlier { before: names }));
                         }
                     }
                 }
             }
         }
     }
+}
+
+/// For each operand of the `and` `config`, the names under which its
+/// options read earlier events: the aliases of the steps before the `and`
+/// (`before`), and those of its other operands, which an option waits for.
+pub(crate) fn operand_names(before: &[String], config: &AndConfig) -> Vec<Vec<String>> {
+    let operands: Vec<Vec<&String>> = config
+        .branches
+        .iter()
+        .map(|branch| {
+            branch
+                .options
+                .iter()
+                .filter_map(|o| o.alias.as_ref())
+                .collect()
+        })
+        .collect();
+    (0..operands.len())
+        .map(|at| {
+            let mut names = before.to_vec();
+            for (other, aliases) in operands.iter().enumerate() {
+                if other != at {
+                    names.extend(aliases.iter().map(|alias| (*alias).clone()));
+                }
+            }
+            names
+        })
+        .collect()
 }
 
 /// Extract alias from a pattern
