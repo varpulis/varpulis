@@ -2185,6 +2185,70 @@ mod tests {
         assert_eq!(agg.sum, 600.0);
     }
 
+    /// A count window keeps no time, and reads none back: restored from
+    /// a checkpoint that holds times, it gives what it gives without them.
+    #[test]
+    fn a_count_window_keeps_and_reads_no_time() {
+        let event = |i: i64| Event::new("Test").with_field("value", i);
+        let timed = |cp: &WindowCheckpoint| WindowCheckpoint {
+            window_start_ms: Some(1),
+            window_start_ns: Some(1_000_001),
+            closed_through_ms: Some(2),
+            closed_through_ns: Some(2_000_002),
+            clock_ms: Some(3),
+            clock_ns: Some(3_000_003),
+            last_emit_ms: Some(4),
+            ..cp.clone()
+        };
+        let no_time = |cp: &WindowCheckpoint| {
+            (
+                cp.window_start_ms,
+                cp.window_start_ns,
+                cp.closed_through_ms,
+                cp.closed_through_ns,
+                cp.clock_ms,
+                cp.clock_ns,
+                cp.last_emit_ms,
+            ) == (None, None, None, None, None, None, None)
+        };
+        let values = |events: Option<Vec<Event>>| -> Option<Vec<Option<Value>>> {
+            events.map(|events| events.iter().map(|e| e.get("value").cloned()).collect())
+        };
+
+        let mut count = CountWindow::new(3);
+        count.add(event(1));
+        count.add(event(2));
+        let cp = count.checkpoint();
+        assert!(no_time(&cp));
+        let mut plain = CountWindow::new(3);
+        plain.restore(&cp);
+        let mut with_times = CountWindow::new(3);
+        with_times.restore(&timed(&cp));
+        for i in 3..8 {
+            assert_eq!(
+                values(plain.add(event(i))),
+                values(with_times.add(event(i)))
+            );
+        }
+
+        let mut sliding = SlidingCountWindow::new(3, 2);
+        for i in 1..5 {
+            sliding.add(event(i));
+        }
+        let cp = sliding.checkpoint();
+        assert!(no_time(&cp));
+        let mut plain = SlidingCountWindow::new(3, 2);
+        plain.restore(&cp);
+        let mut with_times = SlidingCountWindow::new(3, 2);
+        with_times.restore(&timed(&cp));
+        for i in 5..10 {
+            assert_eq!(
+                values(plain.add(event(i))),
+                values(with_times.add(event(i)))
+            );
+        }
+    }
+
     #[test]
     fn test_count_window_checkpoint_restore() {
         let mut window = CountWindow::new(3);

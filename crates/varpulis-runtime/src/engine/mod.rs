@@ -2442,6 +2442,8 @@ impl Engine {
                         };
                         window_states.insert(name.clone(), cp);
                     }
+                    // A count window keeps no time: its events alone, and
+                    // the count since its last result for a sliding one.
                     RuntimeOp::PartitionedWindow(pw) => {
                         let mut partitions = std::collections::HashMap::new();
                         for (key, cw) in &pw.windows {
@@ -2450,7 +2452,6 @@ impl Engine {
                                 key.snapshot_text(),
                                 crate::persistence::PartitionedWindowCheckpoint {
                                     events: sub_cp.events,
-                                    window_start_ms: sub_cp.window_start_ms,
                                     ..Default::default()
                                 }
                                 .with_key(key),
@@ -2474,7 +2475,6 @@ impl Engine {
                                 key.snapshot_text(),
                                 crate::persistence::PartitionedWindowCheckpoint {
                                     events: sub_cp.events,
-                                    window_start_ms: sub_cp.window_start_ms,
                                     since_emit: sub_cp.since_emit,
                                     ..Default::default()
                                 }
