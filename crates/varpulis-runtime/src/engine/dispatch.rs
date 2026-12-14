@@ -1255,12 +1255,10 @@ impl Engine {
 
     /// How far behind its stream's clock a stream dates what it gives: the
     /// span of its time window (see [`Self::time_span`]). A join's
-    /// `.window()` is how long it keeps each source's events to match
-    /// them, and it dates each result at the latest event of the pair,
-    /// which its sources' clocks have reached. Read as a time window, it
-    /// held every time window below the join back by its span: such a
-    /// window emitted a span late, and on an input shorter than that, only
-    /// at its end.
+    /// `.window()` is how far apart the events of a match can be, and it
+    /// dates each result at the latest event of the pair, which its
+    /// sources' clocks have reached: a time window below the join waits
+    /// for those clocks and no longer.
     fn window_span(stream: &StreamDefinition) -> Option<Duration> {
         if stream.join_buffer.is_some() {
             return None;

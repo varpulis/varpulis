@@ -257,8 +257,6 @@ they are stamped at most that far apart, either way. Two keys are one when
 do not. An event without its key field joins nothing, and counts in
 `filters_without_value`. A join without a window, or with a count, a slide
 or a session gap, is refused when the program loads (E013).
-Without one it kept its events a minute, whatever the program said, and it
-read no count, slide or gap.
 
 ### Clocks and Bounds
 
@@ -323,16 +321,17 @@ order.
 
 ### Window Time
 
-A join's window, like every window, closes on the time its events carry.
-`.window()` reads a size and `sliding:`, and nothing else: a `policy:`
-argument was read as a one-minute slide, and is now refused (E080).
+A join's window is judged in the time its events carry. On a join,
+`.window()` reads a size and nothing else: a count, a slide or a session
+gap is refused (E013), and `policy:` is refused on every window (E080).
 
 ---
 
 ## Performance Notes
 
-- **Buffer size**: each source buffers its events within the window, keyed by
-  the value of its key
+- **Buffer size**: each source holds, by key value, its events not older
+  than its bound: at most the lag and the window behind the newest clock,
+  and at most 1,000 events per key
 - **Match complexity**: a new event is compared only with the buffered events
   that share its key value
 - **Window size**: smaller windows reduce memory
