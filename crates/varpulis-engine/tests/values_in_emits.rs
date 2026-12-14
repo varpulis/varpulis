@@ -1048,11 +1048,11 @@ fn a_snapshot_keeps_where_an_unreadable_time_goes() {
     );
 }
 
-/// Restored into a program that has read further, a snapshot leaves it the
-/// later time of each type, and of any, as it leaves each type the later
-/// of its two clocks.
+/// Restored into a program that has read further, a snapshot gives it back
+/// the latest time read of each type, and of any, that the snapshot holds:
+/// the program goes on as the one that wrote it.
 #[test]
-fn a_restore_keeps_the_later_of_two_times() {
+fn a_restore_gives_back_the_snapshots_latest_times() {
     let three = "
 event A:
     k: str
@@ -1080,20 +1080,12 @@ stream U = C
     let mut program = compile(three);
     placed(&mut program, "A", &at_hour(12, r#""k": "a""#));
     program.restore(&snapshot).unwrap();
-    // A: 12:00 here, 10:00:01 in the snapshot.
+    // A: 10:00:01 in the snapshot, 12:00 here.
     let u = placed(&mut program, "A", &no_time("u"));
-    assert_eq!(
-        time_in(&u, "S").to_rfc3339(),
-        "2026-11-29T12:00:00+00:00",
-        "{u:?}"
-    );
-    // No C read: the latest time of any type, 12:00 here, 10:00:02 there.
+    assert_eq!(time_in(&u, "S"), time(1), "{u:?}");
+    // No C read: the latest time of any type the snapshot holds, 10:00:02.
     let v = placed(&mut program, "C", &no_time("v"));
-    assert_eq!(
-        time_in(&v, "U").to_rfc3339(),
-        "2026-11-29T12:00:00+00:00",
-        "{v:?}"
-    );
+    assert_eq!(time_in(&v, "U"), time(2), "{v:?}");
 }
 
 /// `@time_unreadable: true` on an input event makes its time unreadable,
