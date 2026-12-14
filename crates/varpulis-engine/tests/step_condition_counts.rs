@@ -1580,6 +1580,69 @@ fn a_part_read_once_per_event_counts_when_a_run_waits_even_one_that_hides_the_ev
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A run in a closure waits at the closure and at the step after it, and a
+/// run before an `or` waits at each alternative it is still open to: each
+/// of these steps reads the parts of its condition that read the event
+/// alone, and they count, even when another of the steps takes the event.
+/// With 1, 7 and 8 runs, a B that the closure takes without `status`
+/// counts once in `filters_without_value` at the step after it, and a B
+/// that the first alternative takes counts once what the map of the second
+/// leaves out. The matches are the pattern's: none for the Bs of the
+/// closure, and one per run for the C after the alternative.
+#[test]
+fn a_step_a_run_waits_at_counts_its_parts_read_once_when_another_step_takes_the_event() {
+    let closure = "event A:\n    id: int\n    limit: float\n\n\
+                   event B:\n    k: int\n    price: float\n    status: str\n\n\
+                   stream S = A as a\n    -> all B where k == 1 as bs\n    \
+                   -> B where status == \"x\" and price > a.limit as c\n    \
+                   .within(1m)\n    .emit(i: a.id, p: c.price)\n";
+    let or = format!(
+        "event A:\n    id: int\n    limit: float\n\n\
+         event B:\n    k: int\n    price: float\n\n\
+         event C:\n    id: int\n\n\
+         pattern P =\n    A as a\n    \
+         -> (B where k == 1 as e or B where {MAP} and price > a.limit as e)\n    \
+         -> C as c\n    within 1m\n\nstream S = P\n    .emit(i: a.id, p: e.price)\n"
+    );
+    let mut wrong = Vec::new();
+    for runs in [1, 7, 8] {
+        let mut program = compile(closure);
+        for i in 0..runs {
+            feed(
+                &mut program,
+                "A",
+                &a_at(i, &format!(r#""id": {i}, "limit": 100.0, "#)),
+            );
+        }
+        let first = a_at(20, r#""k": 1, "price": 1.0, "status": "x", "#);
+        let opened = matches_and_counts(&mut program, "B", &first);
+        let without_status = a_at(21, r#""k": 1, "price": 1.0, "#);
+        let taken = matches_and_counts(&mut program, "B", &without_status);
+        if (opened, taken) != ((0, (0, 0, 0)), (0, (0, 1, 0))) {
+            wrong.push(format!(
+                "a closure, {runs} runs: {opened:?}, then {taken:?}"
+            ));
+        }
+        let mut program = compile(&or);
+        for i in 0..runs {
+            feed(
+                &mut program,
+                "A",
+                &a_at(i, &format!(r#""id": {i}, "limit": 100.0, "#)),
+            );
+        }
+        let b = a_at(20, r#""k": 1, "price": 1000.0, "#);
+        let alternative = matches_and_counts(&mut program, "B", &b);
+        let c = matches_and_counts(&mut program, "C", &a_at(21, r#""id": 1, "#));
+        if (alternative, c) != ((0, (1, 0, 0)), (runs as usize, (0, 0, 0))) {
+            wrong.push(format!(
+                "an or, {runs} runs: {alternative:?}, then the C {c:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// An event stamped before the latest event of every run, which each run
 /// hides: the part read once per event counts what it leaves out once,
 /// with 1, 7 and 8 runs, partitioned or not, and after a restore.
