@@ -876,6 +876,13 @@ does not keep the state of a `.forecast()` (above).
   took last among those the source holds within a window of it. When a
   key holds 1,000 events of one source, the join lets go of those older
   than the source's bound, then of the first it took.
+- A join reads a window's result as an event of the time it carries, that
+  of the window's last event. A window partitioned by a key gives its
+  results the earliest end first, and by key at one end, so they can
+  come out of time order by up to the window's length, with the input in
+  time order. A join with a shorter window than the windows that feed it
+  counts some of their results as late: `examples/hvac_demo.vpl` joins
+  two windows of 5 minutes partitioned by zone within a minute.
 - A snapshot keeps the clock of each source of a join to the nanosecond,
   in `source_latest_ns`, and each key's events in the order the join took
   them. A restore reads each event's time from the event, to the

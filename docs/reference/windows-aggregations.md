@@ -346,6 +346,10 @@ window and an unpartitioned pattern engine. Derive the value into a field with
   clock closes them all, the earliest end first, and keys in order when
   two windows end together: `null`, bools, numbers by value, strings, then
   the other kinds
+- Each result is dated at the last event of its window, so the results
+  can leave out of time order by up to the window's length. A join of
+  them judges each at the time it carries, and counts those it finds too
+  late in `late_events` ([Window Results](joins.md#window-results))
 - Each result of `.aggregate()` carries its key under the key field's
   name, so `.emit(device: device_id)` reads it, and under `_partition`.
   The key comes out as the key's value: since `7` and `7.0` are one key,

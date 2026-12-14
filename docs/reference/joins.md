@@ -294,6 +294,21 @@ Each key keeps its events in the order the join took them. When a key holds
 1,000 events of one source, the join lets go of those older than the
 source's bound, then of the first it took, before it holds the next.
 
+### Window Results
+
+A time window dates its result at its last event. A window partitioned by
+a key gives the results of the windows its clock closes the earliest end
+first, and by key when two windows end together. So its results can come
+out of time order by up to the window's length, even when its input comes
+in time order. A join reads each result as an event of the time it
+carries, and judges it late as any other: a join with a window shorter
+than the windows that feed it lets go of some of their results.
+`examples/hvac_demo.vpl` joins two windows of 5 minutes partitioned by
+zone within `.window(1m)`: a result stamped more than a minute before the
+latest result the join took from the same window comes too late, and so
+does one stamped more than two minutes before the latest result it took
+from either. Each counts in `late_events`.
+
 ### Snapshots
 
 A snapshot keeps each source's clock and each event's time to the
