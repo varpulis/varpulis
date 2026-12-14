@@ -862,27 +862,35 @@ does not keep the state of a `.forecast()` (above).
   restored window takes and refuses the events the window that never
   stopped takes and refuses, gives its results at the same events, and
   closes the windows of its keys in the same order.
-- A join keeps the last window behind the latest event it has taken. It
-  holds, for each source and key, the events not older than the latest
-  time less the window, and an event joins only those. An event older
-  than that bound joins nothing, gives nothing in an outer join either, is
-  not held, and counts in `late_events`. When a key holds 1,000 events of
-  one source, the join lets go of those older than the bound, then of the
-  first it took. With events in time order, the bound is each event's own
-  time less the window.
-- A snapshot keeps the join's latest time to the nanosecond, in
-  `latest_ns`, and each key's events in the order the join took them. A
-  restore reads each event's time from the event, to the nanosecond.
+- Each source of a join has a clock, the latest time of an event the join
+  has taken from it. Two events match when they are stamped at most the
+  join's window apart. The join holds an event of a source while it is
+  not older than the source's bound: the lowest clock among the other
+  sources, never below the newest clock less the lag, less the window. A
+  source that has given no event counts at the newest clock less the lag.
+  The lag is one window. An event older than its source's clock less the
+  window, or than the newest clock less the lag and the window, comes too
+  late: it joins nothing, gives nothing in an outer join either, is not
+  held, moves no clock, and counts in `late_events`. Any other event is
+  matched, for each other source, with the event of its key that the join
+  took last among those the source holds within a window of it. When a
+  key holds 1,000 events of one source, the join lets go of those older
+  than the source's bound, then of the first it took.
+- A snapshot keeps the clock of each source of a join to the nanosecond,
+  in `source_latest_ns`, and each key's events in the order the join took
+  them. A restore reads each event's time from the event, to the
+  nanosecond.
 - A snapshot written by an earlier version keeps some times to the
   millisecond, and a restore reads them so: an event inside the
   millisecond of a window's end can be taken where the program that never
   stopped refused it, or the other way round, and results of one
-  millisecond can come in another order. It keeps no latest time for a
-  join: the restore takes the latest time of the events it holds. A key
-  that it filed under two texts holds its events in time order.
+  millisecond can come in another order. It keeps no clocks for a join:
+  the restore gives each source the latest time of its events the
+  snapshot holds. A key that it filed under two texts holds its events in
+  time order.
 - `LossCounters::late_events` counts the events a join drops for coming
   too late, and `JoinBuffer::late_events` gives the join's count.
-  `JoinCheckpoint` has `latest_ns`, `WindowCheckpoint` has
+  `JoinCheckpoint` has `source_latest_ns`, `WindowCheckpoint` has
   `closed_through_ns`, `clock_ns` and `window_start_ns`, and
   `PartitionedWindowCheckpoint` has `closed_through_ns` and
   `window_start_ns`, each last and optional.

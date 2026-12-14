@@ -243,9 +243,11 @@ pub struct LossCounters {
     /// partitioned or not), stamped before the end of a window it belongs
     /// to that has given its result, or opening a window whose end the
     /// clock had already passed. No window takes such an event. A count
-    /// window takes every event. A join drops an event stamped before the
-    /// latest time it had taken less its window: the event joins nothing,
-    /// gives nothing in an outer join, and is not held.
+    /// window takes every event. A join drops an event older than the
+    /// latest time it had taken from the event's source less its window, or
+    /// than the latest time it had taken from any source less twice its
+    /// window: the event joins nothing, gives nothing in an outer join, is
+    /// not held and moves no clock.
     ///
     /// Counted once per event at each place that drops it: at each stream
     /// whose lateness drops it, at a window or at a join. An event that the

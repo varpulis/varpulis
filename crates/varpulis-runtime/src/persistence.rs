@@ -2093,7 +2093,7 @@ impl EngineCheckpoint {
                 sources: _,
                 join_keys: _,
                 window_duration_ms: _,
-                latest_ns: _,
+                source_latest_ns: _,
             } = join;
             buffers
                 .values()
@@ -2448,11 +2448,12 @@ pub struct JoinCheckpoint {
     pub join_keys: HashMap<String, String>,
     /// Window duration in milliseconds
     pub window_duration_ms: i64,
-    /// The latest time of an event the join had taken, in nanoseconds. A
-    /// snapshot written before it was kept has none: the restore takes the
-    /// latest time of the events it holds.
+    /// Each source's clock, the latest time of an event the join had taken
+    /// from it, in nanoseconds. A restore gives a source this map does not
+    /// name, as in a snapshot written before the join kept them, the latest
+    /// time of its events the snapshot holds.
     #[serde(default)]
-    pub latest_ns: Option<i64>,
+    pub source_latest_ns: HashMap<String, i64>,
 }
 
 /// Checkpoint for per-source watermark tracking.

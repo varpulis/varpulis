@@ -40,8 +40,8 @@ may never happen.
   over a count per hour gives its results up to an hour later than over
   the events themselves. A join dates each match at the latest event of
   its pair, so a window below a join waits for the clocks of the join's
-  sources and no longer: the join's `.window()` is how long it keeps the
-  sources' events, not a window of its matches.
+  sources and no longer: the join's `.window()` is how far apart the
+  events of a match can be, and holds no match back.
 - A sequence takes results in the order they come out, as it takes events
   in the order they arrive. Over `W1 = A.window(1h)` and
   `W2 = W1.window(5m)`, a result of W2 comes out once the clock is an hour
