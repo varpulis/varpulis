@@ -9,6 +9,8 @@
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use varpulis_engine::{CompileOptions, Emit, Error, Program, TimerClock};
+use varpulis_runtime::codec;
+use varpulis_runtime::persistence::EngineCheckpoint;
 
 fn compiled(vpl: &str, clock: TimerClock) -> Program {
     Program::compile_with(vpl, &CompileOptions::new().timer_clock(clock))
@@ -442,8 +444,10 @@ fn a_time_the_timers_cannot_hold_is_an_error() {
 }
 
 fn snapshot_clock(program: &Program) -> Option<i64> {
-    let snapshot: serde_json::Value = serde_json::from_slice(&program.snapshot().unwrap()).unwrap();
-    snapshot["timers"]["clock_ns"].as_i64()
+    // Read with the codec that wrote it: JSON, or MessagePack with
+    // `--features varpulis-runtime/binary-codec`.
+    let checkpoint: EngineCheckpoint = codec::deserialize(&program.snapshot().unwrap()).unwrap();
+    serde_json::to_value(&checkpoint).unwrap()["timers"]["clock_ns"].as_i64()
 }
 
 #[test]

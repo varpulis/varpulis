@@ -11,6 +11,8 @@
 //! ```
 
 use varpulis_engine::{CompileOptions, Program, TimerClock};
+use varpulis_runtime::codec;
+use varpulis_runtime::persistence::EngineCheckpoint;
 
 const SHIPPED: &str =
     "event Order:\n    id: str\nevent Shipment:\n    id: str\n    carrier: str\n\n\
@@ -62,7 +64,10 @@ fn a_snapshot_written_before_runs_kept_their_times_hides_and_takes() {
     let mut p2 = detect(SHIPPED);
     p2.restore(old).unwrap();
     let snap = p2.snapshot().unwrap();
-    let text = String::from_utf8_lossy(&snap);
+    // Read with the codec that wrote it: JSON, or MessagePack with
+    // `--features varpulis-runtime/binary-codec`.
+    let checkpoint: EngineCheckpoint = codec::deserialize(&snap).unwrap();
+    let text = serde_json::to_string(&checkpoint).unwrap();
     assert!(text.contains("latest_event_ns"), "{text}");
     let mut p3 = detect(SHIPPED);
     p3.restore(&snap).unwrap();
