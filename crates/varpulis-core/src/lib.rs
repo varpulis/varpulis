@@ -82,12 +82,15 @@ pub use value::Value;
 mod semver {
     /// The `[package.metadata.cargo-semver-checks.lints]` block in Cargo.toml
     /// allows `enum_variant_added`, for the `FollowedBy`, `And` and `Or`
-    /// variants of `SasePatternExpr`, taken against the 0.11.0 baseline.
+    /// variants of `SasePatternExpr`, and `constructible_struct_adds_field`,
+    /// for the `lag` field of `WindowArgs`, taken against the 0.11.0
+    /// baseline.
     ///
-    /// The exception is crate-wide: while it stands it also covers every
-    /// *other* public enum here. This test is the reminder to remove it. It
-    /// fails on the release commit that bumps the version, which is when the
-    /// baseline already holds the variants and the block must go.
+    /// The exceptions are crate-wide: while they stand they also cover every
+    /// *other* public enum and struct here. This test is the reminder to
+    /// remove them. It fails on the release commit that bumps the version,
+    /// which is when the baseline already holds the variants and the field
+    /// and the block must go.
     #[test]
     fn semver_exceptions_expire_with_their_baseline() {
         let version = env!("CARGO_PKG_VERSION");
