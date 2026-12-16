@@ -924,8 +924,9 @@ does not keep the state of a `.forecast()` (above).
   (E061). The longest the parser reads, `9223372036854775807ns`, holds each
   bound to the clocks' range.
 - A snapshot does not write the lag: a restore takes the program's.
-  `WindowArgs` has `lag`, last and optional, and `JoinBuffer::with_lag`
-  sets the lag from Rust; below zero, it is zero.
+  `JoinBuffer::with_lag` sets the lag from Rust; below zero, it is zero.
+- `WindowArgs` has `lag`, an `Option<Expr>`: an AST serialized without it
+  reads, and code that builds a `WindowArgs` with a literal names it.
 
 ### Changed (breaking): results that change, in windows
 
