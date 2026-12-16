@@ -868,7 +868,8 @@ does not keep the state of a `.forecast()` (above).
   not older than the source's bound: the lowest clock among the other
   sources, never below the newest clock less the lag, less the window. A
   source that has given no event counts at the newest clock less the lag.
-  The lag is one window. An event older than its source's clock less the
+  The lag is one window, or what the join's window sets with `lag:`
+  (below). An event older than its source's clock less the
   window, or than the newest clock less the lag and the window, comes too
   late: it joins nothing, gives nothing in an outer join either, is not
   held, moves no clock, and counts in `late_events`. Any other event is
@@ -905,6 +906,33 @@ does not keep the state of a `.forecast()` (above).
   `closed_through_ns`, `clock_ns` and `window_start_ns`, and
   `PartitionedWindowCheckpoint` has `closed_through_ns` and
   `window_start_ns`, each last and optional.
+
+### Added: a join's window says the lag it tolerates
+
+- `.window(1m, lag: 5m)` on a join sets its lag, a duration of zero or
+  more. A source's events come too late when they are older than the
+  newest clock less the lag and the window, so a source can run behind the
+  newest by up to the lag and the window, six minutes here. Without
+  `lag:`, the lag is one window. `lag: 0s` gives the join one clock, the
+  newest.
+- Of each source, the join holds at most:
+  - the events of the lag and the window behind the newest clock, those
+    not older than the source's bound: the join lets go of the others
+    each time a clock moves;
+  - 1,000 events per key, also after a restore;
+  - one entry per key in the source's index, which finds the events the
+    bound has passed so that the join lets go of them.
+- After a burst of keys, a source's key map gives room back once its keys
+  fill less than a quarter of it, down to room for twice its keys. A map
+  with room for 1,024 keys or fewer keeps it.
+- `lag:` on any other window is refused when the program loads (E080), and
+  so is a lag below zero or one that is not a duration the load reads
+  (E061). The longest the parser reads, `9223372036854775807ns`, holds each
+  bound to the clocks' range.
+- A snapshot does not write the lag: a restore takes the program's.
+  `JoinBuffer::with_lag` sets the lag from Rust; below zero, it is zero.
+- `WindowArgs` has `lag`, an `Option<Expr>`: an AST serialized without it
+  reads, and code that builds a `WindowArgs` with a literal names it.
 
 ### Changed (breaking): results that change, in windows
 

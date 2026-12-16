@@ -50,7 +50,9 @@ stream Settled = join(Order, Payments)
   type its stream reads, `Payment.order_id` for `Payments` above, when no
   other source reads that type.
 - **`.window(<duration>)`** is how far apart in time two events can be and
-  still match. A join without one is refused (E013).
+  still match. A join without one is refused (E013). `lag:` lets a source
+  run behind the newest by up to the lag and the window:
+  `.window(5m, lag: 10m)` ([Clocks and Bounds](#clocks-and-bounds)).
 - **The result's fields** are read by source, `Order.amount` and
   `Payments.amount`, and by the name `.on()` takes for a source:
   `Payment.amount` for `Payments` above, when no other source reads
@@ -262,7 +264,12 @@ or a session gap, is refused when the program loads (E013).
 
 Each source of a join has a clock: the latest time of an event the join has
 taken from it, none before its first. The newest clock is the latest of
-them. The join's lag is one window.
+them. The join's lag is one window, or what its window sets with `lag:`, a
+duration of zero or more. `.window(1m, lag: 5m)` matches two events at most
+a minute apart, and lets a source run behind the newest by up to the lag
+and the window, six minutes. `lag: 0s` gives the join one clock, the
+newest: an event older than it less the window is late, and every source's
+bound is the newest clock less the window.
 
 The join holds an event of a source while it is not older than the
 source's bound: the lowest clock among the other sources, never below the
@@ -279,6 +286,19 @@ later. It is then matched, for each other source, with the event of its key
 that the join took last among those the source holds that are stamped at
 most a window before or after it. The event is held if it is not older than
 its source's bound.
+
+A longer lag costs memory. Of each source, the join holds at most:
+
+- the events of the lag and the window behind the newest clock, those not
+  older than the source's bound: the join lets go of the others each time
+  a clock moves;
+- 1,000 events per key, also after a restore;
+- one entry per key in the source's index, which finds the events the
+  bound has passed so that the join lets go of them.
+
+After a burst of keys, a source's key map gives room back once its keys
+fill less than a quarter of it, down to room for twice its keys. A map with
+room for 1,024 keys or fewer keeps it.
 
 ### Events Out of Order
 
@@ -319,13 +339,18 @@ snapshot. A snapshot written by an earlier version keeps no clocks: the
 restore gives each source the latest time of its events the snapshot holds.
 One older still keeps each event's time to the millisecond, and the restore
 reads it so. A key that such a snapshot filed under two texts holds its
-events in time order.
+events in time order. A snapshot does not write the lag: a restore takes the
+window and the lag of the program it restores.
 
 ### Window Time
 
 A join's window is judged in the time its events carry. On a join,
-`.window()` reads a size and nothing else: a count, a slide or a session
-gap is refused (E013), and `policy:` is refused on every window (E080).
+`.window()` reads a size and `lag:`, and nothing else: a count, a slide or a
+session gap is refused (E013), and `policy:` is refused on every window
+(E080). Any other window refuses `lag:` (E080). A lag below zero, or one
+that is not a duration the load reads, is refused (E061). The longest the
+parser reads, `9223372036854775807ns`, holds each bound to the clocks'
+range.
 
 ---
 
@@ -333,7 +358,9 @@ gap is refused (E013), and `policy:` is refused on every window (E080).
 
 - **Buffer size**: each source holds, by key value, its events not older
   than its bound: at most the lag and the window behind the newest clock,
-  and at most 1,000 events per key
+  at most 1,000 events per key, also after a restore, and one entry per
+  key in its index. Its key map gives room back after a burst of keys
+  ([Clocks and Bounds](#clocks-and-bounds))
 - **Match complexity**: a new event is compared only with the buffered events
   that share its key value
 - **Window size**: smaller windows reduce memory

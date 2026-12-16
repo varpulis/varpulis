@@ -2554,3 +2554,107 @@ fn a_setting_of_a_join_source_with_no_operator_is_refused() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// A join's `.window()` reads `lag:`, a duration of zero or more: how far a
+/// source may run behind the newest. Every other window refuses it as a
+/// join's argument (E080). On a join, a lag below zero, one with no unit,
+/// one past what the engine holds and one load cannot evaluate are refused
+/// (E061), with E062 for an expression that has no value.
+#[test]
+fn lag_is_read_on_a_join_and_refused_on_every_other_window() {
+    let join = |lag: &str| {
+        format!(
+            "const LAG = 2 * 150s\nstream J = join(A, B)\n    .on(A.k == B.k)\n    \
+             .window(1m, lag: {lag})\n    .emit(k: A.k)\n"
+        )
+    };
+    let window =
+        |ops: &str| format!("stream S = A\n{ops}    .aggregate(n: count())\n    .emit(n: n)\n");
+    let errors = |vpl: &str| -> Vec<(Option<&'static str>, String)> {
+        validate_vpl(vpl)
+            .into_iter()
+            .filter(|(sev, ..)| *sev == Severity::Error)
+            .map(|(_, code, message)| (code, message))
+            .collect()
+    };
+    let mut failures = Vec::new();
+    for lag in ["5m", "0s", "LAG", "9223372036854775807ns"] {
+        let found = errors(&join(lag));
+        if !found.is_empty() {
+            failures.push(format!("lag: {lag} on a join: {found:?}"));
+        }
+    }
+    for (case, ops) in [
+        ("a time window", "    .window(5m, lag: 1m)\n"),
+        (
+            "a sliding window",
+            "    .window(5m, sliding: 1m, lag: 1m)\n",
+        ),
+        ("a count window", "    .window(100, lag: 1m)\n"),
+        (
+            "a sliding count window",
+            "    .window(100, sliding: 10, lag: 1m)\n",
+        ),
+        ("a session window", "    .window(session: 5m, lag: 1m)\n"),
+        (
+            "a partitioned window",
+            "    .partition_by(k)\n    .window(5m, lag: 1m)\n",
+        ),
+        (
+            "a partitioned session window",
+            "    .partition_by(k)\n    .window(session: 5m, lag: 1m)\n",
+        ),
+    ] {
+        let found = errors(&window(ops));
+        let refused = found.len() == 1
+            && found[0].0 == Some("E080")
+            && found[0].1.contains("`lag: 1m` is a join's argument");
+        if !refused {
+            failures.push(format!("{case}: {found:?}"));
+        }
+    }
+    for (lag, why) in [
+        ("-1m", "below zero"),
+        ("1s - 2s", "below zero"),
+        ("5", "no unit"),
+        ("k", "a field has a value per event"),
+        (
+            "9223372036854775807ns + 1ns",
+            "longer than the engine holds",
+        ),
+    ] {
+        let found = errors(&join(lag));
+        let refused = found.iter().any(|(code, message)| {
+            *code == Some("E061")
+                && message.contains(&format!("`.window(N, lag: {lag})`"))
+                && message.contains(why)
+        }) && found
+            .iter()
+            .all(|(code, _)| matches!(code, Some("E061" | "E062")));
+        if !refused {
+            failures.push(format!("lag: {lag} on a join: {found:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A lag without a value, `1m * 1m`: the load cannot evaluate it, so E061
+/// refuses it, and E062 says the product has no value. No other error.
+#[test]
+fn a_lag_without_a_value_gives_e061_and_e062() {
+    let vpl = "stream J = join(A, B)\n    .on(A.k == B.k)\n    \
+               .window(1m, lag: 1m * 1m)\n    .emit(k: A.k)\n";
+    let found: Vec<(Option<&'static str>, String)> = validate_vpl(vpl)
+        .into_iter()
+        .filter(|(sev, ..)| *sev == Severity::Error)
+        .map(|(_, code, message)| (code, message))
+        .collect();
+    let e061 = found.iter().any(|(code, message)| {
+        *code == Some("E061") && message.contains("`.window(N, lag: 1m * 1m)`")
+    });
+    let e062 = found.iter().any(|(code, _)| *code == Some("E062"));
+    let only = found
+        .iter()
+        .all(|(code, _)| matches!(code, Some("E061" | "E062")));
+    assert!(e061 && e062 && only, "{found:?}");
+}

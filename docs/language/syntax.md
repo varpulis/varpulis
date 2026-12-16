@@ -62,7 +62,9 @@ holds one, or arithmetic on them (`2 * W`, `1h / 4`). A number with no unit
 (`.within(5)`), a `var` and a field are refused (E061, E102 for a timer):
 they used to become five minutes, one minute, one second or zero. A window's
 size may also be a whole number of events (`.window(100)`), and a count
-window slides by a count (`.window(100, sliding: 10)`).
+window slides by a count (`.window(100, sliding: 10)`). A join's window also
+takes `lag:`, read the same way, zero or more (`.window(1m, lag: 5m)`, see
+[Joins](#joins)); any other window refuses it (E080).
 
 ## Stream Declaration
 
@@ -527,9 +529,12 @@ stream BuildingMetrics = merge(
 
 A join names its sources, event types or streams declared above it, keys each
 by one field in `.on()`, and keeps their events for its `.window()`. The
-result gives each field under its source. Joins run on the asynchronous
-engine only: the synchronous path (`Program`, `varpulis check`,
-`varpulis simulate`, a Vejas detect unit) refuses them at load (E105).
+window may set the join's lag: `.window(5m, lag: 10m)` lets a source run
+behind the newest by up to the lag and the window, and the lag is one window
+when it sets none. The result gives each field under its source. Joins run
+on the asynchronous engine only: the synchronous path (`Program`,
+`varpulis check`, `varpulis simulate`, a Vejas detect unit) refuses them at
+load (E105).
 
 ### Inner Join
 

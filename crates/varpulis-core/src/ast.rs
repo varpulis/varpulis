@@ -303,6 +303,7 @@ impl StreamOp {
                 w.sliding.as_ref(),
                 w.policy.as_ref(),
                 w.session_gap.as_ref(),
+                w.lag.as_ref(),
             ]
             .into_iter()
             .flatten()
@@ -391,6 +392,7 @@ impl StreamOp {
                 w.sliding.as_mut(),
                 w.policy.as_mut(),
                 w.session_gap.as_mut(),
+                w.lag.as_mut(),
             ]
             .into_iter()
             .flatten()
@@ -861,6 +863,11 @@ pub struct WindowArgs {
     pub policy: Option<Expr>,
     /// Session window gap duration (syntax: `.window(session: 5m)`)
     pub session_gap: Option<Expr>,
+    /// A join's lag (syntax: `.window(1m, lag: 5m)`): an event comes too
+    /// late when it is older than the newest clock less the lag and the
+    /// window. One window when absent.
+    #[serde(default)]
+    pub lag: Option<Expr>,
 }
 
 /// Pattern definition
