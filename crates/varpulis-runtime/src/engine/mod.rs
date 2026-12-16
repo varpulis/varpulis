@@ -1803,6 +1803,7 @@ impl Engine {
             c.values_left_out += stream.values_left_out;
             if let Some(join) = &stream.join_buffer {
                 c.filters_without_value += join.events_without_key();
+                c.late_events += join.late_events();
             }
             if let Some(sase) = &stream.sase_engine {
                 c.runs_dropped += sase.total_runs_dropped;
@@ -2441,6 +2442,8 @@ impl Engine {
                         };
                         window_states.insert(name.clone(), cp);
                     }
+                    // A count window keeps no time: its events alone, and
+                    // the count since its last result for a sliding one.
                     RuntimeOp::PartitionedWindow(pw) => {
                         let mut partitions = std::collections::HashMap::new();
                         for (key, cw) in &pw.windows {
@@ -2449,7 +2452,6 @@ impl Engine {
                                 key.snapshot_text(),
                                 crate::persistence::PartitionedWindowCheckpoint {
                                     events: sub_cp.events,
-                                    window_start_ms: sub_cp.window_start_ms,
                                     ..Default::default()
                                 }
                                 .with_key(key),
@@ -2473,7 +2475,6 @@ impl Engine {
                                 key.snapshot_text(),
                                 crate::persistence::PartitionedWindowCheckpoint {
                                     events: sub_cp.events,
-                                    window_start_ms: sub_cp.window_start_ms,
                                     since_emit: sub_cp.since_emit,
                                     ..Default::default()
                                 }
@@ -2555,6 +2556,18 @@ impl Engine {
 
     /// Restore engine state from a checkpoint.
     ///
+    /// What the checkpoint stands for replaces what the engine holds,
+    /// whatever it did since: from there on, an engine that ran gives the
+    /// same results, and adds the same to each count, as an engine just
+    /// loaded and restored. A stream the checkpoint holds nothing of starts
+    /// afresh. The checkpoint's variables replace those of the same name;
+    /// the program changes none as it runs. What the host set stays: the
+    /// budgets, the functions, the sinks, the outputs not yet taken, the
+    /// idle grace, the context name and the side outputs of late events. A
+    /// pattern's counts of runs dropped and evicted and of steps out of
+    /// order are the checkpoint's; the engine's other counts of what was
+    /// lost go on from where they were.
+    ///
     /// A checkpoint that holds a list or a map nested past
     /// [`MAX_VALUE_DEPTH`] levels, or files a partition under a key nested
     /// that deep, is refused before anything changes. A value is refused
@@ -2581,102 +2594,104 @@ impl Engine {
                 .insert(k.clone(), crate::persistence::ser_to_value(sv.clone()));
         }
 
+        let no_window = crate::persistence::WindowCheckpoint::default();
+        let no_join = crate::persistence::JoinCheckpoint::default();
         for (name, stream) in &mut self.streams {
-            if let Some(wcp) = cp.window_states.get(name) {
-                for op in &mut stream.operations {
-                    match op {
-                        RuntimeOp::Window(wt) => match wt {
-                            WindowType::Tumbling(w) => w.restore(wcp),
-                            WindowType::Sliding(w) => w.restore(wcp),
-                            WindowType::Count(w) => w.restore(wcp),
-                            WindowType::SlidingCount(w) => w.restore(wcp),
-                            WindowType::Session(w) => w.restore(wcp),
-                            WindowType::PartitionedSession(w) => w.restore(wcp),
-                            WindowType::PartitionedTumbling(w) => w.restore(wcp),
-                            WindowType::PartitionedSliding(w) => w.restore(wcp),
-                        },
-                        // A partition is filed under its key as `Partitioned`
-                        // restores it (`PartitionedWindowCheckpoint::key`).
-                        RuntimeOp::PartitionedWindow(pw) => {
-                            for (text, pcp) in &wcp.partitions {
-                                let Some(key) = pcp.key(&pw.partition_key, text) else {
-                                    pw.without_key += pcp.events.len() as u64;
-                                    continue;
-                                };
-                                let sub_wcp = crate::persistence::WindowCheckpoint {
-                                    events: pcp.events.clone(),
-                                    window_start_ms: pcp.window_start_ms,
-                                    ..Default::default()
-                                };
-                                let window = pw
-                                    .windows
-                                    .entry(key)
-                                    .or_insert_with(|| CountWindow::new(pw.window_size));
-                                window.restore(&sub_wcp);
-                            }
+            let wcp = cp.window_states.get(name).unwrap_or(&no_window);
+            for op in &mut stream.operations {
+                match op {
+                    RuntimeOp::Window(wt) => match wt {
+                        WindowType::Tumbling(w) => w.restore(wcp),
+                        WindowType::Sliding(w) => w.restore(wcp),
+                        WindowType::Count(w) => w.restore(wcp),
+                        WindowType::SlidingCount(w) => w.restore(wcp),
+                        WindowType::Session(w) => w.restore(wcp),
+                        WindowType::PartitionedSession(w) => w.restore(wcp),
+                        WindowType::PartitionedTumbling(w) => w.restore(wcp),
+                        WindowType::PartitionedSliding(w) => w.restore(wcp),
+                    },
+                    // A partition is filed under its key as `Partitioned`
+                    // restores it (`PartitionedWindowCheckpoint::key`). A
+                    // count window reads no time: its events alone, and
+                    // the count since its last result for a sliding one.
+                    RuntimeOp::PartitionedWindow(pw) => {
+                        pw.windows.clear();
+                        for (text, pcp) in &wcp.partitions {
+                            let Some(key) = pcp.key(&pw.partition_key, text) else {
+                                pw.without_key += pcp.events.len() as u64;
+                                continue;
+                            };
+                            let mut window = CountWindow::new(pw.window_size);
+                            window.restore(&crate::persistence::WindowCheckpoint {
+                                events: pcp.events.clone(),
+                                ..Default::default()
+                            });
+                            pw.windows.insert(key, window);
                         }
-                        RuntimeOp::PartitionedSlidingCountWindow(pw) => {
-                            for (text, pcp) in &wcp.partitions {
-                                let Some(key) = pcp.key(&pw.partition_key, text) else {
-                                    pw.without_key += pcp.events.len() as u64;
-                                    continue;
-                                };
-                                let sub_wcp = crate::persistence::WindowCheckpoint {
-                                    events: pcp.events.clone(),
-                                    window_start_ms: pcp.window_start_ms,
-                                    since_emit: pcp.since_emit,
-                                    ..Default::default()
-                                };
-                                let window = pw.windows.entry(key).or_insert_with(|| {
-                                    SlidingCountWindow::new(pw.window_size, pw.slide_size)
-                                });
-                                window.restore(&sub_wcp);
-                            }
+                    }
+                    RuntimeOp::PartitionedSlidingCountWindow(pw) => {
+                        pw.windows.clear();
+                        for (text, pcp) in &wcp.partitions {
+                            let Some(key) = pcp.key(&pw.partition_key, text) else {
+                                pw.without_key += pcp.events.len() as u64;
+                                continue;
+                            };
+                            let mut window = SlidingCountWindow::new(pw.window_size, pw.slide_size);
+                            window.restore(&crate::persistence::WindowCheckpoint {
+                                events: pcp.events.clone(),
+                                since_emit: pcp.since_emit,
+                                ..Default::default()
+                            });
+                            pw.windows.insert(key, window);
                         }
-                        _ => {}
                     }
+                    _ => {}
                 }
             }
 
-            if let Some(scp) = cp.sase_states.get(name) {
-                if let Some(ref mut sase) = stream.sase_engine {
-                    sase.restore(scp);
-                    // Written before the pattern kept the clocks of the
-                    // types that hold its deadlines back: the latest time
-                    // the program read of each stands in for it.
-                    if scp.type_clocks_ms.is_none() {
-                        sase.seed_type_clocks(|ty| {
-                            cp.source_clocks
-                                .get(ty)
-                                .map(|ns| DateTime::from_timestamp_nanos(*ns))
-                        });
+            if let Some(ref mut sase) = stream.sase_engine {
+                match cp.sase_states.get(name) {
+                    Some(scp) => {
+                        sase.restore(scp);
+                        // Written before the pattern kept the clocks of the
+                        // types that hold its deadlines back: the latest
+                        // time the program read of each stands in for it.
+                        if scp.type_clocks_ms.is_none() {
+                            sase.seed_type_clocks(|ty| {
+                                cp.source_clocks
+                                    .get(ty)
+                                    .map(|ns| DateTime::from_timestamp_nanos(*ns))
+                            });
+                        }
                     }
+                    None => sase.restore(&crate::persistence::SaseCheckpoint::default()),
                 }
             }
 
-            if let Some(jcp) = cp.join_states.get(name) {
-                if let Some(ref mut jb) = stream.join_buffer {
-                    jb.restore(jcp);
-                }
+            if let Some(ref mut jb) = stream.join_buffer {
+                jb.restore(cp.join_states.get(name).unwrap_or(&no_join));
             }
         }
 
-        if let Some(ref wcp) = cp.watermark_state {
-            if self.watermark_tracker.is_none() {
-                self.watermark_tracker = Some(PerSourceWatermarkTracker::new());
+        match (&cp.watermark_state, &mut self.watermark_tracker) {
+            (Some(wcp), tracker) => tracker
+                .get_or_insert_with(PerSourceWatermarkTracker::new)
+                .restore(wcp),
+            (None, Some(tracker)) => {
+                tracker.restore(&crate::persistence::WatermarkCheckpoint::default());
             }
-            if let Some(ref mut tracker) = self.watermark_tracker {
-                tracker.restore(wcp);
-            }
+            (None, None) => {}
         }
 
-        for (source, ns) in &cp.source_clocks {
-            let clock = DateTime::from_timestamp_nanos(*ns);
-            let known = self.source_clocks.entry(source.clone()).or_insert(clock);
-            if clock > *known {
-                *known = clock;
-            }
-        }
+        self.source_clocks = cp
+            .source_clocks
+            .iter()
+            .map(|(source, ns)| (source.clone(), DateTime::from_timestamp_nanos(*ns)))
+            .collect();
+        // With an idle grace, silence counts from the restore.
+        self.source_seen.clear();
+        self.first_read = None;
+        self.unread_clock = None;
         self.seed_quiet_sources();
 
         // Where an event with no usable time goes: the times the snapshot
@@ -2692,6 +2707,7 @@ impl Engine {
             &cp.latest_event_time_by_type
         };
         let mut latest_of_any = cp.latest_event_time.map(DateTime::from_timestamp_nanos);
+        self.latest_event_time_by_type.clear();
         for (event_type, ns) in times {
             if !self.reads_time_of(event_type) {
                 continue;
@@ -2700,19 +2716,10 @@ impl Engine {
             if written_before {
                 latest_of_any = latest_of_any.max(Some(at));
             }
-            match self.latest_event_time_by_type.get_mut(event_type.as_str()) {
-                Some(latest) => {
-                    if at > *latest {
-                        *latest = at;
-                    }
-                }
-                None => {
-                    self.latest_event_time_by_type
-                        .insert(Arc::from(event_type.as_str()), at);
-                }
-            }
+            self.latest_event_time_by_type
+                .insert(Arc::from(event_type.as_str()), at);
         }
-        self.latest_event_time = self.latest_event_time.max(latest_of_any);
+        self.latest_event_time = latest_of_any;
 
         info!(
             "Engine restored: {} events processed, {} streams with state (schema v{})",

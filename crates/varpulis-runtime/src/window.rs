@@ -140,8 +140,10 @@ fn millis(at: Option<DateTime<Utc>>) -> Option<i64> {
     at.map(|t| t.timestamp_millis())
 }
 
-fn from_millis(ms: Option<i64>) -> Option<DateTime<Utc>> {
-    ms.and_then(DateTime::from_timestamp_millis)
+/// A time to the nanosecond, as a snapshot keeps it beside its
+/// milliseconds: none when an `i64` does not hold it.
+fn nanos(at: Option<DateTime<Utc>>) -> Option<i64> {
+    at.and_then(|t| t.timestamp_nanos_opt())
 }
 
 /// The latest of two clocks.
@@ -267,7 +269,7 @@ impl TumblingWindow {
 
     pub fn restore(&mut self, cp: &WindowCheckpoint) {
         self.restore_partition(&cp.as_partition());
-        self.clock = from_millis(cp.clock_ms);
+        self.clock = cp.clock();
     }
 }
 
@@ -321,12 +323,14 @@ impl EventTimeWindow for TumblingWindow {
             closed_through_ms: millis(self.closed_through),
             since_emit: None,
             key: None,
+            closed_through_ns: nanos(self.closed_through),
+            window_start_ns: nanos(self.pending.first_time()),
         }
     }
 
     fn restore_partition(&mut self, cp: &PartitionedWindowCheckpoint) {
         self.pending = TimeOrdered::restored(&cp.events);
-        self.closed_through = from_millis(cp.closed_through_ms);
+        self.closed_through = cp.closed_through();
     }
 }
 
@@ -414,7 +418,7 @@ impl SlidingWindow {
 
     pub fn restore(&mut self, cp: &WindowCheckpoint) {
         self.restore_partition(&cp.as_partition());
-        self.clock = from_millis(cp.clock_ms);
+        self.clock = cp.clock();
     }
 
     /// Where the next window starts: on the series while the earliest event
@@ -485,13 +489,15 @@ impl EventTimeWindow for SlidingWindow {
             closed_through_ms: millis(self.closed_through),
             since_emit: None,
             key: None,
+            closed_through_ns: nanos(self.closed_through),
+            window_start_ns: nanos(self.next_start),
         }
     }
 
     fn restore_partition(&mut self, cp: &PartitionedWindowCheckpoint) {
         self.pending = TimeOrdered::restored(&cp.events);
-        self.next_start = from_millis(cp.window_start_ms);
-        self.closed_through = from_millis(cp.closed_through_ms);
+        self.next_start = cp.window_start();
+        self.closed_through = cp.closed_through();
     }
 }
 
@@ -597,7 +603,7 @@ impl SessionWindow {
 
     pub fn restore(&mut self, cp: &WindowCheckpoint) {
         self.restore_partition(&cp.as_partition());
-        self.clock = from_millis(cp.clock_ms);
+        self.clock = cp.clock();
     }
 
     /// File an event in the session it falls in, joining the sessions it
@@ -715,6 +721,8 @@ impl EventTimeWindow for SessionWindow {
             closed_through_ms: millis(self.closed_through),
             since_emit: None,
             key: None,
+            closed_through_ns: nanos(self.closed_through),
+            window_start_ns: None,
         }
     }
 
@@ -724,7 +732,7 @@ impl EventTimeWindow for SessionWindow {
         for se in &cp.events {
             self.insert(Arc::new(Event::from(se.clone())));
         }
-        self.closed_through = from_millis(cp.closed_through_ms);
+        self.closed_through = cp.closed_through();
     }
 }
 
@@ -945,6 +953,9 @@ impl<W: EventTimeWindow> Partitioned<W> {
             closed_through_ms: None,
             clock_ms: millis(self.clock),
             since_emit: None,
+            closed_through_ns: None,
+            clock_ns: nanos(self.clock),
+            window_start_ns: None,
         }
     }
 
@@ -967,7 +978,7 @@ impl<W: EventTimeWindow> Partitioned<W> {
                 self.windows.insert(key, window);
             }
         }
-        self.clock = from_millis(cp.clock_ms);
+        self.clock = cp.clock();
     }
 }
 
@@ -1161,6 +1172,9 @@ impl CountWindow {
             closed_through_ms: None,
             clock_ms: None,
             since_emit: None,
+            closed_through_ns: None,
+            clock_ns: None,
+            window_start_ns: None,
         }
     }
 
@@ -1249,6 +1263,9 @@ impl SlidingCountWindow {
             closed_through_ms: None,
             clock_ms: None,
             since_emit: Some(self.events_since_emit),
+            closed_through_ns: None,
+            clock_ns: None,
+            window_start_ns: None,
         }
     }
 
@@ -2166,6 +2183,70 @@ mod tests {
         let agg = result.unwrap();
         assert_eq!(agg.count, 3);
         assert_eq!(agg.sum, 600.0);
+    }
+
+    /// A count window keeps no time, and reads none back: restored from
+    /// a checkpoint that holds times, it gives what it gives without them.
+    #[test]
+    fn a_count_window_keeps_and_reads_no_time() {
+        let event = |i: i64| Event::new("Test").with_field("value", i);
+        let timed = |cp: &WindowCheckpoint| WindowCheckpoint {
+            window_start_ms: Some(1),
+            window_start_ns: Some(1_000_001),
+            closed_through_ms: Some(2),
+            closed_through_ns: Some(2_000_002),
+            clock_ms: Some(3),
+            clock_ns: Some(3_000_003),
+            last_emit_ms: Some(4),
+            ..cp.clone()
+        };
+        let no_time = |cp: &WindowCheckpoint| {
+            (
+                cp.window_start_ms,
+                cp.window_start_ns,
+                cp.closed_through_ms,
+                cp.closed_through_ns,
+                cp.clock_ms,
+                cp.clock_ns,
+                cp.last_emit_ms,
+            ) == (None, None, None, None, None, None, None)
+        };
+        let values = |events: Option<Vec<Event>>| -> Option<Vec<Option<Value>>> {
+            events.map(|events| events.iter().map(|e| e.get("value").cloned()).collect())
+        };
+
+        let mut count = CountWindow::new(3);
+        count.add(event(1));
+        count.add(event(2));
+        let cp = count.checkpoint();
+        assert!(no_time(&cp));
+        let mut plain = CountWindow::new(3);
+        plain.restore(&cp);
+        let mut with_times = CountWindow::new(3);
+        with_times.restore(&timed(&cp));
+        for i in 3..8 {
+            assert_eq!(
+                values(plain.add(event(i))),
+                values(with_times.add(event(i)))
+            );
+        }
+
+        let mut sliding = SlidingCountWindow::new(3, 2);
+        for i in 1..5 {
+            sliding.add(event(i));
+        }
+        let cp = sliding.checkpoint();
+        assert!(no_time(&cp));
+        let mut plain = SlidingCountWindow::new(3, 2);
+        plain.restore(&cp);
+        let mut with_times = SlidingCountWindow::new(3, 2);
+        with_times.restore(&timed(&cp));
+        for i in 5..10 {
+            assert_eq!(
+                values(plain.add(event(i))),
+                values(with_times.add(event(i)))
+            );
+        }
     }
 
     #[test]

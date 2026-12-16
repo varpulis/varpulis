@@ -40,8 +40,8 @@ may never happen.
   over a count per hour gives its results up to an hour later than over
   the events themselves. A join dates each match at the latest event of
   its pair, so a window below a join waits for the clocks of the join's
-  sources and no longer: the join's `.window()` is how long it keeps the
-  sources' events, not a window of its matches.
+  sources and no longer: the join's `.window()` is how far apart the
+  events of a match can be, and holds no match back.
 - A sequence takes results in the order they come out, as it takes events
   in the order they arrive. Over `W1 = A.window(1h)` and
   `W2 = W1.window(5m)`, a result of W2 comes out once the clock is an hour
@@ -88,8 +88,19 @@ host picks up where it was. `varpulis simulate` sets no grace: a replay is
 judged in event time alone, and gives the same alerts however fast it runs.
 
 A snapshot keeps every time window: its events, the windows it has given
-and its stream's clock, so a restored program gives the results of one
-that never stopped.
+and its stream's clock, each time to the nanosecond. In event time, a
+program restored from a snapshot gives what the program that never
+stopped gives: the same results, in the same order, and the same counts,
+whether it was just compiled or went on past the snapshot. This holds for
+the snapshots this version writes. One written by an earlier version
+keeps the end of the windows given, the clock and a sliding window's next
+start to the millisecond. One older still keeps its events' times to the
+millisecond too, and neither the end of the windows given nor the clock.
+After a restore from either, a window can take an event that the program
+that never stopped refused as late, or the other way round. It can close
+at another event and hold other events, and so can the windows that open
+after it. It can give again a result it gave before the snapshot, dated
+to the millisecond, and results can come in another order.
 
 Both execution paths close windows this way: the synchronous one, which
 `varpulis simulate` and a Vejas detect unit run, and the asynchronous one.
@@ -338,6 +349,10 @@ window and an unpartitioned pattern engine. Derive the value into a field with
   clock closes them all, the earliest end first, and keys in order when
   two windows end together: `null`, bools, numbers by value, strings, then
   the other kinds
+- Each result is dated at the last event of its window, so the results
+  can leave out of time order by up to the window's length. A join of
+  them judges each at the time it carries, and counts those it finds too
+  late in `late_events` ([Window Results](joins.md#window-results))
 - Each result of `.aggregate()` carries its key under the key field's
   name, so `.emit(device: device_id)` reads it, and under `_partition`.
   The key comes out as the key's value: since `7` and `7.0` are one key,

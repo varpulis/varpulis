@@ -669,10 +669,9 @@ fn acts_on_events(op: &StreamOp) -> Option<&'static str> {
     })
 }
 
-/// A join keeps each side's events for its window's size, in the time they
-/// carry, and reads nothing else of the window. Without a time window it
-/// kept them a minute, whatever the program said; a count, a session gap
-/// and a slide were not read.
+/// A join matches two events stamped at most its window apart, in the time
+/// they carry, and reads nothing else of the window: a join without a time
+/// window, or with a count, a session gap or a slide, is refused.
 fn join_window(v: &mut Validator, ops: &[StreamOp], op_spans: &[Span], span: Span) {
     let window = ops.iter().enumerate().find_map(|(i, op)| match op {
         StreamOp::Window(w) => Some((op_spans.get(i).copied().unwrap_or(span), w)),
@@ -692,8 +691,8 @@ fn join_window(v: &mut Validator, ops: &[StreamOp], op_spans: &[Span], span: Spa
         Severity::Error,
         at,
         BAD_WINDOW,
-        "a join needs a time window, `.window(<duration>)`: it keeps each side's events for \
-         that long"
+        "a join needs a time window, `.window(<duration>)`: two events match when they are \
+         stamped at most that far apart"
             .to_string(),
         "write `.window(5m)` after `join(...)`, with the time a match may span; a join reads \
          no count, slide or session gap"

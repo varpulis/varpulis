@@ -7,6 +7,8 @@
 use chrono::TimeDelta;
 use serde_json::Value;
 use varpulis_engine::{DateTime, Emit, Program, TimeHint, Utc};
+use varpulis_runtime::codec;
+use varpulis_runtime::persistence::EngineCheckpoint;
 
 const LOGINS: &str = r"
 event Login:
@@ -223,8 +225,12 @@ fn no_hint_feeds_as_feed_json_does() {
     }
     assert_eq!(plain.losses(), hinted.losses());
     assert_eq!(plain.losses().times_unreadable, 2);
+    // Read with the codec that wrote it: JSON, or MessagePack with
+    // `--features varpulis-runtime/binary-codec`.
     let state = |program: &Program| -> Value {
-        serde_json::from_slice(&program.snapshot().unwrap()).unwrap()
+        let checkpoint: EngineCheckpoint =
+            codec::deserialize(&program.snapshot().unwrap()).unwrap();
+        serde_json::to_value(&checkpoint).unwrap()
     };
     assert_eq!(state(&plain), state(&hinted));
 }

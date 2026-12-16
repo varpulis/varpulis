@@ -12,6 +12,8 @@
 use chrono::TimeDelta;
 use serde_json::{json, Value};
 use varpulis_engine::{CompileOptions, DateTime, Emit, Program, TimerClock, Utc};
+use varpulis_runtime::codec;
+use varpulis_runtime::persistence::EngineCheckpoint;
 
 /// The first and the last instant the clocks hold.
 const FIRST: &str = "1677-09-21T00:12:43.145224192Z";
@@ -116,9 +118,16 @@ fn marked(emit: &Emit) -> bool {
     }
 }
 
+/// A snapshot as JSON, read with the codec that wrote it: JSON, or
+/// MessagePack with `--features varpulis-runtime/binary-codec`.
+fn snapshot_json(bytes: &[u8]) -> Value {
+    let checkpoint: EngineCheckpoint = codec::deserialize(bytes).unwrap();
+    serde_json::to_value(&checkpoint).unwrap()
+}
+
 /// The engine's clocks, as a snapshot keeps them.
 fn clocks(program: &Program) -> Value {
-    let snapshot: Value = serde_json::from_slice(&program.snapshot().unwrap()).unwrap();
+    let snapshot = snapshot_json(&program.snapshot().unwrap());
     let pick = |state: &Value, keys: &[&str]| -> Value {
         keys.iter()
             .map(|k| ((*k).to_string(), state[*k].clone()))
@@ -146,7 +155,14 @@ fn clocks(program: &Program) -> Value {
         ]),
         "timers": snapshot["timers"].clone(),
         "sequences": each(&snapshot["sase_states"], &["watermark_ms", "max_timestamp_ms", "type_clocks_ms"]),
-        "windows": each(&snapshot["window_states"], &["clock_ms", "window_start_ms", "closed_through_ms"]),
+        "windows": each(&snapshot["window_states"], &[
+            "clock_ms",
+            "clock_ns",
+            "window_start_ms",
+            "window_start_ns",
+            "closed_through_ms",
+            "closed_through_ns",
+        ]),
     })
 }
 
@@ -353,7 +369,7 @@ const ABSENCE: &str = "event A:\n    k: str\nevent B:\n    k: str\n\n\
 
 /// The times of the one run a snapshot holds.
 fn run_times(snapshot: &[u8]) -> Value {
-    let snapshot: Value = serde_json::from_slice(snapshot).unwrap();
+    let snapshot = snapshot_json(snapshot);
     let states = snapshot["sase_states"].as_object().unwrap();
     assert_eq!(states.len(), 1, "{snapshot}");
     let runs = states.values().next().unwrap()["active_runs"]

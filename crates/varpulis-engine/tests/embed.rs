@@ -2,6 +2,15 @@
 //! runtime, no socket. Each test is a property Vejas ADR-0031 relies on.
 
 use varpulis_engine::{Program, Value};
+use varpulis_runtime::codec;
+use varpulis_runtime::persistence::EngineCheckpoint;
+
+/// A snapshot as JSON, read with the codec that wrote it: JSON, or
+/// MessagePack with `--features varpulis-runtime/binary-codec`.
+fn snapshot_json(bytes: &[u8]) -> serde_json::Value {
+    let checkpoint: EngineCheckpoint = codec::deserialize(bytes).unwrap();
+    serde_json::to_value(&checkpoint).unwrap()
+}
 
 /// The head-to-head workload of the 2026-09-21 merge evaluation, verbatim:
 /// a lookup with fallback, two conversions, a threshold, one emit routed
@@ -228,8 +237,8 @@ fn a_snapshot_restored_into_a_fresh_program_closes_the_sequences_it_held_open() 
 fn taking_a_snapshot_changes_nothing_for_the_program_that_took_it() {
     let mut program = Program::compile(LATERAL_RULE).unwrap();
     program.feed_json("SmbConnect", &smb(7)).unwrap();
-    let first: serde_json::Value = serde_json::from_slice(&program.snapshot().unwrap()).unwrap();
-    let second: serde_json::Value = serde_json::from_slice(&program.snapshot().unwrap()).unwrap();
+    let first = snapshot_json(&program.snapshot().unwrap());
+    let second = snapshot_json(&program.snapshot().unwrap());
     assert_eq!(first, second, "a snapshot is a copy, not a move");
     let out = program
         .feed_json("ServiceStart", &service(7, "2026-09-21T10:01:00Z"))

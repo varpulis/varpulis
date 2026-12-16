@@ -391,8 +391,8 @@ impl Engine {
             // The validator refuses a join without one (E013).
             let window_duration = self.extract_window_duration(ops).ok_or_else(|| {
                 super::error::EngineError::Compilation(format!(
-                    "stream '{name}': a join needs a time window, `.window(<duration>)`: it \
-                     keeps each side's events for that long"
+                    "stream '{name}': a join needs a time window, `.window(<duration>)`: two \
+                     events match when they are stamped at most that far apart"
                 ))
             })?;
             let join_type = clauses.first().map(|c| c.join_type).unwrap_or_default();

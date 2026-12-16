@@ -28,7 +28,8 @@ Complete reference for stream join types in VPL.
 ## Writing a Join
 
 A join names its sources, then says in `.on()` which field of each source is
-its key, then how long it keeps each source's events in `.window()`:
+its key, then in `.window()` how far apart in time two events can be and
+still match:
 
 <!-- engine-refuses: E105 -->
 ```vpl
@@ -48,8 +49,8 @@ stream Settled = join(Order, Payments)
   `.on(Order.id == Payment.order_id)`. A source may be named by the event
   type its stream reads, `Payment.order_id` for `Payments` above, when no
   other source reads that type.
-- **`.window(<duration>)`** is how long each source's events are kept. A join
-  without one is refused (E013).
+- **`.window(<duration>)`** is how far apart in time two events can be and
+  still match. A join without one is refused (E013).
 - **The result's fields** are read by source, `Order.amount` and
   `Payments.amount`, and by the name `.on()` takes for a source:
   `Payment.amount` for `Payments` above, when no other source reads
@@ -58,9 +59,10 @@ stream Settled = join(Order, Payments)
   fields of a source with no operator, or nothing. Each field is also
   given under its bare name, from the first source that carries it.
 
-When an event comes, it is matched with the latest event of each other source
-that has the same key value. An inner join emits one result per event that
-finds a match on every other source.
+When an event comes, it is matched with the event of each other source that
+has the same key value and that the join took last, among those the join
+holds within its window ([Window Interaction](#window-interaction)). An inner
+join emits one result per event that finds a match on every other source.
 
 ### What a join refuses
 
@@ -85,8 +87,9 @@ join reads such a source by its event type, so the setting did not reach
 the join. Write it on the join, after `join(...)`, where it applies to
 every source.
 
-A `.where()` after the join tests the match the join made, with the latest
-event of each other source; it does not look for another pair in the window.
+A `.where()` after the join tests the match the join made, with the event of
+each other source it took last; it does not look for another pair in the
+window.
 
 A refused form, for reference:
 
@@ -129,10 +132,12 @@ stream Result = join(LeftEvent, RightEvent)
 ```
 
 **Behavior:**
-- Events are buffered per source within the window, by key value
-- When a new event arrives, it is matched with the latest buffered event of
-  each other source that has its key
-- Unmatched events expire when the window has passed
+- Events are buffered per source, by key value
+- When a new event arrives, it is matched with the buffered event of each
+  other source that has its key, is stamped within the window of it, and
+  that the join took last
+- Each source's events are let go once they are older than its bound
+  ([Window Interaction](#window-interaction))
 
 ---
 
@@ -221,8 +226,8 @@ stream PaidPerMinute = Matches
 
 A match is dated at the latest event of its pair, so a window over the
 join's results closes once the clocks of the join's sources pass its end,
-as a window over any stream does. The join's own `.window()`, how long it
-keeps each source's events, does not hold it back.
+as a window over any stream does. The join's own `.window()`, how far apart
+the events of a match can be, does not hold it back.
 
 ---
 
@@ -238,34 +243,97 @@ stream Fulfilled = join(Order, Shipment, Invoice)
     .emit(order: Order.order_id, carrier: Shipment.carrier, total: Invoice.total)
 ```
 
-An event is matched with the latest event of each other source that has its
-key value: the join emits once all three have one within the window.
+An event is matched with the event of each other source that has its key
+value and that the join took last within the window: the join emits once
+all three have one.
 
 ---
 
 ## Window Interaction
 
-A join needs a time window, `.window(<duration>)`. When an event comes, it
-is matched with the latest event of each other side that has its key and is
-stamped at most that long before it. Two keys are one when `==` calls them
-equal, as for a partition: `7` and `7.0` join, `7` and `"7"` do not. An event
-without its key field joins nothing, and counts in `filters_without_value`. A join without a window, or with a
-count, a slide or a session gap, is refused when the program loads (E013).
-Without one it kept its events a minute, whatever the program said, and it
-read no count, slide or gap.
+A join needs a time window, `.window(<duration>)`: two events match when
+they are stamped at most that far apart, either way. Two keys are one when
+`==` calls them equal, as for a partition: `7` and `7.0` join, `7` and `"7"`
+do not. An event without its key field joins nothing, and counts in
+`filters_without_value`. A join without a window, or with a count, a slide
+or a session gap, is refused when the program loads (E013).
+
+### Clocks and Bounds
+
+Each source of a join has a clock: the latest time of an event the join has
+taken from it, none before its first. The newest clock is the latest of
+them. The join's lag is one window.
+
+The join holds an event of a source while it is not older than the
+source's bound: the lowest clock among the other sources, never below the
+newest clock less the lag, less the window. A source that has given no
+event yet counts at the newest clock less the lag. So the join keeps the
+events that an event of the slowest other source can match when it is
+stamped at that source's clock or later, and none older than the newest
+clock less the lag and the window. A clock only moves forward, and so does
+a bound: when a source goes quiet, the bounds of the others follow the
+newest clock.
+
+When an event comes, it moves its source's clock to its time if it is
+later. It is then matched, for each other source, with the event of its key
+that the join took last among those the source holds that are stamped at
+most a window before or after it. The event is held if it is not older than
+its source's bound.
+
+### Events Out of Order
+
+An event comes too late when it is older than its source's clock less the
+window, or than the newest clock less the lag and the window. It joins
+nothing, gives nothing in an outer join either, is not held and moves no
+clock. It counts in `late_events`, as an event a time window refuses does.
+An event out of order that is not too late is matched as any other: its
+match can be stamped after it.
+
+Each key keeps its events in the order the join took them. When a key holds
+1,000 events of one source, the join lets go of those older than the
+source's bound, then of the first it took, before it holds the next.
+
+### Window Results
+
+A time window dates its result at its last event. A window partitioned by
+a key gives the results of the windows its clock closes the earliest end
+first, and by key when two windows end together. So its results can come
+out of time order by up to the window's length, even when its input comes
+in time order. A join reads each result as an event of the time it
+carries, and judges it late as any other: a join with a window shorter
+than the windows that feed it lets go of some of their results.
+`examples/hvac_demo.vpl` joins two windows of 5 minutes partitioned by
+zone within `.window(1m)`: a result stamped more than a minute before the
+latest result the join took from the same window comes too late, and so
+does one stamped more than two minutes before the latest result it took
+from either. Each counts in `late_events`.
+
+### Snapshots
+
+A snapshot keeps each source's clock and each event's time to the
+nanosecond, and each key's events in the order the join took them. In event
+time, a join restored from a snapshot this version writes gives what the
+join that never stopped gives: the same results, in the same order, and the
+same counts, whether the engine was just loaded or went on past the
+snapshot. A snapshot written by an earlier version keeps no clocks: the
+restore gives each source the latest time of its events the snapshot holds.
+One older still keeps each event's time to the millisecond, and the restore
+reads it so. A key that such a snapshot filed under two texts holds its
+events in time order.
 
 ### Window Time
 
-A join's window, like every window, closes on the time its events carry.
-`.window()` reads a size and `sliding:`, and nothing else: a `policy:`
-argument was read as a one-minute slide, and is now refused (E080).
+A join's window is judged in the time its events carry. On a join,
+`.window()` reads a size and nothing else: a count, a slide or a session
+gap is refused (E013), and `policy:` is refused on every window (E080).
 
 ---
 
 ## Performance Notes
 
-- **Buffer size**: each source buffers its events within the window, keyed by
-  the value of its key
+- **Buffer size**: each source holds, by key value, its events not older
+  than its bound: at most the lag and the window behind the newest clock,
+  and at most 1,000 events per key
 - **Match complexity**: a new event is compared only with the buffered events
   that share its key value
 - **Window size**: smaller windows reduce memory

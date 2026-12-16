@@ -59,16 +59,20 @@ pub struct EngineMetrics {
 /// `Program::losses` evens this out: there all of them count since the
 /// `Program` was built, whatever is restored.
 ///
-/// In event time, a sequence restored from a snapshot goes on as the
-/// sequence that never stopped, under any budget: each later event adds the
-/// same to each counter the sequence counts in, and gives the same matches
-/// in the same order. A window and a join keep their own times in
-/// milliseconds in a snapshot. Sequences under processing time
+/// In event time, a program restored from a snapshot goes on as the
+/// program that never stopped, under any budget: each later event adds the
+/// same to each counter, and gives the same results in the same order,
+/// whether the program was just compiled or went on past the snapshot. This
+/// holds for the snapshots this version writes, which keep the times of
+/// sequences, windows and joins to the nanosecond. One written by an
+/// earlier version keeps some of them to the millisecond, and a restore
+/// from it can take, refuse or order otherwise the events of one
+/// millisecond. Sequences under processing time
 /// (`VARPULIS_SASE_TIME=processing`) follow the wall clock, which goes on
 /// while a program is stopped, and are left out. A snapshot does not keep
-/// the state of a `.forecast()`: after a restore into a newly compiled
-/// program, the forecast learns again from the events that follow, its
-/// warm-up first.
+/// the state of a `.forecast()`, and a restore leaves it as it is: in a
+/// newly compiled program, the forecast learns again from the events that
+/// follow, its warm-up first; in one that ran, it keeps what it learned.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LossCounters {
@@ -239,12 +243,16 @@ pub struct LossCounters {
     /// partitioned or not), stamped before the end of a window it belongs
     /// to that has given its result, or opening a window whose end the
     /// clock had already passed. No window takes such an event. A count
-    /// window takes every event.
+    /// window takes every event. A join drops an event older than the
+    /// latest time it had taken from the event's source less its window, or
+    /// than the latest time it had taken from any source less twice its
+    /// window: the event joins nothing, gives nothing in an outer join, is
+    /// not held and moves no clock.
     ///
     /// Counted once per event at each place that drops it: at each stream
-    /// whose lateness drops it, or at a window. An event that the windows
-    /// of two streams let go of counts at each of them. A late event routed
-    /// to a side output is not counted.
+    /// whose lateness drops it, at a window or at a join. An event that the
+    /// windows of two streams let go of counts at each of them. A late
+    /// event routed to a side output is not counted.
     pub late_events: u64,
     /// Streams that [`crate::Engine::reload`] started over, dropping what
     /// their window, pattern, join, trend aggregate or forecast held, as

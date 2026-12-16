@@ -252,18 +252,23 @@ input event's budget before any run. A run the engine does not visit
 spends none of that budget, so what the budget cuts can differ with the
 number of runs waiting.
 
-In event time, a sequence restored from a snapshot gives what the
-sequence that never stopped gives, under any budget: the same matches, in
-the same order, and the same counts. An event visits the runs the engine
-lists, then the runs the index wakes, each in the order the engine created
-them, and a snapshot keeps the runs in that order, with their start, their
+In event time, a program restored from a snapshot gives what the program
+that never stopped gives, under any budget: the same results, in the same
+order, and the same counts. This holds for a program just compiled and for
+one that went on past the snapshot. An event visits the runs the engine lists,
+then the runs the index wakes, each in the order the engine created them,
+and a snapshot keeps the runs in that order, with their start, their
 deadline and the time of each event they hold to the nanosecond. A window
-and a join keep their own times in milliseconds. Under processing time
+keeps its times to the nanosecond too, and a join the clock of each source
+and each key's events in the order it took them. This holds for the snapshots this
+version writes: one written by an earlier version keeps some of these
+times to the millisecond. Under processing time
 (`VARPULIS_SASE_TIME=processing`), a deadline follows the wall clock,
 which goes on while the program is stopped, so a restore can give other
-matches. A snapshot does not keep the state of a `.forecast()`: after a
-restore into a newly compiled program, the forecast learns again from the
-events that follow, its warm-up first.
+matches. A snapshot does not keep the state of a `.forecast()`, and a
+restore leaves it as it is: in a newly compiled program, the forecast
+learns again from the events that follow, its warm-up first; in one that
+ran, it keeps what it learned.
 
 A `.pattern(name: events => condition)` matcher is such a condition, on the
 events it sees: `events` (or the lambda's own parameter) is a list of maps,
