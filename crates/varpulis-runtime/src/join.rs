@@ -4,22 +4,119 @@
 //! them when events with matching join keys arrive within a specified time window.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 
 use chrono::{DateTime, Duration, Utc};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use tracing::{debug, trace};
 use varpulis_core::ast::JoinType;
 use varpulis_core::{time_range, PartitionKey, Value};
 
 use crate::event::Event;
 
-/// Type alias for timestamped events stored by key value. Two events share
-/// a key when `==` calls their key values equal ([`PartitionKey`]).
-type KeyedEventBuffer = FxHashMap<PartitionKey, Vec<(DateTime<Utc>, Event)>>;
+/// Each key's events of a source. Two events share a key when `==` calls
+/// their key values equal ([`PartitionKey`]).
+type KeyedEventBuffer = FxHashMap<PartitionKey, KeyEvents>;
 
 /// The time and key of each event a source holds, earliest first.
 type ExpiryQueue = BinaryHeap<Reverse<(DateTime<Utc>, PartitionKey)>>;
+
+/// One key's events of a source, in the order the join took them.
+#[derive(Debug, Default)]
+struct KeyEvents {
+    events: Vec<(DateTime<Utc>, Event)>,
+    /// `None` while the events are in time order: the first is then the
+    /// lowest. Else the times of the events that no event taken after them
+    /// is older than, in the order taken: the first is the lowest time
+    /// held.
+    lows: Option<VecDeque<DateTime<Utc>>>,
+}
+
+impl KeyEvents {
+    const fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    /// The lowest time of the events held.
+    fn lowest(&self) -> Option<DateTime<Utc>> {
+        match &self.lows {
+            None => self.events.first().map(|(ts, _)| *ts),
+            Some(lows) => lows.front().copied(),
+        }
+    }
+
+    /// Take an event, after the others.
+    fn push(&mut self, at: DateTime<Utc>, event: Event) {
+        if self.lows.is_none() && self.events.last().is_some_and(|(last, _)| at < *last) {
+            self.lows = Some(self.events.iter().map(|(ts, _)| *ts).collect());
+        }
+        if let Some(lows) = &mut self.lows {
+            push_low(lows, at);
+        }
+        self.events.push((at, event));
+    }
+
+    /// Let go of the first event taken.
+    fn remove_first(&mut self) {
+        if self.events.is_empty() {
+            return;
+        }
+        let (first, _) = self.events.remove(0);
+        if let Some(lows) = &mut self.lows {
+            // The first event is among the lows when no event is older
+            // than it, and is then the first of them. Else an older event
+            // is held, and the first of the lows is older than it.
+            if lows.front() == Some(&first) {
+                lows.pop_front();
+            }
+            if lows.len() == self.events.len() {
+                self.lows = None;
+            }
+        }
+    }
+
+    /// Let go of the events older than `bound`. Looks at none when the
+    /// lowest time held is not older.
+    fn drop_older(&mut self, bound: DateTime<Utc>) {
+        if self.lowest().is_none_or(|lowest| lowest >= bound) {
+            return;
+        }
+        match &mut self.lows {
+            None => {
+                let old = self.events.partition_point(|(ts, _)| *ts < bound);
+                self.events.drain(..old);
+            }
+            Some(lows) => {
+                self.events.retain(|(ts, _)| *ts >= bound);
+                lows.clear();
+                for (ts, _) in &self.events {
+                    push_low(lows, *ts);
+                }
+                if lows.len() == self.events.len() {
+                    self.lows = None;
+                }
+            }
+        }
+    }
+
+    /// Put the events in time order, those of one time in the order taken.
+    fn sort_by_time(&mut self) {
+        self.events.sort_by_key(|(ts, _)| *ts);
+        self.lows = None;
+    }
+}
+
+/// Take `at` after `lows`: a time it is older than is no longer a low.
+fn push_low(lows: &mut VecDeque<DateTime<Utc>>, at: DateTime<Utc>) {
+    while lows.back().is_some_and(|low| at < *low) {
+        lows.pop_back();
+    }
+    lows.push_back(at);
+}
 
 /// Buffer for join operations - stores events from each source and correlates them
 ///
@@ -68,10 +165,6 @@ pub struct JoinBuffer {
     clocks: Vec<Option<DateTime<Utc>>>,
     /// Events dropped for coming too late.
     late_events: u64,
-    /// Whether every key holds its events in time order, as each does
-    /// while no event comes out of order: the events older than a time are
-    /// then the first ones.
-    in_time_order: bool,
 }
 
 impl JoinBuffer {
@@ -112,7 +205,6 @@ impl JoinBuffer {
             second_names: FxHashMap::default(),
             clocks,
             late_events: 0,
-            in_time_order: true,
         }
     }
 
@@ -292,6 +384,7 @@ impl JoinBuffer {
                 .and_then(|source_buffer| source_buffer.get(key_value))
                 .and_then(|key_events| {
                     key_events
+                        .events
                         .iter()
                         .rev()
                         .find(|(ts, _)| *ts >= from && *ts <= latest)
@@ -354,15 +447,12 @@ impl JoinBuffer {
         };
         let key_events = source_buffer.entry(key_value.clone()).or_default();
         if key_events.len() >= self.max_events_per_key {
-            drop_older(key_events, bound, self.in_time_order);
+            key_events.drop_older(bound);
         }
         while key_events.len() >= self.max_events_per_key {
-            key_events.remove(0);
+            key_events.remove_first();
         }
-        if key_events.last().is_some_and(|(last, _)| at < *last) {
-            self.in_time_order = false;
-        }
-        key_events.push((at, event));
+        key_events.push(at, event);
         self.expiry[s].push(Reverse((at, key_value)));
     }
 
@@ -445,11 +535,9 @@ impl JoinBuffer {
             let Some(source_buffer) = self.buffers.get_mut(&self.sources[s]) else {
                 continue;
             };
-            // An entry is due once its event is older than the bound. While
-            // every key holds its events in time order, the key of each
-            // entry lets go of its first events; else each key is looked
-            // through once, after the heap.
-            let mut due: FxHashSet<PartitionKey> = FxHashSet::default();
+            // An entry is due once its event is older than the bound. The
+            // key of the first due entry lets go of its events older than
+            // the bound; its other entries find none.
             while let Some(Reverse((at, _))) = self.expiry[s].peek() {
                 if *at >= bound {
                     break;
@@ -457,14 +545,7 @@ impl JoinBuffer {
                 let Some(Reverse((_, key))) = self.expiry[s].pop() else {
                     break;
                 };
-                if self.in_time_order {
-                    drop_older_of(source_buffer, &key, bound, true);
-                } else {
-                    due.insert(key);
-                }
-            }
-            for key in due {
-                drop_older_of(source_buffer, &key, bound, false);
+                drop_older_of(source_buffer, &key, bound);
             }
         }
     }
@@ -521,6 +602,7 @@ impl JoinBuffer {
             let mut keyed = HashMap::new();
             for (key, events) in self.buffers.get(source).into_iter().flatten() {
                 let serialized: Vec<(i64, SerializableEvent)> = events
+                    .events
                     .iter()
                     .filter(|(ts, _)| bound.is_none_or(|bound| *ts >= bound))
                     .map(|(ts, e)| (ts.timestamp_millis(), SerializableEvent::from(e)))
@@ -616,13 +698,13 @@ impl JoinBuffer {
                         Some(_) => {}
                     }
                     self.expiry[s].push(Reverse((ts, key.clone())));
-                    keyed_buffer.entry(key).or_default().push((ts, event));
+                    keyed_buffer.entry(key).or_default().push(ts, event);
                 }
             }
             // A stable sort: one time keeps the order of the texts.
             for key in &under_two {
                 if let Some(events) = keyed_buffer.get_mut(key) {
-                    events.sort_by_key(|(ts, _)| *ts);
+                    events.sort_by_time();
                 }
             }
             self.clocks[s] = match cp.source_latest_ns.get(source) {
@@ -631,38 +713,17 @@ impl JoinBuffer {
             };
             self.buffers.insert(source.clone(), keyed_buffer);
         }
-        self.in_time_order = self
-            .buffers
-            .values()
-            .flat_map(FxHashMap::values)
-            .all(|events| events.is_sorted_by_key(|(ts, _)| *ts));
     }
 }
 
 /// Let go of the events of `key` older than `bound`, and of the key once
 /// it holds none.
-fn drop_older_of(
-    source_buffer: &mut KeyedEventBuffer,
-    key: &PartitionKey,
-    bound: DateTime<Utc>,
-    in_time_order: bool,
-) {
+fn drop_older_of(source_buffer: &mut KeyedEventBuffer, key: &PartitionKey, bound: DateTime<Utc>) {
     if let Some(key_events) = source_buffer.get_mut(key) {
-        drop_older(key_events, bound, in_time_order);
+        key_events.drop_older(bound);
         if key_events.is_empty() {
             source_buffer.remove(key);
         }
-    }
-}
-
-/// Let go of a key's events older than `bound`. While every key holds its
-/// events in time order, those are the first ones.
-fn drop_older(events: &mut Vec<(DateTime<Utc>, Event)>, bound: DateTime<Utc>, in_time_order: bool) {
-    if in_time_order {
-        let old = events.partition_point(|(ts, _)| *ts < bound);
-        events.drain(..old);
-    } else {
-        events.retain(|(ts, _)| *ts >= bound);
     }
 }
 
@@ -1657,5 +1718,52 @@ mod tests {
                 assert_eq!(gives(&mut back, &sources, e), want, "cut {cut}, back");
             }
         }
+    }
+
+    /// A key's lowest time, as events come in and out of time order, the
+    /// first goes and those older than a bound go: the lowest of those it
+    /// holds. A key whose events are in time order keeps no lows.
+    #[test]
+    fn a_key_knows_its_lowest_time_as_its_events_come_and_go() {
+        let mut held = KeyEvents::default();
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let time = |s: u64| DateTime::from_timestamp(s as i64, 0).unwrap();
+        let (mut now, mut bound) = (1_000u64, 0u64);
+        for i in 0..20_000i64 {
+            match next(10) {
+                0..=5 => {
+                    now += next(3);
+                    let back = if next(4) == 0 { next(50) } else { 0 };
+                    held.push(time(now - back), Event::new("A").with_field("x", i));
+                }
+                6 | 7 => held.remove_first(),
+                _ => {
+                    bound = bound.max(now.saturating_sub(40 + next(40)));
+                    held.drop_older(time(bound));
+                }
+            }
+            let times: Vec<_> = held.events.iter().map(|(ts, _)| *ts).collect();
+            assert_eq!(held.lowest(), times.iter().min().copied(), "step {i}");
+            assert_eq!(held.lows.is_none(), times.is_sorted(), "step {i}");
+        }
+    }
+
+    /// Key 1 takes an event out of time order; key 2 keeps its events in
+    /// time order, and no lows.
+    #[test]
+    fn a_key_out_of_order_leaves_the_others_in_order() {
+        let mut join = keyed_join(1000);
+        for (ms, k) in [(10_000, 1), (10_000, 2), (5_000, 1), (11_000, 2)] {
+            assert!(join.add_event("A", at("A", ms, Value::Int(k), 0)).is_none());
+        }
+        let held = &join.buffers["A"];
+        assert!(held[&PartitionKey::of(&Value::Int(1))].lows.is_some());
+        assert!(held[&PartitionKey::of(&Value::Int(2))].lows.is_none());
     }
 }
