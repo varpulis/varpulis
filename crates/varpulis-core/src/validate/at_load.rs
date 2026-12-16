@@ -458,7 +458,9 @@ pub(super) fn check_closure_end(
 }
 
 /// The last step of a pattern, when it is a single item.
-fn last_step(expr: &crate::ast::SasePatternExpr) -> Option<&crate::ast::SasePatternItem> {
+pub(super) fn last_step(
+    expr: &crate::ast::SasePatternExpr,
+) -> Option<&crate::ast::SasePatternItem> {
     use crate::ast::SasePatternExpr;
     match expr {
         SasePatternExpr::Seq(items) => items.last(),

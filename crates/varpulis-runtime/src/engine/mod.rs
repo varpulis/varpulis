@@ -1067,6 +1067,18 @@ impl Engine {
                 varpulis_core::validate::names::circle_message(program, &circle),
             ));
         }
+        // A stream that closes on the clock reads no session window whose
+        // events go on: what such a window gives can be any distance behind
+        // the clock, so no hold-back bounds it.
+        if let Some((reader, session)) =
+            varpulis_core::validate::session_reads::session_reads(program)
+                .into_iter()
+                .next()
+        {
+            return Err(error::EngineError::Compilation(
+                varpulis_core::validate::session_reads::session_read_message(&reader, &session),
+            ));
+        }
         // A stream that reads a name declared as a stream and as a pattern
         // would read one of them.
         let streams: std::collections::BTreeSet<&str> = program
@@ -1885,8 +1897,8 @@ impl Engine {
     /// left is cut, and counts in [`LossCounters::calls_cut`]. Each event
     /// given to the engine is an input event, as is each result time gives:
     /// a time window or a session it closes, the matches a pattern's
-    /// absences complete at once. The sessions of a stream that
-    /// `flush_expired_sessions` finds expired are one input event.
+    /// absences complete at once. Each session that
+    /// `flush_expired_sessions` finds expired is one input event too.
     pub fn set_event_budget(&mut self, budget: EvalBudget) {
         self.event_budget = budget;
     }

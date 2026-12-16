@@ -1194,51 +1194,7 @@ fn emitted_type<'a>(program: &'a Program, name: &str) -> Option<&'a str> {
 /// with the streams and what they read. A search from every stream along
 /// every path doubled at each diamond.
 pub fn stream_circle(program: &Program) -> Option<Vec<String>> {
-    let patterns: BTreeMap<&str, &SasePatternExpr> = program
-        .statements
-        .iter()
-        .filter_map(|s| match &s.node {
-            Stmt::PatternDecl { name, expr, .. } => Some((name.as_str(), expr)),
-            _ => None,
-        })
-        .collect();
-    // What each stream reads, and the types its events carry.
-    let mut reads: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    let mut outputs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for stmt in &program.statements {
-        let Stmt::StreamDecl {
-            name, source, ops, ..
-        } = &stmt.node
-        else {
-            continue;
-        };
-        let mut names: Vec<&str> = Vec::new();
-        for read in super::at_load::source_names(source) {
-            match patterns.get(read) {
-                Some(expr) => names.extend(
-                    expr.items()
-                        .iter()
-                        .map(|i| i.event_type.trim_start_matches('!')),
-                ),
-                None => names.push(read),
-            }
-        }
-        let mut out = vec![name.as_str()];
-        for op in ops {
-            match op {
-                StreamOp::FollowedBy(clause) | StreamOp::Not(clause) => {
-                    names.push(&clause.event_type);
-                }
-                StreamOp::Emit {
-                    output_type: Some(t),
-                    ..
-                } => out = vec![t.as_str()],
-                _ => {}
-            }
-        }
-        reads.insert(name, names);
-        outputs.insert(name, out);
-    }
+    let (reads, outputs) = stream_reads(program);
     // The streams that read each name.
     let mut readers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for (&reader, names) in &reads {
@@ -1293,6 +1249,65 @@ pub fn stream_circle(program: &Program) -> Option<Vec<String>> {
         }
     }
     None
+}
+
+/// What each stream reads, by name, and the names its events carry, by
+/// stream name ([`stream_reads`]).
+pub(super) type StreamReads<'a> = (
+    BTreeMap<&'a str, Vec<&'a str>>,
+    BTreeMap<&'a str, Vec<&'a str>>,
+);
+
+/// What each stream reads, by name, and the names its events carry: its
+/// own, or the type its `.emit as T` names. A stream that reads a named
+/// pattern reads the types of its steps.
+pub(super) fn stream_reads(program: &Program) -> StreamReads<'_> {
+    let patterns: BTreeMap<&str, &SasePatternExpr> = program
+        .statements
+        .iter()
+        .filter_map(|s| match &s.node {
+            Stmt::PatternDecl { name, expr, .. } => Some((name.as_str(), expr)),
+            _ => None,
+        })
+        .collect();
+    // What each stream reads, and the types its events carry.
+    let mut reads: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut outputs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for stmt in &program.statements {
+        let Stmt::StreamDecl {
+            name, source, ops, ..
+        } = &stmt.node
+        else {
+            continue;
+        };
+        let mut names: Vec<&str> = Vec::new();
+        for read in super::at_load::source_names(source) {
+            match patterns.get(read) {
+                Some(expr) => names.extend(
+                    expr.items()
+                        .iter()
+                        .map(|i| i.event_type.trim_start_matches('!')),
+                ),
+                None => names.push(read),
+            }
+        }
+        let mut out = vec![name.as_str()];
+        for op in ops {
+            match op {
+                StreamOp::FollowedBy(clause) | StreamOp::Not(clause) => {
+                    names.push(&clause.event_type);
+                }
+                StreamOp::Emit {
+                    output_type: Some(t),
+                    ..
+                } => out = vec![t.as_str()],
+                _ => {}
+            }
+        }
+        reads.insert(name, names);
+        outputs.insert(name, out);
+    }
+    (reads, outputs)
 }
 
 /// The `.emit as T` of each stream, in order: (stream, type, span).

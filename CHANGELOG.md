@@ -502,8 +502,8 @@ evaluations it causes.
   drops it. An evaluation starts with the lesser of its own budget and what
   the input event has left. An input event is an event given to the engine,
   each event of a batch included, each window or session that time closes,
-  and the matches a pattern's absences complete at once; the sessions of a
-  stream that a sweep of the wall clock finds expired are one input event.
+  and the matches a pattern's absences complete at once; each session that
+  a sweep of the wall clock finds expired is one too.
   On the asynchronous path the budget left goes with the input event across
   each point where it waits: the future that handles it carries its meter
   and lends it on each poll, so a handling dropped where it waits leaves the
@@ -934,6 +934,42 @@ does not keep the state of a `.forecast()` (above).
 - `WindowArgs` has `lag`, an `Option<Expr>`: an AST serialized without it
   reads, and code that builds a `WindowArgs` with a literal names it.
 
+### Changed (breaking): a window's result carries its window's last instant
+
+- The result of an `.aggregate()` over a time window carries the window's
+  last instant, the latest time an event of it can carry: for a window
+  from 9:00 to 9:05, 9:04:59.999999999, and for a session, its last event
+  plus the gap. It carries that time on every path that closes the
+  window: the clock, on the synchronous and the asynchronous paths, the
+  end of the input, and a sweep of the wall clock, which runs each session
+  it finds expired through the stream on its own, the earliest first. It
+  carries it whatever events reach the `.aggregate()`, through any filter
+  between the two, held to the latest time a date holds. A count window's
+  result carries the time of its last event.
+- The windows a clock closes together give their results by last instant,
+  the earliest first, and by key when two end together, so the results of
+  a partitioned window leave in time order.
+- A time window that feeds an `.aggregate()` holds the streams below it
+  back by its `.watermark()` only: each result still to come carries a
+  time at or after the clock that closed its last window. A window over
+  such a window closes as soon as the clock passes its own last instant,
+  in the same pass as the window above when one event moves the clock past
+  both. A tumbling or sliding window whose events go on holds the streams
+  below it back by its length.
+- A stream that closes on the clock, a time window or a pattern that time
+  completes, reads no session window whose events go on, through any chain
+  of streams: the program is refused when it loads (E017), by the
+  validator and by the engine. The message names both streams and asks for
+  an `.aggregate()` after the session window. Events out of order that
+  join a session take it back as far as where the session before it
+  closed, so nothing bounds how far before the clock the events of such a
+  window lie. A join, a count window and a stream that only emits may read
+  one.
+- `EventTimeWindow` has two provided methods, `last_instant` and
+  `close_next_dated`. Each time window has `close_through_dated`, and a
+  session window and a partitioned session window `check_expired_dated`:
+  each closed window with its last instant.
+
 ### Changed (breaking): results that change, in windows
 
 What a program gave before, and what it gives now, as the docs say. Every
@@ -958,14 +994,13 @@ It is the same window on both execution paths and in every build.
   clock: 3 and 3.
 - A window that reads another stream closed on its own events. Now it
   closes on the clock too, kept behind the stream above by what that stream
-  may still give: a window there dates a result at its last event, up to a
-  window before its own clock (a session window, its gap), and a
-  `.watermark()` holds it further back. So a window over a window keeps
-  each result, however the input is cut, and gives its own up to a window
-  of the stream above later: a count per 5 minutes over a count per hour,
-  up to an hour later. Below a pattern whose absences wait for a type not
-  read yet, a window waits for the pattern's earliest open deadline. Below
-  a join, it closes on the clocks of the join's sources (see the joins
+  may still give: a window there that feeds an `.aggregate()` holds it by
+  its `.watermark()` only, and a tumbling or sliding window whose events go
+  on by its length too (above, "a window's result carries its window's
+  last instant"). So a window over a window keeps each result, however the
+  input is cut. Below a pattern whose absences wait for a type not read
+  yet, a window waits for the pattern's earliest open deadline. Below a
+  join, it closes on the clocks of the join's sources (see the joins
   below).
 - A late event went into the window open when it came (a tumbling window
   without `.watermark()`), into the open session, whose next gap it

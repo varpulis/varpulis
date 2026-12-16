@@ -69,6 +69,19 @@ type Queued = (SharedEvent, usize, LateFor, InputId);
 /// output takes of it comes off that input event's bytes.
 type Emitted = (SharedEvent, InputId);
 
+/// The events of a time window that closed, with its last instant.
+type DatedEvents = (DateTime<Utc>, Vec<SharedEvent>);
+
+/// Windows closed per key, without their keys.
+fn unkeyed(
+    closed: Vec<(varpulis_core::PartitionKey, DateTime<Utc>, Vec<SharedEvent>)>,
+) -> Vec<DatedEvents> {
+    closed
+        .into_iter()
+        .map(|(_, last_instant, events)| (last_instant, events))
+        .collect()
+}
+
 /// What the lateness of the streams of its type leaves of an input event.
 enum Lateness {
     /// The streams of its type read it, except these.
@@ -123,10 +136,13 @@ pub(crate) struct WindowCloser {
     stream: String,
     /// Each input event type feeding it, with how far behind that type's
     /// clock its own stays: as far as the streams in between may still
-    /// date what they give. A time window above it dates a result at its
-    /// window's last event, up to its span before its own clock (a session
-    /// window, its gap), and a `.watermark(out_of_order: X)` above it holds
-    /// that stream's clock X behind.
+    /// date what they give ([`Engine::window_span`]). A tumbling or sliding
+    /// window above it whose events go on without an `.aggregate()` gives
+    /// each at its own time, up to its size before its own clock; one that
+    /// feeds an `.aggregate()` holds nothing back. No session window whose
+    /// events go on is above it: the load refuses that program (E017). A
+    /// `.watermark(out_of_order: X)` above it holds that stream's clock X
+    /// behind.
     sources: Box<[(String, Duration)]>,
     /// Each pattern above it that time completes, with how far behind the
     /// pattern's earliest deadline its clock stays: such a match is dated
@@ -204,7 +220,9 @@ impl<'a> Graph<'a> {
 
     /// What the output of the stream `name` waits for: what reaches its
     /// input, held back by its `.watermark()` and by the span of its time
-    /// window, and the stream itself when time completes its pattern.
+    /// window when the window's events go on without an `.aggregate()`
+    /// ([`Engine::window_span`]), and the stream itself when time completes
+    /// its pattern.
     fn out_of(&mut self, name: &'a str) -> Upstream {
         match self.outputs.get(name) {
             Some(Some(done)) => return done.clone(),
@@ -1253,22 +1271,63 @@ impl Engine {
         Self::time_span(op).is_some()
     }
 
-    /// How far behind its stream's clock a stream dates what it gives: the
-    /// span of its time window (see [`Self::time_span`]). A join's
-    /// `.window()` is how far apart the events of a match can be, and it
-    /// dates each result at the latest event of the pair, which its
-    /// sources' clocks have reached: a time window below the join waits
-    /// for those clocks and no longer.
+    /// How far before its stream's clock a stream may still date what it
+    /// gives, past its `.watermark()`: the span of its time window when the
+    /// window's events go on without an `.aggregate()`, and nothing
+    /// otherwise.
+    ///
+    /// - A tumbling or sliding window whose events go on without an
+    ///   `.aggregate()` gives each event at its own time, up to the window's
+    ///   size before the clock that closes it ([`Self::time_span`]).
+    /// - A session window whose events go on gives each event at its own
+    ///   time when its session closes, and nothing bounds how far before
+    ///   the clock that is: events out of order that join a session take
+    ///   it back as far as where the session before it closed. No stream
+    ///   that closes on the clock reads one, through any chain of streams:
+    ///   the load refuses that program (E017,
+    ///   `varpulis_core::validate::session_reads`). Its gap holds back no
+    ///   window and no pattern.
+    /// - A time window that feeds an `.aggregate()` gives each result at
+    ///   its window's last instant, which the clock that closes the window
+    ///   has just passed. No window opens whose last instant its clock has
+    ///   passed: the event that would open it is late. So every result
+    ///   still to come is dated at or after the clock that closed the last
+    ///   window, and the streams below wait for no more than its
+    ///   `.watermark()`. The ops after the window in its stream run on each
+    ///   window it gives, the windows and patterns among them aside
+    ///   ([`pipeline::SkipFlags::for_post_window`]), so every event it
+    ///   passes on comes out of the `.aggregate()` or after it, at the
+    ///   time the `.aggregate()` gave.
+    /// - A join's `.window()` is how far apart the events of a match can
+    ///   be, and it dates each result at the latest event of the pair,
+    ///   which its sources' clocks have reached: a time window below the
+    ///   join waits for those clocks and no longer.
+    ///
+    /// The windows of a pass close upstream first ([`Self::window_close_order`]),
+    /// so the results a window gives reach the streams below before they
+    /// close on the same clocks.
     fn window_span(stream: &StreamDefinition) -> Option<Duration> {
         if stream.join_buffer.is_some() {
             return None;
         }
-        stream.operations.iter().find_map(Self::time_span)
+        let (idx, span) = stream
+            .operations
+            .iter()
+            .enumerate()
+            .find_map(|(idx, op)| Some((idx, Self::time_span(op)?)))?;
+        let aggregated = stream.operations[idx + 1..].iter().any(|op| {
+            matches!(
+                op,
+                RuntimeOp::Aggregate(_) | RuntimeOp::PartitionedAggregate(_)
+            )
+        });
+        (!aggregated).then_some(span)
     }
 
-    /// The span of event time a time window holds: its size, or a session
-    /// window's gap. A window still open dates its result at its last
-    /// event, so no later than that span before its stream's clock.
+    /// The span of event time a time window covers: its size, or a session
+    /// window's gap; `None` for a count window. A tumbling or sliding window
+    /// still open holds no event more than its size before its stream's
+    /// clock.
     fn time_span(op: &RuntimeOp) -> Option<Duration> {
         let RuntimeOp::Window(window) = op else {
             return None;
@@ -1326,6 +1385,7 @@ impl Engine {
                         matches,
                         sequence_idx + 1,
                         pipeline::SkipFlags::none(),
+                        None,
                         input,
                         emitted_batch,
                     )?;
@@ -1337,8 +1397,9 @@ impl Engine {
             let Some((window_idx, emissions)) = Self::collect_clock_closes(stream, wm) else {
                 continue;
             };
-            // Each window closed is an input event.
-            for expired in emissions {
+            // Each window closed is an input event, and what it gives is
+            // dated at its last instant.
+            for (last_instant, expired) in emissions {
                 let input = inputs.add();
                 let _input = inputs.lend(input);
                 self.run_closed(
@@ -1346,6 +1407,7 @@ impl Engine {
                     expired,
                     window_idx + 1,
                     pipeline::SkipFlags::for_post_window(),
+                    Some(last_instant),
                     input,
                     emitted_batch,
                 )?;
@@ -1459,6 +1521,7 @@ impl Engine {
                         matches,
                         sequence_idx + 1,
                         pipeline::SkipFlags::none(),
+                        None,
                     ));
                     super::budget::lending(Some(&mut input), run).await?;
                 }
@@ -1470,14 +1533,15 @@ impl Engine {
                 continue;
             };
             // Each window closed is an input event, whose meter is lent on
-            // each poll.
-            for expired in emissions {
+            // each poll, and what it gives is dated at its last instant.
+            for (last_instant, expired) in emissions {
                 let mut input = super::budget::Meter::full(self.event_budget);
                 let run = std::pin::pin!(self.run_closed_async(
                     stream_name,
                     expired,
                     window_idx + 1,
                     pipeline::SkipFlags::for_post_window(),
+                    Some(last_instant),
                 ));
                 super::budget::lending(Some(&mut input), run).await?;
             }
@@ -1493,6 +1557,7 @@ impl Engine {
         events: Vec<SharedEvent>,
         start_idx: usize,
         skip_flags: pipeline::SkipFlags,
+        last_instant: Option<DateTime<Utc>>,
     ) -> Result<(), super::error::EngineError> {
         let Some(stream) = self.streams.get_mut(stream_name) else {
             return Ok(());
@@ -1503,6 +1568,7 @@ impl Engine {
             events,
             start_idx,
             skip_flags,
+            last_instant,
             &self.functions,
             self.sinks.cache(),
         )
@@ -1542,13 +1608,16 @@ impl Engine {
     /// Run what a close took from a stream through the rest of its pipeline,
     /// from `start_idx`: send what it emits, and pass what it outputs to the
     /// streams below, all under the meter in force of its input event,
-    /// `input`.
+    /// `input`. `last_instant`: the last instant of the time window that
+    /// closed, which an `.aggregate()` dates its result at.
+    #[allow(clippy::too_many_arguments)]
     fn run_closed(
         &mut self,
         stream_name: &str,
         events: Vec<SharedEvent>,
         start_idx: usize,
         skip_flags: pipeline::SkipFlags,
+        last_instant: Option<DateTime<Utc>>,
         input: InputId,
         emitted_batch: &mut Vec<Emitted>,
     ) -> Result<(), super::error::EngineError> {
@@ -1563,6 +1632,7 @@ impl Engine {
             events,
             start_idx,
             skip_flags,
+            last_instant,
             &self.functions,
             false,
         )?;
@@ -1644,24 +1714,22 @@ impl Engine {
     }
 
     /// Take from a stream's first time window what event time `wm` has closed:
-    /// one emission per window and partition, earliest end first, and the
-    /// index of the window op.
+    /// one emission per window and partition, each with the window's last
+    /// instant, the earliest first and by key at one end, and the index of
+    /// the window op.
     fn collect_clock_closes(
         stream: &mut StreamDefinition,
         wm: DateTime<Utc>,
-    ) -> Option<(usize, Vec<Vec<SharedEvent>>)> {
-        let unkeyed = |closed: Vec<(varpulis_core::PartitionKey, Vec<SharedEvent>)>| -> Vec<Vec<SharedEvent>> {
-            closed.into_iter().map(|(_, events)| events).collect()
-        };
+    ) -> Option<(usize, Vec<DatedEvents>)> {
         for (idx, op) in stream.operations.iter_mut().enumerate() {
-            let emissions: Vec<Vec<SharedEvent>> = match op {
+            let emissions: Vec<DatedEvents> = match op {
                 RuntimeOp::Window(window) => match window {
-                    WindowType::Tumbling(w) => w.close_through(wm),
-                    WindowType::Sliding(w) => w.close_through(wm),
-                    WindowType::Session(w) => w.close_through(wm),
-                    WindowType::PartitionedTumbling(w) => unkeyed(w.close_through(wm)),
-                    WindowType::PartitionedSliding(w) => unkeyed(w.close_through(wm)),
-                    WindowType::PartitionedSession(w) => unkeyed(w.close_through(wm)),
+                    WindowType::Tumbling(w) => w.close_through_dated(wm),
+                    WindowType::Sliding(w) => w.close_through_dated(wm),
+                    WindowType::Session(w) => w.close_through_dated(wm),
+                    WindowType::PartitionedTumbling(w) => unkeyed(w.close_through_dated(wm)),
+                    WindowType::PartitionedSliding(w) => unkeyed(w.close_through_dated(wm)),
+                    WindowType::PartitionedSession(w) => unkeyed(w.close_through_dated(wm)),
                     WindowType::Count(_) | WindowType::SlidingCount(_) => continue,
                 },
                 _ => continue,
@@ -1834,6 +1902,7 @@ impl Engine {
             vec![event],
             0,
             pipeline::SkipFlags::none(),
+            None,
             functions,
             skip_output_rename,
         )
@@ -2271,6 +2340,7 @@ impl Engine {
             vec![event],
             0,
             pipeline::SkipFlags::none(),
+            None,
             functions,
             sinks,
         )
@@ -2291,6 +2361,7 @@ impl Engine {
             vec![correlated_event],
             0,
             pipeline::SkipFlags::for_join(),
+            None,
             functions,
             sinks,
         )
@@ -2317,68 +2388,70 @@ impl Engine {
         let stream_names: Vec<String> = self.streams.keys().cloned().collect();
 
         for stream_name in stream_names {
-            // Step 1: Find the window op index and collect expired events
-            let (window_idx, expired) = {
-                let stream = self.streams.get_mut(&stream_name).unwrap();
-                let mut result = Vec::new();
-                let mut found_idx = None;
-
-                for (idx, op) in stream.operations.iter_mut().enumerate() {
-                    if let RuntimeOp::Window(window) = op {
-                        match window {
-                            WindowType::Session(w) => {
-                                if let Some(events) = w.check_expired(now) {
-                                    result = events;
-                                }
-                                found_idx = Some(idx);
-                            }
-                            WindowType::PartitionedSession(w) => {
-                                for (_key, events) in w.check_expired(now) {
-                                    result.extend(events);
-                                }
-                                found_idx = Some(idx);
-                            }
-                            _ => {}
-                        }
-                        // Only process the first session window op per stream
-                        if found_idx.is_some() {
-                            break;
-                        }
-                    }
-                }
-                (found_idx, result)
-            };
-
-            if expired.is_empty() {
+            // Step 1: the first session window of the stream, and the
+            // sessions the wall clock has expired in it, each with its last
+            // instant: the earliest first, and by key at one instant.
+            let Some((window_idx, expired)) = self
+                .streams
+                .get_mut(&stream_name)
+                .and_then(|stream| Self::collect_expired_sessions(stream, now))
+            else {
                 continue;
-            }
-
-            let window_idx = match window_idx {
-                Some(idx) => idx,
-                None => continue,
             };
 
-            // Step 2: Process expired events through the post-window
-            // pipeline, and send what it emits, as an input event of their
-            // own whose meter is lent on each poll.
-            let mut input = super::budget::Meter::full(self.event_budget);
-            let swept = std::pin::pin!(self.run_swept(&stream_name, expired, window_idx));
-            super::budget::lending(Some(&mut input), swept).await?;
+            // Step 2: run each session on its own through the post-window
+            // pipeline, its result dated at its last instant, and send what
+            // it emits, as an input event of its own whose meter is lent on
+            // each poll.
+            for (last_instant, events) in expired {
+                let mut input = super::budget::Meter::full(self.event_budget);
+                let swept =
+                    std::pin::pin!(self.run_swept(&stream_name, events, window_idx, last_instant));
+                super::budget::lending(Some(&mut input), swept).await?;
+            }
         }
 
         Ok(())
     }
 
-    /// Run the sessions of a stream that a sweep found expired through its
-    /// pipeline after its window, the op at `window_idx`, and send what it
-    /// emits: the output's copy of an event comes off the bytes of the
-    /// input event in force (async-runtime only).
+    /// The sessions of a stream's first session window that the wall clock
+    /// `now` has expired, each with its last instant, the earliest first and
+    /// by key at one instant, and the index of the window op. `None` when it
+    /// expired none (async-runtime only).
+    #[cfg(feature = "async-runtime")]
+    fn collect_expired_sessions(
+        stream: &mut StreamDefinition,
+        now: DateTime<Utc>,
+    ) -> Option<(usize, Vec<DatedEvents>)> {
+        let (idx, expired) =
+            stream
+                .operations
+                .iter_mut()
+                .enumerate()
+                .find_map(|(idx, op)| match op {
+                    RuntimeOp::Window(WindowType::Session(w)) => {
+                        Some((idx, w.check_expired_dated(now)))
+                    }
+                    RuntimeOp::Window(WindowType::PartitionedSession(w)) => {
+                        Some((idx, unkeyed(w.check_expired_dated(now))))
+                    }
+                    _ => None,
+                })?;
+        (!expired.is_empty()).then_some((idx, expired))
+    }
+
+    /// Run a session of a stream that a sweep found expired through its
+    /// pipeline after its window, the op at `window_idx`, its result dated
+    /// at its last instant, and send what it emits: the output's copy of an
+    /// event comes off the bytes of the input event in force (async-runtime
+    /// only).
     #[cfg(feature = "async-runtime")]
     async fn run_swept(
         &mut self,
         stream_name: &str,
         expired: Vec<SharedEvent>,
         window_idx: usize,
+        last_instant: DateTime<Utc>,
     ) -> Result<(), super::error::EngineError> {
         let Some(stream) = self.streams.get_mut(stream_name) else {
             return Ok(());
@@ -2387,6 +2460,7 @@ impl Engine {
             stream,
             expired,
             window_idx,
+            last_instant,
             &self.functions,
             self.sinks.cache(),
         )
@@ -2398,12 +2472,15 @@ impl Engine {
         Ok(())
     }
 
-    /// Process events through the pipeline operations after the window (async-runtime only).
+    /// Process the events of a time window that closed through the pipeline
+    /// operations after the window, its result dated at the window's last
+    /// instant, `last_instant` (async-runtime only).
     #[cfg(feature = "async-runtime")]
     async fn process_post_window(
         stream: &mut StreamDefinition,
         events: Vec<SharedEvent>,
         window_idx: usize,
+        last_instant: DateTime<Utc>,
         functions: &FxHashMap<String, UserFunction>,
         sinks: &FxHashMap<String, Arc<dyn crate::sink::Sink>>,
     ) -> Result<StreamProcessResult, super::error::EngineError> {
@@ -2413,6 +2490,7 @@ impl Engine {
             events,
             window_idx + 1,
             pipeline::SkipFlags::for_post_window(),
+            Some(last_instant),
             functions,
             sinks,
         )
