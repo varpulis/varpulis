@@ -915,10 +915,12 @@ does not keep the state of a `.forecast()` (above).
   newest by up to the lag and the window, six minutes here. Without
   `lag:`, the lag is one window. `lag: 0s` gives the join one clock, the
   newest.
-- The join holds, of each source, the events not older than its bound: at
-  most the lag and the window behind the newest clock, and at most 1,000
-  per key. It also keeps the time and key of each event it took in that
-  span, until the bound passes it.
+- Of each source, the join holds at most:
+  - the events of the lag and the window behind the newest clock, those
+    not older than the source's bound;
+  - 1,000 events per key;
+  - one entry per key in the source's index, which finds the events the
+    bound has passed so that the join lets go of them.
 - `lag:` on any other window is refused when the program loads (E080), and
   so is a lag below zero or one that is not a duration the load reads
   (E061). The longest the parser reads, `9223372036854775807ns`, holds each

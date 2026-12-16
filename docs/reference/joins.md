@@ -287,11 +287,13 @@ that the join took last among those the source holds that are stamped at
 most a window before or after it. The event is held if it is not older than
 its source's bound.
 
-A longer lag costs memory. The join holds, of each source, the events not
-older than its bound: at most the lag and the window behind the newest
-clock, and at most 1,000 per key. It also keeps the time and key of each
-event it took in that span until the bound passes it, even once the limit
-of 1,000 has let go of the event.
+A longer lag costs memory. Of each source, the join holds at most:
+
+- the events of the lag and the window behind the newest clock, those not
+  older than the source's bound;
+- 1,000 events per key;
+- one entry per key in the source's index, which finds the events the
+  bound has passed so that the join lets go of them.
 
 ### Events Out of Order
 
@@ -351,8 +353,8 @@ range.
 
 - **Buffer size**: each source holds, by key value, its events not older
   than its bound: at most the lag and the window behind the newest clock,
-  and at most 1,000 events per key, and the time and key of each event
-  taken in that span ([Clocks and Bounds](#clocks-and-bounds))
+  at most 1,000 events per key, and one entry per key in its index
+  ([Clocks and Bounds](#clocks-and-bounds))
 - **Match complexity**: a new event is compared only with the buffered events
   that share its key value
 - **Window size**: smaller windows reduce memory
