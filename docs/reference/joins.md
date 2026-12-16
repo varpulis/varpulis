@@ -290,10 +290,15 @@ its source's bound.
 A longer lag costs memory. Of each source, the join holds at most:
 
 - the events of the lag and the window behind the newest clock, those not
-  older than the source's bound;
-- 1,000 events per key;
+  older than the source's bound: the join lets go of the others each time
+  a clock moves;
+- 1,000 events per key, also after a restore;
 - one entry per key in the source's index, which finds the events the
   bound has passed so that the join lets go of them.
+
+After a burst of keys, a source's key map gives room back once its keys
+fill less than a quarter of it, down to room for twice its keys. A map with
+room for 1,024 keys or fewer keeps it.
 
 ### Events Out of Order
 
@@ -353,7 +358,8 @@ range.
 
 - **Buffer size**: each source holds, by key value, its events not older
   than its bound: at most the lag and the window behind the newest clock,
-  at most 1,000 events per key, and one entry per key in its index
+  at most 1,000 events per key, also after a restore, and one entry per
+  key in its index. Its key map gives room back after a burst of keys
   ([Clocks and Bounds](#clocks-and-bounds))
 - **Match complexity**: a new event is compared only with the buffered events
   that share its key value

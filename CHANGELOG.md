@@ -917,10 +917,14 @@ does not keep the state of a `.forecast()` (above).
   newest.
 - Of each source, the join holds at most:
   - the events of the lag and the window behind the newest clock, those
-    not older than the source's bound;
-  - 1,000 events per key;
+    not older than the source's bound: the join lets go of the others
+    each time a clock moves;
+  - 1,000 events per key, also after a restore;
   - one entry per key in the source's index, which finds the events the
     bound has passed so that the join lets go of them.
+- After a burst of keys, a source's key map gives room back once its keys
+  fill less than a quarter of it, down to room for twice its keys. A map
+  with room for 1,024 keys or fewer keeps it.
 - `lag:` on any other window is refused when the program loads (E080), and
   so is a lag below zero or one that is not a duration the load reads
   (E061). The longest the parser reads, `9223372036854775807ns`, holds each

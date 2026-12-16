@@ -24,7 +24,7 @@ type ExpiryIndex = BTreeSet<(DateTime<Utc>, PartitionKey)>;
 /// One key's events of a source, in the order the join took them.
 #[derive(Debug, Default)]
 struct KeyEvents {
-    events: Vec<(DateTime<Utc>, Event)>,
+    events: VecDeque<(DateTime<Utc>, Event)>,
     /// `None` while the events are in time order: the first is then the
     /// lowest. Else the times of the events that no event taken after them
     /// is older than, in the order taken: the first is the lowest time
@@ -36,35 +36,34 @@ struct KeyEvents {
 }
 
 impl KeyEvents {
-    const fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.events.len()
     }
 
     /// The lowest time of the events held.
     fn lowest(&self) -> Option<DateTime<Utc>> {
         match &self.lows {
-            None => self.events.first().map(|(ts, _)| *ts),
+            None => self.events.front().map(|(ts, _)| *ts),
             Some(lows) => lows.front().copied(),
         }
     }
 
     /// Take an event, after the others.
     fn push(&mut self, at: DateTime<Utc>, event: Event) {
-        if self.lows.is_none() && self.events.last().is_some_and(|(last, _)| at < *last) {
+        if self.lows.is_none() && self.events.back().is_some_and(|(last, _)| at < *last) {
             self.lows = Some(self.events.iter().map(|(ts, _)| *ts).collect());
         }
         if let Some(lows) = &mut self.lows {
             push_low(lows, at);
         }
-        self.events.push((at, event));
+        self.events.push_back((at, event));
     }
 
     /// Let go of the first event taken.
     fn remove_first(&mut self) {
-        if self.events.is_empty() {
+        let Some((first, _)) = self.events.pop_front() else {
             return;
-        }
-        let (first, _) = self.events.remove(0);
+        };
         if let Some(lows) = &mut self.lows {
             // The first event is among the lows when no event is older
             // than it, and is then the first of them. Else an older event
@@ -84,28 +83,56 @@ impl KeyEvents {
         if self.lowest().is_none_or(|lowest| lowest >= bound) {
             return;
         }
-        match &mut self.lows {
-            None => {
-                let old = self.events.partition_point(|(ts, _)| *ts < bound);
-                self.events.drain(..old);
+        if self.lows.is_none() {
+            let old = self.events.partition_point(|(ts, _)| *ts < bound);
+            self.events.drain(..old);
+        } else {
+            self.events.retain(|(ts, _)| *ts >= bound);
+            self.find_lows();
+        }
+    }
+
+    /// Let go of the first events taken until at most `n` remain.
+    fn keep_last(&mut self, n: usize) {
+        let over = self.events.len().saturating_sub(n);
+        if over > 0 {
+            self.events.drain(..over);
+            if self.lows.is_some() {
+                self.find_lows();
             }
-            Some(lows) => {
-                self.events.retain(|(ts, _)| *ts >= bound);
-                lows.clear();
-                for (ts, _) in &self.events {
-                    push_low(lows, *ts);
-                }
-                if lows.len() == self.events.len() {
-                    self.lows = None;
-                }
-            }
+        }
+    }
+
+    /// The lows of the events held, none when they are in time order.
+    fn find_lows(&mut self) {
+        let mut lows = self.lows.take().unwrap_or_default();
+        lows.clear();
+        for (ts, _) in &self.events {
+            push_low(&mut lows, *ts);
+        }
+        if lows.len() < self.events.len() {
+            self.lows = Some(lows);
         }
     }
 
     /// Put the events in time order, those of one time in the order taken.
     fn sort_by_time(&mut self) {
-        self.events.sort_by_key(|(ts, _)| *ts);
+        self.events.make_contiguous().sort_by_key(|(ts, _)| *ts);
         self.lows = None;
+    }
+}
+
+/// A key map with room for more keys than this gives room back once its
+/// keys fill less than a quarter of it ([`give_room_back`]).
+const ROOM_KEPT: usize = 1024;
+
+/// After a burst of keys: a source's key map with room for more than
+/// [`ROOM_KEPT`] keys, whose keys fill less than a quarter of it, shrinks
+/// to room for twice its keys, as the map rounds it.
+fn give_room_back(source_buffer: &mut KeyedEventBuffer) {
+    let room = source_buffer.capacity();
+    if room > ROOM_KEPT && source_buffer.len() < room / 4 {
+        source_buffer.shrink_to(source_buffer.len() * 2);
     }
 }
 
@@ -147,10 +174,9 @@ pub struct JoinBuffer {
     /// Per source, in the order of `sources`: each key the source holds
     /// events of, once, for collection.
     expiry: Vec<ExpiryIndex>,
-    /// The newest clock when collection last ran.
-    last_gc: Option<DateTime<Utc>>,
-    /// Minimum interval between GC runs (default: 100ms of window duration)
-    gc_interval: Duration,
+    /// Per source, in the order of `sources`: its bound under the clocks as
+    /// they stand. The first instant while no source has a clock.
+    bounds: Vec<DateTime<Utc>>,
     /// Join type (Inner, Left, Right, Full)
     join_type: JoinType,
     /// Events dropped for want of their join key field, and those a
@@ -185,10 +211,8 @@ impl JoinBuffer {
             buffers.insert(source.clone(), FxHashMap::default());
         }
 
-        // GC interval is 10% of window duration, minimum 10ms, maximum 1 second
-        let gc_interval_ms = (window_duration.num_milliseconds() / 10).clamp(10, 1000);
-        let gc_interval = Duration::milliseconds(gc_interval_ms);
         let expiry = sources.iter().map(|_| BTreeSet::new()).collect();
+        let bounds = vec![time_range::FIRST; sources.len()];
         let clocks = vec![None; sources.len()];
 
         Self {
@@ -199,8 +223,7 @@ impl JoinBuffer {
             lag: window_duration,
             max_events_per_key: 1000, // Default limit
             expiry,
-            last_gc: None,
-            gc_interval,
+            bounds,
             join_type: JoinType::Inner,
             without_key: 0,
             second_names: FxHashMap::default(),
@@ -234,6 +257,7 @@ impl JoinBuffer {
     /// counts. One window unless set; below zero, zero.
     pub fn with_lag(mut self, lag: Duration) -> Self {
         self.lag = lag.max(Duration::zero());
+        self.collect();
         self
     }
 
@@ -301,15 +325,14 @@ impl JoinBuffer {
             self.late_events += 1;
             return None;
         }
-        let clock = self.clocks[s].map_or(at, |clock| clock.max(at));
-        self.clocks[s] = Some(clock);
-        let newest = self.newest().unwrap_or(clock);
+        if self.clocks[s].is_none_or(|clock| clock < at) {
+            self.clocks[s] = Some(at);
+            // A bound moves with the clocks alone.
+            self.collect();
+        }
 
-        // Lets go of old events, for memory only.
-        self.collect(newest);
-
-        let result = self.correlate(s, &key_value, &event, newest);
-        let bound = self.bound_of(s, newest);
+        let result = self.correlate(s, &key_value, &event);
+        let bound = self.bounds[s];
         if at >= bound {
             self.hold(s, key_value, event, bound);
         }
@@ -360,13 +383,7 @@ impl JoinBuffer {
     /// inner join needs one from every source. An outer join fills a
     /// source without one with `Value::Null`, when the event comes from a
     /// side the join keeps.
-    fn correlate(
-        &self,
-        s: usize,
-        key_value: &PartitionKey,
-        event: &Event,
-        newest: DateTime<Utc>,
-    ) -> Option<Event> {
+    fn correlate(&self, s: usize, key_value: &PartitionKey, event: &Event) -> Option<Event> {
         let at = event.timestamp;
         let earliest = time_range::sub(at, self.window_duration);
         let latest = time_range::add(at, self.window_duration);
@@ -378,7 +395,7 @@ impl JoinBuffer {
                 source_events.push((source.as_str(), Some(event)));
                 continue;
             }
-            let from = self.bound_of(r, newest).max(earliest);
+            let from = self.bounds[r].max(earliest);
             let partner = self
                 .buffers
                 .get(source)
@@ -532,28 +549,30 @@ impl JoinBuffer {
         correlated
     }
 
-    /// Let go of the events older than their source's bound. A key filed
-    /// before the bound lets go of its events older than it, then is filed
-    /// again at its lowest time while it holds events; a key filed at the
-    /// bound or after holds none older.
+    /// Set each source's bound under the clocks as they stand, and let go
+    /// of the events older than it. A key filed before its source's bound
+    /// lets go of its events older than it, then is filed again at its
+    /// lowest time while it holds events; a key filed at the bound or after
+    /// holds none older. A key map left mostly empty gives room back
+    /// ([`give_room_back`]).
     ///
-    /// Memory only: such an event joins nothing, and the cap does not count
-    /// it. Runs once per `gc_interval` of the newest clock.
-    fn collect(&mut self, newest: DateTime<Utc>) {
-        // Check if enough time has passed since last GC
-        if let Some(last_gc) = self.last_gc {
-            if newest - last_gc < self.gc_interval {
-                return;
+    /// Runs each time a bound can move: when a clock moves, and when the
+    /// lag is set. So no source holds an event older than its bound. Memory
+    /// only: such an event joins nothing, and the cap does not count it.
+    fn collect(&mut self) {
+        let Some(newest) = self.newest() else {
+            return;
+        };
+        for r in 0..self.sources.len() {
+            let bound = self.bound_of(r, newest);
+            self.bounds[r] = bound;
+            let index = &mut self.expiry[r];
+            if index.first().is_none_or(|(filed, _)| *filed >= bound) {
+                continue;
             }
-        }
-        self.last_gc = Some(newest);
-
-        for s in 0..self.sources.len() {
-            let bound = self.bound_of(s, newest);
-            let Some(source_buffer) = self.buffers.get_mut(&self.sources[s]) else {
+            let Some(source_buffer) = self.buffers.get_mut(&self.sources[r]) else {
                 continue;
             };
-            let index = &mut self.expiry[s];
             // Filed again at its lowest time, not older than the bound, a
             // key is not taken twice.
             while index.first().is_some_and(|(filed, _)| *filed < bound) {
@@ -574,6 +593,7 @@ impl JoinBuffer {
                     }
                 }
             }
+            give_room_back(source_buffer);
         }
     }
 
@@ -675,6 +695,10 @@ impl JoinBuffer {
     /// can file one key under two texts: that key holds its events in time
     /// order, those of one time in the order of the texts. The events of a
     /// source the join does not read are left out.
+    ///
+    /// The restored join then holds what the join holds after an event:
+    /// each key lets go of its events older than its source's bound, then,
+    /// past the cap, of the first it took.
     pub fn restore(&mut self, cp: &crate::persistence::JoinCheckpoint) {
         use crate::event::Event;
 
@@ -682,7 +706,6 @@ impl JoinBuffer {
         for index in &mut self.expiry {
             index.clear();
         }
-        self.last_gc = None;
 
         // Each event is filed under the key its own join field gives: a
         // snapshot written before keys had a kind filed `7` and `"7"` under
@@ -737,18 +760,38 @@ impl JoinBuffer {
                     events.sort_by_time();
                 }
             }
-            // Each key is filed at its lowest time.
-            for (key, events) in &mut keyed_buffer {
-                events.filed = events.lowest();
-                if let Some(lowest) = events.filed {
-                    self.expiry[s].insert((lowest, key.clone()));
-                }
-            }
             self.clocks[s] = match cp.source_latest_ns.get(source) {
                 Some(ns) => Some(DateTime::from_timestamp_nanos(*ns)),
                 None => held_latest,
             };
             self.buffers.insert(source.clone(), keyed_buffer);
+        }
+        // The clocks are back, and the bounds with them. Each key lets go
+        // of its events older than its source's bound, then, past the cap,
+        // of the first it took, as it does on an event. It is then filed at
+        // its lowest time.
+        self.bounds.fill(time_range::FIRST);
+        let Some(newest) = self.newest() else {
+            return;
+        };
+        let cap = self.max_events_per_key;
+        for r in 0..self.sources.len() {
+            let bound = self.bound_of(r, newest);
+            self.bounds[r] = bound;
+            let index = &mut self.expiry[r];
+            let Some(keyed_buffer) = self.buffers.get_mut(&self.sources[r]) else {
+                continue;
+            };
+            keyed_buffer.retain(|key, events| {
+                events.drop_older(bound);
+                events.keep_last(cap);
+                events.filed = events.lowest();
+                if let Some(lowest) = events.filed {
+                    index.insert((lowest, key.clone()));
+                }
+                events.filed.is_some()
+            });
+            give_room_back(keyed_buffer);
         }
     }
 }
@@ -1597,7 +1640,7 @@ mod tests {
         }
         let held: usize = join.checkpoint().buffers["A"].values().map(Vec::len).sum();
         assert_eq!(held, 121, "the A from 479 s to 599 s");
-        assert!(join.stats().events_per_source["A"] <= 122);
+        assert_eq!(join.stats().events_per_source["A"], 121);
     }
 
     /// Three sources, C silent: A's bound counts C at the newest clock less
@@ -1747,8 +1790,9 @@ mod tests {
     }
 
     /// A key's lowest time, as events come in and out of time order, the
-    /// first goes and those older than a bound go: the lowest of those it
-    /// holds. A key whose events are in time order keeps no lows.
+    /// first goes, those older than a bound go and the first go past a
+    /// count: the lowest of those it holds. A key whose events are in time
+    /// order keeps no lows.
     #[test]
     fn a_key_knows_its_lowest_time_as_its_events_come_and_go() {
         let mut held = KeyEvents::default();
@@ -1769,10 +1813,11 @@ mod tests {
                     held.push(time(now - back), Event::new("A").with_field("x", i));
                 }
                 6 | 7 => held.remove_first(),
-                _ => {
+                8 => {
                     bound = bound.max(now.saturating_sub(40 + next(40)));
                     held.drop_older(time(bound));
                 }
+                _ => held.keep_last(next(40) as usize),
             }
             let times: Vec<_> = held.events.iter().map(|(ts, _)| *ts).collect();
             assert_eq!(held.lowest(), times.iter().min().copied(), "step {i}");
@@ -1793,14 +1838,13 @@ mod tests {
         assert!(held[&PartitionKey::of(&Value::Int(2))].lows.is_none());
     }
 
-    /// At the cap, a key lets go of its events older than the bound before
-    /// the first it took. Key 1 of A takes an A at 120 s, then two at
-    /// 60.01 s and 60.02 s. A B at 120.5 s raises A's bound to 60.5 s, and
-    /// collection, once a second of the newest clock, does not run before
-    /// an A at 120.6 s finds the key at the cap of 3. A B at 60.55 s then
-    /// joins the A at 120 s.
+    /// The cap counts no event older than the bound. Key 1 of A takes an A
+    /// at 120 s, then two at 60.01 s and 60.02 s. A B at 120.5 s raises A's
+    /// bound to 60.5 s, and the join lets go of the two older than it: an A
+    /// at 120.6 s finds the key under the cap of 3, and a B at 60.55 s
+    /// joins the A at 120 s, the first the key took.
     #[test]
-    fn a_key_at_the_cap_lets_go_of_what_its_bound_does_not_hold_first() {
+    fn the_cap_counts_no_event_older_than_the_bound() {
         let mut join = keyed_join(3);
         for (ms, x) in [(120_000, 0), (60_010, 1), (60_020, 2)] {
             assert!(join.add_event("A", at("A", ms, Value::Int(1), x)).is_none());
@@ -1816,31 +1860,183 @@ mod tests {
         assert_eq!(join.late_events(), 0);
     }
 
-    /// A B at 120.3 s raises A's bound to 60.3 s, past the A at 60 s,
-    /// before collection, once a second of the newest clock, lets go of
-    /// it; or after, when a B at 120.6 s comes first. Either way a B at
-    /// 90 s, within the window of the A, joins nothing: what the join gives
-    /// does not hang on when collection ran.
+    /// A B at 120.3 s raises A's bound to 60.3 s, past the A at 60 s: the
+    /// join lets go of it at once, and a B at 90 s, within the window of
+    /// the A, joins nothing.
     #[test]
-    fn an_event_past_its_bound_joins_nothing_whether_collection_ran_or_not() {
-        for collected in [false, true] {
-            let mut join = keyed_join(1000);
-            assert!(join
-                .add_event("A", at("A", 60_000, Value::Int(1), 0))
-                .is_none());
-            for (ms, x) in [(119_500, 1), (120_300, 2)] {
-                assert!(join.add_event("B", at("B", ms, Value::Int(2), x)).is_none());
-            }
-            if collected {
-                assert!(join
-                    .add_event("B", at("B", 120_600, Value::Int(2), 3))
-                    .is_none());
-            }
-            assert_eq!(join.stats().events_per_source["A"], usize::from(!collected));
-            let joined = join.add_event("B", at("B", 90_000, Value::Int(1), 4));
-            assert_eq!(x_of(joined, "A"), None, "collected {collected}");
-            assert_eq!(join.late_events(), 0);
+    fn the_join_lets_go_of_an_event_once_its_bound_passes_it() {
+        let mut join = keyed_join(1000);
+        assert!(join
+            .add_event("A", at("A", 60_000, Value::Int(1), 0))
+            .is_none());
+        assert!(join
+            .add_event("B", at("B", 119_500, Value::Int(2), 1))
+            .is_none());
+        assert_eq!(join.stats().events_per_source["A"], 1);
+        assert!(join
+            .add_event("B", at("B", 120_300, Value::Int(2), 2))
+            .is_none());
+        assert_eq!(join.stats().events_per_source["A"], 0);
+        let joined = join.add_event("B", at("B", 90_000, Value::Int(1), 3));
+        assert_eq!(x_of(joined, "A"), None);
+        assert_eq!(join.late_events(), 0);
+    }
+
+    /// A window of a microsecond, a lag of 0, B silent, and a new key of A
+    /// every microsecond: after each event, A holds the events of the lag
+    /// and the window behind the newest clock, two, and no more.
+    #[test]
+    fn the_join_holds_no_more_than_the_lag_and_the_window_behind_the_newest_clock() {
+        let sources = vec!["A".to_string(), "B".to_string()];
+        let join_keys = sources
+            .iter()
+            .map(|s| (s.clone(), "k".to_string()))
+            .collect();
+        let mut join = JoinBuffer::new(sources, join_keys, Duration::microseconds(1))
+            .with_lag(Duration::zero());
+        let start = DateTime::from_timestamp_millis(1_775_990_400_000).unwrap();
+        let mut most = 0;
+        for i in 0..30_000i64 {
+            let event = Event::new("A")
+                .with_timestamp(start + Duration::microseconds(i))
+                .with_field("k", i)
+                .with_field("x", i);
+            assert!(join.add_event("A", event).is_none());
+            most = most.max(join.stats().events_per_source["A"]);
         }
+        assert_eq!(most, 2, "A held {most} events at once");
+    }
+
+    /// A snapshot written before keys had a kind can file one key under
+    /// two texts, `7` and `7.0`, here with 1,000 events each. The restored
+    /// key holds 2,000, then lets go of the first it took past the cap of
+    /// 1,000: it keeps those from 500 ms on.
+    #[test]
+    fn a_restore_holds_no_more_than_the_cap_per_key() {
+        use crate::persistence::SerializableValue;
+        let mut join = keyed_join(1000);
+        for i in 0..1_000 {
+            assert!(join.add_event("A", at("A", i, Value::Int(7), i)).is_none());
+        }
+        let mut cp = join.checkpoint();
+        let texts = cp.buffers.get_mut("A").unwrap();
+        assert_eq!(texts.len(), 1);
+        let mut second = texts.values().next().unwrap().clone();
+        for (_, event) in &mut second {
+            event
+                .fields
+                .insert("k".to_string(), SerializableValue::Float(7.0));
+        }
+        texts.insert("7.0".to_string(), second);
+        let mut restored = keyed_join(1000);
+        restored.restore(&cp);
+        let held = &restored.buffers["A"][&PartitionKey::of(&Value::Int(7))];
+        assert_eq!(held.len(), 1_000);
+        assert_eq!(
+            held.lowest(),
+            Some(at("A", 500, Value::Int(7), 0).timestamp)
+        );
+        assert_eq!(restored.expiry[0].len(), 1);
+    }
+
+    /// A restore lets a key go of its events older than the bound before
+    /// the first it took, as the cap does on an event. A join with a lag of
+    /// an hour and B silent holds key 1 of A at 120 s, 60.01 s, 60.02 s and
+    /// 120.6 s, taken in this order. Restored into a join with a lag of 0
+    /// and a cap of 3, A's bound is 60.6 s: the key lets go of the two
+    /// older than it, and keeps the A at 120 s, the first it took.
+    #[test]
+    fn a_restore_lets_go_of_what_the_bound_does_not_hold_before_the_cap() {
+        let mut join = keyed_join(1000).with_lag(Duration::hours(1));
+        for (ms, x) in [(120_000, 0), (60_010, 1), (60_020, 2), (120_600, 3)] {
+            assert!(join.add_event("A", at("A", ms, Value::Int(1), x)).is_none());
+        }
+        let mut restored = keyed_join(3).with_lag(Duration::zero());
+        restored.restore(&join.checkpoint());
+        let held = &restored.buffers["A"][&PartitionKey::of(&Value::Int(1))];
+        let xs: Vec<_> = held
+            .events
+            .iter()
+            .map(|(_, e)| e.get("x").cloned())
+            .collect();
+        assert_eq!(xs, [Some(Value::Int(0)), Some(Value::Int(3))]);
+    }
+
+    /// A snapshot of a join with a lag of an hour, A from 0 to 599 s and B
+    /// silent, holds A's 600 events. Restored into the join with the lag of
+    /// one window, A's bound is 479 s: the restored join holds the 121 not
+    /// older, as the join that took them would.
+    #[test]
+    fn a_restore_holds_nothing_older_than_the_bound() {
+        let mut join = keyed_join(1000).with_lag(Duration::hours(1));
+        for s in 0..600 {
+            assert!(join
+                .add_event("A", at("A", s * 1000, Value::Int(s % 3), s))
+                .is_none());
+        }
+        let cp = join.checkpoint();
+        assert_eq!(cp.buffers["A"].values().map(Vec::len).sum::<usize>(), 600);
+        let mut restored = keyed_join(1000);
+        restored.restore(&cp);
+        assert_eq!(restored.stats().events_per_source["A"], 121);
+        assert_eq!(restored.expiry[0].len(), 3);
+    }
+
+    /// A burst of 5,000 keys of A, B silent: once the newest clock is past
+    /// them all, A's key map holds one key, and gives its room back. After
+    /// a burst of 500, a map with room for 1,024 keys or fewer, it keeps
+    /// its room.
+    #[test]
+    fn a_key_map_gives_room_back_after_a_burst_of_keys() {
+        for (keys, gives_back) in [(5_000, true), (500, false)] {
+            let mut join = keyed_join(1000);
+            for k in 0..keys {
+                assert!(join.add_event("A", at("A", k, Value::Int(k), k)).is_none());
+            }
+            let room = join.buffers["A"].capacity();
+            assert!(room >= keys as usize);
+            assert!(join
+                .add_event("A", at("A", 200_000, Value::Int(-1), 0))
+                .is_none());
+            let held = &join.buffers["A"];
+            assert_eq!(held.len(), 1);
+            if gives_back {
+                assert!(held.capacity() <= 4, "room for {} keys", held.capacity());
+            } else {
+                assert_eq!(held.capacity(), room);
+            }
+        }
+    }
+
+    /// Setting the lag moves the bounds at once. With a lag of an hour, A
+    /// at 100 s and 200 s, and B at 150 s, A's bound is 90 s. Set to 0, the
+    /// lag raises it to 140 s: the join lets go of the A at 100 s, and a B
+    /// at 145 s, which moves no clock, joins nothing.
+    #[test]
+    fn setting_the_lag_moves_the_bounds_at_once() {
+        let mut join = keyed_join(1000).with_lag(Duration::hours(1));
+        for (source, s, k, x) in [("A", 100, 1, 0), ("A", 200, 2, 1), ("B", 150, 3, 2)] {
+            assert!(join
+                .add_event(source, at(source, s * 1000, Value::Int(k), x))
+                .is_none());
+        }
+        assert_eq!(join.stats().events_per_source["A"], 2);
+        let mut join = join.with_lag(Duration::zero());
+        assert_eq!(join.stats().events_per_source["A"], 1);
+        let joined = join.add_event("B", at("B", 145_000, Value::Int(1), 3));
+        assert_eq!(x_of(joined, "A"), None);
+        assert_eq!(join.late_events(), 0);
+    }
+
+    /// A lag below zero, given from Rust, is zero: with a lag of -2m and a
+    /// window of a minute, a B at A's time is not late, and joins it.
+    #[test]
+    fn a_lag_below_zero_is_zero() {
+        let mut join = keyed_join(1000).with_lag(Duration::minutes(-2));
+        assert!(join.add_event("A", at("A", 0, Value::Int(1), 1)).is_none());
+        let joined = join.add_event("B", at("B", 0, Value::Int(1), 2));
+        assert_eq!(join.late_events(), 0);
+        assert_eq!(x_of(joined, "A"), Some(Value::Int(1)));
     }
 
     /// Each key a source holds events of is filed once in the source's
@@ -1850,7 +2046,8 @@ mod tests {
     /// cap of 4 per key. C is silent for the first 3,000: A and B then hold
     /// all they take, up to the cap. Once C speaks, collection lets go of
     /// what the bounds pass. Every 500 events, the join goes on restored
-    /// from its snapshot.
+    /// from its snapshot. No key holds past the cap, or an event older than
+    /// its source's bound.
     #[test]
     fn a_sources_index_files_each_key_it_holds_once() {
         let new = || {
@@ -1881,6 +2078,11 @@ mod tests {
                     assert!(
                         held.lowest().is_some_and(|lowest| *filed <= lowest),
                         "event {i}"
+                    );
+                    assert!(held.len() <= 4, "event {i}: past the cap");
+                    assert!(
+                        held.events.iter().all(|(ts, _)| *ts >= join.bounds[s]),
+                        "event {i}: older than the bound"
                     );
                 }
             }

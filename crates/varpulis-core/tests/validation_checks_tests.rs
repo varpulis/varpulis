@@ -2637,3 +2637,24 @@ fn lag_is_read_on_a_join_and_refused_on_every_other_window() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// A lag without a value, `1m * 1m`: the load cannot evaluate it, so E061
+/// refuses it, and E062 says the product has no value. No other error.
+#[test]
+fn a_lag_without_a_value_gives_e061_and_e062() {
+    let vpl = "stream J = join(A, B)\n    .on(A.k == B.k)\n    \
+               .window(1m, lag: 1m * 1m)\n    .emit(k: A.k)\n";
+    let found: Vec<(Option<&'static str>, String)> = validate_vpl(vpl)
+        .into_iter()
+        .filter(|(sev, ..)| *sev == Severity::Error)
+        .map(|(_, code, message)| (code, message))
+        .collect();
+    let e061 = found.iter().any(|(code, message)| {
+        *code == Some("E061") && message.contains("`.window(N, lag: 1m * 1m)`")
+    });
+    let e062 = found.iter().any(|(code, _)| *code == Some("E062"));
+    let only = found
+        .iter()
+        .all(|(code, _)| matches!(code, Some("E061" | "E062")));
+    assert!(e061 && e062 && only, "{found:?}");
+}

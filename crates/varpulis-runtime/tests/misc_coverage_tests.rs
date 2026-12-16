@@ -374,8 +374,8 @@ mod join_tests {
     }
 
     #[test]
-    fn test_join_buffer_gc_interval_tiny_window() {
-        // Very tiny window should have gc_interval clamped to 10ms minimum
+    fn test_join_buffer_tiny_window() {
+        // A window of 10 ms: the join takes an event.
         let sources = vec!["A".to_string(), "B".to_string()];
         let mut join_keys = FxHashMap::default();
         join_keys.insert("A".to_string(), "symbol".to_string());
