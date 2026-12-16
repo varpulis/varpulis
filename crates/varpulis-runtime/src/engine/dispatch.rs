@@ -82,6 +82,20 @@ fn unkeyed(
         .collect()
 }
 
+/// Leave `at`, the last instant of a time window that closed, on the
+/// `.aggregate()`s among the ops of `stream` from `start_idx`, which run on
+/// what the window gave: each gives it its result. `None` takes it off once
+/// the run is over, whether or not its events reached them.
+fn date_aggregates(stream: &mut StreamDefinition, start_idx: usize, at: Option<DateTime<Utc>>) {
+    for op in stream.operations.iter_mut().skip(start_idx) {
+        match op {
+            RuntimeOp::Aggregate(state) => state.last_instant = at,
+            RuntimeOp::PartitionedAggregate(state) => state.last_instant = at,
+            _ => {}
+        }
+    }
+}
+
 /// What the lateness of the streams of its type leaves of an input event.
 enum Lateness {
     /// The streams of its type read it, except these.
@@ -1563,16 +1577,22 @@ impl Engine {
             return Ok(());
         };
         let forwards = Self::forwards_outputs(stream);
+        if last_instant.is_some() {
+            date_aggregates(stream, start_idx, last_instant);
+        }
         let result = pipeline::execute_pipeline(
             stream,
             events,
             start_idx,
             skip_flags,
-            last_instant,
             &self.functions,
             self.sinks.cache(),
         )
-        .await?;
+        .await;
+        if last_instant.is_some() {
+            date_aggregates(stream, start_idx, None);
+        }
+        let result = result?;
         let forward_outputs = result.emitted_events.is_empty() && forwards;
         // The output events, run through the streams below, hold each
         // emitted event: it is lent, and the Owned channel takes a copy.
@@ -1627,15 +1647,21 @@ impl Engine {
         };
         let routed = output_routed(&self.router, stream_name, stream);
         let forwards = Self::forwards_outputs(stream);
+        if last_instant.is_some() {
+            date_aggregates(stream, start_idx, last_instant);
+        }
         let result = pipeline::execute_pipeline_sync(
             stream,
             events,
             start_idx,
             skip_flags,
-            last_instant,
             &self.functions,
             false,
-        )?;
+        );
+        if last_instant.is_some() {
+            date_aggregates(stream, start_idx, None);
+        }
+        let result = result?;
         self.output_events_emitted += result.emitted_events.len() as u64;
         let has_emitted = !result.emitted_events.is_empty();
         emitted_batch.extend(result.emitted_events.into_iter().map(|e| (e, input)));
@@ -1902,7 +1928,6 @@ impl Engine {
             vec![event],
             0,
             pipeline::SkipFlags::none(),
-            None,
             functions,
             skip_output_rename,
         )
@@ -2340,7 +2365,6 @@ impl Engine {
             vec![event],
             0,
             pipeline::SkipFlags::none(),
-            None,
             functions,
             sinks,
         )
@@ -2361,7 +2385,6 @@ impl Engine {
             vec![correlated_event],
             0,
             pipeline::SkipFlags::for_join(),
-            None,
             functions,
             sinks,
         )
@@ -2484,17 +2507,19 @@ impl Engine {
         functions: &FxHashMap<String, UserFunction>,
         sinks: &FxHashMap<String, Arc<dyn crate::sink::Sink>>,
     ) -> Result<StreamProcessResult, super::error::EngineError> {
+        date_aggregates(stream, window_idx + 1, Some(last_instant));
         // Delegate to unified pipeline starting after the window with post-window skip flags
-        pipeline::execute_pipeline(
+        let result = pipeline::execute_pipeline(
             stream,
             events,
             window_idx + 1,
             pipeline::SkipFlags::for_post_window(),
-            Some(last_instant),
             functions,
             sinks,
         )
-        .await
+        .await;
+        date_aggregates(stream, window_idx + 1, None);
+        result
     }
 
     /// Record trace entries for a pipeline result.
@@ -2598,4 +2623,74 @@ fn output_routed(
     });
     router.get_routes(stream_name).is_some()
         || emit_type.is_some_and(|t| router.get_routes(t).is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Three streams whose windows close with events a `.where()` drops
+    /// before the aggregate: tumbling, keyed, and session.
+    const FILTERED: &str = "event R:\n    k: str\n    v: int\n\
+        stream S = R\n    .window(1m)\n    .where(v > 9)\n    .aggregate(n: count())\n    \
+        .emit(n: n)\n\
+        stream P = R\n    .partition_by(k)\n    .window(1m)\n    .where(v > 9)\n    \
+        .aggregate(n: count())\n    .emit(n: n)\n\
+        stream Q = R\n    .window(session: 1m)\n    .where(v > 9)\n    \
+        .aggregate(n: count())\n    .emit(n: n)\n";
+
+    fn reading(secs: i64) -> Event {
+        Event::new("R")
+            .with_timestamp(DateTime::from_timestamp(1_600_000_000 + secs, 0).unwrap())
+            .with_field("k", "a")
+            .with_field("v", 1i64)
+    }
+
+    /// The last instants the aggregates of `stream` hold.
+    fn held(engine: &Engine, stream: &str) -> Vec<Option<DateTime<Utc>>> {
+        engine.streams[stream]
+            .operations
+            .iter()
+            .filter_map(|op| match op {
+                RuntimeOp::Aggregate(state) => Some(state.last_instant),
+                RuntimeOp::PartitionedAggregate(state) => Some(state.last_instant),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A close leaves its window's last instant on the aggregates only while
+    /// it runs: a window whose events the `.where()` drops all leaves none,
+    /// on each path a window closes by.
+    #[cfg(feature = "async-runtime")]
+    #[tokio::test]
+    async fn a_close_leaves_no_last_instant_on_the_aggregates_once_it_ran() {
+        let program = varpulis_parser::parse(FILTERED).unwrap();
+
+        // The clock, on the async path: the event at 70 s closes the first
+        // window of each stream.
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let mut engine = Engine::new(tx);
+        engine.load(&program).unwrap();
+        for secs in [0, 70] {
+            engine.process(reading(secs)).await.unwrap();
+        }
+        for stream in ["S", "P", "Q"] {
+            assert_eq!(held(&engine, stream), [None], "{stream} after its close");
+        }
+        // The sweep of a live host closes the session the event at 70 s
+        // opened.
+        engine.flush_expired_sessions().await.unwrap();
+        assert_eq!(held(&engine, "Q"), [None], "Q after the sweep");
+
+        // The clock, on the synchronous path.
+        let mut engine = Engine::new_sync();
+        engine.load(&program).unwrap();
+        engine
+            .process_batch_sync(vec![reading(0), reading(70)])
+            .unwrap();
+        for stream in ["S", "P", "Q"] {
+            assert_eq!(held(&engine, stream), [None], "{stream} after its close");
+        }
+    }
 }

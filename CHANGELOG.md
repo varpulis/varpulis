@@ -964,7 +964,9 @@ does not keep the state of a `.forecast()` (above).
   join a session take it back as far as where the session before it
   closed, so nothing bounds how far before the clock the events of such a
   window lie. A join, a count window and a stream that only emits may read
-  one.
+  one. The chain runs through them, so a time window below a join that
+  reads one is refused. The check reads the program alone: a pattern that
+  time completes is refused under `VARPULIS_SASE_TIME=processing` too.
 - `EventTimeWindow` has two provided methods, `last_instant` and
   `close_next_dated`. Each time window has `close_through_dated`, and a
   session window and a partitioned session window `check_expired_dated`:

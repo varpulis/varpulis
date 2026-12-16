@@ -213,7 +213,8 @@ pub trait EventTimeWindow: std::fmt::Debug {
     }
 
     /// [`Self::close_next`], with the last instant of the window it closes
-    /// ([`Self::last_instant`]).
+    /// ([`Self::last_instant`]). The windows of this module give it from the
+    /// end they close at.
     fn close_next_dated(&mut self, wm: DateTime<Utc>) -> Option<(DateTime<Utc>, Vec<SharedEvent>)> {
         let last = self.last_instant()?;
         Some((last, self.close_next(wm)?))
@@ -331,17 +332,22 @@ impl EventTimeWindow for TumblingWindow {
     }
 
     fn close_next(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
+        self.close_next_dated(wm).map(|(_, events)| events)
+    }
+
+    fn close_next_dated(&mut self, wm: DateTime<Utc>) -> Option<(DateTime<Utc>, Vec<SharedEvent>)> {
         let end = later(self.pending.first_time()?, self.duration);
         if wm < end {
             return None;
         }
         self.closed_through = Some(end);
+        let last = time_range::sub(end, Duration::nanoseconds(1));
         // An end past what a date holds is held at its latest time: the
         // window holds every event left, which no later window can.
         if end == DateTime::<Utc>::MAX_UTC {
-            return Some(self.pending.take_all());
+            return Some((last, self.pending.take_all()));
         }
-        Some(self.pending.take_before(end))
+        Some((last, self.pending.take_before(end)))
     }
 
     fn wake_at(&self) -> Option<DateTime<Utc>> {
@@ -501,25 +507,30 @@ impl EventTimeWindow for SlidingWindow {
     }
 
     fn close_next(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
+        self.close_next_dated(wm).map(|(_, events)| events)
+    }
+
+    fn close_next_dated(&mut self, wm: DateTime<Utc>) -> Option<(DateTime<Utc>, Vec<SharedEvent>)> {
         let start = self.next_window_start()?;
         let end = later(start, self.window_size);
         if wm < end {
             return None;
         }
+        let last = time_range::sub(end, Duration::nanoseconds(1));
         self.pending.drop_before(start);
         // An end past what a date holds is held at its latest time: the
         // series' last window, with every event left.
         if end == DateTime::<Utc>::MAX_UTC {
             self.next_start = None;
             self.closed_through = Some(end);
-            return Some(self.pending.take_all());
+            return Some((last, self.pending.take_all()));
         }
         let events = self.pending.before(end);
         let next = later(start, self.slide_interval);
         self.pending.drop_before(next);
         self.next_start = Some(next);
         self.closed_through = Some(end);
-        Some(events)
+        Some((last, events))
     }
 
     fn wake_at(&self) -> Option<DateTime<Utc>> {
@@ -736,6 +747,12 @@ impl EventTimeWindow for SessionWindow {
     }
 
     fn close_next(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
+        self.close_next_dated(wm).map(|(_, events)| events)
+    }
+
+    /// The session's last instant is its last event plus the gap, where
+    /// it closes, held to the clocks' range.
+    fn close_next_dated(&mut self, wm: DateTime<Utc>) -> Option<(DateTime<Utc>, Vec<SharedEvent>)> {
         let closes = later(self.sessions.first()?.end, self.gap);
         // The latest time a date holds, the end of a bounded input, closes
         // every session, one whose close is held there too.
@@ -744,7 +761,7 @@ impl EventTimeWindow for SessionWindow {
         }
         let mut session = self.sessions.remove(0);
         self.closed_through = Some(self.closed_through.map_or(closes, |c| c.max(closes)));
-        Some(session.events.take_all())
+        Some((time_range::clamp(closes), session.events.take_all()))
     }
 
     fn wake_at(&self) -> Option<DateTime<Utc>> {

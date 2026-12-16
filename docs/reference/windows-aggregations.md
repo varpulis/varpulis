@@ -64,6 +64,10 @@ may never happen.
     (E017). With an `.aggregate()` after the session window, each session
     gives one result, at its last instant. A join, a count window or a
     stream that only emits may read a session window whose events go on.
+    The chain runs through them, so a time window below a join that reads
+    one is refused. The check reads the program alone: a pattern that time
+    completes is refused under `VARPULIS_SASE_TIME=processing` too, where
+    its deadlines follow the wall clock.
   - A join dates each match at the latest event of its pair, so a window
     below a join waits for the clocks of the join's sources and no longer:
     the join's `.window()` is how far apart the events of a match can be,

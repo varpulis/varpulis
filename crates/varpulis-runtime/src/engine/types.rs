@@ -887,6 +887,11 @@ pub struct AggregatorState {
     /// event schema. Only populated on the columnar fast path.
     #[cfg(feature = "arrow")]
     pub(crate) schema_cache: crate::arrow_bridge::SchemaCache,
+    /// While the pipeline runs what a time window gave as it closed, that
+    /// window's last instant, which the aggregate gives its result: the
+    /// close leaves it here for the run and takes it off after. `None` on
+    /// every other run.
+    pub(crate) last_instant: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl AggregatorState {
@@ -895,6 +900,7 @@ impl AggregatorState {
             aggregator_template: aggregator,
             #[cfg(feature = "arrow")]
             schema_cache: crate::arrow_bridge::SchemaCache::new(),
+            last_instant: None,
         }
     }
 
@@ -1003,6 +1009,11 @@ pub struct PartitionedAggregatorState {
     /// event schema. Only populated on the columnar fast path.
     #[cfg(feature = "arrow")]
     pub(crate) schema_cache: crate::arrow_bridge::SchemaCache,
+    /// While the pipeline runs what a time window gave as it closed, that
+    /// window's last instant, which the aggregate gives its result: the
+    /// close leaves it here for the run and takes it off after. `None` on
+    /// every other run.
+    pub(crate) last_instant: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl PartitionedAggregatorState {
@@ -1014,6 +1025,7 @@ impl PartitionedAggregatorState {
             without_key: 0,
             #[cfg(feature = "arrow")]
             schema_cache: crate::arrow_bridge::SchemaCache::new(),
+            last_instant: None,
         }
     }
 

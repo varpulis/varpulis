@@ -256,17 +256,12 @@ impl SkipFlags {
 /// - `process_post_window` (start_idx = window_idx + 1, SkipFlags::for_post_window())
 ///
 /// Requires async-runtime for `.to()` and `.enrich()` operations.
-///
-/// `last_instant`: when the events are what a time window gave as it
-/// closed, the window's last instant, which an `.aggregate()` dates its
-/// result at (see [`crate::window::EventTimeWindow::last_instant`]).
 #[cfg(feature = "async-runtime")]
 pub async fn execute_pipeline(
     stream: &mut StreamDefinition,
     initial_events: Vec<SharedEvent>,
     start_idx: usize,
     skip_flags: SkipFlags,
-    last_instant: Option<chrono::DateTime<chrono::Utc>>,
     functions: &FxHashMap<String, UserFunction>,
     sinks: &FxHashMap<String, Arc<dyn crate::sink::Sink>>,
 ) -> Result<StreamProcessResult, super::error::EngineError> {
@@ -276,7 +271,6 @@ pub async fn execute_pipeline(
         None,
         start_idx,
         skip_flags,
-        last_instant,
         functions,
         sinks,
     )
@@ -310,7 +304,6 @@ pub async fn execute_run(
         }),
         0,
         SkipFlags::none(),
-        None,
         functions,
         sinks,
     )
@@ -340,14 +333,12 @@ impl RunOwners<'_> {
 /// [`execute_pipeline`], with the input event of each event when they are
 /// several (see [`execute_run`]).
 #[cfg(feature = "async-runtime")]
-#[allow(clippy::too_many_arguments)]
 async fn execute_pipeline_by(
     stream: &mut StreamDefinition,
     initial_events: Vec<SharedEvent>,
     mut by_input: Option<RunOwners<'_>>,
     start_idx: usize,
     skip_flags: SkipFlags,
-    last_instant: Option<chrono::DateTime<chrono::Utc>>,
     functions: &FxHashMap<String, UserFunction>,
     sinks: &FxHashMap<String, Arc<dyn crate::sink::Sink>>,
 ) -> Result<StreamProcessResult, super::error::EngineError> {
@@ -405,7 +396,6 @@ async fn execute_pipeline_by(
             &mut stream.values_left_out,
             &mut stream.calls_cut,
             &mut meters,
-            last_instant,
         )
         .await?;
         if on_this_thread {
@@ -701,7 +691,6 @@ async fn execute_op(
     values_left_out: &mut u64,
     calls_cut: &mut u64,
     meters: &mut Meters<'_>,
-    last_instant: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<(), super::error::EngineError> {
     // Handle async-requiring ops here; everything else is sync.
     if let RuntimeOp::To(config) = op {
@@ -968,7 +957,6 @@ async fn execute_op(
         filters_without_value,
         values_left_out,
         meters,
-        last_instant,
     )
 }
 
@@ -1308,7 +1296,6 @@ fn execute_op_common(
     filters_without_value: &mut u64,
     values_left_out: &mut u64,
     meters: &mut Meters<'_>,
-    last_instant: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<(), super::error::EngineError> {
     match op {
         RuntimeOp::WhereClosure(predicate) => {
@@ -1397,9 +1384,12 @@ fn execute_op_common(
 
         RuntimeOp::Aggregate(state) => {
             // The result of a time window carries the window's last instant,
-            // whatever events reach the aggregate; any other, the time of
-            // its last event.
-            let ts = last_instant.or_else(|| current_events.last().map(|e| e.timestamp));
+            // which its close leaves on the state while it runs, whatever
+            // events reach the aggregate; any other, the time of its last
+            // event.
+            let ts = state
+                .last_instant
+                .or_else(|| current_events.last().map(|e| e.timestamp));
 
             // Phase 3a: `AggregatorState` owns a persistent `SchemaCache`
             // and dispatches between the row path and a single-group
@@ -1424,7 +1414,9 @@ fn execute_op_common(
         RuntimeOp::PartitionedAggregate(state) => {
             // As for `.aggregate()`: a time window's last instant, else the
             // time of the last event.
-            let ts = last_instant.or_else(|| current_events.last().map(|e| e.timestamp));
+            let ts = state
+                .last_instant
+                .or_else(|| current_events.last().map(|e| e.timestamp));
             let results = state.apply(current_events);
             // Each result carries its key under the key field's own name, as
             // `.emit(<field>: <field>)` reads it, and under `_partition`. An
@@ -2015,16 +2007,11 @@ fn execute_op_common(
 /// Skips all async operations (.to() sink sends).
 /// When `skip_output_rename` is true, output events pass through without cloning
 /// (used when there are no downstream routes that need the renamed event_type).
-///
-/// `last_instant`: when the events are what a time window gave as it
-/// closed, the window's last instant, which an `.aggregate()` dates its
-/// result at (see [`crate::window::EventTimeWindow::last_instant`]).
 pub fn execute_pipeline_sync(
     stream: &mut StreamDefinition,
     initial_events: Vec<SharedEvent>,
     start_idx: usize,
     skip_flags: SkipFlags,
-    last_instant: Option<chrono::DateTime<chrono::Utc>>,
     functions: &FxHashMap<String, UserFunction>,
     skip_output_rename: bool,
 ) -> Result<StreamProcessResult, super::error::EngineError> {
@@ -2066,7 +2053,6 @@ pub fn execute_pipeline_sync(
             functions,
             &mut stream.filters_without_value,
             &mut stream.values_left_out,
-            last_instant,
         )?;
         stream.calls_cut += evaluator::calls_cut() - cuts;
         stream.values_left_out += evaluator::values_left_out() - left_out;
@@ -2121,7 +2107,6 @@ fn execute_op_sync(
     functions: &FxHashMap<String, UserFunction>,
     filters_without_value: &mut u64,
     values_left_out: &mut u64,
-    last_instant: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<(), super::error::EngineError> {
     execute_op_common(
         op,
@@ -2137,7 +2122,6 @@ fn execute_op_sync(
         filters_without_value,
         values_left_out,
         &mut Meters::InForce,
-        last_instant,
     )
 }
 
