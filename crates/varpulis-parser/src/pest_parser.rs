@@ -2444,11 +2444,16 @@ fn parse_window_args(pair: pest::iterators::Pair<Rule>) -> ParseResult<WindowArg
     // constant whose name starts with `session` is a duration (H40).
     if first.as_rule() == Rule::window_session {
         let gap_expr = parse_expr(first.into_inner().expect_next("session gap duration")?)?;
+        let lag = match inner.next() {
+            Some(p) => Some(parse_expr(p.into_inner().expect_next("lag")?)?),
+            None => None,
+        };
         return Ok(WindowArgs {
             duration: gap_expr.clone(),
             sliding: None,
             policy: None,
             session_gap: Some(gap_expr),
+            lag,
         });
     }
 
@@ -2456,11 +2461,15 @@ fn parse_window_args(pair: pest::iterators::Pair<Rule>) -> ParseResult<WindowArg
 
     let mut sliding = None;
     let mut policy = None;
+    let mut lag = None;
 
     for p in inner {
         match p.as_rule() {
             Rule::window_slide => {
                 sliding = Some(parse_expr(p.into_inner().expect_next("slide")?)?);
+            }
+            Rule::window_lag => {
+                lag = Some(parse_expr(p.into_inner().expect_next("lag")?)?);
             }
             Rule::window_policy => {
                 policy = Some(parse_expr(p.into_inner().expect_next("policy")?)?);
@@ -2474,6 +2483,7 @@ fn parse_window_args(pair: pest::iterators::Pair<Rule>) -> ParseResult<WindowArg
         sliding,
         policy,
         session_gap: None,
+        lag,
     })
 }
 

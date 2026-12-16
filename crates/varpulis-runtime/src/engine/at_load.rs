@@ -60,7 +60,12 @@ pub(super) fn resolve(
                     })
                     .collect::<Result<_, EngineError>>()?,
             ),
-            StreamOp::Window(w) => StreamOp::Window(window(stream, w, &at)?),
+            StreamOp::Window(w) => StreamOp::Window(window(
+                stream,
+                w,
+                matches!(source, StreamSource::Join(_)),
+                &at,
+            )?),
             other => other.clone(),
         });
     }
@@ -401,13 +406,26 @@ fn rename_free(e: &mut Expr, from: &str, to: &str) {
     }
 }
 
+/// A window's size, slide and session gap evaluated, and a join's lag, zero
+/// or more; or the load refused.
 fn window(
     stream: &str,
     w: &WindowArgs,
+    on_join: bool,
     at: &impl Fn(&str, &Expr) -> Result<Expr, EngineError>,
 ) -> Result<WindowArgs, EngineError> {
     let refuse =
         |message: String| EngineError::Compilation(format!("stream '{stream}': {message}"));
+    let lag = match &w.lag {
+        None => None,
+        Some(lag) if on_join => Some(at(".window(N, lag: {})", lag)?),
+        Some(lag) => {
+            return Err(refuse(format!(
+                "`lag: {}` is a join's argument: `.window()` reads it on a join only",
+                render(lag)
+            )))
+        }
+    };
     if let Some(policy) = &w.policy {
         return Err(refuse(format!(
             ".window() does not read `policy: {}`",
@@ -429,6 +447,7 @@ fn window(
             sliding: None,
             policy: None,
             session_gap: Some(gap),
+            lag,
         });
     }
     if let Some(size @ Expr::Int(_)) = literal(&w.duration) {
@@ -452,6 +471,7 @@ fn window(
             sliding,
             policy: None,
             session_gap: None,
+            lag,
         });
     }
     let duration = above_zero(".window({})", "a window", &w.duration)?;
@@ -477,6 +497,7 @@ fn window(
         sliding,
         policy: None,
         session_gap: None,
+        lag,
     })
 }
 
@@ -996,6 +1017,76 @@ mod tests {
             .join_keys();
         assert_eq!(keys.get("L").map(String::as_str), Some("k"));
         assert_eq!(keys.get("R").map(String::as_str), Some("zone"));
+    }
+
+    /// The engine's own guard, behind the validator (E080, E061): `lag:` on
+    /// a window that is not a join's is refused, and so is a lag below zero
+    /// or with no unit. A join takes a lag of zero or more, and one window
+    /// when it sets none.
+    #[test]
+    fn the_engine_reads_lag_on_a_join_only() {
+        const JOIN: &str = "stream J = join(A, B)\n    .on(A.k == B.k)\n";
+        for (vpl, refused) in [
+            (
+                "stream S = A\n    .window(5m, lag: 1m)\n    .aggregate(n: count())\n".to_string(),
+                "stream 'S': `lag: 1m` is a join's argument",
+            ),
+            (
+                "stream S = A\n    .window(100, lag: 1m)\n    .aggregate(n: count())\n".to_string(),
+                "stream 'S': `lag: 1m` is a join's argument",
+            ),
+            (
+                "stream S = A\n    .window(session: 5m, lag: 1m)\n    .aggregate(n: count())\n"
+                    .to_string(),
+                "stream 'S': `lag: 1m` is a join's argument",
+            ),
+            (
+                format!("{JOIN}    .window(1m, lag: -1m)\n"),
+                "stream 'J': `.window(N, lag: -1m)`: a duration cannot be below zero",
+            ),
+            (
+                format!("{JOIN}    .window(1m, lag: 5)\n"),
+                "stream 'J': `.window(N, lag: 5)`: a number with no unit",
+            ),
+        ] {
+            let program = varpulis_parser::parse(&vpl).unwrap();
+            assert!(
+                crate::engine::Engine::validate(None, &program).is_err(),
+                "{vpl}"
+            );
+            let err = crate::engine::Engine::new_sync()
+                .load_unchecked(&program)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(refused), "{vpl}: {err}");
+        }
+        for (window, lag) in [
+            ("1m", chrono::Duration::minutes(1)),
+            ("1m, lag: 5m", chrono::Duration::minutes(5)),
+            ("1m, lag: 0s", chrono::Duration::zero()),
+            (
+                "1m, lag: 9223372036854775807ns",
+                chrono::Duration::nanoseconds(i64::MAX),
+            ),
+        ] {
+            let program =
+                varpulis_parser::parse(&format!("{JOIN}    .window({window})\n")).unwrap();
+            assert!(
+                crate::engine::Engine::validate(None, &program).is_ok(),
+                "{window}"
+            );
+            let mut engine = crate::engine::Engine::new_sync();
+            engine.load_unchecked(&program).unwrap();
+            let join = engine.streams["J"]
+                .join_buffer
+                .as_ref()
+                .expect("a join buffer");
+            assert_eq!(
+                join.window_and_lag(),
+                (chrono::Duration::minutes(1), lag),
+                "{window}"
+            );
+        }
     }
 
     /// The engine's own guard, behind the validator (E045): a closure that

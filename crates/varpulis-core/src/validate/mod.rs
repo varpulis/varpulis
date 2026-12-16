@@ -552,6 +552,7 @@ mod tests {
                         sliding: None,
                         policy: None,
                         session_gap: None,
+                        lag: None,
                     }),
                     StreamOp::Aggregate(vec![AggItem {
                         alias: "x".to_string(),
@@ -644,6 +645,7 @@ mod tests {
                         sliding: None,
                         policy: None,
                         session_gap: None,
+                        lag: None,
                     }),
                     StreamOp::Aggregate(vec![AggItem {
                         alias: "avg_temp".to_string(),
@@ -683,6 +685,7 @@ mod tests {
                         sliding: None,
                         policy: None,
                         session_gap: None,
+                        lag: None,
                     }),
                     StreamOp::Aggregate(vec![AggItem {
                         alias: "s".to_string(),

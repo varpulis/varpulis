@@ -125,7 +125,8 @@ fn push_low(lows: &mut VecDeque<DateTime<Utc>>, at: DateTime<Utc>) {
 /// The join holds an event of a source while it is not older than the
 /// source's bound: the lowest clock among the other sources, never below
 /// the newest clock less the lag, less the window. A source with no clock
-/// counts at the newest clock less the lag. The lag is one window.
+/// counts at the newest clock less the lag. The lag is one window unless
+/// [`Self::with_lag`] sets it, as `.window(1m, lag: 5m)` does.
 #[derive(Debug)]
 pub struct JoinBuffer {
     /// Events by source name, keyed by join key value, each key's in the
@@ -139,7 +140,8 @@ pub struct JoinBuffer {
     join_keys: FxHashMap<String, String>,
     /// Window duration for correlation
     window_duration: Duration,
-    /// How far behind the newest clock a source's clock counts: one window.
+    /// How far behind the newest clock a source's clock counts: one window
+    /// unless set.
     lag: Duration,
     /// Maximum events to keep per source/key (prevents unbounded growth)
     max_events_per_key: usize,
@@ -229,10 +231,10 @@ impl JoinBuffer {
         self
     }
 
-    /// Set the lag, one window unless set.
-    #[cfg(test)]
-    pub(crate) const fn with_lag(mut self, lag: Duration) -> Self {
-        self.lag = lag;
+    /// Set the lag: how far behind the newest clock a source's clock
+    /// counts. One window unless set; below zero, zero.
+    pub fn with_lag(mut self, lag: Duration) -> Self {
+        self.lag = lag.max(Duration::zero());
         self
     }
 
@@ -562,6 +564,12 @@ impl JoinBuffer {
     #[cfg(test)]
     pub(crate) const fn join_keys(&self) -> &FxHashMap<String, String> {
         &self.join_keys
+    }
+
+    /// The window and the lag.
+    #[cfg(test)]
+    pub(crate) const fn window_and_lag(&self) -> (Duration, Duration) {
+        (self.window_duration, self.lag)
     }
 
     /// Events dropped for want of their join key field, and those

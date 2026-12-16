@@ -272,6 +272,7 @@ fn op_to_node_info(op: &StreamOp) -> (String, String, serde_json::Value) {
                     "duration": expr_to_short_string(&args.duration),
                     "sliding": args.sliding.as_ref().map(expr_to_short_string),
                     "session_gap": args.session_gap.as_ref().map(expr_to_short_string),
+                    "lag": args.lag.as_ref().map(expr_to_short_string),
                 }),
             )
         }
@@ -658,12 +659,20 @@ fn config_value_to_string(cv: &varpulis_core::ast::ConfigValue) -> String {
 /// Create a window label from [`WindowArgs`].
 fn window_label(args: &WindowArgs) -> String {
     let dur = expr_to_short_string(&args.duration);
+    let lag = args
+        .lag
+        .as_ref()
+        .map(|lag| format!(", lag: {}", expr_to_short_string(lag)))
+        .unwrap_or_default();
     if let Some(ref session) = args.session_gap {
-        format!(".window(session: {})", expr_to_short_string(session))
+        format!(".window(session: {}{lag})", expr_to_short_string(session))
     } else if let Some(ref slide) = args.sliding {
-        format!(".window({dur}, slide: {})", expr_to_short_string(slide))
+        format!(
+            ".window({dur}, slide: {}{lag})",
+            expr_to_short_string(slide)
+        )
     } else {
-        format!(".window({dur})")
+        format!(".window({dur}{lag})")
     }
 }
 
@@ -1037,12 +1046,17 @@ fn generate_op_vpl(node: &GraphNode) -> String {
                 .get("duration")
                 .and_then(|v| v.as_str())
                 .unwrap_or("1m");
+            let lag = config
+                .get("lag")
+                .and_then(|v| v.as_str())
+                .map(|lag| format!(", lag: {lag}"))
+                .unwrap_or_default();
             if let Some(session) = config.get("session_gap").and_then(|v| v.as_str()) {
-                format!(".window(session: {session})")
+                format!(".window(session: {session}{lag})")
             } else if let Some(slide) = config.get("sliding").and_then(|v| v.as_str()) {
-                format!(".window({dur}, slide: {slide})")
+                format!(".window({dur}, slide: {slide}{lag})")
             } else {
-                format!(".window({dur})")
+                format!(".window({dur}{lag})")
             }
         }
         "aggregate" => {
@@ -1326,6 +1340,26 @@ mod tests {
 
     fn parse_vpl(source: &str) -> Program {
         varpulis_parser::parse(source).expect("Failed to parse VPL")
+    }
+
+    /// A join's lag is in the node of its window, and in the program the
+    /// graph is written back to.
+    #[test]
+    fn a_joins_lag_is_in_its_window_node_and_written_back() {
+        let program = parse_vpl(
+            "stream J = join(A, B)\n    .on(A.k == B.k)\n    .window(1m, lag: 5m)\n    \
+             .emit(k: A.k)\n",
+        );
+        let graph = program_to_graph(&program);
+        let window = graph
+            .nodes
+            .iter()
+            .find(|n| n.node_type == "window")
+            .expect("a window node");
+        assert_eq!(window.label, ".window(1m, lag: 5m)");
+        assert_eq!(window.config["lag"], "5m");
+        let vpl = graph_to_vpl(&graph);
+        assert!(vpl.contains(".window(1m, lag: 5m)"), "{vpl}");
     }
 
     #[test]

@@ -290,9 +290,12 @@ trend_agg_func = { identifier ~ "(" ~ expr? ~ ")" }
 select_list = { select_item ~ ("," ~ select_item)* }
 select_item = { (identifier ~ ":" ~ expr) | identifier }
 
-window_args = { window_session | expr ~ window_slide? ~ window_policy? }
+window_args = { window_session ~ window_lag? | expr ~ window_slide? ~ window_lag? ~ window_policy? }
 window_session = { "session" ~ ":" ~ expr }
 window_slide = { "," ~ "sliding" ~ ":" ~ expr }
+// A join's: how far behind the newest clock a source's clock counts. Parsed
+// on every window, so that the load can say it is a join's (E080).
+window_lag = { "," ~ "lag" ~ ":" ~ expr }
 // Parsed so that `varpulis check` can say the engine does not read it.
 window_policy = { "," ~ "policy" ~ ":" ~ expr }
 

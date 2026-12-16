@@ -586,6 +586,7 @@ fn stream_op(op: StreamOp, sub: &Substitution, bound: &HashSet<String>) -> Strea
             sliding: w.sliding.map(e),
             policy: w.policy,
             session_gap: w.session_gap.map(e),
+            lag: w.lag.map(e),
         }),
         StreamOp::FollowedBy(mut clause) => {
             clause.filter = clause.filter.take().map(e);

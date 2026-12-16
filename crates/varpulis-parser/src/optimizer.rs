@@ -345,6 +345,7 @@ mod tests {
             sliding: None,
             policy: None,
             session_gap: None,
+            lag: None,
         })
     }
 
@@ -398,12 +399,14 @@ mod tests {
                 sliding: None,
                 policy: None,
                 session_gap: None,
+                lag: None,
             }),
             LogicalOp::Window(WindowArgs {
                 duration: Expr::Duration(60_000_000_000),
                 sliding: None,
                 policy: None,
                 session_gap: None,
+                lag: None,
             }),
         ];
         let plan = make_plan(ops);
@@ -426,12 +429,14 @@ mod tests {
                 sliding: None,
                 policy: None,
                 session_gap: None,
+                lag: None,
             }),
             LogicalOp::Window(WindowArgs {
                 duration: Expr::Duration(120_000_000_000),
                 sliding: None,
                 policy: None,
                 session_gap: None,
+                lag: None,
             }),
         ];
         let plan = make_plan(ops);

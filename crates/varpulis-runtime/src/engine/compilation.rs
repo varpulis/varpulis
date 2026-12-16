@@ -395,18 +395,21 @@ impl Engine {
                      events match when they are stamped at most that far apart"
                 ))
             })?;
+            let lag = Self::extract_join_lag(ops)?;
             let join_type = clauses.first().map(|c| c.join_type).unwrap_or_default();
 
             debug!(
-                "Creating JoinBuffer for stream {} ({:?}) with sources {:?}, keys {:?}, window {:?}",
-                name, join_type, join_sources, join_keys, window_duration
+                "Creating JoinBuffer for stream {} ({:?}) with sources {:?}, keys {:?}, window {:?}, lag {:?}",
+                name, join_type, join_sources, join_keys, window_duration, lag
             );
 
-            Some(
-                JoinBuffer::new(join_sources, join_keys, window_duration)
-                    .with_join_type(join_type)
-                    .with_second_names(second_names),
-            )
+            let join = JoinBuffer::new(join_sources, join_keys, window_duration)
+                .with_join_type(join_type)
+                .with_second_names(second_names);
+            Some(match lag {
+                Some(lag) => join.with_lag(lag),
+                None => join,
+            })
         } else if ops.iter().any(|op| matches!(op, StreamOp::On(_))) {
             // The validator refuses it too (E016): it keyed nothing.
             return Err(super::error::EngineError::Compilation(format!(
@@ -2154,6 +2157,20 @@ impl Engine {
         match (&window.duration, &window.sliding, &window.session_gap) {
             (varpulis_core::ast::Expr::Duration(ns), None, None) => Some(span(*ns)),
             _ => None,
+        }
+    }
+
+    /// The lag the join's `.window()` sets with `lag:`, if it sets one: the
+    /// window [`Self::extract_window_duration`] reads.
+    fn extract_join_lag(ops: &[StreamOp]) -> Result<Option<Duration>, super::error::EngineError> {
+        let window = ops.iter().find_map(|op| match op {
+            StreamOp::Window(args) => Some(args),
+            _ => None,
+        });
+        match window.and_then(|args| args.lag.as_ref()) {
+            None => Ok(None),
+            Some(varpulis_core::ast::Expr::Duration(ns)) => Ok(Some(span(*ns))),
+            Some(other) => Err(not_read("the lag of .window()", other)),
         }
     }
 }

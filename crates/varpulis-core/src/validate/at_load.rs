@@ -192,7 +192,7 @@ pub(super) fn check_stream(
             }
         }
         match op {
-            StreamOp::Window(w) => window(v, w, op_span),
+            StreamOp::Window(w) => window(v, w, matches!(source, StreamSource::Join(_)), op_span),
             StreamOp::Watermark(named) => {
                 let mut seen: Vec<&str> = Vec::new();
                 for arg in named {
@@ -670,8 +670,9 @@ fn acts_on_events(op: &StreamOp) -> Option<&'static str> {
 }
 
 /// A join matches two events stamped at most its window apart, in the time
-/// they carry, and reads nothing else of the window: a join without a time
-/// window, or with a count, a session gap or a slide, is refused.
+/// they carry, and reads nothing else of the window but its lag: a join
+/// without a time window, or with a count, a session gap or a slide, is
+/// refused.
 fn join_window(v: &mut Validator, ops: &[StreamOp], op_spans: &[Span], span: Span) {
     let window = ops.iter().enumerate().find_map(|(i, op)| match op {
         StreamOp::Window(w) => Some((op_spans.get(i).copied().unwrap_or(span), w)),
@@ -1124,8 +1125,29 @@ fn filters_an_event_type(
     })
 }
 
-/// A window's size, slide and session gap, which the engine reads at load.
-fn window(v: &mut Validator, w: &WindowArgs, span: Span) {
+/// A window's size, slide and session gap, and a join's lag, which the
+/// engine reads at load.
+fn window(v: &mut Validator, w: &WindowArgs, on_join: bool, span: Span) {
+    if let Some(lag) = &w.lag {
+        if on_join {
+            // Zero or more: `lag: 0s` gives the join one clock.
+            duration(v, lag, ".window(N, lag: {})", span);
+        } else {
+            v.emit_with_hint(
+                Severity::Error,
+                span,
+                UNKNOWN_ARG,
+                format!(
+                    "`lag: {}` is a join's argument: `.window()` reads it on a join only",
+                    args::render(lag)
+                ),
+                "write it on a join, where it lets a source run behind the newest: \
+                 `join(A, B).on(A.k == B.k).window(1m, lag: 5m)`. For a window to wait for late \
+                 events, add `.watermark(out_of_order: 30s)`"
+                    .to_string(),
+            );
+        }
+    }
     if let Some(policy) = &w.policy {
         v.emit_with_hint(
             Severity::Error,
@@ -1135,8 +1157,9 @@ fn window(v: &mut Validator, w: &WindowArgs, span: Span) {
                 "`.window()` does not read `policy: {}`",
                 args::render(policy)
             ),
-            "`.window()` reads a size, `sliding:` and `session:`. A window closes on the \
-             events' time; to wait for late events, add `.watermark(out_of_order: 30s)`"
+            "`.window()` reads a size, `sliding:` and `session:`, and `lag:` on a join. A \
+             window closes on the events' time; to wait for late events, add \
+             `.watermark(out_of_order: 30s)`"
                 .to_string(),
         );
     }
