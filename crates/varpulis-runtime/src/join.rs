@@ -3,8 +3,7 @@
 //! The JoinBuffer maintains events from multiple source streams and correlates
 //! them when events with matching join keys arrive within a specified time window.
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use chrono::{DateTime, Duration, Utc};
 use rustc_hash::FxHashMap;
@@ -18,8 +17,9 @@ use crate::event::Event;
 /// their key values equal ([`PartitionKey`]).
 type KeyedEventBuffer = FxHashMap<PartitionKey, KeyEvents>;
 
-/// The time and key of each event a source holds, earliest first.
-type ExpiryQueue = BinaryHeap<Reverse<(DateTime<Utc>, PartitionKey)>>;
+/// Each key a source holds events of, once, at a time no later than the
+/// lowest time the key holds: the time [`KeyEvents::filed`] keeps.
+type ExpiryIndex = BTreeSet<(DateTime<Utc>, PartitionKey)>;
 
 /// One key's events of a source, in the order the join took them.
 #[derive(Debug, Default)]
@@ -30,15 +30,14 @@ struct KeyEvents {
     /// is older than, in the order taken: the first is the lowest time
     /// held.
     lows: Option<VecDeque<DateTime<Utc>>>,
+    /// The time the key is filed at in its source's [`ExpiryIndex`], while
+    /// it holds events: no later than the lowest time it holds.
+    filed: Option<DateTime<Utc>>,
 }
 
 impl KeyEvents {
     const fn len(&self) -> usize {
         self.events.len()
-    }
-
-    const fn is_empty(&self) -> bool {
-        self.events.is_empty()
     }
 
     /// The lowest time of the events held.
@@ -145,9 +144,9 @@ pub struct JoinBuffer {
     lag: Duration,
     /// Maximum events to keep per source/key (prevents unbounded growth)
     max_events_per_key: usize,
-    /// Per source, in the order of `sources`: the time and key of each
-    /// event held, earliest first, for collection.
-    expiry: Vec<ExpiryQueue>,
+    /// Per source, in the order of `sources`: each key the source holds
+    /// events of, once, for collection.
+    expiry: Vec<ExpiryIndex>,
     /// The newest clock when collection last ran.
     last_gc: Option<DateTime<Utc>>,
     /// Minimum interval between GC runs (default: 100ms of window duration)
@@ -189,7 +188,7 @@ impl JoinBuffer {
         // GC interval is 10% of window duration, minimum 10ms, maximum 1 second
         let gc_interval_ms = (window_duration.num_milliseconds() / 10).clamp(10, 1000);
         let gc_interval = Duration::milliseconds(gc_interval_ms);
-        let expiry = sources.iter().map(|_| BinaryHeap::new()).collect();
+        let expiry = sources.iter().map(|_| BTreeSet::new()).collect();
         let clocks = vec![None; sources.len()];
 
         Self {
@@ -442,6 +441,10 @@ impl JoinBuffer {
     /// When its key holds the cap's count of the source's events, the join
     /// first lets go of those older than the bound, then of the first it
     /// took.
+    ///
+    /// The key's entry in the index stays no later than the lowest time the
+    /// key holds: an event older than the entry moves it to the event's
+    /// time, and what the cap lets go of leaves it where it is.
     fn hold(&mut self, s: usize, key_value: PartitionKey, event: Event, bound: DateTime<Utc>) {
         let at = event.timestamp;
         let Some(source_buffer) = self.buffers.get_mut(&self.sources[s]) else {
@@ -455,7 +458,18 @@ impl JoinBuffer {
             key_events.remove_first();
         }
         key_events.push(at, event);
-        self.expiry[s].push(Reverse((at, key_value)));
+        let filed = key_events.filed;
+        if filed.is_none_or(|filed| at < filed) {
+            key_events.filed = Some(at);
+            let index = &mut self.expiry[s];
+            let mut entry = (at, key_value);
+            if let Some(filed) = filed {
+                entry.0 = filed;
+                index.remove(&entry);
+                entry.0 = at;
+            }
+            index.insert(entry);
+        }
     }
 
     /// Create a correlated event, filling `Value::Null` for missing sources (outer joins).
@@ -518,8 +532,10 @@ impl JoinBuffer {
         correlated
     }
 
-    /// Let go of the events older than their source's bound, on the keys
-    /// the expiry heaps name.
+    /// Let go of the events older than their source's bound. A key filed
+    /// before the bound lets go of its events older than it, then is filed
+    /// again at its lowest time while it holds events; a key filed at the
+    /// bound or after holds none older.
     ///
     /// Memory only: such an event joins nothing, and the cap does not count
     /// it. Runs once per `gc_interval` of the newest clock.
@@ -537,17 +553,26 @@ impl JoinBuffer {
             let Some(source_buffer) = self.buffers.get_mut(&self.sources[s]) else {
                 continue;
             };
-            // An entry is due once its event is older than the bound. The
-            // key of the first due entry lets go of its events older than
-            // the bound; its other entries find none.
-            while let Some(Reverse((at, _))) = self.expiry[s].peek() {
-                if *at >= bound {
-                    break;
-                }
-                let Some(Reverse((_, key))) = self.expiry[s].pop() else {
+            let index = &mut self.expiry[s];
+            // Filed again at its lowest time, not older than the bound, a
+            // key is not taken twice.
+            while index.first().is_some_and(|(filed, _)| *filed < bound) {
+                let Some((_, key)) = index.pop_first() else {
                     break;
                 };
-                drop_older_of(source_buffer, &key, bound);
+                let Some(key_events) = source_buffer.get_mut(&key) else {
+                    continue;
+                };
+                key_events.drop_older(bound);
+                key_events.filed = key_events.lowest();
+                match key_events.filed {
+                    Some(lowest) => {
+                        index.insert((lowest, key));
+                    }
+                    None => {
+                        source_buffer.remove(&key);
+                    }
+                }
             }
         }
     }
@@ -651,13 +676,11 @@ impl JoinBuffer {
     /// order, those of one time in the order of the texts. The events of a
     /// source the join does not read are left out.
     pub fn restore(&mut self, cp: &crate::persistence::JoinCheckpoint) {
-        use std::cmp::Reverse;
-
         use crate::event::Event;
 
         self.buffers.clear();
-        for heap in &mut self.expiry {
-            heap.clear();
+        for index in &mut self.expiry {
+            index.clear();
         }
         self.last_gc = None;
 
@@ -705,7 +728,6 @@ impl JoinBuffer {
                         }
                         Some(_) => {}
                     }
-                    self.expiry[s].push(Reverse((ts, key.clone())));
                     keyed_buffer.entry(key).or_default().push(ts, event);
                 }
             }
@@ -715,22 +737,18 @@ impl JoinBuffer {
                     events.sort_by_time();
                 }
             }
+            // Each key is filed at its lowest time.
+            for (key, events) in &mut keyed_buffer {
+                events.filed = events.lowest();
+                if let Some(lowest) = events.filed {
+                    self.expiry[s].insert((lowest, key.clone()));
+                }
+            }
             self.clocks[s] = match cp.source_latest_ns.get(source) {
                 Some(ns) => Some(DateTime::from_timestamp_nanos(*ns)),
                 None => held_latest,
             };
             self.buffers.insert(source.clone(), keyed_buffer);
-        }
-    }
-}
-
-/// Let go of the events of `key` older than `bound`, and of the key once
-/// it holds none.
-fn drop_older_of(source_buffer: &mut KeyedEventBuffer, key: &PartitionKey, bound: DateTime<Utc>) {
-    if let Some(key_events) = source_buffer.get_mut(key) {
-        key_events.drop_older(bound);
-        if key_events.is_empty() {
-            source_buffer.remove(key);
         }
     }
 }
@@ -1822,6 +1840,50 @@ mod tests {
             let joined = join.add_event("B", at("B", 90_000, Value::Int(1), 4));
             assert_eq!(x_of(joined, "A"), None, "collected {collected}");
             assert_eq!(join.late_events(), 0);
+        }
+    }
+
+    /// Each key a source holds events of is filed once in the source's
+    /// index, at a time no later than the lowest time the key holds, and
+    /// the index files nothing else. Checked after each of 6,000 made-up
+    /// events of three sources, out of order, with a lag of an hour and a
+    /// cap of 4 per key. C is silent for the first 3,000: A and B then hold
+    /// all they take, up to the cap. Once C speaks, collection lets go of
+    /// what the bounds pass. Every 500 events, the join goes on restored
+    /// from its snapshot.
+    #[test]
+    fn a_sources_index_files_each_key_it_holds_once() {
+        let new = || {
+            three_sources(Duration::seconds(1))
+                .1
+                .with_lag(Duration::hours(1))
+                .with_max_events(4)
+        };
+        let (sources, _) = three_sources(Duration::seconds(1));
+        let mut join = new();
+        let events = made_up(&sources, 6_000, 0x5851_f42d_4c95_7f2d);
+        for (i, (s, event)) in events.into_iter().enumerate() {
+            if s == 2 && i < 3_000 {
+                continue;
+            }
+            join.add_event(&sources[s], event);
+            if i % 500 == 499 {
+                let cp = join.checkpoint();
+                join = new();
+                join.restore(&cp);
+            }
+            for (s, index) in join.expiry.iter().enumerate() {
+                let keys = &join.buffers[&sources[s]];
+                assert_eq!(index.len(), keys.len(), "event {i}, {}", sources[s]);
+                for (filed, key) in index {
+                    let held = &keys[key];
+                    assert_eq!(held.filed, Some(*filed), "event {i}");
+                    assert!(
+                        held.lowest().is_some_and(|lowest| *filed <= lowest),
+                        "event {i}"
+                    );
+                }
+            }
         }
     }
 }
