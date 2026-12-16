@@ -1766,4 +1766,54 @@ mod tests {
         assert!(held[&PartitionKey::of(&Value::Int(1))].lows.is_some());
         assert!(held[&PartitionKey::of(&Value::Int(2))].lows.is_none());
     }
+
+    /// At the cap, a key lets go of its events older than the bound before
+    /// the first it took. Key 1 of A takes an A at 120 s, then two at
+    /// 60.01 s and 60.02 s. A B at 120.5 s raises A's bound to 60.5 s, and
+    /// collection, once a second of the newest clock, does not run before
+    /// an A at 120.6 s finds the key at the cap of 3. A B at 60.55 s then
+    /// joins the A at 120 s.
+    #[test]
+    fn a_key_at_the_cap_lets_go_of_what_its_bound_does_not_hold_first() {
+        let mut join = keyed_join(3);
+        for (ms, x) in [(120_000, 0), (60_010, 1), (60_020, 2)] {
+            assert!(join.add_event("A", at("A", ms, Value::Int(1), x)).is_none());
+        }
+        assert!(join
+            .add_event("B", at("B", 120_500, Value::Int(2), 3))
+            .is_none());
+        assert!(join
+            .add_event("A", at("A", 120_600, Value::Int(1), 4))
+            .is_none());
+        let joined = join.add_event("B", at("B", 60_550, Value::Int(1), 5));
+        assert_eq!(x_of(joined, "A"), Some(Value::Int(0)));
+        assert_eq!(join.late_events(), 0);
+    }
+
+    /// A B at 120.3 s raises A's bound to 60.3 s, past the A at 60 s,
+    /// before collection, once a second of the newest clock, lets go of
+    /// it; or after, when a B at 120.6 s comes first. Either way a B at
+    /// 90 s, within the window of the A, joins nothing: what the join gives
+    /// does not hang on when collection ran.
+    #[test]
+    fn an_event_past_its_bound_joins_nothing_whether_collection_ran_or_not() {
+        for collected in [false, true] {
+            let mut join = keyed_join(1000);
+            assert!(join
+                .add_event("A", at("A", 60_000, Value::Int(1), 0))
+                .is_none());
+            for (ms, x) in [(119_500, 1), (120_300, 2)] {
+                assert!(join.add_event("B", at("B", ms, Value::Int(2), x)).is_none());
+            }
+            if collected {
+                assert!(join
+                    .add_event("B", at("B", 120_600, Value::Int(2), 3))
+                    .is_none());
+            }
+            assert_eq!(join.stats().events_per_source["A"], usize::from(!collected));
+            let joined = join.add_event("B", at("B", 90_000, Value::Int(1), 4));
+            assert_eq!(x_of(joined, "A"), None, "collected {collected}");
+            assert_eq!(join.late_events(), 0);
+        }
+    }
 }
