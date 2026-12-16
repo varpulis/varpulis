@@ -92,12 +92,15 @@ and its stream's clock, each time to the nanosecond. In event time, a
 program restored from a snapshot gives what the program that never
 stopped gives: the same results, in the same order, and the same counts,
 whether it was just compiled or went on past the snapshot. This holds for
-the snapshots this version writes. One written by an
-earlier version keeps these times to the millisecond: after a restore
-from it, an event inside the millisecond of a window's end can be taken
-where the program that never stopped refused it, or the other way round,
-and windows of several keys that close inside one millisecond can give
-their results in another order.
+the snapshots this version writes. One written by an earlier version
+keeps the end of the windows given, the clock and a sliding window's next
+start to the millisecond. One older still keeps its events' times to the
+millisecond too, and neither the end of the windows given nor the clock.
+After a restore from either, a window can take an event that the program
+that never stopped refused as late, or the other way round. It can close
+at another event and hold other events, and so can the windows that open
+after it. It can give again a result it gave before the snapshot, dated
+to the millisecond, and results can come in another order.
 
 Both execution paths close windows this way: the synchronous one, which
 `varpulis simulate` and a Vejas detect unit run, and the asynchronous one.

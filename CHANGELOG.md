@@ -888,11 +888,15 @@ does not keep the state of a `.forecast()` (above).
   them. A restore reads each event's time from the event, to the
   nanosecond.
 - A snapshot written by an earlier version keeps some times to the
-  millisecond, and a restore reads them so: an event inside the
-  millisecond of a window's end can be taken where the program that never
-  stopped refused it, or the other way round, and results of one
-  millisecond can come in another order. It keeps no clocks for a join:
-  the restore gives each source the latest time of its events the
+  millisecond, and a restore reads them so. One older still keeps its
+  events' times to the millisecond too, and neither the end of the
+  windows given nor the clock. After a restore from either, a time window
+  can take an event that the program that never stopped refused as late,
+  or the other way round. It can close at another event and hold other
+  events, and so can the windows that open after it. It can give again a
+  result it gave before the snapshot, dated to the millisecond, and
+  results can come in another order. Such a snapshot keeps no clocks for
+  a join: the restore gives each source the latest time of its events the
   snapshot holds. A key that it filed under two texts holds its events in
   time order.
 - `LossCounters::late_events` counts the events a join drops for coming

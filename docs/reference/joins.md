@@ -317,8 +317,9 @@ join that never stopped gives: the same results, in the same order, and the
 same counts, whether the engine was just loaded or went on past the
 snapshot. A snapshot written by an earlier version keeps no clocks: the
 restore gives each source the latest time of its events the snapshot holds.
-A key that such a snapshot filed under two texts holds its events in time
-order.
+One older still keeps each event's time to the millisecond, and the restore
+reads it so. A key that such a snapshot filed under two texts holds its
+events in time order.
 
 ### Window Time
 
