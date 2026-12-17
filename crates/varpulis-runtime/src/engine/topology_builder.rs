@@ -28,6 +28,9 @@ struct StreamInfo {
     source: SourceKind,
     operation_count: usize,
     operation_summary: String,
+    /// The type of its `.emit as`, which its results carry in place of its
+    /// name.
+    emits_as: Option<String>,
 }
 
 #[derive(Debug)]
@@ -73,6 +76,7 @@ impl TopologyBuilder {
                 source,
                 operation_count: def.operations.len(),
                 operation_summary: op_summary,
+                emits_as: super::dispatch::emit_type(def).map(str::to_string),
             },
         ));
         self
@@ -112,6 +116,17 @@ impl TopologyBuilder {
             }
         }
 
+        // A stream that reads the type of another's `.emit as` reads that
+        // stream, as one that reads it by its name: the edge comes from the
+        // stream, and the type has no node of its own.
+        let made_by: FxHashMap<&str, &str> = self
+            .streams
+            .iter()
+            .filter_map(|(name, info)| Some((info.emits_as.as_deref()?, name.as_str())))
+            .collect();
+        let drawn =
+            |read: &str| -> String { made_by.get(read).copied().unwrap_or(read).to_string() };
+
         // Second pass: create source nodes and edges from stream sources
         for (name, info) in &self.streams {
             let stream_id = node_id_map[name.as_str()];
@@ -122,7 +137,7 @@ impl TopologyBuilder {
                         &mut node_id_map,
                         &mut nodes,
                         &mut next_id,
-                        event_type,
+                        &drawn(event_type),
                         NodeType::Source,
                     );
                     edges.push(TopologyEdge {
@@ -137,7 +152,7 @@ impl TopologyBuilder {
                         &mut node_id_map,
                         &mut nodes,
                         &mut next_id,
-                        source_name,
+                        &drawn(source_name),
                         NodeType::Stream,
                     );
                     edges.push(TopologyEdge {
@@ -153,7 +168,7 @@ impl TopologyBuilder {
                             &mut node_id_map,
                             &mut nodes,
                             &mut next_id,
-                            source_name,
+                            &drawn(source_name),
                             NodeType::Source,
                         );
                         edges.push(TopologyEdge {
@@ -170,7 +185,7 @@ impl TopologyBuilder {
                             &mut node_id_map,
                             &mut nodes,
                             &mut next_id,
-                            source_name,
+                            &drawn(source_name),
                             NodeType::Source,
                         );
                         edges.push(TopologyEdge {
@@ -191,7 +206,7 @@ impl TopologyBuilder {
         for (event_type, targets) in &self.routes {
             // Only add routing edges for event types that aren't already
             // connected via source declarations
-            if let Some(&source_id) = node_id_map.get(event_type) {
+            if let Some(&source_id) = node_id_map.get(&drawn(event_type)) {
                 for target in targets {
                     if let Some(&target_id) = node_id_map.get(target) {
                         // Check if this edge already exists

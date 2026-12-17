@@ -13,6 +13,12 @@
 //! every program E045 alone refuses. A second family holds what decides
 //! E045 under `.strict()`: the types the pattern reads, through the streams
 //! its steps name, and its `.not()`s.
+//!
+//! The first family also comes through a stream between the session window
+//! and the reader, read by its name or as the type of its `.emit as`, and
+//! through the session window's own `.emit as`. E017 and the engine follow
+//! each: where time completes the reader's matches, the engine's clock for
+//! it waits for `Click`, under the session window.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -234,6 +240,43 @@ fn programs() -> Vec<String> {
 /// What the engine says when it refuses a closure that nothing ends.
 const NOTHING_ENDS: &str = "a closure that ends the pattern, with no `.within()`: nothing ends it";
 
+/// The streams between the session window and the reader, each with the
+/// name the reader then takes in place of `Visits` and the declarations it
+/// needs: a stream that reads it by its name; one that gives its events as
+/// `Hop` with `.emit as`; and the session window itself giving them as
+/// `Hop`, which follows [`SESSION`] (and [`COUNTED`]).
+const RELAYS: [(&str, &str, &str); 3] = [
+    ("", "stream Relay = Visits\n", "Relay"),
+    (
+        HOP,
+        "stream Relay = Visits\n    .emit as Hop(x: x, y: y)\n",
+        "Hop",
+    ),
+    (HOP, "    .emit as Hop(x: x, y: y)\n", "Hop"),
+];
+
+/// The type the session window's events go on as, through `.emit as`. A
+/// program that declares an event type declares every type it reads.
+const HOP: &str = "event Click:\n    x: int\n    y: int\n\nevent Hop:\n    x: int\n    y: int\n\n";
+
+/// The programs of [`programs`] that take the relay `k` of [`RELAYS`], each
+/// a third of them in turn, with the reader taking the session window's
+/// events through it.
+fn relayed_programs(k: usize) -> Vec<String> {
+    let (head, relay, read) = RELAYS[k];
+    programs()
+        .into_iter()
+        .skip(k)
+        .step_by(RELAYS.len())
+        .map(|vpl| {
+            let rest = vpl
+                .strip_prefix(SESSION)
+                .expect("each program starts with the session window");
+            format!("{head}{SESSION}{relay}{}", rest.replace("Visits", read))
+        })
+        .collect()
+}
+
 /// What became of a program.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Outcome {
@@ -256,12 +299,17 @@ enum Outcome {
     Agrees { closes_on_the_clock: bool },
     /// E017 refuses it, or not, against the engine's answer.
     Differs { refused: bool },
+    /// E017 refuses it, as the engine's answer says, and the engine's clock
+    /// for the stream that reads the session window does not wait for
+    /// `Click`.
+    Unlinked,
 }
 
 /// Judge one program: the validator's verdict, then the engine's. Where
 /// stream `R` reads the session window (`e017`), the engine's answer on
 /// `R`: a program E017 refuses does not load, and the engine answers on the
-/// same program over [`COUNTED`], whose reader it compiles the same.
+/// same program over [`COUNTED`], whose reader it compiles the same. Where
+/// time completes `R`'s matches, its clock waits for `Click`.
 fn judge(vpl: &str, e017: bool) -> Outcome {
     let Ok(program) = varpulis_parser::parse(vpl) else {
         return Outcome::Parser;
@@ -300,6 +348,14 @@ fn judge(vpl: &str, e017: bool) -> Outcome {
         return Outcome::Loads;
     }
     let closes_on_the_clock = Engine::completes_on_time(&engine.streams["R"]);
+    if closes_on_the_clock
+        && refused
+        && !engine
+            .close_sources("R")
+            .is_some_and(|types| types.iter().any(|t| t == "Click"))
+    {
+        return Outcome::Unlinked;
+    }
     if closes_on_the_clock == refused {
         Outcome::Agrees {
             closes_on_the_clock,
@@ -343,6 +399,7 @@ fn judge_all(programs: Vec<String>, e017: bool) -> BTreeMap<Outcome, usize> {
         if matches!(
             outcome,
             Outcome::Differs { .. }
+                | Outcome::Unlinked
                 | Outcome::Engine(_)
                 | Outcome::NeverEnds {
                     engine_refuses: false
@@ -398,6 +455,31 @@ fn e017_refuses_a_pattern_exactly_when_the_engine_completes_it_on_time() {
         .copied()
         .unwrap_or(0);
     assert!(n >= 400, "{n} programs E045 alone refuses");
+}
+
+/// Through a stream between the session window and the reader, read by
+/// its name or as the type of its `.emit as`, and through the session
+/// window's own `.emit as`, E017 refuses a program exactly when the engine
+/// says time completes the reader's matches; and where it does, the
+/// engine's clock for the reader waits for `Click`. Each answer occurs many
+/// times over through each.
+#[test]
+fn e017_and_the_engine_follow_a_relay_and_an_emit_as() {
+    for k in 0..RELAYS.len() {
+        let classes = judge_all(relayed_programs(k), true);
+        for closes_on_the_clock in [true, false] {
+            let n = classes
+                .get(&Outcome::Agrees {
+                    closes_on_the_clock,
+                })
+                .copied()
+                .unwrap_or(0);
+            assert!(
+                n >= 400,
+                "relay {k}: {n} programs where time completes: {closes_on_the_clock}"
+            );
+        }
+    }
 }
 
 /// Streams the steps of [`strict_programs`] name, declared above the

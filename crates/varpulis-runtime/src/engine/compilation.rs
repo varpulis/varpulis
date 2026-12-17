@@ -461,8 +461,7 @@ impl Engine {
             }
         };
 
-        self.window_close_order = None;
-        self.lateness_sources = None;
+        self.forget_what_clocks_wait_for();
         let mut stream = StreamDefinition {
             name: name.to_string(),
             name_arc: Arc::from(name),

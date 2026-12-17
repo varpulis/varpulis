@@ -1258,18 +1258,50 @@ pub(super) type StreamReads<'a> = (
     BTreeMap<&'a str, Vec<&'a str>>,
 );
 
-/// What each stream reads, by name, and the names its events carry: its
-/// own, or the type its `.emit as T` names. A stream that reads a named
-/// pattern reads the types of its steps.
-pub(super) fn stream_reads(program: &Program) -> StreamReads<'_> {
-    let patterns: BTreeMap<&str, &SasePatternExpr> = program
+/// The named patterns of a program, by name.
+fn named_patterns(program: &Program) -> BTreeMap<&str, &SasePatternExpr> {
+    program
         .statements
         .iter()
         .filter_map(|s| match &s.node {
             Stmt::PatternDecl { name, expr, .. } => Some((name.as_str(), expr)),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+/// The names a stream reads, each given to `read`: each name of its
+/// source, the types of the steps of a named pattern it reads in the
+/// pattern's place, and the type of each step of its sequence and of each
+/// `.not()`. Each comes with the named pattern it is read through, if any.
+fn each_name_read<'a>(
+    patterns: &BTreeMap<&'a str, &'a SasePatternExpr>,
+    source: &'a StreamSource,
+    ops: &'a [StreamOp],
+    mut read: impl FnMut(&'a str, Option<&'a str>),
+) {
+    for name in super::at_load::source_names(source) {
+        match patterns.get(name) {
+            Some(expr) => {
+                for item in expr.items() {
+                    read(item.event_type.trim_start_matches('!'), Some(name));
+                }
+            }
+            None => read(name, None),
+        }
+    }
+    for op in ops {
+        if let StreamOp::FollowedBy(clause) | StreamOp::Not(clause) = op {
+            read(&clause.event_type, None);
+        }
+    }
+}
+
+/// What each stream reads, by name, and the names its events carry: its
+/// own, or the type its `.emit as T` names. A stream that reads a named
+/// pattern reads the types of its steps.
+pub(super) fn stream_reads(program: &Program) -> StreamReads<'_> {
+    let patterns = named_patterns(program);
     // What each stream reads, and the types its events carry.
     let mut reads: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut outputs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -1280,28 +1312,16 @@ pub(super) fn stream_reads(program: &Program) -> StreamReads<'_> {
         else {
             continue;
         };
-        let mut names: Vec<&str> = Vec::new();
-        for read in super::at_load::source_names(source) {
-            match patterns.get(read) {
-                Some(expr) => names.extend(
-                    expr.items()
-                        .iter()
-                        .map(|i| i.event_type.trim_start_matches('!')),
-                ),
-                None => names.push(read),
-            }
-        }
+        let mut names = Vec::new();
+        each_name_read(&patterns, source, ops, |read, _| names.push(read));
         let mut out = vec![name.as_str()];
         for op in ops {
-            match op {
-                StreamOp::FollowedBy(clause) | StreamOp::Not(clause) => {
-                    names.push(&clause.event_type);
-                }
-                StreamOp::Emit {
-                    output_type: Some(t),
-                    ..
-                } => out = vec![t.as_str()],
-                _ => {}
+            if let StreamOp::Emit {
+                output_type: Some(t),
+                ..
+            } = op
+            {
+                out = vec![t.as_str()];
             }
         }
         reads.insert(name, names);
@@ -1344,7 +1364,9 @@ pub fn emitted_types(program: &Program) -> std::collections::BTreeMap<String, St
 /// `Alert` get them, and a host is told the stream it came from. Refused:
 /// a type two streams emit, or that is also a stream's name, whose events
 /// cannot be told apart, and a stream that reads the emitting stream by its
-/// name, which would get nothing.
+/// name, which would get nothing: as its source, a branch of a merge or a
+/// join, a step of its sequence, a `.not()`, or a step of the named pattern
+/// it reads ([`stream_reads`]).
 pub(super) fn check_typed_emits(v: &mut Validator, program: &Program) {
     let typed = typed_emits(program);
     if typed.is_empty() {
@@ -1387,6 +1409,8 @@ pub(super) fn check_typed_emits(v: &mut Validator, program: &Program) {
             );
         }
     }
+    let patterns = named_patterns(program);
+    let mut reads = Vec::new();
     for stmt in &program.statements {
         let Stmt::StreamDecl {
             name: reader,
@@ -1397,27 +1421,34 @@ pub(super) fn check_typed_emits(v: &mut Validator, program: &Program) {
         else {
             continue;
         };
-        let mut reads = super::at_load::source_names(source);
-        for op in ops {
-            if let StreamOp::FollowedBy(clause) | StreamOp::Not(clause) = op {
-                reads.push(&clause.event_type);
-            }
-        }
+        reads.clear();
+        each_name_read(&patterns, source, ops, |read, via| reads.push((read, via)));
         for (stream, ty, _) in &typed {
             // `stream Alert = A .emit as Alert(...)`: reading `Alert` gets
             // its events.
-            if reads.contains(stream) && stream != ty {
-                v.emit_with_hint(
-                    Severity::Error,
-                    stmt.span,
-                    TYPED_EMIT,
+            if stream == ty {
+                continue;
+            }
+            let Some(&(_, via)) = reads.iter().find(|(read, _)| read == stream) else {
+                continue;
+            };
+            let (message, hint) = match via {
+                Some(pattern) => (
+                    format!(
+                        "pattern '{pattern}', which stream '{reader}' reads, has a step that \
+                         reads '{stream}', whose events are `{ty}` events (`.emit as {ty}`)"
+                    ),
+                    format!("in pattern '{pattern}', read `{ty}` where it reads '{stream}'"),
+                ),
+                None => (
                     format!(
                         "stream '{reader}' reads '{stream}', whose events are `{ty}` events \
                          (`.emit as {ty}`)"
                     ),
                     format!("read `{ty}`: `stream {reader} = {ty}`"),
-                );
-            }
+                ),
+            };
+            v.emit_with_hint(Severity::Error, stmt.span, TYPED_EMIT, message, hint);
         }
     }
 }

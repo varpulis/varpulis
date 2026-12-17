@@ -364,6 +364,15 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "7:1:",
         "stream 'T' reads 'S', whose events are `Alert` events",
     ),
+    // The same read in a step of the named pattern a stream reads.
+    (
+        "event A:\n    k: str\nevent B:\n    k: str\nevent Alert:\n    k: str\nstream S = A\n    \
+         .emit as Alert(k: k)\npattern P = S as s -> B as b within 1m\nstream T = P\n    \
+         .emit(k: s.k)\n",
+        "10:1:",
+        "pattern 'P', which stream 'T' reads, has a step that reads 'S', whose events are \
+         `Alert` events",
+    ),
     // M12: an emitted type a host could not tell the stream of.
     (
         "event A:\n    k: str\nevent Alert:\n    k: str\nstream S1 = A\n    .emit as Alert(k: k)\n\

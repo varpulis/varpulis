@@ -1011,6 +1011,37 @@ does not keep the state of a `.forecast()` (above).
 - A session window closes many sessions at once in time in proportion to
   their number.
 
+### Fixed: a stream that reads the type of an `.emit as` is below the stream that emits it
+
+- A stream reads another by the type its results carry: the stream's name,
+  or the type of its `.emit as`. Read either way, it is below that stream.
+  Its clock waits for the types feeding the stream above, held back as the
+  stream above holds them. The clock, the idle clock, the end of the input
+  and a sweep close the windows and absences above first, so what they
+  give reaches it before it closes. A program gives the same results
+  written either way. `Engine::topology()` draws the edge from the stream
+  above, and no node for the type.
+- `.allowed_lateness()` judges an event on the clock the stream's windows
+  close on, held back the same way, whether the stream holds a window or
+  not, a join included. On a stream that reads the type of an `.emit as`,
+  it judges the events of that type that come from outside.
+- A type that streams make has a clock of its own only when events of that
+  type also come from outside. A stream that reads such a type waits for
+  that clock as well as for what the streams that make it wait for. A
+  stream's name is such a type too.
+- `.allowed_lateness()` judges an event on the clocks as they are, and the
+  event then moves the clock of its type as it would without the lateness.
+  A type's first input event with a usable time starts its clock even when
+  every stream of the type drops it, for an input type and for a type that
+  streams make. A type that comes behind the others from its first event
+  then holds back the windows it feeds and the lateness of the streams it
+  feeds, whether or not a stream without lateness reads it too. With an
+  idle grace set, the type's silence counts from that event.
+- A named pattern whose step reads by its name a stream that emits `as T`
+  is refused, as the same read is in a stream's source, a branch of a merge
+  or a join, a step of its sequence and a `.not()` (E043): the step reads
+  `T`.
+
 ### Fixed: a stream takes each result of its own context's streams once
 
 - A context does not send a stream's results back into itself: its engine
