@@ -232,16 +232,22 @@ pub struct Engine {
     pub(super) unread_clock: Option<DateTime<Utc>>,
     /// The streams holding a time window or an absence, upstream first, with
     /// the types feeding them (`dispatch::WindowCloser`); `None` once the
-    /// streams have changed.
+    /// streams or the types with a clock have changed.
     pub(super) window_close_order: Option<Arc<[dispatch::WindowCloser]>>,
     /// The list a clock's close runs a stream's closed time windows from, a
     /// few at a time (`dispatch::CLOSES_AT_ONCE`), kept from one close to
     /// the next so that a close takes no allocation for it; empty between
     /// closes.
     pub(super) closes: Vec<dispatch::DatedEvents>,
-    /// The types feeding each stream that declares `.allowed_lateness()`;
-    /// `None` once the streams have changed.
-    pub(super) lateness_sources: Option<Arc<FxHashMap<String, Box<[String]>>>>,
+    /// What reaches each stream that declares `.allowed_lateness()`, which
+    /// its clock waits for (`dispatch::Upstream`); `None` once the streams
+    /// or the types with a clock have changed.
+    pub(super) lateness_sources: Option<Arc<FxHashMap<String, dispatch::Upstream>>>,
+    /// The types that streams make, that a stream reads, and that
+    /// `window_close_order` or `lateness_sources` left out for having no
+    /// clock yet: the first event of one from outside starts its clock, and
+    /// both are worked out again with it.
+    pub(super) made_unclocked: rustc_hash::FxHashSet<String>,
     /// What a stream declared with `.watermark(out_of_order: X)`: its windows
     /// close that much later on the clock.
     pub(super) window_out_of_order: FxHashMap<String, Duration>,
@@ -430,6 +436,7 @@ impl Engine {
             window_close_order: None,
             closes: Vec::new(),
             lateness_sources: None,
+            made_unclocked: rustc_hash::FxHashSet::default(),
             window_out_of_order: FxHashMap::default(),
             late_data_configs: FxHashMap::default(),
             context_name: None,
@@ -497,6 +504,7 @@ impl Engine {
                 window_close_order: None,
                 closes: Vec::new(),
                 lateness_sources: None,
+                made_unclocked: rustc_hash::FxHashSet::default(),
                 window_out_of_order: FxHashMap::default(),
                 late_data_configs: FxHashMap::default(),
                 context_name: None,
@@ -2257,8 +2265,7 @@ impl Engine {
         if self.watermark_tracker.is_none() {
             self.watermark_tracker = new_engine.watermark_tracker.take();
         }
-        self.window_close_order = None;
-        self.lateness_sources = None;
+        self.forget_what_clocks_wait_for();
         // A type the program no longer reads feeds no time (see `place`).
         let mut by_type = std::mem::take(&mut self.latest_event_time_by_type);
         by_type.retain(|event_type, _| self.reads_time_of(event_type));
@@ -2713,6 +2720,9 @@ impl Engine {
             .iter()
             .map(|(source, ns)| (source.clone(), DateTime::from_timestamp_nanos(*ns)))
             .collect();
+        // The readers of a type that streams make wait on the clock the
+        // snapshot holds of it, or on none.
+        self.forget_what_clocks_wait_for();
         // With an idle grace, silence counts from the restore.
         self.source_seen.clear();
         self.first_read = None;
@@ -2913,12 +2923,13 @@ impl Engine {
                 tracker.advance_source_watermark(source_context, wm);
             }
             if self.reads_time_of(source_context) {
-                let clock = self
-                    .source_clocks
-                    .entry(source_context.to_string())
-                    .or_insert(wm);
-                if wm > *clock {
-                    *clock = wm;
+                match self.source_clocks.get_mut(source_context) {
+                    Some(clock) => {
+                        if wm > *clock {
+                            *clock = wm;
+                        }
+                    }
+                    None => self.start_clock(source_context, wm),
                 }
             }
         }

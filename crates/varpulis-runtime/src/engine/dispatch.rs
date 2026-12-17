@@ -155,7 +155,7 @@ fn stream_inputs(routes: &FxHashMap<String, Arc<[String]>>) -> FxHashMap<&str, V
 
 /// The type of a stream's `.emit as Alert(...)`, which its results carry in
 /// place of its name.
-fn emit_type(stream: &StreamDefinition) -> Option<&str> {
+pub(super) fn emit_type(stream: &StreamDefinition) -> Option<&str> {
     stream.operations.iter().find_map(|op| match op {
         RuntimeOp::Emit(config) => config.event_type.as_deref(),
         RuntimeOp::EmitExpr(config) => config.event_type.as_deref(),
@@ -164,6 +164,7 @@ fn emit_type(stream: &StreamDefinition) -> Option<&str> {
 }
 
 /// The type a stream's results carry: its `.emit as` type, else its name.
+/// The load lets a stream emit once (E023), so its results carry one type.
 fn output_type<'a>(name: &'a str, stream: &'a StreamDefinition) -> &'a str {
     emit_type(stream).unwrap_or(name)
 }
@@ -183,29 +184,6 @@ fn makers(streams: &FxHashMap<String, StreamDefinition>) -> FxHashMap<&str, Vec<
     makers
 }
 
-/// The input event types feeding a stream, through any chain of streams:
-/// each type it reads, and those feeding the streams whose results carry
-/// it. A type that no input event carries has no clock, and the clocks
-/// skip it.
-fn feeding_types<'a>(
-    name: &'a str,
-    inputs: &FxHashMap<&'a str, Vec<&'a str>>,
-    makers: &FxHashMap<&'a str, Vec<&'a str>>,
-    seen: &mut rustc_hash::FxHashSet<&'a str>,
-    out: &mut Vec<String>,
-) {
-    for &input in inputs.get(name).into_iter().flatten() {
-        for &maker in makers.get(input).into_iter().flatten() {
-            if seen.insert(maker) {
-                feeding_types(maker, inputs, makers, seen, out);
-            }
-        }
-        if !out.iter().any(|known| known == input) {
-            out.push(input.to_string());
-        }
-    }
-}
-
 /// A stream holding a time window or an absence, and what its clock waits
 /// for: the types that feed it, through any chain of streams, and the
 /// patterns above it that time completes. A stream is above the streams
@@ -218,12 +196,13 @@ pub(crate) struct WindowCloser {
     /// feeding each stream whose results carry it, held back as far as the
     /// streams in between may still date what they give
     /// ([`Engine::window_span`]). A type whose events come from outside has
-    /// a clock of its own; one that only streams make has none, and the
-    /// clocks skip it. A tumbling or sliding window above it whose events
-    /// go on without an `.aggregate()` gives each at its own time, up to
-    /// its size before its own clock; one that feeds an `.aggregate()`
-    /// holds nothing back. No session window whose events go on is above
-    /// it: the load refuses that program (E017). A
+    /// a clock of its own. A type that streams make has one only once
+    /// events of it come from outside, and is left out until then
+    /// ([`Graph::input_of`]). A tumbling or sliding window above it whose
+    /// events go on without an `.aggregate()` gives each at its own time,
+    /// up to its size before its own clock; one that feeds an
+    /// `.aggregate()` holds nothing back. No session window whose events go
+    /// on is above it: the load refuses that program (E017). A
     /// `.watermark(out_of_order: X)` above it holds that stream's clock X
     /// behind.
     sources: Box<[(String, Duration)]>,
@@ -243,11 +222,11 @@ fn before(at: DateTime<Utc>, span: Duration) -> DateTime<Utc> {
         .unwrap_or(DateTime::<Utc>::MIN_UTC)
 }
 
-/// What reaches a stream from above (see [`WindowCloser`]): each input
-/// event type, and each pattern that time completes, with how far behind
-/// it.
+/// What reaches a stream from above, which its clock waits for (see
+/// [`WindowCloser`]): each input event type, and each pattern that time
+/// completes, with how far behind it.
 #[derive(Clone, Default)]
-struct Upstream {
+pub(crate) struct Upstream {
     types: Vec<(String, Duration)>,
     held_by: Vec<(String, Duration)>,
 }
@@ -282,6 +261,11 @@ struct Graph<'a> {
     makers: FxHashMap<&'a str, Vec<&'a str>>,
     streams: &'a FxHashMap<String, StreamDefinition>,
     out_of_order: &'a FxHashMap<String, Duration>,
+    /// The clock of each type read so far.
+    clocks: &'a FxHashMap<String, DateTime<Utc>>,
+    /// The types that streams make, read, and left out for having no clock
+    /// yet.
+    unclocked: Vec<&'a str>,
     /// What each stream's output waits for; `None` while it is worked out,
     /// so that a circle of streams ends.
     outputs: FxHashMap<&'a str, Option<Upstream>>,
@@ -290,17 +274,26 @@ struct Graph<'a> {
 impl<'a> Graph<'a> {
     /// What reaches the input of the stream `name`: for each type it reads,
     /// what the output of each stream whose results carry it waits for, and
-    /// the type itself, whose clock moves when input events carry it.
+    /// the type itself, whose clock moves when input events carry it. A
+    /// type that streams make has a clock only once events of it come from
+    /// outside: until then it is left out, and noted in `unclocked`, so
+    /// that a program that never sends one looks no clock up for it.
+    /// [`Engine::start_clock`] then works the clocks out again.
     fn input_of(&mut self, name: &str) -> Upstream {
         let mut found = Upstream::default();
         let inputs = self.inputs.get(name).cloned().unwrap_or_default();
         for input in inputs {
             let makers = self.makers.get(input).cloned().unwrap_or_default();
+            let made = !makers.is_empty();
             for maker in makers {
                 let output = self.out_of(maker);
                 found.add(&output, Duration::zero());
             }
-            Upstream::note(&mut found.types, input, Duration::zero());
+            if !made || self.clocks.contains_key(input) {
+                Upstream::note(&mut found.types, input, Duration::zero());
+            } else if !self.unclocked.contains(&input) {
+                self.unclocked.push(input);
+            }
         }
         found
     }
@@ -729,8 +722,10 @@ impl Engine {
             let Some(cfg) = self.late_data_configs.get(stream) else {
                 continue;
             };
-            let feeding = sources.get(stream).map_or(&[][..], |types| &types[..]);
-            let Some(clock) = self.lateness_clock(stream, feeding) else {
+            let Some(clock) = sources
+                .get(stream)
+                .and_then(|upstream| self.lateness_clock(stream, upstream))
+            else {
                 continue;
             };
             if event.timestamp >= before(clock, cfg.allowed_lateness) {
@@ -773,42 +768,63 @@ impl Engine {
     }
 
     /// The clock a stream's `.allowed_lateness()` is measured from: the
-    /// stream's clock, the slowest clock of the types feeding it, less its
-    /// `.watermark(out_of_order: ...)`, as its windows close on. A type not
+    /// clock its windows close on, whether it holds a window or not. That is
+    /// the slowest clock of the types feeding it, each held back by what the
+    /// streams in between may still give, and by the patterns above it that
+    /// time completes ([`Self::slowest_clock`] over what reaches it,
+    /// `upstream`), less its `.watermark(out_of_order: ...)`. A type not
     /// read yet holds nothing back; `None` while none has been read.
-    fn lateness_clock(&self, stream: &str, feeding: &[String]) -> Option<DateTime<Utc>> {
-        let slowest = feeding
-            .iter()
-            .filter_map(|source| self.source_clocks.get(source.as_str()).copied())
-            .min()?;
+    fn lateness_clock(&self, stream: &str, upstream: &Upstream) -> Option<DateTime<Utc>> {
+        let slowest = self.slowest_clock(&upstream.types, &upstream.held_by)?;
         Some(match self.window_out_of_order.get(stream) {
             Some(out_of_order) => before(slowest, *out_of_order),
             None => slowest,
         })
     }
 
-    /// The types feeding each stream that declares `.allowed_lateness()`,
-    /// through any chain of streams ([`feeding_types`]). Worked out once per
-    /// set of streams.
-    fn lateness_sources(&mut self) -> Arc<FxHashMap<String, Box<[String]>>> {
+    /// What reaches each stream that declares `.allowed_lateness()`, for
+    /// [`Self::lateness_clock`] ([`Graph::input_of`]). Worked out once per
+    /// set of streams, and again when a type that streams make first comes
+    /// from outside ([`Self::start_clock`]).
+    fn lateness_sources(&mut self) -> Arc<FxHashMap<String, Upstream>> {
         if let Some(sources) = &self.lateness_sources {
             return Arc::clone(sources);
         }
-        let inputs = stream_inputs(self.router.all_routes());
-        let makers = makers(&self.streams);
-        let sources: FxHashMap<String, Box<[String]>> = self
+        let mut graph = self.graph();
+        let sources: FxHashMap<String, Upstream> = self
             .late_data_configs
             .keys()
-            .map(|name| {
-                let mut found = Vec::new();
-                let mut seen = rustc_hash::FxHashSet::default();
-                feeding_types(name, &inputs, &makers, &mut seen, &mut found);
-                (name.clone(), found.into_boxed_slice())
-            })
+            .map(|name| (name.clone(), graph.input_of(name)))
             .collect();
+        let unclocked: Vec<String> = graph.unclocked.iter().map(|t| t.to_string()).collect();
+        self.made_unclocked.extend(unclocked);
         let sources = Arc::new(sources);
         self.lateness_sources = Some(Arc::clone(&sources));
         sources
+    }
+
+    /// The streams and what each reads, as loaded, with the clocks read so
+    /// far, for [`Self::window_close_order`] and [`Self::lateness_sources`]
+    /// to work out what reaches each stream.
+    fn graph(&self) -> Graph<'_> {
+        Graph {
+            inputs: stream_inputs(self.router.all_routes()),
+            makers: makers(&self.streams),
+            streams: &self.streams,
+            out_of_order: &self.window_out_of_order,
+            clocks: &self.source_clocks,
+            unclocked: Vec::new(),
+            outputs: FxHashMap::default(),
+        }
+    }
+
+    /// Forget what the clocks wait for, to work it out again: the streams
+    /// have changed, or the clocks have (a restore, or a type that streams
+    /// make read for the first time).
+    pub(super) fn forget_what_clocks_wait_for(&mut self) {
+        self.window_close_order = None;
+        self.lateness_sources = None;
+        self.made_unclocked.clear();
     }
 
     /// Whether `event_type` is what a `timer()` source fires: a
@@ -1171,10 +1187,7 @@ impl Engine {
                     *clock = event.timestamp;
                 }
             }
-            None => {
-                self.source_clocks
-                    .insert(event.event_type.to_string(), event.timestamp);
-            }
+            None => self.start_clock(&event.event_type, event.timestamp),
         }
         if self.idle_grace.is_some() {
             let now = std::time::Instant::now();
@@ -1191,6 +1204,16 @@ impl Engine {
                         .insert(event.event_type.to_string(), (event.timestamp, now));
                 }
             }
+        }
+    }
+
+    /// Start the clock of `event_type`, read for the first time, at `at`.
+    /// Until then the clocks leave out a type that streams make
+    /// ([`Graph::input_of`]): they are worked out again, with it.
+    pub(super) fn start_clock(&mut self, event_type: &str, at: DateTime<Utc>) {
+        self.source_clocks.insert(event_type.to_string(), at);
+        if !self.made_unclocked.is_empty() && self.made_unclocked.contains(event_type) {
+            self.forget_what_clocks_wait_for();
         }
     }
 
@@ -1285,13 +1308,13 @@ impl Engine {
     /// each with what its clock waits for (see [`WindowCloser`]). The
     /// streams below a stream read the type its results carry: its name, or
     /// the type of its `.emit as` ([`output_type`]). Worked out once per set
-    /// of streams.
+    /// of streams, and again when a type that streams make first comes from
+    /// outside ([`Self::start_clock`]).
     fn window_close_order(&mut self) -> Arc<[WindowCloser]> {
         if let Some(order) = &self.window_close_order {
             return Arc::clone(order);
         }
         let routes = self.router.all_routes();
-        let inputs = stream_inputs(routes);
 
         /// Each stream below `name` (the streams that read the type its
         /// results carry), then `name`.
@@ -1321,13 +1344,7 @@ impl Engine {
         for name in names {
             downstream_first(name, &self.streams, routes, &mut seen, &mut post);
         }
-        let mut graph = Graph {
-            inputs,
-            makers: makers(&self.streams),
-            streams: &self.streams,
-            out_of_order: &self.window_out_of_order,
-            outputs: FxHashMap::default(),
-        };
+        let mut graph = self.graph();
         let order: Arc<[WindowCloser]> = post
             .into_iter()
             .rev()
@@ -1347,6 +1364,8 @@ impl Engine {
                 }
             })
             .collect();
+        let unclocked: Vec<String> = graph.unclocked.iter().map(|t| t.to_string()).collect();
+        self.made_unclocked.extend(unclocked);
         self.window_close_order = Some(Arc::clone(&order));
         order
     }
@@ -1532,20 +1551,23 @@ impl Engine {
 
     /// The clock a stream's windows close on, before its own
     /// `.watermark()`: the slowest clock of the types feeding it, each held
-    /// back by what the streams in between may still give it, and the
-    /// earliest deadline of each pattern above it that time completes (see
-    /// [`WindowCloser`]). `None` when none of those types has been read.
-    fn slowest_clock(&self, closer: &WindowCloser) -> Option<DateTime<Utc>> {
-        let slowest = closer
-            .sources
+    /// back by what the streams in between may still give it (`sources`),
+    /// and the earliest deadline of each pattern above it that time
+    /// completes (`held_by`, see [`WindowCloser`]). `None` when none of
+    /// those types has been read.
+    fn slowest_clock(
+        &self,
+        sources: &[(String, Duration)],
+        held_by: &[(String, Duration)],
+    ) -> Option<DateTime<Utc>> {
+        let slowest = sources
             .iter()
             .filter_map(|(source, behind)| {
                 let clock = self.source_clocks.get(source.as_str())?;
                 Some(before(*clock, *behind))
             })
             .min()?;
-        let held = closer
-            .held_by
+        let held = held_by
             .iter()
             .filter_map(|(pattern, behind)| {
                 let sase = self.streams.get(pattern)?.sase_engine.as_ref()?;
@@ -1580,7 +1602,7 @@ impl Engine {
         };
         let wm = match at {
             CloseAt::EndOfInput => DateTime::<Utc>::MAX_UTC,
-            CloseAt::Clock => tolerated(self.slowest_clock(closer)?),
+            CloseAt::Clock => tolerated(self.slowest_clock(&closer.sources, &closer.held_by)?),
         };
         if !closer.absences {
             return Some((wm, None));
@@ -2930,5 +2952,52 @@ mod tests {
             "{:#?}",
             passes[keys]
         );
+    }
+
+    /// A type that streams make, read below by the stream's name or as the
+    /// type of its `.emit as`, holds back no clock and costs the clocks no
+    /// look-up while no event of it comes from outside. Once one does, the
+    /// windows of its readers wait for its clock, and so does the lateness
+    /// of the reader that declares it.
+    #[test]
+    fn a_made_type_joins_the_clocks_once_it_comes_from_outside() {
+        let program = varpulis_parser::parse(
+            "event A:\n    v: int\n\nevent X:\n    n: int\n\n\
+             stream S = A\n    .window(1m)\n    .aggregate(n: count())\n    .emit(n: n)\n\n\
+             stream T = A\n    .window(1m)\n    .aggregate(n: count())\n    \
+             .emit as X(n: n)\n\n\
+             stream W = S\n    .window(5m)\n    .aggregate(c: count())\n    .emit(c: c)\n\n\
+             stream V = X\n    .allowed_lateness(1m)\n    .window(5m)\n    \
+             .aggregate(c: count())\n    .emit(c: c)\n",
+        )
+        .unwrap();
+        let event = |event_type: &str, secs: i64| {
+            Event::new(event_type)
+                .with_timestamp(DateTime::from_timestamp(1_600_000_000 + secs, 0).unwrap())
+                .with_field("v", 1i64)
+                .with_field("n", 1i64)
+        };
+        // What the windows of `W` and `V` and the lateness of `V` wait for.
+        let waits = |engine: &mut Engine| {
+            let lateness = engine.lateness_sources();
+            let names = |types: &[(String, Duration)]| -> Vec<String> {
+                types.iter().map(|(t, _)| t.clone()).collect()
+            };
+            (
+                engine.close_sources("W").unwrap(),
+                engine.close_sources("V").unwrap(),
+                names(&lateness["V"].types),
+            )
+        };
+        let mut engine = Engine::new_sync();
+        engine.load(&program).unwrap();
+        engine.process_batch_sync(vec![event("A", 0)]).unwrap();
+        let only_a = vec!["A".to_string()];
+        assert_eq!(waits(&mut engine), (only_a.clone(), only_a.clone(), only_a));
+        engine
+            .process_batch_sync(vec![event("S", 10), event("X", 10)])
+            .unwrap();
+        let with = |made: &str| vec!["A".to_string(), made.to_string()];
+        assert_eq!(waits(&mut engine), (with("S"), with("X"), with("X")));
     }
 }

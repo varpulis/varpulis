@@ -125,23 +125,29 @@ An event dropped for coming too late counts in `late_events`. Two places
 count one:
 
 - a stream that declares `.allowed_lateness()` drops, before reading it,
-  an event stamped before its clock less that lateness (its clock is the
-  slowest clock of the types feeding it, less its
-  `.watermark(out_of_order: ...)`). The other streams of the event's type
-  read it, those without `.allowed_lateness()` included. It applies to
-  input events only: on a stream that reads another stream (as its
-  source, a branch of a merge or a join, a step of its sequence, a
-  `.not()`, or a step of the named pattern it reads), it is refused when
-  the program loads (E024). Two exceptions read an event type directly,
-  and the lateness drops a late event of it. A step of the stream's own
-  sequence, the first included, or a `.not()`, that names a stream
-  declared above it which only filters an event type (one `.where()`,
-  settings such as `.watermark()` and `.partition_by()` aside) reads that
-  type with that `.where()` (see below). A join's source declared above
-  it with no operator, settings aside, is read by the event type it
-  reads. A `.partition_by()` with nothing after it that reads its key was
-  counted as an operator, so E024 refused these and the hint led to a
-  stream whose lateness did not apply. On such a join source,
+  an event stamped before its clock less that lateness. Its clock is the
+  one its windows close on, whether it holds a window or not, a join
+  included: the slowest clock of the types feeding it, each held back by
+  what the streams in between may still give, and by the patterns above
+  it that time completes, less its `.watermark(out_of_order: ...)` (see
+  [When windows close](../reference/windows-aggregations.md#when-windows-close)).
+  The other streams of the event's type read it, those without
+  `.allowed_lateness()` included. On a stream that reads the type of
+  another stream's `.emit as`, it judges the events of that type that
+  come from outside: the results of the stream above are not input
+  events. It applies to input events only: on a stream that reads another
+  stream (as its source, a branch of a merge or a join, a step of its
+  sequence, a `.not()`, or a step of the named pattern it reads), it is
+  refused when the program loads (E024). Two exceptions read an event type
+  directly, and the lateness drops a late event of it. A step of the
+  stream's own sequence, the first included, or a `.not()`, that names a
+  stream declared above it which only filters an event type (one
+  `.where()`, settings such as `.watermark()` and `.partition_by()` aside)
+  reads that type with that `.where()` (see below). A join's source
+  declared above it with no operator, settings aside, is read by the event
+  type it reads. A `.partition_by()` with nothing after it that reads its
+  key was counted as an operator, so E024 refused these and the hint led
+  to a stream whose lateness did not apply. On such a join source,
   `.watermark()` and `.allowed_lateness()` do not reach the join and are
   refused (E024): declare them on the join;
 - at a time window (tumbling, sliding or session, partitioned or not), an
@@ -464,8 +470,8 @@ that type, and a host finds it in `Emit::event`.
 
 A stream that reads that type is below the stream that emits it, as when
 it reads the stream by its name. Its clock waits for the types feeding the
-stream above, and the windows above close first, so what they give reaches
-it before its own windows close
+stream above, and the windows and the absences above close first, so what
+they give reaches it before its own windows and absences close
 ([When windows close](../reference/windows-aggregations.md#when-windows-close)).
 When events of that type also come from outside, it waits for their clock
 as well, whether the type is `T` or the stream's name.

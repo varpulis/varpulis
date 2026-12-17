@@ -9,6 +9,10 @@
 //! A type that a stream makes and that also comes from outside holds its
 //! readers back by its own clock too, whether they read it as the type of
 //! an `.emit as` or by the name of the stream.
+//!
+//! `.allowed_lateness()` judges an event on the clock the stream's windows
+//! close on, and `Engine::topology()` draws a reader of an `.emit as` type
+//! as a reader by name.
 
 use std::collections::BTreeMap;
 use std::time::{Duration as StdDuration, Instant};
@@ -287,6 +291,11 @@ enum Path {
     /// The asynchronous engine, one event at a time, snapshotted after each
     /// and restored into an engine just loaded; then the end.
     Restored,
+    /// The asynchronous engine, one event at a time, snapshotted after
+    /// each; it goes on to the end of the input, and the snapshot is
+    /// restored into it; then the end. What it gave and counted between the
+    /// snapshot and the restore is set aside.
+    RolledBack,
 }
 
 impl Path {
@@ -296,7 +305,7 @@ impl Path {
     }
 }
 
-const PATHS: [Path; 8] = [
+const PATHS: [Path; 9] = [
     Path::Each,
     Path::OneBatch,
     Path::Batches(1),
@@ -305,6 +314,7 @@ const PATHS: [Path; 8] = [
     Path::Idle,
     Path::Swept,
     Path::Restored,
+    Path::RolledBack,
 ];
 
 fn load_async(src: &str) -> (Engine, mpsc::Receiver<Event>) {
@@ -336,8 +346,10 @@ async fn run(above: &str, form: Form, join: bool, input: &[Event], path: Path) -
     let mut losses = LossCounters::default();
     let emitted;
     match path {
-        Path::Each | Path::OneBatch | Path::Swept | Path::Restored => {
+        Path::Each | Path::OneBatch | Path::Swept | Path::Restored | Path::RolledBack => {
             let (mut engine, mut rx) = load_async(src);
+            // What the engine counted between a snapshot and its restore.
+            let mut set_aside = LossCounters::default();
             if matches!(path, Path::OneBatch) {
                 engine.process_batch(input.to_vec()).await.unwrap();
                 drain(&mut rx, &mut out);
@@ -356,6 +368,22 @@ async fn run(above: &str, form: Form, join: bool, input: &[Event], path: Path) -
                     (engine, rx) = load_async(src);
                     engine.restore_checkpoint(&snapshot).unwrap();
                 }
+                if matches!(path, Path::RolledBack) && i + 1 < input.len() {
+                    let bytes =
+                        serialize(&engine.create_checkpoint(), CheckpointFormat::Json).unwrap();
+                    let snapshot: EngineCheckpoint = deserialize(&bytes).unwrap();
+                    let at_snapshot = engine.loss_counters();
+                    for later in &input[i + 1..] {
+                        engine.process(later.clone()).await.unwrap();
+                    }
+                    engine.flush_end_of_input().await.unwrap();
+                    drain(&mut rx, &mut Vec::new());
+                    engine.restore_checkpoint(&snapshot).unwrap();
+                    let since = engine
+                        .loss_counters()
+                        .zip_with(at_snapshot, u64::saturating_sub);
+                    set_aside = set_aside.zip_with(since, u64::saturating_add);
+                }
             }
             if matches!(path, Path::Swept) {
                 engine.flush_expired_sessions().await.unwrap();
@@ -363,7 +391,9 @@ async fn run(above: &str, form: Form, join: bool, input: &[Event], path: Path) -
             }
             engine.flush_end_of_input().await.unwrap();
             drain(&mut rx, &mut out);
-            losses = losses.zip_with(engine.loss_counters(), u64::saturating_add);
+            losses = losses
+                .zip_with(engine.loss_counters(), u64::saturating_add)
+                .zip_with(set_aside, u64::saturating_sub);
             emitted = engine.metrics().output_events_emitted;
         }
         Path::Batches(size) => {
@@ -691,4 +721,405 @@ async fn a_reader_by_name_waits_for_its_type_from_outside() {
             assert!(first.ends_with("c=5 n=302"), "{form:?}: {out:?}");
         }
     }
+}
+
+/// A type `S` makes and that comes from outside after the clocks were
+/// worked out, at the event of `A` before it, holds its readers back from
+/// then on: with `A`'s clock far ahead, the outside events still reach
+/// `W`'s first window, from 20 to 320 s, until their own clock passes it.
+#[tokio::test]
+async fn a_type_first_read_after_the_clocks_were_worked_out_holds_its_readers_back() {
+    for form in FORMS {
+        let input = [
+            a("a", 10, 1),
+            outside(form, 20),
+            a("a", 70, 1),
+            a("a", 700, 1),
+            outside(form, 50),
+            outside(form, 200),
+            outside(form, 400),
+        ];
+        let (out, late) = async_run(&made_and_fed(form), &input, false, true).await;
+        let firsts: Vec<&String> = out
+            .iter()
+            .filter(|r| r.starts_with("W@319999999999 ") || r.starts_with("L@319999999999 "))
+            .collect();
+        assert_eq!(
+            (firsts.len(), late),
+            (windows(form), 0),
+            "{form:?}: {out:?}, {late} late"
+        );
+        for first in firsts {
+            assert!(first.ends_with("c=5 n=302"), "{form:?}: {out:?}");
+        }
+    }
+}
+
+/// A snapshot that holds the clock of a type `S` makes, restored into an
+/// engine that has read `A` alone, holds the readers of that type back by
+/// that clock: the engine goes on as the engine the snapshot was taken
+/// from, and `W`'s first window takes the outside events at 50 and 200 s.
+#[tokio::test]
+async fn a_restore_brings_back_the_clock_of_a_type_made_and_fed_from_outside() {
+    for form in FORMS {
+        let src = made_and_fed(form);
+        let before = [a("a", 10, 1), outside(form, 20), a("a", 70, 1)];
+        let after = [
+            a("a", 700, 1),
+            outside(form, 50),
+            outside(form, 200),
+            outside(form, 400),
+        ];
+        let (mut kept, mut kept_rx) = load_async(&src);
+        for event in &before {
+            kept.process(event.clone()).await.unwrap();
+        }
+        drain(&mut kept_rx, &mut Vec::new());
+        let bytes = serialize(&kept.create_checkpoint(), CheckpointFormat::Json).unwrap();
+        let snapshot: EngineCheckpoint = deserialize(&bytes).unwrap();
+        let (mut restored, mut restored_rx) = load_async(&src);
+        restored.process(a("a", 5, 1)).await.unwrap();
+        restored.restore_checkpoint(&snapshot).unwrap();
+        drain(&mut restored_rx, &mut Vec::new());
+        let mut gives = Vec::new();
+        for (engine, rx) in [(&mut kept, &mut kept_rx), (&mut restored, &mut restored_rx)] {
+            for event in &after {
+                engine.process(event.clone()).await.unwrap();
+            }
+            engine.flush_end_of_input().await.unwrap();
+            let mut out = Vec::new();
+            drain(rx, &mut out);
+            gives.push(out.iter().map(shown).collect::<Vec<_>>());
+        }
+        assert_eq!(gives[1], gives[0], "{form:?}");
+        assert!(
+            gives[0]
+                .iter()
+                .any(|r| r.starts_with("W@319999999999 ") && r.ends_with("c=5 n=302")),
+            "{form:?}: {:?}",
+            gives[0]
+        );
+    }
+}
+
+/// A watermark from outside that starts the clock of a type `S` makes
+/// holds the readers of that type back as an event of it would, whether
+/// it comes before the clocks are worked out or after: the outside events
+/// at 50 and 200 s reach `W`'s windows, none late.
+#[tokio::test]
+async fn an_outside_watermark_of_a_made_type_holds_its_readers_back() {
+    for form in FORMS {
+        let src = made_and_fed(form);
+        let made = match form {
+            Form::ByName => "S",
+            Form::EmitAs => "Alert",
+        };
+        let watermark = at(20).timestamp_millis();
+        let rest = [
+            a("a", 70, 1),
+            a("a", 700, 1),
+            outside(form, 50),
+            outside(form, 200),
+            outside(form, 400),
+        ];
+        let mut gives = Vec::new();
+        for watermark_first in [true, false] {
+            let (mut engine, mut rx) = load_async(&src);
+            if watermark_first {
+                engine
+                    .advance_external_watermark(made, watermark)
+                    .await
+                    .unwrap();
+            }
+            engine.process(a("a", 10, 1)).await.unwrap();
+            if !watermark_first {
+                engine
+                    .advance_external_watermark(made, watermark)
+                    .await
+                    .unwrap();
+            }
+            for event in &rest {
+                engine.process(event.clone()).await.unwrap();
+            }
+            engine.flush_end_of_input().await.unwrap();
+            let mut out = Vec::new();
+            drain(&mut rx, &mut out);
+            let shown: Vec<String> = out.iter().map(shown).collect();
+            gives.push((shown, engine.loss_counters().late_events));
+        }
+        assert_eq!(gives[1], gives[0], "{form:?}");
+        assert_eq!(gives[0].1, 0, "{form:?}: {:?}", gives[0].0);
+    }
+}
+
+/// `S` holds its results two minutes back (`.watermark()`), and gives
+/// them as `X`, which also comes from outside. `R` and `R0` read `X` with
+/// the same window; `R` allows 30 s of lateness. When the outside event
+/// at 500 s arrives, `R`'s clock is at 480 s (`A`'s at 600 s, held back
+/// two minutes by `S`), so its window from 360 to 660 s is open and takes
+/// that event, as `R0`'s does.
+#[tokio::test(flavor = "current_thread")]
+async fn lateness_below_a_held_stream_keeps_what_the_open_window_takes() {
+    let src = "event A:
+    u: str
+    v: int
+
+event X:
+    u: str
+    n: int
+
+stream S = A
+    .watermark(out_of_order: 2m)
+    .window(1m)
+    .aggregate(n: count())
+    .emit as X(u: \"s\", n: n)
+
+stream R = X
+    .allowed_lateness(30s)
+    .window(5m)
+    .aggregate(c: count(), n: sum(n))
+    .emit(c: c, n: n)
+
+stream R0 = X
+    .window(5m)
+    .aggregate(c: count(), n: sum(n))
+    .emit(c: c, n: n)
+";
+    let mut input: Vec<Event> = (0..=10).map(|i| a("a", i * 60, 1)).collect();
+    for (secs, n) in [(590, 100), (500, 1000)] {
+        input.push(
+            Event::new("X")
+                .with_timestamp(at(secs))
+                .with_field("u", "o")
+                .with_field("n", n),
+        );
+    }
+    let (mut engine, mut rx) = load_async(src);
+    let mut out = Vec::new();
+    for event in input {
+        engine.process(event).await.unwrap();
+        drain(&mut rx, &mut out);
+    }
+    engine.flush_end_of_input().await.unwrap();
+    drain(&mut rx, &mut out);
+    let streams = by_stream(&out.iter().map(shown).collect::<Vec<_>>());
+    let of = |stream: &str| -> Vec<String> {
+        streams[stream]
+            .iter()
+            .map(|r| r.trim_start_matches(stream).to_string())
+            .collect()
+    };
+    assert_eq!(
+        (of("R"), engine.loss_counters().late_events),
+        (of("R0"), 0),
+        "{streams:?}"
+    );
+}
+
+/// The stream above, `S`, giving `Alert`: held two minutes back by its
+/// `.watermark()`, or by the deadline of its oldest run, at 60 s, an
+/// absence that no `B` ends (`B` is never read). Each with the time of the
+/// clock that the streams below close on once `A`'s clock is at 600 s.
+const HELD_ABOVE: [(&str, &str, i64); 2] = [
+    (
+        "held",
+        "stream S = A
+    .watermark(out_of_order: 2m)
+    .window(1m)
+    .aggregate(n: count())
+    .emit as Alert(u: \"s\", n: n, v: 0)
+",
+        480,
+    ),
+    (
+        "absence",
+        "pattern Lone =
+    A as a
+    -> NOT B
+    within 1m
+
+stream S = Lone
+    .emit as Alert(u: \"s\", n: 1, v: 0)
+",
+        60,
+    ),
+];
+
+/// A stream below `S` that reads `Alert`, written `R` with 30 s of
+/// lateness (`{LATE}`) and `R0` with none: a window, a stream with no
+/// window, and a join with `B`, which reads `B` as input events too.
+const LATE_BELOW: [(&str, &str); 3] = [
+    (
+        "window",
+        "stream R{N} = Alert{LATE}
+    .window(5m)
+    .aggregate(c: count(), n: sum(n))
+    .emit(c: c, n: n)
+",
+    ),
+    (
+        "no window",
+        "stream R{N} = Alert{LATE}
+    .emit(u: u, n: n)
+",
+    ),
+    (
+        "join",
+        "stream R{N} = join(Alert, B){LATE}
+    .on(Alert.u == B.u)
+    .window(10m)
+    .emit(u: Alert.u, n: Alert.n, w: B.w)
+",
+    ),
+];
+
+/// `R` and `R0` below `above`, as `below`.
+fn late_program(above: &str, below: &str) -> String {
+    let late = below
+        .replace("{N}", "")
+        .replace("{LATE}", "\n    .allowed_lateness(30s)");
+    let not_late = below.replace("{N}", "0").replace("{LATE}", "");
+    format!("{EVENTS}{above}\n{late}\n{not_late}")
+}
+
+/// An input event that `R` judges, of the type the shape `below` reads as
+/// input: `Alert`, or `B` for the join, with `n` or `w` of `n`.
+fn judged(below: &str, secs: i64, n: i64) -> Event {
+    if below == "join" {
+        b("o", secs, n)
+    } else {
+        Event::new("Alert")
+            .with_timestamp(at(secs))
+            .with_field("u", "o")
+            .with_field("n", n)
+            .with_field("v", 0)
+    }
+}
+
+/// `.allowed_lateness()` judges an input event on the clock the stream's
+/// windows close on, with or without a window, a join included: the
+/// slowest clock of the types feeding it, each held back by what the
+/// streams in between may still give, and by the patterns above it that
+/// time completes. With `A`'s clock at 600 s, `R`'s clock is the one of
+/// [`HELD_ABOVE`]: the events at 500 and 455 s (at 50 s and more for the
+/// absence) are not late, and `R` gives what `R0` gives, nothing late. An
+/// event stamped more than 30 s before that clock is late: `R` gives the
+/// same without it, and counts it.
+#[tokio::test]
+async fn lateness_is_measured_from_the_clock_the_windows_close_on() {
+    let mut failures = Vec::new();
+    for (shape, above, clock) in HELD_ABOVE {
+        for (name, below) in LATE_BELOW {
+            if shape == "absence" && name == "join" {
+                // The join reads `B`, which would end the absences.
+                continue;
+            }
+            let src = late_program(above, below);
+            let mut input: Vec<Event> = (0..=10).map(|i| a("a", i * 60, 1)).collect();
+            if name == "join" {
+                input.push(
+                    Event::new("Alert")
+                        .with_timestamp(at(590))
+                        .with_field("u", "o")
+                        .with_field("n", 100)
+                        .with_field("v", 0),
+                );
+            }
+            let kept = if shape == "absence" {
+                [590, 500, 50]
+            } else {
+                [590, 500, 455]
+            };
+            for (k, secs) in kept.into_iter().enumerate() {
+                input.push(judged(name, secs, 10i64.pow(k as u32 + 1)));
+            }
+            let (out, late) = async_run(&src, &input, false, true).await;
+            let streams = by_stream(&out);
+            let of = |stream: &str| -> Vec<String> {
+                streams
+                    .get(stream)
+                    .into_iter()
+                    .flatten()
+                    .map(|r| r.trim_start_matches(stream).to_string())
+                    .collect()
+            };
+            let (r, r0) = (of("R"), of("R0"));
+            if r != r0 || late != 0 || r.is_empty() {
+                failures.push(format!("{shape}, {name}: R {r:?}, R0 {r0:?}, {late} late"));
+                continue;
+            }
+            input.push(judged(name, clock - 35, 100_000));
+            let (out, late) = async_run(&src, &input, false, true).await;
+            let streams = by_stream(&out);
+            let with_late = streams.get("R").cloned().unwrap_or_default();
+            let without: Vec<String> = r.iter().map(|x| format!("R{x}")).collect();
+            if with_late != without || late != 1 {
+                failures.push(format!(
+                    "{shape}, {name}, with a late event: R {with_late:?}, {late} late"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The nodes of a topology, by name, and its edges, from a name to a name,
+/// with their kind, in order.
+fn drawn(topology: &varpulis_runtime::engine::topology::Topology) -> (Vec<String>, Vec<String>) {
+    let name = |id: u32| {
+        topology
+            .nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map_or(String::new(), |n| n.name.clone())
+    };
+    let mut nodes: Vec<String> = topology
+        .nodes
+        .iter()
+        .map(|n| format!("{} {:?}", n.name, n.node_type))
+        .collect();
+    nodes.sort();
+    let mut edges: Vec<String> = topology
+        .edges
+        .iter()
+        .map(|e| format!("{} -> {} {:?}", name(e.from), name(e.to), e.edge_type))
+        .collect();
+    edges.sort();
+    (nodes, edges)
+}
+
+/// `Engine::topology()` draws the edge from a stream to the stream that
+/// reads it by name; read through the type of its `.emit as`, the same.
+#[test]
+fn topology_draws_the_edge_through_emit_as() {
+    let src = "event A:\n    u: str\n\nevent X:\n    n: int\n\nstream S = A\n    .window(1m)\n    .aggregate(n: count())\n    .emit as X(n: n)\n\nstream W = X\n    .window(5m)\n    .aggregate(c: count())\n    .emit(c: c)\n";
+    let mut engine = Engine::new_sync();
+    engine.load(&varpulis_parser::parse(src).unwrap()).unwrap();
+    let t = engine.topology();
+    let id = |name: &str| t.nodes.iter().find(|n| n.name == name).map(|n| n.id);
+    let (s, w) = (id("S").unwrap(), id("W").unwrap());
+    assert!(
+        t.edges.iter().any(|e| e.from == s && e.to == w),
+        "{}",
+        serde_json::to_string(&t).unwrap()
+    );
+}
+
+/// `Engine::topology()` draws the streams below `S` and `M` the same,
+/// whether they read them by their names or as the types of their
+/// `.emit as`: windows, a sequence over that type, a pattern that reads it
+/// in its first step, and a join. Each edge comes from the stream, and the
+/// type has no node of its own.
+#[test]
+fn topology_draws_a_reader_of_an_emit_as_type_as_a_reader_by_name() {
+    let topology = |form: Form| {
+        let (engine, _rx) = load_async(&program(ABOVE[0].1, form, true));
+        drawn(&engine.topology())
+    };
+    let (by_name, emit_as) = (topology(Form::ByName), topology(Form::EmitAs));
+    assert_eq!(emit_as, by_name);
+    assert!(
+        by_name.1.iter().any(|e| e.starts_with("S -> J ")),
+        "{by_name:?}"
+    );
 }
