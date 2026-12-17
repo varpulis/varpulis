@@ -2442,7 +2442,11 @@ impl Engine {
     // Session Window Sweep
     // =========================================================================
 
-    /// Flush all expired session windows (async-runtime only).
+    /// Close the sessions the wall clock has expired, those whose last
+    /// event is more than the gap before it, in each session window. Each
+    /// runs below its window as a session the clock closes does: through
+    /// the rest of its stream, then through the streams below
+    /// (async-runtime only).
     #[cfg(feature = "async-runtime")]
     #[tracing::instrument(skip(self))]
     pub async fn flush_expired_sessions(&mut self) -> Result<(), super::error::EngineError> {
@@ -2452,35 +2456,43 @@ impl Engine {
     }
 
     /// [`Self::flush_expired_sessions`], under the budget its caller entered.
+    ///
+    /// The streams come in the order the clock closes their windows,
+    /// upstream first, so what a session gives reaches the session windows
+    /// below it before the sweep looks at them.
     #[cfg(feature = "async-runtime")]
     async fn flush_expired_sessions_unscoped(&mut self) -> Result<(), super::error::EngineError> {
         let now = chrono::Utc::now();
-        let stream_names: Vec<String> = self.streams.keys().cloned().collect();
-
-        for stream_name in stream_names {
-            // Step 1: the first session window of the stream, and the
-            // sessions the wall clock has expired in it, each with where it
-            // closes, its last instant: the earliest first, and by key at one
-            // instant.
+        let order = self.window_close_order();
+        for closer in order.iter() {
+            let stream_name = &closer.stream;
+            // The first session window of the stream, and the sessions the
+            // wall clock has expired in it, each with where it closes, its
+            // last instant: the earliest first, and by key at one instant.
             let Some((window_idx, expired)) = self
                 .streams
-                .get_mut(&stream_name)
+                .get_mut(stream_name)
                 .and_then(|stream| Self::collect_expired_sessions(stream, now))
             else {
                 continue;
             };
-
-            // Step 2: run each session on its own through the post-window
-            // pipeline, its result dated at its last instant, and send what
-            // it emits, as an input event of its own whose meter is lent on
+            // Each session runs below its window as a window the clock
+            // closes does: through the rest of the stream's pipeline, its
+            // result dated at its last instant, and on through the streams
+            // below, as an input event of its own whose meter is lent on
             // each poll.
             for (ended, events) in expired {
                 let mut input = super::budget::Meter::full(self.event_budget);
-                let swept = std::pin::pin!(self.run_swept(&stream_name, events, window_idx, ended));
-                super::budget::lending(Some(&mut input), swept).await?;
+                let run = std::pin::pin!(self.run_closed_async(
+                    stream_name,
+                    events,
+                    window_idx + 1,
+                    pipeline::SkipFlags::for_post_window(),
+                    Some(ended),
+                ));
+                super::budget::lending(Some(&mut input), run).await?;
             }
         }
-
         Ok(())
     }
 
@@ -2508,67 +2520,6 @@ impl Engine {
                     _ => None,
                 })?;
         (!expired.is_empty()).then_some((idx, expired))
-    }
-
-    /// Run a session of a stream that a sweep found expired through its
-    /// pipeline after its window, the op at `window_idx`, its result dated
-    /// at its last instant, and send what it emits: the output's copy of an
-    /// event comes off the bytes of the input event in force (async-runtime
-    /// only).
-    #[cfg(feature = "async-runtime")]
-    async fn run_swept(
-        &mut self,
-        stream_name: &str,
-        expired: Vec<SharedEvent>,
-        window_idx: usize,
-        ended: WindowEnd,
-    ) -> Result<(), super::error::EngineError> {
-        let Some(stream) = self.streams.get_mut(stream_name) else {
-            return Ok(());
-        };
-        let result = Self::process_post_window(
-            stream,
-            expired,
-            window_idx,
-            ended,
-            &self.functions,
-            self.sinks.cache(),
-        )
-        .await?;
-        for emitted in &result.emitted_events {
-            self.output_events_emitted += 1;
-            self.send_output_shared_async(emitted).await;
-        }
-        Ok(())
-    }
-
-    /// Process the events of a time window that closed through the pipeline
-    /// operations after the window, its result dated at the window's last
-    /// instant, which `ended` gives (async-runtime only).
-    #[cfg(feature = "async-runtime")]
-    async fn process_post_window(
-        stream: &mut StreamDefinition,
-        events: Vec<SharedEvent>,
-        window_idx: usize,
-        ended: WindowEnd,
-        functions: &FxHashMap<String, UserFunction>,
-        sinks: &FxHashMap<String, Arc<dyn crate::sink::Sink>>,
-    ) -> Result<StreamProcessResult, super::error::EngineError> {
-        let dated = date_aggregates(stream, window_idx + 1, Some(ended));
-        // Delegate to unified pipeline starting after the window with post-window skip flags
-        let result = pipeline::execute_pipeline(
-            stream,
-            events,
-            window_idx + 1,
-            pipeline::SkipFlags::for_post_window(),
-            functions,
-            sinks,
-        )
-        .await;
-        if let Some(from) = dated {
-            undate_aggregates(stream, from);
-        }
-        result
     }
 
     /// Record trace entries for a pipeline result.

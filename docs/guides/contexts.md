@@ -290,7 +290,8 @@ If no events arrive after a session's last event, the event-driven mechanism nev
 
 1. Runs every `gap` duration (matching the session window's configured gap)
 2. Checks all session windows for partitions where `last_event_time + gap < now`
-3. Closes expired sessions, the earliest first, and pushes each one on its own through the rest of the pipeline (aggregate, having, emit, etc.): the result of an `.aggregate()` carries the session's last event plus the gap
+3. Closes expired sessions, the earliest first and by key when two end together, and runs each one on its own as the clock runs a session it closes: through the rest of the pipeline (aggregate, having, emit, etc.), the result of an `.aggregate()` carrying the session's last event plus the gap, then through the streams that read the stream
+4. Takes the streams upstream first, as the clock does: a session that a swept result opens in a session window below closes in the same sweep once it has expired
 
 This ensures stale sessions are emitted even when a stream goes idle.
 

@@ -151,10 +151,11 @@ clock, a watermark, a flush or the end of the input, is an input event of
 its own, however many close at once, and so are the matches a pattern's
 absences complete at once. Each session that a sweep of the wall clock
 finds expired (`Engine::flush_expired_sessions`) runs through the stream
-on its own, as an input event of its own. Each starts with its whole
-budget. On the asynchronous path, what an input event has left goes
-with its handling across each point where it waits, on whichever thread it
-resumes; two engines on one thread each handle theirs under their own. The
+and the streams below it on its own, as an input event of its own. Each
+starts with its whole budget. On the asynchronous path, what an input
+event has left goes with its handling across each point where it waits,
+on whichever thread it resumes; two engines on one thread each handle
+theirs under their own. The
 future that handles an input event carries its meter and lends it to the
 thread on each poll, from the start of the poll to its end: no guard of a
 meter lives across an `.await`, so a handling dropped where it waits, by a
