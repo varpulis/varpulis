@@ -509,15 +509,12 @@ impl Engine {
             m.record_event(&event.event_type);
         }
 
-        // Lateness and the watermark, shared with the batch dispatch paths:
-        // the streams of its type that the event came too late for skip it.
-        let Lateness::Read(late_for) = self.pre_dispatch_watermark(&event) else {
+        // Lateness, the watermark and the clock of its type, shared with the
+        // batch dispatch paths: the streams of its type that the event came
+        // too late for skip it.
+        let Lateness::Read(late_for) = self.pre_dispatch_watermark(&event, readable) else {
             return Ok(());
         };
-        // An event with no usable time moves no type's clock (see `place`).
-        if readable {
-            self.observe_source_clock(&event);
-        }
 
         self.run_async_chain(VecDeque::from([(event, 0, late_for, Inputs::CURRENT)]))
             .await?;
@@ -658,25 +655,41 @@ impl Engine {
         Ok(())
     }
 
-    /// Lateness and the watermark, before any stream reads an input event.
-    /// Shared by every dispatch path, and synchronous so that the sync batch
-    /// path calls it too, event by event: a batch drops what its events
-    /// drop one by one.
+    /// Lateness, the watermark and the clock of an input event's type,
+    /// before any stream reads the event. Shared by every dispatch path, and
+    /// synchronous so that the sync batch path calls it too, event by
+    /// event: a batch drops what its events drop one by one.
     ///
     /// A stream that declares `.allowed_lateness()` drops an event stamped
     /// before its clock less that lateness (see [`Self::lateness_clock`]).
     /// The event goes to the stream's side output if it has one, and
     /// counts in `late_events` otherwise, once per stream that drops it.
     /// The other streams of its type read it, those without
-    /// `.allowed_lateness()` included: before, any stream's lateness
-    /// dropped it for every stream of every type, judged on the slowest
-    /// clock of all the types read. An event that every stream of its type
-    /// dropped, or with no usable time, then moves no watermark.
-    fn pre_dispatch_watermark(&mut self, event: &SharedEvent) -> Lateness {
+    /// `.allowed_lateness()` included. An event that every stream of its
+    /// type dropped, or with no usable time, moves no watermark.
+    ///
+    /// The lateness judges the event on the clocks as they are. Then, when
+    /// the event has a usable time (`readable`, see [`Self::place`]), the
+    /// clock of its type moves as it would without lateness, whatever the
+    /// verdict ([`Self::observe_source_clock`]). A dropped event is behind
+    /// the clock of its type when that type has one, since every stream
+    /// that judged it measures from a clock at most that one. So the first
+    /// event of a type starts its clock even when every stream of the type
+    /// drops it, and the idle grace counts the type's silence from then.
+    fn pre_dispatch_watermark(&mut self, event: &SharedEvent, readable: bool) -> Lateness {
+        let lateness = self.judge_lateness(event);
+        if readable {
+            self.observe_source_clock(event);
+        }
+        lateness
+    }
+
+    /// The lateness of [`Self::pre_dispatch_watermark`], and the watermark.
+    fn judge_lateness(&mut self, event: &SharedEvent) -> Lateness {
         // A `timer()` fire is made by the engine's host, not read from a
         // source: it is never late, and it is no source of the watermark.
         // Judged against the data's clock, a timer driven by a clock behind
-        // the data was dropped on every fire, and counted nowhere.
+        // the data would be dropped on every fire, and counted nowhere.
         if (self.watermark_tracker.is_some() || !self.late_data_configs.is_empty())
             && self.is_timer_event(&event.event_type)
         {
@@ -704,14 +717,15 @@ impl Engine {
     fn pre_dispatch_input(
         &mut self,
         event: &SharedEvent,
+        readable: bool,
         inputs: &mut Inputs,
         id: InputId,
     ) -> Lateness {
         if self.late_data_configs.is_empty() {
-            return self.pre_dispatch_watermark(event);
+            return self.pre_dispatch_watermark(event, readable);
         }
         let _input = inputs.lend(id);
-        self.pre_dispatch_watermark(event)
+        self.pre_dispatch_watermark(event, readable)
     }
 
     /// Drop an input event for each stream of its type that it comes too
@@ -823,8 +837,8 @@ impl Engine {
     }
 
     /// Forget what the clocks wait for, to work it out again: the streams
-    /// have changed, or the clocks have (a restore, or a type that streams
-    /// make read for the first time).
+    /// have changed, or the clocks have (a restore, or the first clock of a
+    /// type that streams make, see [`Self::start_clock`]).
     pub(super) fn forget_what_clocks_wait_for(&mut self) {
         self.window_close_order = None;
         self.lateness_sources = None;
@@ -914,19 +928,17 @@ impl Engine {
         // Each event of the batch is an input event with a budget of its own.
         let mut inputs = Inputs::new(self.event_budget, batch_size);
 
-        // Convert to SharedEvents; drop / side-output late events via the shared
-        // watermark pre-pass (previously only process_inner ran this, so batch
-        // ingestion ignored allowed_lateness / side-outputs entirely).
+        // Convert to SharedEvents. The pass every dispatch path shares drops
+        // each late event, or sends it to a side output, and moves the clock
+        // of its type (see `pre_dispatch_watermark`).
         for (event, readable) in events.into_iter().zip(readable) {
             let shared = Arc::new(event);
             let input = inputs.add();
-            let Lateness::Read(late_for) = self.pre_dispatch_input(&shared, &mut inputs, input)
+            let Lateness::Read(late_for) =
+                self.pre_dispatch_input(&shared, readable, &mut inputs, input)
             else {
                 continue;
             };
-            if readable {
-                self.observe_source_clock(&shared);
-            }
             pending_events.push_back((shared, 0, late_for, input));
         }
 
@@ -1111,22 +1123,20 @@ impl Engine {
         // Each event of the batch is an input event with a budget of its own.
         let mut inputs = Inputs::new(self.event_budget, batch_size);
 
-        // Place each event, then convert it to a SharedEvent; drop /
-        // side-output late events via the shared watermark pre-pass
-        // (previously only process_inner ran this, so batch ingestion
-        // ignored allowed_lateness / side-outputs entirely). An event with
-        // no usable time moves no type's clock (see `place`).
+        // Place each event, then convert it to a SharedEvent. The pass every
+        // dispatch path shares drops each late event, or sends it to a side
+        // output, and moves the clock of its type (see
+        // `pre_dispatch_watermark`). An event with no usable time moves no
+        // type's clock (see `place`).
         for mut event in events {
             let readable = self.note_time(&mut event);
             let shared = Arc::new(event);
             let input = inputs.add();
-            let Lateness::Read(late_for) = self.pre_dispatch_input(&shared, &mut inputs, input)
+            let Lateness::Read(late_for) =
+                self.pre_dispatch_input(&shared, readable, &mut inputs, input)
             else {
                 continue;
             };
-            if readable {
-                self.observe_source_clock(&shared);
-            }
             pending_events.push_back((shared, 0, late_for, input));
         }
 
@@ -1183,7 +1193,10 @@ impl Engine {
         }
     }
 
-    /// Move the clock of an input event's type to its timestamp when later.
+    /// Move the clock of an input event's type to its timestamp when later,
+    /// or start it there, whether a stream reads the event or every stream
+    /// of its type drops it ([`Self::pre_dispatch_watermark`]). With an idle
+    /// grace set, the type's silence counts from now.
     fn observe_source_clock(&mut self, event: &SharedEvent) {
         match self.source_clocks.get_mut(&*event.event_type) {
             Some(clock) => {
@@ -1211,9 +1224,12 @@ impl Engine {
         }
     }
 
-    /// Start the clock of `event_type`, read for the first time, at `at`.
-    /// Until then the clocks leave out a type that streams make
-    /// ([`Graph::input_of`]): they are worked out again, with it.
+    /// Start the clock of `event_type` at `at`: at its first input event
+    /// with a usable time, even one that every stream of its type drops for
+    /// coming too late ([`Self::pre_dispatch_watermark`]), or at the first
+    /// watermark a host gives of it. Until then the clocks leave out a type
+    /// that streams make ([`Graph::input_of`]): they are worked out again,
+    /// with it.
     pub(super) fn start_clock(&mut self, event_type: &str, at: DateTime<Utc>) {
         self.source_clocks.insert(event_type.to_string(), at);
         if !self.made_unclocked.is_empty() && self.made_unclocked.contains(event_type) {
@@ -1559,7 +1575,6 @@ impl Engine {
     /// and the earliest deadline of each pattern above it that time
     /// completes (`held_by`, see [`WindowCloser`]). `None` when none of
     /// those types has been read.
-    #[inline]
     fn slowest_clock(
         &self,
         sources: &[(String, Duration)],
@@ -2118,13 +2133,11 @@ impl Engine {
         let mut inputs = Inputs::new(self.event_budget, batch_size);
         for (event, readable) in events.into_iter().zip(readable) {
             let input = inputs.add();
-            let Lateness::Read(late_for) = self.pre_dispatch_input(&event, &mut inputs, input)
+            let Lateness::Read(late_for) =
+                self.pre_dispatch_input(&event, readable, &mut inputs, input)
             else {
                 continue;
             };
-            if readable {
-                self.observe_source_clock(&event);
-            }
             pending_events.push_back((event, 0, late_for, input));
         }
 

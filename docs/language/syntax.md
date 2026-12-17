@@ -132,7 +132,11 @@ count one:
   it that time completes, less its `.watermark(out_of_order: ...)` (see
   [When windows close](../reference/windows-aggregations.md#when-windows-close)).
   The other streams of the event's type read it, those without
-  `.allowed_lateness()` included. On a stream that reads the type of
+  `.allowed_lateness()` included. The lateness judges the event on the
+  clocks as they are, and the event then moves the clock of its type as
+  it would without the lateness: the first event of a type starts its
+  clock even when every stream of the type drops it, so the windows that
+  type feeds wait for it from then on. On a stream that reads the type of
   another stream's `.emit as`, it judges the events of that type that
   come from outside: the results of the stream above are not input
   events. It applies to input events only: on a stream that reads another
@@ -145,11 +149,9 @@ count one:
   `.where()`, settings such as `.watermark()` and `.partition_by()` aside)
   reads that type with that `.where()` (see below). A join's source
   declared above it with no operator, settings aside, is read by the event
-  type it reads. A `.partition_by()` with nothing after it that reads its
-  key was counted as an operator, so E024 refused these and the hint led
-  to a stream whose lateness did not apply. On such a join source,
-  `.watermark()` and `.allowed_lateness()` do not reach the join and are
-  refused (E024): declare them on the join;
+  type it reads. On such a join source, `.watermark()` and
+  `.allowed_lateness()` do not reach the join and are refused (E024):
+  declare them on the join;
 - at a time window (tumbling, sliding or session, partitioned or not), an
   event stamped before the end of a window that has given its result (for
   a session window, within the gap of a session that has given its

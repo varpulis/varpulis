@@ -5,10 +5,14 @@ Complete reference for window types and aggregation functions in VPL.
 ## When windows close
 
 Time windows are judged in the time the events carry. A program keeps a
-clock per input event type, the latest timestamp read of that type. A
-stream's clock is the slowest clock of the types feeding it, through any
-chain of streams, less its `.watermark(out_of_order: ...)`. A join is the
-exception: it reads a source with no operator, such as
+clock per input event type, the latest timestamp read of that type. It
+starts at the type's first input event with a usable time (see
+[The time of an event](../language/syntax.md#the-time-of-an-event)), even
+one that `.allowed_lateness()` drops: a type that comes behind the others
+from its first event holds back the windows it feeds, as it would without
+the lateness. A stream's clock is the slowest clock of the types feeding
+it, through any chain of streams, less its `.watermark(out_of_order: ...)`.
+A join is the exception: it reads a source with no operator, such as
 `stream O = Order.watermark(out_of_order: 10s)`, by its event type, so that
 source's `.watermark()` and `.allowed_lateness()` would not reach the join:
 they are refused when the program loads (E024), and written on the join

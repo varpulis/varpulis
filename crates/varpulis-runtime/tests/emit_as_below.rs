@@ -11,10 +11,13 @@
 //! an `.emit as` or by the name of the stream.
 //!
 //! `.allowed_lateness()` judges an event on the clock the stream's windows
-//! close on, and `Engine::topology()` draws a reader of an `.emit as` type
-//! as a reader by name.
+//! close on, and an event it drops moves the clock of its type as one that
+//! is read does. `Engine::topology()` draws a reader of an `.emit as` type
+//! as a reader by name. A named pattern whose step reads by its name a
+//! stream that emits `as` another type is refused (E043).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -280,6 +283,9 @@ enum Path {
     Each,
     /// The asynchronous engine, every event in one batch, then the end.
     OneBatch,
+    /// The asynchronous engine, every event in one batch of shared events,
+    /// then the end.
+    SharedBatch,
     /// The synchronous engine, in batches of this many, then the end.
     Batches(usize),
     /// The synchronous engine with an idle grace of a second, one event at
@@ -305,12 +311,23 @@ impl Path {
     }
 }
 
-const PATHS: [Path; 9] = [
+const PATHS: [Path; 10] = [
     Path::Each,
     Path::OneBatch,
+    Path::SharedBatch,
     Path::Batches(1),
     Path::Batches(2),
     Path::Batches(usize::MAX),
+    Path::Idle,
+    Path::Swept,
+    Path::Restored,
+    Path::RolledBack,
+];
+
+/// The paths that feed the engine one event at a time.
+const ONE_AT_A_TIME: [Path; 6] = [
+    Path::Each,
+    Path::Batches(1),
     Path::Idle,
     Path::Swept,
     Path::Restored,
@@ -340,13 +357,21 @@ fn drain(rx: &mut mpsc::Receiver<Event>, out: &mut Vec<Event>) {
 /// `input`, by `path`. A snapshot holds the emitted count, not the losses:
 /// those of each engine restored from one add up.
 async fn run(above: &str, form: Form, join: bool, input: &[Event], path: Path) -> Gives {
-    let src = program(above, form, join);
-    let src = src.as_str();
+    run_src(&program(above, form, join), input, path).await
+}
+
+/// `src` over `input`, by `path`.
+async fn run_src(src: &str, input: &[Event], path: Path) -> Gives {
     let mut out: Vec<Event> = Vec::new();
     let mut losses = LossCounters::default();
     let emitted;
     match path {
-        Path::Each | Path::OneBatch | Path::Swept | Path::Restored | Path::RolledBack => {
+        Path::Each
+        | Path::OneBatch
+        | Path::SharedBatch
+        | Path::Swept
+        | Path::Restored
+        | Path::RolledBack => {
             let (mut engine, mut rx) = load_async(src);
             // What the engine counted between a snapshot and its restore.
             let mut set_aside = LossCounters::default();
@@ -354,8 +379,13 @@ async fn run(above: &str, form: Form, join: bool, input: &[Event], path: Path) -
                 engine.process_batch(input.to_vec()).await.unwrap();
                 drain(&mut rx, &mut out);
             }
+            if matches!(path, Path::SharedBatch) {
+                let shared = input.iter().cloned().map(Arc::new).collect();
+                engine.process_batch_shared(shared).await.unwrap();
+                drain(&mut rx, &mut out);
+            }
             for (i, event) in input.iter().enumerate() {
-                if matches!(path, Path::OneBatch) {
+                if matches!(path, Path::OneBatch | Path::SharedBatch) {
                     break;
                 }
                 engine.process(event.clone()).await.unwrap();
@@ -1061,6 +1091,249 @@ async fn lateness_is_measured_from_the_clock_the_windows_close_on() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The results of `stream` in a run, without its name.
+fn results_of(gives: &Gives, stream: &str) -> Vec<String> {
+    by_stream(&gives.0)
+        .remove(stream)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| r.trim_start_matches(stream).to_string())
+        .collect()
+}
+
+/// An `Alert` event from outside, with `n` and `v` of `v`.
+fn alert(secs: i64, v: i64) -> Event {
+    Event::new("Alert")
+        .with_timestamp(at(secs))
+        .with_field("u", "x")
+        .with_field("n", v)
+        .with_field("v", v)
+}
+
+/// `S1` makes `Alert` events of `A`'s events above 2, and `W` reads them a
+/// minute at a time: with a minute of lateness when `late`, and with `W0`
+/// beside it, which reads `Alert` with no lateness, when `beside`.
+fn made_behind(late: bool, beside: bool) -> String {
+    let lateness = if late {
+        "\n    .allowed_lateness(1m)"
+    } else {
+        ""
+    };
+    let beside = if beside {
+        "
+stream W0 = Alert
+    .window(1m)
+    .aggregate(c: count(), s: sum(v))
+    .emit(c: c, s: s)
+"
+    } else {
+        ""
+    };
+    format!(
+        "{EVENTS}stream S1 = A
+    .where(v > 2)
+    .emit as Alert(u: u, n: v, v: v)
+
+stream W = Alert{lateness}
+    .window(1m)
+    .aggregate(c: count(), s: sum(v))
+    .emit(c: c, s: s)
+{beside}"
+    )
+}
+
+/// `A`'s events, and `Alert` events from outside, behind `A` from the
+/// first: at 100 s while `A`'s clock is at 400 s, and at 1,400 s while it
+/// is at 3,000 s.
+fn made_behind_input() -> Vec<Event> {
+    vec![
+        a("a", 0, 1),
+        a("a", 45, 3),
+        a("a", 130, 5),
+        a("a", 400, 7),
+        alert(100, 100),
+        a("b", 1000, 10),
+        a("b", 3000, 12),
+        alert(1400, 102),
+        a("a", 6000, 13),
+    ]
+}
+
+/// `W` reads `Alert`, which `S1` makes and which also comes from outside,
+/// behind `A` from its first event. Its lateness judges the first, at
+/// 100 s, on `A`'s clock, the only one, and drops it. The event starts
+/// `Alert`'s clock all the same, as it does when read, so `W` then waits
+/// for that clock: the event at 1,400 s, while `A`'s clock is at 3,000 s,
+/// is not late, and `W` takes it in its open window. `W` gives what it
+/// gives written without the lateness, and counts as many late events, on
+/// every path that feeds one event at a time.
+#[tokio::test]
+async fn lateness_keeps_what_the_open_window_takes_below_a_made_type() {
+    let input = made_behind_input();
+    let mut failures = Vec::new();
+    for path in ONE_AT_A_TIME {
+        let twin = run_src(&made_behind(false, false), &input, path).await;
+        let late = run_src(&made_behind(true, false), &input, path).await;
+        let (w, w_twin) = (results_of(&late, "W"), results_of(&twin, "W"));
+        assert!(
+            w_twin.iter().any(|r| r.ends_with("c=1 s=102")),
+            "{path:?}: {w_twin:?}"
+        );
+        if w != w_twin || late.1.late_events != twin.1.late_events {
+            failures.push(format!(
+                "{path:?}: W {w:?} against {w_twin:?}, late {} against {}",
+                late.1.late_events, twin.1.late_events
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// What `W`'s lateness drops does not hang on what other streams read: with
+/// `W0` beside it, which reads `Alert` with no lateness, `W` gives what it
+/// gives alone, on every path.
+#[tokio::test]
+async fn lateness_drops_the_same_whether_another_stream_reads_the_type_or_not() {
+    let input = made_behind_input();
+    let mut failures = Vec::new();
+    for path in PATHS {
+        let alone = results_of(&run_src(&made_behind(true, false), &input, path).await, "W");
+        let beside = results_of(&run_src(&made_behind(true, true), &input, path).await, "W");
+        if alone != beside {
+            failures.push(format!("{path:?}: W {alone:?} alone, {beside:?} beside W0"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The same for an input type: `M` reads `A` and `B` with a minute of
+/// lateness, and `B` comes behind `A` from its first event, at 100 s while
+/// `A`'s clock is at 400 s. The lateness drops that event, and it starts
+/// `B`'s clock: `M` then waits for `B`, and takes the event at 1,400 s, while
+/// `A`'s clock is at 3,000 s, in its open window. `M` gives what it gives
+/// written without the lateness, and counts as many late events, on every
+/// path that feeds one event at a time.
+#[tokio::test]
+async fn lateness_on_a_merge_keeps_what_the_open_window_takes_of_a_type_behind() {
+    let program = |lateness: &str| {
+        format!(
+            "{EVENTS}stream M = merge(A, B){lateness}
+    .window(1m)
+    .aggregate(c: count(), u: last(u))
+    .emit(c: c, u: u)
+"
+        )
+    };
+    let input = [
+        a("a", 0, 1),
+        a("a", 45, 3),
+        a("a", 130, 5),
+        a("a", 400, 7),
+        b("z", 100, 1),
+        a("b", 1000, 10),
+        a("b", 3000, 12),
+        b("z", 1400, 2),
+        a("a", 6000, 13),
+    ];
+    let mut failures = Vec::new();
+    for path in ONE_AT_A_TIME {
+        let twin = run_src(&program(""), &input, path).await;
+        let late = run_src(&program("\n    .allowed_lateness(1m)"), &input, path).await;
+        let (m, m_twin) = (results_of(&late, "M"), results_of(&twin, "M"));
+        assert!(
+            m_twin.iter().any(|r| r.ends_with("c=1 u=\"z\"")),
+            "{path:?}: {m_twin:?}"
+        );
+        if m != m_twin || late.1.late_events != twin.1.late_events {
+            failures.push(format!(
+                "{path:?}: M {m:?} against {m_twin:?}, late {} against {}",
+                late.1.late_events, twin.1.late_events
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// With an idle grace, a clock that an event the lateness drops started
+/// moves on once its type goes quiet, as one that a read event started.
+/// The first `Alert` from outside, at 100 s, starts `Alert`'s clock and
+/// holds `W`'s windows from 360 s on; an hour of silence moves both clocks
+/// past them, and `W` gives them at the tick, as `W` written without the
+/// lateness does.
+#[test]
+fn the_idle_grace_moves_a_clock_that_a_dropped_event_started() {
+    let input = &made_behind_input()[..6];
+    // What `W` gives before the silence, at the tick, and at the end.
+    let run = |src: &str| -> [Vec<String>; 3] {
+        let mut engine = load_sync(src);
+        engine.set_idle_grace(Some(StdDuration::from_mins(1)));
+        let mut before = Vec::new();
+        for event in input {
+            before.extend(
+                engine
+                    .process_batch_sync_collect(vec![event.clone()])
+                    .unwrap(),
+            );
+        }
+        engine
+            .tick_sync_at(Instant::now() + StdDuration::from_hours(1))
+            .unwrap();
+        let at_tick = engine.take_collected_outputs();
+        engine.flush_end_of_input_sync().unwrap();
+        let at_end = engine.take_collected_outputs();
+        [before, at_tick, at_end].map(|out| {
+            let results: Vec<String> = out.iter().map(shown).collect();
+            results_of(&(results, LossCounters::default(), 0), "W")
+        })
+    };
+    let twin = run(&made_behind(false, false));
+    assert_eq!(twin[1].len(), 2, "{twin:?}");
+    assert_eq!(run(&made_behind(true, false)), twin);
+}
+
+/// E043 refuses a stream that reads by its name a stream that emits `as`
+/// another type, which would get nothing: in its source, a merge, a join,
+/// a sequence, a `.not()`, and a step of the named pattern it reads. The
+/// same pattern reading the type matches.
+#[test]
+fn a_named_pattern_that_reads_by_name_a_stream_that_emits_as_is_refused() {
+    let by_name = format!(
+        "{EVENTS}stream S1 = A
+    .window(1m)
+    .aggregate(n: count(), u: last(u), v: sum(v))
+    .emit as Alert(u: u, n: n, v: v)
+
+pattern P = S1 as s -> B where u == s.u within 3m
+
+stream W = P
+    .emit(u: s.u, n: s.n)
+"
+    );
+    let by_type = by_name.replace("pattern P = S1 as s", "pattern P = Alert as s");
+    let mut engine = load_sync(&by_type);
+    let mut out = Vec::new();
+    for event in [
+        a("a", 0, 1),
+        a("a", 30, 2),
+        a("a", 70, 3),
+        b("a", 80, 4),
+        a("a", 200, 5),
+    ] {
+        out.extend(engine.process_batch_sync_collect(vec![event]).unwrap());
+    }
+    engine.flush_end_of_input_sync().unwrap();
+    out.extend(engine.take_collected_outputs());
+    assert!(out.iter().any(|e| &*e.event_type == "W"), "{out:?}");
+    let refused = Engine::new_sync()
+        .load(&varpulis_parser::parse(&by_name).unwrap())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("pattern 'P', which stream 'W' reads, has a step that reads 'S1'"),
+        "{refused}"
+    );
 }
 
 /// The nodes of a topology, by name, and its edges, from a name to a name,

@@ -211,6 +211,8 @@ pub struct Engine {
     /// Per-source watermark tracker for event-time processing
     pub(super) watermark_tracker: Option<PerSourceWatermarkTracker>,
     /// Each input event type's clock: the latest timestamp read of that type.
+    /// Its first input event with a usable time starts it, even one that
+    /// every stream of the type drops for coming too late.
     /// A time window closes once the clocks of the types feeding it have
     /// passed its end (plus the out-of-orderness its stream declares), on any
     /// event of those types, not only one that reaches the window.
@@ -219,7 +221,8 @@ pub struct Engine {
     /// time moves on with the wall clock (see [`Self::set_idle_grace`]).
     pub(super) idle_grace: Option<std::time::Duration>,
     /// Per input event type, the latest event time read and the wall-clock
-    /// instant it was read at; kept only while an idle grace is set.
+    /// instant its last input event came at, one that every stream of the
+    /// type drops included; kept only while an idle grace is set.
     pub(super) source_seen: FxHashMap<String, (DateTime<Utc>, std::time::Instant)>,
     /// The time of the first input event read, and the wall-clock instant
     /// it was read at (after a restore, the latest time the snapshot had
@@ -232,7 +235,9 @@ pub struct Engine {
     pub(super) unread_clock: Option<DateTime<Utc>>,
     /// The streams holding a time window or an absence, upstream first, with
     /// the types feeding them (`dispatch::WindowCloser`); `None` once the
-    /// streams or the types with a clock have changed.
+    /// streams have changed, after a restore, and once a type that streams
+    /// make gets a clock (`made_unclocked`). An input type is in it before
+    /// it has a clock, and holds nothing back until then.
     pub(super) window_close_order: Option<Arc<[dispatch::WindowCloser]>>,
     /// The list a clock's close runs a stream's closed time windows from, a
     /// few at a time (`dispatch::CLOSES_AT_ONCE`), kept from one close to
@@ -241,12 +246,16 @@ pub struct Engine {
     pub(super) closes: Vec<dispatch::DatedEvents>,
     /// What reaches each stream that declares `.allowed_lateness()`, which
     /// its clock waits for (`dispatch::Upstream`); `None` once the streams
-    /// or the types with a clock have changed.
+    /// have changed, after a restore, and once a type that streams make gets
+    /// a clock (`made_unclocked`). An input type is in it before it has a
+    /// clock, and holds nothing back until then.
     pub(super) lateness_sources: Option<Arc<FxHashMap<String, dispatch::Upstream>>>,
     /// The types that streams make, that a stream reads, and that
     /// `window_close_order` or `lateness_sources` left out for having no
-    /// clock yet: the first event of one from outside starts its clock, and
-    /// both are worked out again with it.
+    /// clock yet: the first event of one from outside with a usable time
+    /// starts its clock, whether a stream reads that event or every stream
+    /// of the type drops it for coming too late, and both are worked out
+    /// again with it.
     pub(super) made_unclocked: rustc_hash::FxHashSet<String>,
     /// What a stream declared with `.watermark(out_of_order: X)`: its windows
     /// close that much later on the clock.
