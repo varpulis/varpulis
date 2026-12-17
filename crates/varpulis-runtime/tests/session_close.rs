@@ -207,11 +207,12 @@ async fn the_streams_below_a_swept_keyed_session_window_take_what_the_clock_give
     swept_as_the_clock_closes(&keyed()).await;
 }
 
-/// Session windows in chains, each with its `.aggregate()`: one sweep
-/// closes the sessions of the first window of each chain, and the session
-/// of the second that their results open, as the end of the input closes
-/// both in one pass. The sweep takes the streams upstream first, whatever
-/// their names.
+/// Session windows in chains, each with its `.aggregate()`, the second
+/// reading the first by its name: one sweep closes the sessions of the
+/// first window of each chain, and the session of the second that their
+/// results open, as the end of the input closes both in one pass. The
+/// sweep takes the streams in the order the clock closes their windows,
+/// whatever their names.
 #[tokio::test]
 async fn one_sweep_closes_a_session_window_and_the_one_below_it() {
     let mut src = String::from("event A:\n    u: str\n    v: int\n\n");

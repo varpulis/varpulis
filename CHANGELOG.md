@@ -1007,22 +1007,19 @@ does not keep the state of a `.forecast()` (above).
   sessions go the earliest first, and by key at one instant. The streams
   below take each result under their lateness and hold-back rules, and
   count what they drop in the counters the clock's results count in. The
-  sweep takes the streams upstream first, as the clock does: a session
-  that a swept result opens in a session window below closes in the same
-  sweep once it has expired.
+  sweep takes the streams in the order the clock closes their windows.
 - A session window closes many sessions at once in time in proportion to
   their number.
 
-### Fixed: in a context, a stream takes each result once
+### Fixed: a stream takes each result of its own context's streams once
 
-- A context sends a stream's results to the other context that reads the
-  stream, and never back to itself: its engine gives them to the streams
-  of the context that read the stream. A stream that reads a stream of
-  its own context takes each of its results once, as in an engine without
-  contexts: the result of each event, of a window the clock closes, of a
-  session the periodic sweep closes. A stream read in its own context and
-  in another takes each result once in each, whichever of the two comes
-  first in the program.
+- A context does not send a stream's results back into itself: its engine
+  gives them to the streams of the context. A stream that reads a stream
+  of its own context takes each of its results once, as in an engine
+  without contexts: the result of each event, of a window the clock
+  closes, of a session the periodic sweep closes. A stream read in its own
+  context and in another takes each result once in each, whichever of the
+  two comes first in the program.
 
 ### Changed (breaking): results that change, in windows
 

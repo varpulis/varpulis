@@ -452,9 +452,8 @@ pub struct ContextRuntime {
     engine_output_rx: mpsc::Receiver<Event>,
     /// Senders to all contexts, by name
     all_context_txs: FxHashMap<String, mpsc::Sender<ContextMessage>>,
-    /// event_type → the other context that reads it, where this context's
-    /// output of that type goes. Its engine gives that output to its own
-    /// streams.
+    /// event_type → the context that this context's output of that type
+    /// goes to, besides `output_tx`.
     output_routing: FxHashMap<String, String>,
     /// Shutdown signal receiver
     shutdown_rx: watch::Receiver<bool>,
@@ -478,11 +477,9 @@ impl std::fmt::Debug for ContextRuntime {
 impl ContextRuntime {
     /// Create a new context runtime.
     ///
-    /// `output_routing` names, for an event type, the other context that
-    /// reads it: the context sends its output of that type there, and to
-    /// `output_tx`. Its engine gives that output to its own streams, so a
-    /// table that named the context itself would give them each event
-    /// twice.
+    /// The runtime sends each event its engine gives to `output_tx`, and to
+    /// the context that `output_routing` names for the event's type, if
+    /// any.
     #[allow(clippy::too_many_arguments)]
     pub const fn new(
         name: String,
@@ -515,8 +512,9 @@ impl ContextRuntime {
         self
     }
 
-    /// Drain engine output events and route them to the other context
-    /// that reads them, if any, and the main output channel.
+    /// Drain the engine's output events: each goes to the main output
+    /// channel, and to the context that `output_routing` names for its
+    /// type, if any.
     fn drain_and_route_output(&mut self) {
         while let Ok(output_event) = self.engine_output_rx.try_recv() {
             self.output_events_emitted += 1;
@@ -905,8 +903,9 @@ impl ContextOrchestrator {
             // Filter the program to only include this context's streams
             let filtered_program =
                 filter_program_for_context(program, ctx_name, &context_map_clone);
-            // Where this context's output goes: the other contexts that
-            // read it. Its engine gives it to its own streams.
+            // Where this context's output goes besides its output channel:
+            // a table without this context's streams, which never names it.
+            // Its engine gives that output to its own streams.
             let output_routing = Self::routing(program, &context_map_clone, Some(ctx_name));
             let shutdown_rx = shutdown_tx.subscribe();
             let ctx_ack_tx = ack_tx.clone();
@@ -1121,18 +1120,21 @@ impl ContextOrchestrator {
         &self.ingress_routing
     }
 
-    /// Where events go by type, by the streams of the contexts that read
-    /// them. Each type a stream of a context reads goes to that context;
-    /// then a stream of a context that a stream of a context reads by its
-    /// name goes to the reader's context. Where two streams read a type,
-    /// the later one decides.
+    /// Where events go by type: to the context of a stream that reads
+    /// them. Two passes run over the streams of the contexts, in program
+    /// order, and in each a later stream replaces what an earlier one gave
+    /// a type, so the table names one context per type. The first pass
+    /// gives each type a stream's source reads to that stream's context.
+    /// The second gives a stream that has a context to the context of each
+    /// stream whose source is that stream's name alone (`stream T = S`).
+    /// It runs last, so such a reader decides over a join, a merge or a
+    /// pattern that reads the stream, whatever their order in the program.
     ///
-    /// With `outside`, the streams of that context are left out: this is
-    /// where that context's output goes, only to the other contexts that
-    /// read it. A type that the whole table sends to another context goes
-    /// there still; one it sends to that context itself goes to the
-    /// context of another stream that reads it, chosen as above, or
-    /// nowhere.
+    /// With `outside`, the streams of that context are left out, so the
+    /// table never names it: this is where that context sends its output.
+    /// A type that the whole table gives to another context goes there
+    /// still; one it gives to that context itself goes to the context of
+    /// another stream that reads it, chosen as above, or nowhere.
     fn routing(
         program: &Program,
         context_map: &ContextMap,

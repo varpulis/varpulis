@@ -2457,9 +2457,8 @@ impl Engine {
 
     /// [`Self::flush_expired_sessions`], under the budget its caller entered.
     ///
-    /// The streams come in the order the clock closes their windows,
-    /// upstream first, so what a session gives reaches the session windows
-    /// below it before the sweep looks at them.
+    /// The streams come in the order the clock closes their windows
+    /// ([`Self::window_close_order`]).
     #[cfg(feature = "async-runtime")]
     async fn flush_expired_sessions_unscoped(&mut self) -> Result<(), super::error::EngineError> {
         let now = chrono::Utc::now();
