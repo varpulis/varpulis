@@ -976,6 +976,15 @@ does not keep the state of a `.forecast()` (above).
   (`x > b.x`). A bare alias in a condition names a field of the event. The
   validator reads a pattern as the engine compiles it, however its steps
   are joined: `(A or B) -> C -> all D` ends in a closure.
+- E045 refuses a closure that ends a pattern and that nothing ends, read
+  as the engine compiles the pattern, however its steps are joined: no
+  `within` bounds it (a stream's `.within()` bounds the sequence written in
+  it, a named pattern's `within` the pattern), it is not a trend, and under
+  `.strict()` it refuses no event: it has no condition, and the pattern
+  reads no type but its own, in its steps and its `.not()`s. A step written
+  in a stream, or a `.not()`, that names a stream which only filters reads
+  that stream's source, with its filter; a bare alias in a condition names
+  a field of the event.
 - `EventTimeWindow` has two provided methods, `last_instant` and
   `close_next_dated`. Each time window has `close_through_dated`, and a
   session window and a partitioned session window `check_expired_dated`:

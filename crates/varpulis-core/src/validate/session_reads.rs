@@ -184,81 +184,188 @@ fn session_goes_on(source: &StreamSource, ops: &[StreamOp]) -> bool {
 /// Whether time completes some of a stream's matches, as the pattern engine
 /// decides on the pattern it compiles of the stream (`completes_on_time`):
 /// a negated step, or a closure that ends the pattern under `.longest()` or
-/// `.subsets()`. With no mode written, a pattern takes `.longest()` when one
-/// of its closures is a trend ([`is_trend`]), `.each()` otherwise.
-///
-/// The engine reads the sequence written in the stream when the stream has
-/// a `->` or a `sequence()` source, and the named pattern its source names
-/// otherwise; any other stream has no pattern.
+/// `.subsets()` ([`Compiled::emits_at_end`]).
 fn time_completes(
     patterns: &BTreeMap<&str, &SasePatternExpr>,
     source: &StreamSource,
     ops: &[StreamOp],
 ) -> bool {
-    let clauses: Vec<&FollowedByClause> = ops
-        .iter()
-        .filter_map(|op| match op {
-            StreamOp::FollowedBy(clause) => Some(clause),
+    let Some(pattern) = Compiled::of(source, ops, &|name| patterns.get(name).copied()) else {
+        return false;
+    };
+    // No step written in a stream is negated: a `.not()` cancels a run, and
+    // time completes none.
+    let negated = match &pattern {
+        Compiled::Written { .. } => false,
+        Compiled::Named { expr, .. } => expr
+            .items()
+            .iter()
+            .any(|item| item.event_type.starts_with('!')),
+    };
+    negated || (pattern.ends_on_closure(&|_| true).is_some() && pattern.emits_at_end(ops))
+}
+
+/// The pattern the engine compiles of a stream (`compile_sase_detection`),
+/// as E017 and E045 read it: the sequence written in the stream when it has
+/// a `->` or a `sequence()` source, the named pattern its source names
+/// otherwise. Any other stream has none.
+pub(super) enum Compiled<'a> {
+    /// The stream's source, then its `->` steps.
+    Written {
+        source: &'a StreamSource,
+        clauses: Vec<&'a FollowedByClause>,
+    },
+    /// The named pattern the stream's source names.
+    Named {
+        name: &'a str,
+        expr: &'a SasePatternExpr,
+    },
+}
+
+/// A closure of a stream's pattern: a `->` step that is `all` or a trend
+/// operator, or an item of a named pattern that repeats.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Closure<'a> {
+    /// The name it reads, as written.
+    pub(super) event_type: &'a str,
+    pub(super) alias: Option<&'a str>,
+    /// Its `where`.
+    pub(super) filter: Option<&'a Expr>,
+    /// Whether it is `.increasing()` or `.decreasing()`.
+    pub(super) monotonic: bool,
+}
+
+impl<'a> From<&'a FollowedByClause> for Closure<'a> {
+    fn from(clause: &'a FollowedByClause) -> Self {
+        Self {
+            event_type: &clause.event_type,
+            alias: clause.alias.as_deref(),
+            filter: clause.filter.as_ref(),
+            monotonic: clause.monotonic.is_some(),
+        }
+    }
+}
+
+impl<'a> From<&'a SasePatternItem> for Closure<'a> {
+    fn from(item: &'a SasePatternItem) -> Self {
+        Self {
+            event_type: &item.event_type,
+            alias: item.alias.as_deref(),
+            filter: item.filter.as_ref(),
+            monotonic: item.monotonic.is_some(),
+        }
+    }
+}
+
+impl<'a> Compiled<'a> {
+    /// The pattern the engine compiles of a stream, if any. `pattern` finds
+    /// a named pattern by its name.
+    pub(super) fn of(
+        source: &'a StreamSource,
+        ops: &'a [StreamOp],
+        pattern: &dyn Fn(&str) -> Option<&'a SasePatternExpr>,
+    ) -> Option<Self> {
+        let clauses: Vec<&FollowedByClause> = ops
+            .iter()
+            .filter_map(|op| match op {
+                StreamOp::FollowedBy(clause) => Some(clause),
+                _ => None,
+            })
+            .collect();
+        if !clauses.is_empty() || matches!(source, StreamSource::Sequence(_)) {
+            return Some(Self::Written { source, clauses });
+        }
+        match source {
+            StreamSource::Ident(name) => pattern(name).map(|expr| Self::Named { name, expr }),
             _ => None,
-        })
-        .collect();
-    // Whether a step is negated, whether the pattern ends on a closure, and
-    // whether a closure is a trend.
-    let (negated, ends_in_closure, trend) = if !clauses.is_empty()
-        || matches!(source, StreamSource::Sequence(_))
-    {
-        // The source, a closure for `all`, then the `->` steps, a closure
-        // each for `all` or a trend operator; none is negated. No
-        // condition of the source's own reads its alias: a `.where()`
-        // before the first `->` that does is refused (E022).
-        let aliases = sequence_aliases(source, &clauses);
+        }
+    }
+
+    /// The closure the pattern ends on that `pick` takes, if any: one after
+    /// which the pattern accepts its run (`has_final_kleene`). A sequence
+    /// written in a stream ends on its last `->` step. Its source ends it
+    /// only when it has no `->`, and is then a `sequence()`, whose steps
+    /// take one event each.
+    pub(super) fn ends_on_closure(
+        &self,
+        pick: &dyn Fn(Closure<'a>) -> bool,
+    ) -> Option<Closure<'a>> {
+        match self {
+            Self::Written { clauses, .. } => clauses
+                .last()
+                .filter(|clause| is_step_closure(clause))
+                .map(|clause| Closure::from(*clause))
+                .filter(|closure| pick(*closure)),
+            Self::Named { expr, .. } => ends_on_closure(expr, None, pick),
+        }
+    }
+
+    /// Whether the engine emits a match when its closure ends, as under
+    /// `.longest()` or `.subsets()` (`resolved_emission_mode`): the mode
+    /// written, or with none, `.longest()` when one of its closures is a
+    /// trend, `.each()` otherwise.
+    pub(super) fn emits_at_end(&self, ops: &[StreamOp]) -> bool {
+        let written = ops.iter().rev().find_map(|op| match op {
+            StreamOp::EmissionMode(mode) => Some(mode),
+            _ => None,
+        });
+        match written {
+            Some(mode) => !matches!(mode, EmissionMode::Each),
+            None => self
+                .closures()
+                .into_iter()
+                .any(|closure| self.is_trend(closure)),
+        }
+    }
+
+    /// The closures that may be trends. A sequence written in a stream has
+    /// one for each `->` step that is `all` or a trend operator. Its source
+    /// is a closure for `all`, and never a trend: no condition of the
+    /// source's own reads its alias, and a `.where()` before the first `->`
+    /// that does is refused (E022).
+    fn closures(&self) -> Vec<Closure<'a>> {
+        match self {
+            Self::Written { clauses, .. } => clauses
+                .iter()
+                .filter(|clause| is_step_closure(clause))
+                .map(|clause| Closure::from(*clause))
+                .collect(),
+            Self::Named { expr, .. } => expr
+                .items()
+                .into_iter()
+                .filter(|item| is_closure(item))
+                .map(Closure::from)
+                .collect(),
+        }
+    }
+
+    /// Whether a closure of the pattern is a trend, as the engine finds one
+    /// (`is_greedy`): it takes its events as an alias, with `.increasing()`
+    /// or `.decreasing()`, or with a condition that reads that alias
+    /// ([`condition_reads`]), which knows the aliases of the pattern's steps.
+    pub(super) fn is_trend(&self, closure: Closure<'_>) -> bool {
+        let aliases = self.aliases();
         let is_alias = |name: &str| aliases.contains(&name);
-        let closure = |clause: &FollowedByClause| clause.match_all || clause.monotonic.is_some();
-        (
-            false,
-            clauses.last().is_some_and(|clause| closure(clause)),
-            clauses.iter().any(|clause| {
-                closure(clause)
-                    && is_trend(
-                        clause.alias.as_deref(),
-                        clause.monotonic.is_some(),
-                        clause.filter.as_ref(),
-                        &is_alias,
-                    )
-            }),
-        )
-    } else {
-        let Some(expr) = (match source {
-            StreamSource::Ident(name) => patterns.get(name.as_str()),
-            _ => None,
-        }) else {
-            return false;
-        };
-        let items = expr.items();
-        let is_alias = |name: &str| items.iter().any(|item| item.alias.as_deref() == Some(name));
-        (
-            items.iter().any(|item| item.event_type.starts_with('!')),
-            ends_on_closure(expr, false),
-            items.iter().any(|item| {
-                is_closure(item)
-                    && is_trend(
-                        item.alias.as_deref(),
-                        item.monotonic.is_some(),
-                        item.filter.as_ref(),
-                        &is_alias,
-                    )
-            }),
-        )
-    };
-    let written = ops.iter().rev().find_map(|op| match op {
-        StreamOp::EmissionMode(mode) => Some(mode),
-        _ => None,
-    });
-    let at_end = match written {
-        Some(mode) => !matches!(mode, EmissionMode::Each),
-        None => trend,
-    };
-    negated || (ends_in_closure && at_end)
+        closure.alias.is_some_and(|alias| {
+            closure.monotonic
+                || closure
+                    .filter
+                    .is_some_and(|filter| condition_reads(filter, alias, &is_alias))
+        })
+    }
+
+    /// The aliases its steps take their events as, which a step's condition
+    /// reads them by.
+    fn aliases(&self) -> Vec<&'a str> {
+        match self {
+            Self::Written { source, clauses } => sequence_aliases(source, clauses),
+            Self::Named { expr, .. } => expr
+                .items()
+                .into_iter()
+                .filter_map(|item| item.alias.as_deref())
+                .collect(),
+        }
+    }
 }
 
 /// The aliases the steps of a sequence written in a stream take their
@@ -278,21 +385,30 @@ fn sequence_aliases<'a>(
     aliases
 }
 
-/// Whether the pattern the engine compiles of `expr` ends on a closure: one
-/// after which the pattern accepts its run (`has_final_kleene`). `before`
-/// says whether what precedes `expr` ends on one, which an empty sequence
-/// passes on.
-fn ends_on_closure(expr: &SasePatternExpr, before: bool) -> bool {
+/// The closure the pattern the engine compiles of `expr` ends on that
+/// `pick` takes, if any: one after which the pattern accepts its run
+/// (`has_final_kleene`). `before` is the one what precedes `expr` ends on,
+/// which an empty sequence passes on.
+fn ends_on_closure<'a>(
+    expr: &'a SasePatternExpr,
+    before: Option<Closure<'a>>,
+    pick: &dyn Fn(Closure<'a>) -> bool,
+) -> Option<Closure<'a>> {
     match expr {
-        SasePatternExpr::Seq(items) => items.last().map_or(before, is_closure),
+        SasePatternExpr::Seq(items) => match items.last() {
+            Some(item) => {
+                Some(Closure::from(item)).filter(|closure| is_closure(item) && pick(*closure))
+            }
+            None => before,
+        },
         SasePatternExpr::FollowedBy(parts) => parts
             .iter()
-            .fold(before, |before, part| ends_on_closure(part, before)),
+            .fold(before, |before, part| ends_on_closure(part, before, pick)),
         SasePatternExpr::Or(alternatives) => alternatives
             .iter()
-            .any(|alternative| ends_on_closure(alternative, before)),
+            .find_map(|alternative| ends_on_closure(alternative, before, pick)),
         // Its operands are single events, and it ends in a state of its own.
-        SasePatternExpr::And(_) => false,
+        SasePatternExpr::And(_) => None,
     }
 }
 
@@ -303,19 +419,10 @@ fn is_closure(item: &SasePatternItem) -> bool {
     item.kleene.is_some() && !item.event_type.starts_with('!')
 }
 
-/// Whether a closure is a trend, as the engine finds one (`is_greedy`): it
-/// takes its events as an alias, with `.increasing()` or `.decreasing()`,
-/// or with a condition that reads that alias ([`condition_reads`]).
-/// `is_alias` says which names the pattern's steps take their events as.
-fn is_trend(
-    alias: Option<&str>,
-    monotonic: bool,
-    filter: Option<&Expr>,
-    is_alias: &dyn Fn(&str) -> bool,
-) -> bool {
-    alias.is_some_and(|alias| {
-        monotonic || filter.is_some_and(|filter| condition_reads(filter, alias, is_alias))
-    })
+/// Whether the engine compiles a `->` step as a closure: `all`, or a trend
+/// operator, which takes each event that keeps the trend.
+fn is_step_closure(clause: &FollowedByClause) -> bool {
+    clause.match_all || clause.monotonic.is_some()
 }
 
 /// Whether the condition the engine makes of a step's `filter` reads the

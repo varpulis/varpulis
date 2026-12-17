@@ -416,6 +416,22 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "3:5:",
         "it has no condition and the pattern reads no type but `B`",
     ),
+    // A named pattern takes its `within` in its declaration: a `.within()`
+    // on the stream that reads it is not read (E020), and ends nothing.
+    (
+        "pattern P = A as a -> all B as b\nstream S = P\n    .within(1m)\n    .emit(x: a.x)\n",
+        "2:1:",
+        "hint: add `within ...` to `pattern P = ...`: each run ends when it passes",
+    ),
+    // With no mode written, a pattern with a trend takes `.longest()`: the
+    // closure that ends it would give its match when its `within` passes.
+    (
+        "stream S = A as a\n    -> all B where x > b.x as b\n    -> all C as c\n    \
+         .emit(n: count(c))\n",
+        "3:5:",
+        "`all C`, which ends the pattern, with no `.within()`: nothing ends the closure, so \
+         the stream never emits",
+    ),
     // H28: the stream outputs each event `.emit()` makes, as it makes it.
     // What came after acted on nothing it output: `.where(p == 999)` let
     // every event through, and a second `.emit()` output a second event.
