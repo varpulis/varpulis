@@ -997,6 +997,30 @@ does not keep the state of a `.forecast()` (above).
   alias in a condition, and `calls_a_function`: the validator and the
   pattern engine share them.
 
+### Fixed: what a sweep closes reaches the streams below
+
+- A session that a sweep of the wall clock closes
+  (`Engine::flush_expired_sessions`, which a context runs for its session
+  windows) runs below its window as a session the clock closes, and its
+  result goes where the clock sends one: to the streams that read the
+  stream, and to the output if the stream sends its results there. The
+  sessions go the earliest first, and by key at one instant. The streams
+  below take each result under their lateness and hold-back rules, and
+  count what they drop in the counters the clock's results count in. The
+  sweep takes the streams in the order the clock closes their windows.
+- A session window closes many sessions at once in time in proportion to
+  their number.
+
+### Fixed: a stream takes each result of its own context's streams once
+
+- A context does not send a stream's results back into itself: its engine
+  gives them to the streams of the context. A stream that reads a stream
+  of its own context takes each of its results once, as in an engine
+  without contexts: the result of each event, of a window the clock
+  closes, of a session the periodic sweep closes. A stream read in its own
+  context and in another takes each result once in each, whichever of the
+  two comes first in the program.
+
 ### Changed (breaking): results that change, in windows
 
 What a program gave before, and what it gives now, as the docs say. Every

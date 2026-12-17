@@ -1,8 +1,8 @@
 //! Unified pipeline execution for the Varpulis engine
 //!
-//! This module provides a single `execute_pipeline` function that replaces
-//! the previously triplicated pipeline logic (process_stream, process_join_result,
-//! process_post_window).
+//! `execute_pipeline` runs a stream's operations from a given one: an
+//! event from the first, a join's result, and what a window closes from
+//! the operation after the window.
 
 use std::sync::Arc;
 
@@ -250,10 +250,11 @@ impl SkipFlags {
 
 /// Execute operations `stream.operations[start_idx..]` on the given events (async version).
 ///
-/// This is the single unified pipeline that replaces:
+/// The one pipeline its callers share:
 /// - `process_stream_with_functions` (start_idx = 0, SkipFlags::none())
 /// - `process_join_result` (start_idx = 0, SkipFlags::for_join())
-/// - `process_post_window` (start_idx = window_idx + 1, SkipFlags::for_post_window())
+/// - `run_closed_async`, for what a window closes, on the clock or by a
+///   sweep (start_idx = window_idx + 1, SkipFlags::for_post_window())
 ///
 /// Requires async-runtime for `.to()` and `.enrich()` operations.
 #[cfg(feature = "async-runtime")]

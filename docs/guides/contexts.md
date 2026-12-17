@@ -290,7 +290,8 @@ If no events arrive after a session's last event, the event-driven mechanism nev
 
 1. Runs every `gap` duration (matching the session window's configured gap)
 2. Checks all session windows for partitions where `last_event_time + gap < now`
-3. Closes expired sessions, the earliest first, and pushes each one on its own through the rest of the pipeline (aggregate, having, emit, etc.): the result of an `.aggregate()` carries the session's last event plus the gap
+3. Closes expired sessions, the earliest first and by key when two end together, and runs each one on its own as the clock runs a session it closes: through the rest of the pipeline (aggregate, having, emit, etc.), the result of an `.aggregate()` carrying the session's last event plus the gap, then through the streams that read the stream
+4. Takes the streams in the order the clock closes their windows
 
 This ensures stale sessions are emitted even when a stream goes idle.
 
@@ -327,8 +328,10 @@ At the end of a bounded input (`varpulis simulate`), every session closes, as ev
 1. External events enter through the `ContextOrchestrator`
 2. The orchestrator looks up the event type in its ingress routing table
 3. The event is sent to the correct context via a bounded `mpsc` channel
-4. The context's `ContextRuntime` processes the event through its local `Engine`
-5. Cross-context emits are forwarded via additional `mpsc` channels
+4. The context's `ContextRuntime` processes the event through its local `Engine`, which gives a stream's results to the streams of the context that read it, as an engine without contexts does
+5. A result that goes to another context goes through that context's bounded `mpsc` channel. A context does not send a stream's results back into itself: its engine gives them to the streams of the context
+
+A stream that reads a stream of its own context takes each of its results once: the result of each event, of a window the clock closes, of a session the periodic sweep closes. A stream read in its own context and in another takes each result once in each, whichever of the two comes first in the program.
 
 ### Backward Compatibility
 

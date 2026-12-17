@@ -631,8 +631,16 @@ struct OpenSession {
 #[derive(Debug)]
 pub struct SessionWindow {
     gap: Duration,
-    /// Disjoint, by start, each more than `gap` from the next.
+    /// The sessions from `first_open` on: disjoint, by start, each more
+    /// than `gap` from the next.
     sessions: Vec<OpenSession>,
+    /// Where the open sessions start in `sessions`. A close takes the first
+    /// open session and moves past it. The places before are those of
+    /// closed sessions; they go at once when they are as many as the open
+    /// sessions, which then move to the front. The open sessions moved are
+    /// never more than the closed ones whose places go, so closing N
+    /// sessions takes time in proportion to N.
+    first_open: usize,
     /// The time a session closed would still take: its last event plus the
     /// gap, for the latest session closed; before any, the bound the window
     /// was opened with for its key.
@@ -646,6 +654,7 @@ impl SessionWindow {
         Self {
             gap,
             sessions: Vec::new(),
+            first_open: 0,
             closed_through: None,
             clock: None,
             late_events: 0,
@@ -729,7 +738,12 @@ impl SessionWindow {
 
     /// Whether a session is open.
     pub fn has_open_sessions(&self) -> bool {
-        !self.sessions.is_empty()
+        !self.open().is_empty()
+    }
+
+    /// The open sessions, by start.
+    fn open(&self) -> &[OpenSession] {
+        &self.sessions[self.first_open..]
     }
 
     /// Events dropped for coming too late.
@@ -751,7 +765,7 @@ impl SessionWindow {
     fn insert(&mut self, event: SharedEvent) {
         let ts = event.timestamp;
         let gap = self.gap;
-        let idx = self.sessions.partition_point(|s| later(s.end, gap) < ts);
+        let idx = self.first_open + self.open().partition_point(|s| later(s.end, gap) < ts);
         match self.sessions.get_mut(idx) {
             Some(session) if ts >= earlier(session.start, gap) => {
                 session.start = session.start.min(ts);
@@ -793,9 +807,9 @@ impl EventTimeWindow for SessionWindow {
             return false;
         }
         let gap = self.gap;
-        let joins = self
-            .sessions
-            .get(self.sessions.partition_point(|s| later(s.end, gap) < ts))
+        let open = self.open();
+        let joins = open
+            .get(open.partition_point(|s| later(s.end, gap) < ts))
             .is_some_and(|s| ts >= earlier(s.start, gap));
         if !joins && clock.is_some_and(|clock| clock > later(ts, gap)) {
             return false;
@@ -811,19 +825,25 @@ impl EventTimeWindow for SessionWindow {
     /// The session closes at its last event plus the gap, its last
     /// instant.
     fn close_next_dated(&mut self, wm: DateTime<Utc>) -> Option<(WindowEnd, Vec<SharedEvent>)> {
-        let closes = later(self.sessions.first()?.end, self.gap);
+        let session = self.sessions.get_mut(self.first_open)?;
+        let closes = later(session.end, self.gap);
         // The latest time a date holds, the end of a bounded input, closes
         // every session, one whose close is held there too.
         if wm <= closes && wm != DateTime::<Utc>::MAX_UTC {
             return None;
         }
-        let mut session = self.sessions.remove(0);
+        let mut events = std::mem::take(&mut session.events);
+        self.first_open += 1;
+        if self.first_open * 2 >= self.sessions.len() {
+            self.sessions.drain(..self.first_open);
+            self.first_open = 0;
+        }
         self.closed_through = Some(self.closed_through.map_or(closes, |c| c.max(closes)));
-        Some((WindowEnd::Through(closes), session.events.take_all()))
+        Some((WindowEnd::Through(closes), events.take_all()))
     }
 
     fn wake_at(&self) -> Option<DateTime<Utc>> {
-        let at = match self.sessions.first() {
+        let at = match self.open().first() {
             Some(session) => session.end,
             // Two gaps past where its sessions closed. A window opened again
             // for its key from then on takes nothing at or before where they
@@ -853,13 +873,13 @@ impl EventTimeWindow for SessionWindow {
     }
 
     fn is_empty(&self) -> bool {
-        self.sessions.is_empty()
+        self.open().is_empty()
     }
 
     fn checkpoint_partition(&self) -> PartitionedWindowCheckpoint {
         PartitionedWindowCheckpoint {
             events: self
-                .sessions
+                .open()
                 .iter()
                 .flat_map(|s| s.events.serialized())
                 .collect(),
@@ -875,6 +895,7 @@ impl EventTimeWindow for SessionWindow {
     fn restore_partition(&mut self, cp: &PartitionedWindowCheckpoint) {
         // The sessions are rebuilt from the events' times.
         self.sessions.clear();
+        self.first_open = 0;
         for se in &cp.events {
             self.insert(Arc::new(Event::from(se.clone())));
         }
@@ -2944,6 +2965,37 @@ mod tests {
             dated(&session.check_expired_dated(at(100.0))),
             [(at(17.0), 2)]
         );
+    }
+
+    /// 100,000 sessions of one event each close, 60,000 then the rest, each
+    /// at its last instant, the earliest first, in time in proportion to
+    /// their number. A close moves no open session, and the places of the
+    /// closed ones go once they are as many as the open ones.
+    #[test]
+    fn a_session_window_closes_a_hundred_thousand_sessions_in_linear_time() {
+        const N: i64 = 100_000;
+        let mut session = SessionWindow::new(Duration::seconds(1));
+        for i in 0..N {
+            assert!(session.add(ev(3.0 * i as f64)));
+        }
+        let started = std::time::Instant::now();
+        let mut closed = session.close_through_dated(at(180_000.0));
+        assert_eq!(closed.len(), 60_000);
+        assert_eq!(session.open().len(), 40_000);
+        assert!(
+            session.first_open <= session.open().len(),
+            "{} places of closed sessions held",
+            session.first_open
+        );
+        closed.extend(session.close_through_dated(DateTime::<Utc>::MAX_UTC));
+        let took = started.elapsed();
+        assert!(session.sessions.is_empty());
+        assert_eq!(closed.len(), N as usize);
+        for (i, (end, events)) in (0..N).zip(&closed) {
+            assert_eq!(end.last_instant(), at(3.0 * i as f64 + 1.0), "session {i}");
+            assert_eq!(events.len(), 1, "session {i}");
+        }
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
     }
 
     /// A partitioned window gives its windows by last instant, whatever the
