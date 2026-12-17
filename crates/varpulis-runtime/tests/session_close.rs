@@ -3,14 +3,15 @@
 //! context runs for its session windows) runs each session it finds
 //! expired below its window as the clock runs one it closes: the streams
 //! that read the stream get its result, in the same order, under the same
-//! rules, counted in the same counters, after a restore too. And many
-//! sessions closed at once each give their result at their time.
+//! rules and the same budget, counted in the same counters, after a
+//! restore too. And many sessions closed at once each give their result at
+//! their time.
 
 use chrono::{DateTime, Utc};
 use tokio::sync::mpsc;
 use varpulis_runtime::codec::{deserialize, serialize, CheckpointFormat};
 use varpulis_runtime::persistence::EngineCheckpoint;
-use varpulis_runtime::{Engine, Event, LossCounters};
+use varpulis_runtime::{Engine, EvalBudget, Event, LossCounters};
 
 /// A session window of a minute, and below it a window, a join and a
 /// pattern.
@@ -243,6 +244,63 @@ async fn one_sweep_closes_a_session_window_and_the_one_below_it() {
         );
     }
     assert_eq!(swept.end().await.0, Vec::<String>::new());
+}
+
+/// Each session a sweep closes is an input event of its own, with its
+/// whole budget, the streams below included, as each session the clock
+/// closes is. Under budgets too small for a result below, and under
+/// budgets that hold one session's results below and not fifty sessions',
+/// the sweep gives what the clock gives, the results it cuts included.
+#[tokio::test]
+async fn each_session_a_sweep_closes_has_its_whole_budget_below_its_window() {
+    let src = "
+event A:
+    u: str
+    v: int
+
+stream S = A
+    .partition_by(u)
+    .window(session: 1m)
+    .aggregate(u: last(u), n: count())
+    .emit(u: u, n: n)
+
+stream B = S
+    .emit(u: u, big: \"0123456789012345678901234567890123456789012345678901234567890123456789\" + u)
+";
+    let input: Vec<Event> = (0..50).map(|i| a(&format!("k{i}"), i % 5, 1)).collect();
+    let (mut below_somewhere, mut cut_somewhere) = (false, false);
+    for bytes in [600, 1_000, 2_000, 4_000, 8_000] {
+        let budget = EvalBudget::new(1_000_000, bytes);
+        let mut clock = engine(src);
+        let mut swept = engine(src);
+        clock.engine.set_event_budget(budget);
+        swept.engine.set_event_budget(budget);
+        for event in &input {
+            assert_eq!(
+                swept.feed(event.clone()).await,
+                clock.feed(event.clone()).await
+            );
+        }
+        let (mut out, mut losses, mut emitted) = swept.sweep().await;
+        let (rest, more_losses, more_emitted) = swept.end().await;
+        out.extend(rest);
+        losses = losses.zip_with(more_losses, u64::saturating_add);
+        emitted += more_emitted;
+        let clock = clock.end().await;
+        let below = |out: &[String]| out.iter().filter(|r| r.starts_with("B@")).count();
+        assert_eq!(
+            (&out, losses, emitted),
+            (&clock.0, clock.1, clock.2),
+            "{bytes} bytes: the sweep gave {} below and cut {}, the clock {} and {}",
+            below(&out),
+            losses.calls_cut,
+            below(&clock.0),
+            clock.1.calls_cut
+        );
+        below_somewhere |= below(&out) > 0;
+        cut_somewhere |= losses.calls_cut > 0;
+    }
+    assert!(below_somewhere && cut_somewhere);
 }
 
 /// A snapshot at every cut, restored into an engine just loaded and into

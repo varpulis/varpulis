@@ -1001,13 +1001,15 @@ does not keep the state of a `.forecast()` (above).
 
 - A session that a sweep of the wall clock closes
   (`Engine::flush_expired_sessions`, which a context runs for its session
-  windows) runs below its window as a session the clock closes. Its
-  result goes to the output and to the streams that read the stream, the
-  earliest first and by key at one instant. The streams below take it
-  under their lateness and hold-back rules, and count what they drop in
-  the counters the clock's results count in. The sweep takes the streams
-  upstream first, as the clock does: a session that a swept result opens
-  in a session window below closes in the same sweep once it has expired.
+  windows) runs below its window as a session the clock closes, and its
+  result goes where the clock sends one: to the streams that read the
+  stream, and to the output if the stream sends its results there. The
+  sessions go the earliest first, and by key at one instant. The streams
+  below take each result under their lateness and hold-back rules, and
+  count what they drop in the counters the clock's results count in. The
+  sweep takes the streams upstream first, as the clock does: a session
+  that a swept result opens in a session window below closes in the same
+  sweep once it has expired.
 - A session window closes many sessions at once in time in proportion to
   their number.
 
