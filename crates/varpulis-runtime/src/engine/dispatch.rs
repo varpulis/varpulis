@@ -153,37 +153,77 @@ fn stream_inputs(routes: &FxHashMap<String, Arc<[String]>>) -> FxHashMap<&str, V
     inputs
 }
 
-/// The input event types feeding a stream, through any chain of streams.
+/// The type of a stream's `.emit as Alert(...)`, which its results carry in
+/// place of its name.
+fn emit_type(stream: &StreamDefinition) -> Option<&str> {
+    stream.operations.iter().find_map(|op| match op {
+        RuntimeOp::Emit(config) => config.event_type.as_deref(),
+        RuntimeOp::EmitExpr(config) => config.event_type.as_deref(),
+        _ => None,
+    })
+}
+
+/// The type a stream's results carry: its `.emit as` type, else its name.
+fn output_type<'a>(name: &'a str, stream: &'a StreamDefinition) -> &'a str {
+    emit_type(stream).unwrap_or(name)
+}
+
+/// The streams whose results carry each type ([`output_type`]), by name.
+fn makers(streams: &FxHashMap<String, StreamDefinition>) -> FxHashMap<&str, Vec<&str>> {
+    let mut makers: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
+    for (name, stream) in streams {
+        makers
+            .entry(output_type(name, stream))
+            .or_default()
+            .push(name.as_str());
+    }
+    for made_by in makers.values_mut() {
+        made_by.sort_unstable();
+    }
+    makers
+}
+
+/// The input event types feeding a stream, through any chain of streams:
+/// each type it reads, and those feeding the streams whose results carry
+/// it. A type that no input event carries has no clock, and the clocks
+/// skip it.
 fn feeding_types<'a>(
     name: &'a str,
     inputs: &FxHashMap<&'a str, Vec<&'a str>>,
-    streams: &FxHashMap<String, StreamDefinition>,
+    makers: &FxHashMap<&'a str, Vec<&'a str>>,
     seen: &mut rustc_hash::FxHashSet<&'a str>,
     out: &mut Vec<String>,
 ) {
     for &input in inputs.get(name).into_iter().flatten() {
-        if streams.contains_key(input) {
-            if seen.insert(input) {
-                feeding_types(input, inputs, streams, seen, out);
+        for &maker in makers.get(input).into_iter().flatten() {
+            if seen.insert(maker) {
+                feeding_types(maker, inputs, makers, seen, out);
             }
-        } else if !out.iter().any(|known| known == input) {
+        }
+        if !out.iter().any(|known| known == input) {
             out.push(input.to_string());
         }
     }
 }
 
 /// A stream holding a time window or an absence, and what its clock waits
-/// for: the input event types that feed it (through any chain of streams),
-/// and the patterns above it that time completes.
+/// for: the types that feed it, through any chain of streams, and the
+/// patterns above it that time completes. A stream is above the streams
+/// that read the type its results carry: its name, or the type of its
+/// `.emit as` ([`output_type`]).
 pub(crate) struct WindowCloser {
     stream: String,
-    /// Each input event type feeding it, with how far behind that type's
-    /// clock its own stays: as far as the streams in between may still
-    /// date what they give ([`Engine::window_span`]). A tumbling or sliding
-    /// window above it whose events go on without an `.aggregate()` gives
-    /// each at its own time, up to its size before its own clock; one that
-    /// feeds an `.aggregate()` holds nothing back. No session window whose
-    /// events go on is above it: the load refuses that program (E017). A
+    /// Each type feeding it, with how far behind that type's clock its own
+    /// stays. Each type it reads, held back by nothing; and the types
+    /// feeding each stream whose results carry it, held back as far as the
+    /// streams in between may still date what they give
+    /// ([`Engine::window_span`]). A type whose events come from outside has
+    /// a clock of its own; one that only streams make has none, and the
+    /// clocks skip it. A tumbling or sliding window above it whose events
+    /// go on without an `.aggregate()` gives each at its own time, up to
+    /// its size before its own clock; one that feeds an `.aggregate()`
+    /// holds nothing back. No session window whose events go on is above
+    /// it: the load refuses that program (E017). A
     /// `.watermark(out_of_order: X)` above it holds that stream's clock X
     /// behind.
     sources: Box<[(String, Duration)]>,
@@ -238,6 +278,8 @@ impl Upstream {
 /// The streams and what each reads, for [`Upstream`].
 struct Graph<'a> {
     inputs: FxHashMap<&'a str, Vec<&'a str>>,
+    /// The streams whose results carry each type ([`makers`]).
+    makers: FxHashMap<&'a str, Vec<&'a str>>,
     streams: &'a FxHashMap<String, StreamDefinition>,
     out_of_order: &'a FxHashMap<String, Duration>,
     /// What each stream's output waits for; `None` while it is worked out,
@@ -246,17 +288,19 @@ struct Graph<'a> {
 }
 
 impl<'a> Graph<'a> {
-    /// What reaches the input of the stream `name`.
+    /// What reaches the input of the stream `name`: for each type it reads,
+    /// what the output of each stream whose results carry it waits for, and
+    /// the type itself, whose clock moves when input events carry it.
     fn input_of(&mut self, name: &str) -> Upstream {
         let mut found = Upstream::default();
         let inputs = self.inputs.get(name).cloned().unwrap_or_default();
         for input in inputs {
-            if self.streams.contains_key(input) {
-                let output = self.out_of(input);
+            let makers = self.makers.get(input).cloned().unwrap_or_default();
+            for maker in makers {
+                let output = self.out_of(maker);
                 found.add(&output, Duration::zero());
-            } else {
-                Upstream::note(&mut found.types, input, Duration::zero());
             }
+            Upstream::note(&mut found.types, input, Duration::zero());
         }
         found
     }
@@ -743,21 +787,22 @@ impl Engine {
         })
     }
 
-    /// The input event types feeding each stream that declares
-    /// `.allowed_lateness()`, through any chain of streams. Worked out once
-    /// per set of streams.
+    /// The types feeding each stream that declares `.allowed_lateness()`,
+    /// through any chain of streams ([`feeding_types`]). Worked out once per
+    /// set of streams.
     fn lateness_sources(&mut self) -> Arc<FxHashMap<String, Box<[String]>>> {
         if let Some(sources) = &self.lateness_sources {
             return Arc::clone(sources);
         }
         let inputs = stream_inputs(self.router.all_routes());
+        let makers = makers(&self.streams);
         let sources: FxHashMap<String, Box<[String]>> = self
             .late_data_configs
             .keys()
             .map(|name| {
                 let mut found = Vec::new();
                 let mut seen = rustc_hash::FxHashSet::default();
-                feeding_types(name, &inputs, &self.streams, &mut seen, &mut found);
+                feeding_types(name, &inputs, &makers, &mut seen, &mut found);
                 (name.clone(), found.into_boxed_slice())
             })
             .collect();
@@ -1237,9 +1282,10 @@ impl Engine {
 
     /// The streams holding a time window or an absence, upstream first, so
     /// that what one emits reaches the streams below it before they close,
-    /// each with what its clock waits for (see [`WindowCloser`]). Worked out
-    /// once per set of streams: a stream's output is routed under the
-    /// stream's name, so the routes are the edges.
+    /// each with what its clock waits for (see [`WindowCloser`]). The
+    /// streams below a stream read the type its results carry: its name, or
+    /// the type of its `.emit as` ([`output_type`]). Worked out once per set
+    /// of streams.
     fn window_close_order(&mut self) -> Arc<[WindowCloser]> {
         if let Some(order) = &self.window_close_order {
             return Arc::clone(order);
@@ -1247,8 +1293,11 @@ impl Engine {
         let routes = self.router.all_routes();
         let inputs = stream_inputs(routes);
 
+        /// Each stream below `name` (the streams that read the type its
+        /// results carry), then `name`.
         fn downstream_first<'a>(
             name: &'a str,
+            streams: &'a FxHashMap<String, StreamDefinition>,
             routes: &'a FxHashMap<String, Arc<[String]>>,
             seen: &mut rustc_hash::FxHashSet<&'a str>,
             post: &mut Vec<&'a str>,
@@ -1256,10 +1305,11 @@ impl Engine {
             if !seen.insert(name) {
                 return;
             }
-            if let Some(children) = routes.get(name) {
-                for child in children.iter() {
-                    downstream_first(child, routes, seen, post);
-                }
+            let children = streams
+                .get(name)
+                .and_then(|stream| routes.get(output_type(name, stream)));
+            for child in children.into_iter().flat_map(|c| c.iter()) {
+                downstream_first(child, streams, routes, seen, post);
             }
             post.push(name);
         }
@@ -1269,10 +1319,11 @@ impl Engine {
         let mut seen = rustc_hash::FxHashSet::default();
         let mut post = Vec::with_capacity(names.len());
         for name in names {
-            downstream_first(name, routes, &mut seen, &mut post);
+            downstream_first(name, &self.streams, routes, &mut seen, &mut post);
         }
         let mut graph = Graph {
             inputs,
+            makers: makers(&self.streams),
             streams: &self.streams,
             out_of_order: &self.window_out_of_order,
             outputs: FxHashMap::default(),
@@ -1298,6 +1349,16 @@ impl Engine {
             .collect();
         self.window_close_order = Some(Arc::clone(&order));
         order
+    }
+
+    /// The input event types the clock of `stream` waits for, when it holds
+    /// a time window or an absence (see [`WindowCloser`]).
+    #[cfg(test)]
+    pub(super) fn close_sources(&mut self, stream: &str) -> Option<Vec<String>> {
+        self.window_close_order()
+            .iter()
+            .find(|closer| closer.stream == stream)
+            .map(|closer| closer.sources.iter().map(|(t, _)| t.clone()).collect())
     }
 
     /// Whether time completes some of a stream's matches: an absence, or a
@@ -2615,13 +2676,8 @@ fn output_routed(
     stream_name: &str,
     stream: &StreamDefinition,
 ) -> bool {
-    let emit_type = stream.operations.iter().find_map(|op| match op {
-        RuntimeOp::Emit(config) => config.event_type.as_deref(),
-        RuntimeOp::EmitExpr(config) => config.event_type.as_deref(),
-        _ => None,
-    });
     router.get_routes(stream_name).is_some()
-        || emit_type.is_some_and(|t| router.get_routes(t).is_some())
+        || emit_type(stream).is_some_and(|t| router.get_routes(t).is_some())
 }
 
 #[cfg(test)]

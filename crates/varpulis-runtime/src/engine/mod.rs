@@ -230,8 +230,9 @@ pub struct Engine {
     /// idle grace since [`Self::first_read`]: it releases the absences that
     /// type would hold back. None while it holds them.
     pub(super) unread_clock: Option<DateTime<Utc>>,
-    /// The streams holding a time window, upstream first, with the types
-    /// feeding them; `None` once the streams have changed.
+    /// The streams holding a time window or an absence, upstream first, with
+    /// the types feeding them (`dispatch::WindowCloser`); `None` once the
+    /// streams have changed.
     pub(super) window_close_order: Option<Arc<[dispatch::WindowCloser]>>,
     /// The list a clock's close runs a stream's closed time windows from, a
     /// few at a time (`dispatch::CLOSES_AT_ONCE`), kept from one close to
@@ -2964,9 +2965,10 @@ impl Engine {
     /// precisely the burst that matters.
     ///
     /// Every time window closes, upstream first, and what it emits reaches
-    /// the streams below before their own windows close, as on the event
-    /// clock. Unbounded runs (`varpulis run`) must NOT call this: there, a
-    /// window that has not closed is simply still filling.
+    /// the streams below, which read its name or the type of its
+    /// `.emit as`, before their own windows close, as on the event clock.
+    /// Unbounded runs (`varpulis run`) must NOT call this: there, a window
+    /// that has not closed is simply still filling.
     #[cfg(feature = "async-runtime")]
     pub async fn flush_end_of_input(&mut self) -> Result<(), error::EngineError> {
         let budget = self.eval_budget;

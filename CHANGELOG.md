@@ -1011,6 +1011,20 @@ does not keep the state of a `.forecast()` (above).
 - A session window closes many sessions at once in time in proportion to
   their number.
 
+### Fixed: a stream that reads the type of an `.emit as` is below the stream that emits it
+
+- A stream reads another by the type its results carry: the stream's name,
+  or the type of its `.emit as`. Read either way, it is below that stream.
+  Its clock waits for the types feeding the stream above, held back as the
+  stream above holds them. The clock, the idle clock, the end of the input
+  and a sweep close the windows and absences above first, so what they
+  give reaches it before it closes. `.allowed_lateness()` judges an event
+  on the same clocks. A program gives the same results written either way.
+- A type that streams make has a clock of its own only when events of that
+  type also come from outside. A stream that reads such a type waits for
+  that clock as well as for what the streams that make it wait for. A
+  stream's name is such a type too.
+
 ### Fixed: a stream takes each result of its own context's streams once
 
 - A context does not send a stream's results back into itself: its engine

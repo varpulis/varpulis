@@ -462,6 +462,14 @@ value as it is. Inside the engine the event keeps its own type, the
 stream's name, or `T` after `.emit as T()`. A stream that reads it names
 that type, and a host finds it in `Emit::event`.
 
+A stream that reads that type is below the stream that emits it, as when
+it reads the stream by its name. Its clock waits for the types feeding the
+stream above, and the windows above close first, so what they give reaches
+it before its own windows close
+([When windows close](../reference/windows-aggregations.md#when-windows-close)).
+When events of that type also come from outside, it waits for their clock
+as well, whether the type is `T` or the stream's name.
+
 ### Stream with Projection
 
 ```varpulis
