@@ -388,7 +388,7 @@ const REFUSED: &[(&str, &str, &str)] = &[
     (
         "pattern P = A as a -> all B as b\nstream S = P\n    .subsets()\n    .emit(x: a.x)\n",
         "3:5:",
-        "`.subsets()` on `all B`, which ends the pattern, with no `.within()`",
+        "`.subsets()` on `all B`, which ends the pattern, with no `within` in `pattern P = ...`",
     ),
     // The same closure under `.each()` or `.stnm()`: its runs never closed,
     // and past the run cap every new start was dropped.
@@ -406,7 +406,7 @@ const REFUSED: &[(&str, &str, &str)] = &[
     (
         "pattern P = A as a -> all B as b\nstream S = P\n    .emit(x: a.x)\n",
         "2:1:",
-        "`all B`, which ends the pattern, with no `.within()`",
+        "`all B`, which ends the pattern, with no `within` in `pattern P = ...`",
     ),
     // Under `.strict()` a closure ends at the first event it refuses, and
     // refuses none with no condition when the pattern reads only its type.

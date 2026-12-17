@@ -984,7 +984,9 @@ does not keep the state of a `.forecast()` (above).
   reads no type but its own, in its steps and its `.not()`s. A step written
   in a stream, or a `.not()`, that names a stream which only filters reads
   that stream's source, with its filter; a bare alias in a condition names
-  a field of the event.
+  a field of the event. Its message and hint name the bound that applies:
+  `.within()` for a sequence written in a stream, the `within` of
+  `pattern P = ...` for a named pattern.
 - `EventTimeWindow` has two provided methods, `last_instant` and
   `close_next_dated`. Each time window has `close_through_dated`, and a
   session window and a partitioned session window `check_expired_dated`:

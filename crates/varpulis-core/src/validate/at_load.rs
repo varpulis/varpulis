@@ -334,10 +334,11 @@ fn after_emit(v: &mut Validator, op: &StreamOp, span: Span, has_sequence: bool) 
 /// The check reads the pattern as the engine compiles it, as E017 does
 /// ([`Compiled`]), and refuses what the engine refuses when it loads
 /// (`closure_never_ends`). A stream's `.within()` bounds the sequence
-/// written in it, and a named pattern's `within` the pattern. A `.strict()`
-/// closure refuses no event when it has no condition and the pattern reads
-/// no type but its own, in its steps and its `.not()`s. A step written in
-/// the stream, or a `.not()`, that names a stream which only filters reads
+/// written in it, and a named pattern's `within` the pattern: the message
+/// and its hint name the one that applies. A `.strict()` closure refuses
+/// no event when it has no condition and the pattern reads no type but its
+/// own, in its steps and its `.not()`s. A step written in the stream, or a
+/// `.not()`, that names a stream which only filters reads
 /// that stream's source, with its filter ([`only_filters`]).
 pub(super) fn check_closure_end<'p>(
     v: &mut Validator,
@@ -465,10 +466,16 @@ pub(super) fn check_closure_end<'p>(
         "so its runs never close: once the engine holds as many as it may, it drops each new \
          start"
     };
-    // A named pattern takes its `within` in its declaration.
-    let (add, with) = match &pattern {
-        Compiled::Written { .. } => ("add `.within(...)`".to_string(), "a `.within()`"),
+    // The bound that applies: a named pattern takes its `within` in its
+    // declaration, and a `.within()` on the stream is not read (E020).
+    let (none, add, with) = match &pattern {
+        Compiled::Written { .. } => (
+            "with no `.within()`".to_string(),
+            "add `.within(...)`".to_string(),
+            "a `.within()`",
+        ),
         Compiled::Named { name, .. } => (
+            format!("with no `within` in `pattern {name} = ...`"),
             format!("add `within ...` to `pattern {name} = ...`"),
             "a `within`",
         ),
@@ -477,7 +484,7 @@ pub(super) fn check_closure_end<'p>(
         Severity::Error,
         at.and_then(|at| op_spans.get(at)).copied().unwrap_or(span),
         NEVER_ENDS,
-        format!("{written}, which ends the pattern, with no `.within()`: {why}, {result}"),
+        format!("{written}, which ends the pattern, {none}: {why}, {result}"),
         if emits_at_end {
             format!(
                 "the match comes out when the closure's `within` passes: {add}. Or use \

@@ -2659,6 +2659,64 @@ fn a_lag_without_a_value_gives_e061_and_e062() {
     assert!(e061 && e062 && only, "{found:?}");
 }
 
+/// E045 names the bound that applies. A sequence written in a stream is
+/// bounded by the stream's `.within()`, and a named pattern by the `within`
+/// of its declaration: the message and the hint about a named pattern name
+/// no `.within()`, which on the stream that reads it is not read (E020).
+#[test]
+fn e045_names_the_bound_that_applies() {
+    let written = ("with no `.within()`", "add `.within(...)`");
+    let named = (
+        "with no `within` in `pattern P = ...`",
+        "add `within ...` to `pattern P = ...`",
+    );
+    for (vpl, (bound, add)) in [
+        (
+            "stream S = A as a -> all B as b\n    .emit(n: count(b))\n",
+            written,
+        ),
+        (
+            "stream S = A as a -> all B as b\n    .longest()\n    .emit(n: count(b))\n",
+            written,
+        ),
+        (
+            "pattern P = A as a -> all B as b\nstream S = P\n    .emit(x: a.x)\n",
+            named,
+        ),
+        (
+            "pattern P = A as a -> all B as b\nstream S = P\n    .longest()\n    .emit(x: a.x)\n",
+            named,
+        ),
+        (
+            "pattern P = B as a -> all B as b\nstream S = P\n    .strict()\n    .emit(x: a.x)\n",
+            named,
+        ),
+        (
+            "pattern P = A as a -> all B as b\nstream S = P\n    .within(1m)\n    .emit(x: a.x)\n",
+            named,
+        ),
+    ] {
+        let program = parse(vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+        let result = validate(vpl, &program);
+        let e045 = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == Some("E045"))
+            .unwrap_or_else(|| panic!("no E045: {:?}\n{vpl}", result.diagnostics));
+        let hint = e045.hint.as_deref().unwrap_or_default();
+        assert!(
+            e045.message.contains(bound) && hint.contains(add),
+            "{e045:?}\n{vpl}"
+        );
+        if bound == named.0 {
+            assert!(
+                !e045.message.contains(".within(") && !hint.contains(".within("),
+                "{e045:?}\n{vpl}"
+            );
+        }
+    }
+}
+
 /// A stream that closes on the clock, a time window or a pattern that time
 /// completes, reads no session window whose events go on, through any chain
 /// of streams (E017). The message names both streams and asks for an
