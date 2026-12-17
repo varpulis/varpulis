@@ -928,7 +928,8 @@ impl Engine {
         self
     }
 
-    /// Add a programmatic filter to a stream using a closure
+    /// Add a programmatic filter to a stream using a closure, in front of
+    /// its operations: the stream runs as with a `.where()` written first.
     pub fn add_filter<F>(&mut self, stream_name: &str, filter: F) -> Result<(), error::EngineError>
     where
         F: Fn(&Event) -> bool + Send + Sync + 'static,
@@ -938,6 +939,7 @@ impl Engine {
             stream
                 .operations
                 .insert(0, RuntimeOp::WhereClosure(Box::new(wrapped)));
+            stream.place_aggregates();
             Ok(())
         } else {
             Err(error::EngineError::StreamNotFound(stream_name.to_string()))
@@ -2224,6 +2226,7 @@ impl Engine {
                     *op = new_op;
                 }
             }
+            kept.place_aggregates();
             std::mem::swap(&mut kept.declared, &mut new.declared);
         }
 

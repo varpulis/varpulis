@@ -463,42 +463,30 @@ impl Engine {
 
         self.window_close_order = None;
         self.lateness_sources = None;
-        let aggregates = runtime_ops
-            .iter()
-            .enumerate()
-            .filter(|(_, op)| {
-                matches!(
-                    op,
-                    RuntimeOp::Aggregate(_) | RuntimeOp::PartitionedAggregate(_)
-                )
-            })
-            .map(|(i, _)| i)
-            .collect();
-        self.streams.insert(
-            name.to_string(),
-            StreamDefinition {
-                name: name.to_string(),
-                name_arc: Arc::from(name),
-                source: runtime_source,
-                operations: runtime_ops,
-                aggregates,
-                sase_engine,
-                join_buffer,
-                event_type_to_source,
-                hamlet_aggregator,
-                shared_hamlet_ref: None,
-                pst_forecaster,
-                last_raw_event: None,
-                filters_without_value: 0,
-                calls_cut: 0,
-                values_left_out: 0,
-                #[cfg(feature = "async-runtime")]
-                enrichment,
-                #[cfg(feature = "async-runtime")]
-                buffer_config: None,
-                declared,
-            },
-        );
+        let mut stream = StreamDefinition {
+            name: name.to_string(),
+            name_arc: Arc::from(name),
+            source: runtime_source,
+            operations: runtime_ops,
+            aggregates: Box::default(),
+            sase_engine,
+            join_buffer,
+            event_type_to_source,
+            hamlet_aggregator,
+            shared_hamlet_ref: None,
+            pst_forecaster,
+            last_raw_event: None,
+            filters_without_value: 0,
+            calls_cut: 0,
+            values_left_out: 0,
+            #[cfg(feature = "async-runtime")]
+            enrichment,
+            #[cfg(feature = "async-runtime")]
+            buffer_config: None,
+            declared,
+        };
+        stream.place_aggregates();
+        self.streams.insert(name.to_string(), stream);
 
         info!("Registered stream: {} (source: {})", name, source_desc);
         Ok(())

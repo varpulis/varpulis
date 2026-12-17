@@ -94,6 +94,11 @@ fn date_aggregates(
     start_idx: usize,
     ended: Option<WindowEnd>,
 ) -> Option<usize> {
+    debug_assert!(
+        stream.aggregates_in_place(),
+        "stream '{}' changed its operations, and its `.aggregate()`s were not placed anew",
+        stream.name
+    );
     let ended = ended?;
     let from = stream.aggregates.partition_point(|&i| i < start_idx);
     if from == stream.aggregates.len() {
@@ -2738,6 +2743,85 @@ mod tests {
         }
     }
 
+    /// An output event as a line: its type, its time, and its fields.
+    fn shown(event: &Event) -> String {
+        let mut fields: Vec<String> = event
+            .data
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        fields.sort();
+        format!(
+            "{} {} {}",
+            event.event_type,
+            event.timestamp.format("%H:%M:%S%.9f"),
+            fields.join(" ")
+        )
+    }
+
+    /// A filter [`Engine::add_filter`] puts in front of a stream leaves it
+    /// as a `.where()` written there does: the result of its `.aggregate()`
+    /// carries its window's last instant, and the window below takes it.
+    #[test]
+    fn a_filter_added_in_front_of_a_stream_leaves_its_results_dated() {
+        let run = |filter: &str, added: bool| {
+            let program = varpulis_parser::parse(&format!(
+                "event R:\n    k: str\n    v: int\n\
+                 stream S = R{filter}\n    .window(1m)\n    .aggregate(n: count())\n    \
+                 .emit(n: n)\n\
+                 stream W = S\n    .window(10s)\n    .aggregate(m: sum(n))\n    .emit(m: m)\n"
+            ))
+            .unwrap();
+            let mut engine = Engine::new_sync();
+            engine.load(&program).unwrap();
+            if added {
+                engine
+                    .add_filter("S", |e| e.get_int("v").unwrap_or(0) > 0)
+                    .unwrap();
+            }
+            let mut out = Vec::new();
+            for (secs, v) in [(0, 1i64), (5, 1), (30, 0), (70, 1)] {
+                let event = reading(secs).with_field("v", v);
+                out.extend(engine.process_batch_sync_collect(vec![event]).unwrap());
+            }
+            engine.flush_end_of_input_sync().unwrap();
+            out.extend(engine.take_collected_outputs());
+            let late = engine.loss_counters().late_events;
+            (out.iter().map(shown).collect::<Vec<_>>(), late)
+        };
+        let (added, late) = run("", true);
+        assert_eq!((&added, late), (&run("\n    .where(v > 0)", false).0, 0));
+        // The event at 70 s closes S's first window, whose two events give
+        // their count at its last instant, and W's window takes it.
+        assert!(
+            added.contains(&"S 12:27:39.999999999 n=2".to_string())
+                && added.contains(&"W 12:27:49.999999998 m=2".to_string()),
+            "{added:#?}"
+        );
+    }
+
+    /// A path that changes a stream's operations and does not place its
+    /// `.aggregate()`s anew fails at the next close, in a debug build.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "its `.aggregate()`s were not placed anew")]
+    fn a_close_checks_that_the_aggregates_are_placed_from_the_operations() {
+        let program = varpulis_parser::parse(
+            "event R:\n    k: str\n    v: int\n\
+             stream S = R\n    .window(1m)\n    .aggregate(n: count())\n    .emit(n: n)\n",
+        )
+        .unwrap();
+        let mut engine = Engine::new_sync();
+        engine.load(&program).unwrap();
+        // What `add_filter` does, but the placing.
+        let stream = engine.streams.get_mut("S").unwrap();
+        let keep = |_: &SharedEvent| true;
+        stream
+            .operations
+            .insert(0, RuntimeOp::WhereClosure(Box::new(keep)));
+        let _ = engine.process_batch_sync(vec![reading(0), reading(70)]);
+    }
+
     /// The windows a clock closes go through the engine's list of closes a
     /// few at a time, all of them in one pass, and the list keeps its room
     /// for the next close.
@@ -2778,6 +2862,67 @@ mod tests {
             engine.closes.capacity() <= CLOSES_AT_ONCE,
             "room kept for {} closes",
             engine.closes.capacity()
+        );
+    }
+
+    /// On the asynchronous engine, one event at a time, the windows a clock
+    /// closes go through the list a few at a time, all of them in its pass:
+    /// each result leaves in the pass the synchronous engine gives it, and
+    /// the window below takes those of one pass together, none late.
+    #[cfg(feature = "async-runtime")]
+    #[tokio::test]
+    async fn the_async_engine_closes_all_a_clock_s_windows_in_its_pass() {
+        let program = varpulis_parser::parse(
+            "event R:\n    k: str\n    v: int\n\
+             stream P = R\n    .partition_by(k)\n    .window(1m)\n    \
+             .aggregate(k: last(k), n: count())\n    .emit(k: k, n: n)\n\
+             stream W = P\n    .window(10s)\n    .aggregate(m: sum(n))\n    .emit(m: m)\n",
+        )
+        .unwrap();
+        let keys = CLOSES_AT_ONCE * 3 + 8;
+        let keyed = |k: usize, secs: i64| reading(secs).with_field("k", format!("k{k:03}"));
+        // One event in each key's window, which the event at 200 s closes.
+        let input: Vec<Event> = (0..keys)
+            .map(|k| keyed(k, 130))
+            .chain([keyed(0, 200), keyed(0, 300)])
+            .collect();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1 << 16);
+        let mut engine = Engine::new(tx);
+        engine.load(&program).unwrap();
+        let mut passes = Vec::new();
+        for event in &input {
+            engine.process(event.clone()).await.unwrap();
+            let mut pass = Vec::new();
+            while let Ok(out) = rx.try_recv() {
+                pass.push(shown(&out));
+            }
+            passes.push(pass);
+        }
+        assert_eq!(engine.loss_counters().late_events, 0);
+        assert!(engine.closes.is_empty());
+        assert!(
+            (1..=CLOSES_AT_ONCE).contains(&engine.closes.capacity()),
+            "the list is kept, with room for {} closes",
+            engine.closes.capacity()
+        );
+
+        let mut sync = Engine::new_sync();
+        sync.load(&program).unwrap();
+        let sync_passes: Vec<Vec<String>> = input
+            .iter()
+            .map(|event| {
+                let out = sync
+                    .process_batch_sync_collect(vec![event.clone()])
+                    .unwrap();
+                out.iter().map(shown).collect()
+            })
+            .collect();
+        assert_eq!(passes, sync_passes);
+        assert!(
+            passes[keys].contains(&format!("W 12:29:59.999999998 m={keys}")),
+            "{:#?}",
+            passes[keys]
         );
     }
 }
