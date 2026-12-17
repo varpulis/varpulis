@@ -396,10 +396,10 @@ fn assert_chain(vpl: &str, input: &[(&str, i64, &str)], last: &str, expected: &[
     }
 }
 
-/// R1: a window dates a result at its window's last event, up to its span
-/// before its own clock. The window below keeps its clock that much
-/// behind, so a result that reaches it after other keys' events moved the
-/// clock is still in time: here a's, closed by c at 61 minutes and dated 0.
+/// R1: a window's result carries its window's last instant, which the
+/// clock that closes the window has just passed, so the window below waits
+/// for nothing: a's result, closed by c at 61 minutes, carries 59:59.999
+/// and opens a window of W2 then. Each key's result keeps its own window.
 #[test]
 fn a_window_over_a_partitioned_window_keeps_each_key_s_result() {
     assert_chain(
@@ -412,17 +412,21 @@ fn a_window_over_a_partitioned_window_keeps_each_key_s_result() {
             ("A", 3660 * S, r#""u": "c""#),
         ],
         "W2",
-        &[r#"0 {"m":1,"s":1.0}"#, r#"3660 {"m":2,"s":3.0}"#],
+        &[
+            r#"3899 {"m":1,"s":1.0}"#,
+            r#"5699 {"m":1,"s":2.0}"#,
+            r#"7559 {"m":1,"s":1.0}"#,
+        ],
     );
 }
 
 /// R12: a type that reaches a window both directly and through a window
-/// holds that window's clock by the longer path. W2 reads A's events and
-/// W1's results, which W1 dates up to an hour before A's clock: a's
-/// result, closed by c at 61 minutes and dated 0, still joins W2's first
-/// window, with A's event of 0.
+/// that feeds an `.aggregate()` holds it by its own clock: each result of
+/// W1 carries the last instant of its window, which A's clock has just
+/// passed. a's result, closed by c at 61 minutes, carries 59:59.999 and
+/// joins the window of W2 open then, with A's events of 59:00 and 61:00.
 #[test]
-fn a_window_fed_directly_and_through_a_window_waits_for_the_longer_path() {
+fn a_window_fed_directly_and_through_a_window_takes_each_result_at_its_last_instant() {
     assert_chain(
         "stream W1 = A.partition_by(u).window(1h).aggregate(n: count()).emit(u: u, n: n)\n\
          stream W2 = merge(A, W1).window(5m).aggregate(m: count()).emit(m: m)\n",
@@ -433,16 +437,22 @@ fn a_window_fed_directly_and_through_a_window_waits_for_the_longer_path() {
             ("A", 3660 * S, r#""u": "c""#),
         ],
         "W2",
-        &[r#"0 {"m":2}"#, r#"1800 {"m":1}"#, r#"3660 {"m":4}"#],
+        &[
+            r#"299 {"m":1}"#,
+            r#"2099 {"m":1}"#,
+            r#"3839 {"m":3}"#,
+            r#"5699 {"m":1}"#,
+            r#"7559 {"m":1}"#,
+        ],
     );
 }
 
-/// R10: a sequence takes results in the order they come out. A result of
-/// W2 comes out once the clock is an hour past its window, after W1's
-/// results of that hour, so a sequence over both pairs a result with what
-/// comes out after it and is not dated before it (H45), and the results of
-/// a batch come out at its end, W1's before W2's. The windows give the same
-/// results in every cut.
+/// R10: a sequence takes results in the order they come out, and its steps
+/// go forward in time (H45). Each result of W1 carries the last instant of
+/// its hour and opens a window of W2, which comes out once the clock is 5
+/// minutes past it, after the results W1 gives in the same pass. The
+/// results of a batch come out at its end, W1's before W2's. The windows
+/// give the same results in every cut.
 #[test]
 fn a_sequence_over_a_window_and_the_window_over_it_pairs_them_as_they_come_out() {
     const CHAIN: &str = "stream W1 = A.window(1h).aggregate(n: count()).emit(n: n)\n\
@@ -456,33 +466,41 @@ fn a_sequence_over_a_window_and_the_window_over_it_pairs_them_as_they_come_out()
     ];
     // Each sequence, with its matches fed one by one and in one batch.
     let cases: [(&str, &[&str], &[&str]); 2] = [
-        // W2's result of 30 minutes comes out after W1's of 61 minutes, and
-        // takes W1's next, of 125 minutes; in one batch, after W1's of 125
-        // minutes too, and the next is past its 2 hours.
+        // W2's result of the first hour, at 64:59.999, comes out after W1's
+        // of the second, and takes W1's of the third, at 184:59.999; in one
+        // batch, after W1's of the third too, and W1's of the fourth is
+        // past its 3 hours. W2's of the second and third hours take W1's of
+        // the fourth in both.
         (
-            "stream P = W2 as y -> W1 as x .within(2h).emit(s: y.s, n: x.n)\n",
-            &[r#"7500 {"n":1,"s":2.0}"#, r#"12000 {"n":1,"s":1.0}"#],
-            &[r#"12000 {"n":1,"s":1.0}"#],
+            "stream P = W2 as y -> W1 as x .within(3h).emit(s: y.s, n: x.n)\n",
+            &[
+                r#"11099 {"n":1,"s":2.0}"#,
+                r#"15599 {"n":1,"s":1.0}"#,
+                r#"15599 {"n":1,"s":1.0}"#,
+            ],
+            &[r#"15599 {"n":1,"s":1.0}"#, r#"15599 {"n":1,"s":1.0}"#],
         ),
         (
             "stream P = W1 as x -> W2 as y .within(2h)\n    \
              .emit(n: x.n, s: y.s, xt: x.timestamp, yt: y.timestamp)\n",
-            // W2's result of 30 minutes comes out after W1's of 61
-            // minutes, and is dated before it: W1's of 61 minutes takes W2's
-            // of 61 minutes, and W1's of 125 minutes W2's of 125 minutes.
+            // Each result of W1 takes the result of W2 that counted it: W2's
+            // of the first hour comes out after W1's of the second, and is
+            // dated before it, so W1's of the second takes W2's of the
+            // second.
             &[
-                r#"1800 {"n":2,"s":2.0,"xt":1800000,"yt":1800000}"#,
-                r#"3660 {"n":1,"s":1.0,"xt":3660000,"yt":3660000}"#,
-                r#"7500 {"n":1,"s":1.0,"xt":7500000,"yt":7500000}"#,
-                r#"12000 {"n":1,"s":1.0,"xt":12000000,"yt":12000000}"#,
+                r#"3899 {"n":2,"s":2.0,"xt":3599999,"yt":3899999}"#,
+                r#"7559 {"n":1,"s":1.0,"xt":7259999,"yt":7559999}"#,
+                r#"11399 {"n":1,"s":1.0,"xt":11099999,"yt":11399999}"#,
+                r#"15899 {"n":1,"s":1.0,"xt":15599999,"yt":15899999}"#,
             ],
-            // In one batch the same: W1's results of 61 and 125 minutes
-            // used to take W2's of 30 minutes, dated before them.
+            // In one batch, W1's results of the first three hours come out
+            // before W2's: the run of the first hour is past its 2 hours
+            // once W1's of the third, at 184:59.999, comes, and W2's of the
+            // first hour finds no run to take it.
             &[
-                r#"1800 {"n":2,"s":2.0,"xt":1800000,"yt":1800000}"#,
-                r#"3660 {"n":1,"s":1.0,"xt":3660000,"yt":3660000}"#,
-                r#"7500 {"n":1,"s":1.0,"xt":7500000,"yt":7500000}"#,
-                r#"12000 {"n":1,"s":1.0,"xt":12000000,"yt":12000000}"#,
+                r#"7559 {"n":1,"s":1.0,"xt":7259999,"yt":7559999}"#,
+                r#"11399 {"n":1,"s":1.0,"xt":11099999,"yt":11399999}"#,
+                r#"15899 {"n":1,"s":1.0,"xt":15599999,"yt":15899999}"#,
             ],
         ),
     ];
@@ -504,8 +522,8 @@ fn a_sequence_over_a_window_and_the_window_over_it_pairs_them_as_they_come_out()
     }
 }
 
-/// R1 under session windows: a session is dated at its last event, up to
-/// its gap before its stream's clock.
+/// R1 under session windows: a session's result carries its last event
+/// plus the gap, which the clock that closes it has just passed.
 #[test]
 fn a_window_over_sessions_keeps_each_session() {
     assert_chain(
@@ -522,15 +540,15 @@ fn a_window_over_sessions_keeps_each_session() {
         ],
         "W2",
         &[
-            r#"60 {"m":1,"s":2.0}"#,
-            r#"780 {"m":1,"s":3.0}"#,
-            r#"1500 {"m":1,"s":2.0}"#,
+            r#"959 {"m":1,"s":2.0}"#,
+            r#"1679 {"m":1,"s":3.0}"#,
+            r#"2399 {"m":1,"s":2.0}"#,
         ],
     );
 }
 
-/// R1 under sliding windows: each window is dated at its last event, up to
-/// a window's size before its stream's clock, whatever the slide.
+/// R1 under sliding windows: each window's result carries its last
+/// instant, whatever the slide.
 #[test]
 fn a_window_over_partitioned_sliding_windows_keeps_each_window() {
     assert_chain(
@@ -544,9 +562,9 @@ fn a_window_over_partitioned_sliding_windows_keeps_each_window() {
         ],
         "W2",
         &[
-            r#"0 {"m":1,"s":1.0}"#,
-            r#"540 {"m":1,"s":2.0}"#,
-            r#"660 {"m":1,"s":1.0}"#,
+            r#"659 {"m":1,"s":1.0}"#,
+            r#"1019 {"m":1,"s":2.0}"#,
+            r#"1319 {"m":1,"s":1.0}"#,
         ],
     );
 }
@@ -567,14 +585,14 @@ fn a_window_over_a_watermarked_window_waits_for_its_watermark() {
         ],
         "W2",
         &[
-            r#"1800 {"m":1,"s":2.0}"#,
-            r#"4000 {"m":1,"s":2.0}"#,
-            r#"7500 {"m":1,"s":1.0}"#,
+            r#"3659 {"m":1,"s":2.0}"#,
+            r#"7359 {"m":1,"s":2.0}"#,
+            r#"11159 {"m":1,"s":1.0}"#,
         ],
     );
-    // A result dated at the start of its window, which closes at 66:40,
-    // its watermark 5 minutes behind. A clock below held back by the hour
-    // alone would have passed the result's minute at 61:40, the event
+    // The first hour closes at 66:40, its watermark 5 minutes behind, and
+    // its result carries 59:59.999. A clock below not held back by the
+    // watermark would have passed the result's minute at 61:40, the event
     // before.
     assert_chain(
         "stream W1 = A.window(1h).watermark(out_of_order: 5m).aggregate(n: count()).emit(n: n)\n\
@@ -585,15 +603,16 @@ fn a_window_over_a_watermarked_window_waits_for_its_watermark() {
             ("A", 4000 * S, r#""x": 1"#),
         ],
         "W2",
-        &[r#"0 {"m":1,"s":1.0}"#, r#"4000 {"m":1,"s":2.0}"#],
+        &[r#"3659 {"m":1,"s":1.0}"#, r#"7359 {"m":1,"s":2.0}"#],
     );
 }
 
-/// R1 without keys: a session or a sliding window dates what it gives up
-/// to its gap or its size before its clock. An event the filter drops
-/// moves the clock all the same, so the window below waits that long.
+/// R1 without keys: a session or a sliding window gives its result at its
+/// window's last instant, which the clock that closes the window has just
+/// passed, so the window below waits for nothing. An event the filter
+/// drops moves the clock all the same.
 #[test]
-fn a_window_over_an_unkeyed_session_or_sliding_window_waits_for_its_span() {
+fn a_window_over_an_unkeyed_session_or_sliding_window_takes_each_result_at_its_last_instant() {
     assert_chain(
         "stream W1 = A.where(x > 0).window(session: 10m).aggregate(n: count()).emit(n: n)\n\
          stream W2 = W1.window(5m).aggregate(m: count(), s: sum(n)).emit(m: m, s: s)\n",
@@ -603,7 +622,7 @@ fn a_window_over_an_unkeyed_session_or_sliding_window_waits_for_its_span() {
             ("A", 900 * S, r#""x": 1"#),
         ],
         "W2",
-        &[r#"0 {"m":1,"s":1.0}"#, r#"900 {"m":1,"s":1.0}"#],
+        &[r#"899 {"m":1,"s":1.0}"#, r#"1799 {"m":1,"s":1.0}"#],
     );
     assert_chain(
         "stream W1 = A.where(x > 0).window(5m, sliding: 2m).aggregate(n: count()).emit(n: n)\n\
@@ -614,7 +633,7 @@ fn a_window_over_an_unkeyed_session_or_sliding_window_waits_for_its_span() {
             ("A", 400 * S, r#""x": 1"#),
         ],
         "W2",
-        &[r#"0 {"m":1,"s":1.0}"#, r#"400 {"m":1,"s":1.0}"#],
+        &[r#"359 {"m":1,"s":1.0}"#, r#"759 {"m":1,"s":1.0}"#],
     );
 }
 
@@ -633,7 +652,7 @@ fn a_window_over_an_absence_keeps_what_time_completes_late() {
             ("A", 1800 * S, r#""x": 4"#),
         ],
         "W",
-        &[r#"300 {"m":1,"s":1.0}"#, r#"900 {"m":1,"s":2.0}"#],
+        &[r#"359 {"m":1,"s":1.0}"#, r#"959 {"m":1,"s":2.0}"#],
     );
     // The same per key: each key's runs wait apart.
     assert_chain(
@@ -646,7 +665,7 @@ fn a_window_over_an_absence_keeps_what_time_completes_late() {
             ("A", 1800 * S, r#""u": "a", "x": 4"#),
         ],
         "W",
-        &[r#"300 {"m":1,"s":1.0}"#, r#"900 {"m":1,"s":2.0}"#],
+        &[r#"359 {"m":1,"s":1.0}"#, r#"959 {"m":1,"s":2.0}"#],
     );
 }
 
@@ -731,8 +750,8 @@ fn a_window_below_a_pattern_does_not_wait_for_a_run_the_cap_dropped() {
 }
 
 /// A session that has given its result takes nothing within its gap: an
-/// event exactly at its last event plus the gap is late. One just after it
-/// joins the next session.
+/// event exactly at its last event plus the gap, the time its result
+/// carries, is late. One just after it joins the next session.
 #[test]
 fn an_event_at_a_closed_session_s_end_plus_its_gap_is_late() {
     let vpl =
@@ -744,12 +763,12 @@ fn an_event_at_a_closed_session_s_end_plus_its_gap_is_late() {
         ("A", 7 * S, r#""i": 4"#),
     ];
     let (out, late) = run_cut(vpl, &at_the_gap, Cut::OneByOne);
-    assert_eq!(out["W"], [r#"2 {"f":1,"n":2}"#, r#"10 {"f":3,"n":1}"#]);
+    assert_eq!(out["W"], [r#"7 {"f":1,"n":2}"#, r#"15 {"f":3,"n":1}"#]);
     assert_eq!(late, 1);
     let mut after_it = at_the_gap;
     after_it[3].1 = 7 * S + 1;
     let (out, late) = run_cut(vpl, &after_it, Cut::OneByOne);
-    assert_eq!(out["W"], [r#"2 {"f":1,"n":2}"#, r#"10 {"f":4,"n":2}"#]);
+    assert_eq!(out["W"], [r#"7 {"f":1,"n":2}"#, r#"15 {"f":4,"n":2}"#]);
     assert_eq!(late, 0);
 }
 
@@ -763,7 +782,7 @@ fn an_event_whose_window_would_end_at_the_clock_is_late() {
         &[("A", 10 * S, r#""i": 1"#), ("A", 5 * S, r#""i": 2"#)],
         Cut::OneByOne,
     );
-    assert_eq!(out["W"], [r#"10 {"f":1,"n":1}"#]);
+    assert_eq!(out["W"], [r#"14 {"f":1,"n":1}"#]);
     assert_eq!(late, 1);
     let (out, late) = run_cut(
         vpl,
@@ -772,4 +791,355 @@ fn an_event_whose_window_would_end_at_the_clock_is_late() {
     );
     assert_eq!(out["W"], [r#"10 {"f":2,"n":2}"#]);
     assert_eq!(late, 0);
+}
+
+/// What [`feed_each`] gives: each result as `(stream, nanoseconds, fields)`,
+/// in the order they come out; the events dropped as late while the input
+/// ran; and how many of the results came before the end of the input.
+type FedEach = (Vec<(String, i64, serde_json::Value)>, u64, usize);
+
+/// Run `vpl` over `input` (`(type, milliseconds, fields)`) one event at a
+/// time, then the end of the input.
+fn feed_each(vpl: &str, input: &[(&str, i64, String)]) -> FedEach {
+    fn take(out: &mut Vec<(String, i64, serde_json::Value)>, emits: Vec<varpulis_engine::Emit>) {
+        for emit in emits {
+            let mut fields = emit.to_json();
+            let fields = fields.as_object_mut().unwrap();
+            fields.remove("timestamp");
+            fields.remove("event_type");
+            let ns = emit.event.timestamp.timestamp_nanos_opt().unwrap();
+            out.push((
+                emit.stream.clone(),
+                ns,
+                serde_json::Value::Object(fields.clone()),
+            ));
+        }
+    }
+    let mut program = Program::compile(vpl).unwrap();
+    let mut out = Vec::new();
+    for (event_type, ms, fields) in input {
+        let json = format!(r#"{{"ts": {ms}, {fields}}}"#);
+        let event = varpulis_engine::event_from_json(event_type, json.as_bytes()).unwrap();
+        take(&mut out, program.feed(event).unwrap());
+    }
+    let late = program.losses().late_events;
+    let before_end = out.len();
+    take(&mut out, program.end_of_input().unwrap());
+    (out, late, before_end)
+}
+
+/// A millisecond and a second, in nanoseconds.
+const MS_NS: i64 = 1_000_000;
+const S_NS: i64 = 1_000 * MS_NS;
+
+/// A partitioned window gives its results in time order: each carries its
+/// window's last instant, and the windows of all keys close by it, by key
+/// when two end together. Made-up input in time order, ten keys whose
+/// windows open and end at various times, fed one event at a time.
+#[test]
+fn a_partitioned_window_gives_its_results_in_time_order() {
+    let vpl = "stream W = A.partition_by(u).window(1m)\n    \
+        .aggregate(n: count(), f: first(t))\n    .emit(u: u, n: n, f: f)\n";
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = move |below: u64| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((seed >> 33) % below) as i64
+    };
+    let mut ms = 0;
+    let input: Vec<(&str, i64, String)> = (0..400)
+        .map(|_| {
+            ms += 1 + next(20_000);
+            ("A", ms, format!(r#""u": "k{}", "t": {ms}"#, next(10)))
+        })
+        .collect();
+    let (out, late, _) = feed_each(vpl, &input);
+    assert_eq!(late, 0);
+    assert_eq!(
+        out.iter()
+            .map(|(_, _, f)| f["n"].as_i64().unwrap())
+            .sum::<i64>(),
+        400
+    );
+    for pair in out.windows(2) {
+        let ((_, t1, f1), (_, t2, f2)) = (&pair[0], &pair[1]);
+        assert!(
+            (t1, f1["u"].as_str()) < (t2, f2["u"].as_str()),
+            "out of order: {pair:?}"
+        );
+    }
+    for (_, t, fields) in &out {
+        let first = fields["f"].as_i64().unwrap();
+        assert_eq!(*t, first * MS_NS + 60 * S_NS - 1, "{fields}");
+    }
+}
+
+/// Nested windows: a 5-minute window over the results of a 1-minute window
+/// groups the minute windows inside its span. The first minute's last event
+/// is early in it, at 10 s; the minute from 5:00 ends where the 5-minute
+/// window that opened at the first minute's last instant ends, and goes to
+/// the next.
+#[test]
+fn a_window_over_minute_windows_groups_those_inside_its_span() {
+    assert_chain(
+        "stream W1 = A.window(1m).aggregate(n: count()).emit(n: n)\n\
+         stream W2 = W1.window(5m).aggregate(m: count(), s: sum(n)).emit(m: m, s: s)\n",
+        &[
+            ("A", 0, ""),
+            ("A", 10 * S, ""),
+            ("A", 70 * S, ""),
+            ("A", 180 * S, ""),
+            ("A", 190 * S, ""),
+            ("A", 200 * S, ""),
+            ("A", 300 * S, ""),
+        ],
+        "W2",
+        &[r#"359 {"m":3,"s":6.0}"#, r#"659 {"m":1,"s":1.0}"#],
+    );
+}
+
+/// A count per 5 minutes over a count per hour gives its result in the
+/// pass that closes the hour, when that pass moves the clock past the 5
+/// minutes from the hour's last instant: it waits for nothing more.
+#[test]
+fn a_window_over_an_hourly_count_closes_in_the_pass_that_closes_the_hour() {
+    let mut program = Program::compile(
+        "stream W1 = A.window(1h).aggregate(n: count()).emit(n: n)\n\
+         stream W2 = W1.window(5m).aggregate(m: count(), s: sum(n)).emit(m: m, s: s)\n",
+    )
+    .unwrap();
+    let at = |secs: i64| format!(r#"{{"ts": {}}}"#, secs * S);
+    assert!(feed(&mut program, "A", &at(0)).is_empty());
+    assert!(feed(&mut program, "A", &at(1800)).is_empty());
+    let out = feed(&mut program, "A", &at(3900));
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert_eq!(out[0]["n"], 2);
+    assert_eq!(
+        (out[1]["m"].as_i64(), out[1]["s"].as_f64()),
+        (Some(1), Some(2.0))
+    );
+}
+
+/// A tumbling or sliding window whose events go on gives each event at its
+/// own time when its window closes. The window below holds back by the
+/// window's length, and takes every event, fed one by one or cut any way.
+#[test]
+fn a_window_below_a_window_whose_events_go_on_takes_every_event() {
+    let input = [
+        ("A", 0, ""),
+        ("A", 5 * S, ""),
+        ("A", 12 * S, ""),
+        ("A", 50 * S, ""),
+        ("A", 61 * S, ""),
+        ("A", 75 * S, ""),
+        ("A", 130 * S, ""),
+    ];
+    // The minutes from 0, 61 and 130 pass on 4, 2 and 1 events.
+    assert_chain(
+        "stream W1 = A.window(1m)\n\
+         stream W2 = W1.window(10s).aggregate(n: count()).emit(n: n)\n",
+        &input,
+        "W2",
+        &[
+            r#"9 {"n":2}"#,
+            r#"21 {"n":1}"#,
+            r#"59 {"n":1}"#,
+            r#"70 {"n":1}"#,
+            r#"84 {"n":1}"#,
+            r#"139 {"n":1}"#,
+        ],
+    );
+    // The windows from 0, 30 and 60 pass on 4, 3 and 2 events, 50, 61 and
+    // 75 twice each; 130, past them all, opens a new series.
+    assert_chain(
+        "stream W1 = A.window(1m, sliding: 30s)\n\
+         stream W2 = W1.window(10s).aggregate(n: count()).emit(n: n)\n",
+        &input,
+        "W2",
+        &[
+            r#"9 {"n":2}"#,
+            r#"21 {"n":1}"#,
+            r#"59 {"n":2}"#,
+            r#"70 {"n":2}"#,
+            r#"84 {"n":2}"#,
+            r#"139 {"n":1}"#,
+        ],
+    );
+}
+
+/// A minute per key, and a session of a minute per key: the program the
+/// close paths are checked on, here and in varpulis-runtime's
+/// `window_result_time.rs`.
+const CLOSE_PATHS: &str = "stream T = A.partition_by(u).window(1m)\n    \
+    .aggregate(n: count())\n    .emit(u: u, n: n)\n\
+    stream S = A.partition_by(u).window(session: 1m)\n    \
+    .aggregate(n: count())\n    .emit(u: u, n: n)\n";
+
+/// What [`CLOSE_PATHS`] gives for a at 0 and 40 s and b at 20 s, sorted:
+/// each minute at its end less a nanosecond, each session at its last
+/// event plus a minute.
+const CLOSE_PATHS_GIVE: [(&str, &str, i64); 4] = [
+    ("S", "a", 100 * S_NS),
+    ("S", "b", 80 * S_NS),
+    ("T", "a", 60 * S_NS - 1),
+    ("T", "b", 80 * S_NS - 1),
+];
+
+/// Each result as `(stream, key, nanoseconds)`, sorted.
+fn close_path_results(emits: Vec<varpulis_engine::Emit>) -> Vec<(String, String, i64)> {
+    let mut out: Vec<_> = emits
+        .iter()
+        .map(|emit| {
+            let key = emit.to_json()["u"].as_str().unwrap().to_string();
+            let ns = emit.event.timestamp.timestamp_nanos_opt().unwrap();
+            (emit.stream.clone(), key, ns)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Every close path of a `Program` dates a result at its window's last
+/// instant: the clock the input moves, the clock a quiet source's idle
+/// grace moves (`tick_at`), and the end of the input.
+#[test]
+fn every_close_path_of_a_program_dates_a_result_at_its_last_instant() {
+    let expected: Vec<(String, String, i64)> = CLOSE_PATHS_GIVE
+        .iter()
+        .map(|(s, k, t)| (s.to_string(), k.to_string(), *t))
+        .collect();
+    let event = |u: &str, secs: i64| {
+        let json = format!(r#"{{"ts": {}, "u": "{u}"}}"#, secs * S);
+        varpulis_engine::event_from_json("A", json.as_bytes()).unwrap()
+    };
+    let started = |program: &mut Program| {
+        for (u, secs) in [("a", 0), ("b", 20), ("a", 40)] {
+            assert!(program.feed(event(u, secs)).unwrap().is_empty());
+        }
+    };
+
+    let mut program = Program::compile(CLOSE_PATHS).unwrap();
+    started(&mut program);
+    let clock = program.feed(event("c", 1000)).unwrap();
+    assert_eq!(close_path_results(clock), expected, "the clock");
+
+    let mut program = Program::compile(CLOSE_PATHS).unwrap();
+    program.set_idle_grace(Some(std::time::Duration::from_secs(1)));
+    started(&mut program);
+    let idle = program
+        .tick_at(std::time::Instant::now() + std::time::Duration::from_hours(1))
+        .unwrap();
+    assert_eq!(close_path_results(idle), expected, "the idle clock");
+
+    let mut program = Program::compile(CLOSE_PATHS).unwrap();
+    started(&mut program);
+    let end = program.end_of_input().unwrap();
+    assert_eq!(close_path_results(end), expected, "the end of the input");
+}
+
+/// An aggregate over a window whose events a `.where()` drops carries the
+/// window's last instant, also when the one event left is early in it, and
+/// a window with no event left gives nothing: no result carries the wall
+/// clock.
+#[test]
+fn an_aggregate_over_a_filtered_window_carries_its_last_instant_or_nothing() {
+    let input: Vec<(&str, i64, String)> = [(0, 1), (20, 200), (1000, 1)]
+        .into_iter()
+        .map(|(secs, x)| ("A", secs * S, format!(r#""u": "a", "x": {x}"#)))
+        .collect();
+    let one = serde_json::json!({"n": 1});
+    for (vpl, at) in [
+        ("A.window(1m)", 60 * S_NS - 1),
+        ("A.window(session: 30s)", 50 * S_NS),
+        ("A.partition_by(u).window(1m)", 60 * S_NS - 1),
+    ] {
+        let vpl = format!("stream W = {vpl}.where(x > 100).aggregate(n: count()).emit(n: n)\n");
+        let (out, late, _) = feed_each(&vpl, &input);
+        assert_eq!(late, 0);
+        assert_eq!(out, [("W".to_string(), at, one.clone())], "{vpl}");
+    }
+}
+
+/// A pattern whose last `->` part holds two steps after an `or`, and ends
+/// in a closure under `.longest()`: time completes its matches, the
+/// closure's `within` passing.
+const OR_THEN_CLOSURE: &str =
+    "pattern P = (Visits as s or Nope as n) -> Visits as x -> all Visits \
+     as b within 10m\nstream R = P\n    .longest()\n    .emit(s: s.x, x: x.x, nb: count(b))\n";
+
+/// A stream that time completes reads no session window whose events go
+/// on, however the pattern's steps are joined: E017 refuses
+/// [`OR_THEN_CLOSURE`] over one, as it refuses the same pattern without the
+/// `or`. Read at their own time, clicks at 0, 1, 2, 8, 9, 12, 16, ..., 32
+/// and 40 minutes give the runs from 0, 1 and 2 minutes the clicks at 8 and
+/// 9 minutes: the session window would pass those two on when their session
+/// closes, at 40 minutes, once the runs' 10 minutes have passed.
+#[test]
+fn a_closure_that_ends_a_pattern_after_an_or_is_refused_over_a_session_window() {
+    const SESSION: &str = "stream Visits = Click\n    .window(session: 5m)\n";
+    let refused = |vpl: &str| {
+        let err = Program::compile(vpl).err().map(|e| e.to_string());
+        let err = err.unwrap_or_default();
+        assert!(
+            err.contains("E017") && err.contains("stream 'R' closes on the clock"),
+            "{vpl}: {err:?}"
+        );
+    };
+    refused(&format!("{SESSION}{OR_THEN_CLOSURE}"));
+    refused(&format!(
+        "{SESSION}{}",
+        OR_THEN_CLOSURE.replace("(Visits as s or Nope as n)", "Visits as s")
+    ));
+    // The trend form, with no mode written, runs under `.longest()` too.
+    refused(&format!(
+        "{SESSION}{}",
+        OR_THEN_CLOSURE
+            .replace("all Visits as b", "all Visits where x > b.x as b")
+            .replace("    .longest()\n", "")
+    ));
+
+    let mut minutes: Vec<i64> = vec![0, 1, 2, 8, 9];
+    minutes.extend((12..=32).step_by(4));
+    minutes.push(40);
+    let input: Vec<(&str, i64, String)> = minutes
+        .iter()
+        .map(|m| ("Click", m * 60 * S, format!(r#""x": {m}"#)))
+        .collect();
+    let input: Vec<(&str, i64, &str)> = input
+        .iter()
+        .map(|(t, ms, f)| (*t, *ms, f.as_str()))
+        .collect();
+    let (direct, late) = run_cut(
+        &format!("stream Visits = Click\n{OR_THEN_CLOSURE}"),
+        &input,
+        Cut::OneByOne,
+    );
+    assert_eq!(late, 0);
+    assert_eq!(
+        direct["R"][..3],
+        [
+            r#"600 {"nb":3,"s":0,"x":1}"#,
+            r#"660 {"nb":2,"s":1,"x":2}"#,
+            r#"720 {"nb":2,"s":2,"x":8}"#,
+        ]
+    );
+}
+
+/// A closure whose condition reads a field named like its alias (`b > 3`
+/// reads the field `b`) is no trend: with no mode written it runs under
+/// `.each()`, which time does not complete, so it loads over a session
+/// window whose events go on, as it does with `.each()` written.
+#[test]
+fn a_closure_that_reads_a_field_named_like_its_alias_loads_over_a_session_window() {
+    for mode in ["", "    .each()\n"] {
+        let vpl = format!(
+            "stream Visits = Click\n    .window(session: 5m)\n\
+             pattern P = Visits as s -> all Visits where b > 3 as b within 10m\n\
+             stream R = P\n{mode}    .emit(s: s.x, nb: count(b))\n"
+        );
+        if let Err(e) = Program::compile(&vpl) {
+            panic!("{vpl}: {e}");
+        }
+    }
 }

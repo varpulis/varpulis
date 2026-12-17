@@ -1383,8 +1383,13 @@ fn execute_op_common(
         }
 
         RuntimeOp::Aggregate(state) => {
-            // Use the latest event's timestamp for the aggregation result.
-            let ts = current_events.last().map(|e| e.timestamp);
+            // The result of a time window carries the window's last instant,
+            // which its close leaves on the state while it runs, whatever
+            // events reach the aggregate; any other, the time of its last
+            // event.
+            let ts = state
+                .last_instant
+                .or_else(|| current_events.last().map(|e| e.timestamp));
 
             // Phase 3a: `AggregatorState` owns a persistent `SchemaCache`
             // and dispatches between the row path and a single-group
@@ -1407,8 +1412,11 @@ fn execute_op_common(
         }
 
         RuntimeOp::PartitionedAggregate(state) => {
-            // Use the latest event's timestamp for the aggregation results
-            let ts = current_events.last().map(|e| e.timestamp);
+            // As for `.aggregate()`: a time window's last instant, else the
+            // time of the last event.
+            let ts = state
+                .last_instant
+                .or_else(|| current_events.last().map(|e| e.timestamp));
             let results = state.apply(current_events);
             // Each result carries its key under the key field's own name, as
             // `.emit(<field>: <field>)` reads it, and under `_partition`. An

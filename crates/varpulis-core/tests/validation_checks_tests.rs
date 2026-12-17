@@ -2658,3 +2658,203 @@ fn a_lag_without_a_value_gives_e061_and_e062() {
         .all(|(code, _)| matches!(code, Some("E061" | "E062")));
     assert!(e061 && e062 && only, "{found:?}");
 }
+
+/// E045 names the bound that applies. A sequence written in a stream is
+/// bounded by the stream's `.within()`, and a named pattern by the `within`
+/// of its declaration: the message and the hint about a named pattern name
+/// no `.within()`, which on the stream that reads it is not read (E020).
+#[test]
+fn e045_names_the_bound_that_applies() {
+    let written = ("with no `.within()`", "add `.within(...)`");
+    let named = (
+        "with no `within` in `pattern P = ...`",
+        "add `within ...` to `pattern P = ...`",
+    );
+    for (vpl, (bound, add)) in [
+        (
+            "stream S = A as a -> all B as b\n    .emit(n: count(b))\n",
+            written,
+        ),
+        (
+            "stream S = A as a -> all B as b\n    .longest()\n    .emit(n: count(b))\n",
+            written,
+        ),
+        (
+            "pattern P = A as a -> all B as b\nstream S = P\n    .emit(x: a.x)\n",
+            named,
+        ),
+        (
+            "pattern P = A as a -> all B as b\nstream S = P\n    .longest()\n    .emit(x: a.x)\n",
+            named,
+        ),
+        (
+            "pattern P = B as a -> all B as b\nstream S = P\n    .strict()\n    .emit(x: a.x)\n",
+            named,
+        ),
+        (
+            "pattern P = A as a -> all B as b\nstream S = P\n    .within(1m)\n    .emit(x: a.x)\n",
+            named,
+        ),
+    ] {
+        let program = parse(vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+        let result = validate(vpl, &program);
+        let e045 = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == Some("E045"))
+            .unwrap_or_else(|| panic!("no E045: {:?}\n{vpl}", result.diagnostics));
+        let hint = e045.hint.as_deref().unwrap_or_default();
+        assert!(
+            e045.message.contains(bound) && hint.contains(add),
+            "{e045:?}\n{vpl}"
+        );
+        if bound == named.0 {
+            assert!(
+                !e045.message.contains(".within(") && !hint.contains(".within("),
+                "{e045:?}\n{vpl}"
+            );
+        }
+    }
+}
+
+/// A stream that closes on the clock, a time window or a pattern that time
+/// completes, reads no session window whose events go on, through any chain
+/// of streams (E017). The message names both streams and asks for an
+/// `.aggregate()` after the session window. A session window with one is
+/// read as any window; a join, a count window and a stream that only emits
+/// read one whose events go on.
+#[test]
+fn a_stream_that_closes_on_the_clock_reads_no_session_window_whose_events_go_on() {
+    const VISITS: &str = "stream Visits = Click\n    .window(session: 5m)\n";
+    const KEYED: &str = "stream Visits = Click\n    .partition_by(u)\n    .window(session: 5m)\n";
+    const COUNTED: &str =
+        "stream Visits = Click\n    .window(session: 5m)\n    .aggregate(n: count())\n    .emit(n: n)\n";
+    let refused = [
+        (
+            format!("{VISITS}stream W = Visits\n    .window(1m)\n    .aggregate(n: count())\n"),
+            "W",
+        ),
+        (
+            format!("{KEYED}stream W = Visits\n    .window(1m, sliding: 30s)\n    .aggregate(n: count())\n"),
+            "W",
+        ),
+        // Through a stream that only emits, and a count window.
+        (
+            format!(
+                "{VISITS}stream F = Visits\n    .where(u != \"bot\")\n    .emit(u: u)\n\
+                 stream C = F\n    .window(10)\n    .aggregate(n: count())\n\
+                 stream W = C\n    .window(session: 1m)\n    .aggregate(m: count())\n"
+            ),
+            "W",
+        ),
+        // Through a join.
+        (
+            format!(
+                "{VISITS}stream J = join(Visits, Buy)\n    .on(Visits.u == Buy.u)\n    \
+                 .window(1m)\n    .emit(u: Visits.u)\n\
+                 stream W = J\n    .window(5m)\n    .aggregate(n: count())\n"
+            ),
+            "W",
+        ),
+        // Through a type a stream emits.
+        (
+            format!(
+                "event Click:\n    u: str\nevent Seen:\n    u: str\n{VISITS}stream T = Visits\n    .emit as Seen(u: u)\n\
+                 stream W = Seen\n    .window(5m)\n    .aggregate(n: count())\n"
+            ),
+            "W",
+        ),
+        // A pattern that time completes: an absence.
+        (
+            format!(
+                "{VISITS}pattern Quiet = Visits as v -> NOT Buy where u == v.u within 10m\n\
+                 stream Q = Quiet\n    .emit(u: v.u)\n"
+            ),
+            "Q",
+        ),
+        // A closure that ends the pattern under `.longest()`.
+        (
+            format!(
+                "{VISITS}stream R = Visits as first\n    -> all Visits as v\n    .within(10m)\n    \
+                 .longest()\n    .emit(u: first.u)\n"
+            ),
+            "R",
+        ),
+        // The same after an `or`, and as a trend with no mode written, which
+        // takes `.longest()`.
+        (
+            format!(
+                "{VISITS}pattern P = (Visits as s or Nope as n) -> Visits as x -> all Visits as b \
+                 within 10m\nstream R = P\n    .longest()\n    .emit(s: s.x, x: x.x, nb: count(b))\n"
+            ),
+            "R",
+        ),
+        (
+            format!(
+                "{VISITS}pattern P = (Visits as s or Nope as n) -> Visits as x -> all Visits \
+                 where x > b.x as b within 10m\nstream R = P\n    .emit(s: s.x, x: x.x)\n"
+            ),
+            "R",
+        ),
+        // A trend operator makes a closure of a step with no `all`.
+        (
+            format!(
+                "{VISITS}stream R = Visits as first\n    -> Visits.increasing(x) as v\n    \
+                 .within(10m)\n    .emit(u: first.u)\n"
+            ),
+            "R",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (vpl, reader) in &refused {
+        // E017 alone: each program is valid but for it.
+        let errors: Vec<_> = validate_vpl(vpl)
+            .into_iter()
+            .filter(|(sev, ..)| *sev == Severity::Error)
+            .collect();
+        if errors.iter().any(|(_, code, _)| *code != Some("E017")) {
+            failures.push(format!("another error:\n{vpl}\nfound: {errors:?}"));
+        }
+        let found: Vec<String> = errors.into_iter().map(|(.., message)| message).collect();
+        let named = format!(
+            "stream '{reader}' closes on the clock and reads the session window of stream \
+             'Visits', whose events go on: add an `.aggregate()` after that session window"
+        );
+        if !found.contains(&named) {
+            failures.push(format!("not refused as {reader}:\n{vpl}\nfound: {found:?}"));
+        }
+    }
+    let accepted = [
+        format!("{COUNTED}stream W = Visits\n    .window(1m)\n    .aggregate(n: count())\n"),
+        format!(
+            "{VISITS}stream J = join(Visits, Buy)\n    .on(Visits.u == Buy.u)\n    .window(1m)\n    \
+             .emit(u: Visits.u)\n"
+        ),
+        format!("{VISITS}stream C = Visits\n    .window(10)\n    .aggregate(n: count())\n"),
+        format!("{KEYED}stream E = Visits\n    .where(u != \"bot\")\n    .emit(u: u)\n"),
+        // A sequence that its events complete.
+        format!(
+            "{VISITS}stream S = Visits as v\n    -> Buy where u == v.u as b\n    .within(10m)\n    \
+             .emit(u: v.u)\n"
+        ),
+        // A closure whose condition reads a field named like its alias, `b`:
+        // no trend, so `.each()`, written or not, which time does not
+        // complete.
+        format!(
+            "{VISITS}pattern P = Visits as s -> all Visits where b > 3 as b within 10m\n\
+             stream R = P\n    .emit(s: s.x, nb: count(b))\n"
+        ),
+        format!(
+            "{VISITS}pattern P = Visits as s -> all Visits where b > 3 as b within 10m\n\
+             stream R = P\n    .each()\n    .emit(s: s.x, nb: count(b))\n"
+        ),
+        VISITS.to_string(),
+    ];
+    for vpl in &accepted {
+        let found = validate_vpl(vpl);
+        if !has_no_errors(&found) {
+            failures.push(format!("refused:\n{vpl}\nfound: {found:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

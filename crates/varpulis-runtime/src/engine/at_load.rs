@@ -925,6 +925,53 @@ mod tests {
         assert!(err.contains("circle: S1 -> S2 -> S1"), "{err}");
     }
 
+    /// The engine's own guard, behind the validator (E017): a stream that
+    /// closes on the clock reads no session window whose events go on,
+    /// through any chain of streams. With an `.aggregate()` after the
+    /// session window, the program loads.
+    #[test]
+    fn a_stream_on_the_clock_over_a_session_window_whose_events_go_on_is_refused_at_load() {
+        const VISITS: &str = "stream Visits = Click\n    .window(session: 5m)\n";
+        for (vpl, reader) in [
+            (
+                format!("{VISITS}stream W = Visits\n    .window(1m)\n    .aggregate(n: count())\n"),
+                "W",
+            ),
+            (
+                format!(
+                    "{VISITS}stream F = Visits\n    .emit(u: u)\nstream W = F\n    \
+                     .window(1m, sliding: 30s)\n    .aggregate(n: count())\n"
+                ),
+                "W",
+            ),
+        ] {
+            let program = varpulis_parser::parse(&vpl).unwrap();
+            assert!(
+                crate::engine::Engine::validate(None, &program).is_err(),
+                "{vpl}"
+            );
+            let err = crate::engine::Engine::new_sync()
+                .load_unchecked(&program)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!(
+                    "stream '{reader}' closes on the clock and reads the session window of \
+                     stream 'Visits'"
+                )),
+                "{vpl}: {err}"
+            );
+        }
+        let program = varpulis_parser::parse(
+            "stream Visits = Click\n    .window(session: 5m)\n    .aggregate(n: count())\n    \
+             .emit(n: n)\nstream W = Visits\n    .window(1m)\n    .aggregate(m: sum(n))\n",
+        )
+        .unwrap();
+        crate::engine::Engine::new_sync()
+            .load_unchecked(&program)
+            .unwrap();
+    }
+
     /// The engine's own guards, behind the validator, which refuses each
     /// program first (E081, E072, E035).
     #[test]

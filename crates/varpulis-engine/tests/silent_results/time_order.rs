@@ -28,9 +28,10 @@
 //!   has already passed" is dropped and counted in `late_events`; so is an
 //!   event "stamped before its clock less that lateness" on a stream that
 //!   declares `.allowed_lateness()`.
-//! - "A window dates its result at its last event"; "Each result of
-//!   `.aggregate()` carries its key under the key field's name"; "At the end
-//!   of a bounded input, every window closes."
+//! - "The result of an `.aggregate()` over a time window carries the
+//!   window's last instant, the latest time an event of it can carry";
+//!   "Each result of `.aggregate()` carries its key under the key field's
+//!   name"; "At the end of a bounded input, every window closes."
 //! - Partitioned session windows: a key is forgotten "once the clock is more
 //!   than three gaps past the last event of the key's last session", and
 //!   "A key's session window, opened by the key's first event or by its
@@ -165,7 +166,9 @@ impl Open {
         self.events.iter().map(|e| e.0).min().unwrap_or(self.start)
     }
 
-    fn result(&self) -> (Rec, i64) {
+    /// The result, at the window's last instant to the millisecond: its
+    /// end less a millisecond, for a session its last event plus the gap.
+    fn result(&self, win: Win) -> (Rec, i64) {
         let mut fields = BTreeMap::new();
         if let Some(k) = &self.key {
             fields.insert("k".to_string(), Val::Str(k.clone()));
@@ -183,7 +186,11 @@ impl Open {
                 stream: "S".to_string(),
                 fields,
             },
-            self.last(),
+            match win {
+                Win::Tumbling(d) => self.start + d - 1,
+                Win::Session(g) => self.last() + g,
+                Win::Sliding(..) => unreachable!("sliding windows: no oracle"),
+            },
         )
     }
 }
@@ -250,7 +257,7 @@ pub fn oracle(case: &Case) -> Result<Expected, &'static str> {
                     _ => (o.first(), o.last()),
                 };
                 given.entry(o.key.clone()).or_default().push(span);
-                let (rec, t) = o.result();
+                let (rec, t) = o.result(case.win);
                 recs.push(rec);
                 at.push(t);
             } else {

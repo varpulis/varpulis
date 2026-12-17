@@ -149,10 +149,10 @@ event of a batch, each event a `Program` is fed, each event a timer
 fires), or a result that time gives: each window or session closed, by the
 clock, a watermark, a flush or the end of the input, is an input event of
 its own, however many close at once, and so are the matches a pattern's
-absences complete at once. The sessions of a stream that a sweep of the
-wall clock finds expired (`Engine::flush_expired_sessions`) run through
-the stream as one batch, and are one input event. Each starts with its
-whole budget. On the asynchronous path, what an input event has left goes
+absences complete at once. Each session that a sweep of the wall clock
+finds expired (`Engine::flush_expired_sessions`) runs through the stream
+on its own, as an input event of its own. Each starts with its whole
+budget. On the asynchronous path, what an input event has left goes
 with its handling across each point where it waits, on whichever thread it
 resumes; two engines on one thread each handle theirs under their own. The
 future that handles an input event carries its meter and lends it to the

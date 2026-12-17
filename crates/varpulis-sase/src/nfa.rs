@@ -228,7 +228,9 @@ impl Nfa {
     /// Whether a Kleene closure ends the pattern (`A -> all B`): the only kind
     /// under which `.each()` emits a match at every closure event. A closure
     /// followed by another step (`A -> all B -> C`) is not a match until that
-    /// step arrives.
+    /// step arrives. The validator finds the same closure on the syntax tree
+    /// (`Compiled::ends_on_closure` in `varpulis_core::validate::session_reads`,
+    /// for E017 and E045).
     pub fn has_final_kleene(&self) -> bool {
         self.states
             .iter()
@@ -323,6 +325,9 @@ impl NfaCompiler {
         // Mark Kleene states whose predicate self-references their own alias
         // (the .increasing()/.decreasing() monotonic operator pattern). These
         // states use greedy emission semantics — accumulate then emit on break.
+        // The validator finds the same closures on the syntax tree
+        // (`Compiled::is_trend` in `varpulis_core::validate::session_reads`,
+        // for E017 and E045).
         let greedy_flags: Vec<(usize, bool)> = self
             .nfa
             .states

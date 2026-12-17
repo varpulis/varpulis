@@ -638,6 +638,10 @@ fn inherited_condition(filter: &varpulis_core::ast::Expr) -> Predicate {
 /// limit fails the whole expression it is in, which only the evaluator can
 /// tell, and splitting it under an `or` or a `not` would let the other
 /// operand decide instead.
+///
+/// The validator reads a step's condition the same way on the syntax tree
+/// (`condition_reads` in `varpulis_core::validate::session_reads`, E017);
+/// `session_reads_agreement_tests` holds the two to one answer.
 pub(crate) fn step_condition(
     expr: &varpulis_core::ast::Expr,
     is_alias: &dyn Fn(&str) -> bool,
@@ -653,7 +657,7 @@ pub(crate) fn step_condition(
             Box::new(step_condition(left, is_alias)),
             Box::new(step_condition(right, is_alias)),
         ),
-        _ if calls_a_function(expr) => Predicate::Expr(Box::new(expr.clone())),
+        _ if expr.calls_a_function() => Predicate::Expr(Box::new(expr.clone())),
         _ => structural_condition(expr, is_alias),
     }
 }
@@ -731,48 +735,6 @@ fn structural_condition(
             expr: inner,
         } => Predicate::Not(Box::new(structural_condition(inner, is_alias))),
         _ => whole(),
-    }
-}
-
-/// Whether `expr` calls a function anywhere (a method call is a call).
-fn calls_a_function(expr: &varpulis_core::ast::Expr) -> bool {
-    use varpulis_core::ast::Expr;
-
-    match expr {
-        Expr::Call { .. } => true,
-        Expr::Null
-        | Expr::Bool(_)
-        | Expr::Int(_)
-        | Expr::Float(_)
-        | Expr::Str(_)
-        | Expr::Duration(_)
-        | Expr::Timestamp(_)
-        | Expr::Ident(_) => false,
-        Expr::Array(items) => items.iter().any(calls_a_function),
-        Expr::Map(entries) => entries.iter().any(|(_, e)| calls_a_function(e)),
-        Expr::Binary { left, right, .. } => calls_a_function(left) || calls_a_function(right),
-        Expr::Unary { expr, .. }
-        | Expr::Member { expr, .. }
-        | Expr::OptionalMember { expr, .. } => calls_a_function(expr),
-        Expr::Index { expr, index } => calls_a_function(expr) || calls_a_function(index),
-        Expr::Slice { expr, start, end } => {
-            calls_a_function(expr)
-                || start.as_deref().is_some_and(calls_a_function)
-                || end.as_deref().is_some_and(calls_a_function)
-        }
-        Expr::Lambda { body, .. } => calls_a_function(body),
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            calls_a_function(cond) || calls_a_function(then_branch) || calls_a_function(else_branch)
-        }
-        Expr::Coalesce { expr, default } => calls_a_function(expr) || calls_a_function(default),
-        Expr::Range { start, end, .. } => calls_a_function(start) || calls_a_function(end),
-        Expr::Block { stmts, result } => {
-            stmts.iter().any(|(_, _, e, _)| calls_a_function(e)) || calls_a_function(result)
-        }
     }
 }
 

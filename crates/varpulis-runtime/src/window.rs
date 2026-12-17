@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use rustc_hash::FxHashMap;
-use varpulis_core::PartitionKey;
+use varpulis_core::{time_range, PartitionKey};
 
 use crate::columnar::{ColumnarAccess, ColumnarBuffer};
 use crate::event::{Event, SharedEvent};
@@ -33,6 +33,12 @@ use crate::persistence::{PartitionedWindowCheckpoint, SerializableEvent, WindowC
 // result, or when the window it would open has already been passed by the
 // clock the windows were last closed at. It is then dropped and counted in
 // `late_events`, never filed in another window.
+//
+// A window's last instant is the latest time an event of it can carry: for
+// a window from 9:00 to 9:05, 9:04:59.999999999; for a session, its last
+// event plus the gap. The clock closes the window once it passes that
+// instant, and the result of an `.aggregate()` over the window carries it
+// (see `EventTimeWindow::last_instant`).
 
 /// Events held by their own time, earliest first. Events of one instant keep
 /// the order they came in.
@@ -190,6 +196,56 @@ pub trait EventTimeWindow: std::fmt::Debug {
     fn checkpoint_partition(&self) -> PartitionedWindowCheckpoint;
 
     fn restore_partition(&mut self, cp: &PartitionedWindowCheckpoint);
+
+    /// The last instant of the window [`Self::close_next`] closes next: the
+    /// latest time an event of that window can carry, and the time the
+    /// result of an `.aggregate()` over it carries. The clock closes the
+    /// window once it passes that instant, so it is the clock just before
+    /// [`Self::wake_at`]. Held to the clocks' range
+    /// ([`varpulis_core::time_range`]): past the latest time they hold, it
+    /// is that time. `None` when the window holds no event.
+    fn last_instant(&self) -> Option<DateTime<Utc>> {
+        if self.is_empty() {
+            return None;
+        }
+        Some(time_range::just_before(self.wake_at()?))
+    }
+
+    /// [`Self::close_next`], with where the window it closes ends, which
+    /// gives its last instant ([`Self::last_instant`]). The windows of this
+    /// module give it from the end they close at.
+    fn close_next_dated(&mut self, wm: DateTime<Utc>) -> Option<(WindowEnd, Vec<SharedEvent>)> {
+        if self.is_empty() {
+            return None;
+        }
+        let wakes = self.wake_at()?;
+        Some((WindowEnd::Before(wakes), self.close_next(wm)?))
+    }
+}
+
+/// Where a time window that closed ends, which gives its last instant
+/// ([`WindowEnd::last_instant`]) when a result takes it: a close that no
+/// `.aggregate()` dates works none out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowEnd {
+    /// The end of a tumbling or sliding window: it holds the events before
+    /// that time, and its last instant is a nanosecond before it.
+    Before(DateTime<Utc>),
+    /// Where a session closes, its last event plus the gap: it holds the
+    /// events up to that time, its last instant.
+    Through(DateTime<Utc>),
+}
+
+impl WindowEnd {
+    /// The window's last instant, held to the clocks' range
+    /// ([`EventTimeWindow::last_instant`]).
+    #[inline]
+    pub fn last_instant(self) -> DateTime<Utc> {
+        match self {
+            Self::Before(end) => time_range::just_before(end),
+            Self::Through(at) => time_range::clamp(at),
+        }
+    }
 }
 
 /// A tumbling window, `.window(<duration>)`.
@@ -249,6 +305,28 @@ impl TumblingWindow {
         std::iter::from_fn(|| self.close_next(wm)).collect()
     }
 
+    /// [`Self::close_through`], each window with its end, which gives its
+    /// last instant, the time its result carries: its end less one
+    /// nanosecond ([`WindowEnd::last_instant`]).
+    pub fn close_through_dated(&mut self, wm: DateTime<Utc>) -> Vec<(WindowEnd, Vec<SharedEvent>)> {
+        let mut closed = Vec::new();
+        self.close_onto(wm, &mut closed, usize::MAX);
+        closed
+    }
+
+    /// [`Self::close_through_dated`] onto the end of `closed`, a list the
+    /// engine keeps from one close to the next, `most` windows at most: the
+    /// earliest of those `wm` has closed.
+    pub(crate) fn close_onto(
+        &mut self,
+        wm: DateTime<Utc>,
+        closed: &mut Vec<(WindowEnd, Vec<SharedEvent>)>,
+        most: usize,
+    ) {
+        self.clock = latest(self.clock, wm);
+        closed.extend(std::iter::from_fn(|| self.close_next_dated(wm)).take(most));
+    }
+
     /// The number of events held.
     pub const fn len(&self) -> usize {
         self.pending.len()
@@ -292,6 +370,10 @@ impl EventTimeWindow for TumblingWindow {
     }
 
     fn close_next(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
+        self.close_next_dated(wm).map(|(_, events)| events)
+    }
+
+    fn close_next_dated(&mut self, wm: DateTime<Utc>) -> Option<(WindowEnd, Vec<SharedEvent>)> {
         let end = later(self.pending.first_time()?, self.duration);
         if wm < end {
             return None;
@@ -300,9 +382,9 @@ impl EventTimeWindow for TumblingWindow {
         // An end past what a date holds is held at its latest time: the
         // window holds every event left, which no later window can.
         if end == DateTime::<Utc>::MAX_UTC {
-            return Some(self.pending.take_all());
+            return Some((WindowEnd::Before(end), self.pending.take_all()));
         }
-        Some(self.pending.take_before(end))
+        Some((WindowEnd::Before(end), self.pending.take_before(end)))
     }
 
     fn wake_at(&self) -> Option<DateTime<Utc>> {
@@ -402,6 +484,28 @@ impl SlidingWindow {
         std::iter::from_fn(|| self.close_next(wm)).collect()
     }
 
+    /// [`Self::close_through`], each window with its end, which gives its
+    /// last instant, the time its result carries: its end less one
+    /// nanosecond ([`WindowEnd::last_instant`]).
+    pub fn close_through_dated(&mut self, wm: DateTime<Utc>) -> Vec<(WindowEnd, Vec<SharedEvent>)> {
+        let mut closed = Vec::new();
+        self.close_onto(wm, &mut closed, usize::MAX);
+        closed
+    }
+
+    /// [`Self::close_through_dated`] onto the end of `closed`, a list the
+    /// engine keeps from one close to the next, `most` windows at most: the
+    /// earliest of those `wm` has closed.
+    pub(crate) fn close_onto(
+        &mut self,
+        wm: DateTime<Utc>,
+        closed: &mut Vec<(WindowEnd, Vec<SharedEvent>)>,
+        most: usize,
+    ) {
+        self.clock = latest(self.clock, wm);
+        closed.extend(std::iter::from_fn(|| self.close_next_dated(wm)).take(most));
+    }
+
     /// The events held, earliest first.
     pub fn current_shared(&self) -> Vec<SharedEvent> {
         self.pending.events.iter().map(Arc::clone).collect()
@@ -451,6 +555,10 @@ impl EventTimeWindow for SlidingWindow {
     }
 
     fn close_next(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
+        self.close_next_dated(wm).map(|(_, events)| events)
+    }
+
+    fn close_next_dated(&mut self, wm: DateTime<Utc>) -> Option<(WindowEnd, Vec<SharedEvent>)> {
         let start = self.next_window_start()?;
         let end = later(start, self.window_size);
         if wm < end {
@@ -462,14 +570,14 @@ impl EventTimeWindow for SlidingWindow {
         if end == DateTime::<Utc>::MAX_UTC {
             self.next_start = None;
             self.closed_through = Some(end);
-            return Some(self.pending.take_all());
+            return Some((WindowEnd::Before(end), self.pending.take_all()));
         }
         let events = self.pending.before(end);
         let next = later(start, self.slide_interval);
         self.pending.drop_before(next);
         self.next_start = Some(next);
         self.closed_through = Some(end);
-        Some(events)
+        Some((WindowEnd::Before(end), events))
     }
 
     fn wake_at(&self) -> Option<DateTime<Utc>> {
@@ -569,16 +677,48 @@ impl SessionWindow {
         std::iter::from_fn(|| self.close_next(wm)).collect()
     }
 
+    /// [`Self::close_through`], each session with where it closes, which
+    /// gives its last instant, the time its result carries: its last event
+    /// plus the gap ([`WindowEnd::last_instant`]).
+    pub fn close_through_dated(&mut self, wm: DateTime<Utc>) -> Vec<(WindowEnd, Vec<SharedEvent>)> {
+        let mut closed = Vec::new();
+        self.close_onto(wm, &mut closed, usize::MAX);
+        closed
+    }
+
+    /// [`Self::close_through_dated`] onto the end of `closed`, a list the
+    /// engine keeps from one close to the next, `most` windows at most: the
+    /// earliest of those `wm` has closed.
+    pub(crate) fn close_onto(
+        &mut self,
+        wm: DateTime<Utc>,
+        closed: &mut Vec<(WindowEnd, Vec<SharedEvent>)>,
+        most: usize,
+    ) {
+        self.clock = latest(self.clock, wm);
+        closed.extend(std::iter::from_fn(|| self.close_next_dated(wm)).take(most));
+    }
+
     /// Close the sessions whose last event is more than the gap before the
     /// wall clock `now`, for a live host that sweeps its sessions (see
-    /// `Engine::flush_expired_sessions`). The wall clock does not become
-    /// the clock later events are judged late by.
+    /// `Engine::flush_expired_sessions`), their events one after the other.
+    /// The wall clock does not become the clock later events are judged
+    /// late by.
     pub fn check_expired(&mut self, now: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
         let mut closed: Vec<SharedEvent> = Vec::new();
         while let Some(events) = self.close_next(now) {
             closed.extend(events);
         }
         (!closed.is_empty()).then_some(closed)
+    }
+
+    /// [`Self::check_expired`], each session apart with where it closes,
+    /// earliest first.
+    pub fn check_expired_dated(
+        &mut self,
+        now: DateTime<Utc>,
+    ) -> Vec<(WindowEnd, Vec<SharedEvent>)> {
+        std::iter::from_fn(|| self.close_next_dated(now)).collect()
     }
 
     /// Every session, closed now (the end of a bounded input, a shutdown).
@@ -665,6 +805,12 @@ impl EventTimeWindow for SessionWindow {
     }
 
     fn close_next(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
+        self.close_next_dated(wm).map(|(_, events)| events)
+    }
+
+    /// The session closes at its last event plus the gap, its last
+    /// instant.
+    fn close_next_dated(&mut self, wm: DateTime<Utc>) -> Option<(WindowEnd, Vec<SharedEvent>)> {
         let closes = later(self.sessions.first()?.end, self.gap);
         // The latest time a date holds, the end of a bounded input, closes
         // every session, one whose close is held there too.
@@ -673,7 +819,7 @@ impl EventTimeWindow for SessionWindow {
         }
         let mut session = self.sessions.remove(0);
         self.closed_through = Some(self.closed_through.map_or(closes, |c| c.max(closes)));
-        Some(session.events.take_all())
+        Some((WindowEnd::Through(closes), session.events.take_all()))
     }
 
     fn wake_at(&self) -> Option<DateTime<Utc>> {
@@ -802,7 +948,26 @@ impl PartitionedSessionWindow {
 
     /// [`SessionWindow::check_expired`] for every key, with the key.
     pub fn check_expired(&mut self, now: DateTime<Utc>) -> Vec<(PartitionKey, Vec<SharedEvent>)> {
-        self.close_with(now, false)
+        self.close_with(now, false, |key, _, events| (key, events))
+    }
+
+    /// [`Self::check_expired`], each session with where it closes: the
+    /// earliest first, and by key when two end together.
+    pub fn check_expired_dated(
+        &mut self,
+        now: DateTime<Utc>,
+    ) -> Vec<(PartitionKey, WindowEnd, Vec<SharedEvent>)> {
+        self.close_with(now, false, |key, end, events| (key, end, events))
+    }
+
+    /// [`Self::check_expired_dated`] without the keys, which the engine's
+    /// sweep does not read.
+    #[cfg(feature = "async-runtime")]
+    pub(crate) fn check_expired_unkeyed(
+        &mut self,
+        now: DateTime<Utc>,
+    ) -> Vec<(WindowEnd, Vec<SharedEvent>)> {
+        self.close_with(now, false, |_, end, events| (end, events))
     }
 }
 
@@ -880,29 +1045,73 @@ impl<W: EventTimeWindow> Partitioned<W> {
     /// The windows event time `wm` has closed, with their key, the earliest
     /// end first; at one end, by key.
     pub fn close_through(&mut self, wm: DateTime<Utc>) -> Vec<(PartitionKey, Vec<SharedEvent>)> {
-        self.close_with(wm, true)
+        self.close_with(wm, true, |key, _, events| (key, events))
     }
 
-    fn close_with(
+    /// [`Self::close_through`], each window with where it ends, which gives
+    /// its last instant, the time its result carries
+    /// ([`WindowEnd::last_instant`]): the earliest first, and by key when
+    /// two end together.
+    pub fn close_through_dated(
+        &mut self,
+        wm: DateTime<Utc>,
+    ) -> Vec<(PartitionKey, WindowEnd, Vec<SharedEvent>)> {
+        self.close_with(wm, true, |key, end, events| (key, end, events))
+    }
+
+    /// [`Self::close_through_dated`] without the keys, which the engine
+    /// does not read, onto the end of `closed`, a list the engine keeps from
+    /// one close to the next, `most` windows at most: the earliest of those
+    /// `wm` has closed.
+    pub(crate) fn close_onto(
+        &mut self,
+        wm: DateTime<Utc>,
+        closed: &mut Vec<(WindowEnd, Vec<SharedEvent>)>,
+        most: usize,
+    ) {
+        self.close_each(wm, true, closed, most, |_, end, events| (end, events));
+    }
+
+    /// [`Self::close_each`] into a list of its own.
+    fn close_with<T>(
         &mut self,
         wm: DateTime<Utc>,
         is_clock: bool,
-    ) -> Vec<(PartitionKey, Vec<SharedEvent>)> {
+        keep: impl FnMut(PartitionKey, WindowEnd, Vec<SharedEvent>) -> T,
+    ) -> Vec<T> {
+        let mut closed = Vec::new();
+        self.close_each(wm, is_clock, &mut closed, usize::MAX, keep);
+        closed
+    }
+
+    /// Close what `wm` has closed, `most` windows at most, each kept onto
+    /// `closed` as `keep` makes it of its key, where it ends and its events.
+    /// The windows come out by when they are due
+    /// ([`EventTimeWindow::wake_at`]), and by key when two are due together,
+    /// so by last instant, the clock just before.
+    fn close_each<T>(
+        &mut self,
+        wm: DateTime<Utc>,
+        is_clock: bool,
+        closed: &mut Vec<T>,
+        most: usize,
+        mut keep: impl FnMut(PartitionKey, WindowEnd, Vec<SharedEvent>) -> T,
+    ) {
         if is_clock {
             self.clock = latest(self.clock, wm);
         }
-        let mut closed = Vec::new();
         // A sweep by the wall clock drops no key: only the clock that judges
         // late events can tell when a key's past no longer matters.
         let mut kept = Vec::new();
-        while self.due.first().is_some_and(|(at, _)| *at <= wm) {
+        let mut left = most;
+        while left > 0 && self.due.first().is_some_and(|(at, _)| *at <= wm) {
             let Some((_, key)) = self.due.pop_first() else {
                 break;
             };
             let Some(window) = self.windows.get_mut(&key) else {
                 continue;
             };
-            let events = window.close_next(wm);
+            let events = window.close_next_dated(wm);
             match window.wake_at() {
                 // Its next window: popped again in this loop if `wm` has
                 // reached it too, so the windows come out by end.
@@ -917,12 +1126,12 @@ impl<W: EventTimeWindow> Partitioned<W> {
                     self.windows.remove(&key);
                 }
             }
-            if let Some(events) = events {
-                closed.push((key, events));
+            if let Some((end, events)) = events {
+                closed.push(keep(key, end, events));
+                left -= 1;
             }
         }
         self.due.extend(kept);
-        closed
     }
 
     /// Events dropped for coming too late.
@@ -2671,6 +2880,156 @@ mod tests {
         // A dropped key's late event is still late: the clock says so.
         assert!(!w.add(keyed(4.5, "b")));
         assert_eq!(w.late_events(), 2);
+    }
+
+    /// The last instants of closed windows, with how many events each held.
+    fn dated(closed: &[(WindowEnd, Vec<SharedEvent>)]) -> Vec<(DateTime<Utc>, usize)> {
+        closed
+            .iter()
+            .map(|(end, e)| (end.last_instant(), e.len()))
+            .collect()
+    }
+
+    /// [`dated`] with the key of each window.
+    fn keyed_dated(
+        closed: &[(PartitionKey, WindowEnd, Vec<SharedEvent>)],
+    ) -> Vec<(String, DateTime<Utc>, usize)> {
+        closed
+            .iter()
+            .map(|(k, end, e)| (k.to_string(), end.last_instant(), e.len()))
+            .collect()
+    }
+
+    /// Each window closes with its last instant, the latest time an event of
+    /// it can carry: a tumbling or sliding window's end less a nanosecond, a
+    /// session's last event plus the gap.
+    #[test]
+    fn each_time_window_closes_with_its_last_instant() {
+        let ns = Duration::nanoseconds(1);
+
+        let mut tumbling = TumblingWindow::new(Duration::seconds(5));
+        assert_eq!(tumbling.last_instant(), None, "no event, no window");
+        for t in [1.0, 3.0, 6.5] {
+            tumbling.add(ev(t));
+        }
+        assert_eq!(tumbling.last_instant(), Some(at(6.0) - ns));
+        assert!(tumbling.close_through_dated(at(6.0) - ns).is_empty());
+        assert_eq!(
+            dated(&tumbling.close_through_dated(at(20.0))),
+            [(at(6.0) - ns, 2), (at(11.5) - ns, 1)]
+        );
+
+        let mut sliding = SlidingWindow::new(Duration::seconds(5), Duration::seconds(2));
+        for t in [0.0, 2.5, 4.0] {
+            sliding.add(ev(t));
+        }
+        assert_eq!(
+            dated(&sliding.close_through_dated(at(20.0))),
+            [(at(5.0) - ns, 3), (at(7.0) - ns, 2), (at(9.0) - ns, 1)]
+        );
+
+        let mut session = SessionWindow::new(Duration::seconds(5));
+        for t in [0.0, 2.0, 10.0] {
+            session.add(ev(t));
+        }
+        assert_eq!(session.last_instant(), Some(at(7.0)));
+        assert!(session.close_through_dated(at(7.0)).is_empty());
+        assert_eq!(
+            dated(&session.close_through_dated(at(7.0) + ns)),
+            [(at(7.0), 2)]
+        );
+        // The sweep of a live host closes each session apart, with its own.
+        session.add(ev(12.0));
+        assert_eq!(
+            dated(&session.check_expired_dated(at(100.0))),
+            [(at(17.0), 2)]
+        );
+    }
+
+    /// A partitioned window gives its windows by last instant, whatever the
+    /// order of their keys, and by key when two end together.
+    #[test]
+    fn a_partitioned_window_gives_its_windows_by_last_instant_then_key() {
+        let ns = Duration::nanoseconds(1);
+        let k = |s: &str| s.to_string();
+
+        let mut tumbling = PartitionedTumblingWindow::new("k".to_string(), Duration::seconds(5));
+        for (t, key) in [(0.0, "z"), (1.0, "m"), (2.0, "a"), (2.0, "b")] {
+            tumbling.add(keyed(t, key));
+        }
+        assert_eq!(
+            keyed_dated(&tumbling.close_through_dated(at(10.0))),
+            [
+                (k("z"), at(5.0) - ns, 1),
+                (k("m"), at(6.0) - ns, 1),
+                (k("a"), at(7.0) - ns, 1),
+                (k("b"), at(7.0) - ns, 1),
+            ]
+        );
+
+        let mut sliding = PartitionedSlidingWindow::new(
+            "k".to_string(),
+            Duration::seconds(4),
+            Duration::seconds(2),
+        );
+        for (t, key) in [(0.0, "z"), (1.0, "a")] {
+            sliding.add(keyed(t, key));
+        }
+        assert_eq!(
+            keyed_dated(&sliding.close_through_dated(at(10.0))),
+            [(k("z"), at(4.0) - ns, 1), (k("a"), at(5.0) - ns, 1)]
+        );
+
+        let mut session = PartitionedSessionWindow::new("k".to_string(), Duration::seconds(5));
+        for (t, key) in [(0.0, "z"), (1.0, "a"), (3.0, "z"), (4.0, "b")] {
+            session.add(keyed(t, key));
+        }
+        assert_eq!(
+            keyed_dated(&session.close_through_dated(at(8.5))),
+            [(k("a"), at(6.0), 1), (k("z"), at(8.0), 2)]
+        );
+        assert_eq!(
+            keyed_dated(&session.check_expired_dated(at(100.0))),
+            [(k("b"), at(9.0), 1)]
+        );
+    }
+
+    /// A window whose last instant would be past the latest time the clocks
+    /// hold has that time as its last instant, and closes there with every
+    /// event it holds.
+    #[test]
+    fn a_window_past_the_latest_time_closes_with_that_time() {
+        let last = time_range::LAST;
+        let near = last - Duration::seconds(1);
+        let at = |t: DateTime<Utc>, k: &str| {
+            Event::new("T")
+                .with_timestamp(t)
+                .with_field("k", Value::Str(k.into()))
+        };
+        let end = DateTime::<Utc>::MAX_UTC;
+
+        let mut tumbling = TumblingWindow::new(Duration::minutes(1));
+        tumbling.add(at(near, "a"));
+        tumbling.add(at(last, "a"));
+        assert_eq!(dated(&tumbling.close_through_dated(end)), [(last, 2)]);
+
+        let mut sliding = SlidingWindow::new(Duration::minutes(5), Duration::minutes(1));
+        sliding.add(at(near, "a"));
+        assert_eq!(dated(&sliding.close_through_dated(end)), [(last, 1)]);
+
+        let mut session = SessionWindow::new(Duration::minutes(1));
+        session.add(at(near, "a"));
+        assert_eq!(dated(&session.close_through_dated(end)), [(last, 1)]);
+
+        // Both last instants are held there; b's session ends first, past
+        // that time, and comes out first.
+        let mut keyed = PartitionedSessionWindow::new("k".to_string(), Duration::minutes(1));
+        keyed.add(at(near, "b"));
+        keyed.add(at(last, "a"));
+        assert_eq!(
+            keyed_dated(&keyed.close_through_dated(end)),
+            [("b".to_string(), last, 1), ("a".to_string(), last, 1)]
+        );
     }
 
     #[test]

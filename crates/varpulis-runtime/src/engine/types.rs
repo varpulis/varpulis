@@ -434,7 +434,14 @@ pub struct StreamDefinition {
     /// in the hot path (output event renaming, emit/sequence event construction).
     pub name_arc: Arc<str>,
     pub source: RuntimeSource,
+    /// What the stream runs. A path that changes them places its
+    /// `.aggregate()`s anew ([`Self::place_aggregates`]).
     pub operations: Vec<RuntimeOp>,
+    /// The indices of its `.aggregate()`s among `operations`, in order: a
+    /// time window that closes leaves its last instant on those after it
+    /// (`dispatch::date_aggregates`). Derived from `operations` by
+    /// [`Self::place_aggregates`].
+    pub aggregates: Box<[usize]>,
     /// SASE+ pattern matching engine (NFA-based, primary engine for sequences)
     pub sase_engine: Option<SaseEngine>,
     /// Join buffer for correlating events from multiple sources
@@ -473,6 +480,35 @@ pub struct StreamDefinition {
     /// What the program declared: a reload keeps this stream's state only
     /// when the new program declares it the same.
     pub declared: Declared,
+}
+
+impl StreamDefinition {
+    /// Place its `.aggregate()`s from its operations. Every path that
+    /// changes `operations` calls it: the load, `Engine::add_filter`, and a
+    /// reload that gives the stream the new program's output operators.
+    pub fn place_aggregates(&mut self) {
+        self.aggregates = aggregates_among(&self.operations).collect();
+    }
+
+    /// Whether its `.aggregate()`s are where its operations hold them, as
+    /// [`Self::place_aggregates`] leaves them. A close checks it in a debug
+    /// build.
+    pub fn aggregates_in_place(&self) -> bool {
+        aggregates_among(&self.operations).eq(self.aggregates.iter().copied())
+    }
+}
+
+/// The indices of the `.aggregate()`s among `ops`, in order.
+fn aggregates_among(ops: &[RuntimeOp]) -> impl Iterator<Item = usize> + '_ {
+    ops.iter()
+        .enumerate()
+        .filter(|(_, op)| {
+            matches!(
+                op,
+                RuntimeOp::Aggregate(_) | RuntimeOp::PartitionedAggregate(_)
+            )
+        })
+        .map(|(i, _)| i)
 }
 
 /// A stream as its program declares it: its source, its operators, and the
@@ -887,6 +923,11 @@ pub struct AggregatorState {
     /// event schema. Only populated on the columnar fast path.
     #[cfg(feature = "arrow")]
     pub(crate) schema_cache: crate::arrow_bridge::SchemaCache,
+    /// While the pipeline runs what a time window gave as it closed, that
+    /// window's last instant, which the aggregate gives its result: the
+    /// close leaves it here for the run and takes it off after. `None` on
+    /// every other run.
+    pub(crate) last_instant: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl AggregatorState {
@@ -895,6 +936,7 @@ impl AggregatorState {
             aggregator_template: aggregator,
             #[cfg(feature = "arrow")]
             schema_cache: crate::arrow_bridge::SchemaCache::new(),
+            last_instant: None,
         }
     }
 
@@ -1003,6 +1045,11 @@ pub struct PartitionedAggregatorState {
     /// event schema. Only populated on the columnar fast path.
     #[cfg(feature = "arrow")]
     pub(crate) schema_cache: crate::arrow_bridge::SchemaCache,
+    /// While the pipeline runs what a time window gave as it closed, that
+    /// window's last instant, which the aggregate gives its result: the
+    /// close leaves it here for the run and takes it off after. `None` on
+    /// every other run.
+    pub(crate) last_instant: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl PartitionedAggregatorState {
@@ -1014,6 +1061,7 @@ impl PartitionedAggregatorState {
             without_key: 0,
             #[cfg(feature = "arrow")]
             schema_cache: crate::arrow_bridge::SchemaCache::new(),
+            last_instant: None,
         }
     }
 

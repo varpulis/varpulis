@@ -21,6 +21,8 @@ mod pipeline;
 pub mod planner;
 mod router;
 mod sequence_analysis;
+#[cfg(test)]
+mod session_reads_agreement_tests;
 #[cfg(feature = "async-runtime")]
 mod sink_factory;
 pub mod topology;
@@ -231,6 +233,11 @@ pub struct Engine {
     /// The streams holding a time window, upstream first, with the types
     /// feeding them; `None` once the streams have changed.
     pub(super) window_close_order: Option<Arc<[dispatch::WindowCloser]>>,
+    /// The list a clock's close runs a stream's closed time windows from, a
+    /// few at a time (`dispatch::CLOSES_AT_ONCE`), kept from one close to
+    /// the next so that a close takes no allocation for it; empty between
+    /// closes.
+    pub(super) closes: Vec<dispatch::DatedEvents>,
     /// The types feeding each stream that declares `.allowed_lateness()`;
     /// `None` once the streams have changed.
     pub(super) lateness_sources: Option<Arc<FxHashMap<String, Box<[String]>>>>,
@@ -420,6 +427,7 @@ impl Engine {
             first_read: None,
             unread_clock: None,
             window_close_order: None,
+            closes: Vec::new(),
             lateness_sources: None,
             window_out_of_order: FxHashMap::default(),
             late_data_configs: FxHashMap::default(),
@@ -486,6 +494,7 @@ impl Engine {
                 first_read: None,
                 unread_clock: None,
                 window_close_order: None,
+                closes: Vec::new(),
                 lateness_sources: None,
                 window_out_of_order: FxHashMap::default(),
                 late_data_configs: FxHashMap::default(),
@@ -919,7 +928,8 @@ impl Engine {
         self
     }
 
-    /// Add a programmatic filter to a stream using a closure
+    /// Add a programmatic filter to a stream using a closure, in front of
+    /// its operations: the stream runs as with a `.where()` written first.
     pub fn add_filter<F>(&mut self, stream_name: &str, filter: F) -> Result<(), error::EngineError>
     where
         F: Fn(&Event) -> bool + Send + Sync + 'static,
@@ -929,6 +939,7 @@ impl Engine {
             stream
                 .operations
                 .insert(0, RuntimeOp::WhereClosure(Box::new(wrapped)));
+            stream.place_aggregates();
             Ok(())
         } else {
             Err(error::EngineError::StreamNotFound(stream_name.to_string()))
@@ -1065,6 +1076,18 @@ impl Engine {
         if let Some(circle) = varpulis_core::validate::names::stream_circle(program) {
             return Err(error::EngineError::Compilation(
                 varpulis_core::validate::names::circle_message(program, &circle),
+            ));
+        }
+        // A stream that closes on the clock reads no session window whose
+        // events go on: what such a window gives can be any distance behind
+        // the clock, so no hold-back bounds it.
+        if let Some((reader, session)) =
+            varpulis_core::validate::session_reads::session_reads(program)
+                .into_iter()
+                .next()
+        {
+            return Err(error::EngineError::Compilation(
+                varpulis_core::validate::session_reads::session_read_message(&reader, &session),
             ));
         }
         // A stream that reads a name declared as a stream and as a pattern
@@ -1885,8 +1908,8 @@ impl Engine {
     /// left is cut, and counts in [`LossCounters::calls_cut`]. Each event
     /// given to the engine is an input event, as is each result time gives:
     /// a time window or a session it closes, the matches a pattern's
-    /// absences complete at once. The sessions of a stream that
-    /// `flush_expired_sessions` finds expired are one input event.
+    /// absences complete at once. Each session that
+    /// `flush_expired_sessions` finds expired is one input event too.
     pub fn set_event_budget(&mut self, budget: EvalBudget) {
         self.event_budget = budget;
     }
@@ -2203,6 +2226,7 @@ impl Engine {
                     *op = new_op;
                 }
             }
+            kept.place_aggregates();
             std::mem::swap(&mut kept.declared, &mut new.declared);
         }
 

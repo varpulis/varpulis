@@ -521,6 +521,19 @@ stream J = join(ZT, ZH)
 /// snapshot's.
 #[tokio::test]
 async fn a_rolled_back_join_of_windows_goes_on_as_the_one_that_never_stopped() {
+    let events = zone_readings();
+    for ahead in [3, 20] {
+        for cut in 1..events.len() {
+            let (never, back) =
+                rolled_back(ZONES, &events, cut, ahead, EvalBudget::EVENT_DEFAULT).await;
+            assert_eq!(back, never, "cut {cut}, {ahead} ahead");
+        }
+    }
+}
+
+/// 60 made-up readings for [`ZONES`], of three zones, each up to 750 ms
+/// after the one before or 150 ms before it.
+fn zone_readings() -> Vec<Event> {
     let mut seed = 0x5151_2626_3737_4848_u64;
     let mut next = |n: u64| {
         seed ^= seed << 13;
@@ -541,11 +554,39 @@ async fn a_rolled_back_join_of_windows_goes_on_as_the_one_that_never_stopped() {
                 .with_field("v", i as f64),
         );
     }
-    for ahead in [3, 20] {
+    events
+}
+
+/// [`ZONES`]: a snapshot at every cut, restored into an engine just loaded
+/// and into the engine rolled back to it, 3 or 20 events after, under the
+/// default budget and a small one, goes on as the join that never stopped,
+/// the time each result carries included.
+#[tokio::test]
+async fn a_join_of_windows_restored_at_every_cut_goes_on_as_the_one_that_never_stopped() {
+    let events = zone_readings();
+    for budget in [EvalBudget::EVENT_DEFAULT, EvalBudget::new(9, 1 << 20)] {
         for cut in 1..events.len() {
-            let (never, back) =
-                rolled_back(ZONES, &events, cut, ahead, EvalBudget::EVENT_DEFAULT).await;
-            assert_eq!(back, never, "cut {cut}, {ahead} ahead");
+            let mut never = engine(ZONES, budget);
+            for e in &events[..cut] {
+                never.feed_whole(e.clone()).await;
+            }
+            let bytes =
+                serialize(&never.engine.create_checkpoint(), CheckpointFormat::Json).unwrap();
+            let cp: EngineCheckpoint = deserialize(&bytes).unwrap();
+            let mut fresh = engine(ZONES, budget);
+            fresh.engine.restore_checkpoint(&cp).unwrap();
+            for e in &events[cut..] {
+                let gives = never.feed_whole(e.clone()).await;
+                assert_eq!(
+                    fresh.feed_whole(e.clone()).await,
+                    gives,
+                    "cut {cut}, {budget:?}"
+                );
+            }
+            for ahead in [3, 20] {
+                let (never, back) = rolled_back(ZONES, &events, cut, ahead, budget).await;
+                assert_eq!(back, never, "cut {cut}, {ahead} ahead, {budget:?}");
+            }
         }
     }
 }

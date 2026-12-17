@@ -1076,6 +1076,10 @@ impl SaseEngine {
     /// its condition refuses, or one of another type the pattern reads (a
     /// step's, or a `.not()`'s). With no condition and no other type, it
     /// refuses none.
+    ///
+    /// The validator finds the same closure on the syntax tree, as the
+    /// runtime compiles it (`check_closure_end` in
+    /// `varpulis_core::validate::at_load`, E045).
     pub fn closure_never_ends(&self) -> bool {
         if self.nfa.states.iter().any(|s| s.timeout.is_some()) {
             return false;

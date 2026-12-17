@@ -287,6 +287,55 @@ fn a_rollback_at_every_cut_goes_on_as_the_program_that_never_stopped() {
     }
 }
 
+/// A window over a window's results, by itself, per key, and over
+/// sessions: what the window above gives carries its window's last instant.
+const NESTED: [&str; 3] = [
+    "event T:\n    k: int\n    v: int\n\n\
+     stream W1 = T\n    .window(1s)\n    .aggregate(n: count())\n    .emit(n: n)\n\n\
+     stream W2 = W1\n    .window(2s)\n    .aggregate(m: count(), s: sum(n))\n    .emit(m: m, s: s)\n",
+    "event T:\n    k: int\n    v: int\n\n\
+     stream W1 = T\n    .partition_by(k)\n    .window(1s)\n    .aggregate(n: count())\n    \
+     .emit(k: k, n: n)\n\n\
+     stream W2 = W1\n    .window(2s)\n    .aggregate(m: count(), s: sum(n))\n    .emit(m: m, s: s)\n",
+    "event T:\n    k: int\n    v: int\n\n\
+     stream W1 = T\n    .partition_by(k)\n    .window(session: 400ms)\n    \
+     .aggregate(n: count())\n    .emit(k: k, n: n)\n\n\
+     stream W2 = W1\n    .window(1s)\n    .aggregate(m: count(), s: sum(n))\n    .emit(m: m, s: s)\n",
+];
+
+/// Nested windows: a snapshot at every cut, restored into a program just
+/// compiled and into the program rolled back to it, 1 or 7 events after,
+/// under two budgets, goes on as the program that never stopped, the time
+/// each result carries included.
+#[test]
+fn nested_windows_restored_at_every_cut_go_on_as_the_program_that_never_stopped() {
+    let events = made_up(24);
+    for src in NESTED {
+        for budget in [EvalBudget::EVENT_DEFAULT, EvalBudget::new(9, 1 << 20)] {
+            for cut in 1..events.len() {
+                let mut never = compile(src, budget);
+                for e in &events[..cut] {
+                    feed(&mut never, e);
+                }
+                let mut fresh = compile(src, budget);
+                fresh.restore(&never.snapshot().unwrap()).unwrap();
+                for e in &events[cut..] {
+                    assert_eq!(
+                        feed(&mut fresh, e),
+                        feed(&mut never, e),
+                        "cut {cut}:\n{src}"
+                    );
+                }
+                assert_eq!(end(&mut fresh), end(&mut never), "cut {cut}:\n{src}");
+                for ahead in [1, 7] {
+                    let (never, back) = rolled_back(src, &events, cut, ahead, budget);
+                    assert_eq!(back, never, "cut {cut}, {ahead} ahead, {budget:?}:\n{src}");
+                }
+            }
+        }
+    }
+}
+
 /// A snapshot of a restored program, taken after it went on, resumes as
 /// the first did.
 #[test]

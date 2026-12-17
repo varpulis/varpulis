@@ -315,18 +315,21 @@ source's bound, then of the first it took, before it holds the next.
 
 ### Window Results
 
-A time window dates its result at its last event. A window partitioned by
-a key gives the results of the windows its clock closes the earliest end
-first, and by key when two windows end together. So its results can come
-out of time order by up to the window's length, even when its input comes
-in time order. A join reads each result as an event of the time it
-carries, and judges it late as any other: a join with a window shorter
-than the windows that feed it lets go of some of their results.
-`examples/hvac_demo.vpl` joins two windows of 5 minutes partitioned by
-zone within `.window(1m)`: a result stamped more than a minute before the
-latest result the join took from the same window comes too late, and so
-does one stamped more than two minutes before the latest result it took
-from either. Each counts in `late_events`.
+The result of an `.aggregate()` over a time window carries the window's
+last instant ([When windows close](windows-aggregations.md#when-windows-close)).
+A window partitioned by a key gives the results of the windows its clock
+closes by that instant, and by key when two windows end together, so its
+results come out in time order when its input does. A join reads each
+result as an event of the time it carries, and judges it late as any
+other. `examples/hvac_demo.vpl` joins two windows of 5 minutes partitioned
+by zone within `.window(1m)`: a zone's temperature and humidity results
+pair when their windows end at most a minute apart. Over 20 minutes of
+readings of three zones, a temperature and a humidity of each zone every
+minute, 10 s apart, fed in time order one event at a time, the join pairs
+the 12 windows of each side, 9 while the input runs and 3 at its end, and
+drops none as late. When one pass closes several windows, at the end of the
+input or after the clock jumps, the windows give their results stream after
+stream, and the join judges each by its clocks as above.
 
 ### Snapshots
 

@@ -12,6 +12,7 @@ pub mod join;
 pub mod names;
 mod outputs;
 pub mod scope;
+pub mod session_reads;
 mod suggest;
 pub mod support;
 mod values;

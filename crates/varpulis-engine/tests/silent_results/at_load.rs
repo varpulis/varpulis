@@ -388,7 +388,7 @@ const REFUSED: &[(&str, &str, &str)] = &[
     (
         "pattern P = A as a -> all B as b\nstream S = P\n    .subsets()\n    .emit(x: a.x)\n",
         "3:5:",
-        "`.subsets()` on `all B`, which ends the pattern, with no `.within()`",
+        "`.subsets()` on `all B`, which ends the pattern, with no `within` in `pattern P = ...`",
     ),
     // The same closure under `.each()` or `.stnm()`: its runs never closed,
     // and past the run cap every new start was dropped.
@@ -406,7 +406,7 @@ const REFUSED: &[(&str, &str, &str)] = &[
     (
         "pattern P = A as a -> all B as b\nstream S = P\n    .emit(x: a.x)\n",
         "2:1:",
-        "`all B`, which ends the pattern, with no `.within()`",
+        "`all B`, which ends the pattern, with no `within` in `pattern P = ...`",
     ),
     // Under `.strict()` a closure ends at the first event it refuses, and
     // refuses none with no condition when the pattern reads only its type.
@@ -415,6 +415,22 @@ const REFUSED: &[(&str, &str, &str)] = &[
          .emit(n: count(b))\n",
         "3:5:",
         "it has no condition and the pattern reads no type but `B`",
+    ),
+    // A named pattern takes its `within` in its declaration: a `.within()`
+    // on the stream that reads it is not read (E020), and ends nothing.
+    (
+        "pattern P = A as a -> all B as b\nstream S = P\n    .within(1m)\n    .emit(x: a.x)\n",
+        "2:1:",
+        "hint: add `within ...` to `pattern P = ...`: each run ends when it passes",
+    ),
+    // With no mode written, a pattern with a trend takes `.longest()`: the
+    // closure that ends it would give its match when its `within` passes.
+    (
+        "stream S = A as a\n    -> all B where x > b.x as b\n    -> all C as c\n    \
+         .emit(n: count(c))\n",
+        "3:5:",
+        "`all C`, which ends the pattern, with no `.within()`: nothing ends the closure, so \
+         the stream never emits",
     ),
     // H28: the stream outputs each event `.emit()` makes, as it makes it.
     // What came after acted on nothing it output: `.where(p == 999)` let

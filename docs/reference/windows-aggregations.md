@@ -31,27 +31,60 @@ may never happen.
   Vejas detect unit, after each event). The clocks move at the end of the
   batch, so an event stamped before another of its batch is filed where
   its time puts it.
+- The result of an `.aggregate()` over a time window carries the window's
+  last instant, the latest time an event of it can carry: for a window
+  from 9:00 to 9:05, 9:04:59.999999999, and for a session, its last event
+  plus the gap. It carries that time whatever events reach the
+  `.aggregate()`, through any filter between the two, held to the latest
+  time a date holds. A count window's result carries the time of its last
+  event.
 - What a window emits reaches the streams below it before their own windows
   close, so a count over a count, or a correlation over a count, sees it in
-  the right window. A window dates its result at its last event, which can
-  be up to a window before its stream's clock (for a session window, its
-  gap), so a stream below it keeps its own clock that much further behind,
-  and behind the `.watermark()` of the stream above. A count per 5 minutes
-  over a count per hour gives its results up to an hour later than over
-  the events themselves. A join dates each match at the latest event of
-  its pair, so a window below a join waits for the clocks of the join's
-  sources and no longer: the join's `.window()` is how far apart the
-  events of a match can be, and holds no match back.
+  the right window. A stream holds the streams below it back to the
+  earliest time of anything it may still give:
+  - A time window that feeds an `.aggregate()` gives each result at its
+    window's last instant, which the clock that closes the window has just
+    passed, and no window opens whose last instant the clock has passed. A
+    stream below it waits for nothing more than its `.watermark()`. Over a
+    count per hour, a count per 5 minutes takes each hourly count at its
+    hour's last instant, and gives its result as soon as the clock passes
+    the 5 minutes that follow: in the same pass as the hour, when one event
+    moves the clock that far.
+  - A tumbling or sliding window whose events go on, with no `.aggregate()`
+    after it, gives each event at its own time, up to the window's length
+    before the clock that closes it. A stream below it keeps its own clock
+    that much further behind, and behind the `.watermark()` of the stream
+    above.
+  - A session window whose events go on gives each event at its own time
+    when its session closes. Events out of order that join a session can
+    take it back as far as where the session before it closed, so nothing
+    bounds how far before the clock they lie. A stream that closes on the
+    clock, a time window or a pattern that time completes, cannot read
+    one through any chain of streams: the program is refused when it loads
+    (E017). With an `.aggregate()` after the session window, each session
+    gives one result, at its last instant. A join, a count window or a
+    stream that only emits may read a session window whose events go on.
+    The chain runs through them, so a time window below a join that reads
+    one is refused. The check reads the program alone: a pattern that time
+    completes is refused under `VARPULIS_SASE_TIME=processing` too, where
+    its deadlines follow the wall clock.
+  - A join dates each match at the latest event of its pair, so a window
+    below a join waits for the clocks of the join's sources and no longer:
+    the join's `.window()` is how far apart the events of a match can be,
+    and holds no match back.
 - A sequence takes results in the order they come out, as it takes events
-  in the order they arrive. Over `W1 = A.window(1h)` and
-  `W2 = W1.window(5m)`, a result of W2 comes out once the clock is an hour
-  past its window, after the results W1 gave in that hour. So
-  `W2 as y -> W1 as x` pairs a result of W2 with a result W1 gives after
-  it, of a later window than those W2 counted, and `W1 as x -> W2 as y`
-  can pair a result of W1 with a result of W2 dated before it. The results
-  of a batch come out at its end, W1's before W2's, so the same events in
-  one batch can pair otherwise than fed one by one. Nothing is dropped, and
-  no counter moves.
+  in the order they arrive, and its steps go forward in time. Over
+  `W1 = A.window(1h)` and `W2 = W1.window(5m)`, each result of W1 carries
+  the last instant of its hour and opens a window of W2, which comes out
+  once the clock is 5 minutes past that instant, after the results W1
+  gives in the same pass. So `W1 as x -> W2 as y` pairs a result of W1
+  with the result of W2 that counted it, and `W2 as y -> W1 as x` pairs a
+  result of W2 with a result of W1 of a later hour. The results of a batch
+  come out at its end, W1's before W2's, so the same events in one batch
+  can pair otherwise than fed one by one: a run can pass its `.within()`
+  on the results of W1 before the result of W2 it waits for comes.
+  Nothing is dropped as late; a result a run does not see, dated before
+  the latest event the run holds, counts in `sequence_steps_out_of_order`.
 - `.watermark(out_of_order: 30s)` on a stream holds its windows 30 seconds
   longer, for events that arrive late.
 - At the end of a bounded input (`varpulis simulate`), every window closes.
@@ -76,6 +109,24 @@ may never happen.
 - A stream with no `.emit()`, `.to()` or `.process()` sends nothing to the
   output when its windows close, at the end of the input too; the streams
   that read it get its results (W004).
+
+A refused form, for reference: an hourly window over a session window
+whose events go on (E017).
+
+<!-- engine-refuses: E017 -->
+```vpl
+stream Visits = Click.partition_by(user).window(session: 30m)
+stream PerHour = Visits.window(1h).aggregate(n: count()).emit(n: n)
+```
+
+With an `.aggregate()` after the session window, each session gives one
+result, at its last event plus 30 minutes, and the hourly window counts it
+in the hour that holds that instant:
+
+```vpl
+stream Sessions = Click.partition_by(user).window(session: 30m).aggregate(clicks: count())
+stream SessionsPerHour = Sessions.window(1h).aggregate(sessions: count(), clicks: sum(clicks)).emit(sessions: sessions, clicks: clicks)
+```
 
 A live host can also let time pass when a source goes quiet: with an idle
 grace set (`Program::set_idle_grace`; a Vejas detect unit sets
@@ -297,7 +348,10 @@ stream Name = EventType
   order they come in; an event that falls within the gap of two sessions
   joins them
 - A session closes once its stream's clock is more than `<gap>` past its
-  last event
+  last event, and the result of an `.aggregate()` over it carries its last
+  event plus the gap
+- A stream that closes on the clock reads a session window through an
+  `.aggregate()` only ([When windows close](#when-windows-close), E017)
 
 **Implementation:** `SessionWindow` in `varpulis-runtime/src/window.rs`
 
@@ -349,10 +403,10 @@ window and an unpartitioned pattern engine. Derive the value into a field with
   clock closes them all, the earliest end first, and keys in order when
   two windows end together: `null`, bools, numbers by value, strings, then
   the other kinds
-- Each result is dated at the last event of its window, so the results
-  can leave out of time order by up to the window's length. A join of
-  them judges each at the time it carries, and counts those it finds too
-  late in `late_events` ([Window Results](joins.md#window-results))
+- Each result of `.aggregate()` carries the last instant of its window,
+  so the results leave in time order: the earliest last instant first,
+  and by key when two windows end together. A join of them judges each at
+  the time it carries ([Window Results](joins.md#window-results))
 - Each result of `.aggregate()` carries its key under the key field's
   name, so `.emit(device: device_id)` reads it, and under `_partition`.
   The key comes out as the key's value: since `7` and `7.0` are one key,

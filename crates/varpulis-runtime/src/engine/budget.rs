@@ -69,9 +69,9 @@
 //! An input event is an event given to the engine, each event of a batch
 //! included, or a result that time gives: what a time window or a session
 //! holds when time closes it, or the matches a pattern's absences complete
-//! at once. The sessions of a stream that a sweep of the wall clock finds
-//! expired run through the stream as one batch, and are one input event.
-//! Each starts with a whole budget. On the asynchronous path, the budget an
+//! at once. Each session that a sweep of the wall clock finds expired runs
+//! through the stream on its own, as an input event of its own. Each starts
+//! with a whole budget. On the asynchronous path, the budget an
 //! input event has left goes with its handling across each point where it
 //! waits, on whichever thread it resumes: the future that handles it
 //! carries its meter and lends it on each poll, and no guard of a meter
