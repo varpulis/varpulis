@@ -359,6 +359,50 @@ async fn a_sweep_after_a_restore_at_every_cut_gives_what_the_engine_that_never_s
     }
 }
 
+/// A session window that holds the place of a session it closed, rolled
+/// back to a snapshot taken before that close: the rest of the input and
+/// its end give what an engine just loaded and restored from the same
+/// snapshot gives.
+#[tokio::test]
+async fn a_session_window_holding_a_closed_session_rolls_back_as_one_just_loaded() {
+    let src = "
+event A:
+    u: str
+    v: int
+
+stream S = A
+    .watermark(out_of_order: 4m)
+    .window(session: 10s)
+    .aggregate(n: count(), v: sum(v))
+    .emit(n: n, v: v)
+";
+    let mut live = engine(src);
+    live.feed(a("a", 0, 1)).await;
+    live.feed(a("a", 100, 2)).await;
+    let snapshot = live.snapshot();
+    live.feed(a("a", 200, 3)).await;
+    // The clock, 4 minutes behind 300 s, closes the session at 0 s; the
+    // sessions at 100, 200 and 300 s stay open.
+    let closed = live.feed(a("a", 300, 4)).await.0;
+    assert_eq!(closed.len(), 1, "{closed:?}");
+    live.engine.restore_checkpoint(&snapshot).unwrap();
+    let mut fresh = engine(src);
+    fresh.engine.restore_checkpoint(&snapshot).unwrap();
+    live.gives();
+    fresh.gives();
+    let mut results = 0;
+    for event in [a("a", 200, 30), a("a", 300, 40), a("a", 700, 50)] {
+        let gives = fresh.feed(event.clone()).await;
+        results += gives.0.len();
+        assert_eq!(live.feed(event).await, gives);
+    }
+    let gives = fresh.end().await;
+    results += gives.0.len();
+    assert_eq!(live.end().await, gives);
+    // The sessions at 0, 100, 200, 300 and 700 s.
+    assert_eq!(results, 5);
+}
+
 /// 100,000 sessions of one event each, 3 seconds apart, in one batch: the
 /// clock closes all but the last at the end of the batch, and the end of
 /// the input the last. Each gives its count at its event plus the gap, in
