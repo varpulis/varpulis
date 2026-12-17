@@ -36,6 +36,13 @@ const SESSION_READ: &str = "E017";
 /// streams, a session window whose events go on: `(reader, session)`, by
 /// reader name, each with the first such window by name.
 pub fn session_reads(program: &Program) -> Vec<(String, String)> {
+    // A program with no such window has nothing to look for, and the check
+    // allocates nothing for it.
+    if !program.statements.iter().any(
+        |s| matches!(&s.node, Stmt::StreamDecl { source, ops, .. } if session_goes_on(source, ops)),
+    ) {
+        return Vec::new();
+    }
     let patterns: BTreeMap<&str, &SasePatternExpr> = program
         .statements
         .iter()
