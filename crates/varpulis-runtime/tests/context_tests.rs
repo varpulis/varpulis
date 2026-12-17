@@ -4,8 +4,11 @@
 //! - Isolates streams per context
 //! - Routes events to the correct context
 //! - Forwards cross-context events
+//! - Gives a stream's results once to each stream that reads it, in its own
+//!   context and in another
 //! - Maintains backward compatibility with no-context programs
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
@@ -1174,5 +1177,200 @@ async fn test_session_window_sweep_no_false_close() {
     );
     if let Some(count) = results[0].get_int("event_count") {
         assert_eq!(count, 2, "Session 1 should have 2 events");
+    }
+}
+
+// =============================================================================
+// The streams that read a stream, in its context and in another
+// =============================================================================
+
+/// What a stream `S` of context `c1` gives: the result of each raw event,
+/// a window the clock closes, a session the context's periodic sweep
+/// closes.
+#[derive(Clone, Copy, Debug)]
+enum Gives {
+    Raw,
+    Clock,
+    Sweep,
+}
+
+impl Gives {
+    const ALL: [Self; 3] = [Self::Raw, Self::Clock, Self::Sweep];
+
+    fn stream(self) -> &'static str {
+        match self {
+            Self::Raw => "stream S = A\n    .context(c1)\n    .emit(n: v)\n",
+            Self::Clock => {
+                "stream S = A\n    .context(c1)\n    .window(1m)\n    \
+                 .aggregate(n: count())\n    .emit(n: n)\n"
+            }
+            Self::Sweep => {
+                "stream S = A\n    .context(c1)\n    .window(session: 200ms)\n    \
+                 .aggregate(n: count())\n    .emit(n: n)\n"
+            }
+        }
+    }
+
+    /// The input, and the results `S` gives for it: one for each raw
+    /// event; a window of two events, which the third closes on the clock;
+    /// a session of three events that ended in 2020, which the first sweep
+    /// closes.
+    fn input(self) -> (Vec<Event>, Vec<String>) {
+        let a = |secs: i64, v: i64| {
+            Event::new("A")
+                .with_timestamp(chrono::DateTime::from_timestamp(1_600_000_000 + secs, 0).unwrap())
+                .with_field("v", v)
+        };
+        let (input, results) = match self {
+            Self::Raw => (vec![a(0, 1), a(1, 2), a(2, 3)], vec!["n=1", "n=2", "n=3"]),
+            Self::Clock => (vec![a(0, 1), a(10, 2), a(70, 3)], vec!["n=2"]),
+            Self::Sweep => (vec![a(0, 1), a(0, 2), a(0, 3)], vec!["n=3"]),
+        };
+        (input, results.into_iter().map(String::from).collect())
+    }
+}
+
+/// A stream of `c1` that reads `S`.
+const T_IN_C1: &str = "stream T = S\n    .context(c1)\n    .emit(n: n)\n";
+
+/// A stream of `c2` that reads `S`.
+const U_IN_C2: &str = "stream U = S\n    .context(c2)\n    .emit(n: n)\n";
+
+/// Receives what the contexts give until `done` holds of it.
+async fn receive_until(
+    rx: &mut mpsc::Receiver<Event>,
+    got: &mut Vec<Event>,
+    done: impl Fn(&[Event]) -> bool,
+) {
+    while !done(got) {
+        match tokio::time::timeout(std::time::Duration::from_secs(20), rx.recv()).await {
+            Ok(Some(event)) => got.push(event),
+            _ => panic!(
+                "the contexts gave no more after {:?}",
+                got.iter()
+                    .map(|e| e.event_type.to_string())
+                    .collect::<Vec<_>>()
+            ),
+        }
+    }
+}
+
+/// Runs `streams` in the contexts `c1` and `c2` on `input`, and gives each
+/// stream's results, in their order, once all that the input set off is
+/// done: once `S` has given `results` results, a marker that each context
+/// reads comes out after all that was sent to that context before it.
+async fn in_contexts(
+    streams: &str,
+    input: Vec<Event>,
+    results: usize,
+) -> BTreeMap<String, Vec<String>> {
+    let mut src = format!("context c1\ncontext c2\n\n{streams}");
+    for c in ["c1", "c2"] {
+        src += &format!("\nstream Done_{c} = Mark_{c}\n    .context({c})\n    .emit(c: \"{c}\")\n");
+    }
+    let program = parse(&src).expect("Failed to parse program");
+    let (tmp_tx, _tmp_rx) = mpsc::channel(100);
+    let mut tmp_engine = Engine::new(tmp_tx);
+    tmp_engine.load(&program).expect("Failed to load program");
+    let (output_tx, mut output_rx) = mpsc::channel::<Event>(1000);
+    let orchestrator =
+        ContextOrchestrator::build(tmp_engine.context_map(), &program, output_tx, 1000)
+            .expect("Failed to build orchestrator");
+    for event in input {
+        orchestrator.process(Arc::new(event)).await.unwrap();
+    }
+    let count = |got: &[Event], ty: &str| got.iter().filter(|e| &*e.event_type == ty).count();
+    let mut got = Vec::new();
+    receive_until(&mut output_rx, &mut got, |got| count(got, "S") >= results).await;
+    for c in ["c1", "c2"] {
+        let mark = Event::new(format!("Mark_{c}"));
+        orchestrator.process(Arc::new(mark)).await.unwrap();
+    }
+    receive_until(&mut output_rx, &mut got, |got| {
+        count(got, "Done_c1") == 1 && count(got, "Done_c2") == 1
+    })
+    .await;
+    tokio::task::spawn_blocking(move || orchestrator.shutdown())
+        .await
+        .expect("Shutdown task panicked");
+    while let Ok(event) = output_rx.try_recv() {
+        got.push(event);
+    }
+    let mut by_stream: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for event in got.iter().filter(|e| !e.event_type.starts_with("Done_")) {
+        let mut fields: Vec<String> = event.data.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        fields.sort();
+        by_stream
+            .entry(event.event_type.to_string())
+            .or_default()
+            .push(fields.join(" "));
+    }
+    by_stream
+}
+
+/// `S`, and below it a stream of its own context: that stream takes each
+/// of `S`'s results once, as in an engine without contexts.
+async fn read_in_its_own_context(gives: Gives) {
+    let (input, results) = gives.input();
+    let got = in_contexts(
+        &format!("{}\n{T_IN_C1}", gives.stream()),
+        input,
+        results.len(),
+    )
+    .await;
+    assert_eq!(got.get("S"), Some(&results), "{gives:?}: {got:?}");
+    assert_eq!(got.get("T"), Some(&results), "{gives:?}: {got:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_reading_a_stream_of_its_own_context_takes_each_result_of_a_raw_event_once() {
+    read_in_its_own_context(Gives::Raw).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_reading_a_stream_of_its_own_context_takes_each_window_the_clock_closes_once() {
+    read_in_its_own_context(Gives::Clock).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_reading_a_stream_of_its_own_context_takes_each_session_the_sweep_closes_once() {
+    read_in_its_own_context(Gives::Sweep).await;
+}
+
+/// A stream of another context takes each of `S`'s results once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_reading_a_stream_of_another_context_takes_each_result_once() {
+    for gives in Gives::ALL {
+        let (input, results) = gives.input();
+        let got = in_contexts(
+            &format!("{}\n{U_IN_C2}", gives.stream()),
+            input,
+            results.len(),
+        )
+        .await;
+        assert_eq!(got.get("U"), Some(&results), "{gives:?}: {got:?}");
+    }
+}
+
+/// `S` read in its own context and in another, whichever reader comes
+/// first in the program: each reader takes each result once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_read_in_its_own_context_and_in_another_gives_each_reader_each_result_once() {
+    for gives in Gives::ALL {
+        for (first, readers) in [("T", [T_IN_C1, U_IN_C2]), ("U", [U_IN_C2, T_IN_C1])] {
+            let (input, results) = gives.input();
+            let streams = format!("{}\n{}\n{}", gives.stream(), readers[0], readers[1]);
+            let got = in_contexts(&streams, input, results.len()).await;
+            assert_eq!(
+                got.get("T"),
+                Some(&results),
+                "{gives:?}, {first} first: {got:?}"
+            );
+            assert_eq!(
+                got.get("U"),
+                Some(&results),
+                "{gives:?}, {first} first: {got:?}"
+            );
+        }
     }
 }

@@ -1013,6 +1013,17 @@ does not keep the state of a `.forecast()` (above).
 - A session window closes many sessions at once in time in proportion to
   their number.
 
+### Fixed: in a context, a stream takes each result once
+
+- A context sends a stream's results to the other context that reads the
+  stream, and never back to itself: its engine gives them to the streams
+  of the context that read the stream. A stream that reads a stream of
+  its own context takes each of its results once, as in an engine without
+  contexts: the result of each event, of a window the clock closes, of a
+  session the periodic sweep closes. A stream read in its own context and
+  in another takes each result once in each, whichever of the two comes
+  first in the program.
+
 ### Changed (breaking): results that change, in windows
 
 What a program gave before, and what it gives now, as the docs say. Every

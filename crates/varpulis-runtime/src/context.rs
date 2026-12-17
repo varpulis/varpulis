@@ -450,10 +450,12 @@ pub struct ContextRuntime {
     event_rx: mpsc::Receiver<ContextMessage>,
     /// Engine's emitted events receiver
     engine_output_rx: mpsc::Receiver<Event>,
-    /// Senders to all contexts (including self, for intra-context derived streams)
+    /// Senders to all contexts, by name
     all_context_txs: FxHashMap<String, mpsc::Sender<ContextMessage>>,
-    /// event_type → context_name routing table
-    ingress_routing: FxHashMap<String, String>,
+    /// event_type → the other context that reads it, where this context's
+    /// output of that type goes. Its engine gives that output to its own
+    /// streams.
+    output_routing: FxHashMap<String, String>,
     /// Shutdown signal receiver
     shutdown_rx: watch::Receiver<bool>,
     /// Checkpoint ack sender (if coordinated checkpointing is enabled)
@@ -466,7 +468,7 @@ impl std::fmt::Debug for ContextRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ContextRuntime")
             .field("name", &self.name)
-            .field("ingress_routing", &self.ingress_routing)
+            .field("output_routing", &self.output_routing)
             .field("events_processed", &self.events_processed)
             .field("output_events_emitted", &self.output_events_emitted)
             .finish_non_exhaustive()
@@ -474,7 +476,13 @@ impl std::fmt::Debug for ContextRuntime {
 }
 
 impl ContextRuntime {
-    /// Create a new context runtime
+    /// Create a new context runtime.
+    ///
+    /// `output_routing` names, for an event type, the other context that
+    /// reads it: the context sends its output of that type there, and to
+    /// `output_tx`. Its engine gives that output to its own streams, so a
+    /// table that named the context itself would give them each event
+    /// twice.
     #[allow(clippy::too_many_arguments)]
     pub const fn new(
         name: String,
@@ -483,7 +491,7 @@ impl ContextRuntime {
         event_rx: mpsc::Receiver<ContextMessage>,
         engine_output_rx: mpsc::Receiver<Event>,
         all_context_txs: FxHashMap<String, mpsc::Sender<ContextMessage>>,
-        ingress_routing: FxHashMap<String, String>,
+        output_routing: FxHashMap<String, String>,
         shutdown_rx: watch::Receiver<bool>,
     ) -> Self {
         Self {
@@ -493,7 +501,7 @@ impl ContextRuntime {
             event_rx,
             engine_output_rx,
             all_context_txs,
-            ingress_routing,
+            output_routing,
             shutdown_rx,
             ack_tx: None,
             events_processed: 0,
@@ -507,14 +515,14 @@ impl ContextRuntime {
         self
     }
 
-    /// Drain engine output events and route them to consuming contexts
-    /// and the main output channel.
+    /// Drain engine output events and route them to the other context
+    /// that reads them, if any, and the main output channel.
     fn drain_and_route_output(&mut self) {
         while let Ok(output_event) = self.engine_output_rx.try_recv() {
             self.output_events_emitted += 1;
 
             // Route to consuming context if any
-            if let Some(target_ctx) = self.ingress_routing.get(&*output_event.event_type) {
+            if let Some(target_ctx) = self.output_routing.get(&*output_event.event_type) {
                 if let Some(tx) = self.all_context_txs.get(target_ctx) {
                     let shared = Arc::new(output_event);
                     let _ = tx.try_send(ContextMessage::Event(Arc::clone(&shared)));
@@ -841,32 +849,7 @@ impl ContextOrchestrator {
         let ack_tx = checkpoint_coordinator.as_ref().map(|c| c.ack_sender());
 
         // Build ingress routing: event_type -> context_name
-        let mut ingress_routing: FxHashMap<String, String> = FxHashMap::default();
-
-        // First pass: route raw event types from stream sources to contexts
-        for stmt in &program.statements {
-            if let Stmt::StreamDecl { name, source, .. } = &stmt.node {
-                if let Some(ctx_name) = context_map.stream_context(name) {
-                    let event_types = Self::event_types_from_source(source);
-                    for et in event_types {
-                        ingress_routing.insert(et, ctx_name.to_string());
-                    }
-                }
-            }
-        }
-
-        // Second pass: route derived stream output types to consuming contexts
-        for stmt in &program.statements {
-            if let Stmt::StreamDecl { name, source, .. } = &stmt.node {
-                if let Some(ctx_name) = context_map.stream_context(name) {
-                    if let StreamSource::Ident(source_stream) = source {
-                        if context_map.stream_context(source_stream).is_some() {
-                            ingress_routing.insert(source_stream.clone(), ctx_name.to_string());
-                        }
-                    }
-                }
-            }
-        }
+        let ingress_routing = Self::routing(program, context_map, None);
 
         // Third pass: validate cross-context emit targets
         for ((_stream_name, _emit_idx), target_ctx) in context_map.cross_context_emits() {
@@ -922,7 +905,9 @@ impl ContextOrchestrator {
             // Filter the program to only include this context's streams
             let filtered_program =
                 filter_program_for_context(program, ctx_name, &context_map_clone);
-            let ingress_routing_clone = ingress_routing.clone();
+            // Where this context's output goes: the other contexts that
+            // read it. Its engine gives it to its own streams.
+            let output_routing = Self::routing(program, &context_map_clone, Some(ctx_name));
             let shutdown_rx = shutdown_tx.subscribe();
             let ctx_ack_tx = ack_tx.clone();
             let ctx_recovery = recovery_states.get(ctx_name).cloned();
@@ -982,7 +967,7 @@ impl ContextOrchestrator {
                             rx,
                             engine_output_rx,
                             all_txs,
-                            ingress_routing_clone,
+                            output_routing,
                             shutdown_rx,
                         );
 
@@ -1134,6 +1119,54 @@ impl ContextOrchestrator {
     /// Get the ingress routing table (for testing/debugging)
     pub const fn ingress_routing(&self) -> &FxHashMap<String, String> {
         &self.ingress_routing
+    }
+
+    /// Where events go by type, by the streams of the contexts that read
+    /// them. Each type a stream of a context reads goes to that context;
+    /// then a stream of a context that a stream of a context reads by its
+    /// name goes to the reader's context. Where two streams read a type,
+    /// the later one decides.
+    ///
+    /// With `outside`, the streams of that context are left out: this is
+    /// where that context's output goes, only to the other contexts that
+    /// read it. A type that the whole table sends to another context goes
+    /// there still; one it sends to that context itself goes to the
+    /// context of another stream that reads it, chosen as above, or
+    /// nowhere.
+    fn routing(
+        program: &Program,
+        context_map: &ContextMap,
+        outside: Option<&str>,
+    ) -> FxHashMap<String, String> {
+        let readers: Vec<(&str, &StreamSource)> = program
+            .statements
+            .iter()
+            .filter_map(|stmt| match &stmt.node {
+                Stmt::StreamDecl { name, source, .. } => context_map
+                    .stream_context(name)
+                    .filter(|ctx| Some(*ctx) != outside)
+                    .map(|ctx| (ctx, source)),
+                _ => None,
+            })
+            .collect();
+        let mut routing: FxHashMap<String, String> = FxHashMap::default();
+
+        // First pass: route raw event types from stream sources to contexts
+        for (ctx_name, source) in &readers {
+            for et in Self::event_types_from_source(source) {
+                routing.insert(et, ctx_name.to_string());
+            }
+        }
+
+        // Second pass: route derived stream output types to consuming contexts
+        for (ctx_name, source) in &readers {
+            if let StreamSource::Ident(source_stream) = source {
+                if context_map.stream_context(source_stream).is_some() {
+                    routing.insert(source_stream.clone(), ctx_name.to_string());
+                }
+            }
+        }
+        routing
     }
 
     /// Extract event types consumed by a stream source

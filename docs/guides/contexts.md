@@ -328,8 +328,10 @@ At the end of a bounded input (`varpulis simulate`), every session closes, as ev
 1. External events enter through the `ContextOrchestrator`
 2. The orchestrator looks up the event type in its ingress routing table
 3. The event is sent to the correct context via a bounded `mpsc` channel
-4. The context's `ContextRuntime` processes the event through its local `Engine`
-5. Cross-context emits are forwarded via additional `mpsc` channels
+4. The context's `ContextRuntime` processes the event through its local `Engine`, which gives a stream's results to the streams of the context that read it, as an engine without contexts does
+5. The context sends a stream's results to the other context that reads the stream, via that context's `mpsc` channel, and never back to itself
+
+A stream that reads a stream of its own context takes each of its results once: the result of each event, of a window the clock closes, of a session the periodic sweep closes. A stream read in its own context and in another takes each result once in each, whichever of the two comes first in the program.
 
 ### Backward Compatibility
 
