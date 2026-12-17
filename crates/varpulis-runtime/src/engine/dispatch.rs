@@ -218,6 +218,10 @@ pub(crate) struct WindowCloser {
 
 /// `at - span`, held at the earliest time a `DateTime` can carry.
 fn before(at: DateTime<Utc>, span: Duration) -> DateTime<Utc> {
+    // Most clocks are held back by nothing.
+    if span.is_zero() {
+        return at;
+    }
     at.checked_sub_signed(span)
         .unwrap_or(DateTime::<Utc>::MIN_UTC)
 }
@@ -1555,6 +1559,7 @@ impl Engine {
     /// and the earliest deadline of each pattern above it that time
     /// completes (`held_by`, see [`WindowCloser`]). `None` when none of
     /// those types has been read.
+    #[inline]
     fn slowest_clock(
         &self,
         sources: &[(String, Duration)],
