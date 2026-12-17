@@ -1096,6 +1096,176 @@ impl Expr {
         }
     }
 
+    /// Whether the expression reads the event a pattern captured as
+    /// `alias`: `alias.field`, `alias?.field`, `alias[i]`, at any depth.
+    ///
+    /// A bare `alias` is not a read of the alias: inside a step, the
+    /// evaluator takes a bare name for a field of the event. The pattern
+    /// engine asks it of the conditions it holds as expressions, and the
+    /// validator asks it of a step's condition to know a trend as the
+    /// engine does (E017).
+    pub fn reads_alias(&self, alias: &str) -> bool {
+        let mut found = false;
+        self.alias_reads(alias, &mut |_| found = true);
+        found
+    }
+
+    /// Calls `f` with each field the expression reads from the event
+    /// captured as `alias` (`alias.field`, `alias?.field`, the older
+    /// `alias.field` written as one name), and with `None` for a read of the
+    /// alias as a whole (`alias[0]`).
+    pub fn alias_reads(&self, alias: &str, f: &mut dyn FnMut(Option<&str>)) {
+        let is_alias = |e: &Self| matches!(e, Self::Ident(name) if name == alias);
+        match self {
+            Self::Ident(name) => {
+                if let Some(field) = name
+                    .strip_prefix(alias)
+                    .and_then(|rest| rest.strip_prefix('.'))
+                {
+                    f(Some(field));
+                }
+            }
+            Self::Member {
+                expr: object,
+                member,
+            }
+            | Self::OptionalMember {
+                expr: object,
+                member,
+            } => {
+                if is_alias(object) {
+                    f(Some(member));
+                } else {
+                    object.alias_reads(alias, f);
+                }
+            }
+            Self::Index {
+                expr: object,
+                index,
+            } => {
+                if is_alias(object) {
+                    f(None);
+                } else {
+                    object.alias_reads(alias, f);
+                }
+                index.alias_reads(alias, f);
+            }
+            Self::Null
+            | Self::Bool(_)
+            | Self::Int(_)
+            | Self::Float(_)
+            | Self::Str(_)
+            | Self::Duration(_)
+            | Self::Timestamp(_) => {}
+            Self::Array(items) => {
+                for item in items {
+                    item.alias_reads(alias, f);
+                }
+            }
+            Self::Map(entries) => {
+                for (_, value) in entries {
+                    value.alias_reads(alias, f);
+                }
+            }
+            Self::Binary { left, right, .. } => {
+                left.alias_reads(alias, f);
+                right.alias_reads(alias, f);
+            }
+            Self::Unary { expr: inner, .. } | Self::Lambda { body: inner, .. } => {
+                inner.alias_reads(alias, f);
+            }
+            Self::Slice {
+                expr: object,
+                start,
+                end,
+            } => {
+                object.alias_reads(alias, f);
+                for bound in [start, end].into_iter().flatten() {
+                    bound.alias_reads(alias, f);
+                }
+            }
+            Self::Call { func, args } => {
+                func.alias_reads(alias, f);
+                for arg in args {
+                    let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
+                    e.alias_reads(alias, f);
+                }
+            }
+            Self::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                cond.alias_reads(alias, f);
+                then_branch.alias_reads(alias, f);
+                else_branch.alias_reads(alias, f);
+            }
+            Self::Coalesce {
+                expr: inner,
+                default,
+            } => {
+                inner.alias_reads(alias, f);
+                default.alias_reads(alias, f);
+            }
+            Self::Range { start, end, .. } => {
+                start.alias_reads(alias, f);
+                end.alias_reads(alias, f);
+            }
+            Self::Block { stmts, result } => {
+                for (_, _, value, _) in stmts {
+                    value.alias_reads(alias, f);
+                }
+                result.alias_reads(alias, f);
+            }
+        }
+    }
+
+    /// Whether the expression calls a function anywhere (a method call is a
+    /// call). The pattern engine holds a step's condition that calls one as
+    /// a whole expression, for the evaluator.
+    pub fn calls_a_function(&self) -> bool {
+        match self {
+            Self::Call { .. } => true,
+            Self::Null
+            | Self::Bool(_)
+            | Self::Int(_)
+            | Self::Float(_)
+            | Self::Str(_)
+            | Self::Duration(_)
+            | Self::Timestamp(_)
+            | Self::Ident(_) => false,
+            Self::Array(items) => items.iter().any(Self::calls_a_function),
+            Self::Map(entries) => entries.iter().any(|(_, e)| e.calls_a_function()),
+            Self::Binary { left, right, .. } => left.calls_a_function() || right.calls_a_function(),
+            Self::Unary { expr, .. }
+            | Self::Member { expr, .. }
+            | Self::OptionalMember { expr, .. } => expr.calls_a_function(),
+            Self::Index { expr, index } => expr.calls_a_function() || index.calls_a_function(),
+            Self::Slice { expr, start, end } => {
+                expr.calls_a_function()
+                    || start.as_deref().is_some_and(Self::calls_a_function)
+                    || end.as_deref().is_some_and(Self::calls_a_function)
+            }
+            Self::Lambda { body, .. } => body.calls_a_function(),
+            Self::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                cond.calls_a_function()
+                    || then_branch.calls_a_function()
+                    || else_branch.calls_a_function()
+            }
+            Self::Coalesce { expr, default } => {
+                expr.calls_a_function() || default.calls_a_function()
+            }
+            Self::Range { start, end, .. } => start.calls_a_function() || end.calls_a_function(),
+            Self::Block { stmts, result } => {
+                stmts.iter().any(|(_, _, e, _)| e.calls_a_function()) || result.calls_a_function()
+            }
+        }
+    }
+
     /// Every name [`Expr::mentions_name`] holds for, found in one walk:
     /// each name the expression reads, and for `a.b.c` also `a` and `a.b`.
     /// They are pushed on `names`, a name once for each place that reads

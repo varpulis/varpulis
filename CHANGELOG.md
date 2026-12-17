@@ -949,6 +949,9 @@ does not keep the state of a `.forecast()` (above).
 - The windows a clock closes together give their results by last instant,
   the earliest first, and by key when two end together, so the results of
   a partitioned window leave in time order.
+- A clock closes a stream's time windows 64 at a time, through a list the
+  engine keeps from one close to the next: a batch that closes many
+  windows holds no list of them all.
 - A time window that feeds an `.aggregate()` holds the streams below it
   back by its `.watermark()` only: each result still to come carries a
   time at or after the clock that closed its last window. A window over
@@ -967,10 +970,21 @@ does not keep the state of a `.forecast()` (above).
   one. The chain runs through them, so a time window below a join that
   reads one is refused. The check reads the program alone: a pattern that
   time completes is refused under `VARPULIS_SASE_TIME=processing` too.
+- Time completes a pattern with a `NOT` step, and one that ends in a
+  closure under `.longest()` or `.subsets()`, the mode a closure takes
+  when none is written and its condition reads a field of its alias
+  (`x > b.x`). A bare alias in a condition names a field of the event. The
+  validator reads a pattern as the engine compiles it, however its steps
+  are joined: `(A or B) -> C -> all D` ends in a closure.
 - `EventTimeWindow` has two provided methods, `last_instant` and
   `close_next_dated`. Each time window has `close_through_dated`, and a
   session window and a partitioned session window `check_expired_dated`:
-  each closed window with its last instant.
+  each closed window with where it ends, a `WindowEnd`, which gives its
+  last instant. `time_range::just_before` is a time less a nanosecond, held
+  to the clocks' range.
+- `Expr` has `reads_alias` and `alias_reads`, what reads a pattern step's
+  alias in a condition, and `calls_a_function`: the validator and the
+  pattern engine share them.
 
 ### Changed (breaking): results that change, in windows
 

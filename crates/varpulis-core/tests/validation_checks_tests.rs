@@ -2722,6 +2722,30 @@ fn a_stream_that_closes_on_the_clock_reads_no_session_window_whose_events_go_on(
             ),
             "R",
         ),
+        // The same after an `or`, and as a trend with no mode written, which
+        // takes `.longest()`.
+        (
+            format!(
+                "{VISITS}pattern P = (Visits as s or Nope as n) -> Visits as x -> all Visits as b \
+                 within 10m\nstream R = P\n    .longest()\n    .emit(s: s.x, x: x.x, nb: count(b))\n"
+            ),
+            "R",
+        ),
+        (
+            format!(
+                "{VISITS}pattern P = (Visits as s or Nope as n) -> Visits as x -> all Visits \
+                 where x > b.x as b within 10m\nstream R = P\n    .emit(s: s.x, x: x.x)\n"
+            ),
+            "R",
+        ),
+        // A trend operator makes a closure of a step with no `all`.
+        (
+            format!(
+                "{VISITS}stream R = Visits as first\n    -> Visits.increasing(x) as v\n    \
+                 .within(10m)\n    .emit(u: first.u)\n"
+            ),
+            "R",
+        ),
     ];
     let mut failures = Vec::new();
     for (vpl, reader) in &refused {
@@ -2754,6 +2778,17 @@ fn a_stream_that_closes_on_the_clock_reads_no_session_window_whose_events_go_on(
         format!(
             "{VISITS}stream S = Visits as v\n    -> Buy where u == v.u as b\n    .within(10m)\n    \
              .emit(u: v.u)\n"
+        ),
+        // A closure whose condition reads a field named like its alias, `b`:
+        // no trend, so `.each()`, written or not, which time does not
+        // complete.
+        format!(
+            "{VISITS}pattern P = Visits as s -> all Visits where b > 3 as b within 10m\n\
+             stream R = P\n    .emit(s: s.x, nb: count(b))\n"
+        ),
+        format!(
+            "{VISITS}pattern P = Visits as s -> all Visits where b > 3 as b within 10m\n\
+             stream R = P\n    .each()\n    .emit(s: s.x, nb: count(b))\n"
         ),
         VISITS.to_string(),
     ];

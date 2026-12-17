@@ -11,8 +11,8 @@ use super::kleene::{KleeneCapture, KleeneLimits};
 use super::negation::NegationConstraint;
 use super::nfa::{Nfa, State, StateType};
 use super::predicate::{
-    eval_predicate, expr_references_alias, note_without_value, predicate_references_alias,
-    predicate_value, predicate_verdict, quietly, takes,
+    eval_predicate, note_without_value, predicate_references_alias, predicate_value,
+    predicate_verdict, quietly, takes,
 };
 use super::types::{CompareOp, Predicate, StackEntry};
 
@@ -39,7 +39,7 @@ fn prev_event_has_referenced_fields(
         // always there (the event's time when it has no such field).
         Predicate::Expr(expr) => {
             let mut present = true;
-            super::predicate::alias_reads(expr, alias, &mut |field| {
+            expr.alias_reads(alias, &mut |field| {
                 if let Some(field) = field {
                     present &= field == "timestamp" || prev.get(field).is_some();
                 }
@@ -244,7 +244,7 @@ fn has_no_value(
         _ => return false,
     };
     let without_value = |operand: &Expr| {
-        if expr_references_alias(operand, alias) {
+        if operand.reads_alias(alias) {
             has_no_value(operand, event, captured, alias, evaluator)
         } else {
             evaluator.is_some_and(|eval| match eval.eval_uncounted(operand, event, captured) {

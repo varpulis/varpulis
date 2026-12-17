@@ -32,7 +32,7 @@ use varpulis_core::Event;
 use crate::advance::{waits_at, Waiting};
 use crate::clock::Timestamp;
 use crate::nfa::{aliases_before, all_aliases, operand_names, Nfa, StateType};
-use crate::predicate::{expr_references_alias, takes};
+use crate::predicate::takes;
 use crate::run::Run;
 use crate::run_index::{collect_conjuncts, RunIndex};
 use crate::types::{GlobalNegation, Predicate, SharedEvent};
@@ -621,7 +621,7 @@ fn reads_event_alone(
         }
         Predicate::Not(inner) => reads_event_alone(inner, names, evaluator),
         Predicate::Expr(expr) => {
-            !names.iter().any(|alias| expr_references_alias(expr, alias))
+            !names.iter().any(|alias| expr.reads_alias(alias))
                 && evaluator.is_none_or(|evaluator| evaluator.reads_only_events(expr))
         }
     }

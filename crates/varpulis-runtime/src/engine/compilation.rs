@@ -463,6 +463,17 @@ impl Engine {
 
         self.window_close_order = None;
         self.lateness_sources = None;
+        let aggregates = runtime_ops
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| {
+                matches!(
+                    op,
+                    RuntimeOp::Aggregate(_) | RuntimeOp::PartitionedAggregate(_)
+                )
+            })
+            .map(|(i, _)| i)
+            .collect();
         self.streams.insert(
             name.to_string(),
             StreamDefinition {
@@ -470,6 +481,7 @@ impl Engine {
                 name_arc: Arc::from(name),
                 source: runtime_source,
                 operations: runtime_ops,
+                aggregates,
                 sase_engine,
                 join_buffer,
                 event_type_to_source,

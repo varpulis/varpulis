@@ -13,13 +13,19 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, NaiveDate, NaiveTime, TimeDelta, Timelike, Utc};
 
 /// The first instant the clocks hold: 1677-09-21T00:12:43.145224192Z.
 pub const FIRST: DateTime<Utc> = DateTime::from_timestamp_nanos(i64::MIN);
 
 /// The last instant the clocks hold: 2262-04-11T23:47:16.854775807Z.
 pub const LAST: DateTime<Utc> = DateTime::from_timestamp_nanos(i64::MAX);
+
+/// The day [`FIRST`] falls on: the clocks hold the days after it whole.
+const FIRST_DAY: NaiveDate = FIRST.naive_utc().date();
+
+/// The day [`LAST`] falls on: the clocks hold the days before it whole.
+const LAST_DAY: NaiveDate = LAST.naive_utc().date();
 
 /// The millisecond [`FIRST`] falls in, as a time kept in milliseconds holds it.
 const FIRST_MS: i64 = i64::MIN.div_euclid(1_000_000);
@@ -61,6 +67,32 @@ pub fn sub(t: DateTime<Utc>, d: TimeDelta) -> DateTime<Utc> {
         None if d < TimeDelta::zero() => LAST,
         None => FIRST,
     }
+}
+
+/// `t` less one nanosecond, held to the clocks' range, as [`sub`] gives it.
+///
+/// On a day the clocks hold whole, it is worked out on the time of day, a
+/// few instructions where [`sub`] goes through the calendar. A leap second,
+/// midnight and a time on the day of either end of the range go through
+/// [`sub`].
+#[inline]
+#[must_use]
+pub fn just_before(t: DateTime<Utc>) -> DateTime<Utc> {
+    let naive = t.naive_utc();
+    let date = naive.date();
+    if date > FIRST_DAY && date < LAST_DAY {
+        let time = naive.time();
+        let (secs, nano) = (time.num_seconds_from_midnight(), time.nanosecond());
+        let before = match nano {
+            1..=999_999_999 => NaiveTime::from_num_seconds_from_midnight_opt(secs, nano - 1),
+            0 if secs > 0 => NaiveTime::from_num_seconds_from_midnight_opt(secs - 1, 999_999_999),
+            _ => None,
+        };
+        if let Some(before) = before {
+            return date.and_time(before).and_utc();
+        }
+    }
+    sub(t, TimeDelta::nanoseconds(1))
 }
 
 /// `d` as a [`TimeDelta`]: one longer than a [`TimeDelta`] holds is
@@ -158,6 +190,57 @@ mod tests {
             mid + TimeDelta::seconds(1)
         );
         assert_eq!(delta(Duration::MAX), TimeDelta::MAX);
+    }
+
+    /// `just_before` is `sub` of a nanosecond for every time: inside the
+    /// range, at a whole second, at midnight, in a leap second, at either
+    /// end of the range and past it.
+    #[test]
+    fn just_before_is_a_nanosecond_less_held_to_the_range() {
+        let leap = chrono::NaiveDate::from_ymd_opt(2016, 12, 31)
+            .unwrap()
+            .and_hms_nano_opt(23, 59, 59, 1_000_000_000)
+            .unwrap()
+            .and_utc();
+        let midnight = DateTime::from_timestamp(86_400 * 20_000, 0).unwrap();
+        let mut times = vec![
+            FIRST,
+            FIRST + nano(),
+            FIRST + TimeDelta::seconds(1),
+            LAST,
+            LAST - nano(),
+            DateTime::<Utc>::MIN_UTC,
+            DateTime::<Utc>::MAX_UTC,
+            DateTime::UNIX_EPOCH,
+            midnight,
+            midnight + nano(),
+            midnight - nano(),
+            leap,
+            leap + TimeDelta::milliseconds(500),
+            leap + TimeDelta::seconds(1),
+        ];
+        // The first and the last day held whole, and the ends' own days.
+        for day in [FIRST_DAY, LAST_DAY] {
+            for day in [day.pred_opt().unwrap(), day, day.succ_opt().unwrap()] {
+                let midnight = day.and_hms_opt(0, 0, 0).unwrap().and_utc();
+                let last = day
+                    .and_hms_nano_opt(23, 59, 59, 999_999_999)
+                    .unwrap()
+                    .and_utc();
+                times.extend([midnight, midnight + nano(), last, last - nano()]);
+            }
+        }
+        // Times all over the range, from an odd step in nanoseconds.
+        let mut n = i64::MIN;
+        while let Some(next) = n.checked_add(9_223_372_036_854_775 + 7) {
+            n = next;
+            let t = DateTime::from_timestamp_nanos(n);
+            times.extend([t, t.with_nanosecond(0).unwrap(), t + nano()]);
+        }
+        assert!(times.len() > 5000);
+        for t in times {
+            assert_eq!(just_before(t), sub(t, nano()), "{t:?}");
+        }
     }
 
     #[test]

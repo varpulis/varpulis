@@ -208,16 +208,43 @@ pub trait EventTimeWindow: std::fmt::Debug {
         if self.is_empty() {
             return None;
         }
-        let wakes = self.wake_at()?;
-        Some(time_range::sub(wakes, Duration::nanoseconds(1)))
+        Some(time_range::just_before(self.wake_at()?))
     }
 
-    /// [`Self::close_next`], with the last instant of the window it closes
-    /// ([`Self::last_instant`]). The windows of this module give it from the
-    /// end they close at.
-    fn close_next_dated(&mut self, wm: DateTime<Utc>) -> Option<(DateTime<Utc>, Vec<SharedEvent>)> {
-        let last = self.last_instant()?;
-        Some((last, self.close_next(wm)?))
+    /// [`Self::close_next`], with where the window it closes ends, which
+    /// gives its last instant ([`Self::last_instant`]). The windows of this
+    /// module give it from the end they close at.
+    fn close_next_dated(&mut self, wm: DateTime<Utc>) -> Option<(WindowEnd, Vec<SharedEvent>)> {
+        if self.is_empty() {
+            return None;
+        }
+        let wakes = self.wake_at()?;
+        Some((WindowEnd::Before(wakes), self.close_next(wm)?))
+    }
+}
+
+/// Where a time window that closed ends, which gives its last instant
+/// ([`WindowEnd::last_instant`]) when a result takes it: a close that no
+/// `.aggregate()` dates works none out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowEnd {
+    /// The end of a tumbling or sliding window: it holds the events before
+    /// that time, and its last instant is a nanosecond before it.
+    Before(DateTime<Utc>),
+    /// Where a session closes, its last event plus the gap: it holds the
+    /// events up to that time, its last instant.
+    Through(DateTime<Utc>),
+}
+
+impl WindowEnd {
+    /// The window's last instant, held to the clocks' range
+    /// ([`EventTimeWindow::last_instant`]).
+    #[inline]
+    pub fn last_instant(self) -> DateTime<Utc> {
+        match self {
+            Self::Before(end) => time_range::just_before(end),
+            Self::Through(at) => time_range::clamp(at),
+        }
     }
 }
 
@@ -278,15 +305,26 @@ impl TumblingWindow {
         std::iter::from_fn(|| self.close_next(wm)).collect()
     }
 
-    /// [`Self::close_through`], each window with its last instant, the time
-    /// its result carries: its end less one nanosecond
-    /// ([`EventTimeWindow::last_instant`]).
-    pub fn close_through_dated(
+    /// [`Self::close_through`], each window with its end, which gives its
+    /// last instant, the time its result carries: its end less one
+    /// nanosecond ([`WindowEnd::last_instant`]).
+    pub fn close_through_dated(&mut self, wm: DateTime<Utc>) -> Vec<(WindowEnd, Vec<SharedEvent>)> {
+        let mut closed = Vec::new();
+        self.close_onto(wm, &mut closed, usize::MAX);
+        closed
+    }
+
+    /// [`Self::close_through_dated`] onto the end of `closed`, a list the
+    /// engine keeps from one close to the next, `most` windows at most: the
+    /// earliest of those `wm` has closed.
+    pub(crate) fn close_onto(
         &mut self,
         wm: DateTime<Utc>,
-    ) -> Vec<(DateTime<Utc>, Vec<SharedEvent>)> {
+        closed: &mut Vec<(WindowEnd, Vec<SharedEvent>)>,
+        most: usize,
+    ) {
         self.clock = latest(self.clock, wm);
-        std::iter::from_fn(|| self.close_next_dated(wm)).collect()
+        closed.extend(std::iter::from_fn(|| self.close_next_dated(wm)).take(most));
     }
 
     /// The number of events held.
@@ -335,19 +373,18 @@ impl EventTimeWindow for TumblingWindow {
         self.close_next_dated(wm).map(|(_, events)| events)
     }
 
-    fn close_next_dated(&mut self, wm: DateTime<Utc>) -> Option<(DateTime<Utc>, Vec<SharedEvent>)> {
+    fn close_next_dated(&mut self, wm: DateTime<Utc>) -> Option<(WindowEnd, Vec<SharedEvent>)> {
         let end = later(self.pending.first_time()?, self.duration);
         if wm < end {
             return None;
         }
         self.closed_through = Some(end);
-        let last = time_range::sub(end, Duration::nanoseconds(1));
         // An end past what a date holds is held at its latest time: the
         // window holds every event left, which no later window can.
         if end == DateTime::<Utc>::MAX_UTC {
-            return Some((last, self.pending.take_all()));
+            return Some((WindowEnd::Before(end), self.pending.take_all()));
         }
-        Some((last, self.pending.take_before(end)))
+        Some((WindowEnd::Before(end), self.pending.take_before(end)))
     }
 
     fn wake_at(&self) -> Option<DateTime<Utc>> {
@@ -447,15 +484,26 @@ impl SlidingWindow {
         std::iter::from_fn(|| self.close_next(wm)).collect()
     }
 
-    /// [`Self::close_through`], each window with its last instant, the time
-    /// its result carries: its end less one nanosecond
-    /// ([`EventTimeWindow::last_instant`]).
-    pub fn close_through_dated(
+    /// [`Self::close_through`], each window with its end, which gives its
+    /// last instant, the time its result carries: its end less one
+    /// nanosecond ([`WindowEnd::last_instant`]).
+    pub fn close_through_dated(&mut self, wm: DateTime<Utc>) -> Vec<(WindowEnd, Vec<SharedEvent>)> {
+        let mut closed = Vec::new();
+        self.close_onto(wm, &mut closed, usize::MAX);
+        closed
+    }
+
+    /// [`Self::close_through_dated`] onto the end of `closed`, a list the
+    /// engine keeps from one close to the next, `most` windows at most: the
+    /// earliest of those `wm` has closed.
+    pub(crate) fn close_onto(
         &mut self,
         wm: DateTime<Utc>,
-    ) -> Vec<(DateTime<Utc>, Vec<SharedEvent>)> {
+        closed: &mut Vec<(WindowEnd, Vec<SharedEvent>)>,
+        most: usize,
+    ) {
         self.clock = latest(self.clock, wm);
-        std::iter::from_fn(|| self.close_next_dated(wm)).collect()
+        closed.extend(std::iter::from_fn(|| self.close_next_dated(wm)).take(most));
     }
 
     /// The events held, earliest first.
@@ -510,27 +558,26 @@ impl EventTimeWindow for SlidingWindow {
         self.close_next_dated(wm).map(|(_, events)| events)
     }
 
-    fn close_next_dated(&mut self, wm: DateTime<Utc>) -> Option<(DateTime<Utc>, Vec<SharedEvent>)> {
+    fn close_next_dated(&mut self, wm: DateTime<Utc>) -> Option<(WindowEnd, Vec<SharedEvent>)> {
         let start = self.next_window_start()?;
         let end = later(start, self.window_size);
         if wm < end {
             return None;
         }
-        let last = time_range::sub(end, Duration::nanoseconds(1));
         self.pending.drop_before(start);
         // An end past what a date holds is held at its latest time: the
         // series' last window, with every event left.
         if end == DateTime::<Utc>::MAX_UTC {
             self.next_start = None;
             self.closed_through = Some(end);
-            return Some((last, self.pending.take_all()));
+            return Some((WindowEnd::Before(end), self.pending.take_all()));
         }
         let events = self.pending.before(end);
         let next = later(start, self.slide_interval);
         self.pending.drop_before(next);
         self.next_start = Some(next);
         self.closed_through = Some(end);
-        Some((last, events))
+        Some((WindowEnd::Before(end), events))
     }
 
     fn wake_at(&self) -> Option<DateTime<Utc>> {
@@ -630,15 +677,26 @@ impl SessionWindow {
         std::iter::from_fn(|| self.close_next(wm)).collect()
     }
 
-    /// [`Self::close_through`], each session with its last instant, the
-    /// time its result carries: its last event plus the gap
-    /// ([`EventTimeWindow::last_instant`]).
-    pub fn close_through_dated(
+    /// [`Self::close_through`], each session with where it closes, which
+    /// gives its last instant, the time its result carries: its last event
+    /// plus the gap ([`WindowEnd::last_instant`]).
+    pub fn close_through_dated(&mut self, wm: DateTime<Utc>) -> Vec<(WindowEnd, Vec<SharedEvent>)> {
+        let mut closed = Vec::new();
+        self.close_onto(wm, &mut closed, usize::MAX);
+        closed
+    }
+
+    /// [`Self::close_through_dated`] onto the end of `closed`, a list the
+    /// engine keeps from one close to the next, `most` windows at most: the
+    /// earliest of those `wm` has closed.
+    pub(crate) fn close_onto(
         &mut self,
         wm: DateTime<Utc>,
-    ) -> Vec<(DateTime<Utc>, Vec<SharedEvent>)> {
+        closed: &mut Vec<(WindowEnd, Vec<SharedEvent>)>,
+        most: usize,
+    ) {
         self.clock = latest(self.clock, wm);
-        std::iter::from_fn(|| self.close_next_dated(wm)).collect()
+        closed.extend(std::iter::from_fn(|| self.close_next_dated(wm)).take(most));
     }
 
     /// Close the sessions whose last event is more than the gap before the
@@ -654,12 +712,12 @@ impl SessionWindow {
         (!closed.is_empty()).then_some(closed)
     }
 
-    /// [`Self::check_expired`], each session apart with its last instant,
+    /// [`Self::check_expired`], each session apart with where it closes,
     /// earliest first.
     pub fn check_expired_dated(
         &mut self,
         now: DateTime<Utc>,
-    ) -> Vec<(DateTime<Utc>, Vec<SharedEvent>)> {
+    ) -> Vec<(WindowEnd, Vec<SharedEvent>)> {
         std::iter::from_fn(|| self.close_next_dated(now)).collect()
     }
 
@@ -750,9 +808,9 @@ impl EventTimeWindow for SessionWindow {
         self.close_next_dated(wm).map(|(_, events)| events)
     }
 
-    /// The session's last instant is its last event plus the gap, where
-    /// it closes, held to the clocks' range.
-    fn close_next_dated(&mut self, wm: DateTime<Utc>) -> Option<(DateTime<Utc>, Vec<SharedEvent>)> {
+    /// The session closes at its last event plus the gap, its last
+    /// instant.
+    fn close_next_dated(&mut self, wm: DateTime<Utc>) -> Option<(WindowEnd, Vec<SharedEvent>)> {
         let closes = later(self.sessions.first()?.end, self.gap);
         // The latest time a date holds, the end of a bounded input, closes
         // every session, one whose close is held there too.
@@ -761,7 +819,7 @@ impl EventTimeWindow for SessionWindow {
         }
         let mut session = self.sessions.remove(0);
         self.closed_through = Some(self.closed_through.map_or(closes, |c| c.max(closes)));
-        Some((time_range::clamp(closes), session.events.take_all()))
+        Some((WindowEnd::Through(closes), session.events.take_all()))
     }
 
     fn wake_at(&self) -> Option<DateTime<Utc>> {
@@ -890,27 +948,27 @@ impl PartitionedSessionWindow {
 
     /// [`SessionWindow::check_expired`] for every key, with the key.
     pub fn check_expired(&mut self, now: DateTime<Utc>) -> Vec<(PartitionKey, Vec<SharedEvent>)> {
-        undated(self.close_with(now, false))
+        self.close_with(now, false, |key, _, events| (key, events))
     }
 
-    /// [`Self::check_expired`], each session with its last instant: the
+    /// [`Self::check_expired`], each session with where it closes: the
     /// earliest first, and by key when two end together.
     pub fn check_expired_dated(
         &mut self,
         now: DateTime<Utc>,
-    ) -> Vec<(PartitionKey, DateTime<Utc>, Vec<SharedEvent>)> {
-        self.close_with(now, false)
+    ) -> Vec<(PartitionKey, WindowEnd, Vec<SharedEvent>)> {
+        self.close_with(now, false, |key, end, events| (key, end, events))
     }
-}
 
-/// Closed windows with their key, without their last instants.
-fn undated(
-    closed: Vec<(PartitionKey, DateTime<Utc>, Vec<SharedEvent>)>,
-) -> Vec<(PartitionKey, Vec<SharedEvent>)> {
-    closed
-        .into_iter()
-        .map(|(key, _, events)| (key, events))
-        .collect()
+    /// [`Self::check_expired_dated`] without the keys, which the engine's
+    /// sweep does not read.
+    #[cfg(feature = "async-runtime")]
+    pub(crate) fn check_expired_unkeyed(
+        &mut self,
+        now: DateTime<Utc>,
+    ) -> Vec<(WindowEnd, Vec<SharedEvent>)> {
+        self.close_with(now, false, |_, end, events| (end, events))
+    }
 }
 
 impl<W: EventTimeWindow> Partitioned<W> {
@@ -987,36 +1045,66 @@ impl<W: EventTimeWindow> Partitioned<W> {
     /// The windows event time `wm` has closed, with their key, the earliest
     /// end first; at one end, by key.
     pub fn close_through(&mut self, wm: DateTime<Utc>) -> Vec<(PartitionKey, Vec<SharedEvent>)> {
-        undated(self.close_with(wm, true))
+        self.close_with(wm, true, |key, _, events| (key, events))
     }
 
-    /// [`Self::close_through`], each window with its last instant, the time
-    /// its result carries ([`EventTimeWindow::last_instant`]): the earliest
-    /// first, and by key when two end together.
+    /// [`Self::close_through`], each window with where it ends, which gives
+    /// its last instant, the time its result carries
+    /// ([`WindowEnd::last_instant`]): the earliest first, and by key when
+    /// two end together.
     pub fn close_through_dated(
         &mut self,
         wm: DateTime<Utc>,
-    ) -> Vec<(PartitionKey, DateTime<Utc>, Vec<SharedEvent>)> {
-        self.close_with(wm, true)
+    ) -> Vec<(PartitionKey, WindowEnd, Vec<SharedEvent>)> {
+        self.close_with(wm, true, |key, end, events| (key, end, events))
     }
 
-    /// Close what `wm` has closed, each window with its key and its last
-    /// instant. The windows come out by when they are due
-    /// ([`EventTimeWindow::wake_at`]), and by key when two are due together,
-    /// so by last instant, the clock just before.
-    fn close_with(
+    /// [`Self::close_through_dated`] without the keys, which the engine
+    /// does not read, onto the end of `closed`, a list the engine keeps from
+    /// one close to the next, `most` windows at most: the earliest of those
+    /// `wm` has closed.
+    pub(crate) fn close_onto(
+        &mut self,
+        wm: DateTime<Utc>,
+        closed: &mut Vec<(WindowEnd, Vec<SharedEvent>)>,
+        most: usize,
+    ) {
+        self.close_each(wm, true, closed, most, |_, end, events| (end, events));
+    }
+
+    /// [`Self::close_each`] into a list of its own.
+    fn close_with<T>(
         &mut self,
         wm: DateTime<Utc>,
         is_clock: bool,
-    ) -> Vec<(PartitionKey, DateTime<Utc>, Vec<SharedEvent>)> {
+        keep: impl FnMut(PartitionKey, WindowEnd, Vec<SharedEvent>) -> T,
+    ) -> Vec<T> {
+        let mut closed = Vec::new();
+        self.close_each(wm, is_clock, &mut closed, usize::MAX, keep);
+        closed
+    }
+
+    /// Close what `wm` has closed, `most` windows at most, each kept onto
+    /// `closed` as `keep` makes it of its key, where it ends and its events.
+    /// The windows come out by when they are due
+    /// ([`EventTimeWindow::wake_at`]), and by key when two are due together,
+    /// so by last instant, the clock just before.
+    fn close_each<T>(
+        &mut self,
+        wm: DateTime<Utc>,
+        is_clock: bool,
+        closed: &mut Vec<T>,
+        most: usize,
+        mut keep: impl FnMut(PartitionKey, WindowEnd, Vec<SharedEvent>) -> T,
+    ) {
         if is_clock {
             self.clock = latest(self.clock, wm);
         }
-        let mut closed = Vec::new();
         // A sweep by the wall clock drops no key: only the clock that judges
         // late events can tell when a key's past no longer matters.
         let mut kept = Vec::new();
-        while self.due.first().is_some_and(|(at, _)| *at <= wm) {
+        let mut left = most;
+        while left > 0 && self.due.first().is_some_and(|(at, _)| *at <= wm) {
             let Some((_, key)) = self.due.pop_first() else {
                 break;
             };
@@ -1038,12 +1126,12 @@ impl<W: EventTimeWindow> Partitioned<W> {
                     self.windows.remove(&key);
                 }
             }
-            if let Some((last, events)) = events {
-                closed.push((key, last, events));
+            if let Some((end, events)) = events {
+                closed.push(keep(key, end, events));
+                left -= 1;
             }
         }
         self.due.extend(kept);
-        closed
     }
 
     /// Events dropped for coming too late.
@@ -2795,17 +2883,20 @@ mod tests {
     }
 
     /// The last instants of closed windows, with how many events each held.
-    fn dated(closed: &[(DateTime<Utc>, Vec<SharedEvent>)]) -> Vec<(DateTime<Utc>, usize)> {
-        closed.iter().map(|(t, e)| (*t, e.len())).collect()
+    fn dated(closed: &[(WindowEnd, Vec<SharedEvent>)]) -> Vec<(DateTime<Utc>, usize)> {
+        closed
+            .iter()
+            .map(|(end, e)| (end.last_instant(), e.len()))
+            .collect()
     }
 
     /// [`dated`] with the key of each window.
     fn keyed_dated(
-        closed: &[(PartitionKey, DateTime<Utc>, Vec<SharedEvent>)],
+        closed: &[(PartitionKey, WindowEnd, Vec<SharedEvent>)],
     ) -> Vec<(String, DateTime<Utc>, usize)> {
         closed
             .iter()
-            .map(|(k, t, e)| (k.to_string(), *t, e.len()))
+            .map(|(k, end, e)| (k.to_string(), end.last_instant(), e.len()))
             .collect()
     }
 

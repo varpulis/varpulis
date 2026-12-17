@@ -1060,3 +1060,86 @@ fn an_aggregate_over_a_filtered_window_carries_its_last_instant_or_nothing() {
         assert_eq!(out, [("W".to_string(), at, one.clone())], "{vpl}");
     }
 }
+
+/// A pattern whose last `->` part holds two steps after an `or`, and ends
+/// in a closure under `.longest()`: time completes its matches, the
+/// closure's `within` passing.
+const OR_THEN_CLOSURE: &str =
+    "pattern P = (Visits as s or Nope as n) -> Visits as x -> all Visits \
+     as b within 10m\nstream R = P\n    .longest()\n    .emit(s: s.x, x: x.x, nb: count(b))\n";
+
+/// A stream that time completes reads no session window whose events go
+/// on, however the pattern's steps are joined: E017 refuses
+/// [`OR_THEN_CLOSURE`] over one, as it refuses the same pattern without the
+/// `or`. Read at their own time, clicks at 0, 1, 2, 8, 9, 12, 16, ..., 32
+/// and 40 minutes give the runs from 0, 1 and 2 minutes the clicks at 8 and
+/// 9 minutes: the session window would pass those two on when their session
+/// closes, at 40 minutes, once the runs' 10 minutes have passed.
+#[test]
+fn a_closure_that_ends_a_pattern_after_an_or_is_refused_over_a_session_window() {
+    const SESSION: &str = "stream Visits = Click\n    .window(session: 5m)\n";
+    let refused = |vpl: &str| {
+        let err = Program::compile(vpl).err().map(|e| e.to_string());
+        let err = err.unwrap_or_default();
+        assert!(
+            err.contains("E017") && err.contains("stream 'R' closes on the clock"),
+            "{vpl}: {err:?}"
+        );
+    };
+    refused(&format!("{SESSION}{OR_THEN_CLOSURE}"));
+    refused(&format!(
+        "{SESSION}{}",
+        OR_THEN_CLOSURE.replace("(Visits as s or Nope as n)", "Visits as s")
+    ));
+    // The trend form, with no mode written, runs under `.longest()` too.
+    refused(&format!(
+        "{SESSION}{}",
+        OR_THEN_CLOSURE
+            .replace("all Visits as b", "all Visits where x > b.x as b")
+            .replace("    .longest()\n", "")
+    ));
+
+    let mut minutes: Vec<i64> = vec![0, 1, 2, 8, 9];
+    minutes.extend((12..=32).step_by(4));
+    minutes.push(40);
+    let input: Vec<(&str, i64, String)> = minutes
+        .iter()
+        .map(|m| ("Click", m * 60 * S, format!(r#""x": {m}"#)))
+        .collect();
+    let input: Vec<(&str, i64, &str)> = input
+        .iter()
+        .map(|(t, ms, f)| (*t, *ms, f.as_str()))
+        .collect();
+    let (direct, late) = run_cut(
+        &format!("stream Visits = Click\n{OR_THEN_CLOSURE}"),
+        &input,
+        Cut::OneByOne,
+    );
+    assert_eq!(late, 0);
+    assert_eq!(
+        direct["R"][..3],
+        [
+            r#"600 {"nb":3,"s":0,"x":1}"#,
+            r#"660 {"nb":2,"s":1,"x":2}"#,
+            r#"720 {"nb":2,"s":2,"x":8}"#,
+        ]
+    );
+}
+
+/// A closure whose condition reads a field named like its alias (`b > 3`
+/// reads the field `b`) is no trend: with no mode written it runs under
+/// `.each()`, which time does not complete, so it loads over a session
+/// window whose events go on, as it does with `.each()` written.
+#[test]
+fn a_closure_that_reads_a_field_named_like_its_alias_loads_over_a_session_window() {
+    for mode in ["", "    .each()\n"] {
+        let vpl = format!(
+            "stream Visits = Click\n    .window(session: 5m)\n\
+             pattern P = Visits as s -> all Visits where b > 3 as b within 10m\n\
+             stream R = P\n{mode}    .emit(s: s.x, nb: count(b))\n"
+        );
+        if let Err(e) = Program::compile(&vpl) {
+            panic!("{vpl}: {e}");
+        }
+    }
+}

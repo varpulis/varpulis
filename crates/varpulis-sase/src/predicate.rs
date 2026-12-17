@@ -376,7 +376,7 @@ pub fn classify_predicate(pred: &Predicate, alias: Option<&str>) -> PredicateCla
         Predicate::Not(inner) => classify_predicate(inner, alias),
         Predicate::Expr(expr) => {
             if let Some(a) = alias {
-                if expr_references_alias(expr, a) {
+                if expr.reads_alias(a) {
                     PredicateClass::Inconsistent
                 } else {
                     PredicateClass::Consistent
@@ -400,135 +400,9 @@ pub fn predicate_references_alias(pred: &Predicate, alias: &str) -> bool {
             predicate_references_alias(l, alias) || predicate_references_alias(r, alias)
         }
         Predicate::Not(inner) => predicate_references_alias(inner, alias),
-        Predicate::Expr(expr) => expr_references_alias(expr, alias),
+        // The test the validator makes of a step's condition (E017).
+        Predicate::Expr(expr) => expr.reads_alias(alias),
         Predicate::Compare { .. } => false,
-    }
-}
-
-/// Whether `expr` reads the event captured as `alias`: `alias.field`,
-/// `alias?.field`, `alias[i]`, at any depth.
-///
-/// A bare `alias` is not a read of the alias: inside a step, the evaluator
-/// takes a bare name for a field of the event.
-pub(crate) fn expr_references_alias(expr: &varpulis_core::ast::Expr, alias: &str) -> bool {
-    let mut found = false;
-    alias_reads(expr, alias, &mut |_| found = true);
-    found
-}
-
-/// Calls `f` with each field `expr` reads from the event captured as
-/// `alias` (`alias.field`, `alias?.field`, the older `alias.field` written
-/// as one name), and with `None` for a read of the alias as a whole
-/// (`alias[0]`).
-pub(crate) fn alias_reads(
-    expr: &varpulis_core::ast::Expr,
-    alias: &str,
-    f: &mut dyn FnMut(Option<&str>),
-) {
-    use varpulis_core::ast::{Arg, Expr};
-
-    let is_alias = |e: &Expr| matches!(e, Expr::Ident(name) if name == alias);
-    match expr {
-        Expr::Ident(name) => {
-            if let Some(field) = name
-                .strip_prefix(alias)
-                .and_then(|rest| rest.strip_prefix('.'))
-            {
-                f(Some(field));
-            }
-        }
-        Expr::Member {
-            expr: object,
-            member,
-        }
-        | Expr::OptionalMember {
-            expr: object,
-            member,
-        } => {
-            if is_alias(object) {
-                f(Some(member));
-            } else {
-                alias_reads(object, alias, f);
-            }
-        }
-        Expr::Index {
-            expr: object,
-            index,
-        } => {
-            if is_alias(object) {
-                f(None);
-            } else {
-                alias_reads(object, alias, f);
-            }
-            alias_reads(index, alias, f);
-        }
-        Expr::Null
-        | Expr::Bool(_)
-        | Expr::Int(_)
-        | Expr::Float(_)
-        | Expr::Str(_)
-        | Expr::Duration(_)
-        | Expr::Timestamp(_) => {}
-        Expr::Array(items) => {
-            for item in items {
-                alias_reads(item, alias, f);
-            }
-        }
-        Expr::Map(entries) => {
-            for (_, value) in entries {
-                alias_reads(value, alias, f);
-            }
-        }
-        Expr::Binary { left, right, .. } => {
-            alias_reads(left, alias, f);
-            alias_reads(right, alias, f);
-        }
-        Expr::Unary { expr: inner, .. } | Expr::Lambda { body: inner, .. } => {
-            alias_reads(inner, alias, f);
-        }
-        Expr::Slice {
-            expr: object,
-            start,
-            end,
-        } => {
-            alias_reads(object, alias, f);
-            for bound in [start, end].into_iter().flatten() {
-                alias_reads(bound, alias, f);
-            }
-        }
-        Expr::Call { func, args } => {
-            alias_reads(func, alias, f);
-            for arg in args {
-                let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
-                alias_reads(e, alias, f);
-            }
-        }
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            alias_reads(cond, alias, f);
-            alias_reads(then_branch, alias, f);
-            alias_reads(else_branch, alias, f);
-        }
-        Expr::Coalesce {
-            expr: inner,
-            default,
-        } => {
-            alias_reads(inner, alias, f);
-            alias_reads(default, alias, f);
-        }
-        Expr::Range { start, end, .. } => {
-            alias_reads(start, alias, f);
-            alias_reads(end, alias, f);
-        }
-        Expr::Block { stmts, result } => {
-            for (_, _, value, _) in stmts {
-                alias_reads(value, alias, f);
-            }
-            alias_reads(result, alias, f);
-        }
     }
 }
 

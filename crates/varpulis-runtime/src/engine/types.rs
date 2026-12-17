@@ -435,6 +435,10 @@ pub struct StreamDefinition {
     pub name_arc: Arc<str>,
     pub source: RuntimeSource,
     pub operations: Vec<RuntimeOp>,
+    /// The indices of its `.aggregate()`s among `operations`, in order: a
+    /// time window that closes leaves its last instant on those after it
+    /// (`dispatch::date_aggregates`).
+    pub aggregates: Box<[usize]>,
     /// SASE+ pattern matching engine (NFA-based, primary engine for sequences)
     pub sase_engine: Option<SaseEngine>,
     /// Join buffer for correlating events from multiple sources

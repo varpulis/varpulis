@@ -21,6 +21,8 @@ mod pipeline;
 pub mod planner;
 mod router;
 mod sequence_analysis;
+#[cfg(test)]
+mod session_reads_agreement_tests;
 #[cfg(feature = "async-runtime")]
 mod sink_factory;
 pub mod topology;
@@ -231,6 +233,11 @@ pub struct Engine {
     /// The streams holding a time window, upstream first, with the types
     /// feeding them; `None` once the streams have changed.
     pub(super) window_close_order: Option<Arc<[dispatch::WindowCloser]>>,
+    /// The list a clock's close runs a stream's closed time windows from, a
+    /// few at a time (`dispatch::CLOSES_AT_ONCE`), kept from one close to
+    /// the next so that a close takes no allocation for it; empty between
+    /// closes.
+    pub(super) closes: Vec<dispatch::DatedEvents>,
     /// The types feeding each stream that declares `.allowed_lateness()`;
     /// `None` once the streams have changed.
     pub(super) lateness_sources: Option<Arc<FxHashMap<String, Box<[String]>>>>,
@@ -420,6 +427,7 @@ impl Engine {
             first_read: None,
             unread_clock: None,
             window_close_order: None,
+            closes: Vec::new(),
             lateness_sources: None,
             window_out_of_order: FxHashMap::default(),
             late_data_configs: FxHashMap::default(),
@@ -486,6 +494,7 @@ impl Engine {
                 first_read: None,
                 unread_clock: None,
                 window_close_order: None,
+                closes: Vec::new(),
                 lateness_sources: None,
                 window_out_of_order: FxHashMap::default(),
                 late_data_configs: FxHashMap::default(),
