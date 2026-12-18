@@ -353,11 +353,10 @@ fn test_cache_eviction_at_capacity() {
 }
 
 /// The load registers every connector before the streams, so an `.enrich()`
-/// reads a connector declared below it. It found none there: the stream
-/// had no provider, and every event went on without its lookup, with a
-/// warning per event. Here the lookup is made, and fails on a port nothing
-/// listens on: the event says so, and takes the fallback as written (it
-/// was null whatever the program wrote).
+/// reads a connector declared below it. The lookup is made, and fails on a
+/// port nothing listens on: the event says so, and takes the fallback as
+/// written. The timeout leaves the refused connection time to come back
+/// first, which takes about two seconds on some systems.
 #[tokio::test]
 async fn an_enrich_reads_a_connector_declared_below_it() {
     use tokio::sync::mpsc;
@@ -365,7 +364,7 @@ async fn an_enrich_reads_a_connector_declared_below_it() {
     use varpulis_runtime::Event;
 
     let stream = "stream Enriched = Event\n    \
-                  .enrich(API, key: id, fields: [name], timeout: 2s, fallback: \"none\")\n    \
+                  .enrich(API, key: id, fields: [name], timeout: 10s, fallback: \"none\")\n    \
                   .emit(id: id, name: name, status: enrich_status)\n";
     let connector = "connector API = http(url: \"http://127.0.0.1:9/lookup\")\n";
     for code in [
