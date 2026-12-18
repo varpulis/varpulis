@@ -404,28 +404,39 @@ stream S = A
     assert_eq!(results, 5);
 }
 
-/// 100,000 sessions of one event each, 3 seconds apart, in one batch: the
-/// clock closes all but the last at the end of the batch, and the end of
-/// the input the last. Each gives its count at its event plus the gap, in
-/// time order.
+/// 100,000 sessions of one event each, 3 seconds apart, held open by the
+/// stream's `.watermark()`, then one event that moves the clock past them
+/// all: one close gives every one of them, each its count at its event plus
+/// the gap, in time order, and the end of the input the last session.
 #[test]
-fn a_hundred_thousand_sessions_closed_in_one_batch_each_give_their_result_at_their_time() {
+fn a_hundred_thousand_sessions_closed_at_once_each_give_their_result_at_their_time() {
     const N: i64 = 100_000;
+    // Four days hold the sessions of the 300,000 seconds the input spans.
+    const HELD: i64 = 4 * 86_400;
     let program = varpulis_parser::parse(
         "event A:\n    u: str\n    v: int\n\n\
-         stream S = A\n    .window(session: 1s)\n    .aggregate(n: count())\n    .emit(n: n)\n",
+         stream S = A\n    .watermark(out_of_order: 4d)\n    .window(session: 1s)\n    \
+         .aggregate(n: count())\n    .emit(n: n)\n",
     )
     .unwrap();
     let mut engine = Engine::new_sync();
     engine.load(&program).unwrap();
     let events: Vec<Event> = (0..N).map(|i| a("a", 3 * i, i)).collect();
-    let mut results = engine.process_batch_sync_collect(events).unwrap();
-    assert_eq!(results.len(), N as usize - 1);
+    assert!(engine
+        .process_batch_sync_collect(events)
+        .unwrap()
+        .is_empty());
+    let mut results = engine
+        .process_batch_sync_collect(vec![a("a", 3 * N + HELD, N)])
+        .unwrap();
+    assert_eq!(results.len(), N as usize);
     engine.flush_end_of_input_sync().unwrap();
     results.extend(engine.take_collected_outputs());
-    assert_eq!(results.len(), N as usize);
+    assert_eq!(results.len(), N as usize + 1);
     for (i, result) in (0..N).zip(&results) {
         assert_eq!(result.timestamp, at(3 * i + 1), "session {i}");
         assert_eq!(result.get_int("n"), Some(1), "session {i}");
     }
+    assert_eq!(results[N as usize].timestamp, at(3 * N + HELD + 1));
+    assert_eq!(engine.loss_counters().late_events, 0);
 }

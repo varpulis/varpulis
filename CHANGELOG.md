@@ -1042,6 +1042,27 @@ does not keep the state of a `.forecast()` (above).
   or a join, a step of its sequence and a `.not()` (E043): the step reads
   `T`.
 
+### Changed (breaking): a batch gives what its events give one at a time
+
+- A batch gives what its events give fed one at a time, on both engines
+  (`process_batch_sync`, `process_batch`, `process_batch_shared`) and in
+  the hosts that feed batches, such as `Program::feed_batch` and the WASM
+  build's `processBatch`. After each event, the windows and absences its
+  clocks close give their results, which reach the streams below and the
+  output before the next event of the batch runs. Each stream gives the
+  same results, at the same times and in the same order, and the same
+  counts.
+- An event stamped before another of its batch is late once that one has
+  closed its window, as fed one at a time. `.watermark(out_of_order: ...)`
+  holds the windows for it.
+- A host that feeds one event at a time (`varpulis simulate`, a Vejas
+  detect unit, which calls `feed_json_with_time` per message) sees no
+  change.
+- `.to()` hands its sink a batch's consecutive events of one type in one
+  call only when its stream alone reads that type, declares no
+  `.allowed_lateness()`, and no stream reads its results. Otherwise it
+  hands it what each input event gives.
+
 ### Fixed: a stream takes each result of its own context's streams once
 
 - A context does not send a stream's results back into itself: its engine

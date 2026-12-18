@@ -485,7 +485,9 @@ impl Program {
         self.feed_batch(vec![event])
     }
 
-    /// Feed events in order and return everything they caused to be emitted.
+    /// Feed events in order and return everything they caused to be emitted:
+    /// what [`Program::feed`] gives fed each of them in turn, in the same
+    /// order.
     ///
     /// Under [`TimerClock::EventTime`], each event moves the timers' clock to
     /// its time when later, and a timer due at or before that time fires

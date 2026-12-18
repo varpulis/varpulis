@@ -10,10 +10,9 @@
 //!   read of that type. A stream's clock is the slowest clock of the types
 //!   feeding it ..., less its `.watermark(out_of_order: ...)`." One type
 //!   here, so the stream's clock is the latest time read less the watermark.
-//! - "The clocks move at the end of the batch, so an event stamped before
-//!   another of its batch is filed where its time puts it": an event is
-//!   judged on the clock before it, then the clock moves, then the windows
-//!   it reached close.
+//! - "Windows close after each event, whether the events come one at a
+//!   time ... or in batches": an event is judged on the clock before it,
+//!   then the clock moves, then the windows it reached close.
 //! - Tumbling: "A window opens at the time of its earliest event and lasts
 //!   `<duration>` of event time: `[start, start + duration)`"; "It closes
 //!   once its stream's clock reaches its end"; "The first event at or after
@@ -766,9 +765,8 @@ fn check(test: u64, make: fn(&mut Rng) -> Case, oracle_mode: bool) -> u64 {
 /// windows-aggregations.md: "A window holds its events in time order,
 /// whatever order they come in"; "`.watermark(out_of_order: 30s)` on a
 /// stream holds its windows 30 seconds longer, for events that arrive
-/// late"; "an event stamped before another of its batch is filed where its
-/// time puts it". Out of order by no more than the watermark, a stream
-/// gives what it gives in time order, and drops nothing.
+/// late". Out of order by no more than the watermark, a stream gives what
+/// it gives in time order, and drops nothing.
 #[test]
 fn out_of_order_within_the_watermark_gives_the_in_order_results() {
     check(40, covered, false);

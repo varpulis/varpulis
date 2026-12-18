@@ -796,8 +796,7 @@ fn partitioned_event_time_windows_graduate_per_key() {
             .with_field("dev", varpulis_core::Value::Str(dev.into()))
             .with_timestamp(ts(off))
     };
-    // Key "a" gets an out-of-order event (0.6s arrives after b's 0.3s and
-    // a's 5s would have closed an arrival-driven window).
+    // Key "a" gets an out-of-order event: 0.6s arrives after a's 5s.
     engine
         .process_batch_sync(vec![
             pev(0, 1, "a"),
@@ -806,13 +805,14 @@ fn partitioned_event_time_windows_graduate_per_key() {
             pev(600, 3, "a"),
         ])
         .expect("process");
-    // wm=5s → [0s,1s)×a (events 1,3 — including the out-of-order one) and
-    // [0s,1s)×b graduate, ordered (window, key).
+    // wm=5s → [0s,1s)×a and [0s,1s)×b graduate after a's 5s, ordered
+    // (window, key); a's 0.6s, after it, is late, as one event at a time.
     assert_eq!(
         drain_n_s(&mut rx),
-        vec![(2, 4), (1, 2)],
+        vec![(1, 1), (1, 2)],
         "per-key windows must graduate separately, keyed by event time"
     );
+    assert_eq!(engine.loss_counters().late_events, 1);
 
     engine.flush_final_watermark_sync().expect("drain");
     assert_eq!(drain_n_s(&mut rx), vec![(1, 99)]);

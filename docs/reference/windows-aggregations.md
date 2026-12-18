@@ -36,10 +36,13 @@ may never happen.
   that delivers late does not see its windows closed by a faster one. A type
   that never arrived does not hold anything back, and a quiet type only holds
   back the windows it feeds.
-- Windows close after each batch of input (for `varpulis simulate` and a
-  Vejas detect unit, after each event). The clocks move at the end of the
-  batch, so an event stamped before another of its batch is filed where
-  its time puts it.
+- Windows close after each event, whether the events come one at a time,
+  as `varpulis simulate` and a Vejas detect unit feed them, or in batches:
+  a batch gives what its events give one at a time, the same results at
+  the same times and in the same order. So the clock an event moves judges
+  the events after it in its batch, and one stamped before it can come too
+  late (below). `.watermark(out_of_order: 30s)` holds the windows 30
+  seconds longer for such events.
 - The result of an `.aggregate()` over a time window carries the window's
   last instant, the latest time an event of it can carry: for a window
   from 9:00 to 9:05, 9:04:59.999999999, and for a session, its last event
@@ -88,12 +91,10 @@ may never happen.
   once the clock is 5 minutes past that instant, after the results W1
   gives in the same pass. So `W1 as x -> W2 as y` pairs a result of W1
   with the result of W2 that counted it, and `W2 as y -> W1 as x` pairs a
-  result of W2 with a result of W1 of a later hour. The results of a batch
-  come out at its end, W1's before W2's, so the same events in one batch
-  can pair otherwise than fed one by one: a run can pass its `.within()`
-  on the results of W1 before the result of W2 it waits for comes.
-  Nothing is dropped as late; a result a run does not see, dated before
-  the latest event the run holds, counts in `sequence_steps_out_of_order`.
+  result of W2 with a result of W1 of a later hour. A batch gives the same
+  pairs as its events fed one by one. Nothing is dropped as late; a result
+  a run does not see, dated before the latest event the run holds, counts
+  in `sequence_steps_out_of_order`.
 - `.watermark(out_of_order: 30s)` on a stream holds its windows 30 seconds
   longer, for events that arrive late.
 - At the end of a bounded input (`varpulis simulate`), every window closes.

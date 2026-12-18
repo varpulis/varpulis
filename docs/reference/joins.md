@@ -327,9 +327,11 @@ pair when their windows end at most a minute apart. Over 20 minutes of
 readings of three zones, a temperature and a humidity of each zone every
 minute, 10 s apart, fed in time order one event at a time, the join pairs
 the 12 windows of each side, 9 while the input runs and 3 at its end, and
-drops none as late. When one pass closes several windows, at the end of the
-input or after the clock jumps, the windows give their results stream after
-stream, and the join judges each by its clocks as above.
+drops none as late. Fed in batches, it gives the same: a batch gives what
+its events give one at a time, each event's windows closing before the
+next event of the batch runs. When one pass closes several windows, at the
+end of the input or after the clock jumps, the windows give their results
+stream after stream, and the join judges each by its clocks as above.
 
 ### Snapshots
 

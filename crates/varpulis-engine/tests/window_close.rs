@@ -450,9 +450,8 @@ fn a_window_fed_directly_and_through_a_window_takes_each_result_at_its_last_inst
 /// R10: a sequence takes results in the order they come out, and its steps
 /// go forward in time (H45). Each result of W1 carries the last instant of
 /// its hour and opens a window of W2, which comes out once the clock is 5
-/// minutes past it, after the results W1 gives in the same pass. The
-/// results of a batch come out at its end, W1's before W2's. The windows
-/// give the same results in every cut.
+/// minutes past it, after the results W1 gives in the same pass. A batch
+/// gives what its events give one by one.
 #[test]
 fn a_sequence_over_a_window_and_the_window_over_it_pairs_them_as_they_come_out() {
     const CHAIN: &str = "stream W1 = A.window(1h).aggregate(n: count()).emit(n: n)\n\
@@ -464,13 +463,10 @@ fn a_sequence_over_a_window_and_the_window_over_it_pairs_them_as_they_come_out()
         ("A", 7500 * S, ""),
         ("A", 12000 * S, ""),
     ];
-    // Each sequence, with its matches fed one by one and in one batch.
-    let cases: [(&str, &[&str], &[&str]); 2] = [
+    let cases: [(&str, &[&str]); 2] = [
         // W2's result of the first hour, at 64:59.999, comes out after W1's
-        // of the second, and takes W1's of the third, at 184:59.999; in one
-        // batch, after W1's of the third too, and W1's of the fourth is
-        // past its 3 hours. W2's of the second and third hours take W1's of
-        // the fourth in both.
+        // of the second, and takes W1's of the third, at 184:59.999. W2's
+        // of the second and third hours take W1's of the fourth.
         (
             "stream P = W2 as y -> W1 as x .within(3h).emit(s: y.s, n: x.n)\n",
             &[
@@ -478,7 +474,6 @@ fn a_sequence_over_a_window_and_the_window_over_it_pairs_them_as_they_come_out()
                 r#"15599 {"n":1,"s":1.0}"#,
                 r#"15599 {"n":1,"s":1.0}"#,
             ],
-            &[r#"15599 {"n":1,"s":1.0}"#, r#"15599 {"n":1,"s":1.0}"#],
         ),
         (
             "stream P = W1 as x -> W2 as y .within(2h)\n    \
@@ -493,27 +488,18 @@ fn a_sequence_over_a_window_and_the_window_over_it_pairs_them_as_they_come_out()
                 r#"11399 {"n":1,"s":1.0,"xt":11099999,"yt":11399999}"#,
                 r#"15899 {"n":1,"s":1.0,"xt":15599999,"yt":15899999}"#,
             ],
-            // In one batch, W1's results of the first three hours come out
-            // before W2's: the run of the first hour is past its 2 hours
-            // once W1's of the third, at 184:59.999, comes, and W2's of the
-            // first hour finds no run to take it.
-            &[
-                r#"7559 {"n":1,"s":1.0,"xt":7259999,"yt":7559999}"#,
-                r#"11399 {"n":1,"s":1.0,"xt":11099999,"yt":11399999}"#,
-                r#"15899 {"n":1,"s":1.0,"xt":15599999,"yt":15899999}"#,
-            ],
         ),
     ];
-    for (sequence, one_by_one, in_one_batch) in cases {
+    for (sequence, expected) in cases {
         let vpl = format!("{CHAIN}{sequence}");
         let (straight, late) = run_cut(&vpl, &input, Cut::OneByOne);
         assert_eq!(late, 0, "{straight:?}");
-        assert_eq!(straight["P"], one_by_one, "{sequence}");
-        let (batch, late) = run_cut(&vpl, &input, Cut::OneBatch);
-        assert_eq!(late, 0, "{batch:?}");
-        assert_eq!(batch["P"], in_one_batch, "{sequence}");
-        assert_eq!(batch["W1"], straight["W1"]);
-        assert_eq!(batch["W2"], straight["W2"]);
+        assert_eq!(straight["P"], expected, "{sequence}");
+        assert_eq!(
+            run_cut(&vpl, &input, Cut::OneBatch),
+            (straight.clone(), 0),
+            "{sequence}"
+        );
         assert_eq!(
             run_cut(&vpl, &input, Cut::RestoredEach),
             (straight.clone(), 0),

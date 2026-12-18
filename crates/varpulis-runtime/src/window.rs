@@ -1165,6 +1165,13 @@ impl<W: EventTimeWindow> Partitioned<W> {
         self.without_key
     }
 
+    /// The clock at which a close has something to do: close a key's
+    /// window, or drop a key whose window holds nothing
+    /// ([`EventTimeWindow::wake_at`]). `None` while it holds no key.
+    pub(crate) fn next_close(&self) -> Option<DateTime<Utc>> {
+        self.due.first().map(|(at, _)| *at)
+    }
+
     pub fn checkpoint(&self) -> WindowCheckpoint {
         WindowCheckpoint {
             events: Vec::new(),
