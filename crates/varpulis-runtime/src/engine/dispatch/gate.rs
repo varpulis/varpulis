@@ -26,6 +26,7 @@
 //! - `.enrich()` and `.score()`: a copy of the event they take, with the
 //!   fields they add;
 //! - a forecast: the time of the event its stream runs on;
+//! - a `.trend_aggregate()` result: the time of the event it runs on;
 //! - an `emit` in a function that `.process()` calls: the time of the
 //!   event the function runs on;
 //! - a time window's result, and its events that go on: only in a pass,
@@ -209,10 +210,17 @@ impl Engine {
     /// follows each of them, as one event at a time: a batch of one, an
     /// idle grace (the wall clock moves the clocks too), or streams that a
     /// pass left out could change otherwise ([`Self::gate_shape`]).
+    #[inline]
     pub(super) fn batch_gate(&mut self, events: usize) -> Option<CloseGate> {
         if events < 2 || self.idle_grace.is_some() {
             return None;
         }
+        self.gate_of_streams()
+    }
+
+    /// [`Self::batch_gate`] of a batch of two events or more, with no idle
+    /// grace.
+    fn gate_of_streams(&mut self) -> Option<CloseGate> {
         let GateShape::Skips { span, sessions } = self.gate_shape() else {
             return None;
         };

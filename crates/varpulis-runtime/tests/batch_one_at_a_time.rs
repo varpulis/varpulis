@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use tokio::sync::mpsc;
 use varpulis_runtime::codec::{deserialize, serialize, CheckpointFormat};
 use varpulis_runtime::persistence::EngineCheckpoint;
-use varpulis_runtime::{Engine, Event, LossCounters};
+use varpulis_runtime::{Engine, EvalBudget, Event, LossCounters};
 
 /// A time on the hour, so that windows of a minute, five and ten start on
 /// whole numbers of seconds from it.
@@ -594,6 +594,14 @@ enum Feed {
 /// a side output, `LateA`, which the engine's API sets.
 const SIDE: &str = "# S sends what comes too late to LateA\n";
 
+/// The first line of a program each of whose input events may hold
+/// [`HELD`] bytes of the events it gives, which the engine's API sets.
+const SMALL_BUDGET: &str = "# each input event holds few bytes\n";
+
+/// What an input event may hold under [`SMALL_BUDGET`]: what [`EMITS`]
+/// gives for it, and less than a copy of that besides.
+const HELD: u64 = 1_300;
+
 fn load(engine: &mut Engine, src: &str) {
     let program = varpulis_parser::parse(src).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
     engine
@@ -601,6 +609,9 @@ fn load(engine: &mut Engine, src: &str) {
         .unwrap_or_else(|e| panic!("{e}\n{src}"));
     if src.starts_with(SIDE) {
         engine.set_late_data_side_output("S", "LateA");
+    }
+    if src.starts_with(SMALL_BUDGET) {
+        engine.set_event_budget(EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), HELD));
     }
 }
 
@@ -1668,5 +1679,26 @@ stream T = merge(
     ];
     for (path, got) in &runs {
         assert_eq!(got, &expected, "{path}");
+    }
+}
+
+/// A stream that gives each event it takes with a string of 40 characters.
+const EMITS: &str = "stream S = A
+    .emit(u: u, v: v, w: \"0123456789012345678901234567890123456789\")
+";
+
+/// What the streams emit for an event goes out once they have all run,
+/// moved, one event at a time as in a batch: the output takes no copy of
+/// it. So an input event that may hold what it gives, and less than a copy
+/// of that besides, gives every result on every path.
+#[tokio::test]
+async fn under_a_byte_budget_one_event_at_a_time_gives_what_a_batch_gives() {
+    let src = format!("{SMALL_BUDGET}{EVENTS}{EMITS}");
+    let input = [a("x", 0, 0), a("x", 1, 1), a("x", 2, 2)];
+    let paths = every_batch_path(&src, &input, false).await;
+    assert_eq!(differing(&paths), Vec::<String>::new());
+    for (path, got, one) in &paths {
+        assert_eq!(one.0.len(), input.len(), "{path}: {one:?}");
+        assert_eq!(got.1.calls_cut, 0, "{path}: {got:?}");
     }
 }

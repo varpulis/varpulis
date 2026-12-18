@@ -74,6 +74,11 @@ type Queued = (SharedEvent, usize, LateFor, InputId);
 /// output takes of it comes off that input event's bytes.
 type Emitted = (SharedEvent, InputId);
 
+/// The room the list of queued events of `dispatch_batch` starts with: an
+/// input event and a few events the streams make of it, without growing
+/// the list.
+const CHAIN_ROOM: usize = 4;
+
 /// The events of a time window that closed, with where it ends.
 pub(super) type DatedEvents = (WindowEnd, Vec<SharedEvent>);
 
@@ -567,11 +572,31 @@ impl Engine {
     /// Run events through the streams that read their type, and what those
     /// streams output through the streams below, in order (async-runtime
     /// only), all under the input event's meter in force. Each event carries
-    /// how many streams it has passed through.
+    /// how many streams it has passed through. What the streams emit goes
+    /// out once they have all run, as a batch sends it
+    /// ([`Self::send_emitted_async`]): moved, so the output copies only an
+    /// event that a stream below still holds.
     #[cfg(feature = "async-runtime")]
     async fn run_async_chain(
         &mut self,
+        pending_events: VecDeque<Queued>,
+    ) -> Result<(), super::error::EngineError> {
+        let mut emitted: smallvec::SmallVec<[SharedEvent; 4]> = smallvec::SmallVec::new();
+        let ran = self.run_async_streams(pending_events, &mut emitted).await;
+        for event in emitted {
+            self.send_output_shared_async(event).await;
+        }
+        ran
+    }
+
+    /// [`Self::run_async_chain`], collecting what the streams emit into
+    /// `emitted`, with what a `.process()` or `.to()` stream that emits
+    /// nothing outputs. With no output channel, it is counted alone.
+    #[cfg(feature = "async-runtime")]
+    async fn run_async_streams(
+        &mut self,
         mut pending_events: VecDeque<Queued>,
+        emitted: &mut smallvec::SmallVec<[SharedEvent; 4]>,
     ) -> Result<(), super::error::EngineError> {
         // A chain with no circle passes its event on whatever its length;
         // see `max_chain_depth`. SharedEvent avoids cloning.
@@ -643,18 +668,15 @@ impl Engine {
                             .iter()
                             .any(|op| matches!(op, RuntimeOp::Process(_) | RuntimeOp::To(_)));
 
-                    // Send emitted events to output channel (non-blocking)
-                    // PERF: Use send_output_shared for zero-copy when using SharedEvent channel
-                    // The stream's output events, queued below for the
-                    // streams that read them, hold each emitted event: it is
-                    // lent, and the Owned channel takes a copy.
+                    // What the stream emits goes out once the streams below
+                    // have run (see `run_async_chain`).
                     if self.output_channel.is_some() {
-                        for emitted in &result.emitted_events {
+                        for event in result.emitted_events {
                             self.output_events_emitted += 1;
                             if let Some(ref m) = self.metrics {
-                                m.record_output_event("pipeline", &emitted.event_type);
+                                m.record_output_event("pipeline", &event.event_type);
                             }
-                            self.send_output_shared_async(emitted).await;
+                            emitted.push(event);
                         }
                         if send_outputs {
                             for output in &result.output_events {
@@ -662,7 +684,7 @@ impl Engine {
                                 if let Some(ref m) = self.metrics {
                                     m.record_output_event("pipeline", &output.event_type);
                                 }
-                                self.send_output_shared_async(output).await;
+                                emitted.push(Arc::clone(output));
                             }
                         }
                     } else {
@@ -989,7 +1011,7 @@ impl Engine {
         let mut inputs = Inputs::new(self.event_budget, events.len());
         // Input events and what the streams make of them, in FIFO order
         // (critical for sequence patterns!).
-        let mut pending: VecDeque<Queued> = VecDeque::new();
+        let mut pending: VecDeque<Queued> = VecDeque::with_capacity(CHAIN_ROOM);
         // What they emitted, each with its input event.
         let mut emitted: Vec<Emitted> = Vec::new();
         let mut gate = self.batch_gate(events.len());
@@ -1295,8 +1317,9 @@ impl Engine {
 
         // Each event of the batch is an input event with a budget of its own.
         let mut inputs = Inputs::new(self.event_budget, batch_size);
-        // An input event and what the streams make of it, in FIFO order
-        // (critical for sequence patterns!).
+        // What the streams make of an input event, in FIFO order (critical
+        // for sequence patterns!). The input event runs at once, so the list
+        // takes no room until a stream reads what another makes.
         let mut pending: VecDeque<Queued> = VecDeque::new();
         // What an input event and the close after it emitted, each with its
         // input event.
@@ -1326,8 +1349,14 @@ impl Engine {
             let input = inputs.add();
             let ran = match self.pre_dispatch_input(&event, readable, &mut inputs, input) {
                 Lateness::Read(late_for) => {
-                    pending.push_back((event, 0, late_for, input));
-                    self.run_sync_chain(&mut pending, &mut inputs, &mut emitted, max_chain_depth)?;
+                    let first = (event, 0, late_for, input);
+                    self.run_sync_chain(
+                        first,
+                        &mut pending,
+                        &mut inputs,
+                        &mut emitted,
+                        max_chain_depth,
+                    )?;
                     true
                 }
                 Lateness::Dropped => false,
@@ -1352,17 +1381,22 @@ impl Engine {
         Ok(())
     }
 
-    /// Run `pending`, an input event and what the streams make of it,
+    /// Run an input event, `first`, then what the streams make of it,
     /// through the streams that read them, in FIFO order (critical for
-    /// sequence patterns!), each under its input event's meter.
+    /// sequence patterns!), each under its input event's meter. `pending`
+    /// holds what the streams make, and is empty when the chain is done.
     fn run_sync_chain(
         &mut self,
+        first: Queued,
         pending: &mut VecDeque<Queued>,
         inputs: &mut Inputs,
         emitted: &mut Vec<Emitted>,
         max_chain_depth: usize,
     ) -> Result<(), super::error::EngineError> {
-        while let Some((current_event, depth, late_for, input)) = pending.pop_front() {
+        let mut first = Some(first);
+        while let Some((current_event, depth, late_for, input)) =
+            first.take().or_else(|| pending.pop_front())
+        {
             if depth >= max_chain_depth {
                 warn!(
                     "an event of type {} went round a circle of streams the load could not see \
