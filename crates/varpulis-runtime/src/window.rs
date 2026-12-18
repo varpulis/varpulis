@@ -865,10 +865,23 @@ impl EventTimeWindow for SessionWindow {
         let Some(clock) = clock else {
             return;
         };
-        let bound = earlier(
-            earlier(earlier(clock, self.gap), self.gap),
-            Duration::nanoseconds(1),
-        );
+        // In one step when the gap is above zero: taken from a clock, a
+        // span above zero can only reach the earliest time a `DateTime`
+        // holds, where each of the three steps stops too.
+        let back = (self.gap > Duration::zero())
+            .then(|| {
+                self.gap
+                    .checked_add(&self.gap)?
+                    .checked_add(&Duration::nanoseconds(1))
+            })
+            .flatten();
+        let bound = match back {
+            Some(back) => earlier(clock, back),
+            None => earlier(
+                earlier(earlier(clock, self.gap), self.gap),
+                Duration::nanoseconds(1),
+            ),
+        };
         self.closed_through = Some(self.closed_through.map_or(bound, |c| c.max(bound)));
     }
 
@@ -1163,6 +1176,20 @@ impl<W: EventTimeWindow> Partitioned<W> {
     /// Events dropped for want of the key field.
     pub const fn events_without_key(&self) -> u64 {
         self.without_key
+    }
+
+    /// The clock at which a close has something to do: close a key's
+    /// window, or drop a key whose window holds nothing
+    /// ([`EventTimeWindow::wake_at`]). `None` while it holds no key.
+    pub(crate) fn next_close(&self) -> Option<DateTime<Utc>> {
+        self.due.first().map(|(at, _)| *at)
+    }
+
+    /// What a close at `wm` does when nothing is due by then: move the
+    /// clock the windows were last closed at, which a key opened from then
+    /// on takes its bound from ([`EventTimeWindow::opened_at`]).
+    pub(crate) fn move_clock(&mut self, wm: DateTime<Utc>) {
+        self.clock = latest(self.clock, wm);
     }
 
     pub fn checkpoint(&self) -> WindowCheckpoint {

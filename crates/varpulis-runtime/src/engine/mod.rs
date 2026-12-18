@@ -244,12 +244,21 @@ pub struct Engine {
     /// the next so that a close takes no allocation for it; empty between
     /// closes.
     pub(super) closes: Vec<dispatch::DatedEvents>,
+    /// The streams a pass on the clocks closed something of, ever: a window,
+    /// or an absence it completed, counted once per stream and pass. A
+    /// batch reads whether a pass closed anything from it
+    /// (`dispatch::CloseGate`).
+    pub(super) pass_closes: u64,
     /// What reaches each stream that declares `.allowed_lateness()`, which
     /// its clock waits for (`dispatch::Upstream`); `None` once the streams
     /// have changed, after a restore, and once a type that streams make gets
     /// a clock (`made_unclocked`). An input type is in it before it has a
     /// clock, and holds nothing back until then.
     pub(super) lateness_sources: Option<Arc<FxHashMap<String, dispatch::Upstream>>>,
+    /// Whether a batch may leave out the passes after its events that close
+    /// nothing (`dispatch::GateShape`), worked out with `window_close_order`
+    /// and forgotten with it.
+    pub(super) batch_gate_shape: Option<dispatch::GateShape>,
     /// The types that streams make, that a stream reads, and that
     /// `window_close_order` or `lateness_sources` left out for having no
     /// clock yet: the first event of one from outside with a usable time
@@ -443,7 +452,9 @@ impl Engine {
             first_read: None,
             unread_clock: None,
             window_close_order: None,
+            batch_gate_shape: None,
             closes: Vec::new(),
+            pass_closes: 0,
             lateness_sources: None,
             made_unclocked: rustc_hash::FxHashSet::default(),
             window_out_of_order: FxHashMap::default(),
@@ -511,7 +522,9 @@ impl Engine {
                 first_read: None,
                 unread_clock: None,
                 window_close_order: None,
+                batch_gate_shape: None,
                 closes: Vec::new(),
+                pass_closes: 0,
                 lateness_sources: None,
                 made_unclocked: rustc_hash::FxHashSet::default(),
                 window_out_of_order: FxHashMap::default(),
@@ -2947,8 +2960,9 @@ impl Engine {
 
     /// Close every window and absence the clocks of the event types feeding
     /// it have passed (async-runtime only), as the sync path does after each
-    /// batch: with an idle grace set, a quiet type's clock has moved on too.
-    /// Every async dispatch path calls it after its event or batch.
+    /// event: with an idle grace set, a quiet type's clock has moved on too.
+    /// Every async dispatch path calls it after an event, a batch leaving it
+    /// out after an event where it can close nothing.
     #[cfg(feature = "async-runtime")]
     pub async fn flush_watermark(&mut self) -> Result<(), error::EngineError> {
         if self.idle_grace.is_some() {

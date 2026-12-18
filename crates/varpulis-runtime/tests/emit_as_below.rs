@@ -324,16 +324,6 @@ const PATHS: [Path; 10] = [
     Path::RolledBack,
 ];
 
-/// The paths that feed the engine one event at a time.
-const ONE_AT_A_TIME: [Path; 6] = [
-    Path::Each,
-    Path::Batches(1),
-    Path::Idle,
-    Path::Swept,
-    Path::Restored,
-    Path::RolledBack,
-];
-
 fn load_async(src: &str) -> (Engine, mpsc::Receiver<Event>) {
     let (tx, rx) = mpsc::channel(1 << 14);
     let mut engine = Engine::new(tx);
@@ -1168,12 +1158,12 @@ fn made_behind_input() -> Vec<Event> {
 /// for that clock: the event at 1,400 s, while `A`'s clock is at 3,000 s,
 /// is not late, and `W` takes it in its open window. `W` gives what it
 /// gives written without the lateness, and counts as many late events, on
-/// every path that feeds one event at a time.
+/// every path.
 #[tokio::test]
 async fn lateness_keeps_what_the_open_window_takes_below_a_made_type() {
     let input = made_behind_input();
     let mut failures = Vec::new();
-    for path in ONE_AT_A_TIME {
+    for path in PATHS {
         let twin = run_src(&made_behind(false, false), &input, path).await;
         let late = run_src(&made_behind(true, false), &input, path).await;
         let (w, w_twin) = (results_of(&late, "W"), results_of(&twin, "W"));
@@ -1214,7 +1204,7 @@ async fn lateness_drops_the_same_whether_another_stream_reads_the_type_or_not() 
 /// `B`'s clock: `M` then waits for `B`, and takes the event at 1,400 s, while
 /// `A`'s clock is at 3,000 s, in its open window. `M` gives what it gives
 /// written without the lateness, and counts as many late events, on every
-/// path that feeds one event at a time.
+/// path.
 #[tokio::test]
 async fn lateness_on_a_merge_keeps_what_the_open_window_takes_of_a_type_behind() {
     let program = |lateness: &str| {
@@ -1238,7 +1228,7 @@ async fn lateness_on_a_merge_keeps_what_the_open_window_takes_of_a_type_behind()
         a("a", 6000, 13),
     ];
     let mut failures = Vec::new();
-    for path in ONE_AT_A_TIME {
+    for path in PATHS {
         let twin = run_src(&program(""), &input, path).await;
         let late = run_src(&program("\n    .allowed_lateness(1m)"), &input, path).await;
         let (m, m_twin) = (results_of(&late, "M"), results_of(&twin, "M"));

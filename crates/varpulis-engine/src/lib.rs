@@ -485,7 +485,9 @@ impl Program {
         self.feed_batch(vec![event])
     }
 
-    /// Feed events in order and return everything they caused to be emitted.
+    /// Feed events in order and return everything they caused to be emitted:
+    /// what [`Program::feed`] gives fed each of them in turn, in the same
+    /// order.
     ///
     /// Under [`TimerClock::EventTime`], each event moves the timers' clock to
     /// its time when later, and a timer due at or before that time fires
@@ -556,7 +558,11 @@ impl Program {
     /// The event a timer fires has the type `Timer_<stream>`, the deadline as
     /// its time and as a `timestamp` field (epoch milliseconds), and goes
     /// through the stream's operators like any other event. It is never late:
-    /// a declared `.watermark()` judges the data, not the timers.
+    /// a declared `.watermark()` judges the data, not the timers. The timers
+    /// due together fire in time order, then in the order of their streams'
+    /// names, as one batch, which gives what their events give one at a
+    /// time: a window that one of them closes gives its result before the
+    /// next one fires.
     ///
     /// A `now` outside what the timers can hold (nanoseconds since the epoch
     /// in an `i64`: years 1677 to 2262) is an [`Error::Time`], and the clock

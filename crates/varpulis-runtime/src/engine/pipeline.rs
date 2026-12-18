@@ -353,6 +353,9 @@ async fn execute_pipeline_by(
     let mut emitted_events: Vec<SharedEvent> = Vec::new();
     let mut sink_events_sent: u64 = 0;
     let has_forecast = stream.pst_forecaster.is_some();
+    // The time of the event that filled the count window `current_events`
+    // came from, which the `.aggregate()` after it gives its result.
+    let mut filled_at = None;
 
     // Iterate operations starting from start_idx
     // We need the index for RuntimeOp::Sequence which accesses stream.sase_engine
@@ -397,6 +400,7 @@ async fn execute_pipeline_by(
             &mut stream.values_left_out,
             &mut stream.calls_cut,
             &mut meters,
+            &mut filled_at,
         )
         .await?;
         if on_this_thread {
@@ -692,6 +696,7 @@ async fn execute_op(
     values_left_out: &mut u64,
     calls_cut: &mut u64,
     meters: &mut Meters<'_>,
+    filled_at: &mut Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<(), super::error::EngineError> {
     // Handle async-requiring ops here; everything else is sync.
     if let RuntimeOp::To(config) = op {
@@ -958,6 +963,7 @@ async fn execute_op(
         filters_without_value,
         values_left_out,
         meters,
+        filled_at,
     )
 }
 
@@ -1297,6 +1303,7 @@ fn execute_op_common(
     filters_without_value: &mut u64,
     values_left_out: &mut u64,
     meters: &mut Meters<'_>,
+    filled_at: &mut Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<(), super::error::EngineError> {
     match op {
         RuntimeOp::WhereClosure(predicate) => {
@@ -1326,7 +1333,8 @@ fn execute_op_common(
         RuntimeOp::Window(window) => {
             // A time window only takes its events: the clock closes it (see
             // `Engine::close_windows_sync`), and a late event is counted
-            // there. A count window gives its result on its last event.
+            // there. A count window gives its result on its last event, the
+            // one that filled it, whose time its `.aggregate()` gives.
             let mut window_results = Vec::new();
             for event in current_events.drain(..) {
                 match window {
@@ -1349,13 +1357,17 @@ fn execute_op_common(
                         w.add_shared(event);
                     }
                     WindowType::Count(w) => {
+                        let at = event.timestamp;
                         if let Some(completed) = w.add_shared(event) {
                             window_results.extend(completed);
+                            *filled_at = Some(at);
                         }
                     }
                     WindowType::SlidingCount(w) => {
+                        let at = event.timestamp;
                         if let Some(window_events) = w.add_shared(event) {
                             window_results.extend(window_events);
+                            *filled_at = Some(at);
                         }
                     }
                 }
@@ -1366,8 +1378,10 @@ fn execute_op_common(
         RuntimeOp::PartitionedWindow(state) => {
             let mut window_results = Vec::new();
             for event in current_events.drain(..) {
+                let at = event.timestamp;
                 if let Some(completed) = state.add(event) {
                     window_results.extend(completed);
+                    *filled_at = Some(at);
                 }
             }
             *current_events = window_results;
@@ -1376,8 +1390,10 @@ fn execute_op_common(
         RuntimeOp::PartitionedSlidingCountWindow(state) => {
             let mut window_results = Vec::new();
             for event in current_events.drain(..) {
+                let at = event.timestamp;
                 if let Some(completed) = state.add(event) {
                     window_results.extend(completed);
+                    *filled_at = Some(at);
                 }
             }
             *current_events = window_results;
@@ -1385,11 +1401,13 @@ fn execute_op_common(
 
         RuntimeOp::Aggregate(state) => {
             // The result of a time window carries the window's last instant,
-            // which its close leaves on the state while it runs, whatever
+            // which its close leaves on the state while it runs, and that of
+            // a count window the time of the event that filled it, whatever
             // events reach the aggregate; any other, the time of its last
             // event.
             let ts = state
                 .last_instant
+                .or(*filled_at)
                 .or_else(|| current_events.last().map(|e| e.timestamp));
 
             // Phase 3a: `AggregatorState` owns a persistent `SchemaCache`
@@ -1413,10 +1431,11 @@ fn execute_op_common(
         }
 
         RuntimeOp::PartitionedAggregate(state) => {
-            // As for `.aggregate()`: a time window's last instant, else the
-            // time of the last event.
+            // As for `.aggregate()`: a time window's last instant, a count
+            // window's last event, else the time of the last event.
             let ts = state
                 .last_instant
+                .or(*filled_at)
                 .or_else(|| current_events.last().map(|e| e.timestamp));
             let results = state.apply(current_events);
             // Each result carries its key under the key field's own name, as
@@ -2024,6 +2043,8 @@ pub fn execute_pipeline_sync(
     let mut current_events = initial_events;
     let mut emitted_events: Vec<SharedEvent> = Vec::new();
     let has_forecast = stream.pst_forecaster.is_some();
+    // As in `execute_pipeline_by`.
+    let mut filled_at = None;
 
     // Iterate operations starting from start_idx
     for op in &mut stream.operations[start_idx..] {
@@ -2054,6 +2075,7 @@ pub fn execute_pipeline_sync(
             functions,
             &mut stream.filters_without_value,
             &mut stream.values_left_out,
+            &mut filled_at,
         )?;
         stream.calls_cut += evaluator::calls_cut() - cuts;
         stream.values_left_out += evaluator::values_left_out() - left_out;
@@ -2108,6 +2130,7 @@ fn execute_op_sync(
     functions: &FxHashMap<String, UserFunction>,
     filters_without_value: &mut u64,
     values_left_out: &mut u64,
+    filled_at: &mut Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<(), super::error::EngineError> {
     execute_op_common(
         op,
@@ -2123,6 +2146,7 @@ fn execute_op_sync(
         filters_without_value,
         values_left_out,
         &mut Meters::InForce,
+        filled_at,
     )
 }
 

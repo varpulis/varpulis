@@ -305,14 +305,17 @@ enum Cut {
     OneByOne,
     InPairs,
     OneBatch,
+    /// The first event alone, then the rest in one batch.
+    FirstAlone,
     /// One at a time, the program snapshotted and restored after each.
     RestoredEach,
 }
 
-const CUTS: [Cut; 4] = [
+const CUTS: [Cut; 5] = [
     Cut::OneByOne,
     Cut::InPairs,
     Cut::OneBatch,
+    Cut::FirstAlone,
     Cut::RestoredEach,
 ];
 
@@ -350,18 +353,23 @@ fn run_cut(
                 }
             }
         }
-        Cut::InPairs | Cut::OneBatch => {
-            let size = if matches!(cut, Cut::InPairs) {
-                2
-            } else {
-                input.len()
+        Cut::InPairs | Cut::OneBatch | Cut::FirstAlone => {
+            let sizes = match cut {
+                Cut::InPairs => vec![2; input.len().div_ceil(2)],
+                Cut::FirstAlone => vec![1, input.len()],
+                _ => vec![input.len()],
             };
-            for chunk in input.chunks(size) {
-                emits.extend(
-                    program
-                        .feed_batch(chunk.iter().map(event).collect())
-                        .unwrap(),
-                );
+            let mut rest = input;
+            for size in sizes {
+                let (chunk, after) = rest.split_at(size.min(rest.len()));
+                rest = after;
+                if !chunk.is_empty() {
+                    emits.extend(
+                        program
+                            .feed_batch(chunk.iter().map(event).collect())
+                            .unwrap(),
+                    );
+                }
             }
         }
     }
@@ -447,12 +455,33 @@ fn a_window_fed_directly_and_through_a_window_takes_each_result_at_its_last_inst
     );
 }
 
+/// A count window's result carries the time of the event that filled its
+/// window, whatever events reach its `.aggregate()`: the filter keeps the
+/// window's first event alone, at 0 s, and the result carries 21 s, the
+/// time of the third. The window below opens with it, though its clock
+/// passed 10 s at the event before, and gives it at 30.999 s, however the
+/// input is cut.
+#[test]
+fn a_count_window_result_carries_the_time_of_the_event_that_filled_it() {
+    assert_chain(
+        "stream C = A.window(3).where(v > 5).aggregate(n: count(), s: sum(v))\n\
+         stream W = C.window(10s).aggregate(m: count(), t: sum(s)).emit(m: m, t: t)\n",
+        &[
+            ("A", 0, r#""v": 9"#),
+            ("A", 20 * S, r#""v": 1"#),
+            ("A", 21 * S, r#""v": 1"#),
+            ("A", 22 * S, r#""v": 1"#),
+        ],
+        "W",
+        &[r#"30 {"m":1,"t":9.0}"#],
+    );
+}
+
 /// R10: a sequence takes results in the order they come out, and its steps
 /// go forward in time (H45). Each result of W1 carries the last instant of
 /// its hour and opens a window of W2, which comes out once the clock is 5
-/// minutes past it, after the results W1 gives in the same pass. The
-/// results of a batch come out at its end, W1's before W2's. The windows
-/// give the same results in every cut.
+/// minutes past it, after the results W1 gives in the same pass. A batch
+/// gives what its events give one by one.
 #[test]
 fn a_sequence_over_a_window_and_the_window_over_it_pairs_them_as_they_come_out() {
     const CHAIN: &str = "stream W1 = A.window(1h).aggregate(n: count()).emit(n: n)\n\
@@ -464,13 +493,10 @@ fn a_sequence_over_a_window_and_the_window_over_it_pairs_them_as_they_come_out()
         ("A", 7500 * S, ""),
         ("A", 12000 * S, ""),
     ];
-    // Each sequence, with its matches fed one by one and in one batch.
-    let cases: [(&str, &[&str], &[&str]); 2] = [
+    let cases: [(&str, &[&str]); 2] = [
         // W2's result of the first hour, at 64:59.999, comes out after W1's
-        // of the second, and takes W1's of the third, at 184:59.999; in one
-        // batch, after W1's of the third too, and W1's of the fourth is
-        // past its 3 hours. W2's of the second and third hours take W1's of
-        // the fourth in both.
+        // of the second, and takes W1's of the third, at 184:59.999. W2's
+        // of the second and third hours take W1's of the fourth.
         (
             "stream P = W2 as y -> W1 as x .within(3h).emit(s: y.s, n: x.n)\n",
             &[
@@ -478,7 +504,6 @@ fn a_sequence_over_a_window_and_the_window_over_it_pairs_them_as_they_come_out()
                 r#"15599 {"n":1,"s":1.0}"#,
                 r#"15599 {"n":1,"s":1.0}"#,
             ],
-            &[r#"15599 {"n":1,"s":1.0}"#, r#"15599 {"n":1,"s":1.0}"#],
         ),
         (
             "stream P = W1 as x -> W2 as y .within(2h)\n    \
@@ -493,27 +518,18 @@ fn a_sequence_over_a_window_and_the_window_over_it_pairs_them_as_they_come_out()
                 r#"11399 {"n":1,"s":1.0,"xt":11099999,"yt":11399999}"#,
                 r#"15899 {"n":1,"s":1.0,"xt":15599999,"yt":15899999}"#,
             ],
-            // In one batch, W1's results of the first three hours come out
-            // before W2's: the run of the first hour is past its 2 hours
-            // once W1's of the third, at 184:59.999, comes, and W2's of the
-            // first hour finds no run to take it.
-            &[
-                r#"7559 {"n":1,"s":1.0,"xt":7259999,"yt":7559999}"#,
-                r#"11399 {"n":1,"s":1.0,"xt":11099999,"yt":11399999}"#,
-                r#"15899 {"n":1,"s":1.0,"xt":15599999,"yt":15899999}"#,
-            ],
         ),
     ];
-    for (sequence, one_by_one, in_one_batch) in cases {
+    for (sequence, expected) in cases {
         let vpl = format!("{CHAIN}{sequence}");
         let (straight, late) = run_cut(&vpl, &input, Cut::OneByOne);
         assert_eq!(late, 0, "{straight:?}");
-        assert_eq!(straight["P"], one_by_one, "{sequence}");
-        let (batch, late) = run_cut(&vpl, &input, Cut::OneBatch);
-        assert_eq!(late, 0, "{batch:?}");
-        assert_eq!(batch["P"], in_one_batch, "{sequence}");
-        assert_eq!(batch["W1"], straight["W1"]);
-        assert_eq!(batch["W2"], straight["W2"]);
+        assert_eq!(straight["P"], expected, "{sequence}");
+        assert_eq!(
+            run_cut(&vpl, &input, Cut::OneBatch),
+            (straight.clone(), 0),
+            "{sequence}"
+        );
         assert_eq!(
             run_cut(&vpl, &input, Cut::RestoredEach),
             (straight.clone(), 0),

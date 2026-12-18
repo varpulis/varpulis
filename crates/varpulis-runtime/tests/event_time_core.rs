@@ -172,12 +172,14 @@ async fn closes_on_watermark_not_arrival_async() {
 //
 // These pinned the arrival-driven windows. Without `.watermark()` a window
 // now files its events by time and closes once the clock of the types that
-// feed it passes its end, after each batch.
+// feed it passes its end, after each event.
 
-/// Tumbling+aggregate, one batch: the event at 2 s comes after the one at
-/// 3 s, in the same batch, before the clock moves: it opens its own window.
+/// Tumbling+aggregate, one batch: the event at 3 s moves the clock past the
+/// windows before it, which close. The event at 2 s, after it in the same
+/// batch, comes for a window the clock has passed: it is late, as one event
+/// at a time.
 #[test]
-fn no_watermark_tumbling_files_events_by_time() {
+fn no_watermark_tumbling_judges_an_event_on_the_clock_of_the_events_before_it() {
     let (mut engine, mut rx) = engine_with(
         r"
         stream W = SensorEvent
@@ -196,7 +198,8 @@ fn no_watermark_tumbling_files_events_by_time() {
         ])
         .expect("process");
 
-    assert_eq!(drain_n_s(&mut rx), vec![(1, 1), (1, 2), (1, 3), (1, 4)]);
+    assert_eq!(drain_n_s(&mut rx), vec![(1, 1), (1, 2), (1, 4)]);
+    assert_eq!(engine.loss_counters().late_events, 1);
 }
 
 /// Low-ratio sliding: [0s,2s) and [1s,3s) close at 3 s; the event at 3 s,

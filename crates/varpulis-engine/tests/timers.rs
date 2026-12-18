@@ -250,6 +250,68 @@ fn under_event_time_one_batch_gives_what_the_same_events_one_by_one_give() {
     assert_eq!(batched.losses().timer_periods_skipped, 1, "30 s");
 }
 
+/// A window over a timer's events, a second timer half a second behind the
+/// first, and events of a type of their own.
+const TWO_TIMERS: &str = "event X:\n    v: int\n\n\
+     stream S = X\n    .where(v >= 0)\n    .emit(v: v)\n\n\
+     stream T1 = timer(1s)\n    .window(2s)\n    .aggregate(n: count())\n    .emit(n: n)\n\n\
+     stream T2 = timer(1s, initial_delay: 500ms)\n    .emit(k: 2)\n";
+
+/// Each emit's stream and time, in milliseconds from `t0`.
+fn when_ms(emits: &[Emit]) -> Vec<(String, i64)> {
+    emits
+        .iter()
+        .map(|e| {
+            let ms = (e.event.timestamp - t0()).num_milliseconds();
+            (e.stream.clone(), ms)
+        })
+        .collect()
+}
+
+fn ms(stream: &str, ms: i64) -> (String, i64) {
+    (stream.to_string(), ms)
+}
+
+/// The timers due together, in one call to `fire_due` or before one event
+/// under event time, run as one batch, which gives what their events give
+/// one at a time: `T1`'s event at 3 s closes its window from 1 s, whose
+/// result comes before `T2`'s event at 3.5 s, and its event at 5 s the
+/// window from 3 s, before `T2`'s at 5.5 s.
+#[test]
+fn the_timers_due_together_give_what_their_events_give_one_at_a_time() {
+    let times = [0, 1600, 2100, 3600, 4100, 5600];
+    let timers = [
+        vec![],
+        vec![ms("T2", 1500)],
+        vec![],
+        vec![ms("T1", 2999), ms("T2", 3500)],
+        vec![],
+        vec![ms("T1", 4999), ms("T2", 5500)],
+    ];
+
+    let mut program = host(TWO_TIMERS);
+    for (time, expected) in times.iter().zip(&timers) {
+        let now = t0() + Duration::milliseconds(*time);
+        assert_eq!(
+            &when_ms(&program.fire_due(now).unwrap()),
+            expected,
+            "{time}"
+        );
+    }
+
+    let mut program = event_time(TWO_TIMERS);
+    for (time, timers) in times.iter().zip(&timers) {
+        let json = format!(
+            r#"{{"v": 1, "@timestamp": "{}"}}"#,
+            (t0() + Duration::milliseconds(*time)).to_rfc3339()
+        );
+        let event = varpulis_engine::event_from_json("X", json.as_bytes()).unwrap();
+        let mut expected = timers.clone();
+        expected.push(ms("S", *time));
+        assert_eq!(when_ms(&program.feed(event).unwrap()), expected, "{time}");
+    }
+}
+
 #[test]
 fn a_restore_mid_period_resumes_the_schedule_where_it_was() {
     let mut before = host(BEAT);

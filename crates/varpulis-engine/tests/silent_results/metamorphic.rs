@@ -97,8 +97,8 @@ macro_rules! attempt {
 }
 
 /// Fed one by one or in batches, a program emits the same things.
-/// windows-aggregations.md: "Windows close after each batch of input ...
-/// as an event of their own arriving at that time would close them."
+/// windows-aggregations.md: "a batch gives what its events give one at a
+/// time, the same results at the same times and in the same order."
 fn batching(prog: &Prog, events: &[Ev], _salt: u64) -> Rel {
     let vpl = prog.vpl(STREAM);
     let single = attempt!(run(&vpl, events, Feeding::OneByOne));
