@@ -9,8 +9,10 @@
 //! A pass left out still has something to do: move the clock each window
 //! and pattern was last closed at, which judges what comes later. Only an
 //! event behind the clocks can come before that clock: the pass left out
-//! goes before such an event. Where more than that can tell a pass left
-//! out, a pass follows every event ([`GateShape`]).
+//! goes before such an event. A session window per key also bounds a key
+//! it opens by that clock, which moves after each event whose pass is left
+//! out ([`Engine::pass_left_out`]). Where more than that can tell a pass
+//! left out, a pass follows every event ([`GateShape`]).
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -26,8 +28,11 @@ pub(crate) enum GateShape {
     /// A pass after every event, as one event at a time.
     EveryEvent,
     /// A pass once a clock reaches what the gate waits for; `span` as
-    /// [`CloseGate::span`].
-    Skips { span: Option<Duration> },
+    /// [`CloseGate::span`], `sessions` as [`CloseGate::sessions`].
+    Skips {
+        span: Option<Duration>,
+        sessions: bool,
+    },
 }
 
 /// What the passes of a batch wait for.
@@ -36,6 +41,9 @@ pub(super) struct CloseGate {
     /// anything held can close, past the `.watermark()` of its stream, or
     /// earlier; [`DateTime::MAX_UTC`] while nothing is held.
     next: DateTime<Utc>,
+    /// An event that runs stamped before it lowers [`Self::next`]: `next`
+    /// less [`Self::span`]; [`DateTime::MIN_UTC`] without a span.
+    lowers_below: DateTime<Utc>,
     /// The latest clock: an event stamped before it is behind.
     latest: Option<DateTime<Utc>>,
     /// The least span from where an event is filed to the first close of
@@ -45,6 +53,10 @@ pub(super) struct CloseGate {
     span: Option<Duration>,
     /// A pass was left out since the last one ran.
     owed: bool,
+    /// A stream's first time window is a session window per key, whose
+    /// clock moves after each event whose pass is left out
+    /// ([`Engine::pass_left_out`]).
+    sessions: bool,
 }
 
 impl CloseGate {
@@ -80,12 +92,12 @@ impl CloseGate {
             self.latest = Some(at);
         }
         let due = self.latest.is_some_and(|latest| latest >= self.next);
-        if ran {
+        if ran && at < self.lowers_below {
             if let Some(span) = self.span {
-                let opens = at
+                self.next = at
                     .checked_add_signed(span)
                     .unwrap_or(DateTime::<Utc>::MAX_UTC);
-                self.next = self.next.min(opens);
+                self.lowers_below = at;
             }
         }
         if !due {
@@ -104,17 +116,49 @@ impl Engine {
         if events < 2 || self.idle_grace.is_some() {
             return None;
         }
-        let GateShape::Skips { span } = self.gate_shape() else {
+        let GateShape::Skips { span, sessions } = self.gate_shape() else {
             return None;
         };
         let mut gate = CloseGate {
             next: DateTime::<Utc>::MIN_UTC,
+            lowers_below: DateTime::<Utc>::MIN_UTC,
             latest: self.source_clocks.values().max().copied(),
             span,
             owed: false,
+            sessions,
         };
         self.note_next_close(&mut gate);
         Some(gate)
+    }
+
+    /// After an event whose pass `gate` left out: what that pass would do
+    /// that an event at or after the clocks can tell. A key a session window
+    /// per key opens takes its bound from the clock the window was last
+    /// closed at ([`crate::window::SessionWindow`]), so that clock moves as
+    /// the pass would move it. The pass would close nothing: the gate runs
+    /// it once anything is due.
+    pub(super) fn pass_left_out(&mut self, gate: Option<&CloseGate>) {
+        if !gate.is_some_and(|gate| gate.sessions) {
+            return;
+        }
+        if self.window_close_order.is_none() {
+            self.window_close_order();
+        }
+        let Some(order) = &self.window_close_order else {
+            return;
+        };
+        for closer in order.iter().filter(|closer| closer.keyed_sessions) {
+            let Some(wm) = self.clock_close_time(closer) else {
+                continue;
+            };
+            let window = self
+                .streams
+                .get_mut(&closer.stream)
+                .and_then(first_time_window_mut);
+            if let Some(RuntimeOp::Window(WindowType::PartitionedSession(window))) = window {
+                window.move_clock(wm);
+            }
+        }
     }
 
     /// After a pass: what the gate waits for now, the earliest time anything
@@ -143,6 +187,10 @@ impl Engine {
             })
             .min()
             .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        gate.lowers_below = gate
+            .span
+            .and_then(|span| gate.next.checked_sub_signed(span))
+            .unwrap_or(DateTime::<Utc>::MIN_UTC);
     }
 
     /// [`GateShape`] of the streams and their clocks, worked out once
@@ -161,29 +209,22 @@ impl Engine {
     /// the clock a window or pattern judges later events by:
     ///
     /// - a count window whose events go on without an `.aggregate()`: it
-    ///   gives them at their own times, before the event that filled it;
-    /// - a partitioned session window: a key it opens takes its bound from
-    ///   the clock it was last closed at ([`crate::window::SessionWindow`]),
-    ///   whether the event that opens it is behind the clocks or not.
+    ///   gives them at their own times, before the event that filled it,
+    ///   which the windows below judge by the clocks a pass moves.
     fn work_out_gate_shape(&mut self) -> GateShape {
         let order = self.window_close_order();
         if self.streams.values().any(count_window_goes_on) {
             return GateShape::EveryEvent;
         }
         let mut span: Option<Duration> = None;
+        let sessions = order.iter().any(|closer| closer.keyed_sessions);
         for closer in order.iter() {
             let Some(stream) = self.streams.get(&closer.stream) else {
                 continue;
             };
             // The least span of what this stream closes: none, and what it
             // opens could close at once.
-            let window = first_time_window(stream);
-            if window.is_some_and(|op| {
-                matches!(op, RuntimeOp::Window(WindowType::PartitionedSession(_)))
-            }) {
-                return GateShape::EveryEvent;
-            }
-            let window = window.and_then(Self::time_span);
+            let window = first_time_window(stream).and_then(Self::time_span);
             let own = if closer.absences {
                 match (window, shortest_within(stream)) {
                     (Some(window), Some(within)) => Some(window.min(within)),
@@ -201,17 +242,33 @@ impl Engine {
             };
             span = Some(span.map_or(own, |span| span.min(own)));
         }
-        GateShape::Skips { span }
+        GateShape::Skips { span, sessions }
     }
+}
+
+/// Whether the first time window of `stream` is a session window per key.
+pub(super) fn keyed_sessions(stream: &StreamDefinition) -> bool {
+    matches!(
+        first_time_window(stream),
+        Some(RuntimeOp::Window(WindowType::PartitionedSession(_)))
+    )
 }
 
 /// The first time window of `stream`, the one a close takes from
 /// (`Engine::collect_clock_closes`).
 fn first_time_window(stream: &StreamDefinition) -> Option<&RuntimeOp> {
-    stream.operations.iter().find(|op| {
-        matches!(op, RuntimeOp::Window(window)
-            if !matches!(window, WindowType::Count(_) | WindowType::SlidingCount(_)))
-    })
+    stream
+        .operations
+        .iter()
+        .find(|op| Engine::is_time_window(op))
+}
+
+/// [`first_time_window`], to change.
+fn first_time_window_mut(stream: &mut StreamDefinition) -> Option<&mut RuntimeOp> {
+    stream
+        .operations
+        .iter_mut()
+        .find(|op| Engine::is_time_window(op))
 }
 
 /// The earliest time a close takes something from `stream`: its first time
@@ -305,5 +362,28 @@ mod tests {
         assert!(engine.batch_gate(2).is_some());
         engine.set_idle_grace(Some(std::time::Duration::from_secs(1)));
         assert!(engine.batch_gate(2).is_none());
+    }
+
+    /// A session window per key leaves out the passes that close nothing:
+    /// what such a pass would do that a later event can tell, move the
+    /// clock a key it opens takes its bound from, is done without it
+    /// ([`Engine::pass_left_out`]).
+    #[test]
+    fn a_session_window_per_key_leaves_out_the_passes_that_close_nothing() {
+        let program = varpulis_parser::parse(
+            "event A:
+    u: str
+
+stream S = A
+    .partition_by(u)
+    .window(session: 1m)
+    .aggregate(n: count())
+    .emit(n: n)
+",
+        )
+        .unwrap();
+        let mut engine = Engine::new_sync();
+        engine.load(&program).unwrap();
+        assert!(engine.batch_gate(2).is_some_and(|gate| gate.sessions));
     }
 }

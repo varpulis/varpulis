@@ -1172,6 +1172,13 @@ impl<W: EventTimeWindow> Partitioned<W> {
         self.due.first().map(|(at, _)| *at)
     }
 
+    /// What a close at `wm` does when nothing is due by then: move the
+    /// clock the windows were last closed at, which a key opened from then
+    /// on takes its bound from ([`EventTimeWindow::opened_at`]).
+    pub(crate) fn move_clock(&mut self, wm: DateTime<Utc>) {
+        self.clock = latest(self.clock, wm);
+    }
+
     pub fn checkpoint(&self) -> WindowCheckpoint {
         WindowCheckpoint {
             events: Vec::new(),

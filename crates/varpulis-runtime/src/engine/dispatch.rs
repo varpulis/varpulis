@@ -218,6 +218,11 @@ pub(crate) struct WindowCloser {
     /// Time alone completes some of its pattern's matches: a negated step,
     /// or a closure that ends the pattern under `.longest()` or `.subsets()`.
     absences: bool,
+    /// Its first time window is a session window per key: a key it opens
+    /// takes its bound from the clock the window was last closed at, which
+    /// moves after an event whose pass a batch leaves out
+    /// (`Engine::pass_left_out`).
+    keyed_sessions: bool,
 }
 
 /// `at - span`, held at the earliest time a `DateTime` can carry.
@@ -990,6 +995,8 @@ impl Engine {
                         .is_none_or(|gate| gate.due_after(at, readable, false));
                 if due {
                     self.close_after_event_async(gate.as_mut()).await?;
+                } else {
+                    self.pass_left_out(gate.as_ref());
                 }
                 continue;
             };
@@ -1024,9 +1031,13 @@ impl Engine {
             }
             self.run_batch_chain(&mut pending, &mut inputs, &mut emitted)
                 .await?;
-            self.send_emitted_async(&mut emitted, &mut inputs).await;
+            if !emitted.is_empty() {
+                self.send_emitted_async(&mut emitted, &mut inputs).await;
+            }
             if due || events.peek().is_none() {
                 self.close_after_event_async(gate.as_mut()).await?;
+            } else {
+                self.pass_left_out(gate.as_ref());
             }
         }
 
@@ -1097,7 +1108,7 @@ impl Engine {
             // Gather a run of consecutive pending events of the same type and
             // depth, when the type routes to a single stream (see
             // `dispatch_batch`). Each event keeps its input event.
-            let mut run: Vec<SharedEvent> = vec![current_event];
+            let mut run: smallvec::SmallVec<[SharedEvent; 1]> = smallvec::smallvec![current_event];
             let mut owners: smallvec::SmallVec<[InputId; 1]> = smallvec::smallvec![input];
             if stream_names.len() == 1 && late_for.is_none() {
                 while let Some((next, next_depth, next_late_for, _)) = pending.front() {
@@ -1128,7 +1139,8 @@ impl Engine {
                         });
                     }
 
-                    let start = std::time::Instant::now();
+                    // Timed only for the metrics.
+                    let start = self.metrics.is_some().then(std::time::Instant::now);
 
                     if run.len() > 1 && Self::stream_is_batch_safe(stream) {
                         // Stateless run: one pipeline pass over the whole run,
@@ -1137,7 +1149,7 @@ impl Engine {
                         let mut emitted_owners = Vec::new();
                         let result = Self::process_stream_run(
                             stream,
-                            run.clone(),
+                            run.to_vec(),
                             &mut run_owners,
                             &mut emitted_owners,
                             inputs,
@@ -1186,7 +1198,7 @@ impl Engine {
                     }
 
                     // Record per-stream processing in Prometheus
-                    if let Some(ref m) = self.metrics {
+                    if let (Some(m), Some(start)) = (&self.metrics, start) {
                         m.record_processing(stream_name, start.elapsed().as_secs_f64());
                     }
                 }
@@ -1301,6 +1313,8 @@ impl Engine {
                     .is_none_or(|gate| gate.due_after(at, readable, ran));
             if due {
                 self.close_after_event(&mut inputs, &mut emitted, gate.as_mut())?;
+            } else {
+                self.pass_left_out(gate.as_ref());
             }
             self.send_emitted(&mut emitted, &mut inputs);
         }
@@ -1548,16 +1562,20 @@ impl Engine {
             .filter_map(|name| {
                 let stream = self.streams.get(name)?;
                 let absences = Self::completes_on_time(stream);
-                (absences || stream.operations.iter().any(Self::is_time_window))
-                    .then_some((name, absences))
+                (absences || stream.operations.iter().any(Self::is_time_window)).then_some((
+                    name,
+                    absences,
+                    gate::keyed_sessions(stream),
+                ))
             })
-            .map(|(name, absences)| {
+            .map(|(name, absences, keyed_sessions)| {
                 let upstream = graph.input_of(name);
                 WindowCloser {
                     stream: name.to_string(),
                     sources: upstream.types.into_boxed_slice(),
                     held_by: upstream.held_by.into_boxed_slice(),
                     absences,
+                    keyed_sessions,
                 }
             })
             .collect();
@@ -1773,6 +1791,18 @@ impl Engine {
             })
             .min();
         Some(held.map_or(slowest, |held| held.min(slowest)))
+    }
+
+    /// The event time a stream's windows close at on the clocks, as
+    /// [`Self::close_times`] gives it: the slowest clock of the types
+    /// feeding it ([`Self::slowest_clock`]), its own `.watermark()` behind.
+    /// `None` when none of those types has been read.
+    fn clock_close_time(&self, closer: &WindowCloser) -> Option<DateTime<Utc>> {
+        let clock = self.slowest_clock(&closer.sources, &closer.held_by)?;
+        Some(match self.window_out_of_order.get(&closer.stream) {
+            Some(out_of_order) => before(clock, *out_of_order),
+            None => clock,
+        })
     }
 
     /// When `at` closes a stream: the event time its windows close at, and
