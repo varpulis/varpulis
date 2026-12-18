@@ -317,8 +317,9 @@ async fn another_engines_handling_dropped_inside_a_sink_leaves_the_input_events_
     assert_eq!(handled_inside_a_sink(true).await, (vec![], 1));
 }
 
-/// `S` emits `n` events for each `T`, each with a copy of the `T`'s `s`.
-const EMITS: &str = "event T:\n    n: int\n    s: str\n\nevent E:\n    i: int\n    s: str\n\nfn many(n: int, s: str):\n    for i in 0..n:\n        emit E(i: i, s: s)\n\nstream S = T\n    .process(many(n, s))\n";
+/// `S` emits `n` events for each `T`, each with a copy of the `T`'s `s`;
+/// `W` holds each of them in a window of an hour.
+const EMITS: &str = "event T:\n    n: int\n    s: str\n\nevent E:\n    i: int\n    s: str\n\nfn many(n: int, s: str):\n    for i in 0..n:\n        emit E(i: i, s: s)\n\nstream S = T\n    .process(many(n, s))\n\nstream W = S\n    .window(1h)\n";
 
 /// A `T` with `n` and a string `s` of 1 000 bytes.
 fn with_string(n: i64) -> Event {
@@ -330,10 +331,10 @@ fn with_string(n: i64) -> Event {
 #[tokio::test(flavor = "current_thread")]
 async fn the_copies_the_engine_outputs_come_off_the_input_events_bytes() {
     // `S` emits `n` events, each with a string of 1 000 bytes, about 1.7 KB
-    // with the rest of it. The stream's output, queued for the streams that
-    // read it, holds each one, and the channel takes a copy of each event
-    // it is sent. No stream passes an event on: the output's copies are
-    // the only ones.
+    // with the rest of it. They go out once `W` has taken them, and `W`'s
+    // window holds each one: the channel takes a copy of each event it is
+    // sent. `W` gives nothing within the hour: the output's copies are the
+    // only ones.
     let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 64 << 10);
     let (mut engine, mut out) = engine(EMITS, budget);
     let held = |engine_out: &mut mpsc::Receiver<Event>| {

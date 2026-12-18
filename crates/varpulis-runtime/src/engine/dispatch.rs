@@ -555,7 +555,8 @@ impl Engine {
             return Ok(());
         };
 
-        self.run_async_chain(VecDeque::from([(event, 0, late_for, Inputs::CURRENT)]))
+        // The event runs at once: the list holds what the streams make.
+        self.run_async_chain(Some((event, 0, late_for, Inputs::CURRENT)), VecDeque::new())
             .await?;
 
         // Then the windows the event moved the clocks past close.
@@ -571,39 +572,30 @@ impl Engine {
 
     /// Run events through the streams that read their type, and what those
     /// streams output through the streams below, in order (async-runtime
-    /// only), all under the input event's meter in force. Each event carries
-    /// how many streams it has passed through. What the streams emit goes
-    /// out once they have all run, as a batch sends it
-    /// ([`Self::send_emitted_async`]): moved, so the output copies only an
-    /// event that a stream below still holds.
+    /// only), all under the input event's meter in force: `first`, then
+    /// `pending_events`. Each event carries how many streams it has passed
+    /// through. What the streams emit goes out once they have all run, as a
+    /// batch sends it ([`Self::send_emitted_async`]): moved, so the output
+    /// copies only an event that a stream below still holds.
     #[cfg(feature = "async-runtime")]
     async fn run_async_chain(
         &mut self,
-        pending_events: VecDeque<Queued>,
-    ) -> Result<(), super::error::EngineError> {
-        let mut emitted: smallvec::SmallVec<[SharedEvent; 4]> = smallvec::SmallVec::new();
-        let ran = self.run_async_streams(pending_events, &mut emitted).await;
-        for event in emitted {
-            self.send_output_shared_async(event).await;
-        }
-        ran
-    }
-
-    /// [`Self::run_async_chain`], collecting what the streams emit into
-    /// `emitted`, with what a `.process()` or `.to()` stream that emits
-    /// nothing outputs. With no output channel, it is counted alone.
-    #[cfg(feature = "async-runtime")]
-    async fn run_async_streams(
-        &mut self,
+        mut first: Option<Queued>,
         mut pending_events: VecDeque<Queued>,
-        emitted: &mut smallvec::SmallVec<[SharedEvent; 4]>,
     ) -> Result<(), super::error::EngineError> {
         // A chain with no circle passes its event on whatever its length;
         // see `max_chain_depth`. SharedEvent avoids cloning.
         let max_chain_depth = self.max_chain_depth();
+        // What the streams emit, with what a `.process()` or `.to()` stream
+        // that emits nothing outputs. With no output channel, it is counted
+        // alone.
+        let mut emitted: smallvec::SmallVec<[SharedEvent; 4]> = smallvec::SmallVec::new();
+        let mut ran = Ok(());
 
         // Process events iteratively, feeding output to dependent streams
-        while let Some((current_event, depth, late_for, _)) = pending_events.pop_front() {
+        'chain: while let Some((current_event, depth, late_for, _)) =
+            first.take().or_else(|| pending_events.pop_front())
+        {
             if depth >= max_chain_depth {
                 warn!(
                     "an event of type {} went round a circle of streams the load could not see \
@@ -635,13 +627,21 @@ impl Engine {
                     }
 
                     let start = std::time::Instant::now();
-                    let result = Self::process_stream_with_functions(
+                    let result = match Self::process_stream_with_functions(
                         stream,
                         Arc::clone(&current_event),
                         &self.functions,
                         self.sinks.cache(),
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(e) => {
+                            // What the streams emitted before goes out.
+                            ran = Err(e);
+                            break 'chain;
+                        }
+                    };
 
                     // Record trace: pipeline result
                     if self.trace_collector.is_enabled() {
@@ -669,7 +669,7 @@ impl Engine {
                             .any(|op| matches!(op, RuntimeOp::Process(_) | RuntimeOp::To(_)));
 
                     // What the stream emits goes out once the streams below
-                    // have run (see `run_async_chain`).
+                    // have run.
                     if self.output_channel.is_some() {
                         for event in result.emitted_events {
                             self.output_events_emitted += 1;
@@ -708,7 +708,12 @@ impl Engine {
                 }
             }
         }
-        Ok(())
+        if !emitted.is_empty() {
+            for event in emitted {
+                self.send_output_shared_async(event).await;
+            }
+        }
+        ran
     }
 
     /// Lateness, the watermark and the clock of an input event's type,
@@ -2041,12 +2046,17 @@ impl Engine {
         } else {
             self.output_events_emitted += result.sink_events_sent;
         }
-        let downstream: VecDeque<Queued> = result
+        // What the close gives runs through the streams below, its first
+        // event at once: the list holds the others.
+        let mut below = result
             .output_events
             .into_iter()
-            .map(|e| (e, 1, None, Inputs::CURRENT))
-            .collect();
-        self.run_async_chain(downstream).await
+            .map(|e| (e, 1, None, Inputs::CURRENT));
+        let Some(first) = below.next() else {
+            return Ok(());
+        };
+        let downstream: VecDeque<Queued> = below.collect();
+        self.run_async_chain(Some(first), downstream).await
     }
 
     /// Whether a stream's outputs reach the output channel when it emits
