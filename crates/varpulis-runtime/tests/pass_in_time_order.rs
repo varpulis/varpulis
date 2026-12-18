@@ -1071,3 +1071,55 @@ fn a_wait_behind_the_patterns_clock_completes_after_a_restore_as_without_one() {
         assert_eq!(got, wanted[cut..], "restored after event {cut}");
     }
 }
+
+/// An absence after each event of `A`, which `B`, quiet, holds back.
+const HELD_BY_B: &str = "pattern Held =
+    A as a
+    -> NOT B where u == a.u
+    within 1m
+
+stream Q = Held
+    .emit(u: a.u)
+";
+
+/// Events of `A` out of order start waits that `B`, quiet after its first
+/// event, holds back; the end of the input completes the five at once, and
+/// gives their matches in time order, the order of their ends, whether a
+/// window below takes them or not. The window counts all five, none late,
+/// on both engines, one event at a time and in one batch.
+#[tokio::test]
+async fn the_waits_events_out_of_order_start_complete_in_time_order() {
+    let alone = format!("{AB}{HELD_BY_B}");
+    let below = format!(
+        "{alone}\nstream QW = Q\n    .window(5m)\n    .aggregate(c: count())\n    .emit(c: c)\n"
+    );
+    let mut input = vec![ev("B", "z", "k", 0)];
+    input.extend(
+        [("a", 100), ("b", 130), ("c", 110), ("d", 160), ("e", 140)]
+            .map(|(u, secs)| ev("A", u, "k", secs)),
+    );
+    input.push(ev("A", "z", "k", 1000));
+    for (program, src) in [("alone", &alone), ("below", &below)] {
+        for feed in FEEDS {
+            for (engine, run) in [
+                ("sync", run_sync(src, &input, feed)),
+                ("async", run_async(src, &input, feed).await),
+            ] {
+                let matches = of(run.end(), &["Q"]);
+                let what = format!("{program}, {engine} {feed:?}: {matches:?}");
+                assert_eq!(matches.len(), 5, "{what}");
+                assert!(in_order(run.end()), "{what}");
+                assert_eq!(run.late, 0, "{what}");
+                if program == "below" {
+                    let counted: i64 = run
+                        .out
+                        .iter()
+                        .filter(|e| e.event_type.as_ref() == "QW")
+                        .filter_map(|e| e.data.get("c").and_then(|c| c.as_int()))
+                        .sum();
+                    assert_eq!(counted, 5, "{what}");
+                }
+            }
+        }
+    }
+}

@@ -2506,7 +2506,8 @@ impl Engine {
     /// whose negated step saw no forbidden event before its deadline, and
     /// each closure that ends the pattern whose `within` has passed (under
     /// `.longest()` or `.subsets()`), as the event the pattern emits for it,
-    /// and the index of the pattern's op.
+    /// in the order of the times they carry, and the index of the pattern's
+    /// op.
     fn collect_absences(
         stream: &mut StreamDefinition,
         wm: DateTime<Utc>,
@@ -2535,12 +2536,15 @@ impl Engine {
                     _ => None,
                 })?;
         let left_out = &mut stream.values_left_out;
-        let matches = completed
+        let mut matches: Vec<SharedEvent> = completed
             .iter()
             .map(|m| {
                 pipeline::sequence_match_event(&stream.name_arc, seq_cfg, m, wm, false, left_out)
             })
             .collect();
+        // The pattern ends its runs in the order it started them; each match
+        // takes its place at its deadline, the time it carries.
+        matches.sort_by_key(|e| e.timestamp);
         Some((sequence_idx, matches))
     }
 
