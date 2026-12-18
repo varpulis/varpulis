@@ -1,18 +1,26 @@
-//! One pass gives its results in time order.
+//! One pass takes its closes in time order.
 //!
 //! A pass closes what the clocks have passed in every stream that holds a
 //! time window or an absence: after an event, at a watermark a host gives,
 //! at an idle tick, at the end of the input; the sweep closes the sessions
 //! the wall clock has expired. When one pass closes the windows of several
 //! streams, it takes their closes in time order, and what each gives
-//! reaches the streams below, and the output, in that order. A join, a
-//! sequence or an absence below two windowed streams takes their results as
-//! it takes the same results fed in time order.
+//! reaches the streams below, and the output, in that order. An absence
+//! takes its place at its deadline, or, when a later result makes it due,
+//! right after that result. So it gives the results of `.aggregate()`s
+//! and the matches of absences in time order, but for two things that
+//! come after their time: an absence that a later result makes due comes
+//! right after that result, before the windows that wait for it, and a
+//! window whose events go on gives them at their own times when it closes,
+//! with what they start or feed. A join, a sequence or an absence below
+//! two windowed streams takes their results as it takes the same results
+//! fed in time order, but for those two things.
 
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Utc};
 use tokio::sync::mpsc;
+use varpulis_runtime::codec::{deserialize, serialize, CheckpointFormat};
 use varpulis_runtime::{Engine, Event};
 
 const BASE: i64 = 1_600_002_000;
@@ -795,11 +803,11 @@ stream W = Q
 
 /// An event behind the pattern's own clock, which the results of `X` have
 /// taken past 900 s, starts a wait that ends at 600 s: the pass after it
-/// completes the wait at the pattern's clock, its match dated at 600 s, as
-/// late as the event that started it. The window below, whose clock has
-/// passed 600 s, takes the match as late, on every path.
+/// completes the wait at its end, its match dated at 600 s. The window
+/// below, whose clock an earlier pass took past 600 s, takes the match as
+/// late, as `X` takes the event that started it, on every path.
 #[tokio::test]
-async fn a_wait_whose_end_the_patterns_clock_passed_completes_at_that_clock() {
+async fn a_wait_an_event_behind_the_patterns_clock_starts_completes_in_the_pass_after_it() {
     let src = format!("{AB}{BEHIND_ITS_CLOCK}");
     let input = vec![
         ev("A", "a", "k", 0),
@@ -829,5 +837,237 @@ async fn a_wait_whose_end_the_patterns_clock_passed_completes_at_that_clock() {
         let run = run_async(&src, &input, feed).await;
         assert_eq!(run.of(&types), one_by_one.of(&types), "async {feed:?}");
         assert_eq!(run.late, 2, "async {feed:?}");
+    }
+}
+
+/// A window over `A` for user `b`, held back ten minutes, whose results
+/// start a wait for a session of user `c` in the same group; a window over
+/// the matches, and a join below both windows.
+const HELD_BY_AN_ABSENCE: &str = "event T1:
+    g: str
+    n: int
+
+stream U1 = A
+    .watermark(out_of_order: 10m)
+    .where(u == \"b\")
+    .window(2m)
+    .aggregate(g: last(g), n: count())
+    .emit as T1(g: g, n: n)
+
+stream U2 = A
+    .where(u == \"c\")
+    .window(session: 30s)
+    .aggregate(g: last(g), n: count())
+    .emit(g: g, n: n)
+
+pattern G0 =
+    T1 as x
+    -> NOT U2 where g == x.g
+    within 40s
+
+stream Q0 = G0
+    .emit(g: x.g, n: x.n)
+
+stream QW = Q0
+    .window(2m)
+    .aggregate(g: last(g), c: count())
+    .emit(g: g, c: c)
+
+stream J = join(T1, QW)
+    .on(T1.g == QW.g)
+    .window(5s)
+    .emit(g: T1.g, n: T1.n, c: QW.c)
+";
+
+/// The sessions of `U2` take the pattern's own clock to 630 s; then one
+/// event half an hour on closes both windows of `U1`. Each result starts a
+/// wait behind that clock, which ends 40 s on: the pass completes it there,
+/// and the window below takes its match and closes before the next window
+/// of `U1`. The join below both windows takes their results in time order
+/// and drops none as late, one event at a time and in one batch.
+#[tokio::test]
+async fn a_join_below_a_window_that_an_absence_holds_back_takes_the_pass_in_time_order() {
+    let src = format!("{AB}{HELD_BY_AN_ABSENCE}");
+    let input = vec![
+        ev("A", "c", "k", 0),
+        ev("A", "b", "k", 10),
+        ev("A", "c", "k", 100),
+        ev("A", "b", "k", 200),
+        ev("A", "c", "k", 600),
+        // No stream reads these: the first closes the last session of
+        // `U2`, the second moves the clock of `A` half an hour on.
+        ev("A", "z", "k", 700),
+        ev("A", "z", "k", 1800),
+    ];
+    let types = ["T1", "Q0", "QW", "J"];
+    for feed in FEEDS {
+        let run = run_async(&src, &input, feed).await;
+        let pass: Vec<Event> = in_time_order(run.last_call(), &types);
+        let shown = of(run.last_call(), &types);
+        assert_eq!(of(&pass, &["T1"]).len(), 2, "{feed:?}: {shown:?}");
+        assert_eq!(of(&pass, &["QW"]).len(), 2, "{feed:?}: {shown:?}");
+        assert_eq!(of(&pass, &types), shown, "{feed:?}");
+        assert_eq!(run.late, 0, "{feed:?}: {shown:?}");
+    }
+}
+
+/// A window over `B` held back ten minutes, whose results start a wait for
+/// `Y`, over `A`, in the same group, and a window over the matches.
+const WAITS_BELOW_B: &str = "event XE:
+    g: str
+    n: int
+
+stream X = B
+    .watermark(out_of_order: 10m)
+    .where(u == \"a\")
+    .window(1m)
+    .aggregate(g: last(g), n: count())
+    .emit as XE(g: g, n: n)
+
+stream Y = A
+    .where(u == \"c\")
+    .emit(g: g)
+
+pattern G =
+    XE as x
+    -> NOT Y where g == x.g
+    within 40s
+
+stream Q = G
+    .emit(g: x.g, n: x.n)
+
+stream QW = Q
+    .window(2m)
+    .aggregate(c: count(), s: sum(n))
+    .emit(c: c, s: s)
+";
+
+/// What the window below the waits counts: the matches it took.
+fn counted(run: &Run) -> i64 {
+    run.out
+        .iter()
+        .filter(|e| e.event_type.as_ref() == "QW")
+        .filter_map(|e| e.data.get("c").and_then(|c| c.as_int()))
+        .sum()
+}
+
+/// The events of `Y` take the pattern's own clock to 500 s while `B` goes
+/// quiet; then the end of the input, or an event of `B` half an hour on,
+/// closes both windows of `X`. Their results start waits behind the
+/// pattern's clock, which end at 100 s and 170 s: the pass completes each
+/// at its end, and the window below takes both matches before it closes
+/// the window they fall in, on both engines, one event at a time and in
+/// one batch.
+#[tokio::test]
+async fn the_waits_a_pass_starts_behind_the_patterns_clock_reach_the_window_below_in_time() {
+    let src = format!("{AB}{WAITS_BELOW_B}");
+    let mut input = vec![ev("B", "a", "k", 0), ev("B", "a", "k", 70)];
+    input.extend((2..=5).map(|i| ev("A", "c", "m", i * 100)));
+    // No stream reads it: the clock of `A` goes half an hour on.
+    input.push(ev("A", "z", "k", 1800));
+    let mut on_an_event = input.clone();
+    on_an_event.push(ev("B", "z", "k", 1800));
+    on_an_event.push(ev("A", "z", "k", 1801));
+    let types = ["XE", "Q", "QW"];
+    for (closed_by, input) in [("the end", input), ("an event", on_an_event)] {
+        for feed in FEEDS {
+            for (engine, run) in [
+                ("sync", run_sync(&src, &input, feed)),
+                ("async", run_async(&src, &input, feed).await),
+            ] {
+                let shown = run.of(&types);
+                let what = format!("{closed_by}, {engine} {feed:?}: {shown:?}");
+                assert_eq!(of(&run.out, &["Q"]).len(), 2, "{what}");
+                assert_eq!((counted(&run), run.late), (2, 0), "{what}");
+                assert_eq!(
+                    of(&in_time_order(&run.out, &types), &types),
+                    shown,
+                    "{what}"
+                );
+            }
+        }
+    }
+}
+
+/// [`WAITS_BELOW_B`] over `A` alone.
+fn waits_below_a() -> String {
+    format!("{AB}{WAITS_BELOW_B}").replace("stream X = B", "stream X = A")
+}
+
+/// The end of the input completes every wait whose end the clocks have
+/// passed: the clock of `A`, and the pattern's own, are at 500 s, and the
+/// results of `X` that the end closes start waits behind them, which end
+/// at 100 s and 170 s. The window below takes both matches, on both
+/// engines, one event at a time and in one batch.
+#[tokio::test]
+async fn the_end_of_the_input_completes_the_waits_it_starts_behind_the_patterns_clock() {
+    let src = waits_below_a();
+    let mut input = vec![ev("A", "a", "k", 0), ev("A", "a", "k", 70)];
+    input.extend((2..=5).map(|i| ev("A", "c", "m", i * 100)));
+    for feed in FEEDS {
+        for (engine, run) in [
+            ("sync", run_sync(&src, &input, feed)),
+            ("async", run_async(&src, &input, feed).await),
+        ] {
+            let shown = run.of(&["XE", "Q", "QW"]);
+            let what = format!("{engine} {feed:?}: {shown:?}");
+            assert_eq!(of(run.end(), &["Q"]).len(), 2, "{what}");
+            assert_eq!((counted(&run), run.late), (2, 0), "{what}");
+            assert!(in_order(run.end()), "{what}");
+        }
+    }
+}
+
+/// The events of `Y` take the pattern's own clock to 1,000 s, and the clock
+/// of `B` moves on by events of no user: at 670 s it closes the first
+/// window of `X`, whose result starts a wait behind the pattern's clock,
+/// ending at 100 s; at 720 s the clocks pass that end, and the pass
+/// completes the wait. A snapshot restored after any event gives what the
+/// engine gives without one: the match in the same call, the rest the same.
+#[test]
+fn a_wait_behind_the_patterns_clock_completes_after_a_restore_as_without_one() {
+    let src = format!("{AB}{WAITS_BELOW_B}");
+    let mut input = vec![ev("B", "a", "k", 0), ev("B", "a", "k", 70)];
+    input.extend((2..=10).map(|i| ev("A", "c", "m", i * 100)));
+    input.extend([670, 720, 800, 900].map(|secs| ev("B", "z", "k", secs)));
+    let whole = run_sync(&src, &input, Feed::Each);
+    let calls = |run: &Run| -> Vec<Vec<String>> {
+        let mut from = 0;
+        run.marks
+            .iter()
+            .map(|&to| {
+                let call = of(&run.out[from..to], &["XE", "Q", "QW"]);
+                from = to;
+                call
+            })
+            .collect()
+    };
+    let wanted = calls(&whole);
+    let ends = wanted.len() - 1;
+    assert_eq!(
+        wanted[ends - 3],
+        ["Q@99999999999 g=\"k\" n=1"],
+        "{wanted:?}"
+    );
+    for cut in 1..input.len() {
+        let mut engine = Engine::new_sync();
+        load(&mut engine, &src);
+        for e in &input[..cut] {
+            engine.process_batch_sync_collect(vec![e.clone()]).unwrap();
+        }
+        let bytes = serialize(&engine.create_checkpoint(), CheckpointFormat::Json).unwrap();
+        let mut engine = Engine::new_sync();
+        load(&mut engine, &src);
+        engine
+            .restore_checkpoint(&deserialize(&bytes).unwrap())
+            .unwrap();
+        let mut got = Vec::new();
+        for e in &input[cut..] {
+            let out = engine.process_batch_sync_collect(vec![e.clone()]).unwrap();
+            got.push(of(&out, &["XE", "Q", "QW"]));
+        }
+        engine.flush_end_of_input_sync().unwrap();
+        got.push(of(&engine.take_collected_outputs(), &["XE", "Q", "QW"]));
+        assert_eq!(got, wanted[cut..], "restored after event {cut}");
     }
 }

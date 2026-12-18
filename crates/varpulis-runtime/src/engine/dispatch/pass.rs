@@ -18,8 +18,14 @@
 //! - a close that what a stream above gave makes due takes its place in the
 //!   order then, never before the close that made it due.
 //!
-//! So a stream below two windowed streams, a join, a sequence or an absence,
-//! takes their results as it would take the same results fed in time order.
+//! So the pass gives the results of `.aggregate()`s and the matches of
+//! absences in time order, but for two things that come after their time.
+//! An absence that a later result makes due comes right after that result,
+//! before the windows that wait for it. A window whose events go on gives
+//! them at their own times when it closes, and what they start or feed
+//! comes then. A stream below two windowed streams, a join, a sequence or
+//! an absence, takes their results as it would take the same results fed
+//! in time order, but for those two things.
 //!
 //! The clocks a pass closes on do not change, nor which windows it closes,
 //! nor the time a result carries. Each stream closes on its own close times
@@ -62,10 +68,12 @@
 //! has more due than it can close at its turn, the pass puts the closes of
 //! all the streams in order ([`Engine::pass_order`]).
 //!
-//! A run that an event behind its pattern's own clock starts can have a
-//! deadline that clock has passed already: the pattern completes it once a
-//! close moves that clock on, so its match, dated at its deadline, takes
-//! its place in the order there, as late as the event that started it.
+//! A wait that an event behind its pattern's own clock starts can have a
+//! deadline that clock has passed already. It takes its place at its
+//! deadline as any other: the pattern completes what a clock has passed
+//! without taking its own clock back
+//! ([`crate::sase::SaseEngine::complete_through`]), and the end of the
+//! input completes it with the others.
 //!
 //! The sweep of session windows (`Engine::flush_expired_sessions`) takes
 //! the sessions of several streams in the same order, by the wall clock.
@@ -252,11 +260,9 @@ impl Engine {
         at: CloseAt,
         ahead_of: &mut Option<usize>,
     ) -> DateTime<Utc> {
-        // What a close of its own can make due below it comes due no sooner.
-        // A pattern's close gives each match at its deadline, a nanosecond
-        // before the close, or, for a wait that an event behind the
-        // pattern's own clock started, behind that clock, which the clocks
-        // of the windows below have passed: they take it as late.
+        // What a close of its own can make due below it comes due no sooner:
+        // a pattern's close gives each match at its deadline, a nanosecond
+        // before the close or later.
         let mut made = order[idx].due_below_after.map(|after| Made {
             due,
             span: after.max(Duration::zero()),
@@ -503,18 +509,17 @@ fn window_due(stream: &StreamDefinition) -> Option<DateTime<Utc>> {
 
 /// The clock at which a close completes something in the pattern of
 /// `stream` when time completes it by `at`: a nanosecond past its earliest
-/// deadline, which a clock must pass, and past where its own events have
-/// taken it, which a close must pass to move it. `None` when they have
-/// taken it to `at` already, or no deadline is before `at`.
+/// deadline, which a clock must pass. A wait that an event behind the
+/// pattern's own clock started, whose deadline that clock has passed
+/// already, completes there too ([`crate::sase::SaseEngine::complete_through`]).
+/// `None` when no deadline is before `at`.
 fn absence_due(stream: &StreamDefinition, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let sase = stream.sase_engine.as_ref()?;
-    let own = sase.watermark();
-    if own.is_some_and(|own| own >= at) {
+    if !sase.may_end_runs_by(at) {
         return None;
     }
     let deadline = sase.earliest_deadline().filter(|deadline| *deadline < at)?;
-    let passed = own.map_or(deadline, |own| own.max(deadline));
-    Some(time_range::add(passed, Duration::nanoseconds(1)))
+    Some(time_range::add(deadline, Duration::nanoseconds(1)))
 }
 
 #[cfg(test)]

@@ -1875,10 +1875,12 @@ impl Engine {
     ///   join waits for those clocks and no longer.
     ///
     /// A pass takes the closes of all the streams in time order, upstream
-    /// first at one instant (`pass`): what a close gives reaches the
-    /// streams below before their next close, and a stream below closes no
-    /// further than what the streams above still have due can reach it,
-    /// this span before the last instant of each ([`WindowCloser::above`]).
+    /// first at one instant, and a close that what a stream above gave
+    /// makes due right after the close that made it due (`pass`): what a
+    /// close gives reaches the streams below before their next close, and a
+    /// stream below closes no further than what the streams above still
+    /// have due can reach it, this span before the last instant of each
+    /// ([`WindowCloser::above`]).
     fn window_span(stream: &StreamDefinition) -> Option<Duration> {
         if stream.join_buffer.is_some() {
             return None;
@@ -2010,11 +2012,11 @@ impl Engine {
         Ok(())
     }
 
-    /// The closes of a pass `at` that need putting in order, in time order
-    /// (see `pass`), then each stream in close order on the close times it
-    /// has at its turn: what is due closes, which is nothing after the
-    /// steps, and its windows and pattern take its close times as the clock
-    /// they were last closed at.
+    /// The closes of a pass `at` that need putting in order, in the order
+    /// of the pass (see `pass`), then each stream in close order on the
+    /// close times it has at its turn: what is due closes, which is nothing
+    /// after the steps, and its windows and pattern take its close times as
+    /// the clock they were last closed at.
     fn close_in_order(
         &mut self,
         order: &[WindowCloser],
@@ -2511,13 +2513,14 @@ impl Engine {
     ) -> Option<(usize, Vec<SharedEvent>)> {
         let sase = stream.sase_engine.as_mut()?;
         // Where the pattern's own events have already taken it there is
-        // nothing new to confirm, and its watermark does not move back.
-        if sase.watermark().is_some_and(|own| own >= wm) {
+        // nothing new to confirm but a wait that an event behind its clock
+        // started, and its watermark does not move back.
+        if !sase.may_end_runs_by(wm) {
             return None;
         }
         // What the deadline evaluates counts in the stream, as on an event.
         let before = evaluator::values_left_out();
-        let completed = sase.advance_watermark(wm);
+        let completed = sase.complete_through(wm);
         stream.values_left_out += evaluator::values_left_out() - before;
         if completed.is_empty() {
             return None;

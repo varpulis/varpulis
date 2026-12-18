@@ -186,7 +186,9 @@ async fn swept_as_the_clock_closes(src: &str) {
         assert_eq!(swept.feed(event.clone()).await, clock.feed(event).await);
     }
     let (mut out, mut losses, mut emitted) = swept.sweep().await;
+    assert!(!out.iter().any(|r| r.starts_with("W@")), "{out:#?}");
     let (rest, more_losses, more_emitted) = swept.end().await;
+    assert!(rest.iter().any(|r| r.starts_with("W@")), "{rest:#?}");
     out.extend(rest);
     losses = losses.zip_with(more_losses, u64::saturating_add);
     emitted += more_emitted;
@@ -196,6 +198,20 @@ async fn swept_as_the_clock_closes(src: &str) {
     for below in ["W@", "J@", "P@"] {
         assert!(out.iter().any(|r| r.starts_with(below)), "{below} {out:#?}");
     }
+    let times = times_of(&closed, &["S", "W"]);
+    assert!(closed.iter().any(|r| r.starts_with("W@")), "{closed:#?}");
+    assert!(times.windows(2).all(|w| w[0] <= w[1]), "{closed:#?}");
+}
+
+/// The times of the results of `streams` in `out`, in their order.
+fn times_of(out: &[String], streams: &[&str]) -> Vec<i64> {
+    out.iter()
+        .filter_map(|result| {
+            let (stream, rest) = result.split_once("@Some(")?;
+            let time = rest.split(')').next()?.parse().ok()?;
+            streams.contains(&stream).then_some(time)
+        })
+        .collect()
 }
 
 /// The results of each stream, in their order.

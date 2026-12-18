@@ -159,6 +159,12 @@ pub struct SaseEngine {
     time_semantics: TimeSemantics,
     /// Current watermark (for event-time processing)
     pub watermark: Option<DateTime<Utc>>,
+    /// The earliest deadline a run can hold that the watermark has passed:
+    /// an event behind the watermark can start or move a run to one, which
+    /// ends at the next cleanup, or earlier when the host completes it
+    /// ([`Self::complete_through`]). No deadline before it is passed;
+    /// `None` when none is.
+    behind_from: Option<DateTime<Utc>>,
     /// Maximum out-of-orderness tolerance for watermark generation
     max_out_of_orderness: Duration,
     /// Maximum observed event timestamp (for watermark generation)
@@ -304,6 +310,7 @@ impl std::fmt::Debug for SaseEngine {
             .field("global_negations", &self.global_negations)
             .field("time_semantics", &self.time_semantics)
             .field("watermark", &self.watermark)
+            .field("behind_from", &self.behind_from)
             .field("max_out_of_orderness", &self.max_out_of_orderness)
             .field("backpressure", &self.backpressure)
             .field("total_runs_dropped", &self.total_runs_dropped)
@@ -737,6 +744,7 @@ impl SaseEngine {
             // out with `with_processing_time()`.
             time_semantics: TimeSemantics::EventTime,
             watermark: None,
+            behind_from: None,
             max_out_of_orderness: Duration::from_secs(0),
             max_timestamp: None,
             type_clocks: FxHashMap::default(),
@@ -1274,6 +1282,47 @@ impl SaseEngine {
         self.cleanup_by_watermark()
     }
 
+    /// Complete what time has passed by `at`, a time the host's clocks have
+    /// reached, and return the matches that completes, each dated at its
+    /// deadline: [`Self::advance_watermark`] when the watermark is behind
+    /// `at`. Otherwise the watermark stays where it is, and only the runs
+    /// whose deadline is before `at` end: those that an event behind the
+    /// watermark started or moved to a deadline it had passed already. The
+    /// next event would end them, before it runs, as every run the
+    /// watermark has passed; the host ends them at their deadline instead.
+    #[must_use = "completing what time has passed can complete a negated pattern; \
+                  dropping the result loses those matches"]
+    pub fn complete_through(&mut self, at: DateTime<Utc>) -> Vec<MatchResult> {
+        match self.watermark {
+            Some(own) if own >= at => {
+                if self.behind_from.is_none_or(|from| from >= at) {
+                    return Vec::new();
+                }
+                let completed = self.end_runs_passed_by(at);
+                // Those left behind the watermark end after `at`.
+                self.behind_from = (at < own).then_some(at);
+                completed
+            }
+            _ => self.advance_watermark(at),
+        }
+    }
+
+    /// Whether [`Self::complete_through`] `at` can end a run: the watermark
+    /// is behind `at`, or a run that an event behind the watermark started
+    /// can have a deadline before `at`.
+    pub fn may_end_runs_by(&self, at: DateTime<Utc>) -> bool {
+        self.watermark.is_none_or(|own| own < at) || self.behind_from.is_some_and(|from| from < at)
+    }
+
+    /// After the cleanup an event starts with: a run the event starts or
+    /// moves takes a deadline no earlier than the event, which the
+    /// watermark has passed when the event is behind it.
+    fn note_behind(&mut self, at: DateTime<Utc>) {
+        if self.watermark.is_some_and(|own| at < own) {
+            self.behind_from = Some(self.behind_from.map_or(at, |from| from.min(at)));
+        }
+    }
+
     /// Rebuild what a checkpoint does not keep, after its runs were put back:
     /// the constraint of each run waiting out a negated step, each closure's
     /// capture as the run took it, and the order of the partitioned runs'
@@ -1282,6 +1331,10 @@ impl SaseEngine {
         self.restore_pending_negations();
         self.restore_closures();
         self.rebuild_partition_deadlines();
+        let own = self.watermark;
+        self.behind_from = self
+            .earliest_deadline()
+            .filter(|deadline| own.is_some_and(|own| *deadline < own));
     }
 
     /// Give each restored run's closure the capture the run took: the
@@ -1611,6 +1664,7 @@ impl SaseEngine {
         // call's output rather than dropped.
         let runs_before_cleanup = self.total_run_count();
         let timeout_matches = self.cleanup_timeouts();
+        self.note_behind(shared_event.timestamp);
         let expired_count = runs_before_cleanup.saturating_sub(self.total_run_count());
         for _ in 0..expired_count {
             self.metrics.record_run_expired();
@@ -1722,6 +1776,7 @@ impl SaseEngine {
 
         // Clean up timed-out runs (a deadline can complete a negated step)
         let timeout_matches = self.cleanup_timeouts();
+        self.note_behind(event.timestamp);
 
         // Check global negations
         self.check_global_negations(&event);
@@ -1873,6 +1928,7 @@ impl SaseEngine {
         // Clean up timed-out runs (uses watermark in EventTime mode). A
         // deadline can complete a negated step, so keep what it returns.
         completed.extend(self.cleanup_timeouts());
+        self.note_behind(event.timestamp);
 
         // Check global negations - invalidate runs that match
         self.check_global_negations(&event);
@@ -3219,6 +3275,14 @@ impl SaseEngine {
         let Some(watermark) = self.watermark else {
             return Vec::new();
         };
+        // Every run whose deadline the watermark has passed ends here.
+        self.behind_from = None;
+        self.end_runs_passed_by(watermark)
+    }
+
+    /// End every run whose deadline `watermark` has passed, and return the
+    /// matches that completes.
+    fn end_runs_passed_by(&mut self, watermark: DateTime<Utc>) -> Vec<MatchResult> {
         // NEG-01: Confirm negations based on watermark.
         //
         // Collected before the retain below, which drops every run whose

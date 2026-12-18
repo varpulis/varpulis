@@ -56,13 +56,20 @@ may never happen.
   whose events a filter all drops gives none.
 - One pass closes what the clocks have passed in every stream: after an
   event, at a watermark a host gives, at an idle tick, at the end of the
-  input. When it closes the windows of several streams, it takes them in
-  time order, the earliest last instant first, and at one instant a stream
-  before the streams that read it; an absence takes its place at its
-  deadline. What each window gives reaches the streams below, and the
-  output, before the next closes. A join, a sequence or an absence below
-  two windowed streams takes their results as it takes the same results
-  fed in time order.
+  input. When it closes the windows and absences of several streams, it
+  takes them in time order, the earliest last instant first, and at one
+  instant a stream before the streams that read it; an absence takes its
+  place at its deadline, a wait that an event behind the pattern's own clock
+  starts as well, or, when a later result makes it due, right after that
+  result. What each close gives reaches the streams below, and the output,
+  before the next close. So one pass gives the results of `.aggregate()`s
+  and the matches of absences in time order, but for two things that come
+  after their time. An absence that a later result makes due comes right
+  after that result, before the windows that wait for it. A window whose
+  events go on gives them at their own times when it closes (below), and
+  what they start or feed comes then. A join, a sequence or an absence below
+  two windowed streams takes their results as it takes the same results fed
+  in time order, but for those two things.
 - What a window emits reaches the streams below it before their own windows
   close, so a count over a count, or a correlation over a count, sees it in
   the right window. A stream holds the streams below it back to the
@@ -112,6 +119,8 @@ may never happen.
 - `.watermark(out_of_order: 30s)` on a stream holds its windows 30 seconds
   longer, for events that arrive late.
 - At the end of a bounded input (`varpulis simulate`), every window closes.
+  Every absence whose deadline the latest event of the types its pattern
+  reads has passed completes as well.
 - An event that comes too late is dropped and counted in `late_events`: one
   stamped before the end of a window that has given its result (for a
   session window, within the gap of a session that has given its result),

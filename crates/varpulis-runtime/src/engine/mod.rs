@@ -3005,11 +3005,20 @@ impl Engine {
     /// burst in a log produces no alert, which for a detection product is
     /// precisely the burst that matters.
     ///
-    /// Every time window and absence closes, in one pass that takes the
-    /// closes of all the streams in time order, the earliest last instant
-    /// first and upstream first at one instant: what each gives reaches
-    /// the streams below, which read its name or the type of its
-    /// `.emit as`, before the next close, as on the event clock.
+    /// Every time window closes, and every absence whose deadline the clocks
+    /// have passed completes, a wait that an event behind the pattern's own
+    /// clock started included: the end of the input takes the clocks of the
+    /// types feeding a stream to the latest time read of them. A wait whose
+    /// deadline is later stays open. One pass takes these closes in time order,
+    /// the earliest last instant first and upstream first at one instant, and
+    /// an absence that a later result makes due right after that result: what
+    /// each gives reaches the streams below, which read its name or the type of
+    /// its `.emit as`, before the next close, as on the event clock. So the
+    /// results of `.aggregate()`s and the matches of absences come in time
+    /// order, but for two things that come after their time: an absence that a
+    /// later result makes due comes right after that result, before the windows
+    /// that wait for it, and a window whose events go on gives them at their
+    /// own times when it closes, with what they start or feed.
     /// Unbounded runs (`varpulis run`) must NOT call this: there, a window
     /// that has not closed is simply still filling.
     #[cfg(feature = "async-runtime")]
