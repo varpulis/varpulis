@@ -244,6 +244,11 @@ pub struct Engine {
     /// the next so that a close takes no allocation for it; empty between
     /// closes.
     pub(super) closes: Vec<dispatch::DatedEvents>,
+    /// The streams a pass on the clocks closed something of, ever: a window,
+    /// or an absence it completed, counted once per stream and pass. A
+    /// batch reads whether a pass closed anything from it
+    /// (`dispatch::CloseGate`).
+    pub(super) pass_closes: u64,
     /// What reaches each stream that declares `.allowed_lateness()`, which
     /// its clock waits for (`dispatch::Upstream`); `None` once the streams
     /// have changed, after a restore, and once a type that streams make gets
@@ -449,6 +454,7 @@ impl Engine {
             window_close_order: None,
             batch_gate_shape: None,
             closes: Vec::new(),
+            pass_closes: 0,
             lateness_sources: None,
             made_unclocked: rustc_hash::FxHashSet::default(),
             window_out_of_order: FxHashMap::default(),
@@ -518,6 +524,7 @@ impl Engine {
                 window_close_order: None,
                 batch_gate_shape: None,
                 closes: Vec::new(),
+                pass_closes: 0,
                 lateness_sources: None,
                 made_unclocked: rustc_hash::FxHashSet::default(),
                 window_out_of_order: FxHashMap::default(),

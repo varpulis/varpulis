@@ -1055,13 +1055,25 @@ does not keep the state of a `.forecast()` (above).
 - An event stamped before another of its batch is late once that one has
   closed its window, as fed one at a time. `.watermark(out_of_order: ...)`
   holds the windows for it.
-- A host that feeds one event at a time (`varpulis simulate`, a Vejas
-  detect unit, which calls `feed_json_with_time` per message) sees no
-  change.
+- The timers due together, in one call to `Program::fire_due` or before
+  one event under `TimerClock::EventTime`, run as one batch: a window that
+  one of them closes gives its result before the next one runs. A host
+  that feeds one event at a time (`varpulis simulate`, a Vejas detect unit,
+  which calls `feed_json_with_time` per message and `fire_due` on its
+  clock) sees this change there alone.
 - `.to()` hands its sink a batch's consecutive events of one type in one
   call only when its stream alone reads that type, declares no
   `.allowed_lateness()`, and no stream reads its results. Otherwise it
   hands it what each input event gives.
+
+### Fixed: a count window's result carries the time of the event that filled it
+
+- The result of an `.aggregate()` over a count window, plain, sliding or
+  per key, carries the time of the event that filled the window, whatever
+  events reach the `.aggregate()` through a filter between the two. A
+  window whose events the filter all drops gives no result. The streams
+  below take the result at that time, fed one event at a time as in a
+  batch.
 
 ### Fixed: a stream takes each result of its own context's streams once
 

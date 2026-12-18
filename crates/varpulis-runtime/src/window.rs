@@ -865,10 +865,23 @@ impl EventTimeWindow for SessionWindow {
         let Some(clock) = clock else {
             return;
         };
-        let bound = earlier(
-            earlier(earlier(clock, self.gap), self.gap),
-            Duration::nanoseconds(1),
-        );
+        // In one step when the gap is above zero: taken from a clock, a
+        // span above zero can only reach the earliest time a `DateTime`
+        // holds, where each of the three steps stops too.
+        let back = (self.gap > Duration::zero())
+            .then(|| {
+                self.gap
+                    .checked_add(&self.gap)?
+                    .checked_add(&Duration::nanoseconds(1))
+            })
+            .flatten();
+        let bound = match back {
+            Some(back) => earlier(clock, back),
+            None => earlier(
+                earlier(earlier(clock, self.gap), self.gap),
+                Duration::nanoseconds(1),
+            ),
+        };
         self.closed_through = Some(self.closed_through.map_or(bound, |c| c.max(bound)));
     }
 

@@ -92,8 +92,10 @@ event Alert:
 ";
 
 /// The stream above, `S`, over `A`, each shape giving `u`, `n` and `v`;
-/// whether it has a time window, which `.allowed_lateness()` needs.
-const ABOVE: [(&str, &str, bool); 12] = [
+/// whether it has a time window, which `.allowed_lateness()` needs. Among
+/// them, each operator that makes events from those it takes, which the
+/// windows below judge by their times.
+const ABOVE: &[(&str, &str, bool)] = &[
     (
         "tumbling",
         "stream S = A{LATE}
@@ -183,6 +185,102 @@ const ABOVE: [(&str, &str, bool); 12] = [
         "stream S = A
     .window(3)
     {EMIT}(u: u, n: 1, v: v)
+",
+        false,
+    ),
+    (
+        "count thinned",
+        "stream S = A
+    .window(3)
+    .where(v > 1)
+    .aggregate(u: last(u), n: count(), v: sum(v))
+    {EMIT}(u: u, n: n, v: v)
+",
+        false,
+    ),
+    (
+        "sliding count thinned",
+        "stream S = A
+    .window(3, sliding: 1)
+    .where(v > 1)
+    .aggregate(u: last(u), n: count(), v: sum(v))
+    {EMIT}(u: u, n: n, v: v)
+",
+        false,
+    ),
+    (
+        "count per user thinned",
+        "stream S = A
+    .partition_by(u)
+    .window(3)
+    .where(v > 1)
+    .aggregate(u: last(u), n: count(), v: sum(v))
+    {EMIT}(u: u, n: n, v: v)
+",
+        false,
+    ),
+    (
+        "aggregate",
+        "stream S = A
+    .aggregate(u: last(u), n: count(), v: sum(v))
+    {EMIT}(u: u, n: n, v: v)
+",
+        false,
+    ),
+    (
+        "held filter",
+        "stream S = A
+    .watermark(out_of_order: 2m)
+    .where(v >= 0)
+    {EMIT}(u: u, n: v, v: v)
+",
+        false,
+    ),
+    (
+        "select",
+        "stream S = A
+    .select(u: u, n: v + 1, v: v)
+    {EMIT}(u: u, n: n, v: v)
+",
+        false,
+    ),
+    (
+        "process",
+        "fn tag(u: str, v: int):
+    emit Tagged(u: u, n: v * 2, v: v)
+
+stream S = A
+    .process(tag(u, v))
+    {EMIT}(u: u, n: n, v: v)
+",
+        false,
+    ),
+    (
+        "enrich",
+        "connector Api = http(url: \"not a url\")
+
+stream S = A
+    .enrich(Api, key: u, fields: [name], timeout: 1s, fallback: \"none\")
+    {EMIT}(u: u, n: 1, v: v)
+",
+        false,
+    ),
+    (
+        "sequence",
+        "stream S = A as a
+    -> A where u == a.u as b
+    .within(5m)
+    {EMIT}(u: b.u, n: a.v, v: b.v)
+",
+        false,
+    ),
+    (
+        "forecast",
+        "stream S = A as a
+    -> B where u == a.u as b
+    .within(5m)
+    .forecast(confidence: 0.0, horizon: 1h, warmup: 1)
+    {EMIT}(u: u, n: 1, v: 0)
 ",
         false,
     ),
@@ -312,8 +410,9 @@ struct Program {
     join: bool,
 }
 
-fn program(rng: &mut Rng) -> Program {
-    let (shape, above, timed) = ABOVE[rng.below(ABOVE.len())];
+/// A program over the shape `ABOVE[shape]`, the rest drawn.
+fn program(rng: &mut Rng, shape: usize) -> Program {
+    let (shape, above, timed) = ABOVE[shape % ABOVE.len()];
     let emit_as = rng.chance(50);
     let late = timed && rng.chance(30);
     let side = late && rng.chance(50);
@@ -391,11 +490,14 @@ enum Arrival {
 }
 
 /// Users' events of `A` and `B`, minutes to tens of minutes apart, as
-/// `order` says; with `alerts`, a few events of `Alert` from outside.
+/// `order` says; with `alerts`, a few events of `Alert` from outside. Half
+/// the inputs start with one to three events of `B`, before `A` has a
+/// clock.
 fn input(rng: &mut Rng, order: Arrival, alerts: bool) -> Vec<Event> {
     let users = ["a", "b", "c"];
     let mut t: i64 = 0;
     let mut events = Vec::new();
+    let lead = if rng.chance(50) { rng.range(1, 3) } else { 0 };
     for i in 0..28 {
         t += match rng.below(10) {
             0..=5 => rng.range(5, 40),
@@ -420,7 +522,7 @@ fn input(rng: &mut Rng, order: Arrival, alerts: bool) -> Vec<Event> {
         if alerts && rng.chance(8) {
             events.push(outside("Alert", (secs - rng.range(0, 30)).max(0)));
         }
-        if rng.chance(65) {
+        if i >= lead && rng.chance(65) {
             events.push(a(u, secs, rng.range(0, 4)));
         } else {
             events.push(b(u, secs, rng.range(0, 20)));
@@ -448,6 +550,8 @@ enum Cut {
     Of(usize),
     /// One batch.
     All,
+    /// The first event alone, then the rest in one batch.
+    AfterFirst,
     /// Batches of one to eight events, drawn with this seed.
     Random(u64),
 }
@@ -464,6 +568,8 @@ fn sizes(len: usize, cut: Cut) -> Vec<usize> {
         let size = match cut {
             Cut::Of(size) => size,
             Cut::All => left,
+            Cut::AfterFirst if out.is_empty() => 1,
+            Cut::AfterFirst => left,
             Cut::Random(_) => rng.as_mut().map_or(1, |rng| 1 + rng.below(8)),
         }
         .min(left);
@@ -630,14 +736,21 @@ fn cuts(seed: u64) -> [Cut; 5] {
 /// the asynchronous one, batches of input events and of shared ones: every
 /// stream's results, at their times and in their order among all results,
 /// the losses and the emitted count. Some events come late, so the
-/// comparison covers what lateness drops.
+/// comparison covers what lateness drops. Each shape above gives results,
+/// which reach the streams below.
 #[tokio::test]
 async fn every_cut_of_the_input_gives_what_one_event_at_a_time_gives() {
     let mut rng = Rng(0x5EED_0B47_C4E5);
     let mut failures = Vec::new();
     let (mut runs, mut late, mut results) = (0u64, 0u64, 0usize);
-    for case in 0..64u64 {
-        let program = program(&mut rng);
+    // The results of `S` each shape gave one event at a time.
+    let mut made = vec![0usize; ABOVE.len()];
+    let of_s = |gives: &Gives| {
+        let of_s = |r: &&String| r.starts_with("S@") || r.starts_with("Alert@");
+        gives.0.iter().filter(of_s).count()
+    };
+    for case in 0..3 * ABOVE.len() as u64 {
+        let program = program(&mut rng, case as usize);
         for order in [Arrival::InOrder, Arrival::OutOfOrder, Arrival::Late] {
             let alerts = program.emit_as && rng.chance(40);
             let input = input(&mut rng, order, alerts);
@@ -660,6 +773,7 @@ async fn every_cut_of_the_input_gives_what_one_event_at_a_time_gives() {
             let one = run_async(&program.src, &input, Feed::Each).await;
             late += one.1.late_events;
             results += one.0.len();
+            made[case as usize % ABOVE.len()] += of_s(&one);
             let feeds = cuts(case)
                 .into_iter()
                 .chain([Cut::Of(1)])
@@ -684,6 +798,13 @@ async fn every_cut_of_the_input_gives_what_one_event_at_a_time_gives() {
         failures.join("\n")
     );
     assert!(late > 0 && results > 1000, "late {late}, results {results}");
+    let idle: Vec<&str> = ABOVE
+        .iter()
+        .zip(&made)
+        .filter(|(_, made)| **made == 0)
+        .map(|((shape, ..), _)| *shape)
+        .collect();
+    assert!(idle.is_empty(), "shapes that gave nothing: {idle:?}");
 }
 
 fn snapshot(engine: &Engine) -> EngineCheckpoint {
@@ -802,8 +923,8 @@ async fn a_snapshot_between_two_batches_gives_what_one_event_at_a_time_gives() {
     let mut rng = Rng(0x05EE_D5A9_5407);
     let mut failures = Vec::new();
     let mut runs = 0u64;
-    for case in 0..16u64 {
-        let program = program(&mut rng);
+    for case in 0..ABOVE.len() as u64 {
+        let program = program(&mut rng, case as usize);
         let order = [Arrival::InOrder, Arrival::OutOfOrder, Arrival::Late][case as usize % 3];
         let alerts = program.emit_as && rng.chance(40);
         let input = input(&mut rng, order, alerts);
@@ -837,14 +958,15 @@ async fn a_snapshot_between_two_batches_gives_what_one_event_at_a_time_gives() {
 }
 
 /// `src` one event at a time and on each batch path: one batch, batches of
-/// two and three, on both engines, and batches of shared events. What each
-/// path gives against what one event at a time gives, on its engine; the
-/// synchronous engine left out when `join`.
+/// two and three, the first event alone then the rest, on both engines, and
+/// batches of shared events. What each path gives against what one event
+/// at a time gives, on its engine; the synchronous engine left out when
+/// `join`.
 async fn every_batch_path(src: &str, input: &[Event], join: bool) -> Vec<(String, Gives, Gives)> {
     let mut out = Vec::new();
     if !join {
         let one = run_sync(src, input, Cut::Of(1));
-        for cut in [Cut::Of(2), Cut::Of(3), Cut::All] {
+        for cut in [Cut::Of(2), Cut::Of(3), Cut::All, Cut::AfterFirst] {
             out.push((
                 format!("sync {cut:?}"),
                 run_sync(src, input, cut),
@@ -857,7 +979,9 @@ async fn every_batch_path(src: &str, input: &[Event], join: bool) -> Vec<(String
         Feed::Batch(Cut::All),
         Feed::Batch(Cut::Of(2)),
         Feed::Batch(Cut::Of(3)),
+        Feed::Batch(Cut::AfterFirst),
         Feed::Shared(Cut::All),
+        Feed::Shared(Cut::AfterFirst),
     ] {
         out.push((
             format!("async {feed:?}"),
@@ -1119,5 +1243,395 @@ stream W = X1
     assert_eq!(differing(&paths), Vec::<String>::new());
     for (path, got, _) in &paths {
         assert_eq!(got.1.late_events, 1, "{path}: {got:?}");
+    }
+}
+
+/// A second, in the nanoseconds [`shown`] gives times in.
+const SECOND: i64 = 1_000_000_000;
+
+/// A count window over `A` (`{WINDOW}`) whose events a filter thins before
+/// its `.aggregate()`.
+const COUNT_THINNED: &str = "stream C = A{WINDOW}
+    .where(v > 5)
+    .aggregate(n: count(), v: sum(v))
+    .emit(n: n, v: v)
+";
+
+/// A window of ten seconds below `C`.
+const BELOW_C: &str = "
+stream W = C
+    .window(10s)
+    .aggregate(m: count(), t: sum(v))
+    .emit(m: m, t: t)
+";
+
+/// A count window's result carries the time of the event that filled the
+/// window, whatever events reach its `.aggregate()`: the filter keeps the
+/// first event of the window alone, and the result carries the time of the
+/// third, at 21 s. The window below takes it at that time, in its window
+/// from 21 s, though its clock passed the first event long before. So
+/// whether a pass ran after an event or not, nothing below is behind the
+/// clocks: a count window, a sliding one and one per user, one event at a
+/// time and on every batch path.
+#[tokio::test]
+async fn a_count_window_result_carries_the_time_of_the_event_that_filled_it() {
+    let input = [a("x", 0, 9), a("x", 20, 1), a("x", 21, 1), a("x", 22, 1)];
+    for window in [
+        "\n    .window(3)",
+        "\n    .window(3, sliding: 1)",
+        "\n    .partition_by(u)\n    .window(3)",
+    ] {
+        let src = format!(
+            "{EVENTS}{}{BELOW_C}",
+            COUNT_THINNED.replace("{WINDOW}", window)
+        );
+        let paths = every_batch_path(&src, &input, false).await;
+        assert_eq!(differing(&paths), Vec::<String>::new(), "{window}");
+        let expected = vec![
+            format!("C@{} n=1 v=9", 21 * SECOND),
+            format!("W@{} m=1 t=9", 31 * SECOND - 1),
+        ];
+        for (path, got, _) in &paths {
+            assert_eq!(got.0, expected, "{window}, {path}");
+            assert_eq!(got.1.late_events, 0, "{window}, {path}");
+        }
+    }
+}
+
+/// A count window whose filter drops every event of the window gives
+/// nothing for it; the next window gives its result at the time of the
+/// event that filled it, one event at a time and on every batch path.
+#[tokio::test]
+async fn a_count_window_whose_filter_drops_all_its_events_gives_nothing_for_it() {
+    let src = format!(
+        "{EVENTS}{}",
+        COUNT_THINNED.replace("{WINDOW}", "\n    .window(2)")
+    );
+    let input = [a("x", 0, 1), a("x", 10, 1), a("x", 20, 9), a("x", 30, 1)];
+    let paths = every_batch_path(&src, &input, false).await;
+    assert_eq!(differing(&paths), Vec::<String>::new());
+    for (path, got, _) in &paths {
+        assert_eq!(got.0, vec![format!("C@{} n=1 v=9", 30 * SECOND)], "{path}");
+    }
+}
+
+/// `T` closes on the clock of `B`, and of `A`, which reaches it as `Alert`
+/// held back on its way: by `S`'s window, whose events go on at their own
+/// times up to ten seconds before `A`'s clock, or by its `.watermark()`.
+const FIRST_CLOCK: &str = "{ABOVE}
+
+stream T = merge(
+    stream M1 = Alert.where(n > 0),
+    stream M2 = B.where(w >= 0)
+)
+    .window(5s)
+    .aggregate(c: count())
+    .emit(c: c)
+";
+
+/// The first event of a type held back on its way to a stream starts its
+/// clock below the others, even in time order, and lowers the time the
+/// stream's windows close at. One event at a time, the pass after `B` at
+/// 6 s has moved `T`'s windows to 6 s, and the first `A`, at 12 s, which
+/// holds `T` back to 2 s, does not move them back: `B` at 0 s comes too
+/// late. A batch runs the pass it left out before that first `A`, and
+/// judges `B` at 0 s the same, on every batch path.
+#[tokio::test]
+async fn the_first_event_of_a_type_held_back_on_its_way_judges_a_batch_as_one_at_a_time() {
+    let input = [b("x", 6, 1), a("x", 12, 1), b("x", 0, 1), b("x", 40, 1)];
+    for above in [
+        "stream S = A
+    .window(10s)
+    .emit as Alert(u: u, n: 1, v: v)",
+        "stream S = A
+    .watermark(out_of_order: 10s)
+    .where(v >= 0)
+    .emit as Alert(u: u, n: 1, v: v)",
+    ] {
+        let src = format!("{EVENTS}{}", FIRST_CLOCK.replace("{ABOVE}", above));
+        let paths = every_batch_path(&src, &input, false).await;
+        assert_eq!(differing(&paths), Vec::<String>::new(), "{above}");
+        for (path, got, _) in &paths {
+            assert_eq!(got.1.late_events, 1, "{above}, {path}: {got:?}");
+        }
+    }
+}
+
+/// A type that streams make, `Alert`, has a clock of its own once it comes
+/// from outside, which the windows that read it wait for as well. Its
+/// first event from outside, behind `A`'s clock, lowers `W`'s: a batch runs
+/// the pass it left out before it, and judges it and the events after it
+/// as one event at a time, on every batch path.
+#[tokio::test]
+async fn the_first_event_from_outside_of_a_type_streams_make_judges_a_batch_as_one_at_a_time() {
+    let src = format!(
+        "{EVENTS}stream S = A
+    .window(1m)
+    .aggregate(u: last(u), n: count(), v: sum(v))
+    .emit as Alert(u: u, n: n, v: v)
+
+stream W = Alert
+    .window(5m)
+    .aggregate(c: count(), n: sum(n))
+    .emit(c: c, n: n)
+"
+    );
+    let input = [
+        a("x", 0, 1),
+        a("x", 100, 2),
+        a("x", 130, 4),
+        outside("Alert", 70),
+        a("x", 200, 8),
+        outside("Alert", 50),
+        a("x", 700, 16),
+    ];
+    let paths = every_batch_path(&src, &input, false).await;
+    assert_eq!(differing(&paths), Vec::<String>::new());
+    for (path, got, _) in &paths {
+        assert!(got.0.iter().any(|r| r.starts_with("W@")), "{path}: {got:?}");
+    }
+}
+
+/// A reload comes between two batches, and the batch after it works out
+/// what its passes wait for anew: the streams of the program reloaded,
+/// which keep their windows, and the stream it adds below them, give what
+/// they give with the reload between the same two events one at a time.
+#[tokio::test]
+async fn a_reload_between_two_batches_gives_what_it_gives_between_two_events() {
+    let before = format!("{EVENTS}{USERS_MINUTES}");
+    let after = format!(
+        "{before}
+stream Z = S
+    .window(session: 5m)
+    .aggregate(c: count(), n: sum(n))
+    .emit(c: c, n: n)
+"
+    );
+    let after = varpulis_parser::parse(&after).unwrap();
+    let input = users_in_order();
+    let (first, then) = input.split_at(9);
+    let mut runs: Vec<Gives> = Vec::new();
+    for feed in [Feed::Each, Feed::Batch(Cut::All), Feed::Shared(Cut::Of(4))] {
+        let (mut engine, mut rx) = load_async(&before);
+        let mut out = Vec::new();
+        feed_async(&mut engine, &mut rx, first, feed, &mut out).await;
+        engine.reload(&after).unwrap();
+        feed_async(&mut engine, &mut rx, then, feed, &mut out).await;
+        engine.flush_end_of_input().await.unwrap();
+        drain(&mut rx, &mut out);
+        runs.push((
+            out.iter().map(shown).collect(),
+            engine.loss_counters(),
+            engine.metrics().output_events_emitted,
+        ));
+    }
+    for got in &runs[1..] {
+        assert_eq!(got, &runs[0], "{}", first_difference(got, &runs[0]));
+    }
+    assert!(
+        runs[0].0.iter().any(|r| r.starts_with("Z@")),
+        "{:?}",
+        runs[0]
+    );
+}
+
+/// A pattern above that time completes holds the windows below back to
+/// its earliest deadline, held back further by a window whose events go on
+/// between them. A run that an event of a batch starts, at or after the
+/// clocks, does not take that below where it was: the windows below judge
+/// the events after it as one event at a time, those behind the clocks
+/// too.
+#[tokio::test]
+async fn a_run_a_batch_starts_above_holds_the_windows_below_as_one_event_at_a_time() {
+    let src = "event A:
+    u: str
+    v: int
+
+event B:
+    u: str
+    w: int
+
+event X1:
+    u: str
+    v: int
+
+event Y:
+    u: str
+    v: int
+
+pattern P1 = A as a -> NOT B where u == a.u within 1m
+
+stream S1 = P1
+    .emit as X1(u: a.u, v: a.v)
+
+stream G = X1
+    .window(5m)
+    .emit as Y(u: u, v: v)
+
+stream W = merge(
+    stream Y1 = Y.where(v >= 0),
+    stream B1 = B.where(w >= 0)
+)
+    .window(2m)
+    .aggregate(c: count())
+    .emit(c: c)
+";
+    let input = [
+        b("z", 0, 1),
+        a("a", 10, 1),
+        b("z", 50, 1),
+        a("b", 100, 2),
+        b("b", 130, 1),
+        b("z", 60, 1),
+        a("c", 300, 3),
+        b("z", 240, 1),
+        a("d", 600, 4),
+        b("z", 420, 1),
+        b("z", 900, 1),
+    ];
+    let paths = every_batch_path(src, &input, false).await;
+    assert_eq!(differing(&paths), Vec::<String>::new());
+    for (path, got, _) in &paths {
+        assert!(got.0.iter().any(|r| r.starts_with("W@")), "{path}: {got:?}");
+    }
+}
+
+/// A watermark a host gives comes in a call of its own, which ends with a
+/// pass, as a batch does: given between two batches, it closes what it
+/// closes between the same two events one at a time, and starts `B`'s
+/// clock below `A`'s, held back on its way, with no pass left out before
+/// it.
+#[tokio::test]
+async fn a_watermark_a_host_gives_between_two_batches_closes_as_between_two_events() {
+    let src = format!(
+        "{EVENTS}{}",
+        FIRST_CLOCK.replace(
+            "{ABOVE}",
+            "stream S = A
+    .window(10s)
+    .emit as Alert(u: u, n: 1, v: v)"
+        )
+    );
+    let first = [a("x", 25, 1), a("x", 30, 1), a("x", 32, 1)];
+    let then = [b("x", 4, 1), b("x", 21, 1), a("x", 60, 1), b("x", 61, 1)];
+    let watermark = (BASE + 5) * 1000;
+    let mut runs: Vec<Gives> = Vec::new();
+    for batched in [false, true] {
+        let (mut engine, mut rx) = load_async(&src);
+        let mut out = Vec::new();
+        let feed = if batched {
+            Feed::Batch(Cut::All)
+        } else {
+            Feed::Each
+        };
+        feed_async(&mut engine, &mut rx, &first, feed, &mut out).await;
+        engine
+            .advance_external_watermark("B", watermark)
+            .await
+            .unwrap();
+        feed_async(&mut engine, &mut rx, &then, feed, &mut out).await;
+        engine.flush_end_of_input().await.unwrap();
+        drain(&mut rx, &mut out);
+        runs.push((
+            out.iter().map(shown).collect(),
+            engine.loss_counters(),
+            engine.metrics().output_events_emitted,
+        ));
+    }
+    assert_eq!(runs[1], runs[0], "{}", first_difference(&runs[1], &runs[0]));
+    assert!(
+        runs[0].0.iter().any(|r| r.starts_with("T@")),
+        "{:?}",
+        runs[0]
+    );
+}
+
+/// With an idle grace, the wall clock moves the clock of a type gone quiet
+/// between two events of a batch, as between two events one at a time: a
+/// pass follows every event. `B` has been quiet past the grace when the
+/// batch comes, so the pass after its first event moves `B`'s clock on,
+/// which closes `T`'s first window: its result comes before what the next
+/// event gives, on every path.
+#[tokio::test]
+async fn with_an_idle_grace_a_pass_follows_every_event_of_a_batch() {
+    let src = format!(
+        "{EVENTS}stream E = A
+    .where(v >= 0)
+    .emit(v: v)
+
+stream T = merge(
+    stream M1 = A.where(v >= 0),
+    stream M2 = B.where(w >= 0)
+)
+    .window(400ms)
+    .aggregate(c: count())
+    .emit(c: c)
+"
+    );
+    let ms = |ms: i64| at(0) + chrono::Duration::milliseconds(ms);
+    let first = [
+        Event::new("A")
+            .with_timestamp(ms(100_000))
+            .with_field("u", "x")
+            .with_field("v", 1),
+        Event::new("B")
+            .with_timestamp(ms(100_000))
+            .with_field("u", "x")
+            .with_field("w", 1),
+    ];
+    let then: Vec<Event> = [100_600, 100_700]
+        .into_iter()
+        .map(|when| {
+            Event::new("A")
+                .with_timestamp(ms(when))
+                .with_field("u", "x")
+                .with_field("v", 2)
+        })
+        .collect();
+    let grace = std::time::Duration::from_secs(1);
+    let mut sync: Vec<(Engine, usize)> = Vec::new();
+    for size in [1, 2] {
+        let mut engine = load_sync(&src);
+        for event in &first {
+            engine
+                .process_batch_sync_collect(vec![event.clone()])
+                .unwrap();
+        }
+        engine.set_idle_grace(Some(grace));
+        sync.push((engine, size));
+    }
+    let mut asynchronous = Vec::new();
+    for feed in [Feed::Each, Feed::Batch(Cut::All), Feed::Shared(Cut::All)] {
+        let (mut engine, mut rx) = load_async(&src);
+        let mut out = Vec::new();
+        feed_async(&mut engine, &mut rx, &first, Feed::Each, &mut out).await;
+        engine.set_idle_grace(Some(grace));
+        asynchronous.push((engine, rx, feed));
+    }
+    // Every engine has been quiet past the grace when its batch comes.
+    std::thread::sleep(grace + grace / 2);
+    let mut runs: Vec<(String, Vec<String>)> = Vec::new();
+    for (mut engine, size) in sync {
+        let mut out = Vec::new();
+        for batch in then.chunks(size) {
+            out.extend(engine.process_batch_sync_collect(batch.to_vec()).unwrap());
+        }
+        runs.push((
+            format!("sync, batches of {size}"),
+            out.iter().map(shown).collect(),
+        ));
+    }
+    for (mut engine, mut rx, feed) in asynchronous {
+        let mut out = Vec::new();
+        feed_async(&mut engine, &mut rx, &then, feed, &mut out).await;
+        runs.push((format!("{feed:?}"), out.iter().map(shown).collect()));
+    }
+    let expected = vec![
+        format!("E@{} v=2", 100_600_000_000i64),
+        format!("T@{} c=2", 100_400_000_000i64 - 1),
+        format!("E@{} v=2", 100_700_000_000i64),
+    ];
+    for (path, got) in &runs {
+        assert_eq!(got, &expected, "{path}");
     }
 }

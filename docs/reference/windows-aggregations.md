@@ -39,17 +39,21 @@ may never happen.
 - Windows close after each event, whether the events come one at a time,
   as `varpulis simulate` and a Vejas detect unit feed them, or in batches:
   a batch gives what its events give one at a time, the same results at
-  the same times and in the same order. So the clock an event moves judges
-  the events after it in its batch, and one stamped before it can come too
-  late (below). `.watermark(out_of_order: 30s)` holds the windows 30
-  seconds longer for such events.
+  the same times and in the same order. The timers due together, in one
+  call to `fire_due` or before one event on event time, run as one batch:
+  a window that one of them closes gives its result before the next one
+  runs. So the clock an event moves judges the events after it in its
+  batch, and one stamped before it can come too late (below).
+  `.watermark(out_of_order: 30s)` holds the windows 30 seconds longer for
+  such events.
 - The result of an `.aggregate()` over a time window carries the window's
   last instant, the latest time an event of it can carry: for a window
   from 9:00 to 9:05, 9:04:59.999999999, and for a session, its last event
   plus the gap. It carries that time whatever events reach the
   `.aggregate()`, through any filter between the two, held to the latest
   time a date holds. A count window's result carries the time of its last
-  event.
+  event, the one that filled it, through any filter as well; a window
+  whose events a filter all drops gives none.
 - What a window emits reaches the streams below it before their own windows
   close, so a count over a count, or a correlation over a count, sees it in
   the right window. A stream holds the streams below it back to the

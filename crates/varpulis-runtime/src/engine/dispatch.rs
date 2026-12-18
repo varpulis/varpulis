@@ -223,6 +223,31 @@ pub(crate) struct WindowCloser {
     /// moves after an event whose pass a batch leaves out
     /// (`Engine::pass_left_out`).
     keyed_sessions: bool,
+    /// Its own `.watermark(out_of_order: ...)`, which holds its windows
+    /// that much behind the clock they close on.
+    out_of_order: Option<Duration>,
+    /// How far the latest clock is past the time its windows close at, at
+    /// the least: its own `.watermark()`, and the least of how far behind
+    /// their clocks the types feeding it stay. A window closes once every
+    /// type feeding it, held back so, has passed its end, so no sooner
+    /// than the latest clock is that far past it ([`gate::CloseGate`]).
+    lag: Duration,
+}
+
+impl WindowCloser {
+    /// [`Self::lag`] of a stream fed by `sources`, with its own
+    /// `.watermark()`.
+    fn lag_of(sources: &[(String, Duration)], out_of_order: Option<Duration>) -> Duration {
+        let held = sources
+            .iter()
+            .map(|(_, behind)| *behind)
+            .min()
+            .unwrap_or_else(Duration::zero);
+        match out_of_order {
+            Some(out_of_order) => held.checked_add(&out_of_order).unwrap_or(Duration::MAX),
+            None => held,
+        }
+    }
 }
 
 /// `at - span`, held at the earliest time a `DateTime` can carry.
@@ -975,10 +1000,11 @@ impl Engine {
         while let Some((event, readable)) = events.next() {
             let at = event.timestamp;
             // A pass left out goes before an event behind the clocks, which
-            // the clocks it moves judge.
+            // the clocks it moves judge, and before an event that starts the
+            // clock of a type feeding a stream's (see `CloseGate`).
             if gate
-                .as_ref()
-                .is_some_and(|gate| gate.owed() && gate.behind(at))
+                .as_mut()
+                .is_some_and(|gate| gate.owed_before(at, &event.event_type, readable))
             {
                 self.close_after_event_async(gate.as_mut()).await?;
             }
@@ -1231,9 +1257,10 @@ impl Engine {
         &mut self,
         gate: Option<&mut CloseGate>,
     ) -> Result<(), super::error::EngineError> {
+        let closes = self.pass_closes;
         self.flush_watermark().await?;
         if let Some(gate) = gate {
-            self.note_next_close(gate);
+            self.note_pass(gate, self.pass_closes != closes);
         }
         Ok(())
     }
@@ -1285,10 +1312,11 @@ impl Engine {
             let event = Arc::new(event);
             let at = event.timestamp;
             // A pass left out goes before an event behind the clocks, which
-            // the clocks it moves judge.
+            // the clocks it moves judge, and before an event that starts the
+            // clock of a type feeding a stream's (see `CloseGate`).
             if gate
-                .as_ref()
-                .is_some_and(|gate| gate.owed() && gate.behind(at))
+                .as_mut()
+                .is_some_and(|gate| gate.owed_before(at, &event.event_type, readable))
             {
                 self.close_after_event(&mut inputs, &mut emitted, gate.as_mut())?;
             }
@@ -1316,7 +1344,9 @@ impl Engine {
             } else {
                 self.pass_left_out(gate.as_ref());
             }
-            self.send_emitted(&mut emitted, &mut inputs);
+            if !emitted.is_empty() {
+                self.send_emitted(&mut emitted, &mut inputs);
+            }
         }
 
         Ok(())
@@ -1367,9 +1397,10 @@ impl Engine {
         if self.idle_grace.is_some() {
             self.advance_quiet_sources(std::time::Instant::now());
         }
+        let closes = self.pass_closes;
         self.close_windows_into(CloseAt::Clock, inputs, emitted)?;
         if let Some(gate) = gate {
-            self.note_next_close(gate);
+            self.note_pass(gate, self.pass_closes != closes);
         }
         Ok(())
     }
@@ -1570,12 +1601,15 @@ impl Engine {
             })
             .map(|(name, absences, keyed_sessions)| {
                 let upstream = graph.input_of(name);
+                let out_of_order = self.window_out_of_order.get(name).copied();
                 WindowCloser {
                     stream: name.to_string(),
+                    lag: WindowCloser::lag_of(&upstream.types, out_of_order),
                     sources: upstream.types.into_boxed_slice(),
                     held_by: upstream.held_by.into_boxed_slice(),
                     absences,
                     keyed_sessions,
+                    out_of_order,
                 }
             })
             .collect();
@@ -1718,6 +1752,7 @@ impl Engine {
                     continue;
                 };
                 if let Some((sequence_idx, matches)) = Self::collect_absences(stream, absences_at) {
+                    self.pass_closes += 1;
                     // The matches completed at once are one input event.
                     let input = inputs.add();
                     let _input = inputs.lend(input);
@@ -1734,11 +1769,13 @@ impl Engine {
             }
             // The windows close a few at a time, each an input event, and
             // what each gives is dated at its last instant.
+            let mut closed = false;
             while let Some(stream) = self.streams.get_mut(stream_name) {
                 let Some(window_idx) = Self::collect_clock_closes(stream, wm, &mut self.closes)
                 else {
                     break;
                 };
+                closed = true;
                 let mut closes = std::mem::take(&mut self.closes);
                 let more = closes.len() == CLOSES_AT_ONCE;
                 // `drain` keeps the list's room for the next close.
@@ -1761,6 +1798,7 @@ impl Engine {
                     break;
                 }
             }
+            self.pass_closes += u64::from(closed);
         }
         Ok(())
     }
@@ -1799,8 +1837,8 @@ impl Engine {
     /// `None` when none of those types has been read.
     fn clock_close_time(&self, closer: &WindowCloser) -> Option<DateTime<Utc>> {
         let clock = self.slowest_clock(&closer.sources, &closer.held_by)?;
-        Some(match self.window_out_of_order.get(&closer.stream) {
-            Some(out_of_order) => before(clock, *out_of_order),
+        Some(match closer.out_of_order {
+            Some(out_of_order) => before(clock, out_of_order),
             None => clock,
         })
     }
@@ -1823,7 +1861,7 @@ impl Engine {
         };
         // The end of the input releases the quiet ones to the latest.
         let latest = clocks().max();
-        let out_of_order = self.window_out_of_order.get(&closer.stream).copied();
+        let out_of_order = closer.out_of_order;
         let tolerated = |clock: DateTime<Utc>| match out_of_order {
             Some(out_of_order) => before(clock, out_of_order),
             None => clock,
@@ -1877,6 +1915,7 @@ impl Engine {
                     continue;
                 };
                 if let Some((sequence_idx, matches)) = Self::collect_absences(stream, absences_at) {
+                    self.pass_closes += 1;
                     // The matches completed at once are one input event,
                     // whose meter is lent on each poll.
                     let mut input = super::budget::Meter::full(self.event_budget);
@@ -1893,11 +1932,13 @@ impl Engine {
             // The windows close a few at a time, each an input event whose
             // meter is lent on each poll, and what each gives is dated at its
             // last instant.
+            let mut closed = false;
             while let Some(stream) = self.streams.get_mut(stream_name) {
                 let Some(window_idx) = Self::collect_clock_closes(stream, wm, &mut self.closes)
                 else {
                     break;
                 };
+                closed = true;
                 let mut closes = std::mem::take(&mut self.closes);
                 let more = closes.len() == CLOSES_AT_ONCE;
                 // `drain` keeps the list's room for the next close.
@@ -1918,6 +1959,7 @@ impl Engine {
                     break;
                 }
             }
+            self.pass_closes += u64::from(closed);
         }
         Ok(())
     }

@@ -305,14 +305,17 @@ enum Cut {
     OneByOne,
     InPairs,
     OneBatch,
+    /// The first event alone, then the rest in one batch.
+    FirstAlone,
     /// One at a time, the program snapshotted and restored after each.
     RestoredEach,
 }
 
-const CUTS: [Cut; 4] = [
+const CUTS: [Cut; 5] = [
     Cut::OneByOne,
     Cut::InPairs,
     Cut::OneBatch,
+    Cut::FirstAlone,
     Cut::RestoredEach,
 ];
 
@@ -350,18 +353,23 @@ fn run_cut(
                 }
             }
         }
-        Cut::InPairs | Cut::OneBatch => {
-            let size = if matches!(cut, Cut::InPairs) {
-                2
-            } else {
-                input.len()
+        Cut::InPairs | Cut::OneBatch | Cut::FirstAlone => {
+            let sizes = match cut {
+                Cut::InPairs => vec![2; input.len().div_ceil(2)],
+                Cut::FirstAlone => vec![1, input.len()],
+                _ => vec![input.len()],
             };
-            for chunk in input.chunks(size) {
-                emits.extend(
-                    program
-                        .feed_batch(chunk.iter().map(event).collect())
-                        .unwrap(),
-                );
+            let mut rest = input;
+            for size in sizes {
+                let (chunk, after) = rest.split_at(size.min(rest.len()));
+                rest = after;
+                if !chunk.is_empty() {
+                    emits.extend(
+                        program
+                            .feed_batch(chunk.iter().map(event).collect())
+                            .unwrap(),
+                    );
+                }
             }
         }
     }
@@ -444,6 +452,28 @@ fn a_window_fed_directly_and_through_a_window_takes_each_result_at_its_last_inst
             r#"5699 {"m":1}"#,
             r#"7559 {"m":1}"#,
         ],
+    );
+}
+
+/// A count window's result carries the time of the event that filled its
+/// window, whatever events reach its `.aggregate()`: the filter keeps the
+/// window's first event alone, at 0 s, and the result carries 21 s, the
+/// time of the third. The window below opens with it, though its clock
+/// passed 10 s at the event before, and gives it at 30.999 s, however the
+/// input is cut.
+#[test]
+fn a_count_window_result_carries_the_time_of_the_event_that_filled_it() {
+    assert_chain(
+        "stream C = A.window(3).where(v > 5).aggregate(n: count(), s: sum(v))\n\
+         stream W = C.window(10s).aggregate(m: count(), t: sum(s)).emit(m: m, t: t)\n",
+        &[
+            ("A", 0, r#""v": 9"#),
+            ("A", 20 * S, r#""v": 1"#),
+            ("A", 21 * S, r#""v": 1"#),
+            ("A", 22 * S, r#""v": 1"#),
+        ],
+        "W",
+        &[r#"30 {"m":1,"t":9.0}"#],
     );
 }
 
