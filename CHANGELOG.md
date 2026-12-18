@@ -1065,10 +1065,10 @@ does not keep the state of a `.forecast()` (above).
   call only when its stream alone reads that type, declares no
   `.allowed_lateness()`, and no stream reads its results. Otherwise it
   hands it what each input event gives.
-- `process` sends what the streams emit for an event as a batch sends it,
-  so under an input event's byte budget (`Engine::set_event_budget`) one
-  event at a time can give more results than before, those a batch of the
-  same events gives.
+- `process` hands the output what the streams emit for its event as a
+  batch does, so under an input event's byte budget
+  (`Engine::set_event_budget`) one event at a time gives the results a
+  batch of the same events gives.
 
 ### Fixed: a count window's result carries the time of the event that filled it
 
