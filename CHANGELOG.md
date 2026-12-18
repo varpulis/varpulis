@@ -1007,7 +1007,8 @@ does not keep the state of a `.forecast()` (above).
   sessions go the earliest first, and by key at one instant. The streams
   below take each result under their lateness and hold-back rules, and
   count what they drop in the counters the clock's results count in. The
-  sweep takes the streams in the order the clock closes their windows.
+  sweep takes the sessions of several streams in the order a pass takes
+  closes (see "one pass gives its results in time order").
 - A session window closes many sessions at once in time in proportion to
   their number.
 
@@ -1069,6 +1070,25 @@ does not keep the state of a `.forecast()` (above).
   batch does, so under an input event's byte budget
   (`Engine::set_event_budget`) one event at a time gives the results a
   batch of the same events gives.
+
+### Fixed: one pass gives its results in time order
+
+- When one pass closes the windows and absences of several streams, after
+  an event that moves the clocks far, at a watermark a host gives
+  (`Engine::advance_external_watermark`), at an idle tick or at the end of
+  the input, it takes their closes in time order: the earliest last
+  instant first, and at one instant a stream before the streams that read
+  it. An absence takes its place at its deadline. What each close gives
+  reaches the streams below, and the output, before the next close.
+- A join, a sequence or an absence below two windowed streams takes their
+  results as it takes the same results fed in time order. A join drops
+  none of them as late behind a later result of the other stream from the
+  same pass.
+- A sweep of the wall clock (`Engine::flush_expired_sessions`) takes the
+  sessions of several streams in the same order.
+- A wait that an event behind the clocks starts, and that the clocks have
+  passed already, ends before the next event of its batch runs, as fed one
+  event at a time.
 
 ### Fixed: a count window's result carries the time of the event that filled it
 

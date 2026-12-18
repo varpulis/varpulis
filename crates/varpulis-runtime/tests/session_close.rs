@@ -174,8 +174,11 @@ impl Running {
 
 /// The input into two engines: the first ends it, so the clock closes the
 /// sessions still open; the second sweeps them, then ends it. Each closes
-/// the same sessions, and gives the same: the results of the window, the
-/// join and the pattern below, their times and their order, and the counts.
+/// the same sessions, and gives the same: the results of each stream, the
+/// window, the join and the pattern below, their times and their order,
+/// and the counts. The end of the input closes the window below in the
+/// same pass as the sessions, in time order among their results; the sweep
+/// closes the sessions alone, and the window below at the end.
 async fn swept_as_the_clock_closes(src: &str) {
     let mut clock = engine(src);
     let mut swept = engine(src);
@@ -187,10 +190,22 @@ async fn swept_as_the_clock_closes(src: &str) {
     out.extend(rest);
     losses = losses.zip_with(more_losses, u64::saturating_add);
     emitted += more_emitted;
-    assert_eq!((out.clone(), losses, emitted), clock.end().await);
+    let (closed, clock_losses, clock_emitted) = clock.end().await;
+    assert_eq!(by_stream(&out), by_stream(&closed), "{out:#?}\n{closed:#?}");
+    assert_eq!((losses, emitted), (clock_losses, clock_emitted));
     for below in ["W@", "J@", "P@"] {
         assert!(out.iter().any(|r| r.starts_with(below)), "{below} {out:#?}");
     }
+}
+
+/// The results of each stream, in their order.
+fn by_stream(out: &[String]) -> std::collections::BTreeMap<&str, Vec<&String>> {
+    let mut streams: std::collections::BTreeMap<&str, Vec<&String>> = Default::default();
+    for result in out {
+        let stream = result.split('@').next().unwrap_or_default();
+        streams.entry(stream).or_default().push(result);
+    }
+    streams
 }
 
 /// The streams below a session window take what a sweep closes as they

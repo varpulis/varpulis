@@ -7,8 +7,12 @@
 //! The programs are generated from parts: a stream `S` over `A` in one of
 //! several shapes, and streams below it that read what it gives, some of
 //! which read `B` too: windows, sessions, patterns, an absence, a merge and
-//! a join. The inputs come in time order, out of order, and with events
-//! later than any window takes; some feed the type `S` gives from outside.
+//! a join; and a join, a sequence and an absence below `S` and a second
+//! windowed stream over `A`, whose windows one pass closes with those of
+//! `S`. The inputs come in time order, out of order, and with events later
+//! than any window takes, and their clocks jump: one event, or the end of
+//! the input, closes many windows of several streams. Some feed the type
+//! `S` gives from outside.
 
 use std::sync::Arc;
 
@@ -309,8 +313,10 @@ stream S = Lone
 /// The streams below `S`, each reading what it gives (`{T}`): windows, a
 /// session, a window per user, a window held back a minute, patterns and
 /// an absence that read `B` too, a merge with `B`, a join with `B`, which
-/// the synchronous engine does not run, and a window below `W`.
-const BELOW: [(&str, &str); 10] = [
+/// the synchronous engine does not run, and a window below `W`; a join, a
+/// sequence and an absence below `S` and a second windowed stream over `A`
+/// (`J2`, `P2`, `Q2`).
+const BELOW: [(&str, &str); 13] = [
     (
         "W",
         "stream W = {T}{LATE2}
@@ -398,7 +404,54 @@ stream J = join({T}, BX)
     .emit(k: k, c: c)
 ",
     ),
+    (
+        "J2",
+        "stream X2 = A
+    .where(v > 0)
+    .window(3m)
+    .aggregate(u: last(u), n: count())
+    .emit(u: u, n: n)
+
+stream J2 = join({T}, X2)
+    .on({T}.u == X2.u)
+    .window(10m)
+    .emit(u: {T}.u, n: {T}.n, m: X2.n)
+",
+    ),
+    (
+        "P2",
+        "stream X3 = A
+    .window(2m, sliding: 1m)
+    .aggregate(u: last(u), n: count())
+    .emit(u: u, n: n)
+
+stream P2 = {T} as s
+    -> X3 as x
+    .within(10m)
+    .emit(s: s.u, x: x.n)
+",
+    ),
+    (
+        "Q2",
+        "stream X4 = A
+    .partition_by(u)
+    .window(4m)
+    .aggregate(u: last(u), n: count())
+    .emit(u: u, n: n)
+
+pattern Gap2 =
+    {T} as s
+    -> NOT X4 where u == s.u
+    within 5m
+
+stream Q2 = Gap2
+    .emit(u: s.u, n: s.n)
+",
+    ),
 ];
+
+/// The streams below `S` and a second windowed stream (see [`BELOW`]).
+const BELOW_TWO: [&str; 3] = ["J2", "P2", "Q2"];
 
 /// A generated program and what was chosen for it.
 struct Program {
@@ -406,8 +459,10 @@ struct Program {
     about: String,
     /// It gives `Alert` with `.emit as`, which may come from outside too.
     emit_as: bool,
-    /// It has the join, which only the asynchronous engine runs.
+    /// It has a join, which only the asynchronous engine runs.
     join: bool,
+    /// The names of the streams below `S` it has (see [`BELOW`]).
+    below: Vec<&'static str>,
 }
 
 /// A program over the shape `ABOVE[shape]`, the rest drawn.
@@ -428,7 +483,7 @@ fn program(rng: &mut Rng, shape: usize) -> Program {
         below.push(0);
     }
     below.sort_unstable();
-    let names: Vec<&str> = below.iter().map(|&i| BELOW[i].0).collect();
+    let names: Vec<&'static str> = below.iter().map(|&i| BELOW[i].0).collect();
     // A stream that reads `S` by its name refuses `.allowed_lateness()`
     // (E024); one that reads the type of an `.emit as` takes it.
     let late_below = emit_as && names.contains(&"W") && rng.chance(40);
@@ -477,7 +532,8 @@ fn program(rng: &mut Rng, shape: usize) -> Program {
         ),
         src,
         emit_as,
-        join: names.contains(&"J"),
+        join: names.contains(&"J") || names.contains(&"J2"),
+        below: names,
     }
 }
 
@@ -760,6 +816,8 @@ async fn every_cut_of_the_input_gives_what_one_event_at_a_time_gives() {
         let of_s = |r: &&String| r.starts_with("S@") || r.starts_with("Alert@");
         gives.0.iter().filter(of_s).count()
     };
+    // The results each stream below gave one event at a time.
+    let mut gave = vec![0usize; BELOW.len()];
     for case in 0..3 * ABOVE.len() as u64 {
         let program = program(&mut rng, case as usize);
         for order in [Arrival::InOrder, Arrival::OutOfOrder, Arrival::Late] {
@@ -785,6 +843,10 @@ async fn every_cut_of_the_input_gives_what_one_event_at_a_time_gives() {
             late += one.1.late_events;
             results += one.0.len();
             made[case as usize % ABOVE.len()] += of_s(&one);
+            for (i, (name, _)) in BELOW.iter().enumerate() {
+                let at = format!("{name}@");
+                gave[i] += one.0.iter().filter(|r| r.starts_with(&at)).count();
+            }
             let feeds = cuts(case)
                 .into_iter()
                 .chain([Cut::Of(1)])
@@ -816,6 +878,16 @@ async fn every_cut_of_the_input_gives_what_one_event_at_a_time_gives() {
         .map(|((shape, ..), _)| *shape)
         .collect();
     assert!(idle.is_empty(), "shapes that gave nothing: {idle:?}");
+    let quiet: Vec<&str> = BELOW
+        .iter()
+        .zip(&gave)
+        .filter(|(_, gave)| **gave == 0)
+        .map(|((name, _), _)| *name)
+        .collect();
+    assert!(
+        quiet.is_empty(),
+        "streams below that gave nothing: {quiet:?}"
+    );
 }
 
 fn snapshot(engine: &Engine) -> EngineCheckpoint {
@@ -934,8 +1006,10 @@ async fn a_snapshot_between_two_batches_gives_what_one_event_at_a_time_gives() {
     let mut rng = Rng(0x05EE_D5A9_5407);
     let mut failures = Vec::new();
     let mut runs = 0u64;
+    let mut drawn = Vec::new();
     for case in 0..ABOVE.len() as u64 {
         let program = program(&mut rng, case as usize);
+        drawn.extend(program.below.iter().copied());
         let order = [Arrival::InOrder, Arrival::OutOfOrder, Arrival::Late][case as usize % 3];
         let alerts = program.emit_as && rng.chance(40);
         let input = input(&mut rng, order, alerts);
@@ -966,6 +1040,13 @@ async fn a_snapshot_between_two_batches_gives_what_one_event_at_a_time_gives() {
         failures.len(),
         failures.join("\n")
     );
+    // Among the programs restored, each of those with a second windowed
+    // stream above.
+    let missing: Vec<&str> = BELOW_TWO
+        .into_iter()
+        .filter(|name| !drawn.contains(name))
+        .collect();
+    assert!(missing.is_empty(), "not drawn: {missing:?}");
 }
 
 /// `src` one event at a time and on each batch path: one batch, batches of
@@ -1132,6 +1213,51 @@ stream Q = Gap
     for (path, got, _) in &paths {
         let gaps = got.0.iter().filter(|r| r.starts_with("Q@")).count();
         assert!(gaps > 0, "{path}: {got:?}");
+    }
+}
+
+/// A window per user over `A`, and an absence of its results after each
+/// event of `A`, whose pattern the results of the window hold back.
+const ABSENT_RESULT: &str = "stream S = A
+    .select(u: u, n: v + 1, v: v)
+    .emit(u: u, n: n, v: v)
+
+stream X = A
+    .partition_by(u)
+    .window(4m)
+    .aggregate(u: last(u), n: count())
+    .emit(u: u, n: n)
+
+pattern Gap =
+    S as s
+    -> NOT X where u == s.u
+    within 5m
+
+stream Q = Gap
+    .emit(u: s.u, n: s.n)
+";
+
+/// An event behind the clocks can open what they have passed already: the
+/// event at 300 s starts a wait that ends at 600 s, which the clock of `A`
+/// has passed, and the pattern's own clock, held to the results of `X`,
+/// has not. One event at a time closes it after that event; so does a
+/// batch, before its next event runs.
+#[tokio::test]
+async fn a_wait_an_event_behind_the_clocks_starts_and_they_passed_ends_before_the_next_event() {
+    let src = format!("{EVENTS}{ABSENT_RESULT}");
+    let input = vec![
+        a("a", 0, 1),
+        a("b", 250, 1),
+        a("c", 700, 1),
+        a("e", 300, 1),
+        a("f", 800, 1),
+    ];
+    let paths = every_batch_path(&src, &input, false).await;
+    assert_eq!(differing(&paths), Vec::<String>::new());
+    for (path, got, _) in &paths {
+        let ended = got.0.iter().position(|r| r.starts_with("Q@600000000000 "));
+        let next = got.0.iter().position(|r| r.starts_with("S@800000000000 "));
+        assert!(ended.is_some() && ended < next, "{path}: {got:?}");
     }
 }
 

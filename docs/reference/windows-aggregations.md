@@ -54,6 +54,15 @@ may never happen.
   time a date holds. A count window's result carries the time of its last
   event, the one that filled it, through any filter as well; a window
   whose events a filter all drops gives none.
+- One pass closes what the clocks have passed in every stream: after an
+  event, at a watermark a host gives, at an idle tick, at the end of the
+  input. When it closes the windows of several streams, it takes them in
+  time order, the earliest last instant first, and at one instant a stream
+  before the streams that read it; an absence takes its place at its
+  deadline. What each window gives reaches the streams below, and the
+  output, before the next closes. A join, a sequence or an absence below
+  two windowed streams takes their results as it takes the same results
+  fed in time order.
 - What a window emits reaches the streams below it before their own windows
   close, so a count over a count, or a correlation over a count, sees it in
   the right window. A stream holds the streams below it back to the
@@ -92,13 +101,14 @@ may never happen.
   in the order they arrive, and its steps go forward in time. Over
   `W1 = A.window(1h)` and `W2 = W1.window(5m)`, each result of W1 carries
   the last instant of its hour and opens a window of W2, which comes out
-  once the clock is 5 minutes past that instant, after the results W1
-  gives in the same pass. So `W1 as x -> W2 as y` pairs a result of W1
-  with the result of W2 that counted it, and `W2 as y -> W1 as x` pairs a
-  result of W2 with a result of W1 of a later hour. A batch gives the same
-  pairs as its events fed one by one. Nothing is dropped as late; a result
-  a run does not see, dated before the latest event the run holds, counts
-  in `sequence_steps_out_of_order`.
+  once the clock is 5 minutes past that instant: in a pass that closes
+  several hours of W1, after the result of its hour and before the next.
+  So `W1 as x -> W2 as y` pairs a result of W1 with the result of W2 that
+  counted it, and `W2 as y -> W1 as x` pairs a result of W2 with a result
+  of W1 of a later hour. A batch gives the same pairs as its events fed
+  one by one. Nothing is dropped as late; a result a run does not see,
+  dated before the latest event the run holds, counts in
+  `sequence_steps_out_of_order`.
 - `.watermark(out_of_order: 30s)` on a stream holds its windows 30 seconds
   longer, for events that arrive late.
 - At the end of a bounded input (`varpulis simulate`), every window closes.
