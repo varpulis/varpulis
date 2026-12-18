@@ -1359,7 +1359,8 @@ async fn the_first_event_of_a_type_held_back_on_its_way_judges_a_batch_as_one_at
 
 /// A type that streams make, `Alert`, has a clock of its own once it comes
 /// from outside, which the windows that read it wait for as well. Its
-/// first event from outside, behind `A`'s clock, lowers `W`'s: a batch runs
+/// first event from outside lowers their clock: behind `A`'s clock, or
+/// held back on its way to them, at or after the latest clock. A batch runs
 /// the pass it left out before it, and judges it and the events after it
 /// as one event at a time, on every batch path.
 #[tokio::test]
@@ -1389,6 +1390,40 @@ stream W = Alert
     assert_eq!(differing(&paths), Vec::<String>::new());
     for (path, got, _) in &paths {
         assert!(got.0.iter().any(|r| r.starts_with("W@")), "{path}: {got:?}");
+    }
+
+    // `H`'s `.watermark()` holds `Alert` back 10 s on its way to `T`, and
+    // no `A` comes: the first `Alert`, at 12 s, after `B` at 6 s, holds `T`
+    // back to 2 s. One event at a time, the pass after `B` at 6 s has moved
+    // `T`'s windows to 6 s, and `B` at 0 s comes too late.
+    let src = format!(
+        "{EVENTS}stream S = A
+    .where(v >= 0)
+    .emit as Alert(u: u, n: 1, v: v)
+
+stream H = Alert
+    .watermark(out_of_order: 10s)
+    .where(n > 0)
+
+stream T = merge(
+    stream M1 = H.where(n > 0),
+    stream M2 = B.where(w >= 0)
+)
+    .window(5s)
+    .aggregate(c: count())
+    .emit(c: c)
+"
+    );
+    let input = [
+        b("x", 6, 1),
+        outside("Alert", 12),
+        b("x", 0, 1),
+        b("x", 40, 1),
+    ];
+    let paths = every_batch_path(&src, &input, false).await;
+    assert_eq!(differing(&paths), Vec::<String>::new());
+    for (path, got, _) in &paths {
+        assert_eq!(got.1.late_events, 1, "{path}: {got:?}");
     }
 }
 
