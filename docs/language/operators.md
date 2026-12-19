@@ -316,6 +316,9 @@ seconds longer, so a lag within that bound still cancels.
   A replay with no `Ack` at all raises its alerts there, at its end.
 - A program restored from its snapshot keeps the absences it was waiting
   out: its acknowledgement still cancels one, its deadline still raises it.
+  A snapshot of v0.11.0 holds no clock: after its restore, the end of the
+  input raises each absence whose deadline the latest time read of the
+  events its runs hold has passed.
 
 #### Between two steps: `A -> NOT B -> C`
 

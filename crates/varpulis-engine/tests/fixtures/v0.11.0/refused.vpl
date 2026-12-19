@@ -1,0 +1,18 @@
+# A sequence whose first step reads a `v` in [6, 7]. v0.11.0 opens a run
+# for an A whatever its `v`.
+
+event A:
+    k: str
+    v: int
+
+event B:
+    k: str
+    v: int
+
+pattern Pair =
+    A where v in [6, 7] as a
+    -> B where k == a.k as b
+    within 30s
+
+stream Pairs = Pair
+    .emit(k: a.k, to: b.v)

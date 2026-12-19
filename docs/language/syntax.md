@@ -280,6 +280,20 @@ restore leaves it as it is: in a newly compiled program, the forecast
 learns again from the events that follow, its warm-up first; in one that
 ran, it keeps what it learned.
 
+A snapshot of v0.11.0 holds no deadline of a run and no clock. Each run
+it holds restores with a deadline of the time mode the program runs on.
+In event time, the run starts at the event that opened it, or at the
+earliest event that an `and` opening the pattern took, and ends one
+`within` later: the `within` the pattern gives a run that event opens,
+whether or not the program's conditions open one on it. With no
+`within`, the run has its start alone. Under processing time, it ends
+one `within` after the restore. An event of the snapshot stamped outside
+the range of the clocks has no usable time: it is placed at the latest
+time read of the events the pattern's runs hold, else at the restore. A
+run at the step before a negated step waits out the absence from the
+restore on, and the end of the input raises each absence whose deadline
+the latest time read of the events the restored runs hold has passed.
+
 A `.pattern(name: events => condition)` matcher is such a condition, on the
 events it sees: `events` (or the lambda's own parameter) is a list of maps,
 one per event, with its fields and its `event_type`. Its body decides as a

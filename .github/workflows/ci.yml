@@ -369,8 +369,11 @@ jobs:
       # engine's snapshot tests take one and restore it in this format too,
       # and read its JSON where they read its text. `snapshot_nested_too_deep`
       # reads a MessagePack fixture, and a build that writes JSON skips it.
+      # The snapshots of v0.11.0 and the one in the unreleased layout are
+      # MessagePack fixtures too: a build that writes JSON reads them as the
+      # binary codec does, this one restores them through `Program::restore`.
       - if: ${{ matrix.feature == 'binary-codec' }}
-        run: cargo test -p varpulis-engine --features varpulis-runtime/binary-codec --test snapshot_reads_back --test older_snapshots --test snapshot_nested_too_deep
+        run: cargo test -p varpulis-engine --features varpulis-runtime/binary-codec --test snapshot_reads_back --test older_snapshots --test snapshot_nested_too_deep --test snapshots_of_v0_11_0 --test snapshots_of_v0_11_0_on_processing_time --test snapshot_of_an_unreleased_layout
 
   wasm:
     name: WASM Build

@@ -181,6 +181,13 @@ pub struct SaseEngine {
     /// `.longest()` or `.subsets()`, a `.not()` clause's. Those deadlines
     /// wait for the slowest of them.
     pub type_clocks: FxHashMap<Arc<str>, DateTime<Utc>>,
+    /// The latest time read of the events the runs a restore brought back
+    /// hold (taken, captured, taken by a closure or waiting in an `and`):
+    /// the end of the input releases the pattern's absences no earlier than
+    /// it (the host's close). A snapshot written before the engine kept its
+    /// clocks holds no other time the pattern read. `None` before a
+    /// restore, and after one whose runs hold no such event.
+    pub held_at_restore: Option<DateTime<Utc>>,
     /// [`Self::holding_types`], worked out on the first event.
     holding: Option<Box<[Arc<str>]>>,
     /// BP-01: Backpressure strategy
@@ -757,6 +764,7 @@ impl SaseEngine {
             max_out_of_orderness: Duration::from_secs(0),
             max_timestamp: None,
             type_clocks: FxHashMap::default(),
+            held_at_restore: None,
             holding: None,
             backpressure: BackpressureStrategy::default(),
             total_runs_dropped: 0,
@@ -1435,10 +1443,12 @@ impl SaseEngine {
     }
 
     /// Rebuild what a checkpoint does not keep, after its runs were put back:
-    /// the constraint of each run waiting out a negated step, each closure's
-    /// capture as the run took it, and the order of the partitioned runs'
-    /// deadlines.
+    /// the deadline of each run that came back without the one this engine's
+    /// time semantics end it by, the constraint of each run waiting out a
+    /// negated step, each closure's capture as the run took it, and the order
+    /// of the partitioned runs' deadlines.
     pub fn resume_after_restore(&mut self) {
+        self.date_restored_runs();
         self.restore_pending_negations();
         self.restore_closures();
         self.rebuild_partition_deadlines();
@@ -1446,6 +1456,175 @@ impl SaseEngine {
         self.behind_from = self
             .earliest_deadline()
             .filter(|deadline| own.is_some_and(|own| *deadline < own));
+    }
+
+    /// Date each restored run that came back without the deadline this
+    /// engine's time semantics end it by, as the pattern's start dates a run
+    /// it opens ([`Self::new_run_at`]). A checkpoint written under the other
+    /// time semantics does not hold that deadline, nor does a checkpoint of
+    /// v0.11.0, which runs every pattern on processing time and holds no
+    /// deadline of a run.
+    ///
+    /// The run's entry, the state the pattern's start opens it at
+    /// ([`Self::entry_of`]), gives the `within` ([`Self::within_at`]),
+    /// whether or not the run's opening event opens a run here: the run is
+    /// the snapshot's, and the restore continues it. Under processing time
+    /// the deadline is the restore's time plus the `within`. Under event
+    /// time the run starts at its opening event and ends the `within` after
+    /// its start. An `and` that opens the pattern takes its events in any
+    /// order: those the run holds from it move the start back, as they do
+    /// when it takes them ([`Run::start_no_later_than`]). A sequence takes
+    /// no event stamped before its latest one ([`Run::hides`]), and its
+    /// start stays at its opening event. An event with no usable time is at
+    /// the time it was given: live, the latest time read, else its arrival;
+    /// in a restore, for one whose time the clocks do not read, the latest
+    /// time read of the events the restored runs hold
+    /// ([`Self::held_at_restore`]), else the restore's time.
+    ///
+    /// A run that holds the deadline of this engine's time semantics keeps
+    /// it, as under event time a run that holds its start; a run whose entry
+    /// has no `within` gets its start alone.
+    fn date_restored_runs(&mut self) {
+        // Out of the engine while they are dated.
+        let mut runs = std::mem::take(&mut self.runs);
+        let mut partitions = std::mem::take(&mut self.partitioned_runs);
+        let entries = self.start_entries();
+        for run in runs.iter_mut().chain(
+            partitions
+                .values_mut()
+                .flat_map(|partition| partition.runs.iter_mut()),
+        ) {
+            self.date_as_opened(run, &entries);
+        }
+        self.runs = runs;
+        self.partitioned_runs = partitions;
+    }
+
+    /// [`Self::date_restored_runs`] for one run, `entries` the states the
+    /// pattern's start opens a run at ([`Self::start_entries`]).
+    fn date_as_opened(&self, run: &mut Run, entries: &[usize]) {
+        let event_time = self.time_semantics == TimeSemantics::EventTime;
+        let dated = if event_time {
+            run.event_time_started_at.is_some()
+        } else {
+            run.deadline.is_some()
+        };
+        if dated {
+            return;
+        }
+        // The event that opened the run: the anchor its `and` holds, which
+        // waits under no alias yet, or the first it took, under its alias.
+        let anchor = run.and_state.as_ref().and_then(|and| and.anchor.as_ref());
+        let (entry, opening) = match (anchor, run.stack.first()) {
+            (Some(anchor), _) => (self.entry_of(entries, anchor, &|_| true), anchor.timestamp),
+            (None, Some(first)) => {
+                let alias = first.alias.as_deref();
+                let entry = self.entry_of(entries, &first.event, &|named| named == alias);
+                (entry, first.event.timestamp)
+            }
+            (None, None) => return,
+        };
+        let within = match entry {
+            Some(entry) => self.within_at(entry),
+            // No step of the start reads the event: the longest `within`
+            // the start gives.
+            None => entries.iter().filter_map(|&e| self.within_at(e)).max(),
+        };
+        if !event_time {
+            if let Some(within) = within {
+                run.deadline = Some(Timestamp::now() + within);
+            }
+            return;
+        }
+        run.event_time_started_at = Some(opening);
+        if let Some(within) = within {
+            run.set_event_time_deadline(within);
+        }
+        // An `and` that opens the pattern took the first events of the
+        // stack, each for the operand that reads its type under the alias
+        // the run took it under.
+        let Some(and) = entry.and_then(|e| self.nfa.states[e].and_config.as_ref()) else {
+            return;
+        };
+        let mut filled = vec![false; and.branches.len()];
+        let mut taken = Vec::with_capacity(filled.len());
+        for held in &run.stack {
+            let operand = (0..filled.len()).find(|&i| {
+                !filled[i]
+                    && and.branches[i].options.iter().any(|option| {
+                        *option.event_type == *held.event.event_type && option.alias == held.alias
+                    })
+            });
+            let Some(i) = operand else {
+                break;
+            };
+            filled[i] = true;
+            taken.push(held.event.timestamp);
+        }
+        for at in taken {
+            run.start_no_later_than(at);
+        }
+    }
+
+    /// The states the pattern's start opens a run at, in the order it tries
+    /// them ([`Self::try_start_run_inner`]): its transitions, then those of
+    /// the states its epsilon transitions lead to.
+    fn start_entries(&self) -> Vec<usize> {
+        let start = &self.nfa.states[self.nfa.start_state];
+        start
+            .transitions
+            .iter()
+            .copied()
+            .chain(
+                start
+                    .epsilon_transitions
+                    .iter()
+                    .flat_map(|&eps| self.nfa.states[eps].transitions.iter().copied()),
+            )
+            .collect()
+    }
+
+    /// The entry a restored run came in by, of `entries` in the order the
+    /// start tries them: the first that reads `opening`'s type under an
+    /// alias `taken_as` takes, the alias the run took it under, as a step
+    /// or as an operand of an `and`; else the first that reads its type.
+    /// Conditions are left out: the run is the snapshot's, whatever this
+    /// program's conditions say of its event.
+    fn entry_of(
+        &self,
+        entries: &[usize],
+        opening: &varpulis_core::Event,
+        taken_as: &dyn Fn(Option<&str>) -> bool,
+    ) -> Option<usize> {
+        let first = |named: &dyn Fn(Option<&str>) -> bool| {
+            entries
+                .iter()
+                .copied()
+                .find(|&id| self.reads_at(id, opening, named))
+        };
+        first(taken_as).or_else(|| first(&|_| true))
+    }
+
+    /// Whether the entry `id` reads `event`'s type under an alias `named`
+    /// takes ([`Self::entry_of`]).
+    fn reads_at(
+        &self,
+        id: usize,
+        event: &varpulis_core::Event,
+        named: &dyn Fn(Option<&str>) -> bool,
+    ) -> bool {
+        let fits = |event_type: Option<&str>, alias: Option<&str>| {
+            event_type.is_none_or(|ty| ty == &*event.event_type) && named(alias)
+        };
+        let state = &self.nfa.states[id];
+        match &state.and_config {
+            Some(and) => and
+                .branches
+                .iter()
+                .flat_map(|branch| &branch.options)
+                .any(|option| fits(Some(&option.event_type), option.alias.as_deref())),
+            None => fits(state.event_type.as_deref(), state.alias.as_deref()),
+        }
     }
 
     /// Give each restored run's closure the capture the run took: the
@@ -1568,6 +1747,10 @@ impl SaseEngine {
     /// the time back. After a closure, it is the closure's first event,
     /// which the run's times do not give: the checkpoint keeps it, and an
     /// older checkpoint, written without it, gives the run's earliest event.
+    ///
+    /// A run at the step before a negated step, where v0.11.0 keeps a run
+    /// until its next event comes, enters the negated step as a run that
+    /// takes the step before it does (`advance::enter_negation_if_next`).
     fn restore_pending_negations(&mut self) {
         let nfa = &self.nfa;
         for run in self.runs.iter_mut().chain(
@@ -1589,6 +1772,8 @@ impl SaseEngine {
                 .is_some_and(|state| state.state_type == StateType::Negation)
             {
                 super::advance::watch_negations(nfa, run, run.current_state);
+            } else {
+                super::advance::enter_negation_if_next(nfa, run);
             }
         }
     }
@@ -3041,7 +3226,7 @@ impl SaseEngine {
             TimeSemantics::EventTime => Run::new_with_event_time(state_id, event.timestamp),
         };
 
-        if let Some(timeout) = self.nfa.states[state_id].timeout {
+        if let Some(timeout) = self.within_at(state_id) {
             match self.time_semantics {
                 TimeSemantics::ProcessingTime => {
                     run.deadline = Some(Timestamp::now() + timeout);
@@ -3053,6 +3238,15 @@ impl SaseEngine {
         }
 
         run
+    }
+
+    /// The `within` that ends a run the pattern's start opens at
+    /// `state_id`, if the part of the pattern it opens has one: what
+    /// [`Self::new_run_at`] dates a run by, and a restore a run it brings
+    /// back ([`Self::date_restored_runs`]).
+    #[inline]
+    fn within_at(&self, state_id: usize) -> Option<Duration> {
+        self.nfa.states[state_id].timeout
     }
 
     /// Start a run for `event` unless, under skip-till-next-match, a run
