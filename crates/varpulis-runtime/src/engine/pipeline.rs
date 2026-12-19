@@ -2100,22 +2100,21 @@ pub fn execute_pipeline_sync(
     // emits exist — skipping the deep clone avoids wasted Arc::try_unwrap +
     // Event::clone per emitted event), OR when no one sees the type: no
     // stream reads the results and the stream does not forward them.
-    let output_events = if stream.keeps_types
-        || !emitted_events.is_empty()
-        || (unread && !stream.forwards_outputs)
-    {
-        current_events
-    } else {
-        // Each copy comes off the bytes of the input event in force.
-        let cuts = evaluator::calls_cut();
-        let name = &stream.name_arc;
-        let renamed = current_events
-            .into_iter()
-            .filter_map(|e| renamed(e, name))
-            .collect();
-        stream.calls_cut += evaluator::calls_cut() - cuts;
-        renamed
-    };
+    let output_events =
+        if stream.keeps_types || !emitted_events.is_empty() || (unread && !stream.forwards_outputs)
+        {
+            current_events
+        } else {
+            // Each copy comes off the bytes of the input event in force.
+            let cuts = evaluator::calls_cut();
+            let name = &stream.name_arc;
+            let renamed = current_events
+                .into_iter()
+                .filter_map(|e| renamed(e, name))
+                .collect();
+            stream.calls_cut += evaluator::calls_cut() - cuts;
+            renamed
+        };
 
     Ok(StreamProcessResult {
         emitted_events,

@@ -1353,7 +1353,10 @@ fn each_name_read<'a>(
         match patterns.get(name) {
             Some(expr) => {
                 for item in expr.items() {
-                    read(item.event_type.trim_start_matches('!'), Place::Pattern(name));
+                    read(
+                        item.event_type.trim_start_matches('!'),
+                        Place::Pattern(name),
+                    );
                 }
             }
             None => read(name, place),
@@ -1462,7 +1465,10 @@ pub(super) fn check_result_types(v: &mut Validator, program: &Program) {
             let named = if ty != stream && results.contains_key(ty) {
                 Some(("stream", "their events cannot be told apart".to_string()))
             } else if patterns.contains_key(ty) {
-                Some(("pattern", format!("a stream that reads `{ty}` reads the pattern")))
+                Some((
+                    "pattern",
+                    format!("a stream that reads `{ty}` reads the pattern"),
+                ))
             } else {
                 None
             };
@@ -1507,7 +1513,9 @@ pub(super) fn check_result_types(v: &mut Validator, program: &Program) {
             continue;
         };
         reads.clear();
-        each_name_read(&patterns, source, ops, |read, place| reads.push((read, place)));
+        each_name_read(&patterns, source, ops, |read, place| {
+            reads.push((read, place))
+        });
         for &(stream, given) in &misread {
             let Some(&(_, place)) = reads.iter().find(|(read, _)| *read == stream) else {
                 continue;

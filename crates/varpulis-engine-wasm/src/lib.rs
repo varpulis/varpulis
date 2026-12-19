@@ -666,7 +666,7 @@ mod tests {
     /// `.emit as T()`, and the stream's name after `.emit()`.
     #[test]
     fn test_each_output_carries_its_type() {
-        let head = "event T:\n    n: int\n\nfn sort_out(n: int):\n    if n % 2 == 0:\n        emit Even(n: n)\n    else:\n        emit Odd(n: n)\n\n";
+        let head = "event T:\n    n: int\n\nevent Alert:\n    n: int\n\nfn sort_out(n: int):\n    if n % 2 == 0:\n        emit Even(n: n)\n    else:\n        emit Odd(n: n)\n\n";
         let sorted = "stream S = T\n    .process(sort_out(n))\n";
         let want = vec![
             "\"S\" \"Odd\" n=1".to_string(),
@@ -689,10 +689,7 @@ mod tests {
             ("stream S = T\n    .emit as Alert(n: n)\n", "Alert"),
             ("stream S = T\n    .emit(n: n)\n", "S"),
         ] {
-            let want = vec![
-                format!("\"S\" \"{ty}\" n=1"),
-                format!("\"S\" \"{ty}\" n=2"),
-            ];
+            let want = vec![format!("\"S\" \"{ty}\" n=1"), format!("\"S\" \"{ty}\" n=2")];
             assert_eq!(
                 typed_outputs(&format!("{head}{stream}"), "S"),
                 [want.clone(), want],
