@@ -2095,10 +2095,10 @@ pub fn execute_pipeline_sync(
         }
     }
 
-    // Skip rename + clone for the events a `.process()` made, OR when
-    // emitted_events is non-empty (the caller ignores output_events when
-    // emits exist — skipping the deep clone avoids wasted Arc::try_unwrap +
-    // Event::clone per emitted event), OR when no one sees the type: no
+    // Skip rename + clone for the events a `.process()` made; when
+    // emitted_events is non-empty, as the caller ignores output_events
+    // then, and the deep clone would cost an Arc::try_unwrap and an
+    // Event::clone per emitted event; and when no one sees the type: no
     // stream reads the results and the stream does not forward them.
     let output_events =
         if stream.keeps_types || !emitted_events.is_empty() || (unread && !stream.forwards_outputs)
