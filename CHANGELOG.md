@@ -1078,20 +1078,24 @@ does not keep the state of a `.forecast()` (above).
   (`Engine::advance_external_watermark`), at an idle tick or at the end of
   the input, it takes their closes in time order: the earliest last
   instant first, and at one instant a stream before the streams that read
-  it. An absence takes its place at its deadline, a wait that an event
-  behind the pattern's own clock starts as well, or, when a later result
-  makes it due, right after that result. What each close gives reaches
-  the streams below, and the output, before the next close.
+  it. An absence takes its place at its deadline, or, when a later result
+  makes it due, right after that result. A wait that a result behind the
+  pattern's own clock starts takes its place at its deadline too, as does
+  a match that such a result completes as it reaches the pattern. What
+  each close gives reaches the streams below, and the output, before the
+  next close.
 - So one pass gives the results of `.aggregate()`s and the matches of
   absences in time order, but for two things that come after their time.
   An absence that a later result makes due comes right after that result,
   before the windows that wait for it. A window whose events go on gives
   them at their own times when it closes, and what they start or feed
   comes then.
-- A join, a sequence or an absence below two windowed streams takes their
-  results as it takes the same results fed in time order: a join drops
-  none of them as late behind a later result of the other stream from the
-  same pass, but for those two things.
+- Within the pass, a join, a sequence or an absence below two windowed
+  streams takes their results as it takes the same results fed in time
+  order after what the earlier passes gave it: a join drops none of them
+  as late behind a later result of the other stream from the same pass,
+  but for those two things. A result behind the clock its type has reached
+  is late, and the lateness rules apply to it as to an input event.
 - The end of the input completes every absence whose deadline the latest
   event of the types its pattern reads has passed, a wait that an event
   behind the pattern's own clock started included.
@@ -1100,6 +1104,12 @@ does not keep the state of a `.forecast()` (above).
 - A wait that an event behind the clocks starts, and that the clocks have
   passed already, ends before the next event of its batch runs, as fed one
   event at a time.
+- A host that feeds one event at a time (`varpulis simulate`, a Vejas
+  detect unit) gets the match of a wait that an event behind the pattern's
+  own clock starts in that event's call, when the clocks of the types the
+  pattern's stream reads have passed the wait's deadline; otherwise in the
+  call of the next event the pattern takes, and at the end of the input at
+  the latest.
 
 ### Fixed: a count window's result carries the time of the event that filled it
 

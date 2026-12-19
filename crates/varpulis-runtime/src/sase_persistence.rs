@@ -257,6 +257,9 @@ pub trait SaseCheckpointExt {
 impl SaseCheckpointExt for SaseEngine {
     /// Create a checkpoint of the entire SASE engine state.
     fn checkpoint(&self) -> persistence::SaseCheckpoint {
+        // A pass gives every match it holds before it ends, and no snapshot
+        // is taken in a pass.
+        debug_assert!(!self.holds_matches(), "a snapshot of a pattern in a pass");
         // Runs parked in the predicate index are active runs too. They are
         // written in creation order, which a restore keeps (`Run::seq`).
         let mut runs: Vec<&Run> = self.runs.iter().chain(self.parked_runs()).collect();

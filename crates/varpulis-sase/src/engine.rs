@@ -165,6 +165,13 @@ pub struct SaseEngine {
     /// ([`Self::complete_through`]). No deadline before it is passed;
     /// `None` when none is.
     behind_from: Option<DateTime<Utc>>,
+    /// Set while a pass of the host gives the pattern, in time order, what
+    /// the closes above it give ([`Self::set_in_pass`]).
+    in_pass: bool,
+    /// In a pass, the matches the cleanup of an event completed that are
+    /// dated after that event, in time order: the pass gives each at its
+    /// deadline ([`Self::take_held_before`]). Empty outside a pass.
+    held: Vec<MatchResult>,
     /// Maximum out-of-orderness tolerance for watermark generation
     max_out_of_orderness: Duration,
     /// Maximum observed event timestamp (for watermark generation)
@@ -745,6 +752,8 @@ impl SaseEngine {
             time_semantics: TimeSemantics::EventTime,
             watermark: None,
             behind_from: None,
+            in_pass: false,
+            held: Vec::new(),
             max_out_of_orderness: Duration::from_secs(0),
             max_timestamp: None,
             type_clocks: FxHashMap::default(),
@@ -994,7 +1003,7 @@ impl SaseEngine {
     /// completes is complete once each of their clocks has passed its
     /// deadline, and a faster type, the one that opened the run say, does
     /// not decide it. Empty when time completes nothing.
-    fn holding_types(&self) -> Box<[Arc<str>]> {
+    pub fn holding_types(&self) -> Box<[Arc<str>]> {
         let closure_extends = self.resolved_emission_mode() != EmissionMode::Each;
         // A negated step with a step after it completes nothing: that step
         // does, and the run has passed the negated one by then. Negated
@@ -1246,8 +1255,9 @@ impl SaseEngine {
         self.watermark
     }
 
-    /// The earliest event-time deadline of the runs held: a match that
-    /// time completes from now on is dated at its deadline
+    /// The earliest event-time deadline of the runs held, and of the
+    /// matches a pass holds ([`Self::set_in_pass`]): a match that time
+    /// completes from now on is dated at its deadline
     /// ([`MatchResult::completed_at`]), so none is dated before it. `None`
     /// when no run has a deadline.
     pub fn earliest_deadline(&self) -> Option<DateTime<Utc>> {
@@ -1260,7 +1270,20 @@ impl SaseEngine {
             .chain(self.parked_runs())
             .filter_map(|run| run.event_time_deadline)
             .chain(partitioned)
+            .chain(self.earliest_held())
             .min()
+    }
+
+    /// The time of the earliest match a pass holds, `None` when it holds
+    /// none.
+    pub fn earliest_held(&self) -> Option<DateTime<Utc>> {
+        self.held.first().and_then(|held| held.completed_at)
+    }
+
+    /// The time of the latest match a pass holds, `None` when it holds
+    /// none.
+    pub fn latest_held(&self) -> Option<DateTime<Utc>> {
+        self.held.last().and_then(|held| held.completed_at)
     }
 
     /// Manually advance the watermark (useful for testing or external control)
@@ -1287,31 +1310,113 @@ impl SaseEngine {
     /// deadline: [`Self::advance_watermark`] when the watermark is behind
     /// `at`. Otherwise the watermark stays where it is, and only the runs
     /// whose deadline is before `at` end: those that an event behind the
-    /// watermark started or moved to a deadline it had passed already. The
-    /// next event would end them, before it runs, as every run the
-    /// watermark has passed; the host ends them at their deadline instead.
+    /// watermark started or moved to a deadline it had passed already.
+    /// Unless the host ends them first, the next event the pattern takes
+    /// ends them, before it runs, as every run the watermark has passed. In
+    /// a pass ([`Self::set_in_pass`]), the pattern holds a match so
+    /// completed that is dated after that event.
+    ///
+    /// In a pass, it gives with the runs it ends, in time order, the
+    /// matches the pass holds that are dated before `at`.
     #[must_use = "completing what time has passed can complete a negated pattern; \
                   dropping the result loses those matches"]
     pub fn complete_through(&mut self, at: DateTime<Utc>) -> Vec<MatchResult> {
-        match self.watermark {
+        let mut completed = match self.watermark {
             Some(own) if own >= at => {
                 if self.behind_from.is_none_or(|from| from >= at) {
-                    return Vec::new();
+                    Vec::new()
+                } else {
+                    let completed = self.end_runs_passed_by(at);
+                    // Those left behind the watermark end after `at`.
+                    self.behind_from = (at < own).then_some(at);
+                    completed
                 }
-                let completed = self.end_runs_passed_by(at);
-                // Those left behind the watermark end after `at`.
-                self.behind_from = (at < own).then_some(at);
-                completed
             }
             _ => self.advance_watermark(at),
+        };
+        self.give_held_before(at, &mut completed);
+        completed
+    }
+
+    /// Move the matches the pass holds that are dated before `at` onto
+    /// `completed`, all in time order.
+    fn give_held_before(&mut self, at: DateTime<Utc>, completed: &mut Vec<MatchResult>) {
+        let due = self
+            .held
+            .partition_point(|held| held.completed_at.is_some_and(|time| time < at));
+        if due > 0 {
+            completed.extend(self.held.drain(..due));
+            completed.sort_by_key(|completed| completed.completed_at);
         }
     }
 
-    /// Whether [`Self::complete_through`] `at` can end a run: the watermark
-    /// is behind `at`, or a run that an event behind the watermark started
-    /// can have a deadline before `at`.
+    /// Whether [`Self::complete_through`] `at` can end a run or give a
+    /// match: the watermark is behind `at`, a run that an event behind the
+    /// watermark started can have a deadline before `at`, or the pass holds
+    /// a match dated before `at`.
     pub fn may_end_runs_by(&self, at: DateTime<Utc>) -> bool {
-        self.watermark.is_none_or(|own| own < at) || self.behind_from.is_some_and(|from| from < at)
+        self.watermark.is_none_or(|own| own < at)
+            || self.behind_from.is_some_and(|from| from < at)
+            || self.earliest_held().is_some_and(|time| time < at)
+    }
+
+    /// The matches the pass holds that are dated before `at`, in time
+    /// order: a close of the pass that goes past them gives them.
+    pub fn take_held_before(&mut self, at: DateTime<Utc>) -> Vec<MatchResult> {
+        let mut held = Vec::new();
+        self.give_held_before(at, &mut held);
+        held
+    }
+
+    /// Whether a pass of the host gives the pattern, from now on, what the
+    /// closes above it give, in time order. While it does, a match that the
+    /// cleanup an event starts with completes, dated after that event, is
+    /// held, and the host gives it at its deadline in the pass
+    /// ([`Self::take_held_before`], [`Self::complete_through`]). A pass
+    /// gives every match it holds before it ends.
+    pub fn set_in_pass(&mut self, in_pass: bool) {
+        debug_assert!(
+            in_pass || self.held.is_empty(),
+            "a pass ended with matches held"
+        );
+        self.in_pass = in_pass;
+    }
+
+    /// Whether the pass holds a match: never outside a pass, so a snapshot
+    /// never takes one.
+    pub fn holds_matches(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// The cleanup an event starts with, before it runs: end the runs whose
+    /// deadline the watermark has passed, and return the matches that
+    /// completes. In a pass ([`Self::set_in_pass`]), under event time, a
+    /// match dated after the event, which an event behind the watermark can
+    /// complete, is held instead: the pass gives it at its deadline, in
+    /// time order with what it closes, and before the first event it gives
+    /// the pattern past that deadline.
+    fn cleanup_before(&mut self, event: &varpulis_core::Event) -> Vec<MatchResult> {
+        let at = event.timestamp;
+        let mut completed = self.cleanup_timeouts();
+        if self.in_pass && self.time_semantics == TimeSemantics::EventTime {
+            let later = |done: &MatchResult| done.completed_at.is_some_and(|time| time > at);
+            let holds = completed.iter().any(later);
+            let gives = self.earliest_held().is_some_and(|time| time < at);
+            if (holds || gives) && !event.time_unreadable() {
+                if holds {
+                    let (later, now): (Vec<_>, Vec<_>) = completed.into_iter().partition(later);
+                    for held in later {
+                        let time = held.completed_at;
+                        let place = self.held.partition_point(|was| was.completed_at <= time);
+                        self.held.insert(place, held);
+                    }
+                    completed = now;
+                }
+                self.give_held_before(at, &mut completed);
+            }
+        }
+        self.note_behind(at);
+        completed
     }
 
     /// After the cleanup an event starts with: a run the event starts or
@@ -1663,8 +1768,7 @@ impl SaseEngine {
         // as well as expire a run, so what it returns is carried into this
         // call's output rather than dropped.
         let runs_before_cleanup = self.total_run_count();
-        let timeout_matches = self.cleanup_timeouts();
-        self.note_behind(shared_event.timestamp);
+        let timeout_matches = self.cleanup_before(&shared_event);
         let expired_count = runs_before_cleanup.saturating_sub(self.total_run_count());
         for _ in 0..expired_count {
             self.metrics.record_run_expired();
@@ -1775,8 +1879,7 @@ impl SaseEngine {
         }
 
         // Clean up timed-out runs (a deadline can complete a negated step)
-        let timeout_matches = self.cleanup_timeouts();
-        self.note_behind(event.timestamp);
+        let timeout_matches = self.cleanup_before(&event);
 
         // Check global negations
         self.check_global_negations(&event);
@@ -1927,8 +2030,7 @@ impl SaseEngine {
 
         // Clean up timed-out runs (uses watermark in EventTime mode). A
         // deadline can complete a negated step, so keep what it returns.
-        completed.extend(self.cleanup_timeouts());
-        self.note_behind(event.timestamp);
+        completed.extend(self.cleanup_before(&event));
 
         // Check global negations - invalidate runs that match
         self.check_global_negations(&event);

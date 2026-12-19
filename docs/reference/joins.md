@@ -332,14 +332,17 @@ its events give one at a time, each event's windows closing before the
 next event of the batch runs. When one pass closes the windows of several
 streams, at the end of the input or after the clock jumps, it takes them in
 time order, the earliest last instant first, whatever stream holds them,
-and each result reaches the join before the next window closes. A join
-below two windowed streams takes their results as it takes the same
-results fed in time order: none comes late for it behind a later result of
-the other stream from the same pass, but for two things that come after
-their time. An absence that a later result makes due comes right after
-that result, and a window below it waits for it; a window whose events go
-on gives them at their own times when it closes, with what they start or
-feed ([When windows close](windows-aggregations.md#when-windows-close)).
+and each result reaches the join before the next window closes. Within
+the pass, a join below two windowed streams takes their results as it
+takes the same results fed in time order after what the earlier passes
+gave it: none comes late for it behind a later result of the other stream
+from the same pass, but for two things that come after their time. An
+absence that a later result makes due comes right after that result, and
+a window below it waits for it; a window whose events go on gives them at
+their own times when it closes, with what they start or feed
+([When windows close](windows-aggregations.md#when-windows-close)). A
+result older than a clock that an earlier pass moved is judged by that
+clock, as above.
 
 ### Snapshots
 
