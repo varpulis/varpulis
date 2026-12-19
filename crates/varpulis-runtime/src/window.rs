@@ -1003,6 +1003,64 @@ impl PartitionedSessionWindow {
     ) -> Vec<(WindowEnd, Vec<SharedEvent>)> {
         self.close_with(now, false, |_, end, events| (end, events))
     }
+
+    /// [`Self::check_expired_unkeyed`] of the keys due past `after`, where
+    /// the engine's sweep last stopped in these windows: each key due by
+    /// then holds a window that holds nothing, which the sweep keeps
+    /// (`Engine::flush_expired_sessions`). `None` takes every key.
+    #[cfg(feature = "async-runtime")]
+    pub(crate) fn check_expired_unkeyed_after(
+        &mut self,
+        after: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Vec<(WindowEnd, Vec<SharedEvent>)> {
+        let Some(after) = after else {
+            return self.check_expired_unkeyed(now);
+        };
+        let from = past(after);
+        let mut closed = Vec::new();
+        let mut kept = Vec::new();
+        while let Some((at, key)) = self
+            .due
+            .range(from.clone()..)
+            .next()
+            .filter(|(at, _)| *at <= now)
+            .cloned()
+        {
+            self.due.remove(&(at, key.clone()));
+            let Some(window) = self.windows.get_mut(&key) else {
+                continue;
+            };
+            let events = window.close_next_dated(now);
+            match window.wake_at() {
+                // Its next session: taken again in this loop if `now` has
+                // expired it too.
+                Some(at) if !window.is_empty() || at > now => {
+                    self.due.insert((at, key));
+                }
+                // A sweep by the wall clock drops no key.
+                Some(at) => kept.push((at, key)),
+                None => {
+                    self.windows.remove(&key);
+                }
+            }
+            if let Some((end, events)) = events {
+                closed.push((end, events));
+            }
+        }
+        self.due.extend(kept);
+        closed
+    }
+}
+
+/// The first entry of a due list past `after`: the least key at the
+/// nanosecond after it.
+#[cfg(feature = "async-runtime")]
+fn past(after: DateTime<Utc>) -> (DateTime<Utc>, PartitionKey) {
+    (
+        time_range::add(after, Duration::nanoseconds(1)),
+        PartitionKey::of(&varpulis_core::Value::Null),
+    )
 }
 
 impl<W: EventTimeWindow> Partitioned<W> {
@@ -1183,6 +1241,16 @@ impl<W: EventTimeWindow> Partitioned<W> {
     /// ([`EventTimeWindow::wake_at`]). `None` while it holds no key.
     pub(crate) fn next_close(&self) -> Option<DateTime<Utc>> {
         self.due.first().map(|(at, _)| *at)
+    }
+
+    /// [`Self::next_close`] past `after`, where the engine's sweep last
+    /// stopped in these windows ([`Partitioned::check_expired_unkeyed_after`]).
+    #[cfg(feature = "async-runtime")]
+    pub(crate) fn next_close_after(&self, after: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+        match after {
+            Some(after) => self.due.range(past(after)..).next().map(|(at, _)| *at),
+            None => self.next_close(),
+        }
     }
 
     /// What a close at `wm` does when nothing is due by then: move the

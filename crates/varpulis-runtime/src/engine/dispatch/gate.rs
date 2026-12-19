@@ -52,7 +52,9 @@
 //!   against the clocks they were last closed at, and what it starts above
 //!   (a pattern's run, a window whose events go on) can hold the streams
 //!   below back under the clocks: the pass left out goes before it
-//!   ([`CloseGate::owed_before`]);
+//!   ([`CloseGate::owed_before`]). What it opens can close once the clocks
+//!   are a span past it, which they can be already: a pass follows it then
+//!   ([`CloseGate::due_after`]);
 //! - an event that starts the clock of a type feeding a stream, an input
 //!   type or a type that streams make, from outside: held back by a span
 //!   on its way (a time window whose events go on, a `.watermark()` above),
@@ -183,12 +185,13 @@ impl CloseGate {
     /// What an event opens closes no sooner than a span after where it is
     /// filed, which is its time or later, or a deadline already waited for
     /// (see the module). So a span after its time is the earliest the gate
-    /// waits for from then on.
+    /// waits for from then on, the event's own pass among them: an event
+    /// behind the clocks can open what they have passed already, a run whose
+    /// deadline they passed, which one event at a time closes after it.
     pub(super) fn due_after(&mut self, at: DateTime<Utc>, read: bool, ran: bool) -> bool {
         if read && self.latest.is_none_or(|latest| at > latest) {
             self.latest = Some(at);
         }
-        let due = self.latest.is_some_and(|latest| latest >= self.next);
         if ran && at < self.lowers_below {
             if let Some(span) = self.span {
                 self.next = at
@@ -197,6 +200,7 @@ impl CloseGate {
                 self.lowers_below = at;
             }
         }
+        let due = self.latest.is_some_and(|latest| latest >= self.next);
         if !due {
             self.owed = true;
             self.closed = false;
@@ -396,7 +400,7 @@ pub(super) fn keyed_sessions(stream: &StreamDefinition) -> bool {
 
 /// The first time window of `stream`, the one a close takes from
 /// (`Engine::collect_clock_closes`).
-fn first_time_window(stream: &StreamDefinition) -> Option<&RuntimeOp> {
+pub(super) fn first_time_window(stream: &StreamDefinition) -> Option<&RuntimeOp> {
     stream
         .operations
         .iter()
@@ -414,7 +418,7 @@ fn first_time_window_mut(stream: &mut StreamDefinition) -> Option<&mut RuntimeOp
 /// The earliest time a close takes something from `stream`: its first time
 /// window's next close, and its pattern's earliest deadline when time
 /// completes it (`absences`).
-fn next_close(stream: &StreamDefinition, absences: bool) -> Option<DateTime<Utc>> {
+pub(super) fn next_close(stream: &StreamDefinition, absences: bool) -> Option<DateTime<Utc>> {
     let window = match first_time_window(stream) {
         Some(RuntimeOp::Window(window)) => match window {
             WindowType::Tumbling(w) => held(w),
@@ -438,7 +442,7 @@ fn next_close(stream: &StreamDefinition, absences: bool) -> Option<DateTime<Utc>
 
 /// When a close takes a window from `window`: when it is due while it holds
 /// an event; never while it holds none.
-fn held(window: &impl EventTimeWindow) -> Option<DateTime<Utc>> {
+pub(super) fn held(window: &impl EventTimeWindow) -> Option<DateTime<Utc>> {
     if window.is_empty() {
         None
     } else {
@@ -461,7 +465,7 @@ fn shortest_within(stream: &StreamDefinition) -> Option<Duration> {
 
 /// Whether a count window of `stream` passes its events on without an
 /// `.aggregate()` after it.
-fn count_window_goes_on(stream: &StreamDefinition) -> bool {
+pub(super) fn count_window_goes_on(stream: &StreamDefinition) -> bool {
     let ops = &stream.operations;
     ops.iter().enumerate().any(|(idx, op)| {
         let counts = matches!(

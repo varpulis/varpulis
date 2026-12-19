@@ -329,9 +329,20 @@ minute, 10 s apart, fed in time order one event at a time, the join pairs
 the 12 windows of each side, 9 while the input runs and 3 at its end, and
 drops none as late. Fed in batches, it gives the same: a batch gives what
 its events give one at a time, each event's windows closing before the
-next event of the batch runs. When one pass closes several windows, at the
-end of the input or after the clock jumps, the windows give their results
-stream after stream, and the join judges each by its clocks as above.
+next event of the batch runs. When one pass closes the windows of several
+streams, at the end of the input or after the clock jumps, it takes them in
+time order, the earliest last instant first, whatever stream holds them,
+and each result reaches the join before the next window closes. Within
+the pass, a join below two windowed streams takes their results as it
+takes the same results fed in time order after what the earlier passes
+gave it: none comes late for it behind a later result of the other stream
+from the same pass, but for two things that come after their time. The
+absences that a later result makes due come right after that result, in
+time order, and a window below waits for them; a window whose events go
+on gives them at their own times when it closes, with what they start or
+feed ([When windows close](windows-aggregations.md#when-windows-close)). A
+result older than a clock that an earlier pass moved is judged by that
+clock, as above.
 
 ### Snapshots
 

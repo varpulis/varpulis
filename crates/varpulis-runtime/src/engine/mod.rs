@@ -244,9 +244,14 @@ pub struct Engine {
     /// the next so that a close takes no allocation for it; empty between
     /// closes.
     pub(super) closes: Vec<dispatch::DatedEvents>,
-    /// The streams a pass on the clocks closed something of, ever: a window,
-    /// or an absence it completed, counted once per stream and pass. A
-    /// batch reads whether a pass closed anything from it
+    /// What a pass has worked out ahead for the streams after the first in
+    /// close order with streams below it and something due, by their place
+    /// in close order, kept from one pass to the next so that a pass takes
+    /// no allocation for them (`dispatch::pass`).
+    pub(super) pass_times: Vec<dispatch::Ahead>,
+    /// How often a pass on the clocks closed something of a stream, ever: a
+    /// window, or an absence it completed, counted once per stream and step
+    /// of a pass. A batch reads whether a pass closed anything from it
     /// (`dispatch::CloseGate`).
     pub(super) pass_closes: u64,
     /// What reaches each stream that declares `.allowed_lateness()`, which
@@ -454,6 +459,7 @@ impl Engine {
             window_close_order: None,
             batch_gate_shape: None,
             closes: Vec::new(),
+            pass_times: Vec::new(),
             pass_closes: 0,
             lateness_sources: None,
             made_unclocked: rustc_hash::FxHashSet::default(),
@@ -524,6 +530,7 @@ impl Engine {
                 window_close_order: None,
                 batch_gate_shape: None,
                 closes: Vec::new(),
+                pass_times: Vec::new(),
                 pass_closes: 0,
                 lateness_sources: None,
                 made_unclocked: rustc_hash::FxHashSet::default(),
@@ -2998,9 +3005,20 @@ impl Engine {
     /// burst in a log produces no alert, which for a detection product is
     /// precisely the burst that matters.
     ///
-    /// Every time window closes, upstream first, and what it emits reaches
-    /// the streams below, which read its name or the type of its
-    /// `.emit as`, before their own windows close, as on the event clock.
+    /// Every time window closes, and every absence whose deadline the clocks
+    /// have passed completes, a wait that an event behind the pattern's own
+    /// clock started included: the end of the input takes the clocks of the
+    /// types feeding a stream to the latest time read of them. A wait whose
+    /// deadline is later stays open. One pass takes these closes in time order,
+    /// the earliest last instant first and upstream first at one instant, and
+    /// an absence that a later result makes due right after that result: what
+    /// each gives reaches the streams below, which read its name or the type of
+    /// its `.emit as`, before the next close, as on the event clock. So the
+    /// results of `.aggregate()`s and the matches of absences come in time
+    /// order, but for two things that come after their time: an absence that a
+    /// later result makes due comes right after that result, before the windows
+    /// that wait for it, and a window whose events go on gives them at their
+    /// own times when it closes, with what they start or feed.
     /// Unbounded runs (`varpulis run`) must NOT call this: there, a window
     /// that has not closed is simply still filling.
     #[cfg(feature = "async-runtime")]

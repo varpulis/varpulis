@@ -480,8 +480,8 @@ fn a_count_window_result_carries_the_time_of_the_event_that_filled_it() {
 /// R10: a sequence takes results in the order they come out, and its steps
 /// go forward in time (H45). Each result of W1 carries the last instant of
 /// its hour and opens a window of W2, which comes out once the clock is 5
-/// minutes past it, after the results W1 gives in the same pass. A batch
-/// gives what its events give one by one.
+/// minutes past it: a pass that closes hours of W1 and windows of W2 gives
+/// them in time order. A batch gives what its events give one by one.
 #[test]
 fn a_sequence_over_a_window_and_the_window_over_it_pairs_them_as_they_come_out() {
     const CHAIN: &str = "stream W1 = A.window(1h).aggregate(n: count()).emit(n: n)\n\
@@ -494,24 +494,22 @@ fn a_sequence_over_a_window_and_the_window_over_it_pairs_them_as_they_come_out()
         ("A", 12000 * S, ""),
     ];
     let cases: [(&str, &[&str]); 2] = [
-        // W2's result of the first hour, at 64:59.999, comes out after W1's
-        // of the second, and takes W1's of the third, at 184:59.999. W2's
-        // of the second and third hours take W1's of the fourth.
+        // W2's result of the first hour, at 64:59.999, comes out before
+        // W1's of the second, at 120:59.999, which it takes; each later
+        // result of W2 takes W1's of the hour after its own.
         (
             "stream P = W2 as y -> W1 as x .within(3h).emit(s: y.s, n: x.n)\n",
             &[
-                r#"11099 {"n":1,"s":2.0}"#,
-                r#"15599 {"n":1,"s":1.0}"#,
+                r#"7259 {"n":1,"s":2.0}"#,
+                r#"11099 {"n":1,"s":1.0}"#,
                 r#"15599 {"n":1,"s":1.0}"#,
             ],
         ),
         (
             "stream P = W1 as x -> W2 as y .within(2h)\n    \
              .emit(n: x.n, s: y.s, xt: x.timestamp, yt: y.timestamp)\n",
-            // Each result of W1 takes the result of W2 that counted it: W2's
-            // of the first hour comes out after W1's of the second, and is
-            // dated before it, so W1's of the second takes W2's of the
-            // second.
+            // Each result of W1 takes the result of W2 that counted it,
+            // which comes out before W1's of the next hour.
             &[
                 r#"3899 {"n":2,"s":2.0,"xt":3599999,"yt":3899999}"#,
                 r#"7559 {"n":1,"s":1.0,"xt":7259999,"yt":7559999}"#,
