@@ -350,6 +350,24 @@ impl Run {
         }
     }
 
+    /// Under event time, start the run's WITHIN at `at` when `at` is before
+    /// its start, the deadline moving with it: the window starts at the
+    /// earliest event the run takes. An `and` takes its events in any order
+    /// and moves the start so. A run with no event-time deadline is left as
+    /// it is.
+    #[inline]
+    pub fn start_no_later_than(&mut self, at: DateTime<Utc>) {
+        if let (Some(start), Some(deadline)) =
+            (self.event_time_started_at, self.event_time_deadline)
+        {
+            if at < start {
+                let within = self.event_time_span().unwrap_or(deadline - start);
+                self.event_time_started_at = Some(at);
+                self.event_time_deadline = Some(time_range::add(at, within));
+            }
+        }
+    }
+
     /// Push a matched event onto the run's stack and update captured aliases.
     pub fn push(&mut self, event: SharedEvent, alias: Option<String>) {
         self.took(&event);

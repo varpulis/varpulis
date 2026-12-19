@@ -1111,6 +1111,31 @@ does not keep the state of a `.forecast()` (above).
   call of the next event the pattern takes, and at the end of the input at
   the latest.
 
+### Fixed: a snapshot of v0.11.0 restores the runs of its patterns
+
+- A MessagePack snapshot (`binary-codec`) that v0.11.0 wrote restores with
+  the runs of its patterns, as its JSON does. A run's checkpoint holds
+  first the fields v0.11.0 writes, in its order, then the fields added
+  since. A run in a MessagePack snapshot that an unreleased build wrote
+  with its wall-clock deadline before its partition key is refused with an
+  error: no release writes that layout.
+- v0.11.0 runs every pattern on processing time, and its snapshot holds no
+  deadline of a run. On event time, the default, a run it wrote restores
+  with the start, the deadline and the `within` of a run that read the
+  same events: it starts at the event that opened it, or at the earliest
+  event of an `and` that opens the pattern, and ends one `within` later.
+  On processing time (`VARPULIS_SASE_TIME=processing`), it ends one
+  `within` after the restore, as a run that starts then. A run written on
+  one time mode and restored on the other gets its deadline in the same
+  way, and a run whose snapshot holds the deadline of the mode it is
+  restored on keeps it.
+- A run that a snapshot of v0.11.0 holds at the step before a negated
+  step waits out the absence from the restore on, as a run that takes
+  that step does: it raises its alert at its deadline, and the forbidden
+  event ends it. v0.11.0 does not watch a negated step: a forbidden event
+  that comes before the snapshot does not end the run, which raises its
+  alert all the same.
+
 ### Fixed: a count window's result carries the time of the event that filled it
 
 - The result of an `.aggregate()` over a count window, plain, sliding or

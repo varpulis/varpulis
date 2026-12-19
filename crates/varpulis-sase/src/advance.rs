@@ -2143,18 +2143,12 @@ fn fits_event_time(run: &Run, event: &SharedEvent) -> bool {
 }
 
 /// [`fits_event_time`], and when `event` is the earliest so far, start the
-/// window at it.
+/// window at it ([`Run::start_no_later_than`]).
 fn admit_event_time(run: &mut Run, event: &SharedEvent) -> bool {
     if !fits_event_time(run, event) {
         return false;
     }
-    if let (Some(start), Some(deadline)) = (run.event_time_started_at, run.event_time_deadline) {
-        if event.timestamp < start {
-            let within = run.event_time_span().unwrap_or(deadline - start);
-            run.event_time_started_at = Some(event.timestamp);
-            run.event_time_deadline = Some(varpulis_core::time_range::add(event.timestamp, within));
-        }
-    }
+    run.start_no_later_than(event.timestamp);
     true
 }
 

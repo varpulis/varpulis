@@ -168,9 +168,9 @@ impl RunCheckpointExt for Run {
             stack,
             captured,
             // Both wall-clock fields are absolute instants, not monotonic
-            // offsets, so they survive a restart verbatim. Resetting them to
-            // `now()` restarted the WITHIN clock on every restore, which made
-            // a restored partial match immortal under processing time.
+            // offsets, so they come back as written. A run whose checkpoint
+            // has no deadline for the engine's time semantics gets one from
+            // `SaseEngine::resume_after_restore`, once every run is back.
             //
             // A time kept in milliseconds comes back held to the clocks'
             // range: a deadline held at their last instant comes back there
