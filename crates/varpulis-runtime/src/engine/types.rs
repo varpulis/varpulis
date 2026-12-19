@@ -443,6 +443,10 @@ pub struct StreamDefinition {
     /// which keep the types their `emit` names: the end of its pipeline
     /// passes them on without giving them its name.
     pub keeps_types: bool,
+    /// Whether its results reach the output when it emits nothing: it has
+    /// a `.process()` or a `.to()`. Set at load from its operators, whose
+    /// kinds a reload that keeps the stream keeps.
+    pub forwards_outputs: bool,
     pub source: RuntimeSource,
     /// What the stream runs. A path that changes them places its
     /// `.aggregate()`s anew ([`Self::place_aggregates`]).

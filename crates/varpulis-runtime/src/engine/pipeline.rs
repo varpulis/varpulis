@@ -2029,9 +2029,9 @@ fn execute_op_common(
 ///
 /// `unread`: no stream reads the stream's results. They then pass through
 /// without the copy that gives them the stream's name, unless the stream
-/// forwards them to the output ([`super::Engine::forwards_outputs`]), where
-/// they carry its name as they do on every path. The events a `.process()`
-/// made keep the types their `emit` names.
+/// forwards them to the output ([`StreamDefinition::forwards_outputs`]),
+/// where they carry its name as they do on every path. The events a
+/// `.process()` made keep the types their `emit` names.
 pub fn execute_pipeline_sync(
     stream: &mut StreamDefinition,
     initial_events: Vec<SharedEvent>,
@@ -2102,7 +2102,7 @@ pub fn execute_pipeline_sync(
     // stream reads the results and the stream does not forward them.
     let output_events = if stream.keeps_types
         || !emitted_events.is_empty()
-        || (unread && !super::Engine::forwards_outputs(stream))
+        || (unread && !stream.forwards_outputs)
     {
         current_events
     } else {

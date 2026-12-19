@@ -434,6 +434,20 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "7:1:",
         "function 'f' emits `Other` in the `.process()` of 'S', and 'Other' is a stream",
     ),
+    // A type a function emits, or an `.emit as` names, that is a named
+    // pattern's name: a stream that reads that name reads the pattern.
+    (
+        "event T:\n    n: int\nfn f(n: int):\n    emit P(n: n)\npattern P = T as a -> T as b within \
+         5s\nstream S = T\n    .process(f(n))\nstream R = P\n    .emit(n: a.n)\n",
+        "6:1:",
+        "function 'f' emits `P` in the `.process()` of 'S', and 'P' is a pattern",
+    ),
+    (
+        "event T:\n    n: int\npattern P = T as a -> T as b within 5s\nstream S = T\n    \
+         .emit as P(n: n)\nstream R = P\n    .emit(n: a.n)\n",
+        "4:1:",
+        "stream 'S' emits `as P`, and 'P' is a pattern",
+    ),
     // Streams that read each other in a circle through a function's `emit`:
     // one stream, then two.
     (
@@ -791,6 +805,80 @@ fn the_working_forms_of_what_a_process_refuses_load() {
     if let Err(e) = Program::compile_with(own, &options) {
         panic!("{e}\n{own}");
     }
+}
+
+/// The hint for a stream that reads by its name a stream whose results do
+/// not carry it says what to read where it reads that stream, and keeps
+/// what else it reads: in a `merge()`, a `join()`, a sequence, a `.not()`
+/// and a named pattern's step, for a `.process()` stream and an `.emit as`
+/// stream alike. A stream that reads it as its whole source is told what to
+/// read in its place.
+#[test]
+fn the_hint_keeps_the_readers_other_inputs() {
+    let options = CompileOptions::new().timer_clock(TimerClock::EventTime);
+    let head = "event T:\n    n: int\nevent U:\n    n: int\nevent Z:\n    n: int\nfn f(n: int):\n    \
+                emit X(n: n)\n    emit Y(n: n)\nstream S = T\n    .process(f(n))\nstream E = T\n    \
+                .emit as Z(n: n)\n";
+    let mut failures = Vec::new();
+    for (reader, made, emitted) in [
+        (
+            "stream R = merge({read}, U)\n    .emit(n: n)\n",
+            "in its `merge()`, read `X` and `Y` where it reads 'S'",
+            "in its `merge()`, read `Z` where it reads 'E'",
+        ),
+        (
+            "stream R = join({read}, U)\n    .on({read}.n == U.n)\n    .window(5s)\n    \
+             .emit(a: U.n)\n",
+            "in its `join()`, read `X` or `Y` where it reads 'S'",
+            "in its `join()`, read `Z` where it reads 'E'",
+        ),
+        (
+            "stream R = U as u\n    -> {read} as s\n    .within(5s)\n    .emit(a: u.n)\n",
+            "in its sequence, read `X` or `Y` where it reads 'S'",
+            "in its sequence, read `Z` where it reads 'E'",
+        ),
+        (
+            "stream R = {read} as s\n    -> U as u\n    .within(5s)\n    .emit(a: u.n)\n",
+            "in its sequence, read `X` or `Y` where it reads 'S'",
+            "in its sequence, read `Z` where it reads 'E'",
+        ),
+        (
+            "stream R = U as u\n    -> U as v\n    .within(5s)\n    .not({read})\n    \
+             .emit(a: u.n)\n",
+            "in its `.not()`, read `X` or `Y` where it reads 'S'",
+            "in its `.not()`, read `Z` where it reads 'E'",
+        ),
+        (
+            "pattern P = U as u -> {read} as s within 5s\nstream R = P\n    .emit(a: u.n)\n",
+            "in pattern 'P', read `X` or `Y` where it reads 'S'",
+            "in pattern 'P', read `Z` where it reads 'E'",
+        ),
+        (
+            "stream R = {read}\n    .emit(n: n)\n",
+            "read the types it gives: `stream R = merge(X, Y)`",
+            "read `Z`: `stream R = Z`",
+        ),
+    ] {
+        for (read, want) in [("S", made), ("E", emitted)] {
+            let vpl = format!("{head}{}", reader.replace("{read}", read));
+            let said = match Program::compile_with(&vpl, &options) {
+                Ok(_) => {
+                    failures.push(format!("loads:\n{vpl}"));
+                    continue;
+                }
+                Err(e) => e.to_string(),
+            };
+            let hint = said
+                .lines()
+                .skip_while(|l| !l.contains("error[E043]"))
+                .find_map(|l| l.trim_start().strip_prefix("hint: "))
+                .unwrap_or("");
+            if hint != want {
+                failures.push(format!("hint `{hint}`, not `{want}`:\n{said}\n{vpl}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n---\n"));
 }
 
 /// What the checks of PR 5 refuse, written so that it has a value or a

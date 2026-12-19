@@ -1,8 +1,9 @@
 //! What a host gets from a stream, read or not. The events a function's
 //! `emit X` makes in a stream's `.process()` are `X` events, which the host
 //! gets under the stream that made them, with its `.to()`; a stream with a
-//! `.to()` and no `.emit()` gives its results under its name. A stream that
-//! reads them changes nothing of what the host gets.
+//! `.to()` and no `.emit()` gives its results under its name, and so does a
+//! `.process()` stream that builds its events again with `.aggregate()`. A
+//! stream that reads them changes nothing of what the host gets.
 
 use varpulis_engine::{Emit, Event, Program};
 
@@ -79,6 +80,32 @@ fn a_stream_gives_its_host_the_same_whether_a_stream_reads_it_or_not() {
             assert_eq!(shown(read, "S"), want, "{path}, read:\n{stream}");
             let r: Vec<String> = (1..=4).map(|n| format!("R R none n={n}")).collect();
             assert_eq!(shown(read, "R"), r, "{path}, read:\n{stream}");
+        }
+    }
+}
+
+/// A `.process()` stream that builds its events again with `.aggregate()`
+/// gives them under its name, typed `S`, whether a stream reads them or
+/// not, with its sink when it has a `.to()`.
+#[test]
+fn a_process_stream_that_ends_with_an_aggregate_gives_its_name_read_or_not() {
+    let stream = "stream S = T\n    .process(f(n))\n    .window(2)\n    .aggregate(n: count())\n";
+    let reader = "stream R = S\n    .emit(n: n)\n";
+    for (to, sink) in [("", "none"), ("    .to(Out)\n", "Out")] {
+        let want = vec![format!("S S {sink} n=2"); 2];
+        let unread = given(&format!("{HEAD}{stream}{to}"));
+        let read = given(&format!("{HEAD}{stream}{to}\n{reader}"));
+        for (path, (unread, read)) in ["one at a time", "as a batch"]
+            .into_iter()
+            .zip(unread.iter().zip(read.iter()))
+        {
+            assert_eq!(shown(unread, "S"), want, "{path}, unread:\n{stream}{to}");
+            assert_eq!(shown(read, "S"), want, "{path}, read:\n{stream}{to}");
+            assert_eq!(
+                shown(read, "R"),
+                vec!["R R none n=2"; 2],
+                "{path}, read:\n{stream}{to}"
+            );
         }
     }
 }

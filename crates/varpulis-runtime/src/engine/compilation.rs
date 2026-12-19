@@ -463,11 +463,15 @@ impl Engine {
         };
 
         self.forget_what_clocks_wait_for();
+        let forwards_outputs = runtime_ops
+            .iter()
+            .any(|op| matches!(op, RuntimeOp::Process(_) | RuntimeOp::To(_)));
         let mut stream = StreamDefinition {
             name: name.to_string(),
             name_arc: Arc::from(name),
             carries: results.types(name).into_iter().map(Arc::from).collect(),
             keeps_types: results.made(),
+            forwards_outputs,
             source: runtime_source,
             operations: runtime_ops,
             aggregates: Box::default(),

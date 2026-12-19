@@ -1127,10 +1127,11 @@ does not keep the state of a `.forecast()` (above).
   fed one event at a time or in batches. The streams that read `X` get
   it, the output and a `.to()` written after the `.process()` see `X`
   under `event_type`, and `Program` gives it in an `Emit` whose `stream`
-  is the stream's name, the name the WASM build gives its output. It
-  keeps that type until an operator after the `.process()` builds other
-  events: `.emit()` and `.aggregate()` give events under the stream's
-  name, `.emit as T()` events of type `T`.
+  is the stream's name. The output of the WASM build names the stream
+  under `stream` and the type under `event_type`. It keeps that type until
+  an operator after the `.process()` builds other events: `.emit()`,
+  `.aggregate()` and `.forecast()` give events under the stream's name,
+  `.emit as T()` events of type `T`.
 - The load works out the types each stream's results carry: for a
   `.process()` stream, every type an `emit` may make in a function its
   call reaches, directly or through other functions. A stream that reads
@@ -1138,31 +1139,48 @@ does not keep the state of a `.forecast()` (above).
   name, is refused (E043), and the message names the types to read.
   Read them (`stream R = X`, or `merge(X, Y)` for several), or end the
   `.process()` stream with `.emit(...)` to give its results under its
-  name. A `.process()` whose functions emit nothing gives no event, and a
-  stream that reads it by its name is refused too.
+  name. A stream that reads it in a `merge()`, a `join()`, a sequence, a
+  `.not()` or a named pattern is told which types to read there. A
+  `.process()` whose functions emit nothing gives no event, and a stream
+  that reads it by its name is refused too.
 - Two streams whose functions may emit one type are refused (E043), and
   so is a type a function emits that is another stream's name: an event
   is told apart by its type. Read what both streams read in one stream,
   with `merge()`, and call `.process()` there once, or end one of them
   with `.emit(...)`.
+- A type a function emits, or an `.emit as` names, that is a named
+  pattern's name is refused (E043): a stream that reads that name reads
+  the pattern. Give the type or the pattern another name.
 - Streams that read each other in a circle through a function's `emit`
   are refused (E042): `stream S = X.process(f(n))`, where `f` emits `X`,
   reads its own events.
-- A host or a sink's consumer that takes the results of a `.process()`
-  stream by the stream's name finds them under the types the functions
-  emit, unless the stream ends with `.emit(...)`.
+- A host or a sink's consumer finds the results of a `.process()` stream
+  under the types its functions emit, unless an operator after the
+  `.process()` builds other events: `.emit()`, `.aggregate()` and
+  `.forecast()` give them the stream's name, `.emit as T()` the type `T`.
+  `Program` gives them in an `Emit` whose `stream` is the stream's name,
+  whether a stream reads them or not, and a Vejas detect unit publishes
+  them on `<root>.detect.<unit>.<stream>` when the `.to()` names no topic.
+  A consumer that took them under the type a function emits there takes
+  them under the stream's name.
 - A stream may read a type a function emits without an `event`
   declaration for it (E033).
 
-### Fixed: a sync host's `.to()` sink gets the results of a stream no stream reads
+### Fixed: in a sync host, a stream's results carry one type, read or not, and reach its `.to()` sink
 
-- A stream that passes its events on, with a `.to()` and no `.emit()`, as
-  `stream S = T.where(n > 0).to(Out)` does, gives its results under its
-  name whether a stream reads them or not, in the hosts that run the
-  sync engine (`Program`, `varpulis simulate`, a Vejas detect unit) and
-  in the WASM build. `Program` hands them to the stream's `.to()` sink.
-  Within each host, a stream's results carry one type whether a stream
-  reads them or not.
+- Within each host, a stream's results carry one type whether a stream
+  reads them or not, with a `.to()` or without. A stream with a `.to()`
+  or a `.process()` and no `.emit()`, as `stream S = T.where(n > 0).to(Out)`
+  and `stream S = T.process(f(n)).window(2).aggregate(c: count())` are,
+  gives its results under its name in the hosts that run the sync engine
+  (`Program`, `varpulis simulate`, a Vejas detect unit) and in the WASM
+  build, unless they are the events a function made, which carry the
+  types their `emit` names. `Program` hands them to the stream's `.to()`
+  sink.
+- A host that took the results of such a stream no stream read under
+  another type, `T` for the first stream above or `AggregationResult` for
+  the second, in `Emit::stream` or the subject of a Vejas detect unit,
+  takes them under the stream's name.
 
 ### Fixed: a stream takes each result of its own context's streams once
 

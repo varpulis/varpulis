@@ -20,7 +20,7 @@
 //! `);
 //!
 //! const outputs = engine.processEvent('{"event_type":"Sensor","temperature":150,"zone":"A"}');
-//! // outputs: [{"stream":"Hot","event":{"zone":"A","temp":150},"timestamp":"..."}]
+//! // outputs: [{"stream":"Hot","event_type":"Hot","event":{"zone":"A","temp":150},"timestamp":"..."}]
 //! ```
 
 use serde::Serialize;
@@ -117,7 +117,12 @@ struct LoadResult {
 /// JSON result for event processing.
 #[derive(Serialize)]
 struct OutputEvent {
+    /// The stream the output came from.
     stream: String,
+    /// The event's type: the stream's name, the `T` of its `.emit as T()`,
+    /// or the type a function's `emit` gave it in its `.process()`.
+    event_type: String,
+    /// The event's fields.
     event: serde_json::Value,
     timestamp: String,
 }
@@ -444,8 +449,9 @@ fn json_value_to_core_value(v: &serde_json::Value) -> Option<varpulis_core::Valu
     }
 }
 
-/// An output, named by its stream: the event's type, or the stream whose
-/// results carry that type in place of its name.
+/// An output, with its event's type and the stream it came from: the
+/// stream whose results carry that type in place of its name, else the
+/// stream of that name.
 fn event_to_output(
     event: varpulis_core::Event,
     emitted_types: &std::collections::BTreeMap<String, String>,
@@ -454,11 +460,13 @@ fn event_to_output(
     for (key, value) in &event.data {
         fields.insert(key.to_string(), core_value_to_json(value));
     }
+    let event_type = event.event_type.to_string();
     OutputEvent {
         stream: emitted_types
-            .get(event.event_type.as_ref())
+            .get(&event_type)
             .cloned()
-            .unwrap_or_else(|| event.event_type.to_string()),
+            .unwrap_or_else(|| event_type.clone()),
+        event_type,
         event: serde_json::Value::Object(fields),
         timestamp: event.timestamp.to_rfc3339(),
     }
@@ -587,22 +595,33 @@ mod tests {
     }
 
     /// A `.process()` whose function emits `X`, and a `.where()` with no
-    /// `.emit()`, each with a `.to()`: their outputs are named by the
+    /// `.emit()`, each with a `.to()`, and a `.process()` stream that builds
+    /// its events again with `.aggregate()`: their outputs are named by the
     /// stream, whether a stream reads them or not.
     #[test]
     fn test_a_stream_is_named_the_same_whether_a_stream_reads_it_or_not() {
         let head = "connector Out = console()\n\nevent T:\n    n: int\n\nfn f(n: int):\n    emit X(n: n)\n\n";
-        for (stream, reader) in [
+        for (stream, reader, ns) in [
             (
                 "stream S = T\n    .process(f(n))\n    .to(Out)\n",
                 "stream R = X\n    .emit(n: n)\n",
+                &[1, 2][..],
             ),
             (
                 "stream S = T\n    .where(n > 0)\n    .to(Out)\n",
                 "stream R = S\n    .emit(n: n)\n",
+                &[1, 2][..],
+            ),
+            (
+                "stream S = T\n    .process(f(n))\n    .window(2)\n    .aggregate(n: count())\n",
+                "stream R = S\n    .emit(n: n)\n",
+                &[2][..],
             ),
         ] {
-            let want = vec!["\"S\" n=1".to_string(), "\"S\" n=2".to_string()];
+            let named = |name: &str| -> Vec<String> {
+                ns.iter().map(|n| format!("\"{name}\" n={n}")).collect()
+            };
+            let want = named("S");
             let unread = outputs_of(&format!("{head}{stream}"), "S");
             let read = format!("{head}{stream}\n{reader}");
             assert_eq!(unread, [want.clone(), want.clone()], "unread:\n{stream}");
@@ -611,8 +630,74 @@ mod tests {
                 [want.clone(), want],
                 "read:\n{stream}"
             );
-            let r = vec!["\"R\" n=1".to_string(), "\"R\" n=2".to_string()];
+            let r = named("R");
             assert_eq!(outputs_of(&read, "R"), [r.clone(), r], "read:\n{stream}");
+        }
+    }
+
+    /// The outputs of `stream` in `program` for `T` events 1 and 2, fed one
+    /// at a time and as one batch: each as its stream, its event's type and
+    /// its `n`.
+    fn typed_outputs(program: &str, stream: &str) -> [Vec<String>; 2] {
+        let of = |result: &str| -> Vec<String> {
+            let json: serde_json::Value = serde_json::from_str(result).unwrap();
+            json["outputs"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{result}"))
+                .iter()
+                .filter(|o| o["stream"] == stream)
+                .map(|o| format!("{} {} n={}", o["stream"], o["event_type"], o["event"]["n"]))
+                .collect()
+        };
+        let mut one = WasmEngine::new();
+        let loaded = one.load(program);
+        assert!(loaded.contains("\"ok\":true"), "{loaded}\n{program}");
+        let mut each = of(&one.process_event(r#"{"event_type":"T","n":1}"#));
+        each.extend(of(&one.process_event(r#"{"event_type":"T","n":2}"#)));
+        let mut batch = WasmEngine::new();
+        batch.load(program);
+        let all =
+            of(&batch.process_batch(r#"[{"event_type":"T","n":1},{"event_type":"T","n":2}]"#));
+        [each, all]
+    }
+
+    /// Each output carries its event's type next to its stream: the type a
+    /// function's `emit` names, whether a stream reads it or not, `T` after
+    /// `.emit as T()`, and the stream's name after `.emit()`.
+    #[test]
+    fn test_each_output_carries_its_type() {
+        let head = "event T:\n    n: int\n\nfn sort_out(n: int):\n    if n % 2 == 0:\n        emit Even(n: n)\n    else:\n        emit Odd(n: n)\n\n";
+        let sorted = "stream S = T\n    .process(sort_out(n))\n";
+        let want = vec![
+            "\"S\" \"Odd\" n=1".to_string(),
+            "\"S\" \"Even\" n=2".to_string(),
+        ];
+        for program in [
+            format!("{head}{sorted}"),
+            format!("{head}{sorted}\nstream R = Even\n    .emit(n: n)\n"),
+        ] {
+            assert_eq!(
+                typed_outputs(&program, "S"),
+                [want.clone(), want.clone()],
+                "{program}"
+            );
+        }
+        let read = format!("{head}{sorted}\nstream R = Even\n    .emit(n: n)\n");
+        let r = vec!["\"R\" \"R\" n=2".to_string()];
+        assert_eq!(typed_outputs(&read, "R"), [r.clone(), r]);
+        for (stream, ty) in [
+            ("stream S = T\n    .emit as Alert(n: n)\n", "Alert"),
+            ("stream S = T\n    .emit(n: n)\n", "S"),
+        ] {
+            let want = vec![
+                format!("\"S\" \"{ty}\" n=1"),
+                format!("\"S\" \"{ty}\" n=2"),
+            ];
+            assert_eq!(
+                typed_outputs(&format!("{head}{stream}"), "S"),
+                [want.clone(), want],
+                "{stream}"
+            );
         }
     }
 

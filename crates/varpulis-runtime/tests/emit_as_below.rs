@@ -886,7 +886,10 @@ async fn a_restore_brings_back_the_clock_of_a_type_made_and_fed_from_outside() {
 /// A watermark from outside that starts the clock of a type `S` makes
 /// holds the readers of that type back as an event of it would, whether
 /// it comes before the clocks are worked out or after: the outside events
-/// at 50 and 200 s reach `W`'s windows, none late.
+/// at 50 and 200 s reach `W`'s windows, none late. The clock of `A`,
+/// through `S`, holds them back too: the outside event at 1000 s comes
+/// while `S`'s minute from 700 s is open, and `S`'s result for that
+/// minute, given once `A` is at 1500 s, shares a window with it.
 #[tokio::test]
 async fn an_outside_watermark_of_a_made_type_holds_its_readers_back() {
     for form in FORMS {
@@ -899,6 +902,8 @@ async fn an_outside_watermark_of_a_made_type_holds_its_readers_back() {
             outside(form, 50),
             outside(form, 200),
             outside(form, 400),
+            outside(form, 1000),
+            a("a", 1500, 1),
         ];
         let mut gives = Vec::new();
         for watermark_first in [true, false] {
@@ -927,6 +932,13 @@ async fn an_outside_watermark_of_a_made_type_holds_its_readers_back() {
         }
         assert_eq!(gives[1], gives[0], "{form:?}");
         assert_eq!(gives[0].1, 0, "{form:?}: {:?}", gives[0].0);
+        for window in ["W@349999999999 c=4 n=202", "W@1059999999998 c=2 n=101"] {
+            assert!(
+                gives[0].0.iter().any(|r| r == window),
+                "{form:?}: no {window} in {:?}",
+                gives[0].0
+            );
+        }
     }
 }
 

@@ -776,11 +776,7 @@ impl Engine {
                     // This is true when there are no .emit() events AND the stream has
                     // a .process() UDF or a .to() sink (so sink events appear in the
                     // live event stream / WebSocket relay).
-                    let send_outputs = result.emitted_events.is_empty()
-                        && stream
-                            .operations
-                            .iter()
-                            .any(|op| matches!(op, RuntimeOp::Process(_) | RuntimeOp::To(_)));
+                    let send_outputs = result.emitted_events.is_empty() && stream.forwards_outputs;
 
                     // What the stream emits goes out once the streams below
                     // have run.
@@ -2904,7 +2900,7 @@ impl Engine {
         let Some(stream) = self.streams.get_mut(stream_name) else {
             return Ok(());
         };
-        let forwards = Self::forwards_outputs(stream);
+        let forwards = stream.forwards_outputs;
         let dated = date_aggregates(stream, start_idx, ended);
         let result = pipeline::execute_pipeline(
             stream,
@@ -2947,15 +2943,6 @@ impl Engine {
         self.run_async_chain(Some(first), downstream).await
     }
 
-    /// Whether a stream's outputs reach the output channel when it emits
-    /// nothing: a `.process()` or `.to()` stream.
-    pub(super) fn forwards_outputs(stream: &StreamDefinition) -> bool {
-        stream
-            .operations
-            .iter()
-            .any(|op| matches!(op, RuntimeOp::Process(_) | RuntimeOp::To(_)))
-    }
-
     /// Run what a close took from a stream through the rest of its pipeline,
     /// from `start_idx`: send what it emits, and pass what it outputs to the
     /// streams below, all under the meter in force of its input event,
@@ -2977,7 +2964,7 @@ impl Engine {
             return Ok(());
         };
         let routed = output_routed(&self.router, stream);
-        let forwards = Self::forwards_outputs(stream);
+        let forwards = stream.forwards_outputs;
         let dated = date_aggregates(stream, start_idx, ended);
         let result = pipeline::execute_pipeline_sync(
             stream,
@@ -3199,11 +3186,7 @@ impl Engine {
 
                 // If .process() or .to() was used but no .emit(), send output_events
                 // to the output channel so they appear in the live event stream.
-                let forward_outputs = !has_emitted
-                    && stream
-                        .operations
-                        .iter()
-                        .any(|op| matches!(op, RuntimeOp::Process(_) | RuntimeOp::To(_)));
+                let forward_outputs = !has_emitted && stream.forwards_outputs;
                 if forward_outputs {
                     self.output_events_emitted += result.output_events.len() as u64;
                     emitted_batch
@@ -3473,11 +3456,7 @@ impl Engine {
 
         // If .process() or .to() was used but no .emit(), send output_events
         // to the output channel so they appear in the live event stream.
-        let forward_outputs = !has_emitted
-            && stream
-                .operations
-                .iter()
-                .any(|op| matches!(op, RuntimeOp::Process(_) | RuntimeOp::To(_)));
+        let forward_outputs = !has_emitted && stream.forwards_outputs;
         if forward_outputs {
             *output_events_emitted += result.output_events.len() as u64;
             emitted_batch.extend(

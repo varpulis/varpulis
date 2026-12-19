@@ -1311,29 +1311,59 @@ fn named_patterns(program: &Program) -> BTreeMap<&str, &SasePatternExpr> {
         .collect()
 }
 
-/// The names a stream reads, each given to `read`: each name of its
-/// source, the types of the steps of a named pattern it reads in the
-/// pattern's place, and the type of each step of its sequence and of each
-/// `.not()`. Each comes with the named pattern it is read through, if any.
+/// Where a stream reads a name ([`each_name_read`]).
+#[derive(Clone, Copy)]
+enum Place<'a> {
+    /// Its whole source: `stream R = S`.
+    Source,
+    /// Its source, with an alias or a filter, or from a connector.
+    Aliased,
+    /// A branch of its `merge()`.
+    Merge,
+    /// A branch of its `join()`.
+    Join,
+    /// A step of its sequence.
+    Step,
+    /// Its `.not()`.
+    Not,
+    /// A step of the named pattern it reads.
+    Pattern(&'a str),
+}
+
+/// The names a stream reads, each given to `read` with where it reads it:
+/// each name of its source, the types of the steps of a named pattern it
+/// reads in the pattern's place, and the type of each step of its sequence
+/// and of each `.not()`.
 fn each_name_read<'a>(
     patterns: &BTreeMap<&'a str, &'a SasePatternExpr>,
     source: &'a StreamSource,
     ops: &'a [StreamOp],
-    mut read: impl FnMut(&'a str, Option<&'a str>),
+    mut read: impl FnMut(&'a str, Place<'a>),
 ) {
+    let sequence = ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_)));
+    let place = match source {
+        StreamSource::Merge(_) => Place::Merge,
+        StreamSource::Join(_) => Place::Join,
+        StreamSource::Sequence(_) => Place::Step,
+        _ if sequence => Place::Step,
+        StreamSource::Ident(_) => Place::Source,
+        _ => Place::Aliased,
+    };
     for name in super::at_load::source_names(source) {
         match patterns.get(name) {
             Some(expr) => {
                 for item in expr.items() {
-                    read(item.event_type.trim_start_matches('!'), Some(name));
+                    read(item.event_type.trim_start_matches('!'), Place::Pattern(name));
                 }
             }
-            None => read(name, None),
+            None => read(name, place),
         }
     }
     for op in ops {
-        if let StreamOp::FollowedBy(clause) | StreamOp::Not(clause) = op {
-            read(&clause.event_type, None);
+        match op {
+            StreamOp::FollowedBy(clause) => read(&clause.event_type, Place::Step),
+            StreamOp::Not(clause) => read(&clause.event_type, Place::Not),
+            _ => {}
         }
     }
 }
@@ -1392,16 +1422,18 @@ pub fn emitted_types(program: &Program) -> std::collections::BTreeMap<String, St
 /// does a function that runs `emit Alert(...)` in a stream's `.process()`.
 /// The streams that read `Alert` get them, and a host is told the stream
 /// they came from. Refused: a type two streams give, or that is another
-/// stream's name, whose events cannot be told apart, and a stream that
+/// stream's name, whose events cannot be told apart, or a named pattern's
+/// name, which a stream that reads it reads in its place; and a stream that
 /// reads by its name a stream whose results do not carry it, which would
 /// get nothing: as its source, a branch of a merge or a join, a step of its
 /// sequence, a `.not()`, or a step of the named pattern it reads
-/// ([`stream_reads`]).
+/// ([`stream_reads`]). Its hint says what to read in that place.
 pub(super) fn check_result_types(v: &mut Validator, program: &Program) {
     let results = stream_results(program);
     if results.values().all(|r| *r == Results::Name) {
         return;
     }
+    let patterns = named_patterns(program);
     // The streams in the order they are declared, each once.
     let mut order: Vec<(&str, Span)> = Vec::new();
     for stmt in &program.statements {
@@ -1425,25 +1457,30 @@ pub(super) fn check_result_types(v: &mut Validator, program: &Program) {
                     givers.insert(ty, stream);
                 }
             }
-            if ty != stream && results.contains_key(ty) {
-                let (message, hint) = match given {
-                    Results::Made(made) => (
-                        format!(
-                            "{} `{ty}` in the `.process()` of '{stream}', and '{ty}' is a \
-                             stream: their events cannot be told apart",
-                            functions_emit(made.get(ty))
-                        ),
-                        "give the type or the stream another name".to_string(),
+            // A type named like another stream or a named pattern: a
+            // stream that reads the name reads that one.
+            let named = if ty != stream && results.contains_key(ty) {
+                Some(("stream", "their events cannot be told apart".to_string()))
+            } else if patterns.contains_key(ty) {
+                Some(("pattern", format!("a stream that reads `{ty}` reads the pattern")))
+            } else {
+                None
+            };
+            if let Some((what, why)) = named {
+                let giver = match given {
+                    Results::Made(made) => format!(
+                        "{} `{ty}` in the `.process()` of '{stream}'",
+                        functions_emit(made.get(ty))
                     ),
-                    _ => (
-                        format!(
-                            "stream '{stream}' emits `as {ty}`, and '{ty}' is a stream: their \
-                             events cannot be told apart"
-                        ),
-                        "give the type or the stream another name".to_string(),
-                    ),
+                    _ => format!("stream '{stream}' emits `as {ty}`"),
                 };
-                v.emit_with_hint(Severity::Error, span, TYPED_EMIT, message, hint);
+                v.emit_with_hint(
+                    Severity::Error,
+                    span,
+                    TYPED_EMIT,
+                    format!("{giver}, and '{ty}' is a {what}: {why}"),
+                    format!("give the type or the {what} another name"),
+                );
             }
         }
     }
@@ -1458,7 +1495,6 @@ pub(super) fn check_result_types(v: &mut Validator, program: &Program) {
     if misread.is_empty() {
         return;
     }
-    let patterns = named_patterns(program);
     let mut reads = Vec::new();
     for stmt in &program.statements {
         let Stmt::StreamDecl {
@@ -1471,12 +1507,12 @@ pub(super) fn check_result_types(v: &mut Validator, program: &Program) {
             continue;
         };
         reads.clear();
-        each_name_read(&patterns, source, ops, |read, via| reads.push((read, via)));
+        each_name_read(&patterns, source, ops, |read, place| reads.push((read, place)));
         for &(stream, given) in &misread {
-            let Some(&(_, via)) = reads.iter().find(|(read, _)| *read == stream) else {
+            let Some(&(_, place)) = reads.iter().find(|(read, _)| *read == stream) else {
                 continue;
             };
-            let (message, hint) = read_by_name(reader, stream, given, via);
+            let (message, hint) = read_by_name(reader, stream, given, place);
             v.emit_with_hint(Severity::Error, stmt.span, TYPED_EMIT, message, hint);
         }
     }
@@ -1549,14 +1585,15 @@ fn listed(items: &[String], last: &str) -> String {
     }
 }
 
-/// The message and the hint for `reader`, which reads by its name the
-/// stream `stream`, whose results do not carry it, as its own source or
-/// through the named pattern `via`.
+/// The message and the hint for `reader`, which reads by its name, at
+/// `place`, the stream `stream`, whose results do not carry it. The hint
+/// names the types to read in that place, and keeps what else `reader`
+/// reads.
 fn read_by_name(
     reader: &str,
     stream: &str,
     gives: &Results<'_>,
-    via: Option<&str>,
+    place: Place<'_>,
 ) -> (String, String) {
     let (what, types) = match gives {
         Results::Made(made) if made.is_empty() => (
@@ -1582,32 +1619,40 @@ fn read_by_name(
         Results::Name => (String::new(), vec![stream]),
     };
     let quoted: Vec<String> = types.iter().map(|ty| format!("`{ty}`")).collect();
-    match via {
-        Some(pattern) => (
+    let message = match place {
+        Place::Pattern(pattern) => format!(
+            "pattern '{pattern}', which stream '{reader}' reads, has a step that reads \
+             '{stream}', {what}"
+        ),
+        _ => format!("stream '{reader}' reads '{stream}', {what}"),
+    };
+    // A merge takes every type the stream gives; the other places one.
+    let hint = match (place, types.as_slice()) {
+        (_, []) => no_event_hint(stream),
+        (Place::Source, [ty]) => format!("read `{ty}`: `stream {reader} = {ty}`"),
+        (Place::Source, _) => format!(
+            "read the types it gives: `stream {reader} = merge({})`",
+            types.join(", ")
+        ),
+        (Place::Merge, _) => format!(
+            "in its `merge()`, read {} where it reads '{stream}'",
+            listed(&quoted, "and")
+        ),
+        (place, _) => {
+            let within = match place {
+                Place::Join => "in its `join()`, ".to_string(),
+                Place::Step => "in its sequence, ".to_string(),
+                Place::Not => "in its `.not()`, ".to_string(),
+                Place::Pattern(pattern) => format!("in pattern '{pattern}', "),
+                Place::Source | Place::Aliased | Place::Merge => String::new(),
+            };
             format!(
-                "pattern '{pattern}', which stream '{reader}' reads, has a step that reads \
-                 '{stream}', {what}"
-            ),
-            match types.as_slice() {
-                [] => no_event_hint(stream),
-                _ => format!(
-                    "in pattern '{pattern}', read {} where it reads '{stream}'",
-                    listed(&quoted, "or")
-                ),
-            },
-        ),
-        None => (
-            format!("stream '{reader}' reads '{stream}', {what}"),
-            match types.as_slice() {
-                [] => no_event_hint(stream),
-                [ty] => format!("read `{ty}`: `stream {reader} = {ty}`"),
-                _ => format!(
-                    "read the types it gives: `stream {reader} = merge({})`",
-                    types.join(", ")
-                ),
-            },
-        ),
-    }
+                "{within}read {} where it reads '{stream}'",
+                listed(&quoted, "or")
+            )
+        }
+    };
+    (message, hint)
 }
 
 /// The hint for a stream read by its name whose `.process()` gives no
