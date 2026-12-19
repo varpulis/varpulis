@@ -1514,7 +1514,7 @@ pub(super) fn check_result_types(v: &mut Validator, program: &Program) {
         };
         reads.clear();
         each_name_read(&patterns, source, ops, |read, place| {
-            reads.push((read, place))
+            reads.push((read, place));
         });
         for &(stream, given) in &misread {
             let Some(&(_, place)) = reads.iter().find(|(read, _)| *read == stream) else {
