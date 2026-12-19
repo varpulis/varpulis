@@ -1264,6 +1264,15 @@ async fn in_contexts(
     input: Vec<Event>,
     results: usize,
 ) -> BTreeMap<String, Vec<String>> {
+    in_contexts_until(streams, input, ("S", results)).await
+}
+
+/// [`in_contexts`], waiting for `results` events of type `given.0`.
+async fn in_contexts_until(
+    streams: &str,
+    input: Vec<Event>,
+    (given, results): (&str, usize),
+) -> BTreeMap<String, Vec<String>> {
     let mut src = format!("context c1\ncontext c2\n\n{streams}");
     for c in ["c1", "c2"] {
         src += &format!("\nstream Done_{c} = Mark_{c}\n    .context({c})\n    .emit(c: \"{c}\")\n");
@@ -1281,7 +1290,7 @@ async fn in_contexts(
     }
     let count = |got: &[Event], ty: &str| got.iter().filter(|e| &*e.event_type == ty).count();
     let mut got = Vec::new();
-    receive_until(&mut output_rx, &mut got, |got| count(got, "S") >= results).await;
+    receive_until(&mut output_rx, &mut got, |got| count(got, given) >= results).await;
     for c in ["c1", "c2"] {
         let mark = Event::new(format!("Mark_{c}"));
         orchestrator.process(Arc::new(mark)).await.unwrap();
@@ -1350,6 +1359,22 @@ async fn a_stream_reading_a_stream_of_another_context_takes_each_result_once() {
         .await;
         assert_eq!(got.get("U"), Some(&results), "{gives:?}: {got:?}");
     }
+}
+
+/// The events a function emits in the `.process()` of `S`, of `c1`, are
+/// `X` events: the streams that read `X` take each of them once, in `S`'s
+/// context and in another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_streams_that_read_what_a_function_emits_take_it_once_in_each_context() {
+    let streams = "fn f(v: int):\n    emit X(n: v)\n\nstream S = A\n    .context(c1)\n    \
+                   .process(f(v))\n\nstream T = X\n    .context(c1)\n    .emit(n: n)\n\n\
+                   stream U = X\n    .context(c2)\n    .emit(n: n)\n";
+    let (input, results) = Gives::Raw.input();
+    let got = in_contexts_until(streams, input, ("X", results.len())).await;
+    assert_eq!(got.get("X"), Some(&results), "{got:?}");
+    assert_eq!(got.get("T"), Some(&results), "{got:?}");
+    assert_eq!(got.get("U"), Some(&results), "{got:?}");
+    assert_eq!(got.get("S"), None, "{got:?}");
 }
 
 /// `S` read in its own context and in another, whichever reader comes

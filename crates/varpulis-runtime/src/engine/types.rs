@@ -433,6 +433,16 @@ pub struct StreamDefinition {
     /// Cached `Arc<str>` of the stream name — avoids repeated `String→Arc<str>` conversions
     /// in the hot path (output event renaming, emit/sequence event construction).
     pub name_arc: Arc<str>,
+    /// The types its results carry, in name order: its name, the type of
+    /// its `.emit as`, or each type an `emit` names in the functions its
+    /// last `.process()` calls ([`varpulis_core::validate::results`]). The
+    /// streams below it read them. Set at load, and again by a reload,
+    /// whose functions may emit other types.
+    pub carries: Box<[Arc<str>]>,
+    /// Whether its results are the events its last `.process()` makes,
+    /// which keep the types their `emit` names: the end of its pipeline
+    /// passes them on without giving them its name.
+    pub keeps_types: bool,
     pub source: RuntimeSource,
     /// What the stream runs. A path that changes them places its
     /// `.aggregate()`s anew ([`Self::place_aggregates`]).

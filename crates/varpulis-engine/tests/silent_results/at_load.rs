@@ -386,6 +386,68 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "5:1:",
         "stream 'S' emits `as Alert`, and 'Alert' is a stream",
     ),
+    // A3p: a stream that reads by its name a `.process()` stream, whose
+    // events are the types its functions emit.
+    (
+        "event T:\n    n: int\nfn f(n: int):\n    emit X(n: n)\nstream S = T\n    \
+         .process(f(n))\nstream R = S\n    .emit(n: n)\n",
+        "7:1:",
+        "stream 'R' reads 'S', whose events are `X` events, which function 'f' emits in its \
+         `.process()`",
+    ),
+    // Two types, emitted by a function the one `.process()` calls reaches,
+    // read in a step of a named pattern.
+    (
+        "event T:\n    n: int\nfn g(n: int):\n    emit X(n: n)\n    emit Y(n: n)\nfn f(n: int):\n    \
+         g(n)\nstream S = T\n    .process(f(n))\npattern P = S as s -> T as t within 1m\n\
+         stream R = P\n    .emit(n: s.n)\n",
+        "11:1:",
+        "pattern 'P', which stream 'R' reads, has a step that reads 'S', whose events are `X` \
+         and `Y` events, which function 'g' emits in its `.process()`",
+    ),
+    // A `.process()` whose functions emit nothing gives no event.
+    (
+        "event T:\n    n: int\nfn h(n: int) -> int:\n    return n + 1\nstream S = T\n    \
+         .process(h(n))\nstream R = S\n    .emit(n: n)\n",
+        "7:1:",
+        "stream 'R' reads 'S', which gives no event: no function its `.process()` calls emits one",
+    ),
+    // Two streams whose functions emit one type, or one that emits it `as`.
+    (
+        "event T:\n    n: int\nfn f(n: int):\n    emit X(n: n)\nstream S1 = T\n    \
+         .process(f(n))\nstream S2 = T\n    .where(n > 0)\n    .process(f(n))\n",
+        "7:1:",
+        "streams 'S1' and 'S2' both give `X` events (function 'f' emits `X` in the `.process()` \
+         of 'S1', and function 'f' emits `X` in the `.process()` of 'S2')",
+    ),
+    (
+        "event T:\n    n: int\nevent X:\n    n: int\nfn f(n: int):\n    emit X(n: n)\n\
+         stream S1 = T\n    .emit as X(n: n)\nstream S2 = T\n    .process(f(n))\n",
+        "9:1:",
+        "streams 'S1' and 'S2' both give `X` events ('S1' emits `as X`, and function 'f' emits \
+         `X` in the `.process()` of 'S2')",
+    ),
+    // A type a function emits that is another stream's name.
+    (
+        "event T:\n    n: int\nfn f(n: int):\n    emit Other(n: n)\nstream Other = T\n    \
+         .emit(n: n)\nstream S = T\n    .process(f(n))\n",
+        "7:1:",
+        "function 'f' emits `Other` in the `.process()` of 'S', and 'Other' is a stream",
+    ),
+    // Streams that read each other in a circle through a function's `emit`:
+    // one stream, then two.
+    (
+        "event T:\n    n: int\nfn f(n: int):\n    emit X(n: n)\nstream S = X\n    \
+         .process(f(n))\n",
+        "5:1:",
+        "stream 'S' reads `X`, which function 'f' emits in its `.process()`: its own events",
+    ),
+    (
+        "event T:\n    n: int\nfn f(n: int):\n    emit X(n: n)\nfn g(n: int):\n    emit Y(n: n)\n\
+         stream S = merge(T, Y)\n    .process(f(n))\nstream R = X\n    .process(g(n))\n",
+        "9:1:",
+        "streams read each other in a circle: R -> S -> R",
+    ),
     // M15: a closure that ends the pattern, under `.longest()` or
     // `.subsets()`, gives its match when its `within` passes. With none,
     // nothing ends it: the stream never emitted.
@@ -688,6 +750,44 @@ fn check_and_load_refuse_the_same_programs_with_the_same_message() {
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n---\n"));
+}
+
+/// What a `.process()` gives, read as it is given, loads: the types its
+/// functions emit, a type a function emits that no event declares, the
+/// stream's name once an operator after the `.process()` builds events
+/// under it, a function that emits the stream's own name, one function
+/// shared by streams that end with `.emit()`, whichever comes first, and a
+/// function that emits nothing shared by two streams.
+#[test]
+fn the_working_forms_of_what_a_process_refuses_load() {
+    let options = CompileOptions::new().timer_clock(TimerClock::EventTime);
+    let head = "event T:\n    n: int\nevent Z:\n    n: int\nfn f(n: int):\n    emit X(n: n)\n    \
+                emit Y(n: n)\n";
+    for streams in [
+        "stream S = T\n    .process(f(n))\nstream R = merge(X, Y)\n    .emit(n: n)\n",
+        "stream S = T\n    .process(f(n))\n    .where(n > 0)\nstream R = X\n    .emit(n: n)\n",
+        "stream S = T\n    .process(f(n))\n    .emit(n: n)\nstream R = S\n    .emit(n: n)\n",
+        "stream S = T\n    .process(f(n))\n    .emit as Z(n: n)\nstream R = Z\n    .emit(n: n)\n",
+        "stream S = T\n    .process(f(n))\n    .window(1m)\n    .aggregate(n: count())\n\
+         stream R = S\n    .emit(n: n)\n",
+        "stream S1 = T\n    .process(f(n))\n    .emit(n: n)\nstream S2 = T\n    .process(f(n))\n    \
+         .emit(n: n)\n",
+        "stream S1 = T\n    .process(f(n))\n    .emit(n: n)\nstream S2 = T\n    .process(f(n))\n\
+         stream R = Y\n    .emit(n: n)\n",
+        "fn h(n: int) -> int:\n    return n + 1\nfn g1(n: int):\n    emit X1(n: h(n))\n\
+         fn g2(n: int):\n    emit X2(n: h(n))\nstream S1 = T\n    .process(g1(n))\n\
+         stream S2 = T\n    .process(g2(n))\nstream R = merge(X1, X2)\n    .emit(n: n)\n",
+    ] {
+        let vpl = format!("{head}{streams}");
+        if let Err(e) = Program::compile_with(&vpl, &options) {
+            panic!("{e}\n{vpl}");
+        }
+    }
+    let own = "event T:\n    n: int\nfn f(n: int):\n    emit S(n: n)\nstream S = T\n    \
+               .process(f(n))\nstream R = S\n    .emit(n: n)\n";
+    if let Err(e) = Program::compile_with(own, &options) {
+        panic!("{e}\n{own}");
+    }
 }
 
 /// What the checks of PR 5 refuse, written so that it has a value or a

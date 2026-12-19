@@ -76,7 +76,9 @@ pub struct WasmEngine {
     engine: Engine,
     program_source: String,
     program_loaded: bool,
-    /// The type each `.emit as T` names, and the stream that emits it.
+    /// The types the results of streams carry in place of their names (an
+    /// `.emit as T`, or an `emit` in a function their `.process()` calls),
+    /// each with its stream.
     emitted_types: std::collections::BTreeMap<String, String>,
 }
 
@@ -443,7 +445,7 @@ fn json_value_to_core_value(v: &serde_json::Value) -> Option<varpulis_core::Valu
 }
 
 /// An output, named by its stream: the event's type, or the stream whose
-/// `.emit as T` names it.
+/// results carry that type in place of its name.
 fn event_to_output(
     event: varpulis_core::Event,
     emitted_types: &std::collections::BTreeMap<String, String>,
@@ -556,6 +558,62 @@ mod tests {
         let outputs = json["outputs"].as_array().unwrap();
         assert_eq!(outputs.len(), 1, "{result}");
         assert_eq!(outputs[0]["stream"], "S");
+    }
+
+    /// The outputs of `program` for `T` events 1 and 2, fed one at a time
+    /// to an engine and as one batch to another: for each, the outputs of
+    /// `stream`, as its name and the output's `n`.
+    fn outputs_of(program: &str, stream: &str) -> [Vec<String>; 2] {
+        let of = |result: &str| -> Vec<String> {
+            let json: serde_json::Value = serde_json::from_str(result).unwrap();
+            json["outputs"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{result}"))
+                .iter()
+                .filter(|o| o["stream"] == stream)
+                .map(|o| format!("{} n={}", o["stream"], o["event"]["n"]))
+                .collect()
+        };
+        let mut one = WasmEngine::new();
+        let loaded = one.load(program);
+        assert!(loaded.contains("\"ok\":true"), "{loaded}\n{program}");
+        let mut each = of(&one.process_event(r#"{"event_type":"T","n":1}"#));
+        each.extend(of(&one.process_event(r#"{"event_type":"T","n":2}"#)));
+        let mut batch = WasmEngine::new();
+        batch.load(program);
+        let all =
+            of(&batch.process_batch(r#"[{"event_type":"T","n":1},{"event_type":"T","n":2}]"#));
+        [each, all]
+    }
+
+    /// A `.process()` whose function emits `X`, and a `.where()` with no
+    /// `.emit()`, each with a `.to()`: their outputs are named by the
+    /// stream, whether a stream reads them or not.
+    #[test]
+    fn test_a_stream_is_named_the_same_whether_a_stream_reads_it_or_not() {
+        let head = "connector Out = console()\n\nevent T:\n    n: int\n\nfn f(n: int):\n    emit X(n: n)\n\n";
+        for (stream, reader) in [
+            (
+                "stream S = T\n    .process(f(n))\n    .to(Out)\n",
+                "stream R = X\n    .emit(n: n)\n",
+            ),
+            (
+                "stream S = T\n    .where(n > 0)\n    .to(Out)\n",
+                "stream R = S\n    .emit(n: n)\n",
+            ),
+        ] {
+            let want = vec!["\"S\" n=1".to_string(), "\"S\" n=2".to_string()];
+            let unread = outputs_of(&format!("{head}{stream}"), "S");
+            let read = format!("{head}{stream}\n{reader}");
+            assert_eq!(unread, [want.clone(), want.clone()], "unread:\n{stream}");
+            assert_eq!(
+                outputs_of(&read, "S"),
+                [want.clone(), want],
+                "read:\n{stream}"
+            );
+            let r = vec!["\"R\" n=1".to_string(), "\"R\" n=2".to_string()];
+            assert_eq!(outputs_of(&read, "R"), [r.clone(), r], "read:\n{stream}");
+        }
     }
 
     #[test]
