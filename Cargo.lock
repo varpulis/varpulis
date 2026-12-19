@@ -5808,6 +5808,7 @@ name = "varpulis-engine"
 version = "0.11.0"
 dependencies = [
  "chrono",
+ "rmp-serde",
  "serde_json",
  "thiserror 2.0.18",
  "varpulis-core",

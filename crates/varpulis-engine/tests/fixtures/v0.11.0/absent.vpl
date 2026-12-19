@@ -1,0 +1,17 @@
+# An A that no B of its key follows within 30 seconds.
+
+event A:
+    k: str
+    v: int
+
+event B:
+    k: str
+    v: int
+
+pattern Unanswered =
+    A as a
+    -> NOT B where k == a.k
+    within 30s
+
+stream Alerts = Unanswered
+    .emit(k: a.k, v: a.v)

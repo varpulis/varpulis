@@ -1,0 +1,12 @@
+# The events `placed.vpl` is fed. The snapshots hold the first 4: the A of
+# w at 10:00:00, the B of w at 10:20:00, then the A of x and the D of p,
+# both stamped before the range of the clocks. No D comes before the D of
+# p. The B of x comes after the hour of an A at 10:00:00, inside the hour
+# of one at 10:20:00; the E of p after the hour of a D at 10:20:00.
+A 2026-11-29T10:00:00Z k=w v=0
+B 2026-11-29T10:20:00Z k=w v=1
+A 1600-01-01T00:00:00Z k=x v=2
+D 1600-01-01T00:00:00Z k=p v=3
+B 2026-11-29T11:05:00Z k=x v=4
+C 2026-11-29T11:10:00Z k=x v=5
+E 2026-11-29T11:25:00Z k=p v=6

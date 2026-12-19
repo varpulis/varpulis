@@ -84,6 +84,37 @@ pub struct SerializableEvent {
     pub timestamp_ns: Option<i64>,
 }
 
+impl SerializableEvent {
+    /// The event's time: to the nanosecond when the checkpoint holds it,
+    /// else to the millisecond; `None` for a count of milliseconds no date
+    /// holds.
+    pub(crate) fn time(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        match self.timestamp_ns {
+            Some(ns) => Some(chrono::DateTime::from_timestamp_nanos(ns)),
+            None => chrono::DateTime::from_timestamp_millis(self.timestamp_ms),
+        }
+    }
+
+    /// Whether the engine reads the event's time: a date inside the
+    /// clocks' range ([`varpulis_core::time_range`]).
+    pub(crate) fn time_in_range(&self) -> bool {
+        self.time().is_some_and(varpulis_core::time_range::holds)
+    }
+
+    /// The event's time when it was read: it carries no
+    /// `@time_unreadable` and the engine reads it
+    /// ([`Self::time_in_range`]).
+    pub(crate) fn time_read(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let unreadable = matches!(
+            self.fields
+                .get(varpulis_core::event_time::TIME_UNREADABLE_FIELD),
+            Some(SerializableValue::Bool(true))
+        );
+        self.time()
+            .filter(|&time| !unreadable && varpulis_core::time_range::holds(time))
+    }
+}
+
 /// Serializable value type
 ///
 /// Written as its variant around its content: `{"Int":7}`, `"Null"`,
@@ -190,12 +221,9 @@ impl From<&Event> for SerializableEvent {
 
 impl From<SerializableEvent> for Event {
     fn from(se: SerializableEvent) -> Self {
+        let timestamp = se.time().unwrap_or_else(chrono::Utc::now);
         let mut event = Self::new(se.event_type);
-        event.timestamp = match se.timestamp_ns {
-            Some(ns) => chrono::DateTime::from_timestamp_nanos(ns),
-            None => chrono::DateTime::from_timestamp_millis(se.timestamp_ms)
-                .unwrap_or_else(chrono::Utc::now),
-        };
+        event.timestamp = timestamp;
         for (k, v) in se.fields {
             event.data.insert(k.into(), serializable_to_value(v));
         }
@@ -2179,12 +2207,12 @@ fn run_within(run: &RunCheckpoint) -> bool {
         captured,
         event_time_started_at_ms: _,
         event_time_deadline_ms: _,
-        deadline_ms: _,
-        started_at_ms: _,
         partition_key,
         invalidated: _,
         pending_negation_count: _,
         kleene_events,
+        deadline_ms: _,
+        started_at_ms: _,
         and_completed: _,
         and_waiting,
         and_anchored: _,
@@ -2281,13 +2309,14 @@ pub struct SaseCheckpoint {
 
 /// Checkpoint for a single SASE+ run (partial match).
 ///
-/// `#[non_exhaustive]`: this is a serialization DTO for engine-internal state
-/// and it gains fields whenever the engine learns to preserve more of a partial
-/// match across a restart — `deadline_ms` and `started_at_ms` below are the
-/// latest, added because a restored run used to lose its WITHIN bound entirely
-/// and become immortal. Exhaustive literal construction from outside the crate
-/// was never a contract worth keeping; sealing it now means this is the last
-/// time adding a field breaks a downstream build.
+/// The binary codec writes it as a positional array. The fields v0.11.0
+/// writes come first, in its order, so that its binary snapshots restore;
+/// every field after them has a default, for a checkpoint written without
+/// it, and a new field goes last.
+///
+/// `#[non_exhaustive]`: a serialization DTO for engine-internal state, which
+/// gains a field whenever the engine keeps more of a partial match across a
+/// restart. It is not built field by field outside the crate.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RunCheckpoint {
@@ -2301,16 +2330,6 @@ pub struct RunCheckpoint {
     pub event_time_started_at_ms: Option<i64>,
     /// Event-time deadline (ms since epoch)
     pub event_time_deadline_ms: Option<i64>,
-    /// Wall-clock WITHIN deadline (ms since epoch) for runs under
-    /// processing-time semantics. `None` under event time, or when the
-    /// pattern carries no WITHIN. Absent from checkpoints written before the
-    /// field existed, which restore as `None` (the old, lossy behaviour).
-    #[serde(default)]
-    pub deadline_ms: Option<i64>,
-    /// Wall-clock start of the run (ms since epoch), so a restored run reports
-    /// its true match duration instead of restarting the clock.
-    #[serde(default)]
-    pub started_at_ms: Option<i64>,
     /// Partition key value
     pub partition_key: Option<SerializableValue>,
     /// Whether the run is invalidated
@@ -2319,6 +2338,19 @@ pub struct RunCheckpoint {
     pub pending_negation_count: usize,
     /// Kleene capture events (ZDD rebuilt on restore)
     pub kleene_events: Option<Vec<SerializableEvent>>,
+    // The fields above are the ones v0.11.0 writes, in its order.
+    /// Wall-clock WITHIN deadline (ms since epoch) of a run under processing
+    /// time. `None` under event time, or when the pattern carries no WITHIN.
+    /// A run restored under processing time without it, from a checkpoint
+    /// written under event time or by v0.11.0, gets the restore's time plus
+    /// the WITHIN (`SaseEngine::resume_after_restore`).
+    #[serde(default)]
+    pub deadline_ms: Option<i64>,
+    /// Wall-clock start of the run (ms since epoch), from which a restored
+    /// run reports its match duration. A run restored without it starts at
+    /// the restore.
+    #[serde(default)]
+    pub started_at_ms: Option<i64>,
     /// For a run inside an `and`: which of its operands have matched, in
     /// source order. Their events are in `stack` and `captured`. Absent
     /// from checkpoints written before `and` existed in the language.
@@ -2338,7 +2370,7 @@ pub struct RunCheckpoint {
     pub or_families: Vec<OrFamilyCheckpoint>,
     // New fields go last: the binary codec writes this struct as a
     // positional array, so a field inserted earlier shifts the ones after it.
-    /// The same instant to the nanosecond. The oldest run is the one an
+    /// `started_at_ms` to the nanosecond. The oldest run is the one an
     /// `EvictOldest` run cap evicts, and runs a few microseconds apart (a
     /// copy forked into an `or` keeps the start of the run it was copied
     /// from) would tie at the millisecond and swap places after a restore.

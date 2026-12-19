@@ -1,0 +1,8 @@
+# The events `outside.vpl` is fed. The snapshots hold the first 3: the A of
+# x is stamped before the range of the clocks, the A of y after it.
+A 2026-11-29T10:00:00Z k=w v=0
+A 1600-01-01T00:00:00Z k=x v=1
+A 2300-01-01T00:00:00Z k=y v=2
+B 2026-11-29T10:00:10Z k=w v=3
+B 2026-11-29T10:00:20Z k=x v=4
+B 2026-11-29T10:00:30Z k=y v=5

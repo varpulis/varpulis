@@ -334,11 +334,17 @@ impl Run {
     /// the last instant the clocks hold is that instant
     /// ([`varpulis_core::time_range::add_std`]).
     pub fn with_event_time_deadline(mut self, timeout: Duration) -> Self {
+        self.set_event_time_deadline(timeout);
+        self
+    }
+
+    /// [`Self::with_event_time_deadline`] in place.
+    #[inline]
+    pub(crate) fn set_event_time_deadline(&mut self, timeout: Duration) {
         if let Some(started_at) = self.event_time_started_at {
             self.event_time_within = Some(timeout);
             self.event_time_deadline = Some(time_range::add_std(started_at, timeout));
         }
-        self
     }
 
     /// The run's event-time WITHIN as a span: the one its deadline was set
@@ -347,6 +353,24 @@ impl Run {
         match self.event_time_within {
             Some(within) => Some(time_range::delta(within)),
             None => Some(self.event_time_deadline? - self.event_time_started_at?),
+        }
+    }
+
+    /// Under event time, start the run's WITHIN at `at` when `at` is before
+    /// its start, the deadline moving with it: the window starts at the
+    /// earliest event the run takes. An `and` takes its events in any order
+    /// and moves the start so. A run with no event-time deadline is left as
+    /// it is.
+    #[inline]
+    pub(crate) fn start_no_later_than(&mut self, at: DateTime<Utc>) {
+        if let (Some(start), Some(deadline)) =
+            (self.event_time_started_at, self.event_time_deadline)
+        {
+            if at < start {
+                let within = self.event_time_span().unwrap_or(deadline - start);
+                self.event_time_started_at = Some(at);
+                self.event_time_deadline = Some(time_range::add(at, within));
+            }
         }
     }
 

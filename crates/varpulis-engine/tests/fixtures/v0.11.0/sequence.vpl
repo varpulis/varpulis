@@ -1,0 +1,37 @@
+# A sequence, with a window of each minute, a sliding window, a window of
+# each minute for each key, a watermark and a variable beside it.
+
+event A:
+    k: str
+    v: int
+
+event B:
+    k: str
+    v: int
+
+var seen: int = 0
+
+stream Rise = A as a
+    -> B where k == a.k and v > a.v as b
+    .within(1h)
+    .emit(k: a.k, from: a.v, to: b.v)
+
+stream PerMinute = A
+    .window(1m)
+    .aggregate(n: count(), total: sum(v))
+    .emit(n: n, total: total)
+
+stream Recent = A
+    .window(1m, sliding: 10s)
+    .aggregate(n: count(), total: sum(v))
+    .emit(n: n, total: total)
+
+stream PerKey = B
+    .partition_by(k)
+    .window(1m)
+    .aggregate(n: count(), top: max(v))
+    .emit(n: n, top: top)
+
+stream Late = A
+    .watermark(out_of_order: 5m)
+    .emit(k: k)

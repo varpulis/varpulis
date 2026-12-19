@@ -1,0 +1,18 @@
+# A sequence for each key.
+
+event A:
+    k: str
+    v: int
+
+event B:
+    k: str
+    v: int
+
+pattern Rise =
+    A as a
+    -> B where v > a.v as b
+    within 1h
+    partition by k
+
+stream Rises = Rise
+    .emit(k: a.k, from: a.v, to: b.v)

@@ -1,0 +1,51 @@
+# The program of `layout.*`: a sequence, with a window of each minute, a
+# sliding window, a window of each minute for each key, a join, a
+# watermark, a distinct, a limit and a variable beside it. This engine runs
+# no join, distinct or limit: it is not compiled here, its checkpoint only
+# read.
+
+event A:
+    k: str
+    v: int
+
+event B:
+    k: str
+    v: int
+
+var seen: int = 0
+
+stream Rise = A as a
+    -> B where k == a.k and v > a.v as b
+    .within(1h)
+    .emit(k: a.k, from: a.v, to: b.v)
+
+stream PerMinute = A
+    .window(1m)
+    .aggregate(n: count(), total: sum(v))
+    .emit(n: n, total: total)
+
+stream Recent = A
+    .window(1m, sliding: 10s)
+    .aggregate(n: count(), total: sum(v))
+    .emit(n: n, total: total)
+
+stream PerKey = B
+    .partition_by(k)
+    .window(1m)
+    .aggregate(n: count(), top: max(v))
+    .emit(n: n, top: top)
+
+stream FirstKeys = A
+    .watermark(out_of_order: 5m)
+    .distinct(k)
+    .limit(10)
+    .emit(k: k)
+
+stream SA = A
+
+stream SB = B
+
+stream Both = join(SA, SB)
+    .on(SA.k == SB.k)
+    .window(5m)
+    .emit(k: SA.k, a: SA.v, b: SB.v)
