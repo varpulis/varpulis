@@ -1369,11 +1369,12 @@ impl SaseEngine {
     }
 
     /// Whether a pass of the host gives the pattern, from now on, what the
-    /// closes above it give, in time order. While it does, a match that the
-    /// cleanup an event starts with completes, dated after that event, is
-    /// held, and the host gives it at its deadline in the pass
-    /// ([`Self::take_held_before`], [`Self::complete_through`]). A pass
-    /// gives every match it holds before it ends.
+    /// closes above it give, in time order. While it does, the cleanup an
+    /// event starts with returns what it completes in time order, and a
+    /// match it completes dated after that event is held: the host gives it
+    /// at its deadline in the pass ([`Self::take_held_before`],
+    /// [`Self::complete_through`]). A pass gives every match it holds
+    /// before it ends.
     pub fn set_in_pass(&mut self, in_pass: bool) {
         debug_assert!(
             in_pass || self.held.is_empty(),
@@ -1390,11 +1391,14 @@ impl SaseEngine {
 
     /// The cleanup an event starts with, before it runs: end the runs whose
     /// deadline the watermark has passed, and return the matches that
-    /// completes. In a pass ([`Self::set_in_pass`]), under event time, a
-    /// match dated after the event, which an event behind the watermark can
-    /// complete, is held instead: the pass gives it at its deadline, in
-    /// time order with what it closes, and before the first event it gives
-    /// the pattern past that deadline.
+    /// completes, in the order it ends the runs: the order the pattern
+    /// started them, and a partitioned pattern's partition after partition.
+    /// In a pass ([`Self::set_in_pass`]), under event time, it returns them
+    /// in time order, as a close gives them, and a match dated after the
+    /// event, which an event behind the watermark can complete, is held
+    /// instead: the pass gives it at its deadline, in time order with what
+    /// it closes, and before the first event it gives the pattern past that
+    /// deadline.
     fn cleanup_before(&mut self, event: &varpulis_core::Event) -> Vec<MatchResult> {
         let at = event.timestamp;
         let mut completed = self.cleanup_timeouts();
@@ -1414,6 +1418,8 @@ impl SaseEngine {
                 }
                 self.give_held_before(at, &mut completed);
             }
+            // In time order, as a close gives them.
+            completed.sort_by_key(|done| done.completed_at);
         }
         self.note_behind(at);
         completed

@@ -1086,10 +1086,10 @@ does not keep the state of a `.forecast()` (above).
   next close.
 - So one pass gives the results of `.aggregate()`s and the matches of
   absences in time order, but for two things that come after their time.
-  An absence that a later result makes due comes right after that result,
-  before the windows that wait for it. A window whose events go on gives
-  them at their own times when it closes, and what they start or feed
-  comes then.
+  The absences that a later result makes due come right after that
+  result, in time order, before the windows that wait for them. A window
+  whose events go on gives them at their own times when it closes, and
+  what they start or feed comes then.
 - Within the pass, a join, a sequence or an absence below two windowed
   streams takes their results as it takes the same results fed in time
   order after what the earlier passes gave it: a join drops none of them

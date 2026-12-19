@@ -9,15 +9,15 @@
 //! takes its place at its deadline, or, when a later result makes it due,
 //! right after that result. So it gives the results of `.aggregate()`s
 //! and the matches of absences in time order, but for two things that
-//! come after their time: an absence that a later result makes due comes
-//! right after that result, before the windows that wait for it, and a
-//! window whose events go on gives them at their own times when it closes,
-//! with what they start or feed. Within the pass, a join, a sequence or an
-//! absence below two windowed streams takes their results as it takes the
-//! same results fed in time order after what the earlier passes gave it,
-//! but for those two things. A result behind the clock its type has
-//! reached is late, and the lateness rules apply to it as to an input
-//! event.
+//! come after their time: the absences that a later result makes due come
+//! right after that result, in time order, before the windows that wait
+//! for them, and a window whose events go on gives them at their own times
+//! when it closes, with what they start or feed. Within the pass, a join, a
+//! sequence or an absence below two windowed streams takes their results
+//! as it takes the same results fed in time order after what the earlier
+//! passes gave it, but for those two things. A result behind the clock its
+//! type has reached is late, and the lateness rules apply to it as to an
+//! input event.
 
 use std::time::{Duration as StdDuration, Instant};
 
@@ -1952,6 +1952,140 @@ async fn a_window_below_one_whose_events_go_on_closes_right_after_it_gives_them(
             if engine == "async" {
                 assert!(!run.of(&["J"]).is_empty(), "{what}");
             }
+        }
+    }
+}
+
+/// `X`, a window over `A`, holds every wait of `G` until its first result,
+/// which reaches the pattern past all of them.
+const ENDED_TOGETHER: &str = "stream X = A
+    .window(1m)
+    .aggregate(g: last(g), n: count())
+    .emit(g: g, n: n)
+
+pattern G =
+    B as y
+    -> NOT X where g == y.g
+    within 5s
+
+";
+
+/// The first result of `X`, in the pass after `A` at 100 s, ends every
+/// wait of `G` as it reaches the pattern, which ends its runs in the order
+/// it started them, and a partitioned pattern's partition after partition:
+/// two keys whose waits end in turn, and starts out of order. The pass
+/// gives the matches right after that result, in time order, on both
+/// engines, one event at a time and in one batch.
+#[tokio::test]
+async fn the_waits_one_result_ends_come_in_time_order() {
+    let cases: [(&str, &str, Vec<Event>, &[&str]); 2] = [
+        (
+            "partitioned",
+            "stream Q = G\n    .partition_by(g)\n    .emit(u: y.u)\n",
+            vec![
+                ev("B", "a1", "ka", 10),
+                ev("B", "b1", "kb", 15),
+                ev("B", "a2", "ka", 20),
+            ],
+            &[
+                "Q@15000000000 u=\"a1\"",
+                "Q@20000000000 u=\"b1\"",
+                "Q@25000000000 u=\"a2\"",
+            ],
+        ),
+        (
+            "out of order",
+            "stream Q = G\n    .emit(u: y.u)\n",
+            vec![ev("B", "b12", "k1", 12), ev("B", "b10", "k2", 10)],
+            &["Q@15000000000 u=\"b10\"", "Q@17000000000 u=\"b12\""],
+        ),
+    ];
+    for (kind, below, starts, wanted) in cases {
+        let src = format!("{AB}{ENDED_TOGETHER}{below}");
+        let mut input = starts;
+        input.push(ev("A", "z", "z", 30));
+        input.push(ev("A", "z", "z", 100));
+        for feed in FEEDS {
+            for (engine, run) in [
+                ("sync", run_sync(&src, &input, feed)),
+                ("async", run_async(&src, &input, feed).await),
+            ] {
+                let pass = of(run.last_call(), &["X", "Q"]);
+                let what = format!("{kind}, {engine} {feed:?}: {pass:?}");
+                let (first, matches) = pass.split_first().expect(&what);
+                assert_eq!(first, "X@89999999999 g=\"z\" n=1", "{what}");
+                assert_eq!(matches, wanted, "{what}");
+                assert_eq!(run.late, 0, "{what}");
+            }
+        }
+    }
+}
+
+/// `U` over `A`, its results two at a time through `C`, a count window
+/// whose events go on, into `V`, held back five minutes; `W`, over other
+/// events of `A`, held back three minutes.
+const BELOW_A_COUNT: &str = "stream U = A
+    .where(u == \"a\")
+    .window(1m)
+    .aggregate(g: last(g), n: count())
+    .emit(g: g, n: n)
+
+stream C = U
+    .window(2)
+
+stream V = C
+    .watermark(out_of_order: 5m)
+    .window(30s)
+    .aggregate(c: count())
+    .emit(c: c)
+
+stream W = A
+    .where(u == \"w\")
+    .watermark(out_of_order: 3m)
+    .window(10s)
+    .aggregate(n: count())
+    .emit(n: n)
+";
+
+/// `A` every ten seconds for four minutes, and once from `w`, then one
+/// event half an hour on. Before it, `C` has given `V` the first two
+/// results of `U` and holds the third. The event closes the window of `W`,
+/// due before the last window of `U`, which puts the pass in order; that
+/// window of `U`, whose result makes `C` give the third and the fourth; and
+/// the windows of `V`. `V` waits until `U` has closed all it has due, and
+/// counts each result of `U` in its window, none late, on both engines,
+/// one event at a time and in one batch.
+#[tokio::test]
+async fn a_window_below_a_count_window_whose_events_go_on_waits_for_the_streams_above() {
+    let src = format!("{AB}{BELOW_A_COUNT}");
+    let mut input: Vec<Event> = (0..24).map(|i| ev("A", "a", "k", i * 10)).collect();
+    input.insert(11, ev("A", "w", "k", 100));
+    input.push(ev("A", "z", "k", 1800));
+    for feed in FEEDS {
+        for (engine, run) in [
+            ("sync", run_sync(&src, &input, feed)),
+            ("async", run_async(&src, &input, feed).await),
+        ] {
+            let pass = of(run.last_call(), &["U", "V", "W"]);
+            let what = format!("{engine} {feed:?}: {pass:?}");
+            let at = |prefix: &str| {
+                pass.iter()
+                    .position(|e| e.starts_with(prefix))
+                    .expect(&what)
+            };
+            assert!(at("W@109999999999") < at("U@239999999999"), "{what}");
+            assert!(at("U@239999999999") < at("V@"), "{what}");
+            assert_eq!(
+                run.of(&["V"]),
+                [
+                    "V@89999999998 c=1",
+                    "V@149999999998 c=1",
+                    "V@209999999998 c=1",
+                    "V@269999999998 c=1",
+                ],
+                "{what}"
+            );
+            assert_eq!(run.late, 0, "{what}");
         }
     }
 }

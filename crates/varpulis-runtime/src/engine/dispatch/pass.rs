@@ -20,15 +20,15 @@
 //!
 //! So the pass gives the results of `.aggregate()`s and the matches of
 //! absences in time order, but for two things that come after their time.
-//! An absence that a later result makes due comes right after that result,
-//! before the windows that wait for it. A window whose events go on gives
-//! them at their own times when it closes, and what they start or feed
-//! comes then. Within the pass, a stream below two windowed streams, a
-//! join, a sequence or an absence, takes their results as it would take
-//! the same results fed in time order after what the earlier passes gave
-//! it, but for those two things. A result behind the clock its type has
-//! reached is late, and the stream judges it as it judges a late input
-//! event.
+//! The absences that a later result makes due come right after that
+//! result, in time order, before the windows that wait for them. A window
+//! whose events go on gives them at their own times when it closes, and
+//! what they start or feed comes then. Within the pass, a stream below two
+//! windowed streams, a join, a sequence or an absence, takes their results
+//! as it would take the same results fed in time order after what the
+//! earlier passes gave it, but for those two things. A result behind the
+//! clock its type has reached is late, and the stream judges it as it
+//! judges a late input event.
 //!
 //! The clocks a pass closes on do not change, nor which windows it closes,
 //! nor the time a result carries. Each stream closes on its own close times

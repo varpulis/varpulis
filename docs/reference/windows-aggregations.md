@@ -65,15 +65,15 @@ may never happen.
   completes as it reaches the pattern. What each close gives reaches the
   streams below, and the output, before the next close. So one pass gives
   the results of `.aggregate()`s and the matches of absences in time order,
-  but for two things that come after their time. An absence that a later
-  result makes due comes right after that result, before the windows that
-  wait for it. A window whose events go on gives them at their own times
-  when it closes (below), and what they start or feed comes then. Within
-  the pass, a join, a sequence or an absence below two windowed streams
-  takes their results as it takes the same results fed in time order after
-  what the earlier passes gave it, but for those two things. A result
-  behind the clock its type has reached is late, and the lateness rules
-  apply to it as to an input event: for an absence, see
+  but for two things that come after their time. The absences that a later
+  result makes due come right after that result, in time order, before the
+  windows that wait for them. A window whose events go on gives them at
+  their own times when it closes (below), and what they start or feed comes
+  then. Within the pass, a join, a sequence or an absence below two
+  windowed streams takes their results as it takes the same results fed in
+  time order after what the earlier passes gave it, but for those two
+  things. A result behind the clock its type has reached is late, and the
+  lateness rules apply to it as to an input event: for an absence, see
   [Absence](../language/operators.md#absence-not-b).
 - What a window emits reaches the streams below it before their own windows
   close, so a count over a count, or a correlation over a count, sees it in
