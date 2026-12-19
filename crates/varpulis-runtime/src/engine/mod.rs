@@ -254,6 +254,28 @@ pub struct Engine {
     /// of a pass. A batch reads whether a pass closed anything from it
     /// (`dispatch::CloseGate`).
     pub(super) pass_closes: u64,
+    /// Where the pass under way stands with the patterns that time
+    /// completes (`dispatch::PassHold`).
+    pub(super) pass_hold: dispatch::PassHold,
+    /// The types feeding the streams of the close order, each once, where
+    /// a pass reads their clocks (`dispatch::WindowCloser`): worked out with
+    /// the close order.
+    pub(super) pass_sources: Vec<String>,
+    /// Whether a stream of the close order has a pattern that time
+    /// completes, which holds what a pass gives it (`dispatch::PassHold`):
+    /// worked out with the close order.
+    pub(super) pass_patterns: bool,
+    /// The clock of each of `pass_sources`, read as a pass of several
+    /// streams starts: no clock moves in a pass. Kept from one pass to the
+    /// next so that a pass takes no allocation for them.
+    pub(super) pass_clocks: Vec<Option<DateTime<Utc>>>,
+    /// By place in close order, whether the pattern of that stream has read
+    /// every type that holds its deadlines back
+    /// (`SaseEngine::awaits_an_unread_type`): once it has, it has while the
+    /// close order stands, since only a restore takes a type's clock back,
+    /// and a restore works the order out again. Empty while the close order
+    /// has no pattern that time completes (`pass_patterns`).
+    pub(super) patterns_read: Vec<bool>,
     /// What reaches each stream that declares `.allowed_lateness()`, which
     /// its clock waits for (`dispatch::Upstream`); `None` once the streams
     /// have changed, after a restore, and once a type that streams make gets
@@ -461,6 +483,11 @@ impl Engine {
             closes: Vec::new(),
             pass_times: Vec::new(),
             pass_closes: 0,
+            pass_hold: dispatch::PassHold::Off,
+            pass_sources: Vec::new(),
+            pass_patterns: false,
+            pass_clocks: Vec::new(),
+            patterns_read: Vec::new(),
             lateness_sources: None,
             made_unclocked: rustc_hash::FxHashSet::default(),
             window_out_of_order: FxHashMap::default(),
@@ -532,6 +559,11 @@ impl Engine {
                 closes: Vec::new(),
                 pass_times: Vec::new(),
                 pass_closes: 0,
+                pass_hold: dispatch::PassHold::Off,
+                pass_sources: Vec::new(),
+                pass_patterns: false,
+                pass_clocks: Vec::new(),
+                patterns_read: Vec::new(),
                 lateness_sources: None,
                 made_unclocked: rustc_hash::FxHashSet::default(),
                 window_out_of_order: FxHashMap::default(),
