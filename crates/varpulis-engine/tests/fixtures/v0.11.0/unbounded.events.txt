@@ -1,0 +1,4 @@
+# The events `unbounded.vpl` is fed. The snapshots hold the first: with no
+# `within`, the run of x waits for a B of x however late it comes.
+A 2026-11-29T10:00:00Z k=x v=1
+B 2026-11-29T12:00:00Z k=x v=2

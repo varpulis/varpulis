@@ -1,0 +1,10 @@
+# The events `refused.vpl` is fed. The snapshots hold the first 3: an A of
+# x whose `v` is in [6, 7], an A of y whose `v` is not, and an A of z with
+# no `v`. The B of y comes inside the 30 seconds of its A, the B of z after
+# them.
+A 2026-11-29T10:00:00Z k=x v=7
+A 2026-11-29T10:00:02Z k=y v=-9
+A 2026-11-29T10:00:03Z k=z
+B 2026-11-29T10:00:20Z k=y v=1
+B 2026-11-29T10:00:25Z k=x v=2
+B 2026-11-29T10:00:40Z k=z v=3

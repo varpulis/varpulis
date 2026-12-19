@@ -280,6 +280,34 @@ restore leaves it as it is: in a newly compiled program, the forecast
 learns again from the events that follow, its warm-up first; in one that
 ran, it keeps what it learned.
 
+A snapshot of v0.11.0 holds no deadline of a run and no clock. Each run
+it holds restores with a deadline of the time mode the program runs on.
+In event time, the run starts at the event that opened it, or at the
+earliest event that an `and` opening the pattern took, and ends one
+`within` later: the `within` the pattern gives a run that event opens,
+whether or not the program's conditions open one on it. A run that went
+through one alternative of an `or` is dated by that alternative, even
+when its first event opens a run in another one too. With no `within`,
+the run has its start alone. Under processing time, it ends one `within`
+after the restore.
+
+An event of the snapshot stamped outside the range of the clocks has no
+usable time, and counts in `times_unreadable`: it is placed at the latest
+time read of its type that the restored runs hold, whatever their
+pattern, else of any type they hold, else at the restore's time. Read
+live, such an event goes to the latest time the engine read of its type,
+else of any type, else to its arrival. The snapshot keeps none of those
+times, and the restore knows only the times its runs hold: where the
+time reading the event live uses is in no run, or a run holds a later
+one read after the event, the restore places the event elsewhere.
+
+A run at the step before a negated step waits out the absence from the
+restore on. v0.11.0 does not watch a negated step: a forbidden event
+that came before the snapshot does not end the run, which raises its
+alert all the same. The end of the input raises each absence whose
+deadline the latest time read of the events the restored runs hold has
+passed.
+
 A `.pattern(name: events => condition)` matcher is such a condition, on the
 events it sees: `events` (or the lambda's own parameter) is a list of maps,
 one per event, with its fields and its `event_type`. Its body decides as a

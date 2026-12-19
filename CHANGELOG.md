@@ -1111,6 +1111,52 @@ does not keep the state of a `.forecast()` (above).
   call of the next event the pattern takes, and at the end of the input at
   the latest.
 
+### Fixed: a snapshot of v0.11.0 restores the runs of its patterns
+
+- A MessagePack snapshot (`binary-codec`) that v0.11.0 wrote restores with
+  the runs of its patterns, as its JSON does. A run's checkpoint holds
+  first the fields v0.11.0 writes, in its order, then the fields added
+  since. A run in a MessagePack snapshot that an unreleased build wrote
+  with its wall-clock deadline before its partition key is refused with an
+  error: no release writes that layout.
+- v0.11.0 runs every pattern on processing time, and its snapshot holds no
+  deadline of a run. Each run it wrote restores with the deadline of the
+  time mode it is restored on. On event time, the default, it gets the
+  start, the deadline and the `within` of a run that read the same events:
+  it starts at the event that opened it, or at the earliest event that an
+  `and` opening the pattern took in that run, and ends one `within` later,
+  the `within` the pattern's start gives a run, whether or not this
+  program's conditions open a run on that event. A run that went through
+  one alternative of an `or` is dated by that alternative, even when its
+  first event opens a run in another one too. A pattern with no `within`
+  gives the run its start alone. On processing time
+  (`VARPULIS_SASE_TIME=processing`), it ends one `within` after the
+  restore, as a run that starts then. A run written on one time mode and
+  restored on the other gets its deadline in the same way, and a run whose
+  snapshot holds the deadline of the mode it is restored on keeps it.
+- An event of such a snapshot stamped outside the range of the engine's
+  clocks (before 1677 or after 2262) restores marked `@time_unreadable`,
+  at the latest time read of its type that the restored runs hold,
+  whatever their pattern, else of any type they hold, else at the
+  restore's time, and `times_unreadable` counts it, once however many
+  runs hold it. Read live, such an event goes to the latest time the
+  engine read of its type, else of any type, else to its arrival. The
+  snapshot keeps none of those times, and the restore knows only the
+  times its runs hold: where the time reading the event live uses is in
+  no run, or a run holds a later one read after the event, the restore
+  places the event elsewhere. A run it opened starts there and ends one
+  `within` later, and a match it is part of carries the mark.
+- A snapshot of v0.11.0 holds no clocks. The end of the input after its
+  restore raises each absence whose deadline the latest time read of the
+  events the pattern's restored runs hold has passed, as it does for one
+  that the events fed since have passed.
+- A run that a snapshot of v0.11.0 holds at the step before a negated
+  step waits out the absence from the restore on, as a run that takes
+  that step does: it raises its alert at its deadline, and the forbidden
+  event ends it. v0.11.0 does not watch a negated step: a forbidden event
+  that comes before the snapshot does not end the run, which raises its
+  alert all the same.
+
 ### Fixed: a count window's result carries the time of the event that filled it
 
 - The result of an `.aggregate()` over a count window, plain, sliding or

@@ -1,0 +1,15 @@
+# A sequence opened by events stamped before and after the range of the
+# clocks (1677 to 2262), which v0.11.0 holds at the time they carry.
+
+event A:
+    k: str
+    v: int
+
+event B:
+    k: str
+    v: int
+
+stream Pair = A as a
+    -> B where k == a.k as b
+    .within(1h)
+    .emit(k: a.k, from: a.v, to: b.v)

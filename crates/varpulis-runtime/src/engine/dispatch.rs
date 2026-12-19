@@ -2603,10 +2603,12 @@ impl Engine {
         };
         // Only event time confirms an absence: the clocks, or the end of the
         // input, which releases the quiet types to the latest time read of
-        // the types feeding the stream. A type that can cancel or extend a
-        // run and has not been read holds them all: live, until it has been
-        // quiet past the idle grace since the first event read; in a replay,
-        // until the end of the input.
+        // the types feeding the stream, and no earlier than the latest time
+        // read of the events the runs a restore brought back hold: a
+        // snapshot written before the engine kept its clocks holds no other.
+        // A type that can cancel or extend a run and has not been read holds
+        // them all: live, until it has been quiet past the idle grace since
+        // the first event read; in a replay, until the end of the input.
         if at == CloseAt::Clock && self.patterns_read.get(closer.place) == Some(&true) {
             return Some((wm, Some(wm)));
         }
@@ -2627,7 +2629,12 @@ impl Engine {
                     Some(wm)
                 }
             }
-            CloseAt::EndOfInput => latest,
+            CloseAt::EndOfInput => latest.max(
+                stream
+                    .sase_engine
+                    .as_ref()
+                    .and_then(|sase| sase.held_at_restore()),
+            ),
         };
         Some((wm, absences_at))
     }

@@ -1,0 +1,18 @@
+# The events each program is fed, one a line: type, time, fields. The
+# snapshots hold the first 4 or the first 8; the last three come after the
+# `within` of the runs that started before 10:00:20.
+A 2026-11-29T10:00:00Z k=x v=1
+B 2026-11-29T10:00:05Z k=y v=0
+A 2026-11-29T10:00:10Z k=y v=2
+A 2026-11-29T10:00:15Z k=x v=9
+B 2026-11-29T10:00:20Z k=x v=3
+C 2026-11-29T10:00:25Z k=y v=4
+A 2026-11-29T10:00:30Z k=z v=5
+B 2026-11-29T10:01:10Z k=y v=7
+A 2026-11-29T10:01:20Z k=x v=4
+B 2026-11-29T10:01:30Z k=z v=6
+C 2026-11-29T10:01:40Z k=x v=8
+C 2026-11-29T10:02:00Z k=z v=1
+B 2026-11-29T11:00:20Z k=x v=50
+B 2026-11-29T11:00:30Z k=y v=51
+C 2026-11-29T11:00:40Z k=y v=60

@@ -1,0 +1,13 @@
+# A sequence with no `within`.
+
+event A:
+    k: str
+    v: int
+
+event B:
+    k: str
+    v: int
+
+stream Pair = A as a
+    -> B where k == a.k as b
+    .emit(k: a.k, from: a.v, to: b.v)

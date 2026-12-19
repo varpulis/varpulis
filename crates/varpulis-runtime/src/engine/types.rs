@@ -225,7 +225,11 @@ pub struct LossCounters {
     /// `TimeCreated`) gave no time in an accepted form, or that came in with
     /// `@time_unreadable: true`: each was placed at the latest time the
     /// engine had read of its type, else of any type, else left at its
-    /// arrival time, and `timestamp` has no value on it.
+    /// arrival time, and `timestamp` has no value on it. A restore counts
+    /// each event the runs of its snapshot hold stamped outside the clocks'
+    /// range, once however many runs hold it: a snapshot written before
+    /// the engine read times only inside that range can hold one
+    /// ([`crate::Engine::restore_checkpoint`]).
     pub times_unreadable: u64,
     /// Events whose time fields gave no time in an accepted form, and that
     /// took the time their host gave for them instead (a fallback time

@@ -1,0 +1,19 @@
+# An A, every B of its key, then a C of its key.
+
+event A:
+    k: str
+    v: int
+
+event B:
+    k: str
+    v: int
+
+event C:
+    k: str
+    v: int
+
+stream Burst = A as a
+    -> all B where k == a.k as bs
+    -> C where k == a.k as c
+    .within(1h)
+    .emit(k: a.k, first: a.v, last: c.v)
