@@ -104,8 +104,9 @@ use chrono::{DateTime, Duration, Utc};
 use varpulis_core::time_range;
 
 use super::super::types::{RuntimeOp, StreamDefinition, WindowType};
-use super::gate::{first_time_window, held, next_close};
-use super::{before, Ahead, CloseAt, CloseTimes, Engine, WindowCloser};
+use super::gate::{first_time_window, held, move_window_clock, next_close};
+use super::{before, Ahead, CloseAt, CloseTimes, Engine, PassHold, WindowCloser};
+use crate::event::SharedEvent;
 
 /// Where each stream of a pass stands, by its place in close order.
 pub(super) struct PassOrder {
@@ -125,14 +126,16 @@ pub(super) struct PassOrder {
 }
 
 /// What a stream has due as a pass comes to it ([`Engine::settle`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) enum Settle {
     /// Nothing: its window's clock has moved to its close times.
     Quiet,
     /// Nothing, and a pattern: the stream closes at its turn, as every
-    /// stream does when nothing needs order, which moves the clock of its
-    /// pattern ([`Engine::collect_absences`]).
-    Close,
+    /// stream does when nothing needs order. Its pattern has moved to its
+    /// close times, and gives what that completes
+    /// ([`Engine::collect_absences`]); the rest of the close runs it, then
+    /// closes the stream's windows ([`Engine::close_collected`]).
+    Close(Option<(usize, Vec<SharedEvent>)>),
     /// A close, the earliest due then ([`Engine::due_by`]).
     Due(DateTime<Utc>),
 }
@@ -230,7 +233,7 @@ pub(super) fn reach(closer: &WindowCloser, due: &[Option<DateTime<Utc>>]) -> Opt
 }
 
 /// The earliest a close that what a close at `due` gives makes due below
-/// can come: `due` and `span` together, `span` never negative, as
+/// can come: `due` and `span` together, a negative `span` as none, as
 /// [`time_range::add`] gives them, and never before `due`. The sum is
 /// worked out only for a time after `due`.
 struct Made {
@@ -244,18 +247,26 @@ impl Made {
         let (due, span) = (self.due, self.span);
         *self
             .at
-            .get_or_insert_with(|| time_range::add(due, span).max(due))
+            .get_or_insert_with(|| time_range::add(due, span.max(Duration::zero())).max(due))
     }
 
     /// Whether it comes after `time`.
+    #[inline]
     fn after(&mut self, time: DateTime<Utc>) -> bool {
-        // Inside the range, a span past `due` is a sum past it.
-        let inside = (time_range::FIRST..time_range::LAST).contains(&self.due);
         match time.cmp(&self.due) {
             Ordering::Less => true,
-            Ordering::Equal if inside => self.span > Duration::zero(),
-            Ordering::Equal | Ordering::Greater => self.at() > time,
+            // Inside the range, a span past `due` is a sum past it.
+            Ordering::Equal if (time_range::FIRST..time_range::LAST).contains(&self.due) => {
+                self.span > Duration::zero()
+            }
+            Ordering::Equal | Ordering::Greater => self.sum_after(time),
         }
+    }
+
+    /// Whether the sum comes after `time` ([`Self::at`]).
+    #[inline(never)]
+    fn sum_after(&mut self, time: DateTime<Utc>) -> bool {
+        self.at() > time
     }
 
     /// Whether it comes before `time`.
@@ -280,6 +291,7 @@ impl Engine {
     /// none by its close times, which stay where they are through the pass
     /// ([`WindowCloser::steady`]), and nothing this stream gives can make
     /// anything due by them.
+    #[inline]
     pub(super) fn alone_through(
         &mut self,
         order: &[WindowCloser],
@@ -293,9 +305,9 @@ impl Engine {
         // a pattern's close gives each match at its deadline, a nanosecond
         // before the close or later.
         let after = order[idx].due_below_after;
-        let mut made = after.map(|after| Made {
+        let mut made = after.map(|span| Made {
             due,
-            span: after.max(Duration::zero()),
+            span,
             at: None,
         });
         // Through a window whose events go on, what it gives reaches a
@@ -309,7 +321,7 @@ impl Engine {
             let times = if ahead_of.is_some_and(|ahead| other > ahead) && closer.steady() {
                 self.pass_times[other].times
             } else {
-                self.close_times(closer, at)
+                self.close_times::<true>(closer, at)
             };
             self.pass_times[other] = Ahead {
                 times,
@@ -355,13 +367,18 @@ impl Engine {
     /// its close time, as the clock its windows were last closed at.
     pub(super) fn move_clock(&mut self, closer: &WindowCloser, wm: DateTime<Utc>) {
         if let Some(stream) = self.streams.get_mut(&closer.stream) {
-            Self::clock_closes_onto(stream, wm, &mut self.closes, 0);
+            move_window_clock(stream, wm);
         }
     }
 
     /// What the stream of `closer` has due by `times`, its close times. With
-    /// nothing due and no pattern to move, the clock its window was last
-    /// closed at moves to them, as a close that takes nothing does.
+    /// nothing due, a close takes it to them: the clock its window was last
+    /// closed at moves to them, as a close that takes nothing does, or, with
+    /// a pattern to move, its pattern completes what they pass
+    /// ([`Engine::collect_absences`]), and the rest of the close comes after
+    /// ([`Settle::Close`]).
+    #[allow(clippy::inline_always)] // each stream a pass looks at costs it no call
+    #[inline(always)]
     pub(super) fn settle(
         &mut self,
         closer: &WindowCloser,
@@ -370,16 +387,22 @@ impl Engine {
         let Some(stream) = self.streams.get_mut(&closer.stream) else {
             return Settle::Quiet;
         };
-        let window = window_due(stream).filter(|due| *due <= wm);
-        let absence = absences_at.and_then(|at| absence_due(stream, at));
-        let held = closer.absences.then(|| held_due(stream)).flatten();
-        if let Some(due) = [window, absence, held].into_iter().flatten().min() {
+        let mut due = closer
+            .windows
+            .then(|| window_due(stream))
+            .flatten()
+            .filter(|due| *due <= wm);
+        if closer.absences {
+            let holding = self.pass_hold == PassHold::On;
+            due = pattern_due(stream, due, absences_at, holding.then_some(None));
+        }
+        if let Some(due) = due {
             return Settle::Due(due);
         }
         if absences_at.is_some() {
-            return Settle::Close;
+            return Settle::Close(Self::collect_absences(stream, absences_at, wm));
         }
-        Self::clock_closes_onto(stream, wm, &mut self.closes, 0);
+        move_window_clock(stream, wm);
         Settle::Quiet
     }
 
@@ -389,7 +412,7 @@ impl Engine {
     pub(super) fn pass_order(&mut self, order: &[WindowCloser], at: CloseAt) -> PassOrder {
         let times: Vec<Option<CloseTimes>> = order
             .iter()
-            .map(|closer| self.close_times(closer, at))
+            .map(|closer| self.close_times::<true>(closer, at))
             .collect();
         let mut pass = PassOrder {
             times,
@@ -432,7 +455,7 @@ impl Engine {
             // types its own pattern reads move a stream's close times in a
             // pass: the clocks of the types feeding it do not move.
             if closer.absences || !closer.held_by.is_empty() {
-                pass.times[below] = self.close_times(closer, at);
+                pass.times[below] = self.close_times::<true>(closer, at);
             }
             self.work_out_due(order, pass, below);
         }
@@ -547,6 +570,7 @@ impl Engine {
     /// deadline of its pattern, when time completes it; or a nanosecond
     /// past the earliest match its pattern holds in a pass, by `held_by`
     /// when given ([`held_due`]). `None` when nothing is due.
+    #[inline]
     fn due_by(
         &self,
         closer: &WindowCloser,
@@ -554,14 +578,16 @@ impl Engine {
         held_by: Option<DateTime<Utc>>,
     ) -> Option<DateTime<Utc>> {
         let stream = self.streams.get(&closer.stream)?;
-        let window = window_due(stream).filter(|due| *due <= wm);
-        let absence = absences_at.and_then(|at| absence_due(stream, at));
-        let held = closer
-            .absences
-            .then(|| held_due(stream))
+        let mut due = closer
+            .windows
+            .then(|| window_due(stream))
             .flatten()
-            .filter(|due| held_by.is_none_or(|by| *due <= by));
-        [window, absence, held].into_iter().flatten().min()
+            .filter(|due| *due <= wm);
+        if closer.absences {
+            let holding = self.pass_hold == PassHold::On;
+            due = pattern_due(stream, due, absences_at, holding.then_some(held_by));
+        }
+        due
     }
 
     /// The clock at which the sweep takes the next session of the stream of
@@ -617,22 +643,58 @@ pub(super) fn opens_after(stream: &StreamDefinition, absences: bool) -> Duration
     }
 }
 
+/// The earliest close `stream` has due ([`Engine::due_by`]): `windows`, the
+/// one of its windows, or one of its pattern's: what time completes by
+/// `absences_at`, and, while the pass holds what it gives the pattern
+/// (`held` is `Some`), the earliest match it holds, if it comes no later
+/// than the time `held` carries, when it carries one.
+#[allow(clippy::option_option)] // whether the pass holds, and the time it holds to if any
+#[inline(never)]
+fn pattern_due(
+    stream: &StreamDefinition,
+    windows: Option<DateTime<Utc>>,
+    absences_at: Option<DateTime<Utc>>,
+    held: Option<Option<DateTime<Utc>>>,
+) -> Option<DateTime<Utc>> {
+    let due = earliest(windows, absences_at.and_then(|at| absence_due(stream, at)));
+    match held {
+        Some(by) => {
+            let held = held_due(stream).filter(|due| by.is_none_or(|by| *due <= by));
+            earliest(due, held)
+        }
+        None => due,
+    }
+}
+
+/// The earlier of two times, either of which may be missing.
+fn earliest(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, None) => a,
+        (None, b) => b,
+    }
+}
+
 /// The clock at which a close takes something from the first time window of
 /// `stream`: its next window's end while it holds an event, or, per key,
 /// the next key's ([`crate::window::Partitioned::next_close`]).
+#[inline]
 fn window_due(stream: &StreamDefinition) -> Option<DateTime<Utc>> {
-    match first_time_window(stream)? {
-        RuntimeOp::Window(window) => match window {
+    for op in &stream.operations {
+        let RuntimeOp::Window(window) = op else {
+            continue;
+        };
+        return match window {
             WindowType::Tumbling(w) => held(w),
             WindowType::Sliding(w) => held(w),
             WindowType::Session(w) => held(w),
             WindowType::PartitionedTumbling(w) => w.next_close(),
             WindowType::PartitionedSliding(w) => w.next_close(),
             WindowType::PartitionedSession(w) => w.next_close(),
-            WindowType::Count(_) | WindowType::SlidingCount(_) => None,
-        },
-        _ => None,
+            WindowType::Count(_) | WindowType::SlidingCount(_) => continue,
+        };
     }
+    None
 }
 
 /// The clock at which a close completes something in the pattern of

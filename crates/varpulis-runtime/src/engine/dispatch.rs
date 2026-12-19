@@ -222,6 +222,13 @@ pub(crate) struct WindowCloser {
     /// `.watermark(out_of_order: X)` above it holds that stream's clock X
     /// behind.
     sources: Box<[(String, Duration)]>,
+    /// Its place in close order.
+    place: usize,
+    /// Where a pass reads the clock of each type of [`Self::sources`]: its
+    /// place among the types feeding the streams of the close order
+    /// (`Engine::pass_sources`), with how far behind that type's clock its
+    /// own stays.
+    clocks: Box<[(usize, Duration)]>,
     /// Each pattern above it that time completes, with how far behind the
     /// pattern's earliest deadline its clock stays: such a match is dated
     /// at its deadline, which a type that holds it back can leave behind
@@ -230,6 +237,9 @@ pub(crate) struct WindowCloser {
     /// Time alone completes some of its pattern's matches: a negated step,
     /// or a closure that ends the pattern under `.longest()` or `.subsets()`.
     absences: bool,
+    /// It holds a time window. A stream that holds none has only its
+    /// pattern to close.
+    windows: bool,
     /// Its first time window is a session window per key: a key it opens
     /// takes its bound from the clock the window was last closed at, which
     /// moves after an event whose pass a batch leaves out
@@ -323,6 +333,23 @@ pub(crate) struct Ahead {
     quiet: bool,
 }
 
+/// Where a pass of several streams stands with the patterns that time
+/// completes, which hold what the cleanup of an event the pass gives them
+/// completes ([`crate::sase::SaseEngine::set_in_pass`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PassHold {
+    /// No pass of several streams is under way.
+    #[default]
+    Off,
+    /// A pass of several streams is under way and none of its closes has
+    /// run anything: no pattern has taken anything from it, and none holds
+    /// a match.
+    Pending,
+    /// The patterns hold what the pass gives them, from the first close of
+    /// the pass that ran something ([`Engine::hold_in_pass`]).
+    On,
+}
+
 /// `at - span`, held at the earliest time a `DateTime` can carry.
 fn before(at: DateTime<Utc>, span: Duration) -> DateTime<Utc> {
     // Most clocks are held back by nothing.
@@ -331,6 +358,16 @@ fn before(at: DateTime<Utc>, span: Duration) -> DateTime<Utc> {
     }
     at.checked_sub_signed(span)
         .unwrap_or(DateTime::<Utc>::MIN_UTC)
+}
+
+/// `clock` held back by the `.watermark()` of the stream of `closer`: the
+/// time its windows close at on that clock ([`Engine::close_times`]).
+#[inline]
+fn tolerated(closer: &WindowCloser, clock: DateTime<Utc>) -> DateTime<Utc> {
+    match closer.out_of_order {
+        Some(out_of_order) => before(clock, out_of_order),
+        None => clock,
+    }
 }
 
 /// What the results of a stream reach below it ([`Engine::closers_reached`]).
@@ -981,6 +1018,7 @@ impl Engine {
     /// type that streams make, see [`Self::start_clock`]).
     pub(super) fn forget_what_clocks_wait_for(&mut self) {
         self.window_close_order = None;
+        self.patterns_read.clear();
         self.lateness_sources = None;
         self.batch_gate_shape = None;
         self.made_unclocked.clear();
@@ -1712,21 +1750,26 @@ impl Engine {
             .filter_map(|name| {
                 let stream = self.streams.get(name)?;
                 let absences = Self::completes_on_time(stream);
-                (absences || stream.operations.iter().any(Self::is_time_window)).then_some((
+                let windows = stream.operations.iter().any(Self::is_time_window);
+                (absences || windows).then_some((
                     name,
                     absences,
+                    windows,
                     gate::keyed_sessions(stream),
                 ))
             })
-            .map(|(name, absences, keyed_sessions)| {
+            .map(|(name, absences, windows, keyed_sessions)| {
                 let upstream = graph.input_of(name);
                 let out_of_order = self.window_out_of_order.get(name).copied();
                 WindowCloser {
                     stream: name.to_string(),
                     lag: WindowCloser::lag_of(&upstream.types, out_of_order),
                     sources: upstream.types.into_boxed_slice(),
+                    place: 0,
+                    clocks: Box::default(),
                     held_by: upstream.held_by.into_boxed_slice(),
                     absences,
+                    windows,
                     keyed_sessions,
                     out_of_order,
                     below: Box::default(),
@@ -1739,6 +1782,33 @@ impl Engine {
             })
             .collect();
         let unclocked: Vec<String> = graph.unclocked.iter().map(|t| t.to_string()).collect();
+        // Each type feeding a stream, once: a pass reads its clock there.
+        let pass_sources = &mut self.pass_sources;
+        pass_sources.clear();
+        for (place, closer) in closers.iter_mut().enumerate() {
+            closer.place = place;
+            closer.clocks = closer
+                .sources
+                .iter()
+                .map(|(source, behind)| {
+                    let place = match pass_sources.iter().position(|s| s == source) {
+                        Some(place) => place,
+                        None => {
+                            pass_sources.push(source.clone());
+                            pass_sources.len() - 1
+                        }
+                    };
+                    (place, *behind)
+                })
+                .collect();
+        }
+        self.pass_clocks.clear();
+        self.pass_clocks.resize(self.pass_sources.len(), None);
+        self.pass_patterns = closers.iter().any(|closer| closer.absences);
+        self.patterns_read.clear();
+        if self.pass_patterns {
+            self.patterns_read.resize(closers.len(), false);
+        }
         let (reached, held_at): (Vec<Reached>, Vec<HeldAt>) = {
             let place: FxHashMap<&str, usize> = closers
                 .iter()
@@ -2037,20 +2107,62 @@ impl Engine {
     ) -> Result<(), super::error::EngineError> {
         let order = self.window_close_order();
         if let [closer] = &order[..] {
-            if let Some((wm, absences_at)) = self.close_times(closer, at) {
+            if let Some((wm, absences_at)) = self.close_times::<false>(closer, at) {
                 self.close_stream(closer, wm, absences_at, wm, inputs, emitted_batch)?;
             }
             return Ok(());
         }
-        self.set_in_pass(&order, true);
+        self.read_pass_clocks();
+        // The patterns that time completes hold what the pass gives them
+        // from its first close that runs something (`hold_in_pass`); with
+        // none, nothing is held.
+        if self.pass_patterns {
+            self.pass_hold = PassHold::Pending;
+        }
         let closed = self.close_several_into(&order, at, inputs, emitted_batch);
+        if self.pass_hold != PassHold::On {
+            // No close ran anything: no pattern took anything from the pass.
+            self.pass_hold = PassHold::Off;
+            return closed;
+        }
         debug_assert!(
             closed.is_err() || self.earliest_held(&order).is_none(),
             "a pass left a match held"
         );
         let given = self.give_held(&order, inputs, emitted_batch);
         self.set_in_pass(&order, false);
+        self.pass_hold = PassHold::Off;
         closed.and(given)
+    }
+
+    /// Read the clock of each type feeding the streams of a pass of several
+    /// streams as it starts (`pass_clocks`): no clock moves in a pass, and
+    /// its streams read them there ([`Self::close_times`]).
+    fn read_pass_clocks(&mut self) {
+        for (clock, source) in self.pass_clocks.iter_mut().zip(&*self.pass_sources) {
+            *clock = self.source_clocks.get(source.as_str()).copied();
+        }
+    }
+
+    /// Before a close of a pass of several streams runs anything: from then
+    /// on, the patterns that time completes hold what the cleanup of an
+    /// event the pass gives them completes ([`Self::set_in_pass`]). Until a
+    /// close runs something, none has taken anything from the pass, and
+    /// none holds a match.
+    #[inline]
+    fn hold_in_pass(&mut self) {
+        if self.pass_hold == PassHold::Pending {
+            self.start_holding();
+        }
+    }
+
+    /// [`Self::hold_in_pass`] at the first close of the pass that runs
+    /// something.
+    #[inline(never)]
+    fn start_holding(&mut self) {
+        self.pass_hold = PassHold::On;
+        let order = self.window_close_order();
+        self.set_in_pass(&order, true);
     }
 
     /// While `in_pass` holds, the patterns of `order` that time completes
@@ -2140,9 +2252,11 @@ impl Engine {
     }
 
     /// A nanosecond past the latest match the pattern of `closer` holds in
-    /// a pass ([`pass::held_through`]); `None` when it holds none.
+    /// a pass ([`pass::held_through`]); `None` when it holds none, as before
+    /// the pass's first close that ran something ([`PassHold`]).
+    #[inline]
     fn held_through(&self, closer: &WindowCloser) -> Option<DateTime<Utc>> {
-        if !closer.absences {
+        if !closer.absences || self.pass_hold != PassHold::On {
             return None;
         }
         pass::held_through(self.streams.get(&closer.stream)?)
@@ -2165,7 +2279,7 @@ impl Engine {
                 .then(|| self.pass_times[idx]);
             let times = match ahead {
                 Some(ahead) => ahead.times,
-                None => self.close_times(closer, at),
+                None => self.close_times::<true>(closer, at),
             };
             let Some((wm, absences_at)) = times else {
                 continue;
@@ -2176,8 +2290,8 @@ impl Engine {
             }
             let due = match self.settle(closer, (wm, absences_at)) {
                 Settle::Quiet => continue,
-                Settle::Close => {
-                    self.close_stream(closer, wm, absences_at, wm, inputs, emitted_batch)?;
+                Settle::Close(collected) => {
+                    self.close_collected(closer, wm, collected, inputs, emitted_batch)?;
                     continue;
                 }
                 Settle::Due(due) => due,
@@ -2191,9 +2305,10 @@ impl Engine {
             }
             // The matches its pattern holds are due too, however far.
             let limit = absences_at.map_or(wm, |at| at.max(wm));
-            let limit = self
-                .held_through(closer)
-                .map_or(limit, |held| held.max(limit));
+            let limit = match self.held_through(closer) {
+                Some(held) => held.max(limit),
+                None => limit,
+            };
             let through = self.alone_through(order, idx, due, limit, at, &mut ahead_of);
             if through < due {
                 return self.close_in_order(order, at, inputs, emitted_batch);
@@ -2209,8 +2324,8 @@ impl Engine {
             if through < limit {
                 match self.settle(closer, (wm, absences_at)) {
                     Settle::Quiet => {}
-                    Settle::Close => {
-                        self.close_stream(closer, wm, absences_at, wm, inputs, emitted_batch)?;
+                    Settle::Close(collected) => {
+                        self.close_collected(closer, wm, collected, inputs, emitted_batch)?;
                     }
                     Settle::Due(_) => return self.close_in_order(order, at, inputs, emitted_batch),
                 }
@@ -2251,7 +2366,7 @@ impl Engine {
             }
         }
         for closer in order {
-            if let Some((wm, absences_at)) = self.close_times(closer, at) {
+            if let Some((wm, absences_at)) = self.close_times::<true>(closer, at) {
                 let all = DateTime::<Utc>::MAX_UTC;
                 self.close_stream(closer, wm, absences_at, all, inputs, emitted_batch)?;
             }
@@ -2273,28 +2388,47 @@ impl Engine {
         inputs: &mut Inputs,
         emitted_batch: &mut Vec<Emitted>,
     ) -> Result<(), super::error::EngineError> {
-        let stream_name = &closer.stream;
-        if closer.absences {
-            let Some(stream) = self.streams.get_mut(stream_name) else {
+        let collected = if closer.absences {
+            let Some(stream) = self.streams.get_mut(&closer.stream) else {
                 return Ok(());
             };
-            if let Some((sequence_idx, matches)) =
-                Self::collect_absences(stream, absences_at, held_at)
-            {
-                self.pass_closes += 1;
-                // The matches completed at once are one input event.
-                let input = inputs.add();
-                let _input = inputs.lend(input);
-                self.run_closed(
-                    stream_name,
-                    matches,
-                    sequence_idx + 1,
-                    pipeline::SkipFlags::none(),
-                    None,
-                    input,
-                    emitted_batch,
-                )?;
-            }
+            Self::collect_absences(stream, absences_at, held_at)
+        } else {
+            None
+        };
+        self.close_collected(closer, wm, collected, inputs, emitted_batch)
+    }
+
+    /// The rest of a close of the stream of `closer` ([`Self::close_stream`])
+    /// once its pattern has completed what is due, `collected`
+    /// ([`Self::collect_absences`]): the matches, then its windows by `wm`.
+    fn close_collected(
+        &mut self,
+        closer: &WindowCloser,
+        wm: DateTime<Utc>,
+        collected: Option<(usize, Vec<SharedEvent>)>,
+        inputs: &mut Inputs,
+        emitted_batch: &mut Vec<Emitted>,
+    ) -> Result<(), super::error::EngineError> {
+        let stream_name = &closer.stream;
+        if let Some((sequence_idx, matches)) = collected {
+            self.pass_closes += 1;
+            self.hold_in_pass();
+            // The matches completed at once are one input event.
+            let input = inputs.add();
+            let _input = inputs.lend(input);
+            self.run_closed(
+                stream_name,
+                matches,
+                sequence_idx + 1,
+                pipeline::SkipFlags::none(),
+                None,
+                input,
+                emitted_batch,
+            )?;
+        }
+        if !closer.windows {
+            return Ok(());
         }
         // The windows close a few at a time, each an input event, and what
         // each gives is dated at its last instant.
@@ -2304,6 +2438,7 @@ impl Engine {
                 break;
             };
             closed = true;
+            self.hold_in_pass();
             let mut closes = std::mem::take(&mut self.closes);
             let more = closes.len() == CLOSES_AT_ONCE;
             // `drain` keeps the list's room for the next close.
@@ -2358,6 +2493,34 @@ impl Engine {
         Some(held.map_or(slowest, |held| held.min(slowest)))
     }
 
+    /// [`Self::slowest_clock`] of the stream of `closer` in a pass of several
+    /// streams, on the clocks the pass read as it started (`pass_clocks`).
+    #[inline]
+    fn pass_slowest_clock(&self, closer: &WindowCloser) -> Option<DateTime<Utc>> {
+        let mut slowest: Option<DateTime<Utc>> = None;
+        for &(place, behind) in &*closer.clocks {
+            if let Some(clock) = self.pass_clocks.get(place).copied().flatten() {
+                let clock = before(clock, behind);
+                if slowest.is_none_or(|slowest| clock < slowest) {
+                    slowest = Some(clock);
+                }
+            }
+        }
+        let slowest = slowest?;
+        if closer.held_by.is_empty() {
+            return Some(slowest);
+        }
+        let held = closer
+            .held_by
+            .iter()
+            .filter_map(|(pattern, behind)| {
+                let sase = self.streams.get(pattern)?.sase_engine.as_ref()?;
+                Some(before(sase.earliest_deadline()?, *behind))
+            })
+            .min();
+        Some(held.map_or(slowest, |held| held.min(slowest)))
+    }
+
     /// The event time a stream's windows close at on the clocks, as
     /// [`Self::close_times`] gives it: the slowest clock of the types
     /// feeding it ([`Self::slowest_clock`]), its own `.watermark()` behind.
@@ -2372,27 +2535,45 @@ impl Engine {
 
     /// When `at` closes a stream: the event time its windows close at, and
     /// the time its absences complete at, if it holds any and any is due.
-    /// `None` when none of the types feeding it has been read.
-    fn close_times(
+    /// `None` when none of the types feeding it has been read. In a pass of
+    /// several streams (`PASS`), on the clocks the pass read as it started
+    /// ([`Self::read_pass_clocks`]).
+    #[inline]
+    fn close_times<const PASS: bool>(
         &mut self,
         closer: &WindowCloser,
         at: CloseAt,
     ) -> Option<(DateTime<Utc>, Option<DateTime<Utc>>)> {
-        let out_of_order = closer.out_of_order;
-        let tolerated = |clock: DateTime<Utc>| match out_of_order {
-            Some(out_of_order) => before(clock, out_of_order),
-            None => clock,
-        };
         let wm = match at {
             CloseAt::EndOfInput => DateTime::<Utc>::MAX_UTC,
-            CloseAt::Clock => tolerated(self.slowest_clock(&closer.sources, &closer.held_by)?),
+            CloseAt::Clock if PASS => tolerated(closer, self.pass_slowest_clock(closer)?),
+            CloseAt::Clock => tolerated(
+                closer,
+                self.slowest_clock(&closer.sources, &closer.held_by)?,
+            ),
         };
         if !closer.absences {
             return Some((wm, None));
         }
+        self.absence_times::<PASS>(closer, at, wm)
+    }
+
+    /// [`Self::close_times`] of a stream whose pattern time completes, its
+    /// windows' close time `wm` worked out.
+    fn absence_times<const PASS: bool>(
+        &mut self,
+        closer: &WindowCloser,
+        at: CloseAt,
+        wm: DateTime<Utc>,
+    ) -> Option<(DateTime<Utc>, Option<DateTime<Utc>>)> {
         // The end of the input releases the quiet sources feeding it to the
         // latest clock among them; one never seen does not hold it back.
         let latest = match at {
+            CloseAt::EndOfInput if PASS => closer
+                .clocks
+                .iter()
+                .filter_map(|&(place, _)| self.pass_clocks.get(place).copied().flatten())
+                .max(),
             CloseAt::EndOfInput => closer
                 .sources
                 .iter()
@@ -2400,24 +2581,32 @@ impl Engine {
                 .max(),
             CloseAt::Clock => None,
         };
-        let unread_clock = self.unread_clock;
-        let stream = self.streams.get_mut(&closer.stream)?;
         // Only event time confirms an absence: the clocks, or the end of the
         // input, which releases the quiet types to the latest time read of
         // the types feeding the stream. A type that can cancel or extend a
         // run and has not been read holds them all: live, until it has been
         // quiet past the idle grace since the first event read; in a replay,
         // until the end of the input.
+        if at == CloseAt::Clock && self.patterns_read.get(closer.place) == Some(&true) {
+            return Some((wm, Some(wm)));
+        }
+        let unread_clock = self.unread_clock;
+        let stream = self.streams.get_mut(&closer.stream)?;
         let absences_at = match at {
-            CloseAt::Clock
-                if stream
+            CloseAt::Clock => {
+                let awaits = stream
                     .sase_engine
                     .as_mut()
-                    .is_some_and(|sase| sase.awaits_an_unread_type()) =>
-            {
-                unread_clock.map(|clock| tolerated(clock).min(wm))
+                    .is_some_and(|sase| sase.awaits_an_unread_type());
+                if awaits {
+                    unread_clock.map(|clock| tolerated(closer, clock).min(wm))
+                } else {
+                    if let Some(read) = self.patterns_read.get_mut(closer.place) {
+                        *read = true;
+                    }
+                    Some(wm)
+                }
             }
-            CloseAt::Clock => Some(wm),
             CloseAt::EndOfInput => latest,
         };
         Some((wm, absences_at))
@@ -2433,19 +2622,29 @@ impl Engine {
     ) -> Result<(), super::error::EngineError> {
         let order = self.window_close_order();
         if let [closer] = &order[..] {
-            if let Some((wm, absences_at)) = self.close_times(closer, at) {
-                self.close_stream_async(closer, wm, absences_at, wm).await?;
+            if let Some((wm, absences_at)) = self.close_times::<false>(closer, at) {
+                let collected = self.collect_closed(closer, absences_at, wm);
+                self.close_collected_async(closer, wm, collected).await?;
             }
             return Ok(());
         }
-        self.set_in_pass(&order, true);
+        self.read_pass_clocks();
+        // As `close_windows_into` holds the patterns.
+        if self.pass_patterns {
+            self.pass_hold = PassHold::Pending;
+        }
         let closed = self.close_several_async(&order, at).await;
+        if self.pass_hold != PassHold::On {
+            self.pass_hold = PassHold::Off;
+            return closed;
+        }
         debug_assert!(
             closed.is_err() || self.earliest_held(&order).is_none(),
             "a pass left a match held"
         );
         let given = self.give_held_async(&order).await;
         self.set_in_pass(&order, false);
+        self.pass_hold = PassHold::Off;
         closed.and(given)
     }
 
@@ -2502,7 +2701,7 @@ impl Engine {
                 .then(|| self.pass_times[idx]);
             let times = match ahead {
                 Some(ahead) => ahead.times,
-                None => self.close_times(closer, at),
+                None => self.close_times::<true>(closer, at),
             };
             let Some((wm, absences_at)) = times else {
                 continue;
@@ -2513,8 +2712,8 @@ impl Engine {
             }
             let due = match self.settle(closer, (wm, absences_at)) {
                 Settle::Quiet => continue,
-                Settle::Close => {
-                    self.close_stream_async(closer, wm, absences_at, wm).await?;
+                Settle::Close(collected) => {
+                    self.close_collected_async(closer, wm, collected).await?;
                     continue;
                 }
                 Settle::Due(due) => due,
@@ -2528,31 +2727,32 @@ impl Engine {
             }
             // The matches its pattern holds are due too, however far.
             let limit = absences_at.map_or(wm, |at| at.max(wm));
-            let limit = self
-                .held_through(closer)
-                .map_or(limit, |held| held.max(limit));
+            let limit = match self.held_through(closer) {
+                Some(held) => held.max(limit),
+                None => limit,
+            };
             let through = self.alone_through(order, idx, due, limit, at, &mut ahead_of);
             if through < due {
                 return self.close_in_order_async(order, at).await;
             }
-            self.close_stream_async(
-                closer,
-                wm.min(through),
-                absences_at.map(|at| at.min(through)),
-                through,
-            )
-            .await?;
+            let collected =
+                self.collect_closed(closer, absences_at.map(|at| at.min(through)), through);
+            self.close_collected_async(closer, wm.min(through), collected)
+                .await?;
             if through < limit {
                 match self.settle(closer, (wm, absences_at)) {
                     Settle::Quiet => {}
-                    Settle::Close => self.close_stream_async(closer, wm, absences_at, wm).await?,
+                    Settle::Close(collected) => {
+                        self.close_collected_async(closer, wm, collected).await?;
+                    }
                     Settle::Due(_) => return self.close_in_order_async(order, at).await,
                 }
             }
         }
         if let Some((idx, wm, absences_at)) = waiting {
             let all = DateTime::<Utc>::MAX_UTC;
-            self.close_stream_async(&order[idx], wm, absences_at, all)
+            let collected = self.collect_closed(&order[idx], absences_at, all);
+            self.close_collected_async(&order[idx], wm, collected)
                 .await?;
         }
         Ok(())
@@ -2569,54 +2769,69 @@ impl Engine {
         while let Some(step) = pass.next_step(order) {
             let closer = &order[step.idx];
             let (wm, absences_at) = (step.windows_at, step.absences_at);
-            self.close_stream_async(closer, wm, absences_at, step.held_at)
-                .await?;
+            let collected = self.collect_closed(closer, absences_at, step.held_at);
+            self.close_collected_async(closer, wm, collected).await?;
             if !self.after_pass_step(order, &mut pass, step, at) {
                 break;
             }
         }
         for closer in order {
-            if let Some((wm, absences_at)) = self.close_times(closer, at) {
+            if let Some((wm, absences_at)) = self.close_times::<true>(closer, at) {
                 let all = DateTime::<Utc>::MAX_UTC;
-                self.close_stream_async(closer, wm, absences_at, all)
-                    .await?;
+                let collected = self.collect_closed(closer, absences_at, all);
+                self.close_collected_async(closer, wm, collected).await?;
             }
         }
         Ok(())
     }
 
-    /// [`Self::close_stream`] on the async runtime: what a close takes runs
+    /// The first part of a close of the stream of `closer` on the async
+    /// runtime ([`Self::close_stream`]): what its pattern completes by
+    /// `absences_at`, with the matches it holds in a pass dated before
+    /// `held_at` ([`Self::collect_absences`]). The caller awaits the rest,
+    /// [`Self::close_collected_async`], where what a close takes runs
     /// through the rest of its stream's pipeline with its `.to()` and
     /// `.enrich()`, and on through the streams below (async-runtime only).
     #[cfg(feature = "async-runtime")]
-    async fn close_stream_async(
+    fn collect_closed(
+        &mut self,
+        closer: &WindowCloser,
+        absences_at: Option<DateTime<Utc>>,
+        held_at: DateTime<Utc>,
+    ) -> Option<(usize, Vec<SharedEvent>)> {
+        if !closer.absences {
+            return None;
+        }
+        let stream = self.streams.get_mut(&closer.stream)?;
+        Self::collect_absences(stream, absences_at, held_at)
+    }
+
+    /// [`Self::close_collected`] on the async runtime (async-runtime only).
+    #[cfg(feature = "async-runtime")]
+    async fn close_collected_async(
         &mut self,
         closer: &WindowCloser,
         wm: DateTime<Utc>,
-        absences_at: Option<DateTime<Utc>>,
-        held_at: DateTime<Utc>,
+        collected: Option<(usize, Vec<SharedEvent>)>,
     ) -> Result<(), super::error::EngineError> {
         let stream_name = &closer.stream;
-        if closer.absences {
-            let Some(stream) = self.streams.get_mut(stream_name) else {
-                return Ok(());
-            };
-            if let Some((sequence_idx, matches)) =
-                Self::collect_absences(stream, absences_at, held_at)
-            {
-                self.pass_closes += 1;
-                // The matches completed at once are one input event, whose
-                // meter is lent on each poll.
-                let mut input = super::budget::Meter::full(self.event_budget);
-                let run = std::pin::pin!(self.run_closed_async(
-                    stream_name,
-                    matches,
-                    sequence_idx + 1,
-                    pipeline::SkipFlags::none(),
-                    None,
-                ));
-                super::budget::lending(Some(&mut input), run).await?;
-            }
+        if let Some((sequence_idx, matches)) = collected {
+            self.pass_closes += 1;
+            self.hold_in_pass();
+            // The matches completed at once are one input event, whose
+            // meter is lent on each poll.
+            let mut input = super::budget::Meter::full(self.event_budget);
+            let run = std::pin::pin!(self.run_closed_async(
+                stream_name,
+                matches,
+                sequence_idx + 1,
+                pipeline::SkipFlags::none(),
+                None,
+            ));
+            super::budget::lending(Some(&mut input), run).await?;
+        }
+        if !closer.windows {
+            return Ok(());
         }
         // The windows close a few at a time, each an input event whose meter
         // is lent on each poll, and what each gives is dated at its last
@@ -2627,6 +2842,7 @@ impl Engine {
                 break;
             };
             closed = true;
+            self.hold_in_pass();
             let mut closes = std::mem::take(&mut self.closes);
             let more = closes.len() == CLOSES_AT_ONCE;
             // `drain` keeps the list's room for the next close.

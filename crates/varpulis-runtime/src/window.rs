@@ -327,6 +327,11 @@ impl TumblingWindow {
         closed.extend(std::iter::from_fn(|| self.close_next_dated(wm)).take(most));
     }
 
+    /// [`Self::close_onto`] of no window: the clock moves to `wm`.
+    pub(crate) fn move_clock(&mut self, wm: DateTime<Utc>) {
+        self.clock = latest(self.clock, wm);
+    }
+
     /// The number of events held.
     pub const fn len(&self) -> usize {
         self.pending.len()
@@ -504,6 +509,11 @@ impl SlidingWindow {
     ) {
         self.clock = latest(self.clock, wm);
         closed.extend(std::iter::from_fn(|| self.close_next_dated(wm)).take(most));
+    }
+
+    /// [`Self::close_onto`] of no window: the clock moves to `wm`.
+    pub(crate) fn move_clock(&mut self, wm: DateTime<Utc>) {
+        self.clock = latest(self.clock, wm);
     }
 
     /// The events held, earliest first.
@@ -706,6 +716,11 @@ impl SessionWindow {
     ) {
         self.clock = latest(self.clock, wm);
         closed.extend(std::iter::from_fn(|| self.close_next_dated(wm)).take(most));
+    }
+
+    /// [`Self::close_onto`] of no window: the clock moves to `wm`.
+    pub(crate) fn move_clock(&mut self, wm: DateTime<Utc>) {
+        self.clock = latest(self.clock, wm);
     }
 
     /// Close the sessions whose last event is more than the gap before the
