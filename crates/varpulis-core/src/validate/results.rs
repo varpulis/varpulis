@@ -320,7 +320,9 @@ fn calls<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
             calls(end, out);
         }
         Expr::Block { stmts, result } => {
-            stmts.iter().for_each(|(_, _, e, _)| calls(e, out));
+            for (_, _, e, _) in stmts {
+                calls(e, out);
+            }
             calls(result, out);
         }
     }

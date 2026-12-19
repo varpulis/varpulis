@@ -2026,6 +2026,7 @@ fn execute_op_common(
 
 /// Synchronous pipeline execution - for maximum throughput when no .to() sinks are used.
 /// Skips all async operations (.to() sink sends).
+///
 /// `unread`: no stream reads the stream's results. They then pass through
 /// without the copy that gives them the stream's name, unless the stream
 /// forwards them to the output ([`super::Engine::forwards_outputs`]), where

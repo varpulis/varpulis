@@ -753,11 +753,12 @@ fn check_and_load_refuse_the_same_programs_with_the_same_message() {
 }
 
 /// What a `.process()` gives, read as it is given, loads: the types its
-/// functions emit, a type a function emits that no event declares, the
-/// stream's name once an operator after the `.process()` builds events
-/// under it, a function that emits the stream's own name, one function
-/// shared by streams that end with `.emit()`, whichever comes first, and a
-/// function that emits nothing shared by two streams.
+/// functions emit, which no event declares; the stream's name once an
+/// operator after the `.process()` builds events under it; a function that
+/// emits the stream's own name; one function shared by streams that end
+/// with `.emit()`, and by such a stream and one whose results the function
+/// makes, in either order; and a function that emits nothing, shared by
+/// the functions of two streams.
 #[test]
 fn the_working_forms_of_what_a_process_refuses_load() {
     let options = CompileOptions::new().timer_clock(TimerClock::EventTime);
@@ -773,6 +774,8 @@ fn the_working_forms_of_what_a_process_refuses_load() {
         "stream S1 = T\n    .process(f(n))\n    .emit(n: n)\nstream S2 = T\n    .process(f(n))\n    \
          .emit(n: n)\n",
         "stream S1 = T\n    .process(f(n))\n    .emit(n: n)\nstream S2 = T\n    .process(f(n))\n\
+         stream R = Y\n    .emit(n: n)\n",
+        "stream S2 = T\n    .process(f(n))\nstream S1 = T\n    .process(f(n))\n    .emit(n: n)\n\
          stream R = Y\n    .emit(n: n)\n",
         "fn h(n: int) -> int:\n    return n + 1\nfn g1(n: int):\n    emit X1(n: h(n))\n\
          fn g2(n: int):\n    emit X2(n: h(n))\nstream S1 = T\n    .process(g1(n))\n\
