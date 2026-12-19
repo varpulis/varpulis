@@ -11,7 +11,14 @@
 //! takes it back to before it read one. A pass holds what it gives the
 //! patterns from its first close that runs something, a window's or a
 //! pattern's, and a reload that brings a pattern into the streams a pass
-//! closes makes the passes after it hold what they give it.
+//! closes makes the passes after it hold what they give it. A call the
+//! host drops while its pass waits for room in the output channel leaves
+//! the patterns holding: the next pass of several streams holds from its
+//! start, with every pattern of its close order, one that a reload since
+//! brought in included, gives what they hold and ends the hold.
+
+use std::future::Future as _;
+use std::task::{Context, Waker};
 
 use chrono::{DateTime, Utc};
 use tokio::sync::mpsc;
@@ -483,4 +490,293 @@ async fn the_waits_the_first_match_of_a_pattern_ends_in_a_pass_come_in_time_orde
             );
         }
     }
+}
+
+/// A window over `C`, and a pattern that time completes: two streams in
+/// the close order.
+const DROPPED: &str = "event A:
+    u: str
+    g: str
+
+event B:
+    u: str
+    g: str
+
+event C:
+    u: str
+    g: str
+
+stream W = C
+    .window(1m)
+    .aggregate(n: count())
+    .emit(n: n)
+
+pattern Gap =
+    A as x
+    -> NOT B
+    within 10s
+
+stream Q = Gap
+    .emit(u: x.u)
+";
+
+/// `B` at 0 s and 100 s, and `C` at 1 s between them: nothing to give yet.
+fn before_the_drop() -> [Event; 3] {
+    [ev("B", 0), ev("C", 1), ev("B", 100)]
+}
+
+/// `A` at 50 s, 55 s and 70 s, behind the clock of `Gap`, which `B` at
+/// 100 s took there: each starts a wait that clock has passed, which the
+/// cleanup of the next event of `Gap` ends.
+fn late_waits() -> [Event; 3] {
+    [
+        ev_of("A", "a50", "k", 50),
+        ev_of("A", "a55", "k", 55),
+        ev_of("A", "a70", "k", 70),
+    ]
+}
+
+/// The output channel holds this many events, more than any call of these
+/// tests gives.
+const ROOM: usize = 8;
+
+/// What the channel holds: what the calls gave since it was last emptied.
+fn given(rx: &mut mpsc::Receiver<Event>) -> Vec<Event> {
+    let mut out = Vec::new();
+    drain(rx, &mut out);
+    out
+}
+
+/// The call of `e` with the output channel full, as a host whose consumer
+/// lags has it: polled once, it waits on the channel, and the host drops
+/// it. Then the consumer empties the channel.
+fn drop_the_call(
+    engine: &mut Engine,
+    filler: &mpsc::Sender<Event>,
+    rx: &mut mpsc::Receiver<Event>,
+    e: Event,
+) {
+    for _ in 0..ROOM {
+        filler.try_send(Event::new("Full")).unwrap();
+    }
+    {
+        let call = std::pin::pin!(engine.process(e));
+        let polled = call.poll(&mut Context::from_waker(Waker::noop()));
+        assert!(polled.is_pending(), "the call waits on the full channel");
+    }
+    assert_eq!(given(rx).len(), ROOM, "the call gave nothing");
+}
+
+/// The engine after `before` and the call of `C` at 200 s, whose pass
+/// closes the window of `W` at 60 s: that call dropped at its wait in the
+/// pass (`dropped`), once the close of `W` ran, or run to its end.
+async fn after_c_at_200(before: &[Event], dropped: bool) -> (Engine, mpsc::Receiver<Event>) {
+    let (tx, mut rx) = mpsc::channel(ROOM);
+    let filler = tx.clone();
+    let mut engine = Engine::new(tx);
+    load(&mut engine, DROPPED);
+    for e in before {
+        engine.process(e.clone()).await.unwrap();
+    }
+    assert!(given(&mut rx).is_empty());
+    if dropped {
+        drop_the_call(&mut engine, &filler, &mut rx, ev("C", 200));
+    } else {
+        engine.process(ev("C", 200)).await.unwrap();
+        assert_eq!(of(&given(&mut rx), &["W"]), ["W@60999999999 n=1"]);
+    }
+    (engine, rx)
+}
+
+/// What the host does after the call of `C` at 200 s.
+#[derive(Clone, Copy, Debug)]
+enum Then {
+    /// The rest one event at a time.
+    Each,
+    /// The rest in one batch.
+    Batch,
+    /// A watermark for `C` at 210 s, then the rest one event at a time.
+    Watermark,
+    /// An idle tick, then the rest one event at a time.
+    Tick,
+    /// A reload of the program, then the rest one event at a time.
+    Reload,
+}
+
+/// What each call after the call of `C` at 200 s gives, the end of the
+/// input last, when the host does `then`.
+async fn calls_after(dropped: bool, then: Then) -> Calls {
+    let (mut engine, mut rx) = after_c_at_200(&before_the_drop(), dropped).await;
+    let mut calls = Vec::new();
+    match then {
+        Then::Watermark => {
+            let ms = at(210).timestamp_millis();
+            engine.advance_external_watermark("C", ms).await.unwrap();
+            calls.push(given(&mut rx));
+        }
+        Then::Tick => {
+            engine.tick_sync_at(std::time::Instant::now()).unwrap();
+            calls.push(given(&mut rx));
+        }
+        Then::Reload => {
+            engine
+                .reload(&varpulis_parser::parse(DROPPED).unwrap())
+                .unwrap();
+        }
+        Then::Each | Then::Batch => {}
+    }
+    if matches!(then, Then::Batch) {
+        engine.process_batch(late_waits().to_vec()).await.unwrap();
+        calls.push(given(&mut rx));
+    } else {
+        for e in late_waits() {
+            engine.process(e).await.unwrap();
+            calls.push(given(&mut rx));
+        }
+    }
+    engine.flush_end_of_input().await.unwrap();
+    calls.push(given(&mut rx));
+    calls
+}
+
+/// What the calls after the call of `C` at 200 s give, one event at a time:
+/// the cleanup of `A` at 55 s ends the wait of `A` at 50 s, whose match
+/// comes in that call, and so on; the end of the input ends the last wait
+/// and closes the window of `C` at 200 s.
+const AFTER: [&[&str]; 4] = [
+    &[],
+    &["Q@60000000000 u=\"a50\""],
+    &["Q@65000000000 u=\"a55\""],
+    &["Q@80000000000 u=\"a70\"", "W@259999999999 n=1"],
+];
+
+/// A host drops the call of `C` at 200 s while it waits on the full output
+/// channel in its pass, once the close of `W` ran: the patterns hold what
+/// the pass gives them from there. The calls after it give what they give
+/// after that call ran to its end, whatever the host does next: the next
+/// pass of several streams gives what the patterns hold and ends the hold.
+#[tokio::test]
+async fn the_calls_after_a_call_dropped_in_its_pass_give_what_they_give_after_it_ran() {
+    for then in [
+        Then::Each,
+        Then::Batch,
+        Then::Watermark,
+        Then::Tick,
+        Then::Reload,
+    ] {
+        let ran = shown_calls(&calls_after(false, then).await, &["Q", "W"]);
+        let dropped = shown_calls(&calls_after(true, then).await, &["Q", "W"]);
+        assert_eq!(dropped, ran, "{then:?}");
+    }
+    let each = shown_calls(&calls_after(true, Then::Each).await, &["Q", "W"]);
+    assert_eq!(each, AFTER);
+}
+
+/// A snapshot taken two calls after a dropped call holds what those calls
+/// left: the match of the wait of `A` at 50 s comes before it, in the call
+/// of `A` at 55 s, and the engine restored from it gives the rest.
+#[tokio::test]
+async fn a_snapshot_after_a_dropped_call_leaves_no_match_out() {
+    for dropped in [false, true] {
+        let (mut engine, mut rx) = after_c_at_200(&before_the_drop(), dropped).await;
+        let [a50, a55, a70] = late_waits();
+        let mut matches = Vec::new();
+        for e in [a50, a55] {
+            engine.process(e).await.unwrap();
+            matches.extend(of(&given(&mut rx), &["Q"]));
+        }
+        let bytes = serialize(&engine.create_checkpoint(), CheckpointFormat::Json).unwrap();
+        let (tx, mut rx) = mpsc::channel(ROOM);
+        let mut fresh = Engine::new(tx);
+        load(&mut fresh, DROPPED);
+        fresh
+            .restore_checkpoint(&deserialize(&bytes).unwrap())
+            .unwrap();
+        fresh.process(a70).await.unwrap();
+        fresh.flush_end_of_input().await.unwrap();
+        matches.extend(of(&given(&mut rx), &["Q"]));
+        assert_eq!(
+            matches,
+            [
+                "Q@60000000000 u=\"a50\"",
+                "Q@65000000000 u=\"a55\"",
+                "Q@80000000000 u=\"a70\""
+            ],
+            "dropped {dropped}"
+        );
+    }
+}
+
+/// `DROPPED` with `X`, `G` and `R`: `X`, a window over `A`, holds every
+/// wait of `G` until its first result, which reaches the pattern past all
+/// of them; `R` takes the matches by group.
+fn dropped_with_g() -> String {
+    format!(
+        "{DROPPED}
+stream X = A
+    .window(1m)
+    .aggregate(g: last(g), n: count())
+    .emit(g: g, n: n)
+
+pattern G =
+    B as y
+    -> NOT X where g == y.g
+    within 5s
+
+stream R = G
+    .partition_by(g)
+    .emit(u: y.u)
+"
+    )
+}
+
+/// `A` at 0 s, whose wait `B` at 1 s cancels, `C` at 1 s and `B` at
+/// 100 s: as `before_the_drop`, and `A` has a clock.
+fn a_clock_before_the_drop() -> [Event; 4] {
+    [ev("A", 0), ev("B", 1), ev("C", 1), ev("B", 100)]
+}
+
+/// `A` at 201 s, which opens a window of `X`; waits of `G` in two groups,
+/// whose ends take turns; then `A` at 270 s, which closes that window. The
+/// events before it close nothing, and a batch leaves their passes out.
+fn waits_of_g() -> [Event; 5] {
+    [
+        ev_of("A", "z", "z", 201),
+        ev_of("B", "a1", "ka", 202),
+        ev_of("B", "b1", "kb", 203),
+        ev_of("B", "a2", "ka", 204),
+        ev_of("A", "z", "z", 270),
+    ]
+}
+
+/// A reload after the call of `C` at 200 s brings in `G`, below `X`, and
+/// one batch follows: its first pass, the first since that call, gives the
+/// first result of `X`, which ends every wait of `G`. When that call
+/// dropped in its pass, the pass holds from its start what it gives every
+/// pattern of the close order, `G` included: the matches of the waits come
+/// right after that result, in time order, as after that call ran to its
+/// end.
+#[tokio::test]
+async fn a_reload_after_a_dropped_call_holds_what_the_next_pass_gives_the_pattern_it_brings_in() {
+    let program = varpulis_parser::parse(&dropped_with_g()).unwrap();
+    let mut runs = Vec::new();
+    for dropped in [false, true] {
+        let (mut engine, mut rx) = after_c_at_200(&a_clock_before_the_drop(), dropped).await;
+        engine.reload(&program).unwrap();
+        engine.process_batch(waits_of_g().to_vec()).await.unwrap();
+        let batch = given(&mut rx);
+        engine.flush_end_of_input().await.unwrap();
+        let calls = vec![batch, given(&mut rx)];
+        runs.push(shown_calls(&calls, &["X", "R", "Q", "W"]));
+    }
+    assert_eq!(runs[1], runs[0]);
+    assert_eq!(
+        runs[1][0],
+        [
+            "X@260999999999 g=\"z\" n=1",
+            "R@207000000000 u=\"a1\"",
+            "R@208000000000 u=\"b1\"",
+            "R@209000000000 u=\"a2\""
+        ]
+    );
 }

@@ -336,17 +336,30 @@ pub(crate) struct Ahead {
 /// Where a pass of several streams stands with the patterns that time
 /// completes, which hold what the cleanup of an event the pass gives them
 /// completes ([`crate::sase::SaseEngine::set_in_pass`]).
+///
+/// A call on the async runtime stops only at a wait, and every wait of a
+/// pass comes in a close that runs something, after
+/// `Engine::hold_in_pass` (`Engine::close_collected_async`), or as the
+/// pass gives what the patterns hold (`Engine::give_held_async`): a call
+/// the host drops in a pass leaves the hold `Off` or `On`, never
+/// `Pending`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PassHold {
-    /// No pass of several streams is under way.
+    /// No pass of several streams is under way, and none left the patterns
+    /// holding.
     #[default]
     Off,
     /// A pass of several streams is under way and none of its closes has
     /// run anything: no pattern has taken anything from it, and none holds
-    /// a match.
+    /// a match. A pass starts `Pending` only from `Off`: after a call
+    /// dropped in a pass, which left the patterns holding, it starts `On`
+    /// ([`Engine::begin_hold`]).
     Pending,
     /// The patterns hold what the pass gives them, from the first close of
-    /// the pass that ran something ([`Engine::hold_in_pass`]).
+    /// the pass that ran something ([`Engine::hold_in_pass`]), or from its
+    /// start when a call dropped in an earlier pass left them holding
+    /// ([`Engine::begin_hold`]). Between calls the hold is `On` only after
+    /// a dropped call.
     On,
 }
 
@@ -2114,10 +2127,11 @@ impl Engine {
         }
         self.read_pass_clocks();
         // The patterns that time completes hold what the pass gives them
-        // from its first close that runs something (`hold_in_pass`); with
-        // none, nothing is held.
+        // from its first close that runs something (`hold_in_pass`), or
+        // from its start after a dropped call (`begin_hold`); with none,
+        // nothing is held.
         if self.pass_patterns {
-            self.pass_hold = PassHold::Pending;
+            self.begin_hold();
         }
         let closed = self.close_several_into(&order, at, inputs, emitted_batch);
         if self.pass_hold != PassHold::On {
@@ -2144,11 +2158,32 @@ impl Engine {
         }
     }
 
+    /// As a pass of several streams starts, with a pattern that time
+    /// completes in the close order: the patterns hold what the pass gives
+    /// them from its first close that runs something
+    /// ([`Self::hold_in_pass`]). After a call dropped in a pass, which left
+    /// them holding ([`PassHold::On`]), the pass holds from its start, with
+    /// every pattern of its close order, one that a reload since brought in
+    /// included: it gives what they hold, each at its time, and ends the
+    /// hold.
+    #[inline]
+    fn begin_hold(&mut self) {
+        if self.pass_hold == PassHold::On {
+            self.start_holding();
+        } else {
+            self.pass_hold = PassHold::Pending;
+        }
+    }
+
     /// Before a close of a pass of several streams runs anything: from then
     /// on, the patterns that time completes hold what the cleanup of an
     /// event the pass gives them completes ([`Self::set_in_pass`]). Until a
     /// close runs something, none has taken anything from the pass, and
-    /// none holds a match.
+    /// none holds a match ([`PassHold::Pending`]); a pass that a dropped
+    /// call left holding holds from its start ([`Self::begin_hold`]).
+    /// Outside a pass of several streams the hold is never `Pending`
+    /// ([`PassHold`]), so the close of a stream alone, which calls this
+    /// too, starts no hold.
     #[inline]
     fn hold_in_pass(&mut self) {
         if self.pass_hold == PassHold::Pending {
@@ -2157,7 +2192,7 @@ impl Engine {
     }
 
     /// [`Self::hold_in_pass`] at the first close of the pass that runs
-    /// something.
+    /// something, and [`Self::begin_hold`] after a dropped call.
     #[inline(never)]
     fn start_holding(&mut self) {
         self.pass_hold = PassHold::On;
@@ -2252,8 +2287,9 @@ impl Engine {
     }
 
     /// A nanosecond past the latest match the pattern of `closer` holds in
-    /// a pass ([`pass::held_through`]); `None` when it holds none, as before
-    /// the pass's first close that ran something ([`PassHold`]).
+    /// a pass ([`pass::held_through`]), those a dropped call left included
+    /// ([`Self::begin_hold`]); `None` when it holds none, as while the hold
+    /// is `Pending` ([`PassHold`]).
     #[inline]
     fn held_through(&self, closer: &WindowCloser) -> Option<DateTime<Utc>> {
         if !closer.absences || self.pass_hold != PassHold::On {
@@ -2631,7 +2667,7 @@ impl Engine {
         self.read_pass_clocks();
         // As `close_windows_into` holds the patterns.
         if self.pass_patterns {
-            self.pass_hold = PassHold::Pending;
+            self.begin_hold();
         }
         let closed = self.close_several_async(&order, at).await;
         if self.pass_hold != PassHold::On {
