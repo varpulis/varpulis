@@ -402,7 +402,9 @@ impl Program {
     ///
     /// They count what this process saw since the `Program` was built: a
     /// [`Program::restore`] neither resets them nor adds what the snapshot's
-    /// program had counted.
+    /// program had counted. It counts the events it gives no usable time
+    /// itself (`times_unreadable`): those the snapshot's runs hold stamped
+    /// outside the clocks' range.
     pub fn losses(&self) -> LossCounters {
         let now = self.engine.loss_counters();
         // Each kind, carried plus counted since the base: kind by kind, so
@@ -749,7 +751,8 @@ impl Program {
     /// stands for; what it feeds again is judged as if for the first time,
     /// so a sequence opened before the snapshot closes on the event that
     /// arrives after the restart. [`Program::losses`] counts on: what the
-    /// program counted before the restore stays counted.
+    /// program counted before the restore stays counted, and the restore
+    /// counts each event it gives no usable time.
     ///
     /// A forecast (`.forecast()`) is not in a snapshot, and a restore leaves
     /// it as it is: in a program just compiled it learns again from the
@@ -765,14 +768,17 @@ impl Program {
             varpulis_runtime::codec::deserialize(snapshot)
                 .map_err(|e| Error::Snapshot(e.to_string()))?;
         let carried = self.losses();
+        let before = self.engine.loss_counters();
         let restored = self
             .engine
             .restore_checkpoint(&checkpoint)
             .map_err(|e| Error::Snapshot(e.to_string()));
         // Whatever the restore did to the engine's counters, losses keep
-        // counting from where they were.
+        // counting from where they were, and count the events the restore
+        // gave no usable time, as reading them counts them.
         self.losses_carried = carried;
         self.losses_base = self.engine.loss_counters();
+        self.losses_base.times_unreadable = before.times_unreadable;
         if restored.is_ok() {
             // A timer resumes its schedule: it fires next where it would
             // have, and a snapshot taken before the timers started leaves

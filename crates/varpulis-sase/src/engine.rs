@@ -13,6 +13,7 @@ use super::advance::{
     advance_run_shared, complete_at_deadline, could_take, passes_over, step_matches,
     takes_on_first_entry, OrEffects, OrLeft, RunAdvanceResult,
 };
+use super::and_op::AndConfig;
 use super::backpressure::{
     BackpressureStrategy, ProcessResult, ProcessStats, ProcessWarning, SaseExtendedStats,
 };
@@ -21,14 +22,15 @@ use super::event_parts::{rest_holds, EventParts};
 use super::event_time::{EventTimeConfig, EventTimeManager, EventTimeResult};
 use super::kleene::{KleeneCapture, KleeneLimits};
 use super::metrics::SaseMetrics;
-use super::nfa::{Nfa, NfaCompiler, StateType};
+use super::nfa::{Nfa, NfaCompiler, State, StateType};
 use super::partition::Partition;
 use super::predicate::{predicate_references_alias, take_without_value};
 use super::run::{OrFamily, Run};
 use super::run_index::{in_reading_order, Earlier, IndexPlan, ParkKey, RunIndex};
 use super::types::{
     EmissionMode, GlobalNegation, MatchResult, Predicate, SasePattern, SaseStats,
-    SelectionStrategy, SharedEvent, TimeSemantics, MAX_ENUMERATION_RESULTS, MAX_KLEENE_EVENTS,
+    SelectionStrategy, SharedEvent, StackEntry, TimeSemantics, MAX_ENUMERATION_RESULTS,
+    MAX_KLEENE_EVENTS,
 };
 use crate::clock::Timestamp;
 use crate::ExprEvaluator;
@@ -181,13 +183,8 @@ pub struct SaseEngine {
     /// `.longest()` or `.subsets()`, a `.not()` clause's. Those deadlines
     /// wait for the slowest of them.
     pub type_clocks: FxHashMap<Arc<str>, DateTime<Utc>>,
-    /// The latest time read of the events the runs a restore brought back
-    /// hold (taken, captured, taken by a closure or waiting in an `and`):
-    /// the end of the input releases the pattern's absences no earlier than
-    /// it (the host's close). A snapshot written before the engine kept its
-    /// clocks holds no other time the pattern read. `None` before a
-    /// restore, and after one whose runs hold no such event.
-    pub held_at_restore: Option<DateTime<Utc>>,
+    /// [`Self::held_at_restore`].
+    held_at_restore: Option<DateTime<Utc>>,
     /// [`Self::holding_types`], worked out on the first event.
     holding: Option<Box<[Arc<str>]>>,
     /// BP-01: Backpressure strategy
@@ -1443,11 +1440,14 @@ impl SaseEngine {
     }
 
     /// Rebuild what a checkpoint does not keep, after its runs were put back:
-    /// the deadline of each run that came back without the one this engine's
-    /// time semantics end it by, the constraint of each run waiting out a
-    /// negated step, each closure's capture as the run took it, and the order
-    /// of the partitioned runs' deadlines.
+    /// the latest time read of the events they hold
+    /// ([`Self::held_at_restore`]), the deadline of each run that came back
+    /// without the one this engine's time semantics end it by, the
+    /// constraint of each run waiting out a negated step, each closure's
+    /// capture as the run took it, and the order of the partitioned runs'
+    /// deadlines.
     pub fn resume_after_restore(&mut self) {
+        self.held_at_restore = self.latest_time_held();
         self.date_restored_runs();
         self.restore_pending_negations();
         self.restore_closures();
@@ -1458,6 +1458,44 @@ impl SaseEngine {
             .filter(|deadline| own.is_some_and(|own| *deadline < own));
     }
 
+    /// The latest time read of the events the runs the last restore brought
+    /// back hold (taken, captured, taken by a closure or waiting in an
+    /// `and`): the end of the input releases the pattern's absences no
+    /// earlier than it (the host's close). A snapshot written before the
+    /// engine kept its clocks holds no other time the pattern read. `None`
+    /// before a restore, and after one whose runs hold no such event.
+    pub fn held_at_restore(&self) -> Option<DateTime<Utc>> {
+        self.held_at_restore
+    }
+
+    /// The latest time read of the events the runs hold: taken, captured,
+    /// taken by a closure or waiting in an `and`. An event with no usable
+    /// time (`@time_unreadable`) is left out.
+    fn latest_time_held(&self) -> Option<DateTime<Utc>> {
+        self.runs
+            .iter()
+            .chain(
+                self.partitioned_runs
+                    .values()
+                    .flat_map(|partition| partition.runs.iter()),
+            )
+            .flat_map(|run| {
+                run.stack
+                    .iter()
+                    .map(|entry| &entry.event)
+                    .chain(run.captured.values())
+                    .chain(
+                        run.kleene_capture
+                            .iter()
+                            .flat_map(|capture| &capture.events),
+                    )
+                    .chain(run.and_state.iter().flat_map(|and| &and.waiting))
+            })
+            .filter(|event| !event.time_unreadable())
+            .map(|event| event.timestamp)
+            .max()
+    }
+
     /// Date each restored run that came back without the deadline this
     /// engine's time semantics end it by, as the pattern's start dates a run
     /// it opens ([`Self::new_run_at`]). A checkpoint written under the other
@@ -1465,21 +1503,21 @@ impl SaseEngine {
     /// v0.11.0, which runs every pattern on processing time and holds no
     /// deadline of a run.
     ///
-    /// The run's entry, the state the pattern's start opens it at
-    /// ([`Self::entry_of`]), gives the `within` ([`Self::within_at`]),
-    /// whether or not the run's opening event opens a run here: the run is
-    /// the snapshot's, and the restore continues it. Under processing time
+    /// The run's entry, the state the pattern's start opened it at, the
+    /// alternative of an `or` it went through ([`Self::entry_through`]),
+    /// gives the `within` ([`Self::within_at`]), whether or not the run's
+    /// opening event opens a run here: the run is the snapshot's, and the
+    /// restore continues it. Under processing time
     /// the deadline is the restore's time plus the `within`. Under event
     /// time the run starts at its opening event and ends the `within` after
     /// its start. An `and` that opens the pattern takes its events in any
     /// order: those the run holds from it move the start back, as they do
     /// when it takes them ([`Run::start_no_later_than`]). A sequence takes
     /// no event stamped before its latest one ([`Run::hides`]), and its
-    /// start stays at its opening event. An event with no usable time is at
-    /// the time it was given: live, the latest time read, else its arrival;
-    /// in a restore, for one whose time the clocks do not read, the latest
-    /// time read of the events the restored runs hold
-    /// ([`Self::held_at_restore`]), else the restore's time.
+    /// start stays at its opening event. An event with no usable time
+    /// (`@time_unreadable`) is at the time the engine gave it: live, the
+    /// latest time read of its type, else of any type, else its arrival; in
+    /// a restore, the time the restore gave it.
     ///
     /// A run that holds the deadline of this engine's time semantics keeps
     /// it, as under event time a run that holds its start; a run whose entry
@@ -1512,22 +1550,20 @@ impl SaseEngine {
         if dated {
             return;
         }
-        // The event that opened the run: the anchor its `and` holds, which
-        // waits under no alias yet, or the first it took, under its alias.
+        // The event that opened the run: the one its `and` holds waiting
+        // for a sibling (its anchor), or the first it took.
         let anchor = run.and_state.as_ref().and_then(|and| and.anchor.as_ref());
-        let (entry, opening) = match (anchor, run.stack.first()) {
-            (Some(anchor), _) => (self.entry_of(entries, anchor, &|_| true), anchor.timestamp),
-            (None, Some(first)) => {
-                let alias = first.alias.as_deref();
-                let entry = self.entry_of(entries, &first.event, &|named| named == alias);
-                (entry, first.event.timestamp)
-            }
-            (None, None) => return,
+        let Some(opening) = anchor
+            .map(|anchor| anchor.timestamp)
+            .or_else(|| run.stack.first().map(|first| first.event.timestamp))
+        else {
+            return;
         };
+        let entry = self.entry_through(entries, run);
         let within = match entry {
             Some(entry) => self.within_at(entry),
-            // No step of the start reads the event: the longest `within`
-            // the start gives.
+            // The run's events lead to its state from no entry of the
+            // pattern: the longest `within` the start gives.
             None => entries.iter().filter_map(|&e| self.within_at(e)).max(),
         };
         if !event_time {
@@ -1585,45 +1621,184 @@ impl SaseEngine {
     }
 
     /// The entry a restored run came in by, of `entries` in the order the
-    /// start tries them: the first that reads `opening`'s type under an
-    /// alias `taken_as` takes, the alias the run took it under, as a step
-    /// or as an operand of an `and`; else the first that reads its type.
-    /// Conditions are left out: the run is the snapshot's, whatever this
-    /// program's conditions say of its event.
-    fn entry_of(
-        &self,
-        entries: &[usize],
-        opening: &varpulis_core::Event,
-        taken_as: &dyn Fn(Option<&str>) -> bool,
-    ) -> Option<usize> {
-        let first = |named: &dyn Fn(Option<&str>) -> bool| {
-            entries
-                .iter()
-                .copied()
-                .find(|&id| self.reads_at(id, opening, named))
+    /// start tries them: the first from which the run's stack, read in
+    /// order, leads to the run's state, each event taken under its alias by
+    /// a step of its type the run could take it at, or by an operand of the
+    /// `and` it is in, in any order. Conditions are left out: the run is
+    /// the snapshot's, whatever this program's conditions say of its
+    /// events. A run that holds no event yet was opened by the one its
+    /// `and` holds waiting, and is at its entry. `None` when the stack
+    /// leads to the run's state from no entry, as for a run of a pattern
+    /// that compiled otherwise.
+    fn entry_through(&self, entries: &[usize], run: &Run) -> Option<usize> {
+        let Some((first, rest)) = run.stack.split_first() else {
+            return entries
+                .contains(&run.current_state)
+                .then_some(run.current_state);
         };
-        first(taken_as).or_else(|| first(&|_| true))
+        entries.iter().copied().find(|&entry| {
+            let mut reached = self.entered(entry, first);
+            for held in rest {
+                let mut next: Vec<Reached> = Vec::new();
+                for at in &reached {
+                    for to in self.taken_from(at, held) {
+                        if !next.contains(&to) {
+                            next.push(to);
+                        }
+                    }
+                }
+                reached = next;
+            }
+            reached.iter().any(|at| self.leaves_as(at, run))
+        })
     }
 
-    /// Whether the entry `id` reads `event`'s type under an alias `named`
-    /// takes ([`Self::entry_of`]).
-    fn reads_at(
+    /// Where a run is once `held` took it into `state`: there, inside the
+    /// `and` at `state` with the operand it took, or past the `and` when it
+    /// completed it ([`Self::entry_through`]).
+    fn entered(&self, state: usize, held: &StackEntry) -> Vec<Reached> {
+        let at = &self.nfa.states[state];
+        match &at.and_config {
+            Some(and) => self.operand_taken(state, and, &vec![false; and.branches.len()], held),
+            None if takes(at, held) => self.arrived(state),
+            None => Vec::new(),
+        }
+    }
+
+    /// Where a run inside the `and` at `state`, the operands in `taken`
+    /// taken, is once an operand of `held`'s type under its alias takes it:
+    /// still inside, or past the `and` when it completes it.
+    fn operand_taken(
         &self,
-        id: usize,
-        event: &varpulis_core::Event,
-        named: &dyn Fn(Option<&str>) -> bool,
-    ) -> bool {
-        let fits = |event_type: Option<&str>, alias: Option<&str>| {
-            event_type.is_none_or(|ty| ty == &*event.event_type) && named(alias)
+        state: usize,
+        and: &AndConfig,
+        taken: &[bool],
+        held: &StackEntry,
+    ) -> Vec<Reached> {
+        let mut reached = Vec::new();
+        for (i, branch) in and.branches.iter().enumerate() {
+            let reads = branch.options.iter().any(|option| {
+                *option.event_type == *held.event.event_type && option.alias == held.alias
+            });
+            if taken.get(i).copied().unwrap_or(true) || !reads {
+                continue;
+            }
+            let mut now = taken.to_vec();
+            now[i] = true;
+            if now.iter().all(|operand| *operand) {
+                reached.extend(self.arrived(and.join_state));
+            } else {
+                reached.push(Reached {
+                    state,
+                    operands: Some(now),
+                });
+            }
+        }
+        reached
+    }
+
+    /// Where a run is once it arrives at `state`: there, or at the negated
+    /// step right after it, which it arrives at then
+    /// (`enter_negation_if_next`).
+    fn arrived(&self, state: usize) -> Vec<Reached> {
+        let mut reached = vec![Reached {
+            state,
+            operands: None,
+        }];
+        let negated = self.nfa.states[state]
+            .transitions
+            .iter()
+            .copied()
+            .find(|&next| self.nfa.states[next].negation_info.is_some());
+        if let Some(negated) = negated {
+            reached.push(Reached {
+                state: negated,
+                operands: None,
+            });
+        }
+        reached
+    }
+
+    /// Where a run at `at` is once it takes `held`: inside the `and` it is
+    /// in, at its closure again, or at a step it could take next
+    /// ([`Self::steps_after`]).
+    fn taken_from(&self, at: &Reached, held: &StackEntry) -> Vec<Reached> {
+        let state = &self.nfa.states[at.state];
+        if let Some(taken) = &at.operands {
+            return state.and_config.as_ref().map_or_else(Vec::new, |and| {
+                self.operand_taken(at.state, and, taken, held)
+            });
+        }
+        let mut reached = Vec::new();
+        if state.state_type == StateType::Kleene && state.self_loop && takes(state, held) {
+            reached.push(Reached {
+                state: at.state,
+                operands: None,
+            });
+        }
+        for next in self.steps_after(at.state) {
+            for to in self.entered(next, held) {
+                if !reached.contains(&to) {
+                    reached.push(to);
+                }
+            }
+        }
+        reached
+    }
+
+    /// The states an event can take a run at `state` into, as the run
+    /// follows them on an event: the transitions of the state and of those
+    /// its epsilon transitions lead to, and past a negated step in the
+    /// middle of the pattern, the run's own among them, the steps after it.
+    fn steps_after(&self, state: usize) -> Vec<usize> {
+        let at = &self.nfa.states[state];
+        let mut from: Vec<usize> = match &at.negation_info {
+            Some(negation) => vec![negation.continue_state],
+            None => std::iter::once(state)
+                .chain(at.epsilon_transitions.iter().copied())
+                .collect(),
         };
-        let state = &self.nfa.states[id];
-        match &state.and_config {
-            Some(and) => and
-                .branches
-                .iter()
-                .flat_map(|branch| &branch.options)
-                .any(|option| fits(Some(&option.event_type), option.alias.as_deref())),
-            None => fits(state.event_type.as_deref(), state.alias.as_deref()),
+        let mut seen = from.clone();
+        let mut steps = Vec::new();
+        while let Some(followed) = from.pop() {
+            for &next in &self.nfa.states[followed].transitions {
+                match &self.nfa.states[next].negation_info {
+                    Some(negation) => {
+                        if !seen.contains(&negation.continue_state) {
+                            seen.push(negation.continue_state);
+                            from.push(negation.continue_state);
+                        }
+                    }
+                    None => {
+                        if !steps.contains(&next) {
+                            steps.push(next);
+                        }
+                    }
+                }
+            }
+        }
+        steps
+    }
+
+    /// Whether a stack read to `at` leaves a run where `run` is: at its
+    /// state, inside its `and` with the operands its `and` took, or, when
+    /// its `and` holds only events waiting for a sibling, before an `and`
+    /// that its state is.
+    fn leaves_as(&self, at: &Reached, run: &Run) -> bool {
+        match (&at.operands, &run.and_state) {
+            (None, None) => at.state == run.current_state,
+            (Some(taken), Some(and)) => {
+                at.state == run.current_state
+                    && taken
+                        .iter()
+                        .enumerate()
+                        .all(|(i, operand)| *operand == and.is_branch_completed(i))
+            }
+            (None, Some(and)) => {
+                !and.completed.contains(&true)
+                    && self.steps_after(at.state).contains(&run.current_state)
+            }
+            (Some(_), None) => false,
         }
     }
 
@@ -3938,6 +4113,26 @@ fn judge_not(
     } else {
         run.invalidated = true;
     }
+}
+
+/// Where a restored run's stack, read in order, leaves the run
+/// ([`SaseEngine::entry_through`]): at a state, and inside an `and`, with
+/// the operands it took.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Reached {
+    state: usize,
+    operands: Option<Vec<bool>>,
+}
+
+/// Whether the step at `state` takes `held`: its type, under its alias,
+/// its condition left out ([`SaseEngine::entry_through`]).
+fn takes(state: &State, held: &StackEntry) -> bool {
+    !matches!(state.state_type, StateType::Negation | StateType::And)
+        && state
+            .event_type
+            .as_deref()
+            .is_none_or(|event_type| event_type == &*held.event.event_type)
+        && state.alias == held.alias
 }
 
 #[cfg(test)]

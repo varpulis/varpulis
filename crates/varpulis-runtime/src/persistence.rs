@@ -88,7 +88,7 @@ impl SerializableEvent {
     /// The event's time: to the nanosecond when the checkpoint holds it,
     /// else to the millisecond; `None` for a count of milliseconds no date
     /// holds.
-    pub fn time(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+    pub(crate) fn time(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         match self.timestamp_ns {
             Some(ns) => Some(chrono::DateTime::from_timestamp_nanos(ns)),
             None => chrono::DateTime::from_timestamp_millis(self.timestamp_ms),
@@ -97,14 +97,14 @@ impl SerializableEvent {
 
     /// Whether the engine reads the event's time: a date inside the
     /// clocks' range ([`varpulis_core::time_range`]).
-    pub fn time_in_range(&self) -> bool {
+    pub(crate) fn time_in_range(&self) -> bool {
         self.time().is_some_and(varpulis_core::time_range::holds)
     }
 
     /// The event's time when it was read: it carries no
     /// `@time_unreadable` and the engine reads it
     /// ([`Self::time_in_range`]).
-    pub fn time_read(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+    pub(crate) fn time_read(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         let unreadable = matches!(
             self.fields
                 .get(varpulis_core::event_time::TIME_UNREADABLE_FIELD),

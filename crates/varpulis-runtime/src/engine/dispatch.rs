@@ -2649,7 +2649,7 @@ impl Engine {
                 stream
                     .sase_engine
                     .as_ref()
-                    .and_then(|sase| sase.held_at_restore),
+                    .and_then(|sase| sase.held_at_restore()),
             ),
         };
         Some((wm, absences_at))

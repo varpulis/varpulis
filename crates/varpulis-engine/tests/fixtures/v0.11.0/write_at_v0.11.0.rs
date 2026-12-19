@@ -52,11 +52,12 @@ const LAYOUT: (&str, usize) = ("layout", 8);
 
 /// The programs fed events of their own, `<name>.events.txt`, and after how
 /// many of them each is snapshotted.
-const OWN_EVENTS: [(&str, usize); 4] = [
+const OWN_EVENTS: [(&str, usize); 5] = [
     ("outside", 3),
     ("refused", 3),
     ("absent", 2),
     ("unbounded", 1),
+    ("placed", 4),
 ];
 
 /// `checkpoint` written as `<stem>.json` and as `<stem>.msgpack`.

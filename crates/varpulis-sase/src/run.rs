@@ -340,7 +340,7 @@ impl Run {
 
     /// [`Self::with_event_time_deadline`] in place.
     #[inline]
-    pub fn set_event_time_deadline(&mut self, timeout: Duration) {
+    pub(crate) fn set_event_time_deadline(&mut self, timeout: Duration) {
         if let Some(started_at) = self.event_time_started_at {
             self.event_time_within = Some(timeout);
             self.event_time_deadline = Some(time_range::add_std(started_at, timeout));
@@ -362,7 +362,7 @@ impl Run {
     /// and moves the start so. A run with no event-time deadline is left as
     /// it is.
     #[inline]
-    pub fn start_no_later_than(&mut self, at: DateTime<Utc>) {
+    pub(crate) fn start_no_later_than(&mut self, at: DateTime<Utc>) {
         if let (Some(start), Some(deadline)) =
             (self.event_time_started_at, self.event_time_deadline)
         {

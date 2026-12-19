@@ -338,3 +338,106 @@ event E:
         }
     }
 }
+
+/// An event of `event_type` at 10:00:`second` whose `k` is x.
+fn of_x(second: u32, event_type: &str) -> Event {
+    at(second, event_type).with_field("k", "x")
+}
+
+/// A run is dated by the entry of the pattern its events went through,
+/// when the event that opened it opens a run at another entry too. In the
+/// first pattern both alternatives of the `or` take B as `b`, and the run
+/// read B at 10:00:05, then A at 10:00:00. In the second, the B at
+/// 10:00:05 waits in the `and` for the A its condition reads, and the run
+/// read E at 10:00:00, then A at 10:00:06. In the third, the run read B at
+/// 10:00:05, then A at 10:00:00, in the `and` that opens the pattern, and
+/// the D at 10:00:06 waits in the next `and` for the C its condition
+/// reads. In the fourth, the condition of the first alternative opens no
+/// run, and the run read B at 10:00:05, then C at 10:00:00, in the `and`,
+/// then D: past the `or`, its events read by type alone lead there through
+/// the first alternative too. Written on processing time and restored on
+/// event time, the run that went through the `and` starts at 10:00:00, the
+/// earliest event that `and` took, and ends at 10:00:10, as the run of a
+/// program on event time that read the same events: the last event comes
+/// too late after 10:00:10, and completes the run before.
+#[test]
+fn a_run_written_on_processing_time_is_dated_by_the_entry_it_went_through() {
+    let header = "
+event A:
+    k: str
+
+event B:
+    k: str
+
+event C:
+    k: str
+
+event D:
+    k: str
+
+event E:
+    k: str
+";
+    type Through = fn(&RunCheckpoint) -> bool;
+    // The pattern, the events read before the snapshot and after the
+    // restore, the event that completes the run after 10:00:10 and before,
+    // and which of the runs went through the `and`.
+    type Case = (&'static str, Vec<Event>, Vec<Event>, [Event; 2], Through);
+    let programs: [Case; 4] = [
+        (
+            "pattern P = ((B as b -> C as c) or (A as a and B as b)) -> D as d within 10s",
+            vec![of_x(5, "B"), of_x(0, "A")],
+            vec![],
+            [of_x(12, "D"), of_x(8, "D")],
+            |run| run.stack.len() == 2,
+        ),
+        (
+            "pattern P = ((B as x -> C as c) or (A as a and B where k == a.k as b and E as e)) -> D as d within 10s",
+            vec![of_x(5, "B"), of_x(0, "E")],
+            vec![of_x(6, "A")],
+            [of_x(14, "D"), of_x(9, "D")],
+            |run| run.stack.len() == 1 && !run.and_waiting.is_empty(),
+        ),
+        (
+            "pattern P = (A as a and B as b) -> (C as c and D where k == c.k as d) within 10s",
+            vec![of_x(5, "B"), of_x(0, "A"), of_x(6, "D")],
+            vec![],
+            [of_x(12, "C"), of_x(9, "C")],
+            |run| run.stack.len() == 2 && !run.and_waiting.is_empty(),
+        ),
+        (
+            "pattern P = ((B where k == \"none\" as b -> C as c) or (B as b2 and C as c2)) -> D as d -> E as e within 10s",
+            vec![of_x(5, "B"), of_x(0, "C"), of_x(6, "D")],
+            vec![],
+            [of_x(12, "E"), of_x(9, "E")],
+            |run| run.stack.len() == 3,
+        ),
+    ];
+    let ten = Utc
+        .with_ymd_and_hms(2026, 11, 29, 10, 0, 0)
+        .unwrap()
+        .timestamp_millis();
+    for (pattern, read, then, [late, early], through) in programs {
+        let source = format!("{header}\n{pattern}\n\nstream Done = P\n    .emit(d: d.k)\n");
+        let mut writer = compile_on(Time::Processing, &source);
+        assert!(payloads(&mut writer, &read).is_empty(), "{pattern}");
+        let snapshot = writer.snapshot().unwrap();
+        for (last, matches) in [(late, 0), (early, 1)] {
+            let mut restored = compile_on(Time::Event, &source);
+            restored.restore(&snapshot).unwrap();
+            let dated = runs(&checkpoint(&restored))
+                .into_iter()
+                .filter(|run| through(run))
+                .map(|run| (run.event_time_started_at_ms, run.event_time_deadline_ms))
+                .collect::<Vec<_>>();
+            assert_eq!(dated, [(Some(ten), Some(ten + 10_000))], "{pattern}");
+
+            let rest: Vec<Event> = then.iter().cloned().chain([last]).collect();
+            let mut fresh = compile_on(Time::Event, &source);
+            assert!(payloads(&mut fresh, &read).is_empty(), "{pattern}");
+            let expected = payloads(&mut fresh, &rest);
+            assert_eq!(expected.len(), matches, "{pattern}: {expected:?}");
+            assert_eq!(payloads(&mut restored, &rest), expected, "{pattern}");
+        }
+    }
+}

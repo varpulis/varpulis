@@ -1,0 +1,40 @@
+# Two sequences, each with a run opened by an event stamped before the
+# range of the clocks (1677 to 2262), which v0.11.0 holds at the time it
+# carries.
+
+event A:
+    k: str
+    v: int
+
+event B:
+    k: str
+    v: int
+
+event C:
+    k: str
+    v: int
+
+event D:
+    k: str
+    v: int
+
+event E:
+    k: str
+    v: int
+
+pattern Triple =
+    A as a
+    -> B where k == a.k as b
+    -> C where k == a.k as c
+    within 1h
+
+pattern Pair =
+    D as d
+    -> E where k == d.k as e
+    within 1h
+
+stream Triples = Triple
+    .emit(k: a.k, to: c.v)
+
+stream Pairs = Pair
+    .emit(k: d.k, to: e.v)

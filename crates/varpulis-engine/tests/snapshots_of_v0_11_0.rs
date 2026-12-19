@@ -36,11 +36,12 @@ const CUTS: [usize; 2] = [4, 8];
 
 /// The programs fed events of their own, `<program>.events.txt`, and after
 /// how many of them each snapshot was written.
-const OWN_EVENTS: [(&str, usize); 4] = [
+const OWN_EVENTS: [(&str, usize); 5] = [
     ("outside", 3),
     ("refused", 3),
     ("absent", 2),
     ("unbounded", 1),
+    ("placed", 4),
 ];
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -364,10 +365,12 @@ fn window_and_stack(run: &RunCheckpoint) -> serde_json::Value {
 /// v0.11.0 holds an event stamped outside the range of the clocks (1677 to
 /// 2262) at that time: the A of x stamped 1600, the A of y 2300. This build
 /// reads such an event live with no usable time (`@time_unreadable`), at
-/// the latest time read; restored, it is at the latest time the snapshot's
-/// runs hold, 10:00:00, the A of w's. Each run of `outside` then starts at
-/// its A and ends an hour later, as the run this build opens fed every
-/// event from the first, and the Bs complete them alike.
+/// the latest time read of its type, and counts it (`times_unreadable`);
+/// restored, it is at the latest time of its type that the snapshot's runs
+/// hold, 10:00:00, the A of w's, and the restore counts it. Each run of
+/// `outside` then starts at its A and ends an hour later, as the run this
+/// build opens fed every event from the first, and the Bs complete them
+/// alike.
 #[test]
 fn a_run_of_v0_11_0_opened_outside_the_range_of_the_clocks_goes_on_as_here() {
     let events = events_in("outside.events.txt");
@@ -379,6 +382,8 @@ fn a_run_of_v0_11_0_opened_outside_the_range_of_the_clocks_goes_on_as_here() {
     let read = checkpoint(&reader);
     let here: Vec<_> = runs(&read).into_iter().map(window_and_stack).collect();
     assert_eq!(here.len(), 3);
+    let counted = reader.losses().times_unreadable;
+    assert_eq!(counted, 2);
     let whole = calls(&mut reader, &events[cut..]);
     assert!(whole[..3].iter().all(|call| call.len() == 1), "{whole:?}");
     for format in ["json", "msgpack"] {
@@ -391,6 +396,7 @@ fn a_run_of_v0_11_0_opened_outside_the_range_of_the_clocks_goes_on_as_here() {
             assert!(here.contains(run), "{at}: {run}\nnot among {here:#?}");
         }
         assert_eq!(calls(&mut resumed, &events[cut..]), whole, "{at}");
+        assert_eq!(resumed.losses().times_unreadable, counted, "{at}");
     }
 }
 
@@ -435,5 +441,44 @@ fn a_run_of_v0_11_0_with_no_within_restores_with_its_start() {
         let back: Vec<_> = runs(&state).into_iter().map(window_and_stack).collect();
         assert_eq!(back, here, "{at}");
         assert_eq!(calls(&mut resumed, &events[1..]), whole, "{at}");
+    }
+}
+
+/// v0.11.0 holds the A of x and the D of p at the time they carry, before
+/// the range of the clocks. This build reads such an event live at the
+/// latest time read of its type, else of any type: the A of x at 10:00:00,
+/// the A of w's, though the B of w came later, and the D of p, the first D,
+/// at 10:20:00, the B of w's. Restored, each is at the latest time of its
+/// type that the snapshot's runs hold, else of any type they hold, the
+/// runs of both patterns: the same times. The run of x then ends at
+/// 11:00:00, before the B of x, and the run of p at 11:20:00, before the E
+/// of p, as the runs this build opens fed every event, and the restore
+/// counts both events as reading them counts them.
+#[test]
+fn an_event_of_v0_11_0_outside_the_clocks_is_placed_by_its_type() {
+    let events = events_in("placed.events.txt");
+    let cut = 4;
+    let mut reader = compile("placed");
+    for event in &events[..cut] {
+        reader.feed(event.clone()).unwrap();
+    }
+    let read = checkpoint(&reader);
+    let here: Vec<_> = runs(&read).into_iter().map(window_and_stack).collect();
+    assert_eq!(here.len(), 3);
+    let counted = reader.losses().times_unreadable;
+    assert_eq!(counted, 2);
+    let whole = calls(&mut reader, &events[cut..]);
+    assert!(whole.iter().all(Vec::is_empty), "{whole:?}");
+    for format in ["json", "msgpack"] {
+        let at = format!("placed.{cut}.{format}");
+        let mut resumed = restored("placed", &at);
+        let state = checkpoint(&resumed);
+        let back: Vec<_> = runs(&state).into_iter().map(window_and_stack).collect();
+        assert_eq!(back.len(), here.len(), "{at}");
+        for run in &back {
+            assert!(here.contains(run), "{at}: {run}\nnot among {here:#?}");
+        }
+        assert_eq!(calls(&mut resumed, &events[cut..]), whole, "{at}");
+        assert_eq!(resumed.losses().times_unreadable, counted, "{at}");
     }
 }

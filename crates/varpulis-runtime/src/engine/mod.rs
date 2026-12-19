@@ -2659,7 +2659,17 @@ impl Engine {
     /// idle grace, the context name and the side outputs of late events. A
     /// pattern's counts of runs dropped and evicted and of steps out of
     /// order are the checkpoint's; the engine's other counts of what was
-    /// lost go on from where they were.
+    /// lost go on from where they were. An event a pattern's run holds
+    /// stamped outside the clocks' range, which a snapshot written before
+    /// the engine read times only inside that range can hold, comes back
+    /// with no usable time, at the latest time read of its type that the
+    /// restored runs hold, else of any type they hold, else at the
+    /// restore's time, and `times_unreadable` counts it, once however many
+    /// runs hold it. Read live, it goes to the latest time the engine read
+    /// of its type, else of any type, else to its arrival. The restore
+    /// knows only the times the runs hold: where that time is in no run, or
+    /// a run holds a later one read after the event, it places the event
+    /// elsewhere.
     ///
     /// A checkpoint that holds a list or a map nested past
     /// [`MAX_VALUE_DEPTH`] levels, or files a partition under a key nested
@@ -2686,6 +2696,31 @@ impl Engine {
             self.variables
                 .insert(k.clone(), crate::persistence::ser_to_value(sv.clone()));
         }
+
+        // An event the runs of the patterns restored hold stamped outside
+        // the clocks' range, which a snapshot written before the engine read
+        // times only inside that range can hold, comes back with no usable
+        // time, at the latest time read of its type that those runs hold,
+        // else of any type they hold, else at the restore's time; and is
+        // counted as reading it counts it, once however many runs hold it.
+        let (placement, outside) = {
+            let runs = || {
+                self.streams
+                    .iter()
+                    .filter(|(_, stream)| stream.sase_engine.is_some())
+                    .filter_map(|(name, _)| cp.sase_states.get(name))
+                    .flat_map(|scp| {
+                        scp.active_runs
+                            .iter()
+                            .chain(scp.partitioned_runs.values().flatten())
+                    })
+            };
+            (
+                crate::sase_persistence::Placement::of(runs(), |ty| self.reads_time_of(ty)),
+                crate::sase_persistence::outside_the_clocks(runs()),
+            )
+        };
+        self.times_unreadable = self.times_unreadable.saturating_add(outside);
 
         let no_window = crate::persistence::WindowCheckpoint::default();
         let no_join = crate::persistence::JoinCheckpoint::default();
@@ -2745,7 +2780,7 @@ impl Engine {
             if let Some(ref mut sase) = stream.sase_engine {
                 match cp.sase_states.get(name) {
                     Some(scp) => {
-                        sase.restore(scp);
+                        crate::sase_persistence::restore_placing(sase, scp, &placement);
                         // Written before the pattern kept the clocks of the
                         // types that hold its deadlines back: the latest
                         // time the program read of each stands in for it.

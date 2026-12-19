@@ -1126,18 +1126,26 @@ does not keep the state of a `.forecast()` (above).
   it starts at the event that opened it, or at the earliest event that an
   `and` opening the pattern took in that run, and ends one `within` later,
   the `within` the pattern's start gives a run, whether or not this
-  program's conditions open a run on that event. A pattern with no
-  `within` gives the run its start alone. On processing time
+  program's conditions open a run on that event. A run that went through
+  one alternative of an `or` is dated by that alternative, even when its
+  first event opens a run in another one too. A pattern with no `within`
+  gives the run its start alone. On processing time
   (`VARPULIS_SASE_TIME=processing`), it ends one `within` after the
   restore, as a run that starts then. A run written on one time mode and
   restored on the other gets its deadline in the same way, and a run whose
   snapshot holds the deadline of the mode it is restored on keeps it.
 - An event of such a snapshot stamped outside the range of the engine's
-  clocks (before 1677 or after 2262) restores as such an event reads live:
-  marked `@time_unreadable`, at the latest time read of the events its
-  pattern's runs hold, or at the restore when they hold none. A run it
-  opened starts there and ends one `within` later, and a match it is part
-  of carries the mark.
+  clocks (before 1677 or after 2262) restores marked `@time_unreadable`,
+  at the latest time read of its type that the restored runs hold,
+  whatever their pattern, else of any type they hold, else at the
+  restore's time, and `times_unreadable` counts it, once however many
+  runs hold it. Read live, such an event goes to the latest time the
+  engine read of its type, else of any type, else to its arrival. The
+  snapshot keeps none of those times, and the restore knows only the
+  times its runs hold: where the time reading the event live uses is in
+  no run, or a run holds a later one read after the event, the restore
+  places the event elsewhere. A run it opened starts there and ends one
+  `within` later, and a match it is part of carries the mark.
 - A snapshot of v0.11.0 holds no clocks. The end of the input after its
   restore raises each absence whose deadline the latest time read of the
   events the pattern's restored runs hold has passed, as it does for one
