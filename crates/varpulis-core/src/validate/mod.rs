@@ -11,6 +11,7 @@ mod checks;
 pub mod join;
 pub mod names;
 mod outputs;
+pub mod results;
 pub mod scope;
 pub mod session_reads;
 mod suggest;
@@ -279,6 +280,11 @@ struct Validator {
     symbols: SymbolTable,
     diagnostics: Vec<Diagnostic>,
     host: HostFunctions,
+    /// The types an `emit` names in the functions a stream's `.process()`
+    /// calls, when those events are the stream's results: a stream reads
+    /// them as it reads a declared event type
+    /// ([`results::stream_results`]).
+    made_types: std::collections::BTreeSet<String>,
 }
 
 impl Validator {
@@ -288,6 +294,7 @@ impl Validator {
             symbols: SymbolTable::new(),
             diagnostics: Vec::new(),
             host: host.clone(),
+            made_types: std::collections::BTreeSet::new(),
         }
     }
 
@@ -375,6 +382,14 @@ fn validate_inner(
     host: &HostFunctions,
 ) -> (Vec<Diagnostic>, scope::SymbolTable) {
     let mut v = Validator::new(source, host);
+    v.made_types = results::stream_results(program)
+        .into_values()
+        .filter_map(|given| match given {
+            results::Results::Made(made) => Some(made.into_keys().map(str::to_string)),
+            _ => None,
+        })
+        .flatten()
+        .collect();
 
     // Pass 1: collect declarations and detect duplicates
     checks::pass1_declarations(&mut v, program);

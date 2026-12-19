@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::results::{stream_results, Results};
 use super::{Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
     Arg, Expr, KleeneOp, Program, SasePatternExpr, SasePatternItem, SelectItem, Stmt, StreamOp,
@@ -38,8 +39,9 @@ const UNDECLARED_FIELD: &str = "W034";
 const SOURCE_AS_STEP: &str = "E041";
 /// Streams that read each other in a circle.
 const STREAM_CIRCLE: &str = "E042";
-/// `.emit as T` where its events cannot be told apart, or read by the
-/// emitting stream's name.
+/// A type the results of a stream carry in place of its name (`.emit as
+/// T`, or an `emit` in a function its `.process()` calls) where its events
+/// cannot be told apart, or such a stream read by its name.
 const TYPED_EMIT: &str = "E043";
 /// A name declared as a stream and as a pattern.
 const STREAM_AND_PATTERN: &str = "E044";
@@ -1146,7 +1148,7 @@ pub(super) fn check_stream_circles(v: &mut Validator, program: &Program) {
         .map_or(Span::new(0, 0), |s| s.span);
     let hint =
         match circle.as_slice() {
-            [only, _] if emitted_type(program, only).is_none() => format!(
+            [only, _] if own_type(program, only).is_none() => format!(
                 "a stream's events are read by its name: to read the `{only}` events, give the \
              stream another name"
             ),
@@ -1168,8 +1170,14 @@ pub(super) fn check_stream_circles(v: &mut Validator, program: &Program) {
 /// found.
 pub fn circle_message(program: &Program, circle: &[String]) -> String {
     match circle {
-        [only, _] => match emitted_type(program, only) {
-            Some(ty) => format!("stream '{only}' reads `{ty}`, the type it emits: its own events"),
+        [only, _] => match own_type(program, only) {
+            Some(OwnType::Emitted(ty)) => {
+                format!("stream '{only}' reads `{ty}`, the type it emits: its own events")
+            }
+            Some(OwnType::Made(ty, function)) => format!(
+                "stream '{only}' reads `{ty}`, which function '{function}' emits in its \
+                 `.process()`: its own events"
+            ),
             None => format!("stream '{only}' reads its own name: its own events"),
         },
         _ => format!(
@@ -1179,11 +1187,44 @@ pub fn circle_message(program: &Program, circle: &[String]) -> String {
     }
 }
 
-/// The type stream `name` emits with `.emit as T`.
-fn emitted_type<'a>(program: &'a Program, name: &str) -> Option<&'a str> {
-    typed_emits(program)
-        .into_iter()
-        .find_map(|(stream, ty, _)| (stream == name).then_some(ty))
+/// The type of its own results a stream that reads them reads, when it is
+/// not its name ([`own_type`]).
+enum OwnType<'a> {
+    /// The type its `.emit as` names.
+    Emitted(&'a str),
+    /// A type a function emits in its `.process()`, with that function.
+    Made(&'a str, &'a str),
+}
+
+/// The type of its own results the stream `name` reads, when it is not its
+/// name: the type of its `.emit as`, or a type it reads among those the
+/// functions its `.process()` calls emit.
+fn own_type<'a>(program: &'a Program, name: &str) -> Option<OwnType<'a>> {
+    let results = stream_results(program);
+    match results.get(name)? {
+        Results::Name => None,
+        Results::Emitted(ty) => Some(OwnType::Emitted(ty)),
+        Results::Made(made) => {
+            let patterns = named_patterns(program);
+            let mut read = Vec::new();
+            for stmt in &program.statements {
+                if let Stmt::StreamDecl {
+                    name: decl,
+                    source,
+                    ops,
+                    ..
+                } = &stmt.node
+                {
+                    if decl == name {
+                        each_name_read(&patterns, source, ops, |r, _| read.push(r));
+                    }
+                }
+            }
+            made.iter()
+                .find(|(ty, _)| **ty != name && read.contains(*ty))
+                .and_then(|(ty, functions)| Some(OwnType::Made(ty, functions.first()?)))
+        }
+    }
 }
 
 /// A circle of streams, each reading what the one before it outputs, from
@@ -1297,12 +1338,14 @@ fn each_name_read<'a>(
     }
 }
 
-/// What each stream reads, by name, and the names its events carry: its
-/// own, or the type its `.emit as T` names. A stream that reads a named
-/// pattern reads the types of its steps.
+/// What each stream reads, by name, and the types its results carry: its
+/// name, the type its `.emit as T` names, or the types the functions its
+/// `.process()` calls `emit` ([`stream_results`]). A stream that reads a
+/// named pattern reads the types of its steps.
 pub(super) fn stream_reads(program: &Program) -> StreamReads<'_> {
     let patterns = named_patterns(program);
-    // What each stream reads, and the types its events carry.
+    let results = stream_results(program);
+    // What each stream reads, and the types its results carry.
     let mut reads: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut outputs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for stmt in &program.statements {
@@ -1314,100 +1357,106 @@ pub(super) fn stream_reads(program: &Program) -> StreamReads<'_> {
         };
         let mut names = Vec::new();
         each_name_read(&patterns, source, ops, |read, _| names.push(read));
-        let mut out = vec![name.as_str()];
-        for op in ops {
-            if let StreamOp::Emit {
-                output_type: Some(t),
-                ..
-            } = op
-            {
-                out = vec![t.as_str()];
-            }
-        }
+        let out = results
+            .get(name.as_str())
+            .map_or_else(|| vec![name.as_str()], |r| r.types(name));
         reads.insert(name, names);
         outputs.insert(name, out);
     }
     (reads, outputs)
 }
 
-/// The `.emit as T` of each stream, in order: (stream, type, span).
-fn typed_emits(program: &Program) -> Vec<(&str, &str, Span)> {
-    program
-        .statements
-        .iter()
-        .filter_map(|s| match &s.node {
-            Stmt::StreamDecl { name, ops, .. } => ops.iter().find_map(|op| match op {
-                StreamOp::Emit {
-                    output_type: Some(t),
-                    ..
-                } => Some((name.as_str(), t.as_str(), s.span)),
-                _ => None,
-            }),
-            _ => None,
-        })
-        .collect()
-}
-
-/// The types `.emit as T` names, each with the stream that emits it.
+/// The types the results of streams carry in place of their names, each
+/// with the stream that gives it.
 ///
-/// An emitted event of type `T` came from that stream. The validator
-/// refuses a type two streams emit, and one that is also a stream's name,
-/// so each type has one stream.
+/// These are the type of an `.emit as T`, and each type an `emit` names in
+/// the functions a stream's `.process()` calls, when those events are its
+/// results ([`stream_results`]). A result of type `T` came from that
+/// stream: the validator refuses a type two streams give, and one that is
+/// another stream's name, so each type has one stream.
 pub fn emitted_types(program: &Program) -> std::collections::BTreeMap<String, String> {
-    typed_emits(program)
-        .into_iter()
-        .map(|(stream, ty, _)| (ty.to_string(), stream.to_string()))
-        .collect()
+    let mut types = std::collections::BTreeMap::new();
+    for (stream, results) in stream_results(program) {
+        if results == Results::Name {
+            continue;
+        }
+        for ty in results.types(stream) {
+            types.insert(ty.to_string(), stream.to_string());
+        }
+    }
+    types
 }
 
-/// `.emit as Alert(...)` emits `Alert` events: the streams that read
-/// `Alert` get them, and a host is told the stream it came from. Refused:
-/// a type two streams emit, or that is also a stream's name, whose events
-/// cannot be told apart, and a stream that reads the emitting stream by its
-/// name, which would get nothing: as its source, a branch of a merge or a
-/// join, a step of its sequence, a `.not()`, or a step of the named pattern
-/// it reads ([`stream_reads`]).
-pub(super) fn check_typed_emits(v: &mut Validator, program: &Program) {
-    let typed = typed_emits(program);
-    if typed.is_empty() {
+/// The types the results of streams carry in place of their names
+/// ([`stream_results`]): `.emit as Alert(...)` gives `Alert` events, and so
+/// does a function that runs `emit Alert(...)` in a stream's `.process()`.
+/// The streams that read `Alert` get them, and a host is told the stream
+/// they came from. Refused: a type two streams give, or that is another
+/// stream's name, whose events cannot be told apart, and a stream that
+/// reads by its name a stream whose results do not carry it, which would
+/// get nothing: as its source, a branch of a merge or a join, a step of its
+/// sequence, a `.not()`, or a step of the named pattern it reads
+/// ([`stream_reads`]).
+pub(super) fn check_result_types(v: &mut Validator, program: &Program) {
+    let results = stream_results(program);
+    if results.values().all(|r| *r == Results::Name) {
         return;
     }
-    let streams: Vec<&str> = program
-        .statements
+    // The streams in the order they are declared, each once.
+    let mut order: Vec<(&str, Span)> = Vec::new();
+    for stmt in &program.statements {
+        if let Stmt::StreamDecl { name, .. } = &stmt.node {
+            if !order.iter().any(|(known, _)| known == name) {
+                order.push((name, stmt.span));
+            }
+        }
+    }
+    // Each type given in place of a name, with the first stream that
+    // gives it.
+    let mut givers: BTreeMap<&str, &str> = BTreeMap::new();
+    for &(stream, span) in &order {
+        let Some(given) = results.get(stream).filter(|r| **r != Results::Name) else {
+            continue;
+        };
+        for ty in given.types(stream) {
+            match givers.get(ty) {
+                Some(&first) => two_givers(v, span, (first, &results[first]), (stream, given), ty),
+                None => {
+                    givers.insert(ty, stream);
+                }
+            }
+            if ty != stream && results.contains_key(ty) {
+                let (message, hint) = match given {
+                    Results::Made(made) => (
+                        format!(
+                            "{} `{ty}` in the `.process()` of '{stream}', and '{ty}' is a \
+                             stream: their events cannot be told apart",
+                            functions_emit(made.get(ty))
+                        ),
+                        "give the type or the stream another name".to_string(),
+                    ),
+                    _ => (
+                        format!(
+                            "stream '{stream}' emits `as {ty}`, and '{ty}' is a stream: their \
+                             events cannot be told apart"
+                        ),
+                        "give the type or the stream another name".to_string(),
+                    ),
+                };
+                v.emit_with_hint(Severity::Error, span, TYPED_EMIT, message, hint);
+            }
+        }
+    }
+    // The streams whose results do not carry their names.
+    let misread: Vec<(&str, &Results<'_>)> = order
         .iter()
-        .filter_map(|s| match &s.node {
-            Stmt::StreamDecl { name, .. } => Some(name.as_str()),
-            _ => None,
+        .filter_map(|&(stream, _)| {
+            let given = results.get(stream)?;
+            (!given.carries(stream, stream)).then_some((stream, given))
         })
         .collect();
-    for (i, (stream, ty, span)) in typed.iter().enumerate() {
-        if let Some((first, _, _)) = typed[..i].iter().find(|(_, t, _)| t == ty) {
-            v.emit_with_hint(
-                Severity::Error,
-                *span,
-                TYPED_EMIT,
-                format!(
-                    "stream '{stream}' emits `as {ty}`, as '{first}' does: an emitted event is \
-                     told apart by its type, so one stream emits a type"
-                ),
-                format!(
-                    "emit `{first}` and `{stream}` with a plain `.emit(...)`, and `as {ty}` from \
-                     one stream that reads both: `merge({first}, {stream})`"
-                ),
-            );
-        }
-        if ty != stream && streams.contains(ty) {
-            v.emit_with_hint(
-                Severity::Error,
-                *span,
-                TYPED_EMIT,
-                format!(
-                    "stream '{stream}' emits `as {ty}`, and '{ty}' is a stream: their events \
-                     cannot be told apart"
-                ),
-                "give the type or the stream another name".to_string(),
-            );
-        }
+    if misread.is_empty() {
+        return;
     }
     let patterns = named_patterns(program);
     let mut reads = Vec::new();
@@ -1423,34 +1472,151 @@ pub(super) fn check_typed_emits(v: &mut Validator, program: &Program) {
         };
         reads.clear();
         each_name_read(&patterns, source, ops, |read, via| reads.push((read, via)));
-        for (stream, ty, _) in &typed {
-            // `stream Alert = A .emit as Alert(...)`: reading `Alert` gets
-            // its events.
-            if stream == ty {
-                continue;
-            }
-            let Some(&(_, via)) = reads.iter().find(|(read, _)| read == stream) else {
+        for &(stream, given) in &misread {
+            let Some(&(_, via)) = reads.iter().find(|(read, _)| *read == stream) else {
                 continue;
             };
-            let (message, hint) = match via {
-                Some(pattern) => (
-                    format!(
-                        "pattern '{pattern}', which stream '{reader}' reads, has a step that \
-                         reads '{stream}', whose events are `{ty}` events (`.emit as {ty}`)"
-                    ),
-                    format!("in pattern '{pattern}', read `{ty}` where it reads '{stream}'"),
-                ),
-                None => (
-                    format!(
-                        "stream '{reader}' reads '{stream}', whose events are `{ty}` events \
-                         (`.emit as {ty}`)"
-                    ),
-                    format!("read `{ty}`: `stream {reader} = {ty}`"),
-                ),
-            };
+            let (message, hint) = read_by_name(reader, stream, given, via);
             v.emit_with_hint(Severity::Error, stmt.span, TYPED_EMIT, message, hint);
         }
     }
+}
+
+/// Two streams give `ty`: the second, `stream`, is refused.
+fn two_givers(
+    v: &mut Validator,
+    span: Span,
+    (first, first_gives): (&str, &Results<'_>),
+    (stream, gives): (&str, &Results<'_>),
+    ty: &str,
+) {
+    let (message, hint) = match (first_gives, gives) {
+        (Results::Emitted(_), Results::Emitted(_)) => (
+            format!(
+                "stream '{stream}' emits `as {ty}`, as '{first}' does: an emitted event is \
+                 told apart by its type, so one stream emits a type"
+            ),
+            format!(
+                "emit `{first}` and `{stream}` with a plain `.emit(...)`, and `as {ty}` from \
+                 one stream that reads both: `merge({first}, {stream})`"
+            ),
+        ),
+        _ => (
+            format!(
+                "streams '{first}' and '{stream}' both give `{ty}` events ({}, and {}): an \
+                 event is told apart by its type, so one stream gives a type",
+                how_given(first, first_gives, ty),
+                how_given(stream, gives, ty)
+            ),
+            "read what both read in one stream, with `merge()`, and call `.process()` there \
+             once; or end one of them with `.emit(...)`, whose events carry its name"
+                .to_string(),
+        ),
+    };
+    v.emit_with_hint(Severity::Error, span, TYPED_EMIT, message, hint);
+}
+
+/// How the stream `stream` gives `ty`, for a message.
+fn how_given(stream: &str, gives: &Results<'_>, ty: &str) -> String {
+    match gives {
+        Results::Made(made) => format!(
+            "{} `{ty}` in the `.process()` of '{stream}'",
+            functions_emit(made.get(ty))
+        ),
+        _ => format!("'{stream}' emits `as {ty}`"),
+    }
+}
+
+/// "function 'f' emits", or "functions 'f' and 'g' emit".
+fn functions_emit(functions: Option<&BTreeSet<&str>>) -> String {
+    let names: Vec<String> = functions
+        .into_iter()
+        .flatten()
+        .map(|f| format!("'{f}'"))
+        .collect();
+    match names.as_slice() {
+        [one] => format!("function {one} emits"),
+        _ => format!("functions {} emit", listed(&names, "and")),
+    }
+}
+
+/// `items` one after the other: "a", "a and b", "a, b and c".
+fn listed(items: &[String], last: &str) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [init @ .., tail] => format!("{} {last} {tail}", init.join(", ")),
+    }
+}
+
+/// The message and the hint for `reader`, which reads by its name the
+/// stream `stream`, whose results do not carry it, as its own source or
+/// through the named pattern `via`.
+fn read_by_name(
+    reader: &str,
+    stream: &str,
+    gives: &Results<'_>,
+    via: Option<&str>,
+) -> (String, String) {
+    let (what, types) = match gives {
+        Results::Made(made) if made.is_empty() => (
+            "which gives no event: no function its `.process()` calls emits one".to_string(),
+            Vec::new(),
+        ),
+        Results::Made(made) => {
+            let types: Vec<String> = made.keys().map(|ty| format!("`{ty}`")).collect();
+            let functions: BTreeSet<&str> = made.values().flatten().copied().collect();
+            (
+                format!(
+                    "whose events are {} events, which {} in its `.process()`",
+                    listed(&types, "and"),
+                    functions_emit(Some(&functions))
+                ),
+                made.keys().copied().collect(),
+            )
+        }
+        Results::Emitted(ty) => (
+            format!("whose events are `{ty}` events (`.emit as {ty}`)"),
+            vec![*ty],
+        ),
+        Results::Name => (String::new(), vec![stream]),
+    };
+    let quoted: Vec<String> = types.iter().map(|ty| format!("`{ty}`")).collect();
+    match via {
+        Some(pattern) => (
+            format!(
+                "pattern '{pattern}', which stream '{reader}' reads, has a step that reads \
+                 '{stream}', {what}"
+            ),
+            match types.as_slice() {
+                [] => no_event_hint(stream),
+                _ => format!(
+                    "in pattern '{pattern}', read {} where it reads '{stream}'",
+                    listed(&quoted, "or")
+                ),
+            },
+        ),
+        None => (
+            format!("stream '{reader}' reads '{stream}', {what}"),
+            match types.as_slice() {
+                [] => no_event_hint(stream),
+                [ty] => format!("read `{ty}`: `stream {reader} = {ty}`"),
+                _ => format!(
+                    "read the types it gives: `stream {reader} = merge({})`",
+                    types.join(", ")
+                ),
+            },
+        ),
+    }
+}
+
+/// The hint for a stream read by its name whose `.process()` gives no
+/// event.
+fn no_event_hint(stream: &str) -> String {
+    format!(
+        "give '{stream}' events: `emit T(...)` in a function its `.process()` calls, or \
+         `.emit(...)` after it"
+    )
 }
 
 /// A name declared as a stream and as a pattern: a stream that reads it

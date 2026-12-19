@@ -273,7 +273,7 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
     super::at_load::check_pattern_partitions(v, program);
     super::names::check_stream_circles(v, program);
     super::session_reads::check_session_reads(v, program);
-    super::names::check_typed_emits(v, program);
+    super::names::check_result_types(v, program);
     super::names::check_stream_pattern_names(v, program);
 }
 
@@ -380,6 +380,7 @@ fn check_source_name(v: &mut Validator, name: &str, span: Span) {
     if !v.symbols.events.contains_key(name)
         && !v.symbols.streams.contains_key(name)
         && !v.symbols.patterns.contains_key(name)
+        && !v.made_types.contains(name)
     {
         let suggestion = did_you_mean(name, &v.symbols.source_names());
         v.emit_with_hint(

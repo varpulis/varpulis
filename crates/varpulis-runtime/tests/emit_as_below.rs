@@ -15,6 +15,10 @@
 //! is read does. `Engine::topology()` draws a reader of an `.emit as` type
 //! as a reader by name. A named pattern whose step reads by its name a
 //! stream that emits `as` another type is refused (E043).
+//!
+//! The events a function's `emit` makes in a stream's `.process()` keep
+//! the type the `emit` names: a stream that reads that type is below the
+//! stream as a reader of an `.emit as` type is, and gives the same.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -34,9 +38,57 @@ enum Form {
     /// The stream ends in `.emit as Alert(...)` (`Alert2` for `M`), and the
     /// streams below read that type.
     EmitAs,
+    /// The stream ends in `.process(alert(...))`, whose function emits
+    /// `Alert` (`alert2` and `Alert2` for `M`), and the streams below read
+    /// that type.
+    Process,
 }
 
-const FORMS: [Form; 2] = [Form::ByName, Form::EmitAs];
+const FORMS: [Form; 3] = [Form::ByName, Form::EmitAs, Form::Process];
+
+/// The functions of [`Form::Process`].
+const FUNCTIONS: &str = "fn alert(u: str, n: int, v: int):
+    emit Alert(u: u, n: n, v: v)
+
+fn alert2(c: int, n: int):
+    emit Alert2(c: c, n: n)
+
+";
+
+/// `src` with each `{EMIT}(...)` and `{EMIT2}(...)` written as `form`:
+/// `.emit(...)`, `.emit as Alert(...)` (`Alert2`), or a `.process()` that
+/// calls `alert` (`alert2`) with the values of the fields, in order. The
+/// functions come first.
+fn written(src: &str, form: Form) -> String {
+    let (emit, emit2) = match form {
+        Form::ByName => (".emit", ".emit"),
+        Form::EmitAs | Form::Process => (".emit as Alert", ".emit as Alert2"),
+    };
+    if form != Form::Process {
+        return src.replace("{EMIT2}", emit2).replace("{EMIT}", emit);
+    }
+    let called = |line: &str, mark: &str, function: &str| -> Option<String> {
+        let (indent, rest) = line.split_once(mark)?;
+        let fields = rest.strip_prefix('(')?.strip_suffix(')')?;
+        let values: Vec<&str> = fields
+            .split(", ")
+            .map(|f| f.split_once(": ").map_or(f, |(_, value)| value))
+            .collect();
+        Some(format!(
+            "{indent}.process({function}({}))",
+            values.join(", ")
+        ))
+    };
+    let mut out = String::from(FUNCTIONS);
+    for line in src.lines() {
+        let line = called(line, "{EMIT2}", "alert2")
+            .or_else(|| called(line, "{EMIT}", "alert"))
+            .unwrap_or_else(|| line.to_string());
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
 
 const EVENTS: &str = "event A:
     u: str
@@ -179,16 +231,15 @@ const READ_S_ALONE: [&str; 5] = ["W", "Z", "P", "M", "Z2"];
 /// The shape `above` and [`BELOW`], written as `form`, with [`JOIN`] when
 /// `join`.
 fn program(above: &str, form: Form, join: bool) -> String {
-    let (t, t2, emit, emit2) = match form {
-        Form::ByName => ("S", "M", ".emit", ".emit"),
-        Form::EmitAs => ("Alert", "Alert2", ".emit as Alert", ".emit as Alert2"),
+    let (t, t2) = match form {
+        Form::ByName => ("S", "M"),
+        Form::EmitAs | Form::Process => ("Alert", "Alert2"),
     };
     let join = if join { JOIN } else { "" };
-    format!("{EVENTS}{above}\n{BELOW}{join}")
+    let src = format!("{EVENTS}{above}\n{BELOW}{join}")
         .replace("{T2}", t2)
-        .replace("{T}", t)
-        .replace("{EMIT2}", emit2)
-        .replace("{EMIT}", emit)
+        .replace("{T}", t);
+    written(&src, form)
 }
 
 fn at(secs: i64) -> DateTime<Utc> {
@@ -471,7 +522,7 @@ fn differences(got: &Gives, expected: &Gives) -> String {
 /// each result whole, at its time, and nothing late. Each such stream
 /// gives results.
 #[tokio::test]
-async fn every_path_of_both_forms_gives_what_one_event_at_a_time_gives() {
+async fn every_path_of_each_form_gives_what_one_event_at_a_time_gives() {
     let input = in_order();
     let alone = |gives: &Gives| {
         let mut streams = by_stream(&gives.0);
@@ -499,12 +550,11 @@ async fn every_path_of_both_forms_gives_what_one_event_at_a_time_gives() {
 }
 
 /// On an input in time order and on one with events out of order, some
-/// late, each path gives the same written either way, the join on every
-/// path of the asynchronous engine: each result whole, at its time and in
-/// its place among all results, the same losses and the same emitted
-/// count.
+/// late, each path gives the same written any way, the join on every path
+/// of the asynchronous engine: each result whole, at its time and in its
+/// place among all results, the same losses and the same emitted count.
 #[tokio::test]
-async fn both_forms_give_the_same_on_every_path() {
+async fn every_form_gives_the_same_on_every_path() {
     let mut failures = Vec::new();
     let mut late = 0;
     for (order, input) in [("in order", in_order()), ("out of order", out_of_order())] {
@@ -512,13 +562,15 @@ async fn both_forms_give_the_same_on_every_path() {
             for path in PATHS {
                 let join = !path.is_sync();
                 let by_name = run(above, Form::ByName, join, &input, path).await;
-                let emit_as = run(above, Form::EmitAs, join, &input, path).await;
                 late += by_name.1.late_events;
-                if emit_as != by_name {
-                    failures.push(format!(
-                        "{order}, {shape}, {path:?}: {}",
-                        differences(&emit_as, &by_name)
-                    ));
+                for form in [Form::EmitAs, Form::Process] {
+                    let got = run(above, form, join, &input, path).await;
+                    if got != by_name {
+                        failures.push(format!(
+                            "{order}, {shape}, {form:?}, {path:?}: {}",
+                            differences(&got, &by_name)
+                        ));
+                    }
                 }
             }
         }
@@ -527,24 +579,33 @@ async fn both_forms_give_the_same_on_every_path() {
     assert!(late > 0, "no event was late");
 }
 
+/// The type the streams below read `S`'s results by, written as `form`.
+const fn read_as(form: Form) -> &'static str {
+    match form {
+        Form::ByName => "S",
+        Form::EmitAs | Form::Process => "Alert",
+    }
+}
+
 /// A session window `S`, its results read below as `T` (its name, or
-/// `Alert` after `.emit as`) by a session window `Z`, declared after it.
+/// `Alert` after `.emit as` or a `.process()`) by a session window `Z`,
+/// declared after it.
 fn sessions(form: Form) -> String {
-    let (emit, read) = match form {
-        Form::ByName => (".emit", "S"),
-        Form::EmitAs => (".emit as Alert", "Alert"),
-    };
-    format!(
-        "{EVENTS}stream S = A
+    let read = read_as(form);
+    written(
+        &format!(
+            "{EVENTS}stream S = A
     .window(session: 1m)
     .aggregate(u: last(u), n: count(), v: sum(v))
-    {emit}(u: u, n: n, v: v)
+    {{EMIT}}(u: u, n: n, v: v)
 
 stream Z = {read}
     .window(session: 5m)
     .aggregate(c: count(), n: sum(n))
     .emit(c: c, n: n)
 "
+        ),
+        form,
     )
 }
 
@@ -618,53 +679,53 @@ async fn the_end_of_the_input_gives_the_session_below_every_result_above() {
 }
 
 /// `S`'s minutes, read below as `T` by `W`, five minutes at a time. In the
-/// `.emit as` form, by `L` too, which allows a minute of lateness: it drops
-/// input events that come late, which `Alert` events from outside are,
-/// and a stream that reads `S` by its name refuses it (E024).
+/// `.emit as` and `.process()` forms, by `L` too, which allows a minute of
+/// lateness: it drops input events that come late, which `Alert` events
+/// from outside are, and a stream that reads `S` by its name refuses it
+/// (E024).
 fn made_and_fed(form: Form) -> String {
-    let (emit, read, lateness) = match form {
-        Form::ByName => (".emit", "S", ""),
-        Form::EmitAs => (
-            ".emit as Alert",
-            "Alert",
+    let read = read_as(form);
+    let lateness = match form {
+        Form::ByName => "",
+        Form::EmitAs | Form::Process => {
             "
 stream L = Alert
     .allowed_lateness(1m)
     .window(5m)
     .aggregate(c: count(), n: sum(n))
     .emit(c: c, n: n)
-",
-        ),
+"
+        }
     };
-    format!(
-        "{EVENTS}stream S = A
+    written(
+        &format!(
+            "{EVENTS}stream S = A
     .window(1m)
     .aggregate(u: last(u), n: count(), v: sum(v))
-    {emit}(u: u, n: n, v: v)
+    {{EMIT}}(u: u, n: n, v: v)
 
 stream W = {read}
     .window(5m)
     .aggregate(c: count(), n: sum(n))
     .emit(c: c, n: n)
 {lateness}"
+        ),
+        form,
     )
 }
 
 /// The windows of [`made_and_fed`] written as `form`.
-fn windows(form: Form) -> usize {
+const fn windows(form: Form) -> usize {
     match form {
         Form::ByName => 1,
-        Form::EmitAs => 2,
+        Form::EmitAs | Form::Process => 2,
     }
 }
 
 /// An event of `S`'s results' type that comes from outside: `Alert`, or
 /// `S` itself, with `n` of 100.
 fn outside(form: Form, secs: i64) -> Event {
-    let event_type = match form {
-        Form::ByName => "S",
-        Form::EmitAs => "Alert",
-    };
+    let event_type = read_as(form);
     Event::new(event_type)
         .with_timestamp(at(secs))
         .with_field("u", "x")
@@ -830,10 +891,7 @@ async fn a_restore_brings_back_the_clock_of_a_type_made_and_fed_from_outside() {
 async fn an_outside_watermark_of_a_made_type_holds_its_readers_back() {
     for form in FORMS {
         let src = made_and_fed(form);
-        let made = match form {
-            Form::ByName => "S",
-            Form::EmitAs => "Alert",
-        };
+        let made = read_as(form);
         let watermark = at(20).timestamp_millis();
         let rest = [
             a("a", 70, 1),
@@ -1369,20 +1427,162 @@ fn topology_draws_the_edge_through_emit_as() {
 }
 
 /// `Engine::topology()` draws the streams below `S` and `M` the same,
-/// whether they read them by their names or as the types of their
-/// `.emit as`: windows, a sequence over that type, a pattern that reads it
-/// in its first step, and a join. Each edge comes from the stream, and the
-/// type has no node of its own.
+/// whether they read them by their names, as the types of their `.emit
+/// as`, or as the types their `.process()` makes: windows, a sequence over
+/// that type, a pattern that reads it in its first step, and a join. Each
+/// edge comes from the stream, and the type has no node of its own.
 #[test]
 fn topology_draws_a_reader_of_an_emit_as_type_as_a_reader_by_name() {
     let topology = |form: Form| {
         let (engine, _rx) = load_async(&program(ABOVE[0].1, form, true));
         drawn(&engine.topology())
     };
-    let (by_name, emit_as) = (topology(Form::ByName), topology(Form::EmitAs));
-    assert_eq!(emit_as, by_name);
+    let by_name = topology(Form::ByName);
+    assert_eq!(topology(Form::EmitAs), by_name);
+    assert_eq!(topology(Form::Process), by_name);
     assert!(
         by_name.1.iter().any(|e| e.starts_with("S -> J ")),
         "{by_name:?}"
     );
+}
+
+/// `src` over `input`, on every path: what each gives, each stream's
+/// results in their order, the same as one event at a time gives.
+async fn the_same_on_every_path(src: &str, input: &[Event]) -> BTreeMap<String, Vec<String>> {
+    let each = by_stream(&run_src(src, input, Path::Each).await.0);
+    for path in PATHS {
+        let got = by_stream(&run_src(src, input, path).await.0);
+        assert_eq!(got, each, "{path:?}\n{src}");
+    }
+    each
+}
+
+/// The fields of each result, without its type and time.
+fn fields_of(results: Option<&Vec<String>>) -> Vec<String> {
+    results
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            r.split_once(' ')
+                .map_or(String::new(), |(_, f)| f.to_string())
+        })
+        .collect()
+}
+
+/// A function that emits `Even` or `Odd`: `S` gives both, each under its
+/// type and none under its name, and the stream that reads each type takes
+/// exactly the events of that type, a window over `Odd` included, on every
+/// path.
+#[tokio::test]
+async fn a_function_sorts_its_events_to_the_readers_of_each_type_on_every_path() {
+    let src = "event A:\n    u: str\n    v: int\n\nfn sort_out(u: str, v: int):\n    if v % 2 == 0:\n        emit Even(u: u, v: v)\n    else:\n        emit Odd(u: u, v: v)\n\nstream S = A\n    .process(sort_out(u, v))\n\nstream E = Even\n    .emit(u: u, v: v)\n\nstream O = Odd\n    .window(1m)\n    .aggregate(n: count(), v: sum(v))\n    .emit(n: n, v: v)\n";
+    let input = [
+        a("a", 0, 1),
+        a("a", 10, 2),
+        a("a", 20, 3),
+        a("a", 70, 4),
+        a("a", 80, 5),
+    ];
+    let given = the_same_on_every_path(src, &input).await;
+    let streams: Vec<&String> = given.keys().collect();
+    assert_eq!(streams, ["E", "Even", "O", "Odd"], "{given:?}");
+    assert_eq!(
+        fields_of(given.get("Even")),
+        [r#"u="a" v=2"#, r#"u="a" v=4"#]
+    );
+    assert_eq!(
+        fields_of(given.get("Odd")),
+        [r#"u="a" v=1"#, r#"u="a" v=3"#, r#"u="a" v=5"#]
+    );
+    // `E` takes each `Even` event, at its time.
+    let times = |stream: &str| -> Vec<String> {
+        given[stream]
+            .iter()
+            .map(|r| r.split(' ').next().unwrap_or_default().replace(stream, ""))
+            .collect()
+    };
+    assert_eq!(times("E"), times("Even"));
+    assert_eq!(fields_of(given.get("E")), fields_of(given.get("Even")));
+    assert_eq!(fields_of(given.get("O")), ["n=2 v=4", "n=1 v=5"]);
+}
+
+/// An operator after the `.process()` that builds events gives them its
+/// own type: `.emit()` and `.aggregate()` the stream's name, `.emit as Z()`
+/// the type `Z`. `.where()` and `.select()` pass on the type the function
+/// emits. The stream that reads that type takes each result, on every path.
+#[tokio::test]
+async fn an_operator_after_the_process_gives_the_type_it_builds_on_every_path() {
+    for (tail, ty, results) in [
+        ("    .where(n > 1)\n", "X", ["n=2", "n=3"]),
+        ("    .select(n: n * 10)\n", "X", ["n=10", "n=20"]),
+        ("    .emit(n: n)\n", "S", ["n=1", "n=2"]),
+        ("    .emit as Z(n: n)\n", "Z", ["n=1", "n=2"]),
+        (
+            "    .window(1m)\n    .aggregate(n: count())\n",
+            "S",
+            ["n=2", "n=1"],
+        ),
+    ] {
+        let src = format!(
+            "event A:\n    u: str\n    v: int\n\nevent Z:\n    n: int\n\nfn f(v: int):\n    emit X(n: v)\n\nstream S = A\n    .process(f(v))\n{tail}\nstream R = {ty}\n    .emit(n: n)\n"
+        );
+        let input = [a("a", 0, 1), a("a", 10, 2), a("a", 70, 3)];
+        let given = the_same_on_every_path(&src, &input).await;
+        let streams: Vec<&String> = given.keys().collect();
+        assert_eq!(streams, ["R", ty], "{src}\n{given:?}");
+        let mut of_s = fields_of(given.get(ty));
+        of_s.truncate(2);
+        assert_eq!(of_s, results, "{src}");
+        assert_eq!(fields_of(given.get("R")), fields_of(given.get(ty)), "{src}");
+    }
+}
+
+/// A stream kept across a reload gives the types its function emits in
+/// the new program, to the stream that reads them there, on both engines.
+#[tokio::test]
+async fn a_kept_stream_gives_the_types_its_reloaded_function_emits() {
+    let source = |ty: &str| {
+        format!(
+            "event A:\n    u: str\n    v: int\n\nfn f(v: int):\n    emit {ty}(n: v)\n\nstream S = A\n    .process(f(v))\n\nstream R = {ty}\n    .emit(n: n)\n"
+        )
+    };
+    let program = |ty: &str| varpulis_parser::parse(&source(ty)).unwrap();
+    let want = [
+        "R@0 n=1",
+        "R@10000000000 n=2",
+        "X@0 n=1",
+        "Y@10000000000 n=2",
+    ];
+    let (mut engine, mut rx) = load_async(&source("X"));
+    engine.process(a("a", 0, 1)).await.unwrap();
+    let report = engine.reload(&program("Y")).unwrap();
+    assert!(
+        report.state_preserved.contains(&"S".to_string()),
+        "{report:?}"
+    );
+    engine.process(a("a", 10, 2)).await.unwrap();
+    let mut out = Vec::new();
+    drain(&mut rx, &mut out);
+    let mut shown_async: Vec<String> = out.iter().map(shown).collect();
+    shown_async.sort();
+    assert_eq!(shown_async, want);
+
+    let mut engine = Engine::new_sync();
+    engine.load(&program("X")).unwrap();
+    let mut out = engine
+        .process_batch_sync_collect(vec![a("a", 0, 1)])
+        .unwrap();
+    let report = engine.reload(&program("Y")).unwrap();
+    assert!(
+        report.state_preserved.contains(&"S".to_string()),
+        "{report:?}"
+    );
+    out.extend(
+        engine
+            .process_batch_sync_collect(vec![a("a", 10, 2)])
+            .unwrap(),
+    );
+    let mut shown_sync: Vec<String> = out.iter().map(shown).collect();
+    shown_sync.sort();
+    assert_eq!(shown_sync, want);
 }

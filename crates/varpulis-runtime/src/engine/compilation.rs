@@ -67,6 +67,7 @@ impl Engine {
         name: &str,
         source: &StreamSource,
         ops: &[StreamOp],
+        results: &varpulis_core::validate::results::Results<'_>,
     ) -> Result<(), super::error::EngineError> {
         let declared = super::types::Declared {
             source: source.clone(),
@@ -465,6 +466,8 @@ impl Engine {
         let mut stream = StreamDefinition {
             name: name.to_string(),
             name_arc: Arc::from(name),
+            carries: results.types(name).into_iter().map(Arc::from).collect(),
+            keeps_types: results.made(),
             source: runtime_source,
             operations: runtime_ops,
             aggregates: Box::default(),
