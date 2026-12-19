@@ -407,6 +407,27 @@ pub(super) fn first_time_window(stream: &StreamDefinition) -> Option<&RuntimeOp>
         .find(|op| Engine::is_time_window(op))
 }
 
+/// What a close of `stream` at `wm` that takes nothing does: the clock its
+/// first time window was last closed at moves to `wm`
+/// (`Engine::clock_closes_onto` with no window to take).
+pub(super) fn move_window_clock(stream: &mut StreamDefinition, wm: DateTime<Utc>) {
+    for op in &mut stream.operations {
+        let RuntimeOp::Window(window) = op else {
+            continue;
+        };
+        match window {
+            WindowType::Tumbling(w) => w.move_clock(wm),
+            WindowType::Sliding(w) => w.move_clock(wm),
+            WindowType::Session(w) => w.move_clock(wm),
+            WindowType::PartitionedTumbling(w) => w.move_clock(wm),
+            WindowType::PartitionedSliding(w) => w.move_clock(wm),
+            WindowType::PartitionedSession(w) => w.move_clock(wm),
+            WindowType::Count(_) | WindowType::SlidingCount(_) => continue,
+        }
+        return;
+    }
+}
+
 /// [`first_time_window`], to change.
 fn first_time_window_mut(stream: &mut StreamDefinition) -> Option<&mut RuntimeOp> {
     stream
