@@ -3,7 +3,8 @@
 //!
 //! `fixtures/v0.11.0` holds them, with the programs, the events and the
 //! code that wrote them (`write_at_v0.11.0.rs`): `<program>.<n>.json` and
-//! `<program>.<n>.msgpack` after the first n events of `events.txt`, and
+//! `<program>.<n>.msgpack` after the first n events of `events.txt`, or of
+//! `<program>.events.txt` for a program fed events of its own, and
 //! `layout.*`, a checkpoint with each part a checkpoint of v0.11.0 has, its
 //! runs with every field set. v0.11.0 runs every pattern on processing
 //! time, and its snapshot holds no deadline of a run: on event time, a run
@@ -33,6 +34,15 @@ const PROGRAMS: [(&str, i64); 4] = [
 /// After how many events of `events.txt` each snapshot was written.
 const CUTS: [usize; 2] = [4, 8];
 
+/// The programs fed events of their own, `<program>.events.txt`, and after
+/// how many of them each snapshot was written.
+const OWN_EVENTS: [(&str, usize); 4] = [
+    ("outside", 3),
+    ("refused", 3),
+    ("absent", 2),
+    ("unbounded", 1),
+];
+
 fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(format!("{FIXTURES}/{name}")).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
@@ -48,7 +58,12 @@ fn compile(program: &str) -> Program {
 /// `events.txt`: a type, a time and `name=value` fields on each line; a
 /// value that reads as an integer is one, any other a string.
 fn events() -> Vec<Event> {
-    String::from_utf8(fixture("events.txt"))
+    events_in("events.txt")
+}
+
+/// The events of `file`, written as in `events.txt`.
+fn events_in(file: &str) -> Vec<Event> {
+    String::from_utf8(fixture(file))
         .unwrap()
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
@@ -168,6 +183,7 @@ fn a_message_pack_snapshot_of_v0_11_0_reads_as_its_json() {
     for (program, _) in PROGRAMS {
         stems.extend(CUTS.map(|cut| format!("{program}.{cut}")));
     }
+    stems.extend(OWN_EVENTS.map(|(program, cut)| format!("{program}.{cut}")));
     for stem in stems {
         let msgpack = from_msgpack(&fixture(&format!("{stem}.msgpack")))
             .unwrap_or_else(|e| panic!("{stem}.msgpack: {e}"));
@@ -332,4 +348,92 @@ fn a_snapshot_of_v0_11_0_goes_on_as_the_run_that_never_stopped() {
         }
     }
     assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
+/// A run's stack and window, to compare with a run of another engine.
+fn window_and_stack(run: &RunCheckpoint) -> serde_json::Value {
+    serde_json::json!({
+        "state": run.current_state,
+        "stack": run.stack,
+        "start": run.event_time_started_at_ns,
+        "deadline": run.event_time_deadline_ns,
+        "within": run.event_time_within_ns,
+    })
+}
+
+/// v0.11.0 holds an event stamped outside the range of the clocks (1677 to
+/// 2262) at that time: the A of x stamped 1600, the A of y 2300. This build
+/// reads such an event live with no usable time (`@time_unreadable`), at
+/// the latest time read; restored, it is at the latest time the snapshot's
+/// runs hold, 10:00:00, the A of w's. Each run of `outside` then starts at
+/// its A and ends an hour later, as the run this build opens fed every
+/// event from the first, and the Bs complete them alike.
+#[test]
+fn a_run_of_v0_11_0_opened_outside_the_range_of_the_clocks_goes_on_as_here() {
+    let events = events_in("outside.events.txt");
+    let cut = 3;
+    let mut reader = compile("outside");
+    for event in &events[..cut] {
+        reader.feed(event.clone()).unwrap();
+    }
+    let read = checkpoint(&reader);
+    let here: Vec<_> = runs(&read).into_iter().map(window_and_stack).collect();
+    assert_eq!(here.len(), 3);
+    let whole = calls(&mut reader, &events[cut..]);
+    assert!(whole[..3].iter().all(|call| call.len() == 1), "{whole:?}");
+    for format in ["json", "msgpack"] {
+        let at = format!("outside.{cut}.{format}");
+        let mut resumed = restored("outside", &at);
+        let state = checkpoint(&resumed);
+        let back: Vec<_> = runs(&state).into_iter().map(window_and_stack).collect();
+        assert_eq!(back.len(), here.len(), "{at}");
+        for run in &back {
+            assert!(here.contains(run), "{at}: {run}\nnot among {here:#?}");
+        }
+        assert_eq!(calls(&mut resumed, &events[cut..]), whole, "{at}");
+    }
+}
+
+/// A snapshot of v0.11.0 holds none of the clocks of the engine: the end of
+/// the input releases a restored pattern's absences to the latest time its
+/// runs hold. Restored after both As, then ended, `absent` raises the alert
+/// of x, whose 30 seconds end at 10:00:30, before the A of y at 10:00:40,
+/// and not the alert of y: what this build raises fed both As and ended.
+#[test]
+fn the_end_of_the_input_after_a_snapshot_of_v0_11_0_raises_the_alerts_due_by_then() {
+    let events = events_in("absent.events.txt");
+    let alert = [
+        r#"Alerts {"event_type":"Alerts","timestamp":"2026-11-29T10:00:30Z","k":"x","v":1}"#
+            .to_string(),
+    ];
+    let whole = calls(&mut compile("absent"), &events);
+    assert_eq!(whole, [vec![], vec![], alert.to_vec()]);
+    for format in ["json", "msgpack"] {
+        let at = format!("absent.2.{format}");
+        let mut resumed = restored("absent", &at);
+        assert_eq!(calls(&mut resumed, &[]), [alert.to_vec()], "{at}");
+    }
+}
+
+/// A run of v0.11.0 whose pattern has no `within` restores on event time
+/// with the start of a run that read its events, at its A, and no deadline.
+/// The B of x two hours later completes it, as it completes the run of this
+/// build fed both events.
+#[test]
+fn a_run_of_v0_11_0_with_no_within_restores_with_its_start() {
+    let events = events_in("unbounded.events.txt");
+    let mut reader = compile("unbounded");
+    reader.feed(events[0].clone()).unwrap();
+    let read = checkpoint(&reader);
+    let here: Vec<_> = runs(&read).into_iter().map(window_and_stack).collect();
+    let whole = calls(&mut reader, &events[1..]);
+    assert_eq!(whole[0].len(), 1, "{whole:?}");
+    for format in ["json", "msgpack"] {
+        let at = format!("unbounded.1.{format}");
+        let mut resumed = restored("unbounded", &at);
+        let state = checkpoint(&resumed);
+        let back: Vec<_> = runs(&state).into_iter().map(window_and_stack).collect();
+        assert_eq!(back, here, "{at}");
+        assert_eq!(calls(&mut resumed, &events[1..]), whole, "{at}");
+    }
 }

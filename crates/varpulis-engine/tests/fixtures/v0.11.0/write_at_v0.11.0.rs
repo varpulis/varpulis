@@ -1,7 +1,8 @@
 //! Writes the snapshots in this directory, with Varpulis v0.11.0 (adc18f90).
 //!
 //! Each program `<name>.vpl` is fed the first `<cut>` events of
-//! `events.txt`, one at a time, and its engine's checkpoint is written as
+//! `events.txt`, or of `<name>.events.txt` when it has events of its own,
+//! one at a time, and its engine's checkpoint is written as
 //! `<name>.<cut>.json` and as `<name>.<cut>.msgpack`. `layout.json` and
 //! `layout.msgpack` hold the checkpoint of `layout.vpl` after 8 events,
 //! each part a checkpoint of v0.11.0 has in it, and each field of its
@@ -48,6 +49,15 @@ const CUTS: [usize; 2] = [4, 8];
 
 /// The program `layout.*` is written from, and after how many events.
 const LAYOUT: (&str, usize) = ("layout", 8);
+
+/// The programs fed events of their own, `<name>.events.txt`, and after how
+/// many of them each is snapshotted.
+const OWN_EVENTS: [(&str, usize); 4] = [
+    ("outside", 3),
+    ("refused", 3),
+    ("absent", 2),
+    ("unbounded", 1),
+];
 
 /// `checkpoint` written as `<stem>.json` and as `<stem>.msgpack`.
 fn write(dir: &Path, stem: &str, checkpoint: &EngineCheckpoint) {
@@ -109,17 +119,23 @@ async fn main() {
         .nth(1)
         .expect("the directory of the fixtures");
     let dir = Path::new(&dir);
-    let events = events(&std::fs::read_to_string(dir.join("events.txt")).unwrap());
+    let shared = events(&std::fs::read_to_string(dir.join("events.txt")).unwrap());
     let snapshots = PROGRAMS
         .iter()
         .flat_map(|&name| CUTS.map(|cut| (name, cut)));
-    for (name, cut) in snapshots.chain([LAYOUT]) {
+    for (name, cut) in snapshots.chain([LAYOUT]).chain(OWN_EVENTS) {
+        let fed = if OWN_EVENTS.contains(&(name, cut)) {
+            let own = dir.join(format!("{name}.events.txt"));
+            events(&std::fs::read_to_string(own).unwrap())
+        } else {
+            shared.clone()
+        };
         let source = std::fs::read_to_string(dir.join(format!("{name}.vpl"))).unwrap();
         let program = varpulis_parser::parse(&source).expect("parse");
         let (results, mut taken) = tokio::sync::mpsc::channel(64);
         let mut engine = Engine::new(results);
         engine.load(&program).expect("load");
-        for event in &events[..cut] {
+        for event in &fed[..cut] {
             engine.process(event.clone()).await.expect("process");
             while taken.try_recv().is_ok() {}
         }
@@ -132,7 +148,7 @@ async fn main() {
             .insert("feed".to_string(), [(0, cut as i64 - 1)].into());
         let mut checkpoint = engine.create_checkpoint();
         if (name, cut) == LAYOUT {
-            every_field_set(&mut checkpoint, &events[0]);
+            every_field_set(&mut checkpoint, &fed[0]);
             write(dir, name, &checkpoint);
         } else {
             write(dir, &format!("{name}.{cut}"), &checkpoint);

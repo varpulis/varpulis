@@ -334,11 +334,17 @@ impl Run {
     /// the last instant the clocks hold is that instant
     /// ([`varpulis_core::time_range::add_std`]).
     pub fn with_event_time_deadline(mut self, timeout: Duration) -> Self {
+        self.set_event_time_deadline(timeout);
+        self
+    }
+
+    /// [`Self::with_event_time_deadline`] in place.
+    #[inline]
+    pub fn set_event_time_deadline(&mut self, timeout: Duration) {
         if let Some(started_at) = self.event_time_started_at {
             self.event_time_within = Some(timeout);
             self.event_time_deadline = Some(time_range::add_std(started_at, timeout));
         }
-        self
     }
 
     /// The run's event-time WITHIN as a span: the one its deadline was set

@@ -1,0 +1,4 @@
+# The events `absent.vpl` is fed, all held by its snapshots: the 30 seconds
+# of the A of x end before the A of y, those of the A of y after it.
+A 2026-11-29T10:00:00Z k=x v=1
+A 2026-11-29T10:00:40Z k=y v=2

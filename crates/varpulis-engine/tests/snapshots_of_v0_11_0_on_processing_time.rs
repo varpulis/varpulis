@@ -191,3 +191,150 @@ fn a_run_written_on_processing_time_restored_on_event_time_starts_at_its_earlies
         assert_eq!(payloads(&mut restored, &[c]), expected);
     }
 }
+
+/// The events of `fixtures/v0.11.0/<file>`: a type, a time and
+/// `name=value` fields on each line; a value that reads as an integer is
+/// one, any other a string.
+fn events_in(file: &str) -> Vec<Event> {
+    String::from_utf8(fixture(file))
+        .unwrap()
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            let mut words = line.split_whitespace();
+            let event_type = words.next().unwrap();
+            let at: chrono::DateTime<Utc> = words.next().unwrap().parse().unwrap();
+            words.fold(Event::new_at(event_type, at), |event, field| {
+                let (name, value) = field.split_once('=').unwrap();
+                match value.parse::<i64>() {
+                    Ok(n) => event.with_field(name, n),
+                    Err(_) => event.with_field(name, value),
+                }
+            })
+        })
+        .collect()
+}
+
+/// v0.11.0 opens a run for each A of `refused`, whatever its `v`; this
+/// program's first step takes only a `v` in [6, 7], and opens no run for
+/// the A of y (-9) or of z (no `v`). Their runs are the snapshot's, and the
+/// restore goes on with them, each with the `within` the pattern's start
+/// gives a run, 30 seconds. On event time a run starts at its A and ends 30
+/// seconds later: the B of y at 10:00:20 completes the run of y, the B of z
+/// at 10:00:40 comes after the end of z's. On processing time each ends 30
+/// seconds after the restore.
+#[test]
+fn a_run_of_v0_11_0_this_program_opens_none_for_ends_one_within_after_its_start() {
+    let source = String::from_utf8(fixture("refused.vpl")).unwrap();
+    let events = events_in("refused.events.txt");
+    let pair = |k: &str, to: i64, second: u32| {
+        format!(
+            r#"{{"event_type":"Pairs","timestamp":"2026-11-29T10:00:{second}Z","k":"{k}","to":{to}}}"#
+        )
+    };
+    for format in ["json", "msgpack"] {
+        let at = format!("refused.3.{format}");
+        let mut restored = compile_on(Time::Event, &source);
+        restored.restore(&restorable(&at)).unwrap();
+        let mut windows: Vec<_> = runs(&checkpoint(&restored))
+            .into_iter()
+            .map(|run| (run.event_time_started_at_ms, run.event_time_deadline_ms))
+            .collect();
+        windows.sort_unstable();
+        let opened = events[..3]
+            .iter()
+            .map(|a| a.timestamp.timestamp_millis())
+            .map(|ms| (Some(ms), Some(ms + 30_000)))
+            .collect::<Vec<_>>();
+        assert_eq!(windows, opened, "{at}");
+        let out: Vec<Vec<String>> = events[3..]
+            .iter()
+            .map(|b| payloads(&mut restored, std::slice::from_ref(b)))
+            .collect();
+        assert_eq!(
+            out,
+            [vec![pair("y", 1, 20)], vec![pair("x", 2, 25)], vec![]],
+            "{at}"
+        );
+
+        let mut restored = compile_on(Time::Processing, &source);
+        let before = Utc::now().timestamp_millis();
+        restored.restore(&restorable(&at)).unwrap();
+        let after = Utc::now().timestamp_millis();
+        let state = checkpoint(&restored);
+        let deadlines: Vec<_> = runs(&state).iter().map(|run| run.deadline_ms).collect();
+        assert_eq!(deadlines.len(), 3, "{at}");
+        for deadline in deadlines {
+            let deadline = deadline.unwrap_or_else(|| panic!("{at}: no deadline"));
+            assert!(
+                (before + 30_000..=after + 30_000).contains(&deadline),
+                "{at}: deadline {deadline}, restored between {before} and {after}"
+            );
+        }
+    }
+}
+
+/// An `or` opens each pattern, and an `and` the alternative that a run
+/// written on processing time went through. In the first, the other
+/// alternative, a sequence, starts with B too, and the run read B at
+/// 10:00:05, then A at 10:00:00. In the second, the other alternative is an
+/// `and` of two operands, one of them B, and the run read B at 10:00:05, C
+/// at 10:00:07, then A at 10:00:00. Restored on event time, the run past the
+/// `and` starts at A, the earliest event its `and` took, and ends at
+/// 10:00:10, as the run of a program on event time that read the same
+/// events: a D at 10:00:12 comes after it, a D at 10:00:08 within it.
+#[test]
+fn a_run_written_on_processing_time_through_an_and_in_an_or_starts_at_the_and_s_earliest_event() {
+    let header = "
+event A:
+    k: str
+
+event B:
+    k: str
+
+event C:
+    k: str
+
+event D:
+    k: str
+
+event E:
+    k: str
+";
+    let programs = [
+        (
+            "pattern P = ((B as x -> C as c) or (A as a and B as b)) -> D as d within 10s",
+            vec![at(5, "B"), at(0, "A")],
+        ),
+        (
+            "pattern P = ((B as b and E as e) or (B as b2 and C as c2 and A as a2)) -> D as d within 10s",
+            vec![at(5, "B"), at(7, "C"), at(0, "A")],
+        ),
+    ];
+    let ten = Utc
+        .with_ymd_and_hms(2026, 11, 29, 10, 0, 0)
+        .unwrap()
+        .timestamp_millis();
+    for (pattern, read) in programs {
+        let source = format!("{header}\n{pattern}\n\nstream Done = P\n    .emit(d: d.k)\n");
+        let mut writer = compile_on(Time::Processing, &source);
+        assert!(payloads(&mut writer, &read).is_empty(), "{pattern}");
+        let snapshot = writer.snapshot().unwrap();
+        for (d, matches) in [(at(12, "D"), 0), (at(8, "D"), 1)] {
+            let mut restored = compile_on(Time::Event, &source);
+            restored.restore(&snapshot).unwrap();
+            let past_the_and = runs(&checkpoint(&restored))
+                .into_iter()
+                .filter(|run| run.stack.len() == read.len())
+                .map(|run| (run.event_time_started_at_ms, run.event_time_deadline_ms))
+                .collect::<Vec<_>>();
+            assert_eq!(past_the_and, [(Some(ten), Some(ten + 10_000))], "{pattern}");
+
+            let mut fresh = compile_on(Time::Event, &source);
+            assert!(payloads(&mut fresh, &read).is_empty(), "{pattern}");
+            let expected = payloads(&mut fresh, std::slice::from_ref(&d));
+            assert_eq!(expected.len(), matches, "{pattern}: {expected:?}");
+            assert_eq!(payloads(&mut restored, &[d]), expected, "{pattern}");
+        }
+    }
+}

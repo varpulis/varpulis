@@ -1120,15 +1120,28 @@ does not keep the state of a `.forecast()` (above).
   with its wall-clock deadline before its partition key is refused with an
   error: no release writes that layout.
 - v0.11.0 runs every pattern on processing time, and its snapshot holds no
-  deadline of a run. On event time, the default, a run it wrote restores
-  with the start, the deadline and the `within` of a run that read the
-  same events: it starts at the event that opened it, or at the earliest
-  event of an `and` that opens the pattern, and ends one `within` later.
-  On processing time (`VARPULIS_SASE_TIME=processing`), it ends one
-  `within` after the restore, as a run that starts then. A run written on
-  one time mode and restored on the other gets its deadline in the same
-  way, and a run whose snapshot holds the deadline of the mode it is
-  restored on keeps it.
+  deadline of a run. Each run it wrote restores with the deadline of the
+  time mode it is restored on. On event time, the default, it gets the
+  start, the deadline and the `within` of a run that read the same events:
+  it starts at the event that opened it, or at the earliest event that an
+  `and` opening the pattern took in that run, and ends one `within` later,
+  the `within` the pattern's start gives a run, whether or not this
+  program's conditions open a run on that event. A pattern with no
+  `within` gives the run its start alone. On processing time
+  (`VARPULIS_SASE_TIME=processing`), it ends one `within` after the
+  restore, as a run that starts then. A run written on one time mode and
+  restored on the other gets its deadline in the same way, and a run whose
+  snapshot holds the deadline of the mode it is restored on keeps it.
+- An event of such a snapshot stamped outside the range of the engine's
+  clocks (before 1677 or after 2262) restores as such an event reads live:
+  marked `@time_unreadable`, at the latest time read of the events its
+  pattern's runs hold, or at the restore when they hold none. A run it
+  opened starts there and ends one `within` later, and a match it is part
+  of carries the mark.
+- A snapshot of v0.11.0 holds no clocks. The end of the input after its
+  restore raises each absence whose deadline the latest time read of the
+  events the pattern's restored runs hold has passed, as it does for one
+  that the events fed since have passed.
 - A run that a snapshot of v0.11.0 holds at the step before a negated
   step waits out the absence from the restore on, as a run that takes
   that step does: it raises its alert at its deadline, and the forbidden

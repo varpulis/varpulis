@@ -84,6 +84,37 @@ pub struct SerializableEvent {
     pub timestamp_ns: Option<i64>,
 }
 
+impl SerializableEvent {
+    /// The event's time: to the nanosecond when the checkpoint holds it,
+    /// else to the millisecond; `None` for a count of milliseconds no date
+    /// holds.
+    pub fn time(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        match self.timestamp_ns {
+            Some(ns) => Some(chrono::DateTime::from_timestamp_nanos(ns)),
+            None => chrono::DateTime::from_timestamp_millis(self.timestamp_ms),
+        }
+    }
+
+    /// Whether the engine reads the event's time: a date inside the
+    /// clocks' range ([`varpulis_core::time_range`]).
+    pub fn time_in_range(&self) -> bool {
+        self.time().is_some_and(varpulis_core::time_range::holds)
+    }
+
+    /// The event's time when it was read: it carries no
+    /// `@time_unreadable` and the engine reads it
+    /// ([`Self::time_in_range`]).
+    pub fn time_read(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let unreadable = matches!(
+            self.fields
+                .get(varpulis_core::event_time::TIME_UNREADABLE_FIELD),
+            Some(SerializableValue::Bool(true))
+        );
+        self.time()
+            .filter(|&time| !unreadable && varpulis_core::time_range::holds(time))
+    }
+}
+
 /// Serializable value type
 ///
 /// Written as its variant around its content: `{"Int":7}`, `"Null"`,
@@ -190,12 +221,9 @@ impl From<&Event> for SerializableEvent {
 
 impl From<SerializableEvent> for Event {
     fn from(se: SerializableEvent) -> Self {
+        let timestamp = se.time().unwrap_or_else(chrono::Utc::now);
         let mut event = Self::new(se.event_type);
-        event.timestamp = match se.timestamp_ns {
-            Some(ns) => chrono::DateTime::from_timestamp_nanos(ns),
-            None => chrono::DateTime::from_timestamp_millis(se.timestamp_ms)
-                .unwrap_or_else(chrono::Utc::now),
-        };
+        event.timestamp = timestamp;
         for (k, v) in se.fields {
             event.data.insert(k.into(), serializable_to_value(v));
         }
