@@ -234,13 +234,6 @@ pub(crate) struct WindowCloser {
     /// at its deadline, which a type that holds it back can leave behind
     /// the clocks.
     held_by: Box<[(String, Duration)]>,
-    /// Each stream above it whose count window's events go on without an
-    /// `.aggregate()`, with how far behind the earliest time that window
-    /// holds its clock stays: the window gives each event it holds at its
-    /// own time once it fills, however far the clocks have gone by then
-    /// ([`gate::held_since`]). The streams in between hold it further
-    /// behind, as they hold a type's clock.
-    held_in: Box<[(String, Duration)]>,
     /// Time alone completes some of its pattern's matches: a negated step,
     /// or a closure that ends the pattern under `.longest()` or `.subsets()`.
     absences: bool,
@@ -304,12 +297,10 @@ pub(crate) struct WindowCloser {
 
 impl WindowCloser {
     /// Whether its close times stay where they are through a pass: no
-    /// pattern above holds its clock back, nor a count window above, whose
-    /// earliest event what the pass gives it can move, and it has no
-    /// pattern of its own that time completes, whose close time what the
-    /// pass gives can move.
+    /// pattern above holds its clock back, and it has no pattern of its own
+    /// that time completes, whose close time what the pass gives can move.
     pub(super) fn steady(&self) -> bool {
-        !self.absences && self.held_by.is_empty() && self.held_in.is_empty()
+        !self.absences && self.held_by.is_empty()
     }
 
     /// [`Self::lag`] of a stream fed by `sources`, with its own
@@ -404,14 +395,12 @@ struct Reached {
 }
 
 /// What reaches a stream from above, which its clock waits for (see
-/// [`WindowCloser`]): each input event type, each pattern that time
-/// completes, and each stream whose count window's events go on, with how
-/// far behind it.
+/// [`WindowCloser`]): each input event type, and each pattern that time
+/// completes, with how far behind it.
 #[derive(Clone, Default)]
 pub(crate) struct Upstream {
     types: Vec<(String, Duration)>,
     held_by: Vec<(String, Duration)>,
-    held_in: Vec<(String, Duration)>,
 }
 
 impl Upstream {
@@ -433,9 +422,6 @@ impl Upstream {
         }
         for (name, b) in &other.held_by {
             Self::note(&mut self.held_by, name, further(b));
-        }
-        for (name, b) in &other.held_in {
-            Self::note(&mut self.held_in, name, further(b));
         }
     }
 }
@@ -487,9 +473,8 @@ impl<'a> Graph<'a> {
     /// What the output of the stream `name` waits for: what reaches its
     /// input, held back by its `.watermark()` and by the span of its time
     /// window when the window's events go on without an `.aggregate()`
-    /// ([`Engine::window_span`]); the stream itself when time completes its
-    /// pattern, and when its count window's events go on, which it gives at
-    /// their own times ([`WindowCloser::held_in`]).
+    /// ([`Engine::window_span`]), and the stream itself when time completes
+    /// its pattern.
     fn out_of(&mut self, name: &'a str) -> Upstream {
         match self.outputs.get(name) {
             Some(Some(done)) => return done.clone(),
@@ -508,9 +493,6 @@ impl<'a> Graph<'a> {
             );
             if Engine::completes_on_time(stream) {
                 Upstream::note(&mut output.held_by, name, Duration::zero());
-            }
-            if gate::count_window_goes_on(stream) {
-                Upstream::note(&mut output.held_in, name, Duration::zero());
             }
         }
         self.outputs.insert(name, Some(output.clone()));
@@ -996,12 +978,12 @@ impl Engine {
     /// The clock a stream's `.allowed_lateness()` is measured from: the
     /// clock its windows close on, whether it holds a window or not. That is
     /// the slowest clock of the types feeding it, each held back by what the
-    /// streams in between may still give, and by the patterns and the count
-    /// windows above it ([`Self::slowest_clock`] over what reaches it,
+    /// streams in between may still give, and by the patterns above it that
+    /// time completes ([`Self::slowest_clock`] over what reaches it,
     /// `upstream`), less its `.watermark(out_of_order: ...)`. A type not
     /// read yet holds nothing back; `None` while none has been read.
     fn lateness_clock(&self, stream: &str, upstream: &Upstream) -> Option<DateTime<Utc>> {
-        let slowest = self.slowest_clock(&upstream.types, &upstream.held_by, &upstream.held_in)?;
+        let slowest = self.slowest_clock(&upstream.types, &upstream.held_by)?;
         Some(match self.window_out_of_order.get(stream) {
             Some(out_of_order) => before(slowest, *out_of_order),
             None => slowest,
@@ -1799,7 +1781,6 @@ impl Engine {
                     place: 0,
                     clocks: Box::default(),
                     held_by: upstream.held_by.into_boxed_slice(),
-                    held_in: upstream.held_in.into_boxed_slice(),
                     absences,
                     windows,
                     keyed_sessions,
@@ -2053,10 +2034,6 @@ impl Engine {
     ///   the load refuses that program (E017,
     ///   `varpulis_core::validate::session_reads`). Its gap holds back no
     ///   window and no pattern.
-    /// - A count window whose events go on gives each event it holds at
-    ///   its own time once it fills, however far before the clock that
-    ///   is: no span bounds it. The streams below wait for the earliest
-    ///   event it holds instead ([`WindowCloser::held_in`]).
     /// - A time window that feeds an `.aggregate()` gives each result at
     ///   its window's last instant, which the clock that closes the window
     ///   has just passed. No window opens whose last instant its clock has
@@ -2527,15 +2504,13 @@ impl Engine {
     /// The clock a stream's windows close on, before its own
     /// `.watermark()`: the slowest clock of the types feeding it, each held
     /// back by what the streams in between may still give it (`sources`),
-    /// the earliest deadline of each pattern above it that time completes
-    /// (`held_by`), and the earliest event each count window above it
-    /// whose events go on holds (`held_in`, see [`WindowCloser`]). `None`
-    /// when none of those types has been read.
+    /// and the earliest deadline of each pattern above it that time
+    /// completes (`held_by`, see [`WindowCloser`]). `None` when none of
+    /// those types has been read.
     fn slowest_clock(
         &self,
         sources: &[(String, Duration)],
         held_by: &[(String, Duration)],
-        held_in: &[(String, Duration)],
     ) -> Option<DateTime<Utc>> {
         let slowest = sources
             .iter()
@@ -2551,25 +2526,7 @@ impl Engine {
                 Some(before(sase.earliest_deadline()?, *behind))
             })
             .min();
-        let slowest = held.map_or(slowest, |held| held.min(slowest));
-        Some(self.held_back(held_in, slowest))
-    }
-
-    /// `clock`, no later than the earliest event each count window of
-    /// `held_in` holds, as far behind it as each holds the stream
-    /// ([`WindowCloser::held_in`]).
-    #[inline]
-    fn held_back(&self, held_in: &[(String, Duration)], clock: DateTime<Utc>) -> DateTime<Utc> {
-        if held_in.is_empty() {
-            return clock;
-        }
-        held_in
-            .iter()
-            .filter_map(|(stream, behind)| {
-                let held = gate::held_since(self.streams.get(stream)?)?;
-                Some(before(held, *behind))
-            })
-            .fold(clock, DateTime::min)
+        Some(held.map_or(slowest, |held| held.min(slowest)))
     }
 
     /// [`Self::slowest_clock`] of the stream of `closer` in a pass of several
@@ -2586,7 +2543,7 @@ impl Engine {
             }
         }
         let slowest = slowest?;
-        if closer.held_by.is_empty() && closer.held_in.is_empty() {
+        if closer.held_by.is_empty() {
             return Some(slowest);
         }
         let held = closer
@@ -2597,8 +2554,7 @@ impl Engine {
                 Some(before(sase.earliest_deadline()?, *behind))
             })
             .min();
-        let slowest = held.map_or(slowest, |held| held.min(slowest));
-        Some(self.held_back(&closer.held_in, slowest))
+        Some(held.map_or(slowest, |held| held.min(slowest)))
     }
 
     /// The event time a stream's windows close at on the clocks, as
@@ -2606,7 +2562,7 @@ impl Engine {
     /// feeding it ([`Self::slowest_clock`]), its own `.watermark()` behind.
     /// `None` when none of those types has been read.
     fn clock_close_time(&self, closer: &WindowCloser) -> Option<DateTime<Utc>> {
-        let clock = self.slowest_clock(&closer.sources, &closer.held_by, &closer.held_in)?;
+        let clock = self.slowest_clock(&closer.sources, &closer.held_by)?;
         Some(match closer.out_of_order {
             Some(out_of_order) => before(clock, out_of_order),
             None => clock,
@@ -2629,7 +2585,7 @@ impl Engine {
             CloseAt::Clock if PASS => tolerated(closer, self.pass_slowest_clock(closer)?),
             CloseAt::Clock => tolerated(
                 closer,
-                self.slowest_clock(&closer.sources, &closer.held_by, &closer.held_in)?,
+                self.slowest_clock(&closer.sources, &closer.held_by)?,
             ),
         };
         if !closer.absences {

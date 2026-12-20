@@ -1447,18 +1447,10 @@ impl SessionWindow {
 /// Supports both row-oriented and columnar access patterns:
 /// - `flush_shared()`: Row-oriented access for backward compatibility
 /// - `flush_columnar()`: Columnar access for SIMD-optimized aggregations
-///
-/// It keeps the earliest time of the events it holds
-/// ([`Self::earliest_held`]), which it gives at their own times once it
-/// fills, however far the clocks have gone by then. The events come in by
-/// [`Self::add_shared`]; [`ColumnarAccess::columnar_mut`] lends its buffer
-/// to build columns.
 #[derive(Debug)]
 pub struct CountWindow {
     count: usize,
     columnar: ColumnarBuffer,
-    /// The earliest time of the events it holds; `None` while it holds none.
-    earliest: Option<DateTime<Utc>>,
 }
 
 impl CountWindow {
@@ -1466,28 +1458,14 @@ impl CountWindow {
         Self {
             count,
             columnar: ColumnarBuffer::with_capacity(count),
-            earliest: None,
         }
     }
 
     /// Add a shared event, returning completed window if count reached.
     pub fn add_shared(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
-        let at = event.timestamp;
         self.columnar.push(event);
-        if self.columnar.len() >= self.count {
-            self.earliest = None;
-            return Some(self.columnar.take_all());
-        }
-        if self.earliest.is_none_or(|earliest| at < earliest) {
-            self.earliest = Some(at);
-        }
-        None
-    }
 
-    /// The earliest time of the events it holds, each of which it gives at
-    /// its own time once it fills; `None` while it holds none.
-    pub const fn earliest_held(&self) -> Option<DateTime<Utc>> {
-        self.earliest
+        (self.columnar.len() >= self.count).then(|| self.columnar.take_all())
     }
 
     /// Add an event (wraps in Arc).
@@ -1498,13 +1476,11 @@ impl CountWindow {
 
     /// Flush all events as SharedEvent references.
     pub fn flush_shared(&mut self) -> Vec<SharedEvent> {
-        self.earliest = None;
         self.columnar.take_all()
     }
 
     /// Flush and return the columnar buffer for SIMD-optimized aggregations.
     pub fn flush_columnar(&mut self) -> ColumnarBuffer {
-        self.earliest = None;
         std::mem::take(&mut self.columnar)
     }
 
@@ -1542,15 +1518,13 @@ impl CountWindow {
         }
     }
 
-    /// Restore window state from a checkpoint: the events it held, and so
-    /// the earliest time among them.
+    /// Restore window state from a checkpoint.
     pub fn restore(&mut self, cp: &WindowCheckpoint) {
         let events: Vec<SharedEvent> = cp
             .events
             .iter()
             .map(|se| Arc::new(Event::from(se.clone())))
             .collect();
-        self.earliest = events.iter().map(|e| e.timestamp).min();
         self.columnar = ColumnarBuffer::from_events(events);
     }
 }
@@ -1566,24 +1540,12 @@ impl ColumnarAccess for CountWindow {
 }
 
 /// A sliding count window that maintains overlapping windows
-///
-/// Each result gives every event it holds, at its own time. It keeps the
-/// earliest time of those its next result gives again
-/// ([`Self::earliest_held`]).
 #[derive(Debug)]
 pub struct SlidingCountWindow {
     window_size: usize,
     slide_size: usize,
     events: VecDeque<SharedEvent>,
     events_since_emit: usize,
-    /// The events taken so far, the number the next one is taken under in
-    /// [`Self::lows`].
-    taken: u64,
-    /// The events its next result gives again, by the number they were
-    /// taken under, each earlier than all those after it: the earliest of
-    /// them first. One taken after another and no later than it leaves
-    /// the window after it, so the other is left out.
-    lows: VecDeque<(u64, DateTime<Utc>)>,
 }
 
 impl SlidingCountWindow {
@@ -1593,14 +1555,11 @@ impl SlidingCountWindow {
             slide_size,
             events: VecDeque::with_capacity(window_size),
             events_since_emit: 0,
-            taken: 0,
-            lows: VecDeque::new(),
         }
     }
 
     /// Add a shared event, returning window contents if slide interval reached.
     pub fn add_shared(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
-        let at = event.timestamp;
         self.events.push_back(event);
         self.events_since_emit += 1;
 
@@ -1611,50 +1570,12 @@ impl SlidingCountWindow {
         }
 
         // Emit if we have enough events and slide interval reached
-        let given = (self.events.len() >= self.window_size
-            && self.events_since_emit >= self.slide_size)
-            .then(|| {
+        (self.events.len() >= self.window_size && self.events_since_emit >= self.slide_size).then(
+            || {
                 self.events_since_emit = 0;
                 self.events.iter().map(Arc::clone).collect()
-            });
-        self.take_low(at);
-        self.keep_given_again();
-        given
-    }
-
-    /// The earliest time of the events its next result gives again, each
-    /// at its own time, however far the clocks have gone by then; `None`
-    /// when it gives none of those it holds again.
-    pub fn earliest_held(&self) -> Option<DateTime<Utc>> {
-        self.lows.front().map(|&(_, at)| at)
-    }
-
-    /// Note the time `at` of the event just taken in [`Self::lows`].
-    fn take_low(&mut self, at: DateTime<Utc>) {
-        while self.lows.back().is_some_and(|&(_, low)| low >= at) {
-            self.lows.pop_back();
-        }
-        self.lows.push_back((self.taken, at));
-        self.taken += 1;
-    }
-
-    /// Leave out of [`Self::lows`] the events the window drops before its
-    /// next result. That result comes once it holds `window_size` events
-    /// and `slide_size` have come since the last, and gives the last
-    /// `window_size` it holds then: the last of those it holds now, as many
-    /// as it keeps past the events still to come.
-    fn keep_given_again(&mut self) {
-        let held = self.events.len();
-        let to_come = self
-            .window_size
-            .saturating_sub(held)
-            .max(self.slide_size.saturating_sub(self.events_since_emit))
-            .max(1);
-        let again = self.window_size.saturating_sub(to_come).min(held);
-        let first = self.taken - again as u64;
-        while self.lows.front().is_some_and(|&(taken, _)| taken < first) {
-            self.lows.pop_front();
-        }
+            },
+        )
     }
 
     /// Add an event (wraps in Arc).
@@ -1689,8 +1610,7 @@ impl SlidingCountWindow {
     }
 
     /// Restore window state from a checkpoint. A snapshot written before it
-    /// kept the count since the last emission counts from the restore. The
-    /// events its next result gives again follow from those two.
+    /// kept the count since the last emission counts from the restore.
     pub fn restore(&mut self, cp: &WindowCheckpoint) {
         self.events = cp
             .events
@@ -1699,13 +1619,6 @@ impl SlidingCountWindow {
             .collect::<Vec<_>>()
             .into();
         self.events_since_emit = cp.since_emit.unwrap_or(0);
-        self.taken = 0;
-        self.lows.clear();
-        for i in 0..self.events.len() {
-            let at = self.events[i].timestamp;
-            self.take_low(at);
-        }
-        self.keep_given_again();
     }
 }
 
@@ -3408,78 +3321,5 @@ mod tests {
         let mut r = SlidingCountWindow::new(2, 2);
         r.restore(&cp);
         assert_eq!(r.add(ev(18.0)).map(|e| e.len()), Some(2));
-    }
-
-    /// A count window keeps the earliest time of the events it holds, and a
-    /// sliding count window the earliest of those its next result gives
-    /// again: the earliest of the events held now in the result a copy of
-    /// it gives, fed later events until it gives one. A copy put back from
-    /// a snapshot keeps the same; out of order and at one instant alike.
-    #[test]
-    fn a_count_window_keeps_the_earliest_time_its_next_result_gives() {
-        let base = DateTime::from_timestamp(1_600_000_000, 0).unwrap();
-        let later = base + Duration::days(1);
-        let at = |t: DateTime<Utc>| Arc::new(Event::new("T").with_timestamp(t));
-        // The earliest time held now in `given`: those of `later` come after.
-        let held_in = |given: Vec<SharedEvent>| {
-            given
-                .iter()
-                .map(|e| e.timestamp)
-                .filter(|t| *t < later)
-                .min()
-        };
-        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
-        let mut next = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        for (size, slide) in [
-            (1, 1),
-            (2, 1),
-            (3, 1),
-            (2, 2),
-            (3, 2),
-            (5, 2),
-            (2, 3),
-            (3, 5),
-        ] {
-            let mut count = CountWindow::new(size);
-            let mut sliding = SlidingCountWindow::new(size, slide);
-            for i in 0..300 {
-                let t = base + Duration::seconds((next() % 60) as i64);
-                count.add_shared(at(t));
-                sliding.add_shared(at(t));
-
-                let mut copy = CountWindow::new(size);
-                copy.restore(&count.checkpoint());
-                assert_eq!(
-                    copy.earliest_held(),
-                    count.earliest_held(),
-                    "count {size}, {i}"
-                );
-                let given = (0..size).find_map(|_| copy.add_shared(at(later)));
-                let want = given.and_then(held_in);
-                assert_eq!(count.earliest_held(), want, "count {size}, event {i}");
-
-                let mut copy = SlidingCountWindow::new(size, slide);
-                copy.restore(&sliding.checkpoint());
-                assert_eq!(
-                    copy.earliest_held(),
-                    sliding.earliest_held(),
-                    "sliding {size}/{slide}, event {i}"
-                );
-                let given = (0..size + slide).find_map(|_| copy.add_shared(at(later)));
-                let want = given.and_then(held_in);
-                assert_eq!(
-                    sliding.earliest_held(),
-                    want,
-                    "sliding {size}/{slide}, event {i}"
-                );
-            }
-            count.flush_shared();
-            assert_eq!(count.earliest_held(), None);
-        }
     }
 }

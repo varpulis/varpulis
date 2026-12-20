@@ -46,15 +46,12 @@
 //! their size before the instant that closes them. A count window whose
 //! events go on gives them at their own times, however far back: below
 //! one, a stream waits until the streams above it have closed all they
-//! have due, and its clock stays no later than the earliest event the
-//! count window holds, which a step that gives the window events moves
-//! ([`WindowCloser::held_in`]). A time window whose events go on holds
-//! the streams below it back to the earliest time it can still give in
-//! the pass, its open window's start ([`Engine::held_from`]). A stream
-//! below an absence waits for a wait whose deadline it would pass, while a
-//! stream whose results can complete the wait, on its forbidden side or
-//! above it, still has a close due in the pass
-//! ([`WindowCloser::completers`]).
+//! have due. A time window whose events go on holds the streams below it
+//! back to the earliest time it can still give in the pass, its open
+//! window's start ([`Engine::held_from`]). A stream below an absence waits
+//! for a wait whose deadline it would pass, while a stream whose results
+//! can complete the wait, on its forbidden side or above it, still has a
+//! close due in the pass ([`WindowCloser::completers`]).
 //!
 //! A pass goes through the streams upstream first, as long as their closes
 //! come in time order that way:
@@ -454,12 +451,10 @@ impl Engine {
         }
         for &below in &order[idx].below {
             let closer = &order[below];
-            // Only a pattern above, which holds its clock back, a count
-            // window above, whose earliest event moves as the step gives it
-            // events, and the types its own pattern reads move a stream's
-            // close times in a pass: the clocks of the types feeding it do
-            // not move.
-            if !closer.steady() {
+            // Only a pattern above, which holds its clock back, and the
+            // types its own pattern reads move a stream's close times in a
+            // pass: the clocks of the types feeding it do not move.
+            if closer.absences || !closer.held_by.is_empty() {
                 pass.times[below] = self.close_times::<true>(closer, at);
             }
             self.work_out_due(order, pass, below);

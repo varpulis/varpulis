@@ -92,16 +92,6 @@ may never happen.
     before the clock that closes it. A stream below it keeps its own clock
     that much further behind, and behind the `.watermark()` of the stream
     above.
-  - A count window whose events go on, with no `.aggregate()` after it,
-    gives each event it holds at its own time once it fills, however far
-    the clocks have gone by then. A stream below it keeps its own clock
-    no later than the earliest event the window holds: for a sliding count
-    window, the earliest of those its next result gives again, and for a
-    count window per key, the earliest that any key's window holds. The
-    streams in between hold it further behind, as they hold a type's
-    clock. A window that does not fill, or a key that gets no more events,
-    holds the streams below it back until it fills, or until the end of
-    the input.
   - A session window whose events go on gives each event at its own time
     when its session closes. Events out of order that join a session can
     take it back as far as where the session before it closed, so nothing
@@ -333,9 +323,6 @@ stream Name = EventType
 - Collects exactly N events
 - Emits when count is reached
 - Resets to empty after emission
-- With no `.aggregate()` after it, gives each event at its own time, and a
-  stream below that closes on the clock waits for the earliest event it
-  holds ([When windows close](#when-windows-close))
 
 **Example:**
 ```vpl
@@ -366,11 +353,6 @@ stream Name = EventType
 **Parameters:**
 - `<size>`: Window size in events
 - `<slide>`: Slide size in events
-
-**Behavior:**
-- With no `.aggregate()` after it, gives each event at its own time, and a
-  stream below that closes on the clock waits for the earliest event its
-  next result gives again ([When windows close](#when-windows-close))
 
 **Example:**
 ```vpl
