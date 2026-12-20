@@ -31,6 +31,7 @@
 //! The streams that share one trend aggregator read as one: each result in
 //! turn, by every one of them that reads its type, one after another.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -220,12 +221,85 @@ fn downstream_first<'a>(
     post.extend(unit.iter().rev());
 }
 
+/// The streams of `close_order` (upstream first, the order the pass closes
+/// them in) as the results of a close reach the streams below it: each
+/// stream that reads no other stream, in that order, then the streams below
+/// it breadth first, the readers of each type in the order the program
+/// loads them, each once every stream it reads comes before it. A circle
+/// the load could not see keeps the order of `close_order`, after the rest.
+fn breadth_first<'a>(
+    close_order: &[&'a str],
+    streams: &'a FxHashMap<String, StreamDefinition>,
+    routes: &'a FxHashMap<String, Arc<[String]>>,
+    units: &FxHashMap<&'a str, Vec<&'a str>>,
+) -> Vec<&'a str> {
+    let unit_of = |name: &'a str| -> Vec<&'a str> {
+        units.get(name).map_or_else(|| vec![name], Clone::clone)
+    };
+    let lead = |name: &'a str| -> &'a str { units.get(name).map_or(name, |unit| unit[0]) };
+    // The units that read what each unit gives, by their first stream.
+    let below = |name: &'a str| -> Vec<&'a str> {
+        let mut below = Vec::new();
+        for member in unit_of(name) {
+            let carried = streams
+                .get(member)
+                .map_or(&[][..], |stream| &stream.carries[..]);
+            for ty in carried {
+                for child in routes.get(&**ty).into_iter().flat_map(|c| c.iter()) {
+                    let child = lead(child.as_str());
+                    if child != name {
+                        below.push(child);
+                    }
+                }
+            }
+        }
+        below
+    };
+    let mut above: FxHashMap<&'a str, usize> = FxHashMap::default();
+    for &name in close_order {
+        if lead(name) == name {
+            for child in below(name) {
+                *above.entry(child).or_default() += 1;
+            }
+        }
+    }
+    let mut laid: FxHashSet<&'a str> = FxHashSet::default();
+    let mut order = Vec::with_capacity(close_order.len());
+    let mut queue = VecDeque::new();
+    for &name in close_order {
+        let name = lead(name);
+        if above.get(name).is_some_and(|&left| left > 0) || !laid.insert(name) {
+            continue;
+        }
+        queue.push_back(name);
+        while let Some(next) = queue.pop_front() {
+            order.extend(unit_of(next));
+            for child in below(next) {
+                if let Some(left) = above.get_mut(child) {
+                    *left -= 1;
+                    if *left == 0 && laid.insert(child) {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+    }
+    for &name in close_order {
+        let name = lead(name);
+        if laid.insert(name) {
+            order.extend(unit_of(name));
+        }
+    }
+    order
+}
+
 impl Engine {
     /// The streams in the order the end of the input takes them: upstream
     /// first, the streams that read the types a stream's results carry after
-    /// it, and the streams that share a trend aggregator side by side, read
-    /// as one. With what each stream's close is in `closers`, and the
-    /// readers of each type.
+    /// it, as the results of a close reach them ([`breadth_first`]), and the
+    /// streams that share a trend aggregator side by side, read as one. With
+    /// what each stream's close is in `closers`, and the readers of each
+    /// type.
     fn drain_order(&self, closers: &[WindowCloser]) -> Drain {
         let routes = self.router.all_routes();
         // The streams that share each trend aggregator, by name.
@@ -251,6 +325,7 @@ impl Engine {
             downstream_first(name, &self.streams, routes, &units, &mut seen, &mut post);
         }
         post.reverse();
+        let post = breadth_first(&post, &self.streams, routes, &units);
         let place: FxHashMap<&str, usize> = post
             .iter()
             .enumerate()

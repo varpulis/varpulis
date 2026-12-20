@@ -2438,3 +2438,55 @@ async fn at_the_end_a_stream_closes_its_windows_before_it_reads_past_them() {
         ending_with(&input, &wanted)
     );
 }
+
+/// Batches of a 20-second window over the sales, two streams that read
+/// them, `first` declared before `second`, and below both a pattern that
+/// pairs a big batch with the copy of its group that follows it.
+fn read_by_two(first: &str, second: &str) -> String {
+    format!(
+        "{SALE_SHIP}stream Batch = Sale
+    .window(20s)
+    .aggregate(g: last(g), n: count())
+    .emit(g: g, n: n)
+
+{first}{second}pattern Paired =
+    Big as x
+    -> Copy where g == x.g as y
+    within 4s
+
+stream Both = Paired
+    .emit(g: x.g)
+"
+    )
+}
+
+/// At the end of the input, the batch of `east` at 29.999 s reaches the big
+/// batches and the copies at once. At that instant the two streams give what
+/// they make of it in the order the program declares them, as on the clock:
+/// the pattern below pairs the big batch with the copy when the big batches
+/// come first, and not when the copies do.
+#[tokio::test]
+async fn at_one_instant_the_streams_that_read_a_result_give_in_the_order_they_are_declared() {
+    let input = [ev("Sale", "u0", "east", 10)];
+    let types = ["Big", "Copy", "Both"];
+    let big = "Big@29999ms g=\"east\" n=1";
+    let copy = "Copy@29999ms g=\"east\" n=1";
+    for (src, wanted) in [
+        (
+            read_by_two(BIG, COPY),
+            vec![big, copy, "Both@29999ms g=\"east\""],
+        ),
+        (read_by_two(COPY, BIG), vec![copy, big]),
+    ] {
+        let got = on_every_path(&src, &input, &types).await;
+        assert_eq!(got, ending_with(&input, &wanted), "{src}");
+        for got in after_a_restore(&src, &input, &types).await {
+            assert_eq!(got, wanted, "after a restore\n{src}");
+        }
+        assert_eq!(
+            on_the_clock_before_them(&src, &input, &types),
+            wanted,
+            "on the clock\n{src}"
+        );
+    }
+}
