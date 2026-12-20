@@ -4167,8 +4167,9 @@ fn eval_inner(
             expr: object,
             member,
         } => member_of(object, member, event, ctx, functions, bindings),
-        // The block reads the bindings it names, copied once. A `var` whose
-        // value has none binds nothing, as in a function body, and counts.
+        // The block reads the bindings it names, copied once. A `var` or a
+        // `let` whose value has none binds nothing, as in a function body,
+        // and counts.
         Expr::Block { stmts, result } => {
             pay_steps(1u64.saturating_add(stmts.len() as u64))?;
             let mut local = mentioned_bindings(expr, bindings, &[])?;
