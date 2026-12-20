@@ -105,6 +105,17 @@ may never happen.
     one is refused. The check reads the program alone: a pattern that time
     completes is refused under `VARPULIS_SASE_TIME=processing` too, where
     its deadlines follow the wall clock.
+  - A count window whose events go on, sliding or not, by key or not, gives
+    each event it holds at its own time when it gives a result, and a
+    window that does not fill, or a key that gets no more events, holds its
+    events for as long as the input goes on: nothing bounds how far before
+    the clock they lie either. A stream that closes on the clock cannot read
+    one through any chain of streams, as for a session window (E017). With
+    an `.aggregate()` after the count window, each result is one event, at
+    the time of the event that filled the window. A join, a pattern that
+    time does not complete, a count window or a stream that only emits may
+    read a count window whose events go on, and takes its events in the
+    order they arrive.
   - A join dates each match at the latest event of its pair, so a window
     below a join waits for the clocks of the join's sources and no longer:
     the join's `.window()` is how far apart the events of a match can be,
@@ -323,6 +334,14 @@ stream Name = EventType
 - Collects exactly N events
 - Emits when count is reached
 - Resets to empty after emission
+- With no `.aggregate()` after it, the window passes each event it holds on
+  at its own time when it fills, and a window that does not fill holds its
+  events for as long as the input goes on. A stream that closes on the
+  clock, a time window or a pattern that time completes, cannot read it
+  through any chain of streams: the program is refused when it loads
+  (E017), the message naming the reader and the count window. Put an
+  `.aggregate()` after the count window, or read it with a join, a pattern
+  that time does not complete, a count window or a stream that only emits.
 
 **Example:**
 ```vpl
@@ -333,6 +352,24 @@ stream BatchProcessor = Transaction
         batch_count: count()
     )
     .emit(batch_total: batch_total, batch_count: batch_count)
+```
+
+A refused form, for reference: a minute window over a count window whose
+events go on (E017).
+
+<!-- engine-refuses: E017 -->
+```vpl
+stream Batches = Transaction.window(3)
+stream PerMinute = Batches.window(1m).aggregate(n: count()).emit(n: n)
+```
+
+With an `.aggregate()` after the count window, each batch of three gives
+one result, at the time of the transaction that filled it, and the minute
+window counts it in the minute that holds that instant:
+
+```vpl
+stream BatchTotals = Transaction.window(3).aggregate(total: sum(amount))
+stream TotalsPerMinute = BatchTotals.window(1m).aggregate(batches: count(), total: sum(total)).emit(batches: batches, total: total)
 ```
 
 **Implementation:** `CountWindow` in `varpulis-runtime/src/window.rs`
@@ -353,6 +390,14 @@ stream Name = EventType
 **Parameters:**
 - `<size>`: Window size in events
 - `<slide>`: Slide size in events
+
+**Behavior:**
+- With no `.aggregate()` after it, each result passes on every event the
+  window holds, at its own time, as a count window does, and a stream that
+  closes on the clock cannot read it through any chain of streams (E017).
+  Put an `.aggregate()` after the sliding count window, or read it with a
+  join, a pattern that time does not complete, a count window or a stream
+  that only emits.
 
 **Example:**
 ```vpl

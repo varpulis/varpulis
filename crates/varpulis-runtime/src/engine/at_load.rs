@@ -972,6 +972,140 @@ mod tests {
             .unwrap();
     }
 
+    /// The same guard for a count window whose events go on, sliding or
+    /// not, by key or not: each stream that closes on the clock below it,
+    /// read by the name of its stream or the type of its `.emit as`,
+    /// directly or through a stream that only emits, a type a stream emits,
+    /// a join or a count window, is refused by the validator, by the load
+    /// and by the guard alone, each naming the reader and the window. With
+    /// an `.aggregate()` after the count window, or below it a stream that
+    /// does not close on the clock, the program loads.
+    #[test]
+    fn a_stream_on_the_clock_over_a_count_window_whose_events_go_on_is_refused_at_load() {
+        const DECL: &str = "event Click:\n    u: str\n    x: int\nevent Buy:\n    u: str\n    \
+                            x: int\nevent Hit:\n    u: str\n    x: int\nevent Seen:\n    u: str\n    \
+                            x: int\n";
+        const COUNTS: [(&str, &str); 4] = [
+            ("    .window(10)\n", "count window"),
+            ("    .window(10, sliding: 2)\n", "sliding count window"),
+            ("    .partition_by(u)\n    .window(10)\n", "count window"),
+            (
+                "    .partition_by(u)\n    .window(10, sliding: 2)\n",
+                "sliding count window",
+            ),
+        ];
+        // Each reads `{T}`, as the stream `R`.
+        const ON_THE_CLOCK: [&str; 8] = [
+            "stream R = {T}\n    .partition_by(u)\n    .window(session: 1m)\n    .aggregate(n: count())\n",
+            "stream R = {T}\n    .window(1m)\n    .aggregate(n: count())\n",
+            "stream R = {T}\n    .partition_by(u)\n    .window(1m, sliding: 30s)\n    .aggregate(n: count())\n",
+            "stream R = {T}\n    .watermark(out_of_order: 1h)\n    .window(1m)\n    .aggregate(n: count())\n",
+            "pattern Gap = Buy as b -> NOT {T} where u == b.u within 10m\nstream R = Gap\n    .emit(u: b.u)\n",
+            "pattern Gap = {T} as v -> NOT Buy where u == v.u within 10m\nstream R = Gap\n    .emit(u: v.u)\n",
+            "stream R = {T} as first\n    -> all {T} where x >= first.x as v\n    .within(10m)\n    .longest()\n    .emit(u: first.u)\n",
+            "stream R = {T} as first\n    -> {T}.increasing(x) as v\n    .within(10m)\n    .emit(u: first.u)\n",
+        ];
+        // `.allowed_lateness()` judges the events of a type only.
+        const LATENESS: &str =
+            "stream R = {T}\n    .window(1m)\n    .allowed_lateness(1h)\n    .aggregate(n: count())\n";
+        const IN_ARRIVAL_ORDER: [&str; 6] = [
+            "stream R = join({T}, Buy)\n    .on({T}.u == Buy.u)\n    .window(1m)\n    .emit(u: Buy.u)\n",
+            "stream R = join({T}, Buy)\n    .on({T}.u == Buy.u)\n    .window(1m, lag: 1h)\n    .emit(u: Buy.u)\n",
+            "stream R = {T} as v\n    -> Buy where u == v.u as b\n    .within(10m)\n    .emit(u: v.u)\n",
+            "stream R = Buy as b\n    -> {T} where u == b.u as v\n    .within(10m)\n    .emit(u: v.u)\n",
+            "stream R = {T}\n    .window(3)\n    .aggregate(n: count())\n",
+            "stream R = {T}\n    .where(x > 1)\n    .emit(u: u)\n",
+        ];
+        // What lies between the window, read as `{W}`, and the reader: the
+        // text, the name the reader reads, and whether it is a type.
+        const CHAINS: [(&str, &str, bool); 5] = [
+            ("", "{W}", false),
+            ("stream F = {W}\n    .where(u != \"bot\")\n    .emit(u: u, x: x)\n", "F", false),
+            ("stream E = {W}\n    .emit as Seen(u: u, x: x)\n", "Seen", true),
+            (
+                "stream J = join({W}, Buy)\n    .on({W}.u == Buy.u)\n    .window(1m)\n    \
+                 .emit(u: {W}.u, x: Buy.x)\n",
+                "J",
+                false,
+            ),
+            (
+                "stream C = {W}\n    .window(3)\n    .aggregate(u: last(u), x: sum(x))\n",
+                "C",
+                false,
+            ),
+        ];
+        let parse = |vpl: &str| {
+            varpulis_parser::parse(vpl).unwrap_or_else(|e| panic!("{vpl}\n{e}"))
+        };
+        let mut refused = 0;
+        for (count, window) in COUNTS {
+            // By the name of its stream, and by the type of its `.emit as`.
+            for (emit, w) in [("", "Visits"), ("    .emit as Hit(u: u, x: x)\n", "Hit")] {
+                let above = format!("{DECL}stream Visits = Click\n{count}{emit}");
+                for (chain, read, is_type) in CHAINS {
+                    let read = read.replace("{W}", w);
+                    let is_type = is_type || read == "Hit";
+                    let lateness = is_type.then_some(LATENESS);
+                    for reader in ON_THE_CLOCK.into_iter().chain(lateness) {
+                        let vpl = format!(
+                            "{above}{}{}",
+                            chain.replace("{W}", w),
+                            reader.replace("{T}", &read)
+                        );
+                        let program = parse(&vpl);
+                        let named = format!(
+                            "stream 'R' closes on the clock and reads the {window} of stream \
+                             'Visits', whose events go on: add an `.aggregate()` after that \
+                             {window}"
+                        );
+                        let checked = crate::engine::Engine::validate(Some(&vpl), &program)
+                            .unwrap_err()
+                            .to_string();
+                        assert!(
+                            checked.contains("E017") && checked.contains(&named),
+                            "{vpl}: {checked}"
+                        );
+                        let loaded = crate::engine::Engine::new_sync()
+                            .load(&program)
+                            .unwrap_err()
+                            .to_string();
+                        assert!(
+                            loaded.contains("E017") && loaded.contains(&named),
+                            "{vpl}: {loaded}"
+                        );
+                        let guarded = crate::engine::Engine::new_sync()
+                            .load_unchecked(&program)
+                            .unwrap_err()
+                            .to_string();
+                        assert!(guarded.contains(&named), "{vpl}: {guarded}");
+                        refused += 1;
+                    }
+                }
+                for reader in IN_ARRIVAL_ORDER {
+                    let vpl = format!("{above}{}", reader.replace("{T}", w));
+                    let program = parse(&vpl);
+                    crate::engine::Engine::new_sync()
+                        .load(&program)
+                        .unwrap_or_else(|e| panic!("{vpl}: {e}"));
+                }
+            }
+            let counted = format!(
+                "{DECL}stream Visits = Click\n{count}    .aggregate(u: last(u), x: sum(x))\n"
+            );
+            for reader in ON_THE_CLOCK.into_iter().chain(IN_ARRIVAL_ORDER) {
+                let vpl = format!("{counted}{}", reader.replace("{T}", "Visits"));
+                let program = parse(&vpl);
+                crate::engine::Engine::new_sync()
+                    .load(&program)
+                    .unwrap_or_else(|e| panic!("{vpl}: {e}"));
+                crate::engine::Engine::new_sync()
+                    .load_unchecked(&program)
+                    .unwrap_or_else(|e| panic!("{vpl}: {e}"));
+            }
+        }
+        assert_eq!(refused, 4 * 2 * 5 * 8 + 4 * 3);
+    }
+
     /// The engine's own guards, behind the validator, which refuses each
     /// program first (E081, E072, E035).
     #[test]

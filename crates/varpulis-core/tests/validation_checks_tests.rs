@@ -2858,3 +2858,162 @@ fn a_stream_that_closes_on_the_clock_reads_no_session_window_whose_events_go_on(
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// A count window whose events go on, with no `.aggregate()` after it,
+/// sliding or not, by key or not, is read by no stream that closes on the
+/// clock, a time window or a pattern that time completes, through any chain
+/// of streams (E017), as a session window whose events go on is not. The
+/// message names both streams and the window, and asks for an
+/// `.aggregate()` after it. With one, the window is read as any window; a
+/// join, a pattern that time does not complete, a count window and a
+/// stream that only emits read one whose events go on.
+#[test]
+fn a_stream_that_closes_on_the_clock_reads_no_count_window_whose_events_go_on() {
+    const COUNTS: [(&str, &str); 4] = [
+        ("stream Visits = Click\n    .window(10)\n", "count window"),
+        (
+            "stream Visits = Click\n    .window(10, sliding: 2)\n",
+            "sliding count window",
+        ),
+        (
+            "stream Visits = Click\n    .partition_by(u)\n    .window(10)\n",
+            "count window",
+        ),
+        (
+            "stream Visits = Click\n    .partition_by(u)\n    .window(10, sliding: 2)\n",
+            "sliding count window",
+        ),
+    ];
+    let readers = [
+        ("stream W = Visits\n    .window(1m)\n    .aggregate(n: count())\n", "W"),
+        (
+            "stream W = Visits\n    .partition_by(u)\n    .window(1m, sliding: 30s)\n    .aggregate(n: count())\n",
+            "W",
+        ),
+        (
+            "stream W = Visits\n    .partition_by(u)\n    .window(session: 1m)\n    .aggregate(n: count())\n",
+            "W",
+        ),
+        (
+            "stream W = Visits\n    .watermark(out_of_order: 1h)\n    .window(1m)\n    .aggregate(n: count())\n",
+            "W",
+        ),
+        // Through a stream that only emits, and a count window.
+        (
+            "stream F = Visits\n    .where(u != \"bot\")\n    .emit(u: u)\n\
+             stream C = F\n    .window(3)\n    .aggregate(n: count())\n\
+             stream W = C\n    .window(session: 1m)\n    .aggregate(m: count())\n",
+            "W",
+        ),
+        // Through a join.
+        (
+            "stream J = join(Visits, Buy)\n    .on(Visits.u == Buy.u)\n    .window(1m)\n    \
+             .emit(u: Visits.u)\n\
+             stream W = J\n    .window(5m)\n    .aggregate(n: count())\n",
+            "W",
+        ),
+        // Through a type a stream emits.
+        (
+            "stream T = Visits\n    .emit as Seen(u: u)\n\
+             stream W = Seen\n    .window(5m)\n    .aggregate(n: count())\n",
+            "W",
+        ),
+        // Patterns that time completes: an absence of the window's events,
+        // an absence after them, and closures that end the pattern.
+        (
+            "pattern Quiet = Buy as b -> NOT Visits where u == b.u within 10m\n\
+             stream Q = Quiet\n    .emit(u: b.u)\n",
+            "Q",
+        ),
+        (
+            "pattern Quiet = Visits as v -> NOT Buy where u == v.u within 10m\n\
+             stream Q = Quiet\n    .emit(u: v.u)\n",
+            "Q",
+        ),
+        (
+            "stream R = Visits as first\n    -> all Visits as v\n    .within(10m)\n    \
+             .longest()\n    .emit(u: first.u)\n",
+            "R",
+        ),
+        (
+            "stream R = Visits as first\n    -> Visits.increasing(x) as v\n    \
+             .within(10m)\n    .emit(u: first.u)\n",
+            "R",
+        ),
+    ];
+    let mut failures = Vec::new();
+    let mut refused = 0;
+    for (count, window) in COUNTS {
+        // Read by the name of its stream, and through the type of its own
+        // `.emit as`.
+        let emit_as = format!("{count}    .emit as Hit(u: u, x: x)\n");
+        for (above, read) in [(count.to_string(), "Visits"), (emit_as, "Hit")] {
+            for (reader, name) in readers {
+                let vpl = format!(
+                    "event Click:\n    u: str\n    x: int\nevent Buy:\n    u: str\n\
+                     event Seen:\n    u: str\nevent Hit:\n    u: str\n    x: int\n\
+                     {above}{}",
+                    reader.replace("Visits", read)
+                );
+                refused += 1;
+                let errors: Vec<_> = validate_vpl(&vpl)
+                    .into_iter()
+                    .filter(|(sev, ..)| *sev == Severity::Error)
+                    .collect();
+                if errors.iter().any(|(_, code, _)| *code != Some("E017")) {
+                    failures.push(format!("another error:\n{vpl}\nfound: {errors:?}"));
+                }
+                let found: Vec<String> = errors.into_iter().map(|(.., message)| message).collect();
+                let named = format!(
+                    "stream '{name}' closes on the clock and reads the {window} of stream \
+                     'Visits', whose events go on: add an `.aggregate()` after that {window}"
+                );
+                if !found.contains(&named) {
+                    failures.push(format!("not refused as {name}:\n{vpl}\nfound: {found:?}"));
+                }
+            }
+        }
+    }
+    assert_eq!(refused, 88);
+    let (count, keyed) = (COUNTS[0].0, COUNTS[2].0);
+    let accepted = [
+        format!(
+            "stream Visits = Click\n    .window(10)\n    .aggregate(n: count())\n    .emit(n: n)\n\
+             stream W = Visits\n    .window(1m)\n    .aggregate(m: sum(n))\n"
+        ),
+        format!(
+            "{count}stream J = join(Visits, Buy)\n    .on(Visits.u == Buy.u)\n    .window(1m)\n    \
+             .emit(u: Visits.u)\n"
+        ),
+        format!(
+            "{count}stream J = join(Visits, Buy)\n    .on(Visits.u == Buy.u)\n    \
+             .window(1m, lag: 1h)\n    .emit(u: Visits.u)\n"
+        ),
+        format!("{count}stream C = Visits\n    .window(3)\n    .aggregate(n: count())\n"),
+        format!("{keyed}stream E = Visits\n    .where(u != \"bot\")\n    .emit(u: u)\n"),
+        // Sequences that their events complete.
+        format!(
+            "{count}stream S = Visits as v\n    -> Buy where u == v.u as b\n    .within(10m)\n    \
+             .emit(u: v.u)\n"
+        ),
+        format!(
+            "{keyed}stream S = Buy as b\n    -> Visits where u == b.u as v\n    .within(10m)\n    \
+             .emit(u: v.u)\n"
+        ),
+        // A closure whose condition reads a field named like its alias, `b`:
+        // no trend, so `.each()`, which time does not complete.
+        format!(
+            "{count}pattern P = Visits as s -> all Visits where b > 3 as b within 10m\n\
+             stream R = P\n    .emit(s: s.x, nb: count(b))\n"
+        ),
+        count.to_string(),
+    ];
+    for vpl in &accepted {
+        let vpl = format!("event Click:\n    u: str\n    x: int\n    b: int\nevent Buy:\n    u: str\n{vpl}");
+        let found = validate_vpl(&vpl);
+        if !has_no_errors(&found) {
+            failures.push(format!("refused:\n{vpl}\nfound: {found:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
