@@ -160,6 +160,8 @@ stream BruteForce = LoginFailed as first
 
 Four failures and a success give one alert with `failures: 4`; two attacks give two alerts. Without `.stnm()` each failure but the last also starts a run, and the same four failures and a success give three alerts, with 4, 3 and 2 failures.
 
+The event that ends a trend is not in the trend, so under `.stnm()` it opens the next run, as under the default (see [One run per trend](#one-run-per-trend)).
+
 #### `.stam()` — Skip-Till-Any-Match (default)
 
 Skip irrelevant events with **non-deterministic** branching: any event that could start a new pattern instance does so, in addition to extending existing runs. This is the SASE+ paper's most permissive mode.
@@ -173,6 +175,8 @@ stream OverlappingFraud = Login as l -> Transaction as t
 ```
 
 With events `Login1, Login2, Transaction1`, you get **two matches**: `(Login1, Transaction1)` and `(Login2, Transaction1)`.
+
+A pattern with a trend keeps one run per group instead (see [One run per trend](#one-run-per-trend)).
 
 > **Default**: `.stam()` is the default. Most CEP use cases want overlapping matches.
 
@@ -365,7 +369,9 @@ arrive. An event stamped earlier is hidden from the run: it does not take
 the step, it does not end a `.strict()` run, it does not cancel an absence
 it is stamped before, and the run's `within` does not judge it. It can
 still open a run, and be taken by a run whose latest event is not later
-than it. A closure takes its events in time order too, and the operands
+than it, but it opens no run in the group of a run at a trend or waiting
+for its first point, when that run's latest event is later (see
+[One run per trend](#one-run-per-trend)). A closure takes its events in time order too, and the operands
 of an `and` come in any order, all at or after the step before the `and`.
 An absence after a closure is watched from the closure's first event, and
 a `.not()` from the run's earliest event: a forbidden event stamped inside
@@ -808,6 +814,35 @@ stream EachRise = TempReading -> all TempReading.increasing(temperature) as risi
     .emit(...)
 ```
 
+### One run per trend
+
+A trend has one run per group: it starts at the last event before the trend's first point, and while the trend lasts an event that does not continue it opens no other run. Under `.longest()`, a trend's default, each trend gives one match.
+
+```vpl
+stream Warming = TempReading as first
+    -> all TempReading.increasing(temperature) as rising
+    .partition_by(sensor_id)
+    .emit(sensor: first.sensor_id, start: first.temperature, peak: rising.temperature, steps: count(rising))
+```
+
+Readings 10, 9, 8, 9, 12, then 11, of one sensor, give one alert, at the 11: `start: 8.0, peak: 12.0, steps: 2`. The 10 opens a run. The 9 cannot be the trend's first point, since it is not above the 10, so it opens a run that takes the place of the 10's; the 8 does the same. The 9 and the 12 are the trend's points: they open no run. The 11 ends the trend and opens the next run.
+
+1. **A group is written.** A trend's group is its partition (`.partition_by()`), its run of the steps before the anchor step, and its keys: each field or field path that a part of the trend's condition, among the parts joined by `and` at its top, compares with `==` to the same field or path of the closure's own alias, of the anchor, or of a step before the anchor (`sensor_id == first.sensor_id`, `meta.site == first.meta.site`, either side). The key's value is the base's (below), or that step's; events without a value there, or with `null`, are one more group. Nothing else makes a group: a key inside a function, under `or` or `not`, between two different fields or paths, or reached through an index is a condition like any other. The group's run is its run past the anchor step: waiting for the trend's first point, or in the trend.
+2. **Until the trend's first point, the base moves where the anchor step completes.** A run holds the trend's base, the event its rise is measured from: the last event of the anchor step (`first`), or, in a pattern that starts with the trend and has a step after it, the trend's first event. The anchor step completes at the step itself, at either alternative of an `or`, at the second half of an `and`, or at the last step of a sequence inside them. An event that completes it for a run of the group, and that the trend does not take as its first point, becomes the base, whatever part of the trend's condition refuses it. An event that only starts a part of the anchor step (the first step of a sequence in an `or`, one half of an `and`), or that the anchor's own condition refuses, moves no base: the runs it opens inside the anchor step follow the selection, as in a pattern without a trend. At the pattern's first step, the run that completes the anchor step takes the place of the group's waiting run, and when several do at one event, the one the selection opened last stays; under `.stnm()`, an event another run takes opens no run, and moves no base there. Past it, when the anchor step is one step or an `or` of single steps, the waiting run takes in place an event of its group that the step, or either alternative, takes: it keeps its earlier steps and its `within`, and the other alternative's alias no longer holds an event. An absence between the anchor and the trend changes nothing, and is watched from the new anchor. Under `where temperature > rising.temperature and temperature < first.temperature + 10`, after readings 10 and 5, a 12 rises from the 5, not from the 10, and a 16, too far above the 5, becomes the base. In a pattern that is only a trend, the trend's first event is a point: each reading is in one trend, which may hold that reading alone.
+3. **While the trend lasts,** an event of its type and group that does not continue it ends a trend that ends the pattern: the match comes out, and the event, which is not in the trend, opens the next run, under `.stnm()` as under the default. A reading of another sensor is such an event unless a key or `.partition_by()` sets the sensors apart. In a trend followed by another step, an event of its group that the next step does not take is a dip: the trend skips it, and it opens no run in the group. A run of the group that completes the anchor step while the trend lasts leaves, with the events it holds. In `(T as s and U as u) -> all T.increasing(v) as t`, a `U` completes the runs of the `T`s before it, and opens a run that waits for a `T`. When the next `T` starts or continues the trend, that run completes the `and` while the trend lasts, and leaves: a second rise after the first, with no `U` between them, gives no match, since the `U` went with the run that left.
+4. **An event that says nothing about the trend** opens no run in a group that has one, and neither moves the base, continues, ends nor dips the trend: an event of the trend's type that its condition does not take and that lacks a value the trend compares through the closure's own alias (no such field, or `null` there: the field of `.increasing()` and `.decreasing()` among them), and, on the events' time, an event stamped before the latest event of the group's run, which is hidden from that run (see [Sequence](#sequence)). An event the condition takes is in the trend, whatever it lacks: `where temperature > rising.temperature or alarm == true` takes a reading without `temperature` whose `alarm` is `true`. In a group that has no run, such an event is read as any other.
+5. **An event of another group** goes to its group's run, or opens one.
+6. **At most one run per group is past its anchor step,** and it stays until it completes, its `within` passes or the run cap drops it. Runs inside the anchor step and in the steps before it follow the selection and its bounds (`within`, the clock, the run cap), as in a pattern without a trend. A run's `within` starts at its first event: a run that takes another's place starts its own.
+7. **A run past its `within` ends at its group's next event.** An event stamped past the `within` of its group's run ends that run, as the clock passing its deadline would, and so does an event so stamped that completes the anchor step for a run of the group: a trend that ends the pattern gives its match, dated at the end of the `within`; a run waiting for its trend, or a trend followed by a step, is dropped, and counted as expired. The event then counts as if the group had no run, and may open the next one. Under a `.watermark()` that lets events arrive late, an event that comes after, stamped inside the ended run's window, is stamped before the group's new run, which hides it (point 4).
+
+A step before the anchor step follows the selection. In `Start -> TempReading as first -> all TempReading.increasing(temperature) as rising`, each `Start` opens a run, as under the default selection: each such run is a group of its own, and moves its anchor in place until its trend's first point.
+
+Past the pattern's first step, an anchor step that is an `and`, or that holds a sequence, keeps the event that completed it first as the base: an event that completes it again moves nothing. In `A as a -> (B as p or (C as q -> D as r)) -> all T.increasing(v) as t`, over an A, a B whose `v` is 10, a C, a D whose `v` is 5, then T readings 7 and 0, the B completes the anchor step first and stays the base: the 7 is not above its 10, and there is no match, though the D completes the step after it. In `A as a -> (B as p and C as s) -> all T.increasing(v) as t`, over an A, a B at 10, a C at 1, a B at 4, a C at 5, then T readings 6 and 0, the first B and C complete the `and`, and the C at 1 stays the base: the match holds the first B as `p`, the first C as `s`, and the 6 as `t`.
+
+Each run is offered each event of its partition. Without `.partition_by()`, a key in the condition keeps one run per sensor, and each event is offered to the runs of all the sensors, one offer per run. `.partition_by()` on the key's field routes each event to its sensor's runs, when every event the pattern reads carries that field.
+
+A key inside a function (`where same_sensor(sensor_id, first.sensor_id) and temperature > rising.temperature`) makes no group: while a run waits for its trend, a reading of another sensor that the condition refuses becomes the base, as any refused reading does. Write the key at the top of the condition, or use `.partition_by()`.
+
 ### Manual Self-Reference (advanced)
 
 If you need finer control over the predicate, you can write the self-reference explicitly:
@@ -821,7 +856,7 @@ pattern StrictlyRising = SensorReading as first
 
 **How it works:** The predicate `temperature > rising.temperature` compares each new event against the **last captured Kleene event** (not the first). The alias `rising` refers to itself — the engine:
 
-1. **First Kleene event**: Compares against the previous step's event (the anchor `first`) when the anchor carries the field. When it does not, `rising.temperature` is unknown, and the event is taken when it carries a `temperature` that is not `null`: a closure's first event is taken unless its condition is false whatever its alias would hold, and `temperature > rising.temperature` has no value for an event without `temperature` or whose `temperature` is `null`
+1. **First Kleene event**: Compares against the previous step's event (the anchor `first`) when the anchor carries the field ([One run per trend](#one-run-per-trend) says which event that is). When it does not, `rising.temperature` is unknown, and the event is taken when it carries a `temperature` that is not `null`: a closure's first event is taken unless its condition is false whatever its alias would hold, and `temperature > rising.temperature` has no value for an event without `temperature` or whose `temperature` is `null`. A key on the closure's own alias (`sensor_id == rising.sensor_id`) still reads the anchor: a reading of another sensor is not the first event
 2. **Subsequent events**: Evaluates `temperature > rising.temperature` against the previously captured event
 3. **Terminator**: The final `SensorReading where temperature < first.temperature` closes the pattern
 
@@ -933,7 +968,7 @@ SASE+ supports different strategies for selecting events when multiple matches a
 
 ### Skip-Till-Any-Match (Default)
 
-Every event that can start the pattern opens a run, including one that an open run also takes. A run that has completed is closed.
+Every event that can start the pattern opens a run, including one that an open run also takes. A run that has completed is closed. A pattern with a trend keeps one run per group instead (see [One run per trend](#one-run-per-trend)).
 
 ```vpl
 # Given events: A1, B1, A2, B2

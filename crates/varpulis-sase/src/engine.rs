@@ -10,8 +10,8 @@ use rustc_hash::FxHashMap;
 use varpulis_core::PartitionKey;
 
 use super::advance::{
-    advance_run_shared, complete_at_deadline, could_take, passes_over, step_matches,
-    takes_on_first_entry, OrEffects, OrLeft, RunAdvanceResult,
+    advance_run_shared, complete_at_deadline, could_take, of_the_group, passes_over, same_group,
+    says_nothing, step_matches, takes_on_first_entry, OrEffects, OrLeft, RunAdvanceResult,
 };
 use super::and_op::AndConfig;
 use super::backpressure::{
@@ -257,6 +257,9 @@ pub struct SaseEngine {
     /// The parts of the conditions that read the event alone, read once per
     /// event before any run ([`EventParts`]).
     parts: EventParts,
+    /// Where the runs stand with respect to the pattern's trends: one run
+    /// per group ([`Self::open_runs`]).
+    trends: Trends,
 }
 
 /// IDX-02: in `Auto` mode, the number of non-partitioned runs from which the
@@ -671,6 +674,411 @@ impl Visit {
     }
 }
 
+/// Where the runs of a pattern with a trend stand with respect to it, read
+/// once at load: one run per group ([`SaseEngine::open_runs`]).
+#[derive(Debug, Default)]
+struct Trends {
+    /// By state, the trend a run there is at or waits for: empty without a
+    /// trend.
+    sites: Box<[Option<TrendSite>]>,
+    /// The states of the anchor steps, past the pattern's first step, that
+    /// take an event in place of a waiting run's anchor
+    /// ([`TrendSite::rebind`]).
+    rebinds: Box<[usize]>,
+    /// Every run the pattern's start opens holds a trend's base or its
+    /// first point: none starts inside an anchor step of several events
+    /// (an `and`, a sequence in an `or`), nor before an anchor step.
+    opens_at_sites: bool,
+    /// A run the pattern's start opens at a trend's site holds, under each
+    /// key, the value the event holds there: each key reads a field (not a
+    /// path) through the alias of every step that opens such a run, or
+    /// through the closure's own. What the open runs noted of the event's
+    /// group is then the group of the run it opens.
+    keyed_by_event: bool,
+}
+
+/// A state a run is at a trend from ([`Trends`]).
+#[derive(Debug, Clone, Copy)]
+struct TrendSite {
+    /// The trend's state.
+    trend: usize,
+    /// The run waits for the trend's first point: it holds the trend's
+    /// base, and nothing of the trend.
+    waiting: bool,
+    /// At the trend of a pattern that starts with it and has a step after
+    /// it: a run that holds one event of it holds only the trend's base.
+    first_is_base: bool,
+    /// The trend's anchor step is the pattern's first step, or the trend
+    /// is, or, for a trend right after another trend, the other trend's
+    /// is: a run that arrives at a waiting site, completing the anchor
+    /// step, takes the place of its group's run waiting for the trend
+    /// ([`SaseEngine::settle_arrivals`]), and the group's run keeps the
+    /// group from any other ([`Offered::group_holds`]).
+    first: bool,
+    /// Past the pattern's first step, an anchor step of one step, or an
+    /// `or` of single steps: the range of [`Trends::rebinds`] that holds
+    /// their states, each of which takes an event in place of the waiting
+    /// run's anchor. `None` for an anchor step that is an `and` or holds a
+    /// sequence, which keeps the anchor that completed it first.
+    rebind: Option<(u32, u32)>,
+}
+
+/// The anchor step a run waiting at a trend's site has completed, by the
+/// states that complete it ([`Trends::of`]).
+enum AnchorStep<'n> {
+    /// One step.
+    Single(usize),
+    /// An `or`: its alternatives.
+    Or(&'n crate::nfa::OrGroup),
+    /// An `and`: its state.
+    And(usize),
+}
+
+impl<'n> AnchorStep<'n> {
+    /// The anchor step that `ends`, the states a run arrives at as it
+    /// completes it, close: the widest `or` whose alternatives end there,
+    /// the `and` they join, or a step. `None` for anything else (a
+    /// closure, whose next step hangs off a state of its own).
+    fn of(nfa: &'n Nfa, ends: &[usize]) -> Option<Self> {
+        let end = *ends.first()?;
+        if let Some(group) = nfa
+            .or_groups
+            .iter()
+            .filter(|g| ends.iter().all(|e| g.ends.contains(e)))
+            .max_by_key(|g| g.inside.len())
+        {
+            return Some(Self::Or(group));
+        }
+        if ends.len() > 1 {
+            return None;
+        }
+        if let Some(and) = nfa.states.iter().position(|s| {
+            s.and_config
+                .as_ref()
+                .is_some_and(|config| config.join_state == end)
+        }) {
+            return Some(Self::And(and));
+        }
+        nfa.states[end]
+            .event_type
+            .is_some()
+            .then_some(Self::Single(end))
+    }
+
+    /// The states of its single steps: the steps that complete it alone.
+    fn singles(&self, nfa: &Nfa) -> Vec<usize> {
+        let single = |s: usize| {
+            nfa.states[s].state_type == StateType::Normal && nfa.states[s].event_type.is_some()
+        };
+        match self {
+            Self::Single(state) => vec![*state],
+            Self::Or(group) => group
+                .entries
+                .iter()
+                .copied()
+                .filter(|e| group.ends.contains(e) && single(*e))
+                .collect(),
+            Self::And(_) => Vec::new(),
+        }
+    }
+
+    /// Whether each of its alternatives is a single step.
+    fn all_single(&self, nfa: &Nfa) -> bool {
+        match self {
+            Self::Single(_) => true,
+            Self::Or(group) => self.singles(nfa).len() == group.entries.len(),
+            Self::And(_) => false,
+        }
+    }
+}
+
+impl Trends {
+    fn of(nfa: &Nfa) -> Self {
+        if !nfa.has_greedy_kleene() {
+            return Self::default();
+        }
+        let start = &nfa.states[nfa.start_state];
+        // Where the runs the pattern's start opens begin.
+        let opening: Vec<usize> = start
+            .transitions
+            .iter()
+            .chain(
+                start
+                    .epsilon_transitions
+                    .iter()
+                    .flat_map(|&e| &nfa.states[e].transitions),
+            )
+            .copied()
+            .collect();
+        let first = |state: usize| opening.contains(&state);
+        let mut sites = vec![None; nfa.states.len()].into_boxed_slice();
+        let mut rebinds: Vec<usize> = Vec::new();
+        // The states the start opens a run at that holds a trend's base or
+        // point.
+        let mut at_sites: Vec<usize> = Vec::new();
+        let mut keyed_by_event = true;
+        // The trends whose first point follows no anchor step.
+        let mut unanchored = Vec::new();
+        for (trend, state) in nfa.states.iter().enumerate().filter(|(_, s)| s.is_greedy) {
+            let keys = state.trend_group.as_ref().map_or(&[][..], |g| &g.keys[..]);
+            let own = state.alias.as_deref();
+            // A run the start opens at `opens` holds the event under the
+            // alias of `opens`'s step, and as its last event.
+            let mut keyed = |opens: &[usize]| {
+                keyed_by_event &= keys.iter().all(|key| {
+                    key.path.len() == 1
+                        && (own == Some(key.alias.as_str())
+                            || opens.iter().all(|&s| {
+                                nfa.states[s].alias.as_deref() == Some(key.alias.as_str())
+                            }))
+                });
+            };
+            if first(trend) {
+                at_sites.push(trend);
+                keyed(&[trend]);
+            }
+            sites[trend] = Some(TrendSite {
+                trend,
+                waiting: false,
+                first_is_base: first(trend) && !state.has_epsilon_to_accept,
+                first: first(trend),
+                rebind: None,
+            });
+            let (mut anchored, mut anchored_first) = (false, false);
+            // The anchor steps the trend's first point follows, by where a
+            // run that completed one waits: where it arrived, or at an
+            // absence between the anchor and the trend.
+            for (before, step) in nfa.states.iter().enumerate() {
+                if before == trend || !step.transitions.contains(&trend) {
+                    continue;
+                }
+                let absences: Vec<usize> = (0..nfa.states.len())
+                    .filter(|&n| {
+                        nfa.states[n]
+                            .negation_info
+                            .as_ref()
+                            .is_some_and(|info| info.continue_state == before)
+                    })
+                    .collect();
+                let waits: Vec<(usize, Vec<usize>)> = if absences.is_empty() {
+                    vec![(before, vec![before])]
+                } else {
+                    absences
+                        .iter()
+                        .map(|&absence| {
+                            let ends = (0..nfa.states.len())
+                                .filter(|&a| nfa.states[a].transitions.contains(&absence))
+                                .collect();
+                            (absence, ends)
+                        })
+                        .collect()
+                };
+                for (at, ends) in waits {
+                    let Some(anchor) = AnchorStep::of(nfa, &ends) else {
+                        continue;
+                    };
+                    let at_first = match &anchor {
+                        AnchorStep::Single(state) => first(*state),
+                        AnchorStep::Or(group) => group.prevs.contains(&nfa.start_state),
+                        AnchorStep::And(and) => first(*and),
+                    };
+                    let rebind = (!at_first && anchor.all_single(nfa)).then(|| {
+                        let from = rebinds.len() as u32;
+                        rebinds.extend(anchor.singles(nfa));
+                        (from, rebinds.len() as u32)
+                    });
+                    if at_first {
+                        let singles = anchor.singles(nfa);
+                        keyed(&singles);
+                        at_sites.extend(singles);
+                    }
+                    sites[at] = Some(TrendSite {
+                        trend,
+                        waiting: true,
+                        first_is_base: false,
+                        first: at_first,
+                        rebind,
+                    });
+                    anchored |= true;
+                    anchored_first |= at_first;
+                }
+            }
+            // A run at the trend is past an anchor step that is the
+            // pattern's first, or the trend is.
+            if let Some(site) = sites[trend].as_mut() {
+                site.first |= anchored_first;
+            }
+            if !anchored {
+                unanchored.push(trend);
+            }
+        }
+        // A trend that follows a closure (another trend) keeps its group as
+        // the trend before it does: from the pattern's first step when the
+        // pattern opens runs there.
+        let opens = sites.iter().flatten().any(|site| site.first);
+        for trend in unanchored {
+            if let Some(site) = sites[trend].as_mut() {
+                site.first |= opens;
+            }
+        }
+        Self {
+            sites,
+            rebinds: rebinds.into_boxed_slice(),
+            opens_at_sites: opening.iter().all(|s| at_sites.contains(s)),
+            keyed_by_event,
+        }
+    }
+
+    /// The trend a run at `state` is at or waits for.
+    #[inline]
+    fn site(&self, state: usize) -> Option<TrendSite> {
+        self.sites.get(state).copied().flatten()
+    }
+
+    /// Whether `run`, past its `within` at `event`, is at a trend or
+    /// waiting for it, and `event` of its group: the event ends it as the
+    /// clock would, and then counts as if the group had no run.
+    fn ends_at(&self, nfa: &Nfa, run: &Run, event: &varpulis_core::Event) -> bool {
+        self.site(run.current_state)
+            .is_some_and(|site| of_the_group(&nfa.states[site.trend], run, event))
+    }
+}
+
+/// What the open runs did with an event, as far as the runs it opens go
+/// ([`SaseEngine::open_runs`]).
+#[derive(Debug, Default)]
+struct Offered {
+    /// A run took the event, to extend or complete it: under `.stnm()` it
+    /// opens no run.
+    consumed: bool,
+    /// A run of the event's group at a trend whose anchor step is the
+    /// pattern's first step, at the trend or waiting for its first point,
+    /// keeps the group: it took the event into its trend, or the event did
+    /// not continue the trend (a dip), says nothing about it (without the
+    /// value the trend compares) or is hidden from the run (stamped before
+    /// its latest event). The event opens no run that holds the trend's
+    /// base.
+    group_holds: bool,
+    /// The runs, by `seq`, that hold only their trend's base, at the
+    /// pattern's first step, and did not take the event, of their group, as
+    /// the trend's first point: a run the event opens that holds the
+    /// trend's base replaces them, so that a trend starts at the last event
+    /// before its first point.
+    giving_way: Vec<u64>,
+    /// The runs, by `seq`, that the event moved into their trend's site
+    /// from inside an anchor step that is the pattern's first step (the
+    /// second half of an `and`, the last step of a sequence in an `or`):
+    /// each takes the place of its group's run waiting for the trend
+    /// ([`SaseEngine::settle_arrivals`]).
+    arrived: Vec<u64>,
+    /// The runs at a trend, or waiting for it, that the event, of their
+    /// group and stamped past their `within`, ended as the clock would.
+    ended: usize,
+}
+
+impl Offered {
+    /// Note what `run`, of a pattern with a trend, at `before` until the
+    /// event, did with `event` (`advanced`). The index parks no run at a
+    /// trend or waiting for its first point ([`crate::run_index`]), so the
+    /// runs it leaves unwoken have nothing to note.
+    #[allow(clippy::too_many_arguments)]
+    fn note_trend(
+        &mut self,
+        trends: &Trends,
+        nfa: &Nfa,
+        run: &mut Run,
+        before: usize,
+        advanced: &RunAdvanceResult,
+        event: &SharedEvent,
+        evaluator: Option<&dyn ExprEvaluator>,
+        parts: &EventParts,
+    ) {
+        let Some(site) = trends.site(run.current_state) else {
+            return;
+        };
+        match advanced {
+            // Into the trend: its first point, or one more.
+            RunAdvanceResult::Continue | RunAdvanceResult::CompleteAndContinue(_)
+                if !site.waiting =>
+            {
+                self.group_holds |= site.first;
+            }
+            // Out of an anchor step, the pattern's first, that it was in.
+            RunAdvanceResult::Continue if site.first && trends.site(before).is_none() => {
+                self.arrived.push(run.seq);
+            }
+            RunAdvanceResult::NoMatch => {
+                self.not_taken(trends, site, nfa, run, event, evaluator, parts);
+            }
+            _ => {}
+        }
+    }
+
+    /// `run`, at `site`, did not take `event`: it refused it, or passed
+    /// over it (an event of another type than the steps it waits for).
+    ///
+    /// An event of another group leaves the run as it is. Holding only its
+    /// trend's base, the run moves the base to an event of its group that
+    /// says something about the trend and that the anchor step takes. At
+    /// the pattern's first step, a run the event opens with that base
+    /// takes its place. Past it, an anchor step of one step, or an `or` of
+    /// single steps, takes the event in place of the run's anchor, the run
+    /// keeping its earlier steps and its `within`. Otherwise the run keeps
+    /// its group.
+    #[allow(clippy::too_many_arguments)]
+    fn not_taken(
+        &mut self,
+        trends: &Trends,
+        site: TrendSite,
+        nfa: &Nfa,
+        run: &mut Run,
+        event: &SharedEvent,
+        evaluator: Option<&dyn ExprEvaluator>,
+        parts: &EventParts,
+    ) {
+        let trend = &nfa.states[site.trend];
+        if !of_the_group(trend, run, event) {
+            return;
+        }
+        let base_only = site.waiting || (site.first_is_base && run.stack.len() == 1);
+        if !base_only || says_nothing(trend, event) {
+            self.group_holds |= site.first;
+            return;
+        }
+        if site.first {
+            self.giving_way.push(run.seq);
+            return;
+        }
+        let Some((from, to)) = site.rebind else {
+            return;
+        };
+        // At an absence, the run stays there; otherwise it is at the step
+        // that took its anchor.
+        let moves = nfa.states[run.current_state].state_type != StateType::Negation;
+        for &anchor in &trends.rebinds[from as usize..to as usize] {
+            let step = &nfa.states[anchor];
+            if step_matches(event, step, &run.captured, evaluator, parts, false) {
+                run.anchor_again(Arc::clone(event), step.alias.as_deref(), Timestamp::now());
+                if moves {
+                    run.current_state = anchor;
+                }
+                self.consumed = true;
+                return;
+            }
+        }
+    }
+
+    /// `run` hides `event`, stamped before its latest event: a run of the
+    /// event's group at a trend, or waiting for it, keeps its group.
+    fn hidden(&mut self, trends: &Trends, nfa: &Nfa, run: &Run, event: &varpulis_core::Event) {
+        if let Some(site) = trends.site(run.current_state) {
+            if site.first && of_the_group(&nfa.states[site.trend], run, event) {
+                self.group_holds = true;
+            }
+        }
+    }
+}
+
 /// Whether the runs the index files at `state` wait for a step whose parts
 /// that read the event alone refuse the event ([`EventParts`]): the index
 /// wakes none of them.
@@ -740,6 +1148,7 @@ impl SaseEngine {
         // IDX-01: Build event type index from NFA
         let event_type_index = EventTypeIndex::from_nfa(&nfa);
         let parts = EventParts::new(&nfa, &[], None);
+        let trends = Trends::of(&nfa);
         Self {
             nfa,
             runs: Vec::new(),
@@ -787,6 +1196,7 @@ impl SaseEngine {
             partition_plan: None,
             leaving: Leaving::default(),
             parts,
+            trends,
         }
     }
 
@@ -2161,32 +2571,35 @@ impl SaseEngine {
                 return completed;
             };
 
-            let (advanced, consumed) =
+            let (advanced, offered) =
                 self.process_partition_shared(&partition_key, Arc::clone(&shared_event));
             completed.extend(advanced);
-
-            self.for_each_started(&shared_event, consumed, |this, run| {
-                let (added, _) = this.admit_new_run(run, Some(&partition_key), &mut completed);
-                if added {
-                    this.total_runs_created += 1;
-                    this.metrics.record_run_created();
-                } else {
-                    this.metrics.record_run_dropped();
-                }
-            });
+            // A run a `within` ends at an event counts as one the clock ends.
+            let mut ended = offered.ended;
+            ended += self.open_runs(
+                &shared_event,
+                Some(&partition_key),
+                offered,
+                &mut completed,
+                Self::record_opened,
+            );
+            for _ in 0..ended {
+                self.metrics.record_run_expired();
+            }
         } else {
-            let (advanced, consumed) = self.process_runs_shared(Arc::clone(&shared_event));
+            let (advanced, offered) = self.process_runs_shared(Arc::clone(&shared_event));
             completed.extend(advanced);
-
-            self.for_each_started(&shared_event, consumed, |this, run| {
-                let (added, _) = this.admit_new_run(run, None, &mut completed);
-                if added {
-                    this.total_runs_created += 1;
-                    this.metrics.record_run_created();
-                } else {
-                    this.metrics.record_run_dropped();
-                }
-            });
+            let mut ended = offered.ended;
+            ended += self.open_runs(
+                &shared_event,
+                None,
+                offered,
+                &mut completed,
+                Self::record_opened,
+            );
+            for _ in 0..ended {
+                self.metrics.record_run_expired();
+            }
         }
 
         // Record metrics
@@ -2251,7 +2664,13 @@ impl SaseEngine {
         self.check_global_negations(&event);
 
         let mut completed = timeout_matches;
-        let mode = self.resolved_emission_mode();
+        // What each run opened gave: counted, and its warning kept.
+        let mut opened = |_: &mut Self, added: bool, warning: Option<ProcessWarning>| {
+            if added {
+                stats.runs_created += 1;
+            }
+            warnings.extend(warning);
+        };
 
         // PERF(Opt7): Borrow partition_by instead of cloning per event
         if let Some(ref partition_field) = self.partition_by {
@@ -2266,43 +2685,20 @@ impl SaseEngine {
                 };
             };
 
-            let (advanced, consumed) =
+            let (advanced, offered) =
                 self.process_partition_shared(&partition_key, Arc::clone(&event));
             completed.extend(advanced);
-
-            // Try to start new run with backpressure
-            self.for_each_started(&event, consumed, |this, mut run| {
-                if let Some(m) = this.post_start_kleene_handling(&mut run, &event, mode) {
-                    completed.push(m);
-                }
-                let (added, warning) =
-                    this.admit_new_run(run, Some(&partition_key), &mut completed);
-                if added {
-                    stats.runs_created += 1;
-                    this.total_runs_created += 1;
-                }
-                if let Some(w) = warning {
-                    warnings.push(w);
-                }
-            });
+            self.open_runs(
+                &event,
+                Some(&partition_key),
+                offered,
+                &mut completed,
+                &mut opened,
+            );
         } else {
-            let (advanced, consumed) = self.process_runs_shared(Arc::clone(&event));
+            let (advanced, offered) = self.process_runs_shared(Arc::clone(&event));
             completed.extend(advanced);
-
-            // Try to start new run with backpressure
-            self.for_each_started(&event, consumed, |this, mut run| {
-                if let Some(m) = this.post_start_kleene_handling(&mut run, &event, mode) {
-                    completed.push(m);
-                }
-                let (added, warning) = this.admit_new_run(run, None, &mut completed);
-                if added {
-                    stats.runs_created += 1;
-                    this.total_runs_created += 1;
-                }
-                if let Some(w) = warning {
-                    warnings.push(w);
-                }
-            });
+            self.open_runs(&event, None, offered, &mut completed, &mut opened);
         }
 
         stats.runs_completed = completed.len();
@@ -2401,19 +2797,6 @@ impl SaseEngine {
         // Check global negations - invalidate runs that match
         self.check_global_negations(&event);
 
-        // For greedy Kleene patterns (.increasing()/.decreasing()), only one
-        // active run per partition is allowed — new runs would just produce
-        // prefix duplicates of the existing run's rising sequence.
-        //
-        // Same for Kleene-final-from-start patterns (e.g., bare `B+` or
-        // `all B as b`): the start state's direct transitions land on a
-        // Kleene state, so multiple concurrent runs would produce duplicate
-        // emissions on each Kleene event.
-        let is_greedy = self.nfa.has_greedy_kleene();
-        let is_kleene_final_from_start = self.nfa.is_kleene_final_from_start();
-        let suppress_new_runs = is_greedy || is_kleene_final_from_start;
-        let mode = self.resolved_emission_mode();
-
         // PERF(Opt7): Borrow partition_by instead of cloning per event
         if let Some(ref partition_field) = self.partition_by {
             let Some(partition_key) = partition_of(&event, partition_field) else {
@@ -2422,60 +2805,276 @@ impl SaseEngine {
             };
 
             // Process partitioned runs
-            let (advanced, consumed) =
+            let (advanced, offered) =
                 self.process_partition_shared(&partition_key, Arc::clone(&event));
             completed.extend(advanced);
-
-            // For greedy mode, skip starting a new run if an active run already
-            // exists in this partition — it captures the full rising sequence.
-            let has_active = suppress_new_runs
-                && self
-                    .partitioned_runs
-                    .get(&partition_key)
-                    .is_some_and(|partition| {
-                        partition.parked_run_count() > 0
-                            || partition.runs.iter().any(|r| !r.invalidated)
-                    });
-
-            if !has_active {
-                // Try to start new run in partition with backpressure
-                self.for_each_started(&event, consumed, |this, mut run| {
-                    if let Some(m) = this.post_start_kleene_handling(&mut run, &event, mode) {
-                        completed.push(m);
-                    }
-                    let (added, _) = this.admit_new_run(run, Some(&partition_key), &mut completed);
-                    if added {
-                        this.total_runs_created += 1;
-                    }
-                });
-            }
+            self.open_runs(
+                &event,
+                Some(&partition_key),
+                offered,
+                &mut completed,
+                |_, _, _| {},
+            );
         } else {
             // Non-partitioned processing
-            let (advanced, consumed) = self.process_runs_shared(Arc::clone(&event));
+            let (advanced, offered) = self.process_runs_shared(Arc::clone(&event));
             completed.extend(advanced);
-
-            // For greedy mode and Kleene-final-from-start patterns, skip
-            // starting a new run if any active run exists (avoids duplicate
-            // emissions on each Kleene event).
-            let has_active = suppress_new_runs
-                && (self.listed_parked_count() > 0 || self.runs.iter().any(|r| !r.invalidated));
-
-            if !has_active {
-                // Try to start new run with backpressure
-                self.for_each_started(&event, consumed, |this, mut run| {
-                    if let Some(m) = this.post_start_kleene_handling(&mut run, &event, mode) {
-                        completed.push(m);
-                    }
-                    let (added, _) = this.admit_new_run(run, None, &mut completed);
-                    if added {
-                        this.total_runs_created += 1;
-                    }
-                });
-            }
+            self.open_runs(&event, None, offered, &mut completed, |_, _, _| {});
         }
 
         self.total_runs_completed += completed.len() as u64;
         completed
+    }
+
+    /// Open the runs `event` starts in the partition `key` (among all runs
+    /// without `.partition_by()`), once the open runs have had it
+    /// (`offered`). Every path that processes an event opens its runs here;
+    /// `opened` hears of each, with whether the run cap let it in and any
+    /// warning.
+    ///
+    /// Every event that can start the pattern opens a run, but for two
+    /// shapes. A pattern with a trend (a closure whose condition reads its
+    /// own alias: `.increasing()`, `.decreasing()`) has one run per group
+    /// ([`crate::nfa::TrendGroup`]) past the trend's anchor step: it starts
+    /// at the last event before the trend's first point, and while the
+    /// trend lasts an event that does not continue it opens no other run
+    /// there ([`Offered::group_holds`]). At the pattern's first step, a run
+    /// that completes the anchor step takes the place of its group's run
+    /// waiting for the trend ([`Offered::giving_way`],
+    /// [`Self::settle_arrivals`]). A closure that starts and ends the
+    /// pattern, without a trend (`all B as b`), has one run per partition,
+    /// which every event it takes would otherwise open again (ADR-006).
+    ///
+    /// Returns how many runs a `within` ended here ([`Self::settle_arrivals`]).
+    fn open_runs(
+        &mut self,
+        event: &SharedEvent,
+        key: Option<&PartitionKey>,
+        offered: Offered,
+        completed: &mut Vec<MatchResult>,
+        mut opened: impl FnMut(&mut Self, bool, Option<ProcessWarning>),
+    ) -> usize {
+        let trend = self.nfa.has_greedy_kleene();
+        let mut expired = 0;
+        // What the runs noted of the event's group is the group of the run
+        // it opens, and no other run arrived at a trend's site.
+        let noted = trend && offered.arrived.is_empty() && self.trends.keyed_by_event;
+        if trend {
+            if noted && offered.group_holds && self.trends.opens_at_sites {
+                return expired;
+            }
+        } else if self.nfa.is_kleene_final_from_start() && self.holds_a_run(key) {
+            return expired;
+        }
+        let mut rest = Vec::new();
+        let mut first = self.try_start_run_after(Arc::clone(event), offered.consumed, &mut rest);
+        if trend {
+            // A run the event opens that holds a trend's base or point.
+            let at_site = first.as_ref().is_some_and(|run| {
+                self.trends
+                    .site(run.current_state)
+                    .is_some_and(|site| site.first)
+            });
+            let stays = if noted {
+                if at_site && !offered.group_holds && !offered.giving_way.is_empty() {
+                    self.give_way(key, &offered.giving_way);
+                }
+                !(at_site && offered.group_holds)
+            } else if at_site || !offered.arrived.is_empty() {
+                let opening = first.as_ref().filter(|_| at_site);
+                let (stays, ended) =
+                    self.settle_arrivals(key, event, &offered.arrived, opening, completed);
+                expired = ended;
+                stays
+            } else {
+                true
+            };
+            if !stays {
+                first = None;
+            }
+        }
+        let first = match first {
+            Some(run) => run,
+            None if !rest.is_empty() => rest.remove(0),
+            None => return expired,
+        };
+        let mode = self.resolved_emission_mode();
+        let mut open = |this: &mut Self, mut run: Run| {
+            if let Some(m) = this.post_start_kleene_handling(&mut run, event, mode) {
+                completed.push(m);
+            }
+            let (added, warning) = this.admit_new_run(run, key, completed);
+            if added {
+                this.total_runs_created += 1;
+            }
+            opened(this, added, warning);
+        };
+        open(self, first);
+        for run in rest {
+            open(self, run);
+        }
+        expired
+    }
+
+    /// At the pattern's first step, the runs that completed a trend's
+    /// anchor step at `event`: those that arrived at the trend's site from
+    /// inside it (`arrived`, by `seq`), and the run the event opens there
+    /// (`opening`). Each takes the place of its group's run waiting for the
+    /// trend ([`crate::advance::same_group`]); several at one event, the one
+    /// the selection opened last stays. They leave instead while their
+    /// group's trend lasts, and when the group's waiting run hides the
+    /// event (stamped before its latest event) or the event says nothing
+    /// about the trend. A run of the group past its `within` at the event
+    /// ends first, as the clock would end it (its matches on `completed`),
+    /// and counts as no run of the group. Returns whether `opening` stays,
+    /// and how many runs a `within` ended.
+    fn settle_arrivals(
+        &mut self,
+        key: Option<&PartitionKey>,
+        event: &SharedEvent,
+        arrived: &[u64],
+        opening: Option<&Run>,
+        completed: &mut Vec<MatchResult>,
+    ) -> (bool, usize) {
+        let ordered = self.time_semantics == TimeSemantics::EventTime && !event.time_unreadable();
+        let runs: &[Run] = match key {
+            Some(key) => self
+                .partitioned_runs
+                .get(key)
+                .map_or(&[][..], |partition| &partition.runs[..]),
+            None => &self.runs,
+        };
+        let trends = &self.trends;
+        let at = |run: &Run| trends.site(run.current_state);
+        let mut arrivals: Vec<&Run> = runs
+            .iter()
+            .filter(|r| !r.invalidated && arrived.contains(&r.seq) && at(r).is_some())
+            .collect();
+        arrivals.extend(opening);
+        let mut leaving: Vec<u64> = Vec::new();
+        let mut expired: Vec<u64> = Vec::new();
+        let mut settled = vec![false; arrivals.len()];
+        for one in 0..arrivals.len() {
+            if settled[one] {
+                continue;
+            }
+            let Some(site) = at(arrivals[one]) else {
+                continue;
+            };
+            let trend = &self.nfa.states[site.trend];
+            let group = |run: &Run| {
+                at(run).is_some_and(|s| s.trend == site.trend)
+                    && same_group(trend, arrivals[one], run)
+            };
+            let mut mine = Vec::new();
+            for other in one..arrivals.len() {
+                if !settled[other] && group(arrivals[other]) {
+                    settled[other] = true;
+                    mine.push(arrivals[other].seq);
+                }
+            }
+            let mut waiting = Vec::new();
+            let mut stays = false;
+            for run in runs
+                .iter()
+                .filter(|r| !r.invalidated && !arrived.contains(&r.seq) && group(r))
+            {
+                if ordered && run.event_time_excludes(event.timestamp) {
+                    expired.push(run.seq);
+                    continue;
+                }
+                let site = at(run).unwrap_or(site);
+                let base_only = site.waiting || (site.first_is_base && run.stack.len() == 1);
+                stays |= !base_only
+                    || says_nothing(trend, event)
+                    || (ordered && run.hides(event.timestamp));
+                waiting.push(run.seq);
+            }
+            if stays {
+                leaving.extend(mine);
+            } else {
+                let last = mine.iter().copied().max();
+                leaving.extend(waiting);
+                leaving.extend(mine.into_iter().filter(|seq| Some(*seq) != last));
+            }
+        }
+        let opening_stays = opening.is_none_or(|run| !leaving.contains(&run.seq));
+        if !expired.is_empty() {
+            let ending = Ending {
+                nfa: &self.nfa,
+                watermark: event.timestamp,
+                limits: self.kleene_limits(),
+                evaluator: self.evaluator.as_deref(),
+                mode: self.resolved_emission_mode(),
+            };
+            let runs = match key {
+                Some(key) => self
+                    .partitioned_runs
+                    .get_mut(key)
+                    .map(|partition| &mut partition.runs),
+                None => Some(&mut self.runs),
+            };
+            let mut keyed = Vec::new();
+            for run in runs.into_iter().flatten() {
+                if expired.contains(&run.seq) {
+                    ending.end(run, &mut keyed);
+                }
+            }
+            completed.extend(in_creation_order(keyed));
+            leaving.extend(&expired);
+        }
+        if !leaving.is_empty() {
+            self.give_way(key, &leaving);
+        }
+        (opening_stays, expired.len())
+    }
+
+    /// The runs of the partition `key` (of all runs without one) that are
+    /// in `giving_way` leave: a run that completed the anchor step of
+    /// their trend takes their place, or their group keeps the run it has
+    /// ([`Self::open_runs`], [`Self::settle_arrivals`]). Each is at a
+    /// trend's site, so it is listed, never parked ([`Offered::note_trend`]),
+    /// and follows no alternative of an `or`: the alternatives it forked
+    /// into, after the trend, go on without it, as when it moves on.
+    fn give_way(&mut self, key: Option<&PartitionKey>, giving_way: &[u64]) {
+        let leaves = |r: &Run| giving_way.contains(&r.seq);
+        match key {
+            Some(key) => {
+                let Some(partition) = self.partitioned_runs.get_mut(key) else {
+                    return;
+                };
+                let deadlines = &mut self.partition_deadlines;
+                partition.runs.retain(|r| {
+                    let gone = leaves(r);
+                    if gone {
+                        release_deadline(deadlines, r.event_time_deadline, key);
+                    }
+                    !gone
+                });
+            }
+            None => self.runs.retain(|r| !leaves(r)),
+        }
+    }
+
+    /// Whether the partition `key` (the engine, without one) holds a run,
+    /// listed or parked, that no `.not()` clause cancelled.
+    fn holds_a_run(&self, key: Option<&PartitionKey>) -> bool {
+        match key {
+            Some(key) => self.partitioned_runs.get(key).is_some_and(|partition| {
+                partition.parked_run_count() > 0 || partition.runs.iter().any(|r| !r.invalidated)
+            }),
+            None => self.listed_parked_count() > 0 || self.runs.iter().any(|r| !r.invalidated),
+        }
+    }
+
+    /// The metrics of a run an event opened: created, or dropped at the
+    /// run cap.
+    fn record_opened(&mut self, added: bool, _: Option<ProcessWarning>) {
+        if added {
+            self.metrics.record_run_created();
+        } else {
+            self.metrics.record_run_dropped();
+        }
     }
 
     /// Keep a run an event just opened, within the run cap; or, when that
@@ -2737,12 +3336,15 @@ impl SaseEngine {
         &mut self,
         partition_key: &PartitionKey,
         event: SharedEvent,
-    ) -> (Vec<MatchResult>, bool) {
+    ) -> (Vec<MatchResult>, Offered) {
         let usable = self.index_usable();
         let mut completed = Vec::with_capacity(4);
         // The creation number of the run behind each entry of `completed`.
         let mut completed_seq: Vec<u64> = Vec::new();
-        let mut consumed = false;
+        let mut offered = Offered::default();
+        // One run per trend (`Self::open_runs`): what the runs did with the
+        // event, noted only for a pattern with a trend.
+        let trend = self.nfa.has_greedy_kleene();
         let limits = self.kleene_limits();
         let now = Timestamp::now();
         let mode = self.resolved_emission_mode();
@@ -2757,6 +3359,7 @@ impl SaseEngine {
         // Filled only by a run at an `or`; reused across the pass.
         let mut effects = OrEffects::default();
         let nfa = &self.nfa;
+        let trends = &self.trends;
         let strategy = self.strategy;
         let evaluator = self.evaluator.as_deref();
         let deadlines = &mut self.partition_deadlines;
@@ -2822,14 +3425,18 @@ impl SaseEngine {
                 }
             }
 
+            // The matches of the runs a `within` ends at this event, by run.
+            let mut ended = Vec::new();
             // Advance one run: whether it lives on, and moved.
             let mut advance = |run: &mut Run,
                                pass: &mut OrPass,
-                               deadlines: &mut PartitionDeadlines|
+                               deadlines: &mut PartitionDeadlines,
+                               offered: &mut Offered|
              -> Visit {
                 // An `and` that takes an event stamped before the run's start
                 // moves the run's window, deadline included, earlier.
                 let deadline_before = run.event_time_deadline;
+                let before = run.current_state;
                 let advanced = advance_run_shared(
                     nfa,
                     strategy,
@@ -2856,8 +3463,13 @@ impl SaseEngine {
                 if run.invalidated {
                     metrics.record_run_invalidated();
                 }
+                if trend {
+                    offered.note_trend(
+                        trends, nfa, run, before, &advanced, &event, evaluator, parts,
+                    );
+                }
                 let unmoved = matches!(advanced, RunAdvanceResult::NoMatch);
-                let keep = Self::apply_advance(advanced, &mut completed, &mut consumed);
+                let keep = Self::apply_advance(advanced, &mut completed, &mut offered.consumed);
                 completed_seq.resize(completed.len(), run.seq);
                 Visit::of(keep, unmoved)
             };
@@ -2879,9 +3491,33 @@ impl SaseEngine {
                 // later-arriving, earlier-stamped event may still complete this
                 // run. Culling stays with the watermark, which is the only
                 // thing that can promise no such event is coming.
-                if run.event_time_excludes(event.timestamp)
-                    || passes_over(nfa, strategy, run, &event)
-                {
+                if run.event_time_excludes(event.timestamp) {
+                    // One run per trend, as in `process_runs_shared`.
+                    if trend && trends.ends_at(nfa, run, &event) {
+                        let ending = Ending {
+                            nfa,
+                            watermark: event.timestamp,
+                            limits,
+                            evaluator,
+                            mode,
+                        };
+                        ending.end(run, &mut ended);
+                        offered.ended += 1;
+                        if !run.or_families.is_empty() {
+                            pass.release(nfa, run);
+                        }
+                        leaving.end(i);
+                    }
+                    continue;
+                }
+                if passes_over(nfa, strategy, run, &event) {
+                    if let Some(site) = trends.site(run.current_state) {
+                        if ordered && run.hides(event.timestamp) {
+                            offered.hidden(trends, nfa, run, &event);
+                        } else {
+                            offered.not_taken(trends, site, nfa, run, &event, evaluator, parts);
+                        }
+                    }
                     continue;
                 }
                 // H45: hidden from a run whose latest event is later, as
@@ -2894,11 +3530,14 @@ impl SaseEngine {
                         leaving.end(i);
                         continue;
                     }
+                    if trend {
+                        offered.hidden(trends, nfa, run, &event);
+                    }
                     hidden = hidden || could_take(nfa, run, &event, evaluator, parts);
                     continue;
                 }
 
-                if advance(run, &mut pass, deadlines) == Visit::Ended {
+                if advance(run, &mut pass, deadlines, &mut offered) == Visit::Ended {
                     leaving.end(i);
                     continue;
                 }
@@ -2941,7 +3580,7 @@ impl SaseEngine {
                         hidden = hidden || could_take(nfa, run, &event, evaluator, parts);
                         continue;
                     }
-                    match advance(run, &mut pass, deadlines) {
+                    match advance(run, &mut pass, deadlines, &mut offered) {
                         Visit::Unmoved => {}
                         Visit::Moved => moved.push(index.remove(slot)),
                         Visit::Ended => {
@@ -2956,6 +3595,10 @@ impl SaseEngine {
             }
             if partition.runs.len() > listed {
                 back_in_creation_order(&mut partition.runs);
+            }
+            for (seq, done) in ended {
+                completed_seq.push(seq);
+                completed.push(done);
             }
 
             // Runs of an `or` family stay visited (the index does not park
@@ -3007,7 +3650,7 @@ impl SaseEngine {
             self.total_steps_out_of_order += 1;
         }
 
-        (completed, consumed)
+        (completed, offered)
     }
 
     /// File a copy a run (`parent`, by `seq`) forked into an `or`
@@ -3088,7 +3731,7 @@ impl SaseEngine {
         self.total_runs_dropped += 1;
     }
 
-    fn process_runs_shared(&mut self, event: SharedEvent) -> (Vec<MatchResult>, bool) {
+    fn process_runs_shared(&mut self, event: SharedEvent) -> (Vec<MatchResult>, Offered) {
         self.sync_run_index();
         // IDX-02: under processing time a listed run whose deadline has
         // passed leaves when this pass reaches it. A parked run must leave at
@@ -3103,7 +3746,10 @@ impl SaseEngine {
         let mut completed = Vec::with_capacity(4);
         // The creation number of the run behind each entry of `completed`.
         let mut completed_seq: Vec<u64> = Vec::new();
-        let mut consumed = false;
+        let mut offered = Offered::default();
+        // One run per trend (`Self::open_runs`): what the runs did with the
+        // event, noted only for a pattern with a trend.
+        let trend = self.nfa.has_greedy_kleene();
         let limits = self.kleene_limits();
         let now = Timestamp::now();
         let mode = self.resolved_emission_mode();
@@ -3173,17 +3819,55 @@ impl SaseEngine {
             // because of `max_out_of_orderness`. Skip rather than drop: a
             // later-arriving, earlier-stamped event may still complete this
             // run. Culling stays with the watermark, which is the only
-            // thing that can promise no such event is coming.
-            if run.event_time_excludes(event.timestamp)
-                || passes_over(&self.nfa, self.strategy, run, &event)
-            {
+            // thing that can promise no such event is coming. One run per
+            // trend: a run at a trend, or waiting for it, ends at such an
+            // event of its group, as the clock would end it.
+            if run.event_time_excludes(event.timestamp) {
+                if trend && self.trends.ends_at(&self.nfa, run, &event) {
+                    let ending = Ending {
+                        nfa: &self.nfa,
+                        watermark: event.timestamp,
+                        limits,
+                        evaluator: self.evaluator.as_deref(),
+                        mode,
+                    };
+                    let mut keyed = Vec::new();
+                    ending.end(run, &mut keyed);
+                    for (seq, done) in keyed {
+                        completed_seq.push(seq);
+                        completed.push(done);
+                    }
+                    offered.ended += 1;
+                    if !run.or_families.is_empty() {
+                        pass.release(&self.nfa, run);
+                    }
+                    leaving.end(i);
+                }
+                continue;
+            }
+            if passes_over(&self.nfa, self.strategy, run, &event) {
+                if let Some(site) = self.trends.site(run.current_state) {
+                    if event_time && run.hides(event.timestamp) {
+                        offered.hidden(&self.trends, &self.nfa, run, &event);
+                    } else {
+                        offered.not_taken(
+                            &self.trends,
+                            site,
+                            &self.nfa,
+                            run,
+                            &event,
+                            self.evaluator.as_deref(),
+                            &self.parts,
+                        );
+                    }
+                }
                 continue;
             }
             // H45: stamped before the run's latest event, the event is not
             // after it in time. Hidden from the run, it neither extends nor
             // breaks it, nor cancels it unless an absence the run watches
-            // since before its time forbids it; it may still open a run
-            // below.
+            // since before its time forbids it; it opens no run in the
+            // group of a run at a trend, and may open one elsewhere.
             if event_time && run.hides(event.timestamp) {
                 if run.absence_sees_in(&event, self.evaluator.as_deref(), &self.parts) {
                     if !run.or_families.is_empty() {
@@ -3191,6 +3875,9 @@ impl SaseEngine {
                     }
                     leaving.end(i);
                     continue;
+                }
+                if trend {
+                    offered.hidden(&self.trends, &self.nfa, run, &event);
                 }
                 hidden = hidden
                     || could_take(
@@ -3204,6 +3891,7 @@ impl SaseEngine {
             }
 
             let seq = run.seq;
+            let before = run.current_state;
             let advanced = advance_run_shared(
                 &self.nfa,
                 self.strategy,
@@ -3226,7 +3914,19 @@ impl SaseEngine {
             if run.invalidated {
                 self.metrics.record_run_invalidated();
             }
-            let keep = Self::apply_advance(advanced, &mut completed, &mut consumed);
+            if trend {
+                offered.note_trend(
+                    &self.trends,
+                    &self.nfa,
+                    run,
+                    before,
+                    &advanced,
+                    &event,
+                    self.evaluator.as_deref(),
+                    &self.parts,
+                );
+            }
+            let keep = Self::apply_advance(advanced, &mut completed, &mut offered.consumed);
             completed_seq.resize(completed.len(), seq);
             if !keep {
                 leaving.end(i);
@@ -3275,6 +3975,7 @@ impl SaseEngine {
                         );
                     continue;
                 }
+                let before = run.current_state;
                 let advanced = advance_run_shared(
                     &self.nfa,
                     self.strategy,
@@ -3293,8 +3994,20 @@ impl SaseEngine {
                 if run.invalidated {
                     self.metrics.record_run_invalidated();
                 }
+                if trend {
+                    offered.note_trend(
+                        &self.trends,
+                        &self.nfa,
+                        run,
+                        before,
+                        &advanced,
+                        &event,
+                        self.evaluator.as_deref(),
+                        &self.parts,
+                    );
+                }
                 let unmoved = matches!(advanced, RunAdvanceResult::NoMatch);
-                let keep = Self::apply_advance(advanced, &mut completed, &mut consumed);
+                let keep = Self::apply_advance(advanced, &mut completed, &mut offered.consumed);
                 completed_seq.resize(completed.len(), seq);
                 match Visit::of(keep, unmoved) {
                     Visit::Unmoved => {}
@@ -3347,7 +4060,7 @@ impl SaseEngine {
             self.total_steps_out_of_order += 1;
         }
 
-        (completed, consumed)
+        (completed, offered)
     }
 
     /// Record what advancing a run produced; `true` if the run lives on.
@@ -3380,6 +4093,11 @@ impl SaseEngine {
             RunAdvanceResult::Drained => {
                 *consumed = true;
                 // Each mode: matches were already emitted; drop the run silently
+                false
+            }
+            // The event that ends the closure is not in the run.
+            RunAdvanceResult::Broken(results) => {
+                completed.extend(results);
                 false
             }
             RunAdvanceResult::Invalidate => false,
@@ -3439,24 +4157,6 @@ impl SaseEngine {
             return None;
         }
         self.try_start_run_shared(event, rest)
-    }
-
-    /// Hand `f` each run `event` opens. The first comes back by value, as
-    /// most events open one run or none; the other members of a family
-    /// that starts an `or` go through `rest`, which allocates only then.
-    fn for_each_started(
-        &mut self,
-        event: &SharedEvent,
-        consumed: bool,
-        mut f: impl FnMut(&mut Self, Run),
-    ) {
-        let mut rest = Vec::new();
-        if let Some(run) = self.try_start_run_after(Arc::clone(event), consumed, &mut rest) {
-            f(self, run);
-        }
-        for run in rest {
-            f(self, run);
-        }
     }
 
     /// Start a run for `event`, entering a negated step straight away if the

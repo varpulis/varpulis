@@ -9,7 +9,7 @@ use super::enumeration::enumerate_with_filter;
 use super::event_parts::{rest_holds, EventParts};
 use super::kleene::{KleeneCapture, KleeneLimits};
 use super::negation::NegationConstraint;
-use super::nfa::{Nfa, State, StateType};
+use super::nfa::{GroupKey, Nfa, State, StateType};
 use super::predicate::{
     eval_predicate, note_without_value, predicate_references_alias, predicate_value,
     predicate_verdict, quietly, takes,
@@ -70,6 +70,127 @@ pub(crate) fn takes_on_first_entry(
         note_without_value();
     }
     truth != Some(false)
+}
+
+/// The value `event` holds at `path`, as the evaluator reads the path
+/// written on the event's side of a condition: a field (`sensor_id`), or
+/// a path (`meta.site`), whose first two names are read as one field
+/// first (`meta.site`, then `meta_site`, as a join writes them), then as
+/// a field of an event of the type the first names, then inside the
+/// first field; the rest inside each value read. `None` for no value, and
+/// for `null`.
+pub(crate) fn read_in_event<'a>(
+    event: &'a varpulis_core::Event,
+    path: &[String],
+) -> Option<&'a Value> {
+    let value = match path {
+        [] => None,
+        [field] => event.get(field),
+        [root, member, inside @ ..] => {
+            let first = if member == "LEN" {
+                event.get(&format!("_count_{root}"))
+            } else {
+                None
+            };
+            first
+                .or_else(|| event.get(&format!("{root}.{member}")))
+                .or_else(|| event.get(&format!("{root}_{member}")))
+                .or_else(|| {
+                    if **root == *event.event_type {
+                        event.get(member)
+                    } else {
+                        inside_of(event.get(root), std::slice::from_ref(member))
+                    }
+                })
+                .and_then(|value| inside_of(Some(value), inside))
+        }
+    };
+    value.filter(|v| !matches!(v, Value::Null))
+}
+
+/// The value `held`, an event a run holds under an alias, holds at `path`,
+/// as the evaluator reads the path written after the alias
+/// (`first.meta.site`): the first name is a field of the event, the rest
+/// inside each value read. `None` for no value, and for `null`.
+pub(crate) fn read_in_held<'a>(
+    held: &'a varpulis_core::Event,
+    path: &[String],
+) -> Option<&'a Value> {
+    let (first, inside) = path.split_first()?;
+    inside_of(held.get(first), inside).filter(|v| !matches!(v, Value::Null))
+}
+
+/// The value read inside `value` along `path`, a map's field after
+/// another.
+fn inside_of<'a>(value: Option<&'a Value>, path: &[String]) -> Option<&'a Value> {
+    path.iter().try_fold(value?, |value, field| match value {
+        Value::Map(map) => map.get(field.as_str()),
+        _ => None,
+    })
+}
+
+/// The event `run` holds under `key`'s alias: under the closure's own,
+/// before the trend's first point, the run's last event, the trend's base,
+/// as the trend reads it ([`step_takes`]).
+fn holder<'r>(trend: &State, run: &'r Run, key: &GroupKey) -> Option<&'r varpulis_core::Event> {
+    match run.captured.get(key.alias.as_str()) {
+        Some(holder) => Some(holder),
+        None if trend.alias.as_deref() == Some(key.alias.as_str()) => {
+            run.stack.last().map(|entry| &*entry.event)
+        }
+        None => None,
+    }
+}
+
+/// Whether `event` is of the group of `run`, a run at the trend `trend` or
+/// waiting for its first point ([`crate::nfa::TrendGroup`]): for each key,
+/// the event holds the value the run's event under the key's alias holds,
+/// or both hold none (`null` or no value). A trend without keys has one
+/// group (per partition).
+pub(crate) fn of_the_group(trend: &State, run: &Run, event: &varpulis_core::Event) -> bool {
+    let Some(group) = &trend.trend_group else {
+        return true;
+    };
+    group.keys.iter().all(|key| {
+        let held = holder(trend, run, key).and_then(|h| read_in_held(h, &key.path));
+        same_value(read_in_event(event, &key.path), held)
+    })
+}
+
+/// Whether two runs at the trend `trend`, or waiting for its first point,
+/// hold the same value under each key, or both none: the same group, in
+/// the same partition ([`of_the_group`]).
+pub(crate) fn same_group(trend: &State, one: &Run, other: &Run) -> bool {
+    let Some(group) = &trend.trend_group else {
+        return true;
+    };
+    group.keys.iter().all(|key| {
+        let value = |run| holder(trend, run, key).and_then(|h| read_in_held(h, &key.path));
+        same_value(value(one), value(other))
+    })
+}
+
+/// Two values of a key: equal, or both none.
+fn same_value(one: Option<&Value>, other: Option<&Value>) -> bool {
+    match (one, other) {
+        (Some(one), Some(other)) => one.vpl_eq(other),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Whether `event`, of the trend `trend`'s type, says nothing about the
+/// trend: it lacks a field or a field path the trend compares through its
+/// own alias, or holds `null` there ([`crate::nfa::TrendGroup::compared`]).
+/// Asked of an event the trend did not take: one it takes is in it.
+pub(crate) fn says_nothing(trend: &State, event: &varpulis_core::Event) -> bool {
+    !other_type_named(trend, &event.event_type)
+        && trend.trend_group.as_ref().is_some_and(|group| {
+            group
+                .compared
+                .iter()
+                .any(|path| read_in_event(event, path).is_none())
+        })
 }
 
 /// A part's value in [`first_entry_verdict`]: true, false or unknown
@@ -345,8 +466,25 @@ pub(crate) enum RunAdvanceResult {
     /// already emitted during accumulation — emitting again at the terminator
     /// would duplicate.
     Drained,
+    /// A closure that ends the pattern, ended by an event it does not take:
+    /// a trend by an event of its type that does not continue it, any
+    /// closure under strict contiguity by the next event. The run gives
+    /// these matches (none under `.each()`, which gave them as the closure
+    /// grew); the event is not in it, so under `.stnm()` it may open a run.
+    Broken(Vec<MatchResult>),
     Invalidate,
     NoMatch,
+}
+
+impl RunAdvanceResult {
+    /// The matches a run that completes gives.
+    fn into_matches(self) -> Vec<MatchResult> {
+        match self {
+            Self::Complete(m) => vec![m],
+            Self::CompleteMulti(ms) | Self::Broken(ms) => ms,
+            _ => Vec::new(),
+        }
+    }
 }
 
 // Free functions to avoid borrow checker issues
@@ -636,11 +774,7 @@ pub(crate) fn complete_at_deadline(
     if mode == EmissionMode::Each || run.invalidated || !final_closure {
         return Vec::new();
     }
-    match complete_run(run, limits, evaluator, mode, nfa) {
-        RunAdvanceResult::Complete(m) => vec![m],
-        RunAdvanceResult::CompleteMulti(ms) => ms,
-        _ => Vec::new(),
-    }
+    complete_run(run, limits, evaluator, mode, nfa).into_matches()
 }
 
 /// `.each()` for a closure followed by another step (`A -> all B -> C`): one
@@ -964,15 +1098,21 @@ fn advance_inner(
     // already emitted: `complete_run` drains), in two cases: under strict
     // contiguity, where the event breaks it; and for a trend (`.increasing()`,
     // `.decreasing()`, a `where` that reads the closure's own alias), which
-    // an event of its own type that does not continue it ends.
+    // an event of its own type and group that does not continue it ends; an
+    // event of another group, or one without the value the trend compares,
+    // leaves it as it is. Either way the event is not in the run
+    // (`Broken`).
     if current_state.state_type == StateType::Kleene
         && current_state.self_loop
         && current_state.has_epsilon_to_accept
     {
         let ends = strategy == SelectionStrategy::StrictContiguous
-            || (current_state.is_greedy && !other_type(current_state, &event));
+            || (current_state.is_greedy
+                && !other_type(current_state, &event)
+                && of_the_group(current_state, run, &event)
+                && !says_nothing(current_state, &event));
         return if ends {
-            complete_run(run, limits, evaluator, mode, nfa)
+            RunAdvanceResult::Broken(complete_run(run, limits, evaluator, mode, nfa).into_matches())
         } else {
             RunAdvanceResult::NoMatch
         };
@@ -1665,7 +1805,9 @@ pub(crate) fn step_matches(
 /// the alias, as a step reads its condition: `.increasing()` and
 /// `.decreasing()` compare the first event with the step before. Otherwise,
 /// and when no event comes before it, the rest is read in three values
-/// ([`takes_on_first_entry`]).
+/// ([`takes_on_first_entry`]), the keys of a trend's group excepted: an
+/// event of another group than the event before it is not taken
+/// ([`of_the_group`]).
 #[inline]
 fn step_takes(
     run: &Run,
@@ -1709,7 +1851,10 @@ fn step_takes(
             captured.insert(alias.to_owned(), Arc::clone(&prev.event));
             takes(predicate, event, &captured, evaluator)
         }
-        _ => takes_on_first_entry(predicate, event, &run.captured, alias, evaluator),
+        prev => {
+            (prev.is_none() || of_the_group(state, run, event))
+                && takes_on_first_entry(predicate, event, &run.captured, alias, evaluator)
+        }
     }
 }
 

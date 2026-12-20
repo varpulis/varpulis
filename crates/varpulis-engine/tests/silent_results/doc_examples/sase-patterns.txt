@@ -779,13 +779,34 @@ events:
 end
 
 example: stream RisingTemp = TempReading
-ambiguous: doc ambiguity 17. A rise of more than one step, 10, 20, 30 then
-  25: "Every event that can start the pattern opens a run, including one
-  that an open run also takes" (Skip-Till-Any-Match) and "That is one match
-  per run" (`.longest()`) give two alerts, for the runs of 10 and of 20;
-  "one alert when the trend ends" (Rising & Monotonic Patterns) and "users
-  want one \"rising sequence ended\" alert" give one. The fixture above, a
-  rise of one step, is the same under both.
+says: Rising & Monotonic Patterns: "one alert when the trend ends"; One run
+  per trend: "A trend has one run per group: it starts at the last event
+  before the trend's first point, and while the trend lasts an event that
+  does not continue it opens no other run". A rise of two steps, 10, 20, 30,
+  ended by the 25, is one trend: the 20 and the 30 open no run. The 25
+  "opens the next run", which the input ends before its trend begins.
+events:
+@0s TempReading { sensor_id: "s1", temperature: 10.0 }
+@1s TempReading { sensor_id: "s1", temperature: 20.0 }
+@2s TempReading { sensor_id: "s1", temperature: 30.0 }
+@3s TempReading { sensor_id: "s1", temperature: 25.0 }
+=> RisingTemp { sensor: "s1", max: 30.0, count: 2 }
+end
+
+example: stream Warming = TempReading as first
+says: One run per trend: "Readings 10, 9, 8, 9, 12, then 11, of one sensor,
+  give one alert, at the 11: `start: 8.0, peak: 12.0, steps: 2`"; "The 11
+  ends the trend and opens the next run", which the input ends before its
+  trend begins.
+events:
+@0s TempReading { sensor_id: "s1", temperature: 10.0 }
+@1s TempReading { sensor_id: "s1", temperature: 9.0 }
+@2s TempReading { sensor_id: "s1", temperature: 8.0 }
+@3s TempReading { sensor_id: "s1", temperature: 9.0 }
+@4s TempReading { sensor_id: "s1", temperature: 12.0 }
+@5s TempReading { sensor_id: "s1", temperature: 11.0 }
+=> Warming { sensor: "s1", start: 8.0, peak: 12.0, steps: 2 }
+end
 
 example: pattern StrictlyRising = SensorReading as first
 states nothing: the program declares only a named pattern, which no stream
@@ -804,18 +825,21 @@ stream Rises = StrictlyRising
 says: Manual Self-Reference: the predicate "compares each new event against
   the **last captured Kleene event**"; "Terminator: The final
   `SensorReading where temperature < first.temperature` closes the
-  pattern"; `.longest()`: one match per run, every reading opening one
-  (Skip-Till-Any-Match). Each run's first closure event is past its anchor,
-  as in RisingTemp.
-  A rise of more than one step is doc ambiguity 17 (one alert per trend or
-  per run), so the rise here has one step: the run of 25 takes no closure
-  event, whether 15 is compared with its anchor or taken.
+  pattern"; `.longest()`: one match per run. One run per trend: "while the
+  trend lasts an event that does not continue it opens no other run"; "In
+  a trend followed by another step, an event of its group that the next
+  step does not take is a dip: the trend skips it, and it opens no run in
+  the group". The 25 and
+  the 30 are the trend's points and the 28 a dip, so the trend has one run,
+  from the 20.
 events:
 @0s SensorReading { sensor_id: "s1", temperature: 20.0 }
 @10s SensorReading { sensor_id: "s1", temperature: 25.0 }
+@20s SensorReading { sensor_id: "s1", temperature: 30.0 }
+@25s SensorReading { sensor_id: "s1", temperature: 28.0 }
 @30s SensorReading { sensor_id: "s1", temperature: 15.0 }
 expect:
-Rises { start: 20.0, peak: 25.0, n: 1, low: 15.0 }
+Rises { start: 20.0, peak: 30.0, n: 2, low: 15.0 }
 
 example: pattern CoolingDown = SensorReading as first
 states nothing: the program declares only a named pattern, which no stream

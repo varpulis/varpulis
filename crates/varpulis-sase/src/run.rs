@@ -387,6 +387,34 @@ impl Run {
         });
     }
 
+    /// Take `event` in place of the event the run took last, its trend's
+    /// anchor, under `alias`, the alias of the step that takes it: a run
+    /// past the pattern's first step that waits for its trend's first point
+    /// moves the trend's base to the last event before it. Taken by the
+    /// other alternative of an `or`, the event is held under that
+    /// alternative's alias, and the former anchor's alias holds nothing.
+    /// The run keeps its earlier steps, its start and its `within`; it
+    /// watches the absences it waits out from `event` on.
+    pub(crate) fn anchor_again(&mut self, event: SharedEvent, alias: Option<&str>, ts: Timestamp) {
+        self.took(&event);
+        if let Some(entry) = self.stack.last_mut() {
+            if entry.alias.as_deref() != alias {
+                if let Some(former) = entry.alias.take() {
+                    self.captured.remove(&former);
+                }
+                entry.alias = alias.map(str::to_string);
+            }
+            if let Some(alias) = &entry.alias {
+                self.captured.insert(alias.clone(), Arc::clone(&event));
+            }
+            entry.event = event;
+            entry.timestamp = ts;
+        }
+        if !self.pending_negations.is_empty() {
+            self.absences_from = self.latest_event_time;
+        }
+    }
+
     /// PERF(Opt2): Push with a pre-captured timestamp to avoid per-event Timestamp::now()
     #[inline]
     pub fn push_at(&mut self, event: SharedEvent, alias: Option<String>, ts: Timestamp) {
