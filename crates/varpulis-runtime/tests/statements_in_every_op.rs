@@ -169,6 +169,15 @@ async fn a_statement_without_a_value_counts_whatever_operator_called_its_functio
             &x_then_y,
             (1, 2),
         ),
+        // Two `X` in a row: `Engine::process_batch` reads them as one run.
+        (
+            "merge, a run of two",
+            "stream S = merge(\n    stream Xs = X .where(kept(k) == 1),\n    stream Ys = Y\n)\n    \
+             .emit(k: k)\n"
+                .to_string(),
+            &two_x,
+            (2, 2),
+        ),
         // The step re-reads the `.where()` of the stream it names, which
         // that stream counts: once in all. `Big` emits nothing of its own.
         (
