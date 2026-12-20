@@ -2378,3 +2378,63 @@ async fn at_the_end_each_stream_sends_what_it_gives_in_time_order() {
     };
     assert_eq!(sent, [first, second].concat());
 }
+
+/// Sales in a window of 30 seconds whose events go on, and below it a
+/// stream that sends each sale through `.to()`, then counts the sales in
+/// windows of 5 seconds and sends each count too.
+const SENT_BEFORE_ITS_WINDOW: &str = "connector Out = console()
+
+event Sale:
+    u: str
+    g: str
+    v: int
+
+stream Sold = Sale
+    .window(30s)
+    .emit(g: g)
+
+stream Tally = Sold
+    .to(Out)
+    .window(5s)
+    .aggregate(n: count())
+    .emit(n: n)
+    .to(Out)
+";
+
+/// At the end of the input, the stream below reads the sales at 6 s, 13 s
+/// and 20 s, and before each it closes its windows that end by then: it
+/// sends the count of the window from 13 s, at 17.999 s, before the sale at
+/// 20 s, so what it sends comes in time order, as what the end of the input
+/// gives does.
+#[tokio::test]
+async fn at_the_end_a_stream_closes_its_windows_before_it_reads_past_them() {
+    let input = [
+        ev("Sale", "u0", "a", 6),
+        ev("Sale", "u1", "a", 13),
+        ev("Sale", "u2", "a", 20),
+    ];
+    let wanted = [
+        "Sold@6000ms g=\"a\"",
+        "Tally@10999ms n=1",
+        "Sold@13000ms g=\"a\"",
+        "Tally@17999ms n=1",
+        "Sold@20000ms g=\"a\"",
+        "Tally@24999ms n=1",
+    ];
+    let (tx, _rx) = mpsc::channel(1 << 16);
+    let mut engine = Engine::new(tx);
+    load(&mut engine, SENT_BEFORE_ITS_WINDOW);
+    let sink = std::sync::Arc::new(Capture::default());
+    engine.inject_sink("Out", sink.clone());
+    for e in input.clone() {
+        engine.process(e).await.unwrap();
+    }
+    assert!(sink.0.lock().unwrap().is_empty());
+    engine.flush_end_of_input().await.unwrap();
+    let types = ["Sold", "Tally"];
+    assert_eq!(of(&sink.0.lock().unwrap(), &types), wanted);
+    assert_eq!(
+        on_every_path(SENT_BEFORE_ITS_WINDOW, &input, &types).await,
+        ending_with(&input, &wanted)
+    );
+}
