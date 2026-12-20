@@ -177,6 +177,12 @@ fn constants_that_double_at_each_line_are_refused() {
 
 #[test]
 fn many_constants_are_gathered_in_linear_time() {
+    // A chain of 20,000 constants resolves on a test thread's stack.
+    let src = format!(
+        "{}\nstream R = T\n    .where(x == k20000)\n    .emit(x: x)\n",
+        chain(20_000, "K + 1")
+    );
+    assert!(fires(&src, r#"{"type": "T", "x": 20001}"#));
     // A constant is measured once, when it is gathered, not at every use.
     assert_linear("chained constants", 1250, 3, |n| {
         let src = format!(
