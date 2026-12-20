@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): a stream that closes on the clock reads no count window whose events go on
+
+- A stream that closes on the clock, a time window or a pattern that time
+  completes, reads no count window of more than one event whose events go
+  on (no `.aggregate()` after it), sliding or not, by key or not, through
+  any chain of streams: the program is refused when it loads (E017), by
+  `varpulis check` and by the engine, as for a session window whose events
+  go on. A count window passes each event it holds on at its own time when
+  it gives a result, and a window that does not fill, or a key that gets no
+  more events, holds its events for as long as the input goes on, so
+  nothing bounds how far before the clock they lie. A count window of one
+  event gives each event on as it comes and holds none: any stream reads
+  it. The message names the reader, the count window and its stream.
+- To write instead: an `.aggregate()` after the count window, whose results
+  each carry the time of the event that filled the window; or, in place of
+  the stream that closes on the clock, a stream that reads the count window
+  itself and does not close on the clock: a join, a pattern that time does
+  not complete, a count window or a stream that only emits, each of which
+  takes its events in the order they arrive. The check follows the chain
+  through those, so a stream that closes on the clock below one of them is
+  refused too. A stream has one `.aggregate()` at most (E011): where the
+  window's stream has one before the window, for a session window as for a
+  count window, the message names the streams that may read the window
+  itself and asks for no `.aggregate()`.
+- A count window of one event (`.window(1)`, sliding or by key) gives each
+  event on as it comes, so a stream below one closes, within each call, as
+  it does with that window taken out, in time order with the streams above
+  the window. Each stream's results, their order and the losses do not
+  change; the order of the results of different streams within one call
+  does, and so does what a snapshot taken between two calls holds.
+- `varpulis_core::validate::session_reads::unbounded_reads` gives each read
+  E017 refuses, of a session window or a count window, as an
+  `UnboundedRead` (the reader, the window's stream, the window, and whether
+  that stream has an `.aggregate()` before the window) whose `message()` is
+  the error's; `Unbounded`, the kind of window, is non-exhaustive.
+  `session_reads` and `session_read_message` give the session windows'
+  reads alone.
+
 ### Changed (breaking): what is read at load is honoured as written or refused
 
 Each of these loaded, and ran otherwise than written: a default stood in
