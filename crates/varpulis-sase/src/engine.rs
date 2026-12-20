@@ -813,10 +813,10 @@ impl Offered {
         };
         match advanced {
             // Into the trend: its first point, or one more.
-            RunAdvanceResult::Continue | RunAdvanceResult::CompleteAndContinue(_) => {
-                if !site.waiting {
-                    self.group_holds |= trends.opens;
-                }
+            RunAdvanceResult::Continue | RunAdvanceResult::CompleteAndContinue(_)
+                if !site.waiting =>
+            {
+                self.group_holds |= trends.opens;
             }
             RunAdvanceResult::NoMatch => {
                 self.not_taken(trends, site, nfa, run, event, evaluator, parts);
