@@ -1370,6 +1370,78 @@ is refused on its closing brace, and so is `x => {}`: braces right after
 - the declarations at the top level of the program;
 - `x => null` for `x => {}`, or `x => ({})` for an empty map.
 
+### Fixed: a trend has one run per group, from the last event before its rise
+
+- A trend (`.increasing()`, `.decreasing()`, a `where` that reads the
+  closure's own alias) has one run per group: it starts at the last event
+  before the trend's first point, and while the trend lasts an event that
+  does not continue it opens no other run. Under `.longest()`, a trend's
+  default, each trend gives one match.
+- A trend's group is its partition (`.partition_by()`), its run of the
+  steps before the anchor step, and its keys: each field or field path
+  that a part of the top-level `and` of its condition compares with `==`
+  to the same field or path of the closure's own alias, of the anchor or
+  of a step before it (`sensor_id == first.sensor_id`,
+  `meta.site == first.meta.site`, either side). A key inside a function,
+  under `or` or `not`, between two different fields or paths, or reached
+  through an index makes no group: it is a condition like any other.
+- At most one run per group is past its anchor step, waiting for the
+  trend's first point or in the trend. Runs inside the anchor step and in
+  the steps before it follow the selection and its bounds, as in a
+  pattern without a trend.
+- Until the trend's first point, the base moves where the anchor step
+  completes: at the step, at either alternative of an `or`, at the second
+  half of an `and`, or at the last step of a sequence inside them. An
+  event that completes it for a run of the group, and that the trend does
+  not take as its first point, becomes the base, whatever part of the
+  condition refuses it; an event that only starts a part of the anchor
+  step, or that the anchor's own condition refuses, moves no base. Over
+  readings 10, 9, 8, 9, 12, then 11, `TempReading as first -> all
+  TempReading.increasing(temperature) as rising` gives one match, at the
+  11: `first` is the 8, `rising` the 9 and the 12. A drop after the rise,
+  `-> TempReading where temperature < first.temperature`, is measured from
+  the 8, not from the 10. At the pattern's first step, the run that
+  completes the anchor step takes the place of the group's waiting run,
+  and when several do at one event, the one opened last stays. Past it,
+  the waiting run takes the new base in place when the anchor step is one
+  step or an `or` of single steps, and keeps its earlier steps and its
+  `within`; an anchor step that is an `and`, or holds a sequence, keeps
+  the event that completed it first. In a pattern that starts with a
+  trend and has a step after it, the trend's first event is the last one
+  before its rise.
+- While a trend lasts, an event of its type and group that does not
+  continue it ends a trend that ends the pattern, and opens the next run,
+  under `.stnm()` as under the default. In a trend followed by another
+  step, an event of its group that the next step does not take is a dip,
+  and opens no run in the group. A run of the group that completes the
+  anchor step while the trend lasts leaves.
+- An event of the trend's type that its condition does not take and that
+  lacks a value the trend compares through the closure's own alias, or
+  holds `null` there, and, on the events' time, an event stamped before the
+  latest event of its group's run, open no run in a group that has one,
+  and leave the trend and its base as they are. An event the condition
+  takes is in the trend, whatever it lacks.
+- An event stamped past the `within` of its group's run ends the run as
+  the clock would: a trend that ends the pattern gives its match, dated at
+  the end of the `within`; a run waiting for its trend, or a trend
+  followed by a step, is dropped and counted as expired. The event may
+  then open the group's next run.
+- Each run is offered each event of its partition: without
+  `.partition_by()`, an event is offered to the run of every group, and
+  `.partition_by()` on the key's field routes each event to its group's
+  run when every event the pattern reads carries that field.
+- An event that starts a pattern ahead of its trend's anchor, the `Start` of
+  `Start -> TempReading as first -> all TempReading.increasing(temperature)
+  as rising`, opens a run whatever runs are open, as under the default
+  selection: each such run is a group of its own.
+- `SaseEngine::process`, `process_with_result` and `process_instrumented`
+  give the same matches: they open runs by these rules, with the predicate
+  index or without, on the events' time or the clock's, and after a
+  restore. A closure that starts and ends the pattern without a trend keeps
+  one run per partition on each of them.
+- A snapshot taken before this version restores its runs as they were; the
+  runs opened after the restore follow these rules.
+
 ### Changed (breaking): a line that would continue the statement above it is refused
 
 A line that starts with `(`, `[` or `-`, outside the brackets its

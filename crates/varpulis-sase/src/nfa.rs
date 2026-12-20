@@ -77,6 +77,273 @@ pub struct State {
     /// predicate breaks. When false (default), follows standard SASE+ STAM
     /// semantics: emit on every Kleene match.
     pub is_greedy: bool,
+    /// For a trend (`is_greedy`), what its condition makes of its groups
+    /// and which fields it compares, read once at load ([`TrendGroup`]).
+    pub(crate) trend_group: Option<TrendGroup>,
+}
+
+/// A key of a trend's group: a part of the top-level `and` of the trend's
+/// condition that compares a field, or a field path, with `==` to the same
+/// field or path of an alias bound by then, the closure's own, the anchor's
+/// or an earlier step's (`sensor_id == first.sensor_id`,
+/// `meta.site == first.meta.site`, either side).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupKey {
+    /// The field compared, and the fields inside it for a path
+    /// (`meta.site`: `meta`, then `site`), the same on both sides.
+    pub path: Vec<String>,
+    /// The alias whose event holds the group's value.
+    pub alias: String,
+}
+
+/// What a trend's condition says, read once at load, about the trend's
+/// groups and the events that say nothing about it.
+///
+/// A trend has one run per group. Its group is its partition
+/// (`.partition_by()`), its run of the steps before its anchor, and its
+/// keys ([`GroupKey`]). A key written inside a function call, under `or`
+/// or `not`, between two different fields or paths, or reached through an
+/// index is a condition like any other, and makes no group.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrendGroup {
+    /// The keys, in the order the condition writes them.
+    pub keys: Vec<GroupKey>,
+    /// The fields and field paths the condition reads through the
+    /// closure's own alias (the field of `.increasing()` and
+    /// `.decreasing()` among them): an event of the trend's type that the
+    /// condition does not take and that lacks one, or holds `null` there,
+    /// says nothing about the trend.
+    pub compared: Vec<Vec<String>>,
+}
+
+impl TrendGroup {
+    /// The group and the compared fields of the trend whose condition is
+    /// `condition` and alias `own`, after the steps that bind `bound`.
+    pub fn of(condition: &Predicate, own: &str, bound: &[String]) -> Self {
+        let mut keys: Vec<GroupKey> = Vec::new();
+        let mut parts = Vec::new();
+        top_level_parts(condition, &mut parts);
+        for part in parts {
+            if let Some(key) = key_of(part, bound) {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        let mut compared: Vec<Vec<String>> = Vec::new();
+        reads_through(condition, own, &mut |path| {
+            if !path.contains(&"timestamp")
+                && !compared.iter().any(|known| known.iter().eq(path.iter()))
+            {
+                compared.push(path.iter().map(|field| (*field).to_string()).collect());
+            }
+        });
+        Self { keys, compared }
+    }
+}
+
+/// The parts of `condition`'s top-level `and`. A condition taken from a
+/// stream ([`Predicate::inherited`]) reads the event alone: no part of it
+/// is a key.
+fn top_level_parts<'a>(condition: &'a Predicate, parts: &mut Vec<&'a Predicate>) {
+    if condition.as_inherited().is_some() {
+        return;
+    }
+    match condition {
+        Predicate::And(left, right) => {
+            top_level_parts(left, parts);
+            top_level_parts(right, parts);
+        }
+        other => parts.push(other),
+    }
+}
+
+/// A name and the fields read inside it, one after the other: `meta.site`
+/// is `meta`, then `site`; a name alone reads none.
+fn member_path(expr: &varpulis_core::ast::Expr) -> Option<(&str, Vec<&str>)> {
+    use varpulis_core::ast::Expr;
+    match expr {
+        Expr::Ident(name) => Some((name, Vec::new())),
+        Expr::Member { expr, member } => {
+            let (root, mut path) = member_path(expr)?;
+            path.push(member);
+            Some((root, path))
+        }
+        _ => None,
+    }
+}
+
+/// The key `part` writes, if it is one: `f == alias.f`, `p.f == alias.p.f`,
+/// either side, `alias` bound by then (`bound`). A name alone is a field of
+/// the event, as the evaluator reads it, even one that names an alias; a
+/// path whose first name is not bound by then is read in the event.
+fn key_of(part: &Predicate, bound: &[String]) -> Option<GroupKey> {
+    use varpulis_core::ast::{BinOp, Expr};
+    let key = match part {
+        Predicate::CompareRef {
+            field,
+            op: super::types::CompareOp::Eq,
+            ref_alias,
+            ref_field,
+        } if field == ref_field => GroupKey {
+            path: vec![field.clone()],
+            alias: ref_alias.clone(),
+        },
+        Predicate::Expr(expr) => {
+            let Expr::Binary {
+                op: BinOp::Eq,
+                left,
+                right,
+            } = expr.as_ref()
+            else {
+                return None;
+            };
+            let of_an_alias = |(root, path): &(&str, Vec<&str>)| {
+                !path.is_empty() && bound.iter().any(|alias| alias.as_str() == *root)
+            };
+            let (left, right) = (member_path(left)?, member_path(right)?);
+            let ((alias, path), (root, inside)) = match (of_an_alias(&left), of_an_alias(&right)) {
+                (true, false) => (left, right),
+                (false, true) => (right, left),
+                _ => return None,
+            };
+            let read = std::iter::once(root).chain(inside);
+            if !read.eq(path.iter().copied()) {
+                return None;
+            }
+            GroupKey {
+                path: path.iter().map(|field| (*field).to_string()).collect(),
+                alias: alias.to_string(),
+            }
+        }
+        _ => return None,
+    };
+    (bound.contains(&key.alias) && !key.path.iter().any(|field| field == "timestamp"))
+        .then_some(key)
+}
+
+/// Hand `f` the path of each field `condition` reads through `alias`
+/// (`alias.v`: `v`; `alias.meta.v`: `meta`, then `v`).
+fn reads_through(condition: &Predicate, alias: &str, f: &mut dyn FnMut(&[&str])) {
+    if condition.as_inherited().is_some() {
+        return;
+    }
+    match condition {
+        Predicate::CompareRef {
+            ref_alias,
+            ref_field,
+            ..
+        } if ref_alias == alias => f(&[ref_field.as_str()]),
+        Predicate::And(left, right) | Predicate::Or(left, right) => {
+            reads_through(left, alias, f);
+            reads_through(right, alias, f);
+        }
+        Predicate::Not(inner) => reads_through(inner, alias, f),
+        Predicate::Expr(expr) => paths_through(expr, alias, f),
+        Predicate::Compare { .. } | Predicate::CompareRef { .. } => {}
+    }
+}
+
+/// [`reads_through`] in an expression: each path read through `alias`, at
+/// any depth, as [`varpulis_core::ast::Expr::alias_reads`] finds its
+/// first field. A read of the alias as a whole (`alias[0]`) reads no path.
+fn paths_through(expr: &varpulis_core::ast::Expr, alias: &str, f: &mut dyn FnMut(&[&str])) {
+    use varpulis_core::ast::{Arg, Expr};
+    if let Some((root, path)) = member_path(expr) {
+        if root == alias && !path.is_empty() {
+            f(&path);
+            return;
+        }
+    }
+    let mut each = |e: &Expr| paths_through(e, alias, f);
+    match expr {
+        Expr::Ident(name) => {
+            if let Some(field) = name
+                .strip_prefix(alias)
+                .and_then(|rest| rest.strip_prefix('.'))
+            {
+                f(&[field]);
+            }
+        }
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::Duration(_)
+        | Expr::Timestamp(_) => {}
+        Expr::Array(items) => items.iter().for_each(each),
+        Expr::Map(entries) => entries.iter().for_each(|(_, value)| each(value)),
+        Expr::Binary { left, right, .. } => {
+            each(left);
+            each(right);
+        }
+        Expr::Member { expr: object, .. }
+        | Expr::OptionalMember { expr: object, .. }
+        | Expr::Unary { expr: object, .. }
+        | Expr::Lambda { body: object, .. } => {
+            // `alias?.v` reads `v`, as `alias_reads` finds it.
+            match expr {
+                Expr::OptionalMember { member, .. } if matches!(object.as_ref(), Expr::Ident(name) if name == alias) =>
+                {
+                    f(&[member.as_str()]);
+                }
+                _ => each(object),
+            }
+        }
+        Expr::Index {
+            expr: object,
+            index,
+        } => {
+            if !matches!(object.as_ref(), Expr::Ident(name) if name == alias) {
+                each(object);
+            }
+            each(index);
+        }
+        Expr::Slice {
+            expr: object,
+            start,
+            end,
+        } => {
+            each(object);
+            for bound in [start, end].into_iter().flatten() {
+                each(bound);
+            }
+        }
+        Expr::Call { func, args } => {
+            each(func);
+            for arg in args {
+                let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
+                each(e);
+            }
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            each(cond);
+            each(then_branch);
+            each(else_branch);
+        }
+        Expr::Coalesce {
+            expr: inner,
+            default,
+        } => {
+            each(inner);
+            each(default);
+        }
+        Expr::Range { start, end, .. } => {
+            each(start);
+            each(end);
+        }
+        Expr::Block { stmts, result } => {
+            for (_, _, value, _) in stmts {
+                each(value);
+            }
+            each(result);
+        }
+    }
 }
 
 impl State {
@@ -97,6 +364,7 @@ impl State {
             postponed_predicate: None,
             has_epsilon_to_accept: false,
             is_greedy: false,
+            trend_group: None,
         }
     }
 
@@ -345,6 +613,20 @@ impl NfaCompiler {
             .collect();
         for (id, flag) in greedy_flags {
             self.nfa.states[id].is_greedy = flag;
+        }
+        // Each trend's groups and compared fields, from its condition as
+        // written, once.
+        if self.nfa.states.iter().any(|state| state.is_greedy) {
+            let before = aliases_before(&self.nfa);
+            for (state, bound) in self.nfa.states.iter_mut().zip(&before) {
+                if state.is_greedy {
+                    state.trend_group = state
+                        .alias
+                        .as_deref()
+                        .zip(state.predicate.as_ref())
+                        .map(|(own, condition)| TrendGroup::of(condition, own, bound));
+                }
+            }
         }
         self.nfa.put_conditions_in_reading_order();
         self.nfa
