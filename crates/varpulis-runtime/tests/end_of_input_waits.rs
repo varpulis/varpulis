@@ -613,28 +613,47 @@ async fn several_patterns_and_types_complete_what_the_end_passes() {
     assert_eq!(got, wanted);
 }
 
-/// [`unbatched`] keyed by group, with a pattern below it that reads its
-/// alerts and the batches: an alert with no batch of its group within 10
-/// seconds, or, `answered`, the first batch of its group within 10 seconds.
+/// The pattern below [`below_unbatched`], which reads the alerts and the
+/// batches.
+#[derive(Clone, Copy)]
+enum Below {
+    /// An alert with no batch of its group within 10 seconds.
+    Unanswered,
+    /// The first batch of the alert's group within 10 seconds.
+    Answered,
+    /// The batches of the alert's group within 10 seconds, taken by a
+    /// closure that ends the pattern.
+    Gathered,
+}
+
+/// [`unbatched`] keyed by group, with the pattern `reader` below it.
 /// `alert` sits in the stream of the alerts, `below` in the stream that
 /// reads the pattern below.
-fn below_unbatched(alert: &str, below: &str, answered: bool) -> String {
-    let (pattern, stream) = if answered {
-        (
-            "pattern Answered =
-    Alert as a
-    -> Batch where g == a.g as b
-    within 10s",
-            format!("stream Followed = Answered{below}\n    .emit(g: a.g, n: b.n)\n"),
-        )
-    } else {
-        (
+fn below_unbatched(alert: &str, below: &str, reader: Below) -> String {
+    let (pattern, stream) = match reader {
+        Below::Unanswered => (
             "pattern Unanswered =
     Alert as a
     -> NOT Batch where g == a.g
     within 10s",
             format!("stream Stale = Unanswered{below}\n    .emit(g: a.g)\n"),
-        )
+        ),
+        Below::Answered => (
+            "pattern Answered =
+    Alert as a
+    -> Batch where g == a.g as b
+    within 10s",
+            format!("stream Followed = Answered{below}\n    .emit(g: a.g, n: b.n)\n"),
+        ),
+        Below::Gathered => (
+            "pattern Gathered =
+    Alert as a
+    -> all Batch where g == a.g as b
+    within 10s",
+            format!(
+                "stream Kept = Gathered{below}\n    .longest()\n    .emit(g: a.g, n: count(b))\n"
+            ),
+        ),
     };
     format!(
         "{SALE_SHIP}stream Batch = Sale
@@ -680,8 +699,10 @@ const LATE_BATCH: &str = "Batch@1019999ms g=\"late\" n=1";
 /// pattern below as to the output, as on the clock. Inside the 10 seconds
 /// after the alert, the batch cancels the wait below, which the batch of
 /// `west`, at 46.999 s, would pass; or the pattern below takes it as the
-/// first batch of `east` after the alert. Wherever a watermark sits, on
-/// every path and after a restore.
+/// first batch of `east` after the alert; or the closure below takes it,
+/// and the batch of `west` passes the closure's deadline: its match comes
+/// before that batch, dated at 45 s. Wherever a watermark sits, on every
+/// path and after a restore.
 #[tokio::test]
 async fn a_pattern_below_takes_the_match_before_the_result_that_passes_its_deadline() {
     let input = [
@@ -695,13 +716,19 @@ async fn a_pattern_below_takes_the_match_before_the_result_that_passes_its_deadl
     let east = "Batch@37999ms g=\"east\" n=1";
     let west = "Batch@46999ms g=\"west\" n=1";
     let followed = "Followed@37999ms g=\"east\" n=1";
-    for (answered, below, wanted) in [
-        (false, "Stale", vec![alert, east, west]),
-        (true, "Followed", vec![alert, east, followed, west]),
+    let kept = "Kept@45000ms g=\"east\" n=1";
+    for (reader, below, wanted) in [
+        (Below::Unanswered, "Stale", vec![alert, east, west]),
+        (
+            Below::Answered,
+            "Followed",
+            vec![alert, east, followed, west],
+        ),
+        (Below::Gathered, "Kept", vec![alert, east, kept, west]),
     ] {
         let types = ["Batch", "Alert", below];
         for (above, held) in PLACES {
-            let src = below_unbatched(above, held, answered);
+            let src = below_unbatched(above, held, reader);
             let got = on_every_path(&src, &input, &types).await;
             let mut calls = ending_with(&input, &wanted);
             calls[3].push(north.to_string());

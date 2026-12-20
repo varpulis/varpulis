@@ -156,13 +156,14 @@ fn came_late_for(late_for: Option<&[String]>, stream: &str) -> bool {
     late_for.is_some_and(|late| late.iter().any(|name| name == stream))
 }
 
+/// The types a set of events carries, each once.
+type Carried = smallvec::SmallVec<[Arc<str>; 2]>;
+
 /// The earliest time of `events`, and the types they carry, each once.
 /// `None` when there are none.
-fn earliest_and_types(
-    events: &[SharedEvent],
-) -> Option<(DateTime<Utc>, smallvec::SmallVec<[Arc<str>; 2]>)> {
+fn earliest_and_types(events: &[SharedEvent]) -> Option<(DateTime<Utc>, Carried)> {
     let at = events.iter().map(|event| event.timestamp).min()?;
-    let mut types: smallvec::SmallVec<[Arc<str>; 2]> = smallvec::SmallVec::new();
+    let mut types = Carried::new();
     for event in events {
         if !types.contains(&event.event_type) {
             types.push(Arc::clone(&event.event_type));
