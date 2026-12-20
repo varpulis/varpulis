@@ -2022,8 +2022,9 @@ async fn the_waits_one_result_ends_come_in_time_order() {
 }
 
 /// `U` over `A`, its results two at a time through `C`, a count window
-/// whose events go on, into `V`, held back five minutes; `W`, over other
-/// events of `A`, held back three minutes.
+/// that gives one result for each two, at the time of the second, into
+/// `V`, held back five minutes; `W`, over other events of `A`, held back
+/// three minutes.
 const BELOW_A_COUNT: &str = "stream U = A
     .where(u == \"a\")
     .window(1m)
@@ -2032,6 +2033,8 @@ const BELOW_A_COUNT: &str = "stream U = A
 
 stream C = U
     .window(2)
+    .aggregate(g: last(g), n: sum(n))
+    .emit(g: g, n: n)
 
 stream V = C
     .watermark(out_of_order: 5m)
@@ -2048,15 +2051,15 @@ stream W = A
 ";
 
 /// `A` every ten seconds for four minutes, and once from `w`, then one
-/// event half an hour on. Before it, `C` has given `V` the first two
-/// results of `U` and holds the third. The event closes the window of `W`,
-/// due before the last window of `U`, which puts the pass in order; that
-/// window of `U`, whose result makes `C` give the third and the fourth; and
-/// the windows of `V`. `V` waits until `U` has closed all it has due, and
-/// counts each result of `U` in its window, none late, on both engines,
-/// one event at a time and in one batch.
+/// event half an hour on. Before it, `C` has given `V` its result for the
+/// first two results of `U` and holds the third. The event closes the
+/// window of `W`, due before the last window of `U`, which puts the pass in
+/// order; the first window of `V`; that window of `U`, whose result fills
+/// `C`; and the window of `V` that result falls in, which waits for it.
+/// `V` counts each result of `C` in its window, none late, on both
+/// engines, one event at a time and in one batch.
 #[tokio::test]
-async fn a_window_below_a_count_window_whose_events_go_on_waits_for_the_streams_above() {
+async fn a_window_below_a_count_window_waits_for_the_streams_above() {
     let src = format!("{AB}{BELOW_A_COUNT}");
     let mut input: Vec<Event> = (0..24).map(|i| ev("A", "a", "k", i * 10)).collect();
     input.insert(11, ev("A", "w", "k", 100));
@@ -2074,18 +2077,175 @@ async fn a_window_below_a_count_window_whose_events_go_on_waits_for_the_streams_
                     .expect(&what)
             };
             assert!(at("W@109999999999") < at("U@239999999999"), "{what}");
-            assert!(at("U@239999999999") < at("V@"), "{what}");
+            assert!(at("V@149999999998") < at("U@239999999999"), "{what}");
+            assert!(at("U@239999999999") < at("V@269999999998"), "{what}");
             assert_eq!(
                 run.of(&["V"]),
-                [
-                    "V@89999999998 c=1",
-                    "V@149999999998 c=1",
-                    "V@209999999998 c=1",
-                    "V@269999999998 c=1",
-                ],
+                ["V@149999999998 c=1", "V@269999999998 c=1"],
                 "{what}"
             );
             assert_eq!(run.late, 0, "{what}");
+        }
+    }
+}
+
+/// `W1`, a time window whose events go on, read by `C` through a count
+/// window of one event when `one`, or directly; below `C`, a session window
+/// per group and a sequence to `B`, and over `B` a window of its own.
+fn below_one(one: bool) -> String {
+    let window = if one {
+        "    .window(1, sliding: 1)\n"
+    } else {
+        ""
+    };
+    format!(
+        "{AB}stream W1 = A
+    .window(20s)
+
+stream C = W1
+{window}    .emit(u: u, g: g)
+
+stream R0 = C
+    .partition_by(g)
+    .window(session: 15s)
+    .aggregate(c: count())
+    .emit(c: c)
+
+stream R1 = C as a
+    -> B where g == a.g as b
+    .within(20s)
+    .emit(a: a.u, b: b.u)
+
+stream WB = B
+    .window(25s)
+    .aggregate(c: count())
+    .emit(c: c)
+"
+    )
+}
+
+/// The streams of [`below_one`].
+const BELOW_ONE: [&str; 5] = ["W1", "C", "R0", "R1", "WB"];
+
+/// A count window of one event gives each event on as it comes: a stream
+/// below it closes, within each call, as it does with that window taken
+/// out, in time order with the streams above. Each call gives what it
+/// gives without the window, in the same order, one event at a time and in
+/// one batch, on both engines. One event at a time, the event at 45 s
+/// closes `W1`'s window [20 s, 40 s), which gives `C` the event at 25 s,
+/// and moves the clock of `R0` past both sessions: they close at 15 s and
+/// 21 s, before that close.
+#[tokio::test]
+async fn below_a_count_window_of_one_event_a_stream_closes_as_without_it() {
+    let input = vec![
+        ev("A", "7", "x", 0),
+        ev("A", "3", "y", 0),
+        ev("A", "2", "y", 3),
+        ev("A", "1", "y", 6),
+        ev("B", "2", "x", 6),
+        ev("B", "1", "x", 9),
+        ev("B", "8", "y", 22),
+        ev("A", "1", "x", 25),
+        ev("B", "6", "x", 32),
+        ev("A", "4", "x", 45),
+    ];
+    let (one, none) = (below_one(true), below_one(false));
+    for feed in FEEDS {
+        for (engine, with, without) in [
+            (
+                "async",
+                run_async(&one, &input, feed).await,
+                run_async(&none, &input, feed).await,
+            ),
+            (
+                "sync",
+                run_sync(&one, &input, feed),
+                run_sync(&none, &input, feed),
+            ),
+        ] {
+            assert_eq!(
+                calls(&with, &BELOW_ONE),
+                calls(&without, &BELOW_ONE),
+                "{engine} {feed:?}"
+            );
+            assert_eq!(with.late, without.late, "{engine} {feed:?}");
+        }
+    }
+    for run in [
+        run_async(&one, &input, Feed::Each).await,
+        run_sync(&one, &input, Feed::Each),
+    ] {
+        let each = calls(&run, &BELOW_ONE);
+        let at_45: Vec<&str> = each[9]
+            .iter()
+            .map(|r| r.split(' ').next().unwrap_or_default())
+            .collect();
+        assert_eq!(at_45, ["R0@15000000000", "R0@21000000000", "C@25000000000"]);
+    }
+}
+
+/// A ladder of `steps` below `S`, a time window whose events go on: at
+/// each step a time window whose events go on, written first, and a filter
+/// read the step above, and a merge reads the two. `R`, a minute window,
+/// reads the last merge, or `S` when there is no step. The ways down to
+/// `R` double at each step.
+fn ladder(steps: u32) -> String {
+    let mut src = format!("{AB}stream S = A\n    .window(10s)\n\n");
+    let mut above = "S".to_string();
+    for i in 1..=steps {
+        src += &format!(
+            "stream X{i} = {above}\n    .window({}s)\n\n\
+             stream Y{i} = {above}\n    .where(g == \"x\")\n\n\
+             stream M{i} = merge(X{i}, Y{i})\n\n",
+            1u64 << (steps + 1 - i)
+        );
+        above = format!("M{i}");
+    }
+    src + &format!(
+        "stream R = {above}\n    .window(1m)\n    .aggregate(c: count())\n    .emit(c: c)\n"
+    )
+}
+
+/// The windows of `R` in `run`: when each closes, and its count.
+fn minutes(run: &Run) -> Vec<(String, i64)> {
+    run.out
+        .iter()
+        .filter(|e| e.event_type.as_ref() == "R")
+        .map(|e| {
+            let at = shown(e).split(' ').next().unwrap_or_default().to_string();
+            (at, e.data.get("c").and_then(|c| c.as_int()).unwrap_or(-1))
+        })
+        .collect()
+}
+
+/// Down a ladder of five or of seven merges, the walk that works out how
+/// far back what a close gives can reach each stream reaches the streams
+/// of the last steps further back more times than there are streams, and
+/// stops there: a pass holds them back until the streams above have closed
+/// all they have due. Nothing is lost: each window of `R` closes when it
+/// closes over `S` alone, and counts each event in it once for each way
+/// down, none late, one event at a time and in one batch, on both engines.
+#[tokio::test]
+async fn down_a_ladder_of_merges_a_stream_held_back_without_a_bound_loses_nothing() {
+    let input: Vec<Event> = (0..40).map(|i| ev("A", "a", "x", i * 7)).collect();
+    let alone = minutes(&run_sync(&ladder(0), &input, Feed::Each));
+    assert_eq!(alone.len(), 5, "{alone:?}");
+    for steps in [5u32, 7] {
+        let src = ladder(steps);
+        let want: Vec<(String, i64)> = alone
+            .iter()
+            .map(|(at, c)| (at.clone(), c << steps))
+            .collect();
+        for feed in FEEDS {
+            for engine in ["async", "sync"] {
+                let run = if engine == "async" {
+                    run_async(&src, &input, feed).await
+                } else {
+                    run_sync(&src, &input, feed)
+                };
+                assert_eq!(minutes(&run), want, "{steps} steps, {engine} {feed:?}");
+                assert_eq!(run.late, 0, "{steps} steps, {engine} {feed:?}");
+            }
         }
     }
 }
