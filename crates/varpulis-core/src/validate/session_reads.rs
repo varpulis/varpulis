@@ -116,10 +116,12 @@ pub fn unbounded_reads(program: &Program) -> Vec<UnboundedRead> {
     reads_of(program, |_| true)
 }
 
+/// The reads of session windows alone, as `(reader, session)`.
+///
 /// Each stream that closes on the clock and reads, through any chain of
-/// streams, a session window whose events go on: `(reader, session)`, by
-/// reader name, each with the first such window by name. The count windows'
-/// are in [`unbounded_reads`].
+/// streams, a session window whose events go on, by reader name, each with
+/// the first such window by name. The count windows' are in
+/// [`unbounded_reads`].
 pub fn session_reads(program: &Program) -> Vec<(String, String)> {
     reads_of(program, |kind| kind == Unbounded::Session)
         .into_iter()
