@@ -196,7 +196,7 @@ stream Labeled = Reading
     .emit(sensor: sensor_id, level: if temperature > 30 then "hot" else "normal")
 ```
 
-As a statement, in a function: `if`, `elif` and `else` each end with `:` and an indented block. On a condition that is not `true` or `false`, the statement goes on to the next `elif` whose condition is `true`, or to its `else` block.
+As a statement, in a function: `if`, `elif` and `else` each end with `:` and an indented block. On a condition that is not `true` or `false`, the statement goes on to the next `elif` whose condition is `true`, or to its `else` block. A condition that does not hold for want of a value counts in `statements_without_value`: it is not `true` or `false`, or it is `false` because a part of an `and` or an `or` has none.
 
 ```vpl
 fn level(t: float) -> str:
