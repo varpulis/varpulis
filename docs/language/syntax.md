@@ -13,18 +13,28 @@
 
 ## Lines and statements
 
+A line ends at a line feed, alone or after a carriage return (`\r\n`). A
+carriage return alone does not end a line.
+
 A statement can go on over several lines. A line that starts with `(`, `[`
-or `-` can start a statement, and can also continue the expression above
-it as a call, an index or a subtraction. Indented further than the line
-where the statement above starts, it continues that statement:
+or `-` can start a statement, and can also continue the statement above
+it: as a call, an index or a subtraction on the expression above it, or as
+another part of the statement, such as `timer`'s duration or a `return`'s
+value. The line's first code decides, past its blanks and a comment that
+starts it. Indented further than the line where the statement above
+starts, the line continues that statement:
 
 ```vpl
 let net = gross
     - fees
 ```
 
-Indented no further, it is refused by the parser, so by `varpulis check`
-and at load, at the line and column where it starts:
+A line is indented further when it starts with the same blanks as the
+statement's line, tab for tab and space for space, then more. Indented no
+further, the line is refused by the parser, so by `varpulis check` and at
+load, at the line and column where it starts, when the grammar reads it as
+a call, an index or a subtraction, or as another part the statement could
+end without:
 
 ```vpl
 fn net(gross: float, fees: float) -> float:
@@ -33,13 +43,26 @@ fn net(gross: float, fees: float) -> float:
     return net
 ```
 
+So is such a line when its blanks and those of the statement's line mix
+tabs and spaces, neither starting with the other's.
+
 Indent such a line further to continue the statement. To start a
-statement, begin it otherwise: for a value, `return` in a `fn`, a `let`,
-or the expression written so that it does not start with the sign, as
-`3 * (a + 1)` for `(a + 1) * 3`. Inside a bracket the statement opened, a
-line goes on as written, at any indentation. A line that starts with a
-sign no statement starts with, such as `.`, `+` or `->`, continues the
-statement above it.
+statement, begin it otherwise. For a value, that is a `let` anywhere; in a
+`fn`, `return` too; in a `fn` or a lambda's block, also the expression
+written so that it does not start with the sign, as `3 * (a + 1)` for
+`(a + 1) * 3`. At the top level, a statement holds no expression of its
+own, so a `let` is the form there.
+
+A line the statement cannot end without goes on at any indentation: after
+`=`, an operator, or a keyword such as `and` or `then`. So does a line
+inside a bracket the statement opened, and a line that starts with a sign
+no statement starts with, such as `.`, `+` or `->`.
+
+The body of a declaration loop (`for i in 0..3:` at the top level) is
+copied once for each value, and a line in it that starts with `(`, `[` or
+`-` continues only a statement of its own copy, whatever its indentation.
+A loop's variable at the start of a line counts as its value, `-1` for
+`{i}` when `i` is -1.
 
 ## Variable Declaration
 

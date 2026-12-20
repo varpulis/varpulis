@@ -1,159 +1,466 @@
 //! A line that would continue the statement above it.
 //!
 //! A newline is whitespace to the grammar, and the indentation preprocessor
-//! trims every line: a line that starts with `(`, `[` or `-` continues the
-//! expression above it as a call, an index or a subtraction, however far it
-//! is indented. Indented further than the line where its statement starts,
-//! it reads as the continuation it is. Indented no further, a reader takes
-//! it for a statement of its own, and the parser refuses it.
+//! trims every line: a line that starts with `(`, `[` or `-` goes on with
+//! the statement above it whenever the grammar can read it into that
+//! statement, however far it is indented. Indented further than the line
+//! where the statement starts, it reads as the continuation it is. Indented
+//! no further, a reader takes it for a statement of its own, and the parser
+//! refuses it when the statement could end without it. A line in the body of
+//! a declaration loop never continues a statement from outside the body.
 
 use pest::iterators::Pairs;
-use pest::Token;
+use pest::{Parser, Token};
 
 use crate::error::ParseError;
-use crate::pest_parser::Rule;
+use crate::pest_parser::{Rule, VarpulisParser};
 use crate::source_map::SourceMap;
 
-/// A line, indented no further than the line where its statement starts,
-/// whose first token would continue the statement's expression.
-#[derive(Debug, Clone, Copy)]
+/// A line that starts with a sign and would continue a statement that
+/// starts on an earlier line.
+#[derive(Debug, Clone)]
 pub(crate) struct JoinedLine {
-    /// Where the token is, in the caller's source.
+    /// Where the sign is, in the caller's source.
     pub(crate) position: usize,
-    /// The token's sign, and what it makes of the expression.
-    sign: &'static str,
-    reading: &'static str,
+    /// The sign as written: `(`, `[`, `-`, or a loop's variable, `{i}`.
+    sign: String,
+    /// The loop variable's value that makes it a sign.
+    value: Option<String>,
+    /// What the line makes of the statement, when it is a call's
+    /// arguments, an index or a subtraction.
+    reading: Option<&'static str>,
+    /// The line where the statement starts, counted from 1.
+    statement_line: usize,
+    why: Why,
+    /// Where the statement stands, for the forms that start one there.
+    place: Place,
+}
+
+/// Why the line is not read as going on with its statement.
+#[derive(Debug, Clone, Copy)]
+enum Why {
+    /// Indented as far as the statement's line, or less.
+    AsFar,
+    /// Neither line's indentation starts with the other's.
+    Mixed,
+    /// In the body of a declaration loop, and the statement outside the
+    /// copy of the body the line is in.
+    Loop,
+}
+
+/// Where a statement stands: what may start a statement there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    TopLevel,
+    /// In a `fn`'s body, outside any lambda in it.
+    Function,
+    /// In a lambda's block.
+    Block,
 }
 
 impl JoinedLine {
-    /// The error for this line, at its token. [`crate::pest_parser`] gives
+    /// The error for this line, at its sign. [`crate::pest_parser`] gives
     /// it its line and column.
     pub(crate) fn error(&self) -> ParseError {
-        let Self { sign, reading, .. } = self;
+        let Self {
+            sign,
+            statement_line: n,
+            ..
+        } = self;
+        let mut message =
+            format!("a line that starts with `{sign}` would continue the statement on line {n}");
+        if let Some(reading) = self.reading {
+            message += &format!(" as {reading}");
+        }
+        if let Some(value) = &self.value {
+            message += &format!(" when `{sign}` is {value}");
+        }
+        if matches!(self.why, Why::Mixed) {
+            message +=
+                &format!(", and this line and line {n} mix tabs and spaces in their indentation");
+        }
+        let start = match self.place {
+            Place::TopLevel => "for a value, a `let`".to_string(),
+            Place::Function => format!(
+                "for a value, `return`, a `let`, or the expression written so that it does \
+                 not start with `{sign}`"
+            ),
+            Place::Block => format!(
+                "for a value, a `let`, or the expression written so that it does not start \
+                 with `{sign}`"
+            ),
+        };
+        let hint = match self.why {
+            Why::AsFar => format!(
+                "indent it further than line {n} to continue the statement; to start a \
+                 statement, begin it otherwise: {start}"
+            ),
+            Why::Mixed => format!(
+                "indent it with the blanks of line {n} and more to continue the statement; to \
+                 start a statement, begin it otherwise: {start}"
+            ),
+            Why::Loop => format!(
+                "a line in the body of a `for` loop continues only a statement that starts in \
+                 the body, for the same value of the loop's variable; to start a statement, \
+                 begin it otherwise: {start}"
+            ),
+        };
         ParseError::Located {
             line: 0,
             column: 0,
             position: self.position,
-            message: format!(
-                "a line that starts with `{sign}` would continue the line above as {reading}"
-            ),
-            hint: Some(format!(
-                "indent it further than the line where the statement starts to continue \
-                 the statement; to start a statement, begin it otherwise: for a value, \
-                 `return` in a `fn`, a `let`, or the expression written so that it does \
-                 not start with `{sign}`"
-            )),
+            message,
+            hint: Some(hint),
         }
     }
 }
 
-/// The first line of `pairs`, in source order, that starts with a token
-/// continuing its statement's expression as a call, an index or a
-/// subtraction, outside the brackets the statement opened, and is indented
-/// no further than the line where the statement starts.
+/// The line, first in the caller's source, that starts with `(`, `[` or
+/// `-` (not `->`) and would continue a statement that starts on an earlier
+/// line, outside the brackets that statement opened, where either:
+///
+/// - it is indented no further than the line where the statement starts,
+///   and the statement could end without it: the line is a call's
+///   arguments, an index or a subtraction, or any other part that the
+///   statement parses without ([`could_end_before`]);
+/// - or it is in the body of a declaration loop and the statement starts
+///   outside the copy of the body the line is in.
+///
+/// A line's first code decides, past its blanks and comments. A line is
+/// indented further when its indentation starts with the statement line's
+/// and is longer. A statement is a `top_level_statement` or a `statement`:
+/// a block's lines, a lambda's block's included, are statements of their
+/// own.
 ///
 /// `text` is the text the grammar ran on, and `map` leads from it to the
-/// caller's `source`, where lines are indented as written. A statement is a
-/// `top_level_statement` or a `statement`: a block's lines, a lambda's
-/// block's included, are statements of their own. The walk goes through
-/// the pairs' tokens in source order, once.
+/// caller's `source`, where lines are indented as written. The walk goes
+/// through the pairs' tokens in the text's order, once, and stops at the
+/// first such line. The text runs in the source's order but for the copies
+/// of a loop's body, and a line refused in a later copy is refused in the
+/// first: its statement is the same, or one from outside that copy.
 pub(crate) fn first_joined_line(
     pairs: Pairs<'_, Rule>,
     text: &str,
     source: &str,
     map: &SourceMap,
 ) -> Option<JoinedLine> {
-    // Only a line whose code starts with a sign can be one; with `{`, a
-    // declaration loop's variable, which can stand for a negative number.
-    let starts_with_sign = |line: &str| {
-        matches!(
-            line.trim_start().as_bytes().first(),
-            Some(b'(' | b'[' | b'-' | b'{')
-        )
-    };
-    if !source.split('\n').any(starts_with_sign) {
+    if !might_hold_one(source) {
         return None;
     }
-    let lines = Lines::of(source);
-    // The pairs open at this point of the walk, the innermost last, each
-    // with how far the line where its innermost statement starts is
-    // indented, or `None` inside a bracket that statement opened, and how
-    // many brackets its own tokens have opened so far.
-    let mut open_pairs: Vec<(Option<usize>, usize)> = Vec::new();
-    let mut at = 0;
+    let mut walk = Walk {
+        text,
+        source,
+        map,
+        lines: Lines::of(source),
+        open: Vec::new(),
+        at: 0,
+        line_start: true,
+        last_code: None,
+        found: None,
+    };
     for token in pairs.tokens() {
-        let (pos, starts) = match token {
-            Token::Start { rule, pos } => (pos.pos(), Some(rule)),
-            Token::End { pos, .. } => (pos.pos(), None),
-        };
-        // The text since the last token is the innermost pair's own.
-        if let Some((_, open)) = open_pairs.last_mut() {
-            *open = brackets_open(text.get(at..pos).unwrap_or(""), *open);
+        match token {
+            Token::Start { rule, pos } => walk.start(rule, pos.pos()),
+            Token::End { pos, .. } => walk.end(pos.pos()),
         }
-        at = pos;
-        let Some(rule) = starts else {
-            open_pairs.pop();
-            continue;
-        };
-        // A statement starts its own; any other pair is in its parent's.
-        let statement_indent = if matches!(rule, Rule::top_level_statement | Rule::statement) {
-            Some(lines.indent(map.position(pos)))
-        } else {
-            open_pairs
-                .last()
-                .and_then(|&(indent, open)| indent.filter(|_| open == 0))
-        };
-        let joins = match rule {
-            Rule::call_args => Some(("(", "a call")),
-            Rule::index_access | Rule::slice_access => Some(("[", "an index")),
-            Rule::additive_op if text.as_bytes().get(pos) == Some(&b'-') => {
-                Some(("-", "a subtraction"))
-            }
-            _ => None,
-        };
-        if let (Some(statement_indent), Some((sign, reading))) = (statement_indent, joins) {
-            let position = map.position(pos);
-            if lines
-                .indent_where_code_starts(position)
-                .is_some_and(|indent| indent <= statement_indent)
-            {
-                return Some(JoinedLine {
-                    position,
-                    sign,
-                    reading,
-                });
-            }
+        if walk.found.is_some() {
+            break;
         }
-        open_pairs.push((statement_indent, 0));
     }
-    None
+    walk.found
 }
 
-/// `open`, plus the brackets `gap` opens, less the ones it closes. A gap,
-/// the text between two tokens of the walk, holds the innermost pair's own
-/// tokens, blanks and comments: strings, names and numbers are pairs of
-/// their own.
-fn brackets_open(gap: &str, mut open: usize) -> usize {
-    let mut rest = gap;
-    while let Some(at) = rest.find(['(', '[', '{', ')', ']', '}', '#', '/']) {
-        let tail = &rest[at..];
-        rest = match tail.as_bytes()[0] {
-            b'#' => tail.find('\n').map_or("", |end| &tail[end..]),
-            b'/' if tail.starts_with("/*") => {
-                tail[2..].find("*/").map_or("", |end| &tail[end + 4..])
+/// Whether some line of `source` can start with a sign: its first code is
+/// `(`, `[`, `-`, a loop's variable (`{i}` can stand for a negative
+/// number), or comes after a block comment.
+fn might_hold_one(source: &str) -> bool {
+    source.contains("/*")
+        || source.split('\n').any(|line| {
+            matches!(
+                line.trim_start().as_bytes().first(),
+                Some(b'(' | b'[' | b'-' | b'{')
+            )
+        })
+}
+
+/// What the grammar reads a line's sign as.
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    Call,
+    Index,
+    Subtraction,
+    /// Anything else: an operand, a construct's own bracket.
+    Other,
+}
+
+/// A statement the walk is in.
+#[derive(Debug, Clone, Copy)]
+struct Statement {
+    /// Where it starts in the text.
+    start: usize,
+    rule: Rule,
+    place: Place,
+}
+
+/// A pair the walk is in.
+#[derive(Debug, Clone, Copy)]
+struct Open {
+    rule: Rule,
+    /// The statement whose lines the pair's own text is on, unless a
+    /// bracket that statement opened holds the pair.
+    statement: Option<Statement>,
+    /// Brackets the pair's own text opened and has not closed.
+    brackets: usize,
+    /// Where a statement that starts in the pair stands.
+    place: Place,
+}
+
+struct Walk<'a> {
+    text: &'a str,
+    source: &'a str,
+    map: &'a SourceMap,
+    lines: Lines,
+    /// The pairs open where the walk is, innermost last.
+    open: Vec<Open>,
+    /// Where the text not read yet starts.
+    at: usize,
+    /// Only blanks, comments and block markers since the last line end.
+    line_start: bool,
+    /// The last byte of code read.
+    last_code: Option<usize>,
+    found: Option<JoinedLine>,
+}
+
+impl Walk<'_> {
+    fn start(&mut self, rule: Rule, pos: usize) {
+        self.read_to(pos);
+        // A block marker is no code; a pair that starts where a line's
+        // first code does is, and the first such pair decides.
+        let first = self.text.as_bytes().get(pos).copied();
+        if self.line_start && first != Some(MARKER_START) {
+            self.line_start = false;
+            if !matches!(rule, Rule::statement | Rule::top_level_statement) {
+                // A call's arguments, an index and a slice are suffixes.
+                let suffix = matches!(rule, Rule::postfix_suffix | Rule::filter_postfix_suffix);
+                let kind = match first {
+                    Some(b'(') if suffix => Kind::Call,
+                    Some(b'[') if suffix => Kind::Index,
+                    Some(b'-') if rule == Rule::additive_op => Kind::Subtraction,
+                    _ => Kind::Other,
+                };
+                self.check(pos, kind);
             }
-            b'(' | b'[' | b'{' => {
-                open += 1;
-                &tail[1..]
-            }
-            b')' | b']' | b'}' => {
-                open = open.saturating_sub(1);
-                &tail[1..]
-            }
-            _ => &tail[1..],
+        }
+        let parent = self.open.last().copied();
+        let place = match rule {
+            Rule::fn_decl => Place::Function,
+            Rule::lambda_expr => Place::Block,
+            _ => parent.map_or(Place::TopLevel, |p| p.place),
         };
+        let statement = match rule {
+            Rule::top_level_statement | Rule::statement => Some(Statement {
+                start: pos,
+                rule,
+                place: parent.map_or(Place::TopLevel, |p| p.place),
+            }),
+            _ => parent.and_then(|p| p.statement.filter(|_| p.brackets == 0)),
+        };
+        self.open.push(Open {
+            rule,
+            statement,
+            brackets: 0,
+            place,
+        });
     }
-    open
+
+    fn end(&mut self, pos: usize) {
+        self.read_to(pos);
+        self.open.pop();
+    }
+
+    /// Read the text up to `pos`, the innermost pair's own: blanks,
+    /// comments, the pair's literals, or the whole of a token.
+    fn read_to(&mut self, pos: usize) {
+        let at = self.at;
+        self.at = pos;
+        let gap = self.text.get(at..pos).unwrap_or("");
+        if gap.is_empty() {
+            return;
+        }
+        match self.open.last().map(|o| o.rule) {
+            Some(Rule::INDENT | Rule::DEDENT) => return,
+            // A string may hold anything, line ends included.
+            Some(Rule::string) => {
+                self.last_code = Some(pos - 1);
+                return;
+            }
+            _ => {}
+        }
+        let bytes = gap.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b' ' | b'\t' | b'\r' => {}
+                b'\n' => self.line_start = true,
+                b'#' => {
+                    i += gap[i..].find('\n').unwrap_or(gap.len() - i);
+                    continue;
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    let end = gap[i + 2..].find("*/").map_or(gap.len(), |n| i + n + 4);
+                    if gap[i..end].contains('\n') {
+                        self.line_start = true;
+                    }
+                    i = end;
+                    continue;
+                }
+                byte => {
+                    if self.line_start {
+                        self.line_start = false;
+                        self.check(at + i, Kind::Other);
+                    }
+                    if let Some(open) = self.open.last_mut() {
+                        match byte {
+                            b'(' | b'[' | b'{' => open.brackets += 1,
+                            b')' | b']' | b'}' => open.brackets = open.brackets.saturating_sub(1),
+                            _ => {}
+                        }
+                    }
+                    self.last_code = Some(at + i);
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// Check the line whose first code is at `pos`, in the innermost pair.
+    fn check(&mut self, pos: usize, kind: Kind) {
+        let bytes = self.text.as_bytes();
+        let sign = match bytes.get(pos) {
+            Some(b'(') => "(",
+            Some(b'[') => "[",
+            Some(b'-') if bytes.get(pos + 1) != Some(&b'>') => "-",
+            _ => return,
+        };
+        let Some(statement) = self
+            .open
+            .last()
+            .and_then(|o| o.statement.filter(|_| o.brackets == 0))
+        else {
+            return;
+        };
+        let why = if !self.map.pass_holds(pos, statement.start) {
+            Why::Loop
+        } else {
+            let line = self.lines.indentation(self.source, self.map.position(pos));
+            let first = self
+                .lines
+                .indentation(self.source, self.map.position(statement.start));
+            if line.len() > first.len() && line.starts_with(first) {
+                return;
+            }
+            let goes_on = match kind {
+                Kind::Call | Kind::Index | Kind::Subtraction => true,
+                Kind::Other => {
+                    let last = self.last_code.unwrap_or(statement.start);
+                    !self.needs_more() && could_end_before(self.text, statement, pos, last)
+                }
+            };
+            if !goes_on {
+                return;
+            }
+            if first.starts_with(line) {
+                Why::AsFar
+            } else {
+                Why::Mixed
+            }
+        };
+        let position = self.map.position(pos);
+        // A loop's variable stands for the sign: name it as written.
+        let (sign, value) = match self.source.get(position..) {
+            Some(rest) if rest.starts_with('{') => {
+                let var = rest.find('}').map_or("{", |end| &rest[..=end]);
+                let digits = self.text[pos + 1..]
+                    .bytes()
+                    .take_while(u8::is_ascii_digit)
+                    .count();
+                let value = &self.text[pos..pos + 1 + digits];
+                (var.to_string(), Some(value.to_string()))
+            }
+            _ => (sign.to_string(), None),
+        };
+        let statement_at = self.map.position(statement.start);
+        self.found = Some(JoinedLine {
+            position,
+            sign,
+            value,
+            reading: match kind {
+                Kind::Call => Some("a call"),
+                Kind::Index => Some("an index"),
+                Kind::Subtraction => Some("a subtraction"),
+                Kind::Other => None,
+            },
+            statement_line: varpulis_core::validate::diagnostic_position(self.source, statement_at)
+                .0,
+            why,
+            place: statement.place,
+        });
+    }
+
+    /// Whether the code before the line asks for more: it ends with an
+    /// operator, an opening bracket, a `,`, `:` or `.`, a keyword that
+    /// takes an operand, or the name of a stream operation (`.where`). The
+    /// statement cannot end there, so the line goes on with it.
+    fn needs_more(&self) -> bool {
+        let Some(last) = self.last_code else {
+            return false;
+        };
+        let bytes = self.text.as_bytes();
+        match bytes[last] {
+            b'=' | b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'!' | b'&' | b'|' | b'^'
+            | b'~' | b',' | b'(' | b'[' | b'{' | b':' | b'.' => true,
+            byte if byte.is_ascii_alphanumeric() || byte == b'_' => {
+                let start = bytes[..last]
+                    .iter()
+                    .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+                    .map_or(0, |i| i + 1);
+                (start > 0 && bytes[start - 1] == b'.')
+                    || matches!(
+                        &self.text[start..=last],
+                        "and"
+                            | "or"
+                            | "not"
+                            | "xor"
+                            | "in"
+                            | "is"
+                            | "if"
+                            | "elif"
+                            | "then"
+                            | "else"
+                            | "while"
+                            | "where"
+                            | "within"
+                    )
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The first byte of a block marker, `«`.
+const MARKER_START: u8 = 0xC2;
+
+/// Whether `statement` parses on its own from its start up to `last`, its
+/// last code before the line at `pos`: the statement could end before the
+/// line.
+fn could_end_before(text: &str, statement: Statement, pos: usize, last: usize) -> bool {
+    let Some(prefix) = text.get(statement.start..pos) else {
+        return false;
+    };
+    VarpulisParser::parse(statement.rule, prefix)
+        .ok()
+        .and_then(|mut pairs| pairs.next())
+        .is_some_and(|pair| statement.start + pair.as_span().end() > last)
 }
 
 /// The lines of the caller's source, each with where it starts and where
@@ -178,24 +485,10 @@ impl Lines {
         )
     }
 
-    /// The line holding `position`: where it starts and where its code
-    /// starts.
-    fn holding(&self, position: usize) -> (usize, usize) {
-        // The first line starts at 0: at least one line starts at or before
-        // `position`.
-        self.0[self.0.partition_point(|&(start, _)| start <= position) - 1]
-    }
-
-    /// How far the line holding `position` is indented, in bytes of blanks.
-    fn indent(&self, position: usize) -> usize {
-        let (start, code) = self.holding(position);
-        code - start
-    }
-
-    /// How far the line holding `position` is indented, when its code
-    /// starts at `position`.
-    fn indent_where_code_starts(&self, position: usize) -> Option<usize> {
-        let (start, code) = self.holding(position);
-        (code == position).then_some(code - start)
+    /// The blanks that indent the line holding `position`.
+    fn indentation<'s>(&self, source: &'s str, position: usize) -> &'s str {
+        // The first line starts at 0: at least one line starts at or before `position`.
+        let (start, code) = self.0[self.0.partition_point(|&(start, _)| start <= position) - 1];
+        &source[start..code]
     }
 }
