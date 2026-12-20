@@ -79,7 +79,7 @@ pub struct State {
     pub is_greedy: bool,
     /// For a trend (`is_greedy`), what its condition makes of its groups
     /// and which fields it compares, read once at load ([`TrendGroup`]).
-    pub trend_group: Option<TrendGroup>,
+    pub(crate) trend_group: Option<TrendGroup>,
 }
 
 /// A key of a trend's group: a part of the top-level `and` of the trend's
