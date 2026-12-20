@@ -237,8 +237,8 @@ pub struct LossCounters {
     /// - a `var`, a `let` or a `const` whose value has none: the name keeps
     ///   what it held (a parameter of that name, what an earlier pass of a
     ///   loop gave it) or, holding nothing, reads the event's field of that
-    ///   name. A `var` in a lambda's block (`x => { var y = ... }`) counts the
-    ///   same.
+    ///   name. A `var` or a `let` in a lambda's block (`x => { var y = ... }`)
+    ///   counts the same.
     ///
     /// An argument without a value reaches a function as `null`, so a
     /// condition or a loop on that parameter counts here. Each statement
