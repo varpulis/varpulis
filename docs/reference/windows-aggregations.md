@@ -140,8 +140,10 @@ may never happen.
 - `.watermark(out_of_order: 30s)` on a stream holds its windows 30 seconds
   longer, for events that arrive late.
 - At the end of a bounded input (`varpulis simulate`), every window closes.
-  Every absence whose deadline the latest event of the types its pattern
-  reads has passed completes as well.
+  Every absence whose deadline the latest event or result its pattern reads
+  has passed completes as well, the results of the windows the end of the
+  input closes included, whatever `.watermark()` sits above or below the
+  pattern.
 - An event that comes too late is dropped and counted in `late_events`: one
   stamped before the end of a window that has given its result (for a
   session window, within the gap of a session that has given its result),
@@ -226,10 +228,14 @@ time read of it across all keys: where keys lag differently,
 idle grace releases a quiet type live, and a type not read yet from the
 first event the program read. The end of the input releases the quiet types,
 and those not read yet, to the latest time read of the types feeding the
-pattern: an absence or a closure whose deadline that time has passed
-completes, and one whose deadline is later does not. Each is dated at its
-deadline, so a stream below the pattern keeps its clock behind the
-earliest deadline of the runs still open.
+pattern, or of the events and results the pattern reads, those the end of
+the input gives included. No `.watermark()` holds that back, since nothing
+comes after the end of the input. An absence or a closure whose deadline
+that time has passed completes, and one whose deadline is later does not.
+Each is dated at its deadline, so a stream below the pattern keeps its clock
+behind the earliest deadline of the runs still open: at the end of the
+input, a window below takes the match a later result completes before it
+closes.
 
 ## Window Types
 

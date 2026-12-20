@@ -51,7 +51,10 @@
 //! pass, its open window's start ([`Engine::held_from`]). A stream below an
 //! absence waits for a wait whose deadline it would pass, while a stream
 //! whose results can complete the wait, on its forbidden side or above it,
-//! still has a close due in the pass ([`WindowCloser::completers`]).
+//! still has a close due in the pass ([`WindowCloser::completers`]). At the
+//! end of the input, every stream whose results reach the pattern can
+//! complete it: what the pattern reads there takes its release past the
+//! deadline ([`Engine::close_times`]).
 //!
 //! A pass goes through the streams upstream first, as long as their closes
 //! come in time order that way:
@@ -123,6 +126,11 @@ pub(super) struct PassOrder {
     /// The clock at which its earliest close by `capped` comes due
     /// ([`Engine::due_by`]); empty when the closes need no order.
     due: Vec<Option<DateTime<Utc>>>,
+    /// The pass is the end of the input, which releases a pattern to the
+    /// latest time it has read ([`Engine::close_times`]): what any stream
+    /// above it gives can complete its waits, not only what reaches it as a
+    /// type that holds its deadlines back ([`Engine::step_reach`]).
+    end: bool,
 }
 
 /// What a stream has due as a pass comes to it ([`Engine::settle`]).
@@ -419,6 +427,7 @@ impl Engine {
             capped: vec![None; order.len()],
             reach: vec![None; order.len()],
             due: vec![None; order.len()],
+            end: at == CloseAt::EndOfInput,
         };
         for idx in 0..order.len() {
             self.work_out_due(order, &mut pass, idx);
@@ -497,9 +506,10 @@ impl Engine {
     /// - A pattern above completes a wait at its deadline, and the result
     ///   that completes it can come later in the pass: while a stream whose
     ///   results can complete it has a close due
-    ///   ([`WindowCloser::completers`]), no later than the pattern's
-    ///   earliest deadline, as far behind it as the pattern holds the
-    ///   stream's clock.
+    ///   ([`WindowCloser::completers`]; at the end of the input, every
+    ///   stream whose results reach the pattern, [`PassOrder::end`]), no
+    ///   later than the pattern's earliest deadline, as far behind it as the
+    ///   pattern holds the stream's clock.
     fn step_reach(
         &self,
         order: &[WindowCloser],
@@ -526,7 +536,12 @@ impl Engine {
             }
         }
         for &(pattern, behind) in &closer.held_at {
-            if !order[pattern].completers.iter().any(|&c| due(c).is_some()) {
+            let completing = if pass.end {
+                order[pattern].above.iter().any(|&(c, _)| due(c).is_some())
+            } else {
+                order[pattern].completers.iter().any(|&c| due(c).is_some())
+            };
+            if !completing {
                 continue;
             }
             let deadline = self

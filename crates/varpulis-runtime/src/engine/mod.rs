@@ -3088,12 +3088,15 @@ impl Engine {
     /// Every time window closes, and every absence whose deadline the clocks
     /// have passed completes, a wait that an event behind the pattern's own
     /// clock started included: the end of the input takes the clocks of the
-    /// types feeding a stream to the latest time read of them. A wait whose
-    /// deadline is later stays open. One pass takes these closes in time order,
-    /// the earliest last instant first and upstream first at one instant, and
-    /// an absence that a later result makes due right after that result: what
-    /// each gives reaches the streams below, which read its name or the type of
-    /// its `.emit as`, before the next close, as on the event clock. So the
+    /// types feeding a stream to the latest time read of them, or of the
+    /// events and results its pattern reads, the results this pass gives
+    /// included. No `.watermark()` holds that back: nothing comes after the
+    /// end of the input. A wait whose deadline is later stays open. One pass
+    /// takes these closes in time order, the earliest last instant first and
+    /// upstream first at one instant, and an absence that a later result
+    /// makes due right after that result: what each gives reaches the
+    /// streams below, which read its name or the type of its `.emit as`,
+    /// before the next close, as on the event clock. So the
     /// results of `.aggregate()`s and the matches of absences come in time
     /// order, but for two things that come after their time: an absence that a
     /// later result makes due comes right after that result, before the windows

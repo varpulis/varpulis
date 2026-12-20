@@ -1135,8 +1135,10 @@ does not keep the state of a `.forecast()` (above).
   but for those two things. A result behind the clock its type has reached
   is late, and the lateness rules apply to it as to an input event.
 - The end of the input completes every absence whose deadline the latest
-  event of the types its pattern reads has passed, a wait that an event
-  behind the pattern's own clock started included.
+  time read of the types feeding its pattern, or of the events and results
+  the pattern reads, has passed, a wait that an event behind the pattern's
+  own clock started included (see "the end of the input completes every
+  wait its results pass").
 - A sweep of the wall clock (`Engine::flush_expired_sessions`) takes the
   sessions of several streams in the same order.
 - A wait that an event behind the clocks starts, and that the clocks have
@@ -1148,6 +1150,25 @@ does not keep the state of a `.forecast()` (above).
   pattern's stream reads have passed the wait's deadline; otherwise in the
   call of the next event the pattern takes, and at the end of the input at
   the latest.
+
+### Fixed: the end of the input completes every wait its results pass
+
+- At the end of a bounded input (`Engine::flush_end_of_input`,
+  `Program::end_of_input`, `varpulis simulate`), every absence, and every
+  closure that ends its pattern under `.longest()` or `.subsets()`,
+  completes once the latest time read of the types feeding its pattern, or
+  of the events and results the pattern reads, has passed its deadline.
+  Those times include the results the end of the input gives: a window it
+  closes gives a result past the deadline, of any type the pattern reads,
+  and the wait completes right after it, dated at its deadline. A result
+  before the deadline that the wait forbids cancels it, as on the clock. A
+  wait whose deadline is later stays open.
+- No `.watermark()` holds that back, on the stream that reads the pattern
+  or on a stream above it: nothing comes after the end of the input.
+- A window below the pattern takes such a match before it closes, so it
+  counts the match with the results of its time.
+- The same on both engines, fed one event at a time or in batches, and
+  after a restore.
 
 ### Fixed: a snapshot of v0.11.0 restores the runs of its patterns
 

@@ -370,8 +370,8 @@ A run at the step before a negated step waits out the absence from the
 restore on. v0.11.0 does not watch a negated step: a forbidden event
 that came before the snapshot does not end the run, which raises its
 alert all the same. The end of the input raises each absence whose
-deadline the latest time read of the events the restored runs hold has
-passed.
+deadline the latest time read of the events the restored runs hold, or of
+a result the end of the input gives the pattern, has passed.
 
 A `.pattern(name: events => condition)` matcher is such a condition, on the
 events it sees: `events` (or the lambda's own parameter) is a list of maps,

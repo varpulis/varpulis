@@ -43,11 +43,13 @@ pub(super) enum CloseAt {
     Clock,
     /// The end of a bounded input: every window, as far as it goes. The
     /// quiet types are released to the latest time read of the types
-    /// feeding the stream: every absence, and every closure that ends its
-    /// pattern under `.longest()` or `.subsets()`, whose deadline that time
-    /// has passed completes, dated at its deadline. One whose deadline is
-    /// later stays open: where a log stops says nothing about the time
-    /// after it.
+    /// feeding the stream, or of the events and results its pattern reads,
+    /// those the end of the input gives included, whatever `.watermark()`
+    /// sits above or below the pattern: every absence, and every closure
+    /// that ends its pattern under `.longest()` or `.subsets()`, whose
+    /// deadline that time has passed completes, dated at its deadline. One
+    /// whose deadline is later stays open: where a log stops says nothing
+    /// about the time after it.
     EndOfInput,
 }
 
@@ -274,7 +276,9 @@ pub(crate) struct WindowCloser {
     /// through any chain of streams, as an event of a type that holds its
     /// deadlines back (the type an absence waits not to see, the type of a
     /// closure that ends it, the type of a `.not()`). Empty when time
-    /// completes nothing in it.
+    /// completes nothing in it. At the end of the input every stream in
+    /// [`Self::above`] can complete one: what the pattern reads takes its
+    /// release past the deadline ([`Engine::close_times`]).
     completers: Box<[usize]>,
     /// How far the latest clock is past the time its windows close at, at
     /// the least: its own `.watermark()`, and the least of how far behind
@@ -2607,9 +2611,12 @@ impl Engine {
         };
         // Only event time confirms an absence: the clocks, or the end of the
         // input, which releases the quiet types to the latest time read of
-        // the types feeding the stream, and no earlier than the latest time
-        // read of the events the runs a restore brought back hold: a
-        // snapshot written before the engine kept its clocks holds no other.
+        // the types feeding the stream or of the events and results its
+        // pattern has read, those the end of the input gives included, and
+        // no earlier than the latest time read of the events the runs a
+        // restore brought back hold: a snapshot written before the engine
+        // kept its clocks holds no other. Nothing comes after the end of the
+        // input, so no `.watermark()` holds that release back.
         // A type that can cancel or extend a run and has not been read holds
         // them all: live, until it has been quiet past the idle grace since
         // the first event read; in a replay, until the end of the input.
@@ -2633,12 +2640,16 @@ impl Engine {
                     Some(wm)
                 }
             }
-            CloseAt::EndOfInput => latest.max(
-                stream
-                    .sase_engine
-                    .as_ref()
-                    .and_then(|sase| sase.held_at_restore()),
-            ),
+            // What the pattern reads in this pass, a result the end of the
+            // input gives past the latest input event among it, moves the
+            // release: the close times of a stream below what gives it are
+            // worked out again after each step (`Self::after_pass_step`).
+            CloseAt::EndOfInput => {
+                let sase = stream.sase_engine.as_ref();
+                latest
+                    .max(sase.and_then(|sase| sase.held_at_restore()))
+                    .max(sase.and_then(|sase| sase.max_timestamp))
+            }
         };
         Some((wm, absences_at))
     }

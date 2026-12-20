@@ -716,9 +716,15 @@ impl Program {
     /// Close every open window as if no further event will ever arrive, and
     /// return what that emits.
     ///
+    /// Every absence or closure whose deadline the latest event or result
+    /// its pattern reads has passed completes, those this call gives
+    /// included, whatever `.watermark()` sits above or below the pattern.
+    /// One whose deadline is later stays open.
+    ///
     /// For bounded input — a replay, a fixture, a test. A live unit never
     /// calls it: its windows close on event time as events keep coming.
-    /// Timers do not fire here: past the last event, no deadline is reached.
+    /// Timers do not fire here: past the last event, no timer's deadline is
+    /// reached.
     pub fn end_of_input(&mut self) -> Result<Vec<Emit>, Error> {
         self.engine.flush_end_of_input_sync()?;
         let out = self.engine.take_collected_outputs();
