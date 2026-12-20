@@ -240,3 +240,17 @@ events:
 @1s Req { id: 2, n: 1000 }
 expect:
 Deep { id: 1 }
+
+example: stream Sorted = Reading
+says: What a `.process()` gives: "Each `emit T(...)` statement the call runs
+  ... makes an event of type `T` with the fields it names"; "`Sorted` gives
+  `TooHigh` and `InRange` events, and `Alerts` reads the `TooHigh` ones";
+  "`Program` gives it in an `Emit` whose `stream` is `Sorted`". Sensor a
+  reads 120.0, past 100.0; sensor b reads 20.0.
+events:
+@0s Reading { sensor: "a", value: 120.0 }
+@1s Reading { sensor: "b", value: 20.0 }
+expect:
+Sorted { sensor: "a", value: 120.0 }
+Sorted { sensor: "b" }
+Alerts { sensor: "a", value: 120.0 }

@@ -419,7 +419,8 @@ async fn execute_pipeline_by(
         }
     }
 
-    // Rename event_type to stream name for downstream routing.
+    // Rename event_type to stream name for downstream routing. The events
+    // a `.process()` made keep the types their `emit` names.
     //
     // PERF: When emitted_events is non-empty, the dispatch loop
     // ignores output_events entirely (only emitted_events go to the
@@ -427,7 +428,7 @@ async fn execute_pipeline_by(
     // rename does Arc::try_unwrap which deep-clones when refcount > 1
     // (always true after EmitExpr's `emitted_events.extend(Arc::clone)`).
     // Skipping it avoids one full Event clone per emitted event.
-    let output_events = if !emitted_events.is_empty() {
+    let output_events = if !emitted_events.is_empty() || stream.keeps_types {
         // Caller ignores these — pass through without cloning.
         current_events
     } else {
@@ -2025,15 +2026,19 @@ fn execute_op_common(
 
 /// Synchronous pipeline execution - for maximum throughput when no .to() sinks are used.
 /// Skips all async operations (.to() sink sends).
-/// When `skip_output_rename` is true, output events pass through without cloning
-/// (used when there are no downstream routes that need the renamed event_type).
+///
+/// `unread`: no stream reads the stream's results. They then pass through
+/// without the copy that gives them the stream's name, unless the stream
+/// forwards them to the output ([`StreamDefinition::forwards_outputs`]),
+/// where they carry its name as they do on every path. The events a
+/// `.process()` made keep the types their `emit` names.
 pub fn execute_pipeline_sync(
     stream: &mut StreamDefinition,
     initial_events: Vec<SharedEvent>,
     start_idx: usize,
     skip_flags: SkipFlags,
     functions: &FxHashMap<String, UserFunction>,
-    skip_output_rename: bool,
+    unread: bool,
 ) -> Result<StreamProcessResult, super::error::EngineError> {
     // Store the raw event for the Forecast op
     if stream.pst_forecaster.is_some() {
@@ -2090,23 +2095,26 @@ pub fn execute_pipeline_sync(
         }
     }
 
-    // Skip rename + clone when no downstream consumers need the renamed
-    // event_type, OR when emitted_events is non-empty (the caller
-    // ignores output_events when emits exist — skipping the deep clone
-    // avoids wasted Arc::try_unwrap + Event::clone per emitted event).
-    let output_events = if skip_output_rename || !emitted_events.is_empty() {
-        current_events
-    } else {
-        // Each copy comes off the bytes of the input event in force.
-        let cuts = evaluator::calls_cut();
-        let name = &stream.name_arc;
-        let renamed = current_events
-            .into_iter()
-            .filter_map(|e| renamed(e, name))
-            .collect();
-        stream.calls_cut += evaluator::calls_cut() - cuts;
-        renamed
-    };
+    // Skip rename + clone for the events a `.process()` made; when
+    // emitted_events is non-empty, as the caller ignores output_events
+    // then, and the deep clone would cost an Arc::try_unwrap and an
+    // Event::clone per emitted event; and when no one sees the type: no
+    // stream reads the results and the stream does not forward them.
+    let output_events =
+        if stream.keeps_types || !emitted_events.is_empty() || (unread && !stream.forwards_outputs)
+        {
+            current_events
+        } else {
+            // Each copy comes off the bytes of the input event in force.
+            let cuts = evaluator::calls_cut();
+            let name = &stream.name_arc;
+            let renamed = current_events
+                .into_iter()
+                .filter_map(|e| renamed(e, name))
+                .collect();
+            stream.calls_cut += evaluator::calls_cut() - cuts;
+            renamed
+        };
 
     Ok(StreamProcessResult {
         emitted_events,

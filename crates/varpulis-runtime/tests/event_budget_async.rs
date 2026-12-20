@@ -146,11 +146,12 @@ async fn an_engine_resumed_while_another_waits_goes_on_with_its_own_input_events
 
 #[tokio::test(flavor = "current_thread")]
 async fn each_event_of_a_batch_has_its_own_budget_in_a_run_too() {
-    // `S` emits `n` events tagged with their input event's `tag`; `R`, which
-    // reads them, is batch-safe, so the events of both input events reach
-    // it as one run. Each of R's `.where()` takes about 35 steps.
+    // `S` emits `n` events of type `E` tagged with their input event's
+    // `tag`; `R`, which reads `E`, is batch-safe, so the events of both
+    // input events reach it as one run. Each of R's `.where()` takes about
+    // 35 steps.
     let source = format!(
-        "event T:\n    n: int\n    tag: int\n\nevent E:\n    i: int\n    tag: int\n\n{SPIN}\nfn many(n: int, tag: int):\n    for i in 0..n:\n        emit E(i: i, tag: tag)\n\nstream S = T\n    .process(many(n, tag))\n\nstream R = S\n    .where(spin(10) > 0)\n    .emit(tag: tag, i: i)\n"
+        "event T:\n    n: int\n    tag: int\n\nevent E:\n    i: int\n    tag: int\n\n{SPIN}\nfn many(n: int, tag: int):\n    for i in 0..n:\n        emit E(i: i, tag: tag)\n\nstream S = T\n    .process(many(n, tag))\n\nstream R = E\n    .where(spin(10) > 0)\n    .emit(tag: tag, i: i)\n"
     );
     let (mut engine, mut out) = engine(&source, EvalBudget::new(1_000, 1 << 20));
     let tagged = |n: i64, tag: i64| Event::new("T").with_field("n", n).with_field("tag", tag);
@@ -169,16 +170,17 @@ async fn each_event_of_a_batch_has_its_own_budget_in_a_run_too() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn in_a_run_each_event_keeps_its_input_event_past_the_events_an_op_drops() {
-    // `S` emits four events for each input event; `R`, batch-safe, takes the
-    // eight as one run. Its first op drops some of them, and its `.where()`
-    // then takes about `3 * n` steps an event, of each input event's 1 000.
+    // `S` emits four events of type `E` for each input event; `R`,
+    // batch-safe, reads `E` and takes the eight as one run. Its first op
+    // drops some of them, and its `.where()` then takes about `3 * n`
+    // steps an event, of each input event's 1 000.
     let tagged = |tag: i64, cost: i64| {
         Event::new("T")
             .with_field("tag", tag)
             .with_field("cost", cost)
     };
     let head = format!(
-        "event T:\n    tag: int\n    cost: int\n\nevent E:\n    i: int\n    tag: int\n    cost: int\n\n{SPIN}\nfn four(tag: int, cost: int):\n    for i in 0..4:\n        emit E(i: i, tag: tag, cost: cost)\n\nstream S = T\n    .process(four(tag, cost))\n\nstream R = S\n"
+        "event T:\n    tag: int\n    cost: int\n\nevent E:\n    i: int\n    tag: int\n    cost: int\n\n{SPIN}\nfn four(tag: int, cost: int):\n    for i in 0..4:\n        emit E(i: i, tag: tag, cost: cost)\n\nstream S = T\n    .process(four(tag, cost))\n\nstream R = E\n"
     );
     // A `.where()` keeps two events of each input event, about 300 steps
     // each: 600 of each input event's 1 000, where four would take 1 200.
@@ -317,9 +319,9 @@ async fn another_engines_handling_dropped_inside_a_sink_leaves_the_input_events_
     assert_eq!(handled_inside_a_sink(true).await, (vec![], 1));
 }
 
-/// `S` emits `n` events for each `T`, each with a copy of the `T`'s `s`;
-/// `W` holds each of them in a window of an hour.
-const EMITS: &str = "event T:\n    n: int\n    s: str\n\nevent E:\n    i: int\n    s: str\n\nfn many(n: int, s: str):\n    for i in 0..n:\n        emit E(i: i, s: s)\n\nstream S = T\n    .process(many(n, s))\n\nstream W = S\n    .window(1h)\n";
+/// `S` emits `n` events of type `E` for each `T`, each with a copy of the
+/// `T`'s `s`; `W` reads `E` and holds each of them in a window of an hour.
+const EMITS: &str = "event T:\n    n: int\n    s: str\n\nevent E:\n    i: int\n    s: str\n\nfn many(n: int, s: str):\n    for i in 0..n:\n        emit E(i: i, s: s)\n\nstream S = T\n    .process(many(n, s))\n\nstream W = E\n    .window(1h)\n";
 
 /// A `T` with `n` and a string `s` of 1 000 bytes.
 fn with_string(n: i64) -> Event {

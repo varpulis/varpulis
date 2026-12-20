@@ -494,9 +494,11 @@ statement, `.select()` and `.aggregate()`.
 A field named `event_type` is the type the output is published with:
 `.emit(event_type: "SigmaAlert", host: Hostname)` is published as
 `{"event_type": "SigmaAlert", "timestamp": ..., "host": ...}`, with the
-value as it is. Inside the engine the event keeps its own type, the
-stream's name, or `T` after `.emit as T()`. A stream that reads it names
-that type, and a host finds it in `Emit::event`.
+value as it is. Inside the engine the event keeps its own type: the
+stream's name, `T` after `.emit as T()`, or the type a function's `emit`
+gave it in a `.process()` (see
+[What a `.process()` gives](#what-a-process-gives)). A stream that reads
+it names that type, and a host finds it in `Emit::event`.
 
 A stream that reads that type is below the stream that emits it, as when
 it reads the stream by its name. Its clock waits for the types feeding the
@@ -504,7 +506,8 @@ stream above, and the windows and the absences above close first, so what
 they give reaches it before its own windows and absences close
 ([When windows close](../reference/windows-aggregations.md#when-windows-close)).
 When events of that type also come from outside, it waits for their clock
-as well, whether the type is `T` or the stream's name.
+as well, whether the type is `T`, a type a function emits or the stream's
+name.
 
 ### Stream with Projection
 
@@ -702,6 +705,75 @@ budget is cut the same way (see
 [What an evaluation may spend](#what-an-evaluation-may-spend)).
 WebAssembly has the lower limit because its frames also run on the
 JavaScript engine's stack, which wasm code cannot grow.
+
+### What a `.process()` gives
+
+`.process(f(...))` calls `f` for each event that reaches it, and its
+arguments read that event's fields. Each `emit T(...)` statement the call
+runs, in `f` or in a function `f` calls, makes an event of type `T` with
+the fields it names, at the time of the event the call ran for. The
+events a call makes take the place of that event: a call that emits
+nothing drops it.
+
+```vpl
+event Reading:
+    sensor: str
+    value: float
+
+fn classify(sensor: str, value: float):
+    if value > 100.0:
+        emit TooHigh(sensor: sensor, value: value)
+    else:
+        emit InRange(sensor: sensor)
+
+stream Sorted = Reading
+    .process(classify(sensor, value))
+
+stream Alerts = TooHigh
+    .emit(sensor: sensor, value: value)
+```
+
+`Sorted` gives `TooHigh` and `InRange` events, and `Alerts` reads the
+`TooHigh` ones. The output and a `.to()` written after the `.process()`
+see each event with the type its `emit` gave it, under `event_type`, and
+`Program` gives it in an `Emit` whose `stream` is `Sorted`. The output of
+the WASM build names `Sorted` under `stream` and the type under
+`event_type`. A host gets the same types whether a stream reads them or
+not. The event keeps that type through the operators that pass events
+on, such as `.where()`, `.select()` and `.window()`, until an operator
+builds other events in its place: `.emit()`, `.aggregate()` and
+`.forecast()` give events under the stream's name, `.emit as T()` events
+of type `T`, and another `.process()` the types its own functions emit.
+
+The load works out the types each stream's results carry. For a
+`.process()` stream, these are all the types an `emit` may make in a
+function its call reaches, whatever the conditions the `emit` is under,
+and the load refuses a program that would read them otherwise:
+
+- A stream that reads a `.process()` stream by its name, when its
+  results do not carry that name, is refused (E043). The message names
+  the types to read: `stream Alerts = TooHigh` above, or
+  `merge(TooHigh, InRange)` for both. A stream that reads it in a
+  `merge()`, a `join()`, a sequence, a `.not()` or a named pattern is
+  told which types to read there, and keeps what else it reads. To read
+  the results by the stream's name, end the stream with `.emit(...)`. A
+  `.process()` whose functions emit nothing gives no event, and a stream
+  that reads it by its name is refused too.
+- Two streams whose functions may emit one type are refused (E043): an
+  event is told apart by its type, and one type comes from one stream.
+  Read what both read in one stream, with `merge()`, and call
+  `.process()` there once, or end one of them with `.emit(...)`. A type
+  a function emits that is another stream's name is refused the same
+  way, and so is a type a function emits, or an `.emit as` names, that
+  is a named pattern's name: a stream that reads that name reads the
+  pattern.
+- Streams that read each other in a circle through a function's `emit`
+  are refused (E042), as streams that read each other by name are:
+  `stream S = X.process(f(n))`, where `f` emits `X`, reads its own
+  events.
+
+A stream may read a type a function emits without an `event` declaration
+for it (E033).
 
 ## Control Structures
 

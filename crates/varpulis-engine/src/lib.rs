@@ -198,7 +198,9 @@ pub struct Program {
     timer_clock: Option<TimerClock>,
     /// The validator's warnings, formatted (see [`Program::warnings`]).
     warnings: Vec<String>,
-    /// The type each `.emit as T` names, and the stream that emits it.
+    /// The types the results of streams carry in place of their names (an
+    /// `.emit as T`, or an `emit` in a function their `.process()` calls),
+    /// each with its stream.
     emitted_types: std::collections::BTreeMap<String, String>,
 }
 
@@ -220,9 +222,10 @@ pub struct Emit {
     /// The `.to()` binding of that stream, when it has one. A stream without
     /// one is an intermediate result the host may log, forward, or drop.
     pub sink: Option<SinkBinding>,
-    /// The event itself. Its `event_type` is the stream name, or the type
-    /// the stream's `.emit as T` names, whatever `event_type` field it
-    /// carries: the type streams read it by.
+    /// The event itself. Its `event_type` is the stream name, the type the
+    /// stream's `.emit as T` names, or, for an event a function's `emit`
+    /// makes in the stream's `.process()`, the type that `emit` names,
+    /// whatever `event_type` field it carries: the type streams read it by.
     pub event: Event,
 }
 
@@ -792,8 +795,8 @@ impl Program {
         events
             .into_iter()
             .map(|event| {
-                // An event's type is its stream's name, or the type the
-                // stream's `.emit as T` names.
+                // An event's type is its stream's name, or a type its
+                // stream's results carry in place of it.
                 let stream = self
                     .emitted_types
                     .get(event.event_type.as_ref())

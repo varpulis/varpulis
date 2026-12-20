@@ -45,9 +45,9 @@ fn fed(program: &mut Program, event_type: &str, json: &str, name: &str) -> Vec<V
 /// `spin(n)` counts its loop's passes: `n` of them, three steps each.
 const SPIN: &str = "fn spin(n: int) -> int:\n    var c = 0\n    for i in 0..n:\n        c := c + 1\n    return c\n";
 
-/// Stage `S` emits `n` events for each `T`, and stage `R` ten for each of
-/// those, each with its `i`.
-const FAN_OUT: &str = "event T:\n    n: int\n\nevent E:\n    i: int\n\nfn many(n: int):\n    for i in 0..n:\n        emit E(i: i)\n\nstream S = T\n    .process(many(n))\n\nstream R = S\n    .process(many(10))\n";
+/// Stage `S` emits `n` events of type `E` for each `T`, and stage `R`,
+/// which reads `E`, ten of type `G` for each of those, each with its `i`.
+const FAN_OUT: &str = "event T:\n    n: int\n\nevent E:\n    i: int\n\nevent G:\n    i: int\n\nfn many(n: int):\n    for i in 0..n:\n        emit E(i: i)\n\nfn more(n: int):\n    for i in 0..n:\n        emit G(i: i)\n\nstream S = T\n    .process(many(n))\n\nstream R = E\n    .process(more(10))\n";
 
 #[test]
 fn chained_process_stages_past_the_input_events_budget_are_cut() {
@@ -76,12 +76,12 @@ fn chained_process_stages_past_the_input_events_budget_are_cut() {
     });
 }
 
-/// Stage `S` emits `n` events for each `T`, each with a copy of the `T`'s
-/// `s`, and stage `R` one for each of those, with a value of the same size
-/// in `r`, as `op` gives it.
+/// Stage `S` emits `n` events of type `E` for each `T`, each with a copy
+/// of the `T`'s `s`, and stage `R`, which reads `E`, one for each of those,
+/// with a value of the same size in `r`, as `op` gives it.
 fn held_values(op: &str) -> String {
     format!(
-        "event T:\n    n: int\n    s: str\n\nevent E:\n    i: int\n    s: str\n\nevent F:\n    r: str\n\nfn many(n: int, s: str):\n    for i in 0..n:\n        emit E(i: i, s: s)\n\nfn one(s: str):\n    emit F(r: s)\n\nstream S = T\n    .process(many(n, s))\n\nstream R = S\n    {op}\n"
+        "event T:\n    n: int\n    s: str\n\nevent E:\n    i: int\n    s: str\n\nevent F:\n    r: str\n\nfn many(n: int, s: str):\n    for i in 0..n:\n        emit E(i: i, s: s)\n\nfn one(s: str):\n    emit F(r: s)\n\nstream S = T\n    .process(many(n, s))\n\nstream R = E\n    {op}\n"
     )
 }
 
@@ -176,13 +176,13 @@ fn held_strings(program: &mut Program, n: usize) -> (usize, usize) {
 #[test]
 fn the_copies_that_feed_returns_come_off_the_input_events_bytes() {
     on_stack(2, || {
-        // Three streams pass `S`'s events on to a sink: what `feed` returns
-        // holds `S`'s event and a copy for three of the four streams that
-        // send it.
+        // Three streams read `S`'s events, of type `E`, and pass them on to
+        // a sink: what `feed` returns holds `S`'s event and a copy for
+        // three of the four streams that send it.
         let mut source = EMITS.to_string();
         for k in 1..=3 {
             source.push_str(&format!(
-                "\nstream P{k} = S\n    .where(i >= 0)\n    .to(Out)\n"
+                "\nstream P{k} = E\n    .where(i >= 0)\n    .to(Out)\n"
             ));
         }
         let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 64 << 10);
@@ -205,13 +205,13 @@ fn the_copies_that_feed_returns_come_off_the_input_events_bytes() {
     });
 }
 
-/// Streams `A1`, `B1` read `S`; at each layer below, `A{l}` and `B{l}` each
-/// merge both streams of the layer above. Every stream passes its events on
-/// to a sink, unchanged: the events each `S` event becomes double at each
-/// layer.
+/// Streams `A1`, `B1` read `S`'s events, of type `E`; at each layer below,
+/// `A{l}` and `B{l}` each merge both streams of the layer above. Every
+/// stream passes its events on to a sink, unchanged: the events each `S`
+/// event becomes double at each layer.
 fn lattice(depth: usize) -> String {
     let mut source = EMITS.to_string();
-    source.push_str("\nstream A1 = S\n    .where(i >= 0)\n    .to(Out)\n\nstream B1 = S\n    .where(i >= 0)\n    .to(Out)\n");
+    source.push_str("\nstream A1 = E\n    .where(i >= 0)\n    .to(Out)\n\nstream B1 = E\n    .where(i >= 0)\n    .to(Out)\n");
     for l in 2..=depth {
         let p = l - 1;
         for name in ["A", "B"] {
