@@ -170,7 +170,9 @@ impl Drain {
 
     /// Whether the streams from `start` to `end` have anything to read.
     fn has_items(&self, start: usize, end: usize) -> bool {
-        self.inboxes[start..end].iter().any(|inbox| !inbox.is_empty())
+        self.inboxes[start..end]
+            .iter()
+            .any(|inbox| !inbox.is_empty())
     }
 }
 
@@ -219,10 +221,9 @@ fn downstream_first<'a>(
 impl Engine {
     /// The streams in the order the end of the input takes them: upstream
     /// first, the streams that read the types a stream's results carry after
-    /// it, in the order close order takes them ([`Self::window_close_order`]),
-    /// and the streams that share a trend aggregator side by side, read as
-    /// one. With what each stream's close is in `closers`, and the readers
-    /// of each type.
+    /// it, and the streams that share a trend aggregator side by side, read
+    /// as one. With what each stream's close is in `closers`, and the
+    /// readers of each type.
     fn drain_order(&self, closers: &[WindowCloser]) -> Drain {
         let routes = self.router.all_routes();
         // The streams that share each trend aggregator, by name.
@@ -703,7 +704,8 @@ impl Engine {
                 let input = inputs.add();
                 let skip = pipeline::SkipFlags::none();
                 let run = (matches, sequence_idx + 1, skip, None);
-                let closed = std::pin::pin!(self.drain_closed_async(place, name, run, input, drain));
+                let closed =
+                    std::pin::pin!(self.drain_closed_async(place, name, run, input, drain));
                 super::super::budget::lending(inputs.meter(input), closed).await?;
             }
         }

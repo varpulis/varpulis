@@ -2029,7 +2029,10 @@ const COPY: &str = "stream Copy = Batch\n    .emit(g: g, n: n)\n\n";
 /// [`on_the_clock`], dated before the shipment and the sale at 1 000 s.
 fn on_the_clock_before_them(src: &str, input: &[Event], types: &[&str]) -> Vec<String> {
     let mut clock = input.to_vec();
-    clock.extend([ev("Ship", "late", "late", 1000), ev("Sale", "late", "late", 1000)]);
+    clock.extend([
+        ev("Ship", "late", "late", 1000),
+        ev("Sale", "late", "late", 1000),
+    ]);
     let run = run_sync(src, &clock, Feed::OneByOne);
     let before: Vec<Event> = run
         .out
@@ -2077,7 +2080,10 @@ async fn a_pattern_below_reads_the_match_before_a_result_a_stream_between_gives_
         let src = alert_between(between, "Big", "Batch", false);
         the_alert_comes_first(&src, &input, &["Alert@35000ms g=\"east\""]).await;
         let src = alert_between(between, "Big", "Batch", true);
-        let wanted = ["Alert@35000ms g=\"east\"", "Followed@37999ms g=\"east\" n=1"];
+        let wanted = [
+            "Alert@35000ms g=\"east\"",
+            "Followed@37999ms g=\"east\" n=1",
+        ];
         the_alert_comes_first(&src, &input, &wanted).await;
     }
 }
@@ -2144,7 +2150,10 @@ async fn a_pattern_below_reads_the_match_before_a_result_of_a_window_over_the_wi
     let src = alert_between(daily, "Daily", "Batch", false);
     the_alert_comes_first(&src, &input, &["Alert@95000ms g=\"east\""]).await;
     let src = alert_between(daily, "Daily", "Batch", true);
-    let wanted = ["Alert@95000ms g=\"east\"", "Followed@99999ms g=\"east\" n=1"];
+    let wanted = [
+        "Alert@95000ms g=\"east\"",
+        "Followed@99999ms g=\"east\" n=1",
+    ];
     the_alert_comes_first(&src, &input, &wanted).await;
 }
 
