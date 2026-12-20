@@ -51,6 +51,7 @@ const LOSSES = [
   ["timer_periods_skipped", "Timer periods skipped"],
   ["calls_cut", "Evaluations cut (calls too deep, budget spent)"],
   ["values_left_out", "Values left out (no value to emit or aggregate)"],
+  ["statements_without_value", "Statements without a value (if, while, for, :=, var)"],
   ["times_unreadable", "Events with no usable time"],
   ["late_events", "Late events dropped"],
   ["sequence_steps_out_of_order", "Sequence steps out of order"],

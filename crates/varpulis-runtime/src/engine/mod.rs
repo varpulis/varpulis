@@ -1896,6 +1896,7 @@ impl Engine {
             c.filters_without_value += stream.filters_without_value;
             c.calls_cut += stream.calls_cut;
             c.values_left_out += stream.values_left_out;
+            c.statements_without_value += stream.statements_without_value;
             if let Some(join) = &stream.join_buffer {
                 c.filters_without_value += join.events_without_key();
                 c.late_events += join.late_events();

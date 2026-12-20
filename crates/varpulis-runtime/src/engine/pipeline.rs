@@ -366,12 +366,14 @@ async fn execute_pipeline_by(
         }
 
         // Every op but `.to()` and `.enrich()` runs without suspending, so
-        // on this thread: count the evaluations it had cut and the values
-        // it left out, whatever it evaluated. Those two count their own,
-        // around each evaluation, never across an `.await`.
+        // on this thread: count the evaluations it had cut, the values it
+        // left out and the statements without a value it ran, whatever it
+        // evaluated. Those two count their own, around each evaluation,
+        // never across an `.await`: a topic runs no statement, a key may.
         let on_this_thread = !matches!(op, RuntimeOp::To(_) | RuntimeOp::Enrich(_));
         let cuts = evaluator::calls_cut();
         let left_out = evaluator::values_left_out();
+        let statements = evaluator::statements_without_value();
         let mut meters = match &mut by_input {
             None => Meters::InForce,
             Some(run) => {
@@ -398,6 +400,7 @@ async fn execute_pipeline_by(
             &mut sink_events_sent,
             &mut stream.filters_without_value,
             &mut stream.values_left_out,
+            &mut stream.statements_without_value,
             &mut stream.calls_cut,
             &mut meters,
             &mut filled_at,
@@ -406,6 +409,8 @@ async fn execute_pipeline_by(
         if on_this_thread {
             stream.calls_cut += evaluator::calls_cut().saturating_sub(cuts);
             stream.values_left_out += evaluator::values_left_out().saturating_sub(left_out);
+            stream.statements_without_value +=
+                evaluator::statements_without_value().saturating_sub(statements);
         }
 
         // Don't exit early if the Forecast op hasn't run yet — it needs to
@@ -695,6 +700,7 @@ async fn execute_op(
     sink_sent: &mut u64,
     filters_without_value: &mut u64,
     values_left_out: &mut u64,
+    statements_without_value: &mut u64,
     calls_cut: &mut u64,
     meters: &mut Meters<'_>,
     filled_at: &mut Option<chrono::DateTime<chrono::Utc>>,
@@ -735,7 +741,10 @@ async fn execute_op(
                         // value. The values the evaluation left out are
                         // counted here, on the thread that evaluated it,
                         // and so is a topic without a value, in
-                        // `values_left_out`; a cut counts in `calls_cut`.
+                        // `values_left_out`; a cut counts in `calls_cut`. A
+                        // topic is a field or a concatenation of strings and
+                        // fields: it calls no function, and runs no
+                        // statement.
                         let left_out = evaluator::values_left_out();
                         let topic = evaluator::eval_unless_cut(
                             expr,
@@ -790,9 +799,11 @@ async fn execute_op(
                 let start = std::time::Instant::now();
 
                 // Evaluate key expression. A key cut short is no key: the
-                // event is dropped. The values the evaluation left out are
-                // counted here, on the thread that evaluated it.
+                // event is dropped. The values the evaluation left out and
+                // the statements without a value it ran are counted here,
+                // on the thread that evaluated it.
                 let left_out = evaluator::values_left_out();
+                let statements = evaluator::statements_without_value();
                 let key = evaluator::eval_unless_cut(
                     &config.key_expr,
                     event.as_ref(),
@@ -801,6 +812,7 @@ async fn execute_op(
                     empty_vars(),
                 );
                 *values_left_out += evaluator::values_left_out() - left_out;
+                *statements_without_value += evaluator::statements_without_value() - statements;
                 let Ok(key_value) = key else {
                     *calls_cut += 1;
                     continue;
@@ -2063,10 +2075,11 @@ pub fn execute_pipeline_sync(
             continue;
         }
 
-        // The evaluations it had cut and the values it left out, whatever
-        // it evaluated.
+        // The evaluations it had cut, the values it left out and the
+        // statements without a value it ran, whatever it evaluated.
         let cuts = evaluator::calls_cut();
         let left_out = evaluator::values_left_out();
+        let statements = evaluator::statements_without_value();
         execute_op_sync(
             op,
             &stream.name_arc,
@@ -2084,6 +2097,7 @@ pub fn execute_pipeline_sync(
         )?;
         stream.calls_cut += evaluator::calls_cut() - cuts;
         stream.values_left_out += evaluator::values_left_out() - left_out;
+        stream.statements_without_value += evaluator::statements_without_value() - statements;
 
         // Don't exit early if the Forecast op hasn't run yet
         if current_events.is_empty() && !(has_forecast && matches!(op, RuntimeOp::Sequence(_))) {

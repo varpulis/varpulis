@@ -34,7 +34,8 @@ pub mod simulate;
 /// Returns JSON: `{ ok, notes, events_in, emits, losses }`. `notes` are the
 /// errors and warnings, each with its `file` (`"program"` or `"events"`) and,
 /// when it has one, its 1-based `line` and `column`; `losses` always carries
-/// its five counters. See [`simulate::run`].
+/// every counter of [`simulate::Losses`], zeros included. See
+/// [`simulate::run`].
 #[wasm_bindgen]
 pub fn simulate(vpl: &str, events: &str) -> String {
     capture_panics();
