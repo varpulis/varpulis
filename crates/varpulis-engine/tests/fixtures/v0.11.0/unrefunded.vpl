@@ -1,0 +1,24 @@
+# A batch with no refund of its group within 15 seconds: the batches, from
+# a 20-second window over the sales, start the pattern. The end of the
+# input closes the window the second sale opened.
+
+event Sale:
+    k: str
+    v: int
+
+event Refund:
+    k: str
+    v: int
+
+stream Batch = Sale
+    .window(20s)
+    .aggregate(k: last(k), n: count())
+    .emit(k: k, n: n)
+
+pattern Unrefunded =
+    Batch as b
+    -> NOT Refund where k == b.k
+    within 15s
+
+stream Alerts = Unrefunded
+    .emit(k: b.k, n: b.n)

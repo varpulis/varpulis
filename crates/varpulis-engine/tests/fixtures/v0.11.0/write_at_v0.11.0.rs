@@ -58,7 +58,7 @@ const OWN_EVENTS: [(&str, usize); 6] = [
     ("absent", 2),
     ("unbounded", 1),
     ("placed", 4),
-    ("reported", 2),
+    ("unrefunded", 2),
 ];
 
 /// `checkpoint` written as `<stem>.json` and as `<stem>.msgpack`.

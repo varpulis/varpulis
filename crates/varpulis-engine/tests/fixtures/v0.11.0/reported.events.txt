@@ -1,4 +1,0 @@
-# The events `reported.vpl` is fed, both held by its snapshots: the B opens
-# the window of reports, which nothing closes before the end of the input.
-A 2026-11-29T10:00:00Z k=x v=1
-B 2026-11-29T10:00:10Z k=y v=2
