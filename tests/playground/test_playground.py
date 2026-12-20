@@ -35,6 +35,7 @@ LOSSES = [
     "timer_periods_skipped",
     "calls_cut",
     "values_left_out",
+    "statements_without_value",
     "times_unreadable",
     "late_events",
     "sequence_steps_out_of_order",

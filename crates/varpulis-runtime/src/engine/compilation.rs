@@ -478,6 +478,7 @@ impl Engine {
             filters_without_value: 0,
             calls_cut: 0,
             values_left_out: 0,
+            statements_without_value: 0,
             #[cfg(feature = "async-runtime")]
             enrichment,
             #[cfg(feature = "async-runtime")]

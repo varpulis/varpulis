@@ -239,7 +239,9 @@ fn eval_stmt_inner(
             (StmtResult::Continue, value)
         }
 
-        // Variable declaration
+        // Variable declaration. A value it lacks binds nothing: the name
+        // keeps what it held (a parameter, an earlier pass of a loop), or
+        // reads the event's field of that name. Counted.
         Stmt::VarDecl {
             mutable: _,
             name,
@@ -250,42 +252,54 @@ fn eval_stmt_inner(
                 return (StmtResult::Continue, None);
             }
             let val = eval_inner(value, event, ctx, functions, bindings);
-            if let Some(v) = val {
-                bindings.insert(name.clone(), v);
+            match val {
+                Some(v) => {
+                    bindings.insert(name.clone(), v);
+                }
+                None => count_statement_without_value(),
             }
             (StmtResult::Continue, None)
         }
 
-        // Constant declaration (treated as immutable variable)
+        // Constant declaration (treated as immutable variable), as `var`.
         Stmt::ConstDecl { name, ty: _, value } => {
             if pay_walk(name.len()).is_none() {
                 return (StmtResult::Continue, None);
             }
             let val = eval_inner(value, event, ctx, functions, bindings);
-            if let Some(v) = val {
-                bindings.insert(name.clone(), v);
+            match val {
+                Some(v) => {
+                    bindings.insert(name.clone(), v);
+                }
+                None => count_statement_without_value(),
             }
             (StmtResult::Continue, None)
         }
 
-        // Variable assignment
+        // Variable assignment. A value it lacks keeps the variable's.
+        // Counted.
         Stmt::Assignment { name, value } => {
             if pay_walk(name.len()).is_none() {
                 return (StmtResult::Continue, None);
             }
             let val = eval_inner(value, event, ctx, functions, bindings);
-            if let Some(v) = val {
-                if let Some(existing) = bindings.get_mut(name) {
-                    *existing = v;
-                } else {
-                    bindings.insert(name.clone(), v);
+            match val {
+                Some(v) => {
+                    if let Some(existing) = bindings.get_mut(name) {
+                        *existing = v;
+                    } else {
+                        bindings.insert(name.clone(), v);
+                    }
                 }
+                None => count_statement_without_value(),
             }
             (StmtResult::Continue, None)
         }
 
         // For loop. Each pass is a step; a range, `range(...)` and an
-        // integer are counted through, never built as a list.
+        // integer are counted through, never built as a list. A range whose
+        // bounds are not integers, and a value that is not a list, a map or
+        // an integer (none, null, a string), run no pass. Counted.
         Stmt::For { var, iter, body } => {
             if let Some(range) = lazy_range(iter, event, ctx, functions, bindings) {
                 if let Some((start, end, inclusive)) = range {
@@ -303,6 +317,8 @@ fn eval_stmt_inner(
                             }
                         }
                     }
+                } else {
+                    count_statement_without_value();
                 }
                 return (StmtResult::Continue, None);
             }
@@ -344,21 +360,26 @@ fn eval_stmt_inner(
                         }
                     }
                 }
-                _ => {}
+                _ => count_statement_without_value(),
             }
 
             (StmtResult::Continue, None)
         }
 
         // While loop: each pass is a step, and the step budget is its only
-        // bound.
+        // bound. A condition that does not hold for want of a value, as a
+        // `.where()` reads it, stops the loop. Counted.
         Stmt::While { cond, body } => {
             loop {
                 if pay_steps(1).is_none() {
                     break;
                 }
-                let cond_val = eval_ref(cond, event, ctx, functions, bindings);
-                if !cond_val.and_then(|v| v.as_bool()).unwrap_or(false) {
+                let (holds, without_value) =
+                    filter_verdict_inner(cond, event, ctx, functions, bindings);
+                if !holds {
+                    if without_value {
+                        count_statement_without_value();
+                    }
                     break;
                 }
 
@@ -376,7 +397,9 @@ fn eval_stmt_inner(
         }
 
         // If statement: a step for each condition evaluated, `if` and
-        // `elif` alike, beside the statement's own.
+        // `elif` alike, beside the statement's own. A condition that does
+        // not hold for want of a value, as a `.where()` reads it, goes on to
+        // the next. Counted, once per condition.
         Stmt::If {
             cond,
             then_branch,
@@ -389,9 +412,8 @@ fn eval_stmt_inner(
                 if pay_steps(1).is_none() {
                     return (StmtResult::Continue, None);
                 }
-                let holds = eval_ref(cond, event, ctx, functions, bindings)
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let (holds, without_value) =
+                    filter_verdict_inner(cond, event, ctx, functions, bindings);
                 if holds {
                     return eval_stmts_inner(body, event, ctx, functions, bindings);
                 }
@@ -399,6 +421,9 @@ fn eval_stmt_inner(
                 // evaluated.
                 if CUT.with(std::cell::Cell::get) {
                     return (StmtResult::Continue, None);
+                }
+                if without_value {
+                    count_statement_without_value();
                 }
             }
 
@@ -847,6 +872,9 @@ thread_local! {
     static CUTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Values left out on this thread, ever (see [`values_left_out`]).
     static LEFT_OUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Statements that decided on a value they lacked, on this thread, ever
+    /// (see [`statements_without_value`]).
+    static STATEMENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Without a known stack limit: where the current segment starts and
     /// how much of it the calls may use; 0 when no call is open.
     static SEGMENT_LEFT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
@@ -905,6 +933,41 @@ pub fn count_left_out(n: u64) {
     }
 }
 
+/// Statements that decided on a value they lacked, on this thread since it
+/// started.
+///
+/// Each time one of these statements of a function body went on without a
+/// value it needed:
+///
+/// - an `if` or `elif` condition that does not hold for want of a value, as
+///   a `.where()` reads it (not `true` or `false`, or `false` because a
+///   part of an `and` or an `or` has none): the next branch runs;
+/// - a `while` condition the same way: the loop stops;
+/// - a `for` over a range whose bound has no value as an integer, or over a
+///   value that is not a list, a map or an integer (none, `null`, a
+///   string): it runs no pass;
+/// - a `:=` whose value has none: the variable keeps its value;
+/// - a `var`, a `let` or a `const` whose value has none in a function body,
+///   or a `var` or a `let` in a lambda's block: the name keeps what it held,
+///   or reads the event's field of that name.
+///
+/// Each condition counts each time it is read, each pass of a loop
+/// included. A statement whose evaluation was cut counts in [`calls_cut`]
+/// alone. Monotonic; a caller counts the difference across the work it
+/// attributes, as with [`values_left_out`].
+pub fn statements_without_value() -> u64 {
+    STATEMENTS.with(std::cell::Cell::get)
+}
+
+/// Count a statement that decided on a value it lacked (see
+/// [`statements_without_value`]), unless the evaluation was cut.
+#[cold]
+fn count_statement_without_value() {
+    if !is_cut() {
+        STATEMENTS.with(|c| c.set(c.get() + 1));
+    }
+}
+
 /// Count the evaluations cut since `since` as `n`, when any was.
 ///
 /// A site counts each event it judges once, however many evaluations it
@@ -942,16 +1005,19 @@ pub fn eval_unless_cut(
     }
 }
 
-/// Run `f` and forget the cuts in it and the values it left out: for an
-/// evaluation that another operator makes and counts too (a stream's
-/// `.where()` that a sequence step re-reads), or one that counts nothing
-/// (whether a sequence's run could have taken an event it hides).
+/// Run `f` and forget the cuts in it, the values it left out and the
+/// statements without a value it ran: for an evaluation that another
+/// operator makes and counts too (a stream's `.where()` that a sequence step
+/// re-reads), or one that counts nothing (whether a sequence's run could
+/// have taken an event it hides).
 fn uncounted<R>(f: impl FnOnce() -> R) -> R {
     let cuts = calls_cut();
     let left_out = values_left_out();
+    let statements = statements_without_value();
     let result = f();
     CUTS.with(|c| c.set(cuts));
     LEFT_OUT.with(|c| c.set(left_out));
+    STATEMENTS.with(|c| c.set(statements));
     result
 }
 
@@ -4057,7 +4123,8 @@ fn eval_inner(
             expr: object,
             member,
         } => member_of(object, member, event, ctx, functions, bindings),
-        // The block reads the bindings it names, copied once.
+        // The block reads the bindings it names, copied once. A `var` whose
+        // value has none binds nothing, as in a function body, and counts.
         Expr::Block { stmts, result } => {
             pay_steps(1u64.saturating_add(stmts.len() as u64))?;
             let mut local = mentioned_bindings(expr, bindings, &[])?;
@@ -4067,6 +4134,8 @@ fn eval_inner(
                     local.insert(name.clone(), v);
                 } else if is_cut() {
                     return None;
+                } else {
+                    count_statement_without_value();
                 }
             }
             eval_inner(result, event, ctx, functions, &local)

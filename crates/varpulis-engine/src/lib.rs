@@ -389,6 +389,10 @@ impl Program {
     /// left ([`Program::event_budget`]), or because a list or map nested
     /// too deep (`calls_cut`), values left out of an `.emit()` or
     /// an aggregate because their expression had none (`values_left_out`),
+    /// statements of a function body that decided on a value they lacked: an
+    /// `if` or a `while` whose condition had none, a `for` with nothing to
+    /// run over, a `:=`, a `var`, a `let` or a `const` whose value had none
+    /// (`statements_without_value`),
     /// timer periods skipped because the timers' clock jumped past them (see
     /// [`Program::fire_due`]), events with no usable time (`times_unreadable`),
     /// events whose time fields held no time in an accepted form and that

@@ -221,6 +221,42 @@ pub struct LossCounters {
     /// each event the match took, when a map the match builds of that event
     /// leaves it out, whether an event or time completed the match.
     pub values_left_out: u64,
+    /// Statements of a function body that decided on a value they lacked, a
+    /// `.process()` function's included, once each time:
+    ///
+    /// - an `if` or `elif` condition that does not hold for want of a value,
+    ///   read as a `.where()` reads it: it is not `true` or `false`, or it is
+    ///   `false` because a part of an `and` or an `or` has none. The next
+    ///   `elif` whose condition holds, or the `else` block, runs;
+    /// - a `while` condition the same way: the loop stops;
+    /// - a `for` over a range whose bound has no value as an integer (`0..n`
+    ///   with `n` missing, `null`, not a number or past the 64-bit integers),
+    ///   or over a value that is not a list, a map or an integer: it runs no
+    ///   pass;
+    /// - a `:=` whose value has none: the variable keeps its value;
+    /// - a `var`, a `let` or a `const` whose value has none: the name keeps
+    ///   what it held (a parameter of that name, what an earlier pass of a
+    ///   loop gave it) or, holding nothing, reads the event's field of that
+    ///   name. A `var` in a lambda's block (`x => { var y = ... }`) counts the
+    ///   same.
+    ///
+    /// An argument without a value reaches a function as `null`, so a
+    /// condition or a loop on that parameter counts here. Each statement
+    /// counts each time it decides so: an `if` whose condition has no value
+    /// at each of three passes of a loop counts three. A `return` of an
+    /// expression without a value, and an expression statement whose value
+    /// is not used, count nothing here: a call without a value is counted
+    /// where it goes, in [`LossCounters::values_left_out`] or
+    /// [`LossCounters::filters_without_value`]. A statement whose evaluation
+    /// was cut counts in [`LossCounters::calls_cut`] alone.
+    ///
+    /// It counts in the stream whose operator called the function, whatever
+    /// that operator is (a `.where()`, an `.emit()`, a `.process()`, an
+    /// aggregate, a sequence step's condition, an `.enrich()` key), as
+    /// [`LossCounters::values_left_out`] does. A step's condition reads a
+    /// part that calls a function once for each run that reads it, and each
+    /// read counts.
+    pub statements_without_value: u64,
     /// Events whose time fields (`@timestamp`, `ts`, `timestamp`, `UtcTime`,
     /// `TimeCreated`) gave no time in an accepted form, or that came in with
     /// `@time_unreadable: true`: each was placed at the latest time the
@@ -301,6 +337,7 @@ impl LossCounters {
             timer_periods_skipped,
             calls_cut,
             values_left_out,
+            statements_without_value,
             times_unreadable,
             times_unreadable_replaced,
             late_events,
@@ -314,6 +351,7 @@ impl LossCounters {
             ("timer_periods_skipped", timer_periods_skipped),
             ("calls_cut", calls_cut),
             ("values_left_out", values_left_out),
+            ("statements_without_value", statements_without_value),
             ("times_unreadable", times_unreadable),
             ("times_unreadable_replaced", times_unreadable_replaced),
             ("late_events", late_events),
@@ -334,6 +372,7 @@ impl LossCounters {
             timer_periods_skipped,
             calls_cut,
             values_left_out,
+            statements_without_value,
             times_unreadable,
             times_unreadable_replaced,
             late_events,
@@ -347,6 +386,7 @@ impl LossCounters {
             timer_periods_skipped: f(timer_periods_skipped, other.timer_periods_skipped),
             calls_cut: f(calls_cut, other.calls_cut),
             values_left_out: f(values_left_out, other.values_left_out),
+            statements_without_value: f(statements_without_value, other.statements_without_value),
             times_unreadable: f(times_unreadable, other.times_unreadable),
             times_unreadable_replaced: f(
                 times_unreadable_replaced,
@@ -471,6 +511,10 @@ pub struct StreamDefinition {
     /// Values this stream left out because their expression had none (see
     /// [`LossCounters::values_left_out`]).
     pub values_left_out: u64,
+    /// Statements of the functions this stream's operators called that
+    /// decided on a value they lacked (see
+    /// [`LossCounters::statements_without_value`]).
+    pub statements_without_value: u64,
     /// Enrichment provider + cache (when .enrich() is used, async-runtime only)
     #[cfg(feature = "async-runtime")]
     pub enrichment: Option<(
@@ -1874,11 +1918,12 @@ mod loss_counters_tests {
             timer_periods_skipped: 4,
             calls_cut: 5,
             values_left_out: 6,
-            times_unreadable: 7,
-            times_unreadable_replaced: 8,
-            late_events: 9,
-            streams_reset: 10,
-            sequence_steps_out_of_order: 11,
+            statements_without_value: 7,
+            times_unreadable: 8,
+            times_unreadable_replaced: 9,
+            late_events: 10,
+            streams_reset: 11,
+            sequence_steps_out_of_order: 12,
         }
     }
 
@@ -1899,9 +1944,9 @@ mod loss_counters_tests {
         }
         assert_eq!(kinds.len(), debug.matches(": ").count(), "{debug}");
         let counts: Vec<u64> = kinds.iter().map(|(_, count)| *count).collect();
-        assert_eq!(counts, (1..=11).collect::<Vec<u64>>());
+        assert_eq!(counts, (1..=12).collect::<Vec<u64>>());
         assert!(LossCounters::default().iter().all(|(_, count)| count == 0));
-        assert_eq!(LossCounters::default().iter().count(), 11);
+        assert_eq!(LossCounters::default().iter().count(), 12);
     }
 
     /// `zip_with` combines two counters kind by kind.
@@ -1913,14 +1958,14 @@ mod loss_counters_tests {
             assert_eq!(twice, 2 * once, "{name}");
         }
         let base = LossCounters {
-            late_events: 10,
+            late_events: 11,
             calls_cut: 2,
             ..LossCounters::default()
         };
         let since = counters.zip_with(base, u64::saturating_sub);
         assert_eq!(
             since.iter().map(|(_, count)| count).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 3, 6, 7, 8, 0, 10, 11]
+            vec![1, 2, 3, 4, 3, 6, 7, 8, 9, 0, 11, 12]
         );
     }
 }

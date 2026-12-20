@@ -1157,6 +1157,37 @@ does not keep the state of a `.forecast()` (above).
   that comes before the snapshot does not end the run, which raises its
   alert all the same.
 
+### Added: a count of the statements that decide without a value
+
+- `LossCounters::statements_without_value`, which `Program::losses`
+  reports with the others and the playground shows, counts each time a
+  statement of a function body, a `.process()` function's included,
+  decides on a value it lacks:
+  - an `if` or `elif` condition that does not hold for want of a value,
+    read as a `.where()` reads it (not `true` or `false`, or `false`
+    because a part of an `and` or an `or` has none): the next branch
+    runs;
+  - a `while` condition the same way: the loop stops;
+  - a `for` over a range whose bound has no value as an integer, or over
+    a value that is not a list, a map or an integer: it runs no pass;
+  - a `:=` whose value has none: the variable keeps its value;
+  - a `var`, a `let` or a `const` whose value has none in a function
+    body, or a `var` or a `let` in a lambda's block: the name keeps what
+    it held (a parameter of that name, what an earlier pass of a loop gave
+    it) or, holding nothing, reads the event's field of that name.
+- Each statement counts each time it decides so, in the stream whose
+  operator called the function, whatever that operator is, as
+  `values_left_out` counts: `for i in 0..3:` around `if level > i:`
+  counts three on an event without `level`. An argument without a value
+  reaches a function as `null`, so a condition on that parameter counts.
+  A `return` of an expression without a value counts where the call's
+  value goes, and a statement whose evaluation was cut counts in
+  `calls_cut` alone. The count changes no result.
+- `LossCounters` is `#[non_exhaustive]`: the field adds to it without
+  breaking a host, and a host that takes the kinds from
+  `LossCounters::iter()` reports this one as it is. The `Losses` that
+  `varpulis-engine-wasm` gives the playground has the field too.
+
 ### Fixed: a count window's result carries the time of the event that filled it
 
 - The result of an `.aggregate()` over a count window, plain, sliding or

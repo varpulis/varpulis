@@ -3069,8 +3069,11 @@ impl Engine {
                 // What the deadline evaluates counts in the stream, as on an
                 // event.
                 let before = evaluator::values_left_out();
+                let statements = evaluator::statements_without_value();
                 let completed = sase.complete_through(at);
                 stream.values_left_out += evaluator::values_left_out() - before;
+                stream.statements_without_value +=
+                    evaluator::statements_without_value() - statements;
                 completed
             }
             _ => Vec::new(),
@@ -3262,6 +3265,7 @@ impl Engine {
             let mut dropped_without_value = false;
             let cuts = evaluator::calls_cut();
             let left_out = evaluator::values_left_out();
+            let statements = evaluator::statements_without_value();
             for ms in sources {
                 if ms.event_type == *event.event_type {
                     if let Some(ref filter) = ms.filter {
@@ -3286,6 +3290,7 @@ impl Engine {
             }
             stream.calls_cut += evaluator::calls_cut() - cuts;
             stream.values_left_out += evaluator::values_left_out() - left_out;
+            stream.statements_without_value += evaluator::statements_without_value() - statements;
             if !passes_filter {
                 if dropped_without_value {
                     stream.filters_without_value += 1;
@@ -3409,6 +3414,7 @@ impl Engine {
             let mut without_value = 0u64;
             let cuts = evaluator::calls_cut();
             let left_out = evaluator::values_left_out();
+            let statements = evaluator::statements_without_value();
             let mut owner = owners.iter();
             let mut kept = Vec::with_capacity(owners.len());
             events.retain(|event| {
@@ -3442,6 +3448,7 @@ impl Engine {
             stream.filters_without_value += without_value;
             stream.calls_cut += evaluator::calls_cut() - cuts;
             stream.values_left_out += evaluator::values_left_out() - left_out;
+            stream.statements_without_value += evaluator::statements_without_value() - statements;
             if events.is_empty() {
                 return Ok(StreamProcessResult {
                     emitted_events: vec![],
@@ -3533,6 +3540,7 @@ impl Engine {
             let mut matched_source_name = None;
             let cuts = evaluator::calls_cut();
             let left_out = evaluator::values_left_out();
+            let statements = evaluator::statements_without_value();
             for ms in sources {
                 if ms.event_type == *event.event_type {
                     if let Some(ref filter) = ms.filter {
@@ -3560,6 +3568,7 @@ impl Engine {
             }
             stream.calls_cut += evaluator::calls_cut() - cuts;
             stream.values_left_out += evaluator::values_left_out() - left_out;
+            stream.statements_without_value += evaluator::statements_without_value() - statements;
             if !passes_filter {
                 if dropped_without_value {
                     stream.filters_without_value += 1;

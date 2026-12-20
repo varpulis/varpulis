@@ -63,6 +63,11 @@ pub struct Losses {
     /// aggregate skipped (`max(x ** 2)` past the integers). Once per value
     /// at each operator that leaves it out.
     pub values_left_out: u64,
+    /// Statements of a function body that decided on a value they lacked:
+    /// an `if`, an `elif` or a `while` whose condition does not hold for
+    /// want of a value, a `for` with nothing to run over, a `:=`, a `var`,
+    /// a `let` or a `const` whose value has none. Once each time.
+    pub statements_without_value: u64,
     /// Events whose time fields gave no time in an accepted form: placed at
     /// the latest time read of their type, else of any type, else at their
     /// arrival, with no value for `timestamp`.
@@ -240,6 +245,7 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
         timer_periods_skipped: l.timer_periods_skipped,
         calls_cut: l.calls_cut,
         values_left_out: l.values_left_out,
+        statements_without_value: l.statements_without_value,
         times_unreadable: l.times_unreadable,
         late_events: l.late_events,
         sequence_steps_out_of_order: l.sequence_steps_out_of_order,
