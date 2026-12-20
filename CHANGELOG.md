@@ -1222,7 +1222,10 @@ does not keep the state of a `.forecast()` (above).
   (`Program`, `varpulis simulate`, a Vejas detect unit) and in the WASM
   build, unless they are the events a function made, which carry the
   types their `emit` names. `Program` hands them to the stream's `.to()`
-  sink.
+  sink. The sync engine names them on a copy of each event such a stream
+  passes on, as it does for a stream that another stream reads, and a copy
+  past the bytes its input event has left is not made: the result goes no
+  further and counts in `calls_cut`.
 - A host that took the results of such a stream no stream read under
   another type, `T` for the first stream above or `AggregationResult` for
   the second, in `Emit::stream` or the subject of a Vejas detect unit,

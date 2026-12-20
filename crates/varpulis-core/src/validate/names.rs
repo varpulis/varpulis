@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::results::{stream_results, Results};
+use super::results::{stream_results, stream_results_in_full, Results};
 use super::{Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
     Arg, Expr, KleeneOp, Program, SasePatternExpr, SasePatternItem, SelectItem, Stmt, StreamOp,
@@ -1432,7 +1432,7 @@ pub fn emitted_types(program: &Program) -> std::collections::BTreeMap<String, St
 /// sequence, a `.not()`, or a step of the named pattern it reads
 /// ([`stream_reads`]). Its hint says what to read in that place.
 pub(super) fn check_result_types(v: &mut Validator, program: &Program) {
-    let results = stream_results(program);
+    let (results, in_full) = stream_results_in_full(program);
     if results.values().all(|r| *r == Results::Name) {
         return;
     }
@@ -1490,11 +1490,14 @@ pub(super) fn check_result_types(v: &mut Validator, program: &Program) {
             }
         }
     }
-    // The streams whose results do not carry their names.
+    // The streams whose results do not carry their names, each with every
+    // type they may carry: a stream that took one type of a function
+    // another stream reached first is read in full, so that the message
+    // names its types whatever the order the streams are written in.
     let misread: Vec<(&str, &Results<'_>)> = order
         .iter()
         .filter_map(|&(stream, _)| {
-            let given = results.get(stream)?;
+            let given = in_full.get(stream).or_else(|| results.get(stream))?;
             (!given.carries(stream, stream)).then_some((stream, given))
         })
         .collect();

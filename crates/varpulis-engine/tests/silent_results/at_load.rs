@@ -881,6 +881,69 @@ fn the_hint_keeps_the_readers_other_inputs() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n---\n"));
 }
 
+/// A stream that reads by its name a stream whose `.process()` reaches a
+/// function another stream's `.process()` reaches too is told every type
+/// the function may emit, directly or through the functions it calls, and
+/// what to read in their place, whichever of the two streams is written
+/// first. When the function emits the stream's own name too, the reader
+/// reads those events, and is told nothing.
+#[test]
+fn a_reader_of_a_stream_that_shares_a_function_is_told_every_type() {
+    let options = CompileOptions::new().timer_clock(TimerClock::EventTime);
+    let s1 = "stream S1 = T\n    .process(f(n))\n";
+    let s2 = "stream S2 = T\n    .where(n > 0)\n    .process(f(n))\n";
+    let hint = "read the types it gives: `stream R = merge(X, Y)`";
+    let mut failures = Vec::new();
+    for (functions, want) in [
+        (
+            "fn f(n: int):\n    emit X(n: n)\n    emit Y(n: n)\n",
+            Some((
+                "stream 'R' reads 'S2', whose events are `X` and `Y` events, which function 'f' \
+                 emits in its `.process()`",
+                hint,
+            )),
+        ),
+        (
+            "fn g(n: int):\n    emit X(n: n)\n    emit Y(n: n)\nfn f(n: int):\n    g(n)\n",
+            Some((
+                "stream 'R' reads 'S2', whose events are `X` and `Y` events, which function 'g' \
+                 emits in its `.process()`",
+                hint,
+            )),
+        ),
+        ("fn f(n: int):\n    emit X(n: n)\n    emit S2(n: n)\n", None),
+    ] {
+        for (first, second) in [(s1, s2), (s2, s1)] {
+            let vpl = format!(
+                "event T:\n    n: int\n{functions}{first}{second}stream R = S2\n    .emit(n: n)\n"
+            );
+            let said = match Program::compile_with(&vpl, &options) {
+                Ok(_) => {
+                    failures.push(format!("loads:\n{vpl}"));
+                    continue;
+                }
+                Err(e) => e.to_string(),
+            };
+            // R's message, and the hint that follows it.
+            let mut lines = said
+                .lines()
+                .skip_while(|l| !l.contains("stream 'R' reads 'S2'"));
+            let told = lines.next().map(|message| {
+                let hint = lines
+                    .find_map(|l| l.trim_start().strip_prefix("hint: "))
+                    .unwrap_or("");
+                (message, hint)
+            });
+            match (told, want) {
+                (None, None) => {}
+                (Some((message, hint)), Some((m, h))) if message.contains(m) && hint == h => {}
+                _ => failures.push(format!("not told {want:?}:\n{said}\n{vpl}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n---\n"));
+}
+
 /// What the checks of PR 5 refuse, written so that it has a value or a
 /// meaning, loads.
 #[test]

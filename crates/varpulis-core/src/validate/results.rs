@@ -79,16 +79,49 @@ struct Body<'a> {
 /// reached is not followed again for another: the second takes one type
 /// the function may give, which the first gives too, and the validator
 /// refuses a type two streams give (E043). So each function is read once,
-/// and the work grows with the program's text.
+/// and the work grows with the program's text. For its messages, the
+/// validator reads in full the results of a stream that took one type
+/// that way.
 pub fn stream_results(program: &Program) -> BTreeMap<&str, Results<'_>> {
+    read_results(program, false).0
+}
+
+/// [`stream_results`], and what the results of each stream that took one
+/// type of a function another stream's `.process()` reached first carry
+/// in full: every type the functions its `.process()` reaches may give,
+/// each with the functions whose `emit` names it, whatever the order the
+/// streams are written in. Such a program is refused (E043), and the
+/// validator's message for a stream that reads one of these streams by
+/// its name names each type it may carry. The second map is empty when no
+/// function is reached by two streams, as in every program that loads;
+/// otherwise each function two streams reach is followed once more, from
+/// it, to the functions it reaches.
+pub(crate) fn stream_results_in_full(
+    program: &Program,
+) -> (BTreeMap<&str, Results<'_>>, BTreeMap<&str, Results<'_>>) {
+    read_results(program, true)
+}
+
+/// [`stream_results_in_full`]; the second map stays empty unless
+/// `in_full`.
+fn read_results(
+    program: &Program,
+    in_full: bool,
+) -> (BTreeMap<&str, Results<'_>>, BTreeMap<&str, Results<'_>>) {
     let mut bodies = function_bodies(program);
     mark_what_gives(&mut bodies);
     let mut claimed: BTreeMap<&str, &str> = BTreeMap::new();
     let mut by_stream = BTreeMap::new();
+    // By stream, the functions it reached that another stream had reached
+    // first.
+    let mut shared: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for stmt in &program.statements {
         let Stmt::StreamDecl { name, ops, .. } = &stmt.node else {
             continue;
         };
+        // A name declared again: its last declaration counts, as in
+        // `by_stream`.
+        shared.remove(name.as_str());
         // The operator that builds the events the stream outputs, in the
         // order they run: a sequence and `.trend_aggregate()` run first,
         // wherever they are written, and the operators not named here
@@ -114,21 +147,48 @@ pub fn stream_results(program: &Program) -> BTreeMap<&str, Results<'_>> {
             }
         }
         if let (Results::Made(made), Some(expr)) = (&mut results, process) {
-            follow(name, expr, &bodies, &mut claimed, made);
+            let mut taken = Vec::new();
+            follow(name, expr, &bodies, &mut claimed, made, &mut taken);
+            if !taken.is_empty() {
+                shared.insert(name.as_str(), taken);
+            }
         }
         by_stream.insert(name.as_str(), results);
     }
-    by_stream
+    let mut full = BTreeMap::new();
+    if in_full {
+        // What each function two streams reach may give, read once.
+        let mut gives: BTreeMap<&str, BTreeMap<&str, BTreeSet<&str>>> = BTreeMap::new();
+        for (stream, taken) in shared {
+            let Some(Results::Made(made)) = by_stream.get(stream) else {
+                continue;
+            };
+            let mut every = made.clone();
+            for function in taken {
+                let types = gives
+                    .entry(function)
+                    .or_insert_with(|| reached_from(function, &bodies));
+                for (&ty, by) in types.iter() {
+                    every.entry(ty).or_default().extend(by.iter().copied());
+                }
+            }
+            full.insert(stream, Results::Made(every));
+        }
+    }
+    (by_stream, full)
 }
 
 /// Add to `made` the types the `emit` statements reachable from `expr`
-/// name, each with its function, for the stream `stream`.
+/// name, each with its function, for the stream `stream`. A function
+/// another stream reached first gives one type it may give, and goes on
+/// `taken`.
 fn follow<'a>(
     stream: &'a str,
     expr: &'a Expr,
     bodies: &BTreeMap<&'a str, Body<'a>>,
     claimed: &mut BTreeMap<&'a str, &'a str>,
     made: &mut BTreeMap<&'a str, BTreeSet<&'a str>>,
+    taken: &mut Vec<&'a str>,
 ) {
     let mut todo = Vec::new();
     calls(expr, &mut todo);
@@ -143,6 +203,7 @@ fn follow<'a>(
             Some(&first) if first == stream => continue,
             Some(_) => {
                 made.entry(ty).or_default().insert(by);
+                taken.push(name);
                 continue;
             }
             None => {
@@ -154,6 +215,32 @@ fn follow<'a>(
         }
         todo.extend(body.calls.iter().copied());
     }
+}
+
+/// The types the `emit` statements reachable from the function `name`
+/// name, through any chain of calls, each with the functions whose `emit`
+/// names it.
+fn reached_from<'a>(
+    name: &'a str,
+    bodies: &BTreeMap<&'a str, Body<'a>>,
+) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
+    let mut types: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut todo = vec![name];
+    while let Some(name) = todo.pop() {
+        let Some(body) = bodies.get(name) else {
+            continue;
+        };
+        // A function that reaches no `emit` calls none that does.
+        if body.gives.is_none() || !seen.insert(name) {
+            continue;
+        }
+        for &ty in &body.emits {
+            types.entry(ty).or_default().insert(name);
+        }
+        todo.extend(body.calls.iter().copied());
+    }
+    types
 }
 
 /// Each function's body, by name: a name declared twice reads both.
