@@ -255,7 +255,9 @@ pub struct LossCounters {
     /// aggregate, a sequence step's condition, an `.enrich()` key), as
     /// [`LossCounters::values_left_out`] does. A step's condition reads a
     /// part that calls a function once for each run that reads it, and each
-    /// read counts.
+    /// read counts. The count covers the statements a stream's operators
+    /// run: one that runs as the program loads, in a function that a
+    /// top-level `var`, `let` or `:=` calls, counts nowhere.
     pub statements_without_value: u64,
     /// Events whose time fields (`@timestamp`, `ts`, `timestamp`, `UtcTime`,
     /// `TimeCreated`) gave no time in an accepted form, or that came in with

@@ -1178,11 +1178,14 @@ does not keep the state of a `.forecast()` (above).
 - Each statement counts each time it decides so, in the stream whose
   operator called the function, whatever that operator is, as
   `values_left_out` counts: `for i in 0..3:` around `if level > i:`
-  counts three on an event without `level`. An argument without a value
-  reaches a function as `null`, so a condition on that parameter counts.
-  A `return` of an expression without a value counts where the call's
-  value goes, and a statement whose evaluation was cut counts in
-  `calls_cut` alone. The count changes no result.
+  counts three on an event without `level`. The count covers the
+  statements a stream's operators run: one that runs as the program loads,
+  in a function that a top-level `var`, `let` or `:=` calls, counts
+  nowhere. An argument without a value reaches a function as `null`, so a
+  condition on that parameter counts. A `return` of an expression without
+  a value counts where the call's value goes, and a statement whose
+  evaluation was cut counts in `calls_cut` alone. The count changes no
+  result.
 - `LossCounters` is `#[non_exhaustive]`: the field adds to it without
   breaking a host, and a host that takes the kinds from
   `LossCounters::iter()` reports this one as it is. The `Losses` that

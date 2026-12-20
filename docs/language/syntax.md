@@ -174,12 +174,16 @@ once per event at each pattern, however many of its runs hid it. See
 [Sequence](../guides/sase-patterns.md#sequence).
 
 A statement of a function body that decides on a value it lacks counts in
-`statements_without_value`: an `if` or an `elif` whose condition does not
-hold for want of a value, a `while` that stops on such a condition, a
-`for` with nothing to run over, and a `:=`, a `var`, a `let` or a `const`
-whose value has none. Each counts once each time it happens, in the stream
-whose operator called the function, a `.process()` included. What each
-statement does then is in [Conditions](#conditions).
+`statements_without_value`: an `if`, an `elif` or a `while` whose condition
+does not hold for want of a value (it is not `true` or `false`, or it is
+`false` because a part of an `and` or an `or` has none), a `for` over a
+range whose bound has no value as an integer or over a value that is not a
+list, a map or an integer, and a `:=`, a `var`, a `let` or a `const` whose
+value has none. The count covers the statements a stream's operators run:
+each counts once each time it happens, in the stream whose operator called
+the function, a `.process()` included. A statement that runs as the program
+loads, in a function that a top-level `var`, `let` or `:=` calls, counts
+nowhere. What each statement does then is in [Conditions](#conditions).
 
 An expression without a value outside a condition leaves its value out,
 and counts in `values_left_out`: each field an `.emit()`, a `.select()` or
@@ -819,7 +823,9 @@ a `let` or a `const` whose value has none binds nothing: the name keeps
 what it held (a parameter, what an earlier pass of a loop gave it) or,
 holding nothing, reads the event's field of that name. Each of these counts
 in the `statements_without_value` loss counter, once each time it happens,
-in the stream whose operator called the function. An `if` or a `while`
+in the stream whose operator called the function; one that runs as the
+program loads, in a function that a top-level `var`, `let` or `:=` calls,
+counts nowhere. An `if` or a `while`
 reads its condition as a `.where()` does, and counts when the condition
 does not hold for want of a value: a part of an `and` or an `or` without a
 value that makes it `false` counts too. An argument without a value reaches

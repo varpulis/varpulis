@@ -65,8 +65,11 @@ pub struct Losses {
     pub values_left_out: u64,
     /// Statements of a function body that decided on a value they lacked:
     /// an `if`, an `elif` or a `while` whose condition does not hold for
-    /// want of a value, a `for` with nothing to run over, a `:=`, a `var`,
-    /// a `let` or a `const` whose value has none. Once each time.
+    /// want of a value (it is not `true` or `false`, or it is `false`
+    /// because a part of an `and` or an `or` has none), a `for` over a range
+    /// whose bound has no value as an integer or over a value that is not a
+    /// list, a map or an integer, a `:=`, a `var`, a `let` or a `const` whose
+    /// value has none. Once each time a stream's operator runs one.
     pub statements_without_value: u64,
     /// Events whose time fields gave no time in an accepted form: placed at
     /// the latest time read of their type, else of any type, else at their

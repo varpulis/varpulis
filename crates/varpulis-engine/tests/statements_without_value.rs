@@ -158,12 +158,13 @@ fn a_while_without_a_value_stops_and_counts_once() {
     assert_eq!(statements(&losses), Some(1), "{losses:?}");
 }
 
-/// A `for` with nothing to run over runs no pass, counted once: a range
-/// whose bound has no value (`sqrt(-1.0)`, a missing `n` in `range(n)`), a
-/// missing list, and a string. A range of 2.0, a list of two and `range(3)`
-/// run their passes and count nothing.
+/// A `for` that cannot run over its value runs no pass, counted once: a
+/// range whose bound has no value (`0..sqrt(-1.0)`), no value at all
+/// (`range(n)` with no `n`, a missing list), and a string. A range to 2.0,
+/// a list of two and `range(3)` run their passes, and a range to 0.0,
+/// `range(0)` and an empty list run none: they count nothing.
 #[test]
-fn a_for_with_nothing_to_run_over_runs_no_pass_and_counts_once() {
+fn a_for_that_cannot_run_over_its_value_runs_no_pass_and_counts_once() {
     let vpl = format!(
         "fn upto(n: float) -> int:\n    var c = 0\n    for i in 0..n:\n        c := c + 1\n    return c\n\n\
          fn ranged(n: int) -> int:\n    var c = 0\n    for i in range(n):\n        c := c + 1\n    return c\n\n\
@@ -176,13 +177,14 @@ fn a_for_with_nothing_to_run_over_runs_no_pass_and_counts_once() {
             r#"{"k": 1, "v": -1.0, "n": 3, "xs": [1, 2]}"#,
             r#"{"k": 2, "v": 4.0}"#,
             r#"{"k": 3, "v": 4.0, "n": 3, "xs": "ab"}"#,
+            r#"{"k": 4, "v": 0.0, "n": 0, "xs": []}"#,
         ],
     );
-    assert_eq!(column(&emits, "upto"), [0, 2, 2]);
-    assert_eq!(column(&emits, "ranged"), [3, 0, 3]);
-    assert_eq!(column(&emits, "each"), [2, 0, 0]);
+    assert_eq!(column(&emits, "upto"), [0, 2, 2, 0]);
+    assert_eq!(column(&emits, "ranged"), [3, 0, 3, 0]);
+    assert_eq!(column(&emits, "each"), [2, 0, 0, 0]);
     // upto on the first event; ranged and each on the second; each on the
-    // third.
+    // third; nothing on the fourth.
     assert_eq!(statements(&losses), Some(4), "{losses:?}");
 }
 
@@ -328,6 +330,20 @@ fn a_for_over_a_range_past_the_integers_runs_no_pass_and_counts_once() {
     let (emits, losses) = run(&vpl, &[r#"{"k": 1, "n": 1e300}"#]);
     assert_eq!(column(&emits, "upto"), [0]);
     assert_eq!(statements(&losses), Some(1), "{losses:?}");
+}
+
+/// A statement that runs as the program loads counts nowhere: no stream's
+/// operator ran it. `f(null)`, called as the program loads to give the
+/// top-level `v` its value, runs an `if` whose condition has none.
+#[test]
+fn a_statement_the_load_runs_counts_nowhere() {
+    let vpl = format!(
+        "fn f(n: int) -> int:\n    if n > 0:\n        return 1\n    return 2\n\n\
+         var v = f(null)\n\n{X}stream S = X\n    .emit(k: k)\n"
+    );
+    let (emits, losses) = run(&vpl, &[r#"{"k": 1}"#]);
+    assert_eq!(column(&emits, "k"), [1]);
+    assert_eq!(statements(&losses), Some(0), "{losses:?}");
 }
 
 /// A statement with a value counts nothing: a function whose loop and
