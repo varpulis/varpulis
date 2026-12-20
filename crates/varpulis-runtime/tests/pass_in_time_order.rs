@@ -2022,8 +2022,9 @@ async fn the_waits_one_result_ends_come_in_time_order() {
 }
 
 /// `U` over `A`, its results two at a time through `C`, a count window
-/// whose events go on, into `V`, held back five minutes; `W`, over other
-/// events of `A`, held back three minutes.
+/// that gives one result for each two, at the time of the second, into
+/// `V`, held back five minutes; `W`, over other events of `A`, held back
+/// three minutes.
 const BELOW_A_COUNT: &str = "stream U = A
     .where(u == \"a\")
     .window(1m)
@@ -2032,6 +2033,8 @@ const BELOW_A_COUNT: &str = "stream U = A
 
 stream C = U
     .window(2)
+    .aggregate(g: last(g), n: sum(n))
+    .emit(g: g, n: n)
 
 stream V = C
     .watermark(out_of_order: 5m)
@@ -2048,15 +2051,15 @@ stream W = A
 ";
 
 /// `A` every ten seconds for four minutes, and once from `w`, then one
-/// event half an hour on. Before it, `C` has given `V` the first two
-/// results of `U` and holds the third. The event closes the window of `W`,
-/// due before the last window of `U`, which puts the pass in order; that
-/// window of `U`, whose result makes `C` give the third and the fourth; and
-/// the windows of `V`. `V` waits until `U` has closed all it has due, and
-/// counts each result of `U` in its window, none late, on both engines,
-/// one event at a time and in one batch.
+/// event half an hour on. Before it, `C` has given `V` its result for the
+/// first two results of `U` and holds the third. The event closes the
+/// window of `W`, due before the last window of `U`, which puts the pass in
+/// order; the first window of `V`; that window of `U`, whose result fills
+/// `C`; and the window of `V` that result falls in, which waits for it.
+/// `V` counts each result of `C` in its window, none late, on both
+/// engines, one event at a time and in one batch.
 #[tokio::test]
-async fn a_window_below_a_count_window_whose_events_go_on_waits_for_the_streams_above() {
+async fn a_window_below_a_count_window_waits_for_the_streams_above() {
     let src = format!("{AB}{BELOW_A_COUNT}");
     let mut input: Vec<Event> = (0..24).map(|i| ev("A", "a", "k", i * 10)).collect();
     input.insert(11, ev("A", "w", "k", 100));
@@ -2074,15 +2077,11 @@ async fn a_window_below_a_count_window_whose_events_go_on_waits_for_the_streams_
                     .expect(&what)
             };
             assert!(at("W@109999999999") < at("U@239999999999"), "{what}");
-            assert!(at("U@239999999999") < at("V@"), "{what}");
+            assert!(at("V@149999999998") < at("U@239999999999"), "{what}");
+            assert!(at("U@239999999999") < at("V@269999999998"), "{what}");
             assert_eq!(
                 run.of(&["V"]),
-                [
-                    "V@89999999998 c=1",
-                    "V@149999999998 c=1",
-                    "V@209999999998 c=1",
-                    "V@269999999998 c=1",
-                ],
+                ["V@149999999998 c=1", "V@269999999998 c=1"],
                 "{what}"
             );
             assert_eq!(run.late, 0, "{what}");

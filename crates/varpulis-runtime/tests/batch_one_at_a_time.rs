@@ -453,6 +453,13 @@ stream Q2 = Gap2
 /// The streams below `S` and a second windowed stream (see [`BELOW`]).
 const BELOW_TWO: [&str; 3] = ["J2", "P2", "Q2"];
 
+/// The streams below that close on the clock, which E017 refuses below a
+/// count window whose events go on (see [`GOES_ON`]).
+const ON_THE_CLOCK: [&str; 8] = ["W", "Z", "PW", "K", "Q", "M", "V", "Q2"];
+
+/// The shapes above that are count windows whose events go on.
+const GOES_ON: [&str; 1] = ["count goes on"];
+
 /// A generated program and what was chosen for it.
 struct Program {
     src: String,
@@ -476,6 +483,19 @@ fn program(rng: &mut Rng, shape: usize) -> Program {
         let pick = rng.below(BELOW.len());
         if !below.contains(&pick) {
             below.push(pick);
+        }
+    }
+    if GOES_ON.contains(&shape) {
+        // Below a count window whose events go on, each stream drawn that
+        // closes on the clock gives its place to the first one not drawn
+        // that takes its events in the order they arrive. Nothing more is
+        // drawn, so the cases after it are those drawn without it.
+        for i in 0..below.len() {
+            if ON_THE_CLOCK.contains(&BELOW[below[i]].0) {
+                below[i] = (0..BELOW.len())
+                    .find(|j| !ON_THE_CLOCK.contains(&BELOW[*j].0) && !below.contains(j))
+                    .expect("five streams below take their events in the order they arrive");
+            }
         }
     }
     let names: Vec<&str> = below.iter().map(|&i| BELOW[i].0).collect();
