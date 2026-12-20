@@ -146,28 +146,28 @@ pub fn unbounded_reads(program: &Program) -> Vec<UnboundedRead> {
             writers.entry(name).or_default().push(stream);
         }
     }
+    // The streams above each stream: the writers of the names it reads.
+    let parents: BTreeMap<&str, Vec<&str>> = reads
+        .iter()
+        .map(|(&stream, names)| {
+            let above = names
+                .iter()
+                .flat_map(|name| writers.get(name).into_iter().flatten().copied())
+                .collect();
+            (stream, above)
+        })
+        .collect();
+    let windows: BTreeMap<&str, Unbounded> = streams
+        .iter()
+        .filter_map(|(&name, &(source, ops))| Some((name, goes_on(source, ops)?)))
+        .collect();
+    let mut first = BTreeMap::new();
     let mut found = Vec::new();
     for (&reader, &(source, ops)) in &streams {
         if !closes_on_the_clock(&patterns, source, ops) {
             continue;
         }
-        // Every stream above the reader, through any chain of streams.
-        let mut above: BTreeSet<&str> = BTreeSet::new();
-        let mut todo = vec![reader];
-        while let Some(stream) = todo.pop() {
-            for name in reads.get(stream).into_iter().flatten() {
-                for &writer in writers.get(name).into_iter().flatten() {
-                    if above.insert(writer) {
-                        todo.push(writer);
-                    }
-                }
-            }
-        }
-        let window = above.into_iter().find_map(|name| {
-            let &(source, ops) = streams.get(name).filter(|_| name != reader)?;
-            Some((name, goes_on(source, ops)?))
-        });
-        if let Some((window, kind)) = window {
+        if let Some((window, kind)) = first_above(reader, &parents, &windows, &mut first) {
             found.push(UnboundedRead {
                 reader: reader.to_string(),
                 window: window.to_string(),
@@ -178,6 +178,47 @@ pub fn unbounded_reads(program: &Program) -> Vec<UnboundedRead> {
     found
 }
 
+/// The first stream by name above `stream`, through any chain of streams,
+/// whose window's events go on, with that window.
+///
+/// Each stream's is worked out once, from those of the streams it reads,
+/// and kept in `first`: the work grows with the reads of the program, not
+/// with its readers times the streams above each. In a circle, which the
+/// load refuses first (E042), a stream met again on the way up adds nothing,
+/// and a stream that reads its own events is not the window above itself.
+fn first_above<'a>(
+    stream: &'a str,
+    parents: &BTreeMap<&'a str, Vec<&'a str>>,
+    windows: &BTreeMap<&'a str, Unbounded>,
+    first: &mut BTreeMap<&'a str, Option<(&'a str, Unbounded)>>,
+) -> Option<(&'a str, Unbounded)> {
+    let above = |name: &str| parents.get(name).into_iter().flatten().copied();
+    let mut on_the_way: BTreeSet<&str> = BTreeSet::new();
+    // Each stream, and whether the streams above it are worked out.
+    let mut todo = vec![(stream, false)];
+    while let Some((name, ready)) = todo.pop() {
+        if first.contains_key(name) {
+            continue;
+        }
+        if !ready {
+            if on_the_way.insert(name) {
+                todo.push((name, true));
+                todo.extend(above(name).map(|parent| (parent, false)));
+            }
+            continue;
+        }
+        let best = above(name)
+            .filter(|&parent| parent != name)
+            .flat_map(|parent| {
+                let own = windows.get(parent).map(|&kind| (parent, kind));
+                own.into_iter().chain(first.get(parent).copied().flatten())
+            })
+            .min_by_key(|&(name, _)| name);
+        first.insert(name, best);
+    }
+    first.get(stream).copied().flatten()
+}
+
 /// Each stream that closes on the clock and reads a session window or a
 /// count window whose events go on, refused.
 pub(super) fn check_session_reads(v: &mut Validator, program: &Program) {
@@ -185,13 +226,15 @@ pub(super) fn check_session_reads(v: &mut Validator, program: &Program) {
     if found.is_empty() {
         return;
     }
-    let span_of = |stream: &str| {
-        program
-            .statements
-            .iter()
-            .find(|s| matches!(&s.node, Stmt::StreamDecl { name, .. } if name == stream))
-            .map_or(Span::new(0, 0), |s| s.span)
-    };
+    let spans: BTreeMap<&str, Span> = program
+        .statements
+        .iter()
+        .filter_map(|s| match &s.node {
+            Stmt::StreamDecl { name, .. } => Some((name.as_str(), s.span)),
+            _ => None,
+        })
+        .collect();
+    let span_of = |stream: &str| spans.get(stream).copied().unwrap_or(Span::new(0, 0));
     for read in found {
         v.diagnostics.push(Diagnostic {
             severity: Severity::Error,

@@ -2859,6 +2859,20 @@ fn a_stream_that_closes_on_the_clock_reads_no_session_window_whose_events_go_on(
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A stream that reads its own events is refused as a circle (E042), and
+/// E017 does not name it as the window above itself.
+#[test]
+fn a_stream_that_reads_itself_is_not_the_window_above_it() {
+    for vpl in [
+        "stream S = S\n    .window(session: 5m)\n    .window(1m)\n",
+        "stream S = S\n    .window(3)\n    .window(1m)\n",
+    ] {
+        let found = validate_vpl(vpl);
+        assert!(has_code(&found, "E042"), "{vpl}: {found:?}");
+        assert!(!has_code(&found, "E017"), "{vpl}: {found:?}");
+    }
+}
+
 /// The events a `.process()` makes keep the type their `emit` names, and
 /// E017 follows them: a count window whose events go on, made into other
 /// events by its own `.process()` or by the `.process()` of a stream below
