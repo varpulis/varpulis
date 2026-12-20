@@ -2990,48 +2990,244 @@ fn parse_lambda_expr(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr> {
     })
 }
 
-fn parse_lambda_block(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr> {
-    let mut stmts = Vec::new();
-    let mut final_expr = None;
+/// What a lambda's block holds, as the errors about one say it.
+const LAMBDA_BLOCK_HOLDS: &str =
+    "the block holds `let` and `var` declarations, then the expression that gives its value";
 
-    for p in pair.into_inner() {
-        match p.as_rule() {
-            Rule::statement => {
-                // Check if it's a var_decl to extract for Block
-                let stmt = parse_statement(p)?;
-                match &stmt.node {
-                    Stmt::VarDecl {
-                        mutable,
-                        name,
-                        ty,
-                        value,
-                    } => {
-                        stmts.push((name.clone(), ty.clone(), value.clone(), *mutable));
-                    }
-                    Stmt::Expr(e) => {
-                        // Last expression becomes result
-                        final_expr = Some(e.clone());
-                    }
-                    _ => {
-                        // Other statements - treat as expression if possible
-                    }
-                }
-            }
-            _ => {
-                // Expression at end of block
-                final_expr = Some(parse_expr_inner(p)?);
-            }
+/// The hint for a statement a `fn` can hold and a lambda's block cannot.
+const LAMBDA_BLOCK_IN_A_FN: &str = "write the statements in a `fn` and call it from the lambda";
+
+/// The hint for a declaration in a lambda's block.
+const LAMBDA_BLOCK_AT_TOP_LEVEL: &str = "write it at the top level of the program";
+
+/// A lambda's block: `let` and `var` declarations, then the expression
+/// that gives the lambda's value.
+///
+/// The grammar reads any statement between the braces, so that the error
+/// names the one the block does not hold. The lambda runs each declaration,
+/// then the expression. Any other statement (`const`, `:=`, an `if` block,
+/// a loop, `return`, `emit`, a declaration) is refused, and so are an
+/// expression before the last, whose value nothing reads, and a block that
+/// does not end with an expression, an empty one included.
+///
+/// The error is the first in source order. A statement or an expression the
+/// block does not hold is refused where it starts, ahead of any error inside
+/// it or after it. An error inside a declaration or inside the block's
+/// expression is the block's error. A block with no expression is refused
+/// on its closing brace.
+fn parse_lambda_block(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr> {
+    let closing_brace = source_span(&pair).end.saturating_sub(1);
+    let items: Vec<_> = pair.into_inner().collect();
+    let count = items.len();
+    let mut stmts = Vec::new();
+    let mut result = None;
+
+    for (index, item) in items.into_iter().enumerate() {
+        let at = source_span(&item).start;
+        // The rule of the statement the item is. The grammar's `expr?` after
+        // the statements reads an expression; `statement` reads every
+        // expression first.
+        let is_statement = item.as_rule() == Rule::statement;
+        let rule = if is_statement {
+            item.clone()
+                .into_inner()
+                .next()
+                .map(|inner| inner.as_rule())
+        } else {
+            Some(Rule::expr_stmt)
+        };
+        if rule == Some(Rule::expr_stmt) && index + 1 < count {
+            return Err(lambda_block_error(
+                at,
+                "an expression before the end of a lambda's block: \
+                 only the last one gives the block's value"
+                    .to_string(),
+                "name its value with `let` for the rest of the block to read, \
+                 or write the statements in a `fn` and call it from the lambda",
+            ));
         }
+        let parsed = if is_statement {
+            parse_statement(item).map(|stmt| stmt.node)
+        } else {
+            parse_expr_inner(item).map(Stmt::Expr)
+        };
+        let stmt = match parsed {
+            Ok(stmt) => stmt,
+            // An error inside a statement the block does not hold sits after
+            // the statement's start, where the statement is refused.
+            Err(inside) => {
+                return Err(match rule.and_then(NotInALambdaBlock::of_rule) {
+                    Some(statement) => statement.error(at),
+                    None => inside,
+                })
+            }
+        };
+        let statement = match stmt {
+            Stmt::VarDecl {
+                mutable,
+                name,
+                ty,
+                value,
+            } => {
+                stmts.push((name, ty, value, mutable));
+                continue;
+            }
+            Stmt::Expr(e) => {
+                result = Some(e);
+                continue;
+            }
+            Stmt::ConstDecl { .. } => NotInALambdaBlock::Const,
+            Stmt::Assignment { .. } => NotInALambdaBlock::Assignment,
+            Stmt::If { .. } => NotInALambdaBlock::IfBlock,
+            Stmt::For { .. } => NotInALambdaBlock::For,
+            Stmt::While { .. } => NotInALambdaBlock::While,
+            Stmt::Return(_) => NotInALambdaBlock::Return,
+            Stmt::Break => NotInALambdaBlock::Break,
+            Stmt::Continue => NotInALambdaBlock::Continue,
+            Stmt::Emit { .. } => NotInALambdaBlock::Emit,
+            Stmt::FnDecl { .. } => NotInALambdaBlock::Fn,
+            Stmt::StreamDecl { .. } => NotInALambdaBlock::Stream,
+            Stmt::EventDecl { .. } => NotInALambdaBlock::Event,
+            Stmt::TypeDecl { .. } => NotInALambdaBlock::Type,
+            Stmt::PatternDecl { .. } => NotInALambdaBlock::Pattern,
+            Stmt::ConnectorDecl { .. } => NotInALambdaBlock::Connector,
+            Stmt::ContextDecl { .. } => NotInALambdaBlock::Context,
+            Stmt::Config { .. } => NotInALambdaBlock::Config,
+            Stmt::Import { .. } | Stmt::ImportWasmFn { .. } => NotInALambdaBlock::Import,
+        };
+        return Err(statement.error(at));
     }
 
-    // If we have variable declarations, wrap in a Block expression
+    let Some(result) = result else {
+        return Err(if stmts.is_empty() {
+            lambda_block_error(
+                closing_brace,
+                format!("an empty lambda's block: {LAMBDA_BLOCK_HOLDS}"),
+                "a `{` right after `=>` opens a block: write `=> null` for a lambda \
+                 that gives null, or `=> ({})` for one that gives an empty map",
+            )
+        } else {
+            lambda_block_error(
+                closing_brace,
+                format!(
+                    "a lambda's block that does not end with an expression: {LAMBDA_BLOCK_HOLDS}"
+                ),
+                "end the block with the expression that gives the lambda's value",
+            )
+        });
+    };
     if stmts.is_empty() {
-        Ok(final_expr.unwrap_or(Expr::Null))
+        Ok(result)
     } else {
         Ok(Expr::Block {
             stmts,
-            result: Box::new(final_expr.unwrap_or(Expr::Null)),
+            result: Box::new(result),
         })
+    }
+}
+
+/// A statement a lambda's block does not hold.
+enum NotInALambdaBlock {
+    Const,
+    Assignment,
+    IfBlock,
+    For,
+    While,
+    Return,
+    Break,
+    Continue,
+    Emit,
+    Fn,
+    Stream,
+    Event,
+    Type,
+    Pattern,
+    Connector,
+    Context,
+    Config,
+    Import,
+}
+
+impl NotInALambdaBlock {
+    /// The statement of grammar rule `rule`, for one whose parse stops on an
+    /// error inside it: the statements that hold an expression or a config
+    /// value. The other statements the block does not hold have nothing in
+    /// them that stops their parse.
+    fn of_rule(rule: Rule) -> Option<Self> {
+        Some(match rule {
+            Rule::const_decl => Self::Const,
+            Rule::assignment_stmt => Self::Assignment,
+            Rule::if_stmt => Self::IfBlock,
+            Rule::for_stmt => Self::For,
+            Rule::while_stmt => Self::While,
+            Rule::return_stmt => Self::Return,
+            Rule::emit_stmt => Self::Emit,
+            Rule::fn_decl => Self::Fn,
+            Rule::stream_decl => Self::Stream,
+            Rule::pattern_decl => Self::Pattern,
+            Rule::connector_decl => Self::Connector,
+            Rule::config_block => Self::Config,
+            _ => return None,
+        })
+    }
+
+    /// The error for this statement at `position`, where it starts: what it
+    /// is, what the block holds, and what to write in its place.
+    fn error(self, position: usize) -> ParseError {
+        let (what, hint) = match self {
+            Self::Const => (
+                "a `const`",
+                "write `let`: in a block, `let` names a value for the rest of the block",
+            ),
+            Self::Assignment => ("an assignment `:=`", LAMBDA_BLOCK_IN_A_FN),
+            Self::IfBlock => (
+                "an `if` block",
+                "for a value, write an `if` expression, `if c then x else y`; \
+                 for statements, write them in a `fn` and call it from the lambda",
+            ),
+            Self::For => ("a `for` loop", LAMBDA_BLOCK_IN_A_FN),
+            Self::While => ("a `while` loop", LAMBDA_BLOCK_IN_A_FN),
+            Self::Return => (
+                "a `return`",
+                "end the block with the value, without `return`; for a `return` \
+                 before the end, write the statements in a `fn` and call it from the lambda",
+            ),
+            Self::Break => ("a `break`", LAMBDA_BLOCK_IN_A_FN),
+            Self::Continue => ("a `continue`", LAMBDA_BLOCK_IN_A_FN),
+            Self::Emit => (
+                "an `emit`",
+                "write it in a `fn` that a `.process()` calls: an `emit` makes an event there",
+            ),
+            Self::Fn => (
+                "a `fn` declaration",
+                "declare the `fn` at the top level of the program, and call it from the lambda",
+            ),
+            Self::Stream => ("a `stream` declaration", LAMBDA_BLOCK_AT_TOP_LEVEL),
+            Self::Event => ("an `event` declaration", LAMBDA_BLOCK_AT_TOP_LEVEL),
+            Self::Type => ("a `type` declaration", LAMBDA_BLOCK_AT_TOP_LEVEL),
+            Self::Pattern => ("a `pattern` declaration", LAMBDA_BLOCK_AT_TOP_LEVEL),
+            Self::Connector => ("a `connector` declaration", LAMBDA_BLOCK_AT_TOP_LEVEL),
+            Self::Context => ("a `context` declaration", LAMBDA_BLOCK_AT_TOP_LEVEL),
+            Self::Config => ("a `config` block", LAMBDA_BLOCK_AT_TOP_LEVEL),
+            Self::Import => ("an `import`", LAMBDA_BLOCK_AT_TOP_LEVEL),
+        };
+        lambda_block_error(
+            position,
+            format!("{what} in a lambda's block: {LAMBDA_BLOCK_HOLDS}"),
+            hint,
+        )
+    }
+}
+
+/// The error for what a lambda's block does not hold, at `position` in the
+/// caller's source. [`line_of`] gives its line and column.
+fn lambda_block_error(position: usize, message: String, hint: &str) -> ParseError {
+    ParseError::Located {
+        line: 0,
+        column: 0,
+        position,
+        message,
+        hint: Some(hint.to_string()),
     }
 }
 

@@ -246,7 +246,7 @@ primary         ::= literal
                   | QUOTED_NAME
                   | '(' expr ')'
                   | '[' expr_list? ']'
-                  | '{' map_entries? '}'
+                  | '{' map_entries? '}'       (* right after '=>', see lambda_body *)
                   | lambda
                   | if_expr
                   | match_expr
@@ -254,9 +254,14 @@ primary         ::= literal
 literal         ::= INTEGER | FLOAT | STRING | DURATION | TIMESTAMP
                   | 'true' | 'false' | 'null'
 
-lambda          ::= IDENTIFIER '=>' expr
-                  | '(' param_list? ')' '=>' expr
-                  | '(' param_list? ')' '=>' block
+lambda          ::= IDENTIFIER '=>' lambda_body
+                  | '(' param_list? ')' '=>' lambda_body
+
+lambda_body     ::= '{' (('let' | 'var') IDENTIFIER (':' type)? '=' expr)* expr '}'
+                  | expr
+                                               (* a '{' right after '=>' opens the block, '{}'
+                                                  included, unless the braces hold map_entries;
+                                                  an empty map is written '({})' *)
 
 if_expr         ::= 'if' expr 'then' expr 'else' expr
 

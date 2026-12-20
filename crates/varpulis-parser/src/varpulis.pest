@@ -39,8 +39,9 @@ top_level_statement = {
     | assignment_stmt
 }
 
-// Statements allowed inside function bodies, blocks, and lambdas.
-// Includes expression statements for `let x = expr; x + 1` style code.
+// Statements allowed inside function bodies and blocks. A lambda's block
+// reads them too, so that the parser can name what it does not hold: it holds
+// `let` and `var` declarations, then the expression that gives its value.
 statement = {
     context_decl
     | connector_decl
@@ -466,7 +467,10 @@ wasm_param = { identifier ~ ":" ~ type_expr }
 
 expr = { lambda_expr | range_expr }
 
-// Lambda: (x) => expr or x => expr or (x) => { statements }
+// Lambda: (x) => expr, x => expr, or x => { ... }, a block of `let` and `var`
+// declarations, then one expression. The block reads any statement, and the
+// parser refuses the ones it does not hold. Braces right after `=>` are a
+// block, `{}` included, unless they hold a map's entries.
 lambda_expr = {
     (("(" ~ identifier_list? ~ ")") | identifier) ~ "=>" ~ (lambda_block | expr)
 }

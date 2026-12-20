@@ -241,6 +241,16 @@ events:
 expect:
 Deep { id: 1 }
 
+example: stream Discounted = Basket
+says: A lambda's block: "`let` and `var` declarations, then the expression
+  that gives the lambda's value"; "A basket of `[10.0, 20.0]` gives `total:
+  27.0`". builtins.md: `arr.map(x => expr)` "Transform with lambda",
+  `arr.sum()` "Numeric sum". Each price less a tenth of it: 9.0 and 18.0.
+events:
+@0s Basket { prices: [10.0, 20.0] }
+expect:
+Discounted { total: 27.0 }
+
 example: stream Sorted = Reading
 says: What a `.process()` gives: "Each `emit T(...)` statement the call runs
   ... makes an event of type `T` with the fields it names"; "`Sorted` gives
