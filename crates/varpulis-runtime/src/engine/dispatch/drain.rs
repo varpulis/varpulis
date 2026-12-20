@@ -42,6 +42,8 @@ use super::super::budget::{InputId, Inputs};
 use super::super::pipeline;
 use super::super::trace::TraceEntry;
 use super::super::types::{StreamDefinition, StreamProcessResult};
+#[cfg(feature = "async-runtime")]
+use super::super::{OutputChannel, ToOutput};
 use super::{
     date_aggregates, output_routed, undate_aggregates, CloseAt, Emitted, Engine, PassHold,
     WindowCloser, CLOSES_AT_ONCE,
@@ -767,14 +769,21 @@ impl Engine {
         }
         let result = result?;
         let forward_outputs = result.emitted_events.is_empty() && forwards;
-        for event in result.emitted_events {
+        // What a close emits takes its output form at once, under the
+        // close's meter, as a close on the clock sends it: the copy it
+        // needs while the streams below hold the event is paid now.
+        for event in &result.emitted_events {
             self.output_events_emitted += 1;
-            drain.emit(event, place, input);
+            if let Some(output) = self.output_form(event) {
+                drain.emit(output, place, input);
+            }
         }
         if forward_outputs {
             for output in &result.output_events {
                 self.output_events_emitted += 1;
-                drain.emit(Arc::clone(output), place, input);
+                if let Some(output) = self.output_form(output) {
+                    drain.emit(output, place, input);
+                }
             }
         } else {
             self.output_events_emitted += result.sink_events_sent;
@@ -783,6 +792,22 @@ impl Engine {
             drain.give(event, place, 1, input);
         }
         Ok(())
+    }
+
+    /// `event` in the form the output channel takes, under the meter in
+    /// force: a copy when the channel takes events of its own, which counts
+    /// in `calls_cut` and is `None` past the bytes the input event has left
+    /// (async-runtime only).
+    fn output_form(&mut self, event: &SharedEvent) -> Option<SharedEvent> {
+        let output = match &self.output_channel {
+            Some(OutputChannel::Discard) => return Some(Arc::clone(event)),
+            Some(OutputChannel::Shared(_)) => event.shared(),
+            Some(OutputChannel::Owned(_)) | None => event.owned().map(Arc::new),
+        };
+        if output.is_none() {
+            self.copies_cut += 1;
+        }
+        output
     }
 
     /// [`Self::drain_read`] on the async runtime, as the chain of an input
