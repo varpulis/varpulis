@@ -2742,6 +2742,8 @@ impl Engine {
                     // restores it (`PartitionedWindowCheckpoint::key`). A
                     // count window reads no time: its events alone, and
                     // the count since its last result for a sliding one.
+                    // The earliest time each key holds, which holds back
+                    // the clocks below, follows from them.
                     RuntimeOp::PartitionedWindow(pw) => {
                         pw.windows.clear();
                         for (text, pcp) in &wcp.partitions {
@@ -2756,6 +2758,7 @@ impl Engine {
                             });
                             pw.windows.insert(key, window);
                         }
+                        pw.note_restored();
                     }
                     RuntimeOp::PartitionedSlidingCountWindow(pw) => {
                         pw.windows.clear();
@@ -2772,6 +2775,7 @@ impl Engine {
                             });
                             pw.windows.insert(key, window);
                         }
+                        pw.note_restored();
                     }
                     _ => {}
                 }

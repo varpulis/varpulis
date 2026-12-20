@@ -2,9 +2,10 @@
 //!
 //! This module contains all the structs, enums and type definitions used by the engine.
 
-use std::collections::HashMap;
+use std::collections::{btree_map, BTreeMap, HashMap};
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use varpulis_core::ast::{ConfigValue, Expr, SasePatternExpr};
@@ -838,15 +839,60 @@ pub struct StreamProcessResult {
     pub sink_events_sent: u64,
 }
 
+/// The earliest time each key's count window holds, kept by time with how
+/// many keys hold it: the earliest of them all comes without going through
+/// the keys.
+#[derive(Debug, Default)]
+pub struct HeldByKey(BTreeMap<DateTime<Utc>, usize>);
+
+impl HeldByKey {
+    /// A key's earliest time went from `was` to `now`.
+    fn moved(&mut self, was: Option<DateTime<Utc>>, now: Option<DateTime<Utc>>) {
+        if was == now {
+            return;
+        }
+        if let Some(was) = was {
+            if let btree_map::Entry::Occupied(mut keys) = self.0.entry(was) {
+                if *keys.get() > 1 {
+                    *keys.get_mut() -= 1;
+                } else {
+                    keys.remove();
+                }
+            }
+        }
+        if let Some(now) = now {
+            *self.0.entry(now).or_default() += 1;
+        }
+    }
+
+    /// The earliest of the keys' earliest times.
+    fn earliest(&self) -> Option<DateTime<Utc>> {
+        self.0.keys().next().copied()
+    }
+
+    /// Worked out anew from each key's earliest time.
+    fn of(times: impl Iterator<Item = Option<DateTime<Utc>>>) -> Self {
+        let mut held = Self::default();
+        for at in times {
+            held.moved(None, at);
+        }
+        held
+    }
+}
+
 /// A count window per value of a key field, `.partition_by(<field>)`.
 /// Two events share a key when `==` calls their values equal; an event
 /// without the field joins no window, and is counted in `without_key`.
 pub struct PartitionedWindowState {
     pub partition_key: String,
     pub window_size: usize, // For count-based windows
+    /// Each key's window. One put here other than by [`Self::add`] calls
+    /// for [`Self::note_restored`].
     pub windows: FxHashMap<PartitionKey, CountWindow>,
     /// Events dropped for want of the key field.
     pub without_key: u64,
+    /// The earliest time each key's window holds.
+    held: HeldByKey,
 }
 
 impl PartitionedWindowState {
@@ -856,6 +902,7 @@ impl PartitionedWindowState {
             window_size,
             windows: FxHashMap::default(),
             without_key: 0,
+            held: HeldByKey::default(),
         }
     }
 
@@ -870,7 +917,22 @@ impl PartitionedWindowState {
             .entry(key)
             .or_insert_with(|| CountWindow::new(self.window_size));
 
-        window.add_shared(event)
+        let was = window.earliest_held();
+        let given = window.add_shared(event);
+        self.held.moved(was, window.earliest_held());
+        given
+    }
+
+    /// The earliest time of an event any key's window holds
+    /// ([`CountWindow::earliest_held`]).
+    pub fn earliest_held(&self) -> Option<DateTime<Utc>> {
+        self.held.earliest()
+    }
+
+    /// After the windows were put back from a snapshot: the earliest time
+    /// each holds, worked out anew.
+    pub fn note_restored(&mut self) {
+        self.held = HeldByKey::of(self.windows.values().map(CountWindow::earliest_held));
     }
 }
 
@@ -880,9 +942,13 @@ pub struct PartitionedSlidingCountWindowState {
     pub partition_key: String,
     pub window_size: usize,
     pub slide_size: usize,
+    /// Each key's window. One put here other than by [`Self::add`] calls
+    /// for [`Self::note_restored`].
     pub windows: FxHashMap<PartitionKey, SlidingCountWindow>,
     /// Events dropped for want of the key field.
     pub without_key: u64,
+    /// The earliest time each key's window gives again.
+    held: HeldByKey,
 }
 
 impl PartitionedSlidingCountWindowState {
@@ -893,6 +959,7 @@ impl PartitionedSlidingCountWindowState {
             slide_size,
             windows: FxHashMap::default(),
             without_key: 0,
+            held: HeldByKey::default(),
         }
     }
 
@@ -907,7 +974,22 @@ impl PartitionedSlidingCountWindowState {
             .entry(key)
             .or_insert_with(|| SlidingCountWindow::new(self.window_size, self.slide_size));
 
-        window.add_shared(event)
+        let was = window.earliest_held();
+        let given = window.add_shared(event);
+        self.held.moved(was, window.earliest_held());
+        given
+    }
+
+    /// The earliest time of an event any key's window gives again
+    /// ([`SlidingCountWindow::earliest_held`]).
+    pub fn earliest_held(&self) -> Option<DateTime<Utc>> {
+        self.held.earliest()
+    }
+
+    /// After the windows were put back from a snapshot: the earliest time
+    /// each gives again, worked out anew.
+    pub fn note_restored(&mut self) {
+        self.held = HeldByKey::of(self.windows.values().map(SlidingCountWindow::earliest_held));
     }
 }
 
@@ -1922,5 +2004,102 @@ mod loss_counters_tests {
             since.iter().map(|(_, count)| count).collect::<Vec<_>>(),
             vec![1, 2, 3, 4, 3, 6, 7, 8, 0, 10, 11]
         );
+    }
+}
+
+#[cfg(test)]
+mod held_by_key_tests {
+    use std::sync::Arc;
+
+    use chrono::{DateTime, Duration};
+
+    use super::{PartitionedSlidingCountWindowState, PartitionedWindowState};
+    use crate::event::Event;
+    use crate::window::{CountWindow, SlidingCountWindow};
+
+    /// A count window per key holds back to the earliest time any key's
+    /// window holds, as events come in, fill windows and slide them; and
+    /// so it does once windows put back from a snapshot are noted, as
+    /// events go on coming in.
+    #[test]
+    fn a_count_window_per_key_holds_the_earliest_of_its_keys() {
+        let base = DateTime::from_timestamp(1_600_000_000, 0).unwrap();
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (size, slide) in [(1, 1), (2, 1), (3, 2), (2, 3)] {
+            let mut count = PartitionedWindowState::new("k".into(), size);
+            let mut sliding = PartitionedSlidingCountWindowState::new("k".into(), size, slide);
+            let mut restored: Option<(PartitionedWindowState, PartitionedSlidingCountWindowState)> =
+                None;
+            for i in 0..400 {
+                let event = Arc::new(
+                    Event::new("T")
+                        .with_timestamp(base + Duration::seconds((next() % 60) as i64))
+                        .with_field("k", (next() % 4) as i64),
+                );
+                count.add(Arc::clone(&event));
+                sliding.add(Arc::clone(&event));
+                let want = count
+                    .windows
+                    .values()
+                    .filter_map(CountWindow::earliest_held)
+                    .min();
+                assert_eq!(count.earliest_held(), want, "count {size}, event {i}");
+                let want_sliding = sliding
+                    .windows
+                    .values()
+                    .filter_map(SlidingCountWindow::earliest_held)
+                    .min();
+                assert_eq!(
+                    sliding.earliest_held(),
+                    want_sliding,
+                    "sliding {size}/{slide}, event {i}"
+                );
+                if let Some((count_back, sliding_back)) = restored.as_mut() {
+                    count_back.add(Arc::clone(&event));
+                    sliding_back.add(event);
+                    assert_eq!(
+                        count_back.earliest_held(),
+                        want,
+                        "count {size} put back, {i}"
+                    );
+                    assert_eq!(
+                        sliding_back.earliest_held(),
+                        want_sliding,
+                        "sliding {size}/{slide} put back, event {i}"
+                    );
+                } else if i == 200 {
+                    // Put back as a restore does: each key's window from its
+                    // own snapshot, then noted.
+                    let mut count_back = PartitionedWindowState::new("k".into(), size);
+                    for (key, window) in &count.windows {
+                        let mut back = CountWindow::new(size);
+                        back.restore(&window.checkpoint());
+                        count_back.windows.insert(key.clone(), back);
+                    }
+                    count_back.note_restored();
+                    assert_eq!(count_back.earliest_held(), want, "count {size} put back");
+                    let mut sliding_back =
+                        PartitionedSlidingCountWindowState::new("k".into(), size, slide);
+                    for (key, window) in &sliding.windows {
+                        let mut back = SlidingCountWindow::new(size, slide);
+                        back.restore(&window.checkpoint());
+                        sliding_back.windows.insert(key.clone(), back);
+                    }
+                    sliding_back.note_restored();
+                    assert_eq!(
+                        sliding_back.earliest_held(),
+                        want_sliding,
+                        "sliding {size}/{slide} put back"
+                    );
+                    restored = Some((count_back, sliding_back));
+                }
+            }
+        }
     }
 }

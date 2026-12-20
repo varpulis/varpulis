@@ -484,6 +484,23 @@ fn shortest_within(stream: &StreamDefinition) -> Option<Duration> {
     Some(Duration::from_std(within).unwrap_or(Duration::MAX))
 }
 
+/// The earliest time of an event the count window of `stream` holds and
+/// gives at that time once it fills, however far the clocks have gone by
+/// then: for a sliding count window, the earliest of those its next result
+/// gives again, and for a count window per key, the earliest of its keys'.
+/// `None` while it holds none, and for a stream with no count window. It
+/// holds back the streams below when the window's events go on
+/// ([`count_window_goes_on`]).
+pub(super) fn held_since(stream: &StreamDefinition) -> Option<DateTime<Utc>> {
+    stream.operations.iter().find_map(|op| match op {
+        RuntimeOp::Window(WindowType::Count(w)) => Some(w.earliest_held()),
+        RuntimeOp::Window(WindowType::SlidingCount(w)) => Some(w.earliest_held()),
+        RuntimeOp::PartitionedWindow(w) => Some(w.earliest_held()),
+        RuntimeOp::PartitionedSlidingCountWindow(w) => Some(w.earliest_held()),
+        _ => None,
+    })?
+}
+
 /// Whether a count window of `stream` passes its events on without an
 /// `.aggregate()` after it.
 pub(super) fn count_window_goes_on(stream: &StreamDefinition) -> bool {

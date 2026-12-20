@@ -997,6 +997,29 @@ does not keep the state of a `.forecast()` (above).
   alias in a condition, and `calls_a_function`: the validator and the
   pattern engine share them.
 
+### Fixed: the streams below a count window wait for the events it holds
+
+- A count window whose events go on, with no `.aggregate()` after it,
+  gives each event it holds at its own time once it fills, however far
+  the clocks have gone by then. A stream below it that closes on the
+  clock, a session window or a time window, by key or not, keeps its
+  clock no later than the earliest event the window holds: for a sliding
+  count window, the earliest of those its next result gives again, and
+  for a count window per key, the earliest that any key's window holds.
+  The streams in between hold it further behind, as they hold a type's
+  clock. So it takes those events in its windows as it takes the same
+  events fed from outside in time order, whether it reads the window by
+  its name or by the type of its `.emit as`: one event at a time or in
+  batches, on both engines, from a snapshot and across a reload.
+- A count window that does not fill, or a key that gets no more events,
+  holds the streams below it back until it fills, or until the end of the
+  input.
+- `.allowed_lateness()` below such a window judges an event on the same
+  clock.
+- Each window keeps the earliest time it holds as events come in and go
+  out, and a count window per key keeps its keys' by time: the clocks read
+  it without going through the events or the keys.
+
 ### Fixed: what a sweep closes reaches the streams below
 
 - A session that a sweep of the wall clock closes
