@@ -11,6 +11,7 @@ use varpulis_core::ast::{EmissionMode as AstEmissionMode, *};
 use varpulis_core::span::{Span, Spanned};
 use varpulis_core::types::Type;
 
+use crate::continuation::JoinedLine;
 use crate::error::{ParseError, ParseResult};
 use crate::helpers::{parse_duration, timestamp_literal};
 use crate::indent::{
@@ -876,6 +877,10 @@ fn parse_inner(source: &str) -> ParseResult<Program> {
         locate_error(convert_pest_error(e), source, &map)
     })?;
 
+    // A line that would continue the statement above it, while indented no
+    // further than the line where that statement starts.
+    let joined = crate::continuation::first_joined_line(pairs.clone(), &preprocessed, source, &map);
+
     // Spans made while building the AST go through the map; positions in
     // errors raised while building it come from those spans.
     let _guard = SourceMapGuard::install(map);
@@ -885,11 +890,16 @@ fn parse_inner(source: &str) -> ParseResult<Program> {
         if pair.as_rule() == Rule::program {
             for inner in pair.into_inner() {
                 if inner.as_rule() == Rule::top_level_statement {
-                    statements
-                        .push(parse_top_level_statement(inner).map_err(|e| line_of(e, source))?);
+                    statements.push(
+                        parse_top_level_statement(inner)
+                            .map_err(|e| line_of(first_error(e, joined), source))?,
+                    );
                 }
             }
         }
+    }
+    if let Some(line) = joined {
+        return Err(line_of(line.error(), source));
     }
 
     // Fold, put the program's constants where streams read them, fold again
@@ -910,6 +920,20 @@ fn parse_inner(source: &str) -> ParseResult<Program> {
         other => other,
     })?;
     Ok(crate::optimize::fold_program(program))
+}
+
+/// The first in source order of `error`, raised while building the AST,
+/// and the error for the `joined` line: the builder's when it places it
+/// before the line, the line's otherwise.
+fn first_error(error: ParseError, joined: Option<JoinedLine>) -> ParseError {
+    let builder_first = matches!(
+        (&error, joined),
+        (ParseError::Located { position, .. }, Some(line)) if *position < line.position
+    );
+    match joined {
+        Some(line) if !builder_first => line.error(),
+        _ => error,
+    }
 }
 
 /// The line and column of an error raised while building the AST at a

@@ -78,6 +78,8 @@
 /// Parse error types with source location information.
 /// Top-level constants substituted into the expressions streams evaluate.
 mod constants;
+/// Lines that would continue the statement above them.
+mod continuation;
 pub mod error;
 /// Compile-time expansion of top-level `for` loops in VPL source.
 pub mod expand;

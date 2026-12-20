@@ -11,6 +11,36 @@
 */
 ```
 
+## Lines and statements
+
+A statement can go on over several lines. A line that starts with `(`, `[`
+or `-` can start a statement, and can also continue the expression above
+it as a call, an index or a subtraction. Indented further than the line
+where the statement above starts, it continues that statement:
+
+```vpl
+let net = gross
+    - fees
+```
+
+Indented no further, it is refused by the parser, so by `varpulis check`
+and at load, at the line and column where it starts:
+
+```vpl
+fn net(gross: float, fees: float) -> float:
+    let net = gross
+    -fees
+    return net
+```
+
+Indent such a line further to continue the statement. To start a
+statement, begin it otherwise: for a value, `return` in a `fn`, a `let`,
+or the expression written so that it does not start with the sign, as
+`3 * (a + 1)` for `(a + 1) * 3`. Inside a bracket the statement opened, a
+line goes on as written, at any indentation. A line that starts with a
+sign no statement starts with, such as `.`, `+` or `->`, continues the
+statement above it.
+
 ## Variable Declaration
 
 ```varpulis

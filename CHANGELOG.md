@@ -1298,6 +1298,32 @@ is refused on its closing brace, and so is `x => {}`: braces right after
 - the declarations at the top level of the program;
 - `x => null` for `x => {}`, or `x => ({})` for an empty map.
 
+### Changed (breaking): a line that would continue the statement above it is refused
+
+A line that starts with `(`, `[` or `-`, outside the brackets its
+statement opened and indented no further than the line where that
+statement starts, is refused by the parser, so by `varpulis check`,
+`Program::compile`, the load and the playground, at the line and column
+where it starts. The grammar reads such a line as a call, an index or a
+subtraction on the expression above it, as `-fees` here:
+
+```vpl
+fn net(gross: float, fees: float) -> float:
+    let net = gross
+    -fees
+    return net
+```
+
+A program with such a line writes instead:
+
+- the line indented further than the line where its statement starts, to
+  continue the statement;
+- to start a statement with a value, `return` in a `fn`, a `let`, or the
+  expression written so that it does not start with the sign.
+
+Inside a bracket the statement opened, a line goes on as written, at any
+indentation.
+
 ### Fixed: a stream takes each result of its own context's streams once
 
 - A context does not send a stream's results back into itself: its engine
