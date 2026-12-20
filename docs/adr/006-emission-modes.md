@@ -128,32 +128,61 @@ trend:
 > trend's first point, and while the trend lasts an event that does not
 > continue it opens no other run.
 
-- **The base.** Until the trend's first point a run holds the event the
-  rise is measured from: the anchor, or the trend's first event in a
-  pattern that starts with the trend and has a step after it. An event the
-  trend's comparison refuses, compared with that event, opens a run that
-  takes the waiting run's place, where both stand. The anchor is that event
-  for every part of the condition that reads it.
-- **The trend.** Once the trend has begun, a trend that ends the pattern
-  ends at an event of its type that it does not take, with its match; that
-  event is not in the run, and opens the next run under `SkipTillNextMatch`
-  as under `SkipTillAnyMatch`. In a trend followed by another step, an
-  event the trend's comparison refuses and the next step does not take is a
-  dip: the trend skips it, and it opens no run.
-- **Groups.** The trend's comparison is the part of the condition that
-  reads the closure's own alias. An event refused on another part, such as
-  a key read on the anchor, opens a run of its own; `.partition_by()`
-  keeps groups apart.
-- **Steps before the anchor** follow the selection: each event that starts
-  the pattern opens a run, and the anchor is the first event its step
-  takes.
-- The single run per partition above stays for a closure that starts and
-  ends the pattern without a trend.
+1. **Groups are written.** A trend's group is its partition
+   (`.partition_by()`), its run of the steps before the anchor (each run of
+   them is a group of its own, as the selection opens them), and its keys:
+   each field that a part of the top-level `and` of the trend's condition
+   compares with `==` to the same field of the closure's own alias, of the
+   anchor or of an alias bound before it, either side. The key's value is
+   the base's, or that alias's; the events without the key's field, or with
+   `null` there, are one more group. A key inside a function, under `or` or
+   `not`, or between two different fields is a condition like any other. The
+   engine reads the keys from the condition once, at load.
+2. **Until the trend's first point, the base moves.** A run holds the event
+   the rise is measured from: the anchor, or the trend's first event in a
+   pattern that starts with the trend and has a step after it. An event of
+   the run's group that the base's step takes (the anchor's, or the trend's
+   for its first event) and that the trend does not take as its first point
+   becomes the base, whatever part of the condition refuses it: at the
+   pattern's first step, the run it opens takes the waiting run's place, at
+   either alternative of an `or`; past it, the waiting run takes it as its
+   anchor in place, keeping its earlier steps and its `within`. An absence
+   between the anchor and the trend is watched from the new anchor.
+3. **While the trend lasts,** an event of its type and group that does not
+   continue it ends a trend that ends the pattern, with its match; that
+   event is not in the run, and opens the next run under `SkipTillNextMatch`
+   as under `SkipTillAnyMatch`. In a trend followed by another step, an
+   event of its group that the next step does not take is a dip: the trend
+   skips it, and it opens no run in the group.
+4. **Events that say nothing about the trend** open no run in a group that
+   has one, and neither move the base, continue, end nor dip the trend: an
+   event of the trend's type without a field the condition reads through the
+   closure's own alias, or with `null` there, and, on the events' time, an
+   event stamped before the latest event of the group's run, which is hidden
+   from it and counted, as any hidden event, when it could have taken a
+   step. In a group with no run, they are read as any event.
+5. An event of another group goes to its group's run, or opens one.
+6. A group holds at most one run, and keeps it until it completes, its
+   `within` passes or the run cap drops it.
+
+An `and` right before the trend follows the selection, as the steps before
+the anchor do: each run it opens is a group of its own, and keeps its base.
+The single run per partition above stays for a closure that starts and
+ends the pattern without a trend.
 
 Every entry into the engine (`process`, `process_with_result`,
 `process_instrumented`) opens runs through one function that applies this
-rule; the predicate index parks no run at a trend or waiting for its first
-point, so a parked run never takes part.
+rule, from what each run holds and what its own step read: a run reads the
+trend's condition once for an event. Past the pattern's first step, the
+anchor's step reads an event the trend refused, as it does for a run that
+stands before it. The predicate index parks no run at a trend or waiting
+for its first point, so a parked run never takes part.
+
+Groups are written, not read from which part of the condition refuses an
+event. Read that way, every reading refused by a part on the anchor
+(`v < first.v + 10`) or without the compared value would be a group of its
+own: a climb past the anchor's bound would leave one run per reading, and
+a rise after a fall would give one match per reading of the fall.
 
 Three other rules were measured on the cases where the rules differ. With
 any open run keeping new runs out, the first event of a fall stays the

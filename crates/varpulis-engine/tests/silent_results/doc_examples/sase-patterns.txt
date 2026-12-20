@@ -827,8 +827,9 @@ says: Manual Self-Reference: the predicate "compares each new event against
   `SensorReading where temperature < first.temperature` closes the
   pattern"; `.longest()`: one match per run. One run per trend: "while the
   trend lasts an event that does not continue it opens no other run"; "In
-  a trend followed by another step, such an event that the next step does
-  not take is a dip: the trend skips it, and it opens no run". The 25 and
+  a trend followed by another step, an event of its group that the next
+  step does not take is a dip: the trend skips it, and it opens no run in
+  the group". The 25 and
   the 30 are the trend's points and the 28 a dip, so the trend has one run,
   from the 20.
 events:

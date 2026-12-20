@@ -10,7 +10,7 @@ use rustc_hash::FxHashMap;
 use varpulis_core::PartitionKey;
 
 use super::advance::{
-    advance_run_shared, complete_at_deadline, could_take, passes_over, refused_on_comparison_alone,
+    advance_run_shared, complete_at_deadline, could_take, of_the_group, passes_over, says_nothing,
     step_matches, takes_on_first_entry, OrEffects, OrLeft, RunAdvanceResult,
 };
 use super::and_op::AndConfig;
@@ -257,6 +257,9 @@ pub struct SaseEngine {
     /// The parts of the conditions that read the event alone, read once per
     /// event before any run ([`EventParts`]).
     parts: EventParts,
+    /// Where the runs stand with respect to the pattern's trends: one run
+    /// per group ([`Self::open_runs`]).
+    trends: Trends,
 }
 
 /// IDX-02: in `Auto` mode, the number of non-partitioned runs from which the
@@ -671,6 +674,104 @@ impl Visit {
     }
 }
 
+/// Where the runs of a pattern with a trend stand with respect to it, read
+/// once at load: one run per group ([`SaseEngine::open_runs`]).
+#[derive(Debug, Default)]
+struct Trends {
+    /// A run an event opens holds a trend's base: the pattern's first step
+    /// is a trend, or the anchor of one. A run of the event's group at a
+    /// trend, or waiting for its first point, then keeps the event from
+    /// opening another. Otherwise each run of the steps before the anchor
+    /// is a group of its own, and no run keeps another from opening.
+    opens: bool,
+    /// By state, the trend a run there is at or waits for: empty without a
+    /// trend.
+    sites: Box<[Option<TrendSite>]>,
+}
+
+/// A state a run is at a trend from ([`Trends`]).
+#[derive(Debug, Clone, Copy)]
+struct TrendSite {
+    /// The trend's state.
+    trend: usize,
+    /// The run waits for the trend's first point: it holds the trend's
+    /// base, its anchor, and nothing of the trend.
+    waiting: bool,
+    /// At the trend of a pattern that starts with it and has a step after
+    /// it: a run that holds one event of it holds only the trend's base.
+    first_is_base: bool,
+    /// Where the run waits past the pattern's first step: the anchor's
+    /// step, which takes an event in place of the anchor. `None` where a
+    /// run the event opens takes the run's place.
+    anchor: Option<usize>,
+}
+
+impl Trends {
+    fn of(nfa: &Nfa) -> Self {
+        if !nfa.has_greedy_kleene() {
+            return Self::default();
+        }
+        let first = |state: usize| nfa.states[nfa.start_state].transitions.contains(&state);
+        let mut opens = false;
+        let mut sites = vec![None; nfa.states.len()].into_boxed_slice();
+        for (trend, state) in nfa.states.iter().enumerate().filter(|(_, s)| s.is_greedy) {
+            opens |= first(trend);
+            sites[trend] = Some(TrendSite {
+                trend,
+                waiting: false,
+                first_is_base: first(trend) && !state.has_epsilon_to_accept,
+                anchor: None,
+            });
+            // The steps the trend's first point follows: its anchor, or the
+            // state an absence between the anchor and the trend confirms,
+            // the run waiting at the absence.
+            let mut waits = Vec::new();
+            for (before, step) in nfa.states.iter().enumerate() {
+                if before == trend || !step.transitions.contains(&trend) {
+                    continue;
+                }
+                let absences: Vec<usize> = (0..nfa.states.len())
+                    .filter(|&n| {
+                        nfa.states[n]
+                            .negation_info
+                            .as_ref()
+                            .is_some_and(|info| info.continue_state == before)
+                    })
+                    .collect();
+                if absences.is_empty() {
+                    if step.event_type.is_some() {
+                        waits.push((before, before));
+                    }
+                    continue;
+                }
+                for absence in absences {
+                    for (anchor, step) in nfa.states.iter().enumerate() {
+                        if step.event_type.is_some() && step.transitions.contains(&absence) {
+                            waits.push((absence, anchor));
+                        }
+                    }
+                }
+            }
+            for (at, anchor) in waits {
+                opens |= first(anchor);
+                sites[at] = Some(TrendSite {
+                    trend,
+                    waiting: true,
+                    first_is_base: false,
+                    anchor: (!first(anchor)).then_some(anchor),
+                });
+            }
+        }
+        Self { opens, sites }
+    }
+
+    /// The trend a run at `state` is at or waits for.
+    #[inline]
+    fn site(&self, state: usize) -> Option<TrendSite> {
+        self.sites.get(state).copied().flatten()
+    }
+}
+
 /// What the open runs did with an event, as far as the runs it opens go
 /// ([`SaseEngine::open_runs`]).
 #[derive(Debug, Default)]
@@ -678,16 +779,16 @@ struct Offered {
     /// A run took the event, to extend or complete it: under `.stnm()` it
     /// opens no run.
     consumed: bool,
-    /// A run took the event into its trend, or a run whose trend has begun
-    /// refused it on the trend's comparison alone, a dip the trend skips:
-    /// while a trend lasts, an event that does not continue it opens no
-    /// other run.
-    in_a_trend: bool,
-    /// The runs, by `seq`, that hold only their trend's base, the event its
-    /// rise is to be measured from, and refused the event on the trend's
-    /// comparison alone: a run the event opens where they stand replaces
-    /// them, so that a trend starts at the last event before its first
-    /// point.
+    /// A run of the event's group, at its trend or waiting for the trend's
+    /// first point, keeps the group: it took the event into its trend, or
+    /// the event did not continue the trend (a dip), says nothing about it
+    /// (without the value the trend compares) or is hidden from the run
+    /// (stamped before its latest event). The event opens no run.
+    group_holds: bool,
+    /// The runs, by `seq`, that hold only their trend's base, at the
+    /// pattern's first step, and did not take the event, of their group, as
+    /// the trend's first point: a run the event opens replaces them, so
+    /// that a trend starts at the last event before its first point.
     giving_way: Vec<u64>,
 }
 
@@ -696,48 +797,88 @@ impl Offered {
     /// (`advanced`). The index parks no run at a trend or waiting for its
     /// first point ([`crate::run_index`]), so the runs it leaves unwoken
     /// have nothing to note.
+    #[allow(clippy::too_many_arguments)]
     fn note_trend(
         &mut self,
+        trends: &Trends,
         nfa: &Nfa,
-        run: &Run,
+        run: &mut Run,
         advanced: &RunAdvanceResult,
-        event: &varpulis_core::Event,
+        event: &SharedEvent,
         evaluator: Option<&dyn ExprEvaluator>,
+        parts: &EventParts,
     ) {
-        let state = &nfa.states[run.current_state];
+        let Some(site) = trends.site(run.current_state) else {
+            return;
+        };
         match advanced {
+            // Into the trend: its first point, or one more.
             RunAdvanceResult::Continue | RunAdvanceResult::CompleteAndContinue(_) => {
-                self.in_a_trend |= state.is_greedy;
-            }
-            // Once the event opens no run, no run gives way to it.
-            RunAdvanceResult::NoMatch if self.in_a_trend => {}
-            RunAdvanceResult::NoMatch if state.is_greedy => {
-                if !refused_on_comparison_alone(state, event, &run.captured, evaluator) {
-                    return;
-                }
-                // Holding the trend's first event alone, in a pattern that
-                // starts with the trend, the run holds its base; past it,
-                // the event is a dip the trend skips.
-                if run.stack.len() == 1 {
-                    self.giving_way.push(run.seq);
-                } else {
-                    self.in_a_trend = true;
+                if !site.waiting {
+                    self.group_holds |= trends.opens;
                 }
             }
-            // Waiting for its trend's first point, the run holds its base.
             RunAdvanceResult::NoMatch => {
-                let trend = state
-                    .transitions
-                    .iter()
-                    .map(|&next| &nfa.states[next])
-                    .find(|next| next.is_greedy);
-                if trend.is_some_and(|trend| {
-                    refused_on_comparison_alone(trend, event, &run.captured, evaluator)
-                }) {
-                    self.giving_way.push(run.seq);
-                }
+                self.not_taken(trends, site, nfa, run, event, evaluator, parts);
             }
             _ => {}
+        }
+    }
+
+    /// `run`, at `site`, did not take `event`: it refused it, or passed
+    /// over it (an event of another type than the steps it waits for).
+    ///
+    /// An event of another group leaves the run as it is. Holding only its
+    /// trend's base, the run moves the base to an event of its group that
+    /// says something about the trend and that the anchor's step takes:
+    /// a run the event opens takes its place, or, past the pattern's first
+    /// step, the run takes the event in place of its anchor, keeping its
+    /// earlier steps and its `within`. Otherwise the run keeps its group.
+    #[allow(clippy::too_many_arguments)]
+    fn not_taken(
+        &mut self,
+        trends: &Trends,
+        site: TrendSite,
+        nfa: &Nfa,
+        run: &mut Run,
+        event: &SharedEvent,
+        evaluator: Option<&dyn ExprEvaluator>,
+        parts: &EventParts,
+    ) {
+        let trend = &nfa.states[site.trend];
+        if !of_the_group(trend, run, event) {
+            return;
+        }
+        let base_only = site.waiting || (site.first_is_base && run.stack.len() == 1);
+        if !base_only || says_nothing(trend, event) {
+            self.group_holds |= trends.opens;
+            return;
+        }
+        match site.anchor {
+            None => self.giving_way.push(run.seq),
+            Some(anchor) => {
+                if step_matches(
+                    event,
+                    &nfa.states[anchor],
+                    &run.captured,
+                    evaluator,
+                    parts,
+                    false,
+                ) {
+                    run.anchor_again(Arc::clone(event), Timestamp::now());
+                    self.consumed = true;
+                }
+            }
+        }
+    }
+
+    /// `run` hides `event`, stamped before its latest event: a run of the
+    /// event's group at a trend, or waiting for it, keeps its group.
+    fn hidden(&mut self, trends: &Trends, nfa: &Nfa, run: &Run, event: &varpulis_core::Event) {
+        if let Some(site) = trends.site(run.current_state) {
+            if of_the_group(&nfa.states[site.trend], run, event) {
+                self.group_holds |= trends.opens;
+            }
         }
     }
 }
@@ -811,6 +952,7 @@ impl SaseEngine {
         // IDX-01: Build event type index from NFA
         let event_type_index = EventTypeIndex::from_nfa(&nfa);
         let parts = EventParts::new(&nfa, &[], None);
+        let trends = Trends::of(&nfa);
         Self {
             nfa,
             runs: Vec::new(),
@@ -858,6 +1000,7 @@ impl SaseEngine {
             partition_plan: None,
             leaving: Leaving::default(),
             parts,
+            trends,
         }
     }
 
@@ -2486,14 +2629,15 @@ impl SaseEngine {
     ///
     /// Every event that can start the pattern opens a run, but for two
     /// shapes. A pattern with a trend (a closure whose condition reads its
-    /// own alias: `.increasing()`, `.decreasing()`) has one run per trend:
-    /// it starts at the last event before the trend's first point, and while
-    /// the trend lasts an event that does not continue it opens no other run
-    /// ([`Offered::in_a_trend`]). A run that holds only its trend's base
-    /// gives way to a run the event it refused opens where it stands
-    /// ([`Offered::giving_way`]). A closure that starts and ends the
-    /// pattern, without a trend (`all B as b`), has one run per partition,
-    /// which every event it takes would otherwise open again (ADR-006).
+    /// own alias: `.increasing()`, `.decreasing()`) has one run per group
+    /// ([`crate::nfa::TrendGroup`]): it starts at the last event before the
+    /// trend's first point, and while the trend lasts an event that does not
+    /// continue it opens no other run ([`Offered::group_holds`]). A run that
+    /// holds only its trend's base gives way to the run an event of its
+    /// group opens ([`Offered::giving_way`]). A closure that
+    /// starts and ends the pattern, without a trend (`all B as b`), has one
+    /// run per partition, which every event it takes would otherwise open
+    /// again (ADR-006).
     fn open_runs(
         &mut self,
         event: &SharedEvent,
@@ -2503,7 +2647,7 @@ impl SaseEngine {
         mut opened: impl FnMut(&mut Self, bool, Option<ProcessWarning>),
     ) {
         if self.nfa.has_greedy_kleene() {
-            if offered.in_a_trend {
+            if offered.group_holds {
                 return;
             }
         } else if self.nfa.is_kleene_final_from_start() && self.holds_a_run(key) {
@@ -2515,10 +2659,7 @@ impl SaseEngine {
             return;
         };
         if !offered.giving_way.is_empty() {
-            let at = |state: usize| {
-                first.current_state == state || rest.iter().any(|r| r.current_state == state)
-            };
-            self.give_way(key, &offered.giving_way, at);
+            self.give_way(key, &offered.giving_way);
         }
         let mode = self.resolved_emission_mode();
         let mut open = |this: &mut Self, mut run: Run| {
@@ -2538,18 +2679,13 @@ impl SaseEngine {
     }
 
     /// The runs of the partition `key` (of all runs without one) that are
-    /// in `giving_way`, and stand at a state `at` says a new run opens,
-    /// leave: the new run replaces them. Each holds only its trend's base,
-    /// so it is listed, never parked ([`Offered::note_trend`]), and follows
-    /// no alternative of an `or`: the alternatives it forked into, after the
-    /// trend, go on without it, as when it moves on.
-    fn give_way(
-        &mut self,
-        key: Option<&PartitionKey>,
-        giving_way: &[u64],
-        at: impl Fn(usize) -> bool,
-    ) {
-        let leaves = |r: &Run| at(r.current_state) && giving_way.contains(&r.seq);
+    /// in `giving_way` leave: the run the event opens replaces them, at
+    /// whichever alternative of an `or` anchor it opens. Each holds only its
+    /// trend's base, so it is listed, never parked ([`Offered::note_trend`]),
+    /// and follows no alternative of an `or`: the alternatives it forked
+    /// into, after the trend, go on without it, as when it moves on.
+    fn give_way(&mut self, key: Option<&PartitionKey>, giving_way: &[u64]) {
+        let leaves = |r: &Run| giving_way.contains(&r.seq);
         match key {
             Some(key) => {
                 let Some(partition) = self.partitioned_runs.get_mut(key) else {
@@ -2871,6 +3007,7 @@ impl SaseEngine {
         // Filled only by a run at an `or`; reused across the pass.
         let mut effects = OrEffects::default();
         let nfa = &self.nfa;
+        let trends = &self.trends;
         let strategy = self.strategy;
         let evaluator = self.evaluator.as_deref();
         let deadlines = &mut self.partition_deadlines;
@@ -2939,7 +3076,8 @@ impl SaseEngine {
             // Advance one run: whether it lives on, and moved.
             let mut advance = |run: &mut Run,
                                pass: &mut OrPass,
-                               deadlines: &mut PartitionDeadlines|
+                               deadlines: &mut PartitionDeadlines,
+                               offered: &mut Offered|
              -> Visit {
                 // An `and` that takes an event stamped before the run's start
                 // moves the run's window, deadline included, earlier.
@@ -2971,7 +3109,7 @@ impl SaseEngine {
                     metrics.record_run_invalidated();
                 }
                 if trend {
-                    offered.note_trend(nfa, run, &advanced, &event, evaluator);
+                    offered.note_trend(trends, nfa, run, &advanced, &event, evaluator, parts);
                 }
                 let unmoved = matches!(advanced, RunAdvanceResult::NoMatch);
                 let keep = Self::apply_advance(advanced, &mut completed, &mut offered.consumed);
@@ -2996,9 +3134,17 @@ impl SaseEngine {
                 // later-arriving, earlier-stamped event may still complete this
                 // run. Culling stays with the watermark, which is the only
                 // thing that can promise no such event is coming.
-                if run.event_time_excludes(event.timestamp)
-                    || passes_over(nfa, strategy, run, &event)
-                {
+                if run.event_time_excludes(event.timestamp) {
+                    continue;
+                }
+                if passes_over(nfa, strategy, run, &event) {
+                    if let Some(site) = trends.site(run.current_state) {
+                        if ordered && run.hides(event.timestamp) {
+                            offered.hidden(trends, nfa, run, &event);
+                        } else {
+                            offered.not_taken(trends, site, nfa, run, &event, evaluator, parts);
+                        }
+                    }
                     continue;
                 }
                 // H45: hidden from a run whose latest event is later, as
@@ -3011,11 +3157,14 @@ impl SaseEngine {
                         leaving.end(i);
                         continue;
                     }
+                    if trend {
+                        offered.hidden(trends, nfa, run, &event);
+                    }
                     hidden = hidden || could_take(nfa, run, &event, evaluator, parts);
                     continue;
                 }
 
-                if advance(run, &mut pass, deadlines) == Visit::Ended {
+                if advance(run, &mut pass, deadlines, &mut offered) == Visit::Ended {
                     leaving.end(i);
                     continue;
                 }
@@ -3058,7 +3207,7 @@ impl SaseEngine {
                         hidden = hidden || could_take(nfa, run, &event, evaluator, parts);
                         continue;
                     }
-                    match advance(run, &mut pass, deadlines) {
+                    match advance(run, &mut pass, deadlines, &mut offered) {
                         Visit::Unmoved => {}
                         Visit::Moved => moved.push(index.remove(slot)),
                         Visit::Ended => {
@@ -3294,16 +3443,32 @@ impl SaseEngine {
             // later-arriving, earlier-stamped event may still complete this
             // run. Culling stays with the watermark, which is the only
             // thing that can promise no such event is coming.
-            if run.event_time_excludes(event.timestamp)
-                || passes_over(&self.nfa, self.strategy, run, &event)
-            {
+            if run.event_time_excludes(event.timestamp) {
+                continue;
+            }
+            if passes_over(&self.nfa, self.strategy, run, &event) {
+                if let Some(site) = self.trends.site(run.current_state) {
+                    if event_time && run.hides(event.timestamp) {
+                        offered.hidden(&self.trends, &self.nfa, run, &event);
+                    } else {
+                        offered.not_taken(
+                            &self.trends,
+                            site,
+                            &self.nfa,
+                            run,
+                            &event,
+                            self.evaluator.as_deref(),
+                            &self.parts,
+                        );
+                    }
+                }
                 continue;
             }
             // H45: stamped before the run's latest event, the event is not
             // after it in time. Hidden from the run, it neither extends nor
             // breaks it, nor cancels it unless an absence the run watches
-            // since before its time forbids it; it may still open a run
-            // below.
+            // since before its time forbids it; it opens no run in the
+            // group of a run at a trend, and may open one elsewhere.
             if event_time && run.hides(event.timestamp) {
                 if run.absence_sees_in(&event, self.evaluator.as_deref(), &self.parts) {
                     if !run.or_families.is_empty() {
@@ -3311,6 +3476,9 @@ impl SaseEngine {
                     }
                     leaving.end(i);
                     continue;
+                }
+                if trend {
+                    offered.hidden(&self.trends, &self.nfa, run, &event);
                 }
                 hidden = hidden
                     || could_take(
@@ -3347,7 +3515,15 @@ impl SaseEngine {
                 self.metrics.record_run_invalidated();
             }
             if trend {
-                offered.note_trend(&self.nfa, run, &advanced, &event, self.evaluator.as_deref());
+                offered.note_trend(
+                    &self.trends,
+                    &self.nfa,
+                    run,
+                    &advanced,
+                    &event,
+                    self.evaluator.as_deref(),
+                    &self.parts,
+                );
             }
             let keep = Self::apply_advance(advanced, &mut completed, &mut offered.consumed);
             completed_seq.resize(completed.len(), seq);
@@ -3418,11 +3594,13 @@ impl SaseEngine {
                 }
                 if trend {
                     offered.note_trend(
+                        &self.trends,
                         &self.nfa,
                         run,
                         &advanced,
                         &event,
                         self.evaluator.as_deref(),
+                        &self.parts,
                     );
                 }
                 let unmoved = matches!(advanced, RunAdvanceResult::NoMatch);

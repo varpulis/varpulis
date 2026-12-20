@@ -72,30 +72,51 @@ pub(crate) fn takes_on_first_entry(
     truth != Some(false)
 }
 
-/// Whether the trend `state` (a closure whose condition reads its own
-/// alias) refuses `event` on its comparison alone: `event` is of the
-/// trend's type, and the condition, read with the alias unknown as for a
-/// first event ([`first_entry_verdict`]), does not refuse it. A run asks
-/// this of an event it has already judged, so nothing is counted: the
-/// verdict notes no event without a value, as [`takes_on_first_entry`]
-/// would, and the evaluator counts no loss ([`Uncounted`]).
-pub(crate) fn refused_on_comparison_alone(
-    state: &State,
-    event: &varpulis_core::Event,
-    captured: &rustc_hash::FxHashMap<String, SharedEvent>,
-    evaluator: Option<&dyn ExprEvaluator>,
-) -> bool {
-    let (Some(pred), Some(alias)) = (&state.predicate, &state.alias) else {
-        return false;
+/// Whether `event` is of the group of `run`, a run at the trend `trend` or
+/// waiting for its first point ([`crate::nfa::TrendGroup`]): for each key,
+/// the event holds the value the run's event under the key's alias holds,
+/// or both hold none (`null` or no field). Under the closure's own alias,
+/// before the trend's first point, that event is the run's last, the
+/// trend's base, as the trend reads it ([`step_takes`]). A trend without
+/// keys has one group (per partition).
+pub(crate) fn of_the_group(trend: &State, run: &Run, event: &varpulis_core::Event) -> bool {
+    let Some(group) = &trend.trend_group else {
+        return true;
     };
-    if other_type_named(state, &event.event_type) {
-        return false;
-    }
-    let uncounted = evaluator.map(Uncounted);
-    let evaluator = uncounted.as_ref().map(|e| e as &dyn ExprEvaluator);
-    let (verdict, _) =
-        first_entry_verdict(pred, event, captured, alias, evaluator, Reading::Condition);
-    verdict != Some(false)
+    group.keys.iter().all(|key| {
+        let holder = match run.captured.get(key.alias.as_str()) {
+            Some(holder) => Some(holder),
+            None if trend.alias.as_deref() == Some(key.alias.as_str()) => {
+                run.stack.last().map(|entry| &entry.event)
+            }
+            None => None,
+        };
+        fn value<'a>(e: Option<&'a varpulis_core::Event>, field: &str) -> Option<&'a Value> {
+            e.and_then(|e| e.get(field))
+                .filter(|v| !matches!(v, Value::Null))
+        }
+        match (
+            value(Some(event), &key.field),
+            value(holder.map(|h| &**h), &key.field),
+        ) {
+            (Some(ours), Some(theirs)) => ours.vpl_eq(theirs),
+            (None, None) => true,
+            _ => false,
+        }
+    })
+}
+
+/// Whether `event`, of the trend `trend`'s type, says nothing about the
+/// trend: it lacks a field the trend compares through its own alias, or
+/// holds `null` there ([`crate::nfa::TrendGroup::compared`]).
+pub(crate) fn says_nothing(trend: &State, event: &varpulis_core::Event) -> bool {
+    !other_type_named(trend, &event.event_type)
+        && trend.trend_group.as_ref().is_some_and(|group| {
+            group
+                .compared
+                .iter()
+                .any(|field| event.get(field).is_none_or(|v| matches!(v, Value::Null)))
+        })
 }
 
 /// A part's value in [`first_entry_verdict`]: true, false or unknown
@@ -1003,14 +1024,19 @@ fn advance_inner(
     // already emitted: `complete_run` drains), in two cases: under strict
     // contiguity, where the event breaks it; and for a trend (`.increasing()`,
     // `.decreasing()`, a `where` that reads the closure's own alias), which
-    // an event of its own type that does not continue it ends. Either way
-    // the event is not in the run (`Broken`).
+    // an event of its own type and group that does not continue it ends; an
+    // event of another group, or one without the value the trend compares,
+    // leaves it as it is. Either way the event is not in the run
+    // (`Broken`).
     if current_state.state_type == StateType::Kleene
         && current_state.self_loop
         && current_state.has_epsilon_to_accept
     {
         let ends = strategy == SelectionStrategy::StrictContiguous
-            || (current_state.is_greedy && !other_type(current_state, &event));
+            || (current_state.is_greedy
+                && !other_type(current_state, &event)
+                && of_the_group(current_state, run, &event)
+                && !says_nothing(current_state, &event));
         return if ends {
             RunAdvanceResult::Broken(complete_run(run, limits, evaluator, mode, nfa).into_matches())
         } else {
@@ -1705,7 +1731,9 @@ pub(crate) fn step_matches(
 /// the alias, as a step reads its condition: `.increasing()` and
 /// `.decreasing()` compare the first event with the step before. Otherwise,
 /// and when no event comes before it, the rest is read in three values
-/// ([`takes_on_first_entry`]).
+/// ([`takes_on_first_entry`]), the keys of a trend's group excepted: an
+/// event of another group than the event before it is not taken
+/// ([`of_the_group`]).
 #[inline]
 fn step_takes(
     run: &Run,
@@ -1749,7 +1777,10 @@ fn step_takes(
             captured.insert(alias.to_owned(), Arc::clone(&prev.event));
             takes(predicate, event, &captured, evaluator)
         }
-        _ => takes_on_first_entry(predicate, event, &run.captured, alias, evaluator),
+        prev => {
+            (prev.is_none() || of_the_group(state, run, event))
+                && takes_on_first_entry(predicate, event, &run.captured, alias, evaluator)
+        }
     }
 }
 

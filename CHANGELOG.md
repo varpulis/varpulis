@@ -1336,33 +1336,53 @@ is refused on its closing brace, and so is `x => {}`: braces right after
 - the declarations at the top level of the program;
 - `x => null` for `x => {}`, or `x => ({})` for an empty map.
 
-### Fixed: a trend has one run, from the last event before its rise
+### Fixed: a trend has one run per group, from the last event before its rise
 
 - A trend (`.increasing()`, `.decreasing()`, a `where` that reads the
   closure's own alias) has one run per group: it starts at the last event
   before the trend's first point, and while the trend lasts an event that
   does not continue it opens no other run. Under `.longest()`, a trend's
   default, each trend gives one match.
-- A trend's match starts at the last event before its rise. Over readings
-  10, 9, 8, 9, 12, then 11, `TempReading as first -> all
-  TempReading.increasing(temperature) as rising` gives one match, at the
-  11: `first` is the 8, `rising` the 9 and the 12. In a pattern that starts
-  with a trend and has a step after it, the trend's first event is the last
-  one before its rise. A drop after a rise,
-  `-> TempReading where temperature < first.temperature`, is measured from
-  that event.
-- In a trend followed by another step, a dip opens no run.
-- Under `.stnm()`, the event that ends a trend that ends the pattern is not
-  in the trend, and opens the next run, as under the default.
+- A trend's group is its partition (`.partition_by()`), its run of the
+  steps before the anchor, and its keys: each field that a part of the
+  top-level `and` of its condition compares with `==` to the same field of
+  the closure's own alias, of the anchor or of a step before it
+  (`sensor_id == first.sensor_id`, either side). A key inside a function,
+  under `or` or `not`, or between two different fields makes no group: it
+  is a condition like any other. Without `.partition_by()`, each group's
+  run is offered every event.
+- Until the trend's first point, the base moves: an event of the run's group
+  that the base's step takes (the anchor's, or the trend's for its first
+  event) and that the trend does not take as its first point becomes the
+  base, whatever part of the condition refuses it. Over readings 10, 9, 8,
+  9, 12, then 11, `TempReading as first -> all
+  TempReading.increasing(temperature) as rising` gives one match, at the 11:
+  `first` is the 8, `rising` the 9 and the 12. A drop after the rise, `->
+  TempReading where temperature < first.temperature`, is measured from the
+  8, not from the 10. Past the pattern's first step, the run takes the new
+  base as its anchor in place, and keeps its earlier steps and its `within`.
+  In a pattern that starts with a trend and has a step after it, the trend's
+  first event is the last one before its rise.
+- While a trend lasts, an event of its type and group that does not
+  continue it ends a trend that ends the pattern, and opens the next run,
+  under `.stnm()` as under the default. In a trend followed by another
+  step, an event of its group that the next step does not take is a dip,
+  and opens no run in the group.
+- A reading without a field the trend reads through the closure's own
+  alias, or with `null` there, and, on the events' time, an event stamped
+  before the latest event of its group's run, open no run in a group that
+  has one, and leave the trend and its base as they are.
 - An event that starts a pattern ahead of its trend's anchor, the `Start` of
   `Start -> TempReading as first -> all TempReading.increasing(temperature)
   as rising`, opens a run whatever runs are open, as under the default
-  selection.
+  selection: each such run is a group of its own.
 - `SaseEngine::process`, `process_with_result` and `process_instrumented`
   give the same matches: they open runs by these rules, with the predicate
   index or without, on the events' time or the clock's, and after a
   restore. A closure that starts and ends the pattern without a trend keeps
   one run per partition on each of them.
+- A snapshot taken before this version restores its runs as they were; the
+  runs opened after the restore follow these rules.
 
 ### Fixed: a stream takes each result of its own context's streams once
 

@@ -387,6 +387,25 @@ impl Run {
         });
     }
 
+    /// Take `event` in place of the event the run took last, its trend's
+    /// anchor: a run past the pattern's first step that waits for its
+    /// trend's first point moves the trend's base to the last event before
+    /// it. The run keeps its earlier steps, its start and its `within`; it
+    /// watches the absences it waits out from `event` on.
+    pub(crate) fn anchor_again(&mut self, event: SharedEvent, ts: Timestamp) {
+        self.took(&event);
+        if let Some(entry) = self.stack.last_mut() {
+            if let Some(alias) = &entry.alias {
+                self.captured.insert(alias.clone(), Arc::clone(&event));
+            }
+            entry.event = event;
+            entry.timestamp = ts;
+        }
+        if !self.pending_negations.is_empty() {
+            self.absences_from = self.latest_event_time;
+        }
+    }
+
     /// PERF(Opt2): Push with a pre-captured timestamp to avoid per-event Timestamp::now()
     #[inline]
     pub fn push_at(&mut self, event: SharedEvent, alias: Option<String>, ts: Timestamp) {

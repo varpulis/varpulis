@@ -77,6 +77,145 @@ pub struct State {
     /// predicate breaks. When false (default), follows standard SASE+ STAM
     /// semantics: emit on every Kleene match.
     pub is_greedy: bool,
+    /// For a trend (`is_greedy`), what its condition makes of its groups
+    /// and which fields it compares, read once at load ([`TrendGroup`]).
+    pub trend_group: Option<TrendGroup>,
+}
+
+/// A key of a trend's group: a part of the top-level `and` of the trend's
+/// condition that compares a field with `==` to the same field of an
+/// alias bound by then, the closure's own, the anchor's or an earlier
+/// step's (`sensor_id == first.sensor_id`, either side).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupKey {
+    /// The field compared, the same on both sides.
+    pub field: String,
+    /// The alias whose event holds the group's value.
+    pub alias: String,
+}
+
+/// What a trend's condition says, read once at load, about the trend's
+/// groups and the events that say nothing about it.
+///
+/// A trend has one run per group. Its group is its partition
+/// (`.partition_by()`), its run of the steps before its anchor, and its
+/// keys ([`GroupKey`]). A key written inside a function call, under `or`
+/// or `not`, or between two different fields is a condition like any
+/// other, and makes no group.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrendGroup {
+    /// The keys, in the order the condition writes them.
+    pub keys: Vec<GroupKey>,
+    /// The fields the condition reads through the closure's own alias
+    /// (the field of `.increasing()` and `.decreasing()` among them): an
+    /// event of the trend's type that lacks one, or holds `null` there,
+    /// says nothing about the trend.
+    pub compared: Vec<String>,
+}
+
+impl TrendGroup {
+    /// The group and the compared fields of the trend whose condition is
+    /// `condition` and alias `own`, after the steps that bind `bound`.
+    pub fn of(condition: &Predicate, own: &str, bound: &[String]) -> Self {
+        let mut keys: Vec<GroupKey> = Vec::new();
+        let mut parts = Vec::new();
+        top_level_parts(condition, &mut parts);
+        for part in parts {
+            if let Some(key) = key_of(part).filter(|key| bound.contains(&key.alias)) {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        let mut compared: Vec<String> = Vec::new();
+        reads_through(condition, own, &mut |field| {
+            if field != "timestamp" && !compared.iter().any(|f| f == field) {
+                compared.push(field.to_string());
+            }
+        });
+        Self { keys, compared }
+    }
+}
+
+/// The parts of `condition`'s top-level `and`. A condition taken from a
+/// stream ([`Predicate::inherited`]) reads the event alone: no part of it
+/// is a key.
+fn top_level_parts<'a>(condition: &'a Predicate, parts: &mut Vec<&'a Predicate>) {
+    if condition.as_inherited().is_some() {
+        return;
+    }
+    match condition {
+        Predicate::And(left, right) => {
+            top_level_parts(left, parts);
+            top_level_parts(right, parts);
+        }
+        other => parts.push(other),
+    }
+}
+
+/// The key `part` writes, if it is one: `f == alias.f`, or `alias.f == f`.
+fn key_of(part: &Predicate) -> Option<GroupKey> {
+    use varpulis_core::ast::{BinOp, Expr};
+    match part {
+        Predicate::CompareRef {
+            field,
+            op: super::types::CompareOp::Eq,
+            ref_alias,
+            ref_field,
+        } if field == ref_field && field != "timestamp" => Some(GroupKey {
+            field: field.clone(),
+            alias: ref_alias.clone(),
+        }),
+        Predicate::Expr(expr) => {
+            let Expr::Binary {
+                op: BinOp::Eq,
+                left,
+                right,
+            } = expr.as_ref()
+            else {
+                return None;
+            };
+            let ((Expr::Ident(field), Expr::Member { expr: of, member })
+            | (Expr::Member { expr: of, member }, Expr::Ident(field))) =
+                (left.as_ref(), right.as_ref())
+            else {
+                return None;
+            };
+            match of.as_ref() {
+                Expr::Ident(alias) if field == member && field != "timestamp" => Some(GroupKey {
+                    field: field.clone(),
+                    alias: alias.clone(),
+                }),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Hand `f` each field `condition` reads through `alias`.
+fn reads_through(condition: &Predicate, alias: &str, f: &mut dyn FnMut(&str)) {
+    if condition.as_inherited().is_some() {
+        return;
+    }
+    match condition {
+        Predicate::CompareRef {
+            ref_alias,
+            ref_field,
+            ..
+        } if ref_alias == alias => f(ref_field),
+        Predicate::And(left, right) | Predicate::Or(left, right) => {
+            reads_through(left, alias, f);
+            reads_through(right, alias, f);
+        }
+        Predicate::Not(inner) => reads_through(inner, alias, f),
+        Predicate::Expr(expr) => expr.alias_reads(alias, &mut |field| {
+            if let Some(field) = field {
+                f(field);
+            }
+        }),
+        Predicate::Compare { .. } | Predicate::CompareRef { .. } => {}
+    }
 }
 
 impl State {
@@ -97,6 +236,7 @@ impl State {
             postponed_predicate: None,
             has_epsilon_to_accept: false,
             is_greedy: false,
+            trend_group: None,
         }
     }
 
@@ -345,6 +485,20 @@ impl NfaCompiler {
             .collect();
         for (id, flag) in greedy_flags {
             self.nfa.states[id].is_greedy = flag;
+        }
+        // Each trend's groups and compared fields, from its condition as
+        // written, once.
+        if self.nfa.states.iter().any(|state| state.is_greedy) {
+            let before = aliases_before(&self.nfa);
+            for (state, bound) in self.nfa.states.iter_mut().zip(&before) {
+                if state.is_greedy {
+                    state.trend_group = state
+                        .alias
+                        .as_deref()
+                        .zip(state.predicate.as_ref())
+                        .map(|(own, condition)| TrendGroup::of(condition, own, bound));
+                }
+            }
         }
         self.nfa.put_conditions_in_reading_order();
         self.nfa
