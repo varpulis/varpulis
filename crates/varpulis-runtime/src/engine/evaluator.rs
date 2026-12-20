@@ -375,7 +375,7 @@ fn eval_stmt_inner(
                     break;
                 }
                 let (holds, without_value) =
-                    filter_verdict_inner(cond, event, ctx, functions, bindings);
+                    condition_verdict(cond, event, ctx, functions, bindings);
                 if !holds {
                     if without_value {
                         count_statement_without_value();
@@ -413,7 +413,7 @@ fn eval_stmt_inner(
                     return (StmtResult::Continue, None);
                 }
                 let (holds, without_value) =
-                    filter_verdict_inner(cond, event, ctx, functions, bindings);
+                    condition_verdict(cond, event, ctx, functions, bindings);
                 if holds {
                     return eval_stmts_inner(body, event, ctx, functions, bindings);
                 }
@@ -3565,7 +3565,7 @@ pub fn filter_verdict(
     bindings: &FxHashMap<String, Value>,
 ) -> (bool, bool) {
     evaluation((false, false), || {
-        filter_verdict_inner(expr, event, ctx, functions, bindings)
+        condition_verdict(expr, event, ctx, functions, bindings)
     })
 }
 
@@ -3595,22 +3595,22 @@ fn filter_verdict_inner(
             left,
             right,
         } => {
-            let (l, l_no_value) = filter_verdict_inner(left, event, ctx, functions, bindings);
+            let (l, l_no_value) = condition_verdict(left, event, ctx, functions, bindings);
             if !l {
                 return (false, l_no_value);
             }
-            filter_verdict_inner(right, event, ctx, functions, bindings)
+            condition_verdict(right, event, ctx, functions, bindings)
         }
         Expr::Binary {
             op: BinOp::Or,
             left,
             right,
         } => {
-            let (l, l_no_value) = filter_verdict_inner(left, event, ctx, functions, bindings);
+            let (l, l_no_value) = condition_verdict(left, event, ctx, functions, bindings);
             if l {
                 return (true, false);
             }
-            let (r, r_no_value) = filter_verdict_inner(right, event, ctx, functions, bindings);
+            let (r, r_no_value) = condition_verdict(right, event, ctx, functions, bindings);
             (r, !r && (l_no_value || r_no_value))
         }
         Expr::Binary {
@@ -3618,15 +3618,59 @@ fn filter_verdict_inner(
             left,
             right,
         } => {
-            let (l, l_no_value) = filter_verdict_inner(left, event, ctx, functions, bindings);
-            let (r, r_no_value) = filter_verdict_inner(right, event, ctx, functions, bindings);
+            let (l, l_no_value) = condition_verdict(left, event, ctx, functions, bindings);
+            let (r, r_no_value) = condition_verdict(right, event, ctx, functions, bindings);
             let v = l ^ r;
             (v, !v && (l_no_value || r_no_value))
         }
-        _ => match eval_ref(expr, event, ctx, functions, bindings).and_then(|v| v.as_bool()) {
-            Some(v) => (v, false),
-            None => (false, true),
-        },
+        _ => leaf_verdict(expr, event, ctx, functions, bindings),
+    }
+}
+
+/// A condition read as a `.where()` reads it: whether it holds, and whether
+/// it does not for want of a value. An `and`, an `or` or an `xor` is read by
+/// [`filter_verdict_inner`]; any other condition is read here, in place, with
+/// no call beside its evaluation's. [`filter_verdict`], an `if`, a `while`
+/// and each operand of an `and`, an `or` or an `xor` read their condition
+/// through it.
+#[allow(clippy::inline_always)] // a condition costs no call of its own
+#[inline(always)]
+fn condition_verdict(
+    expr: &varpulis_core::ast::Expr,
+    event: &Event,
+    ctx: &SequenceContext,
+    functions: &FxHashMap<String, UserFunction>,
+    bindings: &FxHashMap<String, Value>,
+) -> (bool, bool) {
+    use varpulis_core::ast::{BinOp, Expr};
+
+    if matches!(
+        expr,
+        Expr::Binary {
+            op: BinOp::And | BinOp::Or | BinOp::Xor,
+            ..
+        }
+    ) {
+        filter_verdict_inner(expr, event, ctx, functions, bindings)
+    } else {
+        leaf_verdict(expr, event, ctx, functions, bindings)
+    }
+}
+
+/// A condition that is not an `and`, an `or` or an `xor`: whether it is
+/// `true`, and whether it has no `true` or `false` value.
+#[allow(clippy::inline_always)] // as `condition_verdict`
+#[inline(always)]
+fn leaf_verdict(
+    expr: &varpulis_core::ast::Expr,
+    event: &Event,
+    ctx: &SequenceContext,
+    functions: &FxHashMap<String, UserFunction>,
+    bindings: &FxHashMap<String, Value>,
+) -> (bool, bool) {
+    match eval_ref(expr, event, ctx, functions, bindings).and_then(|v| v.as_bool()) {
+        Some(v) => (v, false),
+        None => (false, true),
     }
 }
 
