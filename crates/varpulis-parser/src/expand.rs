@@ -21,7 +21,8 @@ pub fn expand_declaration_loops(source: &str) -> Result<String, String> {
 ///
 /// A copied line maps byte for byte; a substituted `{VAR}` stands for the
 /// `{VAR}` it replaced, so a position in an expanded copy of a loop body
-/// lands in the body the user wrote.
+/// lands in the body the user wrote. Each map records where each copy of a
+/// body sits in its output ([`SourceMap::pass_holds`]).
 pub(crate) fn expand_declaration_loops_mapped(source: &str) -> Result<(String, SourceMap), String> {
     let mut result = source.to_string();
     let mut map = SourceMap::default();
@@ -100,6 +101,7 @@ fn expand_one_pass(source: &str) -> Result<(String, OffsetMap), String> {
 
                 for val in start..end {
                     let val = val.to_string();
+                    let pass_start = result.len();
                     for &(bl_start, bl, bl_terminator) in &lines[body_start..body_end] {
                         let bl_end = bl_start + bl.len();
                         if bl.trim().is_empty() {
@@ -121,6 +123,7 @@ fn expand_one_pass(source: &str) -> Result<(String, OffsetMap), String> {
                         }
                         end_line(&mut result, &mut map, bl_end, bl_terminator);
                     }
+                    map.pass_from(pass_start);
                 }
 
                 i = body_end;

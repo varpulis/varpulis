@@ -11,6 +11,7 @@ use varpulis_core::ast::{EmissionMode as AstEmissionMode, *};
 use varpulis_core::span::{Span, Spanned};
 use varpulis_core::types::Type;
 
+use crate::continuation::JoinedLine;
 use crate::error::{ParseError, ParseResult};
 use crate::helpers::{parse_duration, timestamp_literal};
 use crate::indent::{
@@ -876,6 +877,13 @@ fn parse_inner(source: &str) -> ParseResult<Program> {
         locate_error(convert_pest_error(e), source, &map)
     })?;
 
+    // A line refused for the statement it would continue (`continuation`).
+    // Its error is weighed against the builder's and the constants pass's
+    // (`first_error`); an error the grammar or the checks before it find
+    // comes alone, since the walk needs the whole parse.
+    let joined = crate::continuation::first_joined_line(pairs.clone(), &preprocessed, source, &map);
+    let joined = joined.as_ref();
+
     // Spans made while building the AST go through the map; positions in
     // errors raised while building it come from those spans.
     let _guard = SourceMapGuard::install(map);
@@ -885,8 +893,11 @@ fn parse_inner(source: &str) -> ParseResult<Program> {
         if pair.as_rule() == Rule::program {
             for inner in pair.into_inner() {
                 if inner.as_rule() == Rule::top_level_statement {
-                    statements
-                        .push(parse_top_level_statement(inner).map_err(|e| line_of(e, source))?);
+                    let span = source_span(&inner);
+                    statements.push(
+                        parse_top_level_statement(inner)
+                            .map_err(|e| line_of(first_error(e, Some(span), joined), source))?,
+                    );
                 }
             }
         }
@@ -896,20 +907,52 @@ fn parse_inner(source: &str) -> ParseResult<Program> {
     // (a substituted constant can make an expression constant).
     let program = crate::optimize::fold_program(Program { statements });
     // Spans are already in the caller's source: no map to go through.
-    let program = crate::constants::propagate(program).map_err(|e| match e {
-        ParseError::InvalidToken { position, message } => {
-            let (line, column) = varpulis_core::validate::diagnostic_position(source, position);
-            ParseError::Located {
-                line,
-                column,
-                position,
-                message,
-                hint: None,
+    let program = crate::constants::propagate(program).map_err(|e| {
+        let e = match e {
+            ParseError::InvalidToken { position, message } => {
+                let (line, column) = varpulis_core::validate::diagnostic_position(source, position);
+                ParseError::Located {
+                    line,
+                    column,
+                    position,
+                    message,
+                    hint: None,
+                }
             }
-        }
-        other => other,
+            other => other,
+        };
+        line_of(first_error(e, None, joined), source)
     })?;
+    if let Some(line) = joined {
+        return Err(line_of(line.error(), source));
+    }
     Ok(crate::optimize::fold_program(program))
+}
+
+/// The first in source order of `error` and the error for the `joined`
+/// line. An error with a position in the caller's source, a `Located` one
+/// past position 0 as the constants pass's are, comes first when that
+/// position is before the line's. An error without one, such as a number
+/// too large for its type, was raised while building the top-level
+/// statement whose span is `raised_in`: it comes first when that statement
+/// ends before the line, and after the line when the statement holds it.
+fn first_error(
+    error: ParseError,
+    raised_in: Option<Span>,
+    joined: Option<&JoinedLine>,
+) -> ParseError {
+    let Some(line) = joined else {
+        return error;
+    };
+    let error_first = match &error {
+        ParseError::Located { position, .. } if *position > 0 => *position < line.position,
+        _ => raised_in.is_some_and(|span| span.end <= line.position),
+    };
+    if error_first {
+        error
+    } else {
+        line.error()
+    }
 }
 
 /// The line and column of an error raised while building the AST at a

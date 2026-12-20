@@ -1336,6 +1336,45 @@ is refused on its closing brace, and so is `x => {}`: braces right after
 - the declarations at the top level of the program;
 - `x => null` for `x => {}`, or `x => ({})` for an empty map.
 
+### Changed (breaking): a line that would continue the statement above it is refused
+
+A line that starts with `(`, `[` or `-`, outside the brackets its
+statement opened, is refused by the parser, so by `varpulis check`,
+`Program::compile`, the load and the playground, at the line and column
+where it starts, when:
+
+- it is indented no further than the line where its statement starts,
+  and the grammar reads it as a call, an index or a subtraction on the
+  expression above it, as `-fees` here, or as another part the statement
+  could end without, such as `timer`'s duration or a `return`'s value;
+- or it is in the body of a declaration loop and its statement starts
+  outside the body's copy for that value, above the `for` line for one.
+
+```vpl
+fn net(gross: float, fees: float) -> float:
+    let net = gross
+    -fees
+    return net
+```
+
+The line's first code decides, past a comment that starts the line, and a
+loop's variable counts as its value. A line is indented further when it
+starts with the same blanks as its statement's line, then more; when the
+two lines' blanks mix tabs and spaces, neither starting with the other's,
+the line is refused, and the message says so.
+
+A program with such a line writes instead:
+
+- the line indented further than the line where its statement starts, to
+  continue the statement;
+- to start a statement with a value: a `let`; in a `fn`, `return` too;
+  in a `fn` or a lambda's block, also the expression written so that it
+  does not start with the sign. At the top level, a `let` is the form.
+
+A line its statement cannot end without, after `=`, an operator or a
+keyword such as `and`, goes on at any indentation, and so does a line
+inside a bracket the statement opened.
+
 ### Fixed: a stream takes each result of its own context's streams once
 
 - A context does not send a stream's results back into itself: its engine
