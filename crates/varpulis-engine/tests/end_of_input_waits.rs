@@ -2,9 +2,10 @@
 //! whose deadline the latest event or result its pattern reads has passed,
 //! the results that call gives included, whatever `.watermark()` the stream
 //! that reads the pattern holds. A result before the deadline that the wait
-//! forbids cancels it. A result past the deadline completes the wait before
-//! it goes out: a pattern below takes the match first. The same fed one
-//! event at a time or in one batch, and after a snapshot and a restore.
+//! forbids cancels it. Each stream reads its inputs in time order: a pattern
+//! below reads the match before any result dated after it, whatever path
+//! that result takes. The same fed one event at a time or in one batch, and
+//! after a snapshot and a restore.
 
 use varpulis_engine::{event_from_json, Emit, Program};
 
@@ -224,4 +225,137 @@ fn a_pattern_below_takes_the_alert_before_the_report_that_passes_its_deadline() 
             assert_eq!(at_the_end_of(&src, &input), wanted, "{src}");
         }
     }
+}
+
+/// Batches of sales by group over 20 seconds; `between`, which reads them;
+/// an alert when a shipment sees no result of `above` of its group within
+/// 25 seconds; and below it, a wait for no batch of its group within 10
+/// seconds.
+fn alert_between(between: &str, above: &str) -> String {
+    format!(
+        "
+event Sale:
+    g: str
+
+event Ship:
+    g: str
+
+stream Batch = Sale
+    .partition_by(g)
+    .window(20s)
+    .aggregate(g: last(g), n: count())
+    .emit(g: g, n: n)
+
+{between}
+pattern Unbatched =
+    Ship as s
+    -> NOT {above} where g == s.g
+    within 25s
+
+stream Alert = Unbatched
+    .emit(g: s.g)
+
+pattern Unanswered =
+    Alert as a
+    -> NOT Batch where g == a.g
+    within 10s
+
+stream Stale = Unanswered
+    .emit(g: a.g)
+"
+    )
+}
+
+/// The alerts and the stale alerts `src` gives at the end of `input`, each
+/// event a type, seconds after 10:00 on 2026-12-20, and a group: fed one
+/// event at a time, which gives none; fed in one batch, and after a
+/// snapshot and a restore, the end of the input gives the same.
+fn alerts_at_the_end(src: &str, input: &[(&str, i64, &str)]) -> Vec<String> {
+    let payload = |secs: i64, g: &str| {
+        format!(
+            r#"{{"@timestamp": "2026-12-20T10:{:02}:{:02}Z", "g": "{g}"}}"#,
+            secs / 60,
+            secs % 60
+        )
+    };
+    let alerts = |out: Vec<Emit>| -> Vec<String> {
+        out.iter()
+            .filter(|emit| emit.stream == "Alert" || emit.stream == "Stale")
+            .map(|emit| {
+                let g = emit.to_json()["g"].clone();
+                format!("{} {g} {}", emit.stream, emit.event.timestamp)
+            })
+            .collect()
+    };
+    let mut program = Program::compile(src).unwrap();
+    for (event_type, secs, g) in input {
+        let out = program
+            .feed_json(event_type, payload(*secs, g).as_bytes())
+            .unwrap();
+        assert!(alerts(out).is_empty());
+    }
+    let snapshot = program.snapshot().unwrap();
+    let end = alerts(program.end_of_input().unwrap());
+
+    let mut batch = Program::compile(src).unwrap();
+    let events = input
+        .iter()
+        .map(|(event_type, secs, g)| {
+            event_from_json(event_type, payload(*secs, g).as_bytes()).unwrap()
+        })
+        .collect();
+    assert!(alerts(batch.feed_batch(events).unwrap()).is_empty());
+    assert_eq!(alerts(batch.end_of_input().unwrap()), end, "in one batch");
+
+    let mut restored = Program::compile(src).unwrap();
+    restored.restore(&snapshot).unwrap();
+    assert_eq!(alerts(restored.end_of_input().unwrap()), end, "restored");
+    end
+}
+
+/// The pattern above forbids the big batches, a filter of the batches; the
+/// pattern below reads the batches. The shipment of `east` at 10:00:10
+/// waits until 10:00:35, which the big batch of `east` the end of the input
+/// gives at 10:00:37.999 passes. The alert reaches the pattern below before
+/// the batch of `east` at 10:00:37.999, which cancels its wait.
+#[test]
+fn a_pattern_below_reads_the_match_before_a_result_a_stream_between_gives_the_pattern_above() {
+    let big = "stream Big = Batch\n    .where(n > 0)\n    .emit(g: g, n: n)\n";
+    let input = [
+        ("Sale", 0, "north"),
+        ("Ship", 10, "east"),
+        ("Sale", 18, "east"),
+        ("Sale", 27, "west"),
+    ];
+    assert_eq!(
+        alerts_at_the_end(&alert_between(big, "Big"), &input),
+        ["Alert \"east\" 2026-12-20 10:00:35 UTC"]
+    );
+}
+
+/// The pattern above forbids the results of a window over the batches, of
+/// 40 seconds by group; the pattern below reads the batches. The shipment
+/// of `east` at 10:01:10 waits until 10:01:35, which the window of `x` the
+/// end of the input closes passes. The alert reaches the pattern below
+/// before the batch of `east` at 10:01:39.999, which cancels its wait.
+#[test]
+fn a_pattern_below_reads_the_match_before_a_result_of_a_window_over_the_window_above() {
+    let daily = "stream Daily = Batch
+    .partition_by(g)
+    .window(40s)
+    .aggregate(g: last(g), n: count())
+    .emit(g: g, n: n)
+";
+    let input = [
+        ("Sale", 0, "north"),
+        ("Sale", 25, "north"),
+        ("Sale", 62, "x"),
+        ("Ship", 70, "east"),
+        ("Sale", 80, "east"),
+        ("Sale", 90, "west"),
+    ];
+    assert_eq!(
+        alerts_at_the_end(&alert_between(daily, "Daily"), &input),
+        ["Alert \"east\" 2026-12-20 10:01:35 UTC"]
+    );
 }

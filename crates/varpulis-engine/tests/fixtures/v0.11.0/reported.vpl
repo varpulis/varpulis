@@ -1,0 +1,23 @@
+# An A that no report follows within 30 seconds: the reports come from a
+# one-minute window over the Bs, which the end of the input closes.
+
+event A:
+    k: str
+    v: int
+
+event B:
+    k: str
+    v: int
+
+stream Reports = B
+    .window(1m)
+    .aggregate(n: count())
+    .emit(n: n)
+
+pattern Unreported =
+    A as a
+    -> NOT Reports
+    within 30s
+
+stream Alerts = Unreported
+    .emit(k: a.k, v: a.v)

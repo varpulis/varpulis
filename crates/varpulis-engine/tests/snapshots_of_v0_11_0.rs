@@ -36,12 +36,13 @@ const CUTS: [usize; 2] = [4, 8];
 
 /// The programs fed events of their own, `<program>.events.txt`, and after
 /// how many of them each snapshot was written.
-const OWN_EVENTS: [(&str, usize); 5] = [
+const OWN_EVENTS: [(&str, usize); 6] = [
     ("outside", 3),
     ("refused", 3),
     ("absent", 2),
     ("unbounded", 1),
     ("placed", 4),
+    ("reported", 2),
 ];
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -448,6 +449,29 @@ fn the_end_of_the_input_after_a_snapshot_of_v0_11_0_reads_the_events_fed_since()
             [vec![], alerts.to_vec()],
             "{at}"
         );
+    }
+}
+
+/// A result the end of the input gives counts as well: restored after the
+/// A of x and the B of y, then ended, `reported` closes the window the B
+/// opened, whose report, at 10:01:09.999999999, passes the deadline of x at
+/// 10:00:30 and raises its alert: what this build raises fed both events
+/// and ended.
+#[test]
+fn the_end_of_the_input_after_a_snapshot_of_v0_11_0_reads_the_results_it_gives() {
+    let events = events_in("reported.events.txt");
+    let end = [
+        r#"Alerts {"event_type":"Alerts","timestamp":"2026-11-29T10:00:30Z","k":"x","v":1}"#
+            .to_string(),
+        r#"Reports {"event_type":"Reports","timestamp":"2026-11-29T10:01:09.999999999Z","n":1}"#
+            .to_string(),
+    ];
+    let whole = calls(&mut compile("reported"), &events);
+    assert_eq!(whole, [vec![], vec![], end.to_vec()]);
+    for format in ["json", "msgpack"] {
+        let at = format!("reported.2.{format}");
+        let mut resumed = restored("reported", &at);
+        assert_eq!(calls(&mut resumed, &[]), [end.to_vec()], "{at}");
     }
 }
 
