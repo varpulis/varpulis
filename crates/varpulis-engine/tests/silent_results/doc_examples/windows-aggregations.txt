@@ -163,6 +163,30 @@ states nothing: "A refused form, for reference" (When windows close): an
   the program loads (E017), by `check` and by the engine, so it runs on
   neither engine and gives nothing to compare.
 
+example: stream PerMinute = Batches.window(1m)
+states nothing: "A refused form, for reference" (Count Windows): a minute
+  window over a count window whose events go on is refused when the
+  program loads (E017), by `check` and by the engine, so it runs on neither
+  engine and gives nothing to compare.
+
+example: stream TotalsPerMinute = BatchTotals.window(1m)
+says: "With an `.aggregate()` after the count window, each batch of three
+  gives one result, at the time of the transaction that filled it, and the
+  minute window counts it in the minute that holds that instant"; "A window
+  opens at the time of its earliest event"; "At the end of a bounded input,
+  every window closes."
+events:
+@0s Transaction { amount: 10 }
+@20s Transaction { amount: 20 }
+@30s Transaction { amount: 30 }
+@100s Transaction { amount: 5 }
+@110s Transaction { amount: 5 }
+@120s Transaction { amount: 5 }
+expect in order:
+TotalsPerMinute { batches: 1, total: 60 }
+TotalsPerMinute { batches: 1, total: 15 }
+losses: none
+
 example: stream SessionsPerHour = Sessions.window(1h)
 says: "With an `.aggregate()` after the session window, each session gives
   one result, at its last event plus 30 minutes, and the hourly window

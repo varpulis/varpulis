@@ -1148,17 +1148,14 @@ impl Engine {
                 varpulis_core::validate::names::circle_message(program, &circle),
             ));
         }
-        // A stream that closes on the clock reads no session window whose
-        // events go on: what such a window gives can be any distance behind
-        // the clock, so no hold-back bounds it.
-        if let Some((reader, session)) =
-            varpulis_core::validate::session_reads::session_reads(program)
-                .into_iter()
-                .next()
+        // A stream that closes on the clock reads no session window and no
+        // count window whose events go on: what such a window gives can be
+        // any distance behind the clock, so no hold-back bounds it.
+        if let Some(read) = varpulis_core::validate::session_reads::unbounded_reads(program)
+            .into_iter()
+            .next()
         {
-            return Err(error::EngineError::Compilation(
-                varpulis_core::validate::session_reads::session_read_message(&reader, &session),
-            ));
+            return Err(error::EngineError::Compilation(read.message()));
         }
         // A stream that reads a name declared as a stream and as a pattern
         // would read one of them.
