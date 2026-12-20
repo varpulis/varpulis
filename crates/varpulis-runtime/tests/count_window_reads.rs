@@ -836,7 +836,7 @@ fn generated(seed: u64) -> Case {
     } else {
         IN_ARRIVAL_ORDER.len() + ON_THE_CLOCK.len()
     };
-    for _ in 0..1 + draw.below(3) {
+    for _ in 0..=draw.below(3) {
         let pick = draw.below(kinds as u64) as usize;
         let (name, reader, clock) = match IN_ARRIVAL_ORDER.get(pick) {
             Some(&(name, reader)) => (name, reader, false),

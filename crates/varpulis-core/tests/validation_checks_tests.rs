@@ -3075,10 +3075,9 @@ fn a_stream_that_closes_on_the_clock_reads_no_count_window_whose_events_go_on() 
     assert_eq!(refused, 88);
     let (count, keyed) = (COUNTS[0].0, COUNTS[2].0);
     let accepted = [
-        format!(
-            "stream Visits = Click\n    .window(10)\n    .aggregate(n: count())\n    .emit(n: n)\n\
-             stream W = Visits\n    .window(1m)\n    .aggregate(m: sum(n))\n"
-        ),
+        "stream Visits = Click\n    .window(10)\n    .aggregate(n: count())\n    .emit(n: n)\n\
+         stream W = Visits\n    .window(1m)\n    .aggregate(m: sum(n))\n"
+            .to_string(),
         format!(
             "{count}stream J = join(Visits, Buy)\n    .on(Visits.u == Buy.u)\n    .window(1m)\n    \
              .emit(u: Visits.u)\n"
