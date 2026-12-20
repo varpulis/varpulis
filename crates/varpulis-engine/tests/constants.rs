@@ -82,27 +82,53 @@ fn chain(n: usize, wrap: &str) -> String {
     src
 }
 
+/// Runs `work(n)` for `small` and for `4 * small`, interleaved, `rounds`
+/// times each, and asserts that the fastest run of the larger size takes less
+/// than 8 times the fastest run of the smaller one: linear work gives about 4,
+/// quadratic about 16. Comparing two sizes measured together holds whatever
+/// the load of the machine, which a bound in seconds does not.
+fn assert_linear(what: &str, small: usize, rounds: usize, work: impl Fn(usize)) {
+    let large = 4 * small;
+    let (mut best_small, mut best_large) = (std::time::Duration::MAX, std::time::Duration::MAX);
+    for _ in 0..rounds {
+        for (n, best) in [(small, &mut best_small), (large, &mut best_large)] {
+            let started = std::time::Instant::now();
+            work(n);
+            *best = (*best).min(started.elapsed());
+        }
+    }
+    let ratio = best_large.as_secs_f64() / best_small.as_secs_f64();
+    eprintln!(
+        "{what}: {small} lines {best_small:?}, {large} lines {best_large:?}, ratio {ratio:.2}"
+    );
+    assert!(
+        ratio < 8.0,
+        "{what}: {small} lines {best_small:?}, {large} lines {best_large:?}, ratio {ratio:.2}"
+    );
+}
+
 #[test]
 fn a_constant_nested_past_the_limit_is_refused_where_it_is_declared() {
     on_worker_stack(|| {
-        // Each `[k]` nests one level more: 4000 overflowed the stack.
-        for n in [300, 4000, 20_000] {
+        let refused = |n: usize| {
             let src = format!("{}\nstream R = T\n    .emit(v: k{n})\n", chain(n, "[K]"));
-            let started = std::time::Instant::now();
             let error = Program::check(&src).expect_err("too deep");
             let message = error.to_string();
             assert!(message.contains("nesting exceeds"), "{message}");
             // `k0` is one level, so `k256`, line 257, is the first past 256.
             assert!(message.contains("Line 257"), "{message}");
             assert!(message.contains("`k255`"), "{message}");
-            let checked = started.elapsed();
+            src
+        };
+        // Each `[k]` nests one level more: 4000 overflowed the stack.
+        for n in [300, 4000, 20_000] {
+            let src = refused(n);
             assert!(Program::compile(&src).is_err());
-            // A debug build parses 20 000 lines in about 2 s.
-            assert!(
-                checked < std::time::Duration::from_secs(5),
-                "{n}: {checked:?}"
-            );
         }
+        // The check takes time linear in the program.
+        assert_linear("nested constants", 1250, 3, |n| {
+            refused(n);
+        });
     });
 }
 
@@ -139,28 +165,32 @@ fn constants_that_double_at_each_line_are_refused() {
     let src = format!("{}\nstream R = T\n    .emit(v: k40)\n", chain(40, "[K, K]"));
     let started = std::time::Instant::now();
     let error = Program::check(&src).expect_err("2^40 nodes");
+    let elapsed = started.elapsed();
     let message = error.to_string();
     assert!(message.contains("hold more than"), "{message}");
     // At the declaration that crosses the budget, `k18` (line 19), not at
     // the stream that uses `k40`.
     assert!(message.contains("Line 19,"), "{message}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    // Only a guard against a hang: where the budget acts is the line above.
+    assert!(elapsed < std::time::Duration::from_mins(1), "{elapsed:?}");
 }
 
 #[test]
 fn many_constants_are_gathered_in_linear_time() {
-    // A constant is measured once, when it is gathered, not at every use.
+    // A chain of 20,000 constants resolves on a test thread's stack.
     let src = format!(
         "{}\nstream R = T\n    .where(x == k20000)\n    .emit(x: x)\n",
         chain(20_000, "K + 1")
     );
-    let started = std::time::Instant::now();
     assert!(fires(&src, r#"{"type": "T", "x": 20001}"#));
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
-        "{:?}",
-        started.elapsed()
-    );
+    // A constant is measured once, when it is gathered, not at every use.
+    assert_linear("chained constants", 1250, 3, |n| {
+        let src = format!(
+            "{}\nstream R = T\n    .where(x == k{n})\n    .emit(x: x)\n",
+            chain(n, "K + 1")
+        );
+        assert!(fires(&src, &format!(r#"{{"type": "T", "x": {}}}"#, n + 1)));
+    });
 }
 
 #[test]
