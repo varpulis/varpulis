@@ -72,6 +72,32 @@ pub(crate) fn takes_on_first_entry(
     truth != Some(false)
 }
 
+/// Whether the trend `state` (a closure whose condition reads its own
+/// alias) refuses `event` on its comparison alone: `event` is of the
+/// trend's type, and the condition, read with the alias unknown as for a
+/// first event ([`first_entry_verdict`]), does not refuse it. A run asks
+/// this of an event it has already judged, so nothing is counted: the
+/// verdict notes no event without a value, as [`takes_on_first_entry`]
+/// would, and the evaluator counts no loss ([`Uncounted`]).
+pub(crate) fn refused_on_comparison_alone(
+    state: &State,
+    event: &varpulis_core::Event,
+    captured: &rustc_hash::FxHashMap<String, SharedEvent>,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
+    let (Some(pred), Some(alias)) = (&state.predicate, &state.alias) else {
+        return false;
+    };
+    if other_type_named(state, &event.event_type) {
+        return false;
+    }
+    let uncounted = evaluator.map(Uncounted);
+    let evaluator = uncounted.as_ref().map(|e| e as &dyn ExprEvaluator);
+    let (verdict, _) =
+        first_entry_verdict(pred, event, captured, alias, evaluator, Reading::Condition);
+    verdict != Some(false)
+}
+
 /// A part's value in [`first_entry_verdict`]: true, false or unknown
 /// (`None`), and whether a part without a value made it false.
 type Verdict = (Option<bool>, bool);
@@ -345,8 +371,25 @@ pub(crate) enum RunAdvanceResult {
     /// already emitted during accumulation — emitting again at the terminator
     /// would duplicate.
     Drained,
+    /// A closure that ends the pattern, ended by an event it does not take:
+    /// a trend by an event of its type that does not continue it, any
+    /// closure under strict contiguity by the next event. The run gives
+    /// these matches (none under `.each()`, which gave them as the closure
+    /// grew); the event is not in it, so under `.stnm()` it may open a run.
+    Broken(Vec<MatchResult>),
     Invalidate,
     NoMatch,
+}
+
+impl RunAdvanceResult {
+    /// The matches a run that completes gives.
+    fn into_matches(self) -> Vec<MatchResult> {
+        match self {
+            Self::Complete(m) => vec![m],
+            Self::CompleteMulti(ms) | Self::Broken(ms) => ms,
+            _ => Vec::new(),
+        }
+    }
 }
 
 // Free functions to avoid borrow checker issues
@@ -636,11 +679,7 @@ pub(crate) fn complete_at_deadline(
     if mode == EmissionMode::Each || run.invalidated || !final_closure {
         return Vec::new();
     }
-    match complete_run(run, limits, evaluator, mode, nfa) {
-        RunAdvanceResult::Complete(m) => vec![m],
-        RunAdvanceResult::CompleteMulti(ms) => ms,
-        _ => Vec::new(),
-    }
+    complete_run(run, limits, evaluator, mode, nfa).into_matches()
 }
 
 /// `.each()` for a closure followed by another step (`A -> all B -> C`): one
@@ -964,7 +1003,8 @@ fn advance_inner(
     // already emitted: `complete_run` drains), in two cases: under strict
     // contiguity, where the event breaks it; and for a trend (`.increasing()`,
     // `.decreasing()`, a `where` that reads the closure's own alias), which
-    // an event of its own type that does not continue it ends.
+    // an event of its own type that does not continue it ends. Either way
+    // the event is not in the run (`Broken`).
     if current_state.state_type == StateType::Kleene
         && current_state.self_loop
         && current_state.has_epsilon_to_accept
@@ -972,7 +1012,7 @@ fn advance_inner(
         let ends = strategy == SelectionStrategy::StrictContiguous
             || (current_state.is_greedy && !other_type(current_state, &event));
         return if ends {
-            complete_run(run, limits, evaluator, mode, nfa)
+            RunAdvanceResult::Broken(complete_run(run, limits, evaluator, mode, nfa).into_matches())
         } else {
             RunAdvanceResult::NoMatch
         };

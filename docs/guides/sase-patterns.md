@@ -160,6 +160,8 @@ stream BruteForce = LoginFailed as first
 
 Four failures and a success give one alert with `failures: 4`; two attacks give two alerts. Without `.stnm()` each failure but the last also starts a run, and the same four failures and a success give three alerts, with 4, 3 and 2 failures.
 
+The event that ends a trend is not in the trend, so under `.stnm()` it opens the next run, as under the default (see [One run per trend](#one-run-per-trend)).
+
 #### `.stam()` — Skip-Till-Any-Match (default)
 
 Skip irrelevant events with **non-deterministic** branching: any event that could start a new pattern instance does so, in addition to extending existing runs. This is the SASE+ paper's most permissive mode.
@@ -173,6 +175,8 @@ stream OverlappingFraud = Login as l -> Transaction as t
 ```
 
 With events `Login1, Login2, Transaction1`, you get **two matches**: `(Login1, Transaction1)` and `(Login2, Transaction1)`.
+
+A pattern with a trend keeps one run per trend instead (see [One run per trend](#one-run-per-trend)).
 
 > **Default**: `.stam()` is the default. Most CEP use cases want overlapping matches.
 
@@ -808,6 +812,26 @@ stream EachRise = TempReading -> all TempReading.increasing(temperature) as risi
     .emit(...)
 ```
 
+### One run per trend
+
+A trend has one run per group: it starts at the last event before the trend's first point, and while the trend lasts an event that does not continue it opens no other run. Under `.longest()`, a trend's default, each trend gives one match.
+
+```vpl
+stream Warming = TempReading as first
+    -> all TempReading.increasing(temperature) as rising
+    .partition_by(sensor_id)
+    .emit(sensor: first.sensor_id, start: first.temperature, peak: rising.temperature, steps: count(rising))
+```
+
+Readings 10, 9, 8, 9, 12, then 11, of one sensor, give one alert, at the 11: `start: 8.0, peak: 12.0, steps: 2`. The 10 opens a run. The 9 cannot be the trend's first point, since it is not above the 10, so it opens a run that takes the place of the 10's; the 8 does the same. The 9 and the 12 are the trend's points: they open no run. The 11 ends the trend and opens the next run.
+
+- Until the trend's first point, a run holds the trend's base, the event its rise is measured from: the anchor (`first`), or, in a pattern that starts with the trend and has a step after it, the trend's first event. An event that the trend's comparison refuses, compared with the base, opens a run that takes its place. In a pattern that is only a trend, the trend's first event is a point: each reading is in one trend, which may hold that reading alone.
+- The anchor is that event for every part of the condition that reads it. Under `where temperature > rising.temperature and temperature < first.temperature + 10`, after readings 10 and 5, a 12 rises from the 5, not from the 10. A 16 is too far above the 5: it starts no trend, and opens a run of its own.
+- Once the trend has begun, an event of its type that does not continue it, a reading of another sensor included unless `.partition_by()` keeps it out, ends a trend that ends the pattern: the match comes out, and the event, which is not in the trend, opens the next run, under `.stnm()` as under the default. In a trend followed by another step, such an event that the next step does not take is a dip: the trend skips it, and it opens no run.
+- The trend's comparison is the part of the condition that reads the closure's own alias (`rising.temperature`). An event that another part refuses, a reading of another sensor under `where sensor_id == first.sensor_id and temperature > rising.temperature`, opens a run of its own. A key written on the closure's own alias (`sensor_id == rising.sensor_id`) is part of the comparison. `.partition_by()` keeps each group's trends apart.
+- A step before the anchor follows the selection. In `Start -> TempReading as first -> all TempReading.increasing(temperature) as rising`, each `Start` opens a run, as under the default selection, and each run's anchor is the first reading its step takes.
+- A run's `within` starts at its first event: a run that takes another's place starts its own.
+
 ### Manual Self-Reference (advanced)
 
 If you need finer control over the predicate, you can write the self-reference explicitly:
@@ -821,7 +845,7 @@ pattern StrictlyRising = SensorReading as first
 
 **How it works:** The predicate `temperature > rising.temperature` compares each new event against the **last captured Kleene event** (not the first). The alias `rising` refers to itself — the engine:
 
-1. **First Kleene event**: Compares against the previous step's event (the anchor `first`) when the anchor carries the field. When it does not, `rising.temperature` is unknown, and the event is taken when it carries a `temperature` that is not `null`: a closure's first event is taken unless its condition is false whatever its alias would hold, and `temperature > rising.temperature` has no value for an event without `temperature` or whose `temperature` is `null`
+1. **First Kleene event**: Compares against the previous step's event (the anchor `first`) when the anchor carries the field ([One run per trend](#one-run-per-trend) says which event that is). When it does not, `rising.temperature` is unknown, and the event is taken when it carries a `temperature` that is not `null`: a closure's first event is taken unless its condition is false whatever its alias would hold, and `temperature > rising.temperature` has no value for an event without `temperature` or whose `temperature` is `null`
 2. **Subsequent events**: Evaluates `temperature > rising.temperature` against the previously captured event
 3. **Terminator**: The final `SensorReading where temperature < first.temperature` closes the pattern
 
@@ -933,7 +957,7 @@ SASE+ supports different strategies for selecting events when multiple matches a
 
 ### Skip-Till-Any-Match (Default)
 
-Every event that can start the pattern opens a run, including one that an open run also takes. A run that has completed is closed.
+Every event that can start the pattern opens a run, including one that an open run also takes. A run that has completed is closed. A pattern with a trend keeps one run per trend instead (see [One run per trend](#one-run-per-trend)).
 
 ```vpl
 # Given events: A1, B1, A2, B2

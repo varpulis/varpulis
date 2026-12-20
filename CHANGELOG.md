@@ -1298,6 +1298,34 @@ is refused on its closing brace, and so is `x => {}`: braces right after
 - the declarations at the top level of the program;
 - `x => null` for `x => {}`, or `x => ({})` for an empty map.
 
+### Fixed: a trend has one run, from the last event before its rise
+
+- A trend (`.increasing()`, `.decreasing()`, a `where` that reads the
+  closure's own alias) has one run per group: it starts at the last event
+  before the trend's first point, and while the trend lasts an event that
+  does not continue it opens no other run. Under `.longest()`, a trend's
+  default, each trend gives one match.
+- A trend's match starts at the last event before its rise. Over readings
+  10, 9, 8, 9, 12, then 11, `TempReading as first -> all
+  TempReading.increasing(temperature) as rising` gives one match, at the
+  11: `first` is the 8, `rising` the 9 and the 12. In a pattern that starts
+  with a trend and has a step after it, the trend's first event is the last
+  one before its rise. A drop after a rise,
+  `-> TempReading where temperature < first.temperature`, is measured from
+  that event.
+- In a trend followed by another step, a dip opens no run.
+- Under `.stnm()`, the event that ends a trend that ends the pattern is not
+  in the trend, and opens the next run, as under the default.
+- An event that starts a pattern ahead of its trend's anchor, the `Start` of
+  `Start -> TempReading as first -> all TempReading.increasing(temperature)
+  as rising`, opens a run whatever runs are open, as under the default
+  selection.
+- `SaseEngine::process`, `process_with_result` and `process_instrumented`
+  give the same matches: they open runs by these rules, with the predicate
+  index or without, on the events' time or the clock's, and after a
+  restore. A closure that starts and ends the pattern without a trend keeps
+  one run per partition on each of them.
+
 ### Fixed: a stream takes each result of its own context's streams once
 
 - A context does not send a stream's results back into itself: its engine

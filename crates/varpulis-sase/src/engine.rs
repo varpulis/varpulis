@@ -10,8 +10,8 @@ use rustc_hash::FxHashMap;
 use varpulis_core::PartitionKey;
 
 use super::advance::{
-    advance_run_shared, complete_at_deadline, could_take, passes_over, step_matches,
-    takes_on_first_entry, OrEffects, OrLeft, RunAdvanceResult,
+    advance_run_shared, complete_at_deadline, could_take, passes_over, refused_on_comparison_alone,
+    step_matches, takes_on_first_entry, OrEffects, OrLeft, RunAdvanceResult,
 };
 use super::and_op::AndConfig;
 use super::backpressure::{
@@ -667,6 +667,77 @@ impl Visit {
             Self::Unmoved
         } else {
             Self::Moved
+        }
+    }
+}
+
+/// What the open runs did with an event, as far as the runs it opens go
+/// ([`SaseEngine::open_runs`]).
+#[derive(Debug, Default)]
+struct Offered {
+    /// A run took the event, to extend or complete it: under `.stnm()` it
+    /// opens no run.
+    consumed: bool,
+    /// A run took the event into its trend, or a run whose trend has begun
+    /// refused it on the trend's comparison alone, a dip the trend skips:
+    /// while a trend lasts, an event that does not continue it opens no
+    /// other run.
+    in_a_trend: bool,
+    /// The runs, by `seq`, that hold only their trend's base, the event its
+    /// rise is to be measured from, and refused the event on the trend's
+    /// comparison alone: a run the event opens where they stand replaces
+    /// them, so that a trend starts at the last event before its first
+    /// point.
+    giving_way: Vec<u64>,
+}
+
+impl Offered {
+    /// Note what `run`, of a pattern with a trend, did with `event`
+    /// (`advanced`). The index parks no run at a trend or waiting for its
+    /// first point ([`crate::run_index`]), so the runs it leaves unwoken
+    /// have nothing to note.
+    fn note_trend(
+        &mut self,
+        nfa: &Nfa,
+        run: &Run,
+        advanced: &RunAdvanceResult,
+        event: &varpulis_core::Event,
+        evaluator: Option<&dyn ExprEvaluator>,
+    ) {
+        let state = &nfa.states[run.current_state];
+        match advanced {
+            RunAdvanceResult::Continue | RunAdvanceResult::CompleteAndContinue(_) => {
+                self.in_a_trend |= state.is_greedy;
+            }
+            // Once the event opens no run, no run gives way to it.
+            RunAdvanceResult::NoMatch if self.in_a_trend => {}
+            RunAdvanceResult::NoMatch if state.is_greedy => {
+                if !refused_on_comparison_alone(state, event, &run.captured, evaluator) {
+                    return;
+                }
+                // Holding the trend's first event alone, in a pattern that
+                // starts with the trend, the run holds its base; past it,
+                // the event is a dip the trend skips.
+                if run.stack.len() == 1 {
+                    self.giving_way.push(run.seq);
+                } else {
+                    self.in_a_trend = true;
+                }
+            }
+            // Waiting for its trend's first point, the run holds its base.
+            RunAdvanceResult::NoMatch => {
+                let trend = state
+                    .transitions
+                    .iter()
+                    .map(|&next| &nfa.states[next])
+                    .find(|next| next.is_greedy);
+                if trend.is_some_and(|trend| {
+                    refused_on_comparison_alone(trend, event, &run.captured, evaluator)
+                }) {
+                    self.giving_way.push(run.seq);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -2161,32 +2232,26 @@ impl SaseEngine {
                 return completed;
             };
 
-            let (advanced, consumed) =
+            let (advanced, offered) =
                 self.process_partition_shared(&partition_key, Arc::clone(&shared_event));
             completed.extend(advanced);
-
-            self.for_each_started(&shared_event, consumed, |this, run| {
-                let (added, _) = this.admit_new_run(run, Some(&partition_key), &mut completed);
-                if added {
-                    this.total_runs_created += 1;
-                    this.metrics.record_run_created();
-                } else {
-                    this.metrics.record_run_dropped();
-                }
-            });
+            self.open_runs(
+                &shared_event,
+                Some(&partition_key),
+                offered,
+                &mut completed,
+                Self::record_opened,
+            );
         } else {
-            let (advanced, consumed) = self.process_runs_shared(Arc::clone(&shared_event));
+            let (advanced, offered) = self.process_runs_shared(Arc::clone(&shared_event));
             completed.extend(advanced);
-
-            self.for_each_started(&shared_event, consumed, |this, run| {
-                let (added, _) = this.admit_new_run(run, None, &mut completed);
-                if added {
-                    this.total_runs_created += 1;
-                    this.metrics.record_run_created();
-                } else {
-                    this.metrics.record_run_dropped();
-                }
-            });
+            self.open_runs(
+                &shared_event,
+                None,
+                offered,
+                &mut completed,
+                Self::record_opened,
+            );
         }
 
         // Record metrics
@@ -2251,7 +2316,13 @@ impl SaseEngine {
         self.check_global_negations(&event);
 
         let mut completed = timeout_matches;
-        let mode = self.resolved_emission_mode();
+        // What each run opened gave: counted, and its warning kept.
+        let mut opened = |_: &mut Self, added: bool, warning: Option<ProcessWarning>| {
+            if added {
+                stats.runs_created += 1;
+            }
+            warnings.extend(warning);
+        };
 
         // PERF(Opt7): Borrow partition_by instead of cloning per event
         if let Some(ref partition_field) = self.partition_by {
@@ -2266,43 +2337,20 @@ impl SaseEngine {
                 };
             };
 
-            let (advanced, consumed) =
+            let (advanced, offered) =
                 self.process_partition_shared(&partition_key, Arc::clone(&event));
             completed.extend(advanced);
-
-            // Try to start new run with backpressure
-            self.for_each_started(&event, consumed, |this, mut run| {
-                if let Some(m) = this.post_start_kleene_handling(&mut run, &event, mode) {
-                    completed.push(m);
-                }
-                let (added, warning) =
-                    this.admit_new_run(run, Some(&partition_key), &mut completed);
-                if added {
-                    stats.runs_created += 1;
-                    this.total_runs_created += 1;
-                }
-                if let Some(w) = warning {
-                    warnings.push(w);
-                }
-            });
+            self.open_runs(
+                &event,
+                Some(&partition_key),
+                offered,
+                &mut completed,
+                &mut opened,
+            );
         } else {
-            let (advanced, consumed) = self.process_runs_shared(Arc::clone(&event));
+            let (advanced, offered) = self.process_runs_shared(Arc::clone(&event));
             completed.extend(advanced);
-
-            // Try to start new run with backpressure
-            self.for_each_started(&event, consumed, |this, mut run| {
-                if let Some(m) = this.post_start_kleene_handling(&mut run, &event, mode) {
-                    completed.push(m);
-                }
-                let (added, warning) = this.admit_new_run(run, None, &mut completed);
-                if added {
-                    stats.runs_created += 1;
-                    this.total_runs_created += 1;
-                }
-                if let Some(w) = warning {
-                    warnings.push(w);
-                }
-            });
+            self.open_runs(&event, None, offered, &mut completed, &mut opened);
         }
 
         stats.runs_completed = completed.len();
@@ -2401,19 +2449,6 @@ impl SaseEngine {
         // Check global negations - invalidate runs that match
         self.check_global_negations(&event);
 
-        // For greedy Kleene patterns (.increasing()/.decreasing()), only one
-        // active run per partition is allowed — new runs would just produce
-        // prefix duplicates of the existing run's rising sequence.
-        //
-        // Same for Kleene-final-from-start patterns (e.g., bare `B+` or
-        // `all B as b`): the start state's direct transitions land on a
-        // Kleene state, so multiple concurrent runs would produce duplicate
-        // emissions on each Kleene event.
-        let is_greedy = self.nfa.has_greedy_kleene();
-        let is_kleene_final_from_start = self.nfa.is_kleene_final_from_start();
-        let suppress_new_runs = is_greedy || is_kleene_final_from_start;
-        let mode = self.resolved_emission_mode();
-
         // PERF(Opt7): Borrow partition_by instead of cloning per event
         if let Some(ref partition_field) = self.partition_by {
             let Some(partition_key) = partition_of(&event, partition_field) else {
@@ -2422,60 +2457,136 @@ impl SaseEngine {
             };
 
             // Process partitioned runs
-            let (advanced, consumed) =
+            let (advanced, offered) =
                 self.process_partition_shared(&partition_key, Arc::clone(&event));
             completed.extend(advanced);
-
-            // For greedy mode, skip starting a new run if an active run already
-            // exists in this partition — it captures the full rising sequence.
-            let has_active = suppress_new_runs
-                && self
-                    .partitioned_runs
-                    .get(&partition_key)
-                    .is_some_and(|partition| {
-                        partition.parked_run_count() > 0
-                            || partition.runs.iter().any(|r| !r.invalidated)
-                    });
-
-            if !has_active {
-                // Try to start new run in partition with backpressure
-                self.for_each_started(&event, consumed, |this, mut run| {
-                    if let Some(m) = this.post_start_kleene_handling(&mut run, &event, mode) {
-                        completed.push(m);
-                    }
-                    let (added, _) = this.admit_new_run(run, Some(&partition_key), &mut completed);
-                    if added {
-                        this.total_runs_created += 1;
-                    }
-                });
-            }
+            self.open_runs(
+                &event,
+                Some(&partition_key),
+                offered,
+                &mut completed,
+                |_, _, _| {},
+            );
         } else {
             // Non-partitioned processing
-            let (advanced, consumed) = self.process_runs_shared(Arc::clone(&event));
+            let (advanced, offered) = self.process_runs_shared(Arc::clone(&event));
             completed.extend(advanced);
-
-            // For greedy mode and Kleene-final-from-start patterns, skip
-            // starting a new run if any active run exists (avoids duplicate
-            // emissions on each Kleene event).
-            let has_active = suppress_new_runs
-                && (self.listed_parked_count() > 0 || self.runs.iter().any(|r| !r.invalidated));
-
-            if !has_active {
-                // Try to start new run with backpressure
-                self.for_each_started(&event, consumed, |this, mut run| {
-                    if let Some(m) = this.post_start_kleene_handling(&mut run, &event, mode) {
-                        completed.push(m);
-                    }
-                    let (added, _) = this.admit_new_run(run, None, &mut completed);
-                    if added {
-                        this.total_runs_created += 1;
-                    }
-                });
-            }
+            self.open_runs(&event, None, offered, &mut completed, |_, _, _| {});
         }
 
         self.total_runs_completed += completed.len() as u64;
         completed
+    }
+
+    /// Open the runs `event` starts in the partition `key` (among all runs
+    /// without `.partition_by()`), once the open runs have had it
+    /// (`offered`). Every path that processes an event opens its runs here;
+    /// `opened` hears of each, with whether the run cap let it in and any
+    /// warning.
+    ///
+    /// Every event that can start the pattern opens a run, but for two
+    /// shapes. A pattern with a trend (a closure whose condition reads its
+    /// own alias: `.increasing()`, `.decreasing()`) has one run per trend:
+    /// it starts at the last event before the trend's first point, and while
+    /// the trend lasts an event that does not continue it opens no other run
+    /// ([`Offered::in_a_trend`]). A run that holds only its trend's base
+    /// gives way to a run the event it refused opens where it stands
+    /// ([`Offered::giving_way`]). A closure that starts and ends the
+    /// pattern, without a trend (`all B as b`), has one run per partition,
+    /// which every event it takes would otherwise open again (ADR-006).
+    fn open_runs(
+        &mut self,
+        event: &SharedEvent,
+        key: Option<&PartitionKey>,
+        offered: Offered,
+        completed: &mut Vec<MatchResult>,
+        mut opened: impl FnMut(&mut Self, bool, Option<ProcessWarning>),
+    ) {
+        if self.nfa.has_greedy_kleene() {
+            if offered.in_a_trend {
+                return;
+            }
+        } else if self.nfa.is_kleene_final_from_start() && self.holds_a_run(key) {
+            return;
+        }
+        let mut rest = Vec::new();
+        let Some(first) = self.try_start_run_after(Arc::clone(event), offered.consumed, &mut rest)
+        else {
+            return;
+        };
+        if !offered.giving_way.is_empty() {
+            let at = |state: usize| {
+                first.current_state == state || rest.iter().any(|r| r.current_state == state)
+            };
+            self.give_way(key, &offered.giving_way, at);
+        }
+        let mode = self.resolved_emission_mode();
+        let mut open = |this: &mut Self, mut run: Run| {
+            if let Some(m) = this.post_start_kleene_handling(&mut run, event, mode) {
+                completed.push(m);
+            }
+            let (added, warning) = this.admit_new_run(run, key, completed);
+            if added {
+                this.total_runs_created += 1;
+            }
+            opened(this, added, warning);
+        };
+        open(self, first);
+        for run in rest {
+            open(self, run);
+        }
+    }
+
+    /// The runs of the partition `key` (of all runs without one) that are
+    /// in `giving_way`, and stand at a state `at` says a new run opens,
+    /// leave: the new run replaces them. Each holds only its trend's base,
+    /// so it is listed, never parked ([`Offered::note_trend`]), and follows
+    /// no alternative of an `or`: the alternatives it forked into, after the
+    /// trend, go on without it, as when it moves on.
+    fn give_way(
+        &mut self,
+        key: Option<&PartitionKey>,
+        giving_way: &[u64],
+        at: impl Fn(usize) -> bool,
+    ) {
+        let leaves = |r: &Run| at(r.current_state) && giving_way.contains(&r.seq);
+        match key {
+            Some(key) => {
+                let Some(partition) = self.partitioned_runs.get_mut(key) else {
+                    return;
+                };
+                let deadlines = &mut self.partition_deadlines;
+                partition.runs.retain(|r| {
+                    let gone = leaves(r);
+                    if gone {
+                        release_deadline(deadlines, r.event_time_deadline, key);
+                    }
+                    !gone
+                });
+            }
+            None => self.runs.retain(|r| !leaves(r)),
+        }
+    }
+
+    /// Whether the partition `key` (the engine, without one) holds a run,
+    /// listed or parked, that no `.not()` clause cancelled.
+    fn holds_a_run(&self, key: Option<&PartitionKey>) -> bool {
+        match key {
+            Some(key) => self.partitioned_runs.get(key).is_some_and(|partition| {
+                partition.parked_run_count() > 0 || partition.runs.iter().any(|r| !r.invalidated)
+            }),
+            None => self.listed_parked_count() > 0 || self.runs.iter().any(|r| !r.invalidated),
+        }
+    }
+
+    /// The metrics of a run an event opened: created, or dropped at the
+    /// run cap.
+    fn record_opened(&mut self, added: bool, _: Option<ProcessWarning>) {
+        if added {
+            self.metrics.record_run_created();
+        } else {
+            self.metrics.record_run_dropped();
+        }
     }
 
     /// Keep a run an event just opened, within the run cap; or, when that
@@ -2737,12 +2848,15 @@ impl SaseEngine {
         &mut self,
         partition_key: &PartitionKey,
         event: SharedEvent,
-    ) -> (Vec<MatchResult>, bool) {
+    ) -> (Vec<MatchResult>, Offered) {
         let usable = self.index_usable();
         let mut completed = Vec::with_capacity(4);
         // The creation number of the run behind each entry of `completed`.
         let mut completed_seq: Vec<u64> = Vec::new();
-        let mut consumed = false;
+        let mut offered = Offered::default();
+        // One run per trend (`Self::open_runs`): what the runs did with the
+        // event, noted only for a pattern with a trend.
+        let trend = self.nfa.has_greedy_kleene();
         let limits = self.kleene_limits();
         let now = Timestamp::now();
         let mode = self.resolved_emission_mode();
@@ -2856,8 +2970,11 @@ impl SaseEngine {
                 if run.invalidated {
                     metrics.record_run_invalidated();
                 }
+                if trend {
+                    offered.note_trend(nfa, run, &advanced, &event, evaluator);
+                }
                 let unmoved = matches!(advanced, RunAdvanceResult::NoMatch);
-                let keep = Self::apply_advance(advanced, &mut completed, &mut consumed);
+                let keep = Self::apply_advance(advanced, &mut completed, &mut offered.consumed);
                 completed_seq.resize(completed.len(), run.seq);
                 Visit::of(keep, unmoved)
             };
@@ -3007,7 +3124,7 @@ impl SaseEngine {
             self.total_steps_out_of_order += 1;
         }
 
-        (completed, consumed)
+        (completed, offered)
     }
 
     /// File a copy a run (`parent`, by `seq`) forked into an `or`
@@ -3088,7 +3205,7 @@ impl SaseEngine {
         self.total_runs_dropped += 1;
     }
 
-    fn process_runs_shared(&mut self, event: SharedEvent) -> (Vec<MatchResult>, bool) {
+    fn process_runs_shared(&mut self, event: SharedEvent) -> (Vec<MatchResult>, Offered) {
         self.sync_run_index();
         // IDX-02: under processing time a listed run whose deadline has
         // passed leaves when this pass reaches it. A parked run must leave at
@@ -3103,7 +3220,10 @@ impl SaseEngine {
         let mut completed = Vec::with_capacity(4);
         // The creation number of the run behind each entry of `completed`.
         let mut completed_seq: Vec<u64> = Vec::new();
-        let mut consumed = false;
+        let mut offered = Offered::default();
+        // One run per trend (`Self::open_runs`): what the runs did with the
+        // event, noted only for a pattern with a trend.
+        let trend = self.nfa.has_greedy_kleene();
         let limits = self.kleene_limits();
         let now = Timestamp::now();
         let mode = self.resolved_emission_mode();
@@ -3226,7 +3346,10 @@ impl SaseEngine {
             if run.invalidated {
                 self.metrics.record_run_invalidated();
             }
-            let keep = Self::apply_advance(advanced, &mut completed, &mut consumed);
+            if trend {
+                offered.note_trend(&self.nfa, run, &advanced, &event, self.evaluator.as_deref());
+            }
+            let keep = Self::apply_advance(advanced, &mut completed, &mut offered.consumed);
             completed_seq.resize(completed.len(), seq);
             if !keep {
                 leaving.end(i);
@@ -3293,8 +3416,17 @@ impl SaseEngine {
                 if run.invalidated {
                     self.metrics.record_run_invalidated();
                 }
+                if trend {
+                    offered.note_trend(
+                        &self.nfa,
+                        run,
+                        &advanced,
+                        &event,
+                        self.evaluator.as_deref(),
+                    );
+                }
                 let unmoved = matches!(advanced, RunAdvanceResult::NoMatch);
-                let keep = Self::apply_advance(advanced, &mut completed, &mut consumed);
+                let keep = Self::apply_advance(advanced, &mut completed, &mut offered.consumed);
                 completed_seq.resize(completed.len(), seq);
                 match Visit::of(keep, unmoved) {
                     Visit::Unmoved => {}
@@ -3347,7 +3479,7 @@ impl SaseEngine {
             self.total_steps_out_of_order += 1;
         }
 
-        (completed, consumed)
+        (completed, offered)
     }
 
     /// Record what advancing a run produced; `true` if the run lives on.
@@ -3380,6 +3512,11 @@ impl SaseEngine {
             RunAdvanceResult::Drained => {
                 *consumed = true;
                 // Each mode: matches were already emitted; drop the run silently
+                false
+            }
+            // The event that ends the closure is not in the run.
+            RunAdvanceResult::Broken(results) => {
+                completed.extend(results);
                 false
             }
             RunAdvanceResult::Invalidate => false,
@@ -3439,24 +3576,6 @@ impl SaseEngine {
             return None;
         }
         self.try_start_run_shared(event, rest)
-    }
-
-    /// Hand `f` each run `event` opens. The first comes back by value, as
-    /// most events open one run or none; the other members of a family
-    /// that starts an `or` go through `rest`, which allocates only then.
-    fn for_each_started(
-        &mut self,
-        event: &SharedEvent,
-        consumed: bool,
-        mut f: impl FnMut(&mut Self, Run),
-    ) {
-        let mut rest = Vec::new();
-        if let Some(run) = self.try_start_run_after(Arc::clone(event), consumed, &mut rest) {
-            f(self, run);
-        }
-        for run in rest {
-            f(self, run);
-        }
     }
 
     /// Start a run for `event`, entering a negated step straight away if the

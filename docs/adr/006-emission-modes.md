@@ -117,6 +117,52 @@ Two corrections, both found by running shipped detection rules.
   opens no other one; with `.longest()` a brute force of any length is one
   alert.
 
+### Amendment (2026-12-20): one run per trend
+
+A trend is a closure whose condition reads its own alias: `.increasing()`,
+`.decreasing()`, `all B where x > b.x as b`. Under `.longest()`, a trend's
+default, a run gives one match, so one alert per trend takes one run per
+trend:
+
+> A trend has one run per group: it starts at the last event before the
+> trend's first point, and while the trend lasts an event that does not
+> continue it opens no other run.
+
+- **The base.** Until the trend's first point a run holds the event the
+  rise is measured from: the anchor, or the trend's first event in a
+  pattern that starts with the trend and has a step after it. An event the
+  trend's comparison refuses, compared with that event, opens a run that
+  takes the waiting run's place, where both stand. The anchor is that event
+  for every part of the condition that reads it.
+- **The trend.** Once the trend has begun, a trend that ends the pattern
+  ends at an event of its type that it does not take, with its match; that
+  event is not in the run, and opens the next run under `SkipTillNextMatch`
+  as under `SkipTillAnyMatch`. In a trend followed by another step, an
+  event the trend's comparison refuses and the next step does not take is a
+  dip: the trend skips it, and it opens no run.
+- **Groups.** The trend's comparison is the part of the condition that
+  reads the closure's own alias. An event refused on another part, such as
+  a key read on the anchor, opens a run of its own; `.partition_by()`
+  keeps groups apart.
+- **Steps before the anchor** follow the selection: each event that starts
+  the pattern opens a run, and the anchor is the first event its step
+  takes.
+- The single run per partition above stays for a closure that starts and
+  ends the pattern without a trend.
+
+Every entry into the engine (`process`, `process_with_result`,
+`process_instrumented`) opens runs through one function that applies this
+rule; the predicate index parks no run at a trend or waiting for its first
+point, so a parked run never takes part.
+
+Three other rules were measured on the cases where the rules differ. With
+any open run keeping new runs out, the first event of a fall stays the
+base: a fall, then a rise, gives a match measured from the top of the fall,
+or none. With a run in a trend keeping new runs out and no give-way, every
+event of the fall opens a run, and the rise gives one match per event of
+the fall. With a give-way at every refused event, a begun trend's included,
+a rise followed by a dip and a drop gives two matches.
+
 ## Consequences
 
 ### Positive
