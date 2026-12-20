@@ -254,9 +254,11 @@ primary         ::= literal
 literal         ::= INTEGER | FLOAT | STRING | DURATION | TIMESTAMP
                   | 'true' | 'false' | 'null'
 
-lambda          ::= IDENTIFIER '=>' expr
-                  | '(' param_list? ')' '=>' expr
-                  | '(' param_list? ')' '=>' block
+lambda          ::= IDENTIFIER '=>' lambda_body
+                  | '(' param_list? ')' '=>' lambda_body
+
+lambda_body     ::= expr
+                  | '{' (('let' | 'var') IDENTIFIER (':' type)? '=' expr)* expr '}'
 
 if_expr         ::= 'if' expr 'then' expr 'else' expr
 

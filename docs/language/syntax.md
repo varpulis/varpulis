@@ -706,6 +706,33 @@ budget is cut the same way (see
 WebAssembly has the lower limit because its frames also run on the
 JavaScript engine's stack, which wasm code cannot grow.
 
+### A lambda's block
+
+A lambda's body is an expression, or a block in braces: `let` and `var`
+declarations, then the expression that gives the lambda's value.
+
+```vpl
+event Basket:
+    prices: [float]
+
+stream Discounted = Basket
+    .emit(total: prices.map(p => {
+        let cut = p * 0.1
+        p - cut
+    }).sum())
+```
+
+A basket of `[10.0, 20.0]` gives `total: 27.0`. The block holds nothing
+else. A `const`, a `:=`, an `if` block, a `for` or `while` loop, `return`,
+`break`, `continue`, `emit` or a declaration in it is refused by the
+parser, so by `varpulis check` and at load, at the line and column where
+it starts, and so is an expression before the last, whose value no line
+reads. A block that does not end with an expression is refused on its
+closing brace. Write `let` for a `const`, and an `if` expression,
+`if c then x else y`, for a choice between values. Put other statements
+in a `fn` the lambda calls, and an `emit` in a `fn` that a `.process()`
+calls.
+
 ### What a `.process()` gives
 
 `.process(f(...))` calls `f` for each event that reaches it, and its

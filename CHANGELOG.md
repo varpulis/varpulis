@@ -1231,6 +1231,34 @@ does not keep the state of a `.forecast()` (above).
   the second, in `Emit::stream` or the subject of a Vejas detect unit,
   takes them under the stream's name.
 
+### Changed (breaking): a lambda's block holds declarations, then one expression
+
+A lambda's body in braces holds `let` and `var` declarations, then the
+expression that gives the lambda's value, and runs each line it holds:
+
+```vpl
+prices.map(p => {
+    let cut = p * 0.1
+    p - cut
+})
+```
+
+Anything else in the block is refused by the parser, so by `varpulis
+check`, `Program::compile`, the load and the playground, at the line and
+column where it starts: a `const`, a `:=`, an `if` block, a `for` or
+`while` loop, `return`, `break`, `continue`, `emit`, a declaration (`fn`,
+`stream`, `event`, `type`, `pattern`, `connector`, `context`, `config`,
+`import`), and an expression before the last. A block that does not end
+with an expression, `x => {}` included, is refused on its closing brace.
+A program that wrote one of them writes instead:
+
+- `let` for a `const`;
+- an `if` expression, `if c then x else y`, for a choice between values;
+- the value itself, last in the block, for a `return` at its end;
+- for the other statements, a `fn` that the lambda calls, and for an
+  `emit`, a `fn` that a `.process()` calls;
+- the declarations at the top level of the program.
+
 ### Fixed: a stream takes each result of its own context's streams once
 
 - A context does not send a stream's results back into itself: its engine

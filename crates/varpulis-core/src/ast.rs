@@ -1030,7 +1030,8 @@ pub enum Expr {
         inclusive: bool,
     },
 
-    /// Block expression: `{ let a = 1; let b = 2; a + b }`.
+    /// A lambda's block, `x => { ... }`: its `let` and `var` declarations,
+    /// then the expression that gives its value.
     Block {
         /// Local bindings: (name, optional type, value, is_mutable).
         stmts: Vec<(String, Option<Type>, Self, bool)>,
