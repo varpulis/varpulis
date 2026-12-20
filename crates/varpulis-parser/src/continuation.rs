@@ -9,6 +9,8 @@
 //! refuses it when the statement could end without it. A line in the body of
 //! a declaration loop never continues a statement from outside the body.
 
+use std::collections::HashSet;
+
 use pest::iterators::Pairs;
 use pest::{Parser, Token};
 
@@ -122,7 +124,8 @@ impl JoinedLine {
 /// - it is indented no further than the line where the statement starts,
 ///   and the statement could end without it: the line is a call's
 ///   arguments, an index or a subtraction, or any other part that the
-///   statement parses without ([`could_end_before`]);
+///   statement parses without ([`could_end_before`], asked once per
+///   statement);
 /// - or it is in the body of a declaration loop and the statement starts
 ///   outside the copy of the body the line is in.
 ///
@@ -156,6 +159,7 @@ pub(crate) fn first_joined_line(
         at: 0,
         line_start: true,
         last_code: None,
+        parsed_again: HashSet::new(),
         found: None,
     };
     for token in pairs.tokens() {
@@ -228,6 +232,9 @@ struct Walk<'a> {
     line_start: bool,
     /// The last byte of code read.
     last_code: Option<usize>,
+    /// The statements, by where they start, already parsed again for one of
+    /// their lines ([`could_end_before`]): each is, once.
+    parsed_again: HashSet<usize>,
     found: Option<JoinedLine>,
 }
 
@@ -363,7 +370,9 @@ impl Walk<'_> {
                 Kind::Call | Kind::Index | Kind::Subtraction => true,
                 Kind::Other => {
                     let last = self.last_code.unwrap_or(statement.start);
-                    !self.needs_more() && could_end_before(self.text, statement, pos, last)
+                    !self.needs_more()
+                        && self.parsed_again.insert(statement.start)
+                        && could_end_before(self.text, statement, pos, last)
                 }
             };
             if !goes_on {
@@ -453,6 +462,18 @@ const MARKER_START: u8 = 0xC2;
 /// Whether `statement` parses on its own from its start up to `last`, its
 /// last code before the line at `pos`: the statement could end before the
 /// line.
+///
+/// The walk asks it once per statement, for the first line of kind
+/// [`Kind::Other`] that does not follow code that asks for more; a later
+/// such line in the same statement goes on. A statement holds a second one
+/// only in a stream's operations, as `.emit as A` then `(x: 1)`: an
+/// operation's bracket, which the stream cannot end without. A stream
+/// holds up to 128 of them, as many as the depth bound lets one statement
+/// hold, and asking at each would parse the statement again for each:
+/// `stream S = T` then 128 times `.emit as A` and `(x: 1)` at the stream's
+/// indentation is the input that asks the most. Asked once, such a program
+/// parses in about the time it takes with those lines indented further,
+/// where nothing is parsed again.
 fn could_end_before(text: &str, statement: Statement, pos: usize, last: usize) -> bool {
     let Some(prefix) = text.get(statement.start..pos) else {
         return false;
