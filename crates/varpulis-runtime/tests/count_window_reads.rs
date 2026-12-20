@@ -564,40 +564,63 @@ async fn as_fed_alone(
 
 // ------------------------------------------------------ the tests
 
-/// Below each count window whose events go on, read by the name of its
+/// Below the count window `HOLDERS[holder]`, read by the name of its
 /// stream or by the type of its `.emit as`, a join, a join with a `lag:`,
 /// a sequence of its events, a sequence from them to an outside event and
 /// from one to them, and a count window, each give what they give fed
-/// alone, and counts as many late: on every path, over every input, in time
+/// alone, and count as many late: on every path, over every input, in time
 /// order or not.
-#[tokio::test]
-async fn the_streams_that_take_events_in_arrival_order_lose_nothing_below() {
+async fn in_arrival_order_below(holder: usize) {
+    let holder = HOLDERS[holder].0;
     let mut failures = Vec::new();
     let mut cases = 0;
-    for (holder, _) in HOLDERS {
-        for emit_as in [false, true] {
-            for (name, reader) in IN_ARRIVAL_ORDER {
-                let (src, alone, ty) = program(holder, reader, emit_as);
-                for (input_name, input, _) in inputs() {
-                    let case = format!("{name} below\n{holder} as {ty}, input {input_name}");
-                    as_fed_alone(
-                        &case,
-                        &src,
-                        &alone,
-                        ty,
-                        &[name],
-                        (&input, false),
-                        &PATHS,
-                        &mut failures,
-                    )
-                    .await;
-                    cases += 1;
-                }
+    for emit_as in [false, true] {
+        for (name, reader) in IN_ARRIVAL_ORDER {
+            let (src, alone, ty) = program(holder, reader, emit_as);
+            for (input_name, input, _) in inputs() {
+                let case = format!("{name} below\n{holder} as {ty}, input {input_name}");
+                as_fed_alone(
+                    &case,
+                    &src,
+                    &alone,
+                    ty,
+                    &[name],
+                    (&input, false),
+                    &PATHS,
+                    &mut failures,
+                )
+                .await;
+                cases += 1;
             }
         }
     }
-    assert_eq!(cases, 5 * 2 * 6 * 5);
+    assert_eq!(cases, 2 * 6 * 5);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test]
+async fn the_streams_in_arrival_order_lose_nothing_below_a_count_window() {
+    in_arrival_order_below(0).await;
+}
+
+#[tokio::test]
+async fn the_streams_in_arrival_order_lose_nothing_below_a_count_window_of_every_event() {
+    in_arrival_order_below(1).await;
+}
+
+#[tokio::test]
+async fn the_streams_in_arrival_order_lose_nothing_below_a_sliding_count_window() {
+    in_arrival_order_below(2).await;
+}
+
+#[tokio::test]
+async fn the_streams_in_arrival_order_lose_nothing_below_a_count_window_by_key() {
+    in_arrival_order_below(3).await;
+}
+
+#[tokio::test]
+async fn the_streams_in_arrival_order_lose_nothing_below_a_sliding_count_window_by_key() {
+    in_arrival_order_below(4).await;
 }
 
 /// Below the same count window with an `.aggregate()` after it, every
@@ -662,34 +685,47 @@ fn every_stream_that_closes_on_the_clock_is_refused_below() {
     assert_eq!(refused, 5 * (2 * 9 - 1));
 }
 
-/// The program of the review: `T` events, `S1` gives on the multiples of
-/// 3 as `V`, a count window of 2 holds them and gives them on as `X`, and
-/// a session per `tag` reads `X`. It is refused when it loads (E017).
+/// The programs of the review: `T` events, `S1` gives on the multiples of
+/// 3 as `V`, by `.emit as` or by a function its `.process()` calls, a count
+/// window of 2 holds them and gives them on as `X`, the same two ways, and
+/// a session per `tag` reads `X`. Each is refused when it loads (E017),
+/// and loads with an `.aggregate()` after the count window.
 #[test]
-fn the_program_of_the_review_is_refused() {
-    let src = format!(
+fn the_programs_of_the_review_are_refused() {
+    const SESSION: &str = "stream SS = X\n    .partition_by(tag)\n    .window(session: 4s)\n    \
+                           .aggregate(c: count(), s: sum(n))\n    .emit(c: c, s: s)\n";
+    let emit_as = format!(
         "{}stream S1 = T\n    .where(n % 3 == 0)\n    .emit as V(n: n, tag: tag)\n\n\
-         stream S2 = V\n    .window(2)\n    .emit as X(n: n, tag: tag)\n\n\
-         stream SS = X\n    .partition_by(tag)\n    .window(session: 4s)\n    \
-         .aggregate(c: count(), s: sum(n))\n    .emit(c: c, s: s)\n",
+         stream S2 = V\n    .window(2)\n    .emit as X(n: n, tag: tag)\n\n{SESSION}",
         declared(&["T", "V", "X"])
     );
-    let program = varpulis_parser::parse(&src).unwrap();
-    let err = Engine::new_sync().load(&program).unwrap_err().to_string();
-    assert!(
-        err.contains("E017")
-            && err.contains(
-                "stream 'SS' closes on the clock and reads the count window of stream 'S2', \
-                 whose events go on: add an `.aggregate()` after that count window"
-            ),
-        "{err}"
+    let process = format!(
+        "{}fn f(n: int, tag: int):\n    if n % 3 == 0:\n        emit V(n: n, tag: tag)\n\n\
+         fn q(n: int, tag: int):\n    emit X(n: n, tag: tag)\n\n\
+         stream S1 = T\n    .process(f(n, tag))\n\n\
+         stream S2 = V\n    .window(2)\n    .process(q(n, tag))\n\n{SESSION}",
+        declared(&["T", "V", "X"])
     );
-    let program = varpulis_parser::parse(&src.replace(
-        "    .window(2)\n",
-        "    .window(2)\n    .aggregate(n: sum(n), tag: last(tag))\n",
-    ))
-    .unwrap();
-    Engine::new_sync().load(&program).unwrap();
+    for src in [emit_as, process] {
+        let program = varpulis_parser::parse(&src).unwrap();
+        let err = Engine::new_sync().load(&program).unwrap_err().to_string();
+        assert!(
+            err.contains("E017")
+                && err.contains(
+                    "stream 'SS' closes on the clock and reads the count window of stream \
+                     'S2', whose events go on: add an `.aggregate()` after that count window"
+                ),
+            "{src}\n{err}"
+        );
+        let program = varpulis_parser::parse(&src.replace(
+            "    .window(2)\n",
+            "    .window(2)\n    .aggregate(n: sum(n), tag: last(tag))\n",
+        ))
+        .unwrap();
+        Engine::new_sync()
+            .load(&program)
+            .unwrap_or_else(|e| panic!("{src}\n{e}"));
+    }
 }
 
 // ------------------------------------------------- generated programs
@@ -859,9 +895,9 @@ fn generated(seed: u64) -> Case {
 /// with an idle grace against the streams fed alone with one: from each
 /// stream that takes events in arrival order, what it gives fed alone the
 /// events the last stage gives and the `Y` of the input, in the order the
-/// program gives them; over input in time order, from each window and
-/// trend that closes on the clock, what it gives fed alone the same in time
-/// order, and from an absence what one event at a time gives;
+/// program gives them; over input in time order, from each window that
+/// closes on the clock, what it gives fed alone the same in time order, and
+/// from a pattern that time completes what one event at a time gives;
 /// and as many events late as fed so, none at a stream that closes on the
 /// clock. Over input out of time order, an event is as late at a stream
 /// that closes on the clock as the input made it, and each path gives what
@@ -947,12 +983,14 @@ async fn every_program_is_refused_or_loses_nothing() {
             let wrong: Vec<&&str> = names
                 .iter()
                 .filter(|name| {
-                    // An absence takes the results of a time window in the
-                    // order they arrive, which is not time order: it is held
-                    // to what one event at a time gives.
-                    let absence = matches!(**name, "QQ" | "QN");
+                    // A pattern that time completes takes the results of a
+                    // time window in the order they arrive, which is not
+                    // time order, and the clock of the whole program
+                    // completes what the clock of its input alone leaves
+                    // open: it is held to what one event at a time gives.
+                    let on_time = matches!(**name, "QQ" | "QN" | "TR");
                     let compared =
-                        (case.in_order && !absence) || case.in_arrival_order.contains(*name);
+                        (case.in_order && !on_time) || case.in_arrival_order.contains(*name);
                     compared && by.get(**name) != want[&(idle, **name)].as_ref()
                 })
                 .collect();

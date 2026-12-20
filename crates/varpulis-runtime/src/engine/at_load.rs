@@ -976,15 +976,17 @@ mod tests {
     /// not, by key or not: each stream that closes on the clock below it,
     /// read by the name of its stream or the type of its `.emit as`,
     /// directly or through a stream that only emits, a type a stream emits,
-    /// a join or a count window, is refused by the validator, by the load
-    /// and by the guard alone, each naming the reader and the window. With
-    /// an `.aggregate()` after the count window, or below it a stream that
-    /// does not close on the clock, the program loads.
+    /// a type a `.process()` makes, a join or a count window, is refused by
+    /// the validator, by the load and by the guard alone, each naming the
+    /// reader and the window. With an `.aggregate()` after the count window,
+    /// or below it a stream that does not close on the clock, the program
+    /// loads.
     #[test]
     fn a_stream_on_the_clock_over_a_count_window_whose_events_go_on_is_refused_at_load() {
         const DECL: &str = "event Click:\n    u: str\n    x: int\nevent Buy:\n    u: str\n    \
                             x: int\nevent Hit:\n    u: str\n    x: int\nevent Seen:\n    u: str\n    \
-                            x: int\n";
+                            x: int\nevent Made:\n    u: str\n    x: int\n\
+                            fn made(u: str, x: int):\n    emit Made(u: u, x: x)\n";
         const COUNTS: [(&str, &str); 4] = [
             ("    .window(10)\n", "count window"),
             ("    .window(10, sliding: 2)\n", "sliding count window"),
@@ -1018,8 +1020,11 @@ mod tests {
         ];
         // What lies between the window, read as `{W}`, and the reader: the
         // text, the name the reader reads, and whether it is a type.
-        const CHAINS: [(&str, &str, bool); 5] = [
+        const CHAINS: [(&str, &str, bool); 6] = [
             ("", "{W}", false),
+            // The events a `.process()` makes keep the type their `emit`
+            // names.
+            ("stream P = {W}\n    .process(made(u, x))\n", "Made", false),
             ("stream F = {W}\n    .where(u != \"bot\")\n    .emit(u: u, x: x)\n", "F", false),
             ("stream E = {W}\n    .emit as Seen(u: u, x: x)\n", "Seen", true),
             (
@@ -1103,7 +1108,7 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{vpl}: {e}"));
             }
         }
-        assert_eq!(refused, 4 * 2 * 5 * 8 + 4 * 3);
+        assert_eq!(refused, 4 * 2 * 6 * 8 + 4 * 3);
     }
 
     /// The engine's own guards, behind the validator, which refuses each

@@ -2859,6 +2859,90 @@ fn a_stream_that_closes_on_the_clock_reads_no_session_window_whose_events_go_on(
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The events a `.process()` makes keep the type their `emit` names, and
+/// E017 follows them: a count window whose events go on, made into other
+/// events by its own `.process()` or by the `.process()` of a stream below
+/// it, is read by no stream that closes on the clock through those types.
+/// With an `.aggregate()` after the count window, the program loads.
+#[test]
+fn a_count_window_whose_events_go_on_is_read_through_a_process_by_no_stream_on_the_clock() {
+    const DECL: &str = "event T:\n    n: int\n    tag: int\nevent V:\n    n: int\n    tag: int\n\
+                        event X:\n    n: int\n    tag: int\n\
+                        fn f(n: int, tag: int):\n    if n % 3 == 0:\n        emit V(n: n, tag: tag)\n\
+                        fn q(n: int, tag: int):\n    emit X(n: n, tag: tag)\n\
+                        stream S1 = T\n    .process(f(n, tag))\n";
+    const SESSION: &str = "stream SS = X\n    .partition_by(tag)\n    .window(session: 4s)\n    \
+                           .aggregate(c: count(), s: sum(n))\n    .emit(c: c, s: s)\n";
+    let refused = [
+        // The program of the review: the count window's own `.process()`.
+        (
+            format!("{DECL}stream S2 = V\n    .window(2)\n    .process(q(n, tag))\n{SESSION}"),
+            "SS",
+            "S2",
+            "count window",
+        ),
+        // A `.process()` below the count window, read by a time window.
+        (
+            format!(
+                "{DECL}stream S2 = V\n    .partition_by(tag)\n    .window(2, sliding: 1)\n\
+                 stream P = S2\n    .process(q(n, tag))\n\
+                 stream W = X\n    .window(1m)\n    .aggregate(c: count())\n"
+            ),
+            "W",
+            "S2",
+            "sliding count window",
+        ),
+        // An absence of the events made.
+        (
+            format!(
+                "{DECL}stream S2 = V\n    .window(2)\n    .process(q(n, tag))\n\
+                 pattern Gap = T as t -> NOT X within 5s\nstream Q = Gap\n    .emit(n: t.n)\n"
+            ),
+            "Q",
+            "S2",
+            "count window",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (vpl, reader, window, kind) in &refused {
+        let errors: Vec<_> = validate_vpl(vpl)
+            .into_iter()
+            .filter(|(sev, ..)| *sev == Severity::Error)
+            .collect();
+        if errors.iter().any(|(_, code, _)| *code != Some("E017")) {
+            failures.push(format!("another error:\n{vpl}\nfound: {errors:?}"));
+        }
+        let named = format!(
+            "stream '{reader}' closes on the clock and reads the {kind} of stream '{window}', \
+             whose events go on: add an `.aggregate()` after that {kind}"
+        );
+        if !errors.iter().any(|(.., message)| *message == named) {
+            failures.push(format!(
+                "not refused as {reader}:\n{vpl}\nfound: {errors:?}"
+            ));
+        }
+    }
+    let accepted = [
+        format!(
+            "{DECL}stream S2 = V\n    .window(2)\n    .aggregate(n: sum(n), tag: last(tag))\n    \
+             .process(q(n, tag))\n{SESSION}"
+        ),
+        // A join and a sequence read the events made as they arrive.
+        format!(
+            "{DECL}stream S2 = V\n    .window(2)\n    .process(q(n, tag))\n\
+             stream J = join(X, T)\n    .on(X.tag == T.tag)\n    .window(5s)\n    .emit(n: X.n)\n\
+             stream R = T as t\n    -> X where tag == t.tag as x\n    .within(5s)\n    .emit(n: x.n)\n"
+        ),
+    ];
+    for vpl in &accepted {
+        let found = validate_vpl(vpl);
+        if !has_no_errors(&found) {
+            failures.push(format!("refused:\n{vpl}\nfound: {found:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A count window whose events go on, with no `.aggregate()` after it,
 /// sliding or not, by key or not, is read by no stream that closes on the
 /// clock, a time window or a pattern that time completes, through any chain
@@ -3009,7 +3093,9 @@ fn a_stream_that_closes_on_the_clock_reads_no_count_window_whose_events_go_on() 
         count.to_string(),
     ];
     for vpl in &accepted {
-        let vpl = format!("event Click:\n    u: str\n    x: int\n    b: int\nevent Buy:\n    u: str\n{vpl}");
+        let vpl = format!(
+            "event Click:\n    u: str\n    x: int\n    b: int\nevent Buy:\n    u: str\n{vpl}"
+        );
         let found = validate_vpl(&vpl);
         if !has_no_errors(&found) {
             failures.push(format!("refused:\n{vpl}\nfound: {found:?}"));
