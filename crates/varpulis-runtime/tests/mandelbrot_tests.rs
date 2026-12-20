@@ -152,12 +152,15 @@ async fn test_emit_produces_correct_fields() {
 async fn test_expanded_process_with_arithmetic_args() {
     // Verify that .process(compute(0 * 100, 0 * 200)) — the pattern produced
     // by loop expansion — evaluates correctly at runtime.
+    // Each stream gives its results under its name (`.emit()`): one type
+    // comes from one stream.
     let code = r"fn compute(x_off: int, y_off: int):
     emit Result(x: x_off, y: y_off)
 
 for i in 0..3:
     stream S{i} = Trigger{i}
         .process(compute({i} * 100, {i} * 200))
+        .emit(x: x, y: y)
 ";
 
     let program = parse(code).expect("Failed to parse expanded VPL");
@@ -191,6 +194,8 @@ async fn test_expanded_contexts_with_process() {
     // End-to-end test: loop-expanded contexts + streams + .process() with
     // arithmetic args, dispatched through the ContextOrchestrator.
     // This mirrors the compact Mandelbrot VPL pattern.
+    // Each stream gives its results under its name (`.emit()`): one type
+    // comes from one stream.
     let code = r"fn compute(x_off: int, y_off: int):
     emit Result(x: x_off, y: y_off)
 
@@ -201,6 +206,7 @@ for i in 0..4:
     stream S{i} = Trigger{i}
         .context(ctx{i})
         .process(compute({i} * 10, {i} * 20))
+        .emit(x: x, y: y)
 ";
 
     let program = parse(code).expect("Failed to parse");
@@ -297,6 +303,7 @@ for row in 0..2:
         stream Tile{row}{col} = ComputeTile{row}{col}
             .context(t{row}{col})
             .process(compute_tile({col} * 2, {row} * 2, 2, 10))
+            .emit(y: y, x_start: x_start, count: count, data: data)
 "#;
 
     let program = parse(code).expect("Failed to parse compact Mandelbrot");
@@ -337,7 +344,8 @@ for row in 0..2:
     }
 
     // 4 tiles × 2 rows each = 8 output events
-    // Events are typed by stream name (Tile00, Tile01, etc.) not PixelRow
+    // Events are typed by stream name (Tile00, Tile01, etc.): each tile's
+    // `.emit()` gives its `PixelRow` events under its name
     assert_eq!(
         results.len(),
         8,

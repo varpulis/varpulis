@@ -169,30 +169,14 @@ fn stream_inputs(routes: &FxHashMap<String, Arc<[String]>>) -> FxHashMap<&str, V
     inputs
 }
 
-/// The type of a stream's `.emit as Alert(...)`, which its results carry in
-/// place of its name.
-pub(super) fn emit_type(stream: &StreamDefinition) -> Option<&str> {
-    stream.operations.iter().find_map(|op| match op {
-        RuntimeOp::Emit(config) => config.event_type.as_deref(),
-        RuntimeOp::EmitExpr(config) => config.event_type.as_deref(),
-        _ => None,
-    })
-}
-
-/// The type a stream's results carry: its `.emit as` type, else its name.
-/// The load lets a stream emit once (E023), so its results carry one type.
-fn output_type<'a>(name: &'a str, stream: &'a StreamDefinition) -> &'a str {
-    emit_type(stream).unwrap_or(name)
-}
-
-/// The streams whose results carry each type ([`output_type`]), by name.
+/// The streams whose results carry each type
+/// ([`StreamDefinition::carries`]), by name.
 fn makers(streams: &FxHashMap<String, StreamDefinition>) -> FxHashMap<&str, Vec<&str>> {
     let mut makers: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
     for (name, stream) in streams {
-        makers
-            .entry(output_type(name, stream))
-            .or_default()
-            .push(name.as_str());
+        for ty in &stream.carries {
+            makers.entry(ty).or_default().push(name.as_str());
+        }
     }
     for made_by in makers.values_mut() {
         made_by.sort_unstable();
@@ -203,8 +187,9 @@ fn makers(streams: &FxHashMap<String, StreamDefinition>) -> FxHashMap<&str, Vec<
 /// A stream holding a time window or an absence, and what its clock waits
 /// for: the types that feed it, through any chain of streams, and the
 /// patterns above it that time completes. A stream is above the streams
-/// that read the type its results carry: its name, or the type of its
-/// `.emit as` ([`output_type`]).
+/// that read the types its results carry: its name, the type of its
+/// `.emit as`, or those the functions its `.process()` calls emit
+/// ([`StreamDefinition::carries`]).
 pub(crate) struct WindowCloser {
     stream: String,
     /// Each type feeding it, with how far behind that type's clock its own
@@ -727,8 +712,8 @@ impl Engine {
         {
             if depth >= max_chain_depth {
                 warn!(
-                    "an event of type {} went round a circle of streams the load could not see \
-                     (a function's `emit`); stopped after {max_chain_depth} streams",
+                    "an event of type {} went round a circle of streams the load could not see; \
+                     stopped after {max_chain_depth} streams",
                     current_event.event_type
                 );
                 continue;
@@ -791,11 +776,7 @@ impl Engine {
                     // This is true when there are no .emit() events AND the stream has
                     // a .process() UDF or a .to() sink (so sink events appear in the
                     // live event stream / WebSocket relay).
-                    let send_outputs = result.emitted_events.is_empty()
-                        && stream
-                            .operations
-                            .iter()
-                            .any(|op| matches!(op, RuntimeOp::Process(_) | RuntimeOp::To(_)));
+                    let send_outputs = result.emitted_events.is_empty() && stream.forwards_outputs;
 
                     // What the stream emits goes out once the streams below
                     // have run.
@@ -1250,7 +1231,7 @@ impl Engine {
             };
             !self.late_data_configs.contains_key(name)
                 && self.streams.get(name).is_some_and(|stream| {
-                    Self::stream_is_batch_safe(stream) && !output_routed(&self.router, name, stream)
+                    Self::stream_is_batch_safe(stream) && !output_routed(&self.router, stream)
                 })
         });
         *memo = Some((Arc::clone(event_type), answer));
@@ -1274,8 +1255,8 @@ impl Engine {
         while let Some((current_event, depth, late_for, input)) = pending.pop_front() {
             if depth >= max_chain_depth {
                 warn!(
-                    "an event of type {} went round a circle of streams the load could not see \
-                     (a function's `emit`); stopped after {max_chain_depth} streams",
+                    "an event of type {} went round a circle of streams the load could not see; \
+                     stopped after {max_chain_depth} streams",
                     current_event.event_type
                 );
                 continue;
@@ -1534,8 +1515,8 @@ impl Engine {
         {
             if depth >= max_chain_depth {
                 warn!(
-                    "an event of type {} went round a circle of streams the load could not see \
-                     (a function's `emit`); stopped after {max_chain_depth} streams",
+                    "an event of type {} went round a circle of streams the load could not see; \
+                     stopped after {max_chain_depth} streams",
                     current_event.event_type
                 );
                 continue;
@@ -1718,8 +1699,8 @@ impl Engine {
     /// that at one instant a pass closes a stream before the streams below
     /// it (`pass`), each with what its clock waits for and the streams
     /// above and below it (see [`WindowCloser`]). The
-    /// streams below a stream read the type its results carry: its name, or
-    /// the type of its `.emit as` ([`output_type`]). Worked out once per set
+    /// streams below a stream read the types its results carry
+    /// ([`StreamDefinition::carries`]). Worked out once per set
     /// of streams, and again when a type that streams make first comes from
     /// outside ([`Self::start_clock`]).
     fn window_close_order(&mut self) -> Arc<[WindowCloser]> {
@@ -1728,7 +1709,7 @@ impl Engine {
         }
         let routes = self.router.all_routes();
 
-        /// Each stream below `name` (the streams that read the type its
+        /// Each stream below `name` (the streams that read the types its
         /// results carry), then `name`.
         fn downstream_first<'a>(
             name: &'a str,
@@ -1740,11 +1721,13 @@ impl Engine {
             if !seen.insert(name) {
                 return;
             }
-            let children = streams
+            let carried = streams
                 .get(name)
-                .and_then(|stream| routes.get(output_type(name, stream)));
-            for child in children.into_iter().flat_map(|c| c.iter()) {
-                downstream_first(child, streams, routes, seen, post);
+                .map_or(&[][..], |stream| &stream.carries[..]);
+            for ty in carried {
+                for child in routes.get(&**ty).into_iter().flat_map(|c| c.iter()) {
+                    downstream_first(child, streams, routes, seen, post);
+                }
             }
             post.push(name);
         }
@@ -1944,22 +1927,23 @@ impl Engine {
         };
         let mut completes: Vec<usize> = Vec::new();
         while let Some((above, behind)) = stack.pop() {
-            let Some(carried) = self
-                .streams
-                .get(above)
-                .map(|stream| output_type(above, stream))
-            else {
+            let Some(stream) = self.streams.get(above) else {
                 continue;
             };
-            let children = routes.get(carried);
-            for child in children.into_iter().flat_map(|c| c.iter()) {
-                let child = child.as_str();
+            let children = stream.carries.iter().flat_map(|carried| {
+                routes
+                    .get(&**carried)
+                    .into_iter()
+                    .flat_map(|c| c.iter())
+                    .map(move |child| (child.as_str(), carried))
+            });
+            for (child, carried) in children {
                 // What reaches a pattern as a type that holds its deadlines
                 // back can complete its waits.
                 if child != name
                     && holding
                         .get(child)
-                        .is_some_and(|types| types.iter().any(|t| **t == *carried))
+                        .is_some_and(|types| types.iter().any(|t| **t == **carried))
                 {
                     if let Some(&pattern) = place.get(child) {
                         if !completes.contains(&pattern) {
@@ -2923,7 +2907,7 @@ impl Engine {
         let Some(stream) = self.streams.get_mut(stream_name) else {
             return Ok(());
         };
-        let forwards = Self::forwards_outputs(stream);
+        let forwards = stream.forwards_outputs;
         let dated = date_aggregates(stream, start_idx, ended);
         let result = pipeline::execute_pipeline(
             stream,
@@ -2966,15 +2950,6 @@ impl Engine {
         self.run_async_chain(Some(first), downstream).await
     }
 
-    /// Whether a stream's outputs reach the output channel when it emits
-    /// nothing: a `.process()` or `.to()` stream.
-    fn forwards_outputs(stream: &StreamDefinition) -> bool {
-        stream
-            .operations
-            .iter()
-            .any(|op| matches!(op, RuntimeOp::Process(_) | RuntimeOp::To(_)))
-    }
-
     /// Run what a close took from a stream through the rest of its pipeline,
     /// from `start_idx`: send what it emits, and pass what it outputs to the
     /// streams below, all under the meter in force of its input event,
@@ -2995,8 +2970,8 @@ impl Engine {
         let Some(stream) = self.streams.get_mut(stream_name) else {
             return Ok(());
         };
-        let routed = output_routed(&self.router, stream_name, stream);
-        let forwards = Self::forwards_outputs(stream);
+        let routed = output_routed(&self.router, stream);
+        let forwards = stream.forwards_outputs;
         let dated = date_aggregates(stream, start_idx, ended);
         let result = pipeline::execute_pipeline_sync(
             stream,
@@ -3188,16 +3163,17 @@ impl Engine {
                     });
                 }
 
-                // Skip output clone+rename when stream has no downstream routes.
-                // When skipped, output_events keep their original event_type, so
-                // they MUST NOT be queued for downstream routing (they would
-                // loop back to the same streams that just processed them).
-                let skip_rename = !output_routed(&self.router, stream_name, stream);
+                // The results take the stream's name wherever a stream or
+                // the output can see them (see `execute_pipeline_sync`).
+                // Those no one sees keep the type they came in with, and are
+                // not queued for the streams below, where they would loop
+                // back to the same streams.
+                let routed = output_routed(&self.router, stream);
                 let result = Self::process_stream_sync(
                     stream,
                     Arc::clone(&current_event),
                     &self.functions,
-                    skip_rename,
+                    !routed,
                 )?;
 
                 // Record trace: pipeline result
@@ -3217,11 +3193,7 @@ impl Engine {
 
                 // If .process() or .to() was used but no .emit(), send output_events
                 // to the output channel so they appear in the live event stream.
-                let forward_outputs = !has_emitted
-                    && stream
-                        .operations
-                        .iter()
-                        .any(|op| matches!(op, RuntimeOp::Process(_) | RuntimeOp::To(_)));
+                let forward_outputs = !has_emitted && stream.forwards_outputs;
                 if forward_outputs {
                     self.output_events_emitted += result.output_events.len() as u64;
                     emitted_batch
@@ -3233,11 +3205,9 @@ impl Engine {
                     self.output_events_emitted += result.sink_events_sent;
                 }
 
-                // Queue output events for downstream routing.
-                // Skip when skip_rename is true: those events still carry the
-                // original event_type and would re-enter the same streams,
-                // causing a loop until the chain bound.
-                if !skip_rename {
+                // Queue output events for downstream routing, when a
+                // stream reads them.
+                if routed {
                     for output_event in result.output_events {
                         pending_events.push_back((output_event, depth + 1, None, input));
                     }
@@ -3249,12 +3219,13 @@ impl Engine {
 
     /// Synchronous stream processing - no async operations.
     /// Skips .to() sink operations (which are the only async parts).
-    /// When `skip_output_rename` is true, output events skip the clone+rename step.
+    /// `unread`: no stream reads the stream's results
+    /// ([`pipeline::execute_pipeline_sync`]).
     fn process_stream_sync(
         stream: &mut StreamDefinition,
         event: SharedEvent,
         functions: &FxHashMap<String, UserFunction>,
-        skip_output_rename: bool,
+        unread: bool,
     ) -> Result<StreamProcessResult, super::error::EngineError> {
         // For merge sources, check if the event passes the appropriate filter
         if let RuntimeSource::Merge(ref sources) = stream.source {
@@ -3320,7 +3291,7 @@ impl Engine {
             0,
             pipeline::SkipFlags::none(),
             functions,
-            skip_output_rename,
+            unread,
         )
     }
 
@@ -3492,11 +3463,7 @@ impl Engine {
 
         // If .process() or .to() was used but no .emit(), send output_events
         // to the output channel so they appear in the live event stream.
-        let forward_outputs = !has_emitted
-            && stream
-                .operations
-                .iter()
-                .any(|op| matches!(op, RuntimeOp::Process(_) | RuntimeOp::To(_)));
+        let forward_outputs = !has_emitted && stream.forwards_outputs;
         if forward_outputs {
             *output_events_emitted += result.output_events.len() as u64;
             emitted_batch.extend(
@@ -3894,15 +3861,13 @@ impl Engine {
     }
 }
 
-/// Whether a stream's output has readers: the streams that read its name,
-/// or, for `.emit as Alert(...)`, those that read `Alert`.
-fn output_routed(
-    router: &super::router::EventRouter,
-    stream_name: &str,
-    stream: &StreamDefinition,
-) -> bool {
-    router.get_routes(stream_name).is_some()
-        || emit_type(stream).is_some_and(|t| router.get_routes(t).is_some())
+/// Whether a stream's results have readers: the streams that read a type
+/// they carry ([`StreamDefinition::carries`]).
+fn output_routed(router: &super::router::EventRouter, stream: &StreamDefinition) -> bool {
+    stream
+        .carries
+        .iter()
+        .any(|ty| router.get_routes(ty).is_some())
 }
 
 #[cfg(test)]

@@ -544,8 +544,8 @@ fn a_partition_key_nested_past_the_deepest_a_value_goes_is_refused() {
 /// An event's fields come out of a restored program in the order the
 /// program that never stopped gives them: the snapshot writes them, and
 /// reads them back, in order. A stream with a `.to()` and no `.emit()`
-/// passes on the events a window held as they are, and each match with the
-/// fields of the events its run holds.
+/// passes on, under its name, the events a window held with their fields as
+/// they are, and each match with the fields of the events its run holds.
 #[test]
 fn an_events_fields_keep_their_order_through_a_snapshot() {
     const SOURCE: &str = "
@@ -585,9 +585,9 @@ stream Matches = Three
     let events = [m(1, 1), m(2, 2), m(3, 3), m(4, 4), m(5, 5), m(6, 6)];
     for cut in 1..events.len() {
         let (expected, got, snapshot) = across_a_snapshot(SOURCE, &events, cut);
-        // The window's events go on under their type, the matches as
-        // `SequenceMatch`.
-        for kind in ["M", "SequenceMatch"] {
+        // The window's events go on as `Held`, and the matches as
+        // `Matches`, as they would if a stream read them.
+        for kind in ["Held", "Matches"] {
             assert!(
                 expected.iter().flatten().any(|(name, _)| name == kind),
                 "cut after {cut}: no {kind} in {expected:?}"

@@ -1294,7 +1294,7 @@ fn relay(k: str):
 stream P = A
     .process(relay(k))
 
-stream PT = P
+stream PT = Out
     .emit(k: k, t: timestamp)
 ";
     let pt = |out: Vec<(String, serde_json::Value)>| -> Vec<serde_json::Value> {
