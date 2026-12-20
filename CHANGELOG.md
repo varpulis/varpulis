@@ -24,11 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   count window, a stream that does not close on the clock: a join, a
   pattern that time does not complete, a count window or a stream that
   only emits, each of which takes its events in the order they arrive.
-- `varpulis_core::validate::session_reads::unbounded_reads` gives each such
-  read, session windows and count windows alike, as an `UnboundedRead`
-  (the reader, the window's stream, the window) whose `message()` is the
-  error's. It takes the place of `session_reads` and
-  `session_read_message`.
+- `varpulis_core::validate::session_reads::unbounded_reads` gives each read
+  E017 refuses, of a session window or a count window, as an
+  `UnboundedRead` (the reader, the window's stream, the window) whose
+  `message()` is the error's. `session_reads` and `session_read_message`
+  give the session windows' reads alone.
 
 ### Changed (breaking): what is read at load is honoured as written or refused
 

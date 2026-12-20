@@ -2859,6 +2859,56 @@ fn a_stream_that_closes_on_the_clock_reads_no_session_window_whose_events_go_on(
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// `session_reads` gives the reads of session windows alone, each with the
+/// first session window above the reader by name, and its message is the
+/// error's; `unbounded_reads` gives the count windows' too.
+#[test]
+fn session_reads_gives_the_session_windows_alone() {
+    use varpulis_core::validate::session_reads::{
+        session_read_message, session_reads, unbounded_reads, Unbounded, UnboundedRead,
+    };
+    let vpl = "stream A = Click\n    .window(3)\n\
+               stream B = Click\n    .window(session: 5m)\n\
+               stream W = A\n    .window(1m)\n    .aggregate(n: count())\n\
+               stream V = B\n    .window(1m)\n    .aggregate(n: count())\n\
+               stream U = A\n    .emit()\n\
+               stream T = U\n    .window(1m)\n    .aggregate(n: count())\n\
+               stream X = V\n    .window(1m)\n    .aggregate(n: sum(n))\n";
+    let program = parse(vpl).expect("parses");
+    let read = |reader: &str, window: &str, kind| UnboundedRead {
+        reader: reader.to_string(),
+        window: window.to_string(),
+        kind,
+    };
+    assert_eq!(
+        unbounded_reads(&program),
+        [
+            read("T", "A", Unbounded::Count),
+            read("V", "B", Unbounded::Session),
+            read("W", "A", Unbounded::Count),
+            read("X", "B", Unbounded::Session),
+        ]
+    );
+    let sessions = session_reads(&program);
+    assert_eq!(
+        sessions,
+        [
+            ("V".to_string(), "B".to_string()),
+            ("X".to_string(), "B".to_string()),
+        ]
+    );
+    let found = validate_vpl(vpl);
+    for (reader, session) in &sessions {
+        let message = session_read_message(reader, session);
+        assert!(
+            found
+                .iter()
+                .any(|(_, code, text)| *code == Some("E017") && *text == message),
+            "{message}: {found:?}"
+        );
+    }
+}
+
 /// A stream that reads its own events is refused as a circle (E042), and
 /// E017 does not name it as the window above itself.
 #[test]

@@ -113,10 +113,37 @@ impl UnboundedRead {
 /// streams, a session window or a count window whose events go on, by
 /// reader name, each with the first such window by name.
 pub fn unbounded_reads(program: &Program) -> Vec<UnboundedRead> {
+    reads_of(program, |_| true)
+}
+
+/// Each stream that closes on the clock and reads, through any chain of
+/// streams, a session window whose events go on: `(reader, session)`, by
+/// reader name, each with the first such window by name. The count windows'
+/// are in [`unbounded_reads`].
+pub fn session_reads(program: &Program) -> Vec<(String, String)> {
+    reads_of(program, |kind| kind == Unbounded::Session)
+        .into_iter()
+        .map(|read| (read.reader, read.window))
+        .collect()
+}
+
+/// What the validator and the engine say of a stream [`session_reads`]
+/// found.
+pub fn session_read_message(reader: &str, session: &str) -> String {
+    UnboundedRead {
+        reader: reader.to_string(),
+        window: session.to_string(),
+        kind: Unbounded::Session,
+    }
+    .message()
+}
+
+/// What [`unbounded_reads`] gives, of the windows `keep` takes.
+fn reads_of(program: &Program, keep: fn(Unbounded) -> bool) -> Vec<UnboundedRead> {
     // A program with no such window has nothing to look for, and the check
     // allocates nothing for it.
     if !program.statements.iter().any(
-        |s| matches!(&s.node, Stmt::StreamDecl { source, ops, .. } if goes_on(source, ops).is_some()),
+        |s| matches!(&s.node, Stmt::StreamDecl { source, ops, .. } if goes_on(source, ops).is_some_and(keep)),
     ) {
         return Vec::new();
     }
@@ -159,7 +186,9 @@ pub fn unbounded_reads(program: &Program) -> Vec<UnboundedRead> {
         .collect();
     let windows: BTreeMap<&str, Unbounded> = streams
         .iter()
-        .filter_map(|(&name, &(source, ops))| Some((name, goes_on(source, ops)?)))
+        .filter_map(|(&name, &(source, ops))| {
+            Some((name, goes_on(source, ops).filter(|&kind| keep(kind))?))
+        })
         .collect();
     let mut first = BTreeMap::new();
     let mut found = Vec::new();
