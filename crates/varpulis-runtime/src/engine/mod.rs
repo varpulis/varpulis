@@ -257,11 +257,6 @@ pub struct Engine {
     /// Where the pass under way stands with the patterns that time
     /// completes (`dispatch::PassHold`).
     pub(super) pass_hold: dispatch::PassHold,
-    /// The pass under way is the end of the input, with several streams to
-    /// close: before a result of the pass reaches any stream, the patterns
-    /// that read it complete the waits it passes
-    /// (`dispatch::Engine::complete_passed`).
-    pub(super) end_pass: bool,
     /// The types feeding the streams of the close order, each once, where
     /// a pass reads their clocks (`dispatch::WindowCloser`): worked out with
     /// the close order.
@@ -489,7 +484,6 @@ impl Engine {
             pass_times: Vec::new(),
             pass_closes: 0,
             pass_hold: dispatch::PassHold::Off,
-            end_pass: false,
             pass_sources: Vec::new(),
             pass_patterns: false,
             pass_clocks: Vec::new(),
@@ -566,7 +560,6 @@ impl Engine {
                 pass_times: Vec::new(),
                 pass_closes: 0,
                 pass_hold: dispatch::PassHold::Off,
-                end_pass: false,
                 pass_sources: Vec::new(),
                 pass_patterns: false,
                 pass_clocks: Vec::new(),
@@ -3097,25 +3090,23 @@ impl Engine {
     /// clocks have passed completes, a wait that an event behind the pattern's
     /// own clock started included: the end of the input takes the clocks of the
     /// types feeding a stream to the latest time read of them, or of the events
-    /// and results its pattern reads, the results this pass gives included. No
+    /// and results its pattern reads, the results the end gives included. No
     /// `.watermark()` holds that back: nothing comes after the end of the
-    /// input. A wait whose deadline is later stays open. One pass takes these
-    /// closes in time order, the earliest last instant first and upstream first
-    /// at one instant: what each gives reaches the streams below, which read
-    /// its name or the type of its `.emit as`, before the next close, as on the
-    /// event clock. A result that passes the deadline of a wait completes the
-    /// wait before it reaches any stream, the waits of several patterns in the
-    /// order of their deadlines, so the streams below a pattern read its
-    /// matches and the results they share with it in time order, through any
-    /// number of patterns. But a window above the pattern whose events go on,
-    /// or a pattern above with a wait still to complete, holds the wait back:
-    /// its match then comes after that result, once the streams above have
-    /// given what they still had due. So the results of `.aggregate()`s and the
-    /// matches of absences come in time order, but for two things that come
-    /// after their time: an absence that a later result makes due comes after
-    /// the results dated between its deadline and that result, and a window
-    /// whose events go on gives them at their own times when it closes, with
-    /// what they start or feed.
+    /// input. A wait whose deadline is later stays open, and holds nothing
+    /// back.
+    ///
+    /// The streams take the end one after another, upstream first: each reads
+    /// what the streams above it give at the end in time order, closing before
+    /// each result what it has due before that result's time, then closes what
+    /// the end of the input closes in it. So each stream reads its inputs in
+    /// time order: it reads a result only once every stream it reads, directly
+    /// or through others, has given everything it will give before that
+    /// result's time, whatever path the result takes. The streams below a
+    /// pattern read its matches before any result dated after them, as on the
+    /// event clock. What the end gives goes out in time order, upstream first
+    /// at one instant. What a stream sends through `.to()`, or does through
+    /// `.process()`, with what it reads at the end happens as it reads, stream
+    /// by stream, each in time order.
     /// Unbounded runs (`varpulis run`) must NOT call this: there, a window
     /// that has not closed is simply still filling.
     #[cfg(feature = "async-runtime")]

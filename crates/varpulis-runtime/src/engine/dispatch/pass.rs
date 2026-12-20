@@ -2,10 +2,9 @@
 //!
 //! A pass closes, in every stream that holds a time window or an absence,
 //! what the clocks of the types feeding it have passed: after an event, at
-//! a watermark a host gives, at an idle tick, and at the end of the input.
-//! One pass can close the windows of several streams: when one type feeds
-//! them all, when the clock jumps, when the end of the input releases a
-//! quiet type. It takes their closes in one order:
+//! a watermark a host gives, and at an idle tick. One pass can close the
+//! windows of several streams: when one type feeds them all, when the clock
+//! jumps. It takes their closes in one order:
 //!
 //! - the earliest last instant first, an absence at its deadline, the time
 //!   its match carries;
@@ -20,17 +19,15 @@
 //!
 //! So the pass gives the results of `.aggregate()`s and the matches of
 //! absences in time order, but for two things that come after their time.
-//! The absences that a later result makes due come right after that result,
-//! in time order, before the windows that wait for them; at the end of the
-//! input, before that result reaches any stream
-//! ([`Engine::complete_passed`]), unless what the streams above the pattern
-//! still have due holds them back. A window whose events go on gives them
-//! at their own times when it closes, and what they start or feed comes
-//! then. Within the pass, a stream below two windowed streams, a join, a
-//! sequence or an absence, takes their results as it would take the same
-//! results fed in time order after what the earlier passes gave it, but for
-//! those two things. A result behind the clock its type has reached is
-//! late, and the stream judges it as it judges a late input event.
+//! The absences that a later result makes due come right after that
+//! result, in time order, before the windows that wait for them. A window
+//! whose events go on gives them at their own times when it closes, and
+//! what they start or feed comes then. Within the pass, a stream below two
+//! windowed streams, a join, a sequence or an absence, takes their results
+//! as it would take the same results fed in time order after what the
+//! earlier passes gave it, but for those two things. A result behind the
+//! clock its type has reached is late, and the stream judges it as it
+//! judges a late input event.
 //!
 //! The clocks a pass closes on do not change, nor which windows it closes,
 //! nor the time a result carries. Each stream closes on its own close times
@@ -53,16 +50,7 @@
 //! pass, its open window's start ([`Engine::held_from`]). A stream below an
 //! absence waits for a wait whose deadline it would pass, while a stream
 //! whose results can complete the wait, on its forbidden side or above it,
-//! still has a close due in the pass ([`WindowCloser::completers`]). At the
-//! end of the input, every stream whose results reach the pattern can
-//! complete it: what the pattern reads there takes its release past the
-//! deadline ([`Engine::close_times`]). A result that passes a deadline there
-//! completes the wait before it reaches any stream, the waits of several
-//! patterns in the order of their deadlines, each no further than what the
-//! streams above its pattern still have due can reach it
-//! ([`Engine::end_reach`]): the streams below a pattern read its matches and
-//! the results they share with it in time order, but where a stream above
-//! holds a wait back.
+//! still has a close due in the pass ([`WindowCloser::completers`]).
 //!
 //! A pass goes through the streams upstream first, as long as their closes
 //! come in time order that way:
@@ -108,6 +96,10 @@
 //!
 //! The sweep of session windows (`Engine::flush_expired_sessions`) takes
 //! the sessions of several streams in the same order, by the wall clock.
+//!
+//! The end of the input takes no pass: it takes the streams one after
+//! another, upstream first, each once the streams above have given all
+//! they give at the end (`drain`).
 
 use std::cmp::Ordering;
 
@@ -134,11 +126,6 @@ pub(super) struct PassOrder {
     /// The clock at which its earliest close by `capped` comes due
     /// ([`Engine::due_by`]); empty when the closes need no order.
     due: Vec<Option<DateTime<Utc>>>,
-    /// The pass is the end of the input, which releases a pattern to the
-    /// latest time it has read ([`Engine::close_times`]): what any stream
-    /// above it gives can complete its waits, not only what reaches it as a
-    /// type that holds its deadlines back ([`Engine::step_reach`]).
-    end: bool,
 }
 
 /// What a stream has due as a pass comes to it ([`Engine::settle`]).
@@ -435,7 +422,6 @@ impl Engine {
             capped: vec![None; order.len()],
             reach: vec![None; order.len()],
             due: vec![None; order.len()],
-            end: at == CloseAt::EndOfInput,
         };
         for idx in 0..order.len() {
             self.work_out_due(order, &mut pass, idx);
@@ -479,44 +465,6 @@ impl Engine {
         true
     }
 
-    /// At the end of the input, how far the streams above the stream at
-    /// `idx` in close order let its pattern complete as the pass stands
-    /// ([`Engine::step_reach`]): no later than what they still have due can
-    /// reach it at. `None` when nothing holds it back. Only the streams
-    /// above it count, and the streams above each of them are among them
-    /// ([`WindowCloser::above`]).
-    pub(super) fn end_reach(
-        &mut self,
-        order: &[WindowCloser],
-        idx: usize,
-    ) -> Option<DateTime<Utc>> {
-        let mut above: smallvec::SmallVec<[usize; 8]> = order[idx]
-            .above
-            .iter()
-            .map(|&(above, _)| above)
-            .filter(|&above| above < idx)
-            .collect();
-        if above.is_empty() && order[idx].held_at.is_empty() {
-            return None;
-        }
-        above.sort_unstable();
-        above.dedup();
-        let mut pass = PassOrder {
-            times: vec![None; idx],
-            capped: vec![None; idx],
-            reach: vec![None; idx],
-            due: vec![None; idx],
-            end: true,
-        };
-        for &at in &above {
-            pass.times[at] = self.close_times::<true>(&order[at], CloseAt::EndOfInput);
-        }
-        for &at in &above {
-            self.work_out_due(order, &mut pass, at);
-        }
-        self.step_reach(order, &pass, idx)
-    }
-
     /// The times a step may take the stream at `idx` to, and when its next
     /// close by them is due, the streams above it worked out.
     fn work_out_due(&self, order: &[WindowCloser], pass: &mut PassOrder, idx: usize) {
@@ -552,10 +500,9 @@ impl Engine {
     /// - A pattern above completes a wait at its deadline, and the result
     ///   that completes it can come later in the pass: while a stream whose
     ///   results can complete it has a close due
-    ///   ([`WindowCloser::completers`]; at the end of the input, every
-    ///   stream whose results reach the pattern, [`PassOrder::end`]), no
-    ///   later than the pattern's earliest deadline, as far behind it as the
-    ///   pattern holds the stream's clock.
+    ///   ([`WindowCloser::completers`]), no later than the pattern's
+    ///   earliest deadline, as far behind it as the pattern holds the
+    ///   stream's clock.
     fn step_reach(
         &self,
         order: &[WindowCloser],
@@ -582,12 +529,7 @@ impl Engine {
             }
         }
         for &(pattern, behind) in &closer.held_at {
-            let completing = if pass.end {
-                order[pattern].above.iter().any(|&(c, _)| due(c).is_some())
-            } else {
-                order[pattern].completers.iter().any(|&c| due(c).is_some())
-            };
-            if !completing {
+            if !order[pattern].completers.iter().any(|&c| due(c).is_some()) {
                 continue;
             }
             let deadline = self

@@ -720,13 +720,12 @@ impl Program {
     /// `.longest()` or `.subsets()`, completes where the latest time read of
     /// the types feeding the pattern, or of the events and results the pattern
     /// reads, has passed its deadline, the results this call gives included,
-    /// whatever `.watermark()` sits above or below the pattern. A result that
-    /// passes the deadline completes the wait before it reaches any stream, so
-    /// the streams below the pattern read its match and that result in time
-    /// order, unless a window above the pattern whose events go on, or a
-    /// pattern above with a wait still to complete, holds the wait back until
-    /// the streams above have given what they still had due. A wait whose
-    /// deadline is later stays open.
+    /// whatever `.watermark()` sits above or below the pattern. A wait whose
+    /// deadline is later stays open. The streams take the end one after
+    /// another, upstream first, so each reads what the streams above give it
+    /// in time order: the streams below a pattern read its matches before any
+    /// result dated after them, whatever path that result takes. What this
+    /// call returns comes in time order.
     ///
     /// For bounded input — a replay, a fixture, a test. A live unit never
     /// calls it: its windows close on event time as events keep coming.
