@@ -980,7 +980,8 @@ mod tests {
     /// the validator, by the load and by the guard alone, each naming the
     /// reader and the window. With an `.aggregate()` after the count window,
     /// or below it a stream that does not close on the clock, the program
-    /// loads.
+    /// loads; below a count window of one event, which holds none, every
+    /// reader loads.
     #[test]
     fn a_stream_on_the_clock_over_a_count_window_whose_events_go_on_is_refused_at_load() {
         const DECL: &str = "event Click:\n    u: str\n    x: int\nevent Buy:\n    u: str\n    \
@@ -1116,6 +1117,39 @@ mod tests {
             }
         }
         assert_eq!(refused, 4 * 2 * 6 * 8 + 4 * 3);
+        let mut loaded = 0;
+        for one in [
+            "    .window(1)\n",
+            "    .window(1, sliding: 1)\n",
+            "    .window(1, sliding: 2)\n",
+            "    .partition_by(u)\n    .window(1)\n",
+        ] {
+            for (emit, w) in [("", "Visits"), ("    .emit as Hit(u: u, x: x)\n", "Hit")] {
+                let above = format!("{DECL}stream Visits = Click\n{one}{emit}");
+                for (chain, read, is_type) in CHAINS {
+                    let read = read.replace("{W}", w);
+                    let lateness = (is_type || read == "Hit").then_some(LATENESS);
+                    for reader in ON_THE_CLOCK.into_iter().chain(lateness) {
+                        let vpl = format!(
+                            "{above}{}{}",
+                            chain.replace("{W}", w),
+                            reader.replace("{T}", &read)
+                        );
+                        let program = parse(&vpl);
+                        crate::engine::Engine::validate(Some(&vpl), &program)
+                            .unwrap_or_else(|e| panic!("{vpl}: {e}"));
+                        crate::engine::Engine::new_sync()
+                            .load(&program)
+                            .unwrap_or_else(|e| panic!("{vpl}: {e}"));
+                        crate::engine::Engine::new_sync()
+                            .load_unchecked(&program)
+                            .unwrap_or_else(|e| panic!("{vpl}: {e}"));
+                        loaded += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(loaded, 4 * 2 * 6 * 8 + 4 * 3);
     }
 
     /// The engine's own guards, behind the validator, which refuses each

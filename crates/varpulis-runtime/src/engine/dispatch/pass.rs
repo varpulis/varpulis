@@ -43,15 +43,15 @@
 //! later, less the span of each window on the way whose events go on
 //! without an `.aggregate()`, the closing stream's own among them
 //! ([`Engine::window_span`]): those give each event at its own time, up to
-//! their size before the instant that closes them. A count window whose
-//! events go on gives them at their own times, however far back: below
-//! one, a stream waits until the streams above it have closed all they
-//! have due. A time window whose events go on holds the streams below it
-//! back to the earliest time it can still give in the pass, its open
-//! window's start ([`Engine::held_from`]). A stream below an absence waits
-//! for a wait whose deadline it would pass, while a stream whose results
-//! can complete the wait, on its forbidden side or above it, still has a
-//! close due in the pass ([`WindowCloser::completers`]).
+//! their size before the instant that closes them. A count window of more
+//! than one event whose events go on gives them at their own times,
+//! however far back: the load refuses a stream that holds a time window or
+//! an absence below one (E017). A time window whose events go on holds the
+//! streams below it back to the earliest time it can still give in the
+//! pass, its open window's start ([`Engine::held_from`]). A stream below an
+//! absence waits for a wait whose deadline it would pass, while a stream
+//! whose results can complete the wait, on its forbidden side or above it,
+//! still has a close due in the pass ([`WindowCloser::completers`]).
 //!
 //! A pass goes through the streams upstream first, as long as their closes
 //! come in time order that way:
@@ -483,8 +483,10 @@ impl Engine {
     ///
     /// - A close gives what it gives at its last instant or later, and it
     ///   reaches the stream so through the windows on the way whose events
-    ///   go on, which give each at its own time. Past a count window whose
-    ///   events go on, it can reach it at any time, however far back.
+    ///   go on, which give each at its own time. Past a circle of streams,
+    ///   which the load refuses (E042), it can reach it at any time. The
+    ///   load refuses the stream below a count window of more than one
+    ///   event whose events go on (E017).
     /// - A window whose events go on gives the events it holds at their own
     ///   times, from its open window's start, once it closes them: while it
     ///   has a close due by its close times, or a pattern above it can move

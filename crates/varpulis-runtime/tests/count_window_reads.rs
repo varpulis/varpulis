@@ -379,6 +379,15 @@ const HOLDERS: [(&str, &str); 5] = [
     ),
 ];
 
+/// Count windows of one event, each `stream S2` reading `V` and giving its
+/// events on by `{EMIT}`: each gives an event on only as it comes.
+const OF_ONE: [&str; 4] = [
+    "stream S2 = V\n    .window(1)\n    {EMIT}(n: n, tag: tag)\n",
+    "stream S2 = V\n    .where(n % 3 == 0)\n    .window(1, sliding: 1)\n    {EMIT}(n: n, tag: tag)\n",
+    "stream S2 = V\n    .window(1, sliding: 2)\n    {EMIT}(n: n, tag: tag)\n",
+    "stream S2 = V\n    .partition_by(tag)\n    .window(1)\n    {EMIT}(n: n, tag: tag)\n",
+];
+
 /// The same count window with an `.aggregate()` after it.
 const AGGREGATED: &str = "stream S2 = V\n    .partition_by(tag)\n    .window(2)\n    \
                           .aggregate(n: sum(n), tag: last(tag))\n    {EMIT}(n: n, tag: tag)\n";
@@ -658,6 +667,51 @@ async fn every_stream_loses_nothing_below_a_count_window_with_an_aggregate() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Below a count window of one event, which gives each event on as it
+/// comes and holds none, each stream that closes on the clock gives on
+/// each path what it gives fed alone, by the same path, the events the
+/// window gives and the `Y` of the input in the order the program gives
+/// them, and counts as many late. Each of the four windows of one is read
+/// by each of the nine streams, by name or by `.emit as` and over one of
+/// the two inputs in time order, in turn.
+#[tokio::test]
+async fn every_stream_on_the_clock_loses_nothing_below_a_count_window_of_one_event() {
+    let mut failures = Vec::new();
+    let mut cases = 0;
+    let inputs: Vec<_> = inputs()
+        .into_iter()
+        .filter(|(_, _, in_order)| *in_order)
+        .collect();
+    for (f, holder) in OF_ONE.into_iter().enumerate() {
+        for (r, (name, reader)) in ON_THE_CLOCK.into_iter().enumerate() {
+            // `.allowed_lateness()` judges the events of a type only (E024).
+            let emit_as = name == "WL" || (f + r) % 2 == 0;
+            let (src, alone, ty) = program(holder, reader, emit_as);
+            let (input_name, input, _) = &inputs[(f + r / 2) % inputs.len()];
+            let fed = fed(&src, ty, input, false).await;
+            for path in PATHS {
+                let Some((out, lost)) = run(&src, input, path).await else {
+                    continue;
+                };
+                let Some((out_alone, lost_alone)) = run(&alone, &fed, path).await else {
+                    continue;
+                };
+                let got = (results(&out, &[name]), lost.late_events);
+                let want = (results(&out_alone, &[name]), lost_alone.late_events);
+                if got != want {
+                    failures.push(format!(
+                        "{name} below\n{holder} as {ty}, input {input_name}, {path:?}: {got:?} \
+                         against {want:?}"
+                    ));
+                }
+            }
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, 4 * 9);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// Each stream that closes on the clock below a count window whose events
 /// go on, read by the name of its stream or by the type of its `.emit as`,
 /// is refused when the program loads (E017), the message naming the reader
@@ -745,9 +799,10 @@ impl Draw {
 /// A stage that reads `from` and gives its events on as `T{i}`: a count,
 /// a sliding count, a tumbling or a sliding time window, by key or not,
 /// behind a filter or not, with an `.aggregate()` after it or not (a
-/// sliding time window always); a count window whose events go on when
-/// `goes_on`. Whether it is a count window whose events go on, and whether
-/// it closes on the clock.
+/// sliding time window always); a count window with none when `goes_on`.
+/// Whether it is a count window of more than one event whose events go on,
+/// and whether it closes on the clock: a count window of one event gives an
+/// event on only as it comes, and holds none.
 fn stage(draw: &mut Draw, i: usize, from: &str, goes_on: bool) -> (String, bool, bool) {
     let filter = match draw.below(3) {
         0 => "    .where(n % 2 == 0)\n",
@@ -759,18 +814,22 @@ fn stage(draw: &mut Draw, i: usize, from: &str, goes_on: bool) -> (String, bool,
     } else {
         ""
     };
-    let (window, count) = match draw.below(if goes_on { 2 } else { 5 }) {
-        0 => (format!(".window({})", 1 + draw.below(3)), true),
+    let (window, count, holds) = match draw.below(if goes_on { 2 } else { 5 }) {
+        0 => {
+            let size = 1 + draw.below(3);
+            (format!(".window({size})"), true, size > 1)
+        }
         1 => {
             let size = 2 + draw.below(2);
             (
                 format!(".window({size}, sliding: {})", 1 + draw.below(size)),
                 true,
+                true,
             )
         }
-        2 => (".window(5s)".to_string(), false),
-        3 => (".window(10s)".to_string(), false),
-        _ => (".window(10s, sliding: 5s)".to_string(), false),
+        2 => (".window(5s)".to_string(), false, false),
+        3 => (".window(10s)".to_string(), false, false),
+        _ => (".window(10s, sliding: 5s)".to_string(), false, false),
     };
     let aggregate = !goes_on && (window.contains("sliding: 5s") || draw.below(2) == 0);
     let aggregated = if aggregate {
@@ -783,7 +842,7 @@ fn stage(draw: &mut Draw, i: usize, from: &str, goes_on: bool) -> (String, bool,
             "stream S{i} = {from}\n{filter}{key}    {window}\n{aggregated}    \
              .emit as T{i}(n: n, tag: tag)\n\n"
         ),
-        count && !aggregate,
+        holds && !aggregate,
         !count,
     )
 }
@@ -817,7 +876,8 @@ fn generated(seed: u64) -> Case {
     // stream that closes on the clock reads one.
     let (mut goes_on, mut refused) = (false, false);
     for i in 1..=1 + draw.below(2) as usize {
-        // Half the cases start with a count window whose events go on.
+        // Half the cases start with a count window with no `.aggregate()`
+        // after it, whose events go on unless it counts one event.
         let lead = i == 1 && draw.below(2) == 0;
         let (text, count, clock) = stage(&mut draw, i, &types[i - 1], lead);
         refused |= clock && goes_on;
@@ -901,13 +961,18 @@ fn generated(seed: u64) -> Case {
 /// and as many events late as fed so, none at a stream that closes on the
 /// clock. Over input out of time order, an event is as late at a stream
 /// that closes on the clock as the input made it, and each path gives what
-/// one event at a time gives. `VARPULIS_CASES` sets how many programs.
+/// one event at a time gives. `VARPULIS_CASES` sets how many programs, and
+/// `VARPULIS_SEED` the seed of the first.
 #[tokio::test]
 async fn every_program_is_refused_or_loses_nothing() {
     let cases: u64 = std::env::var("VARPULIS_CASES")
         .ok()
         .and_then(|n| n.parse().ok())
         .unwrap_or(64);
+    let first: u64 = std::env::var("VARPULIS_SEED")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
     let paths = [
         Path::Each,
         Path::AsyncBatches(usize::MAX),
@@ -920,7 +985,7 @@ async fn every_program_is_refused_or_loses_nothing() {
     ];
     let mut failures = Vec::new();
     let (mut refused, mut read, mut below) = (0, 0, 0);
-    for seed in 0..cases {
+    for seed in first..first + cases {
         let case = generated(seed);
         let shown_input: Vec<String> = case.input.iter().map(shown).collect();
         let program = varpulis_parser::parse(&case.src).unwrap();

@@ -1,5 +1,6 @@
 //! A stream that closes on the clock reads no session window and no count
-//! window whose events go on, through any chain of streams.
+//! window of more than one event whose events go on, through any chain of
+//! streams.
 //!
 //! A stream closes on the clock when it holds a time window, or a pattern
 //! that time completes: a negated step (`-> NOT B`), or a closure that ends
@@ -11,14 +12,16 @@
 //! session's first event joins the session, so a chain of them takes it
 //! back as far as where the session before it closed, whatever the clock:
 //! nothing bounds how far behind the clock what such a window gives can
-//! be. A count window with no `.aggregate()` after it, sliding or not, by
-//! key or not, passes each event it holds on at its own time when it gives
-//! a result, and a window that does not fill, or a key that gets no more
-//! events, holds its events for as long as the input goes on: nothing
-//! bounds how far behind the clock what it gives can be either. A window
-//! or a pattern below either would count those events late, complete
-//! before them, or wait for sessions that may never close. Such a program
-//! is refused when it loads, by this validator and by the engine.
+//! be. A count window of more than one event with no `.aggregate()` after
+//! it, sliding or not, by key or not, passes each event it holds on at its
+//! own time when it gives a result, and a window that does not fill, or a
+//! key that gets no more events, holds its events for as long as the input
+//! goes on: nothing bounds how far behind the clock what it gives can be
+//! either. A window or a pattern below either would count those events
+//! late, complete before them, or wait for sessions that may never close.
+//! Such a program is refused when it loads, by this validator and by the
+//! engine. A count window of one event gives an event on only as it comes,
+//! and holds none: any stream reads it.
 //!
 //! With an `.aggregate()`, each session gives one result, at its last
 //! instant, which the clock that closes the session has just passed, and
@@ -28,7 +31,7 @@
 //! arrive, and a count window or a stream that only emits does not close
 //! on the clock: these read such a window as it is.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use super::{Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
@@ -44,6 +47,7 @@ const SESSION_READ: &str = "E017";
 /// A window whose events go on, with nothing to bound how far behind the
 /// clock it gives them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Unbounded {
     /// A session window: each event when its session closes.
     Session,
@@ -74,33 +78,65 @@ pub struct UnboundedRead {
     pub window: String,
     /// The window.
     pub kind: Unbounded,
+    /// Whether the window's stream has an `.aggregate()` before the window:
+    /// a stream has one at most (E011), so the message asks for none after
+    /// it.
+    pub aggregate_before: bool,
 }
 
 impl UnboundedRead {
-    /// What the validator and the engine say of it.
+    /// What the validator and the engine say of it: an `.aggregate()` after
+    /// the window, where its stream has none, or else the streams that may
+    /// read it.
     pub fn message(&self) -> String {
         let (reader, window, kind) = (&self.reader, &self.window, self.kind.name());
+        let instead = if self.aggregate_before {
+            let readers = match self.kind {
+                Unbounded::Session => "a join, a count window or a stream that only emits",
+                Unbounded::Count | Unbounded::SlidingCount => {
+                    "a join, a pattern that time does not complete, a count window or a \
+                     stream that only emits"
+                }
+            };
+            format!("read that {kind} with {readers}")
+        } else {
+            format!("add an `.aggregate()` after that {kind}")
+        };
         format!(
             "stream '{reader}' closes on the clock and reads the {kind} of stream \
-             '{window}', whose events go on: add an `.aggregate()` after that {kind}"
+             '{window}', whose events go on: {instead}"
         )
     }
 
     /// Why, and what may read such a window.
     fn hint(&self) -> String {
         let (reader, window, kind) = (&self.reader, &self.window, self.kind.name());
-        match self.kind {
-            Unbounded::Session => "a session window passes each of its events on when the session \
-                 closes, at its own time, which can be any distance behind the clock; with an \
-                 `.aggregate()`, each session gives one result, at its last instant. A join, a \
-                 count window or a stream that only emits may read the session window as it is"
+        let why = match self.kind {
+            Unbounded::Session => "a session window passes each of its events on when the \
+                 session closes, at its own time, which can be any distance behind the clock"
                 .to_string(),
             Unbounded::Count | Unbounded::SlidingCount => format!(
                 "the {kind} of stream '{window}' passes each event it holds on when it gives a \
                  result, at the event's own time, which can be any distance behind the clock: \
                  a window that does not fill holds its events for as long as the input goes \
                  on, and stream '{reader}' would count them late or give its results without \
-                 them. With an `.aggregate()` after the {kind}, each result is one event, at \
+                 them"
+            ),
+        };
+        if self.aggregate_before {
+            return format!(
+                "{why}. Stream '{window}' has its `.aggregate()` before the {kind}, and a \
+                 stream has one at most (E011)"
+            );
+        }
+        match self.kind {
+            Unbounded::Session => format!(
+                "{why}; with an `.aggregate()`, each session gives one result, at its last \
+                 instant. A join, a count window or a stream that only emits may read the \
+                 session window as it is"
+            ),
+            Unbounded::Count | Unbounded::SlidingCount => format!(
+                "{why}. With an `.aggregate()` after the {kind}, each result is one event, at \
                  the time of the event that filled it. A join, a pattern that time does not \
                  complete, a count window or a stream that only emits may read the {kind} as \
                  it is"
@@ -109,9 +145,11 @@ impl UnboundedRead {
     }
 }
 
+/// Each read E017 refuses, by reader name.
+///
 /// Each stream that closes on the clock and reads, through any chain of
-/// streams, a session window or a count window whose events go on, by
-/// reader name, each with the first such window by name.
+/// streams, a session window or a count window whose events go on, with the
+/// first such window by name, the stream itself left out.
 pub fn unbounded_reads(program: &Program) -> Vec<UnboundedRead> {
     reads_of(program, |_| true)
 }
@@ -120,8 +158,8 @@ pub fn unbounded_reads(program: &Program) -> Vec<UnboundedRead> {
 ///
 /// Each stream that closes on the clock and reads, through any chain of
 /// streams, a session window whose events go on, by reader name, each with
-/// the first such window by name. The count windows' are in
-/// [`unbounded_reads`].
+/// the first such window by name, the stream itself left out. The count
+/// windows' are in [`unbounded_reads`].
 pub fn session_reads(program: &Program) -> Vec<(String, String)> {
     reads_of(program, |kind| kind == Unbounded::Session)
         .into_iter()
@@ -130,12 +168,14 @@ pub fn session_reads(program: &Program) -> Vec<(String, String)> {
 }
 
 /// What the validator and the engine say of a stream [`session_reads`]
-/// found.
+/// found, where the session window's stream has no `.aggregate()` before
+/// the window; [`UnboundedRead::message`] gives each read's.
 pub fn session_read_message(reader: &str, session: &str) -> String {
     UnboundedRead {
         reader: reader.to_string(),
         window: session.to_string(),
         kind: Unbounded::Session,
+        aggregate_before: false,
     }
     .message()
 }
@@ -175,79 +215,150 @@ fn reads_of(program: &Program, keep: fn(Unbounded) -> bool) -> Vec<UnboundedRead
             writers.entry(name).or_default().push(stream);
         }
     }
-    // The streams above each stream: the writers of the names it reads.
-    let parents: BTreeMap<&str, Vec<&str>> = reads
+    // Each stream by its place in name order, and the places of the streams
+    // it reads: the writers of the names it reads.
+    let names: Vec<&str> = streams.keys().copied().collect();
+    let place: BTreeMap<&str, usize> = names.iter().enumerate().map(|(at, &n)| (n, at)).collect();
+    let parents: Vec<Vec<usize>> = names
         .iter()
-        .map(|(&stream, names)| {
-            let above = names
-                .iter()
-                .flat_map(|name| writers.get(name).into_iter().flatten().copied())
-                .collect();
-            (stream, above)
+        .map(|name| {
+            reads
+                .get(name)
+                .into_iter()
+                .flatten()
+                .flat_map(|read| writers.get(read).into_iter().flatten())
+                .filter_map(|writer| place.get(writer).copied())
+                .collect()
         })
         .collect();
-    let windows: BTreeMap<&str, Unbounded> = streams
-        .iter()
-        .filter_map(|(&name, &(source, ops))| {
-            Some((name, goes_on(source, ops).filter(|&kind| keep(kind))?))
-        })
+    let windows: Vec<Option<Unbounded>> = streams
+        .values()
+        .map(|&(source, ops)| goes_on(source, ops).filter(|&kind| keep(kind)))
         .collect();
-    let mut first = BTreeMap::new();
+    let first = first_above_each(&parents, &windows);
     let mut found = Vec::new();
-    for (&reader, &(source, ops)) in &streams {
+    for (at, (&reader, &(source, ops))) in streams.iter().enumerate() {
         if !closes_on_the_clock(&patterns, source, ops) {
             continue;
         }
-        if let Some((window, kind)) = first_above(reader, &parents, &windows, &mut first) {
-            found.push(UnboundedRead {
-                reader: reader.to_string(),
-                window: window.to_string(),
-                kind,
-            });
-        }
+        let Some(window) = first[at] else {
+            continue;
+        };
+        let Some(kind) = windows[window] else {
+            continue;
+        };
+        // No `.aggregate()` follows the window, so any comes before it.
+        let aggregate_before = streams[names[window]]
+            .1
+            .iter()
+            .any(|op| matches!(op, StreamOp::Aggregate(_)));
+        found.push(UnboundedRead {
+            reader: reader.to_string(),
+            window: names[window].to_string(),
+            kind,
+            aggregate_before,
+        });
     }
     found
 }
 
-/// The first stream by name above `stream`, through any chain of streams,
-/// whose window's events go on, with that window.
+/// For each stream, by its place in name order, the first stream by name
+/// above it, through any chain of streams, whose window's events go on
+/// (`windows`), the stream itself left out; `parents` gives the places of
+/// the streams each reads.
 ///
-/// Each stream's is worked out once, from those of the streams it reads,
-/// and kept in `first`: the work grows with the reads of the program, not
-/// with its readers times the streams above each. In a circle, which the
-/// load refuses first (E042), a stream met again on the way up adds nothing,
-/// and a stream that reads its own events is not the window above itself.
-fn first_above<'a>(
-    stream: &'a str,
-    parents: &BTreeMap<&'a str, Vec<&'a str>>,
-    windows: &BTreeMap<&'a str, Unbounded>,
-    first: &mut BTreeMap<&'a str, Option<(&'a str, Unbounded)>>,
-) -> Option<(&'a str, Unbounded)> {
-    let above = |name: &str| parents.get(name).into_iter().flatten().copied();
-    let mut on_the_way: BTreeSet<&str> = BTreeSet::new();
-    // Each stream, and whether the streams above it are worked out.
-    let mut todo = vec![(stream, false)];
-    while let Some((name, ready)) = todo.pop() {
-        if first.contains_key(name) {
+/// The streams of a circle, which the load refuses first (E042), each read
+/// all the others and themselves. Each circle is worked out once, as one
+/// step of the chain, from the circles above it, which come first (the
+/// strongly connected components of Tarjan's algorithm): the work grows
+/// with the reads of the program.
+fn first_above_each(parents: &[Vec<usize>], windows: &[Option<Unbounded>]) -> Vec<Option<usize>> {
+    const UNMET: usize = usize::MAX;
+    let n = parents.len();
+    // The order each stream is met in, the earliest met that it reaches
+    // back to, the streams met and not yet in a circle, and the circle of
+    // each stream.
+    let (mut met, mut low) = (vec![UNMET; n], vec![0; n]);
+    let (mut open, mut is_open) = (Vec::new(), vec![false; n]);
+    let mut circle_of = vec![UNMET; n];
+    // Each circle's streams, a circle after those above it.
+    let mut circles: Vec<Vec<usize>> = Vec::new();
+    let mut count = 0;
+    for root in 0..n {
+        if met[root] != UNMET {
             continue;
         }
-        if !ready {
-            if on_the_way.insert(name) {
-                todo.push((name, true));
-                todo.extend(above(name).map(|parent| (parent, false)));
+        // The streams on the way up, each with the next of its parents.
+        let mut way = vec![(root, 0)];
+        (met[root], low[root]) = (count, count);
+        count += 1;
+        open.push(root);
+        is_open[root] = true;
+        while let Some(&(stream, next)) = way.last() {
+            if let Some(&parent) = parents[stream].get(next) {
+                if let Some(top) = way.last_mut() {
+                    top.1 += 1;
+                }
+                if met[parent] == UNMET {
+                    (met[parent], low[parent]) = (count, count);
+                    count += 1;
+                    open.push(parent);
+                    is_open[parent] = true;
+                    way.push((parent, 0));
+                } else if is_open[parent] {
+                    low[stream] = low[stream].min(met[parent]);
+                }
+                continue;
             }
-            continue;
+            way.pop();
+            if let Some(&(below, _)) = way.last() {
+                low[below] = low[below].min(low[stream]);
+            }
+            if low[stream] == met[stream] {
+                let mut members = Vec::new();
+                while let Some(member) = open.pop() {
+                    is_open[member] = false;
+                    circle_of[member] = circles.len();
+                    members.push(member);
+                    if member == stream {
+                        break;
+                    }
+                }
+                circles.push(members);
+            }
         }
-        let best = above(name)
-            .filter(|&parent| parent != name)
-            .flat_map(|parent| {
-                let own = windows.get(parent).map(|&kind| (parent, kind));
-                own.into_iter().chain(first.get(parent).copied().flatten())
-            })
-            .min_by_key(|&(name, _)| name);
-        first.insert(name, best);
     }
-    first.get(stream).copied().flatten()
+    // For each circle, its first two streams whose events go on, and the
+    // first such above it, through the circles it reads.
+    let mut own: Vec<[Option<usize>; 2]> = Vec::with_capacity(circles.len());
+    let mut up: Vec<Option<usize>> = Vec::with_capacity(circles.len());
+    for (id, members) in circles.iter().enumerate() {
+        let mut held: Vec<usize> = members
+            .iter()
+            .copied()
+            .filter(|&m| windows[m].is_some())
+            .collect();
+        held.sort_unstable();
+        let above = members
+            .iter()
+            .flat_map(|&m| &parents[m])
+            .map(|&parent| circle_of[parent])
+            .filter(|&circle| circle != id)
+            .flat_map(|circle| [own[circle][0], up[circle]])
+            .flatten()
+            .min();
+        own.push([held.first().copied(), held.get(1).copied()]);
+        up.push(above);
+    }
+    (0..n)
+        .map(|stream| {
+            let id = circle_of[stream];
+            // The others of its circle, which it reads: a stream is not the
+            // window above itself.
+            let others = own[id].into_iter().flatten().find(|&m| m != stream);
+            others.into_iter().chain(up[id]).min()
+        })
+        .collect()
 }
 
 /// Each stream that closes on the clock and reads a session window or a
@@ -304,8 +415,10 @@ fn is_time_window(w: &WindowArgs) -> bool {
 
 /// The window of a stream whose events go on, with no `.aggregate()`
 /// after it, when nothing bounds how far behind the clock it gives them: a
-/// session window, or a count window, sliding or not. A join's `.window()`
-/// is how far apart the events of a match can be.
+/// session window, or a count window of more than one event, sliding or
+/// not. A count window of one event gives an event on only as it comes,
+/// and holds none. A join's `.window()` is how far apart the events of a
+/// match can be.
 fn goes_on(source: &StreamSource, ops: &[StreamOp]) -> Option<Unbounded> {
     if matches!(source, StreamSource::Join(_)) {
         return None;
@@ -316,7 +429,9 @@ fn goes_on(source: &StreamSource, ops: &[StreamOp]) -> Option<Unbounded> {
         };
         let kind = if w.session_gap.is_some() {
             Unbounded::Session
-        } else if is_time_window(w) {
+        } else if is_time_window(w)
+            || matches!(super::args::literal(&w.duration), Some(Expr::Int(1)))
+        {
             return None;
         } else if w.sliding.is_some() {
             Unbounded::SlidingCount

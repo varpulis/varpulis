@@ -485,11 +485,21 @@ fn program(rng: &mut Rng, shape: usize) -> Program {
             below.push(pick);
         }
     }
+    let names: Vec<&str> = below.iter().map(|&i| BELOW[i].0).collect();
+    if names.contains(&"V") && !names.contains(&"W") {
+        below.push(0);
+    }
+    below.sort_unstable();
+    let mut names: Vec<&'static str> = below.iter().map(|&i| BELOW[i].0).collect();
+    // A stream that reads `S` by its name refuses `.allowed_lateness()`
+    // (E024); one that reads the type of an `.emit as` takes it.
+    let mut late_below = emit_as && names.contains(&"W") && rng.chance(40);
     if GOES_ON.contains(&shape) {
         // Below a count window whose events go on, each stream drawn that
         // closes on the clock gives its place to the first one not drawn
-        // that takes its events in the order they arrive. Nothing more is
-        // drawn, so the cases after it are those drawn without it.
+        // that takes its events in the order they arrive. This comes after
+        // the program's last draw, so every case draws the numbers it draws
+        // without it, and differs only in these streams.
         for i in 0..below.len() {
             if ON_THE_CLOCK.contains(&BELOW[below[i]].0) {
                 below[i] = (0..BELOW.len())
@@ -497,16 +507,10 @@ fn program(rng: &mut Rng, shape: usize) -> Program {
                     .expect("five streams below take their events in the order they arrive");
             }
         }
+        below.sort_unstable();
+        names = below.iter().map(|&i| BELOW[i].0).collect();
+        late_below &= names.contains(&"W");
     }
-    let names: Vec<&str> = below.iter().map(|&i| BELOW[i].0).collect();
-    if names.contains(&"V") && !names.contains(&"W") {
-        below.push(0);
-    }
-    below.sort_unstable();
-    let names: Vec<&'static str> = below.iter().map(|&i| BELOW[i].0).collect();
-    // A stream that reads `S` by its name refuses `.allowed_lateness()`
-    // (E024); one that reads the type of an `.emit as` takes it.
-    let late_below = emit_as && names.contains(&"W") && rng.chance(40);
     let (t, emit) = if emit_as {
         ("Alert", ".emit as Alert")
     } else {
