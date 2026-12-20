@@ -42,6 +42,9 @@ pub(crate) struct OffsetMap {
     runs: Vec<Run>,
     out_len: usize,
     src_len: usize,
+    /// The stretches of the output that are one copy of a declaration
+    /// loop's body, each for one value of its variable, in order.
+    passes: Vec<(usize, usize)>,
 }
 
 impl OffsetMap {
@@ -51,7 +54,21 @@ impl OffsetMap {
             runs: Vec::new(),
             out_len: 0,
             src_len,
+            passes: Vec::new(),
         }
+    }
+
+    /// The output from `start` to its end so far is one copy of a
+    /// declaration loop's body, for one value of its variable.
+    pub(crate) fn pass_from(&mut self, start: usize) {
+        self.passes.push((start, self.out_len));
+    }
+
+    /// The copy of a loop's body that holds `pos`, a position in the output.
+    fn pass_holding(&self, pos: usize) -> Option<(usize, usize)> {
+        let after = self.passes.partition_point(|&(start, _)| start <= pos);
+        let pass = *self.passes.get(after.checked_sub(1)?)?;
+        (pos < pass.1).then_some(pass)
     }
 
     /// `len` bytes of output copied verbatim from the input at `src`.
@@ -174,6 +191,23 @@ impl SourceMap {
     /// rewritten text starts at.
     pub(crate) fn position(&self, pos: usize) -> usize {
         self.stages.iter().fold(pos, |p, m| m.start(p))
+    }
+
+    /// Whether `other` is in the innermost copy of a loop's body that holds
+    /// `pos`, both positions in the final rewritten text; true when no copy
+    /// holds `pos`. A loop inside a loop's body is expanded by a later
+    /// rewrite, so the first copy found, the last rewrite first, is the
+    /// innermost.
+    pub(crate) fn pass_holds(&self, pos: usize, other: usize) -> bool {
+        let (mut pos, mut other) = (pos, other);
+        for m in &self.stages {
+            if let Some((start, end)) = m.pass_holding(pos) {
+                return (start..end).contains(&other);
+            }
+            pos = m.start(pos);
+            other = m.start(other);
+        }
+        true
     }
 
     /// A span of the final rewritten text, as a span of the original source.
