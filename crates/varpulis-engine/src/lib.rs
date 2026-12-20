@@ -716,10 +716,17 @@ impl Program {
     /// Close every open window as if no further event will ever arrive, and
     /// return what that emits.
     ///
-    /// Every absence or closure whose deadline the latest event or result
-    /// its pattern reads has passed completes, those this call gives
-    /// included, whatever `.watermark()` sits above or below the pattern.
-    /// One whose deadline is later stays open.
+    /// Every absence, and every closure that ends its pattern under
+    /// `.longest()` or `.subsets()`, completes where the latest time read of
+    /// the types feeding the pattern, or of the events and results the pattern
+    /// reads, has passed its deadline, the results this call gives included,
+    /// whatever `.watermark()` sits above or below the pattern. A result that
+    /// passes the deadline completes the wait before it reaches any stream, so
+    /// the streams below the pattern read its match and that result in time
+    /// order, unless a window above the pattern whose events go on, or a
+    /// pattern above with a wait still to complete, holds the wait back until
+    /// the streams above have given what they still had due. A wait whose
+    /// deadline is later stays open.
     ///
     /// For bounded input — a replay, a fixture, a test. A live unit never
     /// calls it: its windows close on event time as events keep coming.

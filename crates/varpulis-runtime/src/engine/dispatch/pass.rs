@@ -20,15 +20,17 @@
 //!
 //! So the pass gives the results of `.aggregate()`s and the matches of
 //! absences in time order, but for two things that come after their time.
-//! The absences that a later result makes due come right after that
-//! result, in time order, before the windows that wait for them. A window
-//! whose events go on gives them at their own times when it closes, and
-//! what they start or feed comes then. Within the pass, a stream below two
-//! windowed streams, a join, a sequence or an absence, takes their results
-//! as it would take the same results fed in time order after what the
-//! earlier passes gave it, but for those two things. A result behind the
-//! clock its type has reached is late, and the stream judges it as it
-//! judges a late input event.
+//! The absences that a later result makes due come right after that result,
+//! in time order, before the windows that wait for them; at the end of the
+//! input, before that result reaches any stream
+//! ([`Engine::complete_passed`]), unless what the streams above the pattern
+//! still have due holds them back. A window whose events go on gives them
+//! at their own times when it closes, and what they start or feed comes
+//! then. Within the pass, a stream below two windowed streams, a join, a
+//! sequence or an absence, takes their results as it would take the same
+//! results fed in time order after what the earlier passes gave it, but for
+//! those two things. A result behind the clock its type has reached is
+//! late, and the stream judges it as it judges a late input event.
 //!
 //! The clocks a pass closes on do not change, nor which windows it closes,
 //! nor the time a result carries. Each stream closes on its own close times
@@ -54,7 +56,13 @@
 //! still has a close due in the pass ([`WindowCloser::completers`]). At the
 //! end of the input, every stream whose results reach the pattern can
 //! complete it: what the pattern reads there takes its release past the
-//! deadline ([`Engine::close_times`]).
+//! deadline ([`Engine::close_times`]). A result that passes a deadline there
+//! completes the wait before it reaches any stream, the waits of several
+//! patterns in the order of their deadlines, each no further than what the
+//! streams above its pattern still have due can reach it
+//! ([`Engine::end_reach`]): the streams below a pattern read its matches and
+//! the results they share with it in time order, but where a stream above
+//! holds a wait back.
 //!
 //! A pass goes through the streams upstream first, as long as their closes
 //! come in time order that way:
@@ -469,6 +477,44 @@ impl Engine {
             self.work_out_due(order, pass, below);
         }
         true
+    }
+
+    /// At the end of the input, how far the streams above the stream at
+    /// `idx` in close order let its pattern complete as the pass stands
+    /// ([`Engine::step_reach`]): no later than what they still have due can
+    /// reach it at. `None` when nothing holds it back. Only the streams
+    /// above it count, and the streams above each of them are among them
+    /// ([`WindowCloser::above`]).
+    pub(super) fn end_reach(
+        &mut self,
+        order: &[WindowCloser],
+        idx: usize,
+    ) -> Option<DateTime<Utc>> {
+        let mut above: smallvec::SmallVec<[usize; 8]> = order[idx]
+            .above
+            .iter()
+            .map(|&(above, _)| above)
+            .filter(|&above| above < idx)
+            .collect();
+        if above.is_empty() && order[idx].held_at.is_empty() {
+            return None;
+        }
+        above.sort_unstable();
+        above.dedup();
+        let mut pass = PassOrder {
+            times: vec![None; idx],
+            capped: vec![None; idx],
+            reach: vec![None; idx],
+            due: vec![None; idx],
+            end: true,
+        };
+        for &at in &above {
+            pass.times[at] = self.close_times::<true>(&order[at], CloseAt::EndOfInput);
+        }
+        for &at in &above {
+            self.work_out_due(order, &mut pass, at);
+        }
+        self.step_reach(order, &pass, idx)
     }
 
     /// The times a step may take the stream at `idx` to, and when its next

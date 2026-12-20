@@ -320,9 +320,10 @@ seconds longer, so a lag within that bound still cancels.
 - A program restored from its snapshot keeps the absences it was waiting
   out: its acknowledgement still cancels one, its deadline still raises it.
   A snapshot of v0.11.0 holds no clock: after its restore, the end of the
-  input raises each absence whose deadline the latest time read of the
-  events its runs hold, or of a result the end of the input gives the
-  pattern, has passed.
+  input raises each absence whose deadline is passed by the latest time
+  read of the events its runs hold, or, since the restore, of the types
+  feeding the pattern or of the events and results the pattern reads,
+  those the end of the input gives included.
 
 #### Between two steps: `A -> NOT B -> C`
 

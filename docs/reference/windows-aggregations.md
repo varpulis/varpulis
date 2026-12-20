@@ -61,16 +61,27 @@ may never happen.
   takes them in time order, the earliest last instant first, and at one
   instant a stream before the streams that read it; an absence takes its
   place at its deadline, or, when a later result makes it due, right after
-  that result. A wait that a result behind the pattern's own clock starts
-  takes its place at its deadline too, as does a match that such a result
-  completes as it reaches the pattern. What each close gives reaches the
-  streams below, and the output, before the next close. So one pass gives
-  the results of `.aggregate()`s and the matches of absences in time order,
-  but for two things that come after their time. The absences that a later
-  result makes due come right after that result, in time order, before the
-  windows that wait for them. A window whose events go on gives them at
-  their own times when it closes (below), and what they start or feed comes
-  then. Within the pass, a join, a sequence or an absence below two
+  that result. At the end of the input it comes before that result reaches
+  any stream: a result that passes the deadline of a wait completes the wait
+  first, and the waits it passes in several patterns complete in the order
+  of their deadlines, as far as the streams above each pattern let it. A
+  window above whose events go on, or a pattern above with a wait still to
+  complete, holds it back: its match then comes after that result, once the
+  streams above have given what they still had due. A wait that a result
+  behind the pattern's own clock starts takes its place at its deadline too,
+  as does a match that such a result completes as it reaches the pattern.
+  What each close gives reaches the streams below, and the output, before
+  the next close. So one pass gives the results of `.aggregate()`s and the
+  matches of absences in time order, but for two things that come after
+  their time. The absences that a later result makes due come after the
+  results of the pass dated between their deadline and that result: right
+  after that result, in time order, before the windows that wait for them,
+  or, at the end of the input, before it reaches any stream. A window whose
+  events go on gives them at their own times when it closes (below), and
+  what they start or feed comes then. At the end of the input, the streams
+  below a pattern so read its matches and the results they share with it in
+  time order, through any number of patterns, but where a stream above holds
+  a wait back. Within the pass, a join, a sequence or an absence below two
   windowed streams takes their results as it takes the same results fed in
   time order after what the earlier passes gave it, but for those two
   things. A result behind the clock its type has reached is late, and the
@@ -140,10 +151,13 @@ may never happen.
 - `.watermark(out_of_order: 30s)` on a stream holds its windows 30 seconds
   longer, for events that arrive late.
 - At the end of a bounded input (`varpulis simulate`), every window closes.
-  Every absence whose deadline the latest event or result its pattern reads
-  has passed completes as well, the results of the windows the end of the
-  input closes included, whatever `.watermark()` sits above or below the
-  pattern.
+  Every absence, and every closure that ends its pattern under
+  `.longest()` or `.subsets()`, completes as well where the latest time
+  read of the types feeding the pattern, or of the events and results the
+  pattern reads, has passed its deadline: the results of the windows the
+  end of the input closes included, whatever `.watermark()` sits above or
+  below the pattern. Each comes before the result that passes its deadline
+  reaches the streams below, as above.
 - An event that comes too late is dropped and counted in `late_events`: one
   stamped before the end of a window that has given its result (for a
   session window, within the gap of a session that has given its result),

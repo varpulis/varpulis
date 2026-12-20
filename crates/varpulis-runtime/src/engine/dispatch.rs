@@ -156,6 +156,21 @@ fn came_late_for(late_for: Option<&[String]>, stream: &str) -> bool {
     late_for.is_some_and(|late| late.iter().any(|name| name == stream))
 }
 
+/// The earliest time of `events`, and the types they carry, each once.
+/// `None` when there are none.
+fn earliest_and_types(
+    events: &[SharedEvent],
+) -> Option<(DateTime<Utc>, smallvec::SmallVec<[Arc<str>; 2]>)> {
+    let at = events.iter().map(|event| event.timestamp).min()?;
+    let mut types: smallvec::SmallVec<[Arc<str>; 2]> = smallvec::SmallVec::new();
+    for event in events {
+        if !types.contains(&event.event_type) {
+            types.push(Arc::clone(&event.event_type));
+        }
+    }
+    Some((at, types))
+}
+
 /// The streams that read each route: what feeds each stream, by event
 /// type or by the name of the stream it reads.
 fn stream_inputs(routes: &FxHashMap<String, Arc<[String]>>) -> FxHashMap<&str, Vec<&str>> {
@@ -678,8 +693,12 @@ impl Engine {
         };
 
         // The event runs at once: the list holds what the streams make.
-        self.run_async_chain(Some((event, 0, late_for, Inputs::CURRENT)), VecDeque::new())
-            .await?;
+        self.run_async_chain(
+            Some((event, 0, late_for, Inputs::CURRENT)),
+            VecDeque::new(),
+            false,
+        )
+        .await?;
 
         // Then the windows the event moved the clocks past close.
         self.flush_watermark().await?;
@@ -698,12 +717,16 @@ impl Engine {
     /// `pending_events`. Each event carries how many streams it has passed
     /// through. What the streams emit goes out once they have all run, as a
     /// batch sends it ([`Self::send_emitted_async`]): moved, so the output
-    /// copies only an event that a stream below still holds.
+    /// copies only an event that a stream below still holds. In a pass at
+    /// the end of the input (`end`), before each event reaches the streams,
+    /// the patterns that read it complete the waits it passes, after what
+    /// the chain emitted so far goes out ([`Self::complete_passed`]).
     #[cfg(feature = "async-runtime")]
     async fn run_async_chain(
         &mut self,
         mut first: Option<Queued>,
         mut pending_events: VecDeque<Queued>,
+        end: bool,
     ) -> Result<(), super::error::EngineError> {
         // A chain with no circle passes its event on whatever its length;
         // see `max_chain_depth`. SharedEvent avoids cloning.
@@ -725,6 +748,21 @@ impl Engine {
                     current_event.event_type
                 );
                 continue;
+            }
+            if end {
+                let types = std::slice::from_ref(&current_event.event_type);
+                if self.passes_a_wait(types, current_event.timestamp) {
+                    for event in emitted.drain(..) {
+                        self.send_output_shared_async(event).await;
+                    }
+                    if let Err(e) = self
+                        .complete_passed_async(types, current_event.timestamp)
+                        .await
+                    {
+                        ran = Err(e);
+                        break 'chain;
+                    }
+                }
             }
 
             // Collect stream names to avoid borrowing issues
@@ -2044,11 +2082,12 @@ impl Engine {
     ///
     /// A pass takes the closes of all the streams in time order, upstream
     /// first at one instant, and a close that what a stream above gave
-    /// makes due right after the close that made it due (`pass`): what a
-    /// close gives reaches the streams below before their next close, and a
-    /// stream below closes no further than what the streams above still
-    /// have due can reach it, this span before the last instant of each
-    /// ([`WindowCloser::above`]).
+    /// makes due right after the close that made it due (`pass`), or, at
+    /// the end of the input, before what that close gives reaches any
+    /// stream ([`Self::complete_passed`]): what a close gives reaches the
+    /// streams below before their next close, and a stream below closes no
+    /// further than what the streams above still have due can reach it,
+    /// this span before the last instant of each ([`WindowCloser::above`]).
     fn window_span(stream: &StreamDefinition) -> Option<Duration> {
         if stream.join_buffer.is_some() {
             return None;
@@ -2111,6 +2150,8 @@ impl Engine {
         emitted_batch: &mut Vec<Emitted>,
     ) -> Result<(), super::error::EngineError> {
         let order = self.window_close_order();
+        // A call dropped in a pass leaves it set.
+        self.end_pass = false;
         if let [closer] = &order[..] {
             if let Some((wm, absences_at)) = self.close_times::<false>(closer, at) {
                 self.close_stream(closer, wm, absences_at, wm, inputs, emitted_batch)?;
@@ -2125,20 +2166,23 @@ impl Engine {
         if self.pass_patterns {
             self.begin_hold();
         }
+        self.end_pass = at == CloseAt::EndOfInput;
         let closed = self.close_several_into(&order, at, inputs, emitted_batch);
-        if self.pass_hold != PassHold::On {
+        let ran = if self.pass_hold == PassHold::On {
+            debug_assert!(
+                closed.is_err() || self.earliest_held(&order).is_none(),
+                "a pass left a match held"
+            );
+            let given = self.give_held(&order, inputs, emitted_batch);
+            self.set_in_pass(&order, false);
+            closed.and(given)
+        } else {
             // No close ran anything: no pattern took anything from the pass.
-            self.pass_hold = PassHold::Off;
-            return closed;
-        }
-        debug_assert!(
-            closed.is_err() || self.earliest_held(&order).is_none(),
-            "a pass left a match held"
-        );
-        let given = self.give_held(&order, inputs, emitted_batch);
-        self.set_in_pass(&order, false);
+            closed
+        };
         self.pass_hold = PassHold::Off;
-        closed.and(given)
+        self.end_pass = false;
+        ran
     }
 
     /// Read the clock of each type feeding the streams of a pass of several
@@ -2663,6 +2707,8 @@ impl Engine {
         at: CloseAt,
     ) -> Result<(), super::error::EngineError> {
         let order = self.window_close_order();
+        // A call dropped in a pass leaves it set.
+        self.end_pass = false;
         if let [closer] = &order[..] {
             if let Some((wm, absences_at)) = self.close_times::<false>(closer, at) {
                 let collected = self.collect_closed(closer, absences_at, wm);
@@ -2675,19 +2721,22 @@ impl Engine {
         if self.pass_patterns {
             self.begin_hold();
         }
+        self.end_pass = at == CloseAt::EndOfInput;
         let closed = self.close_several_async(&order, at).await;
-        if self.pass_hold != PassHold::On {
-            self.pass_hold = PassHold::Off;
-            return closed;
-        }
-        debug_assert!(
-            closed.is_err() || self.earliest_held(&order).is_none(),
-            "a pass left a match held"
-        );
-        let given = self.give_held_async(&order).await;
-        self.set_in_pass(&order, false);
+        let ran = if self.pass_hold == PassHold::On {
+            debug_assert!(
+                closed.is_err() || self.earliest_held(&order).is_none(),
+                "a pass left a match held"
+            );
+            let given = self.give_held_async(&order).await;
+            self.set_in_pass(&order, false);
+            closed.and(given)
+        } else {
+            closed
+        };
         self.pass_hold = PassHold::Off;
-        closed.and(given)
+        self.end_pass = false;
+        ran
     }
 
     /// [`Self::give_held`] on the async runtime (async-runtime only).
@@ -2937,6 +2986,11 @@ impl Engine {
             undate_aggregates(stream, from);
         }
         let result = result?;
+        if self.end_pass {
+            if let Some((at, types)) = earliest_and_types(&result.output_events) {
+                self.complete_passed_async(&types, at).await?;
+            }
+        }
         let forward_outputs = result.emitted_events.is_empty() && forwards;
         // The output events, run through the streams below, hold each
         // emitted event: it is lent, and the Owned channel takes a copy.
@@ -2962,7 +3016,45 @@ impl Engine {
             return Ok(());
         };
         let downstream: VecDeque<Queued> = below.collect();
-        self.run_async_chain(Some(first), downstream).await
+        let end = self.end_pass;
+        self.run_async_chain(Some(first), downstream, end).await
+    }
+
+    /// [`Self::complete_passed`] on the async runtime (async-runtime only).
+    #[cfg(feature = "async-runtime")]
+    fn complete_passed_async<'a>(
+        &'a mut self,
+        types: &'a [Arc<str>],
+        at: DateTime<Utc>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), super::error::EngineError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            if !self.passes_a_wait(types, at) {
+                return Ok(());
+            }
+            let order = self.window_close_order();
+            let readers = self.readers_of(&order, types);
+            let mut done: smallvec::SmallVec<[usize; 2]> = smallvec::SmallVec::new();
+            while let Some((idx, deadline, collected)) =
+                self.next_passed(&order, &readers, at, &done)
+            {
+                let Some((sequence_idx, matches)) = collected else {
+                    self.done_with(&order, idx, deadline, &mut done);
+                    continue;
+                };
+                self.pass_closes += 1;
+                self.run_closed_async(
+                    &order[idx].stream,
+                    matches,
+                    sequence_idx + 1,
+                    pipeline::SkipFlags::none(),
+                    None,
+                )
+                .await?;
+            }
+            Ok(())
+        })
     }
 
     /// Run what a close took from a stream through the rest of its pipeline,
@@ -3000,6 +3092,9 @@ impl Engine {
             undate_aggregates(stream, from);
         }
         let result = result?;
+        if self.end_pass && routed {
+            self.complete_before(&result.output_events, input, emitted_batch)?;
+        }
         self.output_events_emitted += result.emitted_events.len() as u64;
         let has_emitted = !result.emitted_events.is_empty();
         emitted_batch.extend(result.emitted_events.into_iter().map(|e| (e, input)));
@@ -3023,6 +3118,10 @@ impl Engine {
                 if depth >= max_chain_depth {
                     continue;
                 }
+                if self.end_pass {
+                    let types = std::slice::from_ref(&event.event_type);
+                    self.complete_passed(types, event.timestamp, input, emitted_batch)?;
+                }
                 self.dispatch_sync_event(
                     event,
                     depth,
@@ -3034,6 +3133,187 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// [`Self::complete_passed`] for what a close gives, `outputs`, before
+    /// any of it goes out or reaches a stream: from its earliest time, for
+    /// the types it carries.
+    fn complete_before(
+        &mut self,
+        outputs: &[SharedEvent],
+        input: InputId,
+        emitted_batch: &mut Vec<Emitted>,
+    ) -> Result<(), super::error::EngineError> {
+        let Some((at, types)) = earliest_and_types(outputs) else {
+            return Ok(());
+        };
+        self.complete_passed(&types, at, input, emitted_batch)
+    }
+
+    /// At the end of the input, before results of `types` dated from `at`
+    /// on reach any stream: the patterns that read one of them complete
+    /// the waits whose deadline `at` passes, in the order of their
+    /// deadlines, upstream first at one instant, each as far as the streams
+    /// above it let it ([`Self::next_passed`]), and the matches run through
+    /// the rest of their stream and the streams below as they come. So
+    /// those streams take the matches before the result that passes them,
+    /// in time order, where the matches come at their deadlines. The output
+    /// takes them before a close's own result, and after a result that a
+    /// stream below the close gives, which goes out as that stream gives it.
+    fn complete_passed(
+        &mut self,
+        types: &[Arc<str>],
+        at: DateTime<Utc>,
+        input: InputId,
+        emitted_batch: &mut Vec<Emitted>,
+    ) -> Result<(), super::error::EngineError> {
+        if !self.passes_a_wait(types, at) {
+            return Ok(());
+        }
+        let order = self.window_close_order();
+        let readers = self.readers_of(&order, types);
+        let mut done: smallvec::SmallVec<[usize; 2]> = smallvec::SmallVec::new();
+        while let Some((idx, deadline, collected)) = self.next_passed(&order, &readers, at, &done) {
+            let Some((sequence_idx, matches)) = collected else {
+                self.done_with(&order, idx, deadline, &mut done);
+                continue;
+            };
+            self.pass_closes += 1;
+            self.run_closed(
+                &order[idx].stream,
+                matches,
+                sequence_idx + 1,
+                pipeline::SkipFlags::none(),
+                None,
+                input,
+                emitted_batch,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether a stream that reads one of `types` has a pattern that time
+    /// completes ([`Self::completes_on_time`]) with a deadline before `at`,
+    /// or holding a match dated before it.
+    fn passes_a_wait(&self, types: &[Arc<str>], at: DateTime<Utc>) -> bool {
+        types.iter().any(|ty| {
+            self.router.get_routes(ty).is_some_and(|routes| {
+                routes.iter().any(|stream| {
+                    self.streams
+                        .get(stream)
+                        .filter(|stream| Self::completes_on_time(stream))
+                        .and_then(|stream| stream.sase_engine.as_ref())
+                        .and_then(|sase| sase.earliest_deadline())
+                        .is_some_and(|deadline| deadline < at)
+                })
+            })
+        })
+    }
+
+    /// The patterns of `order` that read one of `types`, by their place.
+    fn readers_of(
+        &self,
+        order: &[WindowCloser],
+        types: &[Arc<str>],
+    ) -> smallvec::SmallVec<[usize; 4]> {
+        order
+            .iter()
+            .enumerate()
+            .filter(|(_, closer)| closer.absences && self.reads_one_of(&closer.stream, types))
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    /// What comes next of the waits that a result dated `at` passes
+    /// ([`Self::complete_passed`]): of the patterns of `readers`, which
+    /// read it, the one whose earliest deadline comes first, upstream first
+    /// at one instant, as far as the streams above each let it
+    /// ([`Self::end_reach`]): a window whose events go on, which can still
+    /// give it earlier events, or a pattern above whose waits a result has
+    /// yet to complete holds it back. Its place, its earliest deadline, and
+    /// what it completes before the earliest deadline of the next of them,
+    /// or through it, for the one upstream: `None` if that is nothing
+    /// ([`Self::done_with`]).
+    #[allow(clippy::type_complexity)]
+    fn next_passed(
+        &mut self,
+        order: &[WindowCloser],
+        readers: &[usize],
+        at: DateTime<Utc>,
+        done: &[usize],
+    ) -> Option<(usize, DateTime<Utc>, Option<(usize, Vec<SharedEvent>)>)> {
+        // The patterns with a deadline before `at`, earliest first, and
+        // upstream first at one instant.
+        let mut waiting: smallvec::SmallVec<[(DateTime<Utc>, usize); 4]> = readers
+            .iter()
+            .filter(|idx| !done.contains(idx))
+            .filter_map(|&idx| {
+                let deadline = self.earliest_deadline(&order[idx].stream)?;
+                (deadline < at).then_some((deadline, idx))
+            })
+            .collect();
+        waiting.sort_unstable();
+        // The first the streams above let complete: its deadline, its place
+        // and how far it may complete; then the deadline of the next.
+        let mut first: Option<(DateTime<Utc>, usize, DateTime<Utc>)> = None;
+        let mut next: Option<DateTime<Utc>> = None;
+        for (deadline, idx) in waiting {
+            let through = self.end_reach(order, idx).map_or(at, |reach| reach.min(at));
+            if deadline >= through {
+                continue;
+            }
+            if first.is_some() {
+                next = Some(deadline);
+                break;
+            }
+            first = Some((deadline, idx, through));
+        }
+        let (deadline, idx, through) = first?;
+        // At one instant, the one upstream completes first, through it.
+        let until = match next {
+            Some(next) if next == deadline => through.min(next + chrono::TimeDelta::nanoseconds(1)),
+            Some(next) => through.min(next),
+            None => through,
+        };
+        let collected = self
+            .streams
+            .get_mut(&order[idx].stream)
+            .and_then(|stream| Self::collect_absences(stream, Some(until), until));
+        Some((idx, deadline, collected))
+    }
+
+    /// The pattern at `idx` completed nothing before the result: the runs
+    /// it let end, if any, ended without a match. Its next wait comes in its
+    /// turn, where that moved its earliest deadline from `deadline`;
+    /// otherwise it is `done` for this result.
+    fn done_with(
+        &self,
+        order: &[WindowCloser],
+        idx: usize,
+        deadline: DateTime<Utc>,
+        done: &mut smallvec::SmallVec<[usize; 2]>,
+    ) {
+        if self.earliest_deadline(&order[idx].stream) == Some(deadline) {
+            done.push(idx);
+        }
+    }
+
+    /// Whether the stream `name` reads one of `types`.
+    fn reads_one_of(&self, name: &str, types: &[Arc<str>]) -> bool {
+        types.iter().any(|ty| {
+            self.router
+                .get_routes(ty)
+                .is_some_and(|routes| routes.iter().any(|stream| stream == name))
+        })
+    }
+
+    /// The earliest deadline of the pattern of the stream `name`, or the
+    /// time of the earliest match it holds, if earlier.
+    fn earliest_deadline(&self, name: &str) -> Option<DateTime<Utc>> {
+        self.streams
+            .get(name)
+            .and_then(|stream| stream.sase_engine.as_ref())
+            .and_then(|sase| sase.earliest_deadline())
     }
 
     /// What event time `wm` has completed in a stream's pattern: each run

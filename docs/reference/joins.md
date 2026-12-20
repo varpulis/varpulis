@@ -337,12 +337,14 @@ the pass, a join below two windowed streams takes their results as it
 takes the same results fed in time order after what the earlier passes
 gave it: none comes late for it behind a later result of the other stream
 from the same pass, but for two things that come after their time. The
-absences that a later result makes due come right after that result, in
-time order, and a window below waits for them; a window whose events go
-on gives them at their own times when it closes, with what they start or
-feed ([When windows close](windows-aggregations.md#when-windows-close)). A
-result older than a clock that an earlier pass moved is judged by that
-clock, as above.
+absences that a later result makes due come after the results dated
+between their deadline and that result: right after that result, in time
+order, and a window below waits for them, or, at the end of the input,
+before it reaches any stream. A window whose events go on gives them at
+their own times when it closes, with what they start or feed ([When
+windows close](windows-aggregations.md#when-windows-close)). A result
+older than a clock that an earlier pass moved is judged by that clock, as
+above.
 
 ### Snapshots
 

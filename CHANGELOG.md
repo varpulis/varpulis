@@ -1114,20 +1114,22 @@ does not keep the state of a `.forecast()` (above).
 - When one pass closes the windows and absences of several streams, after
   an event that moves the clocks far, at a watermark a host gives
   (`Engine::advance_external_watermark`), at an idle tick or at the end of
-  the input, it takes their closes in time order: the earliest last
-  instant first, and at one instant a stream before the streams that read
-  it. An absence takes its place at its deadline, or, when a later result
-  makes it due, right after that result. A wait that a result behind the
-  pattern's own clock starts takes its place at its deadline too, as does
-  a match that such a result completes as it reaches the pattern. What
-  each close gives reaches the streams below, and the output, before the
-  next close.
+  the input, it takes their closes in time order: the earliest last instant
+  first, and at one instant a stream before the streams that read it. An
+  absence takes its place at its deadline, or, when a later result makes it
+  due, right after that result; at the end of the input, before that result
+  reaches any stream (see "the end of the input completes every wait its
+  results pass"). A wait that a result behind the pattern's own clock starts
+  takes its place at its deadline too, as does a match that such a result
+  completes as it reaches the pattern. What each close gives reaches the
+  streams below, and the output, before the next close.
 - So one pass gives the results of `.aggregate()`s and the matches of
-  absences in time order, but for two things that come after their time.
-  The absences that a later result makes due come right after that
-  result, in time order, before the windows that wait for them. A window
-  whose events go on gives them at their own times when it closes, and
-  what they start or feed comes then.
+  absences in time order, but for two things that come after their time. The
+  absences that a later result makes due come after the results dated
+  between their deadline and that result: right after that result, in time
+  order, before the windows that wait for them, or, at the end of the input,
+  before it reaches any stream. A window whose events go on gives them at
+  their own times when it closes, and what they start or feed comes then.
 - Within the pass, a join, a sequence or an absence below two windowed
   streams takes their results as it takes the same results fed in time
   order after what the earlier passes gave it: a join drops none of them
@@ -1160,13 +1162,23 @@ does not keep the state of a `.forecast()` (above).
   of the events and results the pattern reads, has passed its deadline.
   Those times include the results the end of the input gives: a window it
   closes gives a result past the deadline, of any type the pattern reads,
-  and the wait completes right after it, dated at its deadline. A result
-  before the deadline that the wait forbids cancels it, as on the clock. A
+  and the wait completes before that result reaches any stream, dated at its
+  deadline, unless a stream above the pattern holds it back (below). A
+  result before the deadline that the wait forbids cancels it, as on the
+  clock, when the pattern reads it after the event that starts the wait. A
   wait whose deadline is later stays open.
 - No `.watermark()` holds that back, on the stream that reads the pattern
   or on a stream above it: nothing comes after the end of the input.
-- A window below the pattern takes such a match before it closes, so it
-  counts the match with the results of its time.
+- The streams below a pattern read its matches, and the results they share
+  with it, in time order, whatever they are (windows, sequences, absences,
+  closures), through any number of patterns: a match comes before the result
+  that completes it, to every stream that reads them both, and the waits one
+  result passes in several patterns complete in the order of their
+  deadlines. A window below the pattern takes such a match before it closes,
+  so it counts the match with the results of its time. But a window above
+  the pattern whose events go on, or a pattern above with a wait still to
+  complete, holds the wait back: its match then comes after the result, once
+  the streams above have given what they still had due.
 - The same on both engines, fed one event at a time or in batches, and
   after a restore.
 
@@ -1208,7 +1220,8 @@ does not keep the state of a `.forecast()` (above).
 - A snapshot of v0.11.0 holds no clocks. The end of the input after its
   restore raises each absence whose deadline the latest time read of the
   events the pattern's restored runs hold has passed, as it does for one
-  that the events fed since have passed.
+  that the events fed since, or the results the end of the input gives,
+  have passed.
 - A run that a snapshot of v0.11.0 holds at the step before a negated
   step waits out the absence from the restore on, as a run that takes
   that step does: it raises its alert at its deadline, and the forbidden

@@ -285,16 +285,17 @@ const PLACES: [(&str, &str); 4] = [("", ""), (HOLD, ""), ("", HOLD), (HOLD, HOLD
 /// A sale of `west` at 28 s opens a window that the end of the input
 /// closes, and its batch, at 47.999 s, of another group, passes the
 /// deadline and cancels nothing: the wait completes, dated at 35 s, right
-/// after the batch. A watermark of 15 seconds above the pattern, below it,
-/// or both, holds nothing back at the end of the input.
+/// before the batch, as on the clock. A watermark of 15 seconds above the
+/// pattern, below it, or both, holds nothing back at the end of the
+/// input.
 #[tokio::test]
 async fn a_result_of_the_end_past_the_deadline_completes_the_wait_whatever_watermark_holds_it() {
     let input = [ev("Ship", "u1", "east", 10), ev("Sale", "u2", "west", 28)];
     let wanted = ending_with(
         &input,
         &[
-            "Batch@47999ms g=\"west\" n=1",
             "Alert@35000ms g=\"east\" u=\"u1\"",
+            "Batch@47999ms g=\"west\" n=1",
         ],
     );
     for (above, below) in PLACES {
@@ -359,8 +360,8 @@ stream Kept = Batched{below}
 /// A shipment of `east` at 10 s takes the batches of `east` until 35 s. The
 /// end of the input closes the window of `east` from 12 s, whose batch, at
 /// 31.999 s, the closure takes, then the window of `west` from 28 s, whose
-/// batch, at 47.999 s, passes the deadline: the match comes right after it,
-/// dated at 35 s, with or without a watermark.
+/// batch, at 47.999 s, passes the deadline: the match comes right before
+/// it, dated at 35 s, with or without a watermark.
 #[tokio::test]
 async fn a_closure_ends_on_a_result_of_the_end_past_its_deadline() {
     let input = [
@@ -372,8 +373,8 @@ async fn a_closure_ends_on_a_result_of_the_end_past_its_deadline() {
         &input,
         &[
             "Batch@31999ms g=\"east\" n=1",
-            "Batch@47999ms g=\"west\" n=1",
             "Kept@35000ms n=1 u=\"u1\"",
+            "Batch@47999ms g=\"west\" n=1",
         ],
     );
     for below in ["", HOLD] {
@@ -408,7 +409,7 @@ stream Alert = Unrefunded{below}
 /// 19.999 s, waits until 34.999 s. The last refund, of another group, is
 /// at 26 s, and nothing from outside passes the deadline; the batch the
 /// end of the input gives, at 44.999 s, does, and the wait completes right
-/// after it, with or without a watermark. A refund of `east` at 26 s
+/// before it, with or without a watermark. A refund of `east` at 26 s
 /// cancels it instead.
 #[tokio::test]
 async fn a_result_of_the_type_that_starts_the_pattern_completes_an_earlier_wait() {
@@ -425,7 +426,7 @@ async fn a_result_of_the_type_that_starts_the_pattern_completes_an_earlier_wait(
         let alert = "Alert@34999ms g=\"east\" n=1";
         assert_eq!(
             got,
-            [vec![], vec![first], vec![], vec![last, alert]],
+            [vec![], vec![first], vec![], vec![alert, last]],
             "{src}"
         );
 
@@ -484,8 +485,9 @@ fn bursts_input() -> Vec<Event> {
 /// 40.999 s. The batch of `west` at 24.999 s waits until 39.999 s, which
 /// nothing from outside passes. At the end of the input, the window below
 /// would close at 40.999 s, before the batch of `east` at 41.999 s that
-/// passes that deadline: it waits for that batch and the match it
-/// completes, and counts both matches. Nothing is late.
+/// passes that deadline: it waits for the match that batch completes,
+/// which comes right before it, and counts both matches. It closes after
+/// that batch. Nothing is late.
 #[tokio::test]
 async fn a_window_below_the_pattern_takes_the_match_before_it_closes() {
     let input = bursts_input();
@@ -498,8 +500,8 @@ async fn a_window_below_the_pattern_takes_the_match_before_it_closes() {
         &["Alert@34999ms g=\"east\" n=1"],
         &[],
         &[
-            "Batch@41999ms g=\"east\" n=1",
             "Alert@39999ms g=\"west\" n=1",
+            "Batch@41999ms g=\"east\" n=1",
             "Burst@40999ms n=2",
             "Batch@45999ms g=\"west\" n=1",
             "Batch@55999ms g=\"south\" n=1",
@@ -585,7 +587,7 @@ fn several_input() -> Vec<Event> {
 /// at 33.999 s, which cancels the wait of the sale of `west` at 21 s; the
 /// batch at 40.999 s, past 34.999 s, the deadline of the batch of `east` at
 /// 19.999 s; and the crate of `east` at 59.999 s, past 40 s, the deadline
-/// of the sale of `east` at 0 s. Each match comes right after the result
+/// of the sale of `east` at 0 s. Each match comes right before the result
 /// that passes its deadline. The shipment of `east` at 30 s waits until
 /// 55 s and the batch at 40.999 s until 55.999 s: what their patterns read
 /// stops before, and both stay open.
@@ -602,13 +604,654 @@ async fn several_patterns_and_types_complete_what_the_end_passes() {
         &[
             "LateShip@29000ms g=\"west\" u=\"b\"",
             "Crate@33999ms g=\"west\" n=1",
-            "Batch@40999ms g=\"west\" n=1",
             "NoRefund@34999ms g=\"east\" n=1",
-            "Crate@59999ms g=\"east\" n=1",
+            "Batch@40999ms g=\"west\" n=1",
             "Loose@40000ms g=\"east\" u=\"a\"",
+            "Crate@59999ms g=\"east\" n=1",
         ],
     ];
     assert_eq!(got, wanted);
+}
+
+/// [`unbatched`] keyed by group, with a pattern below it that reads its
+/// alerts and the batches: an alert with no batch of its group within 10
+/// seconds, or, `answered`, the first batch of its group within 10 seconds.
+/// `alert` sits in the stream of the alerts, `below` in the stream that
+/// reads the pattern below.
+fn below_unbatched(alert: &str, below: &str, answered: bool) -> String {
+    let (pattern, stream) = if answered {
+        (
+            "pattern Answered =
+    Alert as a
+    -> Batch where g == a.g as b
+    within 10s",
+            format!("stream Followed = Answered{below}\n    .emit(g: a.g, n: b.n)\n"),
+        )
+    } else {
+        (
+            "pattern Unanswered =
+    Alert as a
+    -> NOT Batch where g == a.g
+    within 10s",
+            format!("stream Stale = Unanswered{below}\n    .emit(g: a.g)\n"),
+        )
+    };
+    format!(
+        "{SALE_SHIP}stream Batch = Sale
+    .partition_by(g)
+    .window(20s)
+    .aggregate(g: last(g), n: count())
+    .emit(g: g, n: n)
+
+pattern Unbatched =
+    Ship as s
+    -> NOT Batch where g == s.g
+    within 25s
+
+stream Alert = Unbatched{alert}
+    .emit(g: s.g)
+
+{pattern}
+
+{stream}"
+    )
+}
+
+/// What `src` gives of `types` over `input` followed by a shipment and a
+/// sale of a group of their own at 1 000 s, whose clocks pass every
+/// deadline and every window of `input`, one event at a time.
+fn on_the_clock(src: &str, input: &[Event], types: &[&str]) -> Vec<String> {
+    let mut clock = input.to_vec();
+    clock.extend([
+        ev("Ship", "late", "late", 1000),
+        ev("Sale", "late", "late", 1000),
+    ]);
+    run_sync(src, &clock, Feed::OneByOne).of(types)
+}
+
+/// The late sale's batch, which the end of the input after it gives.
+const LATE_BATCH: &str = "Batch@1019999ms g=\"late\" n=1";
+
+/// The batch of `north`, at 19.999 s, comes during the input. A shipment of
+/// `east` at 10 s waits until 35 s for a batch of its group; the sales of
+/// `east` at 18 s and of `west` at 27 s open windows that the end of the
+/// input closes. The batch of `east`, at 37.999 s, passes the deadline: the
+/// alert completes, dated at 35 s, and comes before that batch, to the
+/// pattern below as to the output, as on the clock. Inside the 10 seconds
+/// after the alert, the batch cancels the wait below, which the batch of
+/// `west`, at 46.999 s, would pass; or the pattern below takes it as the
+/// first batch of `east` after the alert. Wherever a watermark sits, on
+/// every path and after a restore.
+#[tokio::test]
+async fn a_pattern_below_takes_the_match_before_the_result_that_passes_its_deadline() {
+    let input = [
+        ev("Sale", "u0", "north", 0),
+        ev("Ship", "u1", "east", 10),
+        ev("Sale", "u2", "east", 18),
+        ev("Sale", "u3", "west", 27),
+    ];
+    let north = "Batch@19999ms g=\"north\" n=1";
+    let alert = "Alert@35000ms g=\"east\"";
+    let east = "Batch@37999ms g=\"east\" n=1";
+    let west = "Batch@46999ms g=\"west\" n=1";
+    let followed = "Followed@37999ms g=\"east\" n=1";
+    for (answered, below, wanted) in [
+        (false, "Stale", vec![alert, east, west]),
+        (true, "Followed", vec![alert, east, followed, west]),
+    ] {
+        let types = ["Batch", "Alert", below];
+        for (above, held) in PLACES {
+            let src = below_unbatched(above, held, answered);
+            let got = on_every_path(&src, &input, &types).await;
+            let mut calls = ending_with(&input, &wanted);
+            calls[3].push(north.to_string());
+            assert_eq!(got, calls, "{src}");
+            for got in after_a_restore(&src, &input, &types).await {
+                assert_eq!(got, wanted, "after a restore\n{src}");
+            }
+            let clock = [&[north][..], &wanted, &[LATE_BATCH]].concat();
+            assert_eq!(on_the_clock(&src, &input, &types), clock, "{src}");
+        }
+    }
+}
+
+/// Three patterns, each below the one before: an alert, [`unbatched`]
+/// keyed by group; a stale alert, with no batch of its group within 5
+/// seconds after the alert; a lost one, with no batch of its group within
+/// 5 seconds after the stale alert, or, `caught`, the first batch of its
+/// group within those 5 seconds. `held` sits in the three streams, in that
+/// order.
+fn three_below(held: [&str; 3], caught: bool) -> String {
+    let [alert, stale, last] = held;
+    let below = if caught {
+        format!(
+            "pattern Answered =
+    Stale as x
+    -> Batch where g == x.g as b
+    within 5s
+
+stream Caught = Answered{last}
+    .emit(g: x.g, n: b.n)
+"
+        )
+    } else {
+        format!(
+            "pattern Forgotten =
+    Stale as x
+    -> NOT Batch where g == x.g
+    within 5s
+
+stream Lost = Forgotten{last}
+    .emit(g: x.g)
+"
+        )
+    };
+    format!(
+        "{SALE_SHIP}stream Batch = Sale
+    .partition_by(g)
+    .window(20s)
+    .aggregate(g: last(g), n: count())
+    .emit(g: g, n: n)
+
+pattern Unbatched =
+    Ship as s
+    -> NOT Batch where g == s.g
+    within 25s
+
+stream Alert = Unbatched{alert}
+    .emit(g: s.g)
+
+pattern Unanswered =
+    Alert as a
+    -> NOT Batch where g == a.g
+    within 5s
+
+stream Stale = Unanswered{stale}
+    .emit(g: a.g)
+
+{below}"
+    )
+}
+
+/// The batch of `north`, at 19.999 s, comes during the input. A shipment of
+/// `east` at 10 s waits until 35 s; the sales of `east` at 21 s and of
+/// `west` at 28 s open windows that the end of the input closes. The batch
+/// of `east`, at 40.999 s, passes the alert's deadline, and the stale
+/// alert's, at 40 s: each pattern takes the match of the one above it
+/// before that batch, as on the clock. Inside the 5 seconds after the
+/// stale alert, the batch cancels the last wait, which the batch of `west`,
+/// at 47.999 s, would pass; or the last pattern takes it as the first batch
+/// of `east` after the stale alert. With or without a watermark on each of
+/// the three streams, on every path and after a restore.
+#[tokio::test]
+async fn three_patterns_below_one_another_take_each_match_before_the_result_that_passes_it() {
+    let input = [
+        ev("Sale", "u0", "north", 0),
+        ev("Ship", "u1", "east", 10),
+        ev("Sale", "u2", "east", 21),
+        ev("Sale", "u3", "west", 28),
+    ];
+    let north = "Batch@19999ms g=\"north\" n=1";
+    let alert = "Alert@35000ms g=\"east\"";
+    let stale = "Stale@40000ms g=\"east\"";
+    let east = "Batch@40999ms g=\"east\" n=1";
+    let west = "Batch@47999ms g=\"west\" n=1";
+    let caught = "Caught@40999ms g=\"east\" n=1";
+    for (is_caught, last, wanted) in [
+        (false, "Lost", vec![alert, stale, east, west]),
+        (true, "Caught", vec![alert, stale, east, caught, west]),
+    ] {
+        let types = ["Batch", "Alert", "Stale", last];
+        for placed in 0..8 {
+            let held = [0, 1, 2].map(|at| if placed & (1 << at) == 0 { "" } else { HOLD });
+            let src = three_below(held, is_caught);
+            let got = on_every_path(&src, &input, &types).await;
+            let mut calls = ending_with(&input, &wanted);
+            calls[2].push(north.to_string());
+            assert_eq!(got, calls, "{src}");
+            for got in after_a_restore(&src, &input, &types).await {
+                assert_eq!(got, wanted, "after a restore\n{src}");
+            }
+            let clock = [&[north][..], &wanted, &[LATE_BATCH]].concat();
+            assert_eq!(on_the_clock(&src, &input, &types), clock, "{src}");
+        }
+    }
+}
+
+/// Two patterns over the batches: a shipment with no batch of its group
+/// within 25 seconds, an alert; an order with none within 10 seconds,
+/// overdue. A third reads both: an overdue order with no alert of its
+/// group within 25 seconds, stale. `overdue_first` declares the overdue
+/// orders' pattern first.
+fn two_above(overdue_first: bool) -> String {
+    let unbatched = "pattern Unbatched =
+    Ship as s
+    -> NOT Batch where g == s.g
+    within 25s
+
+stream Alert = Unbatched
+    .emit(g: s.g)
+";
+    let unpaid = "pattern Unpaid =
+    Order as o
+    -> NOT Batch where g == o.g
+    within 10s
+
+stream Overdue = Unpaid
+    .emit(g: o.g)
+";
+    let (one, other) = if overdue_first {
+        (unpaid, unbatched)
+    } else {
+        (unbatched, unpaid)
+    };
+    format!(
+        "{SALE_SHIP}event Order:
+    u: str
+    g: str
+    v: int
+
+stream Batch = Sale
+    .partition_by(g)
+    .window(20s)
+    .aggregate(g: last(g), n: count())
+    .emit(g: g, n: n)
+
+{one}
+{other}
+pattern Unanswered =
+    Overdue as x
+    -> NOT Alert where g == x.g
+    within 25s
+
+stream Stale = Unanswered
+    .emit(g: x.g)
+"
+    )
+}
+
+/// The order of `east` at 0 s is overdue at 10 s, during the input, once
+/// the batch of `north` at 19.999 s has come: it waits until 35 s for an
+/// alert of its group. The shipment of `east` at 8 s waits until 33 s, the
+/// order of `west` at 27 s until 37 s. The batch of `south`, at 39.999 s,
+/// which the end of the input gives, passes both: the alert, at 33 s,
+/// comes first and cancels the stale order's wait, then the overdue order
+/// of `west`, at 37 s, which passes that wait's deadline, whichever
+/// pattern comes first in the program. On every path and after a restore.
+#[tokio::test]
+async fn the_waits_a_result_passes_complete_in_time_order_across_patterns() {
+    let input = [
+        ev("Sale", "u0", "north", 0),
+        ev("Order", "u1", "east", 0),
+        ev("Ship", "u2", "east", 8),
+        ev("Sale", "u3", "south", 20),
+        ev("Order", "u4", "west", 27),
+    ];
+    let types = ["Batch", "Alert", "Overdue", "Stale"];
+    let wanted = [
+        "Alert@33000ms g=\"east\"",
+        "Overdue@37000ms g=\"west\"",
+        "Batch@39999ms g=\"south\" n=1",
+    ];
+    for overdue_first in [false, true] {
+        let src = two_above(overdue_first);
+        let got = on_every_path(&src, &input, &types).await;
+        let mut calls = ending_with(&input, &wanted);
+        calls[3] = vec![
+            "Batch@19999ms g=\"north\" n=1".to_string(),
+            "Overdue@10000ms g=\"east\"".to_string(),
+        ];
+        assert_eq!(got, calls, "{src}");
+        for got in after_a_restore(&src, &input, &types).await {
+            assert_eq!(got, wanted, "after a restore\n{src}");
+        }
+    }
+}
+
+/// A shipment packed with no batch of its group within 25 seconds of the
+/// shipment, an alert; an order with no batch of its group within 10
+/// seconds, overdue. Below the alerts, an alert with no batch of its group
+/// within 10 seconds, stale, or, `answered`, the first batch of its group
+/// within those 10 seconds.
+fn packed_below(answered: bool) -> String {
+    let below = if answered {
+        "pattern Answered =
+    Alert as a
+    -> Batch where g == a.g as b
+    within 10s
+
+stream Followed = Answered
+    .emit(g: a.g, n: b.n)
+"
+    } else {
+        "pattern Unanswered =
+    Alert as a
+    -> NOT Batch where g == a.g
+    within 10s
+
+stream Stale = Unanswered
+    .emit(g: a.g)
+"
+    };
+    format!(
+        "{SALE_SHIP}event Pack:
+    u: str
+    g: str
+    v: int
+
+event Order:
+    u: str
+    g: str
+    v: int
+
+stream Batch = Sale
+    .partition_by(g)
+    .window(20s)
+    .aggregate(g: last(g), n: count())
+    .emit(g: g, n: n)
+
+pattern Unbatched =
+    Ship as s
+    -> Pack where g == s.g as p
+    -> NOT Batch where g == s.g
+    within 25s
+
+stream Alert = Unbatched
+    .emit(g: s.g)
+
+pattern Unpaid =
+    Order as o
+    -> NOT Batch where g == o.g
+    within 10s
+
+stream Overdue = Unpaid
+    .emit(g: o.g)
+
+{below}"
+    )
+}
+
+/// The batch of `north`, at 19.999 s, comes during the input. The shipment
+/// of `north` at 3 s, never packed, ends at 28 s without a match; the
+/// shipment of `east` at 8 s, packed at 9 s, waits until 33 s for a batch
+/// of its group, and the order of `west` at 20 s until 30 s. The batch of
+/// `east`, at 37.999 s, which the end of the input gives, passes the three
+/// deadlines: the run that ends without a match leaves the alert's wait to
+/// complete in its turn, after the overdue order and before that batch, as
+/// on the clock. Inside the 10 seconds after the alert, the batch cancels
+/// the wait below, which the batch of `west`, at 46.999 s, would pass; or
+/// the pattern below takes it as the first batch of `east` after the
+/// alert. On every path and after a restore.
+#[tokio::test]
+async fn a_run_that_ends_without_a_match_leaves_the_waits_after_it_in_time_order() {
+    let input = [
+        ev("Sale", "u0", "north", 0),
+        ev("Ship", "u1", "north", 3),
+        ev("Ship", "u2", "east", 8),
+        ev("Pack", "u3", "east", 9),
+        ev("Sale", "u4", "east", 18),
+        ev("Order", "u5", "west", 20),
+        ev("Sale", "u6", "west", 27),
+    ];
+    let north = "Batch@19999ms g=\"north\" n=1";
+    let overdue = "Overdue@30000ms g=\"west\"";
+    let alert = "Alert@33000ms g=\"east\"";
+    let east = "Batch@37999ms g=\"east\" n=1";
+    let west = "Batch@46999ms g=\"west\" n=1";
+    let followed = "Followed@37999ms g=\"east\" n=1";
+    for (answered, below, wanted) in [
+        (false, "Stale", vec![overdue, alert, east, west]),
+        (true, "Followed", vec![overdue, alert, east, followed, west]),
+    ] {
+        let types = ["Batch", "Alert", "Overdue", below];
+        let src = packed_below(answered);
+        let got = on_every_path(&src, &input, &types).await;
+        let mut calls = ending_with(&input, &wanted);
+        calls[6].push(north.to_string());
+        assert_eq!(got, calls, "{src}");
+        for got in after_a_restore(&src, &input, &types).await {
+            assert_eq!(got, wanted, "after a restore\n{src}");
+        }
+        let mut clock = input.to_vec();
+        clock.extend(["Ship", "Pack", "Order", "Sale"].map(|ty| ev(ty, "late", "late", 1000)));
+        let late = [
+            "Overdue@1010000ms g=\"late\"",
+            "Batch@1019999ms g=\"late\" n=1",
+        ];
+        assert_eq!(
+            run_sync(&src, &clock, Feed::OneByOne).of(&types),
+            [&[north][..], &wanted, &late].concat(),
+            "on the clock\n{src}"
+        );
+    }
+}
+
+/// [`below_unbatched`] with a stream between the batches and the two
+/// patterns, which both read it: the batches of at least one sale.
+fn below_big() -> String {
+    format!(
+        "{SALE_SHIP}stream Batch = Sale
+    .partition_by(g)
+    .window(20s)
+    .aggregate(g: last(g), n: count())
+    .emit(g: g, n: n)
+
+stream Big = Batch
+    .where(n > 0)
+    .emit(g: g, n: n)
+
+pattern Unbatched =
+    Ship as s
+    -> NOT Big where g == s.g
+    within 25s
+
+stream Alert = Unbatched
+    .emit(g: s.g)
+
+pattern Unanswered =
+    Alert as a
+    -> NOT Big where g == a.g
+    within 10s
+
+stream Stale = Unanswered
+    .emit(g: a.g)
+"
+    )
+}
+
+/// As in [`a_pattern_below_takes_the_match_before_the_result_that_passes_its_deadline`],
+/// through a stream between the batches and the patterns: the big batch
+/// of `east`, at 37.999 s, which that stream gives as the end of the input
+/// closes the batch, passes the alert's deadline; the alert comes before
+/// it to the pattern below, whose wait it cancels. The stream between gives
+/// the big batch out as it gives it, before the alert. On every path and
+/// after a restore.
+#[tokio::test]
+async fn a_pattern_below_takes_the_match_before_a_result_of_a_stream_between() {
+    let input = [
+        ev("Sale", "u0", "north", 0),
+        ev("Ship", "u1", "east", 10),
+        ev("Sale", "u2", "east", 18),
+        ev("Sale", "u3", "west", 27),
+    ];
+    let types = ["Batch", "Big", "Alert", "Stale"];
+    let wanted = [
+        "Batch@37999ms g=\"east\" n=1",
+        "Big@37999ms g=\"east\" n=1",
+        "Alert@35000ms g=\"east\"",
+        "Batch@46999ms g=\"west\" n=1",
+        "Big@46999ms g=\"west\" n=1",
+    ];
+    let src = below_big();
+    let got = on_every_path(&src, &input, &types).await;
+    let mut calls = ending_with(&input, &wanted);
+    calls[3] = vec![
+        "Batch@19999ms g=\"north\" n=1".to_string(),
+        "Big@19999ms g=\"north\" n=1".to_string(),
+    ];
+    assert_eq!(got, calls, "{src}");
+    for got in after_a_restore(&src, &input, &types).await {
+        assert_eq!(got, wanted, "after a restore\n{src}");
+    }
+}
+
+/// An event or result of `event_type`, of group `g`, at `secs` seconds.
+fn of_group(event_type: &str, g: &str, secs: i64) -> Event {
+    Event::new(event_type)
+        .with_timestamp(at_ms(secs * 1000))
+        .with_field("g", g)
+}
+
+/// A pattern whose waits start on the counts of orders over 10 seconds,
+/// and that forbids a sale of their group within 5 seconds, which a
+/// window of 20 seconds whose events go on gives. The count of `east` at
+/// 9.999 s waits until 14.999 s. At the end of the input, the count of `z`
+/// at 19.999 s passes that deadline before the window of sales closes, at
+/// 20.999 s: the window holds the pattern back, and gives its sales first.
+/// The sale of `east` at 13 s, in the window from 1 s, cancels the wait;
+/// a sale of `west` there does not, and the wait completes after the
+/// sales, dated at its deadline. On every path and after a restore.
+#[tokio::test]
+async fn a_window_above_whose_events_go_on_holds_the_wait_back() {
+    let src = "event Order:
+    g: str
+
+event Sale:
+    g: str
+
+stream Orders = Order
+    .window(10s)
+    .aggregate(g: last(g), n: count())
+    .emit(g: g, n: n)
+
+stream Sold = Sale
+    .window(20s)
+    .emit(g: g)
+
+pattern Unsold =
+    Orders as o
+    -> NOT Sold where g == o.g
+    within 5s
+
+stream Open = Unsold
+    .emit(g: o.g)
+";
+    let types = ["Orders", "Sold", "Open"];
+    let count = "Orders@19999ms g=\"z\" n=1";
+    let first = "Sold@1000ms g=\"east\"";
+    for (sold, wanted) in [
+        ("east", vec![count, first, "Sold@13000ms g=\"east\""]),
+        (
+            "west",
+            vec![
+                count,
+                first,
+                "Sold@13000ms g=\"west\"",
+                "Open@14999ms g=\"east\"",
+            ],
+        ),
+    ] {
+        let input = [
+            of_group("Order", "east", 0),
+            of_group("Sale", "east", 1),
+            of_group("Order", "z", 10),
+            of_group("Sale", sold, 13),
+        ];
+        let mut calls = ending_with(&input, &wanted);
+        calls[2] = vec!["Orders@9999ms g=\"east\" n=1".to_string()];
+        assert_eq!(
+            on_every_path(src, &input, &types).await,
+            calls,
+            "a sale of {sold}"
+        );
+        for got in after_a_restore(src, &input, &types).await {
+            assert_eq!(got, wanted, "a sale of {sold}, after a restore");
+        }
+    }
+}
+
+/// A pattern below a pattern whose wait the end of the input completes
+/// later: batches of orders start waits for an alert of their group within
+/// 10 seconds, and the alert comes when a shipment sees no count of sales
+/// of its group within 20 seconds, over a window of 60 seconds. The batch
+/// of `east` at 19.999 s waits until 29.999 s. At the end of the input,
+/// the batch of `east` at 44.999 s passes 29.999 s before the count of
+/// sales, at 60.999 s, passes 23 s: the pattern above, with a wait still
+/// to complete, holds the wait back, and its alert comes first. The alert
+/// of `east`, at 23 s, cancels the wait; an alert of `west` does not, and
+/// the wait completes after the count of sales, dated at its deadline. On
+/// every path and after a restore.
+#[tokio::test]
+async fn a_pattern_above_with_a_wait_still_to_complete_holds_the_wait_back() {
+    let src = "event Order:
+    g: str
+
+event Ship:
+    g: str
+
+event Sale:
+    g: str
+
+stream Batch = Order
+    .partition_by(g)
+    .window(20s)
+    .aggregate(g: last(g), n: count())
+    .emit(g: g, n: n)
+
+stream Sold = Sale
+    .partition_by(g)
+    .window(60s)
+    .aggregate(g: last(g), n: count())
+    .emit(g: g, n: n)
+
+pattern Unsold =
+    Ship as s
+    -> NOT Sold where g == s.g
+    within 20s
+
+stream Alert = Unsold
+    .emit(g: s.g)
+
+pattern Unalerted =
+    Batch as b
+    -> NOT Alert where g == b.g
+    within 10s
+
+stream Quiet = Unalerted
+    .emit(g: b.g)
+";
+    let types = ["Batch", "Sold", "Alert", "Quiet"];
+    let batch = "Batch@44999ms g=\"east\" n=1";
+    let sold = "Sold@60999ms g=\"east\" n=1";
+    for (shipped, wanted) in [
+        ("east", vec![batch, "Alert@23000ms g=\"east\"", sold]),
+        (
+            "west",
+            vec![
+                batch,
+                "Alert@23000ms g=\"west\"",
+                sold,
+                "Quiet@29999ms g=\"east\"",
+            ],
+        ),
+    ] {
+        let input = [
+            of_group("Order", "east", 0),
+            of_group("Sale", "east", 1),
+            of_group("Ship", shipped, 3),
+            of_group("Order", "east", 25),
+        ];
+        let mut calls = ending_with(&input, &wanted);
+        calls[3] = vec!["Batch@19999ms g=\"east\" n=1".to_string()];
+        assert_eq!(
+            on_every_path(src, &input, &types).await,
+            calls,
+            "a shipment of {shipped}"
+        );
+        for got in after_a_restore(src, &input, &types).await {
+            assert_eq!(got, wanted, "a shipment of {shipped}, after a restore");
+        }
+    }
 }
 
 /// A restore after the input, into either engine, then the end of the
@@ -699,34 +1342,49 @@ struct Generated {
     src: String,
     /// Each window over a type from outside: its name and that type.
     windows: Vec<(String, &'static str)>,
-    /// Each stream that reads a pattern: its name, the types its pattern
-    /// reads, and the stream of the window below it, if any.
-    patterns: Vec<(String, Vec<String>, Option<String>)>,
+    /// Each pattern. A pattern reads only the matches of those before it.
+    patterns: Vec<Pattern>,
+}
+
+/// A generated pattern.
+struct Pattern {
+    /// The stream that reads it.
+    stream: String,
+    /// What it starts with, and what it forbids.
+    reads: Vec<String>,
+    /// Its `within`, in milliseconds.
+    within: i64,
+    /// Whether the stream that reads it holds a watermark.
+    held: bool,
+    /// The stream of the window below it, if any.
+    below: Option<String>,
 }
 
 impl Generated {
     /// Every stream it gives.
     fn streams(&self) -> Vec<&str> {
         let windows = self.windows.iter().map(|(name, _)| name.as_str());
-        let patterns = self
-            .patterns
-            .iter()
-            .flat_map(|(name, _, below)| std::iter::once(name.as_str()).chain(below.as_deref()));
+        let patterns = self.patterns.iter().flat_map(|pattern| {
+            std::iter::once(pattern.stream.as_str()).chain(pattern.below.as_deref())
+        });
         windows.chain(patterns).collect()
     }
 
     /// The types from outside that feed the pattern that reads `reads`:
-    /// those it reads, and those the windows it reads count.
+    /// those it reads, those the windows it reads count, and those that feed
+    /// the patterns whose matches it reads.
     fn feeding<'a>(&'a self, reads: &'a [String]) -> Vec<&'a str> {
-        reads
-            .iter()
-            .map(|read| {
-                self.windows
-                    .iter()
-                    .find(|(name, _)| name == read)
-                    .map_or(read.as_str(), |(_, over)| over)
-            })
-            .collect()
+        let mut types = Vec::new();
+        for read in reads {
+            if let Some((_, over)) = self.windows.iter().find(|(name, _)| name == read) {
+                types.push(*over);
+            } else if let Some(above) = self.patterns.iter().find(|above| above.stream == *read) {
+                types.extend(self.feeding(&above.reads));
+            } else {
+                types.push(read.as_str());
+            }
+        }
+        types
     }
 }
 
@@ -745,7 +1403,11 @@ fn maybe_held(rng: &mut Rng) -> String {
 /// type from outside or a window's result, maybe under a watermark below,
 /// and maybe with a window below that counts its matches. No pattern reads
 /// another's matches, nor the results of two windows over two types.
-fn generated(rng: &mut Rng) -> Generated {
+///
+/// In `chains`, the windows are over `A`, two or three patterns read what
+/// [`chained`] says, each maybe the matches of those before it, and only
+/// the last maybe under a watermark below.
+fn generated(rng: &mut Rng, chains: bool) -> Generated {
     let mut src = String::new();
     for ty in OUTSIDE {
         src.push_str(&format!(
@@ -756,7 +1418,11 @@ fn generated(rng: &mut Rng) -> Generated {
     let count = rng.range(1, 2);
     for i in 0..count {
         let name = format!("W{i}");
-        let over = if i == 0 { "A" } else { *rng.pick(&["A", "B"]) };
+        let over = if i == 0 || chains {
+            "A"
+        } else {
+            *rng.pick(&["A", "B"])
+        };
         let held = maybe_held(rng);
         let size = rng.range(5, 30);
         let window = match rng.range(0, 2) {
@@ -781,28 +1447,47 @@ fn generated(rng: &mut Rng) -> Generated {
         .map(|ty| (*ty).to_string())
         .chain(windows.iter().map(|(name, _)| name.clone()))
         .collect();
-    let mut patterns = Vec::new();
+    let mut patterns: Vec<Pattern> = Vec::new();
     let over = |read: &str| {
         windows
             .iter()
             .find(|(name, _)| name == read)
             .map(|(_, over)| *over)
     };
-    for j in 0..rng.range(1, 3) {
-        let start = rng.pick(&readable).clone();
-        let mut forbidden = rng.pick(&readable).clone();
-        // Results of windows over two types from outside: the late events
-        // close them in two passes, which give the pattern one window's
-        // results before the other's, out of time order, as two events
-        // close them on the clock; the end of the input gives them in one
-        // pass, in time order.
-        if let (Some(one), Some(other)) = (over(&start), over(&forbidden)) {
-            if one != other {
-                forbidden = "C".to_string();
+    let count = if chains {
+        rng.range(2, 3)
+    } else {
+        rng.range(1, 3)
+    };
+    for j in 0..count {
+        let (start, forbidden) = if chains {
+            let forbidden_above = patterns.last().map(|above| &above.reads[1]);
+            chained(rng, &windows, j, forbidden_above)
+        } else {
+            let start = rng.pick(&readable).clone();
+            let mut forbidden = rng.pick(&readable).clone();
+            // Results of windows over two types from outside: the late
+            // events close them in two passes, which give the pattern one
+            // window's results before the other's, out of time order, as
+            // two events close them on the clock; the end of the input
+            // gives them in one pass, in time order.
+            if let (Some(one), Some(other)) = (over(&start), over(&forbidden)) {
+                if one != other {
+                    forbidden = "C".to_string();
+                }
             }
-        }
+            (start, forbidden)
+        };
         let within = rng.range(5, 30);
-        let held = maybe_held(rng);
+        // In a chain, a watermark below a pattern holds its matches on the
+        // clock until a later result passes them: the late events then give
+        // the patterns below what the end of the input does not
+        // ([`check`]). Only the last pattern holds one.
+        let held = if chains && j + 1 < count {
+            String::new()
+        } else {
+            maybe_held(rng)
+        };
         src.push_str(&format!(
             "pattern P{j} =
     {start} as x
@@ -826,12 +1511,61 @@ stream Q{j} = P{j}{held}
             ));
             format!("R{j}")
         });
-        patterns.push((format!("Q{j}"), vec![start, forbidden], below));
+        patterns.push(Pattern {
+            stream: format!("Q{j}"),
+            reads: vec![start, forbidden],
+            within: within * 1000,
+            held: !held.is_empty(),
+            below,
+        });
     }
     Generated {
         src,
         windows,
         patterns,
+    }
+}
+
+/// What the pattern `j` of a chain reads: the event it starts with and the
+/// one it forbids. Seven times in ten, the pattern before it gives the
+/// first, and then, half the time, the pattern forbids what the one before
+/// it forbids; or, three times in ten of those, the pattern before it
+/// gives the second. What a pattern forbids is a window's result or a
+/// match of a pattern before it: the late event of `A` gives them all in
+/// one pass, in time order, as the end of the input does. A late event of
+/// the type a pattern forbids would reach the patterns below it before the
+/// matches it completes, which come out after it.
+fn chained(
+    rng: &mut Rng,
+    windows: &[(String, &str)],
+    j: i64,
+    forbidden_above: Option<&String>,
+) -> (String, String) {
+    let above: Vec<String> = (0..j).map(|i| format!("Q{i}")).collect();
+    let derived: Vec<String> = windows
+        .iter()
+        .map(|(name, _)| name.clone())
+        .chain(above.iter().cloned())
+        .collect();
+    let any: Vec<String> = OUTSIDE
+        .iter()
+        .map(|ty| (*ty).to_string())
+        .chain(derived.iter().cloned())
+        .collect();
+    match (above.last(), forbidden_above) {
+        (Some(last), Some(forbidden)) if rng.chance(70) => {
+            if rng.chance(70) {
+                let forbids = if rng.chance(50) {
+                    forbidden.clone()
+                } else {
+                    rng.pick(&derived).clone()
+                };
+                (last.clone(), forbids)
+            } else {
+                (rng.pick(&any).clone(), last.clone())
+            }
+        }
+        _ => (rng.pick(&any).clone(), rng.pick(&derived).clone()),
     }
 }
 
@@ -847,6 +1581,23 @@ fn generated_input(rng: &mut Rng) -> Vec<Event> {
             ev_ms(ty, &format!("u{i}"), group, ms)
         })
         .collect()
+}
+
+/// An event of `A` of a group of its own at 0 s, whose windows give results
+/// during the input that the patterns of a chain read, then eight to
+/// twenty-four events of the types from outside, in time order, half a
+/// second to eight seconds apart or at the same time, three in four of
+/// one group.
+fn chain_input(rng: &mut Rng) -> Vec<Event> {
+    let mut ms = 0;
+    let mut input = vec![ev_ms("A", "first", "n", 0)];
+    input.extend((0..rng.range(8, 24)).map(|i| {
+        ms += rng.range(0, 16) * 500;
+        let ty = *rng.pick(&OUTSIDE);
+        let group = if rng.chance(75) { "k" } else { "m" };
+        ev_ms(ty, &format!("u{i}"), group, ms)
+    }));
+    input
 }
 
 /// What `src` gives over `input` one event at a time on the synchronous
@@ -891,20 +1642,46 @@ struct Met {
     /// Results of a window below a pattern, dated before the pattern's
     /// release, that count such a match.
     below_past_the_input: usize,
+    /// Of `past_the_input`, those of a pattern that reads the matches of
+    /// another, dated before its cutoff.
+    chained_past_the_input: usize,
+    /// Matches the end of the input gives that a pattern below starts a
+    /// wait on, which a result the end gives, dated later in that wait and
+    /// no later than the result that completes the match, cancels: the
+    /// pattern below takes the match before that result.
+    cancelled_below: usize,
+    /// Patterns below one whose forbidden type the input never gave, cut
+    /// off at the first match the late events give of the one above.
+    cut_off_below: usize,
+}
+
+impl Met {
+    fn add(&mut self, case: Met) {
+        self.past_the_input += case.past_the_input;
+        self.below_past_the_input += case.below_past_the_input;
+        self.chained_past_the_input += case.chained_past_the_input;
+        self.cancelled_below += case.cancelled_below;
+        self.cut_off_below += case.cut_off_below;
+    }
 }
 
 /// The property on one case: `program` over `input`, ended, against the
 /// same input followed by one event of each type from outside, of a group
 /// of its own, stamped 1 000 seconds after the last, past every deadline
-/// and every window, then ended.
+/// and every window, then ended. The late event of `A`, whose windows the
+/// patterns read, comes last: the pass that closes them reads the clocks
+/// of the other types past every deadline already.
 ///
 /// - A window gives the same results, but for those dated at or after the
 ///   late events, which they make.
 /// - A pattern is released at the end of the input to the latest time of
-///   the events from outside that feed it and of the windows' results it
-///   reads. It gives the same matches as the longer input gives before
-///   that time; a wait whose deadline is later stays open, and only the
-///   late events' time passes it.
+///   the events from outside that feed it and of the windows' results and
+///   matches it reads. It gives nothing dated at or after that time: a
+///   wait whose deadline is later stays open, and only the late events'
+///   time passes it. Before its cutoff, it gives the same matches as the
+///   longer input: the cutoff is its release, or the cutoff of a pattern
+///   whose matches it reads, if earlier. Past that, the late events
+///   complete the pattern above, and what the pattern below reads differs.
 /// - A window below a pattern gives the same results before that time.
 /// - Nothing is dropped as late on either.
 async fn check(program: &Generated, input: &[Event]) -> Met {
@@ -912,7 +1689,12 @@ async fn check(program: &Generated, input: &[Event]) -> Met {
     let last = input.last().map_or(0, |e| millis(e.timestamp));
     let late_at = last + 1_000_000;
     let mut longer = input.to_vec();
-    longer.extend(OUTSIDE.map(|ty| ev_ms(ty, "late", "late", late_at)));
+    longer.extend(
+        OUTSIDE
+            .iter()
+            .rev()
+            .map(|ty| ev_ms(ty, "late", "late", late_at)),
+    );
     let ended = alike_on_every_path(&program.src, input, &types).await;
     let then = alike_on_every_path(&program.src, &longer, &types).await;
     let src = &program.src;
@@ -926,7 +1708,20 @@ async fn check(program: &Generated, input: &[Event]) -> Met {
         );
     }
     let mut met = Met::default();
-    for (stream, reads, below) in &program.patterns {
+    // Each pattern's stream, and the cutoff of what reads its matches.
+    let mut cutoffs: Vec<(&str, DateTime<Utc>)> = Vec::new();
+    // The patterns whose matches the late events may give a stream below
+    // after the result that completed them, and the patterns below those.
+    let mut unordered: Vec<&str> = Vec::new();
+    let read_in_the_input = |ty: &str| {
+        input.iter().any(|e| &*e.event_type == ty)
+            || given_by(&ended, ..input.len())
+                .iter()
+                .any(|e| &*e.event_type == ty)
+    };
+    let late = given_by(&then, input.len()..);
+    for pattern in &program.patterns {
+        let (stream, reads) = (&pattern.stream, &pattern.reads);
         let feeding = program.feeding(reads);
         let outside = input
             .iter()
@@ -942,12 +1737,46 @@ async fn check(program: &Generated, input: &[Event]) -> Met {
         let Some(released) = outside.max(results) else {
             continue;
         };
+        let cutoff = cutoffs
+            .iter()
+            .filter(|(above, _)| reads.iter().any(|read| read == above))
+            .map(|(_, at)| *at)
+            .fold(released, DateTime::min);
+        // On the clock, a pattern that has read nothing of what it forbids
+        // holds its waits until the first of it comes, and completes them
+        // as that first result reaches it; a watermark below a pattern
+        // holds its matches until a later result passes them. Either way,
+        // a stream below that reads that result may take it before the
+        // matches. The late events then give the patterns below what the
+        // end of the input does not, from the first match they give on.
+        let below_unordered = reads.iter().any(|read| unordered.contains(&&**read));
+        if below_unordered {
+            met.cut_off_below += 1;
+        }
+        if !read_in_the_input(&reads[1]) || pattern.held || below_unordered {
+            unordered.push(stream);
+            let first = late
+                .iter()
+                .filter(|e| *e.event_type == **stream)
+                .map(|e| e.timestamp)
+                .min();
+            cutoffs.push((stream, first.map_or(cutoff, |at| at.min(cutoff))));
+        } else {
+            cutoffs.push((stream, cutoff));
+        }
         let matches = before(&ended, stream, all);
         assert_eq!(
             matches,
-            before(&then, stream, released),
+            before(&ended, stream, released),
             "{stream}, released at {}ms\n{src}\n{shown_input:#?}",
             millis(released)
+        );
+        assert_eq!(
+            before(&ended, stream, cutoff),
+            before(&then, stream, cutoff),
+            "{stream}, released at {}ms, cut off at {}ms\n{src}\n{shown_input:#?}",
+            millis(released),
+            millis(cutoff)
         );
         let past: Vec<DateTime<Utc>> = ended
             .out
@@ -956,21 +1785,88 @@ async fn check(program: &Generated, input: &[Event]) -> Met {
             .map(|e| e.timestamp)
             .collect();
         met.past_the_input += past.len();
-        if let Some(below) = below {
-            let counted = before(&ended, below, released);
+        let chained = cutoffs
+            .iter()
+            .any(|(above, _)| *above == reads[0] || *above == reads[1]);
+        if chained {
+            met.chained_past_the_input += past.iter().filter(|at| **at < cutoff).count();
+        }
+        if let Some(above) = program
+            .patterns
+            .iter()
+            .find(|above| above.stream == reads[0])
+        {
+            let end = given_by(&ended, input.len()..);
+            met.cancelled_below += cancelled_below(end, above, &reads[1], pattern.within)
+                .filter(|at| *at < cutoff)
+                .count();
+        }
+        if let Some(below) = &pattern.below {
+            let counted = before(&ended, below, cutoff);
             assert_eq!(
                 counted,
-                before(&then, below, released),
-                "{below}, released at {}ms\n{src}\n{shown_input:#?}",
-                millis(released)
+                before(&then, below, cutoff),
+                "{below}, cut off at {}ms\n{src}\n{shown_input:#?}",
+                millis(cutoff)
             );
-            if past.iter().any(|at| *at < released) {
+            if past.iter().any(|at| *at < cutoff) {
                 met.below_past_the_input += counted.len();
             }
         }
     }
     assert_eq!(ended.late, then.late, "late\n{src}\n{shown_input:#?}");
     met
+}
+
+/// What the calls of `run` in `calls` gave: the input's first, the end of
+/// the input last.
+fn given_by(run: &Run, calls: impl std::ops::RangeBounds<usize>) -> &[Event] {
+    let at = |call: usize| if call == 0 { 0 } else { run.marks[call - 1] };
+    let from = match calls.start_bound() {
+        std::ops::Bound::Included(&call) => at(call),
+        std::ops::Bound::Excluded(&call) => at(call + 1),
+        std::ops::Bound::Unbounded => 0,
+    };
+    let to = match calls.end_bound() {
+        std::ops::Bound::Included(&call) => at(call + 1),
+        std::ops::Bound::Excluded(&call) => at(call),
+        std::ops::Bound::Unbounded => run.out.len(),
+    };
+    &run.out[from..to]
+}
+
+/// The deadlines of the waits on the matches of `above` in `given`, which
+/// a result of `forbidden` in `given` of the same group cancels: dated
+/// later within `within` milliseconds, and no later than the first result
+/// in `given` of what `above` forbids past the match, which passes its
+/// deadline.
+fn cancelled_below<'a>(
+    given: &'a [Event],
+    above: &'a Pattern,
+    forbidden: &'a str,
+    within: i64,
+) -> impl Iterator<Item = DateTime<Utc>> + 'a {
+    let group = |e: &Event| e.get("g").cloned();
+    given
+        .iter()
+        .filter(move |x| *x.event_type == *above.stream)
+        .filter(move |x| {
+            let Some(passes) = given
+                .iter()
+                .filter(|r| *r.event_type == *above.reads[1] && r.timestamp > x.timestamp)
+                .map(|r| millis(r.timestamp))
+                .min()
+            else {
+                return false;
+            };
+            given.iter().any(|f| {
+                &*f.event_type == forbidden
+                    && group(f) == group(x)
+                    && f.timestamp > x.timestamp
+                    && millis(f.timestamp) <= (millis(x.timestamp) + within).min(passes)
+            })
+        })
+        .map(move |x| at_ms(millis(x.timestamp) + within))
 }
 
 /// The property over 400 generated programs, each over its own input.
@@ -980,11 +1876,9 @@ async fn the_end_of_the_input_gives_what_a_late_event_of_every_type_lets_complet
     let mut met = Met::default();
     let cases = 400;
     for _ in 0..cases {
-        let program = generated(&mut rng);
+        let program = generated(&mut rng, false);
         let input = generated_input(&mut rng);
-        let case = check(&program, &input).await;
-        met.past_the_input += case.past_the_input;
-        met.below_past_the_input += case.below_past_the_input;
+        met.add(check(&program, &input).await);
     }
     println!(
         "{cases} cases: {} matches past the input, {} results below that count one",
@@ -996,4 +1890,36 @@ async fn the_end_of_the_input_gives_what_a_late_event_of_every_type_lets_complet
         "{}",
         met.below_past_the_input
     );
+}
+
+/// The property over 400 generated programs whose patterns read the matches
+/// of those before them, in chains of two or three, each over its own
+/// input: a pattern below takes each match the end of the input gives
+/// before the result that passes its deadline, as on the clock.
+#[tokio::test]
+async fn patterns_below_patterns_take_at_the_end_what_a_late_event_lets_complete() {
+    let mut rng = Rng(0x5EED_A3E1);
+    let mut met = Met::default();
+    let cases = 400;
+    for _ in 0..cases {
+        let program = generated(&mut rng, true);
+        let input = chain_input(&mut rng);
+        met.add(check(&program, &input).await);
+    }
+    println!(
+        "{cases} cases: {} matches past the input, {} of a pattern below another, \
+         {} cancelled below by a later result, {} results below that count one, \
+         {} patterns below cut off",
+        met.past_the_input,
+        met.chained_past_the_input,
+        met.cancelled_below,
+        met.below_past_the_input,
+        met.cut_off_below
+    );
+    assert!(
+        met.chained_past_the_input >= 40,
+        "{}",
+        met.chained_past_the_input
+    );
+    assert!(met.cancelled_below >= 3, "{}", met.cancelled_below);
 }

@@ -421,6 +421,36 @@ fn the_end_of_the_input_after_a_snapshot_of_v0_11_0_raises_the_alerts_due_by_the
     }
 }
 
+/// An event fed after the restore moves the release too: restored after
+/// both As, fed an A of z at 10:01:20, then ended, `absent` raises the
+/// alerts of x and of y, whose 30 seconds end at 10:01:10, and not that of
+/// z: what this build raises fed the three As and ended.
+#[test]
+fn the_end_of_the_input_after_a_snapshot_of_v0_11_0_reads_the_events_fed_since() {
+    let mut events = events_in("absent.events.txt");
+    let z = Event::new_at("A", "2026-11-29T10:01:20Z".parse().unwrap())
+        .with_field("k", "z")
+        .with_field("v", 3i64);
+    let alerts = [
+        r#"Alerts {"event_type":"Alerts","timestamp":"2026-11-29T10:00:30Z","k":"x","v":1}"#
+            .to_string(),
+        r#"Alerts {"event_type":"Alerts","timestamp":"2026-11-29T10:01:10Z","k":"y","v":2}"#
+            .to_string(),
+    ];
+    events.push(z.clone());
+    let whole = calls(&mut compile("absent"), &events);
+    assert_eq!(whole, [vec![], vec![], vec![], alerts.to_vec()]);
+    for format in ["json", "msgpack"] {
+        let at = format!("absent.2.{format}");
+        let mut resumed = restored("absent", &at);
+        assert_eq!(
+            calls(&mut resumed, std::slice::from_ref(&z)),
+            [vec![], alerts.to_vec()],
+            "{at}"
+        );
+    }
+}
+
 /// A run of v0.11.0 whose pattern has no `within` restores on event time
 /// with the start of a run that read its events, at its A, and no deadline.
 /// The B of x two hours later completes it, as it completes the run of this
