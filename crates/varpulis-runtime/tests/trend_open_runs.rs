@@ -1,15 +1,16 @@
 //! One run per trend. A trend has one run per group: it starts at the last
 //! event before the trend's first point, and while the trend lasts an event
 //! that does not continue it opens no other run. A group is the trend's
-//! partition, its run of the steps before its anchor, and the keys its
-//! condition writes at its top (`g == s.g`). A trend that ends the pattern
+//! partition, its run of the steps before its anchor step, and the keys its
+//! condition writes at its top (`g == s.g`, `meta.g == s.meta.g`). The base
+//! moves where the anchor step completes. A trend that ends the pattern
 //! ends at the first event of its type and group that does not continue
 //! it; that event is not in the trend, and opens the next run, under
-//! `.stnm()` as under the default. An event without the value the trend
-//! compares, or stamped before the latest event of its group's run, opens
-//! no run in a group that has one.
+//! `.stnm()` as under the default. An event of the trend's type without
+//! the value the trend compares, or stamped before the latest event of its
+//! group's run, opens no run in a group that has one. A run past its
+//! `within` ends at its group's next event, as the clock would end it.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -708,17 +709,23 @@ fn a_trend_restored_at_every_cut_goes_on_as_without_a_restore() {
 
 // ------------------------------------------------- the engine's own ways in
 
+/// The pattern `P` of `src`, with its `within`.
 fn compiled(src: &str) -> SasePattern {
     let program = varpulis_parser::parse(src).unwrap_or_else(|e| panic!("{src}: {e}"));
-    let expr = program
+    let (expr, within) = program
         .statements
         .into_iter()
         .find_map(|s| match s.node {
-            Stmt::PatternDecl { expr, .. } => Some(expr),
+            Stmt::PatternDecl { expr, within, .. } => Some((expr, within)),
             _ => None,
         })
         .expect("a pattern declaration");
-    compile_sase_pattern_expr(&expr, None).expect("compiles")
+    let within = within.map(|w| {
+        std::time::Duration::from_nanos(
+            varpulis_core::validate::args::duration_ns(&w).expect("a duration"),
+        )
+    });
+    compile_sase_pattern_expr(&expr, within).expect("compiles")
 }
 
 /// A match as its events' names, by alias.
@@ -904,6 +911,19 @@ fn in_group(e: Event, g: &'static str) -> Event {
     e.with_field("g", g)
 }
 
+/// An event of `event_type` numbered `i`, of group `k`, `secs` after the
+/// start, with the value `v`.
+fn valued(event_type: &str, i: i64, secs: i64, v: i64) -> Event {
+    numbered_event(event_type, i, secs).with_field("v", v)
+}
+
+/// `e` in group `g`, written in `g` and in `meta.g`.
+fn with_meta(e: Event, g: &'static str) -> Event {
+    let mut meta = varpulis_core::value::FxIndexMap::default();
+    meta.insert(Arc::<str>::from("g"), Value::Str(g.into()));
+    in_group(e, g).with_field("meta", Value::map(meta))
+}
+
 /// Numbers, and lists of them, as a match reads.
 fn numbers(value: &Value) -> String {
     match value {
@@ -916,11 +936,12 @@ fn numbers(value: &Value) -> String {
     }
 }
 
-/// A result of `R` as the events it holds, by their numbers: `p` the step
-/// before the anchor, `s` the anchor, `ts` the trend's points, `ds` a
-/// second trend's, `x` the step after.
+/// A result of `R` as the events it holds, by their numbers: `a` and `p`
+/// steps before the anchor (`p` the anchor's alternative too), `q`, `r`,
+/// `u` and `y` the anchor step's other parts, `s` the anchor, `ts` the
+/// trend's points, `ds` a second trend's, `x` the step after.
 fn numbered(e: &Event) -> String {
-    ["p", "s", "ts", "ds", "x"]
+    ["a", "p", "q", "r", "s", "u", "y", "ts", "ds", "x"]
         .iter()
         .filter_map(|name| e.get(name).map(|v| format!("{name}={}", numbers(v))))
         .collect::<Vec<_>>()
@@ -928,12 +949,17 @@ fn numbered(e: &Event) -> String {
 }
 
 /// A match of the engine itself, read as [`numbered`] reads a result: by
-/// the aliases `p`, `s`, `t`, `d` and `x`.
+/// the aliases `a`, `p`, `q`, `r`, `s`, `u`, `y`, `t`, `d` and `x`.
 fn numbered_match(m: &MatchResult) -> String {
     let mut parts = Vec::new();
     for (alias, name, closure) in [
+        ("a", "a", false),
         ("p", "p", false),
+        ("q", "q", false),
+        ("r", "r", false),
         ("s", "s", false),
+        ("u", "u", false),
+        ("y", "y", false),
         ("t", "ts", true),
         ("d", "ds", true),
         ("x", "x", false),
@@ -993,25 +1019,35 @@ fn restored_at(src: &str, input: &[Event], cut: usize) -> Vec<String> {
     numbered_of(&out)
 }
 
+/// The lag a program's `.watermark(out_of_order: <n>s)` declares.
+fn declared_lag(src: &str) -> Option<std::time::Duration> {
+    let rest = src.split(".watermark(out_of_order: ").nth(1)?;
+    let secs = rest.split("s)").next()?.parse().ok()?;
+    Some(std::time::Duration::from_secs(secs))
+}
+
 /// What the pattern `P` of `src` gives over `input` through each entry of
 /// the engine itself, with the predicate index and without, on the events'
-/// time and, for an input in time order, on the clock's: the same matches
-/// on each, numbered and sorted, and the most runs held after an event.
+/// time, with the lag the program's watermark declares, and, for an input
+/// in time order and a program without a watermark, on the clock's: the
+/// same matches on each, numbered and sorted, and the most runs held after
+/// an event.
 fn through_every_entry(src: &str, input: &[Event], in_order: bool) -> (Vec<String>, usize) {
     let pattern = compiled(src);
+    let lag = declared_lag(src);
     let mut reference: Option<Vec<String>> = None;
     let mut most = 0;
     for entry in [Entry::Process, Entry::WithResult, Entry::Instrumented] {
         for index in [false, true] {
             for event_time in [true, false] {
-                if !event_time && !in_order {
+                if !event_time && (!in_order || lag.is_some()) {
                     continue;
                 }
                 let mut engine = SaseEngine::new(pattern.clone()).with_predicate_index(index);
-                engine = if event_time {
-                    engine.with_event_time()
-                } else {
-                    engine.with_processing_time()
+                engine = match (event_time, lag) {
+                    (true, Some(lag)) => engine.with_event_time().with_max_out_of_orderness(lag),
+                    (true, None) => engine.with_event_time(),
+                    (false, _) => engine.with_processing_time(),
                 };
                 engine.set_evaluator(Arc::new(RuntimeExprEvaluator));
                 let mut found = Vec::new();
@@ -1044,8 +1080,8 @@ fn through_every_entry(src: &str, input: &[Event], in_order: bool) -> (Vec<Strin
 /// number of events (every few events of a long input); and, for a program
 /// that declares no function, through each entry of the engine itself,
 /// with the predicate index and without, on the events' time and, for an
-/// input in time order, on the clock's. The runs the runtime holds at the
-/// end of the input.
+/// input in time order and a program without a watermark, on the clock's.
+/// The runs the runtime holds at the end of the input.
 async fn case(
     src: &str,
     input: &[Event],
@@ -1486,6 +1522,338 @@ async fn a_dip_is_read_once() {
     case(HEAVY, &heavy_dip(), true, &["s=0 ts=[1,3] x=4"], 1).await;
 }
 
+// ------------------------------------- anchor steps of every shape, `within`
+
+/// At the pattern's first step, the run waiting for its trend gives way
+/// only to a run that completes the anchor step. The U1 starts the other
+/// alternative of the `or` and opens a run inside it: the base stays the
+/// 5, the 7 rises from it and the 0 ends the trend. A T1 the anchor's own
+/// condition refuses, and that starts the other alternative, moves no
+/// base either.
+#[tokio::test]
+async fn a_run_inside_the_anchor_step_moves_no_base() {
+    let other = "pattern P = (T1 as s or (U1 as u -> X1 as y)) -> all T1.increasing(v) as t
+stream R = P
+    .emit(s: s.i, u: u.i, y: y.i, ts: collect(t.i))
+";
+    let input = [
+        reading(1, 1, 5),
+        numbered_event("U1", 2, 2),
+        reading(3, 3, 7),
+        reading(4, 4, 0),
+    ];
+    case(other, &input, true, &["s=1 ts=[3]"], 2).await;
+    let refused =
+        "pattern P = (T1 where v > 100 as s or (T1 as u -> U1 as y)) -> all T1.increasing(v) as t
+stream R = P
+    .emit(s: s.i, u: u.i, y: y.i, ts: collect(t.i))
+";
+    let input = [
+        reading(1, 1, 150),
+        reading(2, 2, 5),
+        reading(3, 3, 160),
+        reading(4, 4, 0),
+    ];
+    case(refused, &input, true, &["s=1 ts=[3]"], 2).await;
+}
+
+/// At the pattern's first step, the sequence alternative completes the
+/// anchor step at the X1, and its run takes the place of the run waiting
+/// from the first T1: the 7 rises from the X1's 6. A U1 that comes while a
+/// trend lasts opens its run inside the anchor step all the same: once the
+/// 0 has ended the rise from the 5, the X1 completes that run, and the 2
+/// rises from the X1's 1.
+#[tokio::test]
+async fn a_sequence_that_completes_the_anchor_step_takes_the_waiting_run_s_place() {
+    let src = "pattern P = (T1 as s or (U1 as u -> X1 as x)) -> all T1.increasing(v) as t
+stream R = P
+    .emit(s: s.i, u: u.i, x: x.i, ts: collect(t.i))
+";
+    let input = [
+        reading(1, 1, 5),
+        numbered_event("U1", 2, 2),
+        valued("X1", 3, 3, 6),
+        reading(4, 4, 7),
+        reading(5, 5, 0),
+    ];
+    case(src, &input, true, &["u=2 ts=[4] x=3"], 2).await;
+    let input = [
+        reading(1, 1, 5),
+        reading(2, 2, 7),
+        numbered_event("U1", 3, 3),
+        reading(4, 4, 0),
+        valued("X1", 5, 5, 1),
+        reading(6, 6, 2),
+        reading(7, 7, 0),
+    ];
+    case(src, &input, true, &["s=1 ts=[2]", "u=3 ts=[6] x=5"], 2).await;
+}
+
+/// An `and` right before the trend, at the pattern's first step: the U1
+/// completes the six runs the T1s before it opened, and the one opened
+/// last stays, so one rise gives one match. While the trend lasts, a run
+/// that completes the `and` leaves: the run the U1 opened takes the 30 as
+/// its other half and leaves with the U1, and a second rise, with no new
+/// U1, gives no match. The runs inside the `and` follow the selection: one
+/// for each T1 since the last U1.
+#[tokio::test]
+async fn an_and_before_the_trend_gives_one_match_per_rise() {
+    let src = "pattern P = (T1 as s and U1 as u) -> all T1.increasing(v) as t
+stream R = P
+    .emit(s: s.i, u: u.i, ts: collect(t.i))
+";
+    let mut input: Vec<Event> = (0..6).map(|i| reading(i, i, 20 - i)).collect();
+    input.push(numbered_event("U1", 6, 6));
+    input.extend([reading(7, 7, 30), reading(8, 8, 31), reading(9, 9, 0)]);
+    case(src, &input, true, &["s=5 u=6 ts=[7,8]"], 6).await;
+    input.extend([reading(10, 10, 1), reading(11, 11, 2), reading(12, 12, 0)]);
+    case(src, &input, true, &["s=5 u=6 ts=[7,8]"], 6).await;
+}
+
+/// Past the pattern's first step, either alternative of an `or` of single
+/// steps takes an event in place of the anchor: the S2 becomes the base,
+/// and the S1 it replaces is in no match. At the first step, the same.
+#[tokio::test]
+async fn either_alternative_of_an_or_moves_the_base() {
+    let past = "pattern P = U1 as a -> (S1 as p or S2 as s) -> all T1.increasing(v) as t
+stream R = P
+    .emit(a: a.i, p: p.i, s: s.i, ts: collect(t.i))
+";
+    let input = [
+        numbered_event("U1", 0, 0),
+        valued("S1", 1, 1, 10),
+        valued("S2", 2, 2, 5),
+        reading(3, 3, 7),
+        reading(4, 4, 0),
+    ];
+    case(past, &input, true, &["a=0 s=2 ts=[3]"], 1).await;
+    let first = "pattern P = (S1 as p or S2 as s) -> all T1.increasing(v) as t
+stream R = P
+    .emit(p: p.i, s: s.i, ts: collect(t.i))
+";
+    case(first, &input[1..], true, &["s=2 ts=[3]"], 1).await;
+}
+
+/// Past the pattern's first step, an anchor step that holds a sequence, or
+/// is an `and`, keeps the event that completed it first as the base: an
+/// event that starts it again moves nothing. The 7 does not rise above the
+/// S1's 10, so the `or` gives no match; the `and` measures the rise from
+/// the S2's 1.
+#[tokio::test]
+async fn past_the_first_step_an_and_or_a_sequence_keeps_its_first_completion() {
+    let sequence =
+        "pattern P = U1 as a -> (S1 as p or (S2 as q -> S3 as r)) -> all T1.increasing(v) as t
+stream R = P
+    .emit(a: a.i, p: p.i, q: q.i, r: r.i, ts: collect(t.i))
+";
+    let input = [
+        numbered_event("U1", 0, 0),
+        valued("S1", 1, 1, 10),
+        numbered_event("S2", 2, 2),
+        valued("S3", 3, 3, 5),
+        reading(4, 4, 7),
+        reading(5, 5, 0),
+    ];
+    case(sequence, &input, true, &[], 1).await;
+    let and = "pattern P = U1 as a -> (S1 as p and S2 as s) -> all T1.increasing(v) as t
+stream R = P
+    .emit(a: a.i, p: p.i, s: s.i, ts: collect(t.i))
+";
+    let input = [
+        numbered_event("U1", 0, 0),
+        valued("S1", 1, 1, 10),
+        valued("S2", 2, 2, 1),
+        valued("S1", 3, 3, 4),
+        valued("S2", 4, 4, 5),
+        reading(5, 5, 6),
+        reading(6, 6, 0),
+    ];
+    case(and, &input, true, &["a=0 p=1 s=2 ts=[5]"], 1).await;
+}
+
+/// Two sensors that rise in turn, the second U1 completing both.
+fn two_groups() -> Vec<Event> {
+    let mut input: Vec<Event> = [("a", 1), ("b", 1), ("a", 2), ("b", 2), ("a", 3), ("b", 3)]
+        .into_iter()
+        .zip(1..)
+        .map(|((g, v), i)| with_meta(reading(i, i, v), g))
+        .collect();
+    input.push(numbered_event("U1", 7, 7));
+    input
+}
+
+/// A key on a field path keeps groups apart as a key on a field does,
+/// either side: two sensors that rise in turn give their two matches.
+#[tokio::test]
+async fn a_key_on_a_field_path_keeps_groups_apart() {
+    for key in ["g == s.g", "meta.g == s.meta.g", "s.meta.g == meta.g"] {
+        let src = format!(
+            "pattern P = T1 as s -> all T1 where {key} and v > t.v as t -> U1 as x
+stream R = P
+    .emit(s: s.i, ts: collect(t.i), x: x.i)
+"
+        );
+        let wanted = ["s=1 ts=[3,5] x=7", "s=2 ts=[4,6] x=7"];
+        case(&src, &two_groups(), true, &wanted, 2).await;
+    }
+}
+
+/// A reading without `v` that the condition takes through `or` is in the
+/// trend: here the 3, with `ok == 2`. The 7 after it finds no `v` in the
+/// trend's last point to compare with, and is a dip.
+#[tokio::test]
+async fn a_reading_the_condition_takes_without_the_compared_value_is_in_the_trend() {
+    let src = "pattern P = T1 as s -> all T1 where v > t.v or ok == 2 as t -> U1 as x
+stream R = P
+    .emit(s: s.i, ts: collect(t.i), x: x.i)
+";
+    let input = [
+        reading(1, 1, 5),
+        reading(2, 2, 6),
+        reading_without_v(3, 3).with_field("ok", 2),
+        reading(4, 4, 7),
+        numbered_event("U1", 5, 5),
+    ];
+    case(src, &input, true, &["s=1 ts=[2,3] x=5"], 1).await;
+}
+
+/// A run past its `within` ends at the next event of its group: each S1,
+/// five seconds after the last, ends the run waiting from the last one and
+/// opens the next, so one run is held throughout.
+#[tokio::test]
+async fn a_run_past_its_within_ends_at_its_group_s_next_event() {
+    let src = "pattern P = S1 as s -> all T1.increasing(v) as t within 3s
+stream R = P
+    .emit(s: s.i, ts: collect(t.i))
+";
+    let mut input = vec![reading(0, 0, 0)];
+    input.extend((1..=80).map(|k| valued("S1", k, k * 5, 0)));
+    case(src, &input, true, &[], 1).await;
+}
+
+/// Under a watermark that lets events come ten seconds late, the 3,
+/// stamped past the first run's `within`, ends that run as the clock
+/// would, with its match dated at the end of the `within`, and opens the
+/// next run. The 4, stamped inside the first run's window, is hidden from
+/// the next run, and opens none.
+#[tokio::test]
+async fn a_lagging_watermark_keeps_one_run_per_group() {
+    let src = "pattern P = T1 as s -> all T1.increasing(v) as t within 3s
+stream R = P
+    .watermark(out_of_order: 10s)
+    .emit(s: s.i, ts: collect(t.i))
+";
+    let input = [
+        reading(1, 0, 1),
+        reading(2, 1, 2),
+        reading(3, 5, 3),
+        reading(4, 2, 4),
+        reading(5, 6, 5),
+        reading(6, 7, 0),
+    ];
+    case(src, &input, false, &["s=1 ts=[2]", "s=3 ts=[5]"], 1).await;
+    let dated: Vec<i64> = run_sync(src, &input, Feed::Each)
+        .out
+        .iter()
+        .filter(|e| &*e.event_type == "R")
+        .map(|e| (e.timestamp - at(0)).num_milliseconds())
+        .collect();
+    assert_eq!(dated, [3000, 7000]);
+}
+
+/// A run past its `within` ends at the next event of its own group. Under
+/// a watermark that lets events come ten seconds late, the 3, of another
+/// group and stamped past the first run's `within`, opens its group's run
+/// and leaves the first as it is; the late 4, of the first run's group and
+/// stamped inside its window, continues its trend; the 5, of that group and
+/// stamped past the `within`, ends it, its match dated at the end of the
+/// `within`.
+#[tokio::test]
+async fn an_event_of_another_group_leaves_a_run_past_its_within_as_it_is() {
+    let src = "pattern P = T1 as s -> all T1.increasing(v) where g == s.g as t within 3s
+stream R = P
+    .watermark(out_of_order: 10s)
+    .emit(s: s.i, ts: collect(t.i))
+";
+    let input = [
+        reading(1, 0, 1),
+        reading(2, 1, 2),
+        in_group(reading(3, 5, 0), "b"),
+        reading(4, 2, 3),
+        reading(5, 9, 0),
+    ];
+    case(src, &input, false, &["s=1 ts=[2,4]"], 2).await;
+    let dated: Vec<i64> = run_sync(src, &input, Feed::Each)
+        .out
+        .iter()
+        .filter(|e| &*e.event_type == "R")
+        .map(|e| (e.timestamp - at(0)).num_milliseconds())
+        .collect();
+    assert_eq!(dated, [3000]);
+}
+
+/// A run that completes the anchor step at an event of another group,
+/// here a U1 without `g`, takes the place of its group's run once that
+/// run is past its `within`: the run ends first, as the clock would end
+/// it. Under a watermark that lets events come ten seconds late, the U1 at
+/// 6 s ends the rise from the T1 at 0 s, its match dated at the end of its
+/// `within`, 5 s; of the two runs the U1 completes, the one the 6 opened
+/// stays, and measures the next rise.
+#[tokio::test]
+async fn a_run_past_its_within_gives_way_to_a_run_that_completes_the_anchor_step() {
+    let src =
+        "pattern P = (T1 as s and U1 as u) -> all T1 where g == s.g and v > t.v as t within 5s
+stream R = P
+    .watermark(out_of_order: 10s)
+    .emit(s: s.i, u: u.i, ts: collect(t.i))
+";
+    let u1 = |i: i64, secs: i64| Event::new("U1").with_timestamp(at(secs)).with_field("i", i);
+    let input = [
+        reading(0, 0, 1),
+        u1(1, 1),
+        reading(2, 2, 5),
+        reading(3, 4, 6),
+        u1(4, 6),
+        reading(5, 7, 7),
+        reading(6, 8, 0),
+    ];
+    let wanted = ["s=0 u=1 ts=[2,3]", "s=3 u=4 ts=[5]"];
+    case(src, &input, true, &wanted, 3).await;
+    let dated: Vec<i64> = run_sync(src, &input, Feed::Each)
+        .out
+        .iter()
+        .filter(|e| &*e.event_type == "R")
+        .map(|e| (e.timestamp - at(0)).num_milliseconds())
+        .collect();
+    assert_eq!(dated, [5000, 8000]);
+}
+
+/// A run that a `within` ends at its group's next event counts as one the
+/// clock ends: over S1 anchors five seconds apart, each past the `within`
+/// of the run before, the engine counts the same runs expired whether its
+/// watermark keeps up with the events or lets them come ten seconds late.
+#[test]
+fn a_run_a_within_ends_at_an_event_counts_as_expired() {
+    let pattern = compiled(
+        "pattern P = S1 as s -> all T1.increasing(v) as t within 3s
+stream R = P
+    .emit(s: s.i, ts: collect(t.i))
+",
+    );
+    let input: Vec<Event> = (0..50).map(|k| valued("S1", k, k * 5, 0)).collect();
+    for lag in [0, 10] {
+        let mut engine = SaseEngine::new(pattern.clone())
+            .with_event_time()
+            .with_max_out_of_orderness(std::time::Duration::from_secs(lag));
+        engine.set_evaluator(Arc::new(RuntimeExprEvaluator));
+        for e in &input {
+            engine.process_instrumented(e);
+        }
+        assert_eq!(engine.metrics().summary().runs_expired, 49, "lag {lag} s");
+        assert_eq!(engine.stats().active_runs, 1, "lag {lag} s");
+    }
+}
+
 /// Readings of three groups with values that repeat, readings without `v`
 /// or with a `null` one, a U1 now and then, and events stamped before
 /// others.
@@ -1519,7 +1887,8 @@ fn noisy_readings(count: i64) -> Vec<Event> {
 /// rise each reading of which a part on the anchor refuses (`v < s.v`),
 /// and noisy readings of three groups, keyed by the condition or by
 /// `.partition_by()`, in patterns with an anchor or that start with the
-/// trend; one event at a time, with the predicate index and without.
+/// trend, or whose anchor step is an `or` with a key on one alternative;
+/// one event at a time, with the predicate index and without.
 #[test]
 fn runs_held_never_outnumber_the_groups() {
     let followed_by = |condition: &str| {
@@ -1585,6 +1954,18 @@ stream R = P
             noisy_readings(1000),
             3,
         ),
+        // A run completed through the alternative the key does not name
+        // holds no key value: the runs of the U1s are one more group.
+        (
+            "pattern P = (U1 as p or T1 as s) -> all T1.increasing(v) where g == s.g as t
+stream R = P
+    .emit(s: s.i)
+"
+            .to_string(),
+            None,
+            noisy_readings(1000),
+            4,
+        ),
     ];
     for (src, partition, input, groups) in rows {
         let pattern = compiled(&src);
@@ -1608,10 +1989,32 @@ stream R = P
     }
 }
 
-// ------------------------------------------------------------- the model
+/// Runs held never outnumber the groups under a `within` and a watermark
+/// that lets the late readings in: noisy readings of three groups, keyed by
+/// the condition, a trend that ends the pattern or a step after it, one
+/// event at a time.
+#[test]
+fn runs_held_never_outnumber_the_groups_under_a_within() {
+    for after in ["", " -> U1 as x"] {
+        let src = format!(
+            "pattern P = T1 as s -> all T1.increasing(v) where g == s.g as t{after} within 3s
+stream R = P
+    .watermark(out_of_order: 5s)
+    .emit(s: s.i)
+"
+        );
+        let mut engine = Engine::new_sync();
+        load(&mut engine, &src);
+        for (n, e) in noisy_readings(1000).into_iter().enumerate() {
+            engine.process_batch_sync_collect(vec![e]).unwrap();
+            let held = runs_held(&engine);
+            assert!(held <= 3, "{held} runs held after event {n}\n{src}");
+        }
+    }
+}
 
-/// A generator with a fixed seed (xorshift64*): the same shapes and inputs
-/// on every run.
+/// A generator with a fixed seed (xorshift64*): the same inputs on every
+/// run.
 struct Rng(u64);
 
 impl Rng {
@@ -1631,775 +2034,4 @@ impl Rng {
     fn chance(&mut self, percent: u64) -> bool {
         self.next() % 100 < percent
     }
-
-    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
-        items[self.range(0, items.len() as i64 - 1) as usize]
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Trend {
-    Increasing,
-    Decreasing,
-    /// `all T1 where v > t.v`.
-    Written,
-}
-
-/// A part of the trend's condition beside its comparison and its key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Part {
-    None,
-    /// `ok == 1`, which reads the event alone.
-    Ok,
-    /// `v < s.v + 10`.
-    BelowAnchorPlus10,
-    /// `v > s.v`, or `v < s.v` under a falling trend.
-    PastAnchor,
-    /// `same(g, s.g)`: a key inside a function, a condition like any other.
-    KeyInFunction,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum After {
-    /// The trend ends the pattern.
-    Nothing,
-    /// `-> U1 as x`.
-    Step,
-    /// `-> T1 where v < s.v as x`, past the anchor the other way.
-    Drop,
-}
-
-/// The alias a key `g == <alias>.g` compares with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum KeyOf {
-    /// The anchor, `s`.
-    Anchor,
-    /// The closure's own alias, `t`.
-    Own,
-    /// The step before the anchor, `p`.
-    Before,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Keys {
-    None,
-    /// `partition by g`.
-    Partition,
-    /// A key at the top of the trend's condition, and of the drop's; of
-    /// the step after the trend too when `keyed_step`.
-    Condition {
-        of: KeyOf,
-        keyed_step: bool,
-    },
-}
-
-/// A pattern with a trend:
-/// `[S1 as p ->] [T1 as s ->] [NOT X1 ->] <trend> [-> <after>]`.
-#[derive(Clone, Copy, Debug)]
-struct Shape {
-    before: bool,
-    anchor: bool,
-    negation: bool,
-    trend: Trend,
-    part: Part,
-    after: After,
-    keys: Keys,
-    within: Option<i64>,
-    stnm: bool,
-}
-
-impl Shape {
-    /// A shape drawn from all of them: what reads the anchor or the step
-    /// before it comes with them.
-    fn drawn(rng: &mut Rng) -> Self {
-        let anchor = rng.chance(75);
-        let before = anchor && rng.chance(25);
-        let negation = anchor && rng.chance(25);
-        let trend = rng.pick(&[Trend::Increasing, Trend::Decreasing, Trend::Written]);
-        let part = if anchor {
-            rng.pick(&[
-                Part::None,
-                Part::Ok,
-                Part::BelowAnchorPlus10,
-                Part::PastAnchor,
-                Part::KeyInFunction,
-            ])
-        } else {
-            rng.pick(&[Part::None, Part::Ok])
-        };
-        let after = if anchor {
-            rng.pick(&[After::Nothing, After::Step, After::Drop])
-        } else {
-            rng.pick(&[After::Nothing, After::Step])
-        };
-        let mut aliases = vec![KeyOf::Own];
-        if anchor {
-            aliases.push(KeyOf::Anchor);
-        }
-        if before {
-            aliases.push(KeyOf::Before);
-        }
-        let keys = match rng.range(0, 2) {
-            0 => Keys::None,
-            1 => Keys::Partition,
-            _ => Keys::Condition {
-                of: rng.pick(&aliases),
-                keyed_step: rng.chance(50),
-            },
-        };
-        Self {
-            before,
-            anchor,
-            negation,
-            trend,
-            part,
-            after,
-            keys,
-            within: rng.chance(40).then_some(4),
-            stnm: rng.chance(30),
-        }
-    }
-
-    fn rising(&self) -> bool {
-        self.trend != Trend::Decreasing
-    }
-
-    /// The groups of an input whose events are of two groups, `a` and `b`:
-    /// one, or two when `g` keys the trend. Each run of the step before the
-    /// anchor is a group of its own: `None`.
-    fn groups(&self) -> Option<usize> {
-        if self.before {
-            None
-        } else if self.keys == Keys::None {
-            Some(1)
-        } else {
-            Some(2)
-        }
-    }
-
-    /// The program: a pattern `P`, read by the stream `R`.
-    fn source(&self) -> String {
-        let key = match self.keys {
-            Keys::Condition {
-                of: KeyOf::Anchor, ..
-            } => Some("g == s.g"),
-            Keys::Condition { of: KeyOf::Own, .. } => Some("g == t.g"),
-            Keys::Condition {
-                of: KeyOf::Before, ..
-            } => Some("g == p.g"),
-            Keys::None | Keys::Partition => None,
-        };
-        let (above, below) = if self.rising() {
-            (">", "<")
-        } else {
-            ("<", ">")
-        };
-        let part = match self.part {
-            Part::None => None,
-            Part::Ok => Some("ok == 1".to_string()),
-            Part::BelowAnchorPlus10 => Some("v < s.v + 10".to_string()),
-            Part::PastAnchor => Some(format!("v {above} s.v")),
-            Part::KeyInFunction => Some("same(g, s.g)".to_string()),
-        };
-        let mut steps = Vec::new();
-        if self.before {
-            steps.push("S1 as p".to_string());
-        }
-        if self.anchor {
-            steps.push("T1 as s".to_string());
-        }
-        if self.negation {
-            steps.push("NOT X1".to_string());
-        }
-        let mut condition: Vec<String> = key.iter().map(|k| k.to_string()).collect();
-        steps.push(match self.trend {
-            Trend::Written => {
-                condition.push("v > t.v".to_string());
-                condition.extend(part);
-                format!("all T1 where {} as t", condition.join(" and "))
-            }
-            Trend::Increasing | Trend::Decreasing => {
-                condition.extend(part);
-                let name = if self.rising() {
-                    "increasing"
-                } else {
-                    "decreasing"
-                };
-                let filter = if condition.is_empty() {
-                    String::new()
-                } else {
-                    format!(" where {}", condition.join(" and "))
-                };
-                format!("all T1.{name}(v){filter} as t")
-            }
-        });
-        match self.after {
-            After::Nothing => {}
-            After::Step => {
-                let filter = match (self.keys, key) {
-                    (
-                        Keys::Condition {
-                            keyed_step: true, ..
-                        },
-                        Some(key),
-                    ) => format!(" where {key}"),
-                    _ => String::new(),
-                };
-                steps.push(format!("U1{filter} as x"));
-            }
-            After::Drop => {
-                let key = key.map(|key| format!("{key} and ")).unwrap_or_default();
-                steps.push(format!("T1 where {key}v {below} s.v as x"));
-            }
-        }
-        let mut src =
-            String::from("fn same(a: str, b: str) -> bool:\n    return a == b\n\npattern P = ");
-        src.push_str(&steps.join(" -> "));
-        if let Some(w) = self.within {
-            src.push_str(&format!(" within {w}s"));
-        }
-        if self.keys == Keys::Partition {
-            src.push_str(" partition by g");
-        }
-        src.push_str("\nstream R = P");
-        if self.stnm {
-            src.push_str("\n    .stnm()");
-        }
-        let mut emit = Vec::new();
-        if self.before {
-            emit.push("p: p.i");
-        }
-        if self.anchor {
-            emit.push("s: s.i");
-        }
-        emit.push("ts: collect(t.i)");
-        if self.after != After::Nothing {
-            emit.push("x: x.i");
-        }
-        src.push_str(&format!("\n    .emit({})\n", emit.join(", ")));
-        src
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    T,
-    U,
-    S,
-    X,
-}
-
-/// The value of a T1's `v`: a number, no field, or `null`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Val {
-    Int(i64),
-    Missing,
-    Null,
-}
-
-impl Val {
-    fn int(self) -> Option<i64> {
-        match self {
-            Self::Int(n) => Some(n),
-            Self::Missing | Self::Null => None,
-        }
-    }
-}
-
-/// An event of the generated inputs: its type, its place, its group, a
-/// T1's `v` and `ok`, its second.
-#[derive(Clone, Copy, Debug)]
-struct Point {
-    kind: Kind,
-    i: i64,
-    g: &'static str,
-    v: Val,
-    ok: i64,
-    secs: i64,
-}
-
-impl Point {
-    fn event(&self) -> Event {
-        let event_type = match self.kind {
-            Kind::T => "T1",
-            Kind::U => "U1",
-            Kind::S => "S1",
-            Kind::X => "X1",
-        };
-        let e = in_group(numbered_event(event_type, self.i, self.secs), self.g);
-        if self.kind != Kind::T {
-            return e;
-        }
-        let e = e.with_field("ok", self.ok);
-        match self.v {
-            Val::Int(v) => e.with_field("v", v),
-            Val::Null => e.with_field("v", Value::Null),
-            Val::Missing => e,
-        }
-    }
-}
-
-/// Up to 17 events of two groups, T1s with values that repeat, without
-/// `v` or with a `null` one, the types the shape reads besides, gaps that
-/// `within` reaches and, without `within`, events stamped before others.
-fn generated(rng: &mut Rng, shape: &Shape) -> Vec<Point> {
-    let n = rng.range(4, 17);
-    let mut secs = 0;
-    (0..n)
-        .map(|i| {
-            secs += rng.range(1, 3);
-            let late = shape.within.is_none() && rng.chance(12);
-            let kind = if shape.before && i == 0 {
-                Kind::S
-            } else {
-                match rng.range(0, 99) {
-                    0..=11 if shape.after == After::Step => Kind::U,
-                    12..=17 if shape.negation => Kind::X,
-                    18..=27 if shape.before => Kind::S,
-                    _ => Kind::T,
-                }
-            };
-            let v = match rng.range(0, 99) {
-                0..=7 => Val::Missing,
-                8..=14 => Val::Null,
-                _ => Val::Int(rng.range(0, 6)),
-            };
-            Point {
-                kind,
-                i,
-                g: if rng.chance(50) { "a" } else { "b" },
-                v,
-                ok: i64::from(rng.chance(80)),
-                secs: if late { secs - rng.range(1, 4) } else { secs },
-            }
-        })
-        .collect()
-}
-
-/// A match: the places of the step before the anchor, of the anchor, of
-/// the trend's points and of the step after it.
-type Found = (Option<i64>, Option<i64>, Vec<i64>, Option<i64>);
-
-/// A run in the model: its partition, its events, its first event's
-/// second and its latest's.
-#[derive(Clone, Debug)]
-struct Held {
-    partition: &'static str,
-    p: Option<Point>,
-    anchor: Option<Point>,
-    points: Vec<Point>,
-    start: i64,
-    latest: i64,
-}
-
-impl Held {
-    fn found(&self, after: Option<i64>) -> Found {
-        (
-            self.p.map(|e| e.i),
-            self.anchor.map(|e| e.i),
-            self.points.iter().map(|e| e.i).collect(),
-            after,
-        )
-    }
-}
-
-/// One run per group, written apart from the engine, on the events' time:
-///
-/// 1. a trend's group is its partition, its run of the step before the
-///    anchor, and its keys (`g == s.g`, `g == t.g`, `g == p.g`): the
-///    base's `g`, or the step before the anchor's;
-/// 2. until the trend's first point, an event of the run's group that the
-///    anchor's step takes and the trend does not becomes the base: at the
-///    pattern's first step, the run the event opens takes the run's place;
-///    past it, the run takes the event as its anchor in place;
-/// 3. while the trend lasts, a T1 of its group that does not continue it
-///    ends a trend that ends the pattern (the event opens the next run),
-///    and is a dip of a trend followed by a step that does not take it;
-/// 4. a T1 without `v`, or with a `null` one, and an event stamped before
-///    the latest event of a run leave the run as it is, and open no run in
-///    a group that has one;
-/// 5. an event of another group goes to its group's run, or opens one;
-/// 6. a group holds at most one run.
-///
-/// `within` ends a run once the latest time read is past it, a trend that
-/// ends the pattern with its match; the end of the input ends none. Under
-/// `.stnm()`, an event a run takes opens no run. An absence (`NOT X1`)
-/// ends a run waiting for its trend.
-struct Model<'a> {
-    shape: &'a Shape,
-    runs: Vec<Held>,
-    watermark: Option<i64>,
-    found: Vec<Found>,
-}
-
-impl<'a> Model<'a> {
-    fn new(shape: &'a Shape) -> Self {
-        Self {
-            shape,
-            runs: Vec::new(),
-            watermark: None,
-            found: Vec::new(),
-        }
-    }
-
-    fn above(&self, a: i64, b: i64) -> bool {
-        if self.shape.rising() {
-            a > b
-        } else {
-            a < b
-        }
-    }
-
-    /// The run holds its trend's base and no point: its anchor, or, in a
-    /// pattern that starts with a trend another step follows, the trend's
-    /// first event.
-    fn waiting(&self, r: &Held) -> bool {
-        if self.shape.anchor {
-            r.anchor.is_some() && r.points.is_empty()
-        } else {
-            r.points.len() == 1 && self.shape.after != After::Nothing
-        }
-    }
-
-    /// The value of `g` a key compares with, as the run holds it.
-    fn key_value(r: &Held, of: KeyOf) -> Option<&'static str> {
-        match of {
-            KeyOf::Anchor => r.anchor.map(|a| a.g),
-            KeyOf::Own => r.points.last().or(r.anchor.as_ref()).map(|e| e.g),
-            KeyOf::Before => r.p.map(|p| p.g),
-        }
-    }
-
-    /// Whether `e` is of the run's group, as far as keys go: a partition
-    /// offers a run only its own events.
-    fn same_group(&self, r: &Held, e: &Point) -> bool {
-        match self.shape.keys {
-            Keys::Condition { of, .. } => Self::key_value(r, of).is_none_or(|g| g == e.g),
-            Keys::None | Keys::Partition => true,
-        }
-    }
-
-    /// The part of the trend's condition beside its comparison and its key.
-    fn part_holds(&self, r: &Held, e: &Point) -> bool {
-        let v = e.v.int();
-        let anchor = r.anchor.and_then(|a| a.v.int());
-        match self.shape.part {
-            Part::None => true,
-            Part::Ok => e.ok == 1,
-            Part::BelowAnchorPlus10 => matches!((v, anchor), (Some(v), Some(a)) if v < a + 10),
-            Part::PastAnchor => matches!((v, anchor), (Some(v), Some(a)) if self.above(v, a)),
-            Part::KeyInFunction => r.anchor.is_some_and(|a| a.g == e.g),
-        }
-    }
-
-    /// The trend takes `e` after what the run holds. A base without `v`
-    /// gives the comparison no value, and it refuses nothing; a `null` one
-    /// refuses every value.
-    fn trend_takes(&self, r: &Held, e: &Point) -> bool {
-        if e.kind != Kind::T || !self.same_group(r, e) || !self.part_holds(r, e) {
-            return false;
-        }
-        let Some(v) = e.v.int() else {
-            return false;
-        };
-        match r.points.last().or(r.anchor.as_ref()).map(|p| p.v) {
-            Some(Val::Int(p)) => self.above(v, p),
-            Some(Val::Missing) | None => true,
-            Some(Val::Null) => false,
-        }
-    }
-
-    /// The pattern's first step takes `e`: the step before the anchor, the
-    /// anchor, or the trend's first point.
-    fn start_takes(&self, e: &Point) -> bool {
-        if self.shape.before {
-            e.kind == Kind::S
-        } else if self.shape.anchor {
-            e.kind == Kind::T
-        } else {
-            e.kind == Kind::T && e.v.int().is_some() && (self.shape.part != Part::Ok || e.ok == 1)
-        }
-    }
-
-    fn drop_takes(&self, r: &Held, e: &Point) -> bool {
-        if e.kind != Kind::T || !self.same_group(r, e) {
-            return false;
-        }
-        match (e.v.int(), r.anchor.and_then(|a| a.v.int())) {
-            (Some(v), Some(a)) => self.above(a, v),
-            _ => false,
-        }
-    }
-
-    fn step_takes(&self, r: &Held, e: &Point) -> bool {
-        e.kind == Kind::U
-            && match self.shape.keys {
-                Keys::Condition {
-                    keyed_step: true, ..
-                } => self.same_group(r, e),
-                _ => true,
-            }
-    }
-
-    /// The group, by its key, of a run `e` would open: `None` without a
-    /// key on the event's run.
-    fn group_of(&self, e: &Point) -> Option<&'static str> {
-        match self.shape.keys {
-            Keys::Condition {
-                of: KeyOf::Anchor | KeyOf::Own,
-                ..
-            } => Some(e.g),
-            _ => None,
-        }
-    }
-
-    fn says_nothing(e: &Point) -> bool {
-        e.kind == Kind::T && e.v.int().is_none()
-    }
-
-    /// End the runs whose `within` the latest time read has passed.
-    fn expire(&mut self, watermark: i64) {
-        let Some(w) = self.shape.within else {
-            return;
-        };
-        let ends_pattern = self.shape.after == After::Nothing;
-        let (passed, kept): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.runs)
-            .into_iter()
-            .partition(|r| watermark > r.start + w);
-        self.runs = kept;
-        for r in passed {
-            if ends_pattern && !r.points.is_empty() {
-                self.found.push(r.found(None));
-            }
-        }
-    }
-
-    fn offer(&mut self, e: &Point) {
-        let watermark = self.watermark.map_or(e.secs, |w| w.max(e.secs));
-        self.watermark = Some(watermark);
-        self.expire(watermark);
-        let partition = if self.shape.keys == Keys::Partition {
-            e.g
-        } else {
-            ""
-        };
-        let mut consumed = false;
-        let mut gone: Vec<usize> = Vec::new();
-        let mut giving_way: Vec<usize> = Vec::new();
-        for at in 0..self.runs.len() {
-            let r = self.runs[at].clone();
-            if r.partition != partition || e.secs < r.latest {
-                continue;
-            }
-            match e.kind {
-                Kind::S => {}
-                Kind::X => {
-                    if self.shape.negation && self.waiting(&r) {
-                        gone.push(at);
-                    }
-                }
-                Kind::U => {
-                    if self.shape.after == After::Step
-                        && !r.points.is_empty()
-                        && self.step_takes(&r, e)
-                    {
-                        self.found.push(r.found(Some(e.i)));
-                        gone.push(at);
-                        consumed = true;
-                    }
-                }
-                Kind::T => {
-                    if r.anchor.is_none() && self.shape.anchor {
-                        // Past the step before the anchor: the anchor's
-                        // step takes any T1.
-                        let run = &mut self.runs[at];
-                        run.anchor = Some(*e);
-                        run.latest = e.secs;
-                        consumed = true;
-                        continue;
-                    }
-                    if !self.same_group(&r, e) || Self::says_nothing(e) {
-                        continue;
-                    }
-                    if self.trend_takes(&r, e) {
-                        let run = &mut self.runs[at];
-                        run.points.push(*e);
-                        run.latest = e.secs;
-                        consumed = true;
-                        continue;
-                    }
-                    if self.waiting(&r) {
-                        if self.shape.before {
-                            let run = &mut self.runs[at];
-                            run.anchor = Some(*e);
-                            run.latest = e.secs;
-                            consumed = true;
-                        } else {
-                            giving_way.push(at);
-                        }
-                        continue;
-                    }
-                    match self.shape.after {
-                        After::Nothing => {
-                            self.found.push(r.found(None));
-                            gone.push(at);
-                        }
-                        After::Drop if self.drop_takes(&r, e) => {
-                            self.found.push(r.found(Some(e.i)));
-                            gone.push(at);
-                            consumed = true;
-                        }
-                        // A dip.
-                        After::Step | After::Drop => {}
-                    }
-                }
-            }
-        }
-        // A run of the event's group that is left, other than one giving
-        // way, keeps the event from opening one.
-        let group = self.group_of(e);
-        let blocked = e.kind == Kind::T
-            && self.runs.iter().enumerate().any(|(at, r)| {
-                !gone.contains(&at)
-                    && !giving_way.contains(&at)
-                    && r.partition == partition
-                    && match (group, self.shape.keys) {
-                        (Some(g), Keys::Condition { of, .. }) => Self::key_value(r, of) == Some(g),
-                        _ => true,
-                    }
-            });
-        let opens = self.start_takes(e) && !(self.shape.stnm && consumed) && !blocked;
-        if opens {
-            gone.extend(giving_way);
-        }
-        gone.sort_unstable();
-        gone.dedup();
-        for at in gone.into_iter().rev() {
-            self.runs.remove(at);
-        }
-        if opens {
-            self.runs.push(Held {
-                partition,
-                p: (e.kind == Kind::S).then_some(*e),
-                anchor: (e.kind == Kind::T && self.shape.anchor).then_some(*e),
-                points: if e.kind == Kind::T && !self.shape.anchor {
-                    vec![*e]
-                } else {
-                    Vec::new()
-                },
-                start: e.secs,
-                latest: e.secs,
-            });
-        }
-    }
-}
-
-/// The matches of `shape` over `input`, by the model.
-fn model(shape: &Shape, input: &[Point]) -> Vec<Found> {
-    let mut model = Model::new(shape);
-    for e in input {
-        model.offer(e);
-    }
-    let mut found = model.found;
-    found.sort();
-    found
-}
-
-fn int(v: Option<&Value>) -> Option<i64> {
-    match v {
-        Some(Value::Int(n)) => Some(*n),
-        _ => None,
-    }
-}
-
-/// The matches the engine gave, as the model writes them.
-fn engine_found(out: &[Event]) -> Vec<Found> {
-    let mut found: Vec<Found> = out
-        .iter()
-        .filter(|e| &*e.event_type == "R")
-        .map(|e| {
-            let ts = match e.get("ts") {
-                Some(Value::Array(items)) => items.iter().filter_map(|v| int(Some(v))).collect(),
-                other => panic!("ts: {other:?}"),
-            };
-            (int(e.get("p")), int(e.get("s")), ts, int(e.get("x")))
-        })
-        .collect();
-    found.sort();
-    found
-}
-
-/// The rule, written apart from the engine ([`Model`]), against the engine,
-/// over patterns drawn from every shape of trend pattern ([`Shape`]): with
-/// a step before the anchor or not, an anchor or not, an absence before the
-/// trend or not; `.increasing()`, `.decreasing()` or a `where` that reads
-/// the closure's alias, with a part beside the comparison or not; ending
-/// the pattern, or followed by a step of another type or by a drop past the
-/// anchor; without keys, by `partition by` or by a key on the anchor, on
-/// the closure's own alias or on the step before the anchor; with `within`
-/// or not; under the default or `.stnm()`. Inputs of up to 17 events of two
-/// groups, with values that repeat, readings without `v` or with a `null`
-/// one, gaps that `within` reaches and, without `within`, events stamped
-/// before others, fed one event at a time or in one batch. One event at a
-/// time, the runs held never outnumber the groups.
-/// `VARPULIS_TREND_MODEL_INPUTS` sets the number of inputs.
-#[test]
-fn one_run_per_group_gives_what_a_model_of_the_rule_gives() {
-    let inputs: usize = std::env::var("VARPULIS_TREND_MODEL_INPUTS")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(3000);
-    let mut rng = Rng(0x7e4d_2a1b_9c3f_5e62);
-    let mut programs = BTreeSet::new();
-    let (mut events, mut matches, mut late, mut silent) = (0, 0, 0, 0);
-    let mut failures = Vec::new();
-    for n in 0..inputs {
-        let shape = Shape::drawn(&mut rng);
-        let src = shape.source();
-        let input = generated(&mut rng, &shape);
-        let program = varpulis_parser::parse(&src).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
-        let mut engine = Engine::new_sync();
-        engine
-            .load(&program)
-            .unwrap_or_else(|e| panic!("{e}\n{src}"));
-        let events_in: Vec<Event> = input.iter().map(Point::event).collect();
-        let mut out = Vec::new();
-        if n % 2 == 0 {
-            for (k, e) in events_in.into_iter().enumerate() {
-                out.extend(engine.process_batch_sync_collect(vec![e]).unwrap());
-                let held = runs_held(&engine);
-                if shape.groups().is_some_and(|groups| held > groups) && failures.len() < 5 {
-                    failures.push(format!(
-                        "{src}input {input:?}\n{held} runs held after event {k}\n"
-                    ));
-                }
-            }
-        } else {
-            out.extend(engine.process_batch_sync_collect(events_in).unwrap());
-        }
-        engine.flush_end_of_input_sync().unwrap();
-        out.extend(engine.take_collected_outputs());
-        let got = engine_found(&out);
-        let wanted = model(&shape, &input);
-        events += input.len();
-        matches += wanted.len();
-        let mut latest = i64::MIN;
-        for p in &input {
-            late += usize::from(p.secs < latest);
-            latest = latest.max(p.secs);
-            silent += usize::from(Model::says_nothing(p));
-        }
-        if got != wanted && failures.len() < 5 {
-            failures.push(format!(
-                "{src}input {input:?}\nengine {got:?}\nmodel  {wanted:?}\n"
-            ));
-        }
-        programs.insert(src);
-    }
-    eprintln!(
-        "{} programs, {inputs} inputs, {events} events ({late} stamped before an earlier \
-         one, {silent} readings without a value), {matches} matches",
-        programs.len()
-    );
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

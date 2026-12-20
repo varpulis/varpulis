@@ -9,7 +9,7 @@ use super::enumeration::enumerate_with_filter;
 use super::event_parts::{rest_holds, EventParts};
 use super::kleene::{KleeneCapture, KleeneLimits};
 use super::negation::NegationConstraint;
-use super::nfa::{Nfa, State, StateType};
+use super::nfa::{GroupKey, Nfa, State, StateType};
 use super::predicate::{
     eval_predicate, note_without_value, predicate_references_alias, predicate_value,
     predicate_verdict, quietly, takes,
@@ -72,50 +72,124 @@ pub(crate) fn takes_on_first_entry(
     truth != Some(false)
 }
 
+/// The value `event` holds at `path`, as the evaluator reads the path
+/// written on the event's side of a condition: a field (`sensor_id`), or
+/// a path (`meta.site`), whose first two names are read as one field
+/// first (`meta.site`, then `meta_site`, as a join writes them), then as
+/// a field of an event of the type the first names, then inside the
+/// first field; the rest inside each value read. `None` for no value, and
+/// for `null`.
+pub(crate) fn read_in_event<'a>(
+    event: &'a varpulis_core::Event,
+    path: &[String],
+) -> Option<&'a Value> {
+    let value = match path {
+        [] => None,
+        [field] => event.get(field),
+        [root, member, inside @ ..] => {
+            let first = if member == "LEN" {
+                event.get(&format!("_count_{root}"))
+            } else {
+                None
+            };
+            first
+                .or_else(|| event.get(&format!("{root}.{member}")))
+                .or_else(|| event.get(&format!("{root}_{member}")))
+                .or_else(|| {
+                    if **root == *event.event_type {
+                        event.get(member)
+                    } else {
+                        inside_of(event.get(root), std::slice::from_ref(member))
+                    }
+                })
+                .and_then(|value| inside_of(Some(value), inside))
+        }
+    };
+    value.filter(|v| !matches!(v, Value::Null))
+}
+
+/// The value `held`, an event a run holds under an alias, holds at `path`,
+/// as the evaluator reads the path written after the alias
+/// (`first.meta.site`): the first name is a field of the event, the rest
+/// inside each value read. `None` for no value, and for `null`.
+pub(crate) fn read_in_held<'a>(
+    held: &'a varpulis_core::Event,
+    path: &[String],
+) -> Option<&'a Value> {
+    let (first, inside) = path.split_first()?;
+    inside_of(held.get(first), inside).filter(|v| !matches!(v, Value::Null))
+}
+
+/// The value read inside `value` along `path`, a map's field after
+/// another.
+fn inside_of<'a>(value: Option<&'a Value>, path: &[String]) -> Option<&'a Value> {
+    path.iter().try_fold(value?, |value, field| match value {
+        Value::Map(map) => map.get(field.as_str()),
+        _ => None,
+    })
+}
+
+/// The event `run` holds under `key`'s alias: under the closure's own,
+/// before the trend's first point, the run's last event, the trend's base,
+/// as the trend reads it ([`step_takes`]).
+fn holder<'r>(trend: &State, run: &'r Run, key: &GroupKey) -> Option<&'r varpulis_core::Event> {
+    match run.captured.get(key.alias.as_str()) {
+        Some(holder) => Some(holder),
+        None if trend.alias.as_deref() == Some(key.alias.as_str()) => {
+            run.stack.last().map(|entry| &*entry.event)
+        }
+        None => None,
+    }
+}
+
 /// Whether `event` is of the group of `run`, a run at the trend `trend` or
 /// waiting for its first point ([`crate::nfa::TrendGroup`]): for each key,
 /// the event holds the value the run's event under the key's alias holds,
-/// or both hold none (`null` or no field). Under the closure's own alias,
-/// before the trend's first point, that event is the run's last, the
-/// trend's base, as the trend reads it ([`step_takes`]). A trend without
-/// keys has one group (per partition).
+/// or both hold none (`null` or no value). A trend without keys has one
+/// group (per partition).
 pub(crate) fn of_the_group(trend: &State, run: &Run, event: &varpulis_core::Event) -> bool {
     let Some(group) = &trend.trend_group else {
         return true;
     };
     group.keys.iter().all(|key| {
-        let holder = match run.captured.get(key.alias.as_str()) {
-            Some(holder) => Some(holder),
-            None if trend.alias.as_deref() == Some(key.alias.as_str()) => {
-                run.stack.last().map(|entry| &entry.event)
-            }
-            None => None,
-        };
-        fn value<'a>(e: Option<&'a varpulis_core::Event>, field: &str) -> Option<&'a Value> {
-            e.and_then(|e| e.get(field))
-                .filter(|v| !matches!(v, Value::Null))
-        }
-        match (
-            value(Some(event), &key.field),
-            value(holder.map(|h| &**h), &key.field),
-        ) {
-            (Some(ours), Some(theirs)) => ours.vpl_eq(theirs),
-            (None, None) => true,
-            _ => false,
-        }
+        let held = holder(trend, run, key).and_then(|h| read_in_held(h, &key.path));
+        same_value(read_in_event(event, &key.path), held)
     })
 }
 
+/// Whether two runs at the trend `trend`, or waiting for its first point,
+/// hold the same value under each key, or both none: the same group, in
+/// the same partition ([`of_the_group`]).
+pub(crate) fn same_group(trend: &State, one: &Run, other: &Run) -> bool {
+    let Some(group) = &trend.trend_group else {
+        return true;
+    };
+    group.keys.iter().all(|key| {
+        let value = |run| holder(trend, run, key).and_then(|h| read_in_held(h, &key.path));
+        same_value(value(one), value(other))
+    })
+}
+
+/// Two values of a key: equal, or both none.
+fn same_value(one: Option<&Value>, other: Option<&Value>) -> bool {
+    match (one, other) {
+        (Some(one), Some(other)) => one.vpl_eq(other),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// Whether `event`, of the trend `trend`'s type, says nothing about the
-/// trend: it lacks a field the trend compares through its own alias, or
-/// holds `null` there ([`crate::nfa::TrendGroup::compared`]).
+/// trend: it lacks a field or a field path the trend compares through its
+/// own alias, or holds `null` there ([`crate::nfa::TrendGroup::compared`]).
+/// Asked of an event the trend did not take: one it takes is in it.
 pub(crate) fn says_nothing(trend: &State, event: &varpulis_core::Event) -> bool {
     !other_type_named(trend, &event.event_type)
         && trend.trend_group.as_ref().is_some_and(|group| {
             group
                 .compared
                 .iter()
-                .any(|field| event.get(field).is_none_or(|v| matches!(v, Value::Null)))
+                .any(|path| read_in_event(event, path).is_none())
         })
 }
 

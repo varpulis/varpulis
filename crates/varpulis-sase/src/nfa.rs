@@ -83,13 +83,15 @@ pub struct State {
 }
 
 /// A key of a trend's group: a part of the top-level `and` of the trend's
-/// condition that compares a field with `==` to the same field of an
-/// alias bound by then, the closure's own, the anchor's or an earlier
-/// step's (`sensor_id == first.sensor_id`, either side).
+/// condition that compares a field, or a field path, with `==` to the same
+/// field or path of an alias bound by then, the closure's own, the anchor's
+/// or an earlier step's (`sensor_id == first.sensor_id`,
+/// `meta.site == first.meta.site`, either side).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupKey {
-    /// The field compared, the same on both sides.
-    pub field: String,
+    /// The field compared, and the fields inside it for a path
+    /// (`meta.site`: `meta`, then `site`), the same on both sides.
+    pub path: Vec<String>,
     /// The alias whose event holds the group's value.
     pub alias: String,
 }
@@ -100,17 +102,18 @@ pub struct GroupKey {
 /// A trend has one run per group. Its group is its partition
 /// (`.partition_by()`), its run of the steps before its anchor, and its
 /// keys ([`GroupKey`]). A key written inside a function call, under `or`
-/// or `not`, or between two different fields is a condition like any
-/// other, and makes no group.
+/// or `not`, between two different fields or paths, or reached through an
+/// index is a condition like any other, and makes no group.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrendGroup {
     /// The keys, in the order the condition writes them.
     pub keys: Vec<GroupKey>,
-    /// The fields the condition reads through the closure's own alias
-    /// (the field of `.increasing()` and `.decreasing()` among them): an
-    /// event of the trend's type that lacks one, or holds `null` there,
+    /// The fields and field paths the condition reads through the
+    /// closure's own alias (the field of `.increasing()` and
+    /// `.decreasing()` among them): an event of the trend's type that the
+    /// condition does not take and that lacks one, or holds `null` there,
     /// says nothing about the trend.
-    pub compared: Vec<String>,
+    pub compared: Vec<Vec<String>>,
 }
 
 impl TrendGroup {
@@ -121,16 +124,18 @@ impl TrendGroup {
         let mut parts = Vec::new();
         top_level_parts(condition, &mut parts);
         for part in parts {
-            if let Some(key) = key_of(part).filter(|key| bound.contains(&key.alias)) {
+            if let Some(key) = key_of(part, bound) {
                 if !keys.contains(&key) {
                     keys.push(key);
                 }
             }
         }
-        let mut compared: Vec<String> = Vec::new();
-        reads_through(condition, own, &mut |field| {
-            if field != "timestamp" && !compared.iter().any(|f| f == field) {
-                compared.push(field.to_string());
+        let mut compared: Vec<Vec<String>> = Vec::new();
+        reads_through(condition, own, &mut |path| {
+            if !path.contains(&"timestamp")
+                && !compared.iter().any(|known| known.iter().eq(path.iter()))
+            {
+                compared.push(path.iter().map(|field| (*field).to_string()).collect());
             }
         });
         Self { keys, compared }
@@ -153,19 +158,37 @@ fn top_level_parts<'a>(condition: &'a Predicate, parts: &mut Vec<&'a Predicate>)
     }
 }
 
-/// The key `part` writes, if it is one: `f == alias.f`, or `alias.f == f`.
-fn key_of(part: &Predicate) -> Option<GroupKey> {
+/// A name and the fields read inside it, one after the other: `meta.site`
+/// is `meta`, then `site`; a name alone reads none.
+fn member_path(expr: &varpulis_core::ast::Expr) -> Option<(&str, Vec<&str>)> {
+    use varpulis_core::ast::Expr;
+    match expr {
+        Expr::Ident(name) => Some((name, Vec::new())),
+        Expr::Member { expr, member } => {
+            let (root, mut path) = member_path(expr)?;
+            path.push(member);
+            Some((root, path))
+        }
+        _ => None,
+    }
+}
+
+/// The key `part` writes, if it is one: `f == alias.f`, `p.f == alias.p.f`,
+/// either side, `alias` bound by then (`bound`). A name alone is a field of
+/// the event, as the evaluator reads it, even one that names an alias; a
+/// path whose first name is not bound by then is read in the event.
+fn key_of(part: &Predicate, bound: &[String]) -> Option<GroupKey> {
     use varpulis_core::ast::{BinOp, Expr};
-    match part {
+    let key = match part {
         Predicate::CompareRef {
             field,
             op: super::types::CompareOp::Eq,
             ref_alias,
             ref_field,
-        } if field == ref_field && field != "timestamp" => Some(GroupKey {
-            field: field.clone(),
+        } if field == ref_field => GroupKey {
+            path: vec![field.clone()],
             alias: ref_alias.clone(),
-        }),
+        },
         Predicate::Expr(expr) => {
             let Expr::Binary {
                 op: BinOp::Eq,
@@ -175,26 +198,33 @@ fn key_of(part: &Predicate) -> Option<GroupKey> {
             else {
                 return None;
             };
-            let ((Expr::Ident(field), Expr::Member { expr: of, member })
-            | (Expr::Member { expr: of, member }, Expr::Ident(field))) =
-                (left.as_ref(), right.as_ref())
-            else {
-                return None;
+            let of_an_alias = |(root, path): &(&str, Vec<&str>)| {
+                !path.is_empty() && bound.iter().any(|alias| alias.as_str() == *root)
             };
-            match of.as_ref() {
-                Expr::Ident(alias) if field == member && field != "timestamp" => Some(GroupKey {
-                    field: field.clone(),
-                    alias: alias.clone(),
-                }),
-                _ => None,
+            let (left, right) = (member_path(left)?, member_path(right)?);
+            let ((alias, path), (root, inside)) = match (of_an_alias(&left), of_an_alias(&right)) {
+                (true, false) => (left, right),
+                (false, true) => (right, left),
+                _ => return None,
+            };
+            let read = std::iter::once(root).chain(inside);
+            if !read.eq(path.iter().copied()) {
+                return None;
+            }
+            GroupKey {
+                path: path.iter().map(|field| (*field).to_string()).collect(),
+                alias: alias.to_string(),
             }
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    (bound.contains(&key.alias) && !key.path.iter().any(|field| field == "timestamp"))
+        .then_some(key)
 }
 
-/// Hand `f` each field `condition` reads through `alias`.
-fn reads_through(condition: &Predicate, alias: &str, f: &mut dyn FnMut(&str)) {
+/// Hand `f` the path of each field `condition` reads through `alias`
+/// (`alias.v`: `v`; `alias.meta.v`: `meta`, then `v`).
+fn reads_through(condition: &Predicate, alias: &str, f: &mut dyn FnMut(&[&str])) {
     if condition.as_inherited().is_some() {
         return;
     }
@@ -203,18 +233,116 @@ fn reads_through(condition: &Predicate, alias: &str, f: &mut dyn FnMut(&str)) {
             ref_alias,
             ref_field,
             ..
-        } if ref_alias == alias => f(ref_field),
+        } if ref_alias == alias => f(&[ref_field.as_str()]),
         Predicate::And(left, right) | Predicate::Or(left, right) => {
             reads_through(left, alias, f);
             reads_through(right, alias, f);
         }
         Predicate::Not(inner) => reads_through(inner, alias, f),
-        Predicate::Expr(expr) => expr.alias_reads(alias, &mut |field| {
-            if let Some(field) = field {
-                f(field);
-            }
-        }),
+        Predicate::Expr(expr) => paths_through(expr, alias, f),
         Predicate::Compare { .. } | Predicate::CompareRef { .. } => {}
+    }
+}
+
+/// [`reads_through`] in an expression: each path read through `alias`, at
+/// any depth, as [`varpulis_core::ast::Expr::alias_reads`] finds its
+/// first field. A read of the alias as a whole (`alias[0]`) reads no path.
+fn paths_through(expr: &varpulis_core::ast::Expr, alias: &str, f: &mut dyn FnMut(&[&str])) {
+    use varpulis_core::ast::{Arg, Expr};
+    if let Some((root, path)) = member_path(expr) {
+        if root == alias && !path.is_empty() {
+            f(&path);
+            return;
+        }
+    }
+    let mut each = |e: &Expr| paths_through(e, alias, f);
+    match expr {
+        Expr::Ident(name) => {
+            if let Some(field) = name
+                .strip_prefix(alias)
+                .and_then(|rest| rest.strip_prefix('.'))
+            {
+                f(&[field]);
+            }
+        }
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::Duration(_)
+        | Expr::Timestamp(_) => {}
+        Expr::Array(items) => items.iter().for_each(each),
+        Expr::Map(entries) => entries.iter().for_each(|(_, value)| each(value)),
+        Expr::Binary { left, right, .. } => {
+            each(left);
+            each(right);
+        }
+        Expr::Member { expr: object, .. }
+        | Expr::OptionalMember { expr: object, .. }
+        | Expr::Unary { expr: object, .. }
+        | Expr::Lambda { body: object, .. } => {
+            // `alias?.v` reads `v`, as `alias_reads` finds it.
+            match expr {
+                Expr::OptionalMember { member, .. } if matches!(object.as_ref(), Expr::Ident(name) if name == alias) =>
+                {
+                    f(&[member.as_str()]);
+                }
+                _ => each(object),
+            }
+        }
+        Expr::Index {
+            expr: object,
+            index,
+        } => {
+            if !matches!(object.as_ref(), Expr::Ident(name) if name == alias) {
+                each(object);
+            }
+            each(index);
+        }
+        Expr::Slice {
+            expr: object,
+            start,
+            end,
+        } => {
+            each(object);
+            for bound in [start, end].into_iter().flatten() {
+                each(bound);
+            }
+        }
+        Expr::Call { func, args } => {
+            each(func);
+            for arg in args {
+                let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
+                each(e);
+            }
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            each(cond);
+            each(then_branch);
+            each(else_branch);
+        }
+        Expr::Coalesce {
+            expr: inner,
+            default,
+        } => {
+            each(inner);
+            each(default);
+        }
+        Expr::Range { start, end, .. } => {
+            each(start);
+            each(end);
+        }
+        Expr::Block { stmts, result } => {
+            for (_, _, value, _) in stmts {
+                each(value);
+            }
+            each(result);
+        }
     }
 }
 
