@@ -1025,8 +1025,16 @@ mod tests {
             // The events a `.process()` makes keep the type their `emit`
             // names.
             ("stream P = {W}\n    .process(made(u, x))\n", "Made", false),
-            ("stream F = {W}\n    .where(u != \"bot\")\n    .emit(u: u, x: x)\n", "F", false),
-            ("stream E = {W}\n    .emit as Seen(u: u, x: x)\n", "Seen", true),
+            (
+                "stream F = {W}\n    .where(u != \"bot\")\n    .emit(u: u, x: x)\n",
+                "F",
+                false,
+            ),
+            (
+                "stream E = {W}\n    .emit as Seen(u: u, x: x)\n",
+                "Seen",
+                true,
+            ),
             (
                 "stream J = join({W}, Buy)\n    .on({W}.u == Buy.u)\n    .window(1m)\n    \
                  .emit(u: {W}.u, x: Buy.x)\n",
@@ -1039,9 +1047,8 @@ mod tests {
                 false,
             ),
         ];
-        let parse = |vpl: &str| {
-            varpulis_parser::parse(vpl).unwrap_or_else(|e| panic!("{vpl}\n{e}"))
-        };
+        let parse =
+            |vpl: &str| varpulis_parser::parse(vpl).unwrap_or_else(|e| panic!("{vpl}\n{e}"));
         let mut refused = 0;
         for (count, window) in COUNTS {
             // By the name of its stream, and by the type of its `.emit as`.
