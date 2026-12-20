@@ -107,3 +107,83 @@ fn the_run_and_a_refusal_print_the_warnings() {
     assert!(stderr.contains("warning[W003]"), "{stderr}");
     assert!(stderr.contains("error[E050]"), "{stderr}");
 }
+
+/// At the end of the input each stream reads its inputs in time order: a
+/// pattern below reads an alert before a batch dated after it, whether the
+/// pattern above waits on a filter of the batches or on a window over
+/// them. The batch of `east`, inside the 10 seconds after the alert,
+/// cancels the wait below: no stale alert comes.
+#[test]
+fn the_end_of_the_input_reads_each_stream_in_time_order() {
+    let types = "event Sale:\n    u: str\n    g: str\n    v: int\n\n\
+                 event Ship:\n    u: str\n    g: str\n    v: int\n\n";
+    let batch = "stream Batch = Sale\n    .partition_by(g)\n    .window(20s)\n    \
+                 .aggregate(g: last(g), n: count())\n    .emit(g: g, n: n)\n\n";
+    let below = "pattern Unanswered =\n    Alert as a\n    -> NOT Batch where g == a.g\n    \
+                 within 10s\n\nstream Stale = Unanswered\n    .emit(g: a.g)\n";
+    let big = "stream Big = Batch\n    .where(n > 0)\n    .emit(g: g, n: n)\n\n";
+    let daily = "stream Daily = Batch\n    .partition_by(g)\n    .window(40s)\n    \
+                 .aggregate(g: last(g), n: count())\n    .emit(g: g, n: n)\n\n";
+    let event =
+        |at: u32, ty: &str, g: &str| format!("@{at}s {ty} {{ u: \"u\", g: \"{g}\", v: 0 }}\n");
+    let between: String = [
+        (0, "Sale", "north"),
+        (10, "Ship", "east"),
+        (18, "Sale", "east"),
+        (27, "Sale", "west"),
+    ]
+    .iter()
+    .map(|(at, ty, g)| event(*at, ty, g))
+    .collect();
+    let over: String = [
+        (0, "Sale", "north"),
+        (25, "Sale", "north"),
+        (62, "Sale", "x"),
+        (70, "Ship", "east"),
+        (80, "Sale", "east"),
+        (90, "Sale", "west"),
+    ]
+    .iter()
+    .map(|(at, ty, g)| event(*at, ty, g))
+    .collect();
+    let dir = std::env::temp_dir().join(format!("varpulis-cli-order-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, read, above, events) in [
+        ("between", big, "Big", between),
+        ("over", daily, "Daily", over),
+    ] {
+        let alert = format!(
+            "pattern Unbatched =\n    Ship as s\n    -> NOT {above} where g == s.g\n    \
+             within 25s\n\nstream Alert = Unbatched\n    .emit(g: s.g)\n\n"
+        );
+        let program = dir.join(format!("{name}.vpl"));
+        let input = dir.join(format!("{name}.evt"));
+        std::fs::write(&program, format!("{types}{batch}{read}{alert}{below}")).unwrap();
+        std::fs::write(&input, events).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_varpulis"))
+            .arg("simulate")
+            .arg("--program")
+            .arg(&program)
+            .arg("--events")
+            .arg(&input)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let of = |ty: &str| -> Vec<&str> {
+            stdout
+                .lines()
+                .filter(|l| l.contains(&format!("\"event_type\":\"{ty}\"")))
+                .collect()
+        };
+        let alerts = of("Alert");
+        assert_eq!(alerts.len(), 1, "{name}\n{stdout}");
+        assert!(alerts[0].contains("\"g\":\"east\""), "{name}\n{stdout}");
+        assert!(of("Stale").is_empty(), "{name}\n{stdout}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
