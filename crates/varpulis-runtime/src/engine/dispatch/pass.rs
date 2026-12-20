@@ -483,10 +483,13 @@ impl Engine {
     ///
     /// - A close gives what it gives at its last instant or later, and it
     ///   reaches the stream so through the windows on the way whose events
-    ///   go on, which give each at its own time. Past a circle of streams,
-    ///   which the load refuses (E042), it can reach it at any time. The
-    ///   load refuses the stream below a count window of more than one
-    ///   event whose events go on (E017).
+    ///   go on, which give each at its own time. Where the walk that works
+    ///   that out stops, past a circle of streams, which the load refuses
+    ///   (E042), or at a stream it reaches further back more times than
+    ///   there are streams, as down a ladder of merges
+    ///   ([`WindowCloser::above`]), it can reach it at any time. The load
+    ///   refuses the stream below a count window of more than one event
+    ///   whose events go on (E017).
     /// - A window whose events go on gives the events it holds at their own
     ///   times, from its open window's start, once it closes them: while it
     ///   has a close due by its close times, or a pattern above it can move

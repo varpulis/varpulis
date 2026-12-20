@@ -3088,9 +3088,11 @@ fn each_reader_is_named_with_the_first_window_a_walk_up_from_it_finds() {
 /// E017 asks for an `.aggregate()` after the window only where the
 /// window's stream has none: a stream has one at most (E011). Where it has
 /// one before the window, the message names the streams that may read the
-/// window instead, and the hint asks for no `.aggregate()`. Each way a
-/// message gives loads: an `.aggregate()` after the window, or a stream
-/// that only emits below it.
+/// window itself in the reader's place, and the hint asks for no
+/// `.aggregate()`. Each way a message gives loads: an `.aggregate()` after
+/// the window, or a stream that only emits in the reader's place. One put
+/// between the window and the reader is no such way: the check follows the
+/// chain through it.
 #[test]
 fn e017_asks_only_for_what_loads_in_the_stream_it_names() {
     const DECL: &str = "event V:\n    n: int\n    tag: int\n";
@@ -3130,7 +3132,9 @@ fn e017_asks_only_for_what_loads_in_the_stream_it_names() {
             let (message, hint) = (&refused[0].message, refused[0].hint.clone());
             let hint = hint.unwrap_or_default().to_lowercase();
             let asks = format!("whose events go on: add an `.aggregate()` after that {kind}");
-            let readers = format!("whose events go on: read that {kind} with {readers}");
+            let readers = format!(
+                "whose events go on: in place of stream 'W', read the {kind} itself with {readers}"
+            );
             assert!(message.starts_with("stream 'W' closes on the clock and reads the "));
             assert_eq!(message.ends_with(&asks), !before, "{vpl}: {message}");
             assert_eq!(message.ends_with(&readers), before, "{vpl}: {message}");
@@ -3152,6 +3156,15 @@ fn e017_asks_only_for_what_loads_in_the_stream_it_names() {
                 .filter(|(severity, ..)| *severity == Severity::Error)
                 .collect();
             assert!(errors.is_empty(), "{fixed}: {errors:?}");
+            if !before && kind != "session window" {
+                let may = format!("in place of stream 'w', {COUNTED} may read the {kind} itself");
+                assert!(hint.ends_with(&may), "{vpl}: {hint}");
+            }
+            let between = format!(
+                "{DECL}{holder}stream E = H\n    .emit(n: n, tag: tag)\n{}",
+                READER.replace("= H", "= E")
+            );
+            assert!(has_error(&validate_vpl(&between), "E017"), "{between}");
             if before {
                 let twice = format!(
                     "{DECL}{}{READER}",

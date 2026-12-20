@@ -114,10 +114,12 @@ may never happen.
     one through any chain of streams, as for a session window (E017). With
     an `.aggregate()` after the count window, each result is one event, at
     the time of the event that filled the window; a stream has one
-    `.aggregate()` at most (E011). A join, a pattern that time does not
-    complete, a count window or a stream that only emits may read a count
-    window whose events go on, and takes its events in the order they
-    arrive. A count window of one event gives each event on as it comes and
+    `.aggregate()` at most (E011). In place of a stream that closes on the
+    clock, a join, a pattern that time does not complete, a count window or
+    a stream that only emits may read a count window whose events go on,
+    and takes its events in the order they arrive. The chain runs through
+    them, so a stream that closes on the clock below one of them is refused
+    too. A count window of one event gives each event on as it comes and
     holds none: any stream may read it.
   - A join dates each match at the latest event of its pair, so a window
     below a join waits for the clocks of the join's sources and no longer:
@@ -344,10 +346,11 @@ stream Name = EventType
   through any chain of streams: the program is refused when it loads
   (E017), the message naming the reader and the count window. Put an
   `.aggregate()` after the count window, where its stream has none before
-  it, or read it with a join, a pattern that time does not complete, a
-  count window or a stream that only emits. A window of one event,
-  `.window(1)`, gives each event on as it comes and holds none: any stream
-  reads it.
+  it, or, in place of the stream that closes on the clock, read the count
+  window itself with a join, a pattern that time does not complete, a
+  count window or a stream that only emits: the check follows the chain
+  through those too. A window of one event, `.window(1)`, gives each event
+  on as it comes and holds none: any stream reads it.
 
 **Example:**
 ```vpl
@@ -402,9 +405,10 @@ stream Name = EventType
   window holds, at its own time, as a count window does, and a stream that
   closes on the clock cannot read it through any chain of streams (E017),
   unless the window holds one event. Put an `.aggregate()` after the
-  sliding count window, where its stream has none before it, or read it
-  with a join, a pattern that time does not complete, a count window or a
-  stream that only emits.
+  sliding count window, where its stream has none before it, or, in place
+  of the stream that closes on the clock, read the window itself with a
+  join, a pattern that time does not complete, a count window or a stream
+  that only emits.
 
 **Example:**
 ```vpl

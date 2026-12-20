@@ -29,7 +29,9 @@
 //! A join below takes an event out of order by its own rule (its `lag:`), a
 //! pattern that time does not complete takes events in the order they
 //! arrive, and a count window or a stream that only emits does not close
-//! on the clock: these read such a window as it is.
+//! on the clock: these read such a window as it is, in place of a stream
+//! that closes on the clock. The walk goes on through them, so a stream
+//! that closes on the clock below one of them is refused too.
 
 use std::collections::BTreeMap;
 
@@ -87,7 +89,7 @@ pub struct UnboundedRead {
 impl UnboundedRead {
     /// What the validator and the engine say of it: an `.aggregate()` after
     /// the window, where its stream has none, or else the streams that may
-    /// read it.
+    /// read the window itself in the reader's place.
     pub fn message(&self) -> String {
         let (reader, window, kind) = (&self.reader, &self.window, self.kind.name());
         let instead = if self.aggregate_before {
@@ -98,7 +100,7 @@ impl UnboundedRead {
                      stream that only emits"
                 }
             };
-            format!("read that {kind} with {readers}")
+            format!("in place of stream '{reader}', read the {kind} itself with {readers}")
         } else {
             format!("add an `.aggregate()` after that {kind}")
         };
@@ -137,9 +139,9 @@ impl UnboundedRead {
             ),
             Unbounded::Count | Unbounded::SlidingCount => format!(
                 "{why}. With an `.aggregate()` after the {kind}, each result is one event, at \
-                 the time of the event that filled it. A join, a pattern that time does not \
-                 complete, a count window or a stream that only emits may read the {kind} as \
-                 it is"
+                 the time of the event that filled it. In place of stream '{reader}', a join, \
+                 a pattern that time does not complete, a count window or a stream that only \
+                 emits may read the {kind} itself"
             ),
         }
     }
@@ -159,7 +161,10 @@ pub fn unbounded_reads(program: &Program) -> Vec<UnboundedRead> {
 /// Each stream that closes on the clock and reads, through any chain of
 /// streams, a session window whose events go on, by reader name, each with
 /// the first such window by name, the stream itself left out. The count
-/// windows' are in [`unbounded_reads`].
+/// windows' are in [`unbounded_reads`]. A stream's window is the first with
+/// no `.aggregate()` after it: on a stream with two windows, which the
+/// load refuses (E012), that can be a session window after an aggregated
+/// one.
 pub fn session_reads(program: &Program) -> Vec<(String, String)> {
     reads_of(program, |kind| kind == Unbounded::Session)
         .into_iter()
@@ -418,7 +423,8 @@ fn is_time_window(w: &WindowArgs) -> bool {
 /// session window, or a count window of more than one event, sliding or
 /// not. A count window of one event gives an event on only as it comes,
 /// and holds none. A join's `.window()` is how far apart the events of a
-/// match can be.
+/// match can be. On a stream with two windows, which the load refuses
+/// (E012), the first with no `.aggregate()` after it counts.
 fn goes_on(source: &StreamSource, ops: &[StreamOp]) -> Option<Unbounded> {
     if matches!(source, StreamSource::Join(_)) {
         return None;

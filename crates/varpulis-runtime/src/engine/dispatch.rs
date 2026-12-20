@@ -242,11 +242,14 @@ pub(crate) struct WindowCloser {
     /// place in close order, each with how far before the last instant of
     /// one of its closes what that close gives can reach this stream: the
     /// spans of the windows on the way whose events go on without an
-    /// `.aggregate()`, its own among them ([`Engine::window_span`]); `None`
-    /// past a circle of streams, which the load refuses (E042). The load
-    /// refuses this stream below a count window of more than one event
-    /// whose events go on (E017). A pass takes this stream no further than
-    /// that while they have closes due ([`pass::reach`]).
+    /// `.aggregate()`, its own among them ([`Engine::window_span`]). `None`
+    /// where the walk that works them out stops: past a circle of streams,
+    /// which the load refuses (E042), or at a stream it reaches further back
+    /// more times than there are streams, as the ways down a ladder of
+    /// merges can. The load refuses this stream below a count window of
+    /// more than one event whose events go on (E017). A pass takes this
+    /// stream no further than that while they have closes due, and not at
+    /// all past a `None` ([`pass::reach`]).
     above: Box<[(usize, Option<Duration>)]>,
     /// How far past when one of its closes is due, at the least, what that
     /// close gives can make a close of a stream below it due: for each
@@ -1909,10 +1912,12 @@ impl Engine {
         holding: &FxHashMap<&str, Box<[Arc<str>]>>,
     ) -> Reached {
         // How far back what reaches each stream can be. A way that reaches a
-        // stream again only matters further back, and a cycle, which the
-        // load does not let a program make, ends in `None`. Below a count
-        // window of more than one event whose events go on, the load lets no
-        // stream hold a time window or an absence (E017).
+        // stream again only matters further back, and a stream reached
+        // further back more times than there are streams ends in `None`: a
+        // cycle, which the load does not let a program make, does that, and
+        // so can the ways down a ladder of merges, which double at each step.
+        // Below a count window of more than one event whose events go on,
+        // the load lets no stream hold a time window or an absence (E017).
         let mut reach: FxHashMap<&str, Option<Duration>> = FxHashMap::default();
         let mut visits: FxHashMap<&str, usize> = FxHashMap::default();
         let gives = |stream: &StreamDefinition, behind: Option<Duration>| {

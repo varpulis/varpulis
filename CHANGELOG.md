@@ -21,14 +21,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   event gives each event on as it comes and holds none: any stream reads
   it. The message names the reader, the count window and its stream.
 - To write instead: an `.aggregate()` after the count window, whose results
-  each carry the time of the event that filled the window; or, below the
-  count window, a stream that does not close on the clock: a join, a
-  pattern that time does not complete, a count window or a stream that
-  only emits, each of which takes its events in the order they arrive. A
-  stream has one `.aggregate()` at most (E011): where the window's stream
-  has one before the window, for a session window as for a count window,
-  the message names the streams that may read the window and asks for no
-  `.aggregate()`.
+  each carry the time of the event that filled the window; or, in place of
+  the stream that closes on the clock, a stream that reads the count window
+  itself and does not close on the clock: a join, a pattern that time does
+  not complete, a count window or a stream that only emits, each of which
+  takes its events in the order they arrive. The check follows the chain
+  through those, so a stream that closes on the clock below one of them is
+  refused too. A stream has one `.aggregate()` at most (E011): where the
+  window's stream has one before the window, for a session window as for a
+  count window, the message names the streams that may read the window
+  itself and asks for no `.aggregate()`.
+- A count window of one event (`.window(1)`, sliding or by key) gives each
+  event on as it comes, so a stream below one closes, within each call, as
+  it does with that window taken out, in time order with the streams above
+  the window. Each stream's results, their order and the losses do not
+  change; the order of the results of different streams within one call
+  does, and so does what a snapshot taken between two calls holds.
 - `varpulis_core::validate::session_reads::unbounded_reads` gives each read
   E017 refuses, of a session window or a count window, as an
   `UnboundedRead` (the reader, the window's stream, the window, and whether
