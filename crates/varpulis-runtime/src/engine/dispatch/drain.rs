@@ -5,7 +5,9 @@
 //! streams upstream first ([`Engine::drain_order`]): the streams that read
 //! the types a stream's results carry come after it
 //! ([`StreamDefinition::carries`]), and the load refuses a circle among them
-//! (E042). Each stream in turn:
+//! (E042). The streams that read no other stream come in the order the pass
+//! closes them, and the streams below them breadth first ([`breadth_first`]),
+//! as the results of a close reach them on the clock. Each stream in turn:
 //!
 //! - reads what the streams above it gave at the end, in time order, upstream
 //!   first at one instant, then in the order they gave it; before each
@@ -325,8 +327,8 @@ impl Engine {
             downstream_first(name, &self.streams, routes, &units, &mut seen, &mut post);
         }
         post.reverse();
-        let post = breadth_first(&post, &self.streams, routes, &units);
-        let place: FxHashMap<&str, usize> = post
+        let order = breadth_first(&post, &self.streams, routes, &units);
+        let place: FxHashMap<&str, usize> = order
             .iter()
             .enumerate()
             .map(|(place, name)| (*name, place))
@@ -336,12 +338,12 @@ impl Engine {
             .enumerate()
             .map(|(idx, closer)| (closer.stream.as_str(), idx))
             .collect();
-        let count = post.len();
+        let count = order.len();
         let mut unit_start: Vec<usize> = (0..count).collect();
         let mut unit_end: Vec<usize> = (1..=count).collect();
         let mut start = 0;
         while start < count {
-            let size = units.get(post[start]).map_or(1, Vec::len);
+            let size = units.get(order[start]).map_or(1, Vec::len);
             let end = (start + size).min(count);
             unit_end[start] = end;
             for at in &mut unit_start[start..end] {
@@ -360,8 +362,8 @@ impl Engine {
             })
             .collect();
         Drain {
-            names: post.iter().map(|name| (*name).to_string()).collect(),
-            closers: post
+            names: order.iter().map(|name| (*name).to_string()).collect(),
+            closers: order
                 .iter()
                 .map(|name| closer_at.get(name).copied())
                 .collect(),

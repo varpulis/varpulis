@@ -1180,9 +1180,9 @@ does not keep the state of a `.forecast()` (above).
   with. A window below the pattern counts such a match with the results of
   its time.
 - What the end of the input gives comes out in time order, upstream first
-  at one instant. What a stream sends through `.to()`, or does through
-  `.process()`, with what it reads at the end happens as it reads, stream
-  by stream, each in time order.
+  at one instant, then in the order the streams give it. What a stream
+  sends through `.to()`, or does through `.process()`, with what it reads
+  at the end happens as it reads, stream by stream, each in time order.
 - The same on both engines, fed one event at a time or in batches, and
   after a restore.
 
