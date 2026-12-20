@@ -59,7 +59,13 @@ for payload in my_bus.next_batch() {
   they went past their budget of steps or bytes or past what their input
   event had left, or because a list or map nested past 64 levels
   (`calls_cut`), values left out of an `.emit()` or
-  an aggregate because their expression had none (`values_left_out`), timer periods skipped
+  an aggregate because their expression had none (`values_left_out`),
+  statements of a function body that decided on a value they lacked (an
+  `if`, an `elif` or a `while` whose condition did not hold for want of a
+  value, a `for` over a range whose bound had no value as an integer or
+  over a value that was not a list, a map or an integer, a `:=`, a `var`, a
+  `let` or a `const` whose value had none: `statements_without_value`),
+  timer periods skipped
   because the clock jumped past them (`timer_periods_skipped`), and events
   a sequence's open run did not take because they are stamped before the
   run's latest event (`sequence_steps_out_of_order`). Counted since the `Program` was
