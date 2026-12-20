@@ -148,6 +148,15 @@ fn check_refuses_each_line_a_lambdas_block_does_not_hold() {
          only the last one gives the block's value"
             .to_string(),
     ));
+    // An `if` block, ahead of a nested lambda's block in its body that
+    // refuses a line of its own.
+    let src = mapped("if x > 1:\n    let g = q => { const c = 1 q }\nx");
+    let at = src.find("if x").unwrap();
+    refusals.push((
+        src,
+        at,
+        format!("an `if` block in a lambda's block: {HOLDS}"),
+    ));
     // On the block's closing brace.
     let src = mapped("let y = x");
     let at = src.rfind('}').unwrap();
@@ -156,6 +165,9 @@ fn check_refuses_each_line_a_lambdas_block_does_not_hold() {
         at,
         format!("a lambda's block that does not end with an expression: {HOLDS}"),
     ));
+    let src = mapped("");
+    let at = src.rfind('}').unwrap();
+    refusals.push((src, at, format!("an empty lambda's block: {HOLDS}")));
     for (src, at, message) in refusals {
         let (line, column) = varpulis_core::validate::diagnostic_position(&src, at);
         let err = Program::check(&src).unwrap_err();

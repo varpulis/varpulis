@@ -1234,7 +1234,8 @@ does not keep the state of a `.forecast()` (above).
 ### Changed (breaking): a lambda's block holds declarations, then one expression
 
 A lambda's body in braces holds `let` and `var` declarations, then the
-expression that gives the lambda's value, and runs each line it holds:
+expression that gives the lambda's value. The lambda runs each
+declaration, then the expression:
 
 ```vpl
 prices.map(p => {
@@ -1245,19 +1246,23 @@ prices.map(p => {
 
 Anything else in the block is refused by the parser, so by `varpulis
 check`, `Program::compile`, the load and the playground, at the line and
-column where it starts: a `const`, a `:=`, an `if` block, a `for` or
-`while` loop, `return`, `break`, `continue`, `emit`, a declaration (`fn`,
-`stream`, `event`, `type`, `pattern`, `connector`, `context`, `config`,
-`import`), and an expression before the last. A block that does not end
-with an expression, `x => {}` included, is refused on its closing brace.
-A program that wrote one of them writes instead:
+column where the first of them starts, ahead of an error inside it: a
+`const`, a `:=`, an `if` block, a `for` or `while` loop, `return`,
+`break`, `continue`, `emit`, a declaration (`fn`, `stream`, `event`,
+`type`, `pattern`, `connector`, `context`, `config`, `import`), and an
+expression before the last. A block that does not end with an expression
+is refused on its closing brace, and so is `x => {}`: braces right after
+`=>` hold a block, unless they hold a map's entries, as in
+`x => { "a": 1 }`. A program that wrote one of them writes instead:
 
 - `let` for a `const`;
+- a `let` that names the value of an expression before the last;
 - an `if` expression, `if c then x else y`, for a choice between values;
 - the value itself, last in the block, for a `return` at its end;
 - for the other statements, a `fn` that the lambda calls, and for an
   `emit`, a `fn` that a `.process()` calls;
-- the declarations at the top level of the program.
+- the declarations at the top level of the program;
+- `x => null` for `x => {}`, or `x => ({})` for an empty map.
 
 ### Fixed: a stream takes each result of its own context's streams once
 

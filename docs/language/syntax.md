@@ -709,7 +709,8 @@ JavaScript engine's stack, which wasm code cannot grow.
 ### A lambda's block
 
 A lambda's body is an expression, or a block in braces: `let` and `var`
-declarations, then the expression that gives the lambda's value.
+declarations, then the expression that gives the lambda's value. The
+lambda runs each declaration, then the expression.
 
 ```vpl
 event Basket:
@@ -726,12 +727,16 @@ A basket of `[10.0, 20.0]` gives `total: 27.0`. The block holds nothing
 else. A `const`, a `:=`, an `if` block, a `for` or `while` loop, `return`,
 `break`, `continue`, `emit` or a declaration in it is refused by the
 parser, so by `varpulis check` and at load, at the line and column where
-it starts, and so is an expression before the last, whose value no line
-reads. A block that does not end with an expression is refused on its
-closing brace. Write `let` for a `const`, and an `if` expression,
-`if c then x else y`, for a choice between values. Put other statements
-in a `fn` the lambda calls, and an `emit` in a `fn` that a `.process()`
-calls.
+it starts, and so is an expression before the last, whose value nothing
+reads. The error names the first of them, ahead of an error inside it. A
+block that does not end with an expression is refused on its closing
+brace, and so is `x => {}`: braces right after `=>` hold a block, unless
+they hold a map's entries, as in `x => { "a": 1 }`. Write `let` for a
+`const` and for the value of an expression before the last, and an `if`
+expression, `if c then x else y`, for a choice between values. Write
+`x => null` for a lambda that gives null, and `x => ({})` for one that
+gives an empty map. Put other statements in a `fn` the lambda calls, and
+an `emit` in a `fn` that a `.process()` calls.
 
 ### What a `.process()` gives
 

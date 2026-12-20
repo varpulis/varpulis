@@ -2,8 +2,10 @@
 //! that gives the lambda's value. The parser refuses anything else in it,
 //! where it starts: a statement the block does not hold, an expression
 //! before the last, and a block that does not end with an expression, on its
-//! closing brace. A block it takes gives an `Expr::Block` of its
-//! declarations and its expression, or the expression alone.
+//! closing brace. The error is the first in source order, ahead of an error
+//! inside the statement it names or further down. A block it takes gives an
+//! `Expr::Block` of its declarations and its expression, or the expression
+//! alone.
 
 use varpulis_core::ast::{BinOp, Expr, Stmt};
 use varpulis_core::validate::diagnostic_position;
@@ -23,6 +25,18 @@ fn block(body: &str) -> String {
         src.push('\n');
     }
     src.push_str("}\n");
+    src
+}
+
+/// `fn w(x: float) -> float:`, the lines of `body` indented under it: a
+/// body that holds any statement.
+fn in_a_fn(body: &str) -> String {
+    let mut src = String::from("fn w(x: float) -> float:\n");
+    for line in body.lines() {
+        src.push_str("    ");
+        src.push_str(line);
+        src.push('\n');
+    }
     src
 }
 
@@ -87,7 +101,7 @@ fn each_statement_a_block_does_not_hold_is_refused_where_it_starts() {
             "const k = 2",
             "const k",
             "a `const`",
-            "write `let`: in a block, `let` names a value for the lines below it",
+            "write `let`: in a block, `let` names a value for the rest of the block",
         ),
         (
             "var c = x\nc := c + 1",
@@ -214,7 +228,7 @@ fn an_expression_before_the_last_is_refused_where_it_starts() {
         );
         assert_eq!(
             hint,
-            "name its value with `let` for a line below to read, \
+            "name its value with `let` for the rest of the block to read, \
              or write the statements in a `fn` and call it from the lambda",
             "{src}"
         );
@@ -225,16 +239,13 @@ fn an_expression_before_the_last_is_refused_where_it_starts() {
 }
 
 /// A block that does not end with an expression is refused on its closing
-/// brace, an empty one included.
+/// brace, an empty one included. The error for an empty block says that a
+/// `{` right after `=>` opens a block, and what to write for null or for an
+/// empty map; both give what it says.
 #[test]
 fn a_block_that_does_not_end_with_an_expression_is_refused_on_its_closing_brace() {
     let declarations_only = block("let y = x");
-    for src in [
-        declarations_only.as_str(),
-        "let f = x => {}",
-        "let f = x => { }",
-        "let f = x => { var c = 1 }",
-    ] {
+    for src in [declarations_only.as_str(), "let f = x => { var c = 1 }"] {
         let (message, hint, _) = refusal(src, src.rfind('}').unwrap());
         assert_eq!(
             message,
@@ -246,6 +257,25 @@ fn a_block_that_does_not_end_with_an_expression_is_refused_on_its_closing_brace(
             "{src}"
         );
     }
+    for src in ["let f = x => {}", "let f = x => { }", "let f = x => {\n}\n"] {
+        let (message, hint, _) = refusal(src, src.rfind('}').unwrap());
+        assert_eq!(
+            message,
+            format!("an empty lambda's block: {HOLDS}"),
+            "{src}"
+        );
+        assert_eq!(
+            hint,
+            "a `{` right after `=>` opens a block: write `=> null` for a lambda \
+             that gives null, or `=> ({})` for one that gives an empty map",
+            "{src}"
+        );
+    }
+    assert_eq!(lambda_of("let f = x => null"), lambda(&["x"], Expr::Null));
+    assert_eq!(
+        lambda_of("let f = x => ({})"),
+        lambda(&["x"], Expr::Map(vec![]))
+    );
 }
 
 /// The first line the block does not hold is the one refused, at the line
@@ -272,6 +302,117 @@ fn the_first_line_the_block_does_not_hold_is_refused_at_its_line_and_column() {
     let (message, _, place) = refusal(src, src.find("return").unwrap());
     assert!(message.starts_with("a `return`"), "{message}");
     assert_eq!(place, (1, 26));
+}
+
+/// The first line the block does not hold is refused ahead of a nested
+/// lambda's block further down that refuses a line of its own: here, after
+/// an expression before the last.
+#[test]
+fn a_first_line_before_a_nested_refusal_an_expression_before_the_last() {
+    let src = "let f = x => {\n    log(x)\n    let g = q => {\n        const c = 1\n        \
+               q\n    }\n    g(x)\n}\n";
+    let (message, _, place) = refusal(src, src.find("log").unwrap());
+    assert!(
+        message.starts_with("an expression before the end of a lambda's block"),
+        "{message}"
+    );
+    assert_eq!(place, (2, 5));
+}
+
+/// An `if` block the block does not hold is refused where it starts, ahead
+/// of a nested lambda's block in its body that refuses a line of its own.
+#[test]
+fn a_first_line_before_a_nested_refusal_an_if_block() {
+    let src = "let f = x => {\n    if x > 1:\n        let g = q => { const c = 1 q }\n    x\n}\n";
+    let (message, _, place) = refusal(src, src.find("if x").unwrap());
+    assert!(
+        message.starts_with("an `if` block in a lambda's block"),
+        "{message}"
+    );
+    assert_eq!(place, (2, 5));
+}
+
+/// A `return` is refused where it starts, ahead of a nested lambda's block
+/// in its value that refuses a line of its own.
+#[test]
+fn a_first_line_before_a_nested_refusal_a_return() {
+    let src =
+        "let f = x => {\n    return [x].map(q => {\n        const c = 1\n        q\n    })\n}\n";
+    let (message, _, place) = refusal(src, src.find("return").unwrap());
+    assert!(
+        message.starts_with("a `return` in a lambda's block"),
+        "{message}"
+    );
+    assert_eq!(place, (2, 5));
+}
+
+/// A statement the block does not hold is refused where it starts, with its
+/// own message, ahead of an error inside it: here `1.0e999`, past the
+/// floats, in each statement that holds an expression or a config value. In
+/// a function's body, the same statement gives the error inside it.
+#[test]
+fn a_statement_the_block_does_not_hold_is_refused_ahead_of_an_error_inside_it() {
+    let cases: &[(&str, &str, &str)] = &[
+        ("const k = 1.0e999", "const k", "a `const`"),
+        ("var c = x\nc := 1.0e999", "c :=", "an assignment `:=`"),
+        ("if x > 1.0e999:\n    x", "if x", "an `if` block"),
+        ("for i in [1.0e999]:\n    i", "for i", "a `for` loop"),
+        ("while x > 1.0e999:\n    x", "while x", "a `while` loop"),
+        ("return 1.0e999", "return", "a `return`"),
+        ("emit Big(v: 1.0e999)", "emit Big", "an `emit`"),
+        (
+            "fn h(a: int) -> float:\n    return 1.0e999",
+            "fn h",
+            "a `fn` declaration",
+        ),
+        (
+            "stream U = T.emit(v: 1.0e999)",
+            "stream U",
+            "a `stream` declaration",
+        ),
+        (
+            "pattern P = T -> T within 1.0e999",
+            "pattern P",
+            "a `pattern` declaration",
+        ),
+        (
+            "connector C = mqtt(host: \"h\", qos: 1.0e999)",
+            "connector C",
+            "a `connector` declaration",
+        ),
+        ("config:\n    a: 1.0e999", "config:", "a `config` block"),
+    ];
+    for &(body, starts, what) in cases {
+        let alone = in_a_fn(body);
+        let (message, _, _) = refusal(&alone, alone.find("1.0e999").unwrap());
+        assert_eq!(message, "`1.0e999` is past the floats", "{alone}");
+
+        let src = block(&format!("{body}\nx"));
+        let (message, _, _) = refusal(&src, src.find(starts).unwrap());
+        assert_eq!(
+            message,
+            format!("{what} in a lambda's block: {HOLDS}"),
+            "{src}"
+        );
+    }
+}
+
+/// An error inside a declaration or inside the block's expression is the
+/// block's error, where it sits. An expression before the last is refused
+/// where it starts, ahead of an error inside it.
+#[test]
+fn an_error_inside_a_declaration_or_the_expression_is_the_blocks_error() {
+    for body in ["let y = 1.0e999\ny", "var y = x\ny * 1.0e999"] {
+        let src = block(body);
+        let (message, _, _) = refusal(&src, src.find("1.0e999").unwrap());
+        assert_eq!(message, "`1.0e999` is past the floats", "{src}");
+    }
+    let src = block("[1.0e999]\nx");
+    let (message, _, _) = refusal(&src, src.find("[1.0e999]").unwrap());
+    assert!(
+        message.starts_with("an expression before the end of a lambda's block"),
+        "{message}"
+    );
 }
 
 /// A block of declarations and an expression gives an `Expr::Block` of

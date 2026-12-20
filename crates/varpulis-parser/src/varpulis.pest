@@ -469,7 +469,8 @@ expr = { lambda_expr | range_expr }
 
 // Lambda: (x) => expr, x => expr, or x => { ... }, a block of `let` and `var`
 // declarations, then one expression. The block reads any statement, and the
-// parser refuses the ones it does not hold.
+// parser refuses the ones it does not hold. Braces right after `=>` are a
+// block, `{}` included, unless they hold a map's entries.
 lambda_expr = {
     (("(" ~ identifier_list? ~ ")") | identifier) ~ "=>" ~ (lambda_block | expr)
 }
