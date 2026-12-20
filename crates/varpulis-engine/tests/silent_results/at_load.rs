@@ -386,6 +386,82 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "5:1:",
         "stream 'S' emits `as Alert`, and 'Alert' is a stream",
     ),
+    // A3p: a stream that reads by its name a `.process()` stream, whose
+    // events are the types its functions emit.
+    (
+        "event T:\n    n: int\nfn f(n: int):\n    emit X(n: n)\nstream S = T\n    \
+         .process(f(n))\nstream R = S\n    .emit(n: n)\n",
+        "7:1:",
+        "stream 'R' reads 'S', whose events are `X` events, which function 'f' emits in its \
+         `.process()`",
+    ),
+    // Two types, emitted by a function the one `.process()` calls reaches,
+    // read in a step of a named pattern.
+    (
+        "event T:\n    n: int\nfn g(n: int):\n    emit X(n: n)\n    emit Y(n: n)\nfn f(n: int):\n    \
+         g(n)\nstream S = T\n    .process(f(n))\npattern P = S as s -> T as t within 1m\n\
+         stream R = P\n    .emit(n: s.n)\n",
+        "11:1:",
+        "pattern 'P', which stream 'R' reads, has a step that reads 'S', whose events are `X` \
+         and `Y` events, which function 'g' emits in its `.process()`",
+    ),
+    // A `.process()` whose functions emit nothing gives no event.
+    (
+        "event T:\n    n: int\nfn h(n: int) -> int:\n    return n + 1\nstream S = T\n    \
+         .process(h(n))\nstream R = S\n    .emit(n: n)\n",
+        "7:1:",
+        "stream 'R' reads 'S', which gives no event: no function its `.process()` calls emits one",
+    ),
+    // Two streams whose functions emit one type, or one that emits it `as`.
+    (
+        "event T:\n    n: int\nfn f(n: int):\n    emit X(n: n)\nstream S1 = T\n    \
+         .process(f(n))\nstream S2 = T\n    .where(n > 0)\n    .process(f(n))\n",
+        "7:1:",
+        "streams 'S1' and 'S2' both give `X` events (function 'f' emits `X` in the `.process()` \
+         of 'S1', and function 'f' emits `X` in the `.process()` of 'S2')",
+    ),
+    (
+        "event T:\n    n: int\nevent X:\n    n: int\nfn f(n: int):\n    emit X(n: n)\n\
+         stream S1 = T\n    .emit as X(n: n)\nstream S2 = T\n    .process(f(n))\n",
+        "9:1:",
+        "streams 'S1' and 'S2' both give `X` events ('S1' emits `as X`, and function 'f' emits \
+         `X` in the `.process()` of 'S2')",
+    ),
+    // A type a function emits that is another stream's name.
+    (
+        "event T:\n    n: int\nfn f(n: int):\n    emit Other(n: n)\nstream Other = T\n    \
+         .emit(n: n)\nstream S = T\n    .process(f(n))\n",
+        "7:1:",
+        "function 'f' emits `Other` in the `.process()` of 'S', and 'Other' is a stream",
+    ),
+    // A type a function emits, or an `.emit as` names, that is a named
+    // pattern's name: a stream that reads that name reads the pattern.
+    (
+        "event T:\n    n: int\nfn f(n: int):\n    emit P(n: n)\npattern P = T as a -> T as b within \
+         5s\nstream S = T\n    .process(f(n))\nstream R = P\n    .emit(n: a.n)\n",
+        "6:1:",
+        "function 'f' emits `P` in the `.process()` of 'S', and 'P' is a pattern",
+    ),
+    (
+        "event T:\n    n: int\npattern P = T as a -> T as b within 5s\nstream S = T\n    \
+         .emit as P(n: n)\nstream R = P\n    .emit(n: a.n)\n",
+        "4:1:",
+        "stream 'S' emits `as P`, and 'P' is a pattern",
+    ),
+    // Streams that read each other in a circle through a function's `emit`:
+    // one stream, then two.
+    (
+        "event T:\n    n: int\nfn f(n: int):\n    emit X(n: n)\nstream S = X\n    \
+         .process(f(n))\n",
+        "5:1:",
+        "stream 'S' reads `X`, which function 'f' emits in its `.process()`: its own events",
+    ),
+    (
+        "event T:\n    n: int\nfn f(n: int):\n    emit X(n: n)\nfn g(n: int):\n    emit Y(n: n)\n\
+         stream S = merge(T, Y)\n    .process(f(n))\nstream R = X\n    .process(g(n))\n",
+        "9:1:",
+        "streams read each other in a circle: R -> S -> R",
+    ),
     // M15: a closure that ends the pattern, under `.longest()` or
     // `.subsets()`, gives its match when its `within` passes. With none,
     // nothing ends it: the stream never emitted.
@@ -685,6 +761,184 @@ fn check_and_load_refuse_the_same_programs_with_the_same_message() {
                 ));
             }
             _ => {}
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n---\n"));
+}
+
+/// What a `.process()` gives, read as it is given, loads: the types its
+/// functions emit, which no event declares; the stream's name once an
+/// operator after the `.process()` builds events under it; a function that
+/// emits the stream's own name; one function shared by streams that end
+/// with `.emit()`, and by such a stream and one whose results the function
+/// makes, in either order; and a function that emits nothing, shared by
+/// the functions of two streams.
+#[test]
+fn the_working_forms_of_what_a_process_refuses_load() {
+    let options = CompileOptions::new().timer_clock(TimerClock::EventTime);
+    let head = "event T:\n    n: int\nevent Z:\n    n: int\nfn f(n: int):\n    emit X(n: n)\n    \
+                emit Y(n: n)\n";
+    for streams in [
+        "stream S = T\n    .process(f(n))\nstream R = merge(X, Y)\n    .emit(n: n)\n",
+        "stream S = T\n    .process(f(n))\n    .where(n > 0)\nstream R = X\n    .emit(n: n)\n",
+        "stream S = T\n    .process(f(n))\n    .emit(n: n)\nstream R = S\n    .emit(n: n)\n",
+        "stream S = T\n    .process(f(n))\n    .emit as Z(n: n)\nstream R = Z\n    .emit(n: n)\n",
+        "stream S = T\n    .process(f(n))\n    .window(1m)\n    .aggregate(n: count())\n\
+         stream R = S\n    .emit(n: n)\n",
+        "stream S1 = T\n    .process(f(n))\n    .emit(n: n)\nstream S2 = T\n    .process(f(n))\n    \
+         .emit(n: n)\n",
+        "stream S1 = T\n    .process(f(n))\n    .emit(n: n)\nstream S2 = T\n    .process(f(n))\n\
+         stream R = Y\n    .emit(n: n)\n",
+        "stream S2 = T\n    .process(f(n))\nstream S1 = T\n    .process(f(n))\n    .emit(n: n)\n\
+         stream R = Y\n    .emit(n: n)\n",
+        "fn h(n: int) -> int:\n    return n + 1\nfn g1(n: int):\n    emit X1(n: h(n))\n\
+         fn g2(n: int):\n    emit X2(n: h(n))\nstream S1 = T\n    .process(g1(n))\n\
+         stream S2 = T\n    .process(g2(n))\nstream R = merge(X1, X2)\n    .emit(n: n)\n",
+    ] {
+        let vpl = format!("{head}{streams}");
+        if let Err(e) = Program::compile_with(&vpl, &options) {
+            panic!("{e}\n{vpl}");
+        }
+    }
+    let own = "event T:\n    n: int\nfn f(n: int):\n    emit S(n: n)\nstream S = T\n    \
+               .process(f(n))\nstream R = S\n    .emit(n: n)\n";
+    if let Err(e) = Program::compile_with(own, &options) {
+        panic!("{e}\n{own}");
+    }
+}
+
+/// The hint for a stream that reads by its name a stream whose results do
+/// not carry it says what to read where it reads that stream, and keeps
+/// what else it reads: in a `merge()`, a `join()`, a sequence, a `.not()`
+/// and a named pattern's step, for a `.process()` stream and an `.emit as`
+/// stream alike. A stream that reads it as its whole source is told what to
+/// read in its place.
+#[test]
+fn the_hint_keeps_the_readers_other_inputs() {
+    let options = CompileOptions::new().timer_clock(TimerClock::EventTime);
+    let head = "event T:\n    n: int\nevent U:\n    n: int\nevent Z:\n    n: int\nfn f(n: int):\n    \
+                emit X(n: n)\n    emit Y(n: n)\nstream S = T\n    .process(f(n))\nstream E = T\n    \
+                .emit as Z(n: n)\n";
+    let mut failures = Vec::new();
+    for (reader, made, emitted) in [
+        (
+            "stream R = merge({read}, U)\n    .emit(n: n)\n",
+            "in its `merge()`, read `X` and `Y` where it reads 'S'",
+            "in its `merge()`, read `Z` where it reads 'E'",
+        ),
+        (
+            "stream R = join({read}, U)\n    .on({read}.n == U.n)\n    .window(5s)\n    \
+             .emit(a: U.n)\n",
+            "in its `join()`, read `X` or `Y` where it reads 'S'",
+            "in its `join()`, read `Z` where it reads 'E'",
+        ),
+        (
+            "stream R = U as u\n    -> {read} as s\n    .within(5s)\n    .emit(a: u.n)\n",
+            "in its sequence, read `X` or `Y` where it reads 'S'",
+            "in its sequence, read `Z` where it reads 'E'",
+        ),
+        (
+            "stream R = {read} as s\n    -> U as u\n    .within(5s)\n    .emit(a: u.n)\n",
+            "in its sequence, read `X` or `Y` where it reads 'S'",
+            "in its sequence, read `Z` where it reads 'E'",
+        ),
+        (
+            "stream R = U as u\n    -> U as v\n    .within(5s)\n    .not({read})\n    \
+             .emit(a: u.n)\n",
+            "in its `.not()`, read `X` or `Y` where it reads 'S'",
+            "in its `.not()`, read `Z` where it reads 'E'",
+        ),
+        (
+            "pattern P = U as u -> {read} as s within 5s\nstream R = P\n    .emit(a: u.n)\n",
+            "in pattern 'P', read `X` or `Y` where it reads 'S'",
+            "in pattern 'P', read `Z` where it reads 'E'",
+        ),
+        (
+            "stream R = {read}\n    .emit(n: n)\n",
+            "read the types it gives: `stream R = merge(X, Y)`",
+            "read `Z`: `stream R = Z`",
+        ),
+    ] {
+        for (read, want) in [("S", made), ("E", emitted)] {
+            let vpl = format!("{head}{}", reader.replace("{read}", read));
+            let said = match Program::compile_with(&vpl, &options) {
+                Ok(_) => {
+                    failures.push(format!("loads:\n{vpl}"));
+                    continue;
+                }
+                Err(e) => e.to_string(),
+            };
+            let hint = said
+                .lines()
+                .skip_while(|l| !l.contains("error[E043]"))
+                .find_map(|l| l.trim_start().strip_prefix("hint: "))
+                .unwrap_or("");
+            if hint != want {
+                failures.push(format!("hint `{hint}`, not `{want}`:\n{said}\n{vpl}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n---\n"));
+}
+
+/// A stream that reads by its name a stream whose `.process()` reaches a
+/// function another stream's `.process()` reaches too is told every type
+/// the function may emit, directly or through the functions it calls, and
+/// what to read in their place, whichever of the two streams is written
+/// first. When the function emits the stream's own name too, the reader
+/// reads those events, and is told nothing.
+#[test]
+fn a_reader_of_a_stream_that_shares_a_function_is_told_every_type() {
+    let options = CompileOptions::new().timer_clock(TimerClock::EventTime);
+    let s1 = "stream S1 = T\n    .process(f(n))\n";
+    let s2 = "stream S2 = T\n    .where(n > 0)\n    .process(f(n))\n";
+    let hint = "read the types it gives: `stream R = merge(X, Y)`";
+    let mut failures = Vec::new();
+    for (functions, want) in [
+        (
+            "fn f(n: int):\n    emit X(n: n)\n    emit Y(n: n)\n",
+            Some((
+                "stream 'R' reads 'S2', whose events are `X` and `Y` events, which function 'f' \
+                 emits in its `.process()`",
+                hint,
+            )),
+        ),
+        (
+            "fn g(n: int):\n    emit X(n: n)\n    emit Y(n: n)\nfn f(n: int):\n    g(n)\n",
+            Some((
+                "stream 'R' reads 'S2', whose events are `X` and `Y` events, which function 'g' \
+                 emits in its `.process()`",
+                hint,
+            )),
+        ),
+        ("fn f(n: int):\n    emit X(n: n)\n    emit S2(n: n)\n", None),
+    ] {
+        for (first, second) in [(s1, s2), (s2, s1)] {
+            let vpl = format!(
+                "event T:\n    n: int\n{functions}{first}{second}stream R = S2\n    .emit(n: n)\n"
+            );
+            let said = match Program::compile_with(&vpl, &options) {
+                Ok(_) => {
+                    failures.push(format!("loads:\n{vpl}"));
+                    continue;
+                }
+                Err(e) => e.to_string(),
+            };
+            // R's message, and the hint that follows it.
+            let mut lines = said
+                .lines()
+                .skip_while(|l| !l.contains("stream 'R' reads 'S2'"));
+            let told = lines.next().map(|message| {
+                let hint = lines
+                    .find_map(|l| l.trim_start().strip_prefix("hint: "))
+                    .unwrap_or("");
+                (message, hint)
+            });
+            match (told, want) {
+                (None, None) => {}
+                (Some((message, hint)), Some((m, h))) if message.contains(m) && hint == h => {}
+                _ => failures.push(format!("not told {want:?}:\n{said}\n{vpl}")),
+            }
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n---\n"));

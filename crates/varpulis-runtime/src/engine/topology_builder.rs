@@ -28,9 +28,9 @@ struct StreamInfo {
     source: SourceKind,
     operation_count: usize,
     operation_summary: String,
-    /// The type of its `.emit as`, which its results carry in place of its
-    /// name.
-    emits_as: Option<String>,
+    /// The types its results carry in place of its name: that of its
+    /// `.emit as`, or those the functions its `.process()` calls emit.
+    gives: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -76,7 +76,12 @@ impl TopologyBuilder {
                 source,
                 operation_count: def.operations.len(),
                 operation_summary: op_summary,
-                emits_as: super::dispatch::emit_type(def).map(str::to_string),
+                gives: def
+                    .carries
+                    .iter()
+                    .filter(|ty| ***ty != *name)
+                    .map(|ty| ty.to_string())
+                    .collect(),
             },
         ));
         self
@@ -116,13 +121,14 @@ impl TopologyBuilder {
             }
         }
 
-        // A stream that reads the type of another's `.emit as` reads that
+        // A stream that reads a type another's results carry in place of its
+        // name (its `.emit as`, or an `emit` in its `.process()`) reads that
         // stream, as one that reads it by its name: the edge comes from the
         // stream, and the type has no node of its own.
         let made_by: FxHashMap<&str, &str> = self
             .streams
             .iter()
-            .filter_map(|(name, info)| Some((info.emits_as.as_deref()?, name.as_str())))
+            .flat_map(|(name, info)| info.gives.iter().map(|ty| (ty.as_str(), name.as_str())))
             .collect();
         let drawn =
             |read: &str| -> String { made_by.get(read).copied().unwrap_or(read).to_string() };

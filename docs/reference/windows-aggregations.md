@@ -18,11 +18,12 @@ source's `.watermark()` and `.allowed_lateness()` would not reach the join:
 they are refused when the program loads (E024), and written on the join
 they apply. A `.watermark()` on a source with an operator reaches the join
 too.
-A stream reads another by the type its results carry, the stream's name or
-the type of its `.emit as`, and the types feeding the stream it reads feed
-it too. A type that streams make has a clock of its own only when events
-of that type also come from outside: a stream that reads it then waits for
-that clock as well.
+A stream reads another by the type its results carry: the stream's name,
+the type of its `.emit as`, or a type a function emits in its `.process()`
+([What a `.process()` gives](../language/syntax.md#what-a-process-gives)).
+The types feeding the stream it reads feed it too. A type that streams
+make has a clock of its own only when events of that type also come from
+outside: a stream that reads it then waits for that clock as well.
 A window holds
 its events in time order, whatever order they come in, and closes once its
 stream's clock reaches its end, whichever stream or partition moved the

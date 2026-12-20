@@ -1128,10 +1128,10 @@ impl Engine {
     }
 
     /// How many streams one event may pass through. A circle among the
-    /// streams is refused at load, so a chain passes no stream twice and is
-    /// never longer than the number of streams: the bound stops only a
-    /// circle the load cannot see, through a function that `emit`s a type
-    /// a stream before it reads.
+    /// streams is refused at load, through the types the functions of a
+    /// `.process()` emit included, so a chain passes no stream twice and is
+    /// never longer than the number of streams: the bound stops a circle
+    /// the load could not see.
     pub(crate) fn max_chain_depth(&self) -> usize {
         self.streams.len() + 1
     }
@@ -1267,12 +1267,17 @@ impl Engine {
                 _ => {}
             }
         }
+        // The types each stream's results carry, as the validator and the
+        // hosts read them.
+        let results = varpulis_core::validate::results::stream_results(program);
+        let named = varpulis_core::validate::results::Results::Name;
         for stmt in &program.statements {
             match &stmt.node {
                 Stmt::StreamDecl {
                     name, source, ops, ..
                 } => {
-                    self.register_stream(name, source, ops)?;
+                    let given = results.get(name.as_str()).unwrap_or(&named);
+                    self.register_stream(name, source, ops, given)?;
                 }
                 Stmt::EventDecl { name, fields, .. } => {
                     info!(
@@ -2280,6 +2285,16 @@ impl Engine {
         for name in &report.state_reset {
             if let Some(stream) = new_engine.streams.remove(name) {
                 self.streams.insert(name.clone(), stream);
+            }
+        }
+
+        // A kept stream gives the types the new program's functions emit.
+        for name in &report.state_preserved {
+            if let (Some(kept), Some(new)) =
+                (self.streams.get_mut(name), new_engine.streams.get(name))
+            {
+                kept.carries.clone_from(&new.carries);
+                kept.keeps_types = new.keeps_types;
             }
         }
 
