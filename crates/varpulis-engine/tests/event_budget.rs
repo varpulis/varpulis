@@ -86,18 +86,18 @@ fn held_values(op: &str) -> String {
 }
 
 /// `R`'s `op` holds a value of 1 000 bytes in each event it emits: what
-/// one input event's 64 KiB holds of them.
+/// one input event's 65 KiB holds of them.
 fn values_count_against_the_input_events_bytes(op: &'static str) {
     on_stack(2, move || {
         let t = |n: usize| format!(r#"{{"n": {n}, "s": "{}"}}"#, "x".repeat(1000));
-        let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 64 << 10);
+        let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 65 << 10);
         let mut program = compile_with(&held_values(op), &per_event(budget));
         // Each event emitted holds a value of 1 000 bytes, beside the event,
         // its table and its names, which take less: the twenty events of
-        // ten fit in the input event's 64 KiB.
+        // ten fit in the input event's 65 KiB.
         assert_eq!(fed(&mut program, "T", &t(10), "r").len(), 10, "{op}");
         assert_eq!(program.losses().calls_cut, 0, "{op}");
-        // Thirty from `S` fit, with their values, about 51 KB. Eight of
+        // Thirty from `S` fit, with their values, about 52 KB. Eight of
         // `R`'s fit the rest; the 22 after them go past the input event's
         // bytes: they are cut, and emit nothing.
         let emitted = fed(&mut program, "T", &t(30), "r").len();

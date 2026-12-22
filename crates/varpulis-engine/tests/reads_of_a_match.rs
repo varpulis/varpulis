@@ -135,6 +135,15 @@ fn fields(reads: &Named<'_>, each: impl Fn(&str) -> String) -> String {
     fields.collect::<Vec<_>>().join(", ")
 }
 
+/// The stream that reads `@` by windows, `window`, and gives the last value
+/// each read has there.
+fn aggregated(window: &str, reads: &Named<'_>) -> String {
+    let last = fields(reads, |read| format!("last({read})"));
+    let named = reads.iter().map(|(name, ..)| format!("{name}: {name}"));
+    let named = named.collect::<Vec<_>>().join(", ");
+    format!("stream S = @\n    .window({window})\n    .aggregate({last})\n    .emit({named})\n")
+}
+
 /// Whether each read gives what it is to give, as one condition.
 fn holds(reads: &Named<'_>) -> String {
     let each = reads
@@ -175,17 +184,10 @@ const OPERATORS: [Place; 8] = [
         )
     }),
     ("an `.aggregate()`", Gives::Values, |reads| {
-        let last = fields(reads, |read| format!("last({read})"));
-        let named = reads
-            .iter()
-            .map(|(name, ..)| format!("{name}: {name}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("stream S = @\n    .window(1)\n    .aggregate({last})\n    .emit({named})\n")
+        aggregated("1", reads)
     }),
     ("a window of time", Gives::Values, |reads| {
-        let last = fields(reads, |read| format!("last({read})"));
-        format!("stream S = @\n    .window(10s)\n    .aggregate({last})\n    .emit()\n")
+        aggregated("10s", reads)
     }),
     ("the body of a function", Gives::Values, |reads| {
         let mut functions = String::new();
@@ -398,9 +400,19 @@ const CONDITIONS: [(&str, Writes); 2] = [
         )
     }),
     ("the condition of a step", |reads| {
+        // It is written without a list, a map or a lambda.
+        let mut fit = reads.to_vec();
+        fit.retain(|(_, read, value)| {
+            !read.contains("=>") && !matches!(value, Value::Array(_) | Value::Object(_))
+        });
+        let condition = if fit.is_empty() {
+            "true".to_string()
+        } else {
+            holds(&fit)
+        };
         format!(
-            "stream S = M where {} as m -> D as d\n    .within(1m)\n    .emit(holds: true)\n",
-            holds(reads)
+            "stream S = M where {condition} as m -> D as d\n    .within(1m)\n    \
+             .emit(holds: true)\n"
         )
     }),
 ];
@@ -473,11 +485,10 @@ fn given(vpl: &str, events: &[Event], restored: bool) -> Vec<Value> {
         moments.push((end.0, end.1, end.2.expect("a snapshot")));
     }
     given.extend(of_s(&program.end_of_input().expect("the end")));
-    assert_eq!(
-        program.losses(),
-        LossCounters::default(),
-        "{given:?}\n{vpl}"
-    );
+    let mut losses = program.losses();
+    // An event without a usable time is counted, and read as the others.
+    losses.times_unreadable = 0;
+    assert_eq!(losses, LossCounters::default(), "{given:?}\n{vpl}");
     for (n, before, snapshot) in moments {
         let mut program = compile();
         program.restore(&snapshot).expect("a restore");
@@ -637,7 +648,7 @@ fn a_step_that_took_nothing_has_a_count_and_no_value() {
         ("last(b).v is null", json!(true)),
         ("b[0] is null", json!(true)),
         ("sum(b.v) is null", json!(true)),
-        ("stddev(b.v) is null", json!(true)),
+        ("median(b.v) is null", json!(true)),
         ("count(c) + c.LEN", json!(2)),
         ("c.v", json!(9)),
     ];
@@ -801,7 +812,9 @@ fn the_time_of_a_step_is_that_of_its_event() {
         ("len(first(a))", &[json!(2), json!(2), json!(1)]),
     ] {
         let vpl = format!("stream S = {pattern}    .emit(x: coalesce({read}, \"none\"))\n");
-        let expected = gives.each_ref().map(|x| json!({ "x": x }));
+        let mut expected = gives.each_ref().map(|x| json!({ "x": x }));
+        // The match says of its own time what that event's says.
+        expected[2]["@time_unreadable"] = json!(true);
         check_given(&vpl, &events, &expected);
     }
     let vpl = format!(

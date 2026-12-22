@@ -109,9 +109,13 @@ const MATCHES: [&str; 4] = [
     "stream M = A as a -> A as b\n    .partition_by(k)\n    .emit()\nstream R = M",
 ];
 
+/// A read of a match once more, by an aggregate over it.
+const AGGREGATED: &str = ".window(1)\n    .aggregate(out: last(@))\n    .emit(out: out)";
+
 /// The names read of a match: its key, fields of its steps under their
-/// aliases or not, its own, and its time and type.
-const OF_A_MATCH: [&str; 13] = [
+/// aliases or not, how many events one took, its own, and its time and type.
+/// No field of it holds the events of a step.
+const OF_A_MATCH: [&str; 17] = [
     "k",
     "v",
     "zz",
@@ -121,6 +125,10 @@ const OF_A_MATCH: [&str; 13] = [
     "a_v",
     "a.event_type",
     "b.timestamp",
+    "a.LEN",
+    "b.zz",
+    "_count_a",
+    "_first_a.v",
     "match_count",
     "stream",
     "timestamp",
@@ -188,7 +196,7 @@ fn programs() -> Vec<(String, String)> {
             };
             for name in OF_A_MATCH {
                 // A topic holds no `alias.name`.
-                let reads = READS.iter();
+                let reads = READS.iter().chain([&AGGREGATED]);
                 for read in reads.filter(|read| !(read.starts_with(".to(") && name.contains('.'))) {
                     out.push((
                         format!("{BUS}{source}{chain}\n    {}\n", read.replace('@', name)),

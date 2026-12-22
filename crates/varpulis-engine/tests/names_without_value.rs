@@ -449,6 +449,25 @@ fn a_match_holds_the_fields_of_its_steps_under_their_aliases() {
             ("k", "3:5", ["`k` has no value here", "`c.k`"]),
             ("match_duration_ms", json!(3000)),
         ),
+        // The events a step took, and their number, are no fields of it.
+        row(
+            format!("{SEQ}    .emit(x: @)\n"),
+            (
+                "_count_b",
+                "4:5",
+                ["`_count_b` has no value here", "write `count(b)`"],
+            ),
+            ("count(b)", json!(2)),
+        ),
+        row(
+            format!("{SEQ}    .emit(x: @.v)\n"),
+            (
+                "_first_b",
+                "4:5",
+                ["`_first_b.v` has no value here", "write `first(b).v`"],
+            ),
+            ("first(b)", json!(7.0)),
+        ),
         // In a stream that reads the matches.
         row(
             "stream M = A as a -> C as c\n    .within(1m)\nstream S = M\n    .emit(x: @)\n",
@@ -492,6 +511,19 @@ fn a_hint_reads_what_the_stream_holds() {
                 ],
             ),
             ("m.b_v", json!(7.0)),
+        ),
+        // A `.select()` gives the name it writes, and `b.v` is not `b_v`.
+        row(
+            format!("{SEQ}    .select(b_v: b.v)\n    .emit(x: @)\n"),
+            (
+                "b.v",
+                "5:5",
+                [
+                    "`b.v` has no value here: the `.select()` before gives `b_v` and nothing else",
+                    "write `b_v`",
+                ],
+            ),
+            ("b_v", json!(9.0)),
         ),
         row(
             of_matches,

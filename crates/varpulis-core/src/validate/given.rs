@@ -755,19 +755,20 @@ fn near_name_of_a_match(name: &str) -> Option<String> {
         .or_else(|| suggest(name, &OF_A_MATCH))
 }
 
-/// How to read what `name`, `_count_b`, looks like: the events of the step
-/// `b`, or their number, which are no field of the match.
-fn of_its_events(name: &str, event: &Shape<'_>) -> Option<String> {
+/// How to read what `read`, `_count_b` or `_first_b.x`, looks like: the
+/// events of the step `b`, or their number, which are no field of the match.
+fn of_its_events(read: &str, event: &Shape<'_>) -> Option<String> {
     const READ_BY: [(&str, &str); 4] = [
         ("_count_", "count"),
         ("_first_", "first"),
         ("_last_", "last"),
         ("_events_", "collect"),
     ];
+    let (name, of_one) = read.split_at(read.find('.').unwrap_or(read.len()));
     READ_BY.iter().find_map(|(prefix, function)| {
         let step = name.strip_prefix(prefix)?;
         event.step(step)?;
-        Some(format!("write `{function}({step})`"))
+        Some(format!("write `{function}({step}){of_one}`"))
     })
 }
 

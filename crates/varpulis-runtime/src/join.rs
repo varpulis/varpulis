@@ -612,11 +612,12 @@ impl JoinBuffer {
         // its own, for the key of a side without an event and for the mark
         // of the time.
         let bare: usize = given().map(|event| event.data.len()).sum();
-        let of_a_source = |((_, second), event): (&Names, &Option<&SharedEvent>)| {
+        let sources = self.names.iter().zip(events);
+        let named = sources.map(|((_, second), event)| {
             let names = if second.is_some() { 2 } else { 1 };
             names * event.map_or(1, |event| event.data.len())
-        };
-        let named: usize = self.names.iter().zip(events).map(of_a_source).sum();
+        });
+        let named: usize = named.sum();
         let fields = bare + named + 1;
         let mut result = Event::with_capacity_at("JoinedEvent", fields, at.unwrap_or_default());
         let mut parts = Vec::with_capacity(events.len());

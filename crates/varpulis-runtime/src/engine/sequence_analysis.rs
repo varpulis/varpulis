@@ -155,7 +155,7 @@ mod tests {
             "stream S = M\n    .select(xs: collect(b.x))\n",
             "stream S = M\n    .print(b[0].x)\n",
             "stream S = M where sum(b.x) > 1 as m -> C as c\n    .emit(k: m.a_k)\n",
-            "pattern P = SEQ(M where sum(b.x) > 1 as m, C as c)\n\nstream S = P\n    .emit(k: m.a_k)\n",
+            "pattern P = M where sum(b.x) > 1 as m -> C as c within 1m\n\nstream S = P\n    .emit(k: m.a_k)\n",
             "fn total() -> float:\n    var t = 0.0\n    if a.k == 1:\n        t := sum(b.x)\n    return t\n",
         ] {
             assert!(whole(&format!("{M}{read}")), "{read}");
