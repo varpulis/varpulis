@@ -1,7 +1,4 @@
 # VPL by Example: 19 — Stream Joins
-# engine-refuses: E105
-#   The varpulis CLI, the varpulis-engine library and the WASM build refuse a
-#   join at load; varpulis-runtime's own Engine runs it.
 #
 # join() correlates events from two or more streams by a shared key.
 #
@@ -12,27 +9,26 @@
 #       .select(field1: StreamA.field, field2: StreamB.field)
 #       .emit(field1: field1, field2: field2)
 #
-# The join buffers events from each side for the given window. When a new event
-# comes, it is matched with the latest buffered event of the other side that
-# has its key, and the combined row is produced.
+# The join holds the events of each side for the given window. When a new event
+# comes, it is matched with the event of the other side that has its key and
+# came last, stamped at most a window before or after it, and the combined row
+# is produced.
 #
-# TWO THINGS THE JOIN NEEDS, both easy to forget:
+# TWO THINGS TO KNOW:
 #
 #   1. .select() SHAPES the joined row; .emit() PUBLISHES it. A join that stops
-#      at .select() computes the row and emits nothing. (This example used to
-#      end at .select() and produced no output at all.)
+#      at .select() computes the row and emits nothing.
 #
-#   2. The joined streams must actually produce events. A pass-through stream
-#      (`stream TempReadings = TemperatureReading`) forwards every event to the
-#      join. A *windowed* source stream only reaches the join when its window
-#      closes AND it ends in its own .emit(...) — see 05/10 for windows.
+#   2. A pass-through stream (`stream TempReadings = TemperatureReading`) gives
+#      the join every event as it comes. A *windowed* source stream gives it a
+#      result when its window closes — see 05/10 for windows.
 #
 # Use cases:
 #   - Correlate sensor readings from different sources
 #   - Enrich events with reference data
 #   - Combine metrics from different systems
 #
-# Run: varpulis simulate -p 19_join.vpl -e 19_join.evt -v -w 1
+# Run: varpulis simulate -p 19_join.vpl -e 19_join.evt -v
 
 event TemperatureReading:
     zone: str

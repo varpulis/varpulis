@@ -18,7 +18,7 @@ use varpulis_core::ast::ConnectorParam;
 use varpulis_core::validate::args::{topic_parts, TopicPart, TOPIC};
 
 use super::sequence_analysis::AskedAfter;
-use super::types::{RuntimeOp, SinkBinding};
+use super::types::{RuntimeOp, SinkBinding, UserFunction};
 use super::{evaluator, pipeline};
 use crate::event::{Event, SharedEvent};
 
@@ -184,8 +184,13 @@ impl To {
 
 /// Set the place of each `.to()` of `stream` among its operators `ops`, and
 /// give the way its results go: `None` when they do not go out, the stream
-/// having no `.emit()`, no `.process()` and no `.to()`.
-pub fn place(stream: &Arc<str>, ops: &mut [RuntimeOp]) -> Option<Arc<Route>> {
+/// having no `.emit()`, no `.process()` and no `.to()`. `functions` are the
+/// program's, whose bodies read the match of a sequence too.
+pub fn place(
+    stream: &Arc<str>,
+    ops: &mut [RuntimeOp],
+    functions: &FxHashMap<String, UserFunction>,
+) -> Option<Arc<Route>> {
     let last = ops.iter().rposition(|op| {
         !matches!(
             op,
@@ -203,7 +208,8 @@ pub fn place(stream: &Arc<str>, ops: &mut [RuntimeOp]) -> Option<Arc<Route>> {
                 to.last = last == Some(i);
                 let route = Arc::make_mut(&mut to.route);
                 route.named = named && !to.last;
-                route.later = matches.and_then(|sequence| AskedAfter::new(&before[sequence..]));
+                route.later =
+                    matches.and_then(|sequence| AskedAfter::new(&before[sequence..], functions));
                 results = Some(if to.last {
                     Arc::clone(&to.route)
                 } else {

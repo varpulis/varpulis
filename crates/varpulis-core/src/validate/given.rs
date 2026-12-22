@@ -507,7 +507,7 @@ fn check_member(v: &mut Validator, object: &str, member: &str, at: At<'_, '_>, s
         Names::Given(_) => event.gives(name),
         Names::Open => event.holds(name),
     };
-    if held(&read) || held(&format!("{object}_{member}")) {
+    if held(&read) || held(&format!("{object}_{member}")) || event.joins(object) {
         return;
     }
     // The name of a branch of a merge stands for the events that come from
@@ -682,7 +682,14 @@ fn of_the_program(v: &Validator, name: &str, at: At<'_, '_>) -> Option<String> {
     } else if v.constants.contains_key(name) && at.is_in_a_body() {
         format!("the function gives `{name}` a value further down: rename one of the two")
     } else if v.constants.contains_key(name) {
-        format!("a name alone there is that of a field: write `{name}: {name}`")
+        let names = |event: &Shape<'_>| {
+            event.is_named(name) || event.branch(name).is_some() || event.joins(name)
+        };
+        if at.event().is_some_and(names) {
+            format!("`{name}` is the name of an event there: rename one of the two")
+        } else {
+            format!("a name alone there is that of a field: write `{name}: {name}`")
+        }
     } else {
         format!(
             "a {reader} reads a `let` whose value is a literal, and `{name}` is computed: write \

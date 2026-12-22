@@ -144,8 +144,8 @@ fn joins(lo: usize, hi: usize, outer: Option<&str>) -> Vec<String> {
 /// a step of [`CLOSURES`] or [`OTHER_STEPS`] at each position, one of
 /// [`FOUR_STEPS`] in a join of four; a sequence written in the stream, with
 /// each step at each position; a stream that adds a `->` to a named
-/// pattern; a `sequence()` source. Each with and without `within`, under
-/// each mode.
+/// pattern; a `sequence()` source. Each with and without `within`, and a
+/// pattern that ends with an absence with another, under each mode.
 fn programs() -> Vec<String> {
     let mut out = Vec::new();
     let steps: Vec<&str> = CLOSURES.iter().chain(OTHER_STEPS.iter()).copied().collect();
@@ -168,7 +168,10 @@ fn programs() -> Vec<String> {
                         };
                         pattern = pattern.replace(&format!("@{i}"), &written);
                     }
-                    for within in ["", " within 10m"] {
+                    // Nothing completes an absence with no `within` (E045).
+                    let absence = pattern.trim_end_matches(')').ends_with(OTHER_STEPS[0]);
+                    let more = absence.then_some(" within 1h");
+                    for within in ["", " within 10m"].into_iter().chain(more) {
                         for mode in MODES {
                             out.push(format!(
                                 "{SESSION}pattern P = {pattern}{within}\nstream R = P{mode}\n"

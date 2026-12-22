@@ -932,16 +932,23 @@ fn judged(below: &str, secs: i64, n: i64) -> Event {
 }
 
 /// `.allowed_lateness()` judges an input event on the clock the stream's
-/// windows close on, with or without a window, a join included: the
-/// slowest clock of the types feeding it, each held back by what the
-/// streams in between may still give, and by the patterns above it that
-/// time completes. With `A`'s clock at 600 s, `R`'s clock is the one of
-/// [`HELD_ABOVE`]: the events at 500 and 455 s (at 50 s and more for the
-/// absence) are not late, and `R` gives what `R0` gives, nothing late. An
-/// event stamped more than 30 s before that clock is late: `R` gives the
-/// same without it, and counts it.
+/// windows close on, with or without a window: the slowest clock of the
+/// types feeding it, each held back by what the streams in between may
+/// still give, and by the patterns above it that time completes. With `A`'s
+/// clock at 600 s, `R`'s clock is the one of [`HELD_ABOVE`]: the events at
+/// 500 and 455 s (at 50 s and more for the absence) are not late, and `R`
+/// gives what `R0` gives, nothing late. An event stamped more than 30 s
+/// before that clock is late: `R` gives the same without it, and counts it.
+/// A join judges by the clocks of its own sources, its window behind them:
+/// that event matches there, in `R` and in `R0`.
 #[test]
 fn lateness_is_measured_from_the_clock_the_windows_close_on() {
+    // The results of a stream, without its name.
+    let of = |out: &[String], stream: &str| -> Vec<String> {
+        let results = by_stream(out).remove(stream).unwrap_or_default();
+        let results = results.iter().map(|r| r.trim_start_matches(stream));
+        results.map(str::to_string).collect()
+    };
     let mut failures = Vec::new();
     for (shape, above, clock) in HELD_ABOVE {
         for (name, below) in LATE_BELOW {
@@ -969,26 +976,20 @@ fn lateness_is_measured_from_the_clock_the_windows_close_on() {
                 input.push(judged(name, secs, 10i64.pow(k as u32 + 1)));
             }
             let (out, late) = given(&src, &input, true);
-            let streams = by_stream(&out);
-            let of = |stream: &str| -> Vec<String> {
-                streams
-                    .get(stream)
-                    .into_iter()
-                    .flatten()
-                    .map(|r| r.trim_start_matches(stream).to_string())
-                    .collect()
-            };
-            let (r, r0) = (of("R"), of("R0"));
+            let (r, r0) = (of(&out, "R"), of(&out, "R0"));
             if r != r0 || late != 0 || r.is_empty() {
                 failures.push(format!("{shape}, {name}: R {r:?}, R0 {r0:?}, {late} late"));
                 continue;
             }
             input.push(judged(name, clock - 35, 100_000));
             let (out, late) = given(&src, &input, true);
-            let streams = by_stream(&out);
-            let with_late = streams.get("R").cloned().unwrap_or_default();
-            let without: Vec<String> = r.iter().map(|x| format!("R{x}")).collect();
-            if with_late != without || late != 1 {
+            let with_late = of(&out, "R");
+            let as_told = if name == "join" {
+                with_late == of(&out, "R0") && with_late.len() == r.len() + 1 && late == 0
+            } else {
+                with_late == r && late == 1
+            };
+            if !as_told {
                 failures.push(format!(
                     "{shape}, {name}, with a late event: R {with_late:?}, {late} late"
                 ));

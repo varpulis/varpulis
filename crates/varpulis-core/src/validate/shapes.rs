@@ -292,7 +292,7 @@ pub(super) struct Shape<'p> {
     /// the name of each, and what it reads, whose name its events keep.
     declared_there: Rc<[(&'p str, &'p str)]>,
     /// The sources of the `join()` whose match it is: `A.timestamp` is the
-    /// time of the event of `A`.
+    /// time of the event of `A`, in the streams that read the match too.
     joined: Rc<[&'p str]>,
     /// The fields its type declares and an `.emit as T(...)` of the program
     /// leaves out, each with the stream of the first that does.
@@ -696,7 +696,6 @@ impl<'p> Shapes<'p> {
                 alias: None,
                 branches: Rc::from([]),
                 declared_there: Rc::from([]),
-                joined: Rc::from([]),
                 left_out: Rc::default(),
                 names: result.names.of_stream(name),
                 ..(*result).clone()
@@ -1363,7 +1362,7 @@ fn matched<'p>(
 
 /// The aliases whose events, or their numbers, an expression reads, as the
 /// engine finds them when it loads the stream (`sequence_analysis.rs` in
-/// varpulis-runtime).
+/// varpulis-runtime), but for those that only a function it calls reads.
 #[derive(Default)]
 struct Carried<'p> {
     events: BTreeSet<&'p str>,

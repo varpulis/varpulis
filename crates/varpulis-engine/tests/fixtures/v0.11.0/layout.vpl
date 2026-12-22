@@ -1,8 +1,7 @@
 # The program of `layout.*`: a sequence, with a window of each minute, a
 # sliding window, a window of each minute for each key, a join, a
 # watermark, a distinct, a limit and a variable beside it. This engine runs
-# no join, distinct or limit: it is not compiled here, its checkpoint only
-# read.
+# no distinct or limit: it is not compiled here, its checkpoint only read.
 
 event A:
     k: str

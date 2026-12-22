@@ -16,8 +16,10 @@ A join is the exception: it reads a source with no operator, such as
 `stream O = Order.watermark(out_of_order: 10s)`, by its event type, so that
 source's `.watermark()` and `.allowed_lateness()` would not reach the join:
 they are refused when the program loads (E024), and written on the join
-they apply. A `.watermark()` on a source with an operator reaches the join
-too.
+they apply. A `.watermark()` on a source with an operator holds the windows
+below the join too. How far behind an event can come and still match is
+written on the join
+([How Long a Join Waits](joins.md#how-long-a-join-waits)).
 A stream reads another by the type its results carry: the stream's name,
 the type of its `.emit as`, or a type a function emits in its `.process()`
 ([What a `.process()` gives](../language/syntax.md#what-a-process-gives)).

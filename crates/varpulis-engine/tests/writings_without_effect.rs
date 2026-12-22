@@ -637,14 +637,6 @@ fn a_time_is_not_compared_with_a_duration() {
     );
     once(step);
     check_gives(&step.replace("+ 5s", "+ 5000"), &json!(1.0));
-    // A match of a join has the time of each side.
-    check_refused(
-        "stream S = join(A, C)\n    .on(A.k == C.k)\n    .window(1m)\n    \
-         .where(C.timestamp - A.timestamp <= 5s)\n    .emit(x: A.v)\n",
-        "4:5",
-        NO_VALUE,
-        &["`C.timestamp - A.timestamp <= 5000`"],
-    );
     // An equality is true of the two on no event, or false on none.
     check_refused(
         &WHERE.replace('@', "timestamp == 5s"),
@@ -660,6 +652,74 @@ fn a_time_is_not_compared_with_a_duration() {
             "`len(xs) != 5s` is false on no event",
             "a number has no unit",
         ],
+    );
+}
+
+/// A match of a join is judged as any event: `A.timestamp` is a number, and a
+/// field of a source can be anything, next to a constant of that name.
+#[test]
+fn a_match_of_a_join_is_judged_as_any_event() {
+    let joined = "stream S = join(A, C)\n    .on(A.k == C.k)\n    .window(1m)\n    \
+                  .where(@)\n    .emit(x: A.v)\n";
+    let below = "stream J = join(A, C)\n    .on(A.k == C.k)\n    .window(1m)\nstream S = J\n    \
+                 .where(@)\n    .emit(x: A.v)\n";
+    for (program, place) in [(joined, "4:5"), (below, "5:5")] {
+        check(
+            NO_VALUE,
+            &[(
+                program,
+                "C.timestamp - A.timestamp <= 5s",
+                place,
+                &[
+                    "`C.timestamp - A.timestamp` is a number and `5s` is a duration",
+                    "`C.timestamp - A.timestamp <= 5000`",
+                ],
+                json!(5.0),
+            )],
+        );
+    }
+    check(
+        NO_TRUTH,
+        &[
+            (
+                joined,
+                "len(A.xs)",
+                "4:5",
+                &["hint: write a test of it: `len(A.xs) > 0`"],
+                json!(5.0),
+            ),
+            (
+                joined,
+                r#"A.s == "x" or "abc""#,
+                "4:5",
+                &["hint: write `A.s in [\"x\", \"abc\"]`"],
+                json!(5.0),
+            ),
+        ],
+    );
+    let over_a_constant = |ops: &str| {
+        format!(
+            "const total = 3\nstream T = A\n    .emit(k: k, total: v)\nstream S = join(T, C)\n    \
+             .on(T.k == C.k)\n    .window(1m)\n{ops}"
+        )
+    };
+    let by_its_source = "    .where(T.total > total)\n    .emit(x: T.total)\n";
+    check_fair(&over_a_constant(by_its_source), &json!(5.0));
+    let selected = "    .select(total: T.total + C.v)\n    .where(total > 4)\n    .emit(x: 1)\n";
+    check_refused(
+        &over_a_constant(selected),
+        "8:5",
+        ONE_NAME,
+        &["`total` says two things here: a constant, and what the `.select()` before gives"],
+    );
+    // Before a `.`, the name of a source is its event, and alone it is none.
+    let a_constant = format!("const A = 3\n{joined}");
+    check_fair(&a_constant.replace('@', "A.v > 1"), &json!(5.0));
+    check_warned(
+        &a_constant.replace('@', "A > 1").replace("x: A.v", "x: 1"),
+        "5:5",
+        "W055",
+        &["hint: `A` is the name of an event there: rename one of the two"],
     );
 }
 

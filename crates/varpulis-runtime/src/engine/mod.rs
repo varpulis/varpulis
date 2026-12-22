@@ -50,7 +50,7 @@ pub use types::{
 // Re-export internal types for use within the engine module
 use types::{RuntimeOp, RuntimeSource, StreamDefinition, WindowType};
 use varpulis_core::ast::{ConfigItem, Program, Stmt};
-use varpulis_core::validate::support::{check_engine_support, EngineSupport, JOIN_UNSUPPORTED};
+use varpulis_core::validate::support::{check_engine_support, EngineSupport};
 use varpulis_core::validate::ValidationResult;
 use varpulis_core::{time_range, Value};
 
@@ -395,8 +395,7 @@ impl Engine {
     /// line and column of each error in `source`, and so is what the engine
     /// does not run: an `import` (E100), a `context` (E101), a `timer()` it
     /// cannot fire as written (E102), an `.enrich()` (E103) and an
-    /// `.alert(webhook: ...)` (E104). A join, which `check` refuses (E105),
-    /// loads and runs.
+    /// `.alert(webhook: ...)` (E104).
     pub fn load_with_source(
         &mut self,
         source: &str,
@@ -448,13 +447,9 @@ impl Engine {
         Self::validate_hosted(source, program, &self.udf_registry.host_functions())
     }
 
-    /// Refuse what the engine does not run, by the check its hosts run. They
-    /// refuse a join (E105), which this engine runs.
+    /// Refuse what the engine does not run, by the check its hosts run.
     fn check_support(source: Option<&str>, program: &Program) -> Result<(), error::EngineError> {
-        let mut found = check_engine_support(program, EngineSupport::WITH_TIMERS);
-        found
-            .diagnostics
-            .retain(|d| d.code != Some(JOIN_UNSUPPORTED));
+        let found = check_engine_support(program, EngineSupport::WITH_TIMERS);
         Self::refuse_errors(source, &found)
     }
 
@@ -641,13 +636,19 @@ impl Engine {
         // them.
         let results = varpulis_core::validate::results::stream_results(program);
         let named = varpulis_core::validate::results::Results::Name;
+        let carried_names = varpulis_core::validate::join::carried_names(program);
+        let around = compilation::Around {
+            program,
+            carried_names: &carried_names,
+            topics: declared,
+        };
         for stmt in &program.statements {
             match &stmt.node {
                 Stmt::StreamDecl {
                     name, source, ops, ..
                 } => {
                     let given = results.get(name.as_str()).unwrap_or(&named);
-                    self.register_stream(name, source, ops, given, &declared)?;
+                    self.register_stream(name, source, ops, given, &around)?;
                 }
                 Stmt::EventDecl { name, fields, .. } => {
                     info!(
@@ -1012,6 +1013,7 @@ impl Engine {
             if let Some(join) = &stream.join_buffer {
                 c.filters_without_value += join.events_without_key();
                 c.late_events += join.late_events();
+                c.join_events_evicted += join.events_evicted();
             }
             if let Some(sase) = &stream.sase_engine {
                 c.runs_dropped += sase.total_runs_dropped;
@@ -1053,6 +1055,7 @@ impl Engine {
             if let Some(sase) = &mut stream.sase_engine {
                 sase.set_evaluator(std::sync::Arc::new(evaluator::ProgramExprEvaluator::new(
                     std::sync::Arc::clone(&functions),
+                    std::sync::Arc::clone(&stream.step_aliases),
                 )));
             }
         }
@@ -1654,6 +1657,8 @@ impl Engine {
     /// Beyond-lateness events routed there instead of being dropped. VPL
     /// cannot populate this yet (a `.side_output()` clause is a tracked
     /// follow-up); exposed so embedding hosts and tests can configure it.
+    /// A stream with no `.allowed_lateness()` has no such config, nor has a
+    /// join, which drops by itself what comes too late for it.
     pub fn set_late_data_side_output(&mut self, stream: &str, side_output: &str) {
         if let Some(cfg) = self.late_data_configs.get_mut(stream) {
             cfg.side_output_stream = Some(side_output.to_string());

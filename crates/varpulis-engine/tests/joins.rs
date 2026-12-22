@@ -1,0 +1,1119 @@
+//! Joins on the engine that ships, as `docs/reference/joins.md` says: what
+//! its examples do not show on their own, which run in
+//! `silent_results/doc_examples/joins.txt`. And what `alias.field` reads, of
+//! a join's match and of a sequence's.
+
+use varpulis_engine::{CompileOptions, Emit, Program, TimerClock};
+use varpulis_runtime::{Event, StreamingEventReader};
+
+/// The events of an event file's lines, `@60s Order { id: 1 }` or JSON.
+fn events(lines: &str) -> Vec<Event> {
+    StreamingEventReader::new(lines.as_bytes())
+        .collect::<Result<_, _>>()
+        .unwrap_or_else(|e| panic!("{e}\n{lines}"))
+}
+
+fn compile(vpl: &str) -> Program {
+    let options = CompileOptions::new().timer_clock(TimerClock::EventTime);
+    Program::compile_with(vpl, &options).unwrap_or_else(|e| panic!("{e}\n{vpl}"))
+}
+
+/// `Stream @<its time, in seconds> field=value ...`, the fields by name.
+fn shown(emits: &[Emit]) -> Vec<String> {
+    let line = |emit: &Emit| {
+        let at = emit.event.timestamp.timestamp_millis() as f64 / 1000.0;
+        let json = emit.to_json();
+        let fields = json.as_object().unwrap().iter();
+        let fields =
+            fields.filter(|(name, _)| !matches!(name.as_str(), "event_type" | "timestamp"));
+        let fields: Vec<String> = fields.map(|(name, v)| format!(" {name}={v}")).collect();
+        format!("{} @{at}{}", emit.stream, fields.concat())
+    };
+    emits.iter().map(line).collect()
+}
+
+/// What `program` gives for `lines`, one event at a time, then the end of
+/// the input; and the losses it counts.
+fn run_in(mut program: Program, lines: &str) -> (Vec<String>, String) {
+    let mut out = Vec::new();
+    for event in events(lines) {
+        out.extend(shown(&program.feed(event).unwrap()));
+    }
+    out.extend(shown(&program.end_of_input().unwrap()));
+    let losses = program.losses();
+    let losses = losses.iter().filter(|(_, n)| *n > 0);
+    let losses: Vec<String> = losses.map(|(kind, n)| format!("{kind} {n}")).collect();
+    (out, losses.join(", "))
+}
+
+fn run(vpl: &str, lines: &str) -> (Vec<String>, String) {
+    run_in(compile(vpl), lines)
+}
+
+/// An outer join of three sources is refused (E016), and the two joins its
+/// hint writes show each part when it comes: the shipment of an order nobody
+/// has paid, before the order or after it, then the payment.
+#[test]
+fn an_order_nobody_paid_shows_its_shipment() {
+    let three = "
+stream Status = left_join(Order, Payment, Shipment)
+    .on(Order.id == Payment.id and Payment.id == Shipment.id)
+    .window(1h)
+    .emit(order: Order.id, carrier: Shipment.carrier)
+";
+    let refused = Program::compile(three).err().unwrap().to_string();
+    assert!(
+        refused.contains("error[E016] an outer join has two sources: join the third to the result")
+            && refused.contains("stream OrderPayment = left_join(Order, Payment)")
+            && refused.contains("stream Status = left_join(OrderPayment, Shipment)"),
+        "{refused}"
+    );
+
+    let chained = "
+stream Paid = left_join(Order, Payment)
+    .on(Order.id == Payment.id)
+    .window(1h)
+    .emit(id: Order.id, paid: Payment.paid)
+
+stream Status = left_join(Paid, Shipment)
+    .on(Paid.id == Shipment.id)
+    .window(1h)
+    .emit(order: Paid.id, paid: Paid.paid, carrier: Shipment.carrier)
+";
+    let (out, _) = run(
+        chained,
+        "@0s Shipment { id: 1, carrier: \"ups\" }\n@10s Order { id: 1 }",
+    );
+    assert_eq!(
+        out,
+        ["Paid @10 id=1", "Status @10 carrier=\"ups\" order=1"],
+        "the shipment first"
+    );
+    let (out, _) = run(
+        chained,
+        "@10s Order { id: 1 }\n@20s Shipment { id: 1, carrier: \"ups\" }\n\
+         @30s Payment { id: 1, paid: 9 }",
+    );
+    assert_eq!(
+        out,
+        [
+            "Paid @10 id=1",
+            "Status @10 order=1",
+            "Status @20 carrier=\"ups\" order=1",
+            "Paid @30 id=1 paid=9",
+            "Status @30 carrier=\"ups\" order=1 paid=9",
+        ],
+        "the order first"
+    );
+}
+
+/// `Source.timestamp` is the time of the event the source gave, in the
+/// join's `.where()`, `.select()` and `.emit()`: under the source's name and
+/// under the type its stream reads. A side with no event has none, and `is
+/// null` holds for it. A field of that name is not read, as on any event.
+#[test]
+fn the_time_of_a_sources_event_is_read_on_a_match() {
+    let slow = "
+stream Slow = join(Order, Payment)
+    .on(Order.id == Payment.id)
+    .window(1h)
+    .where(Payment.timestamp - Order.timestamp > 30000)
+    .emit(order: Order.id, ms: Payment.timestamp - Order.timestamp)
+";
+    // The same, read in a function the join calls.
+    let called = "
+fn waited() -> int:
+    return Payment.timestamp - Order.timestamp
+
+stream Slow = join(Order, Payment)
+    .on(Order.id == Payment.id)
+    .window(1h)
+    .where(waited() > 30000)
+    .emit(order: Order.id, ms: waited())
+";
+    for vpl in [slow, called] {
+        assert_eq!(
+            run(
+                vpl,
+                "@0s Order { id: 1 }\n@1s Order { id: 2 }\n@31s Payment { id: 2 }\n\
+                 @60s Payment { id: 1 }"
+            ),
+            (vec!["Slow @60 ms=60000 order=1".to_string()], String::new()),
+            "{vpl}"
+        );
+    }
+
+    let sides = "
+stream Paid = full_join(Order, Payment)
+    .on(Order.id == Payment.id)
+    .window(1h)
+    .emit(
+        ordered: Order.timestamp,
+        paid: Payment.timestamp,
+        unpaid: Payment.timestamp is null,
+        at: timestamp
+    )
+";
+    assert_eq!(
+        run(
+            sides,
+            "@1s Order { id: 1 }\n@61s Payment { id: 1 }\n@62s Payment { id: 2 }"
+        ),
+        (
+            vec![
+                "Paid @1 at=1000 ordered=1000 unpaid=true".to_string(),
+                "Paid @61 at=61000 ordered=1000 paid=61000 unpaid=false".to_string(),
+                "Paid @62 at=62000 paid=62000 unpaid=false".to_string(),
+            ],
+            "values_left_out 2".to_string()
+        )
+    );
+
+    // By its name and by the type it reads. An event timed by `@timestamp`
+    // carries a `timestamp` of its own as a field.
+    let names = "
+stream Big = Order
+    .where(n > 1)
+
+stream Paid = join(Big, Payment)
+    .on(Big.id == Payment.id)
+    .window(1h)
+    .select(a: Big.timestamp, b: Order.timestamp)
+    .emit(a: a, b: b)
+";
+    assert_eq!(
+        run(
+            names,
+            "{\"event_type\": \"Order\", \"@timestamp\": \"1970-01-01T00:00:02Z\", \
+             \"timestamp\": 7, \"id\": 1, \"n\": 2}\n@3s Payment { id: 1 }"
+        )
+        .0,
+        ["Paid @3 a=2000 b=2000"]
+    );
+}
+
+const WAITS: &str = "
+stream Matches = join(Order, Payment)
+    .on(Order.id == Payment.id)
+    .window(1h)
+
+stream Waits = Matches
+    .window(10m)
+    .aggregate(
+        n: count(),
+        longest: max(Payment.timestamp - Order.timestamp),
+        ordered: last(Order.timestamp)
+    )
+    .emit(n: n, longest: longest, ordered: ordered)
+";
+const TWO_PAID: &str = "@0s Order { id: 1 }\n@30s Order { id: 2 }\n@40s Payment { id: 1 }\n\
+                        @100s Payment { id: 2 }";
+
+/// So do the streams below a join with no `.emit()`, whatever they are: a
+/// window with its `.aggregate()`, another join, whose other source has a
+/// field of that name, and a program that took the matches back from a
+/// snapshot.
+#[test]
+fn the_time_of_a_sources_event_is_read_below_the_join() {
+    let waits = ["Waits @639.999 longest=70000.0 n=2 ordered=30000"];
+    let (out, losses) = run(WAITS, TWO_PAID);
+    assert_eq!(out, waits);
+    assert_eq!(losses, "");
+    for cut in 1..=4 {
+        let mut first = compile(WAITS);
+        let mut before = events(TWO_PAID);
+        let after = before.split_off(cut);
+        for event in before {
+            assert!(first.feed(event).unwrap().is_empty());
+        }
+        let snapshot = first.snapshot().unwrap();
+        let mut second = compile(WAITS);
+        second.restore(&snapshot).unwrap();
+        for event in after {
+            assert!(second.feed(event).unwrap().is_empty());
+        }
+        assert_eq!(shown(&second.end_of_input().unwrap()), waits, "cut {cut}");
+    }
+
+    let chained = "
+stream Matches = join(Order, Payment)
+    .on(Order.id == Payment.id)
+    .window(1h)
+
+stream Sent = join(Matches, Shipment)
+    .on(Matches.id == Shipment.id)
+    .window(1h)
+    .emit(
+        order: Order.timestamp,
+        payment: Payment.timestamp,
+        matched: Matches.timestamp,
+        shipment: Shipment.timestamp
+    )
+";
+    assert_eq!(
+        run(
+            chained,
+            "@1s Order { id: 1 }\n@2s Payment { id: 1 }\n\
+             {\"event_type\": \"Shipment\", \"timestamp\": 3000, \"id\": 1, \"Payment.timestamp\": 9}"
+        ),
+        (
+            vec!["Sent @3 matched=2000 order=1000 payment=2000 shipment=3000".to_string()],
+            String::new()
+        )
+    );
+}
+
+/// The time of a source's event is no field of the match: a join that sends
+/// its matches as they are, with a `.to()` and no `.emit()`, gives the
+/// fields of its events and nothing else, and so does a stream below it.
+#[test]
+fn a_match_sent_as_it_is_carries_no_time_of_a_source() {
+    let sent = "
+connector Out = kafka(brokers: [\"k:9092\"])
+
+stream Sent = left_join(Order, Payment)
+    .on(Order.id == Payment.id)
+    .window(1h)
+    .to(Out, topic: \"sent\")
+
+stream Below = Sent
+    .where(Payment.timestamp - Order.timestamp >= 0)
+    .to(Out, topic: \"below\")
+";
+    let (out, losses) = run(
+        sent,
+        "@1s Order { id: 1, n: 5 }\n@2s Payment { id: 1, paid: 9 }",
+    );
+    let matched = "@2 Order.id=1 Order.n=5 Payment.id=1 Payment.paid=9 id=1 n=5 paid=9";
+    assert_eq!(
+        out,
+        [
+            "Sent @1 Order.id=1 Order.n=5 Payment.id=null id=1 n=5".to_string(),
+            format!("Sent {matched}"),
+            format!("Below {matched}"),
+        ]
+    );
+    // The first match has no `Payment.timestamp`.
+    assert_eq!(losses, "filters_without_value 1");
+}
+
+/// A match that holds an event with no usable time has none either: it
+/// carries `@time_unreadable`, as every match does, and `timestamp` and the
+/// `Source.timestamp` of that event have no value. The others keep theirs.
+#[test]
+fn a_match_of_an_event_with_no_usable_time_is_marked() {
+    let vpl = "
+stream Paid = join(Order, Payment)
+    .on(Order.id == Payment.id)
+    .window(1h)
+    .emit(id: id, ordered: Order.timestamp, paid: Payment.timestamp, at: timestamp)
+
+connector Out = kafka(brokers: [\"k:9092\"])
+
+stream Sent = join(Order, Payment)
+    .on(Order.id == Payment.id)
+    .window(1h)
+    .to(Out, topic: \"sent\")
+";
+    let (out, losses) = run(
+        vpl,
+        "{\"event_type\": \"Order\", \"timestamp\": 1000, \"id\": 1}\n\
+         {\"event_type\": \"Payment\", \"timestamp\": 2000, \"id\": 2}\n\
+         {\"event_type\": \"Payment\", \"timestamp\": \"yesterday\", \"id\": 1}",
+    );
+    assert_eq!(
+        out,
+        [
+            "Paid @2 @time_unreadable=true id=1 ordered=1000",
+            "Sent @2 @time_unreadable=true Order.id=1 Payment.id=1 id=1",
+        ]
+    );
+    assert_eq!(losses, "values_left_out 2, times_unreadable 1");
+}
+
+/// The payment is 5 minutes behind the newest event, and 10 s after its
+/// order.
+fn late_payment(window: &str, settings: &str) -> (Vec<String>, String) {
+    let vpl = format!(
+        "stream Paid = join(Order, Payment)\n    .on(Order.id == Payment.id)\n    \
+         .window({window})\n{settings}    .emit(order: Order.id)\n"
+    );
+    run(
+        &vpl,
+        "@0s Order { id: 1 }\n@310s Order { id: 2 }\n@10s Payment { id: 1 }",
+    )
+}
+
+/// `.watermark(out_of_order: d)` and `.allowed_lateness(d)` on a join let an
+/// event that comes `d` later match, as `lag:` does for a source that runs
+/// behind.
+#[test]
+fn a_join_waits_for_events_out_of_order_as_told() {
+    let matched = (vec!["Paid @10 order=1".to_string()], String::new());
+    for (window, settings) in [
+        ("1m", "    .watermark(out_of_order: 10m)\n"),
+        ("1m", "    .allowed_lateness(10m)\n"),
+        (
+            "1m",
+            "    .watermark(out_of_order: 2m)\n    .allowed_lateness(2m)\n",
+        ),
+        ("1m, lag: 10m", ""),
+    ] {
+        assert_eq!(
+            late_payment(window, settings),
+            matched,
+            "{window} {settings}"
+        );
+    }
+    assert_eq!(
+        late_payment("1m", ""),
+        (Vec::new(), "late_events 1".to_string())
+    );
+}
+
+/// Where the two settings put the bounds of a join, to the millisecond: an
+/// event is late once it is older than its source's clock less the window
+/// and the delay, or than the newest clock less the lag, the window and the
+/// delay, and the join lets go of one older than its source's bound less the
+/// delay.
+#[test]
+fn a_delay_moves_every_bound_of_a_join() {
+    let join = |settings: &str| {
+        format!(
+            "stream J = full_join(A, B)\n    .on(A.k == B.k)\n    .window(1m)\n{settings}    \
+             .emit(a: A.n, b: B.n)\n"
+        )
+    };
+    for (settings, delay) in [
+        ("", 0),
+        ("    .watermark(out_of_order: 30s)\n", 30),
+        ("    .allowed_lateness(30s)\n", 30),
+        (
+            "    .watermark(out_of_order: 20s)\n    .allowed_lateness(10s)\n",
+            30,
+        ),
+    ] {
+        let vpl = join(settings);
+        // Its own clock, 200 s, less the window and the delay.
+        let last = (200 - 60 - delay) * 1000;
+        let (out, losses) = run(
+            &vpl,
+            &format!(
+                "@200s A {{ k: 1, n: 1 }}\n@{last}ms A {{ k: 2, n: 2 }}\n@{}ms A {{ k: 3, n: 3 }}",
+                last - 1
+            ),
+        );
+        assert_eq!(out.len(), 2, "{settings}: {out:?}");
+        assert_eq!(losses, "values_left_out 2, late_events 1", "{settings}");
+        // The newest clock, of the other source, less the lag too.
+        let last = (300 - 60 - 60 - delay) * 1000;
+        let (out, losses) = run(
+            &vpl,
+            &format!(
+                "@300s A {{ k: 1, n: 1 }}\n@{}ms B {{ k: 2, n: 2 }}\n@{last}ms B {{ k: 3, n: 3 }}",
+                last - 1
+            ),
+        );
+        assert_eq!(out.len(), 2, "{settings}: {out:?}");
+        assert_eq!(losses, "values_left_out 2, late_events 1", "{settings}");
+        // The A of 0 s is held while B's clock is at most the window and the
+        // delay past it: a B of 60 s then meets it, or no longer.
+        for (clock, met) in [(60 + delay, true), (60 + delay, false)] {
+            let clock = clock * 1000 + i64::from(!met);
+            let (out, _) = run(
+                &vpl,
+                &format!(
+                    "@0s A {{ k: 1, n: 1 }}\n@{clock}ms B {{ k: 2, n: 2 }}\n@60s B {{ k: 1, n: 3 }}"
+                ),
+            );
+            let last = if met { "J @60 a=1 b=3" } else { "J @60 b=3" };
+            assert_eq!(out.last().unwrap(), last, "{settings}: B at {clock} ms");
+        }
+    }
+}
+
+/// `Payment.paid` is the field of a payment: on a match without one, and on
+/// any other event, no field `Payment_paid` or `Payment.paid` of its own is
+/// read for it.
+#[test]
+fn a_field_of_a_source_is_read_of_that_source_alone() {
+    let paid = "
+stream Paid = left_join(Order, Payment)
+    .on(Order.id == Payment.id)
+    .window(1h)
+    .emit(order: Order.id, paid: Payment.paid, unpaid: Payment.paid is null)
+";
+    let own = "\"Payment_paid\": 99, \"Payment.paid\": 98, \"Payment_timestamp\": 97";
+    assert_eq!(
+        run(
+            paid,
+            &format!("{{\"event_type\": \"Order\", \"timestamp\": 0, \"id\": 1, {own}}}")
+        ),
+        (
+            vec!["Paid @0 order=1 unpaid=true".to_string()],
+            "values_left_out 1".to_string()
+        )
+    );
+    let plain = "stream S = Order\n    .emit(id: Order.id, paid: Order.paid)\n";
+    assert_eq!(
+        run(plain, "@0s Order { id: 1, Order_paid: 99 }"),
+        (
+            vec!["S @0 id=1".to_string()],
+            "values_left_out 1".to_string()
+        )
+    );
+}
+
+/// What an event can carry that looks like the fields `fields` (`"id": 9`)
+/// of an event named `name`: nothing, an object of that name, fields named
+/// as paths, and the fields that a sequence's match holds of its step
+/// `name`. Each goes after the event's own fields, on its JSON line.
+fn lookalikes(name: &str, fields: &[(&str, &str)]) -> [String; 4] {
+    let each = |sep: &str| -> String {
+        let field = |(field, v): &(&str, &str)| format!(", \"{name}{sep}{field}\": {v}");
+        fields.iter().map(field).collect()
+    };
+    let inside: Vec<String> = fields
+        .iter()
+        .map(|(field, v)| format!("\"{field}\": {v}"))
+        .collect();
+    [
+        String::new(),
+        format!(", \"{name}\": {{{}}}", inside.join(", ")),
+        each("."),
+        format!(", \"_count_{name}\": 1{}", each("_")),
+    ]
+}
+
+/// What `vpl` gives for `lines`, results and losses, the same whichever of
+/// `looks` stands at each `LOOK` in them, the first of which is nothing.
+fn whatever_it_carries(vpl: &str, lines: &str, looks: &[String]) -> (Vec<String>, String) {
+    let want = run(vpl, &lines.replace("LOOK", &looks[0]));
+    for look in &looks[1..] {
+        let got = run(vpl, &lines.replace("LOOK", look));
+        assert_eq!(got, want, "with{look}\n{vpl}");
+    }
+    want
+}
+
+/// On a match of a join, `Payment.paid` and `Payment.timestamp` read the
+/// payment of the match and nothing else, wherever the match is read as it
+/// is: by the operators of the join, by the streams below, by a function
+/// either calls, by a join of the join. Orders that carry something of that
+/// name give what the same orders give without it.
+#[test]
+fn nothing_an_order_carries_reads_as_a_field_of_the_payment() {
+    const FUNCTIONS: &str = "fn paid():\n    return Payment.paid\n\n\
+                             fn at():\n    return Payment.timestamp\n\n";
+    const MATCHES: &str = "stream Matches = left_join(Order, Payment)\n    \
+                           .on(Order.id == Payment.id)\n    .window(1h)\n";
+    let own = |ops: &str| format!("{FUNCTIONS}{MATCHES}{ops}");
+    let below = |ops: &str| format!("{FUNCTIONS}{MATCHES}\nstream Below = Matches\n{ops}");
+    let lines = "{\"event_type\": \"Order\", \"timestamp\": 1000, \"id\": 1LOOK}\n\
+                 {\"event_type\": \"Order\", \"timestamp\": 2000, \"id\": 2LOOK}\n\
+                 {\"event_type\": \"Payment\", \"timestamp\": 3000, \"id\": 2, \"paid\": 5}\n\
+                 {\"event_type\": \"Shipment\", \"timestamp\": 4000, \"id\": 1, \"c\": \"x\"LOOK}\n";
+    let looks = lookalikes(
+        "Payment",
+        &[("id", "9"), ("paid", "99"), ("timestamp", "98")],
+    );
+    for (vpl, gives) in [
+        (
+            own("    .where(Payment.paid is null)\n    .emit(id: Order.id)\n"),
+            vec!["Matches @1 id=1", "Matches @2 id=2"],
+        ),
+        (
+            own("    .where(Payment.paid > 1)\n    .emit(id: Order.id)\n"),
+            vec!["Matches @3 id=2"],
+        ),
+        (
+            own("    .where(Payment.timestamp is null)\n    .emit(id: Order.id)\n"),
+            vec!["Matches @1 id=1", "Matches @2 id=2"],
+        ),
+        (
+            own(
+                "    .select(id: Order.id, paid: Payment.paid, at: Payment.timestamp)\n    \
+                 .emit(id: id, paid: paid, at: at)\n",
+            ),
+            vec![
+                "Matches @1 id=1",
+                "Matches @2 id=2",
+                "Matches @3 at=3000 id=2 paid=5",
+            ],
+        ),
+        (
+            own("    .emit(id: Order.id, paid: Payment.paid, at: Payment.timestamp)\n"),
+            vec![
+                "Matches @1 id=1",
+                "Matches @2 id=2",
+                "Matches @3 at=3000 id=2 paid=5",
+            ],
+        ),
+        (
+            own("    .where(at() is null)\n    .emit(id: Order.id, paid: paid())\n"),
+            vec!["Matches @1 id=1", "Matches @2 id=2"],
+        ),
+        (
+            below("    .where(Payment.paid is null)\n    .emit(id: Order.id)\n"),
+            vec!["Below @1 id=1", "Below @2 id=2"],
+        ),
+        (
+            below("    .select(paid: Payment.paid, at: Payment.timestamp)\n    .emit(paid: paid, at: at)\n"),
+            vec!["Below @1", "Below @2", "Below @3 at=3000 paid=5"],
+        ),
+        (
+            below("    .emit(id: Order.id, paid: paid(), at: at())\n"),
+            vec![
+                "Below @1 id=1",
+                "Below @2 id=2",
+                "Below @3 at=3000 id=2 paid=5",
+            ],
+        ),
+        (
+            below(
+                "    .window(1h)\n    \
+                 .aggregate(n: count(), paid: sum(Payment.paid), at: max(Payment.timestamp))\n    \
+                 .emit(n: n, paid: paid, at: at)\n",
+            ),
+            vec!["Below @3600.999 at=3000.0 n=3 paid=5.0"],
+        ),
+        // A shipment that carries one gives none to the join of the join.
+        (
+            own(
+                "\nstream Sent = left_join(Matches, Shipment)\n    \
+                 .on(Matches.id == Shipment.id)\n    .window(1h)\n    \
+                 .emit(id: Order.id, paid: Payment.paid, at: Payment.timestamp, c: Shipment.c)\n",
+            ),
+            vec![
+                "Sent @1 id=1",
+                "Sent @2 id=2",
+                "Sent @3 at=3000 id=2 paid=5",
+                "Sent @4 c=\"x\" id=1",
+            ],
+        ),
+        // Nor through a filter, a merge and that join as it is.
+        (
+            own(
+                "\nstream Kept = Matches\n    .where(Order.id > 0)\n\n\
+                 stream All = merge(Kept, Refund)\n\n\
+                 stream Sent = left_join(All, Shipment)\n    .on(All.id == Shipment.id)\n    \
+                 .window(1h)\n\n\
+                 stream Below = Sent\n    .emit(paid: Payment.paid, at: at(), c: Shipment.c)\n",
+            ),
+            vec![
+                "Below @1",
+                "Below @2",
+                "Below @3 at=3000 paid=5",
+                "Below @4 c=\"x\"",
+            ],
+        ),
+    ] {
+        assert_eq!(whatever_it_carries(&vpl, lines, &looks).0, gives, "{vpl}");
+    }
+}
+
+/// A sequence's match that goes into a join as it is: what its step
+/// `payment` took is no field of the join's other source `payment`, and is
+/// read under the name of the stream that gives the match.
+#[test]
+fn a_step_of_a_sources_sequence_is_not_the_other_source() {
+    let vpl = "
+stream Paid = Order as order -> Payment as payment
+    .within(1m)
+    .where(order.id == payment.id)
+
+stream Checked = left_join(Paid, payment)
+    .on(Paid.order_id == payment.id)
+    .window(10s)
+    .emit(id: Paid.order_id, amount: payment.amount, none: payment.amount is null, took: Paid.payment_amount)
+";
+    assert_eq!(
+        run(
+            vpl,
+            "@1s Order { id: 1 }\n@2s Payment { id: 1, amount: 7 }\n@3s payment { id: 1 }\n\
+             @4s payment { id: 1, amount: 8 }"
+        )
+        .0,
+        [
+            "Checked @2 id=1 none=true took=7",
+            "Checked @3 id=1 none=true took=7",
+            "Checked @4 amount=8 id=1 none=false took=7",
+        ]
+    );
+}
+
+/// The time read under a name that two joins have is that of the event the
+/// match has under it: none where a join has no event of its source `B`,
+/// though the match it took from the other join holds one, by the source's
+/// name or by its second; and of two joins that both read `A`, the first
+/// source's, whose fields the match has.
+#[test]
+fn a_time_goes_with_the_fields_of_its_event() {
+    for source in ["B", "Second"] {
+        let vpl = format!(
+            "stream Second = B\n    .where(v > 0)\n\n\
+             stream Pair = join(A, B)\n    .on(A.k == B.k)\n    .window(1m)\n\n\
+             stream Again = left_join(Pair, {source})\n    .on(Pair.k == {source}.other)\n    \
+             .window(1m)\n    \
+             .emit(a: A.timestamp, b: B.timestamp, v: B.v, none: B.v is null)\n"
+        );
+        assert_eq!(
+            run(
+                &vpl,
+                "@1s A { k: 1 }\n@2s B { k: 1, other: 7, v: 2 }\n@3s B { k: 8, other: 1, v: 3 }"
+            )
+            .0,
+            [
+                "Again @2 a=1000 none=true",
+                "Again @3 a=1000 b=3000 none=false v=3"
+            ],
+            "{vpl}"
+        );
+    }
+    let vpl = "
+stream One = join(A, B)
+    .on(A.b == B.id)
+    .window(1m)
+
+stream Two = join(A, C)
+    .on(A.c == C.id)
+    .window(1m)
+
+stream Both = join(One, Two)
+    .on(One.k == Two.k)
+    .window(1m)
+    .emit(v: A.v, at: A.timestamp, b: B.timestamp, c: C.timestamp)
+";
+    let events = "@1s A { k: 7, b: 1, c: 0, v: 1 }\n@2s A { k: 7, b: 0, c: 2, v: 2 }\n\
+                  @3s B { id: 1 }\n@4s C { id: 2 }";
+    assert_eq!(run(vpl, events).0, ["Both @4 at=1000 b=3000 c=4000 v=1"]);
+    let swapped = vpl.replace("join(One, Two)", "join(Two, One)");
+    assert_eq!(
+        run(&swapped, events).0,
+        ["Both @4 at=2000 b=3000 c=4000 v=2"]
+    );
+}
+
+/// A match carries the time field of its events under their sources' names:
+/// a program that reads it back, from the output of another, dates it as the
+/// program that made it does.
+#[test]
+fn a_match_read_back_keeps_its_time() {
+    let paid = "
+connector Out = kafka(brokers: [\"k:9092\"])
+
+stream Paid = join(Order, Payment)
+    .on(Order.id == Payment.id)
+    .window(1h)
+    .to(Out, topic: \"paid\")
+";
+    let read = "
+stream Slow = Paid
+    .emit(id: id, at: timestamp)
+
+stream PerMinute = Paid
+    .window(1m)
+    .aggregate(n: count())
+    .emit(n: n)
+";
+    let lines = "{\"event_type\": \"Order\", \"@timestamp\": \"1970-01-01T00:10:00Z\", \"id\": 1}\n\
+                 {\"event_type\": \"Payment\", \"@timestamp\": \"1970-01-01T00:50:00Z\", \"id\": 1}";
+    let mut sent = compile(paid);
+    let mut line = String::new();
+    for event in events(lines) {
+        for emit in sent.feed(event).unwrap() {
+            let json = emit.to_json();
+            assert_eq!(json["Order.@timestamp"], "1970-01-01T00:10:00Z", "{json}");
+            line = json.to_string();
+        }
+    }
+    let one = ["Slow @3000 at=3000000 id=1", "PerMinute @3059.999 n=1"];
+    assert_eq!(run(read, &line).0, one);
+    let both = run(&format!("{paid}{read}"), lines).0;
+    let below: Vec<_> = both.iter().filter(|l| !l.starts_with("Paid ")).collect();
+    assert_eq!(below, one.iter().collect::<Vec<_>>());
+}
+
+/// A sequence's match gives a step's fields under its alias, after the last
+/// step and in the streams below: `a.x` is the `x` of the event `a` took.
+#[test]
+fn a_step_of_a_match_is_read_by_its_alias_after_it_and_below() {
+    let vpl = "
+stream S = A as a -> B as b
+    .within(1m)
+    .where(a.x < b.x)
+
+stream Below = S
+    .where(b.timestamp - a.timestamp == 2000)
+    .emit(ax: a.x, bx: b.x, type: a.event_type)
+";
+    assert_eq!(
+        run(
+            vpl,
+            "@1s A { x: 1 }\n@3s B { x: 2 }\n@4s A { x: 9 }\n@6s B { x: 3 }"
+        )
+        .0,
+        ["Below @3 ax=1 bx=2 type=\"A\""]
+    );
+}
+
+/// An alias that has taken no event has no field: in a `.not()` that judges
+/// an event before the step it reads, or after the other alternative of an
+/// `or`. The event at hand gives none of its own, `payment_id` or `card_id`,
+/// for it.
+#[test]
+fn an_alias_that_took_no_event_reads_no_field_of_the_event_at_hand() {
+    // The refund, of another payment, comes before this order's.
+    let refunded = "
+stream Sent = Order as o
+    -> Payment where order == o.id as payment
+    -> Shipment where order == o.id as s
+    .not(Refund where lower(payment_id) == lower(payment.id))
+    .emit(order: o.id, payment: payment.id)
+";
+    assert_eq!(
+        run(
+            refunded,
+            "@1s Order { id: 1 }\n@2s Refund { payment_id: \"P0\" }\n\
+             @3s Payment { id: \"p1\", order: 1 }\n@4s Shipment { order: 1 }"
+        )
+        .0,
+        ["Sent @4 order=1 payment=\"p1\""]
+    );
+    // A transfer, then a shipment: no card was charged for the first.
+    let charged = "
+pattern Charged = (Card as card or Transfer as transfer)
+    -> Shipment where to_string(card_id) == to_string(card.id) as s
+    within 1h
+
+stream Sent = Charged
+    .emit(n: s.n, card: card.id)
+";
+    assert_eq!(
+        run(
+            charged,
+            "@1s Transfer { id: 7 }\n@2s Shipment { n: 1, card_id: 9 }\n@3s Card { id: 9 }\n\
+             @4s Shipment { n: 2, card_id: 9 }"
+        )
+        .0,
+        ["Sent @4 card=9 n=2"]
+    );
+}
+
+/// Nor one of any other shape: an object of the alias's name, a field named
+/// as the path, a field that a sequence's match holds of a step. In a
+/// `.not()`, itself or through a function it calls, after an `or`, in the
+/// first event of a closure that reads its own alias, and after the last
+/// step.
+#[test]
+fn nothing_an_event_carries_reads_as_a_step_that_took_none() {
+    let refunded = |read: &str| {
+        format!(
+            "fn paid_by():\n    return lower(payment.id)\n\n\
+             stream Sent = Order as o\n    -> Payment where order == o.id as payment\n    \
+             -> Shipment where order == o.id as s\n    \
+             .not(Refund where lower(of) == {read})\n    \
+             .emit(order: o.id, payment: payment.id)\n"
+        )
+    };
+    let refund = "{\"event_type\": \"Order\", \"timestamp\": 1000, \"id\": 1}\n\
+                  {\"event_type\": \"Refund\", \"timestamp\": 2000, \"of\": \"P0\"LOOK}\n\
+                  {\"event_type\": \"Payment\", \"timestamp\": 3000, \"id\": \"p1\", \"order\": 1}\n\
+                  {\"event_type\": \"Shipment\", \"timestamp\": 4000, \"order\": 1}";
+    let payment = lookalikes("payment", &[("id", "\"P0\"")]);
+    for read in ["lower(payment.id)", "paid_by()"] {
+        assert_eq!(
+            whatever_it_carries(&refunded(read), refund, &payment).0,
+            ["Sent @4 order=1 payment=\"p1\""],
+            "{read}"
+        );
+    }
+
+    let charged = |step: &str, after: &str| {
+        format!(
+            "pattern Charged = (Card as card or Transfer as transfer)\n    -> {step} as s\n    \
+             within 1h\n\nstream Sent = Charged\n{after}    .emit(n: s.n, card: card.id)\n"
+        )
+    };
+    let shipped = "{\"event_type\": \"Transfer\", \"timestamp\": 1000, \"id\": 7}\n\
+                   {\"event_type\": \"Shipment\", \"timestamp\": 2000, \"n\": 1, \"by\": 9LOOK}\n\
+                   {\"event_type\": \"Card\", \"timestamp\": 3000, \"id\": 9}\n\
+                   {\"event_type\": \"Shipment\", \"timestamp\": 4000, \"n\": 2, \"by\": 9LOOK}";
+    let card = lookalikes("card", &[("id", "9")]);
+    for (step, after, gives) in [
+        (
+            "Shipment where to_string(by) == to_string(card.id)",
+            "",
+            "Sent @4 card=9 n=2",
+        ),
+        ("Shipment where by == card.id", "", "Sent @4 card=9 n=2"),
+        ("Shipment", "    .where(card.id is null)\n", "Sent @2 n=1"),
+    ] {
+        let vpl = charged(step, after);
+        assert_eq!(
+            whatever_it_carries(&vpl, shipped, &card).0,
+            [gives],
+            "{vpl}"
+        );
+    }
+
+    let rising = "
+stream Rising = Start as s
+    -> all Reading where v * 1 > rising.v * 1 as rising
+    -> Stop as e
+    .within(1h)
+    .longest()
+    .emit(n: count(rising), first: first(rising).v)
+";
+    let readings = "{\"event_type\": \"Start\", \"timestamp\": 1000}\n\
+                    {\"event_type\": \"Reading\", \"timestamp\": 2000, \"v\": 10LOOK}\n\
+                    {\"event_type\": \"Reading\", \"timestamp\": 3000, \"v\": 11LOOK}\n\
+                    {\"event_type\": \"Stop\", \"timestamp\": 4000}";
+    assert_eq!(
+        whatever_it_carries(rising, readings, &lookalikes("rising", &[("v", "99")])).0,
+        ["Rising @4 first=10 n=2"]
+    );
+}
+
+/// A condition judged before any step has bound an alias reads, under that
+/// name, the field that the step's own event declares, as `check` takes it:
+/// in the first step, and in a `.not()` under the name of the last. In a
+/// pattern with a name too.
+#[test]
+fn a_field_the_event_declares_is_read_where_no_step_has_bound_the_name() {
+    const TYPES: &str = "
+event Login:
+    k: str
+    user: map
+
+event Cancel:
+    k: str
+    user: map
+
+event Action:
+    k: str
+";
+    let steps = "Login where user.role == \"admin\" as l -> Action where k == l.k as user";
+    let emit = "    .emit(k: l.k, u: user.k)\n";
+    let not = "    .not(Cancel where user.role == \"root\")\n";
+    let lines = |canceled_by: &str| {
+        format!(
+            "{{\"event_type\": \"Login\", \"timestamp\": 1000, \"k\": \"a\", \"user\": {{\"role\": \"guest\"}}}}\n\
+             {{\"event_type\": \"Login\", \"timestamp\": 2000, \"k\": \"b\", \"user\": {{\"role\": \"admin\"}}}}\n\
+             {{\"event_type\": \"Cancel\", \"timestamp\": 3000, \"k\": \"b\", \"user\": {{\"role\": \"{canceled_by}\"}}}}\n\
+             {{\"event_type\": \"Action\", \"timestamp\": 4000, \"k\": \"a\"}}\n\
+             {{\"event_type\": \"Action\", \"timestamp\": 5000, \"k\": \"b\"}}"
+        )
+    };
+    let one = ["S @5 k=\"b\" u=\"b\""];
+    for vpl in [
+        format!("{TYPES}\nstream S = {steps}\n    .within(1h)\n{emit}"),
+        format!("{TYPES}\npattern P = {steps} within 1h\n\nstream S = P\n{emit}"),
+    ] {
+        assert_eq!(run(&vpl, &lines("root")).0, one, "{vpl}");
+    }
+    let vpl = format!("{TYPES}\nstream S = {steps}\n    .within(1h)\n{not}{emit}");
+    assert_eq!(run(&vpl, &lines("guest")).0, one, "{vpl}");
+    assert!(run(&vpl, &lines("root")).0.is_empty(), "{vpl}");
+}
+
+/// A step that names a stream which filters takes the stream's events, by
+/// the stream's own condition, whatever the step is named: `Payment.status`
+/// in it is the payment's, though `Payment` is the step's name here, or a
+/// later one's.
+#[test]
+fn a_step_takes_the_events_of_its_stream_whatever_its_name() {
+    for steps in [
+        "Order as o -> Settled as Payment",
+        "Settled as p -> Order as Payment",
+    ] {
+        let vpl = format!(
+            "stream Settled = Payment\n    .where(Payment.status == \"ok\")\n\n\
+             stream S = {steps}\n    .within(1m)\n    .emit(n: Payment.n)\n"
+        );
+        assert_eq!(
+            run(
+                &vpl,
+                "@1s Order { n: 1 }\n@2s Payment { n: 2, status: \"no\" }\n@3s Order { n: 3 }\n\
+                 @4s Payment { n: 4, status: \"ok\" }\n@5s Order { n: 5 }"
+            )
+            .0
+            .len(),
+            // Each order before the payment, or the one after it.
+            if steps.starts_with("Order") { 2 } else { 1 },
+            "{vpl}"
+        );
+    }
+}
+
+/// A function reads of a match what the operator that calls it reads there:
+/// the times and the types of its events, what a closure gathered, and what
+/// a function it calls in turn reads.
+#[test]
+fn a_function_reads_of_a_match_what_its_caller_reads() {
+    let reads = [
+        ("b.timestamp - a.timestamp", "2000"),
+        ("last(b).timestamp", "3000"),
+        ("a.event_type", "\"A\""),
+        ("sum(b.v)", "7.0"),
+        ("collect(b.v)", "[3,4]"),
+        ("b[0].v", "3"),
+        ("stddev(b.v)", "0.7071067811865476"),
+    ];
+    let mut functions = String::new();
+    let (mut called, mut written) = (Vec::new(), Vec::new());
+    let mut want = Vec::new();
+    for (i, (read, value)) in reads.iter().enumerate() {
+        functions += &format!(
+            "fn inner{i}():\n    if 1 > 0:\n        return {read}\n    return 0\n\n\
+             fn outer{i}():\n    let v = inner{i}()\n    return v\n\n"
+        );
+        called.push(format!("r{i}: outer{i}()"));
+        written.push(format!("r{i}: {read}"));
+        want.push(format!(" r{i}={value}"));
+    }
+    let want = [format!("S @4{}", want.concat())];
+    for fields in [&written, &called] {
+        let vpl = format!(
+            "{functions}stream S = A as a -> all B as b -> C as c\n    .within(1m)\n    \
+             .longest()\n    .emit({})\n",
+            fields.join(", ")
+        );
+        let events = "@1s A { v: 1 }\n@2s B { v: 3 }\n@3s B { v: 4 }\n@4s C { v: 5 }";
+        assert_eq!(run(&vpl, events).0, want, "{vpl}");
+    }
+}
+
+/// The key of a trend is read as a path is anywhere: `meta.site` is the
+/// `site` of the object `meta`, and no field `meta_site`.
+#[test]
+fn the_key_of_a_trend_reads_no_field_named_after_its_path() {
+    let vpl = "
+stream Rising = Reading as first
+    -> all Reading where meta.site == first.meta.site and v > rising.v as rising
+    .within(10m)
+    .longest()
+    .emit(site: first.meta.site, start: first.v, peak: last(rising).v, n: count(rising))
+";
+    let lines: Vec<String> = [
+        (1, "x", 10),
+        (2, "y", 50),
+        (3, "x", 11),
+        (4, "y", 40),
+        (5, "x", 12),
+        (6, "y", 60),
+        (7, "x", 5),
+        (8, "y", 55),
+    ]
+    .iter()
+    .map(|(s, site, v)| {
+        format!(
+            "{{\"event_type\": \"Reading\", \"timestamp\": {}, \"meta\": {{\"site\": \"{site}\"}}, \
+             \"v\": {v}LOOK}}",
+            s * 1000
+        )
+    })
+    .collect();
+    let looks = [
+        String::new(),
+        ", \"meta_site\": \"one for all\"".to_string(),
+        ", \"meta_site\": null".to_string(),
+    ];
+    let given = whatever_it_carries(vpl, &lines.join("\n"), &looks).0;
+    assert_eq!(given.len(), 2, "{given:?}");
+    for of in [
+        "n=2 peak=12 site=\"x\" start=10",
+        "n=1 peak=60 site=\"y\" start=40",
+    ] {
+        assert!(
+            given.iter().any(|line| line.ends_with(of)),
+            "{of}: {given:?}"
+        );
+    }
+}
+
+/// A window gives its result before the event that ends it, and two windows
+/// that end together give theirs in the order the program declares their
+/// streams, whatever the names. So a left join gives the result of its kept
+/// side alone, then with the other's, where the kept side's stream is
+/// declared first, and once where the other's is.
+#[test]
+fn a_join_takes_the_windows_in_the_order_they_close() {
+    // The 10 s after a host's first hit, and those after its first slow one:
+    // the same 10 s where that hit is slow, as `a`'s two times.
+    let lines = "@0s Hit { host: \"a\", ms: 900 }\n@1s Hit { host: \"a\", ms: 10 }\n\
+                 @20s Hit { host: \"a\", ms: 800 }\n@21s Hit { host: \"b\", ms: 10 }";
+    let counted = |name: &str, of: &str| {
+        format!(
+            "stream {name} = {of}\n    .partition_by(host)\n    .window(10s)\n    \
+             .aggregate(host: last(host), n: count())\n\n"
+        )
+    };
+    for slow in ["Asleep", "Zzz"] {
+        let all = counted("Load", "Hit");
+        let some = counted(slow, "Hit.where(ms > 500)");
+        let join = format!(
+            "stream J = left_join(Load, {slow})\n    .on(Load.host == {slow}.host)\n    \
+             .window(5s)\n    .emit(host: Load.host, all: Load.n, slow: {slow}.n)\n"
+        );
+        let rows = |vpl: &str| -> Vec<String> {
+            let (out, _) = run(vpl, lines);
+            out.into_iter().filter(|r| r.starts_with("J ")).collect()
+        };
+        assert_eq!(
+            rows(&format!("{all}{some}{join}")),
+            [
+                "J @9.999 all=2 host=\"a\"",
+                "J @9.999 all=2 host=\"a\" slow=1",
+                "J @29.999 all=1 host=\"a\"",
+                "J @29.999 all=1 host=\"a\" slow=1",
+                "J @30.999 all=1 host=\"b\"",
+            ],
+            "the kept side's first, beside {slow}"
+        );
+        assert_eq!(
+            rows(&format!("{some}{all}{join}")),
+            [
+                "J @9.999 all=2 host=\"a\" slow=1",
+                "J @29.999 all=1 host=\"a\" slow=1",
+                "J @30.999 all=1 host=\"b\"",
+            ],
+            "{slow} first"
+        );
+    }
+
+    // The hit that ends a window meets its count.
+    let vpl = counted("Load", "Hit")
+        + "stream J = join(Load, Hit)\n    .on(Load.host == Hit.host)\n    .window(1m)\n    \
+           .emit(all: Load.n, ms: Hit.ms)\n";
+    let (out, _) = run(&vpl, lines);
+    assert_eq!(
+        out.iter()
+            .filter(|r| r.starts_with("J "))
+            .collect::<Vec<_>>(),
+        [
+            "J @9.999 all=2 ms=10",
+            "J @20 all=2 ms=800",
+            "J @29.999 all=1 ms=800",
+            "J @30.999 all=1 ms=10",
+        ],
+    );
+}
+
+/// The examples that hold a join, over the events shipped with each: as many
+/// results as `examples_e2e.rs` of `varpulis-runtime` expects, where their
+/// values are, and no loss.
+#[test]
+fn the_examples_that_hold_a_join_run() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/");
+    let read = |file: String| std::fs::read_to_string(format!("{root}{file}")).unwrap();
+    for (example, results) in [
+        ("vpl-by-example/19_join", 4),
+        ("hvac_demo", 28),
+        ("financial_markets", 138),
+    ] {
+        let vpl = read(format!("{example}.vpl"));
+        let (out, losses) = run(&vpl, &read(format!("{example}.evt")));
+        assert_eq!((out.len(), losses.as_str()), (results, ""), "{example}");
+    }
+}

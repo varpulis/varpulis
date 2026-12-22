@@ -47,6 +47,10 @@ pub struct Losses {
     pub runs_dropped: u64,
     /// Open runs closed early to make room for a new one.
     pub runs_evicted: u64,
+    /// Events a join let go of while a match could still take them: the
+    /// first it took of a source's key, for each one past the 1,000 it
+    /// holds. Once per event at each join.
+    pub join_events_evicted: u64,
     /// Events discarded because a condition had no value: a `.where()`, a
     /// `.pattern()` matcher, or a sequence step's condition, once per event
     /// however many runs waited at the step.
@@ -277,6 +281,7 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
     let losses = Losses {
         runs_dropped: l.runs_dropped,
         runs_evicted: l.runs_evicted,
+        join_events_evicted: l.join_events_evicted,
         filters_without_value: l.filters_without_value,
         timer_periods_skipped: l.timer_periods_skipped,
         calls_cut: l.calls_cut,
@@ -352,6 +357,36 @@ mod tests {
         assert!(unreadable.get("t").is_none(), "{unreadable}");
         assert_eq!(unreadable["@time_unreadable"], true, "{unreadable}");
         assert_eq!(out.losses.times_unreadable, 1);
+    }
+
+    /// A join runs on the times its events carry, in either form a line gives
+    /// them, and its losses are told: here an order too late for its window.
+    #[test]
+    fn a_join_runs_on_the_times_of_its_events() {
+        let vpl = "stream Paid = join(Order, Payment)\n    .on(Order.id == Payment.id)\n    \
+                   .window(1m)\n    \
+                   .emit(order: Order.id, ms: Payment.timestamp - Order.timestamp)\n";
+        let out = run(
+            vpl,
+            "@0s Order { id: 1 }\n\
+             {\"event_type\": \"Order\", \"timestamp\": 300000, \"id\": 2}\n\
+             {\"event_type\": \"Payment\", \"timestamp\": \"1970-01-01T00:00:30Z\", \"id\": 1}\n\
+             @330s Payment { id: 2 }\n\
+             @10s Order { id: 3 }\n",
+        );
+        assert!(out.ok, "{:?}", out.notes);
+        assert_eq!(out.emits.len(), 1, "{:?}", out.emits);
+        let paid = &out.emits[0];
+        assert_eq!(paid["order"], 2, "{paid}");
+        assert_eq!(paid["ms"], 30_000, "{paid}");
+        assert_eq!(paid["timestamp"], "1970-01-01T00:05:30Z");
+        assert_eq!(
+            out.losses,
+            Losses {
+                late_events: 2,
+                ..Losses::default()
+            }
+        );
     }
 
     #[test]

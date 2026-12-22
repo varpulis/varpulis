@@ -1,12 +1,6 @@
 # Outer Joins Tutorial
 
-This tutorial teaches you to use LEFT, RIGHT, and FULL outer joins in VPL for stream processing. You'll start with an inner join recap, then build progressively through each outer join type, null handling, and a reconciliation example.
-
-> **`Program` refuses a join when it loads (E105)**, and with it
-> `varpulis check`, `varpulis simulate`, a Vejas detect unit and the browser
-> build. `varpulis-runtime`'s own `Engine` runs joins: the outputs below are
-> what it gives for the events listed. To correlate two event types in a
-> program, use a sequence, or an absence as in Part 5.
+This tutorial teaches you to use LEFT, RIGHT, and FULL outer joins in VPL for stream processing. You'll start with an inner join recap, then build progressively through each outer join type, null handling, and a reconciliation example. The outputs below are what each program gives for the events listed.
 
 ## Prerequisites
 
@@ -35,7 +29,6 @@ source, `OrderEvent.amount` and `PaymentEvent.amount`, so the two stay apart.
 
 An inner join produces output only when both sides have an event with the key:
 
-<!-- engine-refuses: E105 -->
 ```vpl
 stream PaidOrders = join(OrderEvent, PaymentEvent)
     .on(OrderEvent.order_id == PaymentEvent.order_id)
@@ -52,8 +45,8 @@ stream PaidOrders = join(OrderEvent, PaymentEvent)
 | 3s | O1 | 100 | 100 |
 | 4s | O3 | 300 | 150 |
 
-Each payment is matched with the latest order of its key. O2 has no payment and
-O4 no order: neither comes out.
+Each payment is matched with the order of its key that the join took last. O2
+has no payment and O4 no order: neither comes out.
 
 ---
 
@@ -61,7 +54,6 @@ O4 no order: neither comes out.
 
 A LEFT JOIN emits every event of the left source:
 
-<!-- engine-refuses: E105 -->
 ```vpl
 stream OrdersWithPayments = left_join(OrderEvent, PaymentEvent)
     .on(OrderEvent.order_id == PaymentEvent.order_id)
@@ -97,7 +89,6 @@ Two things to know:
 
 A RIGHT JOIN is the mirror of LEFT JOIN. Every payment comes out:
 
-<!-- engine-refuses: E105 -->
 ```vpl
 stream PaymentReconciliation = right_join(OrderEvent, PaymentEvent)
     .on(OrderEvent.order_id == PaymentEvent.order_id)
@@ -125,7 +116,6 @@ The orders alone emit nothing. Payment O4 comes out with no order:
 
 A FULL JOIN emits the events of both sides, matched or not:
 
-<!-- engine-refuses: E105 -->
 ```vpl
 stream FullReconciliation = full_join(OrderEvent, PaymentEvent)
     .on(OrderEvent.order_id == PaymentEvent.order_id)
@@ -147,6 +137,10 @@ stream FullReconciliation = full_join(OrderEvent, PaymentEvent)
 | 4s | O3 | O3 | 300 | 150 |
 | 5s | `null` | O4 | *absent* | 50 |
 
+An outer join has two sources. A third, such as the shipment of each order, is
+joined to the result of the first two
+([Multi-Source Joins](../reference/joins.md#multi-source-joins)).
+
 ---
 
 ## Part 5: Null Handling
@@ -155,7 +149,6 @@ The side with no match gives its key as `null` and none of its other fields.
 Test it with `is null`, which holds for a `null` and for a field the event
 does not carry:
 
-<!-- engine-refuses: E105 -->
 ```vpl
 stream OrdersAsTheyCome = left_join(OrderEvent, PaymentEvent)
     .on(OrderEvent.order_id == PaymentEvent.order_id)
@@ -196,7 +189,6 @@ With the events above, it emits O2 once the time of the events passes 5m 1s.
 A full join tells, for each event, whether its other side was there when it
 arrived:
 
-<!-- engine-refuses: E105 -->
 ```vpl
 stream Reconciliation = full_join(OrderEvent, PaymentEvent)
     .on(OrderEvent.order_id == PaymentEvent.order_id)
@@ -232,7 +224,7 @@ Part 5.
 
 | Pattern | Purpose |
 |---------|---------|
-| `B.k is null` | The event had no match on `B` when it came out |
+| `B.k is null` | The event had no match on `B` when it came out, or its key is `null` itself: two events whose key is `null` match |
 | `B.k is not null` | The event was matched on `B` |
 | `if B.f is null then default else B.f` | A default for a field of an unmatched side |
 | `A as a -> NOT B where k == a.k within 5m` | The `A` that no `B` follows |

@@ -1,0 +1,77 @@
+# One symbol, 52 candles of a minute: the close goes from 150 down by 1 a
+# minute for 23 minutes, by 2 for 8, to 111 at the 32nd candle, then up by 3
+# for 8 and by 2 for 12, to 159. A news item comes with the turn.
+#
+# Expected, 138 results. The indicators, each from the candle that fills it:
+#
+#   RSI              from the 15th candle, 14 changes of the close    38
+#   SMA20            from the 20th                                    33
+#   BollingerBands   from the 20th                                    33
+#   MACDSignal       from the 34th, 9 values of a MACD that starts
+#                    at the 26th                                      19
+#   SMA50            from the 50th                                     3
+#
+# and six signals, each given again by AllSignals:
+#
+#   NEWS_DRIVEN_SPIKE   a price of 114 a minute after the news, 2.7 % above
+#                       the 111 of before it
+#   MACD_BULLISH        at the 35th candle: the MACD is above its signal line,
+#                       -6.52 and -7.03, after -7.19 and -7.13
+#   GOLDEN_CROSS        at the 51st: the average of 20 candles is above that
+#                       of 50, 136.20 and 134.62, after 134.00 and 134.48
+#   RSI_OVERBOUGHT      at the 50th, 51st and 52nd: 14 gains and no loss
+
+OHLCV { symbol: "BTC/USD", open: 151.0, high: 151.5, low: 149.5, close: 150.0, volume: 100, timeframe: "1m", ts: 60000 }
+OHLCV { symbol: "BTC/USD", open: 150.0, high: 150.5, low: 148.5, close: 149.0, volume: 100, timeframe: "1m", ts: 120000 }
+OHLCV { symbol: "BTC/USD", open: 149.0, high: 149.5, low: 147.5, close: 148.0, volume: 100, timeframe: "1m", ts: 180000 }
+OHLCV { symbol: "BTC/USD", open: 148.0, high: 148.5, low: 146.5, close: 147.0, volume: 100, timeframe: "1m", ts: 240000 }
+OHLCV { symbol: "BTC/USD", open: 147.0, high: 147.5, low: 145.5, close: 146.0, volume: 100, timeframe: "1m", ts: 300000 }
+OHLCV { symbol: "BTC/USD", open: 146.0, high: 146.5, low: 144.5, close: 145.0, volume: 100, timeframe: "1m", ts: 360000 }
+OHLCV { symbol: "BTC/USD", open: 145.0, high: 145.5, low: 143.5, close: 144.0, volume: 100, timeframe: "1m", ts: 420000 }
+OHLCV { symbol: "BTC/USD", open: 144.0, high: 144.5, low: 142.5, close: 143.0, volume: 100, timeframe: "1m", ts: 480000 }
+OHLCV { symbol: "BTC/USD", open: 143.0, high: 143.5, low: 141.5, close: 142.0, volume: 100, timeframe: "1m", ts: 540000 }
+OHLCV { symbol: "BTC/USD", open: 142.0, high: 142.5, low: 140.5, close: 141.0, volume: 100, timeframe: "1m", ts: 600000 }
+OHLCV { symbol: "BTC/USD", open: 141.0, high: 141.5, low: 139.5, close: 140.0, volume: 100, timeframe: "1m", ts: 660000 }
+OHLCV { symbol: "BTC/USD", open: 140.0, high: 140.5, low: 138.5, close: 139.0, volume: 100, timeframe: "1m", ts: 720000 }
+OHLCV { symbol: "BTC/USD", open: 139.0, high: 139.5, low: 137.5, close: 138.0, volume: 100, timeframe: "1m", ts: 780000 }
+OHLCV { symbol: "BTC/USD", open: 138.0, high: 138.5, low: 136.5, close: 137.0, volume: 100, timeframe: "1m", ts: 840000 }
+OHLCV { symbol: "BTC/USD", open: 137.0, high: 137.5, low: 135.5, close: 136.0, volume: 100, timeframe: "1m", ts: 900000 }
+OHLCV { symbol: "BTC/USD", open: 136.0, high: 136.5, low: 134.5, close: 135.0, volume: 100, timeframe: "1m", ts: 960000 }
+OHLCV { symbol: "BTC/USD", open: 135.0, high: 135.5, low: 133.5, close: 134.0, volume: 100, timeframe: "1m", ts: 1020000 }
+OHLCV { symbol: "BTC/USD", open: 134.0, high: 134.5, low: 132.5, close: 133.0, volume: 100, timeframe: "1m", ts: 1080000 }
+OHLCV { symbol: "BTC/USD", open: 133.0, high: 133.5, low: 131.5, close: 132.0, volume: 100, timeframe: "1m", ts: 1140000 }
+OHLCV { symbol: "BTC/USD", open: 132.0, high: 132.5, low: 130.5, close: 131.0, volume: 100, timeframe: "1m", ts: 1200000 }
+OHLCV { symbol: "BTC/USD", open: 131.0, high: 131.5, low: 129.5, close: 130.0, volume: 100, timeframe: "1m", ts: 1260000 }
+OHLCV { symbol: "BTC/USD", open: 130.0, high: 130.5, low: 128.5, close: 129.0, volume: 100, timeframe: "1m", ts: 1320000 }
+OHLCV { symbol: "BTC/USD", open: 129.0, high: 129.5, low: 127.5, close: 128.0, volume: 100, timeframe: "1m", ts: 1380000 }
+OHLCV { symbol: "BTC/USD", open: 128.0, high: 128.5, low: 126.5, close: 127.0, volume: 100, timeframe: "1m", ts: 1440000 }
+OHLCV { symbol: "BTC/USD", open: 127.0, high: 127.5, low: 124.5, close: 125.0, volume: 100, timeframe: "1m", ts: 1500000 }
+OHLCV { symbol: "BTC/USD", open: 125.0, high: 125.5, low: 122.5, close: 123.0, volume: 100, timeframe: "1m", ts: 1560000 }
+OHLCV { symbol: "BTC/USD", open: 123.0, high: 123.5, low: 120.5, close: 121.0, volume: 100, timeframe: "1m", ts: 1620000 }
+OHLCV { symbol: "BTC/USD", open: 121.0, high: 121.5, low: 118.5, close: 119.0, volume: 100, timeframe: "1m", ts: 1680000 }
+OHLCV { symbol: "BTC/USD", open: 119.0, high: 119.5, low: 116.5, close: 117.0, volume: 100, timeframe: "1m", ts: 1740000 }
+OHLCV { symbol: "BTC/USD", open: 117.0, high: 117.5, low: 114.5, close: 115.0, volume: 100, timeframe: "1m", ts: 1800000 }
+OHLCV { symbol: "BTC/USD", open: 115.0, high: 115.5, low: 112.5, close: 113.0, volume: 100, timeframe: "1m", ts: 1860000 }
+OHLCV { symbol: "BTC/USD", open: 113.0, high: 113.5, low: 110.5, close: 111.0, volume: 100, timeframe: "1m", ts: 1920000 }
+NewsEvent { symbol: "BTC/USD", headline: "Fund buys", sentiment: 0.8, pre_price: 111.0, ts: 1930000 }
+OHLCV { symbol: "BTC/USD", open: 111.0, high: 114.5, low: 110.5, close: 114.0, volume: 100, timeframe: "1m", ts: 1980000 }
+MarketTick { symbol: "BTC/USD", price: 114.0, volume: 5, bid: 113.9, ask: 114.1, ts: 1990000 }
+OHLCV { symbol: "BTC/USD", open: 114.0, high: 117.5, low: 113.5, close: 117.0, volume: 100, timeframe: "1m", ts: 2040000 }
+OHLCV { symbol: "BTC/USD", open: 117.0, high: 120.5, low: 116.5, close: 120.0, volume: 100, timeframe: "1m", ts: 2100000 }
+OHLCV { symbol: "BTC/USD", open: 120.0, high: 123.5, low: 119.5, close: 123.0, volume: 100, timeframe: "1m", ts: 2160000 }
+OHLCV { symbol: "BTC/USD", open: 123.0, high: 126.5, low: 122.5, close: 126.0, volume: 100, timeframe: "1m", ts: 2220000 }
+OHLCV { symbol: "BTC/USD", open: 126.0, high: 129.5, low: 125.5, close: 129.0, volume: 100, timeframe: "1m", ts: 2280000 }
+OHLCV { symbol: "BTC/USD", open: 129.0, high: 132.5, low: 128.5, close: 132.0, volume: 100, timeframe: "1m", ts: 2340000 }
+OHLCV { symbol: "BTC/USD", open: 132.0, high: 135.5, low: 131.5, close: 135.0, volume: 100, timeframe: "1m", ts: 2400000 }
+OHLCV { symbol: "BTC/USD", open: 135.0, high: 137.5, low: 134.5, close: 137.0, volume: 100, timeframe: "1m", ts: 2460000 }
+OHLCV { symbol: "BTC/USD", open: 137.0, high: 139.5, low: 136.5, close: 139.0, volume: 100, timeframe: "1m", ts: 2520000 }
+OHLCV { symbol: "BTC/USD", open: 139.0, high: 141.5, low: 138.5, close: 141.0, volume: 100, timeframe: "1m", ts: 2580000 }
+OHLCV { symbol: "BTC/USD", open: 141.0, high: 143.5, low: 140.5, close: 143.0, volume: 100, timeframe: "1m", ts: 2640000 }
+OHLCV { symbol: "BTC/USD", open: 143.0, high: 145.5, low: 142.5, close: 145.0, volume: 100, timeframe: "1m", ts: 2700000 }
+OHLCV { symbol: "BTC/USD", open: 145.0, high: 147.5, low: 144.5, close: 147.0, volume: 100, timeframe: "1m", ts: 2760000 }
+OHLCV { symbol: "BTC/USD", open: 147.0, high: 149.5, low: 146.5, close: 149.0, volume: 100, timeframe: "1m", ts: 2820000 }
+OHLCV { symbol: "BTC/USD", open: 149.0, high: 151.5, low: 148.5, close: 151.0, volume: 100, timeframe: "1m", ts: 2880000 }
+OHLCV { symbol: "BTC/USD", open: 151.0, high: 153.5, low: 150.5, close: 153.0, volume: 100, timeframe: "1m", ts: 2940000 }
+OHLCV { symbol: "BTC/USD", open: 153.0, high: 155.5, low: 152.5, close: 155.0, volume: 100, timeframe: "1m", ts: 3000000 }
+OHLCV { symbol: "BTC/USD", open: 155.0, high: 157.5, low: 154.5, close: 157.0, volume: 100, timeframe: "1m", ts: 3060000 }
+OHLCV { symbol: "BTC/USD", open: 157.0, high: 159.5, low: 156.5, close: 159.0, volume: 100, timeframe: "1m", ts: 3120000 }

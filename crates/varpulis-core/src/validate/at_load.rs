@@ -16,7 +16,7 @@ use crate::ast::{
     AggItem, Arg, EmissionMode, Expr, SasePatternExpr, SasePatternItem, SelectionMode, Stmt,
     StreamOp, StreamSource, WindowArgs,
 };
-use crate::span::{Span, Spanned};
+use crate::span::Span;
 
 /// A duration argument the engine cannot read at load.
 const NOT_A_DURATION: &str = "E061";
@@ -105,10 +105,11 @@ fn refuse_unless_duration(
     None
 }
 
-/// The checks of one stream declaration.
+/// The checks of one stream declaration, the stream `name`.
 pub(super) fn check_stream(
     v: &mut Validator,
     program: &crate::ast::Program,
+    name: &str,
     source: &StreamSource,
     ops: &[StreamOp],
     op_spans: &[Span],
@@ -132,15 +133,14 @@ pub(super) fn check_stream(
 
     if let StreamSource::Join(clauses) = source {
         join_window(v, ops, op_spans, span);
-        join_keys(v, program, clauses, ops, op_spans, span);
+        join_keys(v, program, name, clauses, ops, op_spans, span);
         join_ops(v, ops, op_spans, span);
     } else if let Some(i) = ops.iter().position(|op| matches!(op, StreamOp::On(_))) {
         v.emit_with_hint(
             Severity::Error,
             span_of(i),
             super::join::JOIN_ON,
-            "`.on()` keys a join, and this stream reads none: the engine did not read it"
-                .to_string(),
+            "`.on()` keys a join, and this stream reads none".to_string(),
             "remove `.on()`, or join the streams: `join(A, B).on(A.k == B.k)`".to_string(),
         );
     }
@@ -830,138 +830,208 @@ fn join_window(v: &mut Validator, ops: &[StreamOp], op_spans: &[Span], span: Spa
 }
 
 /// A join's sources and `.on()`, as the engine reads them, or refused
-/// (E016): see [`super::join`]. The engine loads the streams in the order
-/// they are written, so a join sees those declared above it.
+/// (E016): see [`super::join`]. A source with no operator, declared above the
+/// join, is read at the events it reads itself; one declared below, by its
+/// name.
 fn join_keys(
     v: &mut Validator,
     program: &crate::ast::Program,
+    name: &str,
     clauses: &[crate::ast::JoinClause],
     ops: &[StreamOp],
     op_spans: &[Span],
     span: Span,
 ) {
-    let declared = declared_above(program, span);
+    use super::join;
     let patterns = &v.symbols.patterns;
-    let is_pattern = |name: &str| patterns.contains_key(name);
-    let source_of = |name: &str| super::join::declared_read(declared, name, &is_pattern);
-    // Each refusal, with its place, its code and its hint.
-    let mut refused: Vec<(Span, &'static str, String, String)> = Vec::new();
-    if let Err(keys) = super::join::keys(clauses, ops, &source_of) {
-        let at = ops
-            .iter()
-            .position(|op| matches!(op, StreamOp::On(_)))
-            .and_then(|i| op_spans.get(i).copied())
-            .unwrap_or(span);
-        refused.push((at, super::join::JOIN_ON, keys.message, keys.hint));
-    } else {
+    let read_of = |source: &str| {
+        join::declared_read(&program.statements, source, &|read| {
+            patterns.contains_key(read)
+        })
+    };
+    let source_of = |source: &str| {
+        read_of(source).map(|read| join::Read {
+            plain: read.plain && declared_above(program, source, name),
+            ..read
+        })
+    };
+    // Read for the hint of a refusal alone.
+    let names = std::cell::OnceCell::new();
+    let taken = |name: &str| names.get_or_init(|| names_in(program)).contains(name);
+    let at = ops
+        .iter()
+        .position(|op| matches!(op, StreamOp::On(_)))
+        .and_then(|i| op_spans.get(i).copied())
+        .unwrap_or(span);
+    // Each finding, with its place, its severity, its code and its hint.
+    let mut found: Vec<(Span, Severity, &'static str, String, String)> = Vec::new();
+    let mut refuse = |at: Span, code: &'static str, message: String, hint: String| {
+        found.push((at, Severity::Error, code, message, hint));
+    };
+    let keys = join::sides(name, clauses, ops, &source_of, &taken)
+        .map_err(|sides| (span, sides))
+        .and_then(|()| {
+            join::keys_or_hint(clauses, ops, &source_of, &taken).map_err(|keys| (at, keys))
+        });
+    match &keys {
+        Err((at, refused)) => refuse(
+            *at,
+            join::JOIN_ON,
+            refused.message.clone(),
+            refused.hint.clone(),
+        ),
         // The result gives a source's fields under the names `.on()` takes
-        // for it, and no other (R1 of the recheck of #334): a name `.on()`
-        // refuses as ambiguous had no value, or the value of the source
-        // with no operator.
-        for (i, op) in ops.iter().enumerate() {
-            let Some((_, exprs)) = super::names::op_exprs(op) else {
-                continue;
-            };
-            let mut roots = Vec::new();
-            for e in exprs {
-                super::names::member_roots(e, &mut roots);
-            }
-            if let Some(ambiguous) = roots
-                .iter()
-                .find_map(|name| super::join::ambiguous(clauses, &source_of, name))
-            {
-                let at = op_spans.get(i).copied().unwrap_or(span);
-                refused.push((at, super::join::JOIN_ON, ambiguous.message, ambiguous.hint));
+        // for it, and no other: a name `.on()` refuses as ambiguous reads
+        // none of them.
+        Ok(_) => {
+            for (i, op) in ops.iter().enumerate() {
+                let Some((_, exprs)) = super::names::op_exprs(op) else {
+                    continue;
+                };
+                let mut roots = Vec::new();
+                for e in exprs {
+                    super::names::member_roots(e, &mut roots);
+                }
+                if let Some(ambiguous) = roots
+                    .iter()
+                    .find_map(|name| join::ambiguous(clauses, &source_of, name))
+                {
+                    let at = op_spans.get(i).copied().unwrap_or(span);
+                    refuse(at, join::JOIN_ON, ambiguous.message, ambiguous.hint);
+                }
             }
         }
     }
-    // A source with no operator is read at the event type it reads, by that
-    // type: its own `.watermark()` and `.allowed_lateness()` never reach
-    // the join (L11).
+    // A stream with no operator passes the events it reads as they come: its
+    // own `.watermark()` and `.allowed_lateness()` say nothing of the join.
     for clause in clauses {
-        if !source_of(&clause.source).is_some_and(|read| read.plain) {
+        let source = &clause.source;
+        let Some(read) = read_of(source).filter(|read| read.plain) else {
             continue;
-        }
-        let Some((read, settings)) = declared.iter().find_map(|stmt| match &stmt.node {
-            Stmt::StreamDecl {
-                name, source, ops, ..
-            } if *name == clause.source => Some((source, ops)),
+        };
+        let settings = program.statements.iter().find_map(|stmt| match &stmt.node {
+            Stmt::StreamDecl { name, ops, .. } if name == source => Some(ops),
             _ => None,
-        }) else {
-            continue;
-        };
-        let read = match read {
-            StreamSource::Ident(read)
-            | StreamSource::IdentWithAlias { name: read, .. }
-            | StreamSource::FromConnector {
-                event_type: read, ..
-            } => read.as_str(),
-            _ => clause.source.as_str(),
-        };
-        for setting in settings.iter().filter_map(|op| match op {
+        });
+        for setting in settings.into_iter().flatten().filter_map(|op| match op {
             StreamOp::Watermark(_) => Some(".watermark()"),
             StreamOp::AllowedLateness(_) => Some(".allowed_lateness()"),
             _ => None,
         }) {
-            refused.push((
+            refuse(
                 span,
                 NOT_APPLIED,
                 format!(
-                    "`{setting}` on `{}` would not apply to this join: `{}` has no operator, so \
-                     the join reads `{read}` events directly",
-                    clause.source, clause.source
+                    "`{setting}` on `{source}` would not apply to this join: `{source}` has no \
+                     operator, so the join takes `{}` events as they come",
+                    read.reads
                 ),
                 format!(
                     "declare `{setting}` on the join, after `join(...)`, where it applies to \
                      every source"
                 ),
-            ));
+            );
         }
     }
-    for (at, code, message, hint) in refused {
-        v.emit_with_hint(Severity::Error, at, code, message, hint);
+    // A key the events of its source do not declare, as in `.partition_by()`.
+    // `timestamp` is the time of the event, which every event has.
+    for (source, field) in keys
+        .iter()
+        .flatten()
+        .filter(|(_, field)| field != "timestamp")
+    {
+        let event =
+            only_filters(v, program, source, span).map_or(source.as_str(), |(read, _)| read);
+        let declared = v.declared.names(event);
+        if declared.is_empty() || declared.contains(&field.as_str()) {
+            continue;
+        }
+        found.push((
+            at,
+            Severity::Warning,
+            "W035",
+            format!("unknown field '{field}' in .on()"),
+            format!(
+                "available fields of '{event}': {}{}",
+                declared.join(", "),
+                super::suggest::did_you_mean(field, &declared)
+            ),
+        ));
+    }
+    for (at, severity, code, message, hint) in found {
+        v.emit_with_hint(severity, at, code, message, hint);
     }
 }
 
+/// Whether the stream `name` is declared above the stream `below`: the engine
+/// loads the streams in the order they are written.
+fn declared_above(program: &crate::ast::Program, name: &str, below: &str) -> bool {
+    program
+        .statements
+        .iter()
+        .find_map(|stmt| match &stmt.node {
+            Stmt::StreamDecl { name: declared, .. } if declared == name => Some(true),
+            Stmt::StreamDecl { name: declared, .. } if declared == below => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+/// The names `program` declares, reads or gives events: a stream a hint
+/// writes takes another.
+fn names_in(program: &crate::ast::Program) -> std::collections::BTreeSet<&str> {
+    let (reads, results) = super::names::stream_reads(program);
+    let mut names: std::collections::BTreeSet<&str> = program
+        .statements
+        .iter()
+        .filter_map(|stmt| match &stmt.node {
+            Stmt::StreamDecl { name, .. }
+            | Stmt::EventDecl { name, .. }
+            | Stmt::PatternDecl { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    names.extend(reads.values().chain(results.values()).flatten().copied());
+    names
+}
+
 /// What the engine runs on a join's matches: each match goes through
-/// `.where()`, `.select()`, `.emit()`, `.to()` and the like. It skipped
-/// `.print()`, `.log()` and `.pattern()` there, and ran
-/// `.aggregate()` on each match alone, since the join's `.window()` keeps
-/// the sources' events for matching and no window gathers the matches
-/// (H36). Each is refused (E016).
+/// `.where()`, `.select()`, `.emit()`, `.to()`, `.process()` and `.alert()`.
+/// Any other operator on the join is refused (E016): it reads the matches
+/// from another stream. The join's `.window()` says how far apart the events
+/// of a match can be, and no window gathers its matches.
 fn join_ops(v: &mut Validator, ops: &[StreamOp], op_spans: &[Span], span: Span) {
+    const RUNS: &str =
+        "a join runs `.where()`, `.select()`, `.emit()`, `.to()`, `.process()` and `.alert()` on \
+         each match";
+    const NOT_RUN: &str = "a join does not run it";
+    const READ_IT: &str = "for another operator, read the join from another stream";
     for (i, op) in ops.iter().enumerate() {
-        let (name, why) = match op {
+        let (name, why, hint) = match op {
             StreamOp::Aggregate(_) => (
                 ".aggregate()",
-                "it aggregates each match alone: the join's `.window()` keeps the sources' \
-                 events for matching, and no window gathers the matches",
+                "it would aggregate each match alone: no window gathers the matches, and the \
+                 join's `.window()` says how far apart the events of one can be",
+                "to aggregate the matches, read the join from a stream with a time window: \
+                 `stream Totals = Matches.window(5m).aggregate(n: count())`, where `Matches` is \
+                 the join",
             ),
             StreamOp::PartitionBy(_) => (
                 ".partition_by()",
-                "the join keys its sources by `.on()`, and the engine would also gather its \
-                 matches in a window by partition",
+                "`.on()` keys the join, and no window gathers its matches",
+                "to partition the matches, read the join from another stream",
             ),
-            StreamOp::Print(_) => (".print()", "the engine skips it after a join"),
-            StreamOp::Log(_) => (".log()", "the engine skips it after a join"),
-            StreamOp::Pattern(_) => (".pattern()", "the engine skips it after a join"),
+            StreamOp::Print(_) => (".print()", NOT_RUN, READ_IT),
+            StreamOp::Log(_) => (".log()", NOT_RUN, READ_IT),
+            StreamOp::Pattern(_) => (".pattern()", NOT_RUN, READ_IT),
             _ => continue,
         };
-        let mut hint =
-            "a join runs `.where()`, `.select()`, `.emit()` and `.to()` on each match".to_string();
-        if matches!(op, StreamOp::Aggregate(_)) {
-            hint.push_str(
-                "; to aggregate the matches, read the join from a stream with a time window: \
-                 `stream Totals = Matches.window(5m).aggregate(n: count())`, where `Matches` is \
-                 the join",
-            );
-        }
         v.emit_with_hint(
             Severity::Error,
             op_spans.get(i).copied().unwrap_or(span),
             super::join::JOIN_ON,
             format!("`{name}` on a join: {why}"),
-            hint,
+            format!("{RUNS}; {hint}"),
         );
     }
 }
@@ -991,10 +1061,9 @@ fn enrich_args(v: &mut Validator, spec: &crate::ast::EnrichSpec, span: Span) {
 
 /// `.allowed_lateness()` drops the input events that come too late, before
 /// the stream reads them. What another stream emits is not one: on a
-/// stream that reads another stream (its source, a branch of a merge or a
-/// join, a step of its sequence, a `.not()`, a step of the named pattern it
-/// reads), it would not apply to what that stream sends, so it is refused
-/// (E024).
+/// stream that reads another stream (its source, a branch of a merge, a
+/// step of its sequence, a `.not()`, a step of the named pattern it reads),
+/// it would not apply to what that stream sends, so it is refused (E024).
 ///
 /// The stream's own sequence is the exception. There a step or a `.not()`
 /// that names a stream which only filters an event type reads that type,
@@ -1003,9 +1072,8 @@ fn enrich_args(v: &mut Validator, spec: &crate::ast::EnrichSpec, span: Span) {
 /// it does when the filter is written in the step. A named pattern's steps
 /// are not: there the late event was counted and matched anyway.
 ///
-/// A join's source with no operator is the other: the join reads the
-/// event type it reads, by that type ([`super::join::Read::plain`]), and
-/// the lateness drops a late event of it (N3 of the recheck of #333).
+/// On a join it is the join's own, for the events of each of its sources,
+/// whatever they are: how far behind it reads their clocks.
 fn lateness_on_events(
     v: &mut Validator,
     program: &crate::ast::Program,
@@ -1033,10 +1101,7 @@ fn lateness_on_events(
             .iter()
             .map(|d| (d.source.as_str(), Input::Emitted))
             .collect(),
-        StreamSource::Join(clauses) => clauses
-            .iter()
-            .map(|c| (c.source.as_str(), Input::JoinSource))
-            .collect(),
+        StreamSource::Join(_) => return,
         StreamSource::Sequence(decl) => decl
             .steps
             .iter()
@@ -1067,7 +1132,6 @@ fn lateness_on_events(
         v.symbols.streams.contains_key(*name)
             && match input {
                 Input::OwnStep => !filters_an_event_type(v, program, name, stream_at),
-                Input::JoinSource => !join_reads_its_type(v, program, name, stream_at),
                 Input::Emitted => true,
             }
     }) else {
@@ -1093,37 +1157,9 @@ fn lateness_on_events(
 enum Input {
     /// A step or a `.not()` of the stream's own sequence.
     OwnStep,
-    /// A source of the stream's join.
-    JoinSource,
     /// What the stream named so emits: a merge branch, a `sequence()` step,
     /// a named pattern's step, or the source of a stream with no `->`.
     Emitted,
-}
-
-/// The statements declared above `stream_at`, as a join compiled there
-/// sees them: the engine loads the streams in the order they are written.
-fn declared_above(program: &crate::ast::Program, stream_at: Span) -> &[Spanned<Stmt>] {
-    let above = program
-        .statements
-        .iter()
-        .position(|stmt| stmt.span == stream_at)
-        .unwrap_or(program.statements.len());
-    &program.statements[..above]
-}
-
-/// Whether a join declared at `stream_at` reads its source `name` at the
-/// event type `name` reads: a stream declared above it with no operator.
-fn join_reads_its_type(
-    v: &Validator,
-    program: &crate::ast::Program,
-    name: &str,
-    stream_at: Span,
-) -> bool {
-    let patterns = &v.symbols.patterns;
-    super::join::declared_read(declared_above(program, stream_at), name, &|read| {
-        patterns.contains_key(read)
-    })
-    .is_some_and(|read| read.plain)
 }
 
 /// Whether the stream `name`, declared above `stream_at`, does nothing but
