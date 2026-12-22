@@ -1926,6 +1926,7 @@ enum Piece<'t, 'e> {
 fn template_pieces<'t, 'e>(
     template: &'t str,
     event: &'e Event,
+    ctx: &SequenceContext,
     paid: bool,
     mut each: impl FnMut(Piece<'t, 'e>) -> Option<()>,
 ) -> Option<()> {
@@ -1947,7 +1948,11 @@ fn template_pieces<'t, 'e>(
         if paid {
             pay_steps(1u64.saturating_add((name.len() / WALK) as u64))?;
         }
-        let read = event.path(name.split('.'));
+        let mut names = name.split('.').peekable();
+        if name.contains('.') {
+            names.next_if(|first| ctx.names_the_event(first));
+        }
+        let read = event.path(names);
         match read.or_else(|| event.get(name).map(Cow::Borrowed)) {
             Some(value) => {
                 each(Piece::Read(value))?;
@@ -1973,6 +1978,7 @@ fn template_pieces<'t, 'e>(
 pub(crate) fn eval_fields(
     fields: &[(Arc<str>, Expr)],
     event: &Event,
+    ctx: &SequenceContext,
     functions: &FxHashMap<String, UserFunction>,
     bindings: &FxHashMap<String, Value>,
     into: &mut Event,
@@ -1983,7 +1989,7 @@ pub(crate) fn eval_fields(
         let mut left_out = 0;
         let mut takes = false;
         for (name, expr) in fields {
-            match eval_inner(expr, event, SequenceContext::empty(), functions, bindings) {
+            match eval_inner(expr, event, ctx, functions, bindings) {
                 Some(value) => {
                     takes |= takes_bytes(&value);
                     into.data.insert(Arc::clone(name), value);
@@ -2026,6 +2032,7 @@ pub(crate) fn print_line(
     exprs: &[Expr],
     stream_name: &str,
     event: &Event,
+    ctx: &SequenceContext,
     functions: &FxHashMap<String, UserFunction>,
 ) -> String {
     use std::fmt::Write as _;
@@ -2068,7 +2075,7 @@ pub(crate) fn print_line(
             return Some(());
         }
         for (i, expr) in exprs.iter().enumerate() {
-            let value = eval_inner(expr, event, SequenceContext::empty(), functions, &names);
+            let value = eval_inner(expr, event, ctx, functions, &names);
             if is_cut() {
                 return None;
             }
@@ -2112,6 +2119,7 @@ pub(crate) fn print_line(
 pub(crate) fn log_text(
     event: &Event,
     data: Option<&Expr>,
+    ctx: &SequenceContext,
     functions: &FxHashMap<String, UserFunction>,
 ) -> Option<String> {
     let names = FxHashMap::default();
@@ -2119,7 +2127,7 @@ pub(crate) fn log_text(
         let Some(data) = data else {
             return debug_paid(event.data.values(), OutputFields(event));
         };
-        match eval_ref(data, event, SequenceContext::empty(), functions, &names) {
+        match eval_ref(data, event, ctx, functions, &names) {
             Some(value) => display_paid(&value),
             None if is_cut() => None,
             None => Some(String::new()),
@@ -2172,7 +2180,11 @@ fn debug_paid<'v>(
 /// put in for each `{name}`. A step for each 256 bytes of the template and
 /// of the text put in, and for each `{`. `None` when it was cut, which
 /// counts in [`calls_cut`].
-pub(crate) fn alert_message(template: Option<&str>, event: &Event) -> Option<String> {
+pub(crate) fn alert_message(
+    template: Option<&str>,
+    event: &Event,
+    ctx: &SequenceContext,
+) -> Option<String> {
     use std::fmt::Write as _;
     evaluation(None, || {
         let Some(template) = template else {
@@ -2187,7 +2199,7 @@ pub(crate) fn alert_message(template: Option<&str>, event: &Event) -> Option<Str
         };
         pay_walk(template.len())?;
         let mut len = template.len();
-        template_pieces(template, event, true, |piece| {
+        template_pieces(template, event, ctx, true, |piece| {
             if let Piece::Read(value) = piece {
                 let text = match &*value {
                     // Written quoted.
@@ -2204,7 +2216,7 @@ pub(crate) fn alert_message(template: Option<&str>, event: &Event) -> Option<Str
         })?;
         pay_string(len)?;
         let mut message = String::with_capacity(len);
-        template_pieces(template, event, false, |piece| {
+        template_pieces(template, event, ctx, false, |piece| {
             match piece {
                 Piece::Text(text) => message.push_str(text),
                 Piece::Read(value) => write!(message, "{value}").ok()?,
@@ -3956,8 +3968,8 @@ fn eval_inner(
 }
 
 /// `object.member`. A name `object` is, in this order: one the program binds
-/// (a parameter, a variable), an entry of whose map is read; in the
-/// condition of a step, an alias of the pattern, which reads the event a run
+/// (a parameter, a variable), an entry of whose map is read; the alias of the
+/// stream's source, which names the event at hand; in the condition of a step, an alias of the pattern, which reads the event a run
 /// holds under it, and has no value before it holds one
 /// ([`SequenceContext::aliases`]); and what the event at hand has under it
 /// ([`Event::member`]). The first that has the name decides, whether it has
@@ -3984,6 +3996,7 @@ fn member_of(
                 Some(value) => value,
                 None => {
                     let value = match ctx.get(name) {
+                        _ if ctx.names_the_event(name) => read(event, member),
                         Some(captured) => read(captured, member),
                         None if ctx.is_alias(name) => None,
                         None => event.member_with(name, member, type_text),
@@ -4464,6 +4477,7 @@ impl ProgramExprEvaluator {
                 .collect(),
             previous: None,
             aliases: self.before.aliases.clone(),
+            source: None,
         })
     }
 }
@@ -4757,17 +4771,16 @@ mod tests {
             .with_field("a", "{b}")
             .with_field("b", "x")
             .with_field("n", 2i64);
+        let alert =
+            |template, event: &Event| alert_message(template, event, SequenceContext::empty());
         // The text of `a` holds `{b}`: put in as written, not read again. A
         // name the event does not carry, and a `{` closed by nothing, are
         // left as written.
         assert_eq!(
-            alert_message(Some("seen {a} then {b}, {n} {c} {"), &event).as_deref(),
+            alert(Some("seen {a} then {b}, {n} {c} {"), &event).as_deref(),
             Some("seen \"{b}\" then \"x\", 2 {c} {")
         );
-        assert_eq!(
-            alert_message(Some("plain"), &event).as_deref(),
-            Some("plain")
-        );
+        assert_eq!(alert(Some("plain"), &event).as_deref(), Some("plain"));
         // Without a template, the fields as `{:?}` writes them, in their
         // output form: the reserved time field only when it says `true`.
         use varpulis_core::event_time::{as_output, TIME_UNREADABLE_FIELD};
@@ -4777,12 +4790,13 @@ mod tests {
             as_output(&mut shown);
             assert_eq!(shown.data.len(), 3 + usize::from(said));
             let expected = format!("{:?}", shown.data);
-            assert_eq!(alert_message(None, &stamped), Some(expected));
+            assert_eq!(alert(None, &stamped), Some(expected));
         }
     }
 
     /// A name in braces reads what an expression reads by it: the time and
-    /// the type of the event, a step's, and what is inside a map.
+    /// the type of the event, a step's, what is inside a map, and the event
+    /// itself by the alias `s` of its source.
     #[test]
     fn an_alert_message_reads_a_name_as_an_expression_does() {
         let at = |ms| chrono::DateTime::from_timestamp_millis(ms).unwrap();
@@ -4799,18 +4813,23 @@ mod tests {
             .with_field("meta", Value::map(meta))
             .with_field("J.Order.id", 3i64)
             .made_of(vec![taken]);
+        let ctx = SequenceContext {
+            source: Some("s".into()),
+            ..SequenceContext::default()
+        };
         for (template, message) in [
             ("{event_type} at {timestamp}", "\"S\" at 9000"),
             ("{b.v} of {b.LEN}", "8 of 2"),
             ("{b.event_type} at {b.timestamp}", "\"B\" at 8000"),
             ("{meta.site.city} {J.Order.id}", "\"Lyon\" 3"),
+            ("{s.meta.site.city} {s.timestamp} {s}", "\"Lyon\" 9000 {s}"),
             (
                 "{b} {b.w} {meta.site.x} {b.v.x}",
                 "{b} {b.w} {meta.site.x} {b.v.x}",
             ),
         ] {
             assert_eq!(
-                alert_message(Some(template), &event).as_deref(),
+                alert_message(Some(template), &event, &ctx).as_deref(),
                 Some(message)
             );
         }
@@ -4834,9 +4853,10 @@ mod tests {
         let values: Vec<Expr> = ops[0].expressions().into_iter().cloned().collect();
         let at = chrono::DateTime::from_timestamp_millis(5000).unwrap();
         let event = Event::new_at("A", at).with_field("v", 4i64);
-        let line = print_line(&values, "S", &event, functions);
+        let ctx = SequenceContext::empty();
+        let line = print_line(&values, "S", &event, ctx, functions);
         assert_eq!(line, "8 \"A\" 5000 null");
-        let logged = |data| log_text(&event, Some(data), functions).unwrap();
+        let logged = |data| log_text(&event, Some(data), ctx, functions).unwrap();
         let logged: Vec<String> = values.iter().map(logged).collect();
         assert_eq!(logged, ["8", "\"A\"", "5000", ""]);
     }
@@ -5396,11 +5416,11 @@ mod tests {
         let long = "f".repeat(512);
         let (short_events, long_events) = (taken("f"), taken(&long));
         // A name of 512 bytes takes two steps more for each event it is
-        // looked up in, and two more where the names are read.
+        // looked up in.
         for name in ["collect", "sum", "stddev"] {
             assert_eq!(
                 steps(&of_b(name, &long), &long_events) - steps(&of_b(name, "f"), &short_events),
-                2 + 100 * 2,
+                100 * 2,
                 "{name}"
             );
         }

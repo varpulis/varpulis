@@ -24,7 +24,8 @@ static TIME_AND_TYPE: LazyLock<[Arc<str>; 2]> =
 /// took. `None` when it is no name, when the program binds the name (a
 /// parameter, a variable), which comes first, and when the name is an alias
 /// of the pattern whose condition is read: `event` is then judged for it, not
-/// yet a match of it. A source of a join is no step.
+/// yet a match of it. The alias of the stream's source names `event` whole.
+/// A source of a join is no step.
 fn step<'e>(
     expr: &Expr,
     event: &'e Event,
@@ -38,7 +39,11 @@ fn step<'e>(
         return None;
     }
     pay_walk(name.len())?;
-    if bindings.contains_key(name) || ctx.get(name).is_some() || ctx.is_alias(name) {
+    if bindings.contains_key(name)
+        || ctx.names_the_event(name)
+        || ctx.get(name).is_some()
+        || ctx.is_alias(name)
+    {
         return None;
     }
     let part = event.part(name)?;

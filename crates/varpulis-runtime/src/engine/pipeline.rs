@@ -285,6 +285,7 @@ fn made_of(
 fn execute_op_sync(
     op: &mut RuntimeOp,
     stream_name: &Arc<str>,
+    context: &SequenceContext,
     sase_engine: &mut Option<crate::sase::SaseEngine>,
     hamlet_aggregator: &mut Option<crate::hamlet::HamletAggregator>,
     shared_hamlet_ref: &Option<Arc<std::sync::Mutex<crate::hamlet::HamletAggregator>>>,
@@ -303,13 +304,8 @@ fn execute_op_sync(
         RuntimeOp::WhereExpr(expr) | RuntimeOp::Having(expr) => {
             let mut without_value = 0u64;
             current_events.retain(|e| {
-                let (keep, no_value) = evaluator::filter_verdict(
-                    expr,
-                    e.as_ref(),
-                    SequenceContext::empty(),
-                    functions,
-                    empty_vars(),
-                );
+                let (keep, no_value) =
+                    evaluator::filter_verdict(expr, e.as_ref(), context, functions, empty_vars());
                 if no_value {
                     without_value += 1;
                 }
@@ -463,6 +459,7 @@ fn execute_op_sync(
                 evaluator::eval_fields(
                     &config.fields,
                     event.as_ref(),
+                    context,
                     functions,
                     empty_vars(),
                     &mut new_event,
@@ -559,6 +556,7 @@ fn execute_op_sync(
                 evaluator::eval_fields(
                     &config.fields,
                     event.as_ref(),
+                    context,
                     functions,
                     empty_vars(),
                     &mut new_event,
@@ -569,7 +567,8 @@ fn execute_op_sync(
 
         RuntimeOp::Print(config) => {
             for event in current_events.iter() {
-                let line = evaluator::print_line(&config.exprs, stream_name, event, functions);
+                let line =
+                    evaluator::print_line(&config.exprs, stream_name, event, context, functions);
                 // On stderr: stdout is the host's, for its results. A line
                 // that cannot be written is lost, and the run goes on.
                 let _ = writeln!(std::io::stderr(), "[PRINT] {line}");
@@ -587,7 +586,7 @@ fn execute_op_sync(
                 };
                 // Written under an evaluation's budget: a text cut short
                 // reads `null`, as a value cut short does.
-                let data = evaluator::log_text(event, config.data.as_ref(), functions)
+                let data = evaluator::log_text(event, config.data.as_ref(), context, functions)
                     .unwrap_or_else(|| evaluator::CUT_TEXT.to_string());
                 let msg = evaluator::OneLine(msg);
 
@@ -865,7 +864,7 @@ fn execute_op_sync(
                     evaluator::eval_expr_with_functions(
                         expr,
                         event.as_ref(),
-                        SequenceContext::empty(),
+                        context,
                         functions,
                         empty_vars(),
                     );
@@ -880,7 +879,7 @@ fn execute_op_sync(
             for event in current_events.iter() {
                 // A message cut is not logged, and counts in `calls_cut`.
                 let template = config.message_template.as_deref();
-                if let Some(message) = evaluator::alert_message(template, event) {
+                if let Some(message) = evaluator::alert_message(template, event, context) {
                     let message = evaluator::OneLine(message);
                     tracing::info!(target: PROGRAM_LOG_TARGET, stream = %stream_name, "Alert: {message}");
                 }
@@ -961,6 +960,7 @@ pub fn execute_pipeline_sync(
         execute_op_sync(
             op,
             &stream.name_arc,
+            &stream.context,
             &mut stream.sase_engine,
             &mut stream.hamlet_aggregator,
             &stream.shared_hamlet_ref,
@@ -1015,15 +1015,18 @@ mod tests {
 
     use super::evaluator;
     use crate::event::Event;
+    use crate::sequence::SequenceContext;
     use crate::EvalBudget;
 
     fn print_line(exprs: &[Expr], stream: &str, event: &Event) -> String {
-        evaluator::print_line(exprs, stream, event, &rustc_hash::FxHashMap::default())
+        let none = rustc_hash::FxHashMap::default();
+        evaluator::print_line(exprs, stream, event, SequenceContext::empty(), &none)
     }
 
     fn log_text(event: &Event, field: &str) -> Option<String> {
         let data = Expr::Ident(field.to_string());
-        evaluator::log_text(event, Some(&data), &rustc_hash::FxHashMap::default())
+        let none = rustc_hash::FxHashMap::default();
+        evaluator::log_text(event, Some(&data), SequenceContext::empty(), &none)
     }
 
     #[test]

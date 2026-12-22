@@ -14,6 +14,7 @@ use varpulis_core::ast::{
 use varpulis_core::validate::args::{duration_ns, literal, render, source_text};
 
 use super::error::EngineError;
+use crate::sequence::SequenceContext;
 
 /// `source` and `ops` with every duration argument evaluated, and each
 /// `.where()` written before a `->` made the condition of the step it
@@ -71,7 +72,7 @@ pub(super) fn resolve(
     }
     step_conditions(stream, &mut source, &mut out)?;
     completing_conditions(&source, &mut out);
-    plain_alias(&mut source, &mut out);
+    read_plain_alias(&mut source, &mut out);
     // A sequence starts with an event type or a stream: the sequence
     // compiler takes no other first step, and dropped the `->`.
     if varpulis_core::validate::names::takes_no_step(&source)
@@ -86,21 +87,35 @@ pub(super) fn resolve(
     Ok((source, out))
 }
 
-/// On a stream with no `->`, the alias of its source names the event the
-/// stream reads: `A as a .where(a.x > 5)` reads the event's `x`. It read
-/// nothing before: the evaluator looks an alias up in a match, and a plain
-/// stream has none, so the `.where()` never passed and the `.emit()` left
-/// the field out.
-fn plain_alias(source: &mut StreamSource, ops: &mut [StreamOp]) {
+/// The alias of the source of a stream with no `->`, which names the event
+/// the stream reads: `A as a .where(a.x > 5)` reads the event's `x`.
+fn plain_alias<'a>(source: &'a StreamSource, ops: &[StreamOp]) -> Option<&'a str> {
     if ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_))) {
-        return;
+        return None;
     }
-    let alias = match source {
+    match source {
         StreamSource::IdentWithAlias { alias, .. }
         | StreamSource::IdentWithFilterAndAlias {
             alias: Some(alias), ..
-        } => alias.clone(),
-        _ => return,
+        } => Some(alias),
+        _ => None,
+    }
+}
+
+/// What the expressions of a stream are evaluated in. A function they call,
+/// and the text of an `.alert()`, read the alias of its source.
+pub(super) fn context(source: &StreamSource, ops: &[StreamOp]) -> SequenceContext {
+    SequenceContext {
+        source: plain_alias(source, ops).map(Into::into),
+        ..SequenceContext::default()
+    }
+}
+
+/// What the expressions of the stream read through that alias, read of the
+/// event ([`read_alias_as_event`]).
+fn read_plain_alias(source: &mut StreamSource, ops: &mut [StreamOp]) {
+    let Some(alias) = plain_alias(source, ops).map(str::to_string) else {
+        return;
     };
     if let StreamSource::IdentWithFilterAndAlias { filter, .. } = source {
         read_alias_as_event(filter, &alias);

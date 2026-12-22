@@ -49,6 +49,10 @@ pub struct SequenceContext {
     /// `None` outside a step's condition.
     #[doc(hidden)]
     pub aliases: Option<std::sync::Arc<[String]>>,
+    /// The alias of the source of a stream with no `->`, `s` in `A as s`: it
+    /// names the event at hand.
+    #[doc(hidden)]
+    pub source: Option<std::sync::Arc<str>>,
 }
 
 /// PERF: Static empty context for read-only operations (avoids allocation)
@@ -87,6 +91,13 @@ impl SequenceContext {
         self.aliases
             .as_ref()
             .is_some_and(|aliases| aliases.iter().any(|alias| alias == name))
+    }
+
+    /// Whether `name` is the alias of the source, which names the event at
+    /// hand.
+    #[inline]
+    pub(crate) fn names_the_event(&self, name: &str) -> bool {
+        self.source.as_deref() == Some(name)
     }
 }
 

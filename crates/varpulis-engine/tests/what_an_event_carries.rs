@@ -692,6 +692,49 @@ fn a_stream_reads_the_type_and_the_time_of_its_events() {
     check(vpl, MIXED, &[json!({ "v": 1 }), json!({ "v": 3 })]);
 }
 
+/// On a stream with no `->`, the alias of the source names the event in the
+/// body of a function too, wherever the stream calls it. A parameter of that
+/// name comes first.
+#[test]
+fn the_alias_of_a_source_names_its_event_in_the_body_of_a_function() {
+    let program = |operators: &str| {
+        format!(
+            "fn v() -> any:\n    return s.v\n\n\
+             fn of() -> any:\n    return s.event_type\n\n\
+             fn other(s: any) -> any:\n    return s.v\n\n\
+             fn give():\n    emit Given(v: s.v, at: s.timestamp)\n\n\
+             stream S = B as s\n    {operators}\n"
+        )
+    };
+    for (operators, expected) in [
+        (
+            ".emit(v: v(), of: of(), other: other({ v: 7 }))",
+            [2, 4, 5]
+                .map(|v| json!({ "v": v, "of": "B", "other": 7 }))
+                .to_vec(),
+        ),
+        (
+            ".where(v() > 2)\n    .select(v: s.v, twice: [v(), v()])\n    .emit(v: s.v, twice: twice)",
+            [4, 5]
+                .map(|v| json!({ "v": v, "twice": [v, v] }))
+                .to_vec(),
+        ),
+        (
+            ".window(3)\n    .aggregate(top: max(v()), n: count(distinct(v())))\n    \
+             .emit(top: top, n: n)",
+            vec![json!({ "top": 5.0, "n": 3 })],
+        ),
+        (
+            ".process(give())",
+            [(2, 1), (4, 3), (5, 3)]
+                .map(|(v, at)| json!({ "v": v, "at": millis(at) }))
+                .to_vec(),
+        ),
+    ] {
+        check(&program(operators), MIXED, &expected);
+    }
+}
+
 /// A pattern by the type or by the time of its events takes the events that
 /// share it.
 #[test]

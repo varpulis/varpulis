@@ -470,6 +470,7 @@ impl Engine {
             operations: runtime_ops,
             aggregates: Box::default(),
             step_aliases,
+            context: super::at_load::context(source, ops),
             sase_engine,
             filters_read: self.filters_read(source, ops),
             join_buffer,
@@ -947,15 +948,17 @@ impl Engine {
                     // (the load registers them first), which an
                     // expression evaluated per event may call (H38).
                     let functions: compiler::Functions = Arc::new(self.functions.clone());
+                    let context = super::at_load::context(source, ops);
                     for item in items {
                         // A field the aggregator cannot compute is an error
                         // of the program. It used to be left out of every
                         // result with only a log line, so `.where()` and
                         // `.emit()` after it read a field that never came.
-                        let Some((func, field)) = compiler::compile_agg_expr_with_functions(
+                        let Some((func, field)) = compiler::compile_aggregate(
                             &item.expr,
                             &self.udf_registry,
                             &functions,
+                            &context,
                         ) else {
                             let hint = match item.expr {
                                 varpulis_core::ast::Expr::Ident(_)

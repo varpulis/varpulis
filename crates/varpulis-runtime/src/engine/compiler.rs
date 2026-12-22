@@ -14,25 +14,27 @@ use crate::aggregation::{
     Percentile, StdDev, Sum, P50, P95, P99,
 };
 use crate::sase::{CompareOp, Predicate, SasePattern};
+use crate::sequence::SequenceContext;
 
 /// The functions a program declares, which an aggregate's expression may
 /// call (H38).
 pub type Functions = std::sync::Arc<rustc_hash::FxHashMap<String, super::UserFunction>>;
 
 /// Compile an aggregate expression into an AggregateFunc, with no user
-/// function: [`compile_agg_expr_with_functions`] gives it the program's.
+/// function: [`compile_aggregate`] gives it the program's.
 pub fn compile_agg_expr(
     expr: &varpulis_core::ast::Expr,
 ) -> Option<(Box<dyn crate::aggregation::AggregateFunc>, Option<String>)> {
-    compile_agg_expr_in(expr, &Functions::default())
+    compile_agg_expr_in(expr, &Functions::default(), SequenceContext::empty())
 }
 
 /// [`compile_agg_expr`], where an expression evaluated per event,
-/// `max(sq(x))`, calls the program's `functions`. It was evaluated with
-/// none, so a user function had no value there (H38).
+/// `max(sq(x))`, calls the program's `functions`, in the `context` of its
+/// stream.
 fn compile_agg_expr_in(
     expr: &varpulis_core::ast::Expr,
     functions: &Functions,
+    context: &SequenceContext,
 ) -> Option<(Box<dyn crate::aggregation::AggregateFunc>, Option<String>)> {
     use varpulis_core::ast::{Arg, BinOp, Expr, UnaryOp};
 
@@ -105,7 +107,8 @@ fn compile_agg_expr_in(
                                             Box::new(CountDistinct),
                                             e.clone(),
                                         )
-                                        .with_functions(std::sync::Arc::clone(functions)),
+                                        .with_functions(std::sync::Arc::clone(functions))
+                                        .within(context),
                                     ),
                                     None,
                                 )),
@@ -191,7 +194,7 @@ fn compile_agg_expr_in(
                 "percentile" => Box::new(Percentile::new(quantile?)),
                 other => {
                     // Fallback: check UdfRegistry for custom aggregate UDFs
-                    // (checked by compile_agg_expr_with_functions; standard path logs warning)
+                    // (checked by compile_aggregate; standard path logs warning)
                     warn!("Unknown aggregation function: {}", other);
                     return None;
                 }
@@ -201,7 +204,8 @@ fn compile_agg_expr_in(
                 Some(expr) => Some((
                     Box::new(
                         crate::aggregation::ProjectedAggregate::new(agg_func, expr)
-                            .with_functions(std::sync::Arc::clone(functions)),
+                            .with_functions(std::sync::Arc::clone(functions))
+                            .within(context),
                     ),
                     None,
                 )),
@@ -234,8 +238,8 @@ fn compile_agg_expr_in(
                 return None;
             }
 
-            let (left_func, left_field) = compile_agg_expr_in(left, functions)?;
-            let (right_func, right_field) = compile_agg_expr_in(right, functions)?;
+            let (left_func, left_field) = compile_agg_expr_in(left, functions, context)?;
+            let (right_func, right_field) = compile_agg_expr_in(right, functions, context)?;
 
             let expr_agg =
                 ExprAggregate::new(left_func, left_field, agg_op, right_func, right_field);
@@ -252,14 +256,15 @@ fn compile_agg_expr_in(
 
 /// The aggregate `expr` writes and the field it reads: a built-in one, else
 /// one of `udf_registry`'s. An expression evaluated per event calls the
-/// program's `functions`.
-pub fn compile_agg_expr_with_functions(
+/// program's `functions`, in the `context` of its stream.
+pub(super) fn compile_aggregate(
     expr: &varpulis_core::ast::Expr,
     udf_registry: &crate::udf::UdfRegistry,
     functions: &Functions,
+    context: &SequenceContext,
 ) -> Option<(Box<dyn crate::aggregation::AggregateFunc>, Option<String>)> {
     // Try built-in first
-    if let Some(result) = compile_agg_expr_in(expr, functions) {
+    if let Some(result) = compile_agg_expr_in(expr, functions, context) {
         return Some(result);
     }
 
