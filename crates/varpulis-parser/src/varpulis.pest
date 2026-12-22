@@ -378,6 +378,9 @@ type_decl = { &kw_type ~ "type" ~ identifier ~ ("=" ~ type_expr | ":" ~ (INDENT 
 
 type_annotation = { ":" ~ type_expr }
 
+// Each level of a type is read once: `optional_type` tries only the types no
+// alternative before it reads. A `?` after an array, a map or a stream is
+// read by `field`, and nowhere else.
 type_expr = {
     array_type
     | map_type
@@ -393,7 +396,7 @@ array_type = { "[" ~ type_expr ~ "]" }
 map_type = { "{" ~ type_expr ~ ":" ~ type_expr ~ "}" }
 tuple_type = { "(" ~ type_expr ~ ("," ~ type_expr)+ ~ ")" }
 stream_type = { "Stream" ~ "<" ~ type_expr ~ ">" }
-optional_type = { (primitive_type | named_type | array_type | map_type | stream_type) ~ "?" }
+optional_type = { (primitive_type | named_type) ~ "?" }
 named_type = { identifier }
 
 // ============================================================================

@@ -15,6 +15,7 @@ use pest::iterators::Pairs;
 use pest::{Parser, Token};
 
 use crate::error::ParseError;
+use crate::opaque::{opaque_at, Kind as OpaqueKind};
 use crate::pest_parser::{Rule, VarpulisParser};
 use crate::source_map::SourceMap;
 
@@ -294,33 +295,29 @@ impl Walk<'_> {
         if gap.is_empty() {
             return;
         }
-        match self.open.last().map(|o| o.rule) {
-            Some(Rule::INDENT | Rule::DEDENT) => return,
-            // A string may hold anything, line ends included.
-            Some(Rule::string) => {
-                self.last_code = Some(pos - 1);
-                return;
-            }
-            _ => {}
+        if matches!(
+            self.open.last().map(|o| o.rule),
+            Some(Rule::INDENT | Rule::DEDENT)
+        ) {
+            return;
         }
         let bytes = gap.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
+            // A string or a name between backticks may hold anything, and a
+            // comment is no code.
+            if let Some(opaque) = opaque_at(gap, i) {
+                if opaque.kind != OpaqueKind::Comment {
+                    self.last_code = Some(at + opaque.end - 1);
+                } else if gap[i..opaque.end].contains('\n') {
+                    self.line_start = true;
+                }
+                i = opaque.end;
+                continue;
+            }
             match bytes[i] {
                 b' ' | b'\t' | b'\r' => {}
                 b'\n' => self.line_start = true,
-                b'#' => {
-                    i += gap[i..].find('\n').unwrap_or(gap.len() - i);
-                    continue;
-                }
-                b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                    let end = gap[i + 2..].find("*/").map_or(gap.len(), |n| i + n + 4);
-                    if gap[i..end].contains('\n') {
-                        self.line_start = true;
-                    }
-                    i = end;
-                    continue;
-                }
                 byte => {
                     if self.line_start {
                         self.line_start = false;

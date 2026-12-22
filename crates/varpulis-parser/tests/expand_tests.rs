@@ -1,7 +1,9 @@
 //! Integration tests for compile-time loop expansion
 
+use varpulis_core::ast::{Expr, Program, Stmt};
+use varpulis_core::validate::diagnostic_position;
 use varpulis_parser::expand::expand_declaration_loops;
-use varpulis_parser::parse;
+use varpulis_parser::{parse, ParseError};
 
 #[test]
 fn test_expand_mandelbrot_contexts() {
@@ -156,4 +158,460 @@ fn test_expanded_stream_args_match_original() {
         expanded.contains(".process(compute_tile(2 * 250, 1 * 250, 250, 256))"),
         "Tile12 should have col=2, row=1 offsets"
     );
+}
+
+// ----------------------------------------------------------------------
+// A loop's body keeps every byte of its code
+// ----------------------------------------------------------------------
+
+fn parsed(source: &str) -> Program {
+    parse(source).unwrap_or_else(|e| panic!("{e}\n{source}"))
+}
+
+/// The statements of `source`, but for their spans, which say where each is
+/// written: a loop's copies are written in its body.
+fn statements(source: &str) -> Vec<String> {
+    let mut statements = format!("{:?}", parsed(source).statements);
+    while let Some(start) = statements.find("Span {") {
+        let end = start + statements[start..].find('}').unwrap() + 1;
+        statements.replace_range(start..end, "");
+    }
+    statements.split("Spanned").map(str::to_string).collect()
+}
+
+/// The strings that the `let` and `const` declarations of `source` hold, by
+/// name.
+fn strings(source: &str) -> Vec<(String, String)> {
+    parsed(source)
+        .statements
+        .iter()
+        .filter_map(|s| match &s.node {
+            Stmt::VarDecl {
+                name,
+                value: Expr::Str(value),
+                ..
+            }
+            | Stmt::ConstDecl {
+                name,
+                value: Expr::Str(value),
+                ..
+            } => Some((name.clone(), value.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The line, the column, the message and the hint of the error `source` is
+/// refused with, after checking that its position is that line and column.
+fn refusal(source: &str) -> (usize, usize, String, String) {
+    match parse(source) {
+        Err(ParseError::Located {
+            line,
+            column,
+            position,
+            message,
+            hint,
+        }) => {
+            assert_eq!(diagnostic_position(source, position), (line, column));
+            (line, column, message, hint.unwrap_or_default())
+        }
+        other => panic!("expected a located error, got {other:?}\n{source}"),
+    }
+}
+
+#[test]
+fn a_copy_leaves_out_the_indentation_of_the_bodys_first_line_and_no_more() {
+    let written_out = "context c0\nstream S0 = E0\n    .where(x > 0)\n\
+                       context c1\nstream S1 = E1\n    .where(x > 1)\n";
+    for indent in ["  ", "    ", "         ", "\t", "\t\t", "\t  ", " \t"] {
+        for further in ["    ", " ", "\t"] {
+            let source = format!(
+                "for i in 0..2:\n{indent}context c{{i}}\n{indent}stream S{{i}} = E{{i}}\n\
+                 {indent}{further}.where(x > {{i}})\n"
+            );
+            let copy =
+                |i: usize| format!("context c{i}\nstream S{i} = E{i}\n{further}.where(x > {i})\n");
+            assert_eq!(
+                expand_declaration_loops(&source).unwrap(),
+                copy(0) + &copy(1)
+            );
+            assert_eq!(statements(&source), statements(written_out), "{source:?}");
+        }
+    }
+}
+
+#[test]
+fn a_block_in_a_body_keeps_its_shape() {
+    let source = "for i in 1..3:\n  fn f{i}(x: int) -> int:\n    if x > {i}:\n        return x * {i}\n    return {i}\n";
+    let written_out = "fn f1(x: int) -> int:\n  if x > 1:\n      return x * 1\n  return 1\nfn f2(x: int) -> int:\n  if x > 2:\n      return x * 2\n  return 2\n";
+    assert_eq!(expand_declaration_loops(source).unwrap(), written_out);
+    assert_eq!(statements(source), statements(written_out));
+}
+
+#[test]
+fn a_body_line_that_does_not_begin_as_the_first_does_is_refused() {
+    // Four spaces less than the first line of the body.
+    let source = "let a = 1\nfor i in 0..2:\n        context a{i}\n    context b{i}\n";
+    assert_eq!(
+        refusal(source),
+        (
+            4,
+            5,
+            "in the body of the `for` loop on line 2, a line begins with the indentation of the \
+             first, line 3: 8 spaces; this one begins with 4 spaces"
+                .to_string(),
+            "indent it with 8 spaces, then more if it needs it; a line that is not indented is \
+             after the loop"
+                .to_string()
+        )
+    );
+    // One space less, after lines that are indented further.
+    let source = "for i in 0..2:\n    stream S{i} = E\n        .where(x > 1)\n   .emit(x: x)\n";
+    let (line, column, message, _) = refusal(source);
+    assert_eq!((line, column), (4, 4), "{message}");
+    // A tab is not four spaces, nor eight, and an order is one.
+    for (first, other, want, has) in [
+        ("\t", "    ", "1 tab", "4 spaces"),
+        ("    ", "\t", "4 spaces", "1 tab"),
+        ("\t  ", "  \t", "1 tab and 2 spaces", "2 spaces and 1 tab"),
+        ("  \t", "  ", "2 spaces and 1 tab", "2 spaces"),
+    ] {
+        let source = format!("for i in 0..2:\n{first}let a{{i}} = 1\n{other}let b{{i}} = 2\n");
+        let (line, column, message, _) = refusal(&source);
+        assert_eq!((line, column), (3, 1 + other.len()), "{source:?}");
+        assert_eq!(
+            message,
+            format!(
+                "in the body of the `for` loop on line 1, a line begins with the indentation of \
+                 the first, line 2: {want}; this one begins with {has}"
+            )
+        );
+    }
+    // It is refused whatever the loop writes, nothing included.
+    refusal("for i in 0..0:\n    let a{i} = 1\n  let b{i} = 2\n");
+    // With `\r\n` line ends as well.
+    let source = "for i in 0..2:\r\n    let a{i} = 1\r\n  let b{i} = 2\r\n";
+    assert_eq!(refusal(source).0, 3);
+}
+
+/// The lines of a loop in a loop's body are told as the source has them:
+/// its own lines, and the whole of their indentation.
+#[test]
+fn a_nested_loops_body_is_read_as_any_other() {
+    let source = "for i in 0..2:\n    for j in 0..2:\n          context a{i}{j}\n          context b{i}{j}\n    context c{i}\n";
+    assert_eq!(
+        expand_declaration_loops(source).unwrap(),
+        "context a00\ncontext b00\ncontext a01\ncontext b01\ncontext c0\n\
+         context a10\ncontext b10\ncontext a11\ncontext b11\ncontext c1\n"
+    );
+    let source = "let a = 1\nfor i in 0..2:\n    for j in 0..2:\n        context a{i}{j}\n      context b{i}{j}\n";
+    let (line, column, message, _) = refusal(source);
+    assert_eq!((line, column), (5, 7));
+    assert_eq!(
+        message,
+        "in the body of the `for` loop on line 3, a line begins with the indentation of the \
+         first, line 4: 8 spaces; this one begins with 6 spaces"
+    );
+}
+
+/// A line that holds only a comment is no code: it may be indented as it
+/// likes, and does not end the body.
+#[test]
+fn a_comment_in_a_body_may_be_indented_as_it_likes() {
+    let written_out =
+        "stream S0 = E\n    .where(x > 0)\nstream S1 = E\n    .where(x > 1)\nlet a = 1\n";
+    for comment in [
+        "# note",
+        "  # note",
+        "            # note",
+        "\t# note",
+        "/* note */",
+        "  /* a */ /* b */ # c",
+        "/* note\n   over\n\nlines */",
+        "  /* note\nfor j in 0..3:\n  */",
+    ] {
+        let source = format!(
+            "for i in 0..2:\n{comment}\n    stream S{{i}} = E\n{comment}\n        .where(x > {{i}})\n{comment}\nlet a = 1\n"
+        );
+        assert_eq!(statements(&source), statements(written_out), "{source}");
+        // Whole, but for the body's indentation when it has it.
+        let expanded = expand_declaration_loops(&source).unwrap();
+        let copied = comment.strip_prefix("    ").unwrap_or(comment);
+        assert_eq!(
+            expanded.matches(&format!("\n{copied}\n    .where")).count(),
+            2,
+            "{expanded}"
+        );
+    }
+}
+
+/// A comment that is not indented and has no code of the body after it is
+/// after the loop, and so is the code that ends its last line.
+#[test]
+fn a_comment_after_the_body_is_after_the_loop() {
+    for (after, expanded) in [
+        (
+            "# note\ncontext last\n",
+            "context c0\ncontext c1\n# note\ncontext last\n",
+        ),
+        (
+            "/* note\n\n    over lines */\ncontext last\n",
+            "context c0\ncontext c1\n/* note\n\n    over lines */\ncontext last\n",
+        ),
+        (
+            "/* note\n    */ context last\n",
+            "context c0\ncontext c1\n/* note\n    */ context last\n",
+        ),
+        // A blank line and an indented comment go with the line before them.
+        (
+            "\n    # {i}\n\n# note\n    # {i}\ncontext last\n",
+            "context c0\n\n# 0\n\ncontext c1\n\n# 1\n\n# note\n    # {i}\ncontext last\n",
+        ),
+    ] {
+        let source = format!("for i in 0..2:\n    context c{{i}}\n{after}");
+        assert_eq!(expand_declaration_loops(&source).unwrap(), expanded);
+        assert_eq!(
+            statements(&source),
+            statements("context c0\ncontext c1\ncontext last\n"),
+            "{source}"
+        );
+    }
+    // Code after the end of a comment goes with the line the comment starts
+    // on, and is neither checked nor cut.
+    for source in [
+        "for i in 0..2:\n    context c{i} /* note\n*/ context d{i}\ncontext last\n",
+        "for i in 0..2:\n  /* note\n*/ context c{i}\n    context d{i}\ncontext last\n",
+        "for i in 0..2:\n    context c{i}\n# one\n  /* two\n */ context d{i}\ncontext last\n",
+        "for i in 0..2:\n    context c{i}\n\t/* two\n*/ context d{i}\n# one\ncontext last\n",
+    ] {
+        assert_eq!(
+            statements(source),
+            statements("context c0\ncontext d0\ncontext c1\ncontext d1\ncontext last\n"),
+            "{source}"
+        );
+    }
+}
+
+/// A line that begins inside a string is the string's, whatever its
+/// indentation, and so are the blanks at the end of the line before it.
+#[test]
+fn a_string_over_lines_is_whole_in_each_copy() {
+    for quote in ['"', '\''] {
+        let inside = "a  \n  # {i}\n\nfor j in 0..2:\n    x{j}\n\t/* \n      if x:\n        b  ";
+        let source = format!(
+            "for i in 0..2:\n    let s{{i}} = {quote}{inside}{quote}\n    let t{{i}} = \"t\"\nlet last = {quote}{inside}{quote}\n"
+        );
+        let copy = |i: &str| inside.replace("{i}", i);
+        assert_eq!(
+            strings(&source),
+            [
+                ("s0".to_string(), copy("0")),
+                ("t0".to_string(), "t".to_string()),
+                ("s1".to_string(), copy("1")),
+                ("t1".to_string(), "t".to_string()),
+                ("last".to_string(), inside.to_string()),
+            ],
+            "{source}"
+        );
+        // A line of a file with `\r\n` line ends ends there too.
+        assert_eq!(strings(&source.replace('\n', "\r\n")), strings(&source));
+    }
+}
+
+#[test]
+fn a_string_or_a_comment_a_body_leaves_open_is_refused() {
+    // The quotes of two copies would close each other.
+    for (body, mark, what) in [
+        ("let s{i} = \"", "\"", "string"),
+        ("let s{i} = \"\n", "\"", "string"),
+        ("let s{i} = 'a\n\n  b {i}\nlet t = 1\n", "'", "string"),
+        ("let s{i} = 1 /* a\n", "*/", "comment"),
+    ] {
+        let source = format!("let a = 1\nfor i in 0..2:\n    {body}");
+        let (line, column, message, hint) = refusal(&source);
+        assert_eq!(
+            (line, column),
+            (3, 5 + body.find(['"', '\'', '/']).unwrap())
+        );
+        assert_eq!(
+            message,
+            format!("a {what} that starts in the body of the `for` loop on line 2 has no end")
+        );
+        assert_eq!(hint, format!("close it with `{mark}`"));
+    }
+}
+
+/// An empty line, or one of blanks only, ends nothing and is not checked.
+#[test]
+fn an_empty_line_in_a_body_is_kept_as_one() {
+    let written_out = "context a0\ncontext b0\ncontext a1\ncontext b1\n";
+    for blank in ["", " ", "  \t ", "                "] {
+        for line_end in ["\n", "\r\n"] {
+            let source = format!(
+                "for i in 0..2:\n{blank}\n    context a{{i}}\n{blank}\n{blank}\n    context b{{i}}\n{blank}\n"
+            )
+            .replace('\n', line_end);
+            assert_eq!(
+                expand_declaration_loops(&source).unwrap(),
+                "\ncontext a0\n\n\ncontext b0\n\n\ncontext a1\n\n\ncontext b1\n\n"
+            );
+            assert_eq!(statements(&source), statements(written_out), "{source:?}");
+        }
+    }
+}
+
+/// An error in a copy is where the body has it, past what the copy keeps
+/// whole or leaves out.
+#[test]
+fn an_error_in_a_copy_is_where_the_body_has_it() {
+    // The text that is wrong, the only `??` of the program.
+    for before in [
+        "",
+        "    let b{i} = \"é\n  b\n\n      c\"\n",
+        "# a comment\n    /* another\n  one */\n",
+        "\n    # {i} {i}\n",
+        "    for j in 0..2:\n        let c{i}{j} = '\n {j}'\n",
+    ] {
+        for value in ["0", "{i}{i}", "\"\n   \" + {i}"] {
+            for line_end in ["\n", "\r\n"] {
+                let source =
+                    format!("let a = 1\nfor i in 0..2:\n{before}    let d{{i}} = {value} ?? 1\n")
+                        .replace('\n', line_end);
+                let (line, column, message, _) = refusal(&source);
+                assert_eq!(
+                    (line, column),
+                    diagnostic_position(&source, source.find("??").unwrap()),
+                    "{message}\n{source}"
+                );
+            }
+        }
+    }
+    // In the body of a loop in a loop's.
+    let source = "for i in 0..2:\n  for j in 0..2:\n\tlet a = 1\n";
+    let (line, column, message, _) = refusal(source);
+    assert_eq!((line, column), (3, 2), "{message}");
+    let source = "for i in 0..2:\n  for j in 0..2:\n   let a{i} = '\n {j}' + {i} ?? {j}\n";
+    let (line, column, _, _) = refusal(source);
+    assert_eq!(
+        (line, column),
+        diagnostic_position(source, source.find("??").unwrap())
+    );
+}
+
+// ----------------------------------------------------------------------
+// What is a loop
+// ----------------------------------------------------------------------
+
+/// The expansion reads code: a `for` line in a comment or a string is the
+/// comment's or the string's.
+#[test]
+fn a_loop_in_a_comment_or_a_string_is_not_one() {
+    let source = "/*\nfor i in 0..2:\n    context c{i}\n*/\nlet a = 1\n";
+    assert_eq!(expand_declaration_loops(source).unwrap(), source);
+    assert_eq!(statements(source), statements("let a = 1\n"));
+    for quote in ['"', '\''] {
+        let inside = "\nfor i in 0..2:\n    context c{i}\n";
+        let source =
+            format!("let a = {quote}{inside}{quote}\nfor i in 0..1:\n    let b{{i}} = \"b\"\n");
+        assert_eq!(
+            strings(&source),
+            [
+                ("a".to_string(), inside.to_string()),
+                ("b0".to_string(), "b".to_string())
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_comment_may_follow_the_first_line_of_a_loop() {
+    for comment in ["  # two", " /* two */", "# for x in 0..9:", "  "] {
+        let source = format!("for i in 0..2:{comment}\n    context c{{i}}\n");
+        assert_eq!(
+            statements(&source),
+            statements("context c0\ncontext c1\n"),
+            "{source}"
+        );
+    }
+    // Not one that ends in the body: the grammar refuses the line.
+    assert!(parse("for i in 0..2: /* two\n  */\n    context c{i}\n").is_err());
+}
+
+#[test]
+fn a_loop_whose_range_it_cannot_count_through_is_refused_at_its_line() {
+    let refused = |range: &str| {
+        let source = format!("let a = 1\nfor i in {range}:\n    context c{{i}}\n");
+        let (line, column, message, _) = refusal(&source);
+        assert_eq!((line, column), (2, 1), "{range}: {message}");
+        message
+    };
+    assert_eq!(refused("5..2"), "the range `5..2` ends before it starts");
+    assert_eq!(
+        refused("0..10001"),
+        "the range `0..10001` holds 10001 values, and a `for` loop takes at most 10000"
+    );
+    assert_eq!(
+        refused("0..=9223372036854775807"),
+        "`0..=9223372036854775807` holds the largest integer, and a loop ends after its last value"
+    );
+    assert_eq!(
+        refused("0..9223372036854775808"),
+        "`9223372036854775808` does not fit: the bound of a `for` loop goes from \
+         -9223372036854775808 to 9223372036854775807"
+    );
+    // A range that ends where it starts holds nothing, as `3..=2` does.
+    for range in ["3..3", "3..=2", "-1..-1"] {
+        let source = format!("for i in {range}:\n    context c{{i}}\nlet a = 1\n");
+        assert_eq!(statements(&source), statements("let a = 1\n"), "{range}");
+    }
+    // The bounds of a loop in a loop may come from the outer one.
+    assert_eq!(
+        statements("for i in 0..3:\n    for j in 0..{i}:\n        context c{i}{j}\n"),
+        statements("context c10\ncontext c20\ncontext c21\n")
+    );
+    // One that runs backwards for a value is refused where it is written.
+    let source = "for i in 0..3:\n    for j in 1..{i}:\n        context c{i}{j}\n";
+    let (line, column, message, _) = refusal(source);
+    assert_eq!((line, column), (2, 5));
+    assert_eq!(message, "the range `1..0` ends before it starts");
+}
+
+#[test]
+fn a_loop_takes_ten_thousand_values() {
+    let program = parsed("for i in 0..10000:\n    let a = 1\n");
+    assert_eq!(program.statements.len(), 10_000);
+}
+
+/// What the loops of a program write is bounded, whatever their number of
+/// values: the error says by how much, at the loop that goes past it.
+#[test]
+fn what_the_loops_of_a_program_write_is_bounded() {
+    let loops = |values: usize| {
+        format!("let a = 1\nfor i in 0..{values}:\n    let a{{i}} = 1\nfor i in 0..{values}:\n    let b{{i}} = 1\n")
+    };
+    assert_eq!(parsed(&loops(4_000)).statements.len(), 8_001);
+    let (line, column, message, hint) = refusal(&loops(5_000));
+    assert_eq!((line, column), (4, 1));
+    assert_eq!(
+        message,
+        "this `for` loop takes the program past the 1500000 bytes its declaration loops may write"
+    );
+    assert_eq!(
+        hint,
+        "give the loops fewer values, or a shorter body; what they write is every copy of their \
+         bodies and a record of where it comes from"
+    );
+}
+
+#[test]
+fn a_loops_variable_that_is_not_a_name_is_refused() {
+    for var in ["(a, b)", "2x", "if", "a.b", "`a`"] {
+        let source = format!("for {var} in 0..2:\n    context c\n");
+        let (line, column, message, _) = refusal(&source);
+        assert_eq!((line, column), (1, 1));
+        assert_eq!(
+            message,
+            format!("the variable of a `for` loop is a name, and `{var}` is not one")
+        );
+    }
 }

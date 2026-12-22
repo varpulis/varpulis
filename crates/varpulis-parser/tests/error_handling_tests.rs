@@ -226,7 +226,7 @@ fn test_fuzz_timeout_regression_nested_unclosed_brackets() {
 /// `if_expr` recurses through `expr` back into `primary_expr` with no bracket,
 /// so the bracket-only pre-scan let `if if if ... 1` through. At ~18 pest stack
 /// frames per token that overflows the stack, which aborts the process: not a
-/// catchable panic, so the parser's own guard thread and 10s timeout cannot
+/// catchable panic, so the parser's own guard thread and timeout cannot
 /// intervene. Reachable from two unauthenticated HTTP routes.
 ///
 /// Fail-before: with only bracket counting, this input aborts the test binary.
@@ -448,4 +448,95 @@ fn block_header_with_trailing_comment() {
         "{:?}",
         varpulis_parser::parse(src).err()
     );
+}
+
+/// An integer literal that the place it stands in cannot hold is refused:
+/// the error names it, says what it may be, and points at it. The largest
+/// that fits is read as written.
+#[test]
+fn an_integer_literal_that_does_not_fit_is_refused_where_it_stands() {
+    let stream = "stream S = E\n    ";
+    // The program before the literal and after it, what the error calls it,
+    // the largest that fits, and the one after.
+    let (count, id, int) = (usize::MAX as u128, i32::MAX as u128, i64::MAX as u128);
+    for (before, after, what, max) in [
+        (
+            "context c (cores: [0, ".into(),
+            "])\n",
+            "a context's core",
+            count,
+        ),
+        (
+            format!("{stream}.any("),
+            ")\n",
+            "the count of `.any()`",
+            count,
+        ),
+        (
+            format!("{stream}.score(model: \"m\", inputs: [a], outputs: [b], batch_size: "),
+            ")\n",
+            "`batch_size`",
+            count,
+        ),
+        (
+            format!("{stream}.score(model: \"m\", inputs: [a], outputs: [b], device: "),
+            ")\n",
+            "`device`",
+            id,
+        ),
+        (
+            format!("{stream}.score(model: \"m\", inputs: [a], outputs: [b], device_id: "),
+            ", gpu: true)\n",
+            "`device_id`",
+            id,
+        ),
+        (
+            "config c {\n    n: ".into(),
+            "\n}\n",
+            "an integer here",
+            int,
+        ),
+        ("config c { n: [1, ".into(), "] }\n", "an integer here", int),
+        (
+            "connector C = mqtt (host: \"h\", port: ".into(),
+            ")\n",
+            "an integer here",
+            int,
+        ),
+        (format!("{stream}.to(C, n: "), ")\n", "an integer here", int),
+    ] {
+        let source = format!("{before}{max}{after}");
+        let program = parse(&source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+        let ast = format!("{:?}", program.statements);
+        assert!(ast.contains(&max.to_string()), "{ast}");
+
+        for literal in [(max + 1).to_string(), "9".repeat(40)] {
+            let source = format!("let a = 1\n{before}{literal}{after}");
+            match parse(&source) {
+                Err(varpulis_parser::ParseError::Located {
+                    line,
+                    column,
+                    position,
+                    message,
+                    ..
+                }) => {
+                    assert_eq!(
+                        message,
+                        format!("`{literal}` does not fit: {what} goes from 0 to {max}")
+                    );
+                    assert!(source[position..].starts_with(&literal), "{source}");
+                    assert_eq!(
+                        varpulis_core::validate::diagnostic_position(&source, position),
+                        (line, column)
+                    );
+                }
+                other => panic!("{other:?}\n{source}"),
+            }
+        }
+    }
+    // In an expression, where the error names it as well.
+    assert!(parse(&format!("let x = {int}\n")).is_ok());
+    let literal = (int + 1).to_string();
+    let error = parse(&format!("let x = {literal}\n")).unwrap_err();
+    assert!(error.to_string().contains(&literal), "{error}");
 }

@@ -50,6 +50,9 @@ stream TempExec = SysmonProcessCreate
 const QUOTE = 'it''s'   # it's
 ```
 
+A string may run over several lines. Its value keeps each as it is written,
+blanks included, with a line feed between two of them.
+
 ## Composite Types
 
 ### Arrays
@@ -144,6 +147,12 @@ stream Summary = Trades
     )  # Stream<{avg_price: float, total_volume: int}>
     .emit(avg_price: avg_price, total_volume: total_volume)
 ```
+
+## Nesting
+
+A type nests at most 10 levels, as brackets do everywhere: each `[`, `{`,
+`(` and `Stream<` is one, those the type stands in included. A deeper one is
+refused.
 
 ## Type Inference
 

@@ -271,6 +271,10 @@ fn block_spans_end_at_their_last_code() {
     let src = "event E:\n    a: int  # the \"a\" field\n    # more\nstream S = E\n";
     assert_eq!(statement_texts(src)[0], "event E:\n    a: int");
 
+    // Nor are the blanks after it, whatever they are.
+    let src = "event E:\n    a: int \u{a0}\t\u{b}\u{3000}\nstream S = E\n";
+    assert_eq!(statement_texts(src)[0], "event E:\n    a: int");
+
     // Nested blocks closing on the same line, and blocks closed by the end
     // of the file.
     let src = "fn f(x: int) -> int:\n    if x > 1:\n        return x\n\n    # done\n\nfn g() -> str:\n    return \"#\" # tail\n\n# end\n";

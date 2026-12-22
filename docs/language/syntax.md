@@ -11,6 +11,9 @@
 */
 ```
 
+A line that begins inside a multi-line comment, or inside a string, opens
+and closes no block, whatever its indentation.
+
 ## Lines and statements
 
 A line ends at a line feed, alone or after a carriage return (`\r\n`). A
@@ -58,9 +61,10 @@ A line the statement cannot end without goes on at any indentation: after
 inside a bracket the statement opened, and a line that starts with a sign
 no statement starts with, such as `.`, `+` or `->`.
 
-The body of a declaration loop (`for i in 0..3:` at the top level) is
-copied once for each value, and a line in it that starts with `(`, `[` or
-`-` continues only a statement of its own copy, whatever its indentation.
+The body of a [declaration loop](#declaration-loops) (`for i in 0..3:` at
+the top level) is copied once for each value, and a line in it that starts
+with `(`, `[` or `-` continues only a statement of its own copy, whatever
+its indentation.
 A loop's variable at the start of a line counts as its value, `-1` for
 `{i}` when `i` is -1.
 
@@ -942,6 +946,53 @@ while condition:
 (0 to `n - 1`) counts through it without building a list. Each pass of a
 loop is a step of the evaluation's budget, and a loop has no other bound:
 one that runs past the budget is cut.
+
+### Declaration loops
+
+At the top level, a `for` over a range of integers writes declarations: its
+body is copied once for each value, with the value written for each `{i}`,
+and the program is read then.
+
+```vpl
+event Reading:
+    sensor: int
+    value: float
+
+for i in 1..=3:
+    stream Hot{i} = Reading
+        .where(sensor == {i} and value > 80.0)
+        .emit(alert: "sensor {i} is hot", value: value)
+```
+
+This declares the streams `Hot1`, `Hot2` and `Hot3`.
+
+- **The range** is `START..END`, or `START..=END` to take `END` as well, and
+  its bounds are integers. One that ends where it starts has no value and
+  writes nothing. One that ends before it starts is refused, and so is a
+  `..=` up to the largest integer.
+- **The variable** is a name. `{i}` stands for its value anywhere in the
+  body: in a name, in an expression, in a string.
+- **The body** is the indented lines after the `for` line, up to the first
+  line of code that is not indented. Each line of code in it begins with the
+  same blanks as the first, tab for tab and space for space, and a copy
+  leaves those out and keeps everything after them. A line that begins
+  otherwise is refused, with the indentation it should have.
+- **Strings and comments** are copied whole: a line that begins inside a
+  string or a `/* */` comment is not code, and a line that holds only a
+  comment may be indented as you like. A string or a comment that starts in
+  the body and has no end is refused. A `for` line inside a string or a
+  comment is not a loop.
+- **A loop in a loop's body** may use the outer variable, in its range too:
+  `for j in 0..{i}:`. Loops nest at most 9 levels deep.
+- **How much they write** is bounded: a loop takes at most 10 000 values,
+  and the loops of a program write at most 1 500 000 bytes. At each level of
+  loops, a copy counts its text, 16 bytes, and on each line 48 bytes for each
+  value and each stretch of text before, between and after the values: the
+  record that lets an error point at the line you wrote. A body of one short
+  line with one `{i}`, such as `context tile{i}`, takes about 175 bytes a
+  value.
+
+A loop past a bound is refused, and the error is on its `for` line.
 
 ### What an evaluation may spend
 

@@ -36,11 +36,14 @@ fn plausible_vpl() -> impl Strategy<Value = String> {
 }
 
 proptest! {
-    /// The parser must never panic on arbitrary input.
+    /// The parser must never panic on arbitrary input. `parse` reports a
+    /// panic of its thread as an internal error; any other error is fine.
     #[test]
     fn parser_never_panics(source in arbitrary_source()) {
-        // We only care that this doesn't panic — errors are fine.
-        let _ = varpulis_parser::parse(&source);
+        if let Err(error) = varpulis_parser::parse(&source) {
+            let error = error.to_string();
+            prop_assert!(!error.contains("internal error"), "{error}\n{source:?}");
+        }
     }
 
     /// Plausible VPL programs should parse successfully.

@@ -64,6 +64,19 @@ impl OffsetMap {
         self.passes.push((start, self.out_len));
     }
 
+    /// The bytes the map takes, counted as on a 64-bit machine on any
+    /// machine, so that what is bounded by them is the same everywhere.
+    pub(crate) fn size(&self) -> usize {
+        const RUN: usize = 48;
+        const PASS: usize = 16;
+        #[cfg(target_pointer_width = "64")]
+        const _: () = assert!(
+            size_of::<Run>() == RUN && size_of::<(usize, usize)>() == PASS,
+            "a run or a copy takes other than what is counted"
+        );
+        self.runs.len() * RUN + self.passes.len() * PASS
+    }
+
     /// The copy of a loop's body that holds `pos`, a position in the output.
     fn pass_holding(&self, pos: usize) -> Option<(usize, usize)> {
         let after = self.passes.partition_point(|&(start, _)| start <= pos);

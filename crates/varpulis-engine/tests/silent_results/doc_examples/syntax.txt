@@ -264,3 +264,17 @@ expect:
 Sorted { sensor: "a", value: 120.0 }
 Sorted { sensor: "b" }
 Alerts { sensor: "a", value: 120.0 }
+
+example: stream Hot{i} = Reading
+says: Declaration loops: "its body is copied once for each value, with the
+  value written for each `{i}`"; "`START..=END` to take `END` as well"; "This
+  declares the streams `Hot1`, `Hot2` and `Hot3`." Sensors 1 and 3 read past
+  80.0, sensor 2 does not, and no stream reads sensor 4.
+events:
+@0s Reading { sensor: 1, value: 90.0 }
+@1s Reading { sensor: 2, value: 70.0 }
+@2s Reading { sensor: 3, value: 95.5 }
+@3s Reading { sensor: 4, value: 99.0 }
+expect:
+Hot1 { alert: "sensor 1 is hot", value: 90.0 }
+Hot3 { alert: "sensor 3 is hot", value: 95.5 }
