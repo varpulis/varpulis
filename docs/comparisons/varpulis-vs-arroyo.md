@@ -274,7 +274,6 @@ For a security team maintaining a catalog of MITRE ATT&CK detection rules, **the
 - **Single Rust binary, ~15 MB.** No JVM, no Postgres, no external metadata store. Run from a laptop or as a container, scale out via the built-in Coordinator/Workers cluster mode.
 - **SASE+ NFA pattern engine.** Sequences, Kleene closures, negation, partition_by, and temporal windows are first-class.
 - **Forecasting built in.** `.forecast()` uses Probabilistic Suffix Trees + Hawkes process intensity to predict pattern completion before the final event arrives.
-- **Hybrid row/columnar execution.** Apache Arrow for vectorised aggregation paths, row-oriented for SASE+ pattern matching. The engine picks per operator based on batch size.
 - **State in memory**, given to the host as a snapshot and restored from one. The host stores the bytes and delivers the results: in Vejas, a snapshot every few seconds and at-least-once delivery.
 - **Independent open source** with no managed-service vendor overlay.
 

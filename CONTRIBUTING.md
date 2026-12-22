@@ -219,7 +219,6 @@ Optional subsystems are gated behind feature flags; `scripts/feature-matrix.py` 
 
 | Flag of `varpulis-runtime` | Description |
 |------|-------------|
-| `arrow` | Columnar aggregation (on by default; the command, `varpulis-engine` and the browser build turn it off) |
 | `binary-codec` | Snapshots in MessagePack |
 | `onnx`, `gpu` | ONNX models in `.score()`, on a GPU with `gpu` |
 | `wasm-udf` | Functions of a program in WASM |

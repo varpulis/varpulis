@@ -40,17 +40,15 @@ MSRV toolchain to ensure tests (not just compilation) pass.
 
 ## Feature Flags
 
-`arrow` is on by default. The others are off: enable one with
+Every feature is off by default: enable one with
 `-p <crate> --features <flag>`.
 
 | Crate | Feature | Description | Key Dependency |
 |-------|---------|-------------|----------------|
-| `varpulis-runtime` | `arrow` | Columnar aggregation; the command, `varpulis-engine` and the browser build turn it off | `arrow-array 58` |
 | `varpulis-runtime` | `binary-codec` | Snapshots in MessagePack | `rmp-serde 1.3` |
 | `varpulis-runtime` | `onnx` | ONNX models in `.score()` | `ort 2.0.0-rc.12` |
 | `varpulis-runtime` | `gpu` | ONNX models on a GPU (implies `onnx`) | `ort` |
 | `varpulis-runtime` | `wasm-udf` | Functions of a program in WASM | `varpulis-wasm` |
-| `varpulis-runtime` | `wasm` | The browser build (`wasm32-unknown-unknown`) | |
 | `varpulis-wasm` | `smartmodule` | The host of WASM functions | `wasmtime 48` |
 
 > **MSRV exception:** `wasmtime 48` declares `rust-version = 1.95`, and no

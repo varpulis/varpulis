@@ -42,12 +42,6 @@ SKIP = {
     # the code behind them is compiled by the jobs that own those crates.
     "bench": "criterion harness toggle, no code of its own",
     "iai-bench": "iai-callgrind harness toggle, needs valgrind on the runner",
-    # Covered more directly by a dedicated job than by a host-target build.
-    "wasm": "built on wasm32 by the WASM Build job, via varpulis-engine-wasm",
-    # On by default, so every ordinary check/test/clippy job already has it on.
-    # Listed rather than auto-detected: a feature leaving `default` should
-    # force a visible edit here, not silently drop out of CI.
-    "arrow": "in varpulis-runtime's default set",
 }
 
 

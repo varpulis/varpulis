@@ -84,8 +84,7 @@ pub struct Run {
     /// ([`Run::pending_negations`]): its latest event's time when it began
     /// to watch them, the first event of the closure for an absence after a
     /// closure (`A -> all X -> NOT B -> C`). A forbidden event the run
-    /// hides is inside them when stamped at or after it
-    /// ([`Run::absence_sees`]).
+    /// hides is inside them when stamped at or after it.
     pub absences_from: Option<DateTime<Utc>>,
 }
 
@@ -242,22 +241,8 @@ impl Run {
     /// from the closure's first event (`A -> all X -> NOT B -> C`): a B
     /// stamped between two Xs is inside it. After a single step the absence
     /// starts at the run's latest event, and no hidden event is inside it.
-    pub fn absence_sees(
-        &self,
-        event: &varpulis_core::Event,
-        evaluator: Option<&dyn ExprEvaluator>,
-    ) -> bool {
-        self.absences_from
-            .is_none_or(|from| event.timestamp >= from)
-            && self
-                .pending_negations
-                .iter()
-                .any(|n| n.is_violated_by(event, &self.captured, evaluator))
-    }
-
-    /// [`Run::absence_sees`], the parts of each forbidden event's condition
-    /// that read the event alone being those the engine read once for the
-    /// event (`EventParts`).
+    /// The parts of each forbidden event's condition that read the event
+    /// alone are those the engine read once for the event (`EventParts`).
     pub(crate) fn absence_sees_in(
         &self,
         event: &varpulis_core::Event,
@@ -316,18 +301,6 @@ impl Run {
                 }
             }
         }
-    }
-
-    /// Set the partition key for SASEXT optimization.
-    pub fn with_partition(mut self, key: Value) -> Self {
-        self.partition_key = Some(key);
-        self
-    }
-
-    /// Set the wall-clock deadline for this run's WITHIN constraint.
-    pub fn with_deadline(mut self, deadline: Timestamp) -> Self {
-        self.deadline = Some(deadline);
-        self
     }
 
     /// Set event-time deadline based on timeout duration. A deadline past

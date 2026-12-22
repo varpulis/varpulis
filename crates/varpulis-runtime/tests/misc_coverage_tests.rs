@@ -1,7 +1,7 @@
 //! Miscellaneous coverage tests for multiple smaller modules.
 //!
 //! Targets uncovered paths in:
-//!   watermark.rs, worker_pool.rs, columnar.rs, join.rs, sequence.rs,
+//!   watermark.rs, worker_pool.rs, join.rs, sequence.rs,
 //!   hamlet/graph.rs, hamlet/graphlet.rs, hamlet/snapshot.rs,
 //!   hamlet/optimizer.rs, zdd_unified/propagation.rs, zdd_unified/nfa_zdd.rs
 
@@ -93,108 +93,6 @@ mod watermark_tests {
         tracker.observe_event("s1", base + chrono::Duration::seconds(3));
         let wm2 = tracker.effective_watermark().unwrap();
         assert_eq!(wm1, wm2);
-    }
-}
-
-// ===========================================================================
-// Module 3: columnar.rs — ColumnarBuffer, Column edge cases
-// ===========================================================================
-
-mod columnar_tests {
-    use varpulis_runtime::columnar::{Column, ColumnarBuffer};
-
-    use super::*;
-
-    #[test]
-    fn test_column_is_empty() {
-        let empty_float = Column::Float64(vec![]);
-        assert!(empty_float.is_empty());
-
-        let non_empty = Column::Int64(vec![1, 2]);
-        assert!(!non_empty.is_empty());
-    }
-
-    #[test]
-    fn test_column_as_bool() {
-        let col = Column::Bool(vec![Some(true), Some(false), None]);
-        let bools = col.as_bool().unwrap();
-        assert_eq!(bools.len(), 3);
-        assert_eq!(bools[0], Some(true));
-        assert_eq!(bools[2], None);
-    }
-
-    #[test]
-    fn test_column_as_string_on_wrong_type() {
-        let col = Column::Float64(vec![1.0]);
-        assert!(col.as_string().is_none());
-        assert!(col.as_bool().is_none());
-    }
-
-    #[test]
-    fn test_column_as_int64_on_wrong_type() {
-        let col = Column::String(vec![Some("hello".into())]);
-        assert!(col.as_int64().is_none());
-        assert!(col.as_float64().is_none());
-    }
-
-    #[test]
-    fn test_columnar_buffer_push_invalidates_cache() {
-        let mut buffer = ColumnarBuffer::new();
-        buffer.push(Arc::new(Event::new("T").with_field("x", 1.0)));
-
-        // Access column to populate cache
-        let _ = buffer.ensure_float_column("x");
-        assert!(buffer.has_column("x"));
-
-        // Push a new event — cache should be cleared
-        buffer.push(Arc::new(Event::new("T").with_field("x", 2.0)));
-        assert!(!buffer.has_column("x"));
-    }
-
-    #[test]
-    fn test_columnar_buffer_drain_more_than_available() {
-        let mut buffer = ColumnarBuffer::new();
-        buffer.push(Arc::new(Event::new("T")));
-        buffer.push(Arc::new(Event::new("T")));
-
-        // Drain more than available — should clamp to available
-        let drained = buffer.drain_front(100);
-        assert_eq!(drained.len(), 2);
-        assert!(buffer.is_empty());
-    }
-
-    #[test]
-    fn test_columnar_buffer_get_column_before_ensure() {
-        let buffer = ColumnarBuffer::new();
-        // get_column should return None if column was never extracted
-        assert!(buffer.get_column("nonexistent").is_none());
-    }
-
-    #[test]
-    fn test_columnar_buffer_ensure_int_column_missing_field() {
-        let mut buffer = ColumnarBuffer::new();
-        buffer.push(Arc::new(Event::new("T").with_field("name", "foo")));
-
-        // Requesting an int column for a string field should give i64::MIN
-        let ints = buffer.ensure_int_column("name");
-        assert_eq!(ints[0], i64::MIN);
-    }
-
-    #[test]
-    fn test_columnar_buffer_ensure_string_column_missing_field() {
-        let mut buffer = ColumnarBuffer::new();
-        buffer.push(Arc::new(Event::new("T").with_field("val", 42i64)));
-
-        // Requesting a string column for a missing field should give None
-        let strs = buffer.ensure_string_column("missing");
-        assert_eq!(strs[0], None);
-    }
-
-    #[test]
-    fn test_columnar_buffer_default() {
-        let buffer = ColumnarBuffer::default();
-        assert!(buffer.is_empty());
-        assert_eq!(buffer.len(), 0);
     }
 }
 

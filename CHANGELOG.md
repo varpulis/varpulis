@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed (breaking): the columnar path, and what nothing calls
+
+No result changes. A user of the crates changes this:
+
+- `varpulis-runtime` has no `arrow` feature and no feature on by default: an
+  aggregate reads the events of its window. Gone with it: `arrow_bridge`,
+  `columnar` (`ColumnarBuffer`, `Column`, `ColumnarAccess`,
+  `ColumnarCheckpoint`), `flush_columnar` of the windows,
+  `Aggregator::apply_columnar` and `apply_arrow`, the two methods of the same
+  names of `AggregateFunc`, and `apply_row` and `apply_columnar` of
+  `AggregatorState` and `PartitionedAggregatorState`, whose call is `apply`.
+- The `wasm` feature of `varpulis-runtime` is gone: a build for
+  `wasm32-unknown-unknown` names no feature.
+- Gone from `varpulis-runtime`: `TemperatureReading`, `HumidityReading` and
+  `HVACStatus`, `PartitionedSessionWindow::check_expired` (`close_through`),
+  `SessionWindow::advance_watermark` and `close_past` (`close_through`),
+  `graph_to_vpl`, `compile_agg_expr_with_udfs`, `EventFile` and
+  `EventFileParser::parse_file`, `engine::physical_plan`, and
+  `Engine::event_counters` (`Engine::metrics`), `is_stateless`,
+  `is_trace_enabled` and `physical_plan_summary`, `evaluator::EvalContext`
+  and `eval_expr_ctx` (`eval_expr_with_functions`).
+- Gone from `varpulis-core`: the modules `security` and `pagination`,
+  `event_time::is_output_form`, `into_output`, `into_output_event`,
+  `output_copy` and `output_batch` (`as_output` stays),
+  `validate::RichDiagnostic`, `validate::builtins::FORECAST_PARAMS` and
+  `ENRICH_PARAMS`, `limits::MAX_EVENT_PAYLOAD_BYTES` and
+  `Value::to_partition_key`.
+- Gone from the other crates: `Run::absence_sees`, `with_partition` and
+  `with_deadline`, `NegationConstraint::is_violated_by`,
+  `AndBranch::accepts_type`, `Timestamp::as_nanos_since_epoch`,
+  `EventTypeIndex::get_candidate_states`, `KleeneCapture::get_combination_captured`
+  (`varpulis-sase`); `remove_indent_markers` (`varpulis-parser`); `simd_sum`,
+  `simd_avg`, `simd_min`, `simd_max`, `extract_field_f64` and
+  `extract_field_f64_filtered`, and with them the dependency on
+  `varpulis-core` (`varpulis-simd`); `get_node_from_ref`,
+  `try_get_node_from_ref` and `try_get_node` (`varpulis-zdd`).
+
 ### Changed (breaking): a declaration loop keeps its body, and what bounds a parse is counted
 
 - A declaration loop (`for i in 0..3:` at the top level) copies its body
@@ -100,10 +137,11 @@ variant that is gone. A user of the other crates changes this:
 - Gone with them: contexts, tenants, the worker pool, backpressure, the
   Prometheus metrics, `health`, `simulator`, `stream`, `timer`, `testing` and
   `EventFilePlayer`.
+- So are the pause of the sources (`Engine::pause_sources`,
+  `resume_sources`), the fence of a cluster and `ReloadReport`.
 - The features `async-runtime`, `persistence`, `s3-state`,
-  `checkpoint-compression` and `encryption` are gone, `arrow` is the one
-  feature on by default, and five crates are no longer published:
-  `varpulis-connector-api`, `varpulis-connector-http`, `varpulis-connectors`,
+  `checkpoint-compression` and `encryption` are gone, and five crates are no
+  longer published: `varpulis-connector-api`, `varpulis-connector-http`, `varpulis-connectors`,
   `varpulis-enrichment` and `varpulis-dead-letter`.
 
 The entries below that speak of a context, a tenant, a reload, a sink, the
