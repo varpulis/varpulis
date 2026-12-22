@@ -39,8 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `stream Pairs = P`, then
   `stream All = Pairs.window(1h).aggregate(n: count())`.
 - With a key `user_id`, `user_id` reads the key on the match, and `user.id`
-  the field `id` of a step `user`. A key named `stream` or `match_count`
-  takes the place of the match's own field of that name.
+  the field `id` of a step `user`. A key named `stream`, `match_count` or
+  `event_type` takes the place of what the match has under that name.
 - `b.x` reads the field `x` of the last event the step `b` took, and has no
   value when that event has no `x`. A step that took no event has a
   `count(b)` and a `b.LEN` of 0. After the last step, a `.where()` with

@@ -32,7 +32,7 @@ use super::shapes::{By, Given, Key, Names, Shape, Taken, OF_A_MATCH};
 use super::suggest::suggest;
 use super::{Severity, Validator};
 use crate::ast::{Arg, BinOp, ConnectorParam, Expr};
-use crate::event::TIME_KEY;
+use crate::event::{every_event_has, TIME_KEY};
 use crate::span::Span;
 
 /// A name that no event read here holds.
@@ -375,7 +375,10 @@ fn check_own_field(v: &mut Validator, alias: &str, member: &str, event: &Shape<'
     }
     let read = format!("{alias}.{member}");
     let mut hint = if event.step(alias).is_some() {
-        through(alias, member, event)
+        format!(
+            "`{alias}` is the match here, by the alias of its source: its step `{alias}` is read \
+             as `{alias}.{read}`"
+        )
     } else if event.step(member).is_some() {
         format!("`{member}` is a step of the match: write `count({member})`, `{member}.x`")
     } else {
@@ -447,16 +450,21 @@ fn check_member(v: &mut Validator, object: &str, member: &str, at: At<'_, '_>, s
     let Names::Given(given) = &of.names else {
         return named_as_a_variable(v, &read, object, event, span);
     };
-    // A step read by the type of its event is refused as such (E039).
-    let by_type = |step: &Taken<'_>| step.event_type == object;
-    let of_a_match = matches!(&**given, [given] if matches!(given.by, By::Match));
-    if of_a_match && event.matched.iter().any(by_type) {
+    if is_type_of_a_step(object, event, given) {
         return;
     }
     let field = if itself { member } else { object };
     let hint = of_the_program(v, object)
         .unwrap_or_else(|| how_to_read(&read, branch.map(|_| object), field, of, given));
     refuse(v, &read, given, hint, span);
+}
+
+/// Whether `object` is the type of the event that a step of the match took,
+/// in the match's own stream: `object.x` is refused as such in the expressions
+/// of its operators (E039).
+fn is_type_of_a_step(object: &str, event: &Shape<'_>, given: Origins<'_, '_>) -> bool {
+    matches!(given, [given] if matches!(given.by, By::Match))
+        && event.matched.iter().any(|step| step.event_type == object)
 }
 
 /// `object.member`, where `object` is `event` and nothing else: the alias of
@@ -480,7 +488,7 @@ pub(super) fn check_text(v: &mut Validator, text: &str, at: At<'_, '_>, span: Sp
     let Mode::Event(event) = at.mode else {
         return;
     };
-    for name in named_in(text).filter(|name| !event.holds(name)) {
+    for name in named_in(text).filter(|name| !event.holds(name) && !every_event_has(name)) {
         // The value of a constant takes the place of its name in an
         // expression, and not in a text.
         let declared = v.symbols.variables.get(name);
@@ -490,10 +498,18 @@ pub(super) fn check_text(v: &mut Validator, text: &str, at: At<'_, '_>, span: Sp
                  `{name}: {name}`"
             );
             match &event.names {
-                Names::Given(given) => refuse(v, name, given, hint, span),
-                _ => may_be_carried(v, name, name, hint, event, span),
+                Names::Given(given) if !event.gives(name) => refuse(v, name, given, hint, span),
+                Names::Given(_) => {}
+                Names::Open => may_be_carried(v, name, name, hint, event, span),
             }
             continue;
+        }
+        if let (Names::Given(given), Some((object, _))) = (&event.names, name.split_once('.')) {
+            if event.step(object).is_none() && is_type_of_a_step(object, event, given) {
+                let hint = how_to_read(name, None, object, event, given);
+                refuse(v, name, given, hint, span);
+                continue;
+            }
         }
         let mut names = name.split('.').map(str::to_string);
         let first = Expr::Ident(names.next().unwrap_or_default());
@@ -792,8 +808,9 @@ fn near_name_of_a_match(name: &str) -> Option<String> {
         .or_else(|| suggest(name, &OF_A_MATCH))
 }
 
-/// How to read what `read`, `_count_b` or `_first_b.x`, looks like: the
-/// events of the step `b`, or their number, which are no field of the match.
+/// How to read what `read`, `_count_b`, `_first_b.x` or `_agg_sum_b_x`, looks
+/// like: the events of the step `b`, their number, or an aggregate over them,
+/// which are no field of the match.
 fn of_its_events(read: &str, event: &Shape<'_>) -> Option<String> {
     const READ_BY: [(&str, &str); 4] = [
         ("_count_", "count"),
@@ -802,10 +819,24 @@ fn of_its_events(read: &str, event: &Shape<'_>) -> Option<String> {
         ("_events_", "collect"),
     ];
     let (name, of_one) = read.split_at(read.find('.').unwrap_or(read.len()));
-    READ_BY.iter().find_map(|(prefix, function)| {
+    let mut read_by = READ_BY.iter();
+    let of_the_events = read_by.find_map(|(prefix, function)| {
         let step = name.strip_prefix(prefix)?;
         event.step(step)?;
         Some(format!("write `{function}({step}){of_one}`"))
+    });
+    of_the_events.or_else(|| {
+        let (function, of) = name.strip_prefix("_agg_")?.split_once('_')?;
+        let function = match function {
+            "sum" | "avg" | "min" | "max" => function,
+            "distinct" => "distinct_count",
+            _ => return None,
+        };
+        let mut aliases = event.matched.iter().filter_map(|step| step.alias);
+        aliases.find_map(|alias| {
+            let field = of.strip_prefix(alias)?.strip_prefix('_')?;
+            Some(format!("write `{function}({alias}.{field})`"))
+        })
     })
 }
 
@@ -841,10 +872,14 @@ fn of_a_step(read: &str, event: &Shape<'_>) -> String {
         return format!("did you mean `{near}`?");
     }
     let aliases: Vec<&str> = steps.iter().filter_map(|step| step.alias).collect();
-    let of_the_type = steps.iter().filter(|s| s.event_type == of);
-    match of_the_type.chain(steps.iter().rev()).find_map(|s| s.alias) {
-        Some(last) => format!(
-            "a step's field is read through its alias, `{last}.{field}`; the steps are {}",
+    let mut of_the_type = steps.iter().filter(|s| s.event_type == of).peekable();
+    let alias = match of_the_type.peek() {
+        Some(_) => of_the_type.find_map(|step| step.alias),
+        None => aliased(steps),
+    };
+    match alias {
+        Some(alias) => format!(
+            "a step's field is read through its alias, `{alias}.{field}`; the steps are {}",
             listed(&aliases).join(", ")
         ),
         None => format!("end the step you mean with `as x` and read `x.{field}`"),

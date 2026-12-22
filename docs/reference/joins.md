@@ -67,7 +67,9 @@ stream Settled = join(Order, Payments)
 - **`Order.timestamp`** is the time of the order's event, in epoch
   milliseconds, as `alias.timestamp` is in a sequence
   ([The Times of a Match](#the-times-of-a-match)), and `Order.event_type` its
-  type.
+  type: the name of the source. A stream with no operator that is declared
+  above the join, `stream Paid = Payment`, gives the events it reads as they
+  are, and `Paid.event_type` is `Payment`.
 
 When an event comes, it is matched with the event of each other source that
 has the same key value and that the join took last, among those the join
@@ -119,6 +121,11 @@ other name when it has one, `Payment.amount`, and under its bare name,
 of a source is under the name of the source that carries it alone,
 `Order.Payment`. A `.select()`, or an `.emit()` that names fields, gives
 these fields and nothing else.
+
+A source may give matches itself: those of a sequence, or of another join.
+The match of the join holds them, and their steps and their sources are read
+through it: `count(b)`, `b.x`, `first(b).x`. Where two sources have a step of
+one name, that of the first in the join is read.
 
 A step of a sequence below reads the bare fields of a match, `m.amount` in
 `Matches as m -> Refund as r`, and not `m.Payment.amount`: name the fields it

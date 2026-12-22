@@ -367,7 +367,9 @@ has no value, and is refused when the program loads (E055). It carries the
 key of the pattern's `.partition_by()` too, under the key's name: after
 `.partition_by(user_id)`, `user_id` is the key that all its events share. A
 key named as one of the variables below takes its place: after
-`.partition_by(stream)`, `stream` is the key.
+`.partition_by(stream)`, `stream` is the key. So does `event_type`: after
+`.partition_by(event_type)`, it is the type the events share, and not the
+name of the stream.
 
 | Variable | Type | Description |
 |----------|------|-------------|

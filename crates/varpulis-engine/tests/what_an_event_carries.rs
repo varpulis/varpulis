@@ -854,6 +854,27 @@ fn a_step_on_a_stream_reads_one_type_in_its_condition_and_on_the_match() {
     }
 }
 
+/// A join reads the results of a source, under the name of its stream. One
+/// with no operator that is declared above it gives the events it reads.
+#[test]
+fn a_join_reads_the_type_its_source_gives() {
+    let join = "stream S = join(A, F)\n    .on(A.k == F.k)\n    .window(1m)\n    \
+                .where(F.event_type == A.next)\n    .emit(of: F.event_type, a: A.event_type)\n";
+    for (streams, of) in [
+        ("stream F = B\n    .where(v > 0)\n\n@", "F"),
+        ("stream F = B\n    .emit(k: k)\n\n@", "F"),
+        ("stream F = merge(B, C)\n\n@", "F"),
+        ("@\nstream F = B\n", "F"),
+        ("stream F = B\n\n@", "B"),
+        ("stream G = B\n\nstream F = G\n\n@", "G"),
+    ] {
+        let vpl = streams.replace('@', join);
+        let a = format!(r#""k": 1, "next": "{of}""#);
+        let events: Events<'_> = &[(0, "A", &a), (1, "B", r#""k": 1, "v": 2"#)];
+        check(&vpl, events, &[json!({ "of": of, "a": "A" })]);
+    }
+}
+
 /// Two events that share an alias are told apart by their type, on the
 /// match and in the condition of a later step.
 #[test]

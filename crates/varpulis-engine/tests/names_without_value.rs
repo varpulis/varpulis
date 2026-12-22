@@ -468,6 +468,27 @@ fn a_match_holds_the_fields_of_its_steps_under_their_aliases() {
             ),
             ("first(b)", json!(7.0)),
         ),
+        row(
+            format!("{SEQ}    .emit(x: @)\n"),
+            (
+                "_agg_sum_b_v",
+                "4:5",
+                ["`_agg_sum_b_v` has no value here", "write `sum(b.v)`"],
+            ),
+            ("sum(b.v)", json!(16.0)),
+        ),
+        row(
+            format!("{SEQ}    .emit(x: @)\n"),
+            (
+                "_agg_distinct_b_v",
+                "4:5",
+                [
+                    "`_agg_distinct_b_v` has no value here",
+                    "write `distinct_count(b.v)`",
+                ],
+            ),
+            ("distinct_count(b.v)", json!(2)),
+        ),
         // In a stream that reads the matches.
         row(
             "stream M = A as a -> C as c\n    .within(1m)\nstream S = M\n    .emit(x: @)\n",
@@ -569,11 +590,21 @@ fn a_hint_reads_what_the_stream_holds() {
         (
             "b.v",
             "4:5",
-            ["`b.v` has no value here", "under its alias, `b.b_v`"],
+            [
+                "`b.v` has no value here",
+                "`b` is the match here, by the alias of its source: its step `b` is read as `b.b.v`",
+            ],
         ),
-        ("b.b_v", json!(7.0)),
+        ("b.b.v", json!(7.0)),
     )]);
-    check_gives(&same.replace('@', "b.b.v"), &json!(7.0));
+    for (read, value) in [
+        ("b.b_v", json!(7.0)),
+        ("b.b.LEN", json!(1)),
+        ("sum(b.b.v)", json!(7.0)),
+        ("count(b)", json!(1)),
+    ] {
+        check_gives(&same.replace('@', read), &value);
+    }
     // Another alias of the source: the step has its own name.
     check(vec![row(
         same.replace("M as b", "M as m"),
@@ -1011,6 +1042,32 @@ fn the_text_of_an_alert_names_what_an_expression_reads() {
             ),
             ("c_v", json!(5.0)),
         ),
+        // A step is read by its alias, and not by the type of its event.
+        row(
+            of_a_match,
+            (
+                "C.v",
+                "3:5",
+                [
+                    "`C.v` has no value here",
+                    "a step's field is read through its alias, `c.v`",
+                ],
+            ),
+            ("c.v", json!(5.0)),
+        ),
+        row(
+            "stream S = A as a -> C\n    .within(1m)\n    .alert(message: \"v is {@}\")\n    \
+             .emit(x: a.v)\n",
+            (
+                "C.v",
+                "3:5",
+                [
+                    "`C.v` has no value here",
+                    "end the step you mean with `as x` and read `x.v`",
+                ],
+            ),
+            ("a.v", json!(5.0)),
+        ),
         row(
             "stream S = A\n    .window(1)\n    .aggregate(n: count())\n    \
              .alert(message: \"{@} of them\")\n    .emit(x: n)\n",
@@ -1067,21 +1124,28 @@ fn the_text_of_an_alert_names_what_an_expression_reads() {
         "stream S = A\n    .alert(message: \"{nowhere}\")\n    .emit(x: v)\n",
         &json!(5.0),
     );
-    let warned = |select: &str| {
+    let warned = |constant: &str, source: &str| {
         let program = format!(
-            "const LIMIT = 5\nstream S = A{select}\n    .alert(message: \"{{LIMIT}}\")\n    \
-             .emit(x: v)\n"
+            "const {constant} = 5\nstream S = {source}\n    .alert(message: \
+             \"{{{constant}}}\")\n    .emit(x: 1)\n"
         );
         Program::check_with_warnings(&program).unwrap().join("\n")
     };
-    let warnings = warned("");
+    let warnings = warned("LIMIT", "A");
     for says in [
         "3:5: warning[W055] `LIMIT` has no value here unless the event carries a field `LIMIT`",
         "give it in a `.select()` before, `LIMIT: LIMIT`",
     ] {
         assert!(warnings.contains(says), "{warnings}");
     }
-    assert_eq!(warned(".select(v, LIMIT: LIMIT)"), "");
+    // The event has that name.
+    for (constant, source) in [
+        ("LIMIT", "A.select(LIMIT: LIMIT)"),
+        ("event_type", "A"),
+        ("a_v", "A as a -> C as c .within(1m)"),
+    ] {
+        assert_eq!(warned(constant, source), "");
+    }
 }
 
 /// The topic of a `.to()` is read on the event it takes: a name that no event

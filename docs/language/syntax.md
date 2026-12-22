@@ -830,7 +830,8 @@ does not say how many it took, nor what the others were: name that in the
 [the join's match](../reference/joins.md#a-match-as-it-is).
 
 Inside the program a match keeps the events it is made of wherever it goes
-as it is, past an `.emit()` that names no field, a window or a `merge()`. A
+as it is, past an `.emit()` that names no field, a window, a `merge()` or a
+[`join()`](../reference/joins.md#a-match-as-it-is). A
 stream below reads `b.x`, `count(b)`, `first(b).x` or `sum(b.x)` off it as
 the pattern's own stream does. Where it names its source, `Matches as m`,
 `m.b.x` is `b.x`, and a step alone keeps its own name, `count(b)`.
@@ -967,10 +968,11 @@ at its place, `calculate_total(price: cost, quantity: 3)`: arguments are read
 in order. A built-in function is a method too, `name.upper()` for
 `upper(name)`; a function of the program is not.
 
-A name of its body that is no parameter and no variable of it reads what the
-expression that calls the function reads by that name: a field of the event,
-the alias of the source, a step of the match, a top-level constant. A
-parameter comes before all of these, and so does that of a lambda: in
+A name of its body that is no parameter and no variable of it is a top-level
+constant, or else what the stream that calls the function reads by that name:
+a field of the event, the alias of the source, a step of the match. It is
+never a parameter or a variable of what calls the function. A parameter comes
+before all of these, and so does that of a lambda: in
 `collect(b).map(b => b.x)`, `b.x` is of each event of the list.
 
 A call of a function that does not exist (E050), or with other arguments or
