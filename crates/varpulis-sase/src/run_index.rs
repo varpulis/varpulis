@@ -1433,7 +1433,7 @@ pub(crate) fn collect_conjuncts<'p>(predicate: &'p Predicate, out: &mut Vec<&'p 
 
 /// Feed `value` to `hasher` so that values `Value::vpl_eq` calls equal hash
 /// alike. `false` for the kinds the index does not file.
-fn hash_eq_value(value: &Value, hasher: &mut FxHasher) -> bool {
+pub(crate) fn hash_eq_value(value: &Value, hasher: &mut FxHasher) -> bool {
     match value {
         Value::Bool(b) => {
             0u8.hash(hasher);
