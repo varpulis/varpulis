@@ -380,17 +380,18 @@ fn tolerated(closer: &WindowCloser, clock: DateTime<Utc>) -> DateTime<Utc> {
 
 /// The event time the windows of `stream` close at, `wm` but for its own
 /// pattern, whose matches go into them: no later than the earliest match it
-/// still holds back once it has given those due by `given`.
+/// still holds back once it has given those due by `given`, which holds the
+/// clocks of the streams below too ([`Engine::slowest_clock`]).
 fn behind_its_pattern(
     stream: &StreamDefinition,
     given: Option<DateTime<Utc>>,
     wm: DateTime<Utc>,
 ) -> DateTime<Utc> {
-    let sase = stream.sase_engine.as_ref();
-    match sase.and_then(|sase| sase.earliest_deadline()) {
-        Some(held) => wm.min(given.map_or(held, |given| given.max(held))),
-        None => wm,
-    }
+    let held = stream.sase_engine.as_ref().and_then(|sase| match given {
+        Some(given) => sase.earliest_deadline_from(given),
+        None => sase.earliest_deadline(),
+    });
+    held.map_or(wm, |held| held.min(wm))
 }
 
 /// What the results of a stream reach below it ([`Engine::closers_reached`]).

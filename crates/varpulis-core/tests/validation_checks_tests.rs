@@ -951,6 +951,20 @@ fn e093_aggregate_without_window() {
     assert!(has_error(&diags, "E093"), "Expected E093: {diags:?}");
 }
 
+/// An `.aggregate()` before its stream's window: the hint says where it goes.
+#[test]
+fn e093_says_to_write_the_aggregate_after_the_window() {
+    let vpl = "stream S = A\n    .aggregate(c: count())\n    .window(5m)\n";
+    let program = parse(vpl).expect("parses");
+    let hints: Vec<_> = validate(vpl, &program)
+        .diagnostics
+        .into_iter()
+        .filter(|d| d.code == Some("E093"))
+        .map(|d| d.hint)
+        .collect();
+    assert_eq!(hints, [Some("write it after the window".to_string())]);
+}
+
 #[test]
 fn an_aggregate_after_a_window_loads() {
     let diags = validate_vpl(
@@ -964,20 +978,21 @@ fn an_aggregate_after_a_window_loads() {
 }
 
 // =============================================================================
-// E094: Forecast after a window
+// E094: Forecast after a window or a matcher
 // =============================================================================
 
 #[test]
-fn e094_forecast_after_a_window() {
+fn e094_forecast_after_a_window_or_a_matcher() {
     let forecast = |before: &str, after: &str| {
         validate_vpl(&format!(
             "stream S = A as a\n    -> B as b\n    .within(1m){before}\n    .forecast(horizon: 1m){after}"
         ))
     };
-    for window in ["\n    .window(10s)", "\n    .window(2)"] {
-        let diags = forecast(window, "");
+    let matcher = "\n    .pattern(many: events => len(events) > 2)";
+    for op in ["\n    .window(10s)", "\n    .window(2)", matcher] {
+        let diags = forecast(op, "");
         assert!(has_error(&diags, "E094"), "Expected E094: {diags:?}");
-        let diags = forecast("", window);
+        let diags = forecast("", op);
         assert!(!has_code(&diags, "E094"), "Should have no E094: {diags:?}");
     }
 }
@@ -2898,7 +2913,6 @@ fn session_reads_gives_the_session_windows_alone() {
         reader: reader.to_string(),
         window: window.to_string(),
         kind,
-        aggregate_before: false,
     };
     assert_eq!(
         unbounded_reads(&program),
@@ -3104,94 +3118,55 @@ fn each_reader_is_named_with_the_first_window_a_walk_up_from_it_finds() {
     );
 }
 
-/// E017 asks for an `.aggregate()` after the window only where the
-/// window's stream has none: a stream has one at most (E011). Where it has
-/// one before the window, the message names the streams that may read the
-/// window itself in the reader's place, and the hint asks for no
-/// `.aggregate()`. Each way a message gives loads: an `.aggregate()` after
-/// the window, or a stream that only emits in the reader's place. One put
-/// between the window and the reader is no such way: the check follows the
-/// chain through it.
+/// E017 asks for an `.aggregate()` after the window: with one there, the
+/// program loads. The hint names the streams that may read a count window
+/// as it is; one of those between the window and the reader is no way out:
+/// the check follows the chain through it.
 #[test]
-fn e017_asks_only_for_what_loads_in_the_stream_it_names() {
+fn e017_asks_for_what_loads() {
     const DECL: &str = "event V:\n    n: int\n    tag: int\n";
     const READER: &str = "stream W = H\n    .window(10s)\n    .aggregate(c: count())\n";
-    const AGGREGATE: &str = "    .aggregate(n: sum(n), tag: last(tag))\n";
-    const COUNTED: &str =
-        "a join, a pattern that time does not complete, a count window or a stream that only emits";
-    for (window, kind, readers) in [
-        ("    .window(3)\n", "count window", COUNTED),
-        (
-            "    .window(3, sliding: 1)\n",
-            "sliding count window",
-            COUNTED,
-        ),
-        (
-            "    .partition_by(tag)\n    .window(3)\n",
-            "count window",
-            COUNTED,
-        ),
-        (
-            "    .window(session: 5m)\n",
-            "session window",
-            "a join, a count window or a stream that only emits",
-        ),
+    for (window, kind) in [
+        ("    .window(3)\n", "count window"),
+        ("    .window(3, sliding: 1)\n", "sliding count window"),
+        ("    .partition_by(tag)\n    .window(3)\n", "count window"),
+        ("    .window(session: 5m)\n", "session window"),
     ] {
-        for before in [false, true] {
-            let aggregate = if before { AGGREGATE } else { "" };
-            let holder = format!("stream H = V\n{aggregate}{window}    .emit(n: n, tag: tag)\n");
-            let vpl = format!("{DECL}{holder}{READER}");
-            let program = parse(&vpl).unwrap_or_else(|e| panic!("{vpl}\n{e}"));
-            let refused: Vec<_> = validate(&vpl, &program)
-                .diagnostics
-                .into_iter()
-                .filter(|d| d.code == Some("E017"))
-                .collect();
-            assert_eq!(refused.len(), 1, "{vpl}: {refused:?}");
-            let (message, hint) = (&refused[0].message, refused[0].hint.clone());
-            let hint = hint.unwrap_or_default().to_lowercase();
-            let asks = format!("whose events go on: add an `.aggregate()` after that {kind}");
-            let readers = format!(
-                "whose events go on: in place of stream 'W', read the {kind} itself with {readers}"
-            );
-            assert!(message.starts_with("stream 'W' closes on the clock and reads the "));
-            assert_eq!(message.ends_with(&asks), !before, "{vpl}: {message}");
-            assert_eq!(message.ends_with(&readers), before, "{vpl}: {message}");
-            assert_eq!(
-                hint.contains("with an `.aggregate()`"),
-                !before,
-                "{vpl}: {hint}"
-            );
-            let fixed = if before {
-                format!("{DECL}{holder}stream W = H\n    .emit(n: n)\n")
-            } else {
-                format!(
-                    "{DECL}{}{READER}",
-                    holder.replace(window, &format!("{window}{AGGREGATE}"))
-                )
-            };
-            let errors: Vec<_> = validate_vpl(&fixed)
-                .into_iter()
-                .filter(|(severity, ..)| *severity == Severity::Error)
-                .collect();
-            assert!(errors.is_empty(), "{fixed}: {errors:?}");
-            if !before && kind != "session window" {
-                let may = format!("in place of stream 'w', {COUNTED} may read the {kind} itself");
-                assert!(hint.ends_with(&may), "{vpl}: {hint}");
-            }
-            let between = format!(
-                "{DECL}{holder}stream E = H\n    .emit(n: n, tag: tag)\n{}",
-                READER.replace("= H", "= E")
-            );
-            assert!(has_error(&validate_vpl(&between), "E017"), "{between}");
-            if before {
-                let twice = format!(
-                    "{DECL}{}{READER}",
-                    holder.replace(window, &format!("{window}{AGGREGATE}"))
-                );
-                assert!(has_error(&validate_vpl(&twice), "E011"), "{twice}");
-            }
-        }
+        let holder =
+            |after: &str| format!("stream H = V\n{window}{after}    .emit(n: n, tag: tag)\n");
+        let vpl = format!("{DECL}{}{READER}", holder(""));
+        let program = parse(&vpl).unwrap_or_else(|e| panic!("{vpl}\n{e}"));
+        let refused: Vec<_> = validate(&vpl, &program)
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.code == Some("E017"))
+            .collect();
+        assert_eq!(refused.len(), 1, "{vpl}: {refused:?}");
+        let message = &refused[0].message;
+        assert_eq!(
+            message,
+            &format!(
+                "stream 'W' closes on the clock and reads the {kind} of stream 'H', \
+                 whose events go on: add an `.aggregate()` after that {kind}"
+            )
+        );
+        let hint = refused[0].hint.clone().unwrap_or_default();
+        assert!(
+            hint.contains("ith an `.aggregate()`") && hint.contains("a stream that only emits"),
+            "{vpl}: {hint}"
+        );
+        let fixed = holder("    .aggregate(n: sum(n), tag: last(tag))\n");
+        let errors: Vec<_> = validate_vpl(&format!("{DECL}{fixed}{READER}"))
+            .into_iter()
+            .filter(|(severity, ..)| *severity == Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "{fixed}: {errors:?}");
+        let between = format!(
+            "{DECL}{}stream E = H\n    .emit(n: n, tag: tag)\n{}",
+            holder(""),
+            READER.replace("= H", "= E")
+        );
+        assert!(has_error(&validate_vpl(&between), "E017"), "{between}");
     }
 }
 

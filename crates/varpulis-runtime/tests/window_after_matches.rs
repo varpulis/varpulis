@@ -9,6 +9,8 @@
 //! A `.pattern()` matcher sees the events of its window, each alone where
 //! its stream has none.
 
+use std::time::{Duration, Instant};
+
 use chrono::{DateTime, TimeZone, Utc};
 use tokio::sync::mpsc;
 use varpulis_runtime::{Engine, Event};
@@ -268,6 +270,72 @@ async fn a_window_in_the_stream_of_a_pattern_is_one_in_a_stream_below_it() {
         }
     }
     assert!(results > 1_000, "{results} results");
+}
+
+/// What each of `names` gives of `src` as a live host runs it, a tick a
+/// second and an idle grace of a minute, in the order of the calls that gave
+/// it. Nothing comes late.
+fn live(src: &str, names: &[&str], input: &[Event]) -> Vec<String> {
+    let program = varpulis_parser::parse(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    let mut engine = Engine::new_sync();
+    engine
+        .load_with_source(src, &program)
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
+    engine.set_idle_grace(Some(Duration::from_mins(1)));
+    let start = Instant::now();
+    let mut out = Vec::new();
+    for (i, e) in input.iter().enumerate() {
+        out.extend(engine.process_batch_sync_collect(vec![e.clone()]).unwrap());
+        let since = |t: DateTime<Utc>| (t - input[0].timestamp).num_seconds() as u64;
+        let next = input
+            .get(i + 1)
+            .map_or(since(e.timestamp) + 200, |next| since(next.timestamp));
+        for secs in since(e.timestamp)..next {
+            engine
+                .tick_sync_at(start + Duration::from_secs(secs))
+                .unwrap();
+            out.extend(engine.take_collected_outputs());
+        }
+    }
+    assert_eq!(engine.loss_counters().late_events, 0, "{src}");
+    out.iter()
+        .filter(|e| names.contains(&&*e.event_type))
+        .map(|e| format!("{} {}", e.event_type, shown(e)))
+        .collect()
+}
+
+/// `C` never comes: a live host completes the absences a grace after their
+/// deadline. The windows they go into close no sooner and no later than
+/// those of a stream below, so what reads them takes nothing late.
+#[test]
+fn an_idle_grace_moves_the_windows_of_a_pattern_as_those_of_a_stream_below_it() {
+    let quiet = "\npattern Quiet =\n    S as s\n    -> NOT S\n    within 15s\n\nstream U = Quiet\n    .emit(n: 1, sum: s.sum)\n";
+    let wider = "\nstream U = S\n    .window(30s)\n    .aggregate(n: count(), sum: sum(sum))\n    .emit(n: n, sum: sum)\n";
+    let mut rng = Rng(0x2026_1222);
+    let (mut gave, mut alerts) = (0, 0);
+    for case in 0..60 {
+        let (window, then) = [
+            ("10s", SUMMED),
+            ("10s, sliding: 5s", SUMMED),
+            ("session: 4s", SUMMED),
+            ("10s", "\n    .emit(n: 1, sum: v)"),
+        ][case % 4];
+        let below = if rng.below(2) == 0 { quiet } else { wider };
+        let mut secs = 0;
+        let input: Vec<Event> = (0..10 + rng.below(20))
+            .map(|n| {
+                secs += rng.pick(&[1, 2, 3, 4, 6, 20, 80]);
+                event("A", rng.pick(&["k", "m"]), n as i64, secs)
+            })
+            .collect();
+        let partition = rng.below(2) == 0;
+        let [one, two] = both("Late", partition, window, then).map(|src| src + below);
+        let wanted = live(&two, &["S", "U"], &input);
+        assert_eq!(live(&one, &["S", "U"], &input), wanted, "{one}\n{input:?}");
+        gave += wanted.len();
+        alerts += wanted.iter().filter(|e| e.starts_with("U ")).count();
+    }
+    assert!(gave > 500 && alerts > 100, "{gave} results, {alerts} below");
 }
 
 /// A matcher after a window lets the window's events through or drops them

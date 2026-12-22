@@ -224,14 +224,6 @@ const ABOVE: &[(&str, &str, bool)] = &[
         false,
     ),
     (
-        "aggregate",
-        "stream S = A
-    .aggregate(u: last(u), n: count(), v: sum(v))
-    {EMIT}(u: u, n: n, v: v)
-",
-        false,
-    ),
-    (
         "held filter",
         "stream S = A
     .watermark(out_of_order: 2m)
