@@ -1,9 +1,9 @@
 //! Which of a program's text is code, read before the grammar runs.
 //!
 //! A comment, a string and a name between backticks are read whole: a
-//! bracket, a keyword or a blank inside one is not code. [`opaque_at`] says
+//! bracket, a keyword or a blank inside one is not code. `opaque_at` says
 //! where each ends, as the grammar's `COMMENT`, `string` and
-//! `quoted_identifier` rules read it, and [`lines`] reads a text line by
+//! `quoted_identifier` rules read it, and `lines` reads a text line by
 //! line on top of it. Every pass that reads the text itself goes through
 //! this module, so that all of them read the same code: the expansion of
 //! declaration loops, the indentation pass, the pre-scan and the walk over
@@ -106,7 +106,8 @@ pub struct Line<'a> {
     pub start: usize,
     /// Its text, without its terminator.
     pub text: &'a str,
-    /// The bytes its terminator takes (see [`lines_with_offsets`]).
+    /// The bytes its terminator takes: 1 for `\n`, 2 for `\r\n`, 0 for a last
+    /// line without one.
     pub terminator: usize,
     /// It begins inside a string or a `/* */` comment that an earlier line
     /// opened: its first bytes are content, not indentation.

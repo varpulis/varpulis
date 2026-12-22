@@ -106,9 +106,10 @@ const PARSE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
 ///
 /// Pest has no cancellation: its call limit is the one way to make it stop,
 /// and it counts calls, not time, so the answer does not depend on the
-/// machine. Real programs make about 10 calls per byte (the examples: 6 to
-/// 11), a flat expression up to 70. At 85 million calls a second in a release
-/// build, a billion is about 12 seconds.
+/// machine. Real programs make about 10 calls per byte (the examples: 5 to
+/// 13), functions 25, and the densest text found, a call given one-letter
+/// names, 180. At 85 million calls a second in a release build, a billion is
+/// about 12 seconds.
 ///
 /// The limit is process-wide in pest, set once at the first parse: it also
 /// bounds any other pest grammar in the process, and a limit the embedding
@@ -845,8 +846,9 @@ pub(crate) fn parse_inner(source: &str) -> ParseResult<Program> {
                      for one program"
                 ),
                 Some(
-                    "a program takes about ten for each byte: split this one into several; if it \
-                     is shorter than ten megabytes, report it as a bug of the parser"
+                    "a program takes about ten for each byte, and two hundred at most: split this \
+                     one into several; if it is shorter than five megabytes, report it as a bug \
+                     of the parser"
                         .to_string(),
                 ),
             );

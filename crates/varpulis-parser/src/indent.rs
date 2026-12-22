@@ -1,7 +1,7 @@
 //! Indentation preprocessor for VPL
 //!
 //! Converts the indentation of blocks to explicit INDENT/DEDENT tokens so
-//! that PEG parsers can handle block structures. [`Blocks`] says which block a
+//! that PEG parsers can handle block structures. `Blocks` says which block a
 //! line of code is in, by the rule docs/language/syntax.md gives under
 //! "Blocks"; the bodies of declaration loops ([`crate::expand`]) follow it
 //! too.

@@ -33,7 +33,7 @@ const MAX_EXPANSION: usize = 1_500_000;
 ///
 /// A `for VAR in START..END:` at the start of a line (or `START..=END`) is
 /// replaced by its body, copied once for each integer of the range, with the
-/// value written for each `{VAR}`. The body is a block, as [`Blocks`] reads
+/// value written for each `{VAR}`. The body is a block, as `Blocks` reads
 /// one: the lines after it that begin with the indentation of the first line
 /// of code, up to the first line of code that is not indented. A copy leaves
 /// that indentation out. A line that begins inside a string or a `/* */`

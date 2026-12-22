@@ -148,9 +148,8 @@ fn long_filters_on_keyword_like_names_parse_fast() {
 /// Check that one level more of `open` ... `close` around `inner` costs no
 /// more calls at a depth than at the one before: each level is read once.
 fn a_level_costs_the_same(before: &str, open: &str, inner: &str, close: &str, after: &str) {
-    // Ten brackets may be open at once.
-    let brackets = |text: &str| text.matches(['<', '[', '{', '(']).count();
-    let deepest = (10 - brackets(inner)) / brackets(open);
+    // Ten brackets may be open at once, those of `inner` and of `close` too.
+    let deepest = 8 / open.matches(['<', '[', '{', '(']).count();
     let costs: Vec<usize> = (1..=deepest)
         .map(|n| {
             let (open, close) = (open.repeat(n), close.repeat(n));
