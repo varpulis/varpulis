@@ -51,7 +51,7 @@ use varpulis_core::ast::{ConfigItem, Program, Stmt};
 use varpulis_core::floats::Floats;
 use varpulis_core::validate::support::{check_engine_support, EngineSupport};
 use varpulis_core::validate::ValidationResult;
-use varpulis_core::{time_range, Type, Value};
+use varpulis_core::{time_range, Value};
 
 use crate::event::{Event, SharedEvent};
 use crate::sase_persistence::SaseCheckpointExt;
@@ -590,13 +590,8 @@ impl Engine {
         let mut declared = output::DeclaredTopics::default();
         let mut floats = Floats::clone(&self.floats);
         floats.add(program);
-        // The type of each top-level variable, in order.
-        let mut typed = Vec::new();
         for stmt in &program.statements {
             match &stmt.node {
-                Stmt::VarDecl { ty, .. } => {
-                    typed.push(ty.as_ref().and_then(|ty| floats.name(ty)));
-                }
                 Stmt::PatternDecl {
                     name,
                     expr,
@@ -645,9 +640,6 @@ impl Engine {
             }
         }
         self.floats = Arc::new(floats);
-        let _floats = evaluator::enter_types(&self.floats);
-        let mut typed = typed.into_iter();
-        let mut types: FxHashMap<&str, Option<Type>> = FxHashMap::default();
         // The types each stream's results carry, as the validator reads
         // them.
         let results = varpulis_core::validate::results::stream_results(program);
@@ -765,7 +757,7 @@ impl Engine {
                 } => {
                     let dummy_event = Event::new("__init__");
                     let empty_ctx = SequenceContext::new();
-                    let mut initial_value = evaluator::eval_expr_with_functions(
+                    let initial_value = evaluator::eval_expr_with_functions(
                         value,
                         &dummy_event,
                         &empty_ctx,
@@ -783,11 +775,6 @@ impl Engine {
                             }
                         })
                     })?;
-                    let ty = typed.next().flatten();
-                    if let Some(ty) = &ty {
-                        self.floats.hold(&mut initial_value, ty);
-                    }
-                    types.insert(name, ty);
 
                     info!(
                         "Registered {} variable: {} = {:?}",
@@ -804,7 +791,7 @@ impl Engine {
                 Stmt::Assignment { name, value } => {
                     let dummy_event = Event::new("__assign__");
                     let empty_ctx = SequenceContext::new();
-                    let mut new_value = evaluator::eval_expr_with_functions(
+                    let new_value = evaluator::eval_expr_with_functions(
                         value,
                         &dummy_event,
                         &empty_ctx,
@@ -820,9 +807,6 @@ impl Engine {
                             None => format!("Failed to evaluate assignment value for '{name}'"),
                         })
                     })?;
-                    if let Some(Some(ty)) = types.get(name.as_str()) {
-                        self.floats.hold(&mut new_value, ty);
-                    }
 
                     if self.variables.contains_key(name) && !self.mutable_vars.contains(name) {
                         return Err(error::EngineError::Compilation(format!(

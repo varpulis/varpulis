@@ -1187,9 +1187,7 @@ pub(super) fn check_floats_of_filters(v: &mut Validator, program: &crate::ast::P
         reads.extend(chain.into_iter().map(|stream| (stream, from)));
         let not_held = declared.names(name).into_iter().find_map(|field| {
             let ty = declared.field(name, field)?;
-            let held = declared.field(from, field) == Some(ty)
-                || declared.floats.is_held(field, name, from);
-            (!held).then(|| format!("{field}: {ty}"))
+            (!declared.floats.is_held(field, name, from)).then(|| format!("{field}: {ty}"))
         });
         if let Some(field) = not_held {
             v.emit_with_hint(
@@ -1200,7 +1198,7 @@ pub(super) fn check_floats_of_filters(v: &mut Validator, program: &crate::ast::P
                     "`{field}` of `event {name}` would not apply to the stream `{name}`, which \
                      gives the events of `{from}` as they come"
                 ),
-                format!("declare `{field}` in `event {from}` too"),
+                format!("declare it with the same type in `event {from}`: `{field}`"),
             );
         }
     }

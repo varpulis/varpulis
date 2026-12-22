@@ -66,9 +66,11 @@ fn every_way_in_holds_it() {
     let given = engine(half).process_batch_sync_collect(quotes()).unwrap();
     assert_eq!(xs(&given), halves);
 
+    // A function reads what its `float`s are in from the engine's types.
     let half = "fn half(x: float):\n    return x / 2\n\
+                fn halves(xs: [float]):\n    return xs[0] / 2\n\
                 stream S = T\n    .window(1ms)\n    .aggregate(n: count())\n    \
-                .emit(x: half(n))\n";
+                .emit(x: half(n) + halves([n]))\n";
     let closes: [fn(&mut Engine); 4] = [
         |engine| engine.flush_watermark_sync().unwrap(),
         |engine| engine.flush_final_watermark_sync().unwrap(),
@@ -84,7 +86,7 @@ fn every_way_in_holds_it() {
         close(&mut engine);
         assert_eq!(
             xs(&engine.take_collected_outputs()),
-            [from("S", 0.5)],
+            [from("S", 1.0)],
             "{i}"
         );
     }

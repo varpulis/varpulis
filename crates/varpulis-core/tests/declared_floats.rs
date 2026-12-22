@@ -2,8 +2,6 @@
 //! `float`, and the types that name themselves or each other without end
 //! (`docs/language/types.md`, An Integer in a `float`).
 
-use std::fmt::Write as _;
-
 use serde_json::{json, Value as Json};
 use varpulis_core::ast::{Program, Stmt};
 use varpulis_core::decode::EventDecoder;
@@ -216,61 +214,82 @@ fn a_type_that_names_itself_is_held_as_far_as_its_value_goes() {
 
 #[test]
 fn an_event_has_the_types_of_the_ones_above_it() {
-    let program = "event A:\n    x: float\n    y: float\n    z: int\n\
-                   event B extends A:\n    y: int\n    z: float\n\
-                   event E extends B:\n    w: float\n\
-                   event F extends Nothing:\n    x: float\n    e: E\n";
-    let floats = floats(program);
-    let given = json!({"w": 1, "x": 2, "y": 3, "z": 4, "v": 5});
-    let is = json!({"w": 1.0, "x": 2.0, "y": 3, "z": 4.0, "v": 5});
-    assert_eq!(held(&floats, &given), is);
-    // As a type, and in an event that extends one that no `event` declares.
-    let nested = json!({"x": 1, "e": given});
-    assert_eq!(held_as(&floats, "F", &nested), json!({"x": 1.0, "e": is}));
-    assert_eq!(held_as(&floats, "Nothing", &nested), nested);
+    let mut events = [
+        "event A:\n    x: float\n    y: float\n    z: int\n    u: [float]\n",
+        "event B extends A:\n    y: int\n    z: float\n",
+        "event E extends B:\n    w: float\n    u: float\n",
+        "event F extends Nothing:\n    x: float\n    e: E\n",
+    ];
+    // An event may come before the one it extends.
+    for _ in 0..2 {
+        let floats = floats(&events.concat());
+        // With more fields than those declared `float`, and with fewer.
+        let given = json!({"w": 1, "x": 2, "y": 3, "z": 4, "u": 5, "v": 6});
+        let is = json!({"w": 1.0, "x": 2.0, "y": 3, "z": 4.0, "u": 5.0, "v": 6});
+        assert_eq!(held(&floats, &given), is);
+        let few = json!({"y": 3, "z": 4});
+        assert_eq!(held(&floats, &few), json!({"y": 3, "z": 4.0}));
+        // As a type, and in an event that extends one that no `event`
+        // declares.
+        let nested = json!({"x": 1, "e": given});
+        assert_eq!(held_as(&floats, "F", &nested), json!({"x": 1.0, "e": is}));
+        assert_eq!(held_as(&floats, "Nothing", &nested), nested);
+        let above = held_as(&floats, "B", &json!({"y": 1, "u": [2], "w": 3}));
+        assert_eq!(above, json!({"y": 1, "u": [2.0], "w": 3}));
+        events.reverse();
+    }
 }
 
-/// 32 events above are looked at, and an event above itself has an end.
+/// An event has the fields of the 32 above it. More of them, a circle and
+/// too many fields from others are refused when the program is checked: the
+/// types are read before, in a time and a memory that have a bound.
 #[test]
-fn an_event_is_looked_for_in_32_above() {
+fn what_an_event_has_from_others_has_an_end() {
     let chain = |last: usize| {
-        let mut program = "event A0:\n    x: float\n".to_string();
-        for i in 1..=last {
-            let name = if i == last {
-                "E".to_string()
-            } else {
-                format!("A{i}")
-            };
-            let _ = write!(program, "event {name} extends A{}:\n    y{i}: int\n", i - 1);
-        }
-        floats(&program)
+        let above = |i| format!("event A{i} extends A{}:\n    y{i}: float\n", i - 1);
+        let events: String = (1..=last).map(above).collect();
+        floats(&format!("event A0:\n    x: float\n{events}"))
     };
-    let given = json!({"x": 1, "y1": 2});
-    assert_eq!(held(&chain(32), &given), json!({"x": 1.0, "y1": 2}));
-    assert_eq!(held(&chain(33), &given), given);
+    let given = json!({"x": 1, "y1": 2, "z": 3});
+    let is = json!({"x": 1.0, "y1": 2.0, "z": 3});
+    assert_eq!(held_as(&chain(32), "A32", &given), is);
+    assert_eq!(held_as(&chain(2_000), "A5", &given), is);
 
     let circle = floats("event E extends A:\n    x: int\nevent A extends E:\n    y: float\n");
     let given = json!({"x": 1, "y": 2, "z": 3});
-    assert_eq!(held(&circle, &given), json!({"x": 1, "y": 2.0, "z": 3}));
+    assert_eq!(
+        held_as(&circle, "A", &given),
+        json!({"x": 1, "y": 2.0, "z": 3})
+    );
+
+    let field = |i| format!("    x{i}: float\n");
+    let fields: String = (0..2_000).map(field).collect();
+    let below = |i| format!("event B{i} extends A:\n    y: float\n");
+    let below: String = (0..2_000).map(below).collect();
+    let family = floats(&format!("event A:\n{fields}{below}"));
+    let given = json!({"x7": 1, "y": 2});
+    let is = json!({"x7": 1.0, "y": 2.0});
+    assert_eq!(held_as(&family, "B0", &given), is);
+    assert_eq!(
+        held_as(&family, "B1999", &given),
+        json!({"x7": 1, "y": 2.0})
+    );
 }
 
 /// An event has the type of its `event`, and a name in a type is what the
 /// `type` of that name says, else the `event`.
 #[test]
 fn a_type_and_an_event_of_one_name_are_two() {
-    let program = "event Rate:\n    x: float\ntype Rate = [float]\n\
-                   event E:\n    x: Rate\n    y: Other\nevent Other:\n    z: float\n";
-    let mut floats = floats(program);
-    let given = json!({"x": [1, {"x": 2}], "y": {"z": 3}});
-    assert_eq!(
-        held(&floats, &given),
-        json!({"x": [1.0, {"x": 2}], "y": {"z": 3.0}})
-    );
-    let rate = held_as(&floats, "Rate", &json!({"x": 1}));
-    assert_eq!(rate, json!({"x": 1.0}));
-    // `name` reads the name as a type does.
-    let mut named = |name: &str| floats.name(&Type::Named(name.to_string())).is_some();
-    assert!(named("Rate") && named("E") && !named("Nothing"));
+    let (event, ty) = ("event Rate:\n    x: float\n", "type Rate = [float]\n");
+    let others = "event E:\n    x: Rate\n    y: Other\nevent Other:\n    z: float\n";
+    for program in [[event, ty, others], [others, ty, event]] {
+        let floats = floats(&program.concat());
+        let given = json!({"x": [1, {"x": 2}], "y": {"z": 3}});
+        let is = json!({"x": [1.0, {"x": 2}], "y": {"z": 3.0}});
+        assert_eq!(held(&floats, &given), is);
+        let rate = held_as(&floats, "Rate", &json!({"x": 1}));
+        assert_eq!(rate, json!({"x": 1.0}));
+    }
 }
 
 /// The time of an event is an integer whatever its type says. A struct holds
@@ -344,24 +363,39 @@ fn function(program: &str) -> Function {
     (params, ret, body)
 }
 
-/// The steps an evaluation pays for: one for each value that a list, a map,
-/// a tuple, a struct or an event holds, for 256 bytes of a field's name, and
-/// for each type written in the one it reads, none once that one is named.
+/// The steps an evaluation pays for: one for every four values gone through,
+/// for 256 bytes of the name of a field looked for, and for each type written
+/// in the one it reads, none once that one is named. A struct's fields are
+/// looked for in the value, or the value's in the struct: the fewer.
 #[test]
 fn a_value_is_paid_for_by_what_it_holds() {
-    let types = "type Rate = float\ntype Leg:\n    price: Rate\n    size: int\n";
-    let long = "n".repeat(1_000);
+    let long = "n".repeat(1_024);
+    let types = format!(
+        "type Rate = float\ntype Leg:\n    price: Rate\n    size: int\n\
+         type Long:\n    {long}: float\n    {long}a: float\n"
+    );
+    let ones = |n: usize| json!(vec![1; n]);
+    let legs = |n: usize| json!(vec![json!({"price": 1, "size": 2, "more": [3]}); n]);
     for (ty, value, steps, written) in [
         ("float", json!(1), 0, 0),
-        ("[int]", json!([1, 2, 3]), 0, 1),
-        ("[float]", json!([1, 2, 3]), 3, 1),
-        ("[Rate]", json!([1, 2, 3]), 3, 1),
-        ("(int, float)", json!([1, 2, 3]), 2, 2),
-        ("{str: float}", json!({"a": 1, "b": "c"}), 2, 2),
-        ("Leg", json!({"price": 1, "size": 2, "more": [3]}), 3, 0),
-        ("Leg", json!({ long: 1 }), 1 + 1_000 / 256, 0),
-        ("[Leg]", json!([{"price": 1}, {"price": 2}]), 4, 1),
-        ("[(Rate?, {int: [int]})]", json!([[1]]), 2, 7),
+        ("[int]", ones(1_000), 0, 1),
+        ("[float]", ones(3), 0, 1),
+        ("[float]", ones(4), 1, 1),
+        ("[float]", ones(1_000), 250, 1),
+        ("[Rate]", ones(1_000), 250, 1),
+        ("(int, float)", ones(3), 0, 2),
+        ("[(int, float)]", json!(vec![ones(3); 4]), 3, 3),
+        (
+            "{str: float}",
+            json!({"a": 1, "b": "c", "d": 2, "e": 3}),
+            1,
+            2,
+        ),
+        ("Leg", json!({"price": 1, "size": 2, "more": [3]}), 0, 0),
+        ("[Leg]", legs(4), 2, 1),
+        ("Long", json!({ &*long: 1, "a": 1, "b": 2 }), 8, 0),
+        ("Long", json!({ &*long: 1 }), 4, 0),
+        ("[(Rate?, {int: [int]})]", json!([[1], [2]]), 1, 7),
     ] {
         let program = format!("{types}fn f(x: {ty}):\n    return x\n");
         let (params, ..) = function(&program);
@@ -369,14 +403,16 @@ fn a_value_is_paid_for_by_what_it_holds() {
         let value = event(&json!({ "x": value })).get("x").unwrap().clone();
         let paid = floats.hold(&mut value.clone(), &params[0].1);
         assert_eq!(paid, steps + written, "{program}");
-        let named = floats.name(&params[0].1);
-        assert_eq!(named.is_some(), ty != "[int]", "{program}");
-        let paid = named.map_or(0, |ty| floats.hold(&mut value.clone(), &ty));
+        // As a call reads it.
+        let mut named = params;
+        floats.name_function(&mut named, &mut None, &mut []);
+        assert_eq!(named[0].1 == Type::Any, ty == "[int]", "{program}");
+        let paid = floats.hold(&mut value.clone(), &named[0].1);
         assert_eq!(paid, steps, "{program}");
     }
     let mut unknown = event(&json!({"x": 1})).get("x").unwrap().clone();
     let ty = Type::Named("Unknown".to_string());
-    assert_eq!(floats(types).hold(&mut unknown, &ty), 0);
+    assert_eq!(floats(&types).hold(&mut unknown, &ty), 0);
 }
 
 /// The types of a function are read as it loads, not by its calls: each is

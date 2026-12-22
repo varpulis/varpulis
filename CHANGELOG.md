@@ -33,7 +33,10 @@ of 5 %, `price / a.price > 1.05`, reads whole prices as it reads decimal ones.
 - A stream that only filters gives the events it reads as they come, and so does
   a chain of such streams. A `float` that the `event` of its name declares is
   refused there (E024), unless those events hold it already: their own `event`
-  declares it.
+  declares it, with the same type.
+- A list, a map or a struct given to a parameter, a result or a variable whose
+  type holds a `float`, `[float]`, is gone through each time: a step of the
+  evaluation's budget for every four values.
 - The key of a window's result is as the first event of the window holds it,
   7.0 when a 7.0 comes first. `7` and `7.0` stay one key.
 - A snapshot of an earlier version restores. The events that its windows,
@@ -876,7 +879,8 @@ at load, with the line, the construct as written and what is accepted.
   the operands of `&`, `|`, `^`, `~`, `<<` and `>>`. It has no value there, nor
   has a constant that holds one.
 - An event that extends itself, by way of others or not, or more than 32 events
-  one above the other (E021).
+  one above the other, and events that have more than 1,000,000 fields, all
+  counted, from those they extend (E021).
 
 ### Fixed: an event is declared with the fields of the one it extends
 

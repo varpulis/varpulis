@@ -6,15 +6,15 @@ use std::rc::Rc;
 
 use super::{Severity, Validator};
 use crate::ast::{Program, Stmt};
-use crate::floats::Floats;
-use crate::span::Span;
+use crate::floats::{Floats, MOST_INHERITED};
 use crate::types::Type;
 
-/// The most events that one extends, one above the other: the engine looks
-/// for the type of a field in each.
+/// The most events that one extends, one above the other: a field is looked
+/// for in each.
 pub(crate) const MOST_EXTENDED: usize = 32;
 
-/// An event that extends more than [`MOST_EXTENDED`], or itself.
+/// An event that extends more than [`MOST_EXTENDED`], or itself, or events
+/// that have too many fields from others.
 const EXTENDS_WITHOUT_END: &str = "E021";
 
 /// The event types a program declares.
@@ -122,26 +122,49 @@ impl Declared {
     }
 }
 
-/// E021 on the declaration of `event`, when it extends more events than the
-/// engine looks through: one that extends itself, by way of others or not,
-/// extends them again without end.
-pub(super) fn check_extends(v: &mut Validator, event: &str, span: Span) {
+/// E021 on an event that extends more events than the engine looks through:
+/// one that extends itself, by way of others or not, extends them again
+/// without end. And on the event with which those of the program have more
+/// than [`MOST_INHERITED`] fields from the ones above them.
+pub(super) fn check_extends(v: &mut Validator, program: &Program) {
     let declared = Rc::clone(&v.declared);
     let above = |e: &&Event| declared.get(e.extends.as_deref()?);
-    let mut lineage = std::iter::successors(declared.get(event), above);
-    if lineage.nth(MOST_EXTENDED + 1).is_some() {
-        v.emit_with_hint(
-            Severity::Error,
-            span,
-            EXTENDS_WITHOUT_END,
-            format!(
-                "event '{event}' extends more than {MOST_EXTENDED} events, one above the other"
-            ),
-            format!(
-                "an event extends {MOST_EXTENDED} at most, and never itself: declare the fields \
-                 it needs in the event"
-            ),
-        );
+    let mut inherited = 0;
+    for stmt in &program.statements {
+        let Stmt::EventDecl { name, .. } = &stmt.node else {
+            continue;
+        };
+        let lineage = std::iter::successors(declared.get(name), above).skip(1);
+        let fields: Vec<_> = lineage
+            .take(MOST_EXTENDED + 1)
+            .map(|e| e.names.len())
+            .collect();
+        let before = inherited;
+        inherited += fields.iter().sum::<usize>();
+        let (what, instead) = if fields.len() > MOST_EXTENDED {
+            (
+                format!(
+                    "event '{name}' extends more than {MOST_EXTENDED} events, one above the other"
+                ),
+                format!(
+                    "an event extends {MOST_EXTENDED} at most, and never itself: declare the \
+                     fields it needs in the event"
+                ),
+            )
+        } else if before <= MOST_INHERITED && inherited > MOST_INHERITED {
+            (
+                format!(
+                    "the events declared up to '{name}' have more than {MOST_INHERITED} fields \
+                     from those they extend"
+                ),
+                "an event has each field of those above it: extend one with fewer fields"
+                    .to_string(),
+            )
+        } else {
+            continue;
+        };
+        let (error, code) = (Severity::Error, EXTENDS_WITHOUT_END);
+        v.emit_with_hint(error, stmt.span, code, what, instead);
     }
 }
 

@@ -267,6 +267,33 @@ T {"n": 3}
 T {"n": 2}
   S {"x": {"a": 1.0, "c": 1.5, "mean": 1.0, "total": 5, "start": 1.0, "one": 0.5, "two": 1.0, "again": 1, "count": 2}}
 
+# a `:=` in each block of a function
+fn blocks(n: int):
+    var a: float = 0
+    if n > 9:
+        a := 1
+    elif n > 4:
+        a := n
+    else:
+        a := n
+    var b: float = 0
+    for i in 0..n:
+        b := i
+    var c: float = 0
+    var i = 0
+    while i < n:
+        i := i + 1
+        c := i
+    return [a / 2, b / 8, c / 2]
+
+stream S = T
+    .emit(x: blocks(n))
+--
+T {"n": 5}
+  S {"x": [2.5, 0.5, 2.5]}
+T {"n": 3}
+  S {"x": [1.5, 0.25, 1.5]}
+
 # the variables of a lambda
 stream S = T
     .emit(x: xs.map(x => {
@@ -283,17 +310,21 @@ let STEPS: [float] = [1, 2.5]
 let NAMED: {str: (int, float)} = {"a": [3, 4]}
 let TEN: float = 2 * 5
 let WHOLE = 5
+type Leg:
+    price: float
+    size: int
+const LEG: Leg = {"price": 5, "size": 5}
 
 fn half():
     return LIMIT / 2
 
 stream S = T
     .where(n / LIMIT > 1.05)
-    .emit(limit: LIMIT / 2, steps: STEPS, named: NAMED, ten: TEN / 4, whole: WHOLE / 2, half: half())
+    .emit(limit: LIMIT / 2, steps: STEPS, named: NAMED, ten: TEN / 4, whole: WHOLE / 2, half: half(), leg: LEG, of_leg: LEG.price / 2)
 --
 T {"n": 5}
 T {"n": 6}
-  S {"limit": 2.5, "steps": [1.0, 2.5], "named": {"a": [3, 4.0]}, "ten": 2.5, "whole": 2, "half": 2.5}
+  S {"limit": 2.5, "steps": [1.0, 2.5], "named": {"a": [3, 4.0]}, "ten": 2.5, "whole": 2, "half": 2.5, "leg": {"price": 5.0, "size": 5}, "of_leg": 2.5}
 
 # an event a stream makes under its type
 event T:
@@ -346,6 +377,31 @@ stream S = Spread
 T {"n": 5}
   Spread {"width": 5.0}
   S {"half": 2.5}
+
+# the same, by an expression, and what a `.to()` sends before the last operator
+event T:
+    n: int
+event Spread:
+    width: float
+event Sent:
+    n: float
+connector Log = console()
+
+stream Spread = T
+    .emit(width: n + 1)
+
+stream Sent = T
+    .to(Log)
+    .select(n: n)
+
+stream S = Spread
+    .emit(half: width / 4)
+--
+T {"n": 5}
+  Spread {"width": 6.0}
+  Sent {"n": 5.0}
+  Sent {"n": 5.0}
+  S {"half": 1.5}
 
 # the sources of a join, its key, and its match as it is
 event Quote:
@@ -672,13 +728,13 @@ fn a_stream_that_only_filters_adds_no_float() {
             "`{field}` of `event Low` would not apply to the stream `Low`, which gives the \
              events of `T` as they come"
         );
-        let hint = format!("declare `{field}` in `event T` too");
+        let hint = format!("declare it with the same type in `event T`: `{field}`");
         check_refused(&(declared + stream), "5:1", "E024", &[&says, &hint]);
     }
     let made =
         adds("float") + "stream Low = Mid\n    .where(n < 10)\nstream Mid = T\n    .select(n: n)\n";
     let says = "gives the events of `Mid` as they come";
-    let hint = "declare `n: float` in `event Mid` too";
+    let hint = "declare it with the same type in `event Mid`: `n: float`";
     check_refused(&made, "5:1", "E024", &[says, hint]);
     // Two that read each other are refused for that alone.
     let circle = "event Low:\n    n: float\nstream Low = Mid\n    .where(n < 10)\n\
@@ -731,8 +787,9 @@ fn a_stream_that_only_filters_adds_no_float() {
     }
 }
 
-/// What a filter's `event` and that of its source hold is compared, not how
-/// they write it.
+/// The `event` of a filter may write the type of a field another way than
+/// that of its source: with a `?`, or by an alias of it. A type inside another
+/// is written alike in both.
 #[test]
 fn a_filter_may_write_its_floats_another_way() {
     let program = |of_t: &str, of_low: &str| {
@@ -740,7 +797,7 @@ fn a_filter_may_write_its_floats_another_way() {
             "type Price = float\ntype Rate = Price?\ntype Prices = [Price]\n\
              type Line:\n    x: Price\n    y: int\n\
              type Point:\n    x: float\n    next: Point?\n\
-             type Place:\n    x: Rate\n    next: Place\n\
+             type Place = Point\n\
              event T:\n    v: {of_t}\n    timestamp: int\n\
              event Low:\n    v: {of_low}\n    timestamp: float\n\
              stream Low = T\n    .where(v is not null)\nstream S = Low\n    .emit(v: v)\n"
@@ -750,34 +807,28 @@ fn a_filter_may_write_its_floats_another_way() {
         ("float", "float?"),
         ("float", "Price"),
         ("Price", "Rate"),
-        ("[float]", "[float?]"),
-        ("[float]", "Prices"),
-        ("{str: float}", "{str: Rate}"),
-        ("(int, float)", "(str, Price)"),
+        ("[float]", "[float?]?"),
+        ("[Price]", "Prices"),
+        ("[Price]", "[Rate]"),
+        ("{str: float}", "{int: float}"),
+        ("(int, float)", "(str, float)"),
         ("Point", "Place"),
-        ("[Point]", "[Place]"),
+        ("[Point]", "[Place?]"),
     ] {
         compile(&program(one, other));
         compile(&program(other, one));
     }
-    for (more, fewer) in [
-        ("float", "int"),
-        ("(float, float)", "(float, int)"),
-        ("[float]", "(float, float)"),
-        ("{str: float}", "Line"),
-        ("Point", "Line"),
-    ] {
-        compile(&program(more, fewer));
-        let says = format!("`v: {more}` of `event Low` would not apply");
-        check_refused(&program(fewer, more), "19:1", "E024", &[&says]);
-    }
+    compile(&program("float", "int"));
     for (of_t, of_low) in [
         ("float", "[float]"),
         ("[float]", "float"),
+        ("[float]", "[Price]"),
         ("Point", "Prices"),
+        ("Point", "Line"),
     ] {
         let says = format!("`v: {of_low}` of `event Low` would not apply");
-        check_refused(&program(of_t, of_low), "19:1", "E024", &[&says]);
+        let hint = format!("declare it with the same type in `event T`: `v: {of_low}`");
+        check_refused(&program(of_t, of_low), "17:1", "E024", &[&says, &hint]);
     }
 }
 
@@ -796,10 +847,11 @@ fn the_time_of_an_event_is_an_integer() {
 }
 
 /// A list that a function is given is copied, a step for each of its
-/// elements, and gone through, another, when its type holds a `float`.
+/// elements, and gone through, one for every four, when its type holds a
+/// `float`.
 #[test]
-fn a_list_of_floats_is_paid_for_by_the_element() {
-    let options = CompileOptions::new().eval_budget(EvalBudget::new(1_500, 1 << 20));
+fn a_list_of_floats_is_paid_for_by_four_elements() {
+    let options = CompileOptions::new().eval_budget(EvalBudget::new(1_100, 1 << 20));
     let xs = json!(vec![1; 1000]);
     let one = vec![("S".to_string(), json!({"x": 1}))];
     for (ty, gives, cut) in [("[int]", one, 0), ("[Rate]", Vec::new(), 1)] {

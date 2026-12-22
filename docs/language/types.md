@@ -142,8 +142,9 @@ event OrderEvent extends BaseEvent:
 
 An event has the fields of the one it extends, those of the one above it
 among them, wherever in the program each is declared. It extends 32 events at
-most, one above the other, and never itself: any other is refused when the
-program loads (E021).
+most, one above the other, and never itself. The events of a program have at
+most 1,000,000 fields, all counted, from those above them. Any other is refused
+when the program loads (E021).
 
 ### An Integer in a `float`
 
@@ -178,7 +179,7 @@ It is so in:
 A stream that only filters gives the events it reads as they come, and so does a
 chain of such streams. A `float` that the `event` of its name declares is
 refused there (E024), unless those events hold it already: their own `event`
-declares it.
+declares it, with the same type.
 
 The type may hold the `float` further in: `float?`, `[float]`, `{str: float}`,
 `(str, float)`, an [alias](#type-aliases), a [struct](#struct-types), or a field

@@ -396,6 +396,17 @@ fn an_event_extends_32_events_at_most_and_never_itself() {
         let says = "extends more than 32 events, one above the other";
         check_refused(&program, place, "E021", &[says, hint]);
     }
+    // Each event has the fields of those above it: 1,000,000 at most in all.
+    let field = |i| format!("    x{i}: float\n");
+    let fields: String = (0..1_000).map(field).collect();
+    let mut program = format!("event A:\n{fields}");
+    for i in 1..=1_001 {
+        let _ = write!(program, "event B{i} extends A:\n    y: float\n");
+    }
+    let says = "the events declared up to 'B1001' have more than 1000000 fields from those \
+                they extend";
+    let hint = "extend one with fewer fields";
+    check_refused(&program, "3002:1", "E021", &[says, hint]);
     // One that no `event` declares extends nothing.
     let nothing = "event A extends B:\n    x: int\nstream S = A\n    .emit(x: x)\n";
     Program::check(nothing).unwrap();
