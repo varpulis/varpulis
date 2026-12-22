@@ -1,8 +1,7 @@
 //! A batch gives what its events give one at a time: every stream's
 //! results, at their times and in their place among all results, and the
-//! same counts, however the input is cut into batches, on the synchronous
-//! engine and on the asynchronous one, and around a snapshot restored
-//! between two batches.
+//! same counts, however the input is cut into batches, and around a
+//! snapshot restored between two batches.
 //!
 //! The programs are generated from parts: a stream `S` over `A` in one of
 //! several shapes, and streams below it that read what it gives, some of
@@ -14,10 +13,7 @@
 //! the input, closes many windows of several streams. Some feed the type
 //! `S` gives from outside.
 
-use std::sync::Arc;
-
 use chrono::{DateTime, Utc};
-use tokio::sync::mpsc;
 use varpulis_runtime::codec::{deserialize, serialize, CheckpointFormat};
 use varpulis_runtime::persistence::EngineCheckpoint;
 use varpulis_runtime::{Engine, EvalBudget, Event, LossCounters};
@@ -304,10 +300,9 @@ stream S = Lone
 
 /// The streams below `S`, each reading what it gives (`{T}`): windows, a
 /// session, a window per user, a window held back a minute, patterns and
-/// an absence that read `B` too, a merge with `B`, a join with `B`, which
-/// the synchronous engine does not run, and a window below `W`; a join, a
-/// sequence and an absence below `S` and a second windowed stream over `A`
-/// (`J2`, `P2`, `Q2`).
+/// an absence that read `B` too, a merge with `B`, a join with `B`, and a
+/// window below `W`; a join, a sequence and an absence below `S` and a
+/// second windowed stream over `A` (`J2`, `P2`, `Q2`).
 const BELOW: [(&str, &str); 13] = [
     (
         "W",
@@ -458,8 +453,6 @@ struct Program {
     about: String,
     /// It gives `Alert` with `.emit as`, which may come from outside too.
     emit_as: bool,
-    /// It has a join, which only the asynchronous engine runs.
-    join: bool,
     /// The names of the streams below `S` it has (see [`BELOW`]).
     below: Vec<&'static str>,
 }
@@ -548,7 +541,6 @@ fn program(rng: &mut Rng, shape: usize) -> Program {
         ),
         src,
         emit_as,
-        join: names.contains(&"J") || names.contains(&"J2"),
         below: names,
     }
 }
@@ -651,17 +643,6 @@ fn sizes(len: usize, cut: Cut) -> Vec<usize> {
     out
 }
 
-/// An engine of the asynchronous runtime, fed how.
-#[derive(Clone, Copy, Debug)]
-enum Feed {
-    /// `process`, one event at a time.
-    Each,
-    /// `process_batch`, cut so.
-    Batch(Cut),
-    /// `process_batch_shared`, cut so.
-    Shared(Cut),
-}
-
 /// The first line of a program whose `S` sends what its lateness drops to
 /// a side output, `LateA`, which the engine's API sets.
 const SIDE: &str = "# S sends what comes too late to LateA\n";
@@ -693,20 +674,7 @@ fn load_sync(src: &str) -> Engine {
     engine
 }
 
-fn load_async(src: &str) -> (Engine, mpsc::Receiver<Event>) {
-    let (tx, rx) = mpsc::channel(1 << 14);
-    let mut engine = Engine::new(tx);
-    load(&mut engine, src);
-    (engine, rx)
-}
-
-fn drain(rx: &mut mpsc::Receiver<Event>, out: &mut Vec<Event>) {
-    while let Ok(e) = rx.try_recv() {
-        out.push(e);
-    }
-}
-
-/// Feed `events` to a synchronous engine in batches of `sizes`.
+/// Feed `events` to an engine in batches of `sizes`.
 fn feed_sync(engine: &mut Engine, events: &[Event], sizes: &[usize], out: &mut Vec<Event>) {
     let mut rest = events;
     for &size in sizes {
@@ -716,64 +684,13 @@ fn feed_sync(engine: &mut Engine, events: &[Event], sizes: &[usize], out: &mut V
     }
 }
 
-/// Feed `events` to an asynchronous engine as `feed` says.
-async fn feed_async(
-    engine: &mut Engine,
-    rx: &mut mpsc::Receiver<Event>,
-    events: &[Event],
-    feed: Feed,
-    out: &mut Vec<Event>,
-) {
-    match feed {
-        Feed::Each => {
-            for event in events {
-                engine.process(event.clone()).await.unwrap();
-                drain(rx, out);
-            }
-        }
-        Feed::Batch(cut) => {
-            let mut rest = events;
-            for size in sizes(events.len(), cut) {
-                let (batch, after) = rest.split_at(size);
-                engine.process_batch(batch.to_vec()).await.unwrap();
-                drain(rx, out);
-                rest = after;
-            }
-        }
-        Feed::Shared(cut) => {
-            let mut rest = events;
-            for size in sizes(events.len(), cut) {
-                let (batch, after) = rest.split_at(size);
-                let shared = batch.iter().cloned().map(Arc::new).collect();
-                engine.process_batch_shared(shared).await.unwrap();
-                drain(rx, out);
-                rest = after;
-            }
-        }
-    }
-}
-
-/// `src` over `input` on the synchronous engine, cut so, then the end.
+/// `src` over `input`, cut so, then the end.
 fn run_sync(src: &str, input: &[Event], cut: Cut) -> Gives {
     let mut engine = load_sync(src);
     let mut out = Vec::new();
     feed_sync(&mut engine, input, &sizes(input.len(), cut), &mut out);
     engine.flush_end_of_input_sync().unwrap();
     out.extend(engine.take_collected_outputs());
-    (
-        out.iter().map(shown).collect(),
-        engine.loss_counters(),
-        engine.metrics().output_events_emitted,
-    )
-}
-
-/// `src` over `input` on the asynchronous engine, fed so, then the end.
-async fn run_async(src: &str, input: &[Event], feed: Feed) -> Gives {
-    let (mut engine, mut rx) = load_async(src);
-    let mut out = Vec::new();
-    feed_async(&mut engine, &mut rx, input, feed, &mut out).await;
-    engine.flush_end_of_input().await.unwrap();
-    drain(&mut rx, &mut out);
     (
         out.iter().map(shown).collect(),
         engine.loss_counters(),
@@ -803,7 +720,7 @@ fn first_difference(got: &Gives, expected: &Gives) -> String {
     )
 }
 
-/// The cuts each path runs, besides one event at a time.
+/// The cuts each program runs, besides one event at a time.
 fn cuts(seed: u64) -> [Cut; 5] {
     [
         Cut::Of(2),
@@ -815,14 +732,12 @@ fn cuts(seed: u64) -> [Cut; 5] {
 }
 
 /// Over generated programs and inputs, every cut of the input into batches
-/// gives what one event at a time gives, on the synchronous engine and on
-/// the asynchronous one, batches of input events and of shared ones: every
-/// stream's results, at their times and in their order among all results,
-/// the losses and the emitted count. Some events come late, so the
-/// comparison covers what lateness drops. Each shape above gives results,
-/// which reach the streams below.
-#[tokio::test]
-async fn every_cut_of_the_input_gives_what_one_event_at_a_time_gives() {
+/// gives what one event at a time gives: every stream's results, at their
+/// times and in their order among all results, the losses and the emitted
+/// count. Some events come late, so the comparison covers what lateness
+/// drops. Each shape above gives results, which reach the streams below.
+#[test]
+fn every_cut_of_the_input_gives_what_one_event_at_a_time_gives() {
     let mut rng = Rng(0x5EED_0B47_C4E5);
     let mut failures = Vec::new();
     let (mut runs, mut late, mut results) = (0u64, 0u64, 0usize);
@@ -840,22 +755,7 @@ async fn every_cut_of_the_input_gives_what_one_event_at_a_time_gives() {
             let alerts = program.emit_as && rng.chance(40);
             let input = input(&mut rng, order, alerts);
             let about = format!("case {case}, {}, {order:?}, alerts {alerts}", program.about);
-            if !program.join {
-                let one = run_sync(&program.src, &input, Cut::Of(1));
-                late += one.1.late_events;
-                results += one.0.len();
-                for cut in cuts(case) {
-                    let got = run_sync(&program.src, &input, cut);
-                    runs += 1;
-                    if got != one {
-                        failures.push(format!(
-                            "{about}, sync {cut:?}: {}",
-                            first_difference(&got, &one)
-                        ));
-                    }
-                }
-            }
-            let one = run_async(&program.src, &input, Feed::Each).await;
+            let one = run_sync(&program.src, &input, Cut::Of(1));
             late += one.1.late_events;
             results += one.0.len();
             made[case as usize % ABOVE.len()] += of_s(&one);
@@ -863,17 +763,12 @@ async fn every_cut_of_the_input_gives_what_one_event_at_a_time_gives() {
                 let at = format!("{name}@");
                 gave[i] += one.0.iter().filter(|r| r.starts_with(&at)).count();
             }
-            let feeds = cuts(case)
-                .into_iter()
-                .chain([Cut::Of(1)])
-                .map(Feed::Batch)
-                .chain([Cut::Of(2), Cut::All, Cut::Random(case + 1)].map(Feed::Shared));
-            for feed in feeds {
-                let got = run_async(&program.src, &input, feed).await;
+            for cut in cuts(case) {
+                let got = run_sync(&program.src, &input, cut);
                 runs += 1;
                 if got != one {
                     failures.push(format!(
-                        "{about}, async {feed:?}: {}",
+                        "{about}, {cut:?}: {}",
                         first_difference(&got, &one)
                     ));
                 }
@@ -913,9 +808,9 @@ fn snapshot(engine: &Engine) -> EngineCheckpoint {
 
 /// The first `cut` events of `input`, a snapshot; then, on an engine just
 /// loaded or, `rolled_back`, on the same engine after it went on to the end
-/// of the input, the snapshot restored and the rest; then the end. The
-/// synchronous engine, one event at a time or, `batched`, the first events
-/// in one batch and the rest in batches of three.
+/// of the input, the snapshot restored and the rest; then the end. One
+/// event at a time or, `batched`, the first events in one batch and the
+/// rest in batches of three.
 fn restored_sync(
     src: &str,
     input: &[Event],
@@ -963,53 +858,6 @@ fn restored_sync(
     )
 }
 
-/// [`restored_sync`] on the asynchronous engine.
-async fn restored_async(
-    src: &str,
-    input: &[Event],
-    cut: usize,
-    rolled_back: bool,
-    batched: bool,
-) -> Gives {
-    let (head, tail) = input.split_at(cut);
-    let (first, rest) = if batched {
-        (Feed::Batch(Cut::All), Feed::Batch(Cut::Of(3)))
-    } else {
-        (Feed::Each, Feed::Each)
-    };
-    let (mut engine, mut rx) = load_async(src);
-    let mut out = Vec::new();
-    feed_async(&mut engine, &mut rx, head, first, &mut out).await;
-    let snapshot = snapshot(&engine);
-    let (mut counted, mut set_aside) = (LossCounters::default(), LossCounters::default());
-    if rolled_back {
-        let at_snapshot = engine.loss_counters();
-        let mut gone = Vec::new();
-        feed_async(&mut engine, &mut rx, tail, rest, &mut gone).await;
-        engine.flush_end_of_input().await.unwrap();
-        drain(&mut rx, &mut gone);
-        engine.restore_checkpoint(&snapshot).unwrap();
-        set_aside = engine
-            .loss_counters()
-            .zip_with(at_snapshot, u64::saturating_sub);
-    } else {
-        counted = engine.loss_counters();
-        (engine, rx) = load_async(src);
-        engine.restore_checkpoint(&snapshot).unwrap();
-    }
-    feed_async(&mut engine, &mut rx, tail, rest, &mut out).await;
-    engine.flush_end_of_input().await.unwrap();
-    drain(&mut rx, &mut out);
-    let losses = counted
-        .zip_with(engine.loss_counters(), u64::saturating_add)
-        .zip_with(set_aside, u64::saturating_sub);
-    (
-        out.iter().map(shown).collect(),
-        losses,
-        engine.metrics().output_events_emitted,
-    )
-}
-
 /// A snapshot taken between two batches, at every cut of the input, gives
 /// once restored what the same snapshot gives fed one event at a time:
 /// restored into an engine just loaded, or into the engine that went on
@@ -1017,8 +865,8 @@ async fn restored_async(
 /// What the engine gave and counted between the snapshot and its restore
 /// is set aside; a snapshot holds the emitted count, not the losses, so
 /// those of each engine add up.
-#[tokio::test]
-async fn a_snapshot_between_two_batches_gives_what_one_event_at_a_time_gives() {
+#[test]
+fn a_snapshot_between_two_batches_gives_what_one_event_at_a_time_gives() {
     let mut rng = Rng(0x05EE_D5A9_5407);
     let mut failures = Vec::new();
     let mut runs = 0u64;
@@ -1033,19 +881,11 @@ async fn a_snapshot_between_two_batches_gives_what_one_event_at_a_time_gives() {
         for cut in 1..input.len() {
             for rolled_back in [false, true] {
                 let at = format!("{about}, cut {cut}, rolled back {rolled_back}");
-                if !program.join {
-                    let one = restored_sync(&program.src, &input, cut, rolled_back, false);
-                    let got = restored_sync(&program.src, &input, cut, rolled_back, true);
-                    runs += 1;
-                    if got != one {
-                        failures.push(format!("{at}, sync: {}", first_difference(&got, &one)));
-                    }
-                }
-                let one = restored_async(&program.src, &input, cut, rolled_back, false).await;
-                let got = restored_async(&program.src, &input, cut, rolled_back, true).await;
+                let one = restored_sync(&program.src, &input, cut, rolled_back, false);
+                let got = restored_sync(&program.src, &input, cut, rolled_back, true);
                 runs += 1;
                 if got != one {
-                    failures.push(format!("{at}, async: {}", first_difference(&got, &one)));
+                    failures.push(format!("{at}: {}", first_difference(&got, &one)));
                 }
             }
         }
@@ -1065,39 +905,15 @@ async fn a_snapshot_between_two_batches_gives_what_one_event_at_a_time_gives() {
     assert!(missing.is_empty(), "not drawn: {missing:?}");
 }
 
-/// `src` one event at a time and on each batch path: one batch, batches of
-/// two and three, the first event alone then the rest, on both engines, and
-/// batches of shared events. What each path gives against what one event
-/// at a time gives, on its engine; the synchronous engine left out when
-/// `join`.
-async fn every_batch_path(src: &str, input: &[Event], join: bool) -> Vec<(String, Gives, Gives)> {
-    let mut out = Vec::new();
-    if !join {
-        let one = run_sync(src, input, Cut::Of(1));
-        for cut in [Cut::Of(2), Cut::Of(3), Cut::All, Cut::AfterFirst] {
-            out.push((
-                format!("sync {cut:?}"),
-                run_sync(src, input, cut),
-                one.clone(),
-            ));
-        }
-    }
-    let one = run_async(src, input, Feed::Each).await;
-    for feed in [
-        Feed::Batch(Cut::All),
-        Feed::Batch(Cut::Of(2)),
-        Feed::Batch(Cut::Of(3)),
-        Feed::Batch(Cut::AfterFirst),
-        Feed::Shared(Cut::All),
-        Feed::Shared(Cut::AfterFirst),
-    ] {
-        out.push((
-            format!("async {feed:?}"),
-            run_async(src, input, feed).await,
-            one.clone(),
-        ));
-    }
-    out
+/// `src` in one batch, in batches of two and of three, and the first event
+/// alone then the rest: what each cut gives, against what one event at a
+/// time gives.
+fn every_batch_path(src: &str, input: &[Event]) -> Vec<(String, Gives, Gives)> {
+    let one = run_sync(src, input, Cut::Of(1));
+    [Cut::All, Cut::Of(2), Cut::Of(3), Cut::AfterFirst]
+        .into_iter()
+        .map(|cut| (format!("{cut:?}"), run_sync(src, input, cut), one.clone()))
+        .collect()
 }
 
 /// The paths of [`every_batch_path`] whose results or counts differ from one
@@ -1121,11 +937,11 @@ const MINUTES: &str = "stream S = A
 /// closed its window, as one event at a time: the event at 400 s closes the
 /// window to 60 s, and the event at 100 s, after it in the batch, comes for
 /// a window the clock has passed by more than its length.
-#[tokio::test]
-async fn an_event_behind_another_of_its_batch_is_late_once_that_one_closed_its_window() {
+#[test]
+fn an_event_behind_another_of_its_batch_is_late_once_that_one_closed_its_window() {
     let src = format!("{EVENTS}{MINUTES}");
     let input = [a("a", 0, 1), a("a", 400, 2), a("a", 100, 4)];
-    let paths = every_batch_path(&src, &input, false).await;
+    let paths = every_batch_path(&src, &input);
     assert_eq!(differing(&paths), Vec::<String>::new());
     for (path, got, _) in &paths {
         assert_eq!((got.0.len(), got.1.late_events), (2, 1), "{path}: {got:?}");
@@ -1137,8 +953,8 @@ async fn an_event_behind_another_of_its_batch_is_late_once_that_one_closed_its_w
 /// and the event at 945 s, after it, comes for a window that a clock at
 /// 1,010 s has passed by more than its length. One at 1,000 s would not
 /// have.
-#[tokio::test]
-async fn an_event_behind_the_clocks_is_judged_on_the_clock_of_every_event_before_it() {
+#[test]
+fn an_event_behind_the_clocks_is_judged_on_the_clock_of_every_event_before_it() {
     let src = format!("{EVENTS}{MINUTES}");
     let input = [
         a("a", 0, 1),
@@ -1146,7 +962,7 @@ async fn an_event_behind_the_clocks_is_judged_on_the_clock_of_every_event_before
         a("a", 1010, 4),
         a("a", 945, 8),
     ];
-    let paths = every_batch_path(&src, &input, false).await;
+    let paths = every_batch_path(&src, &input);
     assert_eq!(differing(&paths), Vec::<String>::new());
     for (path, got, _) in &paths {
         assert_eq!((got.0.len(), got.1.late_events), (2, 1), "{path}: {got:?}");
@@ -1188,8 +1004,8 @@ const USERS_MINUTES: &str = "stream S = A
 /// A join below a window takes its results from a batch as from events one
 /// at a time: each result of `S` meets the events of `B` before it, and
 /// none comes late for the join's window.
-#[tokio::test]
-async fn a_join_below_a_window_takes_its_results_from_a_batch() {
+#[test]
+fn a_join_below_a_window_takes_its_results_from_a_batch() {
     let src = format!(
         "{EVENTS}{USERS_MINUTES}
 stream BX = B
@@ -1200,7 +1016,7 @@ stream J = join(S, BX)
     .emit(u: S.u, n: S.n, w: BX.w)
 "
     );
-    let paths = every_batch_path(&src, &users_in_order(), true).await;
+    let paths = every_batch_path(&src, &users_in_order());
     assert_eq!(differing(&paths), Vec::<String>::new());
     for (path, got, _) in &paths {
         let joined = got.0.iter().filter(|r| r.starts_with("J@")).count();
@@ -1211,8 +1027,8 @@ stream J = join(S, BX)
 /// An absence below a window is ended by an event of its batch after the
 /// result it waits on, as one event at a time: the events of `B` at 210 s
 /// and 250 s end the waits of users `b` and `c` that `S`'s results open.
-#[tokio::test]
-async fn an_absence_below_a_window_is_ended_by_an_event_after_its_result_in_a_batch() {
+#[test]
+fn an_absence_below_a_window_is_ended_by_an_event_after_its_result_in_a_batch() {
     let src = format!(
         "{EVENTS}{USERS_MINUTES}
 pattern Gap =
@@ -1224,7 +1040,7 @@ stream Q = Gap
     .emit(u: s.u, n: s.n)
 "
     );
-    let paths = every_batch_path(&src, &users_in_order(), false).await;
+    let paths = every_batch_path(&src, &users_in_order());
     assert_eq!(differing(&paths), Vec::<String>::new());
     for (path, got, _) in &paths {
         let gaps = got.0.iter().filter(|r| r.starts_with("Q@")).count();
@@ -1258,8 +1074,8 @@ stream Q = Gap
 /// has passed, and the pattern's own clock, held to the results of `X`,
 /// has not. One event at a time closes it after that event; so does a
 /// batch, before its next event runs.
-#[tokio::test]
-async fn a_wait_an_event_behind_the_clocks_starts_and_they_passed_ends_before_the_next_event() {
+#[test]
+fn a_wait_an_event_behind_the_clocks_starts_and_they_passed_ends_before_the_next_event() {
     let src = format!("{EVENTS}{ABSENT_RESULT}");
     let input = vec![
         a("a", 0, 1),
@@ -1268,7 +1084,7 @@ async fn a_wait_an_event_behind_the_clocks_starts_and_they_passed_ends_before_th
         a("e", 300, 1),
         a("f", 800, 1),
     ];
-    let paths = every_batch_path(&src, &input, false).await;
+    let paths = every_batch_path(&src, &input);
     assert_eq!(differing(&paths), Vec::<String>::new());
     for (path, got, _) in &paths {
         let ended = got.0.iter().position(|r| r.starts_with("Q@600000000000 "));
@@ -1280,8 +1096,8 @@ async fn a_wait_an_event_behind_the_clocks_starts_and_they_passed_ends_before_th
 /// The results of a batch come in the order its events give them one at a
 /// time: a result of `S` reaches the windows below, and what they close
 /// goes out, before the next event of the batch runs.
-#[tokio::test]
-async fn the_results_of_a_batch_come_in_the_order_its_events_give_them() {
+#[test]
+fn the_results_of_a_batch_come_in_the_order_its_events_give_them() {
     let below = [
         "stream W = S
     .window(5m)
@@ -1302,7 +1118,7 @@ async fn the_results_of_a_batch_come_in_the_order_its_events_give_them() {
     ];
     for below in below {
         let src = format!("{EVENTS}{USERS_MINUTES}\n{below}");
-        let paths = every_batch_path(&src, &users_in_order(), false).await;
+        let paths = every_batch_path(&src, &users_in_order());
         assert_eq!(differing(&paths), Vec::<String>::new(), "{below}");
     }
 }
@@ -1313,8 +1129,8 @@ async fn the_results_of_a_batch_come_in_the_order_its_events_give_them() {
 /// 1,050 s, which takes its events back to 930 s, two gaps before: its
 /// events at 1,000 s and 945 s join it, each less than a gap before the
 /// earliest so far, and the one at 890 s comes too late.
-#[tokio::test]
-async fn a_key_a_session_window_opens_in_a_batch_takes_its_bound_from_the_events_before_it() {
+#[test]
+fn a_key_a_session_window_opens_in_a_batch_takes_its_bound_from_the_events_before_it() {
     let src = format!(
         "{EVENTS}stream S = A
     .partition_by(u)
@@ -1330,7 +1146,7 @@ async fn a_key_a_session_window_opens_in_a_batch_takes_its_bound_from_the_events
         a("z", 945, 8),
         a("z", 890, 16),
     ]);
-    let paths = every_batch_path(&src, &input, false).await;
+    let paths = every_batch_path(&src, &input);
     assert_eq!(differing(&paths), Vec::<String>::new());
     for (path, got, _) in &paths {
         let z: Vec<&String> = got.0.iter().filter(|r| r.contains("u=\"z\"")).collect();
@@ -1348,8 +1164,8 @@ async fn a_key_a_session_window_opens_in_a_batch_takes_its_bound_from_the_events
 /// completed by `B` at 100 s; the event of `X1` at 10 s, from outside, is
 /// then more than the minute it allows behind the clock of the types
 /// feeding `W`, and late, whichever events of its batch came before it.
-#[tokio::test]
-async fn a_pattern_above_holds_back_the_lateness_below_as_one_event_at_a_time() {
+#[test]
+fn a_pattern_above_holds_back_the_lateness_below_as_one_event_at_a_time() {
     let src = "event A:
     u: str
     v: int
@@ -1392,7 +1208,7 @@ stream W = X1
         a("d", 600, 4),
         bz(600),
     ];
-    let paths = every_batch_path(src, &input, false).await;
+    let paths = every_batch_path(src, &input);
     assert_eq!(differing(&paths), Vec::<String>::new());
     for (path, got, _) in &paths {
         assert_eq!(got.1.late_events, 1, "{path}: {got:?}");
@@ -1426,8 +1242,8 @@ stream W = C
 /// whether a pass ran after an event or not, nothing below is behind the
 /// clocks: a count window, a sliding one and one per user, one event at a
 /// time and on every batch path.
-#[tokio::test]
-async fn a_count_window_result_carries_the_time_of_the_event_that_filled_it() {
+#[test]
+fn a_count_window_result_carries_the_time_of_the_event_that_filled_it() {
     let input = [a("x", 0, 9), a("x", 20, 1), a("x", 21, 1), a("x", 22, 1)];
     for window in [
         "\n    .window(3)",
@@ -1438,7 +1254,7 @@ async fn a_count_window_result_carries_the_time_of_the_event_that_filled_it() {
             "{EVENTS}{}{BELOW_C}",
             COUNT_THINNED.replace("{WINDOW}", window)
         );
-        let paths = every_batch_path(&src, &input, false).await;
+        let paths = every_batch_path(&src, &input);
         assert_eq!(differing(&paths), Vec::<String>::new(), "{window}");
         let expected = vec![
             format!("C@{} n=1 v=9", 21 * SECOND),
@@ -1454,14 +1270,14 @@ async fn a_count_window_result_carries_the_time_of_the_event_that_filled_it() {
 /// A count window whose filter drops every event of the window gives
 /// nothing for it; the next window gives its result at the time of the
 /// event that filled it, one event at a time and on every batch path.
-#[tokio::test]
-async fn a_count_window_whose_filter_drops_all_its_events_gives_nothing_for_it() {
+#[test]
+fn a_count_window_whose_filter_drops_all_its_events_gives_nothing_for_it() {
     let src = format!(
         "{EVENTS}{}",
         COUNT_THINNED.replace("{WINDOW}", "\n    .window(2)")
     );
     let input = [a("x", 0, 1), a("x", 10, 1), a("x", 20, 9), a("x", 30, 1)];
-    let paths = every_batch_path(&src, &input, false).await;
+    let paths = every_batch_path(&src, &input);
     assert_eq!(differing(&paths), Vec::<String>::new());
     for (path, got, _) in &paths {
         assert_eq!(got.0, vec![format!("C@{} n=1 v=9", 30 * SECOND)], "{path}");
@@ -1489,8 +1305,8 @@ stream T = merge(
 /// holds `T` back to 2 s, does not move them back: `B` at 0 s comes too
 /// late. A batch runs the pass it left out before that first `A`, and
 /// judges `B` at 0 s the same, on every batch path.
-#[tokio::test]
-async fn the_first_event_of_a_type_held_back_on_its_way_judges_a_batch_as_one_at_a_time() {
+#[test]
+fn the_first_event_of_a_type_held_back_on_its_way_judges_a_batch_as_one_at_a_time() {
     let input = [b("x", 6, 1), a("x", 12, 1), b("x", 0, 1), b("x", 40, 1)];
     for above in [
         "stream S = A
@@ -1502,7 +1318,7 @@ async fn the_first_event_of_a_type_held_back_on_its_way_judges_a_batch_as_one_at
     .emit as Alert(u: u, n: 1, v: v)",
     ] {
         let src = format!("{EVENTS}{}", FIRST_CLOCK.replace("{ABOVE}", above));
-        let paths = every_batch_path(&src, &input, false).await;
+        let paths = every_batch_path(&src, &input);
         assert_eq!(differing(&paths), Vec::<String>::new(), "{above}");
         for (path, got, _) in &paths {
             assert_eq!(got.1.late_events, 1, "{above}, {path}: {got:?}");
@@ -1516,8 +1332,8 @@ async fn the_first_event_of_a_type_held_back_on_its_way_judges_a_batch_as_one_at
 /// held back on its way to them, at or after the latest clock. A batch runs
 /// the pass it left out before it, and judges it and the events after it
 /// as one event at a time, on every batch path.
-#[tokio::test]
-async fn the_first_event_from_outside_of_a_type_streams_make_judges_a_batch_as_one_at_a_time() {
+#[test]
+fn the_first_event_from_outside_of_a_type_streams_make_judges_a_batch_as_one_at_a_time() {
     let src = format!(
         "{EVENTS}stream S = A
     .window(1m)
@@ -1539,7 +1355,7 @@ stream W = Alert
         outside("Alert", 50),
         a("x", 700, 16),
     ];
-    let paths = every_batch_path(&src, &input, false).await;
+    let paths = every_batch_path(&src, &input);
     assert_eq!(differing(&paths), Vec::<String>::new());
     for (path, got, _) in &paths {
         assert!(got.0.iter().any(|r| r.starts_with("W@")), "{path}: {got:?}");
@@ -1573,54 +1389,11 @@ stream T = merge(
         b("x", 0, 1),
         b("x", 40, 1),
     ];
-    let paths = every_batch_path(&src, &input, false).await;
+    let paths = every_batch_path(&src, &input);
     assert_eq!(differing(&paths), Vec::<String>::new());
     for (path, got, _) in &paths {
         assert_eq!(got.1.late_events, 1, "{path}: {got:?}");
     }
-}
-
-/// A reload comes between two batches, and the batch after it works out
-/// what its passes wait for anew: the streams of the program reloaded,
-/// which keep their windows, and the stream it adds below them, give what
-/// they give with the reload between the same two events one at a time.
-#[tokio::test]
-async fn a_reload_between_two_batches_gives_what_it_gives_between_two_events() {
-    let before = format!("{EVENTS}{USERS_MINUTES}");
-    let after = format!(
-        "{before}
-stream Z = S
-    .window(session: 5m)
-    .aggregate(c: count(), n: sum(n))
-    .emit(c: c, n: n)
-"
-    );
-    let after = varpulis_parser::parse(&after).unwrap();
-    let input = users_in_order();
-    let (first, then) = input.split_at(9);
-    let mut runs: Vec<Gives> = Vec::new();
-    for feed in [Feed::Each, Feed::Batch(Cut::All), Feed::Shared(Cut::Of(4))] {
-        let (mut engine, mut rx) = load_async(&before);
-        let mut out = Vec::new();
-        feed_async(&mut engine, &mut rx, first, feed, &mut out).await;
-        engine.reload(&after).unwrap();
-        feed_async(&mut engine, &mut rx, then, feed, &mut out).await;
-        engine.flush_end_of_input().await.unwrap();
-        drain(&mut rx, &mut out);
-        runs.push((
-            out.iter().map(shown).collect(),
-            engine.loss_counters(),
-            engine.metrics().output_events_emitted,
-        ));
-    }
-    for got in &runs[1..] {
-        assert_eq!(got, &runs[0], "{}", first_difference(got, &runs[0]));
-    }
-    assert!(
-        runs[0].0.iter().any(|r| r.starts_with("Z@")),
-        "{:?}",
-        runs[0]
-    );
 }
 
 /// A pattern above that time completes holds the windows below back to
@@ -1629,8 +1402,8 @@ stream Z = S
 /// clocks, does not take that below where it was: the windows below judge
 /// the events after it as one event at a time, those behind the clocks
 /// too.
-#[tokio::test]
-async fn a_run_a_batch_starts_above_holds_the_windows_below_as_one_event_at_a_time() {
+#[test]
+fn a_run_a_batch_starts_above_holds_the_windows_below_as_one_event_at_a_time() {
     let src = "event A:
     u: str
     v: int
@@ -1677,61 +1450,11 @@ stream W = merge(
         b("z", 420, 1),
         b("z", 900, 1),
     ];
-    let paths = every_batch_path(src, &input, false).await;
+    let paths = every_batch_path(src, &input);
     assert_eq!(differing(&paths), Vec::<String>::new());
     for (path, got, _) in &paths {
         assert!(got.0.iter().any(|r| r.starts_with("W@")), "{path}: {got:?}");
     }
-}
-
-/// A watermark a host gives comes in a call of its own, which ends with a
-/// pass, as a batch does: given between two batches, it closes what it
-/// closes between the same two events one at a time, and starts `B`'s
-/// clock below `A`'s, held back on its way, with no pass left out before
-/// it.
-#[tokio::test]
-async fn a_watermark_a_host_gives_between_two_batches_closes_as_between_two_events() {
-    let src = format!(
-        "{EVENTS}{}",
-        FIRST_CLOCK.replace(
-            "{ABOVE}",
-            "stream S = A
-    .window(10s)
-    .emit as Alert(u: u, n: 1, v: v)"
-        )
-    );
-    let first = [a("x", 25, 1), a("x", 30, 1), a("x", 32, 1)];
-    let then = [b("x", 4, 1), b("x", 21, 1), a("x", 60, 1), b("x", 61, 1)];
-    let watermark = (BASE + 5) * 1000;
-    let mut runs: Vec<Gives> = Vec::new();
-    for batched in [false, true] {
-        let (mut engine, mut rx) = load_async(&src);
-        let mut out = Vec::new();
-        let feed = if batched {
-            Feed::Batch(Cut::All)
-        } else {
-            Feed::Each
-        };
-        feed_async(&mut engine, &mut rx, &first, feed, &mut out).await;
-        engine
-            .advance_external_watermark("B", watermark)
-            .await
-            .unwrap();
-        feed_async(&mut engine, &mut rx, &then, feed, &mut out).await;
-        engine.flush_end_of_input().await.unwrap();
-        drain(&mut rx, &mut out);
-        runs.push((
-            out.iter().map(shown).collect(),
-            engine.loss_counters(),
-            engine.metrics().output_events_emitted,
-        ));
-    }
-    assert_eq!(runs[1], runs[0], "{}", first_difference(&runs[1], &runs[0]));
-    assert!(
-        runs[0].0.iter().any(|r| r.starts_with("T@")),
-        "{:?}",
-        runs[0]
-    );
 }
 
 /// With an idle grace, the wall clock moves the clock of a type gone quiet
@@ -1740,8 +1463,8 @@ async fn a_watermark_a_host_gives_between_two_batches_closes_as_between_two_even
 /// batch comes, so the pass after its first event moves `B`'s clock on,
 /// which closes `T`'s first window: its result comes before what the next
 /// event gives, on every path.
-#[tokio::test]
-async fn with_an_idle_grace_a_pass_follows_every_event_of_a_batch() {
+#[test]
+fn with_an_idle_grace_a_pass_follows_every_event_of_a_batch() {
     let src = format!(
         "{EVENTS}stream E = A
     .where(v >= 0)
@@ -1777,7 +1500,7 @@ stream T = merge(
         })
         .collect();
     let grace = std::time::Duration::from_secs(1);
-    let mut sync: Vec<(Engine, usize)> = Vec::new();
+    let mut engines: Vec<(Engine, usize)> = Vec::new();
     for size in [1, 2] {
         let mut engine = load_sync(&src);
         for event in &first {
@@ -1786,33 +1509,20 @@ stream T = merge(
                 .unwrap();
         }
         engine.set_idle_grace(Some(grace));
-        sync.push((engine, size));
+        engines.push((engine, size));
     }
-    let mut asynchronous = Vec::new();
-    for feed in [Feed::Each, Feed::Batch(Cut::All), Feed::Shared(Cut::All)] {
-        let (mut engine, mut rx) = load_async(&src);
-        let mut out = Vec::new();
-        feed_async(&mut engine, &mut rx, &first, Feed::Each, &mut out).await;
-        engine.set_idle_grace(Some(grace));
-        asynchronous.push((engine, rx, feed));
-    }
-    // Every engine has been quiet past the grace when its batch comes.
+    // Both engines have been quiet past the grace when their batch comes.
     std::thread::sleep(grace + grace / 2);
     let mut runs: Vec<(String, Vec<String>)> = Vec::new();
-    for (mut engine, size) in sync {
+    for (mut engine, size) in engines {
         let mut out = Vec::new();
         for batch in then.chunks(size) {
             out.extend(engine.process_batch_sync_collect(batch.to_vec()).unwrap());
         }
         runs.push((
-            format!("sync, batches of {size}"),
+            format!("batches of {size}"),
             out.iter().map(shown).collect(),
         ));
-    }
-    for (mut engine, mut rx, feed) in asynchronous {
-        let mut out = Vec::new();
-        feed_async(&mut engine, &mut rx, &then, feed, &mut out).await;
-        runs.push((format!("{feed:?}"), out.iter().map(shown).collect()));
     }
     let expected = vec![
         format!("E@{} v=2", 100_600_000_000i64),
@@ -1833,11 +1543,11 @@ const EMITS: &str = "stream S = A
 /// moved, one event at a time as in a batch: the output takes no copy of
 /// it. So an input event that may hold what it gives, and less than a copy
 /// of that besides, gives every result on every path.
-#[tokio::test]
-async fn under_a_byte_budget_one_event_at_a_time_gives_what_a_batch_gives() {
+#[test]
+fn under_a_byte_budget_one_event_at_a_time_gives_what_a_batch_gives() {
     let src = format!("{SMALL_BUDGET}{EVENTS}{EMITS}");
     let input = [a("x", 0, 0), a("x", 1, 1), a("x", 2, 2)];
-    let paths = every_batch_path(&src, &input, false).await;
+    let paths = every_batch_path(&src, &input);
     assert_eq!(differing(&paths), Vec::<String>::new());
     for (path, got, one) in &paths {
         assert_eq!(one.0.len(), input.len(), "{path}: {one:?}");

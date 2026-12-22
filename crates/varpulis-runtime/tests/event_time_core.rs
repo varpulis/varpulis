@@ -16,10 +16,14 @@
 //! Since then every time window is an event-time window, with or without
 //! `.watermark()`: the `no_watermark_*` tests pin that.
 
+mod common;
+
+use std::sync::mpsc;
+
 use chrono::{DateTime, Utc};
-use tokio::sync::mpsc;
+use common::Engine;
 use varpulis_parser::parse;
-use varpulis_runtime::{Engine, Event};
+use varpulis_runtime::Event;
 
 /// Epoch-aligned event-time base (multiple of 1s and 10s window grids).
 const BASE_MS: i64 = 1_700_000_000_000;
@@ -36,7 +40,7 @@ fn ev(offset_ms: i64, value: i64) -> Event {
 
 fn engine_with(code: &str) -> (Engine, mpsc::Receiver<Event>) {
     let program = parse(code).expect("parse");
-    let (tx, rx) = mpsc::channel::<Event>(1000);
+    let (tx, rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
     (engine, rx)
@@ -52,7 +56,7 @@ fn num(event: &Event, field: &str) -> i64 {
 }
 
 /// Drain the output channel into (count, sum) pairs.
-fn drain_n_s(rx: &mut mpsc::Receiver<Event>) -> Vec<(i64, i64)> {
+fn drain_n_s(rx: &mpsc::Receiver<Event>) -> Vec<(i64, i64)> {
     let mut out = Vec::new();
     while let Ok(e) = rx.try_recv() {
         out.push((num(&e, "n"), num(&e, "s")));
@@ -80,9 +84,9 @@ const WM_TUMBLING: &str = r"
 /// ts=3s and the output was (1,1),(1,2),(2,7).
 #[test]
 fn oo_event_lands_in_correct_window_sync() {
-    let (mut engine, mut rx) = engine_with(WM_TUMBLING);
+    let (mut engine, rx) = engine_with(WM_TUMBLING);
     engine
-        .process_batch_sync(vec![
+        .process_batch(vec![
             ev(0, 1),
             ev(1_000, 2),
             ev(3_000, 4),
@@ -92,30 +96,11 @@ fn oo_event_lands_in_correct_window_sync() {
         .expect("process");
 
     assert_eq!(
-        drain_n_s(&mut rx),
+        drain_n_s(&rx),
         vec![(1, 1), (1, 2), (1, 3), (1, 4)],
         "each 1s window must contain exactly its own event; the out-of-order \
          ts=2s event must NOT be folded into a later window"
     );
-}
-
-/// Same as [`oo_event_lands_in_correct_window_sync`] through the async batch
-/// path.
-#[tokio::test]
-async fn oo_event_lands_in_correct_window_async() {
-    let (mut engine, mut rx) = engine_with(WM_TUMBLING);
-    engine
-        .process_batch(vec![
-            ev(0, 1),
-            ev(1_000, 2),
-            ev(3_000, 4),
-            ev(2_000, 3),
-            ev(10_000, 99),
-        ])
-        .await
-        .expect("process");
-
-    assert_eq!(drain_n_s(&mut rx), vec![(1, 1), (1, 2), (1, 3), (1, 4)]);
 }
 
 // =============================================================================
@@ -127,43 +112,23 @@ async fn oo_event_lands_in_correct_window_async() {
 /// Pre-C2b the window fired the moment ts=2.9s crossed the 1s boundary.
 #[test]
 fn closes_on_watermark_not_arrival_sync() {
-    let (mut engine, mut rx) = engine_with(WM_TUMBLING);
+    let (mut engine, rx) = engine_with(WM_TUMBLING);
 
     engine
-        .process_batch_sync(vec![ev(0, 1), ev(2_900, 2)])
+        .process_batch(vec![ev(0, 1), ev(2_900, 2)])
         .expect("process");
     assert_eq!(
-        drain_n_s(&mut rx),
+        drain_n_s(&rx),
         Vec::<(i64, i64)>::new(),
         "watermark 0.9s has not passed window end 1s — nothing may emit yet"
     );
 
-    engine
-        .process_batch_sync(vec![ev(3_100, 3)])
-        .expect("process");
+    engine.process_batch(vec![ev(3_100, 3)]).expect("process");
     assert_eq!(
-        drain_n_s(&mut rx),
+        drain_n_s(&rx),
         vec![(1, 1)],
         "watermark 1.1s passed window end 1s — [0s,1s) must emit exactly once"
     );
-}
-
-/// Same as [`closes_on_watermark_not_arrival_sync`] through the async path.
-#[tokio::test]
-async fn closes_on_watermark_not_arrival_async() {
-    let (mut engine, mut rx) = engine_with(WM_TUMBLING);
-
-    engine
-        .process_batch(vec![ev(0, 1), ev(2_900, 2)])
-        .await
-        .expect("process");
-    assert_eq!(drain_n_s(&mut rx), Vec::<(i64, i64)>::new());
-
-    engine
-        .process_batch(vec![ev(3_100, 3)])
-        .await
-        .expect("process");
-    assert_eq!(drain_n_s(&mut rx), vec![(1, 1)]);
 }
 
 // =============================================================================
@@ -180,7 +145,7 @@ async fn closes_on_watermark_not_arrival_async() {
 /// at a time.
 #[test]
 fn no_watermark_tumbling_judges_an_event_on_the_clock_of_the_events_before_it() {
-    let (mut engine, mut rx) = engine_with(
+    let (mut engine, rx) = engine_with(
         r"
         stream W = SensorEvent
             .window(1s)
@@ -189,7 +154,7 @@ fn no_watermark_tumbling_judges_an_event_on_the_clock_of_the_events_before_it() 
         ",
     );
     engine
-        .process_batch_sync(vec![
+        .process_batch(vec![
             ev(0, 1),
             ev(1_000, 2),
             ev(3_000, 4),
@@ -198,7 +163,7 @@ fn no_watermark_tumbling_judges_an_event_on_the_clock_of_the_events_before_it() 
         ])
         .expect("process");
 
-    assert_eq!(drain_n_s(&mut rx), vec![(1, 1), (1, 2), (1, 4)]);
+    assert_eq!(drain_n_s(&rx), vec![(1, 1), (1, 2), (1, 4)]);
     assert_eq!(engine.loss_counters().late_events, 1);
 }
 
@@ -206,7 +171,7 @@ fn no_watermark_tumbling_judges_an_event_on_the_clock_of_the_events_before_it() 
 /// after both, opens a new series.
 #[test]
 fn no_watermark_sliding_closes_on_the_clock() {
-    let (mut engine, mut rx) = engine_with(
+    let (mut engine, rx) = engine_with(
         r"
         stream W = SensorEvent
             .window(2s, sliding: 1s)
@@ -215,17 +180,17 @@ fn no_watermark_sliding_closes_on_the_clock() {
         ",
     );
     engine
-        .process_batch_sync(vec![ev(0, 1), ev(500, 2), ev(1_500, 3), ev(3_000, 4)])
+        .process_batch(vec![ev(0, 1), ev(500, 2), ev(1_500, 3), ev(3_000, 4)])
         .expect("process");
 
-    assert_eq!(drain_n_s(&mut rx), vec![(3, 6), (1, 3)]);
+    assert_eq!(drain_n_s(&rx), vec![(3, 6), (1, 3)]);
 }
 
 /// Session window: closes once the clock is past its last event plus the
 /// gap.
 #[test]
 fn no_watermark_session_closes_on_the_clock() {
-    let (mut engine, mut rx) = engine_with(
+    let (mut engine, rx) = engine_with(
         r"
         stream W = SensorEvent
             .window(session: 2s)
@@ -234,11 +199,11 @@ fn no_watermark_session_closes_on_the_clock() {
         ",
     );
     engine
-        .process_batch_sync(vec![ev(0, 1), ev(1_000, 2), ev(5_000, 4)])
+        .process_batch(vec![ev(0, 1), ev(1_000, 2), ev(5_000, 4)])
         .expect("process");
 
     assert_eq!(
-        drain_n_s(&mut rx),
+        drain_n_s(&rx),
         vec![(2, 3)],
         "the session {{0s, 1s}} closes at 5s, {{5s}} is open"
     );
@@ -258,7 +223,7 @@ fn no_watermark_partitioned_tumbling_closes_on_the_clock() {
         ",
     )
     .expect("parse");
-    let (tx, mut rx) = mpsc::channel::<Event>(1000);
+    let (tx, rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
 
@@ -269,7 +234,7 @@ fn no_watermark_partitioned_tumbling_closes_on_the_clock() {
             .with_timestamp(ts(off))
     };
     engine
-        .process_batch_sync(vec![
+        .process_batch(vec![
             pev(0, 1, "a"),
             pev(300, 2, "b"),
             pev(600, 3, "a"),
@@ -277,7 +242,7 @@ fn no_watermark_partitioned_tumbling_closes_on_the_clock() {
         ])
         .expect("process");
 
-    let mut got = drain_n_s(&mut rx);
+    let mut got = drain_n_s(&rx);
     got.sort_unstable();
     assert_eq!(
         got,

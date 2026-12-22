@@ -1,14 +1,17 @@
 //! Extended engine tests targeting uncovered paths in engine/mod.rs and engine/pipeline.rs.
 //!
 //! Covers: distinct, limit, group_by (partition_by), filter alias, first shorthand,
-//! session/sliding/count windows, window+aggregate combos, hot reload, sync processing,
-//! pattern matching, edge cases, benchmark mode, add_filter, and more.
+//! session/sliding/count windows, window+aggregate combos, batches, pattern
+//! matching, edge cases, add_filter, and more.
+
+mod common;
+
+use std::sync::mpsc;
 
 use chrono::{TimeZone, Utc};
-use tokio::sync::mpsc;
+use common::Engine;
 use varpulis_core::Value;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 
 // ---------------------------------------------------------------------------
@@ -20,13 +23,13 @@ fn ts_ms(ms: i64) -> chrono::DateTime<Utc> {
 }
 
 /// Parse + load + process events, collect output.
-async fn run(code: &str, events: Vec<Event>) -> Vec<Event> {
+fn run(code: &str, events: Vec<Event>) -> Vec<Event> {
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(4096);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
     for e in events {
-        engine.process(e).await.unwrap();
+        engine.process(e).unwrap();
     }
     let mut out = Vec::new();
     while let Ok(e) = rx.try_recv() {
@@ -38,10 +41,10 @@ async fn run(code: &str, events: Vec<Event>) -> Vec<Event> {
 /// Parse + load + process events via process_batch_sync, collect output.
 fn run_sync(code: &str, events: Vec<Event>) -> Vec<Event> {
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(4096);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
-    engine.process_batch_sync(events).unwrap();
+    engine.process_batch(events).unwrap();
     let mut out = Vec::new();
     while let Ok(e) = rx.try_recv() {
         out.push(e);
@@ -106,44 +109,20 @@ fn an_aggregate_registered_from_rust_loads_and_computes() {
     ",
     )
     .expect("parse");
-    let (tx, mut rx) = mpsc::channel(64);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.register_aggregate_udf(std::sync::Arc::new(TotalUdf));
     engine
         .load(&program)
         .expect("an aggregate registered from Rust loads");
     engine
-        .process_batch_sync(vec![
+        .process_batch(vec![
             Event::new("Reading").with_field("value", Value::Int(2)),
             Event::new("Reading").with_field("value", Value::Float(1.5)),
         ])
         .unwrap();
     let out = rx.try_recv().expect("one result");
     assert_eq!(out.data.get("t"), Some(&Value::Float(3.5)));
-
-    // A reload keeps the function: the validator and the new streams know it.
-    let program = parse(
-        r"
-        stream T = Reading
-            .window(3)
-            .aggregate(t: total(value))
-            .emit(t: t)
-    ",
-    )
-    .expect("parse");
-    engine
-        .reload(&program)
-        .expect("a reload keeps the functions registered from Rust");
-    engine
-        .process_batch_sync(
-            [1, 2, 3]
-                .into_iter()
-                .map(|v| Event::new("Reading").with_field("value", Value::Int(v)))
-                .collect(),
-        )
-        .unwrap();
-    let out = rx.try_recv().expect("one result after the reload");
-    assert_eq!(out.data.get("t"), Some(&Value::Float(6.0)));
 }
 
 struct Twice;
@@ -174,7 +153,7 @@ impl varpulis_runtime::udf::ScalarUDF for Twice {
 fn a_scalar_function_registered_from_rust_is_refused() {
     let program = parse("stream S = Reading\n    .where(twice(value) > 2)\n    .emit(v: value)\n")
         .expect("parse");
-    let (tx, _rx) = mpsc::channel(8);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.register_scalar_udf(std::sync::Arc::new(Twice));
     let err = engine.load(&program).unwrap_err().to_string();
@@ -185,8 +164,8 @@ fn a_scalar_function_registered_from_rust_is_refused() {
 // 3. Partition_by with count window + aggregate
 // ===========================================================================
 
-#[tokio::test]
-async fn partition_by_count_window_aggregate() {
+#[test]
+fn partition_by_count_window_aggregate() {
     let code = r"
         stream S = Reading
             .partition_by(sensor)
@@ -208,7 +187,7 @@ async fn partition_by_count_window_aggregate() {
             .with_field("sensor", Value::str("B"))
             .with_field("value", Value::Float(40.0)),
     ];
-    let out = run(code, events).await;
+    let out = run(code, events);
     // Each partition fills its count window of 2 => 2 outputs
     assert_eq!(out.len(), 2, "Expected 2 partitioned results");
 }
@@ -217,8 +196,8 @@ async fn partition_by_count_window_aggregate() {
 // 4. Sliding count window
 // ===========================================================================
 
-#[tokio::test]
-async fn sliding_count_window_produces_multiple_outputs() {
+#[test]
+fn sliding_count_window_produces_multiple_outputs() {
     let code = r"
         stream S = Reading
             .window(3, sliding: 1)
@@ -228,7 +207,7 @@ async fn sliding_count_window_produces_multiple_outputs() {
     let events: Vec<Event> = (1..=5)
         .map(|i| Event::new("Reading").with_field("value", Value::Float(i as f64 * 10.0)))
         .collect();
-    let out = run(code, events).await;
+    let out = run(code, events);
     // Window size 3, slide 1: first output after 3 events, then one per event => 3 outputs
     assert!(
         out.len() >= 3,
@@ -241,8 +220,8 @@ async fn sliding_count_window_produces_multiple_outputs() {
 // 5. Count window basic
 // ===========================================================================
 
-#[tokio::test]
-async fn count_window_exact_fill() {
+#[test]
+fn count_window_exact_fill() {
     let code = r"
         stream S = Reading
             .window(3)
@@ -252,7 +231,7 @@ async fn count_window_exact_fill() {
     let events: Vec<Event> = (1..=6)
         .map(|i| Event::new("Reading").with_field("value", Value::Int(i)))
         .collect();
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert_eq!(out.len(), 2, "6 events / window of 3 = 2 outputs");
 }
 
@@ -260,8 +239,8 @@ async fn count_window_exact_fill() {
 // 6. Session window (event-time based)
 // ===========================================================================
 
-#[tokio::test]
-async fn session_window_with_aggregate() {
+#[test]
+fn session_window_with_aggregate() {
     let code = r"
         stream S = Click
             .window(session: 5s)
@@ -279,181 +258,24 @@ async fn session_window_with_aggregate() {
             .with_field("user", Value::str("u1"))
             .with_timestamp(ts_ms(20000)),
     ];
-    let out = run(code, events).await;
-    // The session may or may not produce output inline (depends on sweep),
-    // but it should compile and run without errors.
+    let out = run(code, events);
+    // It should compile and run without errors.
     let _ = out;
 }
 
 // ===========================================================================
-// 7. Hot reload — add / remove / update streams
+// 8. stream_names()
 // ===========================================================================
 
-#[tokio::test]
-async fn reload_adds_new_stream() {
-    let code_v1 = r"
-        stream A = Tick
-            .where(x > 0)
-            .emit(val: x)
-    ";
-    let code_v2 = r"
-        stream A = Tick
-            .where(x > 0)
-            .emit(val: x)
-
-        stream B = Tock
-            .emit(val: y)
-    ";
-
-    let program_v1 = parse(code_v1).expect("parse v1");
-    let program_v2 = parse(code_v2).expect("parse v2");
-
-    let (tx, mut rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
-    engine.load(&program_v1).unwrap();
-
-    assert_eq!(engine.stream_names().len(), 1);
-
-    let report = engine.reload(&program_v2).unwrap();
-    assert!(
-        report.streams_added.contains(&"B".to_string()),
-        "B should be added"
-    );
-    assert_eq!(engine.stream_names().len(), 2);
-
-    // Process through the new stream
-    engine
-        .process(Event::new("Tock").with_field("y", Value::Int(42)))
-        .await
-        .unwrap();
-    let mut out = Vec::new();
-    while let Ok(e) = rx.try_recv() {
-        out.push(e);
-    }
-    assert!(!out.is_empty(), "New stream B should produce output");
-}
-
-#[tokio::test]
-async fn reload_removes_stream() {
-    let code_v1 = r"
-        stream A = Tick
-            .emit(val: x)
-
-        stream B = Tock
-            .emit(val: y)
-    ";
-    let code_v2 = r"
-        stream A = Tick
-            .emit(val: x)
-    ";
-
-    let program_v1 = parse(code_v1).expect("parse v1");
-    let program_v2 = parse(code_v2).expect("parse v2");
-
-    let (tx, _rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
-    engine.load(&program_v1).unwrap();
-
-    assert_eq!(engine.stream_names().len(), 2);
-
-    let report = engine.reload(&program_v2).unwrap();
-    assert!(
-        report.streams_removed.contains(&"B".to_string()),
-        "B should be removed"
-    );
-    assert_eq!(engine.stream_names().len(), 1);
-}
-
-#[tokio::test]
-async fn reload_updates_stream_with_structural_change() {
-    // When the ops count changes, reload replaces the stream definition
-    let code_v1 = r"
-        stream S = Tick
-            .where(x > 10)
-            .emit(val: x)
-    ";
-    // v2 adds an operation: structural change (3 ops vs 2)
-    let code_v2 = r"
-        stream S = Tick
-            .where(x > 50)
-            .where(x < 1000)
-            .emit(val: x)
-    ";
-
-    let program_v1 = parse(code_v1).expect("parse");
-    let program_v2 = parse(code_v2).expect("parse");
-
-    let (tx, mut rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
-    engine.load(&program_v1).unwrap();
-
-    // Under v1 filter, x=30 passes
-    engine
-        .process(Event::new("Tick").with_field("x", Value::Int(30)))
-        .await
-        .unwrap();
-    assert!(rx.try_recv().is_ok(), "x=30 should pass v1 filter");
-
-    // Reload with structurally different program
-    let report = engine.reload(&program_v2).unwrap();
-    assert!(
-        report.streams_updated.contains(&"S".to_string()),
-        "S should be listed as updated"
-    );
-    assert!(
-        report.state_reset.contains(&"S".to_string()),
-        "S state should be reset"
-    );
-
-    // Under v2 filter, x=30 should NOT pass (> 50)
-    engine
-        .process(Event::new("Tick").with_field("x", Value::Int(30)))
-        .await
-        .unwrap();
-    assert!(
-        rx.try_recv().is_err(),
-        "x=30 should not pass v2 filter (> 50)"
-    );
-
-    // x=60 should pass
-    engine
-        .process(Event::new("Tick").with_field("x", Value::Int(60)))
-        .await
-        .unwrap();
-    assert!(rx.try_recv().is_ok(), "x=60 should pass v2 filter");
-}
-
-#[tokio::test]
-async fn reload_empty_report_for_identical_program() {
-    let code = r"
-        stream S = Tick
-            .emit(val: x)
-    ";
-    let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
-    engine.load(&program).unwrap();
-
-    let report = engine.reload(&program).unwrap();
-    assert!(
-        report.streams_added.is_empty() && report.streams_removed.is_empty(),
-        "Identical reload should not add/remove streams"
-    );
-}
-
-// ===========================================================================
-// 8. stream_names() / has_sink_operations()
-// ===========================================================================
-
-#[tokio::test]
-async fn stream_names_returns_all() {
+#[test]
+fn stream_names_returns_all() {
     let code = r"
         stream Alpha = X .emit(v: v)
         stream Beta  = Y .emit(v: v)
         stream Gamma = Z .emit(v: v)
     ";
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -464,28 +286,12 @@ async fn stream_names_returns_all() {
     assert!(names.contains(&"Gamma"));
 }
 
-#[tokio::test]
-async fn has_sink_operations_false_without_to() {
-    let code = r"
-        stream S = Tick .emit(val: x)
-    ";
-    let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
-    engine.load(&program).unwrap();
-
-    assert!(
-        !engine.has_sink_operations(),
-        "No .to() => has_sink_operations should be false"
-    );
-}
-
 // ===========================================================================
 // 9. Sync processing — process_batch_sync
 // ===========================================================================
 
-#[tokio::test]
-async fn process_batch_sync_filter_and_emit() {
+#[test]
+fn process_batch_sync_filter_and_emit() {
     let code = r"
         stream S = Tick
             .where(x > 5)
@@ -498,22 +304,22 @@ async fn process_batch_sync_filter_and_emit() {
     assert_eq!(out.len(), 5, "Only x=6..10 should pass filter");
 }
 
-#[tokio::test]
-async fn process_batch_sync_empty_batch() {
+#[test]
+fn process_batch_sync_empty_batch() {
     let code = r"
         stream S = Tick .emit(val: x)
     ";
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process_batch_sync(vec![]).unwrap();
+    engine.process_batch(vec![]).unwrap();
     assert!(rx.try_recv().is_err(), "Empty batch => no output");
 }
 
-#[tokio::test]
-async fn process_batch_sync_with_sequence() {
+#[test]
+fn process_batch_sync_with_sequence() {
     let code = r#"
         stream S = A as a -> B as b
             .emit(status: "matched")
@@ -530,8 +336,8 @@ async fn process_batch_sync_with_sequence() {
 // 10. Pattern matching — sequence with within + cross-event refs
 // ===========================================================================
 
-#[tokio::test]
-async fn sequence_with_within_cross_ref() {
+#[test]
+fn sequence_with_within_cross_ref() {
     let code = r"
         stream S = Order as order
             -> Payment where amount == order.total as pay
@@ -547,12 +353,12 @@ async fn sequence_with_within_cross_ref() {
             .with_field("amount", Value::Float(50.0))
             .with_timestamp(ts_ms(2000)),
     ];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert!(!out.is_empty(), "Should match Payment with matching amount");
 }
 
-#[tokio::test]
-async fn sequence_three_step_chain() {
+#[test]
+fn sequence_three_step_chain() {
     let code = r#"
         stream Pipeline = Start as s
             -> Middle as m
@@ -565,7 +371,7 @@ async fn sequence_three_step_chain() {
         Event::new("Middle").with_timestamp(ts_ms(2000)),
         Event::new("End").with_timestamp(ts_ms(3000)),
     ];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert!(!out.is_empty(), "Three-step sequence should match");
     assert_eq!(
         out[0].data.get("label"),
@@ -573,14 +379,14 @@ async fn sequence_three_step_chain() {
     );
 }
 
-#[tokio::test]
-async fn sequence_no_match_when_out_of_order() {
+#[test]
+fn sequence_no_match_when_out_of_order() {
     let code = r#"
         stream S = A -> B -> C
             .emit(ok: "yes")
     "#;
     let events = vec![Event::new("C"), Event::new("B"), Event::new("A")];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert!(out.is_empty(), "Reversed order should not match");
 }
 
@@ -588,8 +394,8 @@ async fn sequence_no_match_when_out_of_order() {
 // 11. Edge cases
 // ===========================================================================
 
-#[tokio::test]
-async fn processing_event_with_no_matching_stream() {
+#[test]
+fn processing_event_with_no_matching_stream() {
     let code = r"
         stream S = Alpha
             .emit(val: x)
@@ -598,23 +404,23 @@ async fn processing_event_with_no_matching_stream() {
         Event::new("Beta").with_field("x", Value::Int(1)),
         Event::new("Gamma").with_field("x", Value::Int(2)),
     ];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert!(
         out.is_empty(),
         "Unmatched event types should produce no output"
     );
 }
 
-#[tokio::test]
-async fn empty_program_processes_events() {
+#[test]
+fn empty_program_processes_events() {
     let code = "";
     let events = vec![Event::new("Anything")];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert!(out.is_empty(), "Empty program should produce no output");
 }
 
-#[tokio::test]
-async fn program_with_only_event_decls() {
+#[test]
+fn program_with_only_event_decls() {
     let code = r"
         event Sensor:
             temp: float
@@ -623,15 +429,15 @@ async fn program_with_only_event_decls() {
     let events = vec![Event::new("Sensor")
         .with_field("temp", Value::Float(25.0))
         .with_field("humidity", Value::Float(60.0))];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert!(
         out.is_empty(),
         "Event-only program with no streams should produce no output"
     );
 }
 
-#[tokio::test]
-async fn multiple_streams_consuming_same_event_type() {
+#[test]
+fn multiple_streams_consuming_same_event_type() {
     let code = r#"
         stream Hot  = Temp .where(value > 100.0) .emit(kind: "hot",  v: value)
         stream Cold = Temp .where(value < 0.0)   .emit(kind: "cold", v: value)
@@ -642,7 +448,7 @@ async fn multiple_streams_consuming_same_event_type() {
         Event::new("Temp").with_field("value", Value::Float(-10.0)),
         Event::new("Temp").with_field("value", Value::Float(50.0)),
     ];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert_eq!(out.len(), 3, "Each event should match exactly one stream");
 
     let kinds: Vec<&Value> = out.iter().filter_map(|e| e.data.get("kind")).collect();
@@ -652,42 +458,40 @@ async fn multiple_streams_consuming_same_event_type() {
 }
 
 // ===========================================================================
-// 12. Benchmark mode (no output channel)
+// 12. An engine whose results nobody takes: it counts them
 // ===========================================================================
 
-#[tokio::test]
-async fn benchmark_engine_processes_without_panic() {
+#[test]
+fn benchmark_engine_processes_without_panic() {
     let code = r"
         stream S = Tick
             .where(x > 0)
             .emit(val: x)
     ";
     let program = parse(code).expect("parse");
-    let mut engine = Engine::new_benchmark();
+    let mut engine = varpulis_runtime::Engine::new_sync();
     engine.load(&program).unwrap();
 
     for i in 1..=100 {
         engine
-            .process(Event::new("Tick").with_field("x", Value::Int(i)))
-            .await
+            .process_batch_sync(vec![Event::new("Tick").with_field("x", Value::Int(i))])
             .unwrap();
     }
 
     let m = engine.metrics();
     assert_eq!(m.events_processed, 100);
-    // In benchmark mode output_events_emitted is still counted
     assert!(m.output_events_emitted > 0);
 }
 
-#[tokio::test]
-async fn benchmark_engine_sync_batch() {
+#[test]
+fn benchmark_engine_sync_batch() {
     let code = r"
         stream S = Tick
             .where(x > 0)
             .emit(val: x)
     ";
     let program = parse(code).expect("parse");
-    let mut engine = Engine::new_benchmark();
+    let mut engine = varpulis_runtime::Engine::new_sync();
     engine.load(&program).unwrap();
 
     let events: Vec<Event> = (1..=50)
@@ -704,14 +508,14 @@ async fn benchmark_engine_sync_batch() {
 // 13. add_filter() programmatic API
 // ===========================================================================
 
-#[tokio::test]
-async fn add_filter_closure_to_stream() {
+#[test]
+fn add_filter_closure_to_stream() {
     let code = r"
         stream S = Tick
             .emit(val: x)
     ";
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -728,7 +532,6 @@ async fn add_filter_closure_to_stream() {
     for i in 1..=6 {
         engine
             .process(Event::new("Tick").with_field("x", Value::Int(i)))
-            .await
             .unwrap();
     }
 
@@ -739,13 +542,13 @@ async fn add_filter_closure_to_stream() {
     assert_eq!(out.len(), 3, "Only even x (2,4,6) should pass");
 }
 
-#[tokio::test]
-async fn add_filter_to_nonexistent_stream_returns_error() {
+#[test]
+fn add_filter_to_nonexistent_stream_returns_error() {
     let code = r"
         stream S = Tick .emit(val: x)
     ";
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -757,13 +560,13 @@ async fn add_filter_to_nonexistent_stream_returns_error() {
 // 14. Variables — immutable assignment error
 // ===========================================================================
 
-#[tokio::test]
-async fn immutable_variable_rejects_set() {
+#[test]
+fn immutable_variable_rejects_set() {
     let code = r"
         let threshold: int = 10
     ";
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -773,13 +576,13 @@ async fn immutable_variable_rejects_set() {
     assert!(result.is_err(), "Setting an immutable variable should fail");
 }
 
-#[tokio::test]
-async fn mutable_variable_allows_set() {
+#[test]
+fn mutable_variable_allows_set() {
     let code = r"
         var counter: int = 0
     ";
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -791,21 +594,20 @@ async fn mutable_variable_allows_set() {
 // 15. Engine metrics tracking
 // ===========================================================================
 
-#[tokio::test]
-async fn metrics_count_events_and_outputs() {
+#[test]
+fn metrics_count_events_and_outputs() {
     let code = r"
         stream S = Tick
             .emit(val: x)
     ";
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     for i in 1..=5 {
         engine
             .process(Event::new("Tick").with_field("x", Value::Int(i)))
-            .await
             .unwrap();
     }
 
@@ -818,23 +620,21 @@ async fn metrics_count_events_and_outputs() {
     while rx.try_recv().is_ok() {}
 }
 
-#[tokio::test]
-async fn event_counters_method() {
+#[test]
+fn event_counters_method() {
     let code = r"
         stream S = Tick .emit(val: x)
     ";
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     engine
         .process(Event::new("Tick").with_field("x", Value::Int(1)))
-        .await
         .unwrap();
     engine
         .process(Event::new("Tick").with_field("x", Value::Int(2)))
-        .await
         .unwrap();
 
     let (events_in, events_out) = engine.event_counters();
@@ -848,8 +648,8 @@ async fn event_counters_method() {
 // 16. Window + aggregate combos
 // ===========================================================================
 
-#[tokio::test]
-async fn count_window_with_multiple_aggregates() {
+#[test]
+fn count_window_with_multiple_aggregates() {
     let code = r"
         stream S = Sensor
             .window(4)
@@ -866,7 +666,7 @@ async fn count_window_with_multiple_aggregates() {
         .into_iter()
         .map(|v| Event::new("Sensor").with_field("value", Value::Float(v)))
         .collect();
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert_eq!(out.len(), 1, "Window of 4 with 4 events => 1 output");
     if let Some(Value::Float(av)) = out[0].data.get("av") {
         assert!((*av - 25.0).abs() < 0.001, "avg(10,20,30,40) should be 25");
@@ -879,8 +679,8 @@ async fn count_window_with_multiple_aggregates() {
     }
 }
 
-#[tokio::test]
-async fn window_with_having_filter() {
+#[test]
+fn window_with_having_filter() {
     let code = r"
         stream S = Sensor
             .window(3)
@@ -892,7 +692,7 @@ async fn window_with_having_filter() {
         .into_iter()
         .map(|v| Event::new("Sensor").with_field("value", Value::Float(v)))
         .collect();
-    let out = run(code, events).await;
+    let out = run(code, events);
     // Window 1: 10+20+30=60 (filtered), Window 2: 50+60+40=150 (passes)
     assert_eq!(out.len(), 1, "Only second window should pass having");
     if let Some(Value::Float(t)) = out[0].data.get("total") {
@@ -904,8 +704,8 @@ async fn window_with_having_filter() {
 // 17. Select projection
 // ===========================================================================
 
-#[tokio::test]
-async fn select_projects_specific_fields() {
+#[test]
+fn select_projects_specific_fields() {
     let code = r"
         stream S = Data
             .select(a: x, doubled: x * 2)
@@ -915,7 +715,7 @@ async fn select_projects_specific_fields() {
         .with_field("x", Value::Int(5))
         .with_field("y", Value::Int(100))
         .with_field("z", Value::str("noise"))];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("a"), Some(&Value::Int(5)));
     assert_eq!(out[0].data.get("doubled"), Some(&Value::Int(10)));
@@ -925,8 +725,8 @@ async fn select_projects_specific_fields() {
 // 18. Derived stream consumed in sequence
 // ===========================================================================
 
-#[tokio::test]
-async fn derived_stream_in_sequence() {
+#[test]
+fn derived_stream_in_sequence() {
     let code = r#"
         stream HighTemp = Reading
             .where(temp > 100.0)
@@ -939,7 +739,7 @@ async fn derived_stream_in_sequence() {
         Event::new("Reading").with_field("temp", Value::Float(200.0)),
         Event::new("Ack"),
     ];
-    let out = run(code, events).await;
+    let out = run(code, events);
     // The HighTemp stream produces an output event that then triggers the sequence
     assert!(!out.is_empty(), "Derived stream should feed into sequence");
 }
@@ -948,15 +748,15 @@ async fn derived_stream_in_sequence() {
 // 19. is_stateless() check
 // ===========================================================================
 
-#[tokio::test]
-async fn stateless_pipeline_detected() {
+#[test]
+fn stateless_pipeline_detected() {
     let code = r"
         stream S = Tick
             .where(x > 0)
             .emit(val: x)
     ";
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -966,15 +766,15 @@ async fn stateless_pipeline_detected() {
     );
 }
 
-#[tokio::test]
-async fn stateful_pipeline_with_window() {
+#[test]
+fn stateful_pipeline_with_window() {
     let code = r"
         stream S = Tick
             .window(3)
             .aggregate(c: count())
     ";
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -985,8 +785,8 @@ async fn stateful_pipeline_with_window() {
 // 20. partition_key()
 // ===========================================================================
 
-#[tokio::test]
-async fn partition_key_detected() {
+#[test]
+fn partition_key_detected() {
     let code = r"
         stream S = Reading
             .partition_by(region)
@@ -994,7 +794,7 @@ async fn partition_key_detected() {
             .aggregate(c: count())
     ";
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -1009,8 +809,8 @@ async fn partition_key_detected() {
 // 21. Emit with expression (EmitExpr path)
 // ===========================================================================
 
-#[tokio::test]
-async fn emit_with_arithmetic_expression() {
+#[test]
+fn emit_with_arithmetic_expression() {
     let code = r#"
         stream S = Tick
             .emit(doubled: x * 2, sum: x + y, label: "computed")
@@ -1018,7 +818,7 @@ async fn emit_with_arithmetic_expression() {
     let events = vec![Event::new("Tick")
         .with_field("x", Value::Int(5))
         .with_field("y", Value::Int(3))];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("doubled"), Some(&Value::Int(10)));
     assert_eq!(out[0].data.get("sum"), Some(&Value::Int(8)));
@@ -1032,8 +832,8 @@ async fn emit_with_arithmetic_expression() {
 // 22. Log and Print passthrough
 // ===========================================================================
 
-#[tokio::test]
-async fn log_and_print_do_not_filter() {
+#[test]
+fn log_and_print_do_not_filter() {
     let code = r#"
         stream S = Tick
             .log(level: "debug", message: "test")
@@ -1041,7 +841,7 @@ async fn log_and_print_do_not_filter() {
             .emit(val: x)
     "#;
     let events = vec![Event::new("Tick").with_field("x", Value::Int(1))];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert_eq!(
         out.len(),
         1,
@@ -1050,59 +850,11 @@ async fn log_and_print_do_not_filter() {
 }
 
 // ===========================================================================
-// 23. Shared event channel (new_shared constructor)
-// ===========================================================================
-
-#[tokio::test]
-async fn shared_event_channel_works() {
-    use varpulis_runtime::event::SharedEvent;
-
-    let code = r"
-        stream S = Tick .emit(val: x)
-    ";
-    let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel::<SharedEvent>(100);
-    let mut engine = Engine::new_shared(tx);
-    engine.load(&program).unwrap();
-
-    engine
-        .process(Event::new("Tick").with_field("x", Value::Int(99)))
-        .await
-        .unwrap();
-
-    let shared_event = rx.try_recv().expect("Should receive shared event");
-    assert_eq!(shared_event.data.get("val"), Some(&Value::Int(99)));
-}
-
-// ===========================================================================
-// 24. new_with_optional_output — None case
-// ===========================================================================
-
-#[tokio::test]
-async fn optional_output_none() {
-    let code = r"
-        stream S = Tick .emit(val: x)
-    ";
-    let program = parse(code).expect("parse");
-    let mut engine = Engine::new_with_optional_output(None);
-    engine.load(&program).unwrap();
-
-    // Should not panic even though there is no output channel
-    engine
-        .process(Event::new("Tick").with_field("x", Value::Int(1)))
-        .await
-        .unwrap();
-
-    let m = engine.metrics();
-    assert_eq!(m.events_processed, 1);
-}
-
-// ===========================================================================
 // 25. Chain depth — derived streams feeding each other
 // ===========================================================================
 
-#[tokio::test]
-async fn chain_depth_three_levels() {
+#[test]
+fn chain_depth_three_levels() {
     let code = r"
         stream Level1 = Raw
             .where(x > 0)
@@ -1118,7 +870,7 @@ async fn chain_depth_three_levels() {
         Event::new("Raw").with_field("x", Value::Int(3)),
         Event::new("Raw").with_field("x", Value::Int(0)),
     ];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert_eq!(
         out.len(),
         1,
@@ -1128,68 +880,31 @@ async fn chain_depth_three_levels() {
 }
 
 // ===========================================================================
-// 26. process_batch (async) with bulk events
+// 26. process_batch with bulk events
 // ===========================================================================
 
-#[tokio::test]
-async fn process_batch_async_produces_output() {
+#[test]
+fn process_batch_async_produces_output() {
     let code = r"
         stream S = Tick
             .where(x > 5)
             .emit(val: x)
     ";
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(4096);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     let events: Vec<Event> = (1..=20)
         .map(|i| Event::new("Tick").with_field("x", Value::Int(i)))
         .collect();
-    engine.process_batch(events).await.unwrap();
+    engine.process_batch(events).unwrap();
 
     let mut out = Vec::new();
     while let Ok(e) = rx.try_recv() {
         out.push(e);
     }
     assert_eq!(out.len(), 15, "x=6..20 should pass filter (15 events)");
-}
-
-// ===========================================================================
-// 27. has_session_windows / min_session_gap
-// ===========================================================================
-
-#[tokio::test]
-async fn has_session_windows_detected() {
-    let code = r"
-        stream S = Click
-            .window(session: 10s)
-            .aggregate(c: count())
-    ";
-    let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
-    engine.load(&program).unwrap();
-
-    assert!(engine.has_session_windows());
-    let gap = engine.min_session_gap();
-    assert!(gap.is_some(), "Should detect session gap");
-}
-
-#[tokio::test]
-async fn no_session_windows_when_count_based() {
-    let code = r"
-        stream S = Tick
-            .window(5)
-            .aggregate(c: count())
-    ";
-    let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
-    engine.load(&program).unwrap();
-
-    assert!(!engine.has_session_windows());
-    assert!(engine.min_session_gap().is_none());
 }
 
 // ===========================================================================
@@ -1200,8 +915,8 @@ async fn no_session_windows_when_count_based() {
 /// the behaviour `varpulis check` refused with E090. The engine and the
 /// validator now agree that `.where()` is the spelling, and the `.where()`
 /// half of the old assertion is kept so the predicate itself stays covered.
-#[tokio::test]
-async fn filter_is_refused_and_where_passes_the_same_events() {
+#[test]
+fn filter_is_refused_and_where_passes_the_same_events() {
     let program = parse(
         r"
         stream S = Tick
@@ -1210,7 +925,7 @@ async fn filter_is_refused_and_where_passes_the_same_events() {
     ",
     )
     .expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let err = Engine::new(tx)
         .load(&program)
         .expect_err(".filter() should return an error");
@@ -1229,8 +944,7 @@ async fn filter_is_refused_and_where_passes_the_same_events() {
             .emit(val: x)
     ",
         events,
-    )
-    .await;
+    );
     assert_eq!(out.len(), 5, ".where(x>5) should pass x=6..10");
 }
 
@@ -1238,14 +952,14 @@ async fn filter_is_refused_and_where_passes_the_same_events() {
 // 29. Unsupported operations produce errors
 // ===========================================================================
 
-#[tokio::test]
-async fn map_operation_returns_error() {
+#[test]
+fn map_operation_returns_error() {
     let code = r"
         stream S = Tick
             .map(x * 2)
     ";
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     let result = engine.load(&program);
     assert!(result.is_err(), ".map() should return an error");
@@ -1259,8 +973,8 @@ async fn map_operation_returns_error() {
 // 30. Partitioned sliding count window
 // ===========================================================================
 
-#[tokio::test]
-async fn partitioned_sliding_count_window() {
+#[test]
+fn partitioned_sliding_count_window() {
     let code = r"
         stream S = Reading
             .partition_by(sensor)
@@ -1285,7 +999,7 @@ async fn partitioned_sliding_count_window() {
             .with_field("sensor", Value::str("A"))
             .with_field("value", Value::Float(5.0)),
     ];
-    let out = run(code, events).await;
+    let out = run(code, events);
     // Sliding window of 3 with step 1: first output after 3 events, then one per event
     // => at least 3 outputs
     assert!(
@@ -1299,8 +1013,8 @@ async fn partitioned_sliding_count_window() {
 // 31. Function declaration and lookup
 // ===========================================================================
 
-#[tokio::test]
-async fn function_declaration_accessible() {
+#[test]
+fn function_declaration_accessible() {
     let code = r"
         fn double(x: int) -> int:
             return x * 2
@@ -1311,7 +1025,7 @@ async fn function_declaration_accessible() {
         stream S = Tick .emit(val: x)
     ";
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -1328,8 +1042,8 @@ async fn function_declaration_accessible() {
 // 32. Process with function that emits multiple events
 // ===========================================================================
 
-#[tokio::test]
-async fn process_function_multiple_emits() {
+#[test]
+fn process_function_multiple_emits() {
     let code = r"
         fn fan_out():
             emit Low(v: value * 0.5)
@@ -1340,7 +1054,7 @@ async fn process_function_multiple_emits() {
             .process(fan_out())
     ";
     let events = vec![Event::new("Input").with_field("value", Value::Float(100.0))];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert_eq!(out.len(), 3, "fan_out should emit 3 events per input");
 }
 
@@ -1348,14 +1062,14 @@ async fn process_function_multiple_emits() {
 // 33. Variables map is accessible
 // ===========================================================================
 
-#[tokio::test]
-async fn variables_map_accessible() {
+#[test]
+fn variables_map_accessible() {
     let code = r"
         var x: int = 10
         var y: float = 3.14
     ";
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -1366,46 +1080,11 @@ async fn variables_map_accessible() {
 }
 
 // ===========================================================================
-// 34. Reload preserves variables
-// ===========================================================================
-
-#[tokio::test]
-async fn reload_preserves_user_set_variables() {
-    let code_v1 = r"
-        var threshold: int = 10
-        stream S = Tick .emit(val: x)
-    ";
-    let code_v2 = r"
-        var threshold: int = 10
-        stream S = Tick .where(x > 0) .emit(val: x)
-    ";
-
-    let program_v1 = parse(code_v1).expect("parse v1");
-    let program_v2 = parse(code_v2).expect("parse v2");
-
-    let (tx, _rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
-    engine.load(&program_v1).unwrap();
-
-    engine.set_variable("threshold", Value::Int(99)).unwrap();
-    assert_eq!(engine.get_variable("threshold"), Some(&Value::Int(99)));
-
-    engine.reload(&program_v2).unwrap();
-
-    // Variable should be preserved (not reset to initial value)
-    assert_eq!(
-        engine.get_variable("threshold"),
-        Some(&Value::Int(99)),
-        "Variables should be preserved across reload"
-    );
-}
-
-// ===========================================================================
 // 35. Aggregate with partition_by and having
 // ===========================================================================
 
-#[tokio::test]
-async fn partitioned_aggregate_with_having() {
+#[test]
+fn partitioned_aggregate_with_having() {
     let code = r"
         stream S = Reading
             .partition_by(region)
@@ -1430,7 +1109,7 @@ async fn partitioned_aggregate_with_having() {
             .with_field("region", Value::str("west"))
             .with_field("value", Value::Float(60.0)),
     ];
-    let out = run(code, events).await;
+    let out = run(code, events);
     // Only "west" partition total (100) passes having > 50
     assert!(
         !out.is_empty(),
@@ -1442,49 +1121,18 @@ async fn partitioned_aggregate_with_having() {
 // 36. load_with_source semantic validation
 // ===========================================================================
 
-#[tokio::test]
-async fn load_with_source_validates() {
+#[test]
+fn load_with_source_validates() {
     let code = r"
         event Reading: value: float
         stream S = Reading
             .emit(val: value)
     ";
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     // load_with_source should succeed for a valid program
     engine.load_with_source(code, &program).unwrap();
 
     assert_eq!(engine.stream_names().len(), 1);
-}
-
-// ===========================================================================
-// 37. Connector declaration
-// ===========================================================================
-
-#[tokio::test]
-async fn connector_declaration_accessible() {
-    let code = r#"
-        connector my_mqtt = mqtt(url: "tcp://localhost:1883", topic: "data")
-    "#;
-    let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
-    engine.load(&program).unwrap();
-
-    assert!(engine.get_connector("my_mqtt").is_some());
-    let configs = engine.connector_configs();
-    assert!(configs.contains_key("my_mqtt"));
-}
-
-// ===========================================================================
-// 38. set_context_name
-// ===========================================================================
-
-#[tokio::test]
-async fn set_context_name_does_not_panic() {
-    let (tx, _rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
-    engine.set_context_name("worker-1");
-    // Just verify it doesn't panic
 }

@@ -28,7 +28,7 @@ mod sink_factory;
 pub mod topology;
 pub mod topology_builder;
 pub mod trace;
-#[cfg(all(test, feature = "async-runtime"))]
+#[cfg(test)]
 mod trend_aggregate_tests;
 mod types;
 

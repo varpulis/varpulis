@@ -16,12 +16,15 @@
 //! 5. Verify that PMC completion probabilities match analytical values derived
 //!    from the forward algorithm applied to the known transition matrix.
 
+mod common;
+
+use std::sync::mpsc;
+
 use chrono::{TimeZone, Utc};
+use common::Engine;
 use rustc_hash::FxHashMap;
-use tokio::sync::mpsc;
 use varpulis_core::Value;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 use varpulis_runtime::pst::{
     PMCConfig, PSTConfig, PatternMarkovChain, PredictionSuffixTree, RunSnapshot, SymbolId,
@@ -698,8 +701,8 @@ fn ts_ms(ms: i64) -> chrono::DateTime<Utc> {
     Utc.timestamp_millis_opt(ms).unwrap()
 }
 
-#[tokio::test]
-async fn test_full_pipeline_deterministic_convergence() {
+#[test]
+fn test_full_pipeline_deterministic_convergence() {
     // Feed a deterministic A→B pattern through the full VPL pipeline.
     // After warmup, every forecast should have probability close to 1.0
     // because B *always* follows A.
@@ -713,7 +716,7 @@ async fn test_full_pipeline_deterministic_convergence() {
     ";
 
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(16384);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
 
@@ -722,12 +725,10 @@ async fn test_full_pipeline_deterministic_convergence() {
         let ts = ts_ms(1000 + i * 200);
         engine
             .process(Event::new("Start").with_timestamp(ts))
-            .await
             .unwrap();
         let ts2 = ts_ms(1100 + i * 200);
         engine
             .process(Event::new("End").with_timestamp(ts2))
-            .await
             .unwrap();
     }
 
@@ -784,8 +785,8 @@ async fn test_full_pipeline_deterministic_convergence() {
     );
 }
 
-#[tokio::test]
-async fn test_full_pipeline_mixed_pattern_convergence() {
+#[test]
+fn test_full_pipeline_mixed_pattern_convergence() {
     // Use 3 event types: A, B, C
     // Pattern: A → B (sequence)
     // But also inject C events as noise.
@@ -800,7 +801,7 @@ async fn test_full_pipeline_mixed_pattern_convergence() {
     ";
 
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(16384);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
 
@@ -811,7 +812,6 @@ async fn test_full_pipeline_mixed_pattern_convergence() {
         let ts = ts_ms(1000 + i * 300);
         engine
             .process(Event::new("EventA").with_timestamp(ts))
-            .await
             .unwrap();
 
         let ts2 = ts_ms(1100 + i * 300);
@@ -819,13 +819,11 @@ async fn test_full_pipeline_mixed_pattern_convergence() {
             // B follows A
             engine
                 .process(Event::new("EventB").with_timestamp(ts2))
-                .await
                 .unwrap();
         } else {
             // C follows A (noise — doesn't complete the pattern)
             engine
                 .process(Event::new("EventC").with_timestamp(ts2))
-                .await
                 .unwrap();
         }
     }
@@ -1091,8 +1089,8 @@ fn test_forecast_confidence_increases_over_time() {
 // Test 12: Mode presets parse and run through full VPL pipeline
 // =============================================================================
 
-#[tokio::test]
-async fn test_forecast_mode_fast_vpl() {
+#[test]
+fn test_forecast_mode_fast_vpl() {
     let code = r#"
         stream FastForecast = EventA as a
             -> EventB as b
@@ -1102,7 +1100,7 @@ async fn test_forecast_mode_fast_vpl() {
     "#;
 
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(16384);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
 
@@ -1111,12 +1109,10 @@ async fn test_forecast_mode_fast_vpl() {
         let ts = ts_ms(1000 + i * 200);
         engine
             .process(Event::new("EventA").with_timestamp(ts))
-            .await
             .unwrap();
         let ts2 = ts_ms(1100 + i * 200);
         engine
             .process(Event::new("EventB").with_timestamp(ts2))
-            .await
             .unwrap();
     }
 
@@ -1142,8 +1138,8 @@ async fn test_forecast_mode_fast_vpl() {
     );
 }
 
-#[tokio::test]
-async fn test_forecast_mode_accurate_vpl() {
+#[test]
+fn test_forecast_mode_accurate_vpl() {
     let code = r#"
         stream AccurateForecast = Start as s
             -> End as e
@@ -1153,7 +1149,7 @@ async fn test_forecast_mode_accurate_vpl() {
     "#;
 
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(16384);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
 
@@ -1162,12 +1158,10 @@ async fn test_forecast_mode_accurate_vpl() {
         let ts = ts_ms(1000 + i * 200);
         engine
             .process(Event::new("Start").with_timestamp(ts))
-            .await
             .unwrap();
         let ts2 = ts_ms(1100 + i * 200);
         engine
             .process(Event::new("End").with_timestamp(ts2))
-            .await
             .unwrap();
     }
 
@@ -1192,8 +1186,8 @@ async fn test_forecast_mode_accurate_vpl() {
     );
 }
 
-#[tokio::test]
-async fn test_forecast_zero_config_vpl() {
+#[test]
+fn test_forecast_zero_config_vpl() {
     // Zero-config .forecast() — should use balanced defaults
     let code = r"
         stream ZeroConfig = Ping as p
@@ -1204,7 +1198,7 @@ async fn test_forecast_zero_config_vpl() {
     ";
 
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(16384);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
 
@@ -1212,12 +1206,10 @@ async fn test_forecast_zero_config_vpl() {
         let ts = ts_ms(1000 + i * 200);
         engine
             .process(Event::new("Ping").with_timestamp(ts))
-            .await
             .unwrap();
         let ts2 = ts_ms(1100 + i * 200);
         engine
             .process(Event::new("Pong").with_timestamp(ts2))
-            .await
             .unwrap();
     }
 

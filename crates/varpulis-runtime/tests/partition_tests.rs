@@ -1,14 +1,18 @@
 //! Tests for partitioned window functionality
 
-use chrono::{Duration, Utc};
-use tokio::sync::mpsc;
-use varpulis_core::Value;
-use varpulis_runtime::{Engine, Event};
+mod common;
 
-#[tokio::test]
-async fn test_partition_by_tumbling_window_separate_state() {
+use std::sync::mpsc;
+
+use chrono::{Duration, Utc};
+use common::Engine;
+use varpulis_core::Value;
+use varpulis_runtime::Event;
+
+#[test]
+fn test_partition_by_tumbling_window_separate_state() {
     // Test that partitioned tumbling windows maintain separate state per key
-    let (output_tx, mut output_rx) = mpsc::channel(100);
+    let (output_tx, output_rx) = mpsc::channel();
     let mut engine = Engine::new(output_tx);
 
     let vpl = r#"
@@ -45,7 +49,7 @@ async fn test_partition_by_tumbling_window_separate_state() {
             .with_timestamp(base_time + Duration::seconds(i * 10))
             .with_field("symbol", "BTC")
             .with_field("price", (i as f64).mul_add(100.0, 45000.0));
-        engine.process(event).await.expect("Failed to process");
+        engine.process(event).expect("Failed to process");
     }
 
     // Send ETH prices (separate partition)
@@ -54,7 +58,7 @@ async fn test_partition_by_tumbling_window_separate_state() {
             .with_timestamp(base_time + Duration::seconds(i * 10))
             .with_field("symbol", "ETH")
             .with_field("price", (i as f64).mul_add(50.0, 3000.0));
-        engine.process(event).await.expect("Failed to process");
+        engine.process(event).expect("Failed to process");
     }
 
     // Trigger window close with event outside window
@@ -62,21 +66,13 @@ async fn test_partition_by_tumbling_window_separate_state() {
         .with_timestamp(base_time + Duration::minutes(6))
         .with_field("symbol", "BTC")
         .with_field("price", 46000.0);
-    engine
-        .process(trigger_btc)
-        .await
-        .expect("Failed to process");
+    engine.process(trigger_btc).expect("Failed to process");
 
     let trigger_eth = Event::new("PriceEvent")
         .with_timestamp(base_time + Duration::minutes(6))
         .with_field("symbol", "ETH")
         .with_field("price", 3200.0);
-    engine
-        .process(trigger_eth)
-        .await
-        .expect("Failed to process");
-
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    engine.process(trigger_eth).expect("Failed to process");
 
     // Collect events
     let mut btc_events = vec![];
@@ -100,10 +96,10 @@ async fn test_partition_by_tumbling_window_separate_state() {
     );
 }
 
-#[tokio::test]
-async fn test_partition_by_sliding_window_separate_state() {
+#[test]
+fn test_partition_by_sliding_window_separate_state() {
     // Test that partitioned sliding windows maintain separate state per key
-    let (output_tx, mut output_rx) = mpsc::channel(100);
+    let (output_tx, output_rx) = mpsc::channel();
     let mut engine = Engine::new(output_tx);
 
     let vpl = r#"
@@ -136,7 +132,7 @@ async fn test_partition_by_sliding_window_separate_state() {
             .with_timestamp(base_time + Duration::minutes(i * 3))
             .with_field("sensor_id", "sensor_A")
             .with_field("value", 20.0 + (i as f64));
-        engine.process(event).await.expect("Failed to process");
+        engine.process(event).expect("Failed to process");
     }
 
     // Send readings for sensor B
@@ -145,10 +141,8 @@ async fn test_partition_by_sliding_window_separate_state() {
             .with_timestamp(base_time + Duration::minutes(i * 3))
             .with_field("sensor_id", "sensor_B")
             .with_field("value", 50.0 + (i as f64));
-        engine.process(event).await.expect("Failed to process");
+        engine.process(event).expect("Failed to process");
     }
-
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
     // Count events per sensor
     let mut sensor_a_count = 0;
@@ -166,10 +160,10 @@ async fn test_partition_by_sliding_window_separate_state() {
     println!("Sensor A events: {sensor_a_count}, Sensor B events: {sensor_b_count}");
 }
 
-#[tokio::test]
-async fn test_partition_aggregate_independent_per_key() {
+#[test]
+fn test_partition_aggregate_independent_per_key() {
     // Test that partitioned aggregates maintain independent state per key
-    let (output_tx, mut output_rx) = mpsc::channel(100);
+    let (output_tx, output_rx) = mpsc::channel();
     let mut engine = Engine::new(output_tx);
 
     let vpl = r#"
@@ -201,7 +195,7 @@ async fn test_partition_aggregate_independent_per_key() {
         let event = Event::new("OrderEvent")
             .with_field("customer_id", "customer_A")
             .with_field("amount", amount);
-        engine.process(event).await.expect("Failed to process");
+        engine.process(event).expect("Failed to process");
     }
 
     // Send orders for customer B (different amounts)
@@ -209,10 +203,8 @@ async fn test_partition_aggregate_independent_per_key() {
         let event = Event::new("OrderEvent")
             .with_field("customer_id", "customer_B")
             .with_field("amount", amount);
-        engine.process(event).await.expect("Failed to process");
+        engine.process(event).expect("Failed to process");
     }
-
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
     // Verify each customer has independent totals
     while let Ok(event) = output_rx.try_recv() {
@@ -239,10 +231,10 @@ async fn test_partition_aggregate_independent_per_key() {
     }
 }
 
-#[tokio::test]
-async fn test_macd_signal_partitioned_by_symbol() {
+#[test]
+fn test_macd_signal_partitioned_by_symbol() {
     // Test that MACD signals are correctly partitioned by symbol
-    let (output_tx, mut output_rx) = mpsc::channel(100);
+    let (output_tx, output_rx) = mpsc::channel();
     let mut engine = Engine::new(output_tx);
 
     let vpl = r#"
@@ -275,7 +267,7 @@ async fn test_macd_signal_partitioned_by_symbol() {
             .with_field("symbol", "BTC/USD")
             .with_field("close", (i as f64).mul_add(100.0, 45000.0))
             .with_field("timeframe", "1m");
-        engine.process(event).await.expect("Failed to process");
+        engine.process(event).expect("Failed to process");
     }
 
     // Send OHLCV for ETH (9 events to fill window)
@@ -284,10 +276,8 @@ async fn test_macd_signal_partitioned_by_symbol() {
             .with_field("symbol", "ETH/USD")
             .with_field("close", (i as f64).mul_add(50.0, 3000.0))
             .with_field("timeframe", "1m");
-        engine.process(event).await.expect("Failed to process");
+        engine.process(event).expect("Failed to process");
     }
-
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
     // Count signals per symbol
     let mut btc_signals = 0;

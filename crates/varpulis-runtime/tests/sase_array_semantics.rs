@@ -6,18 +6,21 @@
 #![allow(clippy::needless_raw_string_hashes)]
 #![allow(non_snake_case)]
 
-use tokio::sync::mpsc;
+mod common;
+
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_core::Value;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 
 fn run_sync(code: &str, events: Vec<Event>) -> Vec<Event> {
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(4096);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
-    engine.process_batch_sync(events).unwrap();
+    engine.process_batch(events).unwrap();
     let mut out = Vec::new();
     while let Ok(e) = rx.try_recv() {
         out.push(e);
@@ -223,12 +226,11 @@ fn nested_list(levels: usize) -> Value {
     (0..levels).fold(Value::Int(7), |inner, _| Value::array(vec![inner]))
 }
 
-/// The engine that runs on tokio counts a field too deep for a closure's
-/// maps as the one that runs on the caller's thread does: once for each
-/// event whose map in `_events_b` left it out, 62 levels being the room a
-/// field has there.
-#[tokio::test]
-async fn a_field_too_deep_for_the_maps_of_a_closure_is_counted_once_for_each_event() {
+/// A field too deep for a closure's maps counts once for each event whose
+/// map in `_events_b` left it out, 62 levels being the room a field has
+/// there.
+#[test]
+fn a_field_too_deep_for_the_maps_of_a_closure_is_counted_once_for_each_event() {
     let vpl = r#"
 event Start: id: str
 event Reading:
@@ -241,7 +243,7 @@ stream X = Start -> all Reading as b -> End
     .emit(first_id: b[0].id, first_deep: b[0].deep)
 "#;
     let program = parse(vpl).expect("parse");
-    let (tx, mut rx) = mpsc::channel(4096);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
     let deep = |id: &str| {
@@ -256,7 +258,7 @@ stream X = Start -> all Reading as b -> End
         deep("R3"),
         Event::new("End"),
     ] {
-        engine.process(event).await.unwrap();
+        engine.process(event).unwrap();
     }
     let mut out = Vec::new();
     while let Ok(e) = rx.try_recv() {

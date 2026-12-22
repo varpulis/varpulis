@@ -15,11 +15,15 @@
 //! that never stopped: the same results, in the same order, and the same
 //! counts, events out of order included.
 
+mod common;
+
+use std::sync::mpsc;
+
 use chrono::{DateTime, Utc};
-use tokio::sync::mpsc;
+use common::Engine;
 use varpulis_runtime::codec::{deserialize, serialize, CheckpointFormat};
 use varpulis_runtime::persistence::EngineCheckpoint;
-use varpulis_runtime::{Engine, EvalBudget, Event, LossCounters};
+use varpulis_runtime::{EvalBudget, Event, LossCounters};
 
 const JOIN: &str = "
 event A:
@@ -102,7 +106,7 @@ struct Running {
 }
 
 fn engine(src: &str, budget: EvalBudget) -> Running {
-    let (tx, rx) = mpsc::channel(1 << 12);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&varpulis_parser::parse(src).unwrap()).unwrap();
     engine.set_event_budget(budget);
@@ -110,9 +114,9 @@ fn engine(src: &str, budget: EvalBudget) -> Running {
 }
 
 impl Running {
-    async fn feed(&mut self, event: Event) -> Gives {
+    fn feed(&mut self, event: Event) -> Gives {
         let before = counts(&self.engine.loss_counters());
-        self.engine.process(event).await.unwrap();
+        self.engine.process(event).unwrap();
         let mut out = Vec::new();
         while let Ok(e) = self.rx.try_recv() {
             let field = |name: &str| e.get(name).map_or("-".to_string(), |v| v.to_string());
@@ -129,9 +133,9 @@ impl Running {
 
     /// [`Self::feed`], each result shown whole: its type, its time and
     /// every field.
-    async fn feed_whole(&mut self, event: Event) -> Gives {
+    fn feed_whole(&mut self, event: Event) -> Gives {
         let before = counts(&self.engine.loss_counters());
-        self.engine.process(event).await.unwrap();
+        self.engine.process(event).unwrap();
         let mut out = Vec::new();
         while let Ok(e) = self.rx.try_recv() {
             let mut fields: Vec<String> = e.data.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -151,7 +155,7 @@ impl Running {
 /// The events before `cut` into two engines; the second goes on `ahead`
 /// more, then is restored from its own snapshot at the cut; then the rest
 /// into both: what each gives for each event.
-async fn rolled_back(
+fn rolled_back(
     src: &str,
     events: &[Event],
     cut: usize,
@@ -161,19 +165,19 @@ async fn rolled_back(
     let mut never = engine(src, budget);
     let mut back = engine(src, budget);
     for e in &events[..cut] {
-        never.feed_whole(e.clone()).await;
-        back.feed_whole(e.clone()).await;
+        never.feed_whole(e.clone());
+        back.feed_whole(e.clone());
     }
     let bytes = serialize(&back.engine.create_checkpoint(), CheckpointFormat::Json).unwrap();
     for e in &events[cut..(cut + ahead).min(events.len())] {
-        back.feed_whole(e.clone()).await;
+        back.feed_whole(e.clone());
     }
     let cp: EngineCheckpoint = deserialize(&bytes).unwrap();
     back.engine.restore_checkpoint(&cp).unwrap();
     let (mut x, mut y) = (Vec::new(), Vec::new());
     for e in &events[cut..] {
-        x.push(never.feed_whole(e.clone()).await);
-        y.push(back.feed_whole(e.clone()).await);
+        x.push(never.feed_whole(e.clone()));
+        y.push(back.feed_whole(e.clone()));
     }
     (x, y)
 }
@@ -181,15 +185,10 @@ async fn rolled_back(
 /// The events before `cut` into an engine, a snapshot of it through the
 /// JSON codec into a second, then the rest into both: what each gives for
 /// each event.
-async fn both(
-    src: &str,
-    events: &[Event],
-    cut: usize,
-    budget: EvalBudget,
-) -> (Vec<Gives>, Vec<Gives>) {
+fn both(src: &str, events: &[Event], cut: usize, budget: EvalBudget) -> (Vec<Gives>, Vec<Gives>) {
     let mut never = engine(src, budget);
     for e in &events[..cut] {
-        never.feed(e.clone()).await;
+        never.feed(e.clone());
     }
     let bytes = serialize(&never.engine.create_checkpoint(), CheckpointFormat::Json).unwrap();
     let cp: EngineCheckpoint = deserialize(&bytes).unwrap();
@@ -197,8 +196,8 @@ async fn both(
     back.engine.restore_checkpoint(&cp).unwrap();
     let (mut x, mut y) = (Vec::new(), Vec::new());
     for e in &events[cut..] {
-        x.push(never.feed(e.clone()).await);
-        y.push(back.feed(e.clone()).await);
+        x.push(never.feed(e.clone()));
+        y.push(back.feed(e.clone()));
     }
     (x, y)
 }
@@ -221,8 +220,8 @@ fn late(n: u64) -> [u64; 11] {
 /// whenever the join last let go of its old events. Past 120 s, the A at
 /// 0 s is below A's bound, 1 s, and a B at 59 s does not join it, though
 /// within its window.
-#[tokio::test]
-async fn an_event_out_of_order_joins_after_a_restore_as_without_one() {
+#[test]
+fn an_event_out_of_order_joins_after_a_restore_as_without_one() {
     for last in [60_200_000_000, 61_500_000_000] {
         let events = [
             a(0, 1, 10),
@@ -230,7 +229,7 @@ async fn an_event_out_of_order_joins_after_a_restore_as_without_one() {
             a(last, 3, 30),
             b(30 * S, 1, 7),
         ];
-        let (never, back) = both(JOIN, &events, 2, EvalBudget::EVENT_DEFAULT).await;
+        let (never, back) = both(JOIN, &events, 2, EvalBudget::EVENT_DEFAULT);
         assert_eq!(
             never,
             [(joined(&[]), late(0)), (joined(&["k=1 v=10 w=7"]), late(0))]
@@ -239,15 +238,15 @@ async fn an_event_out_of_order_joins_after_a_restore_as_without_one() {
     }
 
     let events = [a(0, 1, 10), a(121 * S, 2, 20), b(59 * S, 1, 7)];
-    let (never, back) = both(JOIN, &events, 1, EvalBudget::EVENT_DEFAULT).await;
+    let (never, back) = both(JOIN, &events, 1, EvalBudget::EVENT_DEFAULT);
     assert_eq!(never, [(joined(&[]), late(0)), (joined(&[]), late(0))]);
     assert_eq!(back, never);
 }
 
 /// Key 1's events in the order they came, 10 s then 5 s: the B joins the
 /// A that came last.
-#[tokio::test]
-async fn a_restored_join_keeps_each_keys_events_in_the_order_they_came() {
+#[test]
+fn a_restored_join_keeps_each_keys_events_in_the_order_they_came() {
     let events = [
         a(10 * S, 1, 1),
         a(5 * S, 2, 3),
@@ -255,7 +254,7 @@ async fn a_restored_join_keeps_each_keys_events_in_the_order_they_came() {
         b(10 * S, 2, 4),
         b(11 * S, 1, 7),
     ];
-    let (never, back) = both(JOIN, &events, 3, EvalBudget::EVENT_DEFAULT).await;
+    let (never, back) = both(JOIN, &events, 3, EvalBudget::EVENT_DEFAULT);
     assert_eq!(
         never,
         [
@@ -268,11 +267,11 @@ async fn a_restored_join_keeps_each_keys_events_in_the_order_they_came() {
 
 /// The A at 900 ns is inside the window of the B at 60 s and 500 ns, the
 /// A at 400 ns, taken later, is 100 ns past it: the B joins the first.
-#[tokio::test]
-async fn a_restored_join_reads_its_events_times_to_the_nanosecond() {
+#[test]
+fn a_restored_join_reads_its_events_times_to_the_nanosecond() {
     let events = [a(900, 1, 1), a(400, 1, 0), b(60 * S + 500, 1, 7)];
     for cut in 1..3 {
-        let (never, back) = both(JOIN, &events, cut, EvalBudget::EVENT_DEFAULT).await;
+        let (never, back) = both(JOIN, &events, cut, EvalBudget::EVENT_DEFAULT);
         assert_eq!(never.last(), Some(&(joined(&["k=1 v=1 w=7"]), late(0))));
         assert_eq!(back, never, "cut {cut}");
     }
@@ -282,8 +281,8 @@ async fn a_restored_join_reads_its_events_times_to_the_nanosecond() {
 /// the window, 1 s, and the A at 60 s older than it less the window. Each
 /// joins nothing, is not held, and counts as late. The A at 61 s is not
 /// late: a B at 62 s joins it.
-#[tokio::test]
-async fn an_event_too_far_behind_a_clock_is_late() {
+#[test]
+fn an_event_too_far_behind_a_clock_is_late() {
     let events = [
         a(121 * S, 1, 1),
         b(500_000_000, 1, 7),
@@ -291,7 +290,7 @@ async fn an_event_too_far_behind_a_clock_is_late() {
         a(61 * S, 1, 2),
         b(62 * S, 1, 8),
     ];
-    let (never, back) = both(JOIN, &events, 2, EvalBudget::EVENT_DEFAULT).await;
+    let (never, back) = both(JOIN, &events, 2, EvalBudget::EVENT_DEFAULT);
     assert_eq!(
         never,
         [
@@ -303,25 +302,22 @@ async fn an_event_too_far_behind_a_clock_is_late() {
     assert_eq!(back, never);
 
     let mut join = engine(JOIN, EvalBudget::EVENT_DEFAULT);
-    assert_eq!(join.feed(a(121 * S, 1, 1)).await, (joined(&[]), late(0)));
-    assert_eq!(
-        join.feed(b(500_000_000, 1, 7)).await,
-        (joined(&[]), late(1))
-    );
+    assert_eq!(join.feed(a(121 * S, 1, 1)), (joined(&[]), late(0)));
+    assert_eq!(join.feed(b(500_000_000, 1, 7)), (joined(&[]), late(1)));
     assert_eq!(join.engine.loss_counters().late_events, 1);
 }
 
 /// Two sources in time order, B 30 s behind A: each B joins the A of its
 /// key taken last, 2 s after it, and nothing is late.
-#[tokio::test]
-async fn two_sources_in_time_order_join_and_none_is_late() {
+#[test]
+fn two_sources_in_time_order_join_and_none_is_late() {
     let mut join = engine(JOIN, EvalBudget::EVENT_DEFAULT);
     for i in 0..200 {
-        let (_, counts) = join.feed(a(i * S, i % 4, i)).await;
+        let (_, counts) = join.feed(a(i * S, i % 4, i));
         assert_eq!(counts, late(0), "A {i}");
         if i >= 30 {
             let k = (i - 30) % 4;
-            let gives = join.feed(b((i - 30) * S, k, i)).await;
+            let gives = join.feed(b((i - 30) * S, k, i));
             let result = format!("k={k} v={} w={i}", i - 2);
             assert_eq!(gives, (joined(&[&result]), late(0)), "B {i}");
         }
@@ -332,20 +328,20 @@ async fn two_sources_in_time_order_join_and_none_is_late() {
 /// within its window, and not the A at 115 s, past it. 125 s behind A's
 /// clock, more than the lag and the window, a B is late. 110 s behind, it
 /// is not, and joins the A at 100 s; the A at 10 s is below A's bound.
-#[tokio::test]
-async fn a_source_behind_by_less_than_the_lag_and_the_window_joins() {
+#[test]
+fn a_source_behind_by_less_than_the_lag_and_the_window_joins() {
     let mut join = engine(JOIN, EvalBudget::EVENT_DEFAULT);
-    join.feed(a(10 * S, 1, 1)).await;
-    join.feed(a(100 * S, 1, 2)).await;
-    join.feed(a(115 * S, 1, 4)).await;
+    join.feed(a(10 * S, 1, 1));
+    join.feed(a(100 * S, 1, 2));
+    join.feed(a(115 * S, 1, 4));
     assert_eq!(
-        join.feed(b(50 * S, 1, 7)).await,
+        join.feed(b(50 * S, 1, 7)),
         (joined(&["k=1 v=2 w=7"]), late(0))
     );
-    join.feed(a(160 * S, 2, 3)).await;
-    assert_eq!(join.feed(b(35 * S, 1, 8)).await, (joined(&[]), late(1)));
+    join.feed(a(160 * S, 2, 3));
+    assert_eq!(join.feed(b(35 * S, 1, 8)), (joined(&[]), late(1)));
     assert_eq!(
-        join.feed(b(50 * S, 1, 9)).await,
+        join.feed(b(50 * S, 1, 9)),
         (joined(&["k=1 v=2 w=9"]), late(0))
     );
 }
@@ -365,15 +361,15 @@ fn held(join: &Running) -> [usize; 2] {
 /// B goes quiet after 9 s while A runs on for ten minutes: the join holds
 /// A's events not older than A's clock less the lag and the window, and
 /// none of B's once A is past the window behind them.
-#[tokio::test]
-async fn a_quiet_source_lets_the_join_hold_no_more_than_the_lag_and_the_window() {
+#[test]
+fn a_quiet_source_lets_the_join_hold_no_more_than_the_lag_and_the_window() {
     let mut join = engine(JOIN, EvalBudget::EVENT_DEFAULT);
     for i in 0..10 {
-        join.feed(b(i * S, i % 3, i)).await;
+        join.feed(b(i * S, i % 3, i));
     }
     let mut most = 0;
     for i in 0..600 {
-        join.feed(a(i * S, i % 3, i)).await;
+        join.feed(a(i * S, i % 3, i));
         let [sa, sb] = held(&join);
         most = most.max(sa + sb);
     }
@@ -383,12 +379,12 @@ async fn a_quiet_source_lets_the_join_hold_no_more_than_the_lag_and_the_window()
 
 /// In a left join, an A older than A's clock less the window is late and
 /// gives nothing either, not even a result without its B.
-#[tokio::test]
-async fn a_late_event_gives_nothing_in_an_outer_join() {
+#[test]
+fn a_late_event_gives_nothing_in_an_outer_join() {
     let mut join = engine(LEFT_JOIN, EvalBudget::EVENT_DEFAULT);
     let mut gives = Vec::new();
     for e in [a(61 * S, 1, 1), a(500_000_000, 2, 2), a(30 * S, 3, 3)] {
-        let (results, counts) = join.feed(e).await;
+        let (results, counts) = join.feed(e);
         gives.push((results, counts[LATE]));
     }
     assert_eq!(
@@ -405,12 +401,12 @@ async fn a_late_event_gives_nothing_in_an_outer_join() {
 /// other and of the window's edge, some late by their source's clock, some
 /// by the newest: a snapshot at every cut resumes as the join that never
 /// stopped, under the default budget and a small one.
-#[tokio::test]
-async fn a_snapshot_at_every_cut_resumes_as_the_join_that_never_stopped() {
+#[test]
+fn a_snapshot_at_every_cut_resumes_as_the_join_that_never_stopped() {
     let events = made_up(40);
     for budget in [EvalBudget::EVENT_DEFAULT, EvalBudget::new(9, 1 << 20)] {
         for cut in 1..events.len() {
-            let (never, back) = both(WINDOW, &events, cut, budget).await;
+            let (never, back) = both(WINDOW, &events, cut, budget);
             assert_eq!(back, never, "cut {cut}, {budget:?}");
         }
     }
@@ -477,13 +473,13 @@ fn made_up(n: i64) -> Vec<Event> {
 /// Made-up events: an engine rolled back to its snapshot at each cut, 3
 /// or 20 events after it, goes on as the join that never stopped, under
 /// the default budget and a small one.
-#[tokio::test]
-async fn a_rollback_at_every_cut_goes_on_as_the_join_that_never_stopped() {
+#[test]
+fn a_rollback_at_every_cut_goes_on_as_the_join_that_never_stopped() {
     let events = made_up(40);
     for budget in [EvalBudget::EVENT_DEFAULT, EvalBudget::new(9, 1 << 20)] {
         for ahead in [3, 20] {
             for cut in 1..events.len() {
-                let (never, back) = rolled_back(WINDOW, &events, cut, ahead, budget).await;
+                let (never, back) = rolled_back(WINDOW, &events, cut, ahead, budget);
                 assert_eq!(back, never, "cut {cut}, {ahead} ahead, {budget:?}");
             }
         }
@@ -519,13 +515,12 @@ stream J = join(ZT, ZH)
 /// A join of two windows' results, rolled back at each cut, goes on as the
 /// one that never stopped: the windows' clocks and the join's are the
 /// snapshot's.
-#[tokio::test]
-async fn a_rolled_back_join_of_windows_goes_on_as_the_one_that_never_stopped() {
+#[test]
+fn a_rolled_back_join_of_windows_goes_on_as_the_one_that_never_stopped() {
     let events = zone_readings();
     for ahead in [3, 20] {
         for cut in 1..events.len() {
-            let (never, back) =
-                rolled_back(ZONES, &events, cut, ahead, EvalBudget::EVENT_DEFAULT).await;
+            let (never, back) = rolled_back(ZONES, &events, cut, ahead, EvalBudget::EVENT_DEFAULT);
             assert_eq!(back, never, "cut {cut}, {ahead} ahead");
         }
     }
@@ -561,14 +556,14 @@ fn zone_readings() -> Vec<Event> {
 /// and into the engine rolled back to it, 3 or 20 events after, under the
 /// default budget and a small one, goes on as the join that never stopped,
 /// the time each result carries included.
-#[tokio::test]
-async fn a_join_of_windows_restored_at_every_cut_goes_on_as_the_one_that_never_stopped() {
+#[test]
+fn a_join_of_windows_restored_at_every_cut_goes_on_as_the_one_that_never_stopped() {
     let events = zone_readings();
     for budget in [EvalBudget::EVENT_DEFAULT, EvalBudget::new(9, 1 << 20)] {
         for cut in 1..events.len() {
             let mut never = engine(ZONES, budget);
             for e in &events[..cut] {
-                never.feed_whole(e.clone()).await;
+                never.feed_whole(e.clone());
             }
             let bytes =
                 serialize(&never.engine.create_checkpoint(), CheckpointFormat::Json).unwrap();
@@ -576,15 +571,11 @@ async fn a_join_of_windows_restored_at_every_cut_goes_on_as_the_one_that_never_s
             let mut fresh = engine(ZONES, budget);
             fresh.engine.restore_checkpoint(&cp).unwrap();
             for e in &events[cut..] {
-                let gives = never.feed_whole(e.clone()).await;
-                assert_eq!(
-                    fresh.feed_whole(e.clone()).await,
-                    gives,
-                    "cut {cut}, {budget:?}"
-                );
+                let gives = never.feed_whole(e.clone());
+                assert_eq!(fresh.feed_whole(e.clone()), gives, "cut {cut}, {budget:?}");
             }
             for ahead in [3, 20] {
-                let (never, back) = rolled_back(ZONES, &events, cut, ahead, budget).await;
+                let (never, back) = rolled_back(ZONES, &events, cut, ahead, budget);
                 assert_eq!(back, never, "cut {cut}, {ahead} ahead, {budget:?}");
             }
         }
@@ -600,16 +591,16 @@ fn join_of(window: &str) -> String {
 /// window. With `lag: 5m`, none is late and each B joins the A of its key
 /// taken last within a window of it, 56 s after it. With the lag of one
 /// window, each B is late.
-#[tokio::test]
-async fn a_lag_lets_a_source_run_behind_by_more_than_a_window() {
+#[test]
+fn a_lag_lets_a_source_run_behind_by_more_than_a_window() {
     for (window, with_lag) in [("1m, lag: 5m", true), ("1m", false)] {
         let mut join = engine(&join_of(window), EvalBudget::EVENT_DEFAULT);
         for i in 0..600 {
-            let (_, counts) = join.feed(a(i * S, i % 7, i)).await;
+            let (_, counts) = join.feed(a(i * S, i % 7, i));
             assert_eq!(counts, late(0), "{window}: A {i}");
             if i >= 150 {
                 let t = i - 150;
-                let gives = join.feed(b(t * S, t % 7, i)).await;
+                let gives = join.feed(b(t * S, t % 7, i));
                 let want = if with_lag {
                     let result = format!("k={} v={} w={i}", t % 7, t + 56);
                     (joined(&[&result]), late(0))
@@ -625,21 +616,21 @@ async fn a_lag_lets_a_source_run_behind_by_more_than_a_window() {
 /// With `lag: 5m`, B runs the lag and the window, 360 s, behind A: a B
 /// stamped then is not late and joins the A of its key 56 s after it, and a
 /// B stamped a nanosecond earlier is late.
-#[tokio::test]
-async fn a_source_behind_by_more_than_the_lag_and_the_window_is_late() {
+#[test]
+fn a_source_behind_by_more_than_the_lag_and_the_window_is_late() {
     let mut join = engine(&join_of("1m, lag: 5m"), EvalBudget::EVENT_DEFAULT);
     for i in 0..600 {
-        join.feed(a(i * S, i % 7, i)).await;
+        join.feed(a(i * S, i % 7, i));
         if i >= 360 {
             let t = i - 360;
             assert_eq!(
-                join.feed(b(t * S - 1, t % 7, -i)).await,
+                join.feed(b(t * S - 1, t % 7, -i)),
                 (joined(&[]), late(1)),
                 "B {i}, a nanosecond more behind"
             );
             let result = format!("k={} v={} w={i}", t % 7, t + 56);
             assert_eq!(
-                join.feed(b(t * S, t % 7, i)).await,
+                join.feed(b(t * S, t % 7, i)),
                 (joined(&[&result]), late(0)),
                 "B {i}"
             );
@@ -672,8 +663,8 @@ stream J = full_join(SA, SB)
 /// took last among those not older than that bound. Checked against that
 /// rule over made-up events of two sources, forward by up to 0.3 s, now and
 /// then back by up to 1.5 s.
-#[tokio::test]
-async fn with_lag_0s_the_join_has_one_clock() {
+#[test]
+fn with_lag_0s_the_join_has_one_clock() {
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
     let mut next = |m: u64| {
         seed ^= seed << 13;
@@ -695,7 +686,7 @@ async fn with_lag_0s_the_join_has_one_clock() {
         let side = next(2) as usize;
         let k = next(3) as i64;
         let event = if side == 0 { a(t, k, x) } else { b(t, k, x) };
-        let (results, counts) = join.feed(event).await;
+        let (results, counts) = join.feed(event);
         let gives = (results, counts[LATE]);
         let newest = latest.map_or(t, |l| l.max(t));
         let bound = newest - S;
@@ -725,23 +716,23 @@ async fn with_lag_0s_the_join_has_one_clock() {
 /// an engine rolled back to it 3 or 20 events after it, under the default
 /// budget and a small one. Each lag counts a number of late events of its
 /// own.
-#[tokio::test]
-async fn with_a_lag_a_snapshot_at_every_cut_goes_on_as_the_join_that_never_stopped() {
+#[test]
+fn with_a_lag_a_snapshot_at_every_cut_goes_on_as_the_join_that_never_stopped() {
     let events = made_up(40);
     let mut lates = Vec::new();
     for lag in ["0s", "2s"] {
         let src = WINDOW.replace(".window(1s)", &format!(".window(1s, lag: {lag})"));
         let mut join = engine(&src, EvalBudget::EVENT_DEFAULT);
         for e in &events {
-            join.feed(e.clone()).await;
+            join.feed(e.clone());
         }
         lates.push(join.engine.loss_counters().late_events);
         for budget in [EvalBudget::EVENT_DEFAULT, EvalBudget::new(9, 1 << 20)] {
             for cut in 1..events.len() {
-                let (never, back) = both(&src, &events, cut, budget).await;
+                let (never, back) = both(&src, &events, cut, budget);
                 assert_eq!(back, never, "lag {lag}, cut {cut}, {budget:?}");
                 for ahead in [3, 20] {
-                    let (never, back) = rolled_back(&src, &events, cut, ahead, budget).await;
+                    let (never, back) = rolled_back(&src, &events, cut, ahead, budget);
                     assert_eq!(
                         back, never,
                         "lag {lag}, cut {cut}, {ahead} ahead, {budget:?}"
@@ -752,7 +743,7 @@ async fn with_a_lag_a_snapshot_at_every_cut_goes_on_as_the_join_that_never_stopp
     }
     let mut join = engine(WINDOW, EvalBudget::EVENT_DEFAULT);
     for e in &events {
-        join.feed(e.clone()).await;
+        join.feed(e.clone());
     }
     lates.push(join.engine.loss_counters().late_events);
     assert!(
@@ -765,14 +756,14 @@ async fn with_a_lag_a_snapshot_at_every_cut_goes_on_as_the_join_that_never_stopp
 /// with `lag: 5m`, A at 399 s and B 150 s behind: restored into the same
 /// program, the next B joins; restored into the join with the lag of one
 /// window, it is late.
-#[tokio::test]
-async fn a_restore_takes_the_lag_of_the_program_it_restores() {
+#[test]
+fn a_restore_takes_the_lag_of_the_program_it_restores() {
     let lagged = join_of("1m, lag: 5m");
     let mut join = engine(&lagged, EvalBudget::EVENT_DEFAULT);
     for i in 0..400 {
-        join.feed(a(i * S, i % 7, i)).await;
+        join.feed(a(i * S, i % 7, i));
         if i >= 150 {
-            join.feed(b((i - 150) * S, (i - 150) % 7, i)).await;
+            join.feed(b((i - 150) * S, (i - 150) % 7, i));
         }
     }
     let bytes = serialize(&join.engine.create_checkpoint(), CheckpointFormat::Json).unwrap();
@@ -784,8 +775,8 @@ async fn a_restore_takes_the_lag_of_the_program_it_restores() {
         let cp: EngineCheckpoint = deserialize(&bytes).unwrap();
         let mut back = engine(&src, EvalBudget::EVENT_DEFAULT);
         back.engine.restore_checkpoint(&cp).unwrap();
-        back.feed(a(400 * S, 400 % 7, 400)).await;
-        assert_eq!(back.feed(b(250 * S, 250 % 7, 400)).await, gives, "{src}");
+        back.feed(a(400 * S, 400 % 7, 400));
+        assert_eq!(back.feed(b(250 * S, 250 % 7, 400)), gives, "{src}");
     }
 }
 
@@ -797,8 +788,8 @@ async fn a_restore_takes_the_lag_of_the_program_it_restores() {
 /// and the window is a minute before 1970: an A 61 s before 1970 is late,
 /// one 59 s before is not, and an A 30 s before the last instant joins the
 /// B there. A snapshot at every cut resumes as the join that never stopped.
-#[tokio::test]
-async fn the_longest_lag_the_parser_reads_holds_each_bound_to_the_clocks_range() {
+#[test]
+fn the_longest_lag_the_parser_reads_holds_each_bound_to_the_clocks_range() {
     use varpulis_core::time_range::{FIRST, LAST};
     assert!(varpulis_parser::parse(&join_of("1m, lag: 9223372036854775808ns")).is_err());
     let src = join_of("1m, lag: 9223372036854775807ns");
@@ -821,7 +812,7 @@ async fn the_longest_lag_the_parser_reads_holds_each_bound_to_the_clocks_range()
     let mut join = engine(&src, EvalBudget::EVENT_DEFAULT);
     let mut gives = Vec::new();
     for e in &events {
-        gives.push(join.feed(e.clone()).await);
+        gives.push(join.feed(e.clone()));
     }
     assert_eq!(
         gives,
@@ -835,7 +826,7 @@ async fn the_longest_lag_the_parser_reads_holds_each_bound_to_the_clocks_range()
         ]
     );
     for cut in 1..events.len() {
-        let (never, back) = both(&src, &events, cut, EvalBudget::EVENT_DEFAULT).await;
+        let (never, back) = both(&src, &events, cut, EvalBudget::EVENT_DEFAULT);
         assert_eq!(back, never, "cut {cut}");
     }
 }

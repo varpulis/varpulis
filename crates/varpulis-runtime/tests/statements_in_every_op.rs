@@ -1,12 +1,9 @@
 //! A statement of a function body that decides on a value it lacks counts
 //! in `statements_without_value` on the stream whose operator called the
-//! function, whatever that operator is. Each program runs through
-//! `Engine::process`, through `Engine::process_batch` and through
-//! `Engine::process_batch_sync_collect`, which runs no `.enrich()`. The
-//! counter is read by its name through `LossCounters::iter`, the kinds of
-//! loss a host reports.
+//! function, whatever that operator is. Each program takes its events one at
+//! a time, and in one batch. The counter is read by its name through
+//! `LossCounters::iter`, the kinds of loss a host reports.
 
-use tokio::sync::mpsc;
 use varpulis_core::Value;
 use varpulis_parser::parse;
 use varpulis_runtime::engine::Engine;
@@ -36,50 +33,9 @@ fn statements(losses: &LossCounters) -> Option<u64> {
         .map(|(_, n)| n)
 }
 
-/// The losses `code` counts over `events`, and the events it emits, through
-/// `Engine::process`, each evaluation within `budget`.
-async fn process_within(code: &str, events: &[Event], budget: EvalBudget) -> (LossCounters, usize) {
-    let program = parse(code).unwrap_or_else(|e| panic!("{e}\n{code}"));
-    let (tx, mut rx) = mpsc::channel(4096);
-    let mut engine = Engine::new(tx);
-    engine.set_eval_budget(budget);
-    engine
-        .load(&program)
-        .unwrap_or_else(|e| panic!("{e}\n{code}"));
-    for event in events {
-        engine.process(event.clone()).await.unwrap();
-    }
-    let mut emitted = 0;
-    while rx.try_recv().is_ok() {
-        emitted += 1;
-    }
-    (engine.loss_counters(), emitted)
-}
-
-/// The same through `Engine::process_batch`, all the events in one batch.
-async fn async_batch_within(
-    code: &str,
-    events: &[Event],
-    budget: EvalBudget,
-) -> (LossCounters, usize) {
-    let program = parse(code).unwrap_or_else(|e| panic!("{e}\n{code}"));
-    let (tx, mut rx) = mpsc::channel(4096);
-    let mut engine = Engine::new(tx);
-    engine.set_eval_budget(budget);
-    engine
-        .load(&program)
-        .unwrap_or_else(|e| panic!("{e}\n{code}"));
-    engine.process_batch(events.to_vec()).await.unwrap();
-    let mut emitted = 0;
-    while rx.try_recv().is_ok() {
-        emitted += 1;
-    }
-    (engine.loss_counters(), emitted)
-}
-
-/// The same through `Engine::process_batch_sync_collect`, one event at a
-/// time.
-fn batch_within(code: &str, events: &[Event], budget: EvalBudget) -> (LossCounters, usize) {
+/// The losses `code` counts over `events`, and the number of events it
+/// emits, each evaluation within `budget`, `events` fed `size` at a time.
+fn fed(code: &str, events: &[Event], budget: EvalBudget, size: usize) -> (LossCounters, usize) {
     let program = parse(code).unwrap_or_else(|e| panic!("{e}\n{code}"));
     let mut engine = Engine::new_sync();
     engine.set_eval_budget(budget);
@@ -87,9 +43,9 @@ fn batch_within(code: &str, events: &[Event], budget: EvalBudget) -> (LossCounte
         .load(&program)
         .unwrap_or_else(|e| panic!("{e}\n{code}"));
     let mut emitted = 0;
-    for event in events {
+    for batch in events.chunks(size) {
         emitted += engine
-            .process_batch_sync_collect(vec![event.clone()])
+            .process_batch_sync_collect(batch.to_vec())
             .unwrap()
             .len();
     }
@@ -97,30 +53,24 @@ fn batch_within(code: &str, events: &[Event], budget: EvalBudget) -> (LossCounte
 }
 
 /// The statements without a value `code` counts over `events`, and the
-/// events it emits, through `Engine::process`.
-async fn by_process(code: &str, events: &[Event]) -> (Option<u64>, usize) {
-    let (losses, emitted) = process_within(code, events, EvalBudget::DEFAULT).await;
+/// number of events it emits, one event at a time.
+fn by_event(code: &str, events: &[Event]) -> (Option<u64>, usize) {
+    let (losses, emitted) = fed(code, events, EvalBudget::DEFAULT, 1);
     (statements(&losses), emitted)
 }
 
-/// The same through `Engine::process_batch`, all the events in one batch.
-async fn by_async_batch(code: &str, events: &[Event]) -> (Option<u64>, usize) {
-    let (losses, emitted) = async_batch_within(code, events, EvalBudget::DEFAULT).await;
-    (statements(&losses), emitted)
-}
-
-/// The same through `Engine::process_batch_sync_collect`, one event at a
-/// time.
+/// The same, all the events in one batch.
 fn by_batch(code: &str, events: &[Event]) -> (Option<u64>, usize) {
-    let (losses, emitted) = batch_within(code, events, EvalBudget::DEFAULT);
+    let (losses, emitted) = fed(code, events, EvalBudget::DEFAULT, events.len());
     (statements(&losses), emitted)
 }
 
 /// Each operator that evaluates an expression, calling `kept(k)` once per
 /// event it reads: with the statements the stream counts and the events
-/// emitted, for two `X` or for an `X` and a `Y`, on each of the three paths.
-#[tokio::test]
-async fn a_statement_without_a_value_counts_whatever_operator_called_its_function() {
+/// emitted, for two `X` or for an `X` and a `Y`, one event at a time
+/// and in one batch.
+#[test]
+fn a_statement_without_a_value_counts_whatever_operator_called_its_function() {
     let two_x = [x(1), x(2)];
     let x_then_y = [x(1), y(1)];
     let cases = [
@@ -196,7 +146,7 @@ async fn a_statement_without_a_value_counts_whatever_operator_called_its_functio
             &x_then_y,
             (1, 2),
         ),
-        // Two `X` in a row: `Engine::process_batch` reads them as one run.
+        // Two `X` in a row: a batch reads them as one run.
         (
             "merge, a run of two",
             "stream S = merge(\n    stream Xs = X .where(kept(k) == 1),\n    stream Ys = Y\n)\n    \
@@ -228,39 +178,25 @@ async fn a_statement_without_a_value_counts_whatever_operator_called_its_functio
     let mut wrong = Vec::new();
     for (op, body, events, (count, emitted)) in cases {
         let code = format!("{TYPES}{KEPT}{body}");
-        let processed = by_process(&code, events).await;
-        let in_one_batch = by_async_batch(&code, events).await;
+        let each = by_event(&code, events);
         let batched = by_batch(&code, events);
         let expected = (Some(count), emitted);
-        if processed != expected || in_one_batch != expected || batched != expected {
+        if each != expected || batched != expected {
             wrong.push(format!(
-                "{op}: (statements, emitted) {processed:?} by process, {in_one_batch:?} by \
-                 process_batch, {batched:?} by the sync batch, expected {expected:?}"
+                "{op}: (statements, emitted) {each:?} by event, {batched:?} by batch, \
+                 expected {expected:?}"
             ));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// An `.enrich()` key counts the statements of the function it calls,
-/// around its own evaluation: once for the one `X`. The lookup goes to an
-/// address where nothing listens, and the fallback passes the event on.
-#[tokio::test]
-async fn a_statement_without_a_value_counts_in_an_enrich_key() {
-    let key = format!(
-        "{TYPES}{KEPT}connector Api = http(url: \"http://127.0.0.1:9\")\n\n\
-         stream S = X\n    .enrich(Api, key: kept(k), fields: [name], timeout: 1s, fallback: \"none\")\n    \
-         .emit(k: k)\n"
-    );
-    assert_eq!(by_process(&key, &[x(1)]).await, (Some(1), 1), "key");
-}
-
 /// A statement whose evaluation was cut counts in `calls_cut` alone: `spin`
 /// never ends within 1 000 steps, so the `:=` and the `var` whose value
 /// calls it are cut, count nothing here, and each event counts once in
 /// `calls_cut`.
-#[tokio::test]
-async fn a_statement_whose_evaluation_was_cut_counts_in_calls_cut_alone() {
+#[test]
+fn a_statement_whose_evaluation_was_cut_counts_in_calls_cut_alone() {
     let code = format!(
         "{TYPES}fn spin(n: int) -> int:\n    var i = 0\n    while true:\n        i := i + 1\n    return i\n\n\
          fn g(k: int) -> int:\n    var c = 0\n    c := spin(k)\n    var d = spin(k)\n    return c\n\n\
@@ -268,15 +204,9 @@ async fn a_statement_whose_evaluation_was_cut_counts_in_calls_cut_alone() {
     );
     let events = [x(1), x(2)];
     let budget = EvalBudget::new(1_000, EvalBudget::DEFAULT.bytes());
-    for (path, (losses, _)) in [
-        ("process", process_within(&code, &events, budget).await),
-        (
-            "process_batch",
-            async_batch_within(&code, &events, budget).await,
-        ),
-        ("the sync batch", batch_within(&code, &events, budget)),
-    ] {
-        assert_eq!(losses.calls_cut, 2, "{path}: {losses:?}");
-        assert_eq!(statements(&losses), Some(0), "{path}: {losses:?}");
+    for size in [1, 2] {
+        let (losses, _) = fed(&code, &events, budget, size);
+        assert_eq!(losses.calls_cut, 2, "{size} at a time: {losses:?}");
+        assert_eq!(statements(&losses), Some(0), "{size} at a time: {losses:?}");
     }
 }

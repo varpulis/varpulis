@@ -1,10 +1,8 @@
-//! A join runs on the synchronous path as on the asynchronous one: the event
-//! goes to the join's window, and the join's pipeline runs on the result it
-//! gives.
+//! A join runs as a stream does: the event goes to the join's window, and
+//! the join's pipeline runs on the result it gives.
 
-use tokio::sync::mpsc;
 use varpulis_core::{Event, Value};
-use varpulis_runtime::engine::Engine;
+use varpulis_runtime::Engine;
 
 const JOIN_PROGRAM: &str = r"event Trade:
     sym: str
@@ -23,14 +21,6 @@ stream Alerts = Matched
     .emit(sym: sym, px: px)
 ";
 
-fn load(src: &str) -> (Engine, mpsc::Receiver<Event>) {
-    let program = varpulis_parser::parse(src).expect("program must parse");
-    let (tx, rx) = mpsc::channel::<Event>(100);
-    let mut engine = Engine::new(tx);
-    engine.load(&program).expect("program must load");
-    (engine, rx)
-}
-
 fn trade(sym: &str, px: f64) -> Event {
     let mut e = Event::new("Trade");
     e.data.insert("sym".into(), Value::Str(sym.into()));
@@ -45,32 +35,7 @@ fn quote(sym: &str, bid: f64) -> Event {
     e
 }
 
-/// The async path must produce the matches, so the fix is observable end to end.
-#[tokio::test]
-async fn the_async_path_produces_join_matches() {
-    let (mut engine, mut rx) = load(JOIN_PROGRAM);
-
-    let batch = vec![
-        trade("AAPL", 100.0),
-        quote("AAPL", 99.5),
-        trade("MSFT", 200.0),
-        quote("MSFT", 199.0),
-    ];
-    engine
-        .process_batch(batch)
-        .await
-        .expect("processing must succeed");
-    drop(engine); // close the channel so the drain terminates
-
-    let mut emitted = Vec::new();
-    while let Some(e) = rx.recv().await {
-        emitted.push(e);
-    }
-
-    assert_eq!(emitted.len(), 2, "both symbols must join; got {emitted:?}");
-}
-
-/// The synchronous path gives them too, one event at a time or in a batch.
+/// Both symbols join, in one batch or one event at a time.
 #[test]
 fn the_sync_path_produces_join_matches() {
     let events = [

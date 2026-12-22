@@ -12,13 +12,15 @@
 //! depends on anything outside the repository, so a missing fixture panics
 //! rather than quietly skipping.
 
+mod common;
+
+use std::sync::mpsc;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeZone, Utc};
-use tokio::sync::mpsc;
+use common::Engine;
 use varpulis_core::Value;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 use varpulis_runtime::event_file::EventFileParser;
 use varpulis_runtime::sase::{
@@ -52,10 +54,10 @@ fn repo_file(path: &str) -> String {
 
 fn run_vpl(code: &str, events: Vec<Event>) -> Vec<Event> {
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(4096);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
-    engine.process_batch_sync(events).expect("process");
+    engine.process_batch(events).expect("process");
     let mut out = Vec::new();
     while let Ok(e) = rx.try_recv() {
         out.push(e);

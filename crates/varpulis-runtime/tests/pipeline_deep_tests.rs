@@ -1,15 +1,16 @@
 //! Deep pipeline tests targeting uncovered lines in:
 //! - engine/pipeline.rs: Sort, Select, Flatten, Distinct, Limit, GroupBy, Having, Score paths
 //! - engine/pattern_analyzer.rs: Kleene extraction, event types, within_ms, trend_item_to_greta
-//! - engine/sink_factory.rs: Console, file, http, unknown connector creation + registry ops
+//! - the connector `.to()` names: a type the engine knows, or refused at load
 
-use std::sync::Arc;
+mod common;
+
+use std::sync::mpsc;
 
 use chrono::{TimeZone, Utc};
-use tokio::sync::mpsc;
+use common::Engine;
 use varpulis_core::Value;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 
 // ===========================================================================
@@ -20,14 +21,14 @@ fn ts_ms(ms: i64) -> chrono::DateTime<Utc> {
     Utc.timestamp_millis_opt(ms).unwrap()
 }
 
-/// Parse + load + process events via async, collect output.
-async fn run(code: &str, events: Vec<Event>) -> Vec<Event> {
+/// Parse + load + process events one at a time, collect output.
+fn run(code: &str, events: Vec<Event>) -> Vec<Event> {
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(4096);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
     for e in events {
-        engine.process(e).await.unwrap();
+        engine.process(e).unwrap();
     }
     let mut out = Vec::new();
     while let Ok(e) = rx.try_recv() {
@@ -36,13 +37,13 @@ async fn run(code: &str, events: Vec<Event>) -> Vec<Event> {
     out
 }
 
-/// Parse + load + process events via process_batch_sync, collect output.
+/// Parse + load + process events in one batch, collect output.
 fn run_sync(code: &str, events: Vec<Event>) -> Vec<Event> {
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(4096);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
-    engine.process_batch_sync(events).unwrap();
+    engine.process_batch(events).unwrap();
     let mut out = Vec::new();
     while let Ok(e) = rx.try_recv() {
         out.push(e);
@@ -54,8 +55,8 @@ fn run_sync(code: &str, events: Vec<Event>) -> Vec<Event> {
 // 1. Select operation with multiple fields and expressions
 // ===========================================================================
 
-#[tokio::test]
-async fn select_projects_only_named_fields() {
+#[test]
+fn select_projects_only_named_fields() {
     let code = r"
         stream S = Data
             .select(a: x, b: y * 2)
@@ -65,7 +66,7 @@ async fn select_projects_only_named_fields() {
         .with_field("x", Value::Int(10))
         .with_field("y", Value::Int(5))
         .with_field("z", Value::Int(999))];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("a"), Some(&Value::Int(10)));
     assert_eq!(out[0].data.get("b"), Some(&Value::Int(10)));
@@ -73,22 +74,22 @@ async fn select_projects_only_named_fields() {
     assert!(out[0].data.get("z").is_none());
 }
 
-#[tokio::test]
-async fn select_with_string_constant() {
+#[test]
+fn select_with_string_constant() {
     let code = r#"
         stream S = Data
             .select(label: "fixed", val: x + 1)
             .emit(label: label, val: val)
     "#;
     let events = vec![Event::new("Data").with_field("x", Value::Int(4))];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("label"), Some(&Value::Str("fixed".into())));
     assert_eq!(out[0].data.get("val"), Some(&Value::Int(5)));
 }
 
-#[tokio::test]
-async fn select_preserves_timestamp() {
+#[test]
+fn select_preserves_timestamp() {
     let code = r"
         stream S = Data
             .select(val: x)
@@ -98,17 +99,17 @@ async fn select_preserves_timestamp() {
     let events = vec![Event::new("Data")
         .with_field("x", Value::Int(42))
         .with_timestamp(ts)];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert_eq!(out.len(), 1);
     // The emit creates a new event but should still have a timestamp set
 }
 
 // ===========================================================================
-// 2. Select in sync pipeline
+// 2. Select in one batch
 // ===========================================================================
 
-#[tokio::test]
-async fn select_sync_projects_fields() {
+#[test]
+fn select_sync_projects_fields() {
     let code = r"
         stream S = Data
             .select(doubled: x * 2)
@@ -128,8 +129,8 @@ async fn select_sync_projects_fields() {
 // 7. Having post-aggregation filter
 // ===========================================================================
 
-#[tokio::test]
-async fn having_filters_low_count_results() {
+#[test]
+fn having_filters_low_count_results() {
     let code = r"
         stream S = Reading
             .window(3)
@@ -143,12 +144,12 @@ async fn having_filters_low_count_results() {
         .into_iter()
         .map(|v| Event::new("Reading").with_field("value", Value::Float(v)))
         .collect();
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert_eq!(out.len(), 1, "Only the second window should pass having");
 }
 
-#[tokio::test]
-async fn having_sync_filters_aggregate() {
+#[test]
+fn having_sync_filters_aggregate() {
     let code = r"
         stream S = Reading
             .window(2)
@@ -170,8 +171,8 @@ async fn having_sync_filters_aggregate() {
 // 8. Score operation (stub error without onnx feature)
 // ===========================================================================
 
-#[tokio::test]
-async fn score_without_onnx_feature_warns() {
+#[test]
+fn score_without_onnx_feature_warns() {
     // When 'onnx' feature is not enabled, .score() should warn but not crash
     let code = r#"
         stream S = Data
@@ -179,7 +180,7 @@ async fn score_without_onnx_feature_warns() {
             .emit(val: x)
     "#;
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     // Score currently returns an error at compile time when onnx is not enabled
     let result = engine.load(&program);
@@ -188,11 +189,11 @@ async fn score_without_onnx_feature_warns() {
 }
 
 // ===========================================================================
-// 9. Partitioned aggregate in sync pipeline
+// 9. Partitioned aggregate in one batch
 // ===========================================================================
 
-#[tokio::test]
-async fn partitioned_aggregate_multiple_groups() {
+#[test]
+fn partitioned_aggregate_multiple_groups() {
     let code = r"
         stream S = Reading
             .partition_by(sensor)
@@ -228,8 +229,8 @@ async fn partitioned_aggregate_multiple_groups() {
 // 10. Group-by with partitioned window
 // ===========================================================================
 
-#[tokio::test]
-async fn group_by_partitioned_sliding_count_window() {
+#[test]
+fn group_by_partitioned_sliding_count_window() {
     let code = r"
         stream S = Reading
             .partition_by(region)
@@ -260,8 +261,8 @@ async fn group_by_partitioned_sliding_count_window() {
 // 11. Print op with no expressions (formats whole event)
 // ===========================================================================
 
-#[tokio::test]
-async fn print_no_args_sync() {
+#[test]
+fn print_no_args_sync() {
     let code = r"
         stream S = Tick
             .print()
@@ -276,8 +277,8 @@ async fn print_no_args_sync() {
     );
 }
 
-#[tokio::test]
-async fn print_with_expressions_sync() {
+#[test]
+fn print_with_expressions_sync() {
     let code = r"
         stream S = Tick
             .print(x, x + 1)
@@ -293,11 +294,11 @@ async fn print_with_expressions_sync() {
 }
 
 // ===========================================================================
-// 12. Log op with all levels in sync pipeline
+// 12. Log op with all levels in one batch
 // ===========================================================================
 
-#[tokio::test]
-async fn log_all_levels_sync() {
+#[test]
+fn log_all_levels_sync() {
     let code = r#"
         stream S = Tick
             .log(level: "error", message: "err")
@@ -316,8 +317,8 @@ async fn log_all_levels_sync() {
     );
 }
 
-#[tokio::test]
-async fn log_with_data_field_sync() {
+#[test]
+fn log_with_data_field_sync() {
     let code = r#"
         stream S = Sensor
             .log(level: "info", message: "reading", data: value)
@@ -328,8 +329,8 @@ async fn log_with_data_field_sync() {
     assert_eq!(out.len(), 1);
 }
 
-#[tokio::test]
-async fn log_default_level_sync() {
+#[test]
+fn log_default_level_sync() {
     // Unknown level should default to info
     let code = r#"
         stream S = Sensor
@@ -346,11 +347,11 @@ async fn log_default_level_sync() {
 }
 
 // ===========================================================================
-// 13. EmitExpr in async pipeline
+// 13. EmitExpr, one event at a time
 // ===========================================================================
 
-#[tokio::test]
-async fn emit_expr_arithmetic() {
+#[test]
+fn emit_expr_arithmetic() {
     let code = r"
         stream S = Tick
             .emit(sum: x + y, product: x * y)
@@ -358,14 +359,14 @@ async fn emit_expr_arithmetic() {
     let events = vec![Event::new("Tick")
         .with_field("x", Value::Int(3))
         .with_field("y", Value::Int(4))];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("sum"), Some(&Value::Int(7)));
     assert_eq!(out[0].data.get("product"), Some(&Value::Int(12)));
 }
 
-#[tokio::test]
-async fn emit_expr_with_if_then_else() {
+#[test]
+fn emit_expr_with_if_then_else() {
     let code = r#"
         stream S = Tick
             .emit(label: if x > 10 then "big" else "small")
@@ -374,18 +375,18 @@ async fn emit_expr_with_if_then_else() {
         Event::new("Tick").with_field("x", Value::Int(20)),
         Event::new("Tick").with_field("x", Value::Int(5)),
     ];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert_eq!(out.len(), 2);
     assert_eq!(out[0].data.get("label"), Some(&Value::Str("big".into())));
     assert_eq!(out[1].data.get("label"), Some(&Value::Str("small".into())));
 }
 
 // ===========================================================================
-// 14. EmitExpr in sync pipeline
+// 14. EmitExpr in one batch
 // ===========================================================================
 
-#[tokio::test]
-async fn emit_expr_sync_computed_fields() {
+#[test]
+fn emit_expr_sync_computed_fields() {
     let code = r"
         stream S = Tick
             .emit(neg: x * -1, abs_y: if y < 0 then y * -1 else y)
@@ -403,8 +404,8 @@ async fn emit_expr_sync_computed_fields() {
 // 15. Emit simple: a literal is a literal, a missing field emits nothing
 // ===========================================================================
 
-#[tokio::test]
-async fn emit_simple_sync_missing_field_is_omitted() {
+#[test]
+fn emit_simple_sync_missing_field_is_omitted() {
     // The sync twin of `emit_missing_field_is_omitted_not_fabricated`. Both
     // used to assert that an unresolved field reference is emitted as its own
     // name — the behaviour that let `.emit(severity: "critical")` be replaced
@@ -432,8 +433,8 @@ async fn emit_simple_sync_missing_field_is_omitted() {
 // 16. Pipeline early termination when events are empty
 // ===========================================================================
 
-#[tokio::test]
-async fn pipeline_stops_early_when_where_filters_all() {
+#[test]
+fn pipeline_stops_early_when_where_filters_all() {
     let code = r"
         stream S = Tick
             .where(x > 1000)
@@ -443,7 +444,7 @@ async fn pipeline_stops_early_when_where_filters_all() {
         Event::new("Tick").with_field("x", Value::Int(1)),
         Event::new("Tick").with_field("x", Value::Int(2)),
     ];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert_eq!(
         out.len(),
         0,
@@ -451,8 +452,8 @@ async fn pipeline_stops_early_when_where_filters_all() {
     );
 }
 
-#[tokio::test]
-async fn pipeline_sync_stops_early_when_empty() {
+#[test]
+fn pipeline_sync_stops_early_when_empty() {
     let code = r"
         stream S = Tick
             .where(x > 1000)
@@ -468,8 +469,8 @@ async fn pipeline_sync_stops_early_when_empty() {
 // 17. Skip flags: for_join and for_post_window
 // ===========================================================================
 
-#[tokio::test]
-async fn skip_flags_none_processes_everything() {
+#[test]
+fn skip_flags_none_processes_everything() {
     // Normal stream processing with no skip flags
     let code = r"
         stream S = Tick
@@ -480,7 +481,7 @@ async fn skip_flags_none_processes_everything() {
         Event::new("Tick").with_field("x", Value::Int(5)),
         Event::new("Tick").with_field("x", Value::Int(-1)),
     ];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert_eq!(out.len(), 1, "Only x=5 should pass");
 }
 
@@ -488,8 +489,8 @@ async fn skip_flags_none_processes_everything() {
 // 18. Sequence with no SASE engine (empty results)
 // ===========================================================================
 
-#[tokio::test]
-async fn sequence_with_simple_pattern() {
+#[test]
+fn sequence_with_simple_pattern() {
     let code = r#"
         stream S = A as a -> B as b
             .within(10s)
@@ -499,17 +500,17 @@ async fn sequence_with_simple_pattern() {
         Event::new("A").with_timestamp(ts_ms(1000)),
         Event::new("B").with_timestamp(ts_ms(2000)),
     ];
-    let out = run(code, events).await;
+    let out = run(code, events);
     // Should produce at least one match
     assert!(!out.is_empty(), "Sequence A -> B should match");
 }
 
 // ===========================================================================
-// 19. Sequence in sync pipeline
+// 19. Sequence in one batch
 // ===========================================================================
 
-#[tokio::test]
-async fn sequence_sync_a_then_b() {
+#[test]
+fn sequence_sync_a_then_b() {
     let code = r#"
         stream S = X as x -> Y as y
             .within(10s)
@@ -527,8 +528,8 @@ async fn sequence_sync_a_then_b() {
 // 22. Select + Where chained
 // ===========================================================================
 
-#[tokio::test]
-async fn select_then_where_filters_on_projected_field() {
+#[test]
+fn select_then_where_filters_on_projected_field() {
     let code = r"
         stream S = Data
             .select(doubled: x * 2)
@@ -540,7 +541,7 @@ async fn select_then_where_filters_on_projected_field() {
         Event::new("Data").with_field("x", Value::Int(7)), // doubled=14, passes
         Event::new("Data").with_field("x", Value::Int(10)), // doubled=20, passes
     ];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert_eq!(out.len(), 2, "Only doubled > 10 should pass");
 }
 
@@ -548,8 +549,8 @@ async fn select_then_where_filters_on_projected_field() {
 // 23. Multiple operations chained: where + select + emit
 // ===========================================================================
 
-#[tokio::test]
-async fn complex_chain_where_select_emit() {
+#[test]
+fn complex_chain_where_select_emit() {
     let code = r"
         stream S = Data
             .where(x > 0)
@@ -559,7 +560,7 @@ async fn complex_chain_where_select_emit() {
     let events: Vec<Event> = (-5..=10)
         .map(|i| Event::new("Data").with_field("x", Value::Int(i)))
         .collect();
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert_eq!(out.len(), 10, "the 10 positive x events make it through");
     assert_eq!(out[0].get("doubled"), Some(&Value::Int(2)));
 }
@@ -568,8 +569,8 @@ async fn complex_chain_where_select_emit() {
 // 24. Pattern analyzer: extract_event_types from Ident source
 // ===========================================================================
 
-#[tokio::test]
-async fn pattern_analyzer_ident_source() {
+#[test]
+fn pattern_analyzer_ident_source() {
     // Stream with simple source + followed_by
     let code = r#"
         stream S = A as a -> B as b -> C as c
@@ -577,7 +578,7 @@ async fn pattern_analyzer_ident_source() {
             .emit(result: "matched")
     "#;
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
     // If it compiles, the pattern analyzer worked correctly
@@ -588,13 +589,13 @@ async fn pattern_analyzer_ident_source() {
 // 25. Pattern analyzer: AllWithAlias source (Kleene at position 0)
 // ===========================================================================
 
-#[tokio::test]
-async fn pattern_analyzer_all_with_alias_source() {
+#[test]
+fn pattern_analyzer_all_with_alias_source() {
     // A closure is a step of a sequence. Alone, it ran as a plain stream,
     // and `count(readings)` had no value: it is refused (E020).
     let lone = parse("stream S = all SensorReading as readings\n    .emit(matched: \"yes\")\n")
         .expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let error = Engine::new(tx).load(&lone).expect_err("a closure alone");
     assert!(error.to_string().contains("E020"), "{error}");
     let code = r#"
@@ -603,7 +604,7 @@ async fn pattern_analyzer_all_with_alias_source() {
             .emit(matched: "yes")
     "#;
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
     assert!(engine.stream_names().contains(&"S"));
@@ -613,8 +614,8 @@ async fn pattern_analyzer_all_with_alias_source() {
 // 26. Pattern analyzer: followed_by with match_all (Kleene+)
 // ===========================================================================
 
-#[tokio::test]
-async fn pattern_analyzer_kleene_in_followed_by() {
+#[test]
+fn pattern_analyzer_kleene_in_followed_by() {
     let code = r#"
         stream S = Start as start
             -> all Tick as ticks
@@ -622,58 +623,18 @@ async fn pattern_analyzer_kleene_in_followed_by() {
             .emit(result: "done")
     "#;
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
     assert!(engine.stream_names().contains(&"S"));
 }
 
 // ===========================================================================
-// 27. Sink factory: console sink creation
+// 29. An unknown connector type is refused at load
 // ===========================================================================
 
-#[tokio::test]
-async fn sink_factory_console_sink() {
-    let code = r"
-        connector out = console()
-        stream S = Tick
-            .to(out)
-            .emit(val: x)
-    ";
-    let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
-    engine.load(&program).expect("load");
-    assert!(engine.get_connector("out").is_some());
-}
-
-// ===========================================================================
-// 28. Sink factory: file sink creation
-// ===========================================================================
-
-#[tokio::test]
-async fn sink_factory_file_sink() {
-    let code = r#"
-        connector out = file(path: "/tmp/test_pipeline_deep_output.jsonl")
-        stream S = Tick
-            .to(out)
-            .emit(val: x)
-    "#;
-    let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
-    engine.load(&program).expect("load");
-    assert!(engine.get_connector("out").is_some());
-    // Clean up
-    let _ = std::fs::remove_file("/tmp/test_pipeline_deep_output.jsonl");
-}
-
-// ===========================================================================
-// 29. Sink factory: an unknown connector type is refused at load
-// ===========================================================================
-
-#[tokio::test]
-async fn sink_factory_unknown_type() {
+#[test]
+fn sink_factory_unknown_type() {
     let code = r#"
         connector out = grpc(url: "localhost:50051")
         stream S = Tick
@@ -681,7 +642,7 @@ async fn sink_factory_unknown_type() {
             .emit(val: x)
     "#;
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     // `varpulis check` refuses an unknown connector type (E008), and so does
     // the engine; it loaded, with a warning, and sent nothing there.
@@ -690,45 +651,45 @@ async fn sink_factory_unknown_type() {
 }
 
 // ===========================================================================
-// 30. Sink factory: http connector (no url)
+// 30. An http connector with an empty url
 // ===========================================================================
 
-#[tokio::test]
-async fn sink_factory_http_no_url() {
+#[test]
+fn sink_factory_http_no_url() {
     let code = r#"
         connector out = http(url: "")
         stream S = Tick
             .to(out)
     "#;
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
 }
 
 // ===========================================================================
-// 31. Sink factory: http connector with url
+// 31. An http connector with a url
 // ===========================================================================
 
-#[tokio::test]
-async fn sink_factory_http_with_url() {
+#[test]
+fn sink_factory_http_with_url() {
     let code = r#"
         connector out = http(url: "http://localhost:9999/webhook")
         stream S = Tick
             .to(out)
     "#;
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
 }
 
 // ===========================================================================
-// 32. Process op with emit side effect in async
+// 32. Process op with emit side effect, one event at a time
 // ===========================================================================
 
-#[tokio::test]
-async fn process_op_with_emit_side_effect() {
+#[test]
+fn process_op_with_emit_side_effect() {
     let code = r"
         fn enrich():
             emit Enriched(original: value, doubled: value * 2)
@@ -737,7 +698,7 @@ async fn process_op_with_emit_side_effect() {
             .process(enrich())
     ";
     let events = vec![Event::new("Input").with_field("value", Value::Float(50.0))];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert_eq!(
         out.len(),
         1,
@@ -746,11 +707,11 @@ async fn process_op_with_emit_side_effect() {
 }
 
 // ===========================================================================
-// 33. Process op in sync pipeline
+// 33. Process op in one batch
 // ===========================================================================
 
-#[tokio::test]
-async fn process_sync_emit_multiple() {
+#[test]
+fn process_sync_emit_multiple() {
     let code = r"
         fn split():
             emit Low(val: value * 0.5)
@@ -772,8 +733,8 @@ async fn process_sync_emit_multiple() {
 // 34. WhereExpr with complex boolean expression
 // ===========================================================================
 
-#[tokio::test]
-async fn where_expr_with_and_or() {
+#[test]
+fn where_expr_with_and_or() {
     let code = r"
         stream S = Tick
             .where(x > 0 and y > 0 or z == 1)
@@ -793,16 +754,16 @@ async fn where_expr_with_and_or() {
             .with_field("y", Value::Int(-1))
             .with_field("z", Value::Int(0)), // fails
     ];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert_eq!(out.len(), 2, "Two events should pass the complex where");
 }
 
 // ===========================================================================
-// 35. Window count in sync: events exactly fill one window
+// 35. Window count in one batch: events exactly fill one window
 // ===========================================================================
 
-#[tokio::test]
-async fn window_count_exact_fill_sync() {
+#[test]
+fn window_count_exact_fill_sync() {
     let code = r"
         stream S = Reading
             .window(5)
@@ -821,11 +782,11 @@ async fn window_count_exact_fill_sync() {
 }
 
 // ===========================================================================
-// 36. Sliding count window in async
+// 36. Sliding count window, one event at a time
 // ===========================================================================
 
-#[tokio::test]
-async fn sliding_count_window_async() {
+#[test]
+fn sliding_count_window_async() {
     let code = r"
         stream S = Reading
             .window(3, sliding: 1)
@@ -835,7 +796,7 @@ async fn sliding_count_window_async() {
     let events: Vec<Event> = (1..=5)
         .map(|i| Event::new("Reading").with_field("value", Value::Float(i as f64 * 10.0)))
         .collect();
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert!(
         out.len() >= 3,
         "Sliding count window should produce sliding results"
@@ -846,8 +807,8 @@ async fn sliding_count_window_async() {
 // 37. Aggregate with min/max
 // ===========================================================================
 
-#[tokio::test]
-async fn aggregate_min_max_sync() {
+#[test]
+fn aggregate_min_max_sync() {
     let code = r"
         stream S = Reading
             .window(5)
@@ -872,8 +833,8 @@ async fn aggregate_min_max_sync() {
 // 38. Aggregate count only
 // ===========================================================================
 
-#[tokio::test]
-async fn aggregate_count_only() {
+#[test]
+fn aggregate_count_only() {
     let code = r"
         stream S = Event
             .window(4)
@@ -896,8 +857,8 @@ async fn aggregate_count_only() {
 // 40. Multiple derived streams consuming from same parent
 // ===========================================================================
 
-#[tokio::test]
-async fn multiple_derived_from_same_parent_sync() {
+#[test]
+fn multiple_derived_from_same_parent_sync() {
     let code = r"
         stream Base = Tick .where(x > 0)
         stream DoubleFilter = Base .where(x > 5) .emit(val: x)
@@ -917,17 +878,17 @@ async fn multiple_derived_from_same_parent_sync() {
 }
 
 // ===========================================================================
-// 41. Skip output rename in sync pipeline (benchmark mode)
+// 41. An engine whose results nobody takes
 // ===========================================================================
 
-#[tokio::test]
-async fn benchmark_mode_no_output_channel() {
+#[test]
+fn benchmark_mode_no_output_channel() {
     let code = r"
         stream S = Tick
             .where(x > 0)
     ";
     let program = parse(code).expect("parse");
-    let mut engine = Engine::new_benchmark();
+    let mut engine = varpulis_runtime::Engine::new_sync();
     engine.load(&program).expect("load");
 
     let events: Vec<Event> = (1..=100)
@@ -940,43 +901,11 @@ async fn benchmark_mode_no_output_channel() {
 }
 
 // ===========================================================================
-// 42. Connector params to config: various parameter types
-// ===========================================================================
-
-#[tokio::test]
-async fn connector_params_various_types() {
-    let code = r#"
-        connector my_mqtt = mqtt(url: "tcp://localhost:1883", topic: "data", qos: 1, retain: true)
-    "#;
-    let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
-    engine.load(&program).expect("load");
-    let config = engine.get_connector("my_mqtt").unwrap();
-    assert_eq!(config.connector_type, "mqtt");
-    assert_eq!(config.url, "tcp://localhost:1883");
-    assert_eq!(config.topic, Some("data".to_string()));
-}
-
-// ===========================================================================
-// 43. Sink registry insert and get
-// ===========================================================================
-
-#[tokio::test]
-async fn sink_registry_insert_get() {
-    use varpulis_runtime::sink::ConsoleSink;
-    use varpulis_runtime::Sink;
-    // Create a console sink manually and verify registry operations
-    let sink = Arc::new(ConsoleSink::new("test"));
-    assert_eq!(sink.name(), "test");
-}
-
-// ===========================================================================
 // 44. Select with multiple events
 // ===========================================================================
 
-#[tokio::test]
-async fn select_multiple_events_preserves_event_type() {
+#[test]
+fn select_multiple_events_preserves_event_type() {
     let code = r"
         stream S = Data
             .select(val: x)
@@ -987,7 +916,7 @@ async fn select_multiple_events_preserves_event_type() {
         Event::new("Data").with_field("x", Value::Int(2)),
         Event::new("Data").with_field("x", Value::Int(3)),
     ];
-    let out = run(code, events).await;
+    let out = run(code, events);
     assert_eq!(out.len(), 3);
     for (i, e) in out.iter().enumerate() {
         assert_eq!(

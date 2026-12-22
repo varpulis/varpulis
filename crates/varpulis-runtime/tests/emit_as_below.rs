@@ -1,10 +1,10 @@
 //! A stream that reads the type a stream gives with `.emit as T(...)` is
 //! below that stream, as a stream that reads it by its name is: the clock
-//! and the end of the input close the stream above first, the clock of the
-//! stream below follows the clocks above, held back as they hold it, and a
-//! sweep takes them in that order. Written either way, a program gives the
-//! same results, at the same times, in the same order, with the same
-//! counts, on every path that closes windows.
+//! and the end of the input close the stream above first, and the clock of
+//! the stream below follows the clocks above, held back as they hold it.
+//! Written either way, a program gives the same results, at the same
+//! times, in the same order, with the same counts, on every path that
+//! closes windows.
 //!
 //! A type that a stream makes and that also comes from outside holds its
 //! readers back by its own clock too, whether they read it as the type of
@@ -21,11 +21,9 @@
 //! stream as a reader of an `.emit as` type is, and gives the same.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Utc};
-use tokio::sync::mpsc;
 use varpulis_runtime::codec::{deserialize, serialize, CheckpointFormat};
 use varpulis_runtime::persistence::EngineCheckpoint;
 use varpulis_runtime::{Engine, Event, LossCounters};
@@ -213,8 +211,7 @@ stream Z2 = {T2}
     .emit(k: k, n: n)
 ";
 
-/// A join of what `S` gives with `B`, below `S` too. The synchronous path
-/// does not run joins: the programs it runs leave it out.
+/// A join of what `S` gives with `B`, below `S` too.
 const JOIN: &str = "
 stream BX = B
 
@@ -330,173 +327,107 @@ fn by_stream(results: &[String]) -> BTreeMap<String, Vec<String>> {
 /// A path that closes windows.
 #[derive(Clone, Copy, Debug)]
 enum Path {
-    /// The asynchronous engine, one event at a time, then the end.
+    /// One event at a time, then the end.
     Each,
-    /// The asynchronous engine, every event in one batch, then the end.
-    OneBatch,
-    /// The asynchronous engine, every event in one batch of shared events,
-    /// then the end.
-    SharedBatch,
-    /// The synchronous engine, in batches of this many, then the end.
+    /// In batches of this many, then the end.
     Batches(usize),
-    /// The synchronous engine with an idle grace of a second, one event at
-    /// a time; then an hour of silence; then the end.
+    /// With an idle grace of a second, one event at a time; then an hour of
+    /// silence; then the end.
     Idle,
-    /// The asynchronous engine, one event at a time; a sweep of the wall
-    /// clock; then the end.
-    Swept,
-    /// The asynchronous engine, one event at a time, snapshotted after each
-    /// and restored into an engine just loaded; then the end.
+    /// One event at a time, snapshotted after each and restored into an
+    /// engine just loaded; then the end.
     Restored,
-    /// The asynchronous engine, one event at a time, snapshotted after
-    /// each; it goes on to the end of the input, and the snapshot is
-    /// restored into it; then the end. What it gave and counted between the
-    /// snapshot and the restore is set aside.
+    /// One event at a time, snapshotted after each; it goes on to the end of
+    /// the input, and the snapshot is restored into it; then the end. What
+    /// it gave and counted between the snapshot and the restore is set
+    /// aside.
     RolledBack,
 }
 
-impl Path {
-    /// Whether the path runs the synchronous engine, which runs no join.
-    fn is_sync(self) -> bool {
-        matches!(self, Path::Batches(_) | Path::Idle)
-    }
-}
-
-const PATHS: [Path; 10] = [
+const PATHS: [Path; 6] = [
     Path::Each,
-    Path::OneBatch,
-    Path::SharedBatch,
-    Path::Batches(1),
     Path::Batches(2),
     Path::Batches(usize::MAX),
     Path::Idle,
-    Path::Swept,
     Path::Restored,
     Path::RolledBack,
 ];
 
-fn load_async(src: &str) -> (Engine, mpsc::Receiver<Event>) {
-    let (tx, rx) = mpsc::channel(1 << 14);
-    let mut engine = Engine::new(tx);
-    engine.load(&varpulis_parser::parse(src).unwrap()).unwrap();
-    (engine, rx)
-}
-
-fn load_sync(src: &str) -> Engine {
+fn load(src: &str) -> Engine {
     let mut engine = Engine::new_sync();
     engine.load(&varpulis_parser::parse(src).unwrap()).unwrap();
     engine
 }
 
-fn drain(rx: &mut mpsc::Receiver<Event>, out: &mut Vec<Event>) {
-    while let Ok(e) = rx.try_recv() {
-        out.push(e);
-    }
+/// The snapshot of `engine`, through its bytes.
+fn snapshot(engine: &Engine) -> EngineCheckpoint {
+    let bytes = serialize(&engine.create_checkpoint(), CheckpointFormat::Json).unwrap();
+    deserialize(&bytes).unwrap()
 }
 
 /// The shape `above` written as `form`, with the join when `join`, over
 /// `input`, by `path`. A snapshot holds the emitted count, not the losses:
 /// those of each engine restored from one add up.
-async fn run(above: &str, form: Form, join: bool, input: &[Event], path: Path) -> Gives {
-    run_src(&program(above, form, join), input, path).await
+fn run(above: &str, form: Form, join: bool, input: &[Event], path: Path) -> Gives {
+    run_src(&program(above, form, join), input, path)
 }
 
 /// `src` over `input`, by `path`.
-async fn run_src(src: &str, input: &[Event], path: Path) -> Gives {
+fn run_src(src: &str, input: &[Event], path: Path) -> Gives {
+    let mut engine = load(src);
     let mut out: Vec<Event> = Vec::new();
     let mut losses = LossCounters::default();
-    let emitted;
-    match path {
-        Path::Each
-        | Path::OneBatch
-        | Path::SharedBatch
-        | Path::Swept
-        | Path::Restored
-        | Path::RolledBack => {
-            let (mut engine, mut rx) = load_async(src);
-            // What the engine counted between a snapshot and its restore.
-            let mut set_aside = LossCounters::default();
-            if matches!(path, Path::OneBatch) {
-                engine.process_batch(input.to_vec()).await.unwrap();
-                drain(&mut rx, &mut out);
-            }
-            if matches!(path, Path::SharedBatch) {
-                let shared = input.iter().cloned().map(Arc::new).collect();
-                engine.process_batch_shared(shared).await.unwrap();
-                drain(&mut rx, &mut out);
-            }
-            for (i, event) in input.iter().enumerate() {
-                if matches!(path, Path::OneBatch | Path::SharedBatch) {
-                    break;
-                }
-                engine.process(event.clone()).await.unwrap();
-                drain(&mut rx, &mut out);
-                if matches!(path, Path::Restored) && i + 1 < input.len() {
-                    let bytes =
-                        serialize(&engine.create_checkpoint(), CheckpointFormat::Json).unwrap();
-                    let snapshot: EngineCheckpoint = deserialize(&bytes).unwrap();
-                    losses = losses.zip_with(engine.loss_counters(), u64::saturating_add);
-                    (engine, rx) = load_async(src);
-                    engine.restore_checkpoint(&snapshot).unwrap();
-                }
-                if matches!(path, Path::RolledBack) && i + 1 < input.len() {
-                    let bytes =
-                        serialize(&engine.create_checkpoint(), CheckpointFormat::Json).unwrap();
-                    let snapshot: EngineCheckpoint = deserialize(&bytes).unwrap();
-                    let at_snapshot = engine.loss_counters();
-                    for later in &input[i + 1..] {
-                        engine.process(later.clone()).await.unwrap();
-                    }
-                    engine.flush_end_of_input().await.unwrap();
-                    drain(&mut rx, &mut Vec::new());
-                    engine.restore_checkpoint(&snapshot).unwrap();
-                    let since = engine
-                        .loss_counters()
-                        .zip_with(at_snapshot, u64::saturating_sub);
-                    set_aside = set_aside.zip_with(since, u64::saturating_add);
-                }
-            }
-            if matches!(path, Path::Swept) {
-                engine.flush_expired_sessions().await.unwrap();
-                drain(&mut rx, &mut out);
-            }
-            engine.flush_end_of_input().await.unwrap();
-            drain(&mut rx, &mut out);
-            losses = losses
-                .zip_with(engine.loss_counters(), u64::saturating_add)
-                .zip_with(set_aside, u64::saturating_sub);
-            emitted = engine.metrics().output_events_emitted;
+    // What the engine counted between a snapshot and its restore.
+    let mut set_aside = LossCounters::default();
+    let size = match path {
+        Path::Batches(size) => size.min(input.len()),
+        _ => 1,
+    };
+    if matches!(path, Path::Idle) {
+        engine.set_idle_grace(Some(StdDuration::from_secs(1)));
+    }
+    for (i, batch) in input.chunks(size).enumerate() {
+        out.extend(engine.process_batch_sync_collect(batch.to_vec()).unwrap());
+        let later = &input[input.len().min((i + 1) * size)..];
+        if later.is_empty() {
+            break;
         }
-        Path::Batches(size) => {
-            let mut engine = load_sync(src);
-            for chunk in input.chunks(size.min(input.len())) {
-                out.extend(engine.process_batch_sync_collect(chunk.to_vec()).unwrap());
+        match path {
+            Path::Restored => {
+                let snapshot = snapshot(&engine);
+                losses = losses.zip_with(engine.loss_counters(), u64::saturating_add);
+                engine = load(src);
+                engine.restore_checkpoint(&snapshot).unwrap();
             }
-            engine.flush_end_of_input_sync().unwrap();
-            out.extend(engine.take_collected_outputs());
-            losses = engine.loss_counters();
-            emitted = engine.metrics().output_events_emitted;
-        }
-        Path::Idle => {
-            let mut engine = load_sync(src);
-            engine.set_idle_grace(Some(StdDuration::from_secs(1)));
-            for event in input {
-                out.extend(
-                    engine
-                        .process_batch_sync_collect(vec![event.clone()])
-                        .unwrap(),
-                );
+            Path::RolledBack => {
+                let snapshot = snapshot(&engine);
+                let at_snapshot = engine.loss_counters();
+                for event in later {
+                    engine.process_batch_sync(vec![event.clone()]).unwrap();
+                }
+                engine.flush_end_of_input_sync().unwrap();
+                engine.take_collected_outputs();
+                engine.restore_checkpoint(&snapshot).unwrap();
+                let since = engine
+                    .loss_counters()
+                    .zip_with(at_snapshot, u64::saturating_sub);
+                set_aside = set_aside.zip_with(since, u64::saturating_add);
             }
-            engine
-                .tick_sync_at(Instant::now() + StdDuration::from_hours(1))
-                .unwrap();
-            out.extend(engine.take_collected_outputs());
-            engine.flush_end_of_input_sync().unwrap();
-            out.extend(engine.take_collected_outputs());
-            losses = engine.loss_counters();
-            emitted = engine.metrics().output_events_emitted;
+            Path::Each | Path::Batches(_) | Path::Idle => {}
         }
     }
+    if matches!(path, Path::Idle) {
+        engine
+            .tick_sync_at(Instant::now() + StdDuration::from_hours(1))
+            .unwrap();
+        out.extend(engine.take_collected_outputs());
+    }
+    engine.flush_end_of_input_sync().unwrap();
+    out.extend(engine.take_collected_outputs());
+    let losses = losses
+        .zip_with(engine.loss_counters(), u64::saturating_add)
+        .zip_with(set_aside, u64::saturating_sub);
+    let emitted = engine.metrics().output_events_emitted;
     (out.iter().map(shown).collect(), losses, emitted)
 }
 
@@ -521,8 +452,8 @@ fn differences(got: &Gives, expected: &Gives) -> String {
 /// written by name gives one event at a time, then the end of the input:
 /// each result whole, at its time, and nothing late. Each such stream
 /// gives results.
-#[tokio::test]
-async fn every_path_of_each_form_gives_what_one_event_at_a_time_gives() {
+#[test]
+fn every_path_of_each_form_gives_what_one_event_at_a_time_gives() {
     let input = in_order();
     let alone = |gives: &Gives| {
         let mut streams = by_stream(&gives.0);
@@ -531,12 +462,12 @@ async fn every_path_of_each_form_gives_what_one_event_at_a_time_gives() {
     };
     let mut failures = Vec::new();
     for (shape, above) in ABOVE {
-        let reference = run(above, Form::ByName, false, &input, Path::Each).await;
+        let reference = run(above, Form::ByName, false, &input, Path::Each);
         let expected = alone(&reference);
         assert_eq!(expected.len(), READ_S_ALONE.len(), "{shape}: {reference:?}");
         for form in FORMS {
             for path in PATHS {
-                let got = run(above, form, false, &input, path).await;
+                let got = run(above, form, false, &input, path);
                 if alone(&got) != expected || got.1 != LossCounters::default() {
                     failures.push(format!(
                         "{shape}, {form:?}, {path:?}: {}",
@@ -550,21 +481,20 @@ async fn every_path_of_each_form_gives_what_one_event_at_a_time_gives() {
 }
 
 /// On an input in time order and on one with events out of order, some
-/// late, each path gives the same written any way, the join on every path
-/// of the asynchronous engine: each result whole, at its time and in its
-/// place among all results, the same losses and the same emitted count.
-#[tokio::test]
-async fn every_form_gives_the_same_on_every_path() {
+/// late, each path gives the same written any way, the join among them:
+/// each result whole, at its time and in its place among all results, the
+/// same losses and the same emitted count.
+#[test]
+fn every_form_gives_the_same_on_every_path() {
     let mut failures = Vec::new();
     let mut late = 0;
     for (order, input) in [("in order", in_order()), ("out of order", out_of_order())] {
         for (shape, above) in ABOVE {
             for path in PATHS {
-                let join = !path.is_sync();
-                let by_name = run(above, Form::ByName, join, &input, path).await;
+                let by_name = run(above, Form::ByName, true, &input, path);
                 late += by_name.1.late_events;
                 for form in [Form::EmitAs, Form::Process] {
-                    let got = run(above, form, join, &input, path).await;
+                    let got = run(above, form, true, &input, path);
                     if got != by_name {
                         failures.push(format!(
                             "{order}, {shape}, {form:?}, {path:?}: {}",
@@ -609,45 +539,32 @@ stream Z = {read}
     )
 }
 
-/// What an asynchronous engine gives, as [`shown`], and its late count.
-async fn async_run(src: &str, input: &[Event], sweep: bool, end: bool) -> (Vec<String>, u64) {
-    let (mut engine, mut rx) = load_async(src);
+/// What `src` gives over `input`, then at the end of the input when `end`,
+/// as [`shown`], and its late count.
+fn given(src: &str, input: &[Event], end: bool) -> (Vec<String>, u64) {
+    let mut engine = load(src);
     let mut out = Vec::new();
     for event in input {
-        engine.process(event.clone()).await.unwrap();
-    }
-    if sweep {
-        engine.flush_expired_sessions().await.unwrap();
+        out.extend(
+            engine
+                .process_batch_sync_collect(vec![event.clone()])
+                .unwrap(),
+        );
     }
     if end {
-        engine.flush_end_of_input().await.unwrap();
+        engine.flush_end_of_input_sync().unwrap();
+        out.extend(engine.take_collected_outputs());
     }
-    drain(&mut rx, &mut out);
     (
         out.iter().map(shown).collect(),
         engine.loss_counters().late_events,
     )
 }
 
-/// One sweep closes `S`'s session and the session of `Z` that its result
-/// opens, which the wall clock has expired too: `Z` comes after `S` in the
-/// sweep, as in the clock's close.
-#[tokio::test]
-async fn one_sweep_closes_the_session_below_that_a_swept_result_opens() {
-    for form in FORMS {
-        let (out, _) =
-            async_run(&sessions(form), &[a("a", 0, 1), a("a", 20, 1)], true, false).await;
-        assert!(
-            out.iter().any(|r| r.starts_with("Z@380000000000 ")),
-            "{form:?}: {out:?}"
-        );
-    }
-}
-
 /// The clock closes `Z`'s sessions once it has passed them: `S`'s sessions
 /// end at 80 and 3,060 s, and `Z`'s first, opened at 80 s, at 380 s.
-#[tokio::test]
-async fn the_clock_closes_the_session_window_below() {
+#[test]
+fn the_clock_closes_the_session_window_below() {
     for form in FORMS {
         let input = [
             a("a", 0, 1),
@@ -655,7 +572,7 @@ async fn the_clock_closes_the_session_window_below() {
             a("b", 3000, 1),
             a("c", 6000, 1),
         ];
-        let (out, _) = async_run(&sessions(form), &input, false, false).await;
+        let (out, _) = given(&sessions(form), &input, false);
         assert!(
             out.iter().any(|r| r.starts_with("Z@380000000000 ")),
             "{form:?}: {out:?}"
@@ -666,11 +583,11 @@ async fn the_clock_closes_the_session_window_below() {
 /// The end of the input closes `S` before `Z`, so `S`'s last result
 /// reaches `Z` before `Z` closes: `Z`'s one session holds `S`'s sessions
 /// ending at 80 and 260 s, and nothing is late.
-#[tokio::test]
-async fn the_end_of_the_input_gives_the_session_below_every_result_above() {
+#[test]
+fn the_end_of_the_input_gives_the_session_below_every_result_above() {
     for form in FORMS {
         let input = [a("a", 0, 1), a("a", 20, 1), a("a", 200, 1)];
-        let (out, late) = async_run(&sessions(form), &input, false, true).await;
+        let (out, late) = given(&sessions(form), &input, true);
         assert!(
             out.iter().any(|r| r.starts_with("Z@560000000000 c=2 ")) && late == 0,
             "{form:?}: {out:?}, {late} late"
@@ -742,8 +659,8 @@ fn outside(form: Form, secs: i64) -> Event {
 /// `.emit as` form, the window that allows lateness judges an event on the
 /// same clocks: the type's event at 200 s, behind its own clock, is not
 /// late while `A`'s clock is behind it.
-#[tokio::test]
-async fn a_window_over_a_type_made_and_fed_from_outside_waits_for_both_clocks() {
+#[test]
+fn a_window_over_a_type_made_and_fed_from_outside_waits_for_both_clocks() {
     for form in FORMS {
         let input = [
             a("a", 10, 1),
@@ -754,7 +671,7 @@ async fn a_window_over_a_type_made_and_fed_from_outside_waits_for_both_clocks() 
             a("a", 130, 1),
             a("a", 700, 1),
         ];
-        let (out, late) = async_run(&made_and_fed(form), &input, false, true).await;
+        let (out, late) = given(&made_and_fed(form), &input, true);
         let firsts: Vec<&String> = out
             .iter()
             .filter(|r| r.starts_with("W@319999999999 ") || r.starts_with("L@319999999999 "))
@@ -776,8 +693,8 @@ async fn a_window_over_a_type_made_and_fed_from_outside_waits_for_both_clocks() 
 /// from 20 to 320 s, until their own clock passes it. Written with
 /// `.emit as`, the same, and the window that allows lateness drops none of
 /// them.
-#[tokio::test]
-async fn a_reader_by_name_waits_for_its_type_from_outside() {
+#[test]
+fn a_reader_by_name_waits_for_its_type_from_outside() {
     for form in FORMS {
         let input = [
             outside(form, 20),
@@ -788,7 +705,7 @@ async fn a_reader_by_name_waits_for_its_type_from_outside() {
             outside(form, 200),
             outside(form, 400),
         ];
-        let (out, late) = async_run(&made_and_fed(form), &input, false, true).await;
+        let (out, late) = given(&made_and_fed(form), &input, true);
         let firsts: Vec<&String> = out
             .iter()
             .filter(|r| r.starts_with("W@319999999999 ") || r.starts_with("L@319999999999 "))
@@ -808,8 +725,8 @@ async fn a_reader_by_name_waits_for_its_type_from_outside() {
 /// worked out, at the event of `A` before it, holds its readers back from
 /// then on: with `A`'s clock far ahead, the outside events still reach
 /// `W`'s first window, from 20 to 320 s, until their own clock passes it.
-#[tokio::test]
-async fn a_type_first_read_after_the_clocks_were_worked_out_holds_its_readers_back() {
+#[test]
+fn a_type_first_read_after_the_clocks_were_worked_out_holds_its_readers_back() {
     for form in FORMS {
         let input = [
             a("a", 10, 1),
@@ -820,7 +737,7 @@ async fn a_type_first_read_after_the_clocks_were_worked_out_holds_its_readers_ba
             outside(form, 200),
             outside(form, 400),
         ];
-        let (out, late) = async_run(&made_and_fed(form), &input, false, true).await;
+        let (out, late) = given(&made_and_fed(form), &input, true);
         let firsts: Vec<&String> = out
             .iter()
             .filter(|r| r.starts_with("W@319999999999 ") || r.starts_with("L@319999999999 "))
@@ -840,8 +757,8 @@ async fn a_type_first_read_after_the_clocks_were_worked_out_holds_its_readers_ba
 /// engine that has read `A` alone, holds the readers of that type back by
 /// that clock: the engine goes on as the engine the snapshot was taken
 /// from, and `W`'s first window takes the outside events at 50 and 200 s.
-#[tokio::test]
-async fn a_restore_brings_back_the_clock_of_a_type_made_and_fed_from_outside() {
+#[test]
+fn a_restore_brings_back_the_clock_of_a_type_made_and_fed_from_outside() {
     for form in FORMS {
         let src = made_and_fed(form);
         let before = [a("a", 10, 1), outside(form, 20), a("a", 70, 1)];
@@ -851,25 +768,23 @@ async fn a_restore_brings_back_the_clock_of_a_type_made_and_fed_from_outside() {
             outside(form, 200),
             outside(form, 400),
         ];
-        let (mut kept, mut kept_rx) = load_async(&src);
+        let mut kept = load(&src);
         for event in &before {
-            kept.process(event.clone()).await.unwrap();
+            kept.process_batch_sync(vec![event.clone()]).unwrap();
         }
-        drain(&mut kept_rx, &mut Vec::new());
-        let bytes = serialize(&kept.create_checkpoint(), CheckpointFormat::Json).unwrap();
-        let snapshot: EngineCheckpoint = deserialize(&bytes).unwrap();
-        let (mut restored, mut restored_rx) = load_async(&src);
-        restored.process(a("a", 5, 1)).await.unwrap();
+        kept.take_collected_outputs();
+        let snapshot = snapshot(&kept);
+        let mut restored = load(&src);
+        restored.process_batch_sync(vec![a("a", 5, 1)]).unwrap();
         restored.restore_checkpoint(&snapshot).unwrap();
-        drain(&mut restored_rx, &mut Vec::new());
+        restored.take_collected_outputs();
         let mut gives = Vec::new();
-        for (engine, rx) in [(&mut kept, &mut kept_rx), (&mut restored, &mut restored_rx)] {
+        for engine in [&mut kept, &mut restored] {
             for event in &after {
-                engine.process(event.clone()).await.unwrap();
+                engine.process_batch_sync(vec![event.clone()]).unwrap();
             }
-            engine.flush_end_of_input().await.unwrap();
-            let mut out = Vec::new();
-            drain(rx, &mut out);
+            engine.flush_end_of_input_sync().unwrap();
+            let out = engine.take_collected_outputs();
             gives.push(out.iter().map(shown).collect::<Vec<_>>());
         }
         assert_eq!(gives[1], gives[0], "{form:?}");
@@ -883,79 +798,14 @@ async fn a_restore_brings_back_the_clock_of_a_type_made_and_fed_from_outside() {
     }
 }
 
-/// A watermark from outside that starts the clock of a type `S` makes
-/// holds the readers of that type back as an event of it would, whether
-/// it comes before the clocks are worked out or after: the outside events
-/// at 50 and 200 s reach `W`'s windows, none late. The clock of `A`,
-/// through `S`, holds them back too: the outside events at 1000 and
-/// 1400 s come while `S`'s minute from 700 s is open, and `S`'s result for
-/// that minute, given once `A` is at 1500 s, shares a window of `W` with
-/// the one at 1000 s.
-#[tokio::test]
-async fn an_outside_watermark_of_a_made_type_holds_its_readers_back() {
-    for form in FORMS {
-        let src = made_and_fed(form);
-        let made = read_as(form);
-        let watermark = at(20).timestamp_millis();
-        let rest = [
-            a("a", 70, 1),
-            a("a", 700, 1),
-            outside(form, 50),
-            outside(form, 200),
-            outside(form, 400),
-            outside(form, 1000),
-            outside(form, 1400),
-            a("a", 1500, 1),
-        ];
-        let mut gives = Vec::new();
-        for watermark_first in [true, false] {
-            let (mut engine, mut rx) = load_async(&src);
-            if watermark_first {
-                engine
-                    .advance_external_watermark(made, watermark)
-                    .await
-                    .unwrap();
-            }
-            engine.process(a("a", 10, 1)).await.unwrap();
-            if !watermark_first {
-                engine
-                    .advance_external_watermark(made, watermark)
-                    .await
-                    .unwrap();
-            }
-            for event in &rest {
-                engine.process(event.clone()).await.unwrap();
-            }
-            engine.flush_end_of_input().await.unwrap();
-            let mut out = Vec::new();
-            drain(&mut rx, &mut out);
-            let shown: Vec<String> = out.iter().map(shown).collect();
-            gives.push((shown, engine.loss_counters().late_events));
-        }
-        assert_eq!(gives[1], gives[0], "{form:?}");
-        assert_eq!(gives[0].1, 0, "{form:?}: {:?}", gives[0].0);
-        let windows: Vec<&String> = gives[0].0.iter().filter(|r| r.starts_with("W@")).collect();
-        assert_eq!(
-            windows,
-            [
-                "W@349999999999 c=4 n=202",
-                "W@699999999999 c=1 n=100",
-                "W@1059999999998 c=2 n=101",
-                "W@1699999999999 c=2 n=101",
-            ],
-            "{form:?}"
-        );
-    }
-}
-
 /// `S` holds its results two minutes back (`.watermark()`), and gives
 /// them as `X`, which also comes from outside. `R` and `R0` read `X` with
 /// the same window; `R` allows 30 s of lateness. When the outside event
 /// at 500 s arrives, `R`'s clock is at 480 s (`A`'s at 600 s, held back
 /// two minutes by `S`), so its window from 360 to 660 s is open and takes
 /// that event, as `R0`'s does.
-#[tokio::test(flavor = "current_thread")]
-async fn lateness_below_a_held_stream_keeps_what_the_open_window_takes() {
+#[test]
+fn lateness_below_a_held_stream_keeps_what_the_open_window_takes() {
     let src = "event A:
     u: str
     v: int
@@ -990,26 +840,15 @@ stream R0 = X
                 .with_field("n", n),
         );
     }
-    let (mut engine, mut rx) = load_async(src);
-    let mut out = Vec::new();
-    for event in input {
-        engine.process(event).await.unwrap();
-        drain(&mut rx, &mut out);
-    }
-    engine.flush_end_of_input().await.unwrap();
-    drain(&mut rx, &mut out);
-    let streams = by_stream(&out.iter().map(shown).collect::<Vec<_>>());
+    let (out, late) = given(src, &input, true);
+    let streams = by_stream(&out);
     let of = |stream: &str| -> Vec<String> {
         streams[stream]
             .iter()
             .map(|r| r.trim_start_matches(stream).to_string())
             .collect()
     };
-    assert_eq!(
-        (of("R"), engine.loss_counters().late_events),
-        (of("R0"), 0),
-        "{streams:?}"
-    );
+    assert_eq!((of("R"), late), (of("R0"), 0), "{streams:?}");
 }
 
 /// The stream above, `S`, giving `Alert`: held two minutes back by its
@@ -1101,8 +940,8 @@ fn judged(below: &str, secs: i64, n: i64) -> Event {
 /// absence) are not late, and `R` gives what `R0` gives, nothing late. An
 /// event stamped more than 30 s before that clock is late: `R` gives the
 /// same without it, and counts it.
-#[tokio::test]
-async fn lateness_is_measured_from_the_clock_the_windows_close_on() {
+#[test]
+fn lateness_is_measured_from_the_clock_the_windows_close_on() {
     let mut failures = Vec::new();
     for (shape, above, clock) in HELD_ABOVE {
         for (name, below) in LATE_BELOW {
@@ -1129,7 +968,7 @@ async fn lateness_is_measured_from_the_clock_the_windows_close_on() {
             for (k, secs) in kept.into_iter().enumerate() {
                 input.push(judged(name, secs, 10i64.pow(k as u32 + 1)));
             }
-            let (out, late) = async_run(&src, &input, false, true).await;
+            let (out, late) = given(&src, &input, true);
             let streams = by_stream(&out);
             let of = |stream: &str| -> Vec<String> {
                 streams
@@ -1145,7 +984,7 @@ async fn lateness_is_measured_from_the_clock_the_windows_close_on() {
                 continue;
             }
             input.push(judged(name, clock - 35, 100_000));
-            let (out, late) = async_run(&src, &input, false, true).await;
+            let (out, late) = given(&src, &input, true);
             let streams = by_stream(&out);
             let with_late = streams.get("R").cloned().unwrap_or_default();
             let without: Vec<String> = r.iter().map(|x| format!("R{x}")).collect();
@@ -1235,13 +1074,13 @@ fn made_behind_input() -> Vec<Event> {
 /// is not late, and `W` takes it in its open window. `W` gives what it
 /// gives written without the lateness, and counts as many late events, on
 /// every path.
-#[tokio::test]
-async fn lateness_keeps_what_the_open_window_takes_below_a_made_type() {
+#[test]
+fn lateness_keeps_what_the_open_window_takes_below_a_made_type() {
     let input = made_behind_input();
     let mut failures = Vec::new();
     for path in PATHS {
-        let twin = run_src(&made_behind(false, false), &input, path).await;
-        let late = run_src(&made_behind(true, false), &input, path).await;
+        let twin = run_src(&made_behind(false, false), &input, path);
+        let late = run_src(&made_behind(true, false), &input, path);
         let (w, w_twin) = (results_of(&late, "W"), results_of(&twin, "W"));
         assert!(
             w_twin.iter().any(|r| r.ends_with("c=1 s=102")),
@@ -1260,13 +1099,13 @@ async fn lateness_keeps_what_the_open_window_takes_below_a_made_type() {
 /// What `W`'s lateness drops does not hang on what other streams read: with
 /// `W0` beside it, which reads `Alert` with no lateness, `W` gives what it
 /// gives alone, on every path.
-#[tokio::test]
-async fn lateness_drops_the_same_whether_another_stream_reads_the_type_or_not() {
+#[test]
+fn lateness_drops_the_same_whether_another_stream_reads_the_type_or_not() {
     let input = made_behind_input();
     let mut failures = Vec::new();
     for path in PATHS {
-        let alone = results_of(&run_src(&made_behind(true, false), &input, path).await, "W");
-        let beside = results_of(&run_src(&made_behind(true, true), &input, path).await, "W");
+        let alone = results_of(&run_src(&made_behind(true, false), &input, path), "W");
+        let beside = results_of(&run_src(&made_behind(true, true), &input, path), "W");
         if alone != beside {
             failures.push(format!("{path:?}: W {alone:?} alone, {beside:?} beside W0"));
         }
@@ -1281,8 +1120,8 @@ async fn lateness_drops_the_same_whether_another_stream_reads_the_type_or_not() 
 /// `A`'s clock is at 3,000 s, in its open window. `M` gives what it gives
 /// written without the lateness, and counts as many late events, on every
 /// path.
-#[tokio::test]
-async fn lateness_on_a_merge_keeps_what_the_open_window_takes_of_a_type_behind() {
+#[test]
+fn lateness_on_a_merge_keeps_what_the_open_window_takes_of_a_type_behind() {
     let program = |lateness: &str| {
         format!(
             "{EVENTS}stream M = merge(A, B){lateness}
@@ -1305,8 +1144,8 @@ async fn lateness_on_a_merge_keeps_what_the_open_window_takes_of_a_type_behind()
     ];
     let mut failures = Vec::new();
     for path in PATHS {
-        let twin = run_src(&program(""), &input, path).await;
-        let late = run_src(&program("\n    .allowed_lateness(1m)"), &input, path).await;
+        let twin = run_src(&program(""), &input, path);
+        let late = run_src(&program("\n    .allowed_lateness(1m)"), &input, path);
         let (m, m_twin) = (results_of(&late, "M"), results_of(&twin, "M"));
         assert!(
             m_twin.iter().any(|r| r.ends_with("c=1 u=\"z\"")),
@@ -1333,7 +1172,7 @@ fn the_idle_grace_moves_a_clock_that_a_dropped_event_started() {
     let input = &made_behind_input()[..6];
     // What `W` gives before the silence, at the tick, and at the end.
     let run = |src: &str| -> [Vec<String>; 3] {
-        let mut engine = load_sync(src);
+        let mut engine = load(src);
         engine.set_idle_grace(Some(StdDuration::from_mins(1)));
         let mut before = Vec::new();
         for event in input {
@@ -1378,7 +1217,7 @@ stream W = P
 "
     );
     let by_type = by_name.replace("pattern P = S1 as s", "pattern P = Alert as s");
-    let mut engine = load_sync(&by_type);
+    let mut engine = load(&by_type);
     let mut out = Vec::new();
     for event in [
         a("a", 0, 1),
@@ -1451,10 +1290,7 @@ fn topology_draws_the_edge_through_emit_as() {
 /// edge comes from the stream, and the type has no node of its own.
 #[test]
 fn topology_draws_a_reader_of_an_emit_as_type_as_a_reader_by_name() {
-    let topology = |form: Form| {
-        let (engine, _rx) = load_async(&program(ABOVE[0].1, form, true));
-        drawn(&engine.topology())
-    };
+    let topology = |form: Form| drawn(&load(&program(ABOVE[0].1, form, true)).topology());
     let by_name = topology(Form::ByName);
     assert_eq!(topology(Form::EmitAs), by_name);
     assert_eq!(topology(Form::Process), by_name);
@@ -1466,10 +1302,10 @@ fn topology_draws_a_reader_of_an_emit_as_type_as_a_reader_by_name() {
 
 /// `src` over `input`, on every path: what each gives, each stream's
 /// results in their order, the same as one event at a time gives.
-async fn the_same_on_every_path(src: &str, input: &[Event]) -> BTreeMap<String, Vec<String>> {
-    let each = by_stream(&run_src(src, input, Path::Each).await.0);
+fn the_same_on_every_path(src: &str, input: &[Event]) -> BTreeMap<String, Vec<String>> {
+    let each = by_stream(&run_src(src, input, Path::Each).0);
     for path in PATHS {
-        let got = by_stream(&run_src(src, input, path).await.0);
+        let got = by_stream(&run_src(src, input, path).0);
         assert_eq!(got, each, "{path:?}\n{src}");
     }
     each
@@ -1491,8 +1327,8 @@ fn fields_of(results: Option<&Vec<String>>) -> Vec<String> {
 /// type and none under its name, and the stream that reads each type takes
 /// exactly the events of that type, a window over `Odd` included, on every
 /// path.
-#[tokio::test]
-async fn a_function_sorts_its_events_to_the_readers_of_each_type_on_every_path() {
+#[test]
+fn a_function_sorts_its_events_to_the_readers_of_each_type_on_every_path() {
     let src = "event A:\n    u: str\n    v: int\n\nfn sort_out(u: str, v: int):\n    if v % 2 == 0:\n        emit Even(u: u, v: v)\n    else:\n        emit Odd(u: u, v: v)\n\nstream S = A\n    .process(sort_out(u, v))\n\nstream E = Even\n    .emit(u: u, v: v)\n\nstream O = Odd\n    .window(1m)\n    .aggregate(n: count(), v: sum(v))\n    .emit(n: n, v: v)\n";
     let input = [
         a("a", 0, 1),
@@ -1501,7 +1337,7 @@ async fn a_function_sorts_its_events_to_the_readers_of_each_type_on_every_path()
         a("a", 70, 4),
         a("a", 80, 5),
     ];
-    let given = the_same_on_every_path(src, &input).await;
+    let given = the_same_on_every_path(src, &input);
     let streams: Vec<&String> = given.keys().collect();
     assert_eq!(streams, ["E", "Even", "O", "Odd"], "{given:?}");
     assert_eq!(
@@ -1528,8 +1364,8 @@ async fn a_function_sorts_its_events_to_the_readers_of_each_type_on_every_path()
 /// own type: `.emit()` and `.aggregate()` the stream's name, `.emit as Z()`
 /// the type `Z`. `.where()` and `.select()` pass on the type the function
 /// emits. The stream that reads that type takes each result, on every path.
-#[tokio::test]
-async fn an_operator_after_the_process_gives_the_type_it_builds_on_every_path() {
+#[test]
+fn an_operator_after_the_process_gives_the_type_it_builds_on_every_path() {
     for (tail, ty, results) in [
         ("    .where(n > 1)\n", "X", ["n=2", "n=3"]),
         ("    .select(n: n * 10)\n", "X", ["n=10", "n=20"]),
@@ -1545,7 +1381,7 @@ async fn an_operator_after_the_process_gives_the_type_it_builds_on_every_path() 
             "event A:\n    u: str\n    v: int\n\nevent Z:\n    n: int\n\nfn f(v: int):\n    emit X(n: v)\n\nstream S = A\n    .process(f(v))\n{tail}\nstream R = {ty}\n    .emit(n: n)\n"
         );
         let input = [a("a", 0, 1), a("a", 10, 2), a("a", 70, 3)];
-        let given = the_same_on_every_path(&src, &input).await;
+        let given = the_same_on_every_path(&src, &input);
         let streams: Vec<&String> = given.keys().collect();
         assert_eq!(streams, ["R", ty], "{src}\n{given:?}");
         let mut of_s = fields_of(given.get(ty));
@@ -1553,54 +1389,4 @@ async fn an_operator_after_the_process_gives_the_type_it_builds_on_every_path() 
         assert_eq!(of_s, results, "{src}");
         assert_eq!(fields_of(given.get("R")), fields_of(given.get(ty)), "{src}");
     }
-}
-
-/// A stream kept across a reload gives the types its function emits in
-/// the new program, to the stream that reads them there, on both engines.
-#[tokio::test]
-async fn a_kept_stream_gives_the_types_its_reloaded_function_emits() {
-    let source = |ty: &str| {
-        format!(
-            "event A:\n    u: str\n    v: int\n\nfn f(v: int):\n    emit {ty}(n: v)\n\nstream S = A\n    .process(f(v))\n\nstream R = {ty}\n    .emit(n: n)\n"
-        )
-    };
-    let program = |ty: &str| varpulis_parser::parse(&source(ty)).unwrap();
-    let want = [
-        "R@0 n=1",
-        "R@10000000000 n=2",
-        "X@0 n=1",
-        "Y@10000000000 n=2",
-    ];
-    let (mut engine, mut rx) = load_async(&source("X"));
-    engine.process(a("a", 0, 1)).await.unwrap();
-    let report = engine.reload(&program("Y")).unwrap();
-    assert!(
-        report.state_preserved.contains(&"S".to_string()),
-        "{report:?}"
-    );
-    engine.process(a("a", 10, 2)).await.unwrap();
-    let mut out = Vec::new();
-    drain(&mut rx, &mut out);
-    let mut shown_async: Vec<String> = out.iter().map(shown).collect();
-    shown_async.sort();
-    assert_eq!(shown_async, want);
-
-    let mut engine = Engine::new_sync();
-    engine.load(&program("X")).unwrap();
-    let mut out = engine
-        .process_batch_sync_collect(vec![a("a", 0, 1)])
-        .unwrap();
-    let report = engine.reload(&program("Y")).unwrap();
-    assert!(
-        report.state_preserved.contains(&"S".to_string()),
-        "{report:?}"
-    );
-    out.extend(
-        engine
-            .process_batch_sync_collect(vec![a("a", 10, 2)])
-            .unwrap(),
-    );
-    let mut shown_sync: Vec<String> = out.iter().map(shown).collect();
-    shown_sync.sort();
-    assert_eq!(shown_sync, want);
 }

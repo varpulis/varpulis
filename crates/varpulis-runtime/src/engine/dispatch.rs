@@ -3994,35 +3994,22 @@ mod tests {
     /// A close leaves its window's last instant on the aggregates only while
     /// it runs: a window whose events the `.where()` drops all leaves none,
     /// on each path a window closes by.
-    #[cfg(feature = "async-runtime")]
-    #[tokio::test]
-    async fn a_close_leaves_no_last_instant_on_the_aggregates_once_it_ran() {
+    #[test]
+    fn a_close_leaves_no_last_instant_on_the_aggregates_once_it_ran() {
         let program = varpulis_parser::parse(FILTERED).unwrap();
-
-        // The clock, on the async path: the event at 70 s closes the first
-        // window of each stream.
-        let (tx, _rx) = tokio::sync::mpsc::channel(64);
-        let mut engine = Engine::new(tx);
-        engine.load(&program).unwrap();
-        for secs in [0, 70] {
-            engine.process(reading(secs)).await.unwrap();
-        }
-        for stream in ["S", "P", "Q"] {
-            assert_eq!(held(&engine, stream), [None], "{stream} after its close");
-        }
-        // The sweep of a live host closes the session the event at 70 s
-        // opened.
-        engine.flush_expired_sessions().await.unwrap();
-        assert_eq!(held(&engine, "Q"), [None], "Q after the sweep");
-
-        // The clock, on the synchronous path.
         let mut engine = Engine::new_sync();
         engine.load(&program).unwrap();
+        // The clock: the event at 70 s closes the first window of each stream.
         engine
             .process_batch_sync(vec![reading(0), reading(70)])
             .unwrap();
         for stream in ["S", "P", "Q"] {
             assert_eq!(held(&engine, stream), [None], "{stream} after its close");
+        }
+        // The end of the input closes the windows the event at 70 s opened.
+        engine.flush_end_of_input_sync().unwrap();
+        for stream in ["S", "P", "Q"] {
+            assert_eq!(held(&engine, stream), [None], "{stream} after the end");
         }
     }
 
@@ -4148,13 +4135,11 @@ mod tests {
         );
     }
 
-    /// On the asynchronous engine, one event at a time, the windows a clock
-    /// closes go through the list a few at a time, all of them in its pass:
-    /// each result leaves in the pass the synchronous engine gives it, and
-    /// the window below takes those of one pass together, none late.
-    #[cfg(feature = "async-runtime")]
-    #[tokio::test]
-    async fn the_async_engine_closes_all_a_clock_s_windows_in_its_pass() {
+    /// One event at a time, the windows a clock closes go through the list a
+    /// few at a time, all of them in its pass, and the window below takes
+    /// their results together, none late.
+    #[test]
+    fn a_clock_closes_all_its_windows_in_its_pass() {
         let program = varpulis_parser::parse(
             "event R:\n    k: str\n    v: int\n\
              stream P = R\n    .partition_by(k)\n    .window(1m)\n    \
@@ -4170,18 +4155,17 @@ mod tests {
             .chain([keyed(0, 200), keyed(0, 300)])
             .collect();
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1 << 16);
-        let mut engine = Engine::new(tx);
+        let mut engine = Engine::new_sync();
         engine.load(&program).unwrap();
-        let mut passes = Vec::new();
-        for event in &input {
-            engine.process(event.clone()).await.unwrap();
-            let mut pass = Vec::new();
-            while let Ok(out) = rx.try_recv() {
-                pass.push(shown(&out));
-            }
-            passes.push(pass);
-        }
+        let passes: Vec<Vec<String>> = input
+            .iter()
+            .map(|event| {
+                let out = engine
+                    .process_batch_sync_collect(vec![event.clone()])
+                    .unwrap();
+                out.iter().map(shown).collect()
+            })
+            .collect();
         assert_eq!(engine.loss_counters().late_events, 0);
         assert!(engine.closes.is_empty());
         assert!(
@@ -4189,19 +4173,7 @@ mod tests {
             "the list is kept, with room for {} closes",
             engine.closes.capacity()
         );
-
-        let mut sync = Engine::new_sync();
-        sync.load(&program).unwrap();
-        let sync_passes: Vec<Vec<String>> = input
-            .iter()
-            .map(|event| {
-                let out = sync
-                    .process_batch_sync_collect(vec![event.clone()])
-                    .unwrap();
-                out.iter().map(shown).collect()
-            })
-            .collect();
-        assert_eq!(passes, sync_passes);
+        assert_eq!(passes[keys].len(), keys + 1, "{:#?}", passes[keys]);
         assert!(
             passes[keys].contains(&format!("W 12:29:59.999999998 m={keys}")),
             "{:#?}",
