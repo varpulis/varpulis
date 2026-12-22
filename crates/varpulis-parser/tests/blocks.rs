@@ -413,6 +413,12 @@ fn a_block_without_its_lines_is_refused_with_what_a_block_is() {
             9,
         ),
         ("fn f(x: int) -> int:\n    if x > 1:\n    return 1\n", 3, 5),
+        // Further than the lines of the block around, and not than the `if`.
+        (
+            "fn f(x: int) -> int:\n    let a = x\n        if x > 1:\n      return 2\n",
+            4,
+            7,
+        ),
     ] {
         let (at_line, at_column, message, hint) = refusal(source);
         assert_eq!(
