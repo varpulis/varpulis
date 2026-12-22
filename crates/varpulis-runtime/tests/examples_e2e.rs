@@ -16,11 +16,11 @@
 //! 3. [`every_datafree_vpl_loads`] — every `.vpl` with no `.evt` (most of
 //!    `demos/`) must still parse AND compile into the engine.
 //!
-//! Known-failing engine behaviour is recorded in [`KNOWN_FAILING_EXAMPLES`],
-//! [`LOAD_EXEMPT`] and [`known_failing`] as assertions on the *broken*
-//! behaviour, so the day the engine is fixed they go red and force the record
-//! to be updated. Nothing is silently tolerated, and nothing here fixes the
-//! engine — engine semantics are owned elsewhere.
+//! Known-failing engine behaviour is recorded in [`KNOWN_FAILING_EXAMPLES`]
+//! and [`LOAD_EXEMPT`] as assertions on the *broken* behaviour, so the day
+//! the engine is fixed they go red and force the record to be updated.
+//! Nothing is silently tolerated, and nothing here fixes the engine — engine
+//! semantics are owned elsewhere.
 
 mod common;
 
@@ -214,11 +214,6 @@ const EXAMPLE_CASES: &[(&str, &str, usize)] = &[
         "examples/vpl-by-example/22_conditional_expressions.vpl",
         "examples/vpl-by-example/22_conditional_expressions.evt",
         3,
-    ),
-    (
-        "examples/vpl-by-example/23_forecasting.vpl",
-        "examples/vpl-by-example/23_forecasting.evt",
-        6,
     ),
     (
         "examples/vpl-by-example/25_watermarks.vpl",
@@ -495,7 +490,7 @@ fn every_datafree_vpl_loads() {
 }
 
 // ===========================================================================
-// Content assertions for the three examples that used to emit nothing
+// Content assertions for two examples that used to emit nothing
 // ===========================================================================
 
 #[test]
@@ -523,110 +518,39 @@ fn negation_example_cancels_the_run_the_cancellation_touched() {
     );
 }
 
+/// `19_join` was a known-failing case until #218.
+///
+/// It must produce a full comfort index: both zones, every field
+/// populated. Counting rows is not enough; a join that drops one side
+/// still counts.
 #[test]
-fn forecasting_example_predicts_before_the_pattern_completes() {
-    // Was: `warmup: 50` against a 9-event file — structurally unreachable, so
-    // the PST never left warmup and the stream emitted nothing.
+fn join_example_produces_a_complete_comfort_index() {
     let out = run_example(
-        "examples/vpl-by-example/23_forecasting.vpl",
-        "examples/vpl-by-example/23_forecasting.evt",
+        "examples/vpl-by-example/19_join.vpl",
+        "examples/vpl-by-example/19_join.evt",
     );
-    assert_eq!(out.len(), 6, "8 training runs, warmup 3 => 6 predictions");
-    for e in &out {
-        assert_eq!(field(e, "alert"), Some(&Value::str("PREDICTED_TAKEOVER")));
-        let Some(Value::Float(p)) = field(e, "probability") else {
-            panic!("forecast alert without a probability: {:?}", e.data);
-        };
-        assert!(
-            *p > 0.6,
-            "the .where(forecast_probability > 0.6) filter must hold, got {p}"
-        );
-        assert!(
-            matches!(field(e, "severity"), Some(Value::Str(s)) if &**s == "CRITICAL" || &**s == "HIGH"),
-            "severity must be derived from the probability: {:?}",
-            e.data
-        );
-    }
-}
 
-// ===========================================================================
-// Known-failing engine behaviour
-//
-// These assert the CURRENTLY BROKEN behaviour. When the engine is fixed they
-// go red, which is the point: the record has to be updated deliberately rather
-// than the gap being forgotten. Engine semantics are owned elsewhere — this
-// file only records what is observed.
-// ===========================================================================
+    assert_eq!(out.len(), 4, "expected four joined rows, got {out:?}");
 
-mod known_failing {
-    use super::*;
-
-    /// `19_join` was a known-failing case until #218.
-    ///
-    /// It must produce a full comfort index: both zones, every field
-    /// populated. Counting rows is not enough; a join that drops one side
-    /// still counts.
-    #[test]
-    fn join_example_produces_a_complete_comfort_index() {
-        let out = run_example(
-            "examples/vpl-by-example/19_join.vpl",
-            "examples/vpl-by-example/19_join.evt",
-        );
-
-        assert_eq!(out.len(), 4, "expected four joined rows, got {out:?}");
-
-        let mut zones = BTreeSet::new();
-        for row in &out {
-            for field in ["zone", "temperature", "humidity", "comfort"] {
-                assert!(
-                    row.data.contains_key(field),
-                    "a joined row is missing `{field}`, so one side of the join \
-                     did not contribute: {row:?}"
-                );
-            }
-            if let Some(Value::Str(z)) = row.data.get("zone") {
-                zones.insert(z.to_string());
-            }
-        }
-
-        assert_eq!(
-            zones,
-            ["office".to_string(), "server_room".to_string()]
-                .into_iter()
-                .collect::<BTreeSet<_>>(),
-            "both zones must be represented; a join keyed wrongly collapses them"
-        );
-    }
-
-    /// KNOWN FAILING (varpulis-runtime, observed on v0.11.0): on a stream that
-    /// uses `.forecast()`, `.emit()` resolves literals and the `forecast_*`
-    /// variables but NOT the sequence aliases, so `user: login.user_id`,
-    /// `ip: login.ip` and `amount: tx.amount` are dropped from the alert
-    /// instead of being filled in.
-    ///
-    /// The example is written the way a user would reasonably write it and is
-    /// left that way on purpose; this test pins the gap. When the engine
-    /// resolves aliases through `.forecast()`, this test fails — delete it and
-    /// tighten `forecasting_example_predicts_before_the_pattern_completes`
-    /// to assert the alias fields are present.
-    #[test]
-    fn forecast_emit_drops_pattern_aliases() {
-        let out = run_example(
-            "examples/vpl-by-example/23_forecasting.vpl",
-            "examples/vpl-by-example/23_forecasting.evt",
-        );
-        assert!(!out.is_empty(), "forecast example must emit something");
-        for e in &out {
+    let mut zones = BTreeSet::new();
+    for row in &out {
+        for field in ["zone", "temperature", "humidity", "comfort"] {
             assert!(
-                field(e, "user").is_none()
-                    && field(e, "ip").is_none()
-                    && field(e, "amount").is_none(),
-                "KNOWN-FAILING CASE FIXED: `.forecast()` now resolves pattern aliases in \
-                 `.emit()` ({:?}). Remove this test and assert the fields positively in \
-                 forecasting_example_predicts_before_the_pattern_completes, and drop the \
-                 KNOWN LIMITATION note from examples/vpl-by-example/23_forecasting.vpl.",
-                e.data
+                row.data.contains_key(field),
+                "a joined row is missing `{field}`, so one side of the join \
+                 did not contribute: {row:?}"
             );
         }
+        if let Some(Value::Str(z)) = row.data.get("zone") {
+            zones.insert(z.to_string());
+        }
     }
+
+    assert_eq!(
+        zones,
+        ["office".to_string(), "server_room".to_string()]
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
+        "both zones must be represented; a join keyed wrongly collapses them"
+    );
 }

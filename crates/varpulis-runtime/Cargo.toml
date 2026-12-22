@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 documentation.workspace = true
-description = "Runtime execution engine for Varpulis — Rust stream processing with pattern matching, forecasting, and real-time detection."
+description = "Runtime execution engine for Varpulis — Rust stream processing with pattern matching and real-time detection."
 keywords = ["stream-processing", "streaming", "runtime", "real-time", "detection"]
 categories = ["science", "development-tools", "data-structures"]
 
@@ -32,7 +32,8 @@ categories = ["science", "development-tools", "data-structures"]
 #       `worker_pool`, with their functions. `arrow_bridge`, `columnar` and
 #       `engine::physical_plan`, and the functions nothing calls:
 #       `graph_to_vpl`, `compile_agg_expr_with_udfs` and those of `simd` that
-#       read events.
+#       read events. `pst`, the name this crate gave `varpulis-pst`, went with
+#       that crate: `.forecast()` is refused until it is rewritten.
 #
 #   struct_missing / enum_missing
 #       The types of those modules, the Kafka sink adapters, `EngineBuilder`,
@@ -114,7 +115,6 @@ varpulis-core = { version = "0.11.0", path = "../varpulis-core" }
 varpulis-parser = { version = "0.11.0", path = "../varpulis-parser" }
 varpulis-sase = { version = "0.11.0", path = "../varpulis-sase" }
 varpulis-zdd = { version = "0.11.0", path = "../varpulis-zdd" }
-varpulis-pst = { version = "0.11.0", path = "../varpulis-pst" }
 varpulis-hamlet = { version = "0.11.0", path = "../varpulis-hamlet" }
 varpulis-simd = { version = "0.11.0", path = "../varpulis-simd" }
 serde = { workspace = true }
@@ -177,14 +177,6 @@ harness = false
 
 [[bench]]
 name = "hamlet_zdd_benchmark"
-harness = false
-
-[[bench]]
-name = "pst_forecast_benchmark"
-harness = false
-
-[[bench]]
-name = "eventflux_comparison"
 harness = false
 
 [[bench]]

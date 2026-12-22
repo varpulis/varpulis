@@ -406,7 +406,6 @@ fn check_stream_ops(
 ) {
     let mut seen_aggregate = false;
     let mut seen_window = false;
-    let mut seen_matcher = false;
     let mut in_sequence = is_sequence_source(source);
     // Build alias → event type mapping for field reference validation
     let mut alias_to_event: HashMap<String, String> = HashMap::new();
@@ -481,8 +480,7 @@ fn check_stream_ops(
     }
 
     // Track which built-in variables are available based on ops
-    let has_forecast = ops.iter().any(|op| matches!(op, StreamOp::Forecast(_)));
-    let has_enrich = ops.iter().any(|op| matches!(op, StreamOp::Enrich(_)));
+    let mut has_enrich = ops.iter().any(|op| matches!(op, StreamOp::Enrich(_)));
 
     if let StreamSource::IdentWithFilterAndAlias { filter, .. } = source {
         check_regex_literals(v, filter, span);
@@ -581,7 +579,6 @@ fn check_stream_ops(
                             StreamOp::Window { .. } => Some("Window"),
                             StreamOp::Aggregate(_) => Some("Aggregate"),
                             StreamOp::FollowedBy(_) => Some("Sequence"),
-                            StreamOp::Forecast(_) => Some("Forecast"),
                             StreamOp::TrendAggregate(_) => Some("TrendAggregate"),
                             StreamOp::Distinct(_) => Some("Distinct"),
                             _ => None,
@@ -812,7 +809,6 @@ fn check_stream_ops(
                     expr,
                     &bare_fields,
                     &alias_to_event,
-                    has_forecast,
                     has_enrich,
                     ".partition_by()",
                     op_span,
@@ -954,7 +950,6 @@ fn check_stream_ops(
                     expr,
                     &bare_fields,
                     &alias_to_event,
-                    has_forecast,
                     has_enrich,
                     ".where()",
                     op_span,
@@ -1063,7 +1058,6 @@ fn check_stream_ops(
             // `.pattern(p: A -> B)` parses, and nothing evaluates it: the
             // engine refuses it at load, and the editor says so here.
             StreamOp::Pattern(def) => {
-                seen_matcher = true;
                 if !matches!(def.matcher, Expr::Lambda { .. }) {
                     v.emit_with_hint(
                         Severity::Error,
@@ -1081,17 +1075,21 @@ fn check_stream_ops(
                 }
             }
 
-            StreamOp::Forecast(_) if seen_window || seen_matcher => {
-                let before = if seen_window { ".window()" } else { ".pattern()" };
+            StreamOp::Forecast => {
                 v.emit_with_hint(
                     Severity::Error,
                     op_span,
-                    "E094",
-                    format!(
-                        ".forecast() after a {before}: it forecasts on each event its pattern reads"
-                    ),
-                    format!("write it before the `{before}`, which then sees the forecasts"),
+                    "E090",
+                    ".forecast() is not available: it is refused until it is rewritten"
+                        .to_string(),
+                    "to be warned before a pattern ends, write a stream on its first steps: \
+                     `A as a -> B as b` warns before the `C` of `A as a -> B as b -> C as c`"
+                        .to_string(),
                 );
+                // What follows may read the fields it is written for: none of
+                // its names is called unknown (W035).
+                bare_fields.clear();
+                has_enrich = false;
             }
 
             // --- Operations that need no extra validation ---
@@ -1101,7 +1099,6 @@ fn check_stream_ops(
             | StreamOp::Process(_)
             | StreamOp::On(_)
             | StreamOp::Score(_)
-            | StreamOp::Forecast(_)
             // SASE+ mode operators are validated by the runtime compiler;
             // they don't need pre-validation here.
             | StreamOp::SelectionMode(_)
@@ -1334,19 +1331,17 @@ fn check_expr_field_refs(
 /// known event field, alias, variable, or built-in variable.
 ///
 /// This catches typos like `.where(temprature > 30)` when the field is `temperature`.
-#[allow(clippy::too_many_arguments)]
 fn check_bare_ident_refs(
     v: &mut Validator,
     expr: &Expr,
     bare_fields: &[String],
     alias_to_event: &HashMap<String, String>,
-    has_forecast: bool,
     has_enrich: bool,
     context: &str,
     span: Span,
 ) {
     // Skip validation when we have no field information (can't tell valid from invalid)
-    if bare_fields.is_empty() && !has_forecast && !has_enrich {
+    if bare_fields.is_empty() && !has_enrich {
         return;
     }
 
@@ -1372,10 +1367,6 @@ fn check_bare_ident_refs(
             if matches!(name.as_str(), "true" | "false" | "null") {
                 return;
             }
-            // Skip forecast built-in variables
-            if has_forecast && builtins::FORECAST_BUILTIN_VARS.contains(&name.as_str()) {
-                return;
-            }
             // Skip enrich built-in variables
             if has_enrich && builtins::ENRICH_BUILTIN_VARS.contains(&name.as_str()) {
                 return;
@@ -1384,9 +1375,6 @@ fn check_bare_ident_refs(
             let mut candidates: Vec<&str> = bare_fields.iter().map(|s| s.as_str()).collect();
             for alias in alias_to_event.keys() {
                 candidates.push(alias);
-            }
-            if has_forecast {
-                candidates.extend(builtins::FORECAST_BUILTIN_VARS);
             }
             if has_enrich {
                 candidates.extend(builtins::ENRICH_BUILTIN_VARS);
@@ -1409,7 +1397,6 @@ fn check_bare_ident_refs(
                 left,
                 bare_fields,
                 alias_to_event,
-                has_forecast,
                 has_enrich,
                 context,
                 span,
@@ -1419,7 +1406,6 @@ fn check_bare_ident_refs(
                 right,
                 bare_fields,
                 alias_to_event,
-                has_forecast,
                 has_enrich,
                 context,
                 span,
@@ -1431,7 +1417,6 @@ fn check_bare_ident_refs(
                 inner,
                 bare_fields,
                 alias_to_event,
-                has_forecast,
                 has_enrich,
                 context,
                 span,
@@ -1447,7 +1432,6 @@ fn check_bare_ident_refs(
                             e,
                             bare_fields,
                             alias_to_event,
-                            has_forecast,
                             has_enrich,
                             context,
                             span,
@@ -1466,7 +1450,6 @@ fn check_bare_ident_refs(
                 cond,
                 bare_fields,
                 alias_to_event,
-                has_forecast,
                 has_enrich,
                 context,
                 span,
@@ -1476,7 +1459,6 @@ fn check_bare_ident_refs(
                 then_branch,
                 bare_fields,
                 alias_to_event,
-                has_forecast,
                 has_enrich,
                 context,
                 span,
@@ -1486,29 +1468,18 @@ fn check_bare_ident_refs(
                 else_branch,
                 bare_fields,
                 alias_to_event,
-                has_forecast,
                 has_enrich,
                 context,
                 span,
             );
         }
         Expr::Index { expr: e, index } => {
-            check_bare_ident_refs(
-                v,
-                e,
-                bare_fields,
-                alias_to_event,
-                has_forecast,
-                has_enrich,
-                context,
-                span,
-            );
+            check_bare_ident_refs(v, e, bare_fields, alias_to_event, has_enrich, context, span);
             check_bare_ident_refs(
                 v,
                 index,
                 bare_fields,
                 alias_to_event,
-                has_forecast,
                 has_enrich,
                 context,
                 span,

@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "test": "vite build --ssr test/forecast.test.ts --outDir dist/test && node --test dist/test/assets/forecast.test.js",
     "preview": "vite preview"
   },
   "dependencies": {

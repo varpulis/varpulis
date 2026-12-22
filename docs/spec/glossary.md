@@ -26,11 +26,6 @@ Event processing language, generic term used by several CEP engines.
 ### Event
 Immutable record representing a timestamped fact.
 
-## F
-
-### Flink
-Apache Flink - distributed stream processing framework. See [comparison](overview.md#vs-apache-flink).
-
 ## H
 
 ### Hypertree
@@ -40,11 +35,6 @@ Data structure optimized for pattern matching on events.
 
 ### IR (Intermediate Representation)
 Intermediate code representation between parsing and execution.
-
-## K
-
-### Kafka Streams
-Stream processing library for Apache Kafka. See [comparison](overview.md#vs-kafka-streams).
 
 ## L
 

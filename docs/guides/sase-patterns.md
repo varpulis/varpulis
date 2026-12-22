@@ -101,7 +101,7 @@ have no meaning on a stream with no sequence, and are refused there (E020).
 | | Named pattern | Inline stream expression |
 |---|---|---|
 | Reuse across multiple streams | Yes | No |
-| Chaining `.emit()`, `.forecast()` | Via separate `stream = Pattern.emit(...)` | Inline |
+| Chaining `.emit()` | Via separate `stream = Pattern.emit(...)` | Inline |
 | Readability for complex logic | Good | Good for short pipelines |
 
 ---
@@ -844,7 +844,7 @@ A step before the anchor step follows the selection. In `Start -> TempReading as
 
 Past the pattern's first step, an anchor step that is an `and`, or that holds a sequence, keeps the event that completed it first as the base: an event that completes it again moves nothing. In `A as a -> (B as p or (C as q -> D as r)) -> all T.increasing(v) as t`, over an A, a B whose `v` is 10, a C, a D whose `v` is 5, then T readings 7 and 0, the B completes the anchor step first and stays the base: the 7 is not above its 10, and there is no match, though the D completes the step after it. In `A as a -> (B as p and C as s) -> all T.increasing(v) as t`, over an A, a B at 10, a C at 1, a B at 4, a C at 5, then T readings 6 and 0, the first B and C complete the `and`, and the C at 1 stays the base: the match holds the first B as `p`, the first C as `s`, and the 6 as `t`.
 
-Each run is offered each event of its partition. Without `.partition_by()`, a key in the condition keeps one run per sensor, and each event is offered to the runs of all the sensors, one offer per run. `.partition_by()` on the key's field routes each event to its sensor's runs, when every event the pattern reads carries that field.
+Each event passes every run of its partition. Without `.partition_by()`, a key in the condition keeps one run per sensor, all in one partition, and the cost of an event grows with the number of sensors. What the run of another sensor adds to it depends on how the key is written. When the key compares a field with the same field of an earlier event, the reading's own side first (`sensor_id == first.sensor_id`), and no other `==` with an earlier event is written before it, the engine tells the run apart by a hash of its key and does not read the condition for it. The condition is read for every run when the key is on a path (`meta.site == first.meta.site`), when it is written the other way round (`first.sensor_id == sensor_id`), or when the event holds no value for it, or `null`, a list, a map, a timestamp or a duration. It is also read for every run, whatever the key, when another step the run can take, or an absence it watches, reads events of the same type, and under `.strict()`. To have many groups, use `.partition_by()` on the key's field: it takes each event to its sensor's runs alone, when every event the pattern reads carries that field.
 
 A key inside a function (`where same_sensor(sensor_id, first.sensor_id) and temperature > rising.temperature`) makes no group: while a run waits for its trend, a reading of another sensor that the condition refuses becomes the base, as any refused reading does. Write the key at the top of the condition, or use `.partition_by()`.
 
@@ -949,11 +949,8 @@ version writes gives what the program that never stopped gives, under any
 budget: the same matches, in the same order, and the same counts, whether
 it was just compiled or went on past the snapshot. Under
 processing time (`VARPULIS_SASE_TIME=processing`), deadlines follow the wall
-clock, and a restore can give other matches. A snapshot does not keep the
-state of a `.forecast()`, and a restore leaves it as it is: in a newly
-compiled program, the forecast learns again from the events that follow, its
-warm-up first; in one that ran, it keeps what it learned.
-`VARPULIS_SASE_INDEX=1` forces the index, `0` disables it.
+clock, and a restore can give other matches. `VARPULIS_SASE_INDEX=1` forces
+the index, `0` disables it.
 
 ### Without Partitioning
 
@@ -1239,38 +1236,9 @@ See [Trend Aggregation Reference](../reference/trend-aggregation.md) and [Trend 
 
 ---
 
-## Pattern Forecasting
-
-Use `.forecast()` to predict whether a partially-matched pattern will complete, and when. This uses **Prediction Suffix Trees** (PST) combined with the SASE NFA to form a Pattern Markov Chain (PMC):
-
-```vpl
-stream FraudForecast = Transaction as t1
-    -> Transaction where amount > t1.amount * 5 as t2
-    -> Transaction where location != t1.location as t3
-    .within(5m)
-    .forecast(confidence: 0.7, horizon: 2m, warmup: 500)
-    .where(forecast_probability > 0.8)
-    .emit(
-        probability: forecast_probability,
-        expected_time: forecast_time
-    )
-```
-
-**Parameters**: `confidence` (min probability, default 0.5), `horizon` (forecast window), `warmup` (learning period, default 100), `max_depth` (PST depth, from 0 to 32, default 3)
-
-**Built-in variables** (available after `.forecast()`): `forecast_probability`, `forecast_time`, `forecast_state`, `forecast_context_depth`
-
-A forecast is worked out on each event the pattern reads, so a `.window()` or a `.pattern()` comes after `.forecast()`, and reads the forecasts; before it, it is refused (E094).
-
-The PST learns online from the event stream — no pre-training required. See [Forecasting Tutorial](../tutorials/forecasting-tutorial.md) and [Forecasting Architecture](../architecture/forecasting.md) for details.
-
----
-
 ## See Also
 
 - [Language Tutorial](../tutorials/language-tutorial.md) - VPL basics
 - [Windows & Aggregations](../reference/windows-aggregations.md) - Windowed pattern matching
 - [Trend Aggregation](../reference/trend-aggregation.md) - `.trend_aggregate()` reference
-- [Forecasting Tutorial](../tutorials/forecasting-tutorial.md) - PST-based pattern forecasting
-- [Forecasting Architecture](../architecture/forecasting.md) - PST/PMC design
 - [SIGMOD 2006 Paper](https://dl.acm.org/doi/10.1145/1142473.1142520) - Original SASE+ research

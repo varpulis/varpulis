@@ -46,8 +46,6 @@ vscode-varpulis/webview-ui/dist/
 vscode-varpulis/node_modules/
 
 # Benchmark results (generated)
-benchmarks/flink-comparison/results/
-benchmarks/flink-comparison/test-harness/dependency-reduced-pom.xml
 benchmarks/forecast-validation/
 
 # Fuzz artifacts and corpus (generated)

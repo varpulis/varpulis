@@ -373,6 +373,25 @@ fn the_run_and_a_refusal_print_the_warnings() {
     assert!(check.stderr.contains("error[E050]"), "{check:?}");
 }
 
+/// `check` and `simulate` refuse a `.forecast()` at its line, in the same
+/// words, and nothing runs.
+#[test]
+fn check_and_simulate_refuse_a_forecast_at_its_line() {
+    let dir = Dir::new("forecast");
+    let run = dir.simulate(
+        "stream S = A as a\n    -> B as b\n    .within(5m)\n    .forecast(confidence: 0.8)\n    \
+         .emit(p: forecast_probability)\n",
+        "@0s A { x: 1 }\n@1s B { x: 2 }\n",
+    );
+    let check = dir.varpulis(&["check", "p.vpl"]);
+    for (said, before) in [(run, "error: "), (check, "")] {
+        assert!(!said.ok && said.stdout.is_empty(), "{said:?}");
+        let refused = format!("{before}4:5: error[E090] .forecast() is not available: ");
+        assert!(said.stderr.starts_with(&refused), "{said:?}");
+        assert_eq!(said.stderr.matches("error[").count(), 1, "{said:?}");
+    }
+}
+
 /// At the end of the input each stream reads its inputs in time order: a
 /// pattern below reads an alert before a batch dated after it, whether the
 /// pattern above waits on a filter of the batches or on a window over

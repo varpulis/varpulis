@@ -948,12 +948,6 @@ const CHAINS: &[&[&str]] = &[
         ".emit(region: a.region)",
     ],
     &[
-        "stream S = T as a\n    -> T as b\n    .within(5m)",
-        ".forecast(warmup: 0, max_depth: 1, confidence: 0.0)",
-        ".where(forecast_probability >= 0.0)",
-        ".emit(p: forecast_probability)",
-    ],
-    &[
         "stream S = T",
         ".window(3)",
         ".pattern(later: events => events[0].n > 1)",

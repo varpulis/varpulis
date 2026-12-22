@@ -31,6 +31,7 @@ mod enumeration;
 mod event_index;
 mod event_parts;
 mod event_time;
+mod fingerprint;
 mod interval_tree;
 mod kleene;
 mod metrics;
@@ -40,6 +41,8 @@ mod partition;
 pub(crate) mod predicate;
 mod run;
 mod run_index;
+#[cfg(test)]
+mod trend_differential;
 mod types;
 
 // Re-export all public types to maintain API compatibility
@@ -53,6 +56,7 @@ pub use clock::Timestamp;
 pub use engine::{SaseEngine, INDEX_OFF_RUNS, INDEX_ON_RUNS};
 pub use event_index::EventTypeIndex;
 pub use event_time::{EventTimeConfig, EventTimeManager, EventTimeResult};
+pub use fingerprint::Fingerprint;
 pub use kleene::KleeneCapture;
 pub use metrics::{LatencyHistogram, MetricsSummary, SaseMetrics};
 pub use negation::NegationConstraint;
@@ -65,8 +69,8 @@ pub use run::{OrFamily, Run};
 // ---------------------------------------------------------------------------
 use rustc_hash::FxHashMap;
 pub use types::{
-    CompareOp, EmissionMode, GlobalNegation, MatchResult, Predicate, RunSnapshot, SasePattern,
-    SaseStats, SelectionStrategy, SharedEvent, StackEntry, TimeSemantics, MAX_ENUMERATION_RESULTS,
+    CompareOp, EmissionMode, GlobalNegation, MatchResult, Predicate, SasePattern, SaseStats,
+    SelectionStrategy, SharedEvent, StackEntry, TimeSemantics, MAX_ENUMERATION_RESULTS,
     MAX_KLEENE_EVENTS,
 };
 use varpulis_core::{Event, Value};

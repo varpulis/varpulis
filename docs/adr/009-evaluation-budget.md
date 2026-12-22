@@ -128,13 +128,12 @@ both:
   too, at its whole size, before it is made: an event a stream passes on
   under its own name, the output's copy of an event that something else
   still holds (each `.to()` of a stream but its last takes one), the copy a
-  `.score()` adds its fields to, the event a `.forecast()` makes with the
-  fields of the event it forecasts on, the copy of a late event a side
-  output takes. So does the text of the topic a `.to()` computes, which goes
-  out with its event. Every event emitted counts once until the input event
-  is done, even if a later operator drops it; the events of an evaluation
-  that is cut are not emitted and do not count. What an evaluation builds
-  and frees along the way is bounded by its own bytes.
+  `.score()` adds its fields to, the copy of a late event a side output
+  takes. So does the text of the topic a `.to()` computes, which goes out
+  with its event. Every event emitted counts once until the input event is
+  done, even if a later operator drops it; the events of an evaluation that
+  is cut are not emitted and do not count. What an evaluation builds and
+  frees along the way is bounded by its own bytes.
 
 An evaluation starts with the lesser of its own budget and what the input
 event has left. One that goes past what the input event has left is cut,

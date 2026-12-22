@@ -1,4 +1,4 @@
-//! VPL-level E2E tests for Kleene+ and forecast scenarios.
+//! VPL-level E2E tests for Kleene+ scenarios.
 //! These test the full pipeline: VPL parse → engine → output events.
 #![allow(clippy::needless_raw_string_hashes)]
 

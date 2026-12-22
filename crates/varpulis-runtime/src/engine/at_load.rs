@@ -1501,56 +1501,23 @@ mod tests {
         }
     }
 
-    /// The engine reads `.forecast()` as written or refuses the load, behind
-    /// the validator, which refuses each program first (E061). A value it
-    /// could not read fell back to a default.
+    /// A load refuses `.forecast()` (E090). So does the engine's own guard,
+    /// behind the validator: it has nothing to run one with.
     #[test]
-    fn forecast_values_are_refused_behind_the_validator() {
-        // Every row is tried, and every one that fails is listed.
-        let mut failures = Vec::new();
-        let forecast = |args: &str| {
-            format!(
-                "stream F = A as a\n    -> B as b\n    .within(5m)\n    .forecast({args})\n    \
-                 .emit(p: forecast_probability)\n"
-            )
-        };
-        for (vpl, refused) in [
-            (forecast("confidence: 2"), "`.forecast(confidence: 2)`"),
-            (forecast("confidence: 1.5"), "`.forecast(confidence: 1.5)`"),
-            (
-                forecast("confidence: \"high\""),
-                "`.forecast(confidence: \"high\")`",
-            ),
-            (forecast("horizon: 5"), "`.forecast(horizon: 5)`"),
-            (forecast("warmup: -1"), "`.forecast(warmup: -1)`"),
-            (forecast("horizon: 0s"), "`.forecast(horizon: 0s)`"),
-            (forecast("max_depth: -1"), "`.forecast(max_depth: -1)`"),
-            // The forecaster sizes its context by the depth: past the bound,
-            // `max_depth: 100000000000` aborted the process.
-            (
-                forecast("max_depth: 33"),
-                "`.forecast(max_depth: 33)`: the engine does not read this value; it takes a \
-                 whole number from 0 to 32",
-            ),
-            (forecast("hawkes: 1"), "`.forecast(hawkes: 1)`"),
-            (
-                forecast("conformal: \"yes\""),
-                "`.forecast(conformal: \"yes\")`",
-            ),
-            (
-                forecast("mode: \"fastest\""),
-                "`.forecast(mode: \"fastest\")`",
-            ),
+    fn a_forecast_is_refused_by_the_load_and_by_the_engine_behind_it() {
+        let program = varpulis_parser::parse(
+            "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(confidence: 0.7)\n    \
+             .emit(x: b.x)\n",
+        )
+        .unwrap();
+        let load = crate::Engine::new_sync().load(&program);
+        let guard = crate::Engine::new_sync().load_unchecked(&program);
+        for (refused, says) in [
+            (load, "error[E090] .forecast() is not available"),
+            (guard, "unsupported stream operation: .forecast()"),
         ] {
-            let program = varpulis_parser::parse(&vpl).unwrap();
-            if crate::engine::Engine::validate(None, &program).is_ok() {
-                failures.push(format!("the validator accepts {refused}"));
-            }
-            match crate::engine::Engine::new_sync().load_unchecked(&program) {
-                Err(err) if err.to_string().contains(refused) => {}
-                other => failures.push(format!("the load does not refuse {refused}: {other:?}")),
-            }
+            let err = refused.unwrap_err().to_string();
+            assert!(err.contains(says), "{err}");
         }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

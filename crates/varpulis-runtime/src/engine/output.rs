@@ -217,8 +217,7 @@ pub fn place(stream: &Arc<str>, ops: &mut [RuntimeOp]) -> Option<Arc<Route>> {
             RuntimeOp::Aggregate(_)
             | RuntimeOp::PartitionedAggregate(_)
             | RuntimeOp::Sequence(_)
-            | RuntimeOp::TrendAggregate(_)
-            | RuntimeOp::Forecast(_) => named = true,
+            | RuntimeOp::TrendAggregate(_) => named = true,
             // They pass on the events they take, whole or in part.
             RuntimeOp::WhereClosure(_)
             | RuntimeOp::WhereExpr(_)

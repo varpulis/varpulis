@@ -61,16 +61,7 @@ last a `return`, which returned on every call.
 | `limit` | Limitation |
 | `distinct` | Deduplication |
 | `emit` | Emit output events |
-| `forecast` | PST-based pattern forecasting |
-
-### Forecast Built-in Variables
-
-| Variable | Description |
-|----------|-------------|
-| `forecast_probability` | Pattern completion probability (0.0–1.0) |
-| `forecast_time` | Expected time to completion (nanoseconds); none for a wait past the 64-bit integers |
-| `forecast_state` | Current NFA state label |
-| `forecast_context_depth` | PST context depth used for prediction |
+| `forecast` | Pattern forecasting. Refused at load until it is rewritten (E090): a stream on the first steps of the pattern warns before its last one |
 
 ## Patterns
 

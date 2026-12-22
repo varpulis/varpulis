@@ -74,10 +74,10 @@ contract.
 ## What it is
 
 Varpulis is the engine: a SASE+ pattern matcher with Kleene closures,
-negation, `.within()` judged in **event time**, windows, joins (which
-`Program` refuses at load for now), trend aggregation and forecasting, driven
-by VPL, a small language for saying what a sequence of events means. It is a
-library. It opens no socket, spawns no thread and carries no async runtime:
+negation, `.within()` judged in **event time**, windows, joins and trend
+aggregation (both refused by `Program` at load for now), driven by VPL, a
+small language for saying what a sequence of events means. It is a library.
+It opens no socket, spawns no thread and carries no async runtime:
 `cargo tree -p varpulis-engine` names no tokio, no broker client, no HTTP
 server, and a CI gate keeps it so.
 
@@ -110,7 +110,7 @@ There is no `run`: a program runs on a bus as a Vejas detect unit.
 | `varpulis-engine` | the engine as a library: `Program::compile / feed / feed_json / snapshot / restore` |
 | `varpulis-core`, `varpulis-parser` | the language: AST, values, events, the parser, the payload decoder |
 | `varpulis-runtime` | execution: SASE+, windows, joins, snapshots |
-| `varpulis-sase`, `varpulis-zdd`, `varpulis-pst`, `varpulis-hamlet`, `varpulis-simd` | pattern matching, Kleene closures, forecasting, trend aggregation (not reachable from VPL until rewritten), SIMD kernels |
+| `varpulis-sase`, `varpulis-zdd`, `varpulis-hamlet`, `varpulis-simd` | pattern matching, Kleene closures, trend aggregation (not reachable from VPL until rewritten), SIMD kernels |
 | `varpulis-lsp`, `varpulis-wasm`, `varpulis-engine-wasm` | the language server, the parser and the engine for WebAssembly |
 | `varpulis-cli` | `varpulis check`, `parse`, `simulate` |
 
@@ -120,8 +120,7 @@ Same machine, same events, the same detection program on the bus: the engine
 inside a Vejas detect unit runs at 18 600 events/s at 16 publishers against
 a per-event flow at 16 200 (`bench/README.md` in Vejas). In isolation the
 engine's share is under 10 µs an event. Measured engine figures are in
-[docs/spec/benchmarks.md](docs/spec/benchmarks.md); head-to-head numbers
-against Arroyo, Flink and Proton are in [docs/comparisons/](docs/comparisons/).
+[docs/spec/benchmarks.md](docs/spec/benchmarks.md).
 
 ## Build & test
 
