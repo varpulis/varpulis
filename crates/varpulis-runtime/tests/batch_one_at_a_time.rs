@@ -1106,8 +1106,8 @@ fn the_results_of_a_batch_come_in_the_order_its_events_give_them() {
 /// its events can go from the clock the events before it moved, as one
 /// event at a time. User `z`'s session opens at 1,055 s with the clock at
 /// 1,050 s, which takes its events back to 930 s, two gaps before: its
-/// events at 1,000 s and 945 s join it, each less than a gap before the
-/// earliest so far, and the one at 890 s comes too late.
+/// events at 1,000 s, 945 s and 932 s join it, each less than a gap before
+/// the earliest so far, and the one at 890 s comes too late.
 #[test]
 fn a_key_a_session_window_opens_in_a_batch_takes_its_bound_from_the_events_before_it() {
     let src = format!(
@@ -1123,7 +1123,8 @@ fn a_key_a_session_window_opens_in_a_batch_takes_its_bound_from_the_events_befor
         a("z", 1055, 2),
         a("z", 1000, 4),
         a("z", 945, 8),
-        a("z", 890, 16),
+        a("z", 932, 16),
+        a("z", 890, 32),
     ]);
     let paths = every_batch_path(&src, &input);
     assert_eq!(differing(&paths), Vec::<String>::new());
@@ -1131,7 +1132,7 @@ fn a_key_a_session_window_opens_in_a_batch_takes_its_bound_from_the_events_befor
         let z: Vec<&String> = got.0.iter().filter(|r| r.contains("u=\"z\"")).collect();
         assert_eq!(z.len(), 1, "{path}: {got:?}");
         assert!(
-            z[0].contains("n=3") && z[0].contains("v=14"),
+            z[0].contains("n=4") && z[0].contains("v=30"),
             "{path}: {got:?}"
         );
         assert_eq!(got.1.late_events, 1, "{path}: {got:?}");
