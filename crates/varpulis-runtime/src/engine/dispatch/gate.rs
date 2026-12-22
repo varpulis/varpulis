@@ -124,6 +124,14 @@ pub(crate) struct GateShape {
     pub(super) sessions: bool,
 }
 
+impl GateShape {
+    /// Whether anything can follow an event: what it made due itself
+    /// ([`Engine::made_due`]), or the clock of a session window per key.
+    pub(super) fn follows(&self) -> bool {
+        self.every_event || self.holds || self.sessions || self.starts.is_some()
+    }
+}
+
 /// What the passes of a batch wait for.
 pub(super) struct CloseGate {
     /// No pass closes anything before a clock reaches it: the earliest time
@@ -192,14 +200,14 @@ impl CloseGate {
     }
 
     /// Before the streams read an input event stamped `at`: whether a pass
-    /// can close anything. `read`: its time moved its type's clock.
+    /// can close anything. `clocked`: its type's clock took its time in.
     ///
     /// A pass closes nothing before the latest clock reaches [`Self::next`]:
     /// a window closes once the clocks of the types feeding it have passed
     /// its end, an absence once they have passed its deadline. Past it, a
     /// pass goes before every event, whatever the event moves.
-    pub(super) fn due_before(&mut self, at: DateTime<Utc>, read: bool) -> bool {
-        if read && self.latest.is_none_or(|latest| at > latest) {
+    pub(super) fn due_before(&mut self, at: DateTime<Utc>, clocked: bool) -> bool {
+        if clocked && self.latest.is_none_or(|latest| at > latest) {
             self.latest = Some(at);
         }
         let due = self.latest.is_some_and(|latest| latest >= self.next);
@@ -214,7 +222,7 @@ impl CloseGate {
     /// than a span after where it is filed, which is its time or later, or a
     /// deadline already waited for (see the module). So a span after its
     /// time is the earliest the gate waits for from then on.
-    fn opened(&mut self, at: DateTime<Utc>) {
+    pub(super) fn opened(&mut self, at: DateTime<Utc>) {
         if at < self.lowers_below {
             if let Some(span) = self.span {
                 self.next = at
@@ -232,27 +240,31 @@ impl Engine {
     /// grace (the wall clock moves the clocks too), or streams that a pass
     /// left out could change otherwise ([`GateShape::every_event`]).
     #[inline]
-    pub(super) fn batch_gate(&mut self, events: usize, shape: GateShape) -> Option<CloseGate> {
-        if events < 2 || shape.every_event || self.idle_grace.is_some() {
+    pub(super) fn batch_gate(&mut self, events: usize) -> Option<CloseGate> {
+        if events < 2 || self.idle_grace.is_some() {
             return None;
         }
-        Some(self.gate_of_streams(shape.span))
+        self.gate_of_streams()
     }
 
     /// [`Self::batch_gate`] of a batch of two events or more, with no idle
     /// grace.
-    fn gate_of_streams(&mut self, span: Option<Duration>) -> CloseGate {
+    fn gate_of_streams(&mut self) -> Option<CloseGate> {
+        let shape = self.gate_shape();
+        if shape.every_event {
+            return None;
+        }
         let mut gate = CloseGate {
             next: DateTime::<Utc>::MIN_UTC,
             lowers_below: DateTime::<Utc>::MIN_UTC,
             latest: self.latest_clock(),
-            span,
+            span: shape.span,
             owed: false,
             unclocked: self.unclocked_sources(),
             closed: false,
         };
         self.note_next_close(&mut gate);
-        gate
+        Some(gate)
     }
 
     /// The latest clock, the one an idle grace gives the types not read yet
@@ -263,20 +275,12 @@ impl Engine {
     }
 
     /// Whether an event stamped `at`, which the streams have read, can have
-    /// made something due itself (see the module). `gate` takes in what it
-    /// opened.
-    #[inline]
-    pub(super) fn made_due(
-        &self,
-        shape: GateShape,
-        at: DateTime<Utc>,
-        gate: Option<&mut CloseGate>,
-    ) -> bool {
-        let latest = gate.and_then(|gate| {
-            gate.opened(at);
-            gate.latest
-        });
+    /// made something due itself (see the module). `gate` has the latest
+    /// clock at hand.
+    pub(super) fn made_due(&mut self, at: DateTime<Utc>, gate: Option<&CloseGate>) -> bool {
+        let shape = self.gate_shape();
         let behind = |by| {
+            let latest = gate.and_then(|gate| gate.latest);
             let latest = latest.or_else(|| self.latest_clock());
             latest.is_some_and(|latest| before(latest, by) > at)
         };
@@ -371,7 +375,8 @@ impl Engine {
     /// [`GateShape`] of the streams and their clocks, worked out once
     /// (`Engine::batch_gate_shape`, forgotten with what the clocks wait
     /// for, and once a type is first read).
-    #[inline]
+    #[allow(clippy::inline_always)] // an event that nothing follows costs it no call
+    #[inline(always)]
     pub(super) fn gate_shape(&mut self) -> GateShape {
         if let Some(shape) = self.batch_gate_shape {
             return shape;
@@ -543,12 +548,6 @@ pub(super) fn count_window_goes_on(stream: &StreamDefinition) -> bool {
 mod tests {
     use super::*;
 
-    /// The gate of a batch of two events.
-    fn gate_of_two(engine: &mut Engine) -> Option<CloseGate> {
-        let shape = engine.gate_shape();
-        engine.batch_gate(2, shape)
-    }
-
     /// A batch leaves out the passes that close nothing, but not with an
     /// idle grace set: the wall clock moves the clocks then, between the
     /// events of a batch too, and a pass goes before each.
@@ -564,9 +563,9 @@ mod tests {
         .unwrap();
         let mut engine = Engine::new_sync();
         engine.load(&program).unwrap();
-        assert!(gate_of_two(&mut engine).is_some());
+        assert!(engine.batch_gate(2).is_some());
         engine.set_idle_grace(Some(std::time::Duration::from_secs(1)));
-        assert!(gate_of_two(&mut engine).is_none());
+        assert!(engine.batch_gate(2).is_none());
     }
 
     /// What a stream holds closes no sooner than the latest clock is past
@@ -595,7 +594,7 @@ stream W2 = W1
             let event = crate::Event::new("A").with_timestamp(at(micros));
             engine.process_batch_sync(vec![event]).unwrap();
         }
-        let gate = gate_of_two(&mut engine).unwrap();
+        let gate = engine.batch_gate(2).unwrap();
         assert_eq!(gate.next, at(2000));
     }
 
@@ -619,7 +618,7 @@ stream S = A
         let mut engine = Engine::new_sync();
         engine.load(&program).unwrap();
         assert!(engine.gate_shape().sessions);
-        assert!(gate_of_two(&mut engine).is_some());
+        assert!(engine.batch_gate(2).is_some());
     }
 
     /// What an event of a program can make due itself, by how far behind the
@@ -638,8 +637,7 @@ stream S = A
                 let event = crate::Event::new(*ty).with_timestamp(secs(100));
                 engine.process_batch_sync(vec![event]).unwrap();
             }
-            let shape = engine.gate_shape();
-            engine.made_due(shape, secs(100 - behind), None)
+            engine.made_due(secs(100 - behind), None)
         };
         let window = "stream W = A
     .window(10s)

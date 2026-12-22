@@ -194,6 +194,8 @@ enum Lateness {
     Read(LateFor),
     /// Every stream of its type dropped it, or sent it to its side output.
     Dropped,
+    /// No stream reads its type, which has no clock.
+    Unread,
 }
 
 /// Whether `stream` is one of the streams an event came too late for.
@@ -670,8 +672,8 @@ impl Engine {
     /// drops it, and the idle grace counts the type's silence from then.
     fn pre_dispatch_watermark(&mut self, event: &SharedEvent, readable: bool) -> Lateness {
         let lateness = self.judge_lateness(event);
-        if readable {
-            self.observe_source_clock(event);
+        if readable && !self.observe_source_clock(event) {
+            return Lateness::Unread;
         }
         lateness
     }
@@ -899,10 +901,10 @@ impl Engine {
         // its input event.
         let mut emitted: Vec<Emitted> = Vec::new();
         let max_chain_depth = self.max_chain_depth();
-        // Worked out once: a type first read in the batch only holds the
-        // clocks below it further back, and lets go the waits it held.
-        let shape = self.gate_shape();
-        let mut gate = self.batch_gate(batch_size, shape);
+        let mut gate = self.batch_gate(batch_size);
+        // Whether anything can follow an event, worked out once: a type
+        // first read in the batch only lets go the waits it held.
+        let follows = self.gate_shape().follows() || self.idle_grace.is_some();
         let last = batch_size - 1;
 
         for (i, mut event) in events.into_iter().enumerate() {
@@ -924,17 +926,18 @@ impl Engine {
             // clock of its type moves (see `pre_dispatch_watermark`).
             let input = inputs.add();
             let lateness = self.pre_dispatch_input(&event, readable, &mut inputs, input);
+            let clocked = readable && !matches!(lateness, Lateness::Unread);
             // Then every window and wait the clocks have passed closes, in
             // time order, whichever stream or partition it belongs to:
             // before the last event of the batch, due or not.
             let due = gate
                 .as_mut()
-                .is_none_or(|gate| gate.due_before(at, readable));
+                .is_none_or(|gate| gate.due_before(at, clocked));
             if due || i == last {
                 self.close_passed(&mut inputs, &mut emitted, gate.as_mut())?;
             }
             // Then the event runs, and what it made due itself closes.
-            let mut due = if let Lateness::Read(late_for) = lateness {
+            let read = if let Lateness::Read(late_for) = lateness {
                 let first = (event, 0, late_for, input);
                 self.run_sync_chain(
                     first,
@@ -943,21 +946,15 @@ impl Engine {
                     &mut emitted,
                     max_chain_depth,
                 )?;
-                self.made_due(shape, at, gate.as_mut())
+                if let Some(gate) = &mut gate {
+                    gate.opened(at);
+                }
+                true
             } else {
                 false
             };
-            // With an idle grace, a type gone quiet moves on with the wall
-            // clock, once the event is read: before it, what moved so would
-            // make an event out of order late.
-            if self.idle_grace.is_some() {
-                due |= self.advance_quiet_sources(std::time::Instant::now());
-            }
-            if due {
-                self.close_passed(&mut inputs, &mut emitted, gate.as_mut())?;
-            }
-            if shape.sessions {
-                self.move_session_clocks();
+            if follows {
+                self.after_event(at, read, &mut inputs, &mut emitted, gate.as_mut())?;
             }
             debug_assert!(self.nothing_due(), "a pass left something due");
             if !emitted.is_empty() {
@@ -1005,6 +1002,33 @@ impl Engine {
         Ok(())
     }
 
+    /// What follows an input event stamped `at`, `read` by a stream or not,
+    /// where something can ([`gate::GateShape::follows`]). With an idle
+    /// grace, a type gone quiet moves on with the wall clock then: before
+    /// the event, what moved so would make an event out of order late. What
+    /// the event made due itself closes ([`Self::made_due`]), and the clock
+    /// of each session window per key moves.
+    fn after_event(
+        &mut self,
+        at: DateTime<Utc>,
+        read: bool,
+        inputs: &mut Inputs,
+        emitted: &mut Vec<Emitted>,
+        gate: Option<&mut CloseGate>,
+    ) -> Result<(), super::error::EngineError> {
+        let mut due = read && self.made_due(at, gate.as_deref());
+        if self.idle_grace.is_some() {
+            due |= self.advance_quiet_sources(std::time::Instant::now());
+        }
+        if due {
+            self.close_passed(inputs, emitted, gate)?;
+        }
+        if self.gate_shape().sessions {
+            self.move_session_clocks();
+        }
+        Ok(())
+    }
+
     /// A pass: what the clocks have passed closes, collected into
     /// `emitted`. Then what `gate` waits for.
     fn close_passed(
@@ -1035,9 +1059,9 @@ impl Engine {
     /// or start it there, whether a stream reads the event or every stream
     /// of its type drops it ([`Self::pre_dispatch_watermark`]). With an idle
     /// grace set, the type's silence counts from now. A type that no stream
-    /// reads has neither: what is kept is bounded by the program, not by its
-    /// input.
-    fn observe_source_clock(&mut self, event: &SharedEvent) {
+    /// reads has neither (`false`): what is kept is bounded by the program,
+    /// not by its input.
+    fn observe_source_clock(&mut self, event: &SharedEvent) -> bool {
         let has_clock = match self.source_clocks.get_mut(&*event.event_type) {
             Some(clock) => {
                 if event.timestamp > *clock {
@@ -1070,6 +1094,7 @@ impl Engine {
                 None => {}
             }
         }
+        has_clock
     }
 
     /// Start the clock of `event_type` at `at`: at its first input event
