@@ -3111,22 +3111,40 @@ impl Engine {
     /// burst in a log produces no alert, which for a detection product is
     /// precisely the burst that matters.
     ///
-    /// Every time window closes, and every absence whose deadline the clocks
-    /// have passed completes, a wait that an event behind the pattern's own
-    /// clock started included: the end of the input takes the clocks of the
-    /// types feeding a stream to the latest time read of them. A wait whose
-    /// deadline is later stays open. One pass takes these closes in time order,
-    /// the earliest last instant first and upstream first at one instant, and
-    /// an absence that a later result makes due right after that result: what
-    /// each gives reaches the streams below, which read its name or the type of
-    /// its `.emit as`, before the next close, as on the event clock. So the
-    /// results of `.aggregate()`s and the matches of absences come in time
-    /// order, but for two things that come after their time: an absence that a
-    /// later result makes due comes right after that result, before the windows
-    /// that wait for it, and a window whose events go on gives them at their
-    /// own times when it closes, with what they start or feed.
+    /// Every time window closes, and every absence, and every closure that ends
+    /// its pattern under `.longest()` or `.subsets()`, whose deadline the
+    /// clocks have passed completes, a wait that an event behind the pattern's
+    /// own clock started included: the end of the input takes the clocks of the
+    /// types feeding a stream to the latest time read of them, or of the events
+    /// and results its pattern reads, the results the end gives included. No
+    /// `.watermark()` holds that back: nothing comes after the end of the
+    /// input. A wait whose deadline is later stays open, and holds nothing
+    /// back.
+    ///
+    /// The streams take the end one after another, upstream first: each reads
+    /// what the streams above it give at the end in time order, closing before
+    /// each result what it has due before that result's time, then closes what
+    /// the end of the input closes in it. So each stream reads its inputs in
+    /// time order: it reads a result only once every stream it reads, directly
+    /// or through others, has given everything it will give before that
+    /// result's time, whatever path the result takes. The streams below a
+    /// pattern read its matches before any result dated after them, as on the
+    /// event clock. What the end gives goes out in time order too, and at one
+    /// instant, the streams read it and the output takes it in the order the
+    /// clock gives it: one close after another, upstream first, and what each
+    /// gives breadth first through the streams below. What a stream sends
+    /// through `.to()`, or does through `.process()`, with what it reads at the
+    /// end happens as it reads, stream by stream, each in time order.
     /// Unbounded runs (`varpulis run`) must NOT call this: there, a window
-    /// that has not closed is simply still filling.
+    /// that has not closed is simply still filling. It is the last call of an
+    /// input: the windows it closes may forget what they gave, and take an
+    /// event fed after it that would have come late.
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is not cancel safe: what the end gives goes out once every
+    /// stream has had its turn, so a call dropped before it is done loses what
+    /// the streams had given.
     #[cfg(feature = "async-runtime")]
     pub async fn flush_end_of_input(&mut self) -> Result<(), error::EngineError> {
         let budget = self.eval_budget;

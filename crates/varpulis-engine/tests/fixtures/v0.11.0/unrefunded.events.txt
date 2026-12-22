@@ -1,0 +1,5 @@
+# The events `unrefunded.vpl` is fed, both held by its snapshots: the
+# second sale closes the window of the first, whose batch waits for a
+# refund, and opens the window the end of the input closes.
+Sale 2026-11-29T10:00:00Z k=x v=1
+Sale 2026-11-29T10:00:25Z k=x v=2

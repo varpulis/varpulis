@@ -36,12 +36,13 @@ const CUTS: [usize; 2] = [4, 8];
 
 /// The programs fed events of their own, `<program>.events.txt`, and after
 /// how many of them each snapshot was written.
-const OWN_EVENTS: [(&str, usize); 5] = [
+const OWN_EVENTS: [(&str, usize); 6] = [
     ("outside", 3),
     ("refused", 3),
     ("absent", 2),
     ("unbounded", 1),
     ("placed", 4),
+    ("unrefunded", 2),
 ];
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -418,6 +419,72 @@ fn the_end_of_the_input_after_a_snapshot_of_v0_11_0_raises_the_alerts_due_by_the
         let at = format!("absent.2.{format}");
         let mut resumed = restored("absent", &at);
         assert_eq!(calls(&mut resumed, &[]), [alert.to_vec()], "{at}");
+    }
+}
+
+/// An event fed after the restore moves the release too: restored after
+/// both As, fed an A of z at 10:01:20, then ended, `absent` raises the
+/// alerts of x and of y, whose 30 seconds end at 10:01:10, and not that of
+/// z: what this build raises fed the three As and ended.
+#[test]
+fn the_end_of_the_input_after_a_snapshot_of_v0_11_0_reads_the_events_fed_since() {
+    let mut events = events_in("absent.events.txt");
+    let z = Event::new_at("A", "2026-11-29T10:01:20Z".parse().unwrap())
+        .with_field("k", "z")
+        .with_field("v", 3i64);
+    let alerts = [
+        r#"Alerts {"event_type":"Alerts","timestamp":"2026-11-29T10:00:30Z","k":"x","v":1}"#
+            .to_string(),
+        r#"Alerts {"event_type":"Alerts","timestamp":"2026-11-29T10:01:10Z","k":"y","v":2}"#
+            .to_string(),
+    ];
+    events.push(z.clone());
+    let whole = calls(&mut compile("absent"), &events);
+    assert_eq!(whole, [vec![], vec![], vec![], alerts.to_vec()]);
+    for format in ["json", "msgpack"] {
+        let at = format!("absent.2.{format}");
+        let mut resumed = restored("absent", &at);
+        assert_eq!(
+            calls(&mut resumed, std::slice::from_ref(&z)),
+            [vec![], alerts.to_vec()],
+            "{at}"
+        );
+    }
+}
+
+/// A result the end of the input gives counts as well: restored after the
+/// two sales of x, then ended, `unrefunded` closes the window the second
+/// sale opened, whose batch, at 10:00:44.999999999, passes the deadline of
+/// the first batch and raises its alert before it. A snapshot of v0.11.0
+/// holds that first batch at the start of its window, 10:00:00, so its
+/// deadline is 10:00:15; this build, fed both sales and ended, dates it at
+/// the end of its window and raises the alert at 10:00:34.999999999.
+#[test]
+fn the_end_of_the_input_after_a_snapshot_of_v0_11_0_reads_the_results_it_gives() {
+    let events = events_in("unrefunded.events.txt");
+    let batch = |at: &str| {
+        format!(r#"Batch {{"event_type":"Batch","timestamp":"2026-11-29T{at}Z","k":"x","n":1}}"#)
+    };
+    let alert = |at: &str| {
+        format!(r#"Alerts {{"event_type":"Alerts","timestamp":"2026-11-29T{at}Z","k":"x","n":1}}"#)
+    };
+    let whole = calls(&mut compile("unrefunded"), &events);
+    assert_eq!(
+        whole,
+        [
+            vec![],
+            vec![batch("10:00:19.999999999")],
+            vec![alert("10:00:34.999999999"), batch("10:00:44.999999999")],
+        ]
+    );
+    for format in ["json", "msgpack"] {
+        let at = format!("unrefunded.2.{format}");
+        let mut resumed = restored("unrefunded", &at);
+        assert_eq!(
+            calls(&mut resumed, &[]),
+            [vec![alert("10:00:15"), batch("10:00:44.999999999")]],
+            "{at}"
+        );
     }
 }
 
