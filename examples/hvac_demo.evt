@@ -1,0 +1,155 @@
+# Smart building: 20 minutes of three zones, a temperature and a humidity of
+# each zone every minute, 10 seconds apart, and the status of one unit every 5
+# minutes. No energy meter reports here.
+#
+# Expected, 28 results.
+#
+# ComfortIndex, one for each zone and each 5 minutes: 100, less 5 for each
+# degree away from 22 and 0.5 for each point of humidity away from 50.
+#
+#   minutes   office               reception            server_room
+#    0 -  5   21.0, 45.0:  92.5    20.0, 40.0:  85.0    20.0, 40.0:  85.0
+#    5 - 10   22.0, 50.0: 100.0    24.0, 40.0:  85.0    21.0, 40.0:  90.0
+#   10 - 15   23.0, 55.0:  92.5    30.0, 60.0:  55.0    20.0, 28.0:  79.0
+#   15 - 20   29.0, 50.0:  65.0    26.0, 60.0:  75.0    20.0, 40.0:  85.0
+#
+# Eight alerts, each given again by AllAlerts:
+#
+#   ServerRoomAlert         one reading of 25.0 at 8:40, above 24
+#   HumidityAnomaly         server_room, 28.0 over minutes 10 to 15, below 30
+#   TemperatureAnomaly      reception, 30.0 over minutes 10 to 15, above 28
+#   TemperatureAnomaly      office, 29.0 over minutes 15 to 20
+#   CascadeFailure          the reception, then the office, within 15 minutes
+#   CompressorDegradation   ahu_01, over 15 minutes from 5:00, from 10:00 and
+#                           from 15:00: 15.0, 15.5 and 16.0 bar, 3.5, 3.75
+#                           and 4.0 kW. From 0:00, 14.0 bar and 3.0 kW are at
+#                           the thresholds and not above them.
+
+# Minutes 0 to 5
+@0m HVACStatus { unit_id: "ahu_01", zone: "server_room", mode: "cooling", power_consumption: 2.5, compressor_pressure: 13.0, refrigerant_temp: 40.0, fan_speed: 1200, runtime_hours: 1500 }
+@0s TemperatureReading { sensor_id: "t_office", zone: "office", value: 21.0, unit: "celsius" }
+@10s HumidityReading { sensor_id: "h_office", zone: "office", value: 45.0 }
+@20s TemperatureReading { sensor_id: "t_reception", zone: "reception", value: 20.0, unit: "celsius" }
+@30s HumidityReading { sensor_id: "h_reception", zone: "reception", value: 40.0 }
+@40s TemperatureReading { sensor_id: "t_server_room", zone: "server_room", value: 20.0, unit: "celsius" }
+@50s HumidityReading { sensor_id: "h_server_room", zone: "server_room", value: 40.0 }
+@60s TemperatureReading { sensor_id: "t_office", zone: "office", value: 21.0, unit: "celsius" }
+@70s HumidityReading { sensor_id: "h_office", zone: "office", value: 45.0 }
+@80s TemperatureReading { sensor_id: "t_reception", zone: "reception", value: 20.0, unit: "celsius" }
+@90s HumidityReading { sensor_id: "h_reception", zone: "reception", value: 40.0 }
+@100s TemperatureReading { sensor_id: "t_server_room", zone: "server_room", value: 20.0, unit: "celsius" }
+@110s HumidityReading { sensor_id: "h_server_room", zone: "server_room", value: 40.0 }
+@120s TemperatureReading { sensor_id: "t_office", zone: "office", value: 21.0, unit: "celsius" }
+@130s HumidityReading { sensor_id: "h_office", zone: "office", value: 45.0 }
+@140s TemperatureReading { sensor_id: "t_reception", zone: "reception", value: 20.0, unit: "celsius" }
+@150s HumidityReading { sensor_id: "h_reception", zone: "reception", value: 40.0 }
+@160s TemperatureReading { sensor_id: "t_server_room", zone: "server_room", value: 20.0, unit: "celsius" }
+@170s HumidityReading { sensor_id: "h_server_room", zone: "server_room", value: 40.0 }
+@180s TemperatureReading { sensor_id: "t_office", zone: "office", value: 21.0, unit: "celsius" }
+@190s HumidityReading { sensor_id: "h_office", zone: "office", value: 45.0 }
+@200s TemperatureReading { sensor_id: "t_reception", zone: "reception", value: 20.0, unit: "celsius" }
+@210s HumidityReading { sensor_id: "h_reception", zone: "reception", value: 40.0 }
+@220s TemperatureReading { sensor_id: "t_server_room", zone: "server_room", value: 20.0, unit: "celsius" }
+@230s HumidityReading { sensor_id: "h_server_room", zone: "server_room", value: 40.0 }
+@240s TemperatureReading { sensor_id: "t_office", zone: "office", value: 21.0, unit: "celsius" }
+@250s HumidityReading { sensor_id: "h_office", zone: "office", value: 45.0 }
+@260s TemperatureReading { sensor_id: "t_reception", zone: "reception", value: 20.0, unit: "celsius" }
+@270s HumidityReading { sensor_id: "h_reception", zone: "reception", value: 40.0 }
+@280s TemperatureReading { sensor_id: "t_server_room", zone: "server_room", value: 20.0, unit: "celsius" }
+@290s HumidityReading { sensor_id: "h_server_room", zone: "server_room", value: 40.0 }
+# Minutes 5 to 10
+@5m HVACStatus { unit_id: "ahu_01", zone: "server_room", mode: "cooling", power_consumption: 3.0, compressor_pressure: 14.0, refrigerant_temp: 40.0, fan_speed: 1200, runtime_hours: 1500 }
+@300s TemperatureReading { sensor_id: "t_office", zone: "office", value: 22.0, unit: "celsius" }
+@310s HumidityReading { sensor_id: "h_office", zone: "office", value: 50.0 }
+@320s TemperatureReading { sensor_id: "t_reception", zone: "reception", value: 24.0, unit: "celsius" }
+@330s HumidityReading { sensor_id: "h_reception", zone: "reception", value: 40.0 }
+@340s TemperatureReading { sensor_id: "t_server_room", zone: "server_room", value: 20.0, unit: "celsius" }
+@350s HumidityReading { sensor_id: "h_server_room", zone: "server_room", value: 40.0 }
+@360s TemperatureReading { sensor_id: "t_office", zone: "office", value: 22.0, unit: "celsius" }
+@370s HumidityReading { sensor_id: "h_office", zone: "office", value: 50.0 }
+@380s TemperatureReading { sensor_id: "t_reception", zone: "reception", value: 24.0, unit: "celsius" }
+@390s HumidityReading { sensor_id: "h_reception", zone: "reception", value: 40.0 }
+@400s TemperatureReading { sensor_id: "t_server_room", zone: "server_room", value: 20.0, unit: "celsius" }
+@410s HumidityReading { sensor_id: "h_server_room", zone: "server_room", value: 40.0 }
+@420s TemperatureReading { sensor_id: "t_office", zone: "office", value: 22.0, unit: "celsius" }
+@430s HumidityReading { sensor_id: "h_office", zone: "office", value: 50.0 }
+@440s TemperatureReading { sensor_id: "t_reception", zone: "reception", value: 24.0, unit: "celsius" }
+@450s HumidityReading { sensor_id: "h_reception", zone: "reception", value: 40.0 }
+@460s TemperatureReading { sensor_id: "t_server_room", zone: "server_room", value: 20.0, unit: "celsius" }
+@470s HumidityReading { sensor_id: "h_server_room", zone: "server_room", value: 40.0 }
+@480s TemperatureReading { sensor_id: "t_office", zone: "office", value: 22.0, unit: "celsius" }
+@490s HumidityReading { sensor_id: "h_office", zone: "office", value: 50.0 }
+@500s TemperatureReading { sensor_id: "t_reception", zone: "reception", value: 24.0, unit: "celsius" }
+@510s HumidityReading { sensor_id: "h_reception", zone: "reception", value: 40.0 }
+@520s TemperatureReading { sensor_id: "t_server_room", zone: "server_room", value: 25.0, unit: "celsius" }
+@530s HumidityReading { sensor_id: "h_server_room", zone: "server_room", value: 40.0 }
+@540s TemperatureReading { sensor_id: "t_office", zone: "office", value: 22.0, unit: "celsius" }
+@550s HumidityReading { sensor_id: "h_office", zone: "office", value: 50.0 }
+@560s TemperatureReading { sensor_id: "t_reception", zone: "reception", value: 24.0, unit: "celsius" }
+@570s HumidityReading { sensor_id: "h_reception", zone: "reception", value: 40.0 }
+@580s TemperatureReading { sensor_id: "t_server_room", zone: "server_room", value: 20.0, unit: "celsius" }
+@590s HumidityReading { sensor_id: "h_server_room", zone: "server_room", value: 40.0 }
+# Minutes 10 to 15
+@10m HVACStatus { unit_id: "ahu_01", zone: "server_room", mode: "cooling", power_consumption: 3.5, compressor_pressure: 15.0, refrigerant_temp: 40.0, fan_speed: 1200, runtime_hours: 1500 }
+@600s TemperatureReading { sensor_id: "t_office", zone: "office", value: 23.0, unit: "celsius" }
+@610s HumidityReading { sensor_id: "h_office", zone: "office", value: 55.0 }
+@620s TemperatureReading { sensor_id: "t_reception", zone: "reception", value: 30.0, unit: "celsius" }
+@630s HumidityReading { sensor_id: "h_reception", zone: "reception", value: 60.0 }
+@640s TemperatureReading { sensor_id: "t_server_room", zone: "server_room", value: 20.0, unit: "celsius" }
+@650s HumidityReading { sensor_id: "h_server_room", zone: "server_room", value: 28.0 }
+@660s TemperatureReading { sensor_id: "t_office", zone: "office", value: 23.0, unit: "celsius" }
+@670s HumidityReading { sensor_id: "h_office", zone: "office", value: 55.0 }
+@680s TemperatureReading { sensor_id: "t_reception", zone: "reception", value: 30.0, unit: "celsius" }
+@690s HumidityReading { sensor_id: "h_reception", zone: "reception", value: 60.0 }
+@700s TemperatureReading { sensor_id: "t_server_room", zone: "server_room", value: 20.0, unit: "celsius" }
+@710s HumidityReading { sensor_id: "h_server_room", zone: "server_room", value: 28.0 }
+@720s TemperatureReading { sensor_id: "t_office", zone: "office", value: 23.0, unit: "celsius" }
+@730s HumidityReading { sensor_id: "h_office", zone: "office", value: 55.0 }
+@740s TemperatureReading { sensor_id: "t_reception", zone: "reception", value: 30.0, unit: "celsius" }
+@750s HumidityReading { sensor_id: "h_reception", zone: "reception", value: 60.0 }
+@760s TemperatureReading { sensor_id: "t_server_room", zone: "server_room", value: 20.0, unit: "celsius" }
+@770s HumidityReading { sensor_id: "h_server_room", zone: "server_room", value: 28.0 }
+@780s TemperatureReading { sensor_id: "t_office", zone: "office", value: 23.0, unit: "celsius" }
+@790s HumidityReading { sensor_id: "h_office", zone: "office", value: 55.0 }
+@800s TemperatureReading { sensor_id: "t_reception", zone: "reception", value: 30.0, unit: "celsius" }
+@810s HumidityReading { sensor_id: "h_reception", zone: "reception", value: 60.0 }
+@820s TemperatureReading { sensor_id: "t_server_room", zone: "server_room", value: 20.0, unit: "celsius" }
+@830s HumidityReading { sensor_id: "h_server_room", zone: "server_room", value: 28.0 }
+@840s TemperatureReading { sensor_id: "t_office", zone: "office", value: 23.0, unit: "celsius" }
+@850s HumidityReading { sensor_id: "h_office", zone: "office", value: 55.0 }
+@860s TemperatureReading { sensor_id: "t_reception", zone: "reception", value: 30.0, unit: "celsius" }
+@870s HumidityReading { sensor_id: "h_reception", zone: "reception", value: 60.0 }
+@880s TemperatureReading { sensor_id: "t_server_room", zone: "server_room", value: 20.0, unit: "celsius" }
+@890s HumidityReading { sensor_id: "h_server_room", zone: "server_room", value: 28.0 }
+# Minutes 15 to 20
+@15m HVACStatus { unit_id: "ahu_01", zone: "server_room", mode: "cooling", power_consumption: 4.0, compressor_pressure: 16.0, refrigerant_temp: 40.0, fan_speed: 1200, runtime_hours: 1500 }
+@900s TemperatureReading { sensor_id: "t_office", zone: "office", value: 29.0, unit: "celsius" }
+@910s HumidityReading { sensor_id: "h_office", zone: "office", value: 50.0 }
+@920s TemperatureReading { sensor_id: "t_reception", zone: "reception", value: 26.0, unit: "celsius" }
+@930s HumidityReading { sensor_id: "h_reception", zone: "reception", value: 60.0 }
+@940s TemperatureReading { sensor_id: "t_server_room", zone: "server_room", value: 20.0, unit: "celsius" }
+@950s HumidityReading { sensor_id: "h_server_room", zone: "server_room", value: 40.0 }
+@960s TemperatureReading { sensor_id: "t_office", zone: "office", value: 29.0, unit: "celsius" }
+@970s HumidityReading { sensor_id: "h_office", zone: "office", value: 50.0 }
+@980s TemperatureReading { sensor_id: "t_reception", zone: "reception", value: 26.0, unit: "celsius" }
+@990s HumidityReading { sensor_id: "h_reception", zone: "reception", value: 60.0 }
+@1000s TemperatureReading { sensor_id: "t_server_room", zone: "server_room", value: 20.0, unit: "celsius" }
+@1010s HumidityReading { sensor_id: "h_server_room", zone: "server_room", value: 40.0 }
+@1020s TemperatureReading { sensor_id: "t_office", zone: "office", value: 29.0, unit: "celsius" }
+@1030s HumidityReading { sensor_id: "h_office", zone: "office", value: 50.0 }
+@1040s TemperatureReading { sensor_id: "t_reception", zone: "reception", value: 26.0, unit: "celsius" }
+@1050s HumidityReading { sensor_id: "h_reception", zone: "reception", value: 60.0 }
+@1060s TemperatureReading { sensor_id: "t_server_room", zone: "server_room", value: 20.0, unit: "celsius" }
+@1070s HumidityReading { sensor_id: "h_server_room", zone: "server_room", value: 40.0 }
+@1080s TemperatureReading { sensor_id: "t_office", zone: "office", value: 29.0, unit: "celsius" }
+@1090s HumidityReading { sensor_id: "h_office", zone: "office", value: 50.0 }
+@1100s TemperatureReading { sensor_id: "t_reception", zone: "reception", value: 26.0, unit: "celsius" }
+@1110s HumidityReading { sensor_id: "h_reception", zone: "reception", value: 60.0 }
+@1120s TemperatureReading { sensor_id: "t_server_room", zone: "server_room", value: 20.0, unit: "celsius" }
+@1130s HumidityReading { sensor_id: "h_server_room", zone: "server_room", value: 40.0 }
+@1140s TemperatureReading { sensor_id: "t_office", zone: "office", value: 29.0, unit: "celsius" }
+@1150s HumidityReading { sensor_id: "h_office", zone: "office", value: 50.0 }
+@1160s TemperatureReading { sensor_id: "t_reception", zone: "reception", value: 26.0, unit: "celsius" }
+@1170s HumidityReading { sensor_id: "h_reception", zone: "reception", value: 60.0 }
+@1180s TemperatureReading { sensor_id: "t_server_room", zone: "server_room", value: 20.0, unit: "celsius" }
+@1190s HumidityReading { sensor_id: "h_server_room", zone: "server_room", value: 40.0 }

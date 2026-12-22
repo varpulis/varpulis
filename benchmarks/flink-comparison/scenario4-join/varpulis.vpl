@@ -1,7 +1,4 @@
 # Varpulis - Scénario 4: Jointure de Streams
-# engine-refuses: E105
-#   The varpulis CLI, the varpulis-engine library and the WASM build refuse a
-#   join at load; varpulis-runtime's own Engine runs it.
 # Corréler les prix de deux marchés pour détecter des opportunités d'arbitrage
 #
 # Pour le benchmark MQTT:

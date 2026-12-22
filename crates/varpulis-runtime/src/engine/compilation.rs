@@ -81,6 +81,10 @@ impl Engine {
             _ => None,
         };
         let (source, ops) = (&source, ops.as_slice());
+        // How far behind a join reads its sources' clocks: its
+        // `.watermark(out_of_order:)` and its `.allowed_lateness()`, one on
+        // top of the other as on any stream.
+        let mut delay = Duration::zero();
         for op in ops {
             match op {
                 StreamOp::Watermark(args) => {
@@ -97,6 +101,7 @@ impl Engine {
                     // The stream's windows close this much later on the
                     // program's event clock.
                     self.window_out_of_order.insert(name.to_string(), max_ooo);
+                    delay += max_ooo;
                     let source_et = match source {
                         StreamSource::Ident(s) => Some(s.as_str()),
                         StreamSource::IdentWithAlias { name: et, .. }
@@ -116,6 +121,11 @@ impl Engine {
                         varpulis_core::ast::Expr::Duration(ns) => span(*ns),
                         _ => Duration::zero(),
                     };
+                    // A join judges by itself which events come too late.
+                    if matches!(source, StreamSource::Join(_)) {
+                        delay += lateness;
+                        continue;
+                    }
                     self.late_data_configs.insert(
                         name.to_string(),
                         super::types::LateDataConfig {
@@ -370,9 +380,19 @@ impl Engine {
                 name, join_type, join_sources, join_keys, window_duration, lag
             );
 
+            // The times of the sources' events, for `Source.timestamp`: built
+            // when an operator of the join reads one, or calls a function,
+            // whose body may, or when its matches go on as they are to
+            // streams that may.
+            let read = super::sequence_analysis::analyze_downstream_alias_needs(&runtime_ops);
+            let source_times = read.all_timestamps
+                || !read.timestamp_aliases.is_empty()
+                || !self.functions.is_empty();
             let join = JoinBuffer::new(join_sources, join_keys, window_duration)
                 .with_join_type(join_type)
-                .with_second_names(second_names);
+                .with_second_names(second_names)
+                .with_delay(delay)
+                .with_source_times(source_times);
             Some(match lag {
                 Some(lag) => join.with_lag(lag),
                 None => join,
@@ -1969,7 +1989,10 @@ impl Engine {
         clauses: &[varpulis_core::ast::JoinClause],
         ops: &[StreamOp],
     ) -> Result<FxHashMap<String, String>, super::error::EngineError> {
-        varpulis_core::validate::join::keys(clauses, ops, &|source| self.join_read(source))
+        use varpulis_core::validate::join::{keys, sides};
+
+        sides(name, clauses)
+            .and_then(|()| keys(clauses, ops, &|source| self.join_read(source)))
             .map(|keys| keys.into_iter().collect())
             .map_err(|refused| {
                 super::error::EngineError::Compilation(format!(

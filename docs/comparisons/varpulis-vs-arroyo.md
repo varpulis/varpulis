@@ -146,7 +146,6 @@ ON t.w = q.w AND t.symbol = q.symbol;
 
 **Varpulis — left join with temporal correlation**
 
-<!-- engine-refuses: E105 -->
 ```vpl
 event Trade:
     symbol: str
@@ -174,15 +173,13 @@ stream EnrichedTrade = left_join(Trades, Quotes)
     .emit(symbol: symbol, trade_price: trade_price, bid: bid, ask: ask)
 ```
 
-`varpulis-runtime`'s own `Engine` runs this join; `Program`, `varpulis check`
-and `varpulis simulate` refuse a join at load (E105). Each Trade
-comes out at once, with the latest Quote of its symbol from the 5 seconds
-before it when there is one. A Quote is matched with the latest Trade of its
-symbol alone, so a Trade comes out again with each Quote of its symbol in the
-5 seconds after it only while it is the latest Trade of its symbol: with
-Trades at 2 s and 4 s, a Quote at 5 s comes out with the Trade at 4 s.
+Each Trade comes out at once, with the latest Quote of its symbol from the 5
+seconds before it when there is one. A Quote is matched with the latest Trade
+of its symbol alone, so a Trade comes out again with each Quote of its symbol
+in the 5 seconds after it only while it is the latest Trade of its symbol:
+with Trades at 2 s and 4 s, a Quote at 5 s comes out with the Trade at 4 s.
 
-Both engines handle this, but **Arroyo's documented restriction is that windowed joins require identical window definitions on both sides** — you cannot directly express "the most-recent quote up to and including this trade's timestamp" with a windowed join. The closest workaround is an updating join with a TTL, which produces a changelog stream and has different semantics. Varpulis's `left_join ... within` matches each Trade with the Quote that fell inside the lookback window without forcing both streams into the same tumble.
+Both engines handle this, but **Arroyo's documented restriction is that windowed joins require identical window definitions on both sides** — you cannot directly express "the most-recent quote up to and including this trade's timestamp" with a windowed join. The closest workaround is an updating join with a TTL, which produces a changelog stream and has different semantics. Varpulis's `left_join` with `.window(5s)` matches each Trade with the Quote that fell inside the lookback window without forcing both streams into the same tumble.
 
 If you need true ASOF / range-join semantics, **Arroyo's SQL surface is the limiting factor here** — it's a known DataFusion-streaming gap.
 

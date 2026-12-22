@@ -568,13 +568,10 @@ stream UserAttacks = UserFailures
 
 ## Part 5: Joins
 
-Join multiple event streams on a key.
-
-> **`Program` refuses a join when it loads (E105)**, and with it
-> `varpulis check`, `varpulis simulate`, a Vejas detect unit and the browser
-> build. `varpulis-runtime`'s own `Engine` runs joins. To correlate two event
-> types in a program, use a sequence:
-> `A as a -> B as b .where(b.key == a.key).within(5m)`.
+Join multiple event streams on a key. A join pairs the events of a key
+whichever comes first, each with the last one of the other source. To match
+them in one order, or every pair of them, use a sequence:
+`A as a -> B as b .where(b.key == a.key).within(5m)`.
 
 ### Basic Join
 
@@ -582,7 +579,6 @@ A join names its sources, event types or streams declared above it, then the
 field of each that is its key in `.on()`. The result gives each field under
 its source:
 
-<!-- engine-refuses: E105 -->
 ```vpl
 stream EnrichedOrders = join(OrderEvent, CustomerEvent)
     .on(OrderEvent.customer_id == CustomerEvent.id)
@@ -599,7 +595,6 @@ stream EnrichedOrders = join(OrderEvent, CustomerEvent)
 
 Each source has one key, and the equalities link every source:
 
-<!-- engine-refuses: E105 -->
 ```vpl
 stream FullOrderDetails = join(OrderEvent, ShipmentEvent, InvoiceEvent)
     .on(OrderEvent.order_id == ShipmentEvent.order_id
@@ -613,8 +608,8 @@ stream FullOrderDetails = join(OrderEvent, ShipmentEvent, InvoiceEvent)
 ```
 
 A join runs `.where()`, `.select()`, `.emit()` and `.to()` on each match. It
-takes no `.aggregate()` (E016): it aggregated each match alone. To aggregate
-the matches, read the join from a stream with a time window, as in
+takes no `.aggregate()` (E016): it would aggregate each match alone. To
+aggregate the matches, read the join from a stream with a time window, as in
 [Aggregating Matches](../reference/joins.md#aggregating-matches). The
 [Joins Reference](../reference/joins.md#what-a-join-refuses) lists what a join
 refuses, and what to write instead.

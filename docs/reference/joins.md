@@ -2,15 +2,12 @@
 
 Complete reference for stream join types in VPL.
 
-> **`Program` refuses a join when it loads (E105)**, and with it
-> `varpulis check`, `varpulis simulate`, a Vejas detect unit and the browser
-> build. `varpulis-runtime`'s own `Engine` runs joins, and this page says
-> what they give there. To correlate two event types in a program, use a
-> sequence:
-> `A as a -> B as b .where(b.key == a.key).within(5m)`. It differs from a
-> join twice. It matches a `B` that comes after its `A` only. And a `B`
-> pairs with each `A` of its key still waiting: two `A` with one key, then
-> one `B`, give two results, where a join gives one, with the latest `A`.
+A join pairs the events of several sources that carry one key and lie close
+in time, whichever comes first. A sequence correlates two event types too,
+`A as a -> B as b .where(b.key == a.key).within(5m)`, and differs from a
+join twice. It matches a `B` that comes after its `A` only. And a `B` pairs
+with each `A` of its key still waiting: two `A` with one key, then one `B`,
+give two results, where a join gives one, with the latest `A`.
 
 ## Join Types
 
@@ -29,7 +26,6 @@ A join names its sources, then says in `.on()` which field of each source is
 its key, then in `.window()` how far apart in time two events can be and
 still match:
 
-<!-- engine-refuses: E105 -->
 ```vpl
 stream Payments = Payment.where(status == "settled")
 
@@ -48,52 +44,83 @@ stream Settled = join(Order, Payments)
   type its stream reads, `Payment.order_id` for `Payments` above, when no
   other source reads that type.
 - **`.window(<duration>)`** is how far apart in time two events can be and
-  still match. A join without one is refused (E013). `lag:` lets a source
-  run behind the newest by up to the lag and the window:
-  `.window(5m, lag: 10m)` ([Clocks and Bounds](#clocks-and-bounds)).
+  still match. A join without one is refused (E013). How long the join waits
+  for a source that runs behind, or for events out of order, is set beside
+  it ([How Long a Join Waits](#how-long-a-join-waits)).
 - **The result's fields** are read by source, `Order.amount` and
   `Payments.amount`, and by the name `.on()` takes for a source:
   `Payment.amount` for `Payments` above, when no other source reads
   `Payment`. Where two sources read it, `Payment.amount` is refused when
-  the program loads, as `.on()` refuses `Payment` (E016): it gave the
-  fields of a source with no operator, or nothing. Each field is also
+  the program loads, as `.on()` refuses `Payment` (E016). Each field is also
   given under its bare name, from the first source that carries it.
+  `Payment.amount` is the field of a payment and of nothing else: a match
+  without one has none, whatever fields its order carries.
+- **`Order.timestamp`** is the time of the order's event, in epoch
+  milliseconds, as `alias.timestamp` is in a sequence
+  ([The Times of a Match](#the-times-of-a-match)).
 
 When an event comes, it is matched with the event of each other source that
 has the same key value and that the join took last, among those the join
 holds within its window ([Window Interaction](#window-interaction)). An inner
 join emits one result per event that finds a match on every other source.
 
-### What a join refuses
-
-Each of these loaded and ran otherwise than written, or not at all. They are
-refused when the program loads (E016), by `check` and by the engine:
-
-| Written | What the engine did | Write instead |
-|---|---|---|
-| `join(stream Left = LeftEvent, ...)` | never read the name `Left`, so `Left.key` keyed nothing and `Left.n` had no value | declare `stream Left = LeftEvent` above the join and write `join(Left, ...)`, or `join(LeftEvent, ...)` |
-| `RightEvent.on(...)` inside `join(...)` | read a clause's own `.on()` for one side at most | write `.on(...)` once, after the join |
-| `.on(order_id)`, or no `.on()` | keyed the join by a field named `symbol`, or guessed one from the event | `.on(Order.order_id == Payment.order_id)` |
-| `.on(A.a == B.a and A.b == B.b)` | kept one key per source, the last one written | one field per source; a key of several fields is not read yet |
-| `.on(A.k == B.k and A.n > B.n)`, `or`, a constant | dropped every term but the equalities | a condition on a match goes in `.where()` after the join |
-| `.on(A.k == B.k and C.k == D.k)` | matched all four on one value | link the two groups: `and B.k == C.k` |
-| `join(A, B)` where `A` and `B` both read `Login` with no operator, or `join(Login, Login)` | gave each `Login` to one source only, so the join never matched | a sequence, below |
-| `.aggregate()` on a join | aggregated each match alone | read the join from a stream with a time window, below |
-| `.partition_by()`, `.print()`, `.log()`, `.pattern()`, `.forecast()` on a join | gathered the matches in a window by partition, or skipped the operator | read the join from another stream |
-
-A `.watermark()` or an `.allowed_lateness()` on a source with no operator,
-`stream O = Order.watermark(out_of_order: 10s)`, is refused too (E024): the
-join reads such a source by its event type, so the setting did not reach
-the join. Write it on the join, after `join(...)`, where it applies to
-every source.
-
 A `.where()` after the join tests the match the join made, with the event of
 each other source it took last; it does not look for another pair in the
 window.
 
+### The Times of a Match
+
+The result is dated at the latest of its events, and `timestamp` reads that
+time. `Order.timestamp` reads the time of the order, and
+`Payments.timestamp` or `Payment.timestamp` that of the payment:
+
+```vpl
+stream Slow = join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(1h)
+    .where(Payment.timestamp - Order.timestamp > 600000)
+    .emit(order: Order.order_id, ms: Payment.timestamp - Order.timestamp)
+```
+
+- The `.where()`, the `.select()` and the `.emit()` of the join read them,
+  and so do the streams below a join that has neither `.select()` nor
+  `.emit()`, an `.aggregate()` of theirs included:
+  `max(Payment.timestamp - Order.timestamp)`.
+- A side with no event, in an outer join, has no time:
+  `Payment.timestamp is null` holds.
+- They are no fields of the result: an output carries one only where an
+  `.emit()` names it.
+- An event whose time fields hold no time has none here either, and a match
+  that holds one carries `"@time_unreadable": true`
+  ([The time of an event](../language/syntax.md#the-time-of-an-event)).
+
+### What a join refuses
+
+These are refused when the program loads (E016), by `check` and by the
+engine:
+
+| Written | Why it is refused | Write instead |
+|---|---|---|
+| `join(stream Left = LeftEvent, ...)` | a source is an event type or a stream declared above: `Left` is neither | declare `stream Left = LeftEvent` above the join and write `join(Left, ...)`, or `join(LeftEvent, ...)` |
+| `RightEvent.on(...)` inside `join(...)` | one `.on()` keys every source | write `.on(...)` once, after the join |
+| `.on(order_id)`, or no `.on()` | it does not say which field keys each source | `.on(Order.order_id == Payment.order_id)` |
+| `.on(A.a == B.a and A.b == B.b)` | a source has one key | one field per source; a key of several fields is not read yet |
+| `.on(A.k == B.k and A.n > B.n)`, `or`, a constant | `.on()` holds equalities between two sources, and nothing else | a condition on a match goes in `.where()` after the join |
+| `.on(A.k == B.k and C.k == D.k)` | nothing links `A` and `B` to `C` and `D` | link the two groups: `and B.k == C.k` |
+| `left_join(A, B, C)`, or a `right_join` or a `full_join` of more than two | an outer join has two sources, the side it keeps and the other | join the third to the result, [below](#multi-source-joins) |
+| `join(A, B)` where `A` and `B` both read `Login` with no operator, or `join(Login, Login)` | each `Login` would be on both sides | a sequence, below |
+| `.aggregate()` on a join | no window gathers the matches: it would aggregate each one alone | read the join from a stream with a time window, [below](#aggregating-matches) |
+| `.partition_by()`, `.print()`, `.log()`, `.pattern()`, `.forecast()` on a join | a join runs `.where()`, `.select()`, `.emit()` and `.to()` on each match | read the join from another stream |
+
+A `.watermark()` or an `.allowed_lateness()` on a source with no operator,
+`stream O = Order.watermark(out_of_order: 10s)`, is refused too (E024): the
+join reads such a source by its event type, so the setting would not reach
+it. Write it on the join, after `join(...)`, where it applies to every
+source.
+
 A refused form, for reference:
 
-<!-- engine-refuses: E016, E105 -->
+<!-- engine-refuses: E016 -->
 ```vpl
 stream Result = join(
     stream Left = LeftEvent,
@@ -123,7 +150,6 @@ tell them apart, such as `stream Buys = Order.where(side == "buy")`.
 Produces output only when every source has an event with the key within the
 window.
 
-<!-- engine-refuses: E105 -->
 ```vpl
 stream Result = join(LeftEvent, RightEvent)
     .on(LeftEvent.key == RightEvent.key)
@@ -153,7 +179,6 @@ With two orders and three payments, in this order:
 | 30 ms | `Payment { order_id: "o3", paid: 5.0 }` |
 | 40 ms | `Payment { order_id: "o1", paid: 11.0 }` |
 
-<!-- engine-refuses: E105 -->
 ```vpl
 stream Paid = left_join(Order, Payment)
     .on(Order.order_id == Payment.order_id)
@@ -211,7 +236,6 @@ stream UnpaidOrders = Unpaid
 A join gives each match on its own. To count or sum the matches, read the
 join from a stream with a time window:
 
-<!-- engine-refuses: E105 -->
 ```vpl
 stream Matches = join(Order, Payment)
     .on(Order.order_id == Payment.order_id)
@@ -235,7 +259,6 @@ the events of a match can be, does not hold it back.
 
 Every source is keyed by one field, and the equalities link them all:
 
-<!-- engine-refuses: E105 -->
 ```vpl
 stream Fulfilled = join(Order, Shipment, Invoice)
     .on(Order.order_id == Shipment.order_id and Shipment.order_id == Invoice.order_id)
@@ -247,6 +270,30 @@ An event is matched with the event of each other source that has its key
 value and that the join took last within the window: the join emits once
 all three have one.
 
+An outer join has two sources. To keep the events of one through a third,
+join the third to the result of the first two:
+
+```vpl
+stream Paid = left_join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(1h)
+    .emit(order_id: Order.order_id, paid: Payment.paid)
+
+stream Status = left_join(Paid, Shipment)
+    .on(Paid.order_id == Shipment.order_id)
+    .window(1h)
+    .emit(order: Paid.order_id, paid: Paid.paid, carrier: Shipment.carrier)
+```
+
+Each part comes out when it arrives, the shipment of an order nobody has
+paid included:
+
+| At | Event | `Status` |
+|----|-------|----------|
+| 0 min | `Order { order_id: "o1" }` | o1, no `paid`, no `carrier` |
+| 10 min | `Shipment { order_id: "o1", carrier: "DHL" }` | o1, no `paid`, carrier DHL |
+| 20 min | `Payment { order_id: "o1", paid: 10.0 }` | o1, paid 10.0, carrier DHL |
+
 ---
 
 ## Window Interaction
@@ -254,15 +301,37 @@ all three have one.
 A join needs a time window, `.window(<duration>)`: two events match when
 they are stamped at most that far apart, either way. Two keys are one when
 `==` calls them equal, as for a partition: `7` and `7.0` join, `7` and `"7"`
-do not. An event without its key field joins nothing, and counts in
-`filters_without_value`. A join without a window, or with a count, a slide
-or a session gap, is refused when the program loads (E013).
+do not. An event without its key field joins nothing, gives nothing in an
+outer join either and moves no clock; it counts in `filters_without_value`.
+A join without a window, or with a count, a slide or a session gap, is
+refused when the program loads (E013).
+
+### How Long a Join Waits
+
+A match comes out with the event that completes it, whatever the settings:
+they say how far behind an event can come and still be matched.
+
+| To allow | Write on the join | Beside it |
+|---|---|---|
+| events further apart in one match | a longer `.window()`: `.window(10m)` | |
+| a source that runs behind another, its own events in order | `lag:`, `.window(5m, lag: 10m)` | the join holds more events |
+| events out of order, with the streams below waiting for their matches | `.watermark(out_of_order: 30s)` | the join holds more events, and the windows below close 30 seconds later |
+| events out of order, with nothing below waiting | `.allowed_lateness(30s)` | the join holds more events, and a match dated in a window that has closed below counts there in `late_events` |
+
+The last two add up: with both above, the join allows a minute of disorder
+and the windows below wait for half of it.
 
 ### Clocks and Bounds
 
 Each source of a join has a clock: the latest time of an event the join has
 taken from it, none before its first. The newest clock is the latest of
-them. The join's lag is one window, or what its window sets with `lag:`, a
+them. The join's delay is its `.watermark(out_of_order: ...)` and its
+`.allowed_lateness()` added up, nothing without them, and the join reads
+each clock that far behind: below and in
+[Events Out of Order](#events-out-of-order), a clock is the clock less the
+delay.
+
+The join's lag is one window, or what its window sets with `lag:`, a
 duration of zero or more. `.window(1m, lag: 5m)` matches two events at most
 a minute apart, and lets a source run behind the newest by up to the lag
 and the window, six minutes. `lag: 0s` gives the join one clock, the
@@ -285,11 +354,11 @@ that the join took last among those the source holds that are stamped at
 most a window before or after it. The event is held if it is not older than
 its source's bound.
 
-A longer lag costs memory. Of each source, the join holds at most:
+A longer lag or delay costs memory. Of each source, the join holds at most:
 
-- the events of the lag and the window behind the newest clock, those not
-  older than the source's bound: the join lets go of the others each time
-  a clock moves;
+- the events of the delay, the lag and the window behind the newest event,
+  those not older than the source's bound: the join lets go of the others
+  each time a clock moves;
 - 1,000 events per key, also after a restore;
 - one entry per key in the source's index, which finds the events the
   bound has passed so that the join lets go of them.
@@ -321,11 +390,11 @@ results come out in time order when its input does. A join reads each
 result as an event of the time it carries, and judges it late as any
 other. `examples/hvac_demo.vpl` joins two windows of 5 minutes partitioned
 by zone within `.window(1m)`: a zone's temperature and humidity results
-pair when their windows end at most a minute apart. Over 20 minutes of
-readings of three zones, a temperature and a humidity of each zone every
-minute, 10 s apart, fed in time order one event at a time, the join pairs
-the 12 windows of each side, 9 while the input runs and 3 at its end, and
-drops none as late. Fed in batches, it gives the same: a batch gives what
+pair when their windows end at most a minute apart. Over the events shipped
+with it, `examples/hvac_demo.evt`, 20 minutes of readings of three zones, a
+temperature and a humidity of each zone every minute, 10 s apart, the join
+pairs the 12 windows of each side, 9 while the input runs and 3 at its end,
+and drops none as late. Fed in batches, it gives the same: a batch gives what
 its events give one at a time, each event's windows closing before the
 next event of the batch runs. When one pass closes the windows of several
 streams after the clock jumps, it takes them in time order, the earliest
@@ -354,8 +423,8 @@ snapshot. A snapshot written by an earlier version keeps no clocks: the
 restore gives each source the latest time of its events the snapshot holds.
 One older still keeps each event's time to the millisecond, and the restore
 reads it so. A key that such a snapshot filed under two texts holds its
-events in time order. A snapshot does not write the lag: a restore takes the
-window and the lag of the program it restores.
+events in time order. A snapshot does not write the lag or the delay: a
+restore takes the window, the lag and the delay of the program it restores.
 
 ### Window Time
 
@@ -372,10 +441,10 @@ range.
 ## Performance Notes
 
 - **Buffer size**: each source holds, by key value, its events not older
-  than its bound: at most the lag and the window behind the newest clock,
-  at most 1,000 events per key, also after a restore, and one entry per
-  key in its index. Its key map gives room back after a burst of keys
-  ([Clocks and Bounds](#clocks-and-bounds))
+  than its bound: at most the delay, the lag and the window behind the
+  newest event, at most 1,000 events per key, also after a restore, and one
+  entry per key in its index. Its key map gives room back after a burst of
+  keys ([Clocks and Bounds](#clocks-and-bounds))
 - **Match complexity**: a new event is compared only with the buffered events
   that share its key value
 - **Window size**: smaller windows reduce memory
@@ -390,7 +459,7 @@ The buffers are keyed by the join key already, so a join takes no
 | Component | Location |
 |-----------|----------|
 | JoinType enum | `varpulis-core/src/ast.rs` |
-| How `.on()` is read, for `check` and the engine | `varpulis-core/src/validate/join.rs` |
+| How the sources and `.on()` are read, for `check` and the engine | `varpulis-core/src/validate/join.rs` |
 | Matching and null emission | `varpulis-runtime/src/join.rs` |
 
 ---

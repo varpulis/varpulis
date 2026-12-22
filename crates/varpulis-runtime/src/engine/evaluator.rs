@@ -1926,16 +1926,17 @@ fn writable(value: &Value) -> Option<()> {
 
 /// An event's fields as `{:?}` writes a map of them, in their output form:
 /// the reserved time field left out when it does not say `true`, as
-/// [`varpulis_core::event_time::as_output`] leaves it out. Nothing is
-/// copied.
+/// [`varpulis_core::event_time::as_output`] leaves it out, and the times of
+/// a join's sources, which are no field. Nothing is copied.
 struct OutputFields<'e>(&'e Event);
 
 impl std::fmt::Debug for OutputFields<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        use varpulis_core::event_time::TIME_UNREADABLE_FIELD;
+        use varpulis_core::event_time::{is_reserved, TIME_UNREADABLE_FIELD};
         f.debug_map()
             .entries(self.0.data.iter().filter(|(key, value)| {
-                &***key != TIME_UNREADABLE_FIELD || matches!(value, Value::Bool(true))
+                !is_reserved(key)
+                    || (&***key == TIME_UNREADABLE_FIELD && matches!(value, Value::Bool(true)))
             }))
             .finish()
     }
@@ -2110,9 +2111,10 @@ pub(crate) fn print_line(exprs: &[Expr], stream_name: &str, event: &Event) -> St
             write_head(&mut line, stream_name, event);
             end = line.len();
             event.data.values().try_for_each(writable)?;
-            let len = written_len(format_args!("{:?}", event.data))?;
+            let fields = OutputFields(event);
+            let len = written_len(format_args!("{fields:?}"))?;
             grow_paid(&mut line, len, 0)?;
-            write!(line, "{:?}", event.data).ok()?;
+            write!(line, "{fields:?}").ok()?;
             (whole, end) = (1, line.len());
             return Some(());
         }
@@ -4199,10 +4201,11 @@ fn eval_inner(
 }
 
 /// `object.member`: a field of an event a sequence captured under the alias
-/// `object`, of a map bound to it, of a joined event (`object.member` or
-/// `object_member`), or of the event itself when `object` names its type;
-/// else the entry `member` of the map `object` evaluates to. A step, and
-/// one for each 256 bytes of the names it looks up.
+/// `object`, of a map bound to it, of the event a join's source `object`
+/// gave its match, of the step `object` of a sequence's match, or of the
+/// event itself when `object` names its type; else the entry `member` of the
+/// map `object` evaluates to. A step, and one for each 256 bytes of the
+/// names it looks up.
 fn member_of(
     object: &Expr,
     member: &str,
@@ -4237,16 +4240,34 @@ fn member_of(
                 return copy(v);
             }
         }
-        // Then check event data with prefixed field name (for join results)
-        // Try dot notation (alias.field) - this is how JoinBuffer stores fields
-        let prefixed_dot = format!("{alias}.{member}");
-        if let Some(value) = event.get(&prefixed_dot) {
+        // The time of the event a join's source gave the match, before any
+        // field that has the name.
+        if member == "timestamp" {
+            if let Some(ms) = varpulis_core::event_time::source_time(event, alias) {
+                return Some(Value::Int(ms));
+            }
+        }
+        // The names a match has the field under, all in one text: a join's
+        // match has `alias.member`, and a sequence's, which has
+        // `_count_alias` for each step it holds, `alias_member`. On any
+        // other event a field `alias_member` is no field of `alias`.
+        const COUNT: &str = "_count_";
+        let dot = COUNT.len() + alias.len();
+        let mut names = String::with_capacity(dot + 1 + member.len());
+        names.push_str(COUNT);
+        names.push_str(alias);
+        names.push('.');
+        names.push_str(member);
+        if let Some(value) = event.get(&names[COUNT.len()..]) {
             return copy(value);
         }
-        // Try underscore notation (alias_field)
-        let prefixed_underscore = format!("{alias}_{member}");
-        if let Some(value) = event.get(&prefixed_underscore) {
-            return copy(value);
+        if event.get(&names[..dot]).is_some() {
+            names.truncate(dot);
+            names.push('_');
+            names.push_str(member);
+            if let Some(value) = event.get(&names[COUNT.len()..]) {
+                return copy(value);
+            }
         }
         // Also try the member directly if alias matches event type
         if alias == &*event.event_type {

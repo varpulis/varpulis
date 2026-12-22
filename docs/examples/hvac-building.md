@@ -61,18 +61,41 @@ health_score = 100
     - (if runtime_hours > 5000 then 10 else 0)      # Age penalty
 ```
 
+## Comfort Score
+
+`ComfortIndex` joins the average temperature and the average humidity of each
+zone, five minutes by five minutes:
+
+```varpulis
+stream ComfortIndex = join(ZoneTemperatures, ZoneHumidity)
+    .on(ZoneTemperatures.zone == ZoneHumidity.zone)
+    .window(1m)
+    .emit(
+        zone: ZoneTemperatures.zone,
+        temperature: ZoneTemperatures.avg_temp,
+        humidity: ZoneHumidity.avg_humidity,
+        comfort_score: 100 - abs(ZoneTemperatures.avg_temp - 22) * 5 - abs(ZoneHumidity.avg_humidity - 50) * 0.5
+    )
+```
+
+A zone at 22 degrees and 50 % of humidity scores 100. Its temperature and its
+humidity match when their five minutes end at most a minute apart.
+
 ## Example Output
 
 ```json
 {
   "alert_type": "COMPRESSOR_DEGRADATION",
   "severity": "warning",
-  "unit_id": "hvac_unit_01",
+  "unit_id": "ahu_01",
   "zone": "server_room",
-  "confidence": 0.80,
+  "confidence": 0.75,
+  "avg_pressure": 15.0,
+  "avg_power": 3.5,
   "recommendation": "Schedule preventive maintenance - compressor showing signs of wear",
   "reason": "Progressive decline in compressor pressure with increasing power consumption",
-  "timestamp": "2026-01-23T01:20:00Z"
+  "event_type": "CompressorDegradation",
+  "timestamp": "1970-01-01T00:19:59.999999999Z"
 }
 ```
 
@@ -88,8 +111,9 @@ varpulis simulate -p examples/hvac_demo.vpl -e examples/hvac_demo.evt
 # On a bus, the program is a Vejas detect unit: put it under detects/
 ```
 
-Both commands refuse this program as it ships (E105): its `ComfortIndex`
-stream is a join, which `varpulis-runtime`'s own `Engine` alone runs.
+The events are 20 minutes of three zones and one unit. Their header lists the
+28 results they give: 12 comfort scores, and 8 alerts that `AllAlerts` gives
+again.
 
 ## See Also
 

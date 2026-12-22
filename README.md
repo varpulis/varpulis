@@ -74,12 +74,11 @@ contract.
 ## What it is
 
 Varpulis is the engine: a SASE+ pattern matcher with Kleene closures,
-negation, `.within()` judged in **event time**, windows, joins (which
-`Program` refuses at load for now), trend aggregation and forecasting, driven
-by VPL, a small language for saying what a sequence of events means. It is a
-library. It opens no socket, spawns no thread and carries no async runtime:
-`cargo tree -p varpulis-engine` names no tokio, no broker client, no HTTP
-server, and a CI gate keeps it so.
+negation, `.within()` judged in **event time**, windows, joins, trend
+aggregation and forecasting, driven by VPL, a small language for saying what a
+sequence of events means. It is a library. It opens no socket, spawns no
+thread and carries no async runtime: `cargo tree -p varpulis-engine` names no
+tokio, no broker client, no HTTP server, and a CI gate keeps it so.
 
 It runs inside a host that owns the bus. The reference host is
 [Vejas](https://github.com/cpoder/vejas), where a `.vpl` file under

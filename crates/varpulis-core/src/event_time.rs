@@ -52,6 +52,21 @@ pub const TIME_FIELDS: [&str; 5] = ["@timestamp", "timestamp", "ts", "UtcTime", 
 /// an output drops it.
 pub const TIME_UNREADABLE_FIELD: &str = "@time_unreadable";
 
+/// The field that holds, on a join's match, the time of each source's
+/// event, a [`Value::Timestamp`] under each name the source has: what
+/// `Source.timestamp` reads ([`source_time`]). A side the join found no
+/// event for has none there, nor has an event with no usable time.
+///
+/// It is no field of the match: a copy leaves it out ([`is_reserved`]), and
+/// so does an output ([`as_output`]). [`stamp_sources`] writes it, and
+/// nothing an input holds is read for it: no decoder gives a
+/// [`Value::Timestamp`].
+#[doc(hidden)]
+pub const SOURCE_TIMES_FIELD: &str = "@time_of_sources";
+
+// [`is_reserved`] tells any other key from both by its length alone.
+const _: () = assert!(TIME_UNREADABLE_FIELD.len() == SOURCE_TIMES_FIELD.len());
+
 /// A time field's value, as a decoder holds it.
 #[derive(Debug, Clone, Copy)]
 pub enum TimeValue<'a> {
@@ -252,12 +267,47 @@ pub fn stamp(event: &mut Event, time: EventTime) {
     }
 }
 
-/// Whether `key` is [`TIME_UNREADABLE_FIELD`]. The loops that copy an
-/// event's fields into another event or into a map skip it; a derived
-/// event takes the state from its source event through [`inherit`].
+/// Whether `key` is [`TIME_UNREADABLE_FIELD`] or [`SOURCE_TIMES_FIELD`].
+///
+/// The loops that copy an event's fields into another event or into a map
+/// skip them; a derived event takes the first's state from its source event
+/// through [`inherit`].
 #[inline]
 pub fn is_reserved(key: &str) -> bool {
-    key == TIME_UNREADABLE_FIELD
+    key.len() == TIME_UNREADABLE_FIELD.len()
+        && (key == TIME_UNREADABLE_FIELD || key == SOURCE_TIMES_FIELD)
+}
+
+/// Give a join's match the times of its sources' events, `times`
+/// ([`SOURCE_TIMES_FIELD`]). The match then says of its own time whether it
+/// is unreadable, `false` included, which is what tells [`as_output`] that
+/// it has something to leave out.
+#[doc(hidden)]
+pub fn stamp_sources(
+    event: &mut Event,
+    times: crate::event::FxIndexMap<std::sync::Arc<str>, Value>,
+) {
+    let unreadable = event.time_unreadable();
+    event
+        .data
+        .insert(TIME_UNREADABLE_FIELD.into(), Value::Bool(unreadable));
+    event
+        .data
+        .insert(SOURCE_TIMES_FIELD.into(), Value::map(times));
+}
+
+/// The time of the event that source `name` gave the join's match `event`,
+/// in epoch milliseconds, as `timestamp` reads that event's: `None` where
+/// [`SOURCE_TIMES_FIELD`] has none.
+#[doc(hidden)]
+pub fn source_time(event: &Event, name: &str) -> Option<i64> {
+    let Value::Map(times) = event.data.get(SOURCE_TIMES_FIELD)? else {
+        return None;
+    };
+    match times.get(name)? {
+        Value::Timestamp(ns) => Some(ns.div_euclid(1_000_000)),
+        _ => None,
+    }
 }
 
 /// The time of an event, given what its time fields gave and `flag`.
@@ -282,11 +332,17 @@ pub fn inherit(derived: &mut Event, source: &Event) {
     }
 }
 
-/// Put an event leaving the engine in its output form: the field stays
-/// when it says `true`, and any other value of it is dropped.
+/// Put an event leaving the engine in its output form.
+///
+/// [`TIME_UNREADABLE_FIELD`] stays when it says `true`, and any other value
+/// of it is dropped, as are the times of a join's sources
+/// ([`SOURCE_TIMES_FIELD`]).
 pub fn as_output(event: &mut Event) {
     if needs_output_form(event) {
-        event.data.shift_remove(TIME_UNREADABLE_FIELD);
+        event.data.shift_remove(SOURCE_TIMES_FIELD);
+        if !event.time_unreadable() {
+            event.data.shift_remove(TIME_UNREADABLE_FIELD);
+        }
     }
 }
 
@@ -296,13 +352,17 @@ pub fn is_output_form(event: &Event) -> bool {
     !needs_output_form(event)
 }
 
-/// Whether the event carries the reserved field with a value other than
-/// `true`, which [`as_output`] drops.
+/// Whether the event carries what [`as_output`] drops: the mark of its time
+/// with a value other than `true`, or, beside the mark, the times of a
+/// join's sources ([`stamp_sources`]).
 fn needs_output_form(event: &Event) -> bool {
     event
         .data
         .get(TIME_UNREADABLE_FIELD)
-        .is_some_and(|v| !matches!(v, Value::Bool(true)))
+        .is_some_and(|v| match v {
+            Value::Bool(true) => event.data.contains_key(SOURCE_TIMES_FIELD),
+            _ => true,
+        })
 }
 
 /// `event` in its output form ([`as_output`]), taken out of its `Arc` when
@@ -560,6 +620,63 @@ mod tests {
             r#"{"TimeCreated": "2026-11-29 10:00:01"}"#,
         ] {
             assert_eq!(time_of(json), EventTime::Unreadable, "{json}");
+        }
+    }
+
+    /// The times of a join's sources are read by the name of the source, in
+    /// milliseconds as `timestamp` is, and leave with no output: what goes
+    /// out is what the match would be without them.
+    #[test]
+    fn the_times_of_a_joins_sources_are_read_and_not_sent() {
+        let mut times = crate::event::FxIndexMap::default();
+        times.insert("Order".into(), Value::Timestamp(1_700_000_000_123_456_789));
+        times.insert("Early".into(), Value::Timestamp(-1));
+        for unreadable in [false, true] {
+            let mut plain = Event::new("Paid").with_field("Order.id", 1i64);
+            if unreadable {
+                stamp(&mut plain, EventTime::Unreadable);
+            }
+            let mut held = plain.clone();
+            stamp_sources(&mut held, times.clone());
+            assert_eq!(held.time_unreadable(), unreadable);
+            assert_eq!(source_time(&held, "Order"), Some(1_700_000_000_123));
+            assert_eq!(source_time(&held, "Early"), Some(-1));
+            assert_eq!(source_time(&held, "Payment"), None);
+            assert_eq!(source_time(&plain, "Order"), None);
+            // In its output form once, and it stays as it is.
+            for _ in 0..2 {
+                as_output(&mut held);
+                assert_eq!(held.data, plain.data);
+            }
+        }
+    }
+
+    /// Under the names the engine keeps, an event from outside gives no time
+    /// of a source: its values are of no kind that says one.
+    #[test]
+    fn a_time_of_a_source_comes_from_a_join_alone() {
+        let mut map = crate::event::FxIndexMap::default();
+        map.insert("Order".into(), Value::Int(1_700_000_000_000));
+        map.insert("Late".into(), Value::Str("2026-11-29T10:00:01Z".into()));
+        for value in [Value::map(map), Value::Int(5)] {
+            let event = Event::new("T").with_field(SOURCE_TIMES_FIELD, value);
+            assert_eq!(source_time(&event, "Order"), None);
+            assert_eq!(source_time(&event, "Late"), None);
+        }
+    }
+
+    #[test]
+    fn a_copy_skips_the_two_reserved_fields_and_no_other() {
+        assert!(is_reserved(TIME_UNREADABLE_FIELD) && is_reserved(SOURCE_TIMES_FIELD));
+        for other in [
+            "",
+            "timestamp",
+            "@timestamp",
+            "0123456789abcdef",
+            "@time_of_source",
+            "@time_of_sources2",
+        ] {
+            assert!(!is_reserved(other), "{other}");
         }
     }
 

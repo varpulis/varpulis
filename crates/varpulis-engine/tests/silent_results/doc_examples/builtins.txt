@@ -11,7 +11,6 @@ says: Join Operations: the comments
   `Payment.paid` leaves it out". EMA12 and EMA26 have no `.emit()` and send
   nothing themselves (W004). The last Ema12Event is 2m50s after the AAPL
   Ema26Event.
-engine: runtime
 events:
 @0s Ema12Event { symbol: "AAPL", ema_12: 101.5 }
 @10s Ema26Event { symbol: "AAPL", ema_26: 100.0 }

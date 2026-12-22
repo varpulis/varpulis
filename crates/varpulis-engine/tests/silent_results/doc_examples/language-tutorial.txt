@@ -518,7 +518,6 @@ UserAttacks { alert_type: "UserBruteForce", user: "u1", failures: 3 }
 UserAttacks { alert_type: "UserBruteForce", user: "u1", failures: 2 }
 
 example: stream EnrichedOrders = join(OrderEvent, CustomerEvent)
-engine: runtime
 says: Part 5, Basic Join: "The result gives each field under its source";
   "A join runs `.where()`, `.select()`, `.emit()` and `.to()` on each
   match"; joins.md, Writing a Join: "When an event comes, it is matched
@@ -537,7 +536,6 @@ EnrichedOrders { order_id: "o1", customer_name: "Alicia", order_total: 50.0 }
 EnrichedOrders { order_id: "o2", customer_name: "Bob", order_total: 20.0 }
 
 example: stream FullOrderDetails = join(
-engine: runtime
 says: Part 5, Multi-Stream Join: "Each source has one key, and the
   equalities link every source"; joins.md, Multi-Source Joins: "An event is
   matched with the latest event of each other source that has its key

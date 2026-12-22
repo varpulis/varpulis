@@ -16,11 +16,12 @@
 //! keyed nothing and `Left.n` had no value. Two sources that read the same
 //! event type with no operator were given its events by the engine one way
 //! only, to the last of them, so the join never matched. Each is refused at
-//! load (E016), by `check` and by the engine, which share [`keys`].
+//! load (E016), by `check` and by the engine, which share [`keys`]. So is an
+//! outer join of more than two sources ([`sides`]).
 
 use std::fmt::Write as _;
 
-use crate::ast::{BinOp, Expr, JoinClause, Stmt, StreamOp, StreamSource};
+use crate::ast::{BinOp, Expr, JoinClause, JoinType, Stmt, StreamOp, StreamSource};
 use crate::span::Spanned;
 
 /// A join whose sources or `.on()` the engine does not read as written.
@@ -61,6 +62,45 @@ pub struct Read {
     /// events it reads directly, by their type; a stream with operators
     /// gives the join its own results, by its name.
     pub plain: bool,
+}
+
+/// Whether the join `stream` has the sources its type takes.
+///
+/// An inner join takes any number, and an outer one two: it keeps the events
+/// of a side the other has none for. A third source is joined to the result
+/// of the first two, so that each part comes out when it arrives.
+///
+/// # Errors
+///
+/// [`Refused`] for an outer join of more, with the streams to write.
+pub fn sides(stream: &str, clauses: &[JoinClause]) -> Result<(), Refused> {
+    let kind = match clauses.first().map(|c| c.join_type) {
+        Some(JoinType::Left) => "left_join",
+        Some(JoinType::Right) => "right_join",
+        Some(JoinType::Full) => "full_join",
+        Some(JoinType::Inner) | None => return Ok(()),
+    };
+    let sources: Vec<&str> = clauses.iter().map(|c| c.source.as_str()).collect();
+    let [a, b, c, more @ ..] = &sources[..] else {
+        return Ok(());
+    };
+    let first = format!("{a}{b}");
+    let (second, rest) = if more.is_empty() {
+        (stream.to_string(), String::new())
+    } else {
+        let more = more.join("`, `");
+        (
+            format!("{first}{c}"),
+            format!(", then join `{more}` to that result in turn"),
+        )
+    };
+    Err(Refused {
+        message: "an outer join has two sources: join the third to the result".to_string(),
+        hint: format!(
+            "write `stream {first} = {kind}({a}, {b})...`, then `stream {second} = \
+             {kind}({first}, {c})...`{rest}"
+        ),
+    })
 }
 
 /// The field each source of a join is keyed by, in the order of `clauses`:

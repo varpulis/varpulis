@@ -74,22 +74,20 @@ Windows are specified as stream operators, not functions.
 
 ## Join Operations
 
-`Program`, and with it `varpulis check`, `varpulis simulate`, a Vejas detect
-unit and the browser build, refuses a join at load (E105);
-`varpulis-runtime`'s own `Engine` runs it. See the
-[Joins Reference](../reference/joins.md) for what a join takes and refuses.
+See the [Joins Reference](../reference/joins.md) for what a join takes, gives
+and refuses.
 
 | Function | Description | Example |
 |----------|-------------|---------|
 | `join(source1, source2, ...)` | Inner join | `join(EMA12, EMA26)` |
-| `left_join(source1, source2, ...)` | Left outer join | `left_join(Order, Payment)` |
-| `right_join(source1, source2, ...)` | Right outer join | `right_join(Order, Payment)` |
-| `full_join(source1, source2, ...)` | Full outer join | `full_join(Order, Payment)` |
+| `left_join(source1, source2)` | Left outer join | `left_join(Order, Payment)` |
+| `right_join(source1, source2)` | Right outer join | `right_join(Order, Payment)` |
+| `full_join(source1, source2)` | Full outer join | `full_join(Order, Payment)` |
 | `.on(condition)` | The key of each source: equalities between a field of two sources, joined by `and` | `.on(A.symbol == B.symbol)` |
+| `source.timestamp` | The time of the event that source gave the match, in epoch milliseconds | `Payment.timestamp - Order.timestamp` |
 
 ### Join Example
 
-<!-- engine-refuses: E105 -->
 ```vpl
 stream EMA12 = Ema12Event
 stream EMA26 = Ema26Event

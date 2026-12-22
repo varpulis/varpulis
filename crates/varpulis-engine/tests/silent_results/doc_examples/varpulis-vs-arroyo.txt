@@ -30,7 +30,6 @@ end
 => DeviceAgg { s: 40.0, a: 40.0, mn: 40.0, mx: 40.0, device_id: "d1", _partition: "d1" }
 
 example: stream EnrichedTrade = left_join(Trades, Quotes)
-engine: runtime
 says: Workload 2: "Each Trade comes out at once, with the latest Quote of its
   symbol from the 5 seconds before it when there is one. A Quote is matched
   with the latest Trade of its symbol alone, so a Trade comes out again with

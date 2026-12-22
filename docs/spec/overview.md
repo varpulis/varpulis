@@ -89,7 +89,7 @@ Varpulis is a next-generation streaming analytics engine combining:
 | Count-based windows | ✅ Implemented | Tumbling and sliding |
 | Time-based windows | ✅ Implemented | Tumbling and sliding |
 | Partitioned windows | ✅ Implemented | partition_by() with any window type |
-| Join operations | Refused at load (E105) | `varpulis-runtime`'s own `Engine` runs them |
+| Join operations | ✅ Implemented | Inner of any number of sources, left, right and full of two |
 | Sequence patterns | ✅ Implemented | followed-by, within timeout |
 | Hamlet trend aggregation | Refused at load (E090) | Until it is rewritten |
 | User-defined functions | ✅ Implemented | fn keyword (parsed, basic eval) |

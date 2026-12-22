@@ -127,9 +127,6 @@ compile time with a code instead of being loaded and skipped:
 | `timer()` compiled without a timer clock, or whose period or delay is not a duration literal, or a zero period | E102 |
 | `.enrich()` | E103 |
 | `.alert(webhook: ...)` | E104 |
-| `join(...)`, `left_join(...)`, `right_join(...)`, `full_join(...)` | E105 |
-
-`Program` refuses a join for now; `varpulis-runtime`'s own `Engine` runs one.
 
 Not in the language either: `wait`/`at` timers, a `match` expression,
 `try`/`catch`. A sequence is `A -> B`, an absence is `-> NOT B .within()`,

@@ -1,7 +1,4 @@
 # Scenario 3: Stream-stream window join
-# engine-refuses: E105
-#   The varpulis CLI, the varpulis-engine library and the WASM build refuse a
-#   join at load; varpulis-runtime's own Engine runs it.
 # Join Trade events with Quote events on the same symbol within a 5-second window.
 
 event Trade:
@@ -22,7 +19,7 @@ stream Quotes = Quote .emit(symbol: symbol, bid: bid, ask: ask)
 stream Enriched = join(Trades, Quotes)
     .on(Trades.symbol == Quotes.symbol)
     .window(5s)
-    .select(
+    .emit(
         symbol: Trades.symbol,
         trade_price: Trades.price,
         bid: Quotes.bid,

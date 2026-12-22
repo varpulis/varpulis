@@ -98,10 +98,11 @@ fn refuse_unless_duration(
     None
 }
 
-/// The checks of one stream declaration.
+/// The checks of one stream declaration, the stream `name`.
 pub(super) fn check_stream(
     v: &mut Validator,
     program: &crate::ast::Program,
+    name: &str,
     source: &StreamSource,
     ops: &[StreamOp],
     op_spans: &[Span],
@@ -125,7 +126,7 @@ pub(super) fn check_stream(
 
     if let StreamSource::Join(clauses) = source {
         join_window(v, ops, op_spans, span);
-        join_keys(v, program, clauses, ops, op_spans, span);
+        join_keys(v, program, name, clauses, ops, op_spans, span);
         join_ops(v, ops, op_spans, span);
     } else if let Some(i) = ops.iter().position(|op| matches!(op, StreamOp::On(_))) {
         v.emit_with_hint(
@@ -751,6 +752,7 @@ fn join_window(v: &mut Validator, ops: &[StreamOp], op_spans: &[Span], span: Spa
 fn join_keys(
     v: &mut Validator,
     program: &crate::ast::Program,
+    name: &str,
     clauses: &[crate::ast::JoinClause],
     ops: &[StreamOp],
     op_spans: &[Span],
@@ -762,7 +764,9 @@ fn join_keys(
     let source_of = |name: &str| super::join::declared_read(declared, name, &is_pattern);
     // Each refusal, with its place, its code and its hint.
     let mut refused: Vec<(Span, &'static str, String, String)> = Vec::new();
-    if let Err(keys) = super::join::keys(clauses, ops, &source_of) {
+    if let Err(sides) = super::join::sides(name, clauses) {
+        refused.push((span, super::join::JOIN_ON, sides.message, sides.hint));
+    } else if let Err(keys) = super::join::keys(clauses, ops, &source_of) {
         let at = ops
             .iter()
             .position(|op| matches!(op, StreamOp::On(_)))
@@ -980,10 +984,9 @@ fn enrich_args(v: &mut Validator, spec: &crate::ast::EnrichSpec, span: Span) {
 
 /// `.allowed_lateness()` drops the input events that come too late, before
 /// the stream reads them. What another stream emits is not one: on a
-/// stream that reads another stream (its source, a branch of a merge or a
-/// join, a step of its sequence, a `.not()`, a step of the named pattern it
-/// reads), it would not apply to what that stream sends, so it is refused
-/// (E024).
+/// stream that reads another stream (its source, a branch of a merge, a
+/// step of its sequence, a `.not()`, a step of the named pattern it reads),
+/// it would not apply to what that stream sends, so it is refused (E024).
 ///
 /// The stream's own sequence is the exception. There a step or a `.not()`
 /// that names a stream which only filters an event type reads that type,
@@ -992,9 +995,8 @@ fn enrich_args(v: &mut Validator, spec: &crate::ast::EnrichSpec, span: Span) {
 /// it does when the filter is written in the step. A named pattern's steps
 /// are not: there the late event was counted and matched anyway.
 ///
-/// A join's source with no operator is the other: the join reads the
-/// event type it reads, by that type ([`super::join::Read::plain`]), and
-/// the lateness drops a late event of it (N3 of the recheck of #333).
+/// On a join it is the join's own, for the events of each of its sources,
+/// whatever they are: how far behind it reads their clocks.
 fn lateness_on_events(
     v: &mut Validator,
     program: &crate::ast::Program,
@@ -1022,10 +1024,7 @@ fn lateness_on_events(
             .iter()
             .map(|d| (d.source.as_str(), Input::Emitted))
             .collect(),
-        StreamSource::Join(clauses) => clauses
-            .iter()
-            .map(|c| (c.source.as_str(), Input::JoinSource))
-            .collect(),
+        StreamSource::Join(_) => return,
         StreamSource::Sequence(decl) => decl
             .steps
             .iter()
@@ -1056,7 +1055,6 @@ fn lateness_on_events(
         v.symbols.streams.contains_key(*name)
             && match input {
                 Input::OwnStep => !filters_an_event_type(v, program, name, stream_at),
-                Input::JoinSource => !join_reads_its_type(v, program, name, stream_at),
                 Input::Emitted => true,
             }
     }) else {
@@ -1082,8 +1080,6 @@ fn lateness_on_events(
 enum Input {
     /// A step or a `.not()` of the stream's own sequence.
     OwnStep,
-    /// A source of the stream's join.
-    JoinSource,
     /// What the stream named so emits: a merge branch, a `sequence()` step,
     /// a named pattern's step, or the source of a stream with no `->`.
     Emitted,
@@ -1098,21 +1094,6 @@ fn declared_above(program: &crate::ast::Program, stream_at: Span) -> &[Spanned<S
         .position(|stmt| stmt.span == stream_at)
         .unwrap_or(program.statements.len());
     &program.statements[..above]
-}
-
-/// Whether a join declared at `stream_at` reads its source `name` at the
-/// event type `name` reads: a stream declared above it with no operator.
-fn join_reads_its_type(
-    v: &Validator,
-    program: &crate::ast::Program,
-    name: &str,
-    stream_at: Span,
-) -> bool {
-    let patterns = &v.symbols.patterns;
-    super::join::declared_read(declared_above(program, stream_at), name, &|read| {
-        patterns.contains_key(read)
-    })
-    .is_some_and(|read| read.plain)
 }
 
 /// Whether the stream `name`, declared above `stream_at`, does nothing but

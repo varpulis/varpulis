@@ -630,8 +630,9 @@ fn a_constant_is_read_in_a_merge_branch_and_in_a_function() {
         &events[..1],
     );
     assert_eq!(looped, vec![serde_json::json!({"fx": 13})]);
-    // A join's `.on()` reads it too: `Program` runs no join, so that one is
-    // `a_constant_is_read_in_a_join_on` in varpulis-parser.
+    // A join's `.on()` reads it too, and takes no constant: that one is
+    // `a_constant_is_read_in_a_join_on_and_the_join_refused` in
+    // varpulis-parser.
 }
 
 /// windows-aggregations.md: "`.watermark(out_of_order: 30s)` on a stream
