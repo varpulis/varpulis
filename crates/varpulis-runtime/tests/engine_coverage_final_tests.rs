@@ -11,8 +11,8 @@
 //! - Stream info and names methods
 //! - process_batch_sync error paths and empty batch
 //! - Pipeline ops: log levels, print with expressions, having filter, score (no onnx)
-//! - is_stateless, partition_key
-//! - event_counters, function_names, get_function, get_timers
+//! - partition_key
+//! - function_names, get_function, get_timers
 //! - add_filter on existing stream
 //! - set_variable on mutable vs immutable
 //! - load_with_source (semantic validation)
@@ -111,9 +111,9 @@ fn benchmark_engine_sync_batch() {
     ];
     engine.process_batch_sync(events).unwrap();
 
-    let (inp, outp) = engine.event_counters();
-    assert_eq!(inp, 3);
-    assert!(outp >= 3);
+    let metrics = engine.metrics();
+    assert_eq!(metrics.events_processed, 3);
+    assert!(metrics.output_events_emitted >= 3);
 }
 
 // ===========================================================================
@@ -176,11 +176,11 @@ fn metrics_track_events_and_streams() {
 }
 
 // ===========================================================================
-// 6. event_counters
+// 6. Events in and out
 // ===========================================================================
 
 #[test]
-fn event_counters_match_metrics() {
+fn metrics_count_one_event_in_and_out() {
     let code = r"
         stream S = Tick
             .emit(x: x)
@@ -194,44 +194,9 @@ fn event_counters_match_metrics() {
         .process(Event::new("Tick").with_field("x", Value::Int(1)))
         .unwrap();
 
-    let (inp, outp) = engine.event_counters();
-    assert_eq!(inp, 1);
-    assert_eq!(outp, 1);
-}
-
-// ===========================================================================
-// 8. is_stateless — stateless pipeline detection
-// ===========================================================================
-
-#[test]
-fn is_stateless_for_filter_emit_pipeline() {
-    let code = r"
-        stream S = Tick
-            .where(x > 0)
-            .emit(x: x)
-    ";
-    let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel();
-    let mut engine = Engine::new(tx);
-    engine.load(&program).expect("load");
-
-    assert!(engine.is_stateless());
-}
-
-#[test]
-fn is_stateless_false_with_window() {
-    let code = r"
-        stream S = Tick
-            .window(5)
-            .aggregate(cnt: count())
-            .emit(cnt: cnt)
-    ";
-    let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel();
-    let mut engine = Engine::new(tx);
-    engine.load(&program).expect("load");
-
-    assert!(!engine.is_stateless());
+    let metrics = engine.metrics();
+    assert_eq!(metrics.events_processed, 1);
+    assert_eq!(metrics.output_events_emitted, 1);
 }
 
 // ===========================================================================
@@ -592,8 +557,7 @@ fn process_batch_sync_empty() {
     // Empty batch should be a no-op
     let result = engine.process_batch(vec![]);
     assert!(result.is_ok());
-    let (inp, _) = engine.event_counters();
-    assert_eq!(inp, 0);
+    assert_eq!(engine.metrics().events_processed, 0);
 }
 
 // ===========================================================================

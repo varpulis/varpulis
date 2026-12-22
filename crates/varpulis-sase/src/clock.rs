@@ -69,12 +69,6 @@ impl Timestamp {
     pub fn from_datetime(dt: DateTime<Utc>) -> Self {
         Self(dt)
     }
-
-    /// Returns nanoseconds since epoch (for snapshot export), held to what
-    /// an `i64` holds ([`varpulis_core::time_range::nanos`]).
-    pub fn as_nanos_since_epoch(&self) -> i64 {
-        varpulis_core::time_range::nanos(self.0)
-    }
 }
 
 impl std::ops::Add<Duration> for Timestamp {

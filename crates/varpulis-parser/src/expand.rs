@@ -1,168 +1,518 @@
-use crate::source_map::{lines_with_offsets, OffsetMap, SourceMap};
+use std::borrow::Cow;
+use std::iter::Peekable;
+use std::ops::Range;
 
-/// Maximum number of iterations per for loop to prevent resource exhaustion.
-const MAX_LOOP_ITERATIONS: i64 = 10_000;
-/// Maximum number of expansion passes to prevent infinite expansion.
-const MAX_EXPANSION_PASSES: usize = 10;
+use pest::Parser;
 
-/// Compile-time expansion of top-level for loops.
+use crate::error::{ParseError, ParseResult};
+use crate::opaque::{lines, Kind, Line};
+use crate::pest_parser::{does_not_fit, Rule, VarpulisParser};
+use crate::source_map::{OffsetMap, SourceMap};
+
+/// The most values one loop takes.
+const MAX_LOOP_VALUES: i128 = 10_000;
+
+/// The most levels declaration loops nest, one in the body of another. Each
+/// level is a pass over the text.
+const MAX_LOOP_LEVELS: usize = 9;
+
+/// The most bytes the loops of one program write, over all the levels they
+/// nest: the copies of their bodies, and the record of where each piece of a
+/// copy comes from ([`OffsetMap::size`]).
 ///
-/// Expands `for VAR in START..END:` at indent level 0 into repeated copies
-/// of the body with `{VAR}` replaced by each integer value.
+/// A loop in a loop's body multiplies the copies, so the number of values
+/// bounds one loop and not a program: this does. The text outside the loops
+/// does not count, since a level writes it once.
 ///
-/// Runs iteratively until no top-level for loops remain (handles nesting).
-/// Returns an error if expansion limits are exceeded.
+/// It is about a hundred times what the loops of the repository's programs
+/// write.
+const MAX_EXPANSION: usize = 1_500_000;
+
+/// Compile-time expansion of declaration loops.
+///
+/// A `for VAR in START..END:` at the start of a line (or `START..=END`) is
+/// replaced by its body, copied once for each integer of the range, with the
+/// value written for each `{VAR}`. The body is the indented lines after it,
+/// up to the first line of code that is not indented, and a copy leaves out
+/// the indentation of the body's first line of code, which every line of
+/// code in it must begin with. A line that begins inside a string or a
+/// `/* */` comment is content: it is copied whole, and its code is indented
+/// as the line where the comment begins. A line that holds only a comment and
+/// is not indented as the code is, is copied whole too.
+///
+/// A loop in a loop's body is expanded in its turn. A program whose loops
+/// write past the bounds, or that has a loop that cannot be expanded, is
+/// refused with an error that gives the line.
 pub fn expand_declaration_loops(source: &str) -> Result<String, String> {
-    expand_declaration_loops_mapped(source).map(|(expanded, _)| expanded)
+    expand_declaration_loops_mapped(source)
+        .map(|(expanded, _)| expanded.into_owned())
+        .map_err(|error| error.to_string())
 }
 
 /// [`expand_declaration_loops`], with the maps from its output back to
-/// `source`, one per expansion pass that changed the text.
+/// `source`, one for each level of loops it expanded.
 ///
 /// A copied line maps byte for byte; a substituted `{VAR}` stands for the
 /// `{VAR}` it replaced, so a position in an expanded copy of a loop body
 /// lands in the body the user wrote. Each map records where each copy of a
 /// body sits in its output ([`SourceMap::pass_holds`]).
-pub(crate) fn expand_declaration_loops_mapped(source: &str) -> Result<(String, SourceMap), String> {
-    let mut result = source.to_string();
-    let mut map = SourceMap::default();
-    for pass in 0..MAX_EXPANSION_PASSES {
-        let (expanded, pass_map) = expand_one_pass(&result)?;
-        if expanded == result {
-            return Ok((result, map));
-        }
-        result = expanded;
-        map.then(pass_map);
-        if pass == MAX_EXPANSION_PASSES - 1 {
-            return Err(format!(
-                "Expansion limit exceeded: more than {MAX_EXPANSION_PASSES} passes required"
-            ));
-        }
-    }
-    Ok((result, map))
+pub(crate) fn expand_declaration_loops_mapped(
+    source: &str,
+) -> ParseResult<(Cow<'_, str>, SourceMap)> {
+    expand_within(source, MAX_EXPANSION)
 }
 
-fn expand_one_pass(source: &str) -> Result<(String, OffsetMap), String> {
-    let lines: Vec<(usize, &str, usize)> = lines_with_offsets(source).collect();
-    let mut result = String::new();
-    let mut map = OffsetMap::new(source.len());
-    let mut i = 0;
-
-    // Write the `\n` that ends a copied line, standing for the line's own
-    // terminator (`\n`, `\r\n`, or none on the last line).
-    let end_line = |result: &mut String, map: &mut OffsetMap, at: usize, len: usize| {
-        result.push('\n');
-        if len == 1 {
-            map.copy(at, 1);
-        } else {
-            map.stand_in(1, at, len);
-        }
+/// Expand the loops of `source`, which write at most `cap` bytes in all.
+fn expand_within(source: &str, cap: usize) -> ParseResult<(Cow<'_, str>, SourceMap)> {
+    let mut expansion = Expansion {
+        source,
+        map: SourceMap::default(),
+        levels: 0,
+        cap,
+        left: cap,
     };
+    let mut text = Cow::Borrowed(source);
+    while let Some((expanded, map)) = expansion.expand_level(&text)? {
+        text = Cow::Owned(expanded);
+        expansion.map.then(map);
+        expansion.levels += 1;
+    }
+    Ok((text, expansion.map))
+}
 
-    while i < lines.len() {
-        let (line_start, line, terminator) = lines[i];
-        let indent = line.len() - line.trim_start().len();
-        let trimmed = line.trim();
+/// An expansion under way.
+struct Expansion<'s> {
+    source: &'s str,
+    /// From the text the levels expanded so far wrote back to `source`.
+    map: SourceMap,
+    /// How many levels of loops are expanded.
+    levels: usize,
+    /// The bytes the loops may write in all, and those left.
+    cap: usize,
+    left: usize,
+}
 
-        if indent == 0 && is_declaration_for(trimmed) {
-            if let Some((var, start, end)) = parse_for_range(trimmed) {
-                if end - start > MAX_LOOP_ITERATIONS {
-                    return Err(format!(
-                        "For loop range too large: {}..{} ({} iterations, max {})",
-                        start,
-                        end,
-                        end - start,
-                        MAX_LOOP_ITERATIONS
-                    ));
-                }
-                // Collect body: lines with indent > 0 until we hit indent 0
-                let body_start = i + 1;
-                let mut body_end = body_start;
-                let mut body_indent: Option<usize> = None;
-
-                while body_end < lines.len() {
-                    let bl = lines[body_end].1;
-                    if bl.trim().is_empty() {
-                        body_end += 1;
-                        continue;
-                    }
-                    let bi = bl.len() - bl.trim_start().len();
-                    if bi == 0 {
-                        break;
-                    }
-                    if body_indent.is_none() {
-                        body_indent = Some(bi);
-                    }
-                    body_end += 1;
-                }
-
-                let strip = body_indent.unwrap_or(4);
-                let pattern = format!("{{{var}}}");
-
-                for val in start..end {
-                    let val = val.to_string();
-                    let pass_start = result.len();
-                    for &(bl_start, bl, bl_terminator) in &lines[body_start..body_end] {
-                        let bl_end = bl_start + bl.len();
-                        if bl.trim().is_empty() {
-                            end_line(&mut result, &mut map, bl_end, bl_terminator);
-                            continue;
-                        }
-                        let stripped = bl.get(strip..).unwrap_or_else(|| bl.trim_start());
-                        let mut at = bl_end - stripped.len();
-                        // Copy the line, putting the value in for each `{VAR}`.
-                        for (k, piece) in stripped.split(pattern.as_str()).enumerate() {
-                            if k > 0 {
-                                result.push_str(&val);
-                                map.stand_in(val.len(), at, pattern.len());
-                                at += pattern.len();
-                            }
-                            result.push_str(piece);
-                            map.copy(at, piece.len());
-                            at += piece.len();
-                        }
-                        end_line(&mut result, &mut map, bl_end, bl_terminator);
-                    }
-                    map.pass_from(pass_start);
-                }
-
-                i = body_end;
+impl<'s> Expansion<'s> {
+    /// Expand the loops that no other loop holds in `text`, or give `None`
+    /// when it has none.
+    fn expand_level(&mut self, text: &str) -> ParseResult<Option<(String, OffsetMap)>> {
+        // Most programs have no line that could start one.
+        let starts_a_line = |(at, _): (usize, &str)| {
+            let before = &text[..at];
+            before.is_empty() || before.ends_with('\n') || before.trim_end().ends_with("*/")
+        };
+        if !text.match_indices("for ").any(starts_a_line) {
+            return Ok(None);
+        }
+        let mut out = Output {
+            text: String::new(),
+            map: OffsetMap::new(text.len()),
+        };
+        let mut found = false;
+        let mut lines = lines(text).peekable();
+        while let Some(line) = lines.next() {
+            // A comment left open on the line would end in the body.
+            let header = if line.indentation == Some("") && line.open.is_none() {
+                read_header(line.code_text())
+            } else {
+                None
+            };
+            let (Some(header), Some((from, _))) = (header, line.code) else {
+                out.line(&line, line.text);
                 continue;
+            };
+            found = true;
+            let at = line.start + from;
+            if from > 0 {
+                // The comment before the `for` stays.
+                out.copy(line.start, &line.text[..from]);
+                out.end_line(&line);
+            }
+            if self.levels == MAX_LOOP_LEVELS {
+                return Err(self.refuse(
+                    at,
+                    format!("declaration loops nest at most {MAX_LOOP_LEVELS} levels deep"),
+                    None,
+                ));
+            }
+            let values = header
+                .values()
+                .map_err(|(message, hint)| self.refuse(at, message, hint))?;
+            let (body, after) = self.read_body(&line, &mut lines)?;
+            let wrote = out.size();
+            body.copy(
+                header.var,
+                values,
+                &mut out,
+                wrote.saturating_add(self.left),
+            )
+            .map_err(|Full| {
+                self.refuse(
+                    at,
+                    format!(
+                        "this `for` loop takes the program past the {} bytes its \
+                             declaration loops may write",
+                        self.cap
+                    ),
+                    Some(
+                        "give the loops fewer values, or a shorter body; what they write is \
+                             every copy of their bodies and a record of where it comes from"
+                            .to_string(),
+                    ),
+                )
+            })?;
+            self.left -= out.size() - wrote;
+            for line in after {
+                out.line(&line, line.text);
             }
         }
-
-        result.push_str(line);
-        map.copy(line_start, line.len());
-        end_line(&mut result, &mut map, line_start + line.len(), terminator);
-        i += 1;
+        Ok(found.then_some((out.text, out.map)))
     }
-    Ok((result, map))
+
+    /// The body of the loop at `header`, read from the lines after it, and
+    /// the lines read past it, which hold no code.
+    ///
+    /// The first line of code that is not indented ends the body, and each
+    /// line of code in it begins with the indentation of the first. A line
+    /// that begins inside a string or a comment goes with the line that
+    /// opened it, whose indentation is the one that counts. A comment that is
+    /// not indented is in the body when code of the body comes after it.
+    fn read_body<'t>(
+        &self,
+        header: &Line<'t>,
+        lines: &mut Peekable<impl Iterator<Item = Line<'t>>>,
+    ) -> ParseResult<(Body<'t>, Vec<Line<'t>>)> {
+        let mut read: Vec<Line<'t>> = Vec::new();
+        // How many of the lines read are in the body.
+        let mut held = 0;
+        // The body's first line of code, or the one the comment before it
+        // begins.
+        let mut first: Option<Line<'t>> = None;
+        // The last line read that is not content, which the content goes
+        // with, and whether it is not indented.
+        let mut begins = *header;
+        let mut at_margin = true;
+        while let Some(&line) = lines.peek() {
+            if !line.content {
+                begins = line;
+                at_margin = line.blanks().is_empty();
+            }
+            // The first code of the line, or of the ones its comment runs on.
+            if let Some(blanks) = line.indentation {
+                if at_margin {
+                    break;
+                }
+                let first = first.get_or_insert(begins);
+                if !blanks.starts_with(first.blanks()) {
+                    return Err(self.refuse_indentation(header, first, &begins));
+                }
+            }
+            let follows = held == read.len();
+            if line.code.is_some() || (follows && (!at_margin || line.text.is_empty())) {
+                held = read.len() + 1;
+            }
+            read.push(line);
+            lines.next();
+        }
+        let after = read.split_off(held);
+        // Two copies of a string without an end would close each other's.
+        if let Some(open) = read.last().and_then(|line| line.open) {
+            let (what, mark) = match open.kind {
+                Kind::String => ("string", &self.source[self.map.position(open.start)..][..1]),
+                _ => ("comment", "*/"),
+            };
+            return Err(self.refuse(
+                open.start,
+                format!(
+                    "a {what} that starts in the body of the `for` loop on line {} has no end",
+                    self.line(header.start)
+                ),
+                Some(format!("close it with `{mark}`")),
+            ));
+        }
+        Ok((
+            Body {
+                lines: read,
+                indentation: first.map_or("", |line| line.blanks()),
+            },
+            after,
+        ))
+    }
+
+    /// `line`, in the body of the loop at `header`, begins with other blanks
+    /// than the body's `first` line of code.
+    fn refuse_indentation(&self, header: &Line, first: &Line, line: &Line) -> ParseError {
+        let want = blanks_in_words(self.blanks(first));
+        let has = blanks_in_words(self.blanks(line));
+        self.refuse(
+            line.start + line.blanks().len(),
+            format!(
+                "in the body of the `for` loop on line {}, a line begins with the indentation \
+                 of the first, line {}: {want}; this one begins with {has}",
+                self.line(header.start),
+                self.line(first.start),
+            ),
+            Some(format!(
+                "indent it with {want}, then more if it needs it; a line that is not indented \
+                 is after the loop"
+            )),
+        )
+    }
+
+    /// The blanks `line`, one of the text being read, begins with in the
+    /// source: an outer loop's copy leaves out its own.
+    fn blanks(&self, line: &Line) -> &'s str {
+        let end = self.map.position(line.start + line.blanks().len());
+        let start = self.source[..end].rfind('\n').map_or(0, |n| n + 1);
+        &self.source[start..end]
+    }
+
+    /// The line of the source that holds `at`, a position in the text being
+    /// read.
+    fn line(&self, at: usize) -> usize {
+        varpulis_core::validate::diagnostic_position(self.source, self.map.position(at)).0
+    }
+
+    /// An error at `at`, a position in the text being read.
+    fn refuse(&self, at: usize, message: String, hint: Option<String>) -> ParseError {
+        ParseError::at_location(self.source, self.map.position(at), message, hint)
+    }
 }
 
-/// Check if a trimmed line looks like a compile-time for loop.
-/// Must start with `for `, contain `..` (range), and end with `:`.
-fn is_declaration_for(trimmed: &str) -> bool {
-    trimmed.starts_with("for ") && trimmed.ends_with(':') && trimmed.contains("..")
+/// The text one level's expansion writes, and where each byte comes from.
+struct Output {
+    text: String,
+    map: OffsetMap,
 }
 
-/// Parse `for VAR in START..END:` or `for VAR in START..=END:`
-fn parse_for_range(trimmed: &str) -> Option<(&str, i64, i64)> {
-    let rest = trimmed.strip_prefix("for ")?.strip_suffix(':')?;
+/// The loops have written all the bytes they may.
+struct Full;
+
+impl Output {
+    /// Copy `text`, which is at `at` in the input.
+    fn copy(&mut self, at: usize, text: &str) {
+        self.text.push_str(text);
+        self.map.copy(at, text.len());
+    }
+
+    /// Write the `\n` that ends a copy of `line`, standing for the line's
+    /// own terminator (`\n`, `\r\n`, or none on the last line).
+    fn end_line(&mut self, line: &Line) {
+        let at = line.start + line.text.len();
+        if line.terminator == 1 {
+            self.copy(at, "\n");
+        } else {
+            self.text.push('\n');
+            self.map.stand_in(1, at, line.terminator);
+        }
+    }
+
+    /// Copy `text`, the end of `line`, and end the line.
+    fn line(&mut self, line: &Line, text: &str) {
+        self.copy(line.start + line.text.len() - text.len(), text);
+        self.end_line(line);
+    }
+
+    /// What is written, in bytes: the text and its map.
+    fn size(&self) -> usize {
+        self.text.len() + self.map.size()
+    }
+}
+
+/// The body of a loop.
+struct Body<'t> {
+    lines: Vec<Line<'t>>,
+    /// The indentation of its first line of code, which a copy leaves out.
+    indentation: &'t str,
+}
+
+impl<'t> Body<'t> {
+    /// `line`, one of the body's, without the indentation of the first.
+    fn kept(&self, line: &Line<'t>) -> &'t str {
+        if line.content {
+            line.text
+        } else if line.text.trim().is_empty() {
+            ""
+        } else {
+            // Only a comment may be indented otherwise.
+            line.text
+                .strip_prefix(self.indentation)
+                .unwrap_or(line.text)
+        }
+    }
+
+    /// Copy the body once for each of `values`, written for each `{var}`,
+    /// until `out` is past `limit` bytes.
+    fn copy(
+        &self,
+        var: &str,
+        values: Range<i64>,
+        out: &mut Output,
+        limit: usize,
+    ) -> Result<(), Full> {
+        if self.lines.is_empty() {
+            return Ok(());
+        }
+        let pattern = format!("{{{var}}}");
+        // What each copy takes of a line, so that it reads what it writes.
+        let kept: Vec<&str> = self.lines.iter().map(|line| self.kept(line)).collect();
+        for value in values {
+            let value = value.to_string();
+            let start = out.text.len();
+            for (line, text) in self.lines.iter().zip(&kept) {
+                let mut at = line.start + line.text.len() - text.len();
+                for (i, piece) in text.split(pattern.as_str()).enumerate() {
+                    if i > 0 {
+                        out.text.push_str(&value);
+                        out.map.stand_in(value.len(), at, pattern.len());
+                        at += pattern.len();
+                    }
+                    out.copy(at, piece);
+                    at += piece.len();
+                    if out.size() > limit {
+                        return Err(Full);
+                    }
+                }
+                out.end_line(line);
+            }
+            out.map.pass_from(start);
+        }
+        if out.size() > limit {
+            return Err(Full);
+        }
+        Ok(())
+    }
+}
+
+/// The first line of a declaration loop, `for VAR in START..END:` or
+/// `START..=END`, as written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Header<'t> {
+    var: &'t str,
+    range: &'t str,
+    start: &'t str,
+    end: &'t str,
+    /// The range holds its end.
+    inclusive: bool,
+}
+
+/// The declaration loop that `code`, a line's, starts, or `None` when it
+/// starts none. The grammar reads the line then, and refuses a `for` at the
+/// top level.
+fn read_header(code: &str) -> Option<Header<'_>> {
+    let rest = code.strip_prefix("for ")?.strip_suffix(':')?;
     let (var, range) = rest.split_once(" in ")?;
-    let var = var.trim();
-    let range = range.trim();
+    let (start, end, inclusive) = match range.split_once("..=") {
+        Some((start, end)) => (start, end, true),
+        None => {
+            let (start, end) = range.split_once("..")?;
+            (start, end, false)
+        }
+    };
+    let is_integer = |text: &str| {
+        let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    };
+    let (start, end) = (start.trim(), end.trim());
+    (is_integer(start) && is_integer(end)).then_some(Header {
+        var: var.trim(),
+        range: range.trim(),
+        start,
+        end,
+        inclusive,
+    })
+}
 
-    if let Some((s, e)) = range.split_once("..=") {
-        let start: i64 = s.trim().parse().ok()?;
-        let end: i64 = e.trim().parse().ok()?;
-        Some((var, start, end + 1))
-    } else if let Some((s, e)) = range.split_once("..") {
-        let start: i64 = s.trim().parse().ok()?;
-        let end: i64 = e.trim().parse().ok()?;
-        Some((var, start, end))
-    } else {
-        None
+impl Header<'_> {
+    /// The values the loop's variable takes, or why the loop cannot be
+    /// expanded, and what to write.
+    fn values(&self) -> Result<Range<i64>, (String, Option<String>)> {
+        let Self { var, range, .. } = self;
+        if !is_identifier(var) {
+            return Err((
+                format!("the variable of a `for` loop is a name, and `{var}` is not one"),
+                Some(
+                    "a name holds letters, digits and `_`, does not start with a digit, and is \
+                     not `if`, `then` or `else`"
+                        .to_string(),
+                ),
+            ));
+        }
+        let bound = |text: &str| {
+            text.parse::<i64>().map_err(|_| {
+                let what = "the bound of a `for` loop";
+                (does_not_fit(text, what, i64::MIN, i64::MAX), None)
+            })
+        };
+        let start = bound(self.start)?;
+        let last = bound(self.end)?;
+        if last < start {
+            return Err((
+                format!("the range `{range}` ends before it starts"),
+                Some("a loop counts up, from the lower bound to the higher".to_string()),
+            ));
+        }
+        let end = if self.inclusive {
+            last.checked_add(1).ok_or_else(|| {
+                (
+                    format!(
+                        "`{range}` holds the largest integer, and a loop ends after its last value"
+                    ),
+                    Some(format!(
+                        "the last value of a loop is at most {}",
+                        i64::MAX - 1
+                    )),
+                )
+            })?
+        } else {
+            last
+        };
+        let count = value_count(start, end);
+        if count > MAX_LOOP_VALUES {
+            return Err((
+                format!(
+                    "the range `{range}` holds {count} values, and a `for` loop takes at most \
+                     {MAX_LOOP_VALUES}"
+                ),
+                None,
+            ));
+        }
+        Ok(start..end)
     }
+}
+
+/// How many integers `start..end` holds, for any bounds that count up.
+fn value_count(start: i64, end: i64) -> i128 {
+    i128::from(end) - i128::from(start)
+}
+
+/// Whether `text` is an identifier, as the grammar reads one.
+fn is_identifier(text: &str) -> bool {
+    VarpulisParser::parse(Rule::identifier, text)
+        .is_ok_and(|mut pairs| pairs.next().is_some_and(|pair| pair.as_str() == text))
+}
+
+/// An indentation in words: `4 spaces`, `1 tab and 2 spaces`. Of one that
+/// changes blanks many times, the first few.
+fn blanks_in_words(blanks: &str) -> String {
+    let mut words: Vec<String> = Vec::new();
+    let mut rest = blanks;
+    while let Some(blank) = rest.chars().next() {
+        if words.len() == 4 {
+            words.push("more".to_string());
+            break;
+        }
+        let after = rest.trim_start_matches(blank);
+        let n = rest[..rest.len() - after.len()].chars().count();
+        let name = match blank {
+            ' ' => "space",
+            '\t' => "tab",
+            _ => "other blank",
+        };
+        words.push(format!("{n} {name}{}", if n == 1 { "" } else { "s" }));
+        rest = after;
+    }
+    words.join(" and ")
 }
 
 #[cfg(test)]
@@ -322,41 +672,307 @@ mod tests {
         assert_eq!(output.trim(), "context c0");
     }
 
-    #[test]
-    fn test_parse_for_range_exclusive() {
-        assert_eq!(parse_for_range("for x in 0..5:"), Some(("x", 0, 5)));
+    /// The values of the loop `code` starts, or why it has none.
+    fn values(code: &str) -> Result<Range<i64>, String> {
+        let header = read_header(code).unwrap_or_else(|| panic!("no loop: {code}"));
+        header.values().map_err(|(message, _)| message)
     }
 
     #[test]
-    fn test_parse_for_range_inclusive() {
-        assert_eq!(parse_for_range("for x in 0..=5:"), Some(("x", 0, 6)));
+    fn a_header_gives_its_variable_and_its_values() {
+        for (code, var, range) in [
+            ("for x in 0..5:", "x", 0..5),
+            ("for x in 0..=5:", "x", 0..6),
+            ("for x in -3..3:", "x", -3..3),
+            ("for x in -3 ..= -1 :", "x", -3..0),
+            ("for _row2  in  +1 .. 007:", "_row2", 1..7),
+            ("for in in 0..2:", "in", 0..2),
+        ] {
+            assert_eq!(read_header(code).unwrap().var, var, "{code}");
+            assert_eq!(values(code), Ok(range), "{code}");
+        }
     }
 
     #[test]
-    fn test_parse_for_range_negative_start() {
-        assert_eq!(parse_for_range("for x in -3..3:"), Some(("x", -3, 3)));
+    fn a_line_without_a_range_of_integers_is_not_a_header() {
+        for code in [
+            "for i in items:",
+            "for x 0..5:",
+            "for x in a..b:",
+            "for x in 0..n:",
+            "for x in 0..5",
+            "for x in 0...5:",
+            "for x in 0..1.5:",
+            "for x in ..5:",
+            "for x in 5..:",
+            "forward(x)",
+            "# for i in 0..3:",
+            "",
+        ] {
+            assert_eq!(read_header(code), None, "{code}");
+        }
     }
 
     #[test]
-    fn test_parse_for_range_invalid_no_in() {
-        assert_eq!(parse_for_range("for x 0..5:"), None);
+    fn a_range_is_counted_without_wrapping() {
+        let all = 1_i128 << 64;
+        for (start, end, count) in [
+            (0, 5, 5),
+            (3, 3, 0),
+            (-2, 1, 3),
+            (i64::MIN, i64::MAX, all - 1),
+            (i64::MIN, i64::MIN, 0),
+            (i64::MIN, 0, 1_i128 << 63),
+        ] {
+            assert_eq!(value_count(start, end), count, "{start}..{end}");
+        }
     }
 
     #[test]
-    fn test_parse_for_range_invalid_non_integer() {
-        assert_eq!(parse_for_range("for x in a..b:"), None);
+    fn a_loop_takes_a_range_it_can_count_through() {
+        assert_eq!(values("for x in 0..10000:"), Ok(0..10_000));
+        assert_eq!(values("for x in 1..=10000:"), Ok(1..10_001));
+        // `START..END` holds no value when it ends where it starts, and
+        // `START..=END` one.
+        assert_eq!(values("for x in 3..3:"), Ok(3..3));
+        assert_eq!(values("for x in 3..=3:"), Ok(3..4));
+        let largest = i64::MAX - 1;
+        assert_eq!(
+            values(&format!("for x in {largest}..={largest}:")),
+            Ok(largest..i64::MAX)
+        );
+        for (range, message) in [
+            (
+                "0..10001",
+                "holds 10001 values, and a `for` loop takes at most 10000",
+            ),
+            (
+                "0..=10000",
+                "holds 10001 values, and a `for` loop takes at most 10000",
+            ),
+            ("3..2", "ends before it starts"),
+            ("3..=2", "ends before it starts"),
+            ("-1..=-5", "ends before it starts"),
+            (
+                "9223372036854775807..-9223372036854775808",
+                "ends before it starts",
+            ),
+        ] {
+            assert_eq!(
+                values(&format!("for x in {range}:")),
+                Err(format!("the range `{range}` {message}"))
+            );
+        }
+        for range in [
+            "0..=9223372036854775807",
+            "9223372036854775807..=9223372036854775807",
+        ] {
+            assert_eq!(
+                values(&format!("for x in {range}:")),
+                Err(format!(
+                    "`{range}` holds the largest integer, and a loop ends after its last value"
+                ))
+            );
+        }
+        for (range, bound) in [
+            ("0..9223372036854775808", "9223372036854775808"),
+            ("-9223372036854775809..0", "-9223372036854775809"),
+        ] {
+            assert_eq!(
+                values(&format!("for x in {range}:")),
+                Err(format!(
+                    "`{bound}` does not fit: the bound of a `for` loop goes from \
+                     -9223372036854775808 to 9223372036854775807"
+                ))
+            );
+        }
     }
 
     #[test]
-    fn test_is_declaration_for_positive() {
-        assert!(is_declaration_for("for i in 0..3:"));
-        assert!(is_declaration_for("for row in 0..=4:"));
+    fn a_loops_variable_is_a_name() {
+        for var in [
+            "",
+            "(a, b)",
+            "1x",
+            "a-b",
+            "a b",
+            "if",
+            "`a`",
+            "é",
+            "i /* x */",
+        ] {
+            assert_eq!(
+                values(&format!("for {var} in 0..2:")),
+                Err(format!(
+                    "the variable of a `for` loop is a name, and `{var}` is not one"
+                ))
+            );
+        }
+    }
+
+    /// What the loops of `source` write, in bytes: the least cap that
+    /// accepts it.
+    fn written(source: &str) -> usize {
+        let (mut refused, mut accepted) = (0, 1 << 20);
+        assert!(expand_within(source, accepted).is_ok(), "{source}");
+        while accepted - refused > 1 {
+            let cap = usize::midpoint(accepted, refused);
+            if expand_within(source, cap).is_ok() {
+                accepted = cap;
+            } else {
+                refused = cap;
+            }
+        }
+        accepted
+    }
+
+    /// The line an error gives, and its message.
+    fn refusal(source: &str, cap: usize) -> (usize, String) {
+        match expand_within(source, cap) {
+            Err(ParseError::Located { line, message, .. }) => (line, message),
+            other => panic!("{other:?} for {source}"),
+        }
+    }
+
+    /// Bytes of the record of a copy, and of one piece of it.
+    const COPY: usize = 16;
+    const PIECE: usize = 48;
+
+    #[test]
+    fn what_the_loops_write_is_the_text_of_the_copies_and_their_record() {
+        // `context c`, the value, and the line's end.
+        let one = "context c0\n".len() + 3 * PIECE + COPY;
+        assert_eq!(written("for i in 0..1:\n    context c{i}\n"), one);
+        assert_eq!(written("for i in 0..3:\n    context c{i}\n"), 3 * one);
+        // The text outside the loops does not count, before, between or after.
+        let around = "let a = 1\n".repeat(50);
+        assert_eq!(
+            written(&format!(
+                "{around}for i in 0..3:\n    context c{{i}}\n{around}for i in 0..2:\n    context d{{i}}\n{around}"
+            )),
+            5 * one
+        );
+        // A piece without the variable is one with the line's end after it.
+        assert_eq!(
+            written("for i in 0..3:\n    context plain\n"),
+            3 * ("context plain\n".len() + PIECE + COPY)
+        );
+        // Two copies of the inner loop's lines, its first, then `    context
+        // c`, the value and `{j}`; and what that loop writes in each: every
+        // level counts.
+        let outer = "for j in 0..3:\n    context c0{j}\n".len() + 4 * PIECE + COPY;
+        let inner = "context c00\n".len() + 3 * PIECE + COPY;
+        assert_eq!(
+            written("for i in 0..2:\n    for j in 0..3:\n        context c{i}{j}\n"),
+            2 * outer + 2 * 3 * inner
+        );
     }
 
     #[test]
-    fn test_is_declaration_for_negative() {
-        assert!(!is_declaration_for("for i in items:"));
-        assert!(!is_declaration_for("forward(x)"));
-        assert!(!is_declaration_for("# for i in 0..3:"));
+    fn a_program_whose_loops_write_past_the_cap_is_refused_at_the_loop() {
+        let past = |cap| {
+            format!(
+                "this `for` loop takes the program past the {cap} bytes its declaration loops \
+                 may write"
+            )
+        };
+        let one = "context c0\n".len() + 3 * PIECE + COPY;
+        let source = "for i in 0..3:\n    context c{i}\n";
+        assert!(expand_within(source, 3 * one).is_ok());
+        let cap = 3 * one - 1;
+        assert_eq!(refusal(source, cap), (1, past(cap)));
+        // The loops share it: the second goes past it.
+        let two = format!("{source}let a = 1\nfor i in 0..1:\n    context d{{i}}\n");
+        assert!(expand_within(&two, 4 * one).is_ok());
+        let cap = 4 * one - 1;
+        assert_eq!(refusal(&two, cap), (4, past(cap)));
+        // Loops in loops share it too: the outer one leaves the others less.
+        let nest = "let a = 1\nfor i in 0..4:\n    for j in 0..4:\n        for k in 0..4:\n            context c{i}{j}{k}\n";
+        for (cap, line) in [(1 << 10, 2), (1 << 11, 3), (1 << 13, 4)] {
+            assert_eq!(refusal(nest, cap), (line, past(cap)));
+        }
+        assert!(expand_within(nest, 1 << 14).is_ok());
+        // A body of many lines.
+        let wide = format!("for i in 0..20:\n{}", "    let a = 1\n".repeat(20));
+        assert_eq!(refusal(&wide, 1 << 12), (1, past(1 << 12)));
+        // A line of many pieces.
+        let long = format!("for i in 0..2:\n    f({})\n", "{i},".repeat(100));
+        assert_eq!(refusal(&long, 1 << 10), (1, past(1 << 10)));
+        // Copies of a body that writes the least.
+        assert_eq!(refusal("for i in 0..100:\n\n", 1 << 10), (1, past(1 << 10)));
+    }
+
+    /// The copying stops where it goes past the cap: past it by a piece at
+    /// most, however long the line or the body.
+    #[test]
+    fn copying_stops_at_the_cap() {
+        let source = format!("{}\n{}\n", "{i},".repeat(50), "x".repeat(500));
+        let body = Body {
+            lines: lines(&source).collect(),
+            indentation: "",
+        };
+        let mut out = Output {
+            text: String::new(),
+            map: OffsetMap::new(source.len()),
+        };
+        assert!(body.copy("i", 0..10, &mut out, 1000).is_err());
+        let size = out.size();
+        assert!(
+            1000 < size && size <= 1000 + 2 * PIECE + "0,".len(),
+            "{size}"
+        );
+    }
+
+    #[test]
+    fn a_program_without_a_loop_writes_nothing() {
+        for source in [
+            "",
+            "let a = 1",
+            "fn f():\r\n    for i in 0..3:\r\n        g(i)\r\n",
+            "for i in items:\n    f(i)\n",
+        ] {
+            let (expanded, map) = expand_within(source, 0).unwrap();
+            assert_eq!(expanded, source);
+            assert_eq!(map.position(source.len()), source.len());
+        }
+    }
+
+    /// `n` loops, each in the body of the one before.
+    fn nest(n: usize) -> String {
+        let mut source = String::new();
+        for level in 0..n {
+            source += &format!("{}for i{level} in 0..1:\n", " ".repeat(level));
+        }
+        source + &format!("{}context c\n", " ".repeat(n))
+    }
+
+    #[test]
+    fn loops_nest_at_most_nine_levels() {
+        assert_eq!(expand_declaration_loops(&nest(9)).unwrap(), "context c\n");
+        assert_eq!(
+            refusal(&nest(10), MAX_EXPANSION),
+            (
+                10,
+                "declaration loops nest at most 9 levels deep".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn an_indentation_is_told_in_words() {
+        for (blanks, words) in [
+            (" ", "1 space"),
+            ("    ", "4 spaces"),
+            ("\t", "1 tab"),
+            ("\t\t  ", "2 tabs and 2 spaces"),
+            (" \t ", "1 space and 1 tab and 1 space"),
+            ("\u{a0}\u{a0}", "2 other blanks"),
+            (
+                " \t \t  ",
+                "1 space and 1 tab and 1 space and 1 tab and more",
+            ),
+        ] {
+            assert_eq!(blanks_in_words(blanks), words);
+        }
     }
 }

@@ -1510,15 +1510,20 @@ fn an_emit_as_a_type_emits_that_type() {
 /// diamonds, each level doubled the paths the search walked: eighteen
 /// levels took a minute to load. This one has twenty-four, so a search
 /// that walks the paths of one start alone takes minutes too. A circle
-/// through the whole ladder is still found.
+/// through the whole ladder is still found. With its event declared or not:
+/// what a merge knows of its events is no longer than the program.
 #[test]
 fn a_ladder_of_diamonds_loads_at_once() {
-    let ladder = |closed: bool| {
-        let mut vpl = String::from(if closed {
+    let ladder = |declared: bool, closed: bool| {
+        let mut vpl = String::new();
+        if declared {
+            vpl += "event A:\n    x: int\n";
+        }
+        vpl += if closed {
             "stream S0 = merge(A, Out)\n    .where(x > 0)\n"
         } else {
             "stream S0 = A\n    .where(x > 0)\n"
-        });
+        };
         for level in 1..=24 {
             let below = level - 1;
             vpl += &format!(
@@ -1530,19 +1535,24 @@ fn a_ladder_of_diamonds_loads_at_once() {
     };
     let (sent, received) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let check = |vpl: &str| Program::check(vpl).map_err(|e| e.to_string());
-        let _ = sent.send((check(&ladder(false)), check(&ladder(true))));
+        for declared in [false, true] {
+            let check =
+                |closed| Program::check(&ladder(declared, closed)).map_err(|e| e.to_string());
+            let _ = sent.send((check(false), check(true)));
+        }
     });
-    let (open, closed) = received
-        .recv_timeout(std::time::Duration::from_secs(10))
-        .expect("checking the ladder took more than ten seconds");
-    assert_eq!(open, Ok(()));
-    let closed = closed.unwrap_err();
-    assert!(
-        closed.contains("streams read each other in a circle: ")
-            && closed.contains("S24 -> Out -> S0"),
-        "{closed}"
-    );
+    for _ in 0..2 {
+        let (open, closed) = received
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("checking the ladder took more than ten seconds");
+        assert_eq!(open, Ok(()));
+        let closed = closed.unwrap_err();
+        assert!(
+            closed.contains("streams read each other in a circle: ")
+                && closed.contains("S24 -> Out -> S0"),
+            "{closed}"
+        );
+    }
 }
 
 /// M2: `q.k` where no step is `q`. After the steps it reads nothing, as the

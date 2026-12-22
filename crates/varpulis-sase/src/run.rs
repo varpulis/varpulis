@@ -10,9 +10,10 @@ use varpulis_core::{time_range, Value};
 
 use super::and_op::AndState;
 use super::event_parts::EventParts;
+use super::fingerprint::Fingerprint;
 use super::kleene::KleeneCapture;
 use super::negation::NegationConstraint;
-use super::types::{SharedEvent, StackEntry};
+use super::types::{SharedEvent, StackEntry, TimeSemantics};
 use crate::clock::Timestamp;
 use crate::ExprEvaluator;
 
@@ -84,9 +85,11 @@ pub struct Run {
     /// ([`Run::pending_negations`]): its latest event's time when it began
     /// to watch them, the first event of the closure for an absence after a
     /// closure (`A -> all X -> NOT B -> C`). A forbidden event the run
-    /// hides is inside them when stamped at or after it
-    /// ([`Run::absence_sees`]).
+    /// hides is inside them when stamped at or after it.
     pub absences_from: Option<DateTime<Utc>>,
+    /// At a trend, or waiting for it: the fingerprint of the run's group,
+    /// once an event has asked for it. A checkpoint does not keep it.
+    pub fingerprint: Fingerprint,
 }
 
 /// A run's place in the family of runs following one `or`.
@@ -152,6 +155,7 @@ impl Default for Run {
             earliest_event_time: None,
             forbidden_let_pass: None,
             absences_from: None,
+            fingerprint: Fingerprint::default(),
         }
     }
 }
@@ -185,31 +189,7 @@ impl Run {
             earliest_event_time: None,
             forbidden_let_pass: None,
             absences_from: None,
-        }
-    }
-
-    /// Create a new run with event-time tracking
-    pub fn new_with_event_time(start_state: usize, event_timestamp: DateTime<Utc>) -> Self {
-        Self {
-            current_state: start_state,
-            stack: Vec::new(),
-            captured: FxHashMap::default(),
-            started_at: Timestamp::now(),
-            deadline: None,
-            event_time_started_at: Some(event_timestamp),
-            event_time_deadline: None,
-            event_time_within: None,
-            partition_key: None,
-            invalidated: false,
-            pending_negations: Vec::new(),
-            and_state: None,
-            kleene_capture: None,
-            seq: Self::next_seq(),
-            or_families: Vec::new(),
-            latest_event_time: None,
-            earliest_event_time: None,
-            forbidden_let_pass: None,
-            absences_from: None,
+            fingerprint: Fingerprint::default(),
         }
     }
 
@@ -242,22 +222,8 @@ impl Run {
     /// from the closure's first event (`A -> all X -> NOT B -> C`): a B
     /// stamped between two Xs is inside it. After a single step the absence
     /// starts at the run's latest event, and no hidden event is inside it.
-    pub fn absence_sees(
-        &self,
-        event: &varpulis_core::Event,
-        evaluator: Option<&dyn ExprEvaluator>,
-    ) -> bool {
-        self.absences_from
-            .is_none_or(|from| event.timestamp >= from)
-            && self
-                .pending_negations
-                .iter()
-                .any(|n| n.is_violated_by(event, &self.captured, evaluator))
-    }
-
-    /// [`Run::absence_sees`], the parts of each forbidden event's condition
-    /// that read the event alone being those the engine read once for the
-    /// event (`EventParts`).
+    /// The parts of each forbidden event's condition that read the event
+    /// alone are those the engine read once for the event (`EventParts`).
     pub(crate) fn absence_sees_in(
         &self,
         event: &varpulis_core::Event,
@@ -318,27 +284,9 @@ impl Run {
         }
     }
 
-    /// Set the partition key for SASEXT optimization.
-    pub fn with_partition(mut self, key: Value) -> Self {
-        self.partition_key = Some(key);
-        self
-    }
-
-    /// Set the wall-clock deadline for this run's WITHIN constraint.
-    pub fn with_deadline(mut self, deadline: Timestamp) -> Self {
-        self.deadline = Some(deadline);
-        self
-    }
-
     /// Set event-time deadline based on timeout duration. A deadline past
     /// the last instant the clocks hold is that instant
     /// ([`varpulis_core::time_range::add_std`]).
-    pub fn with_event_time_deadline(mut self, timeout: Duration) -> Self {
-        self.set_event_time_deadline(timeout);
-        self
-    }
-
-    /// [`Self::with_event_time_deadline`] in place.
     #[inline]
     pub(crate) fn set_event_time_deadline(&mut self, timeout: Duration) {
         if let Some(started_at) = self.event_time_started_at {
@@ -377,6 +325,7 @@ impl Run {
     /// Push a matched event onto the run's stack and update captured aliases.
     pub fn push(&mut self, event: SharedEvent, alias: Option<String>) {
         self.took(&event);
+        self.fingerprint = Fingerprint::default();
         if let Some(ref a) = alias {
             self.captured.insert(a.clone(), Arc::clone(&event));
         }
@@ -397,6 +346,7 @@ impl Run {
     /// watches the absences it waits out from `event` on.
     pub(crate) fn anchor_again(&mut self, event: SharedEvent, alias: Option<&str>, ts: Timestamp) {
         self.took(&event);
+        self.fingerprint = Fingerprint::default();
         if let Some(entry) = self.stack.last_mut() {
             if entry.alias.as_deref() != alias {
                 if let Some(former) = entry.alias.take() {
@@ -405,7 +355,12 @@ impl Run {
                 entry.alias = alias.map(str::to_string);
             }
             if let Some(alias) = &entry.alias {
-                self.captured.insert(alias.clone(), Arc::clone(&event));
+                match self.captured.get_mut(alias) {
+                    Some(held) => *held = Arc::clone(&event),
+                    None => {
+                        self.captured.insert(alias.clone(), Arc::clone(&event));
+                    }
+                }
             }
             entry.event = event;
             entry.timestamp = ts;
@@ -415,10 +370,59 @@ impl Run {
         }
     }
 
+    /// Become the run `event` opens at `state`, a step that takes it under
+    /// `alias`, in place of the run this one is, which holds one event: at
+    /// the pattern's first step, a run that waits for its trend's first
+    /// point moves the trend's base to the last event before it
+    /// (`SaseEngine::move_base`). Everything is as a new run has it, its
+    /// place among the runs created and its `within` ([`Run::starts`])
+    /// included; what it keeps is the room it holds its event in.
+    pub(crate) fn restart(
+        &mut self,
+        state: usize,
+        event: SharedEvent,
+        alias: Option<&str>,
+        semantics: TimeSemantics,
+        within: Option<Duration>,
+    ) {
+        debug_assert_eq!(self.stack.len(), 1, "the run holds its trend's base only");
+        let mut run = Self {
+            stack: std::mem::take(&mut self.stack),
+            captured: std::mem::take(&mut self.captured),
+            ..Self::new(state)
+        };
+        run.starts(semantics, event.timestamp, within);
+        run.anchor_again(event, alias, run.started_at);
+        *self = run;
+    }
+
+    /// Start the run's clock under `semantics`, at an event stamped `at`:
+    /// its start in event time, and its deadline when the pattern has a
+    /// `within`.
+    pub(crate) fn starts(
+        &mut self,
+        semantics: TimeSemantics,
+        at: DateTime<Utc>,
+        within: Option<Duration>,
+    ) {
+        match semantics {
+            TimeSemantics::ProcessingTime => {
+                self.deadline = within.map(|within| Timestamp::now() + within);
+            }
+            TimeSemantics::EventTime => {
+                self.event_time_started_at = Some(at);
+                if let Some(within) = within {
+                    self.set_event_time_deadline(within);
+                }
+            }
+        }
+    }
+
     /// PERF(Opt2): Push with a pre-captured timestamp to avoid per-event Timestamp::now()
     #[inline]
     pub fn push_at(&mut self, event: SharedEvent, alias: Option<String>, ts: Timestamp) {
         self.took(&event);
+        self.fingerprint = Fingerprint::default();
         if let Some(ref a) = alias {
             self.captured.insert(a.clone(), Arc::clone(&event));
         }
@@ -480,5 +484,108 @@ impl Run {
     /// Clone run for Kleene branching
     pub fn branch(&self) -> Self {
         self.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use varpulis_core::Event;
+
+    use super::*;
+    use crate::clock::set_now;
+
+    fn at(seconds: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(1_700_000_000 + seconds, 0).expect("a time")
+    }
+
+    fn event(ty: &str, seconds: i64) -> SharedEvent {
+        Arc::new(Event::new_at(ty, at(seconds)))
+    }
+
+    /// A run that waits for its trend, with something in each field a new
+    /// run leaves empty.
+    fn waiting() -> Run {
+        let base = event("S", 1);
+        Run {
+            stack: vec![StackEntry {
+                event: Arc::clone(&base),
+                alias: Some("s".into()),
+                timestamp: Timestamp::from_datetime(at(2)),
+            }],
+            captured: FxHashMap::from_iter([("s".to_string(), Arc::clone(&base))]),
+            started_at: Timestamp::from_datetime(at(2)),
+            deadline: Some(Timestamp::from_datetime(at(3))),
+            event_time_started_at: Some(at(4)),
+            event_time_deadline: Some(at(5)),
+            event_time_within: Some(Duration::from_secs(6)),
+            partition_key: Some(Value::Int(7)),
+            invalidated: true,
+            pending_negations: vec![NegationConstraint {
+                forbidden_type: "N".into(),
+                predicate: None,
+                deadline: None,
+                event_time_deadline: None,
+                next_state: 8,
+                until_next: true,
+            }],
+            and_state: Some(AndState::new()),
+            kleene_capture: Some(KleeneCapture::new()),
+            seq: 0,
+            or_families: vec![OrFamily {
+                group: 9,
+                family: 10,
+                forked: vec![11],
+                rank: 12,
+            }],
+            latest_event_time: Some(at(13)),
+            earliest_event_time: Some(at(14)),
+            forbidden_let_pass: Some(at(15)),
+            absences_from: Some(at(16)),
+            ..Run::new(7)
+        }
+    }
+
+    /// Whatever a run takes, its group may be another: the next event that
+    /// asks takes its fingerprint again.
+    #[test]
+    fn a_run_that_takes_an_event_forgets_its_fingerprint() {
+        let taken = event("S", 50);
+        let now = Timestamp::from_datetime(at(50));
+        let takes: [fn(&mut Run, SharedEvent, Timestamp); 3] = [
+            |run, event, _| run.push(event, None),
+            |run, event, now| run.push_at(event, None, now),
+            |run, event, now| run.anchor_again(event, None, now),
+        ];
+        for take in takes {
+            let mut run = waiting();
+            run.fingerprint = Fingerprint::of(std::iter::once(Some(&Value::Int(1))));
+            take(&mut run, Arc::clone(&taken), now);
+            assert_eq!(run.fingerprint, Fingerprint::default());
+        }
+    }
+
+    /// A run that restarts at an event is the run the event opens, the last
+    /// created: under the same alias or another, or under none, on either
+    /// clock, with a `within` or without.
+    #[test]
+    fn a_run_that_restarts_is_a_new_run() {
+        set_now(Some(at(100)));
+        let taken = event("S", 50);
+        for semantics in [TimeSemantics::ProcessingTime, TimeSemantics::EventTime] {
+            for within in [None, Some(Duration::from_secs(5))] {
+                for alias in [Some("s"), Some("r"), None] {
+                    let mut new = Run::new(3);
+                    new.starts(semantics, taken.timestamp, within);
+                    new.push(Arc::clone(&taken), alias.map(str::to_string));
+
+                    let mut run = waiting();
+                    run.restart(3, Arc::clone(&taken), alias, semantics, within);
+                    assert!(run.seq > new.seq, "created last");
+                    run.seq = new.seq;
+                    assert_eq!(format!("{run:?}"), format!("{new:?}"));
+                }
+            }
+        }
+        set_now(None);
     }
 }

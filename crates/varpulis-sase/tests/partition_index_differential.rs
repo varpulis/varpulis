@@ -690,6 +690,10 @@ fn compare_processing_time(
     seed: u64,
     bursts: usize,
 ) -> Outcome {
+    // The clock is set before the engines are made: each counts from there
+    // the time to its next cleanup.
+    let mut clock = TestClock::start();
+    clock.tick();
     let make = |index| setup.engine(pattern, index).with_processing_time();
     let mut plain = make(Some(false));
     let mut indexed = make(Some(true));
@@ -701,7 +705,6 @@ fn compare_processing_time(
         most_parked: 0,
         losses: 0,
     };
-    let mut clock = TestClock::start();
     for burst in 0..bursts {
         if burst > 0 {
             clock.pause();

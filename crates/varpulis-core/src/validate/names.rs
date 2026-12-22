@@ -524,12 +524,9 @@ fn check_condition(
     moved: bool,
 ) {
     let step = &steps[i];
-    let fields: Option<Vec<String>> = v
-        .symbols
-        .event_field_names(step.event_type)
-        .map(<[String]>::to_vec);
+    let declared = v.declared.contains(step.event_type);
     for root in sorted_roots(condition) {
-        let is_field = fields.as_ref().is_some_and(|f| f.iter().any(|f| f == root));
+        let is_field = v.declared.field(step.event_type, root).is_some();
         let ends_run = |s: &Step<'_>| s.binds(root) && s.ends_run;
         let bound = |s: &Step<'_>| s.binds(root) && !(step.negated && s.ends_run);
         if is_field || steps[..i].iter().any(bound) {
@@ -586,7 +583,7 @@ fn check_condition(
             )
         } else if v.symbols.variables.contains_key(root) {
             continue;
-        } else if fields.is_some() {
+        } else if declared {
             (
                 Severity::Warning,
                 UNDECLARED_FIELD,
@@ -879,10 +876,8 @@ fn check_partition_key(
         let mut warned: Vec<&str> = Vec::new();
         for step in steps {
             let event_type = step.event_type.trim_start_matches('!');
-            let lacks = v
-                .symbols
-                .event_field_names(event_type)
-                .is_some_and(|fields| !fields.iter().any(|f| f == field));
+            let lacks =
+                v.declared.contains(event_type) && v.declared.field(event_type, field).is_none();
             if !lacks || warned.contains(&event_type) {
                 continue;
             }

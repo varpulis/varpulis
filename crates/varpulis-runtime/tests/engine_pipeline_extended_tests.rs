@@ -438,8 +438,6 @@ fn partitioned_tumbling_time_window() {
     engine.load(&program).unwrap();
     // Verify partitioned time window compiles
     assert_eq!(engine.stream_names().len(), 1);
-    // Should not be stateless (has window + aggregate)
-    assert!(!engine.is_stateless());
 }
 
 // ===========================================================================

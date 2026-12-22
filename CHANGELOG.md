@@ -7,6 +7,99 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed (breaking): the columnar path, and what nothing calls
+
+No result changes. A user of the crates changes this:
+
+- `varpulis-runtime` has no `arrow` feature and no feature on by default: an
+  aggregate reads the events of its window. Gone with it: `arrow_bridge`,
+  `columnar` (`ColumnarBuffer`, `Column`, `ColumnarAccess`,
+  `ColumnarCheckpoint`), `flush_columnar` of the windows,
+  `Aggregator::apply_columnar` and `apply_arrow`, the two methods of the same
+  names of `AggregateFunc`, and `apply_row` and `apply_columnar` of
+  `AggregatorState` and `PartitionedAggregatorState`, whose call is `apply`.
+- The `wasm` feature of `varpulis-runtime` is gone: a build for
+  `wasm32-unknown-unknown` names no feature.
+- Gone from `varpulis-runtime`: `TemperatureReading`, `HumidityReading` and
+  `HVACStatus`, `PartitionedSessionWindow::check_expired` (`close_through`),
+  `SessionWindow::advance_watermark` and `close_past` (`close_through`),
+  `graph_to_vpl`, `compile_agg_expr_with_udfs`, `EventFile` and
+  `EventFileParser::parse_file`, `engine::physical_plan`, and
+  `Engine::event_counters` (`Engine::metrics`), `is_stateless`,
+  `is_trace_enabled` and `physical_plan_summary`, `evaluator::EvalContext`
+  and `eval_expr_ctx` (`eval_expr_with_functions`).
+- Gone from `varpulis-core`: the modules `security` and `pagination`,
+  `event_time::is_output_form`, `into_output`, `into_output_event`,
+  `output_copy` and `output_batch` (`as_output` stays),
+  `validate::RichDiagnostic`, `validate::builtins::FORECAST_PARAMS` and
+  `ENRICH_PARAMS`, `limits::MAX_EVENT_PAYLOAD_BYTES` and
+  `Value::to_partition_key`.
+- Gone from the other crates: `Run::absence_sees`, `with_partition` and
+  `with_deadline`, `NegationConstraint::is_violated_by`,
+  `AndBranch::accepts_type`, `Timestamp::as_nanos_since_epoch`,
+  `EventTypeIndex::get_candidate_states`, `KleeneCapture::get_combination_captured`
+  (`varpulis-sase`); `remove_indent_markers` (`varpulis-parser`); `simd_sum`,
+  `simd_avg`, `simd_min`, `simd_max`, `extract_field_f64` and
+  `extract_field_f64_filtered`, and with them the dependency on
+  `varpulis-core` (`varpulis-simd`); `get_node_from_ref`,
+  `try_get_node_from_ref` and `try_get_node` (`varpulis-zdd`).
+
+### Changed (breaking): a declaration loop keeps its body, and what bounds a parse is counted
+
+- A declaration loop (`for i in 0..3:` at the top level) copies its body
+  less the indentation of the body's first line of code, and keeps
+  everything after it. Each line of code in the body begins with that
+  indentation, tab for tab and space for space; one that does not is
+  refused, and the error gives the line, the loop and the indentation to
+  write. A line that begins inside a string or a `/* */` comment is copied
+  whole, a comment on a line of its own may be indented in any way and does
+  not end the body, and a string or a comment that starts in the body and
+  has no end is refused.
+- The variable of a loop is a name, and its range counts up. A range that
+  ends before it starts, such as `3..2` or `3..=2`, is refused, as are a
+  `..=` up to the largest integer and a bound that is not a 64-bit integer.
+  `3..3` holds no value: the loop writes nothing.
+- A loop takes at most 10 000 values, loops nest at most 9 levels deep, and
+  the loops of a program write at most 1 500 000 bytes in all, counted as
+  docs/language/syntax.md says under "Declaration loops". A loop past a
+  bound is refused at its line.
+- A `for` line inside a string or a comment is not a loop. A comment on the
+  same line may follow the colon of a loop, and one may stand before the
+  `for`. Any other `for` at the top level is refused, and the error gives the
+  form of a declaration loop.
+- Code after a `/* */` comment goes on with the line where the comment
+  begins, whether the comment takes one line or several. When the comment
+  begins that line, the code is indented as the comment is: a comment before
+  some code changes nothing to the block that code is in. The indentation of
+  a line that starts with `(`, `[` or `-` after a comment is read in the same
+  way. The line that opens a block is one line, from its keyword to its
+  colon.
+- A line that begins inside a string opens and closes no block, whatever its
+  indentation. The value of a string that runs over several lines is what is
+  written between its quotes, the blanks at both ends of each line included,
+  with a line feed between two lines.
+- The blanks at the end of a line of code, a no-break space or any other,
+  are dropped wherever the line begins, and the span of a block ends before
+  them.
+- The parser reads each level of a type, of an index and of a slice once. A
+  slice that starts with another expression than an arithmetic one, such as
+  `x[a < b:c]`, is refused with what to write.
+- An integer literal that does not fit where it stands is refused, and the
+  error gives the integers that do: a core of a `context`, the count of
+  `.any()`, the `batch_size`, `device` and `device_id` of a `.score()`, a
+  value in a `config` block or among a connector's parameters.
+- A parse is bounded by counts (nesting, rule calls, the bytes the loops
+  write), so a program gets the same answer however busy the machine is.
+  `parse` waits 60 s for the parser, a net for a machine that cannot run it,
+  and then says that the parse did not end; it gives the answer as soon as
+  there is one. A panic inside the parser is reported as an internal error,
+  with its message.
+
+A program that is refused writes instead: each line of the body with the
+indentation of its first, then more if it needs it; a name for the
+variable; a range that counts up; loops that write less, in several
+programs if need be; an integer the error's range holds.
+
 ### Removed (breaking): the asynchronous engine
 
 `varpulis-runtime` has one engine, the synchronous one that `varpulis-engine`,
@@ -45,10 +138,11 @@ variant that is gone. A user of the other crates changes this:
 - Gone with them: contexts, tenants, the worker pool, backpressure, the
   Prometheus metrics, `health`, `simulator`, `stream`, `timer`, `testing` and
   `EventFilePlayer`.
+- So are the pause of the sources (`Engine::pause_sources`,
+  `resume_sources`), the fence of a cluster and `ReloadReport`.
 - The features `async-runtime`, `persistence`, `s3-state`,
-  `checkpoint-compression` and `encryption` are gone, `arrow` is the one
-  feature on by default, and five crates are no longer published:
-  `varpulis-connector-api`, `varpulis-connector-http`, `varpulis-connectors`,
+  `checkpoint-compression` and `encryption` are gone, and five crates are no
+  longer published: `varpulis-connector-api`, `varpulis-connector-http`, `varpulis-connectors`,
   `varpulis-enrichment` and `varpulis-dead-letter`.
 
 The entries below that speak of a context, a tenant, a reload, a sink, the
@@ -418,16 +512,24 @@ at load, with the line, the construct as written and what is accepted.
 - A built-in called with other arguments than it reads (E051), the value
   before the dot of a method among them: `round(x, 1, 2)`, `substring(s)`,
   a named one, `round(x, decimals: 2)`, and `.filter()` or `.map()` without
-  a lambda.
+  a lambda. In a call of a function of the program, `fn area(w, h)`, each
+  argument may carry the name of the parameter at its place,
+  `area(w: x, h: 3)`, wherever the call is written; another name, or
+  `area(h: 3, w: x)`, is refused.
 - An aggregate with nothing to compute from (E053): outside an
   `.aggregate()`, `.having(count() > 2)`, `.where(stddev(v) > 1)`,
   `.emit(n: count_distinct(user))` or `sum(v)` of a field declared as a
   number; in the argument of another aggregate, `max(v - avg(v))`; over the
-  alias of a step, `sum(b.x * 2)`, `count(b.x)` or `len(b)`. Name the
-  aggregate in the `.aggregate()` and read the name,
-  `.aggregate(n: count()).having(n > 2)`; over a step, write
-  `sum(collect(b).map(e => e.x * 2))` and `count(b)`. Where `b.x` is a list,
-  declare the field so: `count(b.x)` is then its length.
+  alias of a step, `sum(b.x * 2)`, `sum(coalesce(b.x, 0))`, `sum(b[0].x)`,
+  `count(b.x)` or `len(b)`. Name the aggregate in the `.aggregate()` and
+  read the name, `.aggregate(n: count()).having(n > 2)`; over a step, write
+  `sum(collect(b).map(e => e.x * 2))`, `sum(b.x)` and `count(b)`. Where
+  `b.x` is a list, declare the field so: `count(b.x)` is then its length,
+  and in a stream that reads the matches by their name `sum(b.x)` its sum.
+  Declare it too when it is named as its event or the event's alias.
+- A method of the alias of the source, `a.len()` (E053) or `a.upper()`
+  (E051) for `A as a`: the alias is the event, and a method is called on a
+  field of it, `a.items.len()`.
 - The events of a step read in the condition of a step (E054): `count(f)`,
   `f.LEN`, `first(f).x`, `f[0].x` or `sum(f.x)` in the `where` of a step, of
   a named pattern's step or of a `.not()`, or in a `.where()` before a `->`.
@@ -445,6 +547,12 @@ at load, with the line, the construct as written and what is accepted.
   field of the source's event. A type that a function emits and no `event`
   declares may come from outside too: a name that no function gives it is
   warned about (W055).
+
+### Fixed: an event is declared with the fields of the one it extends
+
+`event Login extends Base:` has the fields of `Base`, and of what `Base`
+extends, wherever each is declared. A field or a partition key that only
+the parent declares is read without a warning (W034, W035).
 
 ### Changed (breaking): a forecast deeper than 32 is refused
 
@@ -1633,10 +1741,23 @@ is refused on its closing brace, and so is `x => {}`: braces right after
   the end of the `within`; a run waiting for its trend, or a trend
   followed by a step, is dropped and counted as expired. The event may
   then open the group's next run.
-- Each run is offered each event of its partition: without
-  `.partition_by()`, an event is offered to the run of every group, and
-  `.partition_by()` on the key's field routes each event to its group's
-  run when every event the pattern reads carries that field.
+- Each event passes every run of its partition: without `.partition_by()`,
+  the run of every group, so the cost of an event grows with the groups.
+  The engine tells the run of another group apart by a hash of its keys,
+  without reading the trend's condition, when the keys compare a field with
+  the same field of an earlier event, the event's side first
+  (`sensor_id == first.sensor_id`), and no other `==` with an earlier event
+  is written before them. `.partition_by()` on the key's field routes each
+  event to its group's run when every event the pattern reads carries that
+  field: it is the way to have many groups.
+- `varpulis_sase::Run` has a `fingerprint`, the hash of the run's keys,
+  which the engine fills: `Fingerprint::default()` in a run built by hand.
+  `Run::new_with_event_time` and `with_event_time_deadline`, which nothing
+  calls, are gone.
+- A trend's match that goes out whole, by `.print()` or by a `.to()`
+  without an `.emit()`, may list its fields in another order. No order is
+  promised there; the fields of an `.emit()` keep the order it names them
+  in.
 - An event that starts a pattern ahead of its trend's anchor, the `Start` of
   `Start -> TempReading as first -> all TempReading.increasing(temperature)
   as rising`, opens a run whatever runs are open, as under the default

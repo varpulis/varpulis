@@ -72,6 +72,22 @@ pub fn check_refused(program: &str, place: &str, code: &str, says: &[&str]) {
     assert_eq!(times, 1, "{program}\n{error}");
 }
 
+/// `program`, which is refused, with what its hint says to write in place
+/// of `call`.
+pub fn followed(program: &str, call: &str) -> String {
+    let error = refused(program);
+    // A warning said before it has a hint of its own.
+    let of_the_error = error.split_once("error[").map_or("", |(_, rest)| rest);
+    let hint = of_the_error.split("hint: ").nth(1).unwrap_or_default();
+    let code = hint.split_once("write `").map_or_else(
+        || hint.split('`').nth(1),
+        |(_, written)| written.split('`').next(),
+    );
+    let code = code.unwrap_or_else(|| panic!("nothing to write:\n{program}\n{error}"));
+    assert_eq!(program.matches(call).count(), 1, "{call}\n{program}");
+    program.replace(call, code)
+}
+
 /// The value `x` of the last result of `program`.
 pub fn check_gives(program: &str, value: &Value) {
     let out = results(program, EVENTS);

@@ -15,8 +15,9 @@ use crate::continuation::JoinedLine;
 use crate::error::{ParseError, ParseResult};
 use crate::helpers::{parse_duration, timestamp_literal};
 use crate::indent::{
-    preprocess_indentation_mapped, DEDENT as DEDENT_MARKER, INDENT as INDENT_MARKER,
+    preprocess_indentation_mapped, starts_block, DEDENT as DEDENT_MARKER, INDENT as INDENT_MARKER,
 };
+use crate::opaque::{lines, opaque_at, Kind};
 use crate::source_map::SourceMap;
 
 thread_local! {
@@ -79,27 +80,35 @@ impl<'a> IteratorExt<'a> for pest::iterators::Pairs<'a, Rule> {
 #[grammar = "varpulis.pest"]
 pub struct VarpulisParser;
 
-/// Maximum wall-clock time the parser is allowed to run before being aborted.
+/// How long [`parse`] waits for the parser thread: a net, not a bound.
 ///
-/// PEG recursive-descent parsers can exhibit exponential backtracking on
-/// adversarial inputs even after bracket-depth and unmatched-bracket pre-scans.
-/// A hard timeout protects callers (CLI, LSP, fuzz targets) from hangs.
-/// 10 seconds is orders of magnitude more than any real VPL program needs
-/// (typical parse time is <5 ms for a 1000-line file).
+/// What bounds a parse is counted, so that a program gets the same answer
+/// whatever else the machine is doing:
 ///
-/// Native only: the wasm32 `parse` below has no thread to time out.
+/// - the expansion of declaration loops, by the bytes the loops write
+///   ([`crate::expand`]). The indentation pass and the pre-scan read the text
+///   once.
+/// - pest, by the depth and the open brackets the pre-scan lets through, and
+///   by [`PARSE_CALL_BUDGET`].
+/// - after pest, the walk over continued lines, the AST builder and constant
+///   folding take a time linear in the program: the walk parses a statement
+///   again at most once. The constants a program declares are bounded by the
+///   nodes and the depth of their values ([`crate::constants`]).
+///
+/// The error after the wait says that the parse did not end, and nothing
+/// about the program: a busy machine may be all there is to it.
+///
+/// Native only: the wasm32 `parse` below has no thread to wait for.
 #[cfg(not(target_arch = "wasm32"))]
-const PARSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const PARSE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
 
 /// The most rule calls pest may make in one parse.
 ///
-/// The parse timeout returns to the caller, but cannot stop the parser
-/// thread: pest has no cancellation, so a pathological parse kept a core
-/// busy long after its caller gave up. Pest's call limit is the one way to
-/// make it stop, and it counts calls, not time. Real programs make about 10
-/// calls per byte (the examples: 6 to 11), a flat expression up to 70; at 85
-/// million calls a second in a release build, a billion is the order of
-/// the timeout, which already refuses a program of more than about 12 MB.
+/// Pest has no cancellation: its call limit is the one way to make it stop,
+/// and it counts calls, not time, so the answer does not depend on the
+/// machine. Real programs make about 10 calls per byte (the examples: 6 to
+/// 11), a flat expression up to 70. At 85 million calls a second in a release
+/// build, a billion is about 12 seconds.
 ///
 /// The limit is process-wide in pest, set once at the first parse: it also
 /// bounds any other pest grammar in the process, and a limit the embedding
@@ -114,9 +123,8 @@ fn set_call_budget() {
 
 /// Parse a VPL source string into a Program AST.
 ///
-/// On native targets: runs pest parsing in a dedicated thread with a 16 MB
-/// stack and a wall-clock timeout to guard against stack overflow and
-/// exponential backtracking on adversarial inputs.
+/// On native targets: runs the parser in a thread of its own with a 16 MB
+/// stack, and waits for it at most `PARSE_TIMEOUT`.
 ///
 /// A stack overflow aborts the process, so the thread is a margin, not the
 /// guard: a pre-scan rejects any input whose tree would be deeper than
@@ -128,36 +136,55 @@ fn set_call_budget() {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn parse(source: &str) -> ParseResult<Program> {
     let source = source.to_string();
-    let handle = std::thread::Builder::new()
+    on_parser_thread(PARSE_TIMEOUT, move || parse_inner(&source))
+}
+
+/// The answer of `parse`, run in a thread of its own, or an error when it
+/// has none after `limit`, or panics.
+#[cfg(not(target_arch = "wasm32"))]
+fn on_parser_thread<T: Send + 'static>(
+    limit: std::time::Duration,
+    parse: impl FnOnce() -> ParseResult<T> + Send + 'static,
+) -> ParseResult<T> {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+
+    let (answer, wait) = channel();
+    let thread = std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
-        .spawn(move || parse_inner(&source))
+        .spawn(move || {
+            // Nobody waits any more for an answer that comes after `limit`.
+            let _ = answer.send(parse());
+        })
         .map_err(|e| ParseError::InvalidToken {
             position: 0,
             message: format!("Failed to spawn parser thread: {e}"),
         })?;
-
-    // Park the current thread until the parser finishes or the timeout fires.
-    let deadline = std::time::Instant::now() + PARSE_TIMEOUT;
-    loop {
-        if handle.is_finished() {
-            return handle.join().unwrap_or_else(|_| {
-                Err(ParseError::InvalidToken {
-                    position: 0,
-                    message: "Parser stack overflow on deeply nested input".to_string(),
+    match wait.recv_timeout(limit) {
+        Ok(result) => {
+            // The thread is done but for its own end: leave none behind.
+            let _ = thread.join();
+            result
+        }
+        Err(RecvTimeoutError::Timeout) => Err(ParseError::custom(
+            Span::new(0, 0),
+            format!("the parse did not end within {} s", limit.as_secs_f64()),
+        )),
+        // The thread ended without an answer: `parse` panicked.
+        Err(RecvTimeoutError::Disconnected) => {
+            let panic = thread.join().err();
+            let message = panic
+                .as_ref()
+                .and_then(|p| {
+                    p.downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| p.downcast_ref::<&str>().copied())
                 })
-            });
+                .unwrap_or("no message");
+            Err(ParseError::custom(
+                Span::new(0, 0),
+                format!("internal error in the parser: {message}"),
+            ))
         }
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(ParseError::InvalidToken {
-                position: 0,
-                message: format!(
-                    "Parser timed out after {}s on pathological input",
-                    PARSE_TIMEOUT.as_secs()
-                ),
-            });
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5).min(remaining));
     }
 }
 
@@ -169,21 +196,13 @@ pub fn parse(source: &str) -> ParseResult<Program> {
 
 /// Maximum bracket nesting depth allowed before pest parsing.
 ///
-/// PEG recursive descent can cause exponential backtracking when unmatched
-/// brackets create ambiguity between array_literal, index_access, and
-/// slice_access rules.  Measured scaling is O(2.35^depth): depth 20 takes
-/// 1200s+, depth 16 takes 39s, depth 10 takes under 0.3s.  10 levels is
-/// generous for real VPL programs (typical nesting is 3-6 levels, extreme
-/// real-world is about 8) while keeping worst-case parse time under 1 second.
+/// 10 levels is generous for real VPL programs: typical nesting is 3-6
+/// levels, extreme real-world is about 8. It bounds what the grammar reads
+/// again, when it tries another rule on the same brackets.
 const MAX_NESTING_DEPTH: usize = 10;
 
-/// Maximum number of unmatched open brackets allowed.
-///
-/// Even when nesting depth stays within limits, many unmatched open brackets
-/// at different positions (e.g. `a[b[c[d[` with no closing `]`) cause
-/// combinatorial explosion as pest tries each `[` as a potential array_literal,
-/// index_access, or slice_access start. 6 is generous for real VPL programs
-/// (unmatched brackets are always parse errors anyway).
+/// Maximum number of unmatched open brackets allowed. Unmatched brackets are
+/// always parse errors, whatever their number.
 const MAX_UNMATCHED_OPEN_BRACKETS: usize = 6;
 
 /// Maximum depth of the tree a statement can build, as the pre-scan bounds
@@ -274,9 +293,10 @@ impl DepthFrame {
 /// accesses and the deepest bracket or block inside it. Siblings across a
 /// separator do not stack, and neither do operands. A newline separates
 /// nothing, since an expression may span lines. Every `-` counts as an
-/// operator and every bracket as an access, so the bound overcounts (a
-/// grouping paren, a comparison inside `or`) and never undercounts: a
-/// program it accepts builds a tree no deeper than the limit.
+/// operator, as does a `Stream<` in the type of another, and every bracket as
+/// an access, so the bound overcounts (a grouping paren, a comparison inside
+/// `or`) and never undercounts: a program it accepts builds a tree no deeper
+/// than the limit.
 struct DepthBound {
     /// The source's frame first; the innermost open one last.
     frames: Vec<DepthFrame>,
@@ -511,9 +531,8 @@ struct NestingBlock {
 
 /// O(n) pre-scan that rejects inputs with bracket nesting deeper than
 /// `MAX_NESTING_DEPTH`, too many unmatched open brackets, or a tree deeper
-/// than `MAX_EXPRESSION_DEPTH` (see [`DepthBound`]). Respects string
-/// literals and comments so that brackets inside `"..."`, `# ...`, or
-/// `/* ... */` are ignored.
+/// than `MAX_EXPRESSION_DEPTH` (see [`DepthBound`]). Comments and strings are
+/// read whole ([`opaque_at`]), so a bracket inside one is ignored.
 fn check_nesting_depth(source: &str) -> ParseResult<()> {
     let mut depth: usize = 0;
     let mut max_depth: usize = 0;
@@ -555,6 +574,10 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
     let mut square_close: usize = 0;
     let mut curly_open: usize = 0;
     let mut curly_close: usize = 0;
+    // The last token is a `<`, or a name right after one. A `<` that comes
+    // next is then the one of a type in a type, `Stream<Stream<int>>`, a level
+    // that no bracket counts: a comparison takes no comparison for an operand.
+    let (mut after_less, mut in_type) = (false, false);
 
     while i < len {
         let b = bytes[i];
@@ -591,25 +614,11 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
             continue;
         }
 
-        // Skip VPL line comments (# to end of line)
-        if b == b'#' {
-            i += 1;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-
-        // Skip block comments
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < len {
-                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
+        // A comment is not a token; a string and a name between backticks
+        // are one each, whatever they hold.
+        let opaque = opaque_at(source, i);
+        if let Some(comment) = opaque.filter(|o| o.kind == Kind::Comment) {
+            i = comment.end;
             continue;
         }
 
@@ -628,47 +637,11 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
         }
         let first_on_line = std::mem::replace(&mut line_start, false);
 
-        // Skip double-quoted strings
-        if b == b'"' {
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' {
-                    i += 2; // skip escaped char
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
+        let less = std::mem::take(&mut after_less);
+        let nested = std::mem::take(&mut in_type);
 
-        // Skip backticked field names: `a(b` is a name, not a bracket
-        if b == b'`' {
-            i += 1;
-            while i < len && bytes[i] != b'`' && bytes[i] != b'\n' {
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-
-        // Skip single-quoted (raw) strings: nothing escapes, `''` is a quote
-        if b == b'\'' {
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\'' {
-                    if i + 1 < len && bytes[i + 1] == b'\'' {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
+        if let Some(literal) = opaque {
+            i = literal.end;
             continue;
         }
 
@@ -680,6 +653,7 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
                 i += 1;
             }
             let word = &source[start..i];
+            in_type = less;
             // The grammar matches keywords as whole words (`kw_*`), so
             // `order_id` is a name, not `or der_id`.
             if word == "if" {
@@ -697,12 +671,9 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
             // the scan stays O(n).
             let header = first_on_line && {
                 let line_end = source[start..].find('\n').map_or(len, |n| start + n);
-                let line = &source[start..line_end];
-                let code = crate::indent::code_end_in(line, &mut false).map_or("", |e| &line[..e]);
-                let header = code.ends_with(':')
-                    && (line.starts_with("if ")
-                        || line.starts_with("elif ")
-                        || line.starts_with("else:"));
+                let header = lines(&source[start..line_end])
+                    .next()
+                    .is_some_and(|line| starts_block(line.code_text()));
                 if header {
                     pending_header = Some((line_end, (word == "if").then_some(open_if_exprs)));
                 }
@@ -765,8 +736,13 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
                 i += symbol;
                 continue;
             }
-            b"==" | b"!=" | b"<=" | b">=" | b"<" | b">" => {
-                bound.comparison(i)?;
+            op @ (b"==" | b"!=" | b"<=" | b">=" | b"<" | b">") => {
+                after_less = op == b"<";
+                if after_less && nested {
+                    bound.op(1, i)?;
+                } else {
+                    bound.comparison(i)?;
+                }
                 i += symbol;
                 continue;
             }
@@ -829,9 +805,8 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
         i += 1;
     }
 
-    // Reject inputs with too many unmatched open brackets.
-    // Unmatched brackets are always parse errors, but they cause exponential
-    // backtracking in pest before it can report the error.
+    // Reject inputs with too many unmatched open brackets, which are always
+    // parse errors.
     let unmatched = paren_open.saturating_sub(paren_close)
         + square_open.saturating_sub(square_close)
         + curly_open.saturating_sub(curly_close);
@@ -849,13 +824,7 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
 
 fn parse_inner(source: &str) -> ParseResult<Program> {
     // Expand compile-time declaration loops (top-level for with {var} interpolation)
-    let (expanded, mut map) =
-        crate::expand::expand_declaration_loops_mapped(source).map_err(|e| {
-            ParseError::InvalidToken {
-                position: 0,
-                message: e,
-            }
-        })?;
+    let (expanded, mut map) = crate::expand::expand_declaration_loops_mapped(source)?;
     // Preprocess to add INDENT/DEDENT markers
     let (preprocessed, indent_map) = preprocess_indentation_mapped(&expanded);
     map.then(indent_map);
@@ -874,7 +843,7 @@ fn parse_inner(source: &str) -> ParseResult<Program> {
                 ),
             };
         }
-        locate_error(convert_pest_error(e), source, &map)
+        locate_error(convert_pest_error(e, &preprocessed), source, &map)
     })?;
 
     // A line refused for the statement it would continue (`continuation`).
@@ -1027,7 +996,8 @@ fn locate_error(error: ParseError, source: &str, map: &SourceMap) -> ParseError 
     }
 }
 
-fn convert_pest_error(e: pest::error::Error<Rule>) -> ParseError {
+/// The error of the grammar on `text`, in words.
+fn convert_pest_error(e: pest::error::Error<Rule>, text: &str) -> ParseError {
     let position = match e.location {
         pest::error::InputLocation::Pos(p) => p,
         pest::error::InputLocation::Span((s, _)) => s,
@@ -1047,6 +1017,18 @@ fn convert_pest_error(e: pest::error::Error<Rule>) -> ParseError {
         } => {
             if positives.is_empty() {
                 ("Unexpected token".to_string(), None)
+            } else if is_top_level_for(positives, &text[position..]) {
+                (
+                    "a `for` at the top level is written `for NAME in START..END:` or \
+                     `for NAME in START..=END:`"
+                        .to_string(),
+                    Some(
+                        "START and END are integers, the line is not indented and holds nothing \
+                         after the colon but a comment that ends on it, and the body is the \
+                         indented lines that follow; any other loop goes in a function"
+                            .to_string(),
+                    ),
+                )
             } else if is_stream_op_error(positives) {
                 // All positives are stream operations — produce a concise error
                 (
@@ -1102,6 +1084,7 @@ fn format_rule_name(rule: &Rule) -> String {
         Rule::additive_op => "operator (+, -)".to_string(),
         Rule::multiplicative_op => "operator (*, /, %)".to_string(),
         Rule::postfix_suffix => "method call or member access".to_string(),
+        Rule::slice_end => "':'".to_string(),
         _ => {
             let name = format!("{rule:?}");
             match name.strip_prefix("kw_") {
@@ -1111,6 +1094,17 @@ fn format_rule_name(rule: &Rule) -> String {
             }
         }
     }
+}
+
+/// Whether a top-level statement was expected at `rest`, which starts with
+/// the word `for`. The expansion of declaration loops leaves the ones that
+/// are not written as one ([`crate::expand`]).
+fn is_top_level_for(positives: &[Rule], rest: &str) -> bool {
+    let after = rest.strip_prefix("for").and_then(|r| r.chars().next());
+    after.is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_')
+        && positives
+            .iter()
+            .any(|rule| matches!(rule, Rule::program | Rule::top_level_statement))
 }
 
 /// Returns true when all positives look like stream operation rules.
@@ -1276,11 +1270,11 @@ fn parse_context_decl(pair: pest::iterators::Pair<Rule>) -> ParseResult<Stmt> {
             for param in p.into_inner() {
                 if param.as_rule() == Rule::context_param {
                     // Parse cores: [0, 1, 2]
-                    let core_ids: Vec<usize> = param
+                    let core_ids = param
                         .into_inner()
                         .filter(|p| p.as_rule() == Rule::integer)
-                        .map(|p| p.as_str().parse::<usize>().unwrap_or(0))
-                        .collect();
+                        .map(|p| integer_literal(&p, "a context's core", usize::MAX))
+                        .collect::<ParseResult<Vec<usize>>>()?;
                     cores = Some(core_ids);
                 }
             }
@@ -2102,7 +2096,8 @@ fn parse_dot_op(pair: pest::iterators::Pair<Rule>) -> ParseResult<StreamOp> {
             let count = pair
                 .into_inner()
                 .next()
-                .map(|p| p.as_str().parse().unwrap_or(1));
+                .map(|p| integer_literal(&p, "the count of `.any()`", usize::MAX))
+                .transpose()?;
             Ok(StreamOp::Any(count))
         }
         Rule::all_op => Ok(StreamOp::All),
@@ -2352,11 +2347,13 @@ fn parse_dot_op(pair: pest::iterators::Pair<Rule>) -> ParseResult<StreamOp> {
                                 "gpu" => {
                                     gpu = value_pair.as_str() == "true";
                                 }
-                                "batch_size" => {
-                                    batch_size = value_pair.as_str().parse().unwrap_or(1);
+                                "batch_size" if value_pair.as_rule() == Rule::integer => {
+                                    batch_size =
+                                        integer_literal(&value_pair, "`batch_size`", usize::MAX)?;
                                 }
-                                "device" | "device_id" => {
-                                    device_id = value_pair.as_str().parse().unwrap_or(0);
+                                "device" | "device_id" if value_pair.as_rule() == Rule::integer => {
+                                    let what = format!("`{name}`");
+                                    device_id = integer_literal(&value_pair, &what, i32::MAX)?;
                                 }
                                 _ => {}
                             }
@@ -2798,7 +2795,7 @@ fn parse_config_value(pair: pest::iterators::Pair<Rule>) -> ParseResult<ConfigVa
                 .collect::<ParseResult<Vec<_>>>()?;
             Ok(ConfigValue::Array(values))
         }
-        Rule::integer => Ok(ConfigValue::Int(inner.as_str().parse().unwrap_or(0))),
+        Rule::integer => integer_literal(&inner, "an integer here", i64::MAX).map(ConfigValue::Int),
         Rule::float => float_literal(&inner).map(ConfigValue::Float),
         Rule::string => Ok(ConfigValue::Str(string_literal_value(inner.as_str()))),
         Rule::duration => Ok(ConfigValue::Duration(
@@ -3839,41 +3836,24 @@ fn parse_postfix_suffix(expr: Expr, pair: pest::iterators::Pair<Rule>) -> ParseR
                 member,
             })
         }
-        Rule::slice_access => {
-            // Parse slice: [start:end], [:end], [start:], [:]
-            let slice_range = inner.into_inner().expect_next("slice range")?;
-            let slice_inner = slice_range.into_inner();
-
-            let mut start = None;
-            let mut end = None;
-
-            for p in slice_inner {
-                match p.as_rule() {
-                    Rule::slice_start => {
-                        start = Some(Box::new(parse_expr_inner(
-                            p.into_inner().expect_next("slice start expression")?,
-                        )?));
-                    }
-                    Rule::slice_end => {
-                        end = Some(Box::new(parse_expr_inner(
-                            p.into_inner().expect_next("slice end expression")?,
-                        )?));
-                    }
-                    _ => {}
+        Rule::element_access => {
+            // [index], or a slice: [start:end], [:end], [start:], [:]
+            let mut inner = inner.into_inner();
+            let first = inner.expect_next("index or slice")?;
+            let expr = Box::new(expr);
+            let (start, slice_end) = match inner.next() {
+                Some(slice_end) => (Some(parse_slice_start(first)?), slice_end),
+                None if first.as_rule() == Rule::slice_end => (None, first),
+                None => {
+                    let index = Box::new(parse_expr(first)?);
+                    return Ok(Expr::Index { expr, index });
                 }
-            }
-
+            };
+            let end = slice_end.into_inner().next().map(parse_expr_inner);
             Ok(Expr::Slice {
-                expr: Box::new(expr),
-                start,
-                end,
-            })
-        }
-        Rule::index_access => {
-            let index = parse_expr(inner.into_inner().expect_next("index expression")?)?;
-            Ok(Expr::Index {
-                expr: Box::new(expr),
-                index: Box::new(index),
+                expr,
+                start: start.map(Box::new),
+                end: end.transpose()?.map(Box::new),
             })
         }
         Rule::call_args => {
@@ -3892,6 +3872,32 @@ fn parse_postfix_suffix(expr: Expr, pair: pest::iterators::Pair<Rule>) -> ParseR
         }
         _ => Ok(expr),
     }
+}
+
+/// The start of a slice. The rule that reads it takes any expression, as an
+/// index does; a slice takes an arithmetic one, as its end is.
+fn parse_slice_start(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr> {
+    let position = source_span(&pair).start;
+    let mut start = pair;
+    while start.as_rule() != Rule::additive_expr {
+        // An operator of a level above holds two operands or more, and a
+        // lambda may hold its body alone.
+        let lambda = start.as_rule() == Rule::lambda_expr;
+        let mut operands = start.into_inner();
+        start = match (operands.next(), operands.next()) {
+            (Some(only), None) if !lambda => only,
+            _ => {
+                return Err(ParseError::Located {
+                    line: 0,
+                    column: 0,
+                    position,
+                    message: "a slice starts with an arithmetic expression".to_string(),
+                    hint: Some("put this one in parentheses".to_string()),
+                })
+            }
+        };
+    }
+    parse_expr_inner(start)
 }
 
 fn parse_arg(pair: pest::iterators::Pair<Rule>) -> ParseResult<Arg> {
@@ -3954,6 +3960,34 @@ fn float_literal(pair: &pest::iterators::Pair<Rule>) -> ParseResult<f64> {
             ),
         }),
     }
+}
+
+/// An integer literal as written, where `what` takes integers up to `max`,
+/// or the error that names it when it is past them. An integer literal has
+/// no sign.
+fn integer_literal<T>(pair: &pest::iterators::Pair<Rule>, what: &str, max: T) -> ParseResult<T>
+where
+    T: std::str::FromStr + std::fmt::Display,
+{
+    let written = pair.as_str();
+    written.parse().map_err(|_| ParseError::Located {
+        line: 0,
+        column: 0,
+        position: source_span(pair).start,
+        message: does_not_fit(written, what, 0, max),
+        hint: None,
+    })
+}
+
+/// What an error says of the integer literal `written`, past the ones
+/// `what` takes, which go from `min` to `max`.
+pub(crate) fn does_not_fit(
+    written: &str,
+    what: &str,
+    min: impl std::fmt::Display,
+    max: impl std::fmt::Display,
+) -> String {
+    format!("`{written}` does not fit: {what} goes from {min} to {max}")
 }
 
 fn parse_literal(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr> {
@@ -4041,6 +4075,58 @@ fn parse_binary_chain(pair: pest::iterators::Pair<Rule>, op: BinOp) -> ParseResu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The message of the error the parser thread gives for `parse`, which
+    /// says nothing of the input.
+    fn answer_without_one(
+        limit: std::time::Duration,
+        parse: impl FnOnce() -> ParseResult<()> + Send + 'static,
+    ) -> String {
+        match on_parser_thread(limit, parse) {
+            Err(error @ ParseError::Custom { .. }) => error.to_string(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_panic_of_the_parser_is_an_internal_error_with_its_message() {
+        let limit = std::time::Duration::from_mins(1);
+        // `panic!` carries a `&str` without arguments, a `String` with some.
+        assert_eq!(
+            answer_without_one(limit, || panic!("plain")),
+            "internal error in the parser: plain"
+        );
+        let n = 3;
+        assert_eq!(
+            answer_without_one(limit, move || panic!("with {n}")),
+            "internal error in the parser: with 3"
+        );
+        assert_eq!(
+            answer_without_one(limit, || std::panic::panic_any(5)),
+            "internal error in the parser: no message"
+        );
+    }
+
+    #[test]
+    fn a_parse_that_does_not_end_is_left_after_the_limit() {
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let error = answer_without_one(std::time::Duration::from_millis(50), move || {
+            // Until the test ends it, by dropping `end`.
+            let _ = ended.recv();
+            Ok(())
+        });
+        assert_eq!(error, "the parse did not end within 0.05 s");
+        drop(end);
+        assert_eq!(PARSE_TIMEOUT.as_secs(), 60);
+    }
+
+    #[test]
+    fn the_parser_thread_gives_the_answer_of_the_parse() {
+        let limit = std::time::Duration::from_mins(1);
+        assert_eq!(on_parser_thread(limit, || Ok(7)).unwrap(), 7);
+        let refused = on_parser_thread::<()>(limit, || Err(ParseError::UnterminatedString(4)));
+        assert!(matches!(refused, Err(ParseError::UnterminatedString(4))));
+    }
 
     #[test]
     fn test_parse_simple_stream() {
@@ -4597,9 +4683,8 @@ stream S = timer(1s).process(do_work())",
         panic!("No Score op found");
     }
 
-    // Regression tests for fuzz-discovered parser hangs (2026-02-21).
-    // Unmatched `[` brackets cause exponential backtracking in pest's PEG
-    // recursive descent through array_literal / index_access / slice_access.
+    // Inputs of many open brackets that the fuzzer found (2026-02-21): the
+    // pre-scan refuses them before pest reads them.
 
     #[test]
     fn fuzz_regression_unmatched_brackets_timeout() {

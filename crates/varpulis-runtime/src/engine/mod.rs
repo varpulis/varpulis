@@ -14,7 +14,6 @@ pub mod evaluator;
 mod given_names_tests;
 pub mod graph;
 mod pattern_analyzer;
-pub mod physical_plan;
 mod pipeline;
 pub mod planner;
 mod router;
@@ -203,8 +202,6 @@ pub struct Engine {
     /// Shared Hamlet aggregators for multi-query optimization
     pub(super) shared_hamlet_aggregators:
         Vec<std::sync::Arc<std::sync::Mutex<crate::hamlet::HamletAggregator>>>,
-    /// Physical plan snapshot for introspection (built during load_program)
-    pub(super) physical_plan: Option<physical_plan::PhysicalPlan>,
     /// Registry for native Rust UDFs (scalar + aggregate)
     pub(super) udf_registry: UdfRegistry,
     /// Pipeline trace collector (zero-cost when disabled)
@@ -264,7 +261,6 @@ impl Engine {
             window_out_of_order: FxHashMap::default(),
             late_data_configs: FxHashMap::default(),
             shared_hamlet_aggregators: Vec::new(),
-            physical_plan: None,
             udf_registry: UdfRegistry::new(),
             times_unreadable: 0,
             latest_event_time: None,
@@ -316,12 +312,6 @@ impl Engine {
     /// output events. Use [`drain_trace`](Self::drain_trace) to retrieve entries.
     pub fn set_trace_enabled(&mut self, enabled: bool) {
         self.trace_collector.set_enabled(enabled);
-    }
-
-    /// Whether pipeline trace collection is currently enabled.
-    #[inline]
-    pub fn is_trace_enabled(&self) -> bool {
-        self.trace_collector.is_enabled()
     }
 
     /// Drain all collected trace entries since the last drain.
@@ -851,36 +841,6 @@ impl Engine {
         // Phase 2: Detect multi-query Hamlet sharing opportunities
         self.setup_hamlet_sharing();
 
-        // Build physical plan snapshot for introspection
-        let mut plan = physical_plan::PhysicalPlan::new();
-        let mut stream_event_types: FxHashMap<String, Vec<String>> = FxHashMap::default();
-        for (event_type, targets) in self.router.all_routes() {
-            for target in targets.iter() {
-                stream_event_types
-                    .entry(target.clone())
-                    .or_default()
-                    .push(event_type.clone());
-            }
-        }
-        for (name, stream_def) in &self.streams {
-            let op_summary = stream_def
-                .operations
-                .iter()
-                .map(|op| op.summary_name())
-                .collect::<Vec<_>>()
-                .join(" → ");
-            plan.add_stream(physical_plan::PhysicalStream {
-                name: name.clone(),
-                operation_count: stream_def.operations.len(),
-                operation_summary: op_summary,
-                logical_id: plan.stream_count() as u32,
-                registered_event_types: stream_event_types
-                    .remove(name.as_str())
-                    .unwrap_or_default(),
-            });
-        }
-        self.physical_plan = Some(plan);
-
         Ok(())
     }
 
@@ -1176,37 +1136,6 @@ impl Engine {
         }
     }
 
-    /// Returns (events_in, events_out) counters for this engine.
-    pub const fn event_counters(&self) -> (u64, u64) {
-        (self.events_processed, self.output_events_emitted)
-    }
-
-    /// Check if all streams are stateless (safe for round-robin distribution).
-    pub fn is_stateless(&self) -> bool {
-        self.streams.values().all(|s| {
-            s.sase_engine.is_none()
-                && s.join_buffer.is_none()
-                && s.hamlet_aggregator.is_none()
-                && s.shared_hamlet_ref.is_none()
-                && s.operations.iter().all(|op| {
-                    matches!(
-                        op,
-                        RuntimeOp::WhereExpr(_)
-                            | RuntimeOp::WhereClosure(_)
-                            | RuntimeOp::Select(_)
-                            | RuntimeOp::Emit(_)
-                            | RuntimeOp::EmitExpr(_)
-                            | RuntimeOp::Print(_)
-                            | RuntimeOp::Log(_)
-                            | RuntimeOp::Having(_)
-                            | RuntimeOp::Process(_)
-                            | RuntimeOp::Pattern(_)
-                            | RuntimeOp::To(_)
-                    )
-                })
-        })
-    }
-
     /// Return the partition key used by partitioned operations, if any.
     pub fn partition_key(&self) -> Option<String> {
         for stream in self.streams.values() {
@@ -1250,11 +1179,6 @@ impl Engine {
     /// Get the names of all loaded streams.
     pub fn stream_names(&self) -> Vec<&str> {
         self.streams.keys().map(|s| s.as_str()).collect()
-    }
-
-    /// Get the physical plan summary (available after `load()`).
-    pub fn physical_plan_summary(&self) -> Option<String> {
-        self.physical_plan.as_ref().map(|p| p.summary())
     }
 
     pub fn explain(&self, program: &Program) -> Result<String, error::EngineError> {

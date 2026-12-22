@@ -3,7 +3,7 @@
 //!
 //! Covers: eval_binary_op, eval_pattern_expr, with_emit_collector,
 //! eval_filter_expr, eval_expr_with_functions, eval_stmts, eval_stmt,
-//! call_user_function, eval_expr_ctx.
+//! call_user_function.
 
 use std::sync::Arc;
 
@@ -2054,57 +2054,5 @@ mod user_function_tests {
             &functions,
         );
         assert_eq!(result, Some(Value::Int(10)));
-    }
-}
-
-// =============================================================================
-// 9. eval_expr_ctx
-// =============================================================================
-
-mod eval_ctx_tests {
-    use super::*;
-
-    #[test]
-    fn eval_ctx_basic() {
-        let event = Event::new("Test").with_field("x", 42i64);
-        let ctx = empty_seq_ctx();
-        let functions = empty_functions();
-        let bindings = empty_bindings();
-
-        let eval_context = EvalContext::new(&event, &ctx, &functions, &bindings);
-        let expr = Expr::Ident("x".to_string());
-        let r = eval_expr_ctx(&expr, &eval_context);
-        assert_eq!(r, Some(Value::Int(42)));
-    }
-
-    #[test]
-    fn eval_ctx_with_bindings() {
-        let event = empty_event();
-        let ctx = empty_seq_ctx();
-        let functions = empty_functions();
-        let mut bindings = FxHashMap::default();
-        bindings.insert("y".to_string(), Value::Float(3.25));
-
-        let eval_context = EvalContext::new(&event, &ctx, &functions, &bindings);
-        let expr = Expr::Ident("y".to_string());
-        let r = eval_expr_ctx(&expr, &eval_context);
-        assert_eq!(r, Some(Value::Float(3.25)));
-    }
-
-    #[test]
-    fn eval_ctx_binary() {
-        let event = empty_event();
-        let ctx = empty_seq_ctx();
-        let functions = empty_functions();
-        let bindings = empty_bindings();
-
-        let eval_context = EvalContext::new(&event, &ctx, &functions, &bindings);
-        let expr = Expr::Binary {
-            op: BinOp::Add,
-            left: Box::new(Expr::Int(10)),
-            right: Box::new(Expr::Int(20)),
-        };
-        let r = eval_expr_ctx(&expr, &eval_context);
-        assert_eq!(r, Some(Value::Int(30)));
     }
 }

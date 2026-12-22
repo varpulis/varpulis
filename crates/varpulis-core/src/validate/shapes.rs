@@ -16,6 +16,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use super::builtins::OVER_A_STEP;
+use super::declared::{Declared, Types};
 use super::names;
 use crate::ast::{
     Arg, Expr, KleeneOp, Program, SasePatternExpr, SelectItem, Stmt, StreamOp, StreamSource,
@@ -23,67 +24,59 @@ use crate::ast::{
 use crate::span::Spanned;
 use crate::types::Type;
 
-/// The declared fields of an event type, by name.
-type Declared<'p> = Rc<HashMap<&'p str, &'p Type>>;
-
 /// The types the bare fields of an event are declared with.
 #[derive(Debug, Clone)]
-pub(super) enum Fields<'p> {
+pub(super) enum Fields {
     /// Nothing says: the event is not declared, or an operator made it.
     Unknown,
-    /// An event of one of these declarations.
-    Of(Rc<[Declared<'p>]>),
+    /// An event of one of these types.
+    Of(Rc<Declared>, Types),
 }
 
-impl<'p> Fields<'p> {
+impl Fields {
     /// The type `field` is declared with, when the event holds no list in
-    /// it whichever of its declarations it has.
-    pub(super) fn never_a_list(&self, field: &str) -> Option<&'p Type> {
-        let Self::Of(events) = self else {
-            return None;
-        };
-        let mut declared = None;
-        for event in events.iter() {
-            let ty = *event.get(field)?;
-            if may_be_a_list(ty) {
-                return None;
-            }
-            declared.get_or_insert(ty);
+    /// it whichever of its types it has.
+    pub(super) fn never_a_list(&self, field: &str) -> Option<&Type> {
+        let mut first = None;
+        for ty in self.declared(field) {
+            let ty = ty.filter(|ty| !may_be_a_list(ty))?;
+            first.get_or_insert(ty);
         }
-        declared
+        first
     }
 
-    /// Whether `field` is declared with a type a list may have.
+    /// Whether `field` is declared, for one of the event's types, with a
+    /// type a list may have.
     pub(super) fn declares_a_list(&self, field: &str) -> bool {
-        self.declared(field).is_some_and(may_be_a_list)
+        self.declared(field).flatten().any(may_be_a_list)
     }
 
-    /// Whether an event is declared with `field`.
+    /// Whether one of the event's types is declared with `field`.
     pub(super) fn declares(&self, field: &str) -> bool {
-        self.declared(field).is_some()
+        self.declared(field).flatten().next().is_some()
     }
 
-    fn declared(&self, field: &str) -> Option<&'p Type> {
-        match self {
+    /// What each of the event's types declares `field` with.
+    fn declared<'s, 'f>(
+        &'s self,
+        field: &'f str,
+    ) -> impl Iterator<Item = Option<&'s Type>> + use<'s, 'f> {
+        let types = match self {
             Self::Unknown => None,
-            Self::Of(events) => events.iter().find_map(|event| event.get(field).copied()),
-        }
+            Self::Of(declared, types) => Some(declared.fields(types, field)),
+        };
+        types.into_iter().flatten()
     }
 
-    /// The fields of an event that comes from any of `sources`.
+    /// The fields of an event that comes from any of `sources`. A type that
+    /// several of them have counts once: a merge of merges holds no more
+    /// than the types it reads.
     fn of_any(sources: impl IntoIterator<Item = Self>) -> Self {
-        let mut events = Vec::new();
-        for source in sources {
-            match source {
-                Self::Unknown => return Self::Unknown,
-                Self::Of(more) => events.extend(more.iter().cloned()),
-            }
-        }
-        if events.is_empty() {
-            Self::Unknown
-        } else {
-            Self::Of(events.into())
-        }
+        let with = |all: Self, source: Self| match (all, source) {
+            (Self::Of(declared, types), Self::Of(_, more)) => Self::Of(declared, types.with(&more)),
+            _ => Self::Unknown,
+        };
+        sources.into_iter().reduce(with).unwrap_or(Self::Unknown)
     }
 }
 
@@ -249,6 +242,8 @@ const OF_A_MATCH: [&str; 6] = [
     "_kleene_truncated",
     "_enumeration_truncated",
 ];
+/// Those of them that are numbers.
+pub(super) const MATCH_NUMBERS: [&str; 3] = ["match_count", "match_duration_ms", "match_rate"];
 const PREFIXES_OF_A_MATCH: [&str; 5] = ["_count_", "_events_", "_first_", "_last_", "_agg_"];
 
 /// A step of a pattern, as the operators after it and the conditions of the
@@ -288,7 +283,7 @@ pub(super) struct Shape<'p> {
     /// The checker follows what the event holds of a match: no name but an
     /// alias of `matched` answers for a step's events.
     pub(super) known: bool,
-    pub(super) fields: Fields<'p>,
+    pub(super) fields: Fields,
     pub(super) names: Names<'p>,
 }
 
@@ -352,6 +347,12 @@ impl<'p> Shape<'p> {
         self.itself.contains(&name) || self.step(name).is_some()
     }
 
+    /// Whether it is a match read in the stream whose sequence found it,
+    /// and not in one that reads that stream by its name.
+    pub(super) fn is_the_match(&self) -> bool {
+        !self.matched.is_empty() && self.itself.is_empty()
+    }
+
     /// The step of the match that took its events under `alias`.
     pub(super) fn step(&self, alias: &str) -> Option<&Taken<'p>> {
         self.matched.iter().find(|step| step.alias == Some(alias))
@@ -363,7 +364,7 @@ impl<'p> Shape<'p> {
     pub(super) fn is_itself(&self, name: &str, field: bool) -> bool {
         self.itself.contains(&name)
             && !self.fields.declares(name)
-            && (field || self.alias == Some(name) || matches!(self.fields, Fields::Of(_)))
+            && (field || self.alias == Some(name) || matches!(self.fields, Fields::Of(..)))
     }
 
     /// The field of the event `e` reads: `x`, or `a.x` where `a` is the
@@ -462,7 +463,7 @@ pub(super) struct StreamReads<'p> {
 
 /// What the events of a program hold.
 pub(super) struct Shapes<'p> {
-    declared: HashMap<&'p str, Declared<'p>>,
+    declared: Rc<Declared>,
     /// The named patterns, each with the key it partitions by.
     patterns: HashMap<&'p str, (&'p SasePatternExpr, Option<&'p str>)>,
     /// What the results of each stream hold, by its name.
@@ -473,9 +474,9 @@ pub(super) struct Shapes<'p> {
 }
 
 impl<'p> Shapes<'p> {
-    pub(super) fn of(program: &'p Program) -> Self {
+    pub(super) fn of(program: &'p Program, declared: &Rc<Declared>) -> Self {
         let mut shapes = Self {
-            declared: HashMap::new(),
+            declared: Rc::clone(declared),
             patterns: HashMap::new(),
             results: HashMap::new(),
             emitted: HashMap::new(),
@@ -483,12 +484,6 @@ impl<'p> Shapes<'p> {
         let mut streams = HashMap::new();
         for stmt in &program.statements {
             match &stmt.node {
-                // An event that extends another has its fields too, whose
-                // types it does not say.
-                Stmt::EventDecl { name, fields, .. } => {
-                    let fields = fields.iter().map(|f| (f.name.as_str(), &f.ty));
-                    shapes.declared.insert(name, Rc::new(fields.collect()));
-                }
                 Stmt::PatternDecl {
                     name,
                     expr,
@@ -527,13 +522,13 @@ impl<'p> Shapes<'p> {
     /// An event read by the name of its type or of the stream that gives
     /// it.
     pub(super) fn event(&self, name: &'p str) -> Rc<Shape<'p>> {
-        match (self.results.get(name), self.declared.get(name)) {
+        match (self.results.get(name), self.declared.one(name)) {
             (Some(result), None) => Rc::clone(result),
             // A stream's results, and events of the outside.
             (Some(_), Some(_)) => Shape::unknown(),
-            (None, Some(fields)) => Rc::new(Shape {
+            (None, Some(types)) => Rc::new(Shape {
                 itself: vec![name],
-                fields: Fields::Of(Rc::from([Rc::clone(fields)])),
+                fields: Fields::Of(Rc::clone(&self.declared), types),
                 ..(*Shape::made()).clone()
             }),
             (None, None) => Rc::new(Shape {

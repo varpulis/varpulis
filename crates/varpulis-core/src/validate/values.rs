@@ -39,7 +39,7 @@ const COMPARED_WITH_NULL: &str = "E064";
 
 /// The checks of every expression of `program`.
 pub(super) fn check_program(v: &mut Validator, program: &Program) {
-    let shapes = Shapes::of(program);
+    let shapes = Shapes::of(program, &v.declared);
     for stmt in &program.statements {
         statement(v, &shapes, &stmt.node, stmt.span);
     }

@@ -26,7 +26,9 @@ function's body.
 | `filter(xs, x => x > 2)` | `filter` and `map` are methods (E050) | `xs.filter(x => x > 2)` |
 | `round(x, 1, 2)`, `substring(s)` | Other arguments than the function reads (E051), the value before the dot of a method among them | `round(x, 1)`, `substring(s, 0)` |
 | `round(x, decimals: 2)` | A built-in reads no name (E051) | `round(x, 2)` |
+| `area(h: x, w: 3)` for `fn area(w, h)` | A function of the program reads its arguments in order, and each that is named has the name of the parameter at its place (E051) | `area(w: 3, h: x)`, `area(3, x)` |
 | `xs.filter(y > 2)` | `.filter()` and `.map()` take one lambda (E051) | `xs.filter(x => x > 2)` |
+| `a.upper()`, `a.len()` for `A as a` | The alias of the source is the event, and a method is called on a value (E051; E053 for a function of lists) | `a.name.upper()`, `a.items.len()` |
 | `regex_match(s, '(?=a)')` | The pattern does not compile (E052, [below](#regular-expressions)) | |
 | `.having(count() > 2)` | An aggregate outside an `.aggregate()` (E053, [below](#aggregates-outside-an-aggregate)) | `.aggregate(n: count()).having(n > 2)` |
 | `-> B where count(a) > 2` | The events of a step, read in the condition of a step (E054, [below](#kleene-aggregate-functions-implemented)) | `.where(count(a) > 2)` after the last step |
@@ -100,7 +102,10 @@ stream Busy = Login
 ```
 
 A field that no declaration types may hold a list, so `sum(latency)` of it
-loads, and has a value for the events where it does.
+loads, and has a value for the events where it does. A list named as the
+alias of the event, or as its type, is read once it is declared: without
+`event Order: items: [str]`, `count(items)` in `stream S = Order as items`
+is of the event, and refused.
 
 ### Aggregation Example
 
@@ -414,13 +419,16 @@ and are refused when the program loads (E053):
 | Refused | Written instead |
 |---|---|
 | `sum(t.price * t.volume)` | `sum(collect(t).map(e => e.price * e.volume))` |
+| `sum(coalesce(t.amount, 0))` | `sum(collect(t).map(e => coalesce(e.amount, 0)))` |
+| `sum(t?.amount)`, `sum(t[0].amount)` | `sum(t.amount)`, of the events that have the field |
 | `count(t.amount)`, `len(t)`, `t.count()` | `count(t)`, or `t.LEN` |
 | `t.map(e => e.amount)`, `sort(t)` | `collect(t).map(e => e.amount)`, `sort(collect(t.amount))` |
 | `t.amount.stddev()` | `stddev(t.amount)` |
 
 `t.x` is the field of the last event `t` took. Where that field holds a
 list, declare it (`event transfer: tags: [str]`): `count(t.tags)` is then
-its length, as `len(t.tags)` is.
+its length, as `len(t.tags)` is, and `sum(t[0].sizes)` the sum of the list
+the first event holds, as `t[0].sizes.sum()` is without the declaration.
 
 These functions read a whole match, in an operator after the last step. The
 `where` of a step is judged on one event while the pattern still takes
@@ -442,8 +450,12 @@ stream ManyTransfers = login as l
 
 A stream that reads the matches of another by its name reads `count(t)`,
 `t.LEN` and `first(t).amount` as well. The numbers of a field and the list
-of the events are the pattern's stream's to read: name them there,
-`.select(total: sum(t.amount))`, and read the name.
+of the events are the pattern's stream's to read, in a `.where()`, a
+`.select()`, an `.emit()`, a `.print()` or a `.process()`. Name them there,
+`.select(total: sum(t.amount))`, for its `.log()`, its `.alert()`, the
+argument of an aggregate and other streams, which read the name. In another
+stream, `sum(t.sizes)` and `first(t.sizes)` are of the list the last event
+holds, when the event declares it.
 
 A float is finite here too: `sum(t.amount)` of two amounts of 1.0e308, or
 `stddev(t.amount)` of 1.0e200 and -1.0e200, has no value. The `.emit()`

@@ -277,20 +277,6 @@ pub static ALERT_PARAMS: &[&str] = &["webhook", "message"];
 /// Valid parameter names for `.watermark()`.
 pub static WATERMARK_PARAMS: &[&str] = &["out_of_order"];
 
-/// Valid parameter names for `.forecast()`.
-pub static FORECAST_PARAMS: &[&str] = &[
-    "confidence",
-    "horizon",
-    "warmup",
-    "max_depth",
-    "hawkes",
-    "conformal",
-    "mode",
-];
-
-/// Valid parameter names for `.enrich()`.
-pub static ENRICH_PARAMS: &[&str] = &["key", "fields", "cache_ttl", "timeout", "fallback"];
-
 /// Built-in variables available after `.forecast()`.
 pub static FORECAST_BUILTIN_VARS: &[&str] = &[
     "forecast_probability",

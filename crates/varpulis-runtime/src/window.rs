@@ -14,7 +14,6 @@ use chrono::{DateTime, Duration, Utc};
 use rustc_hash::FxHashMap;
 use varpulis_core::{time_range, PartitionKey};
 
-use crate::columnar::{ColumnarAccess, ColumnarBuffer};
 use crate::event::{Event, SharedEvent};
 use crate::persistence::{PartitionedWindowCheckpoint, SerializableEvent, WindowCheckpoint};
 
@@ -983,11 +982,6 @@ impl PartitionedSessionWindow {
     pub const fn gap(&self) -> Duration {
         self.template.gap
     }
-
-    /// [`SessionWindow::check_expired`] for every key, with the key.
-    pub fn check_expired(&mut self, now: DateTime<Utc>) -> Vec<(PartitionKey, Vec<SharedEvent>)> {
-        self.close_with(now, false, |key, _, events| (key, events))
-    }
 }
 
 impl<W: EventTimeWindow> Partitioned<W> {
@@ -1248,13 +1242,6 @@ impl TumblingWindow {
         one_after_the_other(self.close_through(DateTime::<Utc>::MAX_UTC)).unwrap_or_default()
     }
 
-    /// [`Self::flush_shared`], in a columnar buffer.
-    #[deprecated(note = "use `close_through`, which gives each window apart")]
-    pub fn flush_columnar(&mut self) -> ColumnarBuffer {
-        #[allow(deprecated)]
-        ColumnarBuffer::from_events(self.flush_shared())
-    }
-
     /// [`Self::flush_shared`], the events cloned.
     #[deprecated(note = "use `close_through`, which gives each window apart")]
     pub fn flush(&mut self) -> Vec<Event> {
@@ -1318,56 +1305,33 @@ impl SessionWindow {
             .collect()
     }
 
-    /// [`Self::flush_shared`], in a columnar buffer.
-    #[deprecated(note = "use `close_through`, which gives each session apart")]
-    pub fn flush_columnar(&mut self) -> ColumnarBuffer {
-        ColumnarBuffer::from_events(self.flush_shared())
-    }
-
     /// [`Self::flush_shared`], the events cloned.
     #[deprecated(note = "use `close_through`, which gives each session apart")]
     pub fn flush(&mut self) -> Vec<Event> {
         cloned(self.flush_shared())
     }
-
-    /// The sessions event time `wm` closes, their events one after the
-    /// other; `None` when it closes none.
-    #[deprecated(note = "use `close_through`, which gives each session apart")]
-    pub fn advance_watermark(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
-        one_after_the_other(self.close_through(wm))
-    }
-
-    /// [`Self::advance_watermark`].
-    #[deprecated(note = "use `close_through`, which gives each session apart")]
-    pub fn close_past(&mut self, wm: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
-        one_after_the_other(self.close_through(wm))
-    }
 }
 
 /// A count-based window that emits after collecting N events.
-///
-/// Supports both row-oriented and columnar access patterns:
-/// - `flush_shared()`: Row-oriented access for backward compatibility
-/// - `flush_columnar()`: Columnar access for SIMD-optimized aggregations
 #[derive(Debug)]
 pub struct CountWindow {
     count: usize,
-    columnar: ColumnarBuffer,
+    events: Vec<SharedEvent>,
 }
 
 impl CountWindow {
     pub fn new(count: usize) -> Self {
         Self {
             count,
-            columnar: ColumnarBuffer::with_capacity(count),
+            events: Vec::with_capacity(count),
         }
     }
 
     /// Add a shared event, returning completed window if count reached.
     pub fn add_shared(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
-        self.columnar.push(event);
+        self.events.push(event);
 
-        (self.columnar.len() >= self.count).then(|| self.columnar.take_all())
+        (self.events.len() >= self.count).then(|| std::mem::take(&mut self.events))
     }
 
     /// Add an event (wraps in Arc).
@@ -1378,12 +1342,7 @@ impl CountWindow {
 
     /// Flush all events as SharedEvent references.
     pub fn flush_shared(&mut self) -> Vec<SharedEvent> {
-        self.columnar.take_all()
-    }
-
-    /// Flush and return the columnar buffer for SIMD-optimized aggregations.
-    pub fn flush_columnar(&mut self) -> ColumnarBuffer {
-        std::mem::take(&mut self.columnar)
+        std::mem::take(&mut self.events)
     }
 
     /// Flush all events (clones for backward compatibility).
@@ -1396,15 +1355,14 @@ impl CountWindow {
 
     /// Get current count of events in buffer (for debugging)
     pub const fn current_count(&self) -> usize {
-        self.columnar.len()
+        self.events.len()
     }
 
     /// Create a checkpoint of the current window state.
     pub fn checkpoint(&self) -> WindowCheckpoint {
         WindowCheckpoint {
             events: self
-                .columnar
-                .events()
+                .events
                 .iter()
                 .map(|e| SerializableEvent::from(e.as_ref()))
                 .collect(),
@@ -1427,17 +1385,7 @@ impl CountWindow {
             .iter()
             .map(|se| Arc::new(Event::from(se.clone())))
             .collect();
-        self.columnar = ColumnarBuffer::from_events(events);
-    }
-}
-
-impl ColumnarAccess for CountWindow {
-    fn columnar(&self) -> &ColumnarBuffer {
-        &self.columnar
-    }
-
-    fn columnar_mut(&mut self) -> &mut ColumnarBuffer {
-        &mut self.columnar
+        self.events = events;
     }
 }
 
@@ -3168,7 +3116,7 @@ mod tests {
             .map(|(start, events)| (start, events.len()))
             .collect();
         assert_eq!(drained, vec![(0, 2)]);
-        assert_eq!(g.close_past(at(20.0)).map(|e| e.len()), Some(1));
+        assert_eq!(g.close_through(at(20.0)).len(), 1);
     }
 
     /// A snapshot written before keys had a kind: no key beside each

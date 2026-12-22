@@ -213,11 +213,20 @@ stands before it. The predicate index parks no run at a trend or waiting
 for its first point; a run it parks inside the anchor step is woken by the
 event that completes the step, and takes part as any run does.
 
-Each run is offered each event of its partition. Without `.partition_by()`,
-the runs of all the groups are offered each event, so the cost of an event
-grows with the groups; `.partition_by()` on the key's field routes each
-event to its group's run when every event the pattern reads carries that
-field.
+Each event passes every run of its partition. Without `.partition_by()`,
+those are the runs of all the groups, so the cost of an event grows with
+the groups. A run of another group is told apart by two hashes, of the
+values its keys hold and of the event's (`Fingerprint`), without its
+condition being read, where reading it would change nothing and count
+nothing. That takes keys that compare a field with the same field of an
+earlier event and that the condition reads before its other equalities, a
+boolean, a number or a string in each on both sides, no other step and no
+absence of the run that reads the event's type, and a strategy that is not
+strict contiguity. Two equal hashes prove nothing: the run reads the
+event. A checkpoint keeps no hash; a run takes its own when an event first
+asks for it. There is no index from hash to run: `.partition_by()` on the
+key's field, which routes each event to its group's run when every event
+the pattern reads carries that field, is the way to have many groups.
 
 Groups are written, not read from which part of the condition refuses an
 event. Read that way, every reading refused by a part on the anchor

@@ -621,7 +621,7 @@ fn metrics_count_events_and_outputs() {
 }
 
 #[test]
-fn event_counters_method() {
+fn metrics_count_events_in_and_out() {
     let code = r"
         stream S = Tick .emit(val: x)
     ";
@@ -637,9 +637,9 @@ fn event_counters_method() {
         .process(Event::new("Tick").with_field("x", Value::Int(2)))
         .unwrap();
 
-    let (events_in, events_out) = engine.event_counters();
-    assert_eq!(events_in, 2);
-    assert_eq!(events_out, 2);
+    let metrics = engine.metrics();
+    assert_eq!(metrics.events_processed, 2);
+    assert_eq!(metrics.output_events_emitted, 2);
 
     while rx.try_recv().is_ok() {}
 }
@@ -742,43 +742,6 @@ fn derived_stream_in_sequence() {
     let out = run(code, events);
     // The HighTemp stream produces an output event that then triggers the sequence
     assert!(!out.is_empty(), "Derived stream should feed into sequence");
-}
-
-// ===========================================================================
-// 19. is_stateless() check
-// ===========================================================================
-
-#[test]
-fn stateless_pipeline_detected() {
-    let code = r"
-        stream S = Tick
-            .where(x > 0)
-            .emit(val: x)
-    ";
-    let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel();
-    let mut engine = Engine::new(tx);
-    engine.load(&program).unwrap();
-
-    assert!(
-        engine.is_stateless(),
-        "Filter+emit pipeline should be stateless"
-    );
-}
-
-#[test]
-fn stateful_pipeline_with_window() {
-    let code = r"
-        stream S = Tick
-            .window(3)
-            .aggregate(c: count())
-    ";
-    let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel();
-    let mut engine = Engine::new(tx);
-    engine.load(&program).unwrap();
-
-    assert!(!engine.is_stateless(), "Window pipeline should be stateful");
 }
 
 // ===========================================================================
