@@ -13,6 +13,7 @@ pub mod evaluator;
 #[cfg(test)]
 mod given_names_tests;
 pub mod graph;
+mod output;
 mod pattern_analyzer;
 mod pipeline;
 pub mod planner;
@@ -34,6 +35,8 @@ pub use budget::{EvalBudget, MAX_VALUE_DEPTH};
 use chrono::{DateTime, Duration, Utc};
 // Re-export evaluator for use by other modules (e.g., SASE+)
 pub use evaluator::eval_filter_expr;
+#[doc(hidden)]
+pub use output::Output;
 use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{info, warn};
 // Re-export NamedPattern from types
@@ -87,8 +90,11 @@ pub struct Engine {
     pub(super) event_budget: EvalBudget,
     /// Source connector bindings from .from() declarations
     pub(super) source_bindings: Vec<SourceBinding>,
-    /// The output events not taken yet (`take_collected_outputs`).
-    pub(super) collected_outputs: Vec<Event>,
+    /// Each `.to()` of the program, in the order written.
+    pub(super) sinks: Vec<Arc<output::Route>>,
+    /// The output events not taken yet (`take_collected_outputs`), each with
+    /// the way it goes.
+    pub(super) collected_outputs: Vec<Output>,
     /// Metrics
     pub(super) events_processed: u64,
     /// Events whose time fields gave no usable time
@@ -224,6 +230,7 @@ impl Engine {
             eval_budget: EvalBudget::DEFAULT,
             event_budget: EvalBudget::EVENT_DEFAULT,
             source_bindings: Vec::new(),
+            sinks: Vec::new(),
             collected_outputs: Vec::new(),
             events_processed: 0,
             output_events_emitted: 0,
@@ -255,38 +262,27 @@ impl Engine {
         }
     }
 
-    /// Collect an output event, in its output form: taken out of its `Arc`
-    /// when the engine holds it alone, and a copy otherwise. The copy is
-    /// held until the event's input event is done, and comes off its bytes
-    /// (see `evaluator::hold_copy`): past them it is not made, the event is
-    /// not collected, and counts in `calls_cut`.
-    #[inline]
-    pub(super) fn send_output_shared(&mut self, event: SharedEvent) {
-        let output = match Arc::try_unwrap(event) {
-            Ok(output) => Some(output),
-            Err(shared) => pipeline::copied(&shared),
-        };
-        match output {
-            Some(output) => self.send_output(output),
-            None => self.copies_cut += 1,
-        }
-    }
-
-    /// Collect an output event the engine holds alone, in its output form.
-    #[inline]
-    pub(super) fn send_output(&mut self, mut event: Event) {
-        varpulis_core::event_time::as_output(&mut event);
-        self.collected_outputs.push(event);
-    }
-
-    /// [`Self::process_batch_sync`], returning what the events give.
+    /// [`Self::process_batch_sync`], returning what the events give: each
+    /// event a `.to()` takes, once for each `.to()`, and the results that go
+    /// by none.
     pub fn process_batch_sync_collect(
         &mut self,
         events: Vec<Event>,
     ) -> Result<Vec<Event>, error::EngineError> {
+        let outputs = self.process_batch_sync_outputs(events)?;
+        Ok(outputs.into_iter().map(Output::into_event).collect())
+    }
+
+    /// [`Self::process_batch_sync_collect`], each event with the stream that
+    /// gives it and the `.to()` it goes by.
+    #[doc(hidden)]
+    pub fn process_batch_sync_outputs(
+        &mut self,
+        events: Vec<Event>,
+    ) -> Result<Vec<Output>, error::EngineError> {
         self.collected_outputs.clear();
         self.process_batch_sync(events)?;
-        Ok(std::mem::take(&mut self.collected_outputs))
+        Ok(self.take_outputs())
     }
 
     /// Enable or disable pipeline trace collection.
@@ -323,32 +319,16 @@ impl Engine {
         &self.source_bindings
     }
 
-    /// Sink connector bindings from every stream's `.to()` declarations.
+    /// Sink connector bindings from every stream's `.to()` declarations, in
+    /// the order the program writes them.
     ///
-    /// The engine sends nothing itself: its host uses this list to publish
-    /// [`Self::process_batch_sync_collect`]'s outputs where the program said
-    /// they go.
+    /// The engine sends nothing itself: this list is for its host to prepare
+    /// the connections. An event of [`Self::process_batch_sync_collect`]
+    /// does not say which `.to()` took it; `varpulis-engine`'s `Program`
+    /// gives each with its own.
     pub fn sink_bindings(&self) -> Vec<SinkBinding> {
-        let mut out = Vec::new();
-        for (name, stream) in &self.streams {
-            for op in &stream.operations {
-                if let RuntimeOp::To(cfg) = op {
-                    let (topic, dynamic_topic) = match &cfg.topic {
-                        Some(types::TopicSpec::Static(t)) => (Some(t.clone()), false),
-                        Some(types::TopicSpec::Dynamic(_)) => (None, true),
-                        None => (None, false),
-                    };
-                    out.push(SinkBinding {
-                        stream: name.clone(),
-                        connector_name: cfg.connector_name.clone(),
-                        topic,
-                        dynamic_topic,
-                    });
-                }
-            }
-        }
-        out.sort_by(|a, b| a.stream.cmp(&b.stream));
-        out
+        let sinks = self.sinks.iter().filter_map(|route| route.sink());
+        sinks.cloned().collect()
     }
 
     /// Take the outputs collected since the last take, in sync-collect mode.
@@ -358,6 +338,14 @@ impl Engine {
     /// end-of-input flush, a watermark — stay in the buffer until this is
     /// called. Without it those outputs were unreachable to an embedding host.
     pub fn take_collected_outputs(&mut self) -> Vec<Event> {
+        let outputs = self.take_outputs().into_iter();
+        outputs.map(Output::into_event).collect()
+    }
+
+    /// [`Self::take_collected_outputs`], each event with the stream that
+    /// gives it and the `.to()` it goes by.
+    #[doc(hidden)]
+    pub fn take_outputs(&mut self) -> Vec<Output> {
         std::mem::take(&mut self.collected_outputs)
     }
 
@@ -599,6 +587,7 @@ impl Engine {
         // comes. An aggregate's expression takes the functions declared when
         // its stream compiles, so one declared below would have no value
         // there (H38).
+        let mut declared = output::DeclaredTopics::default();
         for stmt in &program.statements {
             match &stmt.node {
                 Stmt::PatternDecl {
@@ -631,15 +620,23 @@ impl Engine {
                     );
                     self.functions.insert(name.clone(), user_fn);
                 }
-                // The connector is the host's: the engine opens none.
-                Stmt::ConnectorDecl { name, .. } => {
+                // The connector is the host's: the engine opens none, and
+                // reads the topic it declares, for the `.from()`s and the
+                // `.to()`s that name none, above it or below.
+                Stmt::ConnectorDecl { name, params, .. } => {
+                    let topic = output::topic_of(params, None).map_err(|why| {
+                        error::EngineError::Compilation(format!("connector '{name}': {why}"))
+                    })?;
+                    if let Some(topic) = topic {
+                        declared.insert(name, topic);
+                    }
                     info!("Registered connector: {name}");
                 }
                 _ => {}
             }
         }
-        // The types each stream's results carry, as the validator and the
-        // hosts read them.
+        // The types each stream's results carry, as the validator reads
+        // them.
         let results = varpulis_core::validate::results::stream_results(program);
         let named = varpulis_core::validate::results::Results::Name;
         for stmt in &program.statements {
@@ -648,7 +645,7 @@ impl Engine {
                     name, source, ops, ..
                 } => {
                     let given = results.get(name.as_str()).unwrap_or(&named);
-                    self.register_stream(name, source, ops, given)?;
+                    self.register_stream(name, source, ops, given, &declared)?;
                 }
                 Stmt::EventDecl { name, fields, .. } => {
                     info!(
@@ -1008,6 +1005,7 @@ impl Engine {
             c.filters_without_value += stream.filters_without_value;
             c.calls_cut += stream.calls_cut;
             c.values_left_out += stream.values_left_out;
+            c.outputs_without_topic += stream.outputs_without_topic;
             c.statements_without_value += stream.statements_without_value;
             if let Some(join) = &stream.join_buffer {
                 c.filters_without_value += join.events_without_key();
@@ -1062,8 +1060,8 @@ impl Engine {
     /// `.where()`, the fields of an `.emit()` or of a `.select()`, a
     /// `.process()` call, a sequence step's condition, a top-level
     /// variable's initial value, the line `.print()` writes for an event,
-    /// the text `.log()` writes. [`EvalBudget::DEFAULT`] unless
-    /// [`Self::set_eval_budget`] changed it.
+    /// the text `.log()` writes, the topic a `.to()` computes for an event.
+    /// [`EvalBudget::DEFAULT`] unless [`Self::set_eval_budget`] changed it.
     pub const fn eval_budget(&self) -> EvalBudget {
         self.eval_budget
     }

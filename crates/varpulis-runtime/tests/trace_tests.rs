@@ -242,6 +242,49 @@ stream Quiet = Alone.emit(k: l.k)
     );
 }
 
+/// A trace says of a stream with a `.to()` in its middle what it says of the
+/// stream without it: whether its results passed each filter, and the event
+/// its `.emit()` made. What the `.to()` takes is no entry, and without an
+/// `.emit()` nothing is emitted.
+#[test]
+fn a_to_in_the_middle_of_a_stream_changes_nothing_its_trace_says() {
+    let said = |to: &str, emit: &str, n: i64| -> Vec<String> {
+        let program = parse_program(&format!(
+            "connector Bus = nats(url: \"nats://h\")\n\n\
+             stream S = T{to}\n    .where(n > 1)\n    .print(n){emit}\n"
+        ));
+        let (tx, results) = mpsc::channel();
+        let mut engine = Engine::new(tx);
+        engine.load(&program).unwrap();
+        engine.set_trace_enabled(true);
+        engine.process(Event::new("T").with_field("n", n)).unwrap();
+        // The `.to()` takes the event, whatever the filter says of it.
+        let by_the_to = usize::from(!to.is_empty());
+        assert!(results.try_iter().count() >= by_the_to);
+        let entries = engine.drain_trace().into_iter().map(|entry| match entry {
+            TraceEntry::StreamMatched {
+                stream_name,
+                event_type,
+            } => format!("{stream_name} reads {event_type}"),
+            TraceEntry::OperatorResult {
+                op_name, passed, ..
+            } => format!("{op_name}: {passed}"),
+            TraceEntry::PatternState { completed, .. } => format!("{completed} completed"),
+            TraceEntry::EventEmitted { fields, .. } => format!("emits {fields:?}"),
+        });
+        entries.collect()
+    };
+    let (to, emit) = ("\n    .to(Bus)", "\n    .emit(m: n)");
+    for to in ["", to] {
+        assert_eq!(said(to, emit, 1), ["S reads T", "Filter: false"]);
+        assert_eq!(
+            said(to, emit, 2),
+            ["S reads T", "Filter: true", "emits [(\"m\", \"2\")]"]
+        );
+        assert_eq!(said(to, "", 2), ["S reads T", "Filter: true"]);
+    }
+}
+
 #[test]
 fn test_trace_disabled_produces_no_entries() {
     let source = r"

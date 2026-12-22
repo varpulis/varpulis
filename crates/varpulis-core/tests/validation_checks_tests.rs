@@ -1618,6 +1618,137 @@ fn valid_mqtt_connector_with_required_params() {
 }
 
 // =============================================================================
+// E061: A parameter that holds nothing the load can read
+// =============================================================================
+
+/// The constants the parameters of these programs name. Those from `N` on
+/// have a literal a parameter reads.
+const CONSTANTS: &str = "\
+const NOPE = null
+const AT = @2026-12-01T09:00:00Z
+const HOLES = [1, null]
+const SITE = upper(\"eu\")
+const JOINED = \"in.\" + \"eu\"
+const N = 3
+const WAIT = 5s
+const PAIR = [\"a\", 1]
+const BOTH = {\"a\": 1}
+let REGION = \"eu\"
+
+";
+
+/// Programs whose `param` is `value`: in a `connector` whose type has a list
+/// of parameters and in one whose type has none, in a `.from()` and in the
+/// `.to()`s of both.
+fn with_parameter(param: &str, value: &str) -> [String; 5] {
+    let bus = "connector Bus = nats(url: \"nats://h\")\n";
+    let file = "connector File = file(path: \"f\")\n";
+    [
+        format!("connector Own = nats(url: \"nats://h\", {param}: {value})\n"),
+        format!("connector Own = file(path: \"f\", {param}: {value})\n"),
+        format!("{bus}stream S = T.from(Bus, {param}: {value})\n    .emit(n: n)\n"),
+        format!(
+            "{bus}stream S = T\n    .emit(n: n, region: region)\n    .to(Bus, {param}: {value})\n"
+        ),
+        format!("{file}stream S = T\n    .to(File, {param}: {value})\n    .emit(n: n)\n"),
+    ]
+    .map(|program| format!("{CONSTANTS}{program}"))
+}
+
+/// A parameter, its value, and what the load says of it.
+const REFUSED: &str = r#"
+topic | null | `topic: null`: null is not a topic
+topic | 5s | `topic: 5s`: a duration is not a topic
+topic | WAIT | `topic: 5s`: a duration is not a topic
+topic | ["a"] | `topic: ["a"]`: a list is not a topic
+topic | PAIR | `topic: ["a", 1]`: a list is not a topic
+topic | BOTH | `topic: {"a": 1}`: a map is not a topic
+topic | "x-" + N | `topic: "x-" + 3`: `+` joins strings, and `3` is not one
+topic | "x-" + null | `topic: "x-" + null`: `+` joins strings, and `null` is not one
+topic | "x-" + PAIR | `topic: "x-" + ["a", 1]`: `+` joins strings, and `["a", 1]` is not one
+topic | NOPE | `topic: NOPE`: the constant `NOPE` is not a literal a parameter can hold
+topic | AT | `topic: AT`: the constant `AT` is not a literal a parameter can hold
+topic | HOLES | `topic: HOLES`: the constant `HOLES` is not a literal a parameter can hold
+topic | SITE | `topic: SITE`: the constant `SITE` is not a literal a parameter can hold
+topic | "x-" + JOINED | `topic: "x-" + JOINED`: the constant `JOINED` is not a literal a parameter can hold
+qos | null | `qos: null`: a parameter cannot hold null
+qos | NOPE | `qos: NOPE`: the constant `NOPE` is not a literal a parameter can hold
+tags | ["a", null] | `tags: ["a", null]`: a parameter cannot hold null
+tags | ["a", AT] | `tags: ["a", AT]`: the constant `AT` is not a literal a parameter can hold
+url | "https://h/" + SITE | `url: "https://h/" + SITE`: the constant `SITE` is not a literal a parameter can hold
+"#;
+
+/// A topic that is the topic of no event, a null, and a constant that is no
+/// literal are refused, whatever the connector's type: once, at the
+/// parameter, with what is wrong.
+#[test]
+fn e061_a_parameter_that_holds_nothing_to_read_is_refused_where_it_is() {
+    let mut wrong = Vec::new();
+    for case in REFUSED.trim().lines() {
+        let mut parts = case.splitn(3, " | ");
+        let [param, value, why] = [(); 3].map(|()| parts.next().unwrap());
+        for vpl in with_parameter(param, value) {
+            let program = parse(&vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+            let errors: Vec<_> = validate(&vpl, &program)
+                .diagnostics
+                .into_iter()
+                .filter(|d| d.severity == Severity::Error)
+                .map(|d| (d.code, d.span.start, d.message))
+                .collect();
+            let at = vpl.rfind(&format!("{param}: ")).unwrap();
+            if errors != [(Some("E061"), at, why.to_string())] {
+                wrong.push(format!("{vpl}at {at}, {why}\nfound: {errors:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// What a topic can be raises nothing: a string, a number or a boolean, a
+/// name, strings and names joined, each written there or in a constant.
+#[test]
+fn a_topic_that_has_a_text_raises_nothing() {
+    for value in [
+        "\"a.b\"",
+        "3",
+        "2.5",
+        "true",
+        "N",
+        "REGION",
+        "region",
+        "\"in.\" + REGION",
+        "\"in.\" + region + \".x\"",
+    ] {
+        for vpl in with_parameter("topic", value) {
+            let found = validate_vpl(&vpl);
+            assert!(found.is_empty(), "{vpl}{found:?}");
+        }
+    }
+}
+
+/// Any other parameter may hold a duration, a list or a map, and a name that
+/// is no constant is its own text: none is refused.
+#[test]
+fn a_parameter_that_holds_a_value_is_not_refused() {
+    for value in [
+        "fast",
+        "3",
+        "N",
+        "5s",
+        "WAIT",
+        "[\"a\", 1]",
+        "PAIR",
+        "BOTH",
+        "\"x\" + REGION",
+    ] {
+        for vpl in with_parameter("qos", value) {
+            let found = validate_vpl(&vpl);
+            assert!(has_no_errors(&found), "{vpl}{found:?}");
+        }
+    }
+}
+
+// =============================================================================
 // Complex expression validation
 // =============================================================================
 
