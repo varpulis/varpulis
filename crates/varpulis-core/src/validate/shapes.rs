@@ -37,9 +37,15 @@ impl Fields {
     /// The type `field` is declared with, when the event holds no list in
     /// it whichever of its types it has.
     pub(super) fn never_a_list(&self, field: &str) -> Option<&Type> {
+        self.declared_as(field, |ty| !may_be_a_list(ty))
+    }
+
+    /// The type `field` is declared with, when each of the event's types
+    /// declares it with one that `is` looked for.
+    pub(super) fn declared_as(&self, field: &str, is: fn(&Type) -> bool) -> Option<&Type> {
         let mut first = None;
         for ty in self.declared(field) {
-            let ty = ty.filter(|ty| !may_be_a_list(ty))?;
+            let ty = ty.filter(|ty| is(ty))?;
             first.get_or_insert(ty);
         }
         first
@@ -100,6 +106,16 @@ fn may_be_a_list(ty: &Type) -> bool {
         | Type::Null
         | Type::Map(..)
         | Type::Record(_) => false,
+    }
+}
+
+/// Whether no value of type `ty` is a string. JSON writes a timestamp and a
+/// duration as one, and a named type may be an alias of one.
+pub(super) fn is_no_string(ty: &Type) -> bool {
+    use Type::{Array, Bool, Float, Int, Map, Optional, Tuple};
+    match ty {
+        Optional(inner) => is_no_string(inner),
+        ty => matches!(ty, Int | Float | Bool | Array(_) | Tuple(_) | Map(..)),
     }
 }
 

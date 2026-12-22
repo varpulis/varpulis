@@ -32,6 +32,7 @@ use super::builtins::{
 };
 use super::shapes::{Reads, Shape, StepReads, Taken, MATCH_NUMBERS};
 use super::suggest::{suggest, usual_name};
+use super::values::{is_no_integer, NO_VALUE, WRITE_AN_INTEGER};
 use super::{Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{Arg, BinOp, Expr, UnaryOp};
 use crate::span::Span;
@@ -417,6 +418,7 @@ pub(super) fn check(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
         }
         _ => {}
     }
+    check.no_integer(e);
     if !at.operand && takes_one_value(check.v, e) {
         check.read_two_ways(e);
     }
@@ -1529,6 +1531,56 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                 .iter()
                 .for_each(|(Arg::Positional(arg) | Arg::Named(_, arg))| each(arg)),
             _ => e.each_child(&mut each),
+        }
+    }
+
+    /// Report a number that is read as an integer and equals none, for which
+    /// there is no value on any event: `xs[2.5]`, `round(x, 0.5)`,
+    /// `n & 1.5`. A constant has given its value in place of its name.
+    fn no_integer(&mut self, e: &Expr) {
+        use BinOp::{BitAnd, BitOr, BitXor, Shl, Shr};
+        let literal = |e: &Expr| matches!(e, Expr::Int(_) | Expr::Float(_));
+        let (read, takes): (Vec<&Expr>, _) = match e {
+            Expr::Index { index, .. } => {
+                let takes = "an index is an integer, or in a map a text".to_string();
+                (vec![index], takes)
+            }
+            // Literals alone are said in [`super::values`].
+            Expr::Binary {
+                op: op @ (BitAnd | BitOr | BitXor | Shl | Shr),
+                left,
+                right,
+            } if !literal(left) || !literal(right) => {
+                let takes = format!("`{}` takes two integers", op.as_str());
+                (vec![left, right], takes)
+            }
+            Expr::Unary {
+                op: UnaryOp::BitNot,
+                expr,
+            } if !literal(expr) => (vec![expr], "`~` takes an integer".to_string()),
+            // An argument with a name is refused for its name.
+            Expr::Call { args, .. } if args.iter().any(|a| matches!(a, Arg::Named(..))) => return,
+            Expr::Call { func, args } => {
+                let name = call_name(e);
+                let (first, count) = match name {
+                    _ if self.v.symbols.functions.contains_key(name) => return,
+                    "range" => (0, 2),
+                    "round" | "get" | "set" => (1, 1),
+                    "substring" => (1, 2),
+                    _ => return,
+                };
+                let read = values_given(func, args).skip(first).take(count);
+                (read.collect(), format!("`{name}` takes an integer"))
+            }
+            _ => return,
+        };
+        if let Some(number) = read.into_iter().find(|e| is_no_integer(e)) {
+            let (written, number) = (render(e), render(number));
+            self.refuse(
+                NO_VALUE,
+                format!("`{written}` has no value: `{number}` is no 64-bit integer, and {takes}"),
+                WRITE_AN_INTEGER.to_string(),
+            );
         }
     }
 

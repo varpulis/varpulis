@@ -383,7 +383,7 @@ fn closes_on_the_clock(
 /// A window of event time, a size or a session gap, where a count window
 /// counts a whole number of events.
 fn is_time_window(w: &WindowArgs) -> bool {
-    w.session_gap.is_some() || !matches!(super::args::literal(&w.duration), Some(Expr::Int(_)))
+    w.session_gap.is_some() || super::args::count(&w.duration).is_none()
 }
 
 /// The window of a stream whose events go on, with no `.aggregate()`
@@ -403,9 +403,7 @@ fn goes_on(source: &StreamSource, ops: &[StreamOp]) -> Option<Unbounded> {
         };
         let kind = if w.session_gap.is_some() {
             Unbounded::Session
-        } else if is_time_window(w)
-            || matches!(super::args::literal(&w.duration), Some(Expr::Int(1)))
-        {
+        } else if is_time_window(w) || super::args::count(&w.duration) == Some(1) {
             return None;
         } else if w.sliding.is_some() {
             Unbounded::SlidingCount

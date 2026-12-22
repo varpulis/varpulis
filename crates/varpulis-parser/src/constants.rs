@@ -30,6 +30,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use varpulis_core::ast::*;
+use varpulis_core::floats::Floats;
 use varpulis_core::span::Spanned;
 
 use crate::error::{ParseError, ParseResult};
@@ -59,7 +60,9 @@ pub(crate) fn propagate(program: Program) -> ParseResult<Program> {
         counting: Cell::new(true),
         overflow: Cell::new(None),
     };
-    gather(&program.statements, &mut substitution)?;
+    let mut floats = Floats::default();
+    floats.add(&program);
+    gather(&program.statements, &floats, &mut substitution)?;
     substitution.counting.set(false);
     if substitution.known.is_empty() {
         return Ok(program);
@@ -144,8 +147,14 @@ impl Substitution {
 }
 
 /// The top-level `let` and `const` values that are literals once the earlier
-/// constants are in. A name declared `var` anywhere is left out.
-fn gather(statements: &[Spanned<Stmt>], substitution: &mut Substitution) -> ParseResult<()> {
+/// constants are in, each as its declared type holds it: 5.0 for
+/// `const N: float = 5` ([`Floats`]). A name declared `var` anywhere is left
+/// out.
+fn gather(
+    statements: &[Spanned<Stmt>],
+    floats: &Floats,
+    substitution: &mut Substitution,
+) -> ParseResult<()> {
     let mutable: HashSet<&str> = statements
         .iter()
         .filter_map(|s| match &s.node {
@@ -158,14 +167,14 @@ fn gather(statements: &[Spanned<Stmt>], substitution: &mut Substitution) -> Pars
         })
         .collect();
     for s in statements {
-        let (name, value) = match &s.node {
+        let (name, ty, value) = match &s.node {
             Stmt::VarDecl {
                 mutable: false,
                 name,
+                ty,
                 value,
-                ..
             }
-            | Stmt::ConstDecl { name, value, .. } => (name, value),
+            | Stmt::ConstDecl { name, ty, value } => (name, ty, value),
             _ => continue,
         };
         if mutable.contains(name.as_str()) {
@@ -177,10 +186,13 @@ fn gather(statements: &[Spanned<Stmt>], substitution: &mut Substitution) -> Pars
         // Arithmetic on a duration, or on an integer and a float, which the
         // optimizer leaves as written, is evaluated by the rule a duration
         // argument is read with: `const W = 2 * 5s` holds `10s`.
-        let value = match measure(&value) {
+        let mut value = match measure(&value) {
             Some(_) => value,
             None => varpulis_core::validate::args::literal(&value).unwrap_or(value),
         };
+        if let Some(ty) = ty {
+            floats.hold_literal(&mut value, ty);
+        }
         match measure(&value) {
             Some((depth, nodes)) => {
                 if depth > MAX_EXPRESSION_DEPTH {

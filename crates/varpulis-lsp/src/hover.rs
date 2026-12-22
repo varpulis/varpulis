@@ -722,7 +722,7 @@ let count: int = 42
         "float",
         r"## float
 
-A 64-bit floating-point number.
+A 64-bit floating-point number. An integer that comes where a `float` is declared is one from there on.
 
 ```vpl
 let temperature: float = 23.5
