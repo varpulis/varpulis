@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): the browser build's class reads events as a host does
+
+`WasmEngine` runs a program as `varpulis simulate` and a host of
+`varpulis-engine` do: the same events give the same results. A page that uses
+the class changes this:
+
+- Load a program before the first event: with none, `processEvent` and
+  `processBatch` answer
+  `{"ok":false,"outputs":[],"error":"no program is loaded"}`.
+- Read an output's `timestamp` as RFC 3339 that ends in `Z`
+  (`2026-01-01T00:00:00Z`), and the fields of its `event` by name: they come
+  in the order the program writes them, a list or an object as it is.
+- Give each event its time in one of its fields
+  ([The time of an event](docs/language/syntax.md#the-time-of-an-event)):
+  windows, `.within()` and `timer()` go by it. An event without one has the
+  time at which the page gives it.
+- Call `finish()` after the last event: the time windows still open give
+  their results.
+- Match an error of `load()` or `validate()` on the text that `varpulis
+  check` prints. A program that is refused leaves the one loaded before it as
+  it was.
+- Give `processBatch` an array of events only: with an element that is not
+  one, the program takes none of them, and `error` names the element
+  (`events[2]: ...`).
+
+`losses()` gives the counters of `simulate`. For a host, `Program` has
+`read_json`, `streams`, `graph`, `set_trace` and `take_trace`.
+
 ### Changed (breaking): `.forecast()` is refused until it is rewritten
 
 `varpulis check`, `varpulis simulate` and every load refuse `.forecast()` at
@@ -2693,12 +2721,12 @@ and of `Emit::to_payload` and `Emit::to_json`.
   timers' clock to its time when later, and a timer due at or before an
   event's time fires before that event, so a replay, or one batch against
   the same events fed one by one, fires the same timers in the same places.
-  `varpulis check` and `varpulis simulate` use `EventTime`.
+  `varpulis check`, `varpulis simulate` and the browser build use
+  `EventTime`.
 - `Program::compile` without a clock still refuses a `timer()` with E102,
   whose hint says how to name one: a timer nothing calls `fire_due` for
   would compile and never fire. The editor shows the verdict of a host that
-  drives its timers (`check_sync_engine_support`); the WASM build, which has
-  no clock, refuses every `timer()` (`EngineSupport::WITHOUT_TIMERS`).
+  drives its timers (`check_sync_engine_support`).
 - A clock that jumps over several deadlines of a timer fires it once,
   stamped with the latest deadline reached, and counts the others in the new
   `LossCounters::timer_periods_skipped`. The next deadline stays on the

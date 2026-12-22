@@ -1,15 +1,24 @@
 //! # Varpulis Engine WASM
 //!
-//! Full VPL engine compiled to WebAssembly.  Parse VPL programs, process events,
-//! and receive output events — all in the browser or any JS/TS runtime.
+//! The Varpulis engine compiled to WebAssembly: load a VPL program, give it
+//! events, read its outputs, in a browser or any JavaScript runtime. It is
+//! the engine that the `varpulis` command runs and that a host embeds
+//! ([`varpulis_engine::Program`]): the same program and the same events give
+//! the same results. Only the last digits of a float may differ: in a `sum`
+//! or an `avg`, whose numbers the command adds in another order on a
+//! processor with AVX2, and where `exp`, `log`, `pow` or a trigonometric
+//! function computes it, which the command has from the machine's math
+//! library.
 //!
 //! ## Usage (JavaScript/TypeScript)
+//!
+//! Every method answers with JSON text.
 //!
 //! ```javascript
 //! import { WasmEngine } from '@varpulis/engine';
 //!
 //! const engine = new WasmEngine();
-//! engine.load(`
+//! const loaded = JSON.parse(engine.load(`
 //!   event Sensor:
 //!     temperature: float
 //!     zone: str
@@ -17,14 +26,54 @@
 //!   stream Hot = Sensor
 //!     .where(temperature > 100)
 //!     .emit(zone: zone, temp: temperature)
-//! `);
+//! `));
+//! // loaded: {"ok":true,"streams":["Hot"]}
 //!
-//! const outputs = engine.processEvent('{"event_type":"Sensor","temperature":150,"zone":"A"}');
-//! // outputs: [{"stream":"Hot","event_type":"Hot","event":{"zone":"A","temp":150},"timestamp":"..."}]
+//! const answer = JSON.parse(engine.processEvent(
+//!   '{"event_type":"Sensor","timestamp":1767225600000,"temperature":150,"zone":"A"}'));
+//! // answer: {"ok":true,"outputs":[{"stream":"Hot","event_type":"Hot",
+//! //          "event":{"zone":"A","temp":150},"timestamp":"2026-01-01T00:00:00Z"}]}
 //! ```
+//!
+//! ## Events
+//!
+//! An event is one flat JSON object, read as a host reads a payload. The text
+//! under `event_type` is its type; without one, the type is the text under
+//! `type`, or the name of a Windows event, from its `EventID` and its
+//! `Channel`. Every other field is a field of the event with the value it
+//! has, a list or an object included. An integer that 64 bits do not hold is
+//! the text of its digits.
+//!
+//! ## Time
+//!
+//! An event carries its time in a field such as `timestamp`, in epoch
+//! milliseconds or RFC 3339 (`docs/language/syntax.md`, The time of an event,
+//! gives the others). One that carries none has the time at which the page
+//! gives it.
+//!
+//! Windows, `.within()` and `timer()` go by the times of the events, not by
+//! the clock of the page: what is due at a time comes out when the page gives
+//! an event of that time or later. `finish()` ends the input: the time windows
+//! still open give what they hold, as at the end of the file that `varpulis
+//! simulate` reads. A page that does not call it gets what the times of its
+//! events have closed.
+//!
+//! ## What is left out
+//!
+//! `losses()` counts what the program let go of without an error, such as an
+//! event that had no value for a condition, that came too late, or that was
+//! cut to the limits of an event.
+
+use std::sync::Arc;
 
 use serde::Serialize;
-use varpulis_runtime::engine::graph::program_to_graph;
+use serde_json::value::RawValue;
+use varpulis_core::event::FxIndexMap;
+use varpulis_core::Value;
+use varpulis_engine::{
+    CompileOptions, DateTime, Emit, Error, PipelineGraph, Program, TimerClock, Utc,
+};
+use wasm_bindgen::prelude::*;
 
 pub mod simulate;
 
@@ -66,329 +115,269 @@ fn capture_panics() {
 pub fn last_panic() -> String {
     LAST_PANIC.lock().map(|s| s.clone()).unwrap_or_default()
 }
-use varpulis_runtime::engine::Output;
-use varpulis_runtime::Engine;
-use wasm_bindgen::prelude::*;
 
-/// WASM-accessible VPL engine.
-///
-/// Create with `new WasmEngine()`, load VPL via `load()`, process events via
-/// `processEvent()` or `processBatch()`, and receive output events as JSON.
+/// A VPL engine for a page: `load()` a program, give it events with
+/// `processEvent()` or `processBatch()`, and end the input with `finish()`.
 #[wasm_bindgen]
+#[derive(Debug, Default)]
 pub struct WasmEngine {
-    engine: Engine,
-    program_source: String,
-    program_loaded: bool,
+    /// The program loaded, with all that it holds.
+    program: Option<Program>,
+    /// What `setTrace` said: it stands for the programs loaded after it too.
+    trace: bool,
 }
 
-impl std::fmt::Debug for WasmEngine {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WasmEngine")
-            .field("program_loaded", &self.program_loaded)
-            .finish()
-    }
+/// What `load` and `validate` answer.
+#[derive(Serialize)]
+struct Checked<'a> {
+    ok: bool,
+    /// The program's streams, in the order written. Given by `load` alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    streams: Option<&'a [String]>,
+    /// Why the program is refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    /// The warnings on a program that is not: what runs, and likely not as
+    /// meant.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    warnings: &'a [String],
 }
 
-impl Default for WasmEngine {
-    fn default() -> Self {
+/// What `processEvent`, `processBatch` and `finish` answer.
+#[derive(Serialize)]
+struct Given<'a> {
+    ok: bool,
+    outputs: Vec<OutputEvent<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// An output: one for each `.to()` an event goes by
+/// (`docs/language/syntax.md`, Output Routing).
+#[derive(Serialize)]
+struct OutputEvent<'a> {
+    /// The stream the output came from.
+    stream: &'a str,
+    /// The connector of the `.to()` it goes by, when it goes by one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connector: Option<&'a str>,
+    /// The topic of this event, when that `.to()` or its connector names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    topic: Option<&'a str>,
+    /// The event's type: the stream's name, the `T` of its `.emit as T()`,
+    /// or the type a function's `emit` gave it in its `.process()`.
+    event_type: &'a str,
+    /// The event's fields, in the order the program writes them.
+    event: &'a FxIndexMap<Arc<str>, Value>,
+    timestamp: &'a DateTime<Utc>,
+}
+
+impl<'a> From<&'a Emit> for OutputEvent<'a> {
+    fn from(emit: &'a Emit) -> Self {
+        let sink = emit.sink.as_ref();
         Self {
-            engine: Engine::new_sync(),
-            program_source: String::new(),
-            program_loaded: false,
+            stream: &emit.stream,
+            connector: sink.map(|sink| sink.connector_name.as_str()),
+            topic: sink.and_then(|sink| sink.topic.as_deref()),
+            event_type: &emit.event.event_type,
+            event: &emit.event.data,
+            timestamp: &emit.event.timestamp,
         }
     }
 }
 
-/// JSON result for load/reload operations.
-#[derive(Serialize)]
-struct LoadResult {
-    ok: bool,
-    streams: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-    /// The validator's warnings on a program that loads, formatted as
-    /// `varpulis check` prints them: what runs, and likely not as meant.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    warnings: Vec<String>,
-}
-
-/// JSON result for event processing: one for each `.to()` an event goes by,
-/// as the page says (`docs/language/syntax.md`, Output Routing).
-#[derive(Serialize)]
-struct OutputEvent {
-    /// The stream the output came from.
-    stream: String,
-    /// The connector of the `.to()` it goes by, when it goes by one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    connector: Option<String>,
-    /// The topic of this event, when that `.to()` or its connector names one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    topic: Option<String>,
-    /// The event's type: the stream's name, the `T` of its `.emit as T()`,
-    /// or the type a function's `emit` gave it in its `.process()`.
-    event_type: String,
-    /// The event's fields.
-    event: serde_json::Value,
-    timestamp: String,
-}
-
-/// JSON result for processing.
-#[derive(Serialize)]
-struct ProcessResult {
-    ok: bool,
-    outputs: Vec<OutputEvent>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-}
-
 #[wasm_bindgen]
 impl WasmEngine {
-    /// Create a new engine instance.
+    /// An engine with no program.
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Load a VPL program.  Returns JSON: `{ ok, streams, error?, warnings? }`,
-    /// `warnings` being the validator's, as `varpulis check` prints them.
+    /// Load a program, in place of the one loaded before. Returns JSON:
+    /// `{ ok, streams, error?, warnings? }`: the program's streams in the
+    /// order written, then the errors of a program that is refused, or the
+    /// warnings on one that is not, as `varpulis check` gives them.
     ///
-    /// Replaces any previously loaded program.  Call this before processing events.
+    /// The program starts from nothing: what the one before held, its losses
+    /// and its trace go with it. A program that is refused changes nothing:
+    /// the one loaded before, if there is one, stays with all that it holds,
+    /// and takes the events that follow.
     pub fn load(&mut self, vpl: &str) -> String {
         after_trap();
-        let program = match varpulis_parser::parse(vpl) {
-            Ok(p) => p,
-            Err(e) => {
-                return json(&LoadResult {
-                    ok: false,
-                    streams: vec![],
-                    error: Some(format!("Parse error: {e}")),
-                    warnings: vec![],
-                });
-            }
-        };
-
-        // What this engine does not run is refused, and any other error is
-        // reported with it.
-        let unsupported = varpulis_core::validate::support::check_engine_support(
-            &program,
-            varpulis_core::validate::support::EngineSupport::WITHOUT_TIMERS,
-        );
-        // What the validator refuses is refused here too, as by
-        // `varpulis check` and `Program::compile`.
-        let validation = varpulis_core::validate::validate(vpl, &program);
-        if validation.has_errors() {
-            let refused = varpulis_core::validate::ValidationResult {
-                diagnostics: validation
-                    .diagnostics
-                    .into_iter()
-                    .chain(unsupported.diagnostics)
-                    .collect(),
-            };
-            return json(&LoadResult {
-                ok: false,
-                streams: vec![],
-                error: Some(format!("Load error: {}", refused.format(vpl).trim_end())),
-                warnings: vec![],
-            });
-        }
-        if unsupported.has_errors() {
-            let mut error = format!("Load error: {}", unsupported.format(vpl).trim_end());
-            if let Some(e) = Engine::new_sync().error_beside(&program) {
-                error.push_str(&format!("\n{e}"));
-            }
-            return json(&LoadResult {
-                ok: false,
-                streams: vec![],
-                error: Some(error),
-                warnings: vec![],
-            });
-        }
-
-        match self.engine.load(&program) {
-            Ok(()) => {
-                self.program_source = vpl.to_string();
-                self.program_loaded = true;
-                let streams = self
-                    .engine
-                    .stream_names()
-                    .into_iter()
-                    .map(String::from)
-                    .collect();
-                json(&LoadResult {
+        match compile(vpl) {
+            Ok(mut program) => {
+                program.set_trace(self.trace);
+                let program = self.program.insert(program);
+                json(&Checked {
                     ok: true,
-                    streams,
+                    streams: Some(program.streams()),
                     error: None,
-                    warnings: validation.format(vpl).lines().map(str::to_string).collect(),
+                    warnings: program.warnings(),
                 })
             }
-            Err(e) => json(&LoadResult {
+            Err(e) => json(&Checked {
                 ok: false,
-                streams: vec![],
-                error: Some(format!("Load error: {e}")),
-                warnings: vec![],
+                streams: Some(&[]),
+                error: Some(e.to_string()),
+                warnings: &[],
             }),
         }
     }
 
-    /// Process a single event (JSON object).  Returns JSON: `{ ok, outputs, error? }`.
-    ///
-    /// The event JSON must include an `event_type` field matching a declared event type.
-    /// Additional fields are the event data.
+    /// Give the program an event, a JSON object. Returns JSON:
+    /// `{ ok, outputs, error? }`.
     ///
     /// ```json
-    /// {"event_type": "Sensor", "temperature": 150, "zone": "A"}
+    /// {"event_type": "Sensor", "timestamp": 1767225600000, "temperature": 150, "zone": "A"}
     /// ```
+    ///
+    /// Each output is `{ stream, connector?, topic?, event_type, event,
+    /// timestamp }`: the stream it came from, the connector and the topic of
+    /// the `.to()` it goes by, its type, its fields in the order the program
+    /// writes them, and its time (RFC 3339, UTC).
     #[wasm_bindgen(js_name = "processEvent")]
     pub fn process_event(&mut self, event_json: &str) -> String {
-        after_trap();
-        let event = match parse_event(event_json) {
-            Ok(e) => e,
-            Err(msg) => {
-                return json(&ProcessResult {
-                    ok: false,
-                    outputs: vec![],
-                    error: Some(msg),
-                });
-            }
-        };
-
-        match self.engine.process_batch_sync_outputs(vec![event]) {
-            Ok(outputs) => json(&ProcessResult {
-                ok: true,
-                outputs: outputs.into_iter().map(output_event).collect(),
-                error: None,
-            }),
-            Err(e) => json(&ProcessResult {
-                ok: false,
-                outputs: vec![],
-                error: Some(format!("Processing error: {e}")),
-            }),
-        }
+        self.outputs(|program| {
+            let event = program.read_json(event_json.as_bytes());
+            let given = event.and_then(|event| program.feed(event));
+            given.map_err(|e| e.to_string())
+        })
     }
 
-    /// Process a batch of events (JSON array of objects).  Returns JSON: `{ ok, outputs, error? }`.
+    /// Give the program the events of a JSON array, in order. Returns JSON as
+    /// `processEvent` does, with the outputs of all of them.
+    ///
+    /// When an element of the array is not an event, the program takes none
+    /// of them: `error` says which element it is (`events[2]: ...`, counted
+    /// from 0) and what is wrong with it.
     #[wasm_bindgen(js_name = "processBatch")]
     pub fn process_batch(&mut self, events_json: &str) -> String {
-        after_trap();
-        let events: Vec<serde_json::Value> = match serde_json::from_str(events_json) {
-            Ok(v) => v,
-            Err(e) => {
-                return json(&ProcessResult {
-                    ok: false,
-                    outputs: vec![],
-                    error: Some(format!("Invalid JSON array: {e}")),
-                });
-            }
-        };
-
-        let parsed: Result<Vec<_>, _> = events
-            .iter()
-            .map(|v| {
-                let s = serde_json::to_string(v).unwrap_or_default();
-                parse_event(&s)
-            })
-            .collect();
-
-        let events = match parsed {
-            Ok(e) => e,
-            Err(msg) => {
-                return json(&ProcessResult {
-                    ok: false,
-                    outputs: vec![],
-                    error: Some(msg),
-                });
-            }
-        };
-
-        match self.engine.process_batch_sync_outputs(events) {
-            Ok(outputs) => json(&ProcessResult {
-                ok: true,
-                outputs: outputs.into_iter().map(output_event).collect(),
-                error: None,
-            }),
-            Err(e) => json(&ProcessResult {
-                ok: false,
-                outputs: vec![],
-                error: Some(format!("Processing error: {e}")),
-            }),
-        }
+        self.outputs(|program| {
+            // Each element as it is written: the program reads it as it reads
+            // an event that comes alone.
+            let elements: Vec<&RawValue> = serde_json::from_str(events_json)
+                .map_err(|e| format!("Invalid JSON array: {e}"))?;
+            let events: Result<Vec<_>, _> = (elements.iter().enumerate())
+                .map(|(i, element)| {
+                    let event = program.read_json(element.get().as_bytes());
+                    event.map_err(|e| format!("events[{i}]: {e}"))
+                })
+                .collect();
+            program.feed_batch(events?).map_err(|e| e.to_string())
+        })
     }
 
-    /// Get the pipeline topology as a JSON graph.
+    /// End the input, as at the end of the file that `varpulis simulate`
+    /// reads: every time window still open gives its result, and so does an
+    /// absence that still waits though the events have passed its time.
+    /// Returns JSON as `processEvent` does.
+    ///
+    /// It is the last call of an input: `load` the program again to give it
+    /// another. A page that does not call it gets what the times of its
+    /// events have closed.
+    pub fn finish(&mut self) -> String {
+        self.outputs(|program| program.end_of_input().map_err(|e| e.to_string()))
+    }
+
+    /// What the program let go of without an error since it was loaded, as
+    /// JSON: every counter of `simulate`'s `losses`, zeros included.
+    pub fn losses(&self) -> String {
+        let losses = self.program.as_ref().map(Program::losses);
+        json(&simulate::Losses::from(losses.unwrap_or_default()))
+    }
+
+    /// The program's streams and their operators as a graph, in JSON:
+    /// `{ nodes, edges }`, both empty when no program is loaded.
     #[wasm_bindgen(js_name = "getTopology")]
     pub fn get_topology(&self) -> String {
-        if self.program_source.is_empty() {
-            return r#"{"nodes":[],"edges":[]}"#.to_string();
-        }
-        match varpulis_parser::parse(&self.program_source) {
-            Ok(program) => {
-                let graph = program_to_graph(&program);
-                serde_json::to_string(&graph)
-                    .unwrap_or_else(|_| r#"{"nodes":[],"edges":[]}"#.into())
-            }
-            Err(_) => r#"{"nodes":[],"edges":[]}"#.to_string(),
-        }
+        let graph = self.program.as_ref().map(Program::graph).transpose();
+        let none = || PipelineGraph {
+            nodes: Vec::new(),
+            edges: Vec::new(),
+        };
+        // The program's text, which this reads again, parsed when it was
+        // loaded: there is a graph whenever there is a program.
+        json(&graph.ok().flatten().unwrap_or_else(none))
     }
 
-    /// Get loaded stream names as a JSON array.
+    /// The names of the program's streams, in the order written, as a JSON
+    /// array.
     #[wasm_bindgen(js_name = "getStreams")]
     pub fn get_streams(&self) -> String {
-        let streams: Vec<&str> = self.engine.stream_names();
-        serde_json::to_string(&streams).unwrap_or_else(|_| "[]".into())
+        let streams = self.program.as_ref().map(Program::streams);
+        json(streams.unwrap_or_default())
     }
 
-    /// Enable or disable trace mode.
+    /// Keep a trace of the events given from now on, or stop: `drainTrace`
+    /// gives it. It holds for the programs loaded after this call too.
     #[wasm_bindgen(js_name = "setTrace")]
     pub fn set_trace(&mut self, enabled: bool) {
-        self.engine.set_trace_enabled(enabled);
-    }
-
-    /// Drain trace entries as a JSON array.
-    #[wasm_bindgen(js_name = "drainTrace")]
-    pub fn drain_trace(&mut self) -> String {
-        let entries = self.engine.drain_trace();
-        let json_entries: Vec<serde_json::Value> = entries
-            .into_iter()
-            .map(|e| serde_json::to_value(format!("{e:?}")).unwrap_or_default())
-            .collect();
-        serde_json::to_string(&json_entries).unwrap_or_else(|_| "[]".into())
-    }
-
-    /// Validate VPL without loading.  Returns JSON: `{ ok, error? }`.
-    ///
-    /// Refuses what [`WasmEngine::load`] refuses before loading: a parse
-    /// error, or a construct this engine does not run (E100 to E104).
-    pub fn validate(&self, vpl: &str) -> String {
-        match varpulis_parser::parse(vpl) {
-            Ok(program) => {
-                let unsupported = varpulis_core::validate::support::check_engine_support(
-                    &program,
-                    varpulis_core::validate::support::EngineSupport::WITHOUT_TIMERS,
-                );
-                if unsupported.has_errors() {
-                    let error = unsupported.format(vpl).trim_end().to_string();
-                    json(&serde_json::json!({"ok": false, "error": error}))
-                } else {
-                    r#"{"ok":true}"#.to_string()
-                }
-            }
-            Err(e) => {
-                let error = format!("{e}");
-                json(&serde_json::json!({"ok": false, "error": error}))
-            }
+        self.trace = enabled;
+        if let Some(program) = &mut self.program {
+            program.set_trace(enabled);
         }
     }
 
-    /// Check if a program is loaded.
+    /// The entries of the trace since the last call, as a JSON array of texts.
+    #[wasm_bindgen(js_name = "drainTrace")]
+    pub fn drain_trace(&mut self) -> String {
+        let entries = self.program.as_mut().map(Program::take_trace);
+        let entries = entries.unwrap_or_default();
+        let entries: Vec<String> = entries.iter().map(|e| format!("{e:?}")).collect();
+        json(&entries)
+    }
+
+    /// What `load` would say of a program, without loading it. Returns JSON:
+    /// `{ ok, error?, warnings? }`.
+    pub fn validate(&self, vpl: &str) -> String {
+        after_trap();
+        let program = compile(vpl);
+        json(&Checked {
+            ok: program.is_ok(),
+            streams: None,
+            error: program.as_ref().err().map(ToString::to_string),
+            warnings: program.as_ref().map_or(&[], Program::warnings),
+        })
+    }
+
+    /// Whether a program is loaded.
     #[wasm_bindgen(js_name = "isLoaded")]
     pub fn is_loaded(&self) -> bool {
-        self.program_loaded
+        self.program.is_some()
+    }
+}
+
+impl WasmEngine {
+    /// What the program gives for `ask`, as JSON.
+    fn outputs(&mut self, ask: impl FnOnce(&mut Program) -> Result<Vec<Emit>, String>) -> String {
+        after_trap();
+        let given = match &mut self.program {
+            Some(program) => ask(program),
+            None => Err("no program is loaded".to_string()),
+        };
+        let (emits, error) = match given {
+            Ok(emits) => (emits, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+        json(&Given {
+            ok: error.is_none(),
+            outputs: emits.iter().map(OutputEvent::from).collect(),
+            error,
+        })
     }
 }
 
 // =============================================================================
 // Helpers
 // =============================================================================
+
+/// Compile a program as `varpulis check` and `varpulis simulate` do: its
+/// timers go by the times of its events.
+fn compile(vpl: &str) -> Result<Program, Error> {
+    let options = CompileOptions::new().timer_clock(TimerClock::EventTime);
+    Program::compile_with(vpl, &options)
+}
 
 /// Each entry point starts from no open call. A trap (a `RangeError` on the
 /// JavaScript engine's stack, a panic) unwinds without running Rust's
@@ -398,80 +387,9 @@ fn after_trap() {
     varpulis_runtime::engine::evaluator::reset_open_calls();
 }
 
-fn json<T: Serialize>(value: &T) -> String {
+fn json<T: Serialize + ?Sized>(value: &T) -> String {
     serde_json::to_string(value)
         .unwrap_or_else(|_| r#"{"ok":false,"error":"serialization failed"}"#.into())
-}
-
-fn parse_event(json_str: &str) -> Result<varpulis_core::Event, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(json_str).map_err(|e| format!("Invalid JSON: {e}"))?;
-
-    let event_type = value
-        .get("event_type")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "Missing 'event_type' field".to_string())?;
-
-    let mut event = varpulis_core::Event::new(event_type);
-
-    if let Some(obj) = value.as_object() {
-        for (key, val) in obj {
-            if key == "event_type" || key == "timestamp" {
-                continue;
-            }
-            if let Some(v) = json_value_to_core_value(val) {
-                event = event.with_field(key.as_str(), v);
-            }
-        }
-    }
-
-    Ok(event)
-}
-
-fn json_value_to_core_value(v: &serde_json::Value) -> Option<varpulis_core::Value> {
-    match v {
-        serde_json::Value::Null => Some(varpulis_core::Value::Null),
-        serde_json::Value::Bool(b) => Some(varpulis_core::Value::Bool(*b)),
-        serde_json::Value::Number(n) => n
-            .as_i64()
-            .map(varpulis_core::Value::Int)
-            .or_else(|| n.as_f64().map(varpulis_core::Value::Float)),
-        serde_json::Value::String(s) => Some(varpulis_core::Value::str(s)),
-        _ => None,
-    }
-}
-
-/// An output, with its event's type, the stream it came from and the `.to()`
-/// it goes by.
-fn output_event(output: Output) -> OutputEvent {
-    let (stream, sink, event) = output.into_parts();
-    let (connector, topic) = match sink {
-        Some(sink) => (Some(sink.connector_name), sink.topic),
-        None => (None, None),
-    };
-    let mut fields = serde_json::Map::new();
-    for (key, value) in &event.data {
-        fields.insert(key.to_string(), core_value_to_json(value));
-    }
-    OutputEvent {
-        stream: stream.to_string(),
-        connector,
-        topic,
-        event_type: event.event_type.to_string(),
-        event: serde_json::Value::Object(fields),
-        timestamp: event.timestamp.to_rfc3339(),
-    }
-}
-
-fn core_value_to_json(v: &varpulis_core::Value) -> serde_json::Value {
-    match v {
-        varpulis_core::Value::Null => serde_json::Value::Null,
-        varpulis_core::Value::Bool(b) => serde_json::Value::Bool(*b),
-        varpulis_core::Value::Int(i) => serde_json::json!(*i),
-        varpulis_core::Value::Float(f) => serde_json::json!(*f),
-        varpulis_core::Value::Str(s) => serde_json::Value::String(s.to_string()),
-        _ => serde_json::Value::String(format!("{v:?}")),
-    }
 }
 
 // =============================================================================
@@ -508,7 +426,8 @@ mod tests {
         let result = engine.load("this is not valid vpl {{{{");
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
         assert_eq!(json["ok"], false);
-        assert!(json["error"].as_str().unwrap().contains("Parse error"));
+        let error = json["error"].as_str().unwrap();
+        assert!(error.starts_with("VPL does not parse: Line 1"), "{error}");
     }
 
     #[test]

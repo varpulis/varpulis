@@ -13,7 +13,7 @@
 use serde::Serialize;
 use varpulis_core::validate::support::{check_engine_support, EngineSupport};
 use varpulis_core::validate::{diagnostic_position, Diagnostic, Severity};
-use varpulis_engine::{CompileOptions, Emit, Program, TimerClock};
+use varpulis_engine::{Emit, LossCounters};
 use varpulis_runtime::event_file::StreamingEventReader;
 
 /// One message about the program or the events, with where it points.
@@ -93,6 +93,25 @@ pub struct Losses {
     /// going past a limit of an input: 1,024 fields, a text of 262,144
     /// bytes, a list of 10,000 elements, 32 levels. Once per event.
     pub inputs_cut: u64,
+}
+
+impl From<LossCounters> for Losses {
+    fn from(l: LossCounters) -> Self {
+        Self {
+            runs_dropped: l.runs_dropped,
+            runs_evicted: l.runs_evicted,
+            filters_without_value: l.filters_without_value,
+            timer_periods_skipped: l.timer_periods_skipped,
+            calls_cut: l.calls_cut,
+            values_left_out: l.values_left_out,
+            outputs_without_topic: l.outputs_without_topic,
+            statements_without_value: l.statements_without_value,
+            times_unreadable: l.times_unreadable,
+            late_events: l.late_events,
+            sequence_steps_out_of_order: l.sequence_steps_out_of_order,
+            inputs_cut: l.inputs_cut,
+        }
+    }
 }
 
 /// Where an emit goes: the `.to()` it goes by.
@@ -228,8 +247,7 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
     }
 
     // The run `varpulis simulate` makes.
-    let options = CompileOptions::new().timer_clock(TimerClock::EventTime);
-    let mut program = match Program::compile_with(vpl, &options) {
+    let mut program = match crate::compile(vpl) {
         Ok(p) => p,
         Err(e) => {
             notes.push(error("program", e.to_string()));
@@ -273,21 +291,9 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
             Err(e) => failed = Some(e),
         }
     }
-    let l = program.losses();
-    let losses = Losses {
-        runs_dropped: l.runs_dropped,
-        runs_evicted: l.runs_evicted,
-        filters_without_value: l.filters_without_value,
-        timer_periods_skipped: l.timer_periods_skipped,
-        calls_cut: l.calls_cut,
-        values_left_out: l.values_left_out,
-        outputs_without_topic: l.outputs_without_topic,
-        statements_without_value: l.statements_without_value,
-        times_unreadable: l.times_unreadable,
-        late_events: l.late_events,
-        sequence_steps_out_of_order: l.sequence_steps_out_of_order,
-        inputs_cut: reader.inputs_cut(),
-    };
+    let mut losses = Losses::from(program.losses());
+    // The events were cut as the file was read, before the program had them.
+    losses.inputs_cut += reader.inputs_cut();
     let ok = failed.is_none();
     if let Some(e) = failed {
         notes.push(error("events", e.to_string()));
