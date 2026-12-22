@@ -731,7 +731,10 @@ stream T = Burst
 ```
 
 Each `A` adds to the run and emits it (`n` is 1, 2, 3), until the minute
-is out and a new run starts.
+is out: the first `A` past it starts a new run. Such a pattern has one run
+at a time (one per key under `.partition_by()`), and the next one starts
+there even while the last stays open for events that come late, under a
+`.watermark()` or while another type the pattern waits for lags.
 
 ### Compound Predicates
 

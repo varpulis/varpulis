@@ -2842,8 +2842,9 @@ impl SaseEngine {
     /// that completes the anchor step takes the place of its group's run
     /// waiting for the trend ([`Offered::giving_way`],
     /// [`Self::settle_arrivals`]). A closure that starts and ends the
-    /// pattern, without a trend (`all B as b`), has one run per partition,
-    /// which every event it takes would otherwise open again (ADR-006).
+    /// pattern, without a trend (`all B as b`), has one run per partition
+    /// and `within`, which every event it takes would otherwise open again
+    /// (ADR-006).
     ///
     /// Returns how many runs a `within` ended here ([`Self::settle_arrivals`]).
     fn open_runs(
@@ -2863,7 +2864,7 @@ impl SaseEngine {
             if noted && offered.group_holds && self.trends.opens_at_sites {
                 return expired;
             }
-        } else if self.nfa.is_kleene_final_from_start() && self.holds_a_run(key) {
+        } else if self.nfa.is_kleene_final_from_start() && self.holds_a_run_for(key, event) {
             return expired;
         }
         let mut rest = Vec::new();
@@ -3057,13 +3058,23 @@ impl SaseEngine {
     }
 
     /// Whether the partition `key` (the engine, without one) holds a run,
-    /// listed or parked, that no `.not()` clause cancelled.
-    fn holds_a_run(&self, key: Option<&PartitionKey>) -> bool {
+    /// listed or parked, that no `.not()` clause cancelled and whose
+    /// `within` `event` falls in. A run stays past its `within` while the
+    /// clock is behind its deadline (`.watermark()`, or a type of the
+    /// pattern whose clock lags), for the events that come late: it takes
+    /// no event past it, so such an event opens the next run.
+    fn holds_a_run_for(&self, key: Option<&PartitionKey>, event: &SharedEvent) -> bool {
+        let ordered = self.time_semantics == TimeSemantics::EventTime && !event.time_unreadable();
+        let takes = |r: &Run| {
+            let past = ordered && r.event_time_excludes(event.timestamp);
+            !r.invalidated && !past
+        };
+        // The latest run first: it is the one that still takes events.
         match key {
             Some(key) => self.partitioned_runs.get(key).is_some_and(|partition| {
-                partition.parked_run_count() > 0 || partition.runs.iter().any(|r| !r.invalidated)
+                partition.runs.iter().rev().any(takes) || partition.parked_runs().any(takes)
             }),
-            None => self.listed_parked_count() > 0 || self.runs.iter().any(|r| !r.invalidated),
+            None => self.runs.iter().rev().any(takes) || self.parked_runs().any(takes),
         }
     }
 
