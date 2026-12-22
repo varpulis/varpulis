@@ -1072,16 +1072,20 @@ fn a_where_on_the_last_steps_time_picks_the_event_that_completes_the_run() {
 fn a_condition_on_the_time_reads_the_time_with_many_runs_waiting() {
     let vpl = "stream S = Login as l -> Transfer as t\n    .within(1m)\n    \
                .where(t.timestamp >= l.timestamp + 1500)\n    .emit(n: l.n)\n";
+    // The event's time, which comes before a field named `timestamp`:
+    // `seconds` after that of `run`'s first event.
+    let time = |seconds: i64| format!(r#""@timestamp":"2023-11-14T22:13:{}Z""#, 20 + seconds);
     for logins in [3, 10] {
         let fields: Vec<String> = (0..logins)
-            .map(|n| format!(r#""n":{n},"timestamp":100000"#))
+            .map(|n| format!(r#""n":{n},"timestamp":100000,{}"#, time(n)))
             .collect();
         let mut events: Vec<(&str, i64, &str)> = fields
             .iter()
             .zip(0..)
             .map(|(f, s)| ("Login", s, f.as_str()))
             .collect();
-        events.push(("Transfer", 20, r#""n":99,"timestamp":0"#));
+        let transfer = format!(r#""n":99,"timestamp":0,{}"#, time(20));
+        events.push(("Transfer", 20, transfer.as_str()));
         assert_eq!(all(vpl, &events).len(), logins as usize, "{logins} logins");
     }
 }

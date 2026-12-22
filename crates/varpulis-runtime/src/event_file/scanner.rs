@@ -217,11 +217,10 @@ impl<'a> Scanner<'a> {
                 b'{' => open.push(b'}'),
                 b'[' => open.push(b']'),
                 b'(' => open.push(b')'),
-                b'}' | b']' | b')' => {
-                    if open.pop() != Some(byte) {
-                        return quotes("a bracket without its pair");
-                    }
+                b'}' | b']' | b')' if open.last() == Some(&byte) => {
+                    open.pop();
                 }
+                b'}' | b']' | b')' => return quotes("a bracket without its pair"),
                 // A quote in the middle of a text is a character, but a pair
                 // of them around a comma or a bracket can be read two ways.
                 b'"' if !unpaired => match closing_quote(&line[end + 1..], b'"') {

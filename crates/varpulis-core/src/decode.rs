@@ -283,8 +283,8 @@ impl EventDecoder {
 }
 
 /// `payload` with each integer that no `i64` holds written as a string of its
-/// digits, or `None` when it holds none. The number under a top-level
-/// `event_type` stays one: it names no type.
+/// digits, or `None` when it holds none. One under a top-level `event_type`
+/// is written 0: a number names no type, whatever it is.
 ///
 /// In JSON, a digit or a `-` outside a string starts a number. A payload that
 /// is not JSON gives none, or another that is not JSON: a string stands where
@@ -323,16 +323,19 @@ fn long_integers_as_text(payload: &[u8]) -> Option<Vec<u8>> {
                     i += 1;
                 }
                 let number = &payload[start..i];
-                let names_the_type = depth == 1 && key == b"event_type";
-                if is_long_integer(number) && !names_the_type {
+                if is_long_integer(number) {
                     let next = payload[i..].iter().find(|b| !b.is_ascii_whitespace());
                     if next == Some(&b':') {
                         return None;
                     }
                     out.extend_from_slice(&payload[copied..start]);
-                    out.push(b'"');
-                    out.extend_from_slice(number);
-                    out.push(b'"');
+                    if depth == 1 && key == b"event_type" {
+                        out.push(b'0');
+                    } else {
+                        out.push(b'"');
+                        out.extend_from_slice(number);
+                        out.push(b'"');
+                    }
                     copied = i;
                 }
             }
@@ -810,8 +813,11 @@ mod tests {
             Some(&text("\\\" 99999999999999999999 \\"))
         );
         // It names no type, and gives no time.
-        let e = decode(r#"{"event_type": 99999999999999999999, "k": 99999999999999999999}"#);
-        assert_eq!(&*e.event_type, "KafkaEvent");
+        for digits in ["99999999999999999999", &"9".repeat(400)] {
+            let e = decode(&format!(r#"{{"event_type": {digits}, "k": {digits}}}"#));
+            assert_eq!(&*e.event_type, "KafkaEvent");
+            assert_eq!(e.data.get("k"), Some(&text(digits)));
+        }
         for field in ["timestamp", "ts", "@timestamp", "UtcTime", "TimeCreated"] {
             let e = decode(&format!(r#"{{"{field}": 99999999999999999999}}"#));
             assert!(e.time_unreadable(), "{field}");

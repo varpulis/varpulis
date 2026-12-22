@@ -1473,9 +1473,11 @@ impl Engine {
                         cores: cores.clone(),
                     });
                 }
+                // This build runs every stream on one thread. The host of such
+                // an engine refuses a context (`check_engine_support`).
                 #[cfg(not(feature = "async-runtime"))]
-                Stmt::ContextDecl { .. } => {
-                    warn!("Context declarations require async-runtime feature; ignoring");
+                Stmt::ContextDecl { name, .. } => {
+                    info!("Registered context: {name}");
                 }
                 _ => {
                     tracing::debug!("Skipping statement: {:?}", stmt.node);

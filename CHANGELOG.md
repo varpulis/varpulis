@@ -16,8 +16,8 @@ what it prints and the files it reads.
 
 - One reader for JSON. A JSON line is read by the decoder that reads a
   host's payloads (`varpulis_core::decode::EventDecoder`): one flat object,
-  whose `event_type` names the type and whose other fields, one named
-  `data` or `type` included, are fields of the event with the values they
+  whose `event_type` names the type and whose other fields, `data`, `type`
+  and `@timestamp` included, are fields of the event with the values they
   have. A number in a string is a string. A line without an `event_type`
   takes its type from its `type`, if that is a text, or from the `EventID`
   (a number, or a string that holds one) and the `Channel` of a Windows
