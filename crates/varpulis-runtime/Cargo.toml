@@ -23,20 +23,27 @@ categories = ["science", "development-tools", "data-structures"]
 #       `s3-state`, `checkpoint-compression` and `encryption` went with the
 #       asynchronous one, and so did the implicit features of the optional
 #       dependencies behind them. That of `rayon` went with `.concurrent()`.
+#       `arrow` went with the columnar aggregation, which no shipped build
+#       turned on, and `wasm` named nothing a build compiled.
 #
 #   module_missing / function_missing
 #       `backpressure`, `context`, `health`, `interactive`, `metrics`,
 #       `simulator`, `sink`, `stream`, `tenant`, `testing`, `timer` and
-#       `worker_pool`, with their functions.
+#       `worker_pool`, with their functions. `arrow_bridge`, `columnar` and
+#       `engine::physical_plan`, and the functions nothing calls:
+#       `graph_to_vpl`, `compile_agg_expr_with_udfs` and those of `simd` that
+#       read events.
 #
 #   struct_missing / enum_missing
 #       The types of those modules, the Kafka sink adapters, `EngineBuilder`,
 #       `ReloadReport`, `EventFilePlayer`, and in `persistence` the stores,
 #       the managers of checkpoints and what these held.
 #
-#   trait_missing
+#   trait_missing / trait_method_missing
 #       `StateStore`, `HealthReporter` and `SourceCommitCoordinator`: what a
 #       store, a health probe and the source of a broker implement.
+#       `ColumnarAccess`, and `apply_columnar` and `apply_arrow` of
+#       `AggregateFunc`: an aggregate reads events.
 #
 #   pub_module_level_const_missing
 #       In `persistence`, the names of the environment variables that gave
@@ -51,7 +58,13 @@ categories = ["science", "development-tools", "data-structures"]
 #   inherent_method_missing
 #       The asynchronous calls of `Engine` (`process`, `process_batch`, the
 #       flushes without `_sync`), and those for reloads, sinks, sources,
-#       stores and contexts.
+#       stores and contexts. Then those nothing calls: `Engine`'s
+#       `event_counters` (`metrics` gives the same), `is_stateless`,
+#       `is_trace_enabled` and `physical_plan_summary`, the columnar calls of
+#       the windows and of `Aggregator`, `EventFileParser::parse_file`,
+#       `PartitionedSessionWindow::check_expired` and the deprecated
+#       `advance_watermark` and `close_past` of `SessionWindow`,
+#       `evaluator::EvalContext` and `eval_expr_ctx`.
 #
 #       Nothing that ships calls what went. The `varpulis` command and Vejas
 #       run `varpulis-engine`, and the browser build runs this crate's
@@ -88,6 +101,7 @@ struct_marked_non_exhaustive = "allow"
 feature_missing = "allow"
 module_missing = "allow"
 trait_missing = "allow"
+trait_method_missing = "allow"
 struct_missing = "allow"
 enum_missing = "allow"
 enum_variant_missing = "allow"
@@ -123,14 +137,6 @@ stacker = "0.1.25"
 # ONNX Runtime — no stable 2.x exists (all versions are RC); pinned for reproducibility
 ort = { version = "=2.0.0-rc.12", features = ["load-dynamic"], optional = true }
 
-# Apache Arrow columnar processing
-arrow-array = { version = "58", optional = true, default-features = false }
-arrow-schema = { version = "58", optional = true, default-features = false }
-# arrow-row: SIMD-friendly comparison encoding for multi-column group keys.
-# Used by the streaming columnar grouped aggregator to hash partition keys
-# in bulk, the same way DataFusion's GroupedHashAggregateStream does.
-arrow-row = { version = "58", optional = true, default-features = false }
-
 # Binary serialization
 rmp-serde = { version = "1.3", optional = true }
 
@@ -138,15 +144,7 @@ rmp-serde = { version = "1.3", optional = true }
 varpulis-wasm = { version = "0.11.0", path = "../varpulis-wasm", optional = true, features = ["smartmodule"] }
 
 [features]
-# `arrow` is in default, so a build of this crate with its default features
-# takes the columnar aggregation path. No shipped binary does since
-# a899c966: the CLI, varpulis-engine and WASM turn the default features off.
-# WASM builds pass `--no-default-features --features wasm`; the `wasm`
-# feature set does not enable `arrow`.
-default = ["arrow"]
-# The browser build (wasm32-unknown-unknown).
-wasm = []
-arrow = ["arrow-array", "arrow-schema", "arrow-row"]
+default = []
 onnx = ["ort"]
 gpu = ["onnx"]
 binary-codec = ["rmp-serde"]
@@ -188,11 +186,6 @@ harness = false
 [[bench]]
 name = "eventflux_comparison"
 harness = false
-
-[[bench]]
-name = "columnar_agg_benchmark"
-harness = false
-required-features = ["arrow"]
 
 [[bench]]
 name = "dispatch_benchmark"

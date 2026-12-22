@@ -228,7 +228,6 @@ impl SkipFlags {
     }
 
     /// For join result processing - skip non-partitioned windows and sequence/pattern ops
-    #[allow(dead_code)]
     pub fn for_join() -> Self {
         Self {
             window: true,
@@ -241,7 +240,6 @@ impl SkipFlags {
 
     /// For post-window processing - skip all windows, where closures and the
     /// ops of a sequence. A `.pattern()` runs on the window's events.
-    #[allow(dead_code)]
     pub fn for_post_window() -> Self {
         Self {
             all_windows: true,
@@ -775,9 +773,6 @@ fn execute_op_sync(
                 .or(*filled_at)
                 .or_else(|| current_events.last().map(|e| e.timestamp));
 
-            // Phase 3a: `AggregatorState` owns a persistent `SchemaCache`
-            // and dispatches between the row path and a single-group
-            // columnar path driven by `NonPartitionedColumnarAggregator`.
             let result = state.apply(current_events);
 
             // Pre-size the IndexMap to the exact alias count so insert_full

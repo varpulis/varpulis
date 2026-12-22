@@ -22,6 +22,14 @@ description = "Core types and AST for VPL"
 # `#[non_exhaustive]`, since the parser builds `WindowArgs` from its own
 # crate.
 #
+# Items that nothing calls are gone: the modules `security` and `pagination`
+# with what they held (`module_missing`, `struct_missing`, `function_missing`,
+# `inherent_method_missing`), `validate::RichDiagnostic`, the statics
+# `FORECAST_PARAMS` and `ENRICH_PARAMS` (`pub_static_missing`),
+# `limits::MAX_EVENT_PAYLOAD_BYTES` (`pub_module_level_const_missing`), which
+# no code enforced, and `Value::to_partition_key` (`inherent_method_missing`),
+# deprecated in favour of `PartitionKey`.
+#
 # `validate::names::emitted_types` is gone: an output of the engine says which
 # stream gives it. The function came after 0.11.0, and is missing against
 # `main` alone.
@@ -31,18 +39,21 @@ description = "Core types and AST for VPL"
 [package.metadata.cargo-semver-checks.lints]
 enum_variant_added = "allow"
 constructible_struct_adds_field = "allow"
+module_missing = "allow"
+struct_missing = "allow"
 function_missing = "allow"
+inherent_method_missing = "allow"
+pub_static_missing = "allow"
+pub_module_level_const_missing = "allow"
 
 [dependencies]
 serde = { workspace = true }
 chrono = { workspace = true }
 serde_json = { workspace = true }
 regex = { workspace = true }
-schemars = { workspace = true }
 indexmap = { workspace = true }
 rustc-hash = { workspace = true }
 tracing = { workspace = true }
-zeroize = { workspace = true }
 miette = { workspace = true }
 
 [dev-dependencies]

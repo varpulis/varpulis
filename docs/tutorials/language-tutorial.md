@@ -266,9 +266,9 @@ stream RollingBatch = Reading
 |----------|-------------|---------|
 | `count()` | Number of events | `count()` |
 | `sum(field)` | Sum of field values | `sum(amount)` |
-| `avg(field)` | Average (SIMD-optimized) | `avg(temperature)` |
-| `min(field)` | Minimum value (SIMD-optimized) | `min(price)` |
-| `max(field)` | Maximum value (SIMD-optimized) | `max(price)` |
+| `avg(field)` | Average | `avg(temperature)` |
+| `min(field)` | Minimum value | `min(price)` |
+| `max(field)` | Maximum value | `max(price)` |
 | `stddev(field)` | Standard deviation | `stddev(latency)` |
 | `percentile(field, q)` | Percentile (0.0-1.0) | `percentile(latency, 0.95)` |
 | `median(field)` | Median (50th percentile) | `median(price)` |

@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
 use varpulis_zdd::{ZddArena, ZddHandle};
 
 use super::types::{
@@ -147,18 +146,6 @@ impl KleeneCapture {
                 })
                 .collect()
         })
-    }
-
-    /// Get captured events for a single combination (by index set)
-    pub fn get_combination_captured(&self, indices: &[u32]) -> FxHashMap<String, SharedEvent> {
-        let mut captured = FxHashMap::default();
-        for &idx in indices {
-            let idx = idx as usize;
-            if let Some(ref alias) = self.aliases[idx] {
-                captured.insert(alias.clone(), Arc::clone(&self.events[idx]));
-            }
-        }
-        captured
     }
 }
 

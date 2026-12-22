@@ -261,8 +261,7 @@ led to is not found. A `timer()` whose clock jumps over several of its
 deadlines fires once, for the latest, and each of the others counts in
 `timer_periods_skipped`. Two counters stay at 0 under `varpulis simulate`
 and in a host of `Program`: `runs_evicted`, the open runs closed early to
-make room for others, and `streams_reset`, the streams a reload starts
-over.
+make room for others, and `streams_reset`, which nothing counts.
 
 An expression without a value outside a condition leaves its value out,
 and counts in `values_left_out`: each field an `.emit()`, a `.select()` or
@@ -1175,8 +1174,7 @@ stream FraudAlerts = Login as l -> LargeTransfer as t
 `.alert(webhook: ...)` is refused at load (E104): the engine calls no
 webhook. Route the stream with `.to()`, and the host delivers it.
 
-Without a `webhook`, the message goes to the engine's log, as a `.log()`
-does.
+The message goes to the engine's log, as a `.log()` does.
 
 ## Print and Log
 
@@ -1208,7 +1206,7 @@ through `tracing`, under the target `varpulis_runtime::program`.
 
 Both write an event on one line, whatever text it holds: a line break or
 another control character is written as its escape, `\n` or `\u{1b}`. So
-does an `.alert()` without a `webhook`.
+does the message of an `.alert()`.
 
 ---
 
