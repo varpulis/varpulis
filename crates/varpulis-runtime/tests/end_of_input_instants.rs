@@ -1,10 +1,10 @@
 //! At the end of a bounded input, the results of one instant come in the
-//! order the clock gives them: one close after another, upstream first, and
-//! what a close gives breadth first through the streams below it. So what
-//! the end of the input closes gives the same as what a later event closes,
-//! in the same order, whatever the streams are called and whatever else the
-//! program holds. (The waits the end completes are in
-//! `end_of_input_waits.rs`.)
+//! order the clock gives them: one close after another, the one due first
+//! before the others, upstream first among those due together, and what a
+//! close gives breadth first through the streams below it. So what the end
+//! of the input closes gives the same as what a later event closes, in the
+//! same order, whatever the streams are called and whatever else the program
+//! holds. (The waits the end completes are in `end_of_input_waits.rs`.)
 
 use chrono::{DateTime, TimeZone, Utc};
 use tokio::sync::mpsc;
@@ -198,6 +198,129 @@ async fn a_result_comes_by_the_streams_it_passed_through() {
     }
 }
 
+/// A batch of the sales of `g == "a"`, which the late events it waits for
+/// keep open during the input.
+fn held_batch(name: &str) -> String {
+    format!(
+        "stream {name} = A
+    .watermark(out_of_order: 500s)
+    .where(g == \"a\")
+    .window(10s)
+    .aggregate(g: last(g), n: count())
+    .emit(g: g, n: n)
+
+"
+    )
+}
+
+/// `name` gives a match of the batch `T` and of each sale of `g > "b"`, in
+/// any order: dated at the sale, the later of the two.
+fn with_the_batch(name: &str) -> String {
+    format!(
+        "pattern Both =
+    (A where g > \"b\" as a and T as t)
+    within 1h
+
+stream {name} = Both
+    .emit(g: a.g, n: 1)
+
+"
+    )
+}
+
+/// The batch of 0 to 10 s, held open, completes a match with the sale read
+/// at 35 s, when a session ends too. The match comes from the close due at
+/// 10 s: it comes before what the close due at 35 s gives, whichever of the
+/// two streams comes first by name.
+#[tokio::test]
+async fn a_result_dated_later_than_its_close_comes_before_what_closes_at_its_time() {
+    for s in ["B1", "S"] {
+        let src = [
+            TYPES,
+            &held_batch("T"),
+            &with_the_batch("M"),
+            &format!(
+                "stream {s} = A
+    .partition_by(g)
+    .window(session: 5s)
+    .aggregate(g: last(g), n: count())
+    .emit(g: g, n: n)
+
+"
+            ),
+            &pair("P", "M", s),
+        ]
+        .concat();
+        let wanted = [
+            format!(r#"{s}@5000ms g="a" n=1"#),
+            r#"T@9999ms g="a" n=1"#.to_string(),
+            r#"M@35000ms g="c" n=1"#.to_string(),
+            format!(r#"{s}@35000ms g="b" n=1"#),
+            r#"P@35000ms x="c" y="b""#.to_string(),
+            format!(r#"{s}@40000ms g="c" n=1"#),
+        ];
+        let wanted: Vec<&str> = wanted.iter().map(String::as_str).collect();
+        let input = [sale("a", 0), sale("b", 30), sale("c", 35)];
+        check(&src, &input, &wanted).await;
+    }
+}
+
+/// The batch completes two matches at once, both dated at the sales they
+/// hold, after it: they run through the streams below breadth first.
+#[tokio::test]
+async fn two_matches_of_one_read_go_breadth_first_whatever_their_time() {
+    let src = [
+        TYPES,
+        &held_batch("T"),
+        &with_the_batch("M"),
+        &copy("X", "M"),
+        &copy("Y", "X"),
+        &pair("P", "X", "Y"),
+    ]
+    .concat();
+    let input = [sale("a", 0), sale("c", 35), sale("d", 35)];
+    let wanted = [
+        r#"T@9999ms g="a" n=1"#,
+        r#"M@35000ms g="c" n=1"#,
+        r#"M@35000ms g="d" n=1"#,
+        r#"X@35000ms g="c" n=1"#,
+        r#"X@35000ms g="d" n=1"#,
+        r#"Y@35000ms g="c" n=1"#,
+        r#"Y@35000ms g="d" n=1"#,
+        r#"P@35000ms x="c" y="c""#,
+        r#"P@35000ms x="d" y="c""#,
+    ];
+    check(&src, &input, &wanted).await;
+}
+
+/// A window without an `.aggregate()` passes each batch on at the batch's
+/// time, once it ends: after what closed at that time, whatever the names of
+/// the streams.
+#[tokio::test]
+async fn what_a_window_passes_on_comes_after_what_closed_at_its_time() {
+    for [w, c, b] in [["W", "C", "B"], ["W", "C", "Z"], ["K", "M", "L"]] {
+        let src = [
+            TYPES,
+            &window(w, "A", 10),
+            &format!("stream {c} = {w}\n    .window(100s)\n    .emit(g: g, n: n)\n\n"),
+            &window(b, "A", 10),
+            &pair("P", b, c),
+        ]
+        .concat();
+        let input = [sale("a", 0), sale("b", 20)];
+        for runs in ended_and_on_the_clock(&src, &input).await {
+            for got in runs {
+                let pairs: Vec<&String> = got.iter().filter(|r| r.contains(" x=")).collect();
+                assert_eq!(
+                    pairs,
+                    [r#"P@9999ms x="a" y="a""#, r#"P@29999ms x="b" y="b""#],
+                    "{src}"
+                );
+            }
+        }
+    }
+}
+
 /// A xorshift generator: the cases are the same on every run.
 struct Rng(u64);
 
@@ -215,10 +338,11 @@ impl Rng {
 }
 
 /// A program of one to three windows over `A` or over one another, two to
-/// five copies, filters, merges and count windows of them, and one to three
-/// sequences over any of those, under names drawn at random: every length is
-/// a multiple of 10 seconds, so most of what it gives falls at one instant
-/// with something else.
+/// five copies, filters, merges and count windows of them, a match of one of
+/// those and a sale, and one to three sequences over any of them, under names
+/// drawn at random: every length is a multiple of 10 seconds, so most of what
+/// it gives falls at one instant with something else. Some of the windows
+/// wait for late events, so the end closes several of their batches at once.
 fn generated(rng: &mut Rng) -> String {
     let mut names: Vec<String> = ('C'..='R').map(|c| format!("S{c}")).collect();
     let mut name = |rng: &mut Rng| names.swap_remove(rng.below(names.len()));
@@ -236,8 +360,9 @@ fn generated(rng: &mut Rng) -> String {
             _ => "A".to_string(),
         };
         let (key, len) = (keyed(rng), *rng.pick(&[10, 20, 30]));
+        let held = *rng.pick(&["", "", "\n    .watermark(out_of_order: 200s)"]);
         src += &format!(
-            "stream {stream} = {over}{key}
+            "stream {stream} = {over}{held}{key}
     .window({len}s)
     .aggregate(g: last(g), n: count())
     .emit(g: g, n: n)
@@ -277,6 +402,23 @@ fn generated(rng: &mut Rng) -> String {
             ),
             _ => copy(&stream, &of),
         };
+        streams.push(stream);
+    }
+    if rng.below(2) == 0 {
+        // A match of a result and a sale, in any order: often dated later
+        // than the close it comes from.
+        let stream = name(rng);
+        let of = rng.pick(&streams).clone();
+        src += &format!(
+            "pattern Both =
+    (A as a and {of} as t)
+    within 1h
+
+stream {stream} = Both
+    .emit(g: a.g, n: 2)
+
+"
+        );
         streams.push(stream);
     }
     for _ in 0..1 + rng.below(3) {

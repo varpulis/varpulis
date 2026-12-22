@@ -50,13 +50,18 @@ use crate::event::SharedEvent;
 use crate::window::WindowEnd;
 
 /// Where a result comes among those of its instant, as the clock gives them:
-/// one close after another, upstream first, and what a close gives breadth
-/// first through the streams below.
+/// one close after another, the earliest due first, upstream first among
+/// those due together, and what a close gives breadth first through the
+/// streams below.
 #[derive(Clone, PartialEq, Eq)]
 struct Turn {
-    /// The close it comes from: the place of its stream, and its number in
-    /// what the end does. A result dated at another instant than the one
-    /// its stream read to give it counts as a close of that stream.
+    /// When the close it comes from is due: the last instant of the window,
+    /// or the deadline of the wait. The result itself can be dated later (a
+    /// batch completes a match with an event read before it) or earlier (a
+    /// window's events that go on).
+    due: DateTime<Utc>,
+    /// That close: the place of its stream, and its number in what the end
+    /// does.
     close: (usize, u64),
     /// The way it took from there: its place in what the close gave, then
     /// for each stream it passed through, the stream's place among those
@@ -66,7 +71,12 @@ struct Turn {
 
 impl Ord for Turn {
     fn cmp(&self, other: &Self) -> Ordering {
-        (self.close, self.way.len(), &self.way).cmp(&(other.close, other.way.len(), &other.way))
+        (self.due, self.close, self.way.len(), &self.way).cmp(&(
+            other.due,
+            other.close,
+            other.way.len(),
+            &other.way,
+        ))
     }
 }
 
@@ -97,29 +107,26 @@ impl Given {
     fn order(&self, other: &Self) -> Ordering {
         (self.event.timestamp.cmp(&other.event.timestamp)).then_with(|| self.turn.cmp(&other.turn))
     }
-
-    /// What a stream gives as it reads this comes from it.
-    fn source(&self) -> Source {
-        Source {
-            read: Some(self.event.timestamp),
-            turn: self.turn.clone(),
-            reader: self.reader,
-            depth: self.depth,
-            input: self.input,
-        }
-    }
 }
 
 /// What a stream gives results from: a close, or a result it reads.
 struct Source {
-    /// The time of the result read, `None` for a close.
-    read: Option<DateTime<Utc>>,
-    /// Its turn; a close's own way is empty.
-    turn: Turn,
-    /// The place of the stream among those that read the result.
-    reader: usize,
+    what: What,
+    /// Its number in what the end does.
+    number: u64,
     depth: usize,
     input: InputId,
+}
+
+/// What a [`Source`] is.
+enum What {
+    /// The close of the window whose last instant this is.
+    Window(DateTime<Utc>),
+    /// The waits a close ends, each due at the time of its match.
+    Waits,
+    /// A result read: its time, its turn, and the place of the stream among
+    /// those that read it.
+    Read(DateTime<Utc>, Turn, usize),
 }
 
 /// The streams in the order the end of the input takes them, and what they
@@ -137,8 +144,8 @@ pub(super) struct Drain {
     inboxes: Vec<Vec<Given>>,
     /// What goes out.
     out: Vec<Given>,
-    /// How many closes the end has counted ([`Turn::close`]).
-    closes: u64,
+    /// How many closes and reads the end has counted ([`Source::number`]).
+    count: u64,
     /// The place of the stream reading now.
     now: usize,
     /// The place of the earliest stream given something once its turn has
@@ -148,34 +155,49 @@ pub(super) struct Drain {
 }
 
 impl Drain {
-    /// The next close of the stream whose turn it is, as an input event of
-    /// its own, `input`.
-    fn close(&mut self, input: InputId) -> Source {
+    fn source(&mut self, what: What, depth: usize, input: InputId) -> Source {
+        self.count += 1;
         Source {
-            read: None,
-            turn: self.next_close(),
-            reader: 0,
-            depth: 0,
+            what,
+            number: self.count,
+            depth,
             input,
         }
     }
 
-    fn next_close(&mut self) -> Turn {
-        self.closes += 1;
-        Turn {
-            close: (self.now, self.closes),
-            way: SmallVec::new(),
-        }
+    /// The next close of the stream whose turn it is, of the window that
+    /// `ended` or of waits, as an input event of its own, `input`.
+    fn close(&mut self, ended: Option<WindowEnd>, input: InputId) -> Source {
+        let what = ended.map_or(What::Waits, |ended| What::Window(ended.last_instant()));
+        self.source(what, 0, input)
+    }
+
+    /// The event of `given`, which the stream whose turn it is reads, and
+    /// the source of what the stream gives as it does.
+    fn read(&mut self, given: Given) -> (SharedEvent, Source) {
+        let what = What::Read(given.event.timestamp, given.turn, given.reader);
+        (given.event, self.source(what, given.depth, given.input))
     }
 
     /// The turn of `event`, the result at `index` of those `source` gave.
-    fn turn_of(&mut self, event: &SharedEvent, index: usize, source: &Source) -> Turn {
-        if source.read.is_some_and(|at| at != event.timestamp) {
-            return self.next_close();
+    fn turn_of(&self, event: &SharedEvent, index: usize, source: &Source) -> Turn {
+        let at = event.timestamp;
+        let due = match &source.what {
+            What::Read(read, turn, reader) if at >= *read => {
+                let mut turn = turn.clone();
+                turn.way.push((*reader, index));
+                return turn;
+            }
+            What::Window(ended) => *ended,
+            // A result dated before the one read is of a wait that the read
+            // completes: due at its own time, as those a close ends.
+            What::Waits | What::Read(..) => at,
+        };
+        Turn {
+            due,
+            close: (self.now, source.number),
+            way: smallvec::smallvec![(0, index)],
         }
-        let mut turn = source.turn.clone();
-        turn.way.push((source.reader, index));
-        turn
     }
 
     /// `event`, the result at `index` of those `source` gave, to every
@@ -272,7 +294,7 @@ impl Engine {
             readers,
             inboxes: order.iter().map(|_| Vec::new()).collect(),
             out: Vec::new(),
-            closes: 0,
+            count: 0,
             now: 0,
             behind: None,
         }
@@ -474,7 +496,7 @@ impl Engine {
             undate_aggregates(stream, from);
         }
         let result = result?;
-        let source = drain.close(input);
+        let source = drain.close(ended, input);
         self.give_result(result, routed, forwards, &source, drain);
         Ok(())
     }
@@ -488,7 +510,7 @@ impl Engine {
         inputs: &mut Inputs,
     ) -> Result<(), super::super::error::EngineError> {
         let _input = inputs.lend(given.input);
-        let source = given.source();
+        let (event, source) = drain.read(given);
         let name = drain.names[drain.now].as_str();
         let Some(stream) = self.streams.get_mut(name) else {
             return Ok(());
@@ -496,11 +518,11 @@ impl Engine {
         if self.trace_collector.is_enabled() {
             self.trace_collector.record(TraceEntry::StreamMatched {
                 stream_name: name.to_string(),
-                event_type: given.event.event_type.to_string(),
+                event_type: event.event_type.to_string(),
             });
         }
         let routed = output_routed(&self.router, stream);
-        let result = Self::process_stream_sync(stream, given.event, &self.functions, !routed)?;
+        let result = Self::process_stream_sync(stream, event, &self.functions, !routed)?;
         if self.trace_collector.is_enabled() {
             Self::record_trace_for_result(&mut self.trace_collector, name, stream, &result);
         }
@@ -725,7 +747,7 @@ impl Engine {
             undate_aggregates(stream, from);
         }
         let result = result?;
-        let source = drain.close(input);
+        let source = drain.close(ended, input);
         let forward_outputs = result.emitted_events.is_empty() && forwards;
         // What a close emits takes its output form at once, under the
         // close's meter, as a close on the clock sends it: the copy it
@@ -775,7 +797,7 @@ impl Engine {
         given: Given,
         drain: &mut Drain,
     ) -> Result<(), super::super::error::EngineError> {
-        let source = given.source();
+        let (event, source) = drain.read(given);
         let name = drain.names[drain.now].as_str();
         let Some(stream) = self.streams.get_mut(name) else {
             return Ok(());
@@ -783,17 +805,13 @@ impl Engine {
         if self.trace_collector.is_enabled() {
             self.trace_collector.record(TraceEntry::StreamMatched {
                 stream_name: name.to_string(),
-                event_type: given.event.event_type.to_string(),
+                event_type: event.event_type.to_string(),
             });
         }
         let start = std::time::Instant::now();
-        let result = Self::process_stream_with_functions(
-            stream,
-            given.event,
-            &self.functions,
-            self.sinks.cache(),
-        )
-        .await?;
+        let result =
+            Self::process_stream_with_functions(stream, event, &self.functions, self.sinks.cache())
+                .await?;
         if self.trace_collector.is_enabled() {
             Self::record_trace_for_result(&mut self.trace_collector, name, stream, &result);
         }
