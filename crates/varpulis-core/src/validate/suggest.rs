@@ -27,28 +27,34 @@ pub fn levenshtein(a: &str, b: &str) -> usize {
     prev[b_len]
 }
 
-/// Maximum edit distance threshold for a suggestion to be considered relevant.
-fn max_distance(name_len: usize) -> usize {
-    (name_len / 2).clamp(1, 3)
+/// Find the closest match in `candidates` for `name`, the first by name
+/// among the closest. Returns `None` if none is near: a name is near when at
+/// most two of its letters change, and fewer than half of them.
+pub fn suggest(name: &str, candidates: &[&str]) -> Option<String> {
+    let lower = name.to_lowercase();
+    let length = name.chars().count();
+    candidates
+        .iter()
+        .map(|candidate| (levenshtein(&lower, &candidate.to_lowercase()), *candidate))
+        .filter(|(distance, _)| *distance <= 2 && 2 * distance < length)
+        .min()
+        .map(|(_, nearest)| nearest.to_string())
 }
 
-/// Find the closest match in `candidates` for `name`.
-/// Returns `None` if no candidate is close enough.
-pub fn suggest(name: &str, candidates: &[&str]) -> Option<String> {
-    let threshold = max_distance(name.len());
-    let lower = name.to_lowercase();
-
-    let mut best: Option<(&str, usize)> = None;
-    for &candidate in candidates {
-        let dist = levenshtein(&lower, &candidate.to_lowercase());
-        if dist <= threshold
-            && (best.is_none() || dist < best.expect("best should be Some after is_none check").1)
-        {
-            best = Some((candidate, dist));
-        }
-    }
-
-    best.map(|(s, _)| s.to_string())
+/// The function that does what `name` does in other languages.
+pub fn usual_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "mean" | "average" => "avg",
+        "size" | "length" => "len",
+        "str" | "string" => "to_string",
+        "int" => "to_int",
+        "float" => "to_float",
+        "to_lower" => "lower",
+        "to_upper" => "upper",
+        "power" => "pow",
+        "ifnull" => "coalesce",
+        _ => return None,
+    })
 }
 
 /// Build a "did you mean 'X'?" suffix string, or empty if no suggestion.
@@ -60,6 +66,7 @@ pub fn did_you_mean(name: &str, candidates: &[&str]) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -85,6 +92,45 @@ mod tests {
     fn test_suggest_no_match() {
         let candidates = &["level", "message", "data"];
         assert_eq!(suggest("zzzzz", candidates), None);
+    }
+
+    /// Two letters at most, and fewer than half of the word.
+    #[test]
+    fn a_suggestion_is_near() {
+        let functions = &[
+            "avg", "floor", "len", "lower", "range", "round", "sin", "tan",
+        ];
+        for (name, near) in [
+            ("rnd", None),
+            ("rond", Some("round")),
+            ("ronud", Some("round")),
+            ("flor", Some("floor")),
+            ("flwer", Some("floor")),
+            ("tn", None),
+            ("tam", Some("tan")),
+            ("LEN", Some("len")),
+            ("rate", None),
+            ("random", None),
+        ] {
+            assert_eq!(suggest(name, functions).as_deref(), near, "{name}");
+        }
+        // Two as near: the first by name, in whatever order they come.
+        assert_eq!(suggest("cat", &["cut", "cap"]).as_deref(), Some("cap"));
+        assert_eq!(suggest("cat", &["cap", "cut"]).as_deref(), Some("cap"));
+    }
+
+    /// Each names a function the engine has, and is not one itself.
+    #[test]
+    fn a_usual_name_leads_to_a_function() {
+        use super::super::builtins::is_known_function;
+        for name in [
+            "mean", "average", "size", "length", "str", "string", "int", "float", "to_lower",
+            "to_upper", "power", "ifnull",
+        ] {
+            assert!(!is_known_function(name), "{name}");
+            let function = usual_name(name).unwrap();
+            assert!(is_known_function(function), "{name}: {function}");
+        }
     }
 
     #[test]

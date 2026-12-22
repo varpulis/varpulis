@@ -25,6 +25,12 @@ thiserror = { workspace = true }
 # Reads the MessagePack snapshots of tests/fixtures as the runtime's binary
 # codec reads them, in a build without `varpulis-runtime/binary-codec`.
 rmp-serde = "1.3"
+# Reads the steps of examples/host.rs.
+serde = { workspace = true }
+
+[[example]]
+name = "host"
+test = true
 
 [lints]
 workspace = true

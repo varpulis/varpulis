@@ -392,9 +392,10 @@ at load, with the line, the construct as written and what is accepted.
 - An event type read as `A.x` in an operator after the last step:
   `.where(A.x > 1)` never passed and `.emit(ax: A.x)` emitted no `ax`. The
   match carries no field of its own, so it reads a step through its
-  alias. E039. In `.trend_aggregate()`, `sum_trends(Reading.value)` reads
-  the `Reading` events and is accepted. Any other name there (`q.x`, no
-  step is `q`) is warned about (W034).
+  alias. E039, in a lambda too, `xs.filter(x => x > A.v)`, here and in a
+  step's `where`. In `.trend_aggregate()`, `sum_trends(Reading.value)`
+  reads the `Reading` events and is accepted. Any other name there (`q.x`,
+  no step is `q`) is refused too (E055, below).
 - A named pattern read other than as the whole source of a stream:
   `P -> C`, `P as p`, `A -> P`, `merge(P, C)`, a pattern inside another.
   It was taken as an event type that never comes. E041. So is a sequence
@@ -523,6 +524,68 @@ at load, with the line, the construct as written and what is accepted.
   `.aggregate()`, and in `.emit()` a name between backticks as a bare
   one. `event_type:` is not refused: it sets the type the output is
   published with (below, "an output names its `event_type` once").
+- A call of a function that does not exist (E050), and a `regex_match`
+  pattern that does not compile (E052), in every expression of a program:
+  a method too (`name.to_lower()`), and in `.print()`, `.process()`, a step
+  of `sequence(...)`, a branch of `merge()`, the argument of an aggregate
+  and a function's body. A function of the program is no method: write
+  `f(x)` for `x.f()`.
+- A built-in called with other arguments than it reads (E051), the value
+  before the dot of a method among them: `round(x, 1, 2)`, `substring(s)`,
+  a named one, `round(x, decimals: 2)`, and `.filter()` or `.map()` without
+  a lambda. In a call of a function of the program, `fn area(w, h)`, each
+  argument may carry the name of the parameter at its place,
+  `area(w: x, h: 3)`, wherever the call is written; another name, or
+  `area(h: 3, w: x)`, is refused.
+- An aggregate with nothing to compute from (E053): outside an
+  `.aggregate()`, `.having(count() > 2)`, `.where(stddev(v) > 1)`,
+  `.emit(n: count_distinct(user))` or `sum(v)` of a field declared as a
+  number; in the argument of another aggregate, `max(v - avg(v))`; over the
+  alias of a step, `sum(b.x * 2)`, `sum(coalesce(b.x, 0))`, `sum(b[0].x)`,
+  `count(b.x)` or `len(b)`. Name the aggregate in the `.aggregate()` and
+  read the name, `.aggregate(n: count()).having(n > 2)`; over a step, write
+  `sum(collect(b).map(e => e.x * 2))`, `sum(b.x)` and `count(b)`. Where
+  `b.x` is a list, declare the field so: `count(b.x)` is then its length,
+  and in a stream that reads the matches by their name `sum(b.x)` its sum.
+  Declare it too when it is named as its event or the event's alias.
+- A method of the alias of the source, `a.len()` (E053) or `a.upper()`
+  (E051) for `A as a`: the alias is the event, and a method is called on a
+  field of it, `a.items.len()`.
+- The events of a step read in the condition of a step (E054): `count(f)`,
+  `f.LEN`, `first(f).x`, `f[0].x` or `sum(f.x)` in the `where` of a step, of
+  a named pattern's step or of a `.not()`, or in a `.where()` before a `->`.
+  They are known once the match is whole: write the condition in a
+  `.where()` after the last step.
+- A name that nothing gives (E055), with the names the event holds: after a
+  `.select()`, an `.aggregate()` or an `.emit()`, in the stream and in the
+  streams and steps that read it, `.having(total > 3)` after
+  `.aggregate(n: count())`; after a sequence, a bare name or a name that is
+  no step (`.where(x > 1)`: write `b.x`); a name between braces in the text
+  of an `.alert()`; and the key of `.partition_by()` that a `.select()`
+  leaves out before the `.window()` or the `.aggregate()` that reads it. On
+  a `merge()`, `Failed.reason` reads the events that come from the branch
+  `Failed`, and is refused where that branch does not give `reason`. An
+  event from outside may carry any field, and nothing is said of a read of
+  it. `varpulis check` no longer warns (W035) that a name a `.select()` or
+  an `.aggregate()` gives is not a field of the source's event. A type that
+  a function emits and no `event` declares may come from outside too: a
+  name that no function gives it is warned about (W055).
+- An alias read alone, or the name of an event's type or of a stream
+  (E055): `is_valid(o)`, `a == b`, `p is null`, `.emit(order: o)`. It
+  stands for the event, which is no value: give a function the fields it
+  reads, compare a field of each, and after a sequence read the event whole
+  as `first(p)`. An event from outside may carry a field with the name of
+  its alias: declare it where it is given or passed to a function.
+- A `var` read in a stream, or a `let` computed when the program loads, where
+  the event holds no field of that name (E055): neither gives a stream a
+  value. Declare it `let limit = 5`. On an event from outside that is not
+  declared with the field, it is warned about (W055).
+
+### Fixed: an event is declared with the fields of the one it extends
+
+`event Login extends Base:` has the fields of `Base`, and of what `Base`
+extends, wherever each is declared. A field or a partition key that only
+the parent declares is read without a warning (W034, W035).
 
 ### Changed (breaking): results that change, in patterns
 
@@ -633,11 +696,9 @@ What a program gave before, and what it gives now, as the docs say.
   window below the pattern does not wait for it. A sequence restored from a
   snapshot completes them in the same order.
 
-Results unchanged, now warned about: a bare name in an operator after the
-last step (`.where(x > 1)`), which reads the match and has no value
-(W034); and a step whose declared event lacks the partition key, whose
-events no run takes (W035). `.partition_by(a.user)` reads `user` on every
-step's event, as documented.
+Results unchanged, now warned about: a step whose declared event lacks the
+partition key, whose events no run takes (W035). `.partition_by(a.user)`
+reads `user` on every step's event, as documented.
 
 ### Changed (breaking): a sequence's steps go forward in time (H45)
 
@@ -2218,6 +2279,12 @@ and of `Emit::to_payload` and `Emit::to_json`.
 - `check` names `http`, the one connector type `.enrich()` reads, and
   refuses `database` and `redis` (E032): it offered them, and the load then
   refused them.
+
+### Added: a host in one file
+
+- `crates/varpulis-engine/examples/host.rs` loads a program, feeds it, moves
+  its clocks and carries its state over a restart, driven by lines of JSON:
+  `cargo run -p varpulis-engine --example host < steps.jsonl`.
 
 ### Added: each kind of loss, by name
 
