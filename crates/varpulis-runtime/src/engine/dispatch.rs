@@ -3339,19 +3339,32 @@ impl Engine {
             }
         }
 
-        // Join sources are not implemented on the synchronous path.
-        //
-        // This used to return an empty result, so every match was silently
-        // discarded and the caller saw a successful run that emitted nothing.
-        // Callers that can choose now consult `Engine::requires_async_dispatch`
-        // and take the async path; anything genuinely confined to this path
-        // (the WASM build) gets a loud error instead of wrong results.
+        // A join holds the event for its window, and its pipeline runs on the
+        // result the event gives, if any: `JoinBuffer` is the join's window.
         if matches!(stream.source, RuntimeSource::Join(_)) {
-            return Err(super::error::EngineError::Compilation(format!(
-                "stream '{}' is a join, which the synchronous execution path \
-                 does not implement; run it on the asynchronous path",
-                stream.name
-            )));
+            let source = stream
+                .event_type_to_source
+                .get(&*event.event_type)
+                .map_or(&*event.event_type, String::as_str);
+            let joined = stream
+                .join_buffer
+                .as_mut()
+                .and_then(|buffer| buffer.add_event(source, (*event).clone()));
+            let Some(joined) = joined else {
+                return Ok(StreamProcessResult {
+                    emitted_events: vec![],
+                    output_events: vec![],
+                    sink_events_sent: 0,
+                });
+            };
+            return pipeline::execute_pipeline_sync(
+                stream,
+                vec![Arc::new(joined)],
+                0,
+                pipeline::SkipFlags::for_join(),
+                functions,
+                unread,
+            );
         }
 
         // Use synchronous pipeline execution

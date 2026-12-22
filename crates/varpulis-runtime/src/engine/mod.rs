@@ -1848,38 +1848,15 @@ impl Engine {
     // Query / Introspection
     // =========================================================================
 
-    /// Check if any registered stream uses `.to()` or `.enrich()` operations.
-    ///
-    /// This answers "are there sinks to connect", which is what
-    /// `varpulis run` asks. It is NOT the right question for choosing between
-    /// the synchronous and asynchronous dispatch paths — see
-    /// [`Self::requires_async_dispatch`].
+    /// Check if any registered stream uses `.to()` or `.enrich()` operations:
+    /// whether there are sinks to connect. The synchronous path runs every
+    /// other operation, and every source, a join included.
     pub fn has_sink_operations(&self) -> bool {
         self.streams.values().any(|s| {
             s.operations
                 .iter()
                 .any(|op| matches!(op, RuntimeOp::To(_) | RuntimeOp::Enrich(_)))
         })
-    }
-
-    /// Whether this program must run on the asynchronous dispatch path.
-    ///
-    /// The CLI used to decide this with [`Self::has_sink_operations`], which
-    /// asks a different question. A join is not a sink, so a program whose only
-    /// join had no `.to()` took the synchronous path — where join sources are
-    /// not processed at all and every match is silently discarded. That is the
-    /// default path for `simulate`, `detect`, `analyze` and `repl`, so the
-    /// shipped join example emitted nothing when run with the command in its
-    /// own header.
-    pub fn requires_async_dispatch(&self) -> bool {
-        self.has_sink_operations() || self.has_join_sources()
-    }
-
-    /// Whether any registered stream is fed by a join.
-    pub fn has_join_sources(&self) -> bool {
-        self.streams
-            .values()
-            .any(|s| matches!(s.source, RuntimeSource::Join(_)))
     }
 
     /// What the engine has let go of without an error since it was built.
