@@ -11,7 +11,7 @@
 
 use std::time::{Duration, Instant};
 
-use varpulis_core::ast::{Expr, Stmt};
+use varpulis_core::ast::Stmt;
 use varpulis_core::types::Type;
 use varpulis_parser::{parse, ParseError};
 
@@ -169,211 +169,12 @@ fn the_limit_is_on_depth_through_brackets_and_blocks() {
 }
 
 // ----------------------------------------------------------------------
-// A type nests as brackets do
+// A stream of streams
 // ----------------------------------------------------------------------
 
 /// `inner` in `n` types, each an `open` ... `close` around the next.
 fn nested(n: usize, open: &str, inner: &str, close: &str) -> String {
     format!("{}{inner}{}", open.repeat(n), close.repeat(n))
-}
-
-/// The type a `let` declares.
-fn declared(source: &str) -> Type {
-    let program = parse(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
-    match &program.statements[0].node {
-        Stmt::VarDecl { ty: Some(ty), .. } => ty.clone(),
-        other => panic!("expected a typed `let`, got {other:?}"),
-    }
-}
-
-/// The text the nesting error points at in `source`, and the error.
-fn nesting_refusal(source: &str) -> (&str, String) {
-    match parse(source) {
-        Err(ParseError::InvalidToken { position, message }) => (&source[position..], message),
-        other => panic!("expected the nesting error, got {other:?}\n{source}"),
-    }
-}
-
-const TOO_DEEP: &str = "Nesting depth exceeds maximum of 10 levels";
-
-#[test]
-fn a_type_nests_ten_levels_and_no_more() {
-    let stream = |inner| Type::Stream(Box::new(inner));
-    let ten = (0..10).fold(Type::Int, |ty, _| stream(ty));
-    // `>>` closes two, and blanks, comments and line ends change nothing.
-    for (open, close) in [
-        ("Stream<", ">"),
-        ("Stream <", " >"),
-        ("Stream /* < */\n<", "\n    >"),
-    ] {
-        let accepted = format!("let x: {} = null\n", nested(10, open, "int", close));
-        assert_eq!(declared(&accepted), ten, "{open}");
-        let refused = format!("let x: {} = null\n", nested(11, open, "int", close));
-        let (at, message) = nesting_refusal(&refused);
-        assert_eq!(message, TOO_DEEP);
-        assert!(at.starts_with("<int"), "{at}");
-    }
-    // Nor does a `=` right after the last one.
-    let source = format!("let x: {}= null\n", nested(10, "Stream<", "int", ">"));
-    assert_eq!(declared(&source), ten);
-    // Every bracket of a type is a level, whatever stands beside it. One type
-    // more around the others is accepted until there is an eleventh level,
-    // which is what is refused.
-    for (before, open, close, after) in [
-        ("Stream<", "[", "]", ">"),
-        ("[[[[", "Stream<", ">", "]]]]"),
-        ("", "Stream<[", "]>", ""),
-        ("", "Stream<{str: ", "}>", ""),
-        ("", "Stream<{Trade: ", "}>", ""),
-        ("", "Stream<(int, ", ")>", ""),
-        ("", "Stream<(int?, Trade?, ", ")>", ""),
-        ("", "Stream<(Stream<Stream<int>>, ", ")>", ""),
-        ("", "Stream<({_a: [int]}, (int, int), ", ")>", ""),
-        ("", "Stream<[{str: (int, Stream<", ">)}]>", ""),
-    ] {
-        for end in [" = null", "= null"] {
-            for n in 1.. {
-                let ty = nested(n, open, "int", close);
-                let source = format!("let x: {before}{ty}{after}{end}\n");
-                let mut levels = 0;
-                let eleventh = source.find(|c: char| {
-                    match c {
-                        '<' | '[' | '{' | '(' => levels += 1,
-                        '>' | ']' | '}' | ')' => levels -= 1,
-                        _ => {}
-                    }
-                    levels == 11
-                });
-                if let Some(at) = eleventh {
-                    let (refused, message) = nesting_refusal(&source);
-                    assert_eq!((refused, message.as_str()), (&source[at..], TOO_DEEP));
-                    break;
-                }
-                declared(&source);
-            }
-        }
-    }
-}
-
-/// Every place that reads a type is bounded: each of these holds a type
-/// twelve levels deep.
-#[test]
-fn a_type_is_bounded_wherever_it_stands() {
-    let deep = nested(12, "Stream<", "int", ">");
-    for source in [
-        format!("event E:\n    a: {deep}\n"),
-        format!("event E:\n    a: int\n    b: {deep}?\n"),
-        format!("type T = {deep}\n"),
-        format!("type T:\n    a: {deep}\n"),
-        format!("stream S: {deep} = E\n"),
-        format!("var x: {deep} = 1\n"),
-        format!("const x: {deep} = 1\n"),
-        format!("fn f(a: int, b: {deep}):\n    return 1\n"),
-        format!("fn f() -> {deep}:\n    return 1\n"),
-        format!("fn f():\n    let x: {deep} = 1\n    return x\n"),
-        format!("import fn f(a: {deep}) -> int from \"f.wasm\"\n"),
-        format!("import fn f(a: int) -> {deep} from \"f.wasm\"\n"),
-        format!("let f = a => {{ let x: {deep} = 1\n a }}\n"),
-    ] {
-        let (at, message) = nesting_refusal(&source);
-        assert_eq!(message, TOO_DEEP, "{source}");
-        // A parameter's type is in the parenthesis of the list, a level too.
-        assert!(
-            at.starts_with("<Stream<int") || at.starts_with("<Stream<Stream<int"),
-            "{at}"
-        );
-    }
-}
-
-/// Types side by side do not nest, however many they are.
-#[test]
-fn types_side_by_side_do_not_nest() {
-    let nine = nested(9, "Stream<", "int", ">");
-    let mut source = String::from("event E:\n");
-    for i in 0..30 {
-        source += &format!("    a{i}: {nine}\n    b{i}: Stream<E>?\n");
-    }
-    let params: Vec<String> = (0..30).map(|i| format!("p{i}: {nine}")).collect();
-    source += &format!("fn f({}) -> {nine}:\n    return 1\n", params.join(", "));
-    source += &format!(
-        "type T = {{str: ({})}}\n",
-        vec!["Stream<int>"; 30].join(", ")
-    );
-    assert_eq!(parse(&source).unwrap().statements.len(), 3);
-}
-
-/// `Stream` names a field as well: `Stream < 5` is a comparison, not a
-/// type, and comparisons side by side do not nest.
-#[test]
-fn a_field_named_stream_is_compared_as_any_other() {
-    for (one, joined_by) in [
-        ("Stream < 5", " and "),
-        ("Stream < limit", " or "),
-        ("Stream < -1", " and not "),
-        ("(Stream < x)", " or "),
-        ("f(Stream < x, a.Stream < \"b\")", " and "),
-        ("[Stream < x][0]", " and "),
-        ("Stream < `c-d`", " or "),
-        ("Stream < x.y", " and "),
-        ("Stream < f(x)", " and "),
-        ("Stream <= x", " and "),
-        ("Stream << 2 < x", " and "),
-        ("Stream > x", " and "),
-        ("x < Stream", " and "),
-    ] {
-        let source = format!(
-            "stream S = E\n    .where({})\n",
-            vec![one; 25].join(joined_by)
-        );
-        assert!(parse(&source).is_ok(), "{one}: {:?}", parse(&source).err());
-    }
-    // A chain of `if`s, whose words follow the compared name.
-    let chain = "if Stream < a then b else ".repeat(20);
-    assert!(parse(&format!("let x = {chain} c\n")).is_ok());
-    // One to a line.
-    let lines = "let x = Stream < y\n".repeat(30);
-    let program = parse(&lines).unwrap();
-    assert_eq!(program.statements.len(), 30);
-    assert!(matches!(
-        &program.statements[29].node,
-        Stmt::VarDecl {
-            value: Expr::Binary { .. },
-            ..
-        }
-    ));
-    // The brackets of what it is compared with nest as deep as elsewhere,
-    // whether or not a type could hold them, and before a `>>` too.
-    for (open, inner, close, after) in [
-        ("(", "1", ")", ""),
-        ("(", "x", ")", ""),
-        ("[", "x", "]", ""),
-        ("(", "x", ")", " >> 2"),
-        ("[", "x", "]", " >> 2 >> y"),
-        ("{k: ", "x", "}", ""),
-        ("f(y, ", "x", ")", ""),
-        ("(Stream < ", "x", ")", ""),
-        ("(Stream < ", "x", " >> 2)", ""),
-        ("(Stream < x >> ", "y", ")", ""),
-    ] {
-        for field in ["Stream", "Price"] {
-            let source = |n: usize| {
-                let nest = nested(n, open, inner, close).replace("Stream", field);
-                // A type above says nothing of the comparison.
-                format!("let t: [Stream<int>] = null\nlet x = {field} < {nest}{after}\n")
-            };
-            assert!(parse(&source(10)).is_ok(), "{}", source(10));
-            let refused = source(11);
-            assert_eq!(nesting_refusal(&refused).1, TOO_DEEP, "{refused}");
-        }
-    }
-    // Nor does it count around a type in the block of a lambda.
-    let ty = nested(8, "Stream<", "int", ">");
-    let source = format!("let f = Stream < (a => {{ let b: {ty} = 1\n b }})\n");
-    assert!(
-        parse(&source).is_ok(),
-        "{:?}\n{source}",
-        parse(&source).err()
-    );
 }
 
 /// The most copies of `one`, side by side, that `wrap` makes a program of.
@@ -392,45 +193,65 @@ fn most(one: &str, wrap: impl Fn(&str) -> String) -> usize {
     fits
 }
 
-/// The levels a comparison and a type add to the tree are the same whether
-/// `Stream<` or another name or bracket writes them.
+/// A stream's type is a level of the tree in another's, as a bracket is,
+/// and has no limit of its own.
 #[test]
-fn a_stream_bracket_counts_in_the_depth_of_the_tree() {
-    let filter = |alternatives: &str| emit(&format!("{alternatives}c"));
-    for alternative in [
-        "Stream < 1.0 or ",
-        "Stream <= 1.0 or ",
-        "Stream << 2 or ",
-        "Stream << 2 < x or ",
-        "Stream < x >> 2 or ",
-        "Stream > 1.0 or ",
+fn a_stream_in_a_streams_type_is_a_level_of_the_tree() {
+    let twelve = (0..12).fold(Type::Int, |ty, _| Type::Stream(Box::new(ty)));
+    for (open, close) in [
+        ("Stream<", ">"),
+        ("Stream <", " >"),
+        ("Stream /* < */\n<", "\n    >"),
     ] {
-        assert_eq!(
-            most(alternative, filter),
-            most(&alternative.replace("Stream", "Price"), filter),
-            "{alternative}"
+        let source = format!("let x: {}= null\n", nested(12, open, "int", close));
+        let program = parse(&source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+        assert!(
+            matches!(&program.statements[0].node, Stmt::VarDecl { ty: Some(ty), .. } if *ty == twelve),
+            "{source}"
         );
     }
-    // A type in the block of a lambda, under others.
-    let typed = |open: &str, close: &str| {
+    // In the block of a lambda, under others: eight leave as many of them as
+    // eight brackets do.
+    let lambdas = |open: &str, close: &str| {
         let ty = nested(8, open, "int", close);
         most("a => ", |lambdas| {
             format!("let f = {lambdas}{{ let x: {ty} = 1\n x }}\n")
         })
     };
-    assert_eq!(typed("Stream<", ">"), typed("[", "]"));
+    let brackets = lambdas("[", "]");
+    assert_eq!(lambdas("Stream<", " >"), brackets);
+    assert_eq!(lambdas("Stream /* a */ <\n", " >"), brackets);
+    // Side by side they do not stack.
+    let mut source = String::from("event E:\n");
+    for i in 0..200 {
+        source += &format!("    a{i}: Stream<Stream<int>>?\n");
+    }
+    source += &format!(
+        "type T = {{str: ({})}}\n",
+        vec!["Stream<Stream<int>>"; 200].join(", ")
+    );
+    assert_eq!(parse(&source).unwrap().statements.len(), 2);
 }
 
-/// A `Stream<` that nothing closes is an unmatched bracket.
+/// `Stream` names a field as well: `Stream < 5` is a comparison, which adds
+/// to the depth what `Stream == 5` does.
 #[test]
-fn a_type_left_open_is_an_unmatched_bracket() {
-    let open = |n: usize| format!("let x: {}", "Stream<".repeat(n));
-    let refused = open(7);
-    let (at, message) = nesting_refusal(&refused);
-    assert_eq!(
-        (at, message.as_str()),
-        ("<", "Too many unmatched open brackets (7); maximum is 6")
-    );
-    let error = parse(&open(6)).unwrap_err().to_string();
-    assert!(!error.contains("unmatched"), "{error}");
+fn a_field_named_stream_is_compared_as_any_other() {
+    let filter = |alternatives: &str| emit(&format!("{alternatives}c"));
+    for alternative in [
+        "Stream < 1.0 or ",
+        "Stream << 2 < x or ",
+        "Stream < x >> 2 or ",
+        "x < Stream or ",
+        "Stream < Stream or ",
+        "x < Stream and Stream < 2 or ",
+        "(x < Stream) or ",
+        "f(x < Stream, Stream < x) or ",
+    ] {
+        assert_eq!(
+            most(alternative, filter),
+            most(&alternative.replace(" < ", " == "), filter),
+            "{alternative}"
+        );
+    }
 }

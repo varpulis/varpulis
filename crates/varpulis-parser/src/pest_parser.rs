@@ -15,9 +15,9 @@ use crate::continuation::JoinedLine;
 use crate::error::{ParseError, ParseResult};
 use crate::helpers::{parse_duration, timestamp_literal};
 use crate::indent::{
-    is_block_start, preprocess_indentation_mapped, DEDENT as DEDENT_MARKER, INDENT as INDENT_MARKER,
+    preprocess_indentation_mapped, starts_block, DEDENT as DEDENT_MARKER, INDENT as INDENT_MARKER,
 };
-use crate::opaque::{opaque_at, Kind};
+use crate::opaque::{lines, opaque_at, Kind};
 use crate::source_map::SourceMap;
 
 thread_local! {
@@ -196,21 +196,13 @@ pub fn parse(source: &str) -> ParseResult<Program> {
 
 /// Maximum bracket nesting depth allowed before pest parsing.
 ///
-/// PEG recursive descent can cause exponential backtracking when unmatched
-/// brackets create ambiguity between array_literal, index_access, and
-/// slice_access rules.  Measured scaling is O(2.35^depth): depth 20 takes
-/// 1200s+, depth 16 takes 39s, depth 10 takes under 0.3s.  10 levels is
-/// generous for real VPL programs (typical nesting is 3-6 levels, extreme
-/// real-world is about 8) while keeping worst-case parse time under 1 second.
+/// 10 levels is generous for real VPL programs: typical nesting is 3-6
+/// levels, extreme real-world is about 8. It bounds what the grammar reads
+/// again, when it tries another rule on the same brackets.
 const MAX_NESTING_DEPTH: usize = 10;
 
-/// Maximum number of unmatched open brackets allowed.
-///
-/// Even when nesting depth stays within limits, many unmatched open brackets
-/// at different positions (e.g. `a[b[c[d[` with no closing `]`) cause
-/// combinatorial explosion as pest tries each `[` as a potential array_literal,
-/// index_access, or slice_access start. 6 is generous for real VPL programs
-/// (unmatched brackets are always parse errors anyway).
+/// Maximum number of unmatched open brackets allowed. Unmatched brackets are
+/// always parse errors, whatever their number.
 const MAX_UNMATCHED_OPEN_BRACKETS: usize = 6;
 
 /// Maximum depth of the tree a statement can build, as the pre-scan bounds
@@ -537,100 +529,10 @@ struct NestingBlock {
     open_if_exprs: usize,
 }
 
-/// A `Stream<` the nesting pre-scan has not seen closed.
-struct TypeBracket {
-    /// How many other brackets it is inside.
-    depth: usize,
-    /// It holds its type already: a `?` or its closing `>` comes next.
-    filled: bool,
-}
-
-/// The `Stream<` open at a point of the nesting pre-scan.
-///
-/// `Stream<` opens a type, or compares a field named `Stream`, and what
-/// follows tells. Each is kept until a token that no type holds, where all
-/// those open turn out to be comparisons. One right inside another, or one
-/// that its `>` closes, makes types of all those around it: they count as
-/// levels of nesting then.
-#[derive(Default)]
-struct TypeBrackets {
-    /// The innermost last.
-    open: Vec<TypeBracket>,
-    /// They are types, and no comparison.
-    certain: bool,
-    /// Where the nesting first went past the limit, if they are types.
-    past: Option<usize>,
-}
-
-impl TypeBrackets {
-    /// One opened inside `depth` brackets would be right inside another.
-    fn nests(&self, depth: usize) -> bool {
-        self.open.last().is_some_and(|t| t.depth == depth)
-    }
-
-    fn open(&mut self, depth: usize) {
-        self.certain |= self.nests(depth);
-        self.open.push(TypeBracket {
-            depth,
-            filled: false,
-        });
-    }
-
-    fn close(&mut self) {
-        self.open.pop();
-        self.certain = true;
-    }
-
-    /// The levels of nesting they are, as far as the text read so far tells.
-    fn levels(&self) -> usize {
-        if self.certain {
-            self.open.len()
-        } else {
-            0
-        }
-    }
-
-    /// Read a token inside `depth` brackets, from its first byte and the one
-    /// after it, and forget those open when no type holds it. `opens` is that
-    /// it is a `Stream`'s `<`. Gives whether it closes the innermost.
-    fn read(&mut self, b: u8, next: Option<u8>, depth: usize, opens: bool) -> bool {
-        // The one around the innermost stands here as well.
-        let twice = self
-            .open
-            .iter()
-            .rev()
-            .nth(1)
-            .is_some_and(|t| t.depth == depth);
-        let Some(bracket) = self.open.last_mut() else {
-            return false;
-        };
-        // In a bracket of its type.
-        let inside = depth > bracket.depth;
-        // `>>` closes two, or it shifts.
-        let closes = b == b'>' && !inside && (next != Some(b'>') || twice);
-        let fits = match b {
-            b'>' => closes,
-            b'<' => opens,
-            b'?' => (inside || bracket.filled) && next != Some(b'.'),
-            b')' | b']' | b'}' | b',' | b':' => inside,
-            b'(' | b'[' | b'{' | b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
-                inside || !std::mem::replace(&mut bracket.filled, true)
-            }
-            _ => false,
-        };
-        if !fits {
-            *self = Self::default();
-        }
-        closes
-    }
-}
-
 /// O(n) pre-scan that rejects inputs with bracket nesting deeper than
 /// `MAX_NESTING_DEPTH`, too many unmatched open brackets, or a tree deeper
-/// than `MAX_EXPRESSION_DEPTH` (see [`DepthBound`]). The `Stream<` of a type
-/// is a bracket like the others, closed by its `>`, so types nest as deep as
-/// brackets do. Comments and strings are read whole ([`opaque_at`]), so a
-/// bracket inside one is ignored.
+/// than `MAX_EXPRESSION_DEPTH` (see [`DepthBound`]). Comments and strings are
+/// read whole ([`opaque_at`]), so a bracket inside one is ignored.
 fn check_nesting_depth(source: &str) -> ParseResult<()> {
     let mut depth: usize = 0;
     let mut max_depth: usize = 0;
@@ -672,9 +574,10 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
     let mut square_close: usize = 0;
     let mut curly_open: usize = 0;
     let mut curly_close: usize = 0;
-    let mut types = TypeBrackets::default();
-    // The last token is the word `Stream`.
-    let mut after_stream = false;
+    // The last token is a `<`, or a name right after one. A `<` that comes
+    // next is then the one of a type in a type, `Stream<Stream<int>>`, a level
+    // that no bracket counts: a comparison takes no comparison for an operand.
+    let (mut after_less, mut in_type) = (false, false);
 
     while i < len {
         let b = bytes[i];
@@ -734,11 +637,8 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
         }
         let first_on_line = std::mem::replace(&mut line_start, false);
 
-        let next = bytes.get(i + 1).copied();
-        let opens_type = std::mem::replace(&mut after_stream, false)
-            && b == b'<'
-            && !matches!(next, Some(b'<' | b'='));
-        let closes_type = types.read(b, next, depth, opens_type);
+        let less = std::mem::take(&mut after_less);
+        let nested = std::mem::take(&mut in_type);
 
         if let Some(literal) = opaque {
             i = literal.end;
@@ -753,7 +653,7 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
                 i += 1;
             }
             let word = &source[start..i];
-            after_stream = word == "Stream";
+            in_type = less;
             // The grammar matches keywords as whole words (`kw_*`), so
             // `order_id` is a name, not `or der_id`.
             if word == "if" {
@@ -771,7 +671,9 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
             // the scan stays O(n).
             let header = first_on_line && {
                 let line_end = source[start..].find('\n').map_or(len, |n| start + n);
-                let header = is_block_start(&source[start..line_end]);
+                let header = lines(&source[start..line_end])
+                    .next()
+                    .is_some_and(|line| starts_block(line.code_text()));
                 if header {
                     pending_header = Some((line_end, (word == "if").then_some(open_if_exprs)));
                 }
@@ -824,8 +726,6 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
             1
         };
         match &rest[..symbol] {
-            // A bracket, counted with the others below.
-            _ if opens_type || closes_type => {}
             b"=" | b":=" | b":" | b"," | b";" => {
                 bound.separator(i)?;
                 i += symbol;
@@ -836,8 +736,13 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
                 i += symbol;
                 continue;
             }
-            b"==" | b"!=" | b"<=" | b">=" | b"<" | b">" => {
-                bound.comparison(i)?;
+            op @ (b"==" | b"!=" | b"<=" | b">=" | b"<" | b">") => {
+                after_less = op == b"<";
+                if after_less && nested {
+                    bound.op(1, i)?;
+                } else {
+                    bound.comparison(i)?;
+                }
                 i += symbol;
                 continue;
             }
@@ -855,10 +760,6 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
         match b {
             b'(' | b'[' | b'{' => bound.open(true, i)?,
             b')' | b']' | b'}' => bound.close(true, i)?,
-            // One right inside another is a level of a type; one that is not
-            // may be a comparison.
-            b'<' if types.nests(depth) => bound.op(1, i)?,
-            b'<' => bound.comparison(i)?,
             _ => {}
         }
         match b {
@@ -886,43 +787,29 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
                 depth = depth.saturating_sub(1);
                 curly_close += 1;
             }
-            b'<' => types.open(depth),
-            b'>' => types.close(),
             _ => {}
         }
 
-        if depth + types.levels() > max_depth {
-            max_depth = depth + types.levels();
+        if depth > max_depth {
+            max_depth = depth;
             max_depth_pos = i;
         }
-        if depth + types.open.len() > MAX_NESTING_DEPTH {
-            types.past.get_or_insert(i);
-        }
-        let past = if depth > MAX_NESTING_DEPTH {
-            Some(i)
-        } else {
-            types.past.filter(|_| types.certain)
-        };
-        if let Some(position) = past {
+
+        if max_depth > MAX_NESTING_DEPTH {
             return Err(ParseError::InvalidToken {
-                position,
+                position: max_depth_pos,
                 message: format!("Nesting depth exceeds maximum of {MAX_NESTING_DEPTH} levels"),
             });
-        }
-        if types.open.is_empty() {
-            types = TypeBrackets::default();
         }
 
         i += 1;
     }
 
-    // Reject inputs with too many unmatched open brackets.
-    // Unmatched brackets are always parse errors, but they cause exponential
-    // backtracking in pest before it can report the error.
+    // Reject inputs with too many unmatched open brackets, which are always
+    // parse errors.
     let unmatched = paren_open.saturating_sub(paren_close)
         + square_open.saturating_sub(square_close)
-        + curly_open.saturating_sub(curly_close)
-        + types.levels();
+        + curly_open.saturating_sub(curly_close);
     if unmatched > MAX_UNMATCHED_OPEN_BRACKETS {
         return Err(ParseError::InvalidToken {
             position: max_depth_pos,
@@ -956,7 +843,7 @@ fn parse_inner(source: &str) -> ParseResult<Program> {
                 ),
             };
         }
-        locate_error(convert_pest_error(e), source, &map)
+        locate_error(convert_pest_error(e, &preprocessed), source, &map)
     })?;
 
     // A line refused for the statement it would continue (`continuation`).
@@ -1109,7 +996,8 @@ fn locate_error(error: ParseError, source: &str, map: &SourceMap) -> ParseError 
     }
 }
 
-fn convert_pest_error(e: pest::error::Error<Rule>) -> ParseError {
+/// The error of the grammar on `text`, in words.
+fn convert_pest_error(e: pest::error::Error<Rule>, text: &str) -> ParseError {
     let position = match e.location {
         pest::error::InputLocation::Pos(p) => p,
         pest::error::InputLocation::Span((s, _)) => s,
@@ -1129,6 +1017,18 @@ fn convert_pest_error(e: pest::error::Error<Rule>) -> ParseError {
         } => {
             if positives.is_empty() {
                 ("Unexpected token".to_string(), None)
+            } else if is_top_level_for(positives, &text[position..]) {
+                (
+                    "a `for` at the top level is written `for NAME in START..END:` or \
+                     `for NAME in START..=END:`"
+                        .to_string(),
+                    Some(
+                        "START and END are integers, the line is not indented and holds nothing \
+                         after the colon but a comment that ends on it, and the body is the \
+                         indented lines that follow; any other loop goes in a function"
+                            .to_string(),
+                    ),
+                )
             } else if is_stream_op_error(positives) {
                 // All positives are stream operations — produce a concise error
                 (
@@ -1184,6 +1084,7 @@ fn format_rule_name(rule: &Rule) -> String {
         Rule::additive_op => "operator (+, -)".to_string(),
         Rule::multiplicative_op => "operator (*, /, %)".to_string(),
         Rule::postfix_suffix => "method call or member access".to_string(),
+        Rule::slice_end => "':'".to_string(),
         _ => {
             let name = format!("{rule:?}");
             match name.strip_prefix("kw_") {
@@ -1193,6 +1094,17 @@ fn format_rule_name(rule: &Rule) -> String {
             }
         }
     }
+}
+
+/// Whether a top-level statement was expected at `rest`, which starts with
+/// the word `for`. The expansion of declaration loops leaves the ones that
+/// are not written as one ([`crate::expand`]).
+fn is_top_level_for(positives: &[Rule], rest: &str) -> bool {
+    let after = rest.strip_prefix("for").and_then(|r| r.chars().next());
+    after.is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_')
+        && positives
+            .iter()
+            .any(|rule| matches!(rule, Rule::program | Rule::top_level_statement))
 }
 
 /// Returns true when all positives look like stream operation rules.
@@ -3924,41 +3836,24 @@ fn parse_postfix_suffix(expr: Expr, pair: pest::iterators::Pair<Rule>) -> ParseR
                 member,
             })
         }
-        Rule::slice_access => {
-            // Parse slice: [start:end], [:end], [start:], [:]
-            let slice_range = inner.into_inner().expect_next("slice range")?;
-            let slice_inner = slice_range.into_inner();
-
-            let mut start = None;
-            let mut end = None;
-
-            for p in slice_inner {
-                match p.as_rule() {
-                    Rule::slice_start => {
-                        start = Some(Box::new(parse_expr_inner(
-                            p.into_inner().expect_next("slice start expression")?,
-                        )?));
-                    }
-                    Rule::slice_end => {
-                        end = Some(Box::new(parse_expr_inner(
-                            p.into_inner().expect_next("slice end expression")?,
-                        )?));
-                    }
-                    _ => {}
+        Rule::element_access => {
+            // [index], or a slice: [start:end], [:end], [start:], [:]
+            let mut inner = inner.into_inner();
+            let first = inner.expect_next("index or slice")?;
+            let expr = Box::new(expr);
+            let (start, slice_end) = match inner.next() {
+                Some(slice_end) => (Some(parse_slice_start(first)?), slice_end),
+                None if first.as_rule() == Rule::slice_end => (None, first),
+                None => {
+                    let index = Box::new(parse_expr(first)?);
+                    return Ok(Expr::Index { expr, index });
                 }
-            }
-
+            };
+            let end = slice_end.into_inner().next().map(parse_expr_inner);
             Ok(Expr::Slice {
-                expr: Box::new(expr),
-                start,
-                end,
-            })
-        }
-        Rule::index_access => {
-            let index = parse_expr(inner.into_inner().expect_next("index expression")?)?;
-            Ok(Expr::Index {
-                expr: Box::new(expr),
-                index: Box::new(index),
+                expr,
+                start: start.map(Box::new),
+                end: end.transpose()?.map(Box::new),
             })
         }
         Rule::call_args => {
@@ -3977,6 +3872,32 @@ fn parse_postfix_suffix(expr: Expr, pair: pest::iterators::Pair<Rule>) -> ParseR
         }
         _ => Ok(expr),
     }
+}
+
+/// The start of a slice. The rule that reads it takes any expression, as an
+/// index does; a slice takes an arithmetic one, as its end is.
+fn parse_slice_start(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr> {
+    let position = source_span(&pair).start;
+    let mut start = pair;
+    while start.as_rule() != Rule::additive_expr {
+        // An operator of a level above holds two operands or more, and a
+        // lambda may hold its body alone.
+        let lambda = start.as_rule() == Rule::lambda_expr;
+        let mut operands = start.into_inner();
+        start = match (operands.next(), operands.next()) {
+            (Some(only), None) if !lambda => only,
+            _ => {
+                return Err(ParseError::Located {
+                    line: 0,
+                    column: 0,
+                    position,
+                    message: "a slice starts with an arithmetic expression".to_string(),
+                    hint: Some("put this one in parentheses".to_string()),
+                })
+            }
+        };
+    }
+    parse_expr_inner(start)
 }
 
 fn parse_arg(pair: pest::iterators::Pair<Rule>) -> ParseResult<Arg> {
@@ -4762,9 +4683,8 @@ stream S = timer(1s).process(do_work())",
         panic!("No Score op found");
     }
 
-    // Regression tests for fuzz-discovered parser hangs (2026-02-21).
-    // Unmatched `[` brackets cause exponential backtracking in pest's PEG
-    // recursive descent through array_literal / index_access / slice_access.
+    // Inputs of many open brackets that the fuzzer found (2026-02-21): the
+    // pre-scan refuses them before pest reads them.
 
     #[test]
     fn fuzz_regression_unmatched_brackets_timeout() {

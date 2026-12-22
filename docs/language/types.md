@@ -173,12 +173,6 @@ stream Summary = Trades
     .emit(avg_price: avg_price, total_volume: total_volume)
 ```
 
-## Nesting
-
-A type nests at most 10 levels, as brackets do everywhere: each `[`, `{`,
-`(` and `Stream<` is one, those the type stands in included. A deeper one is
-refused.
-
 ## Type Inference
 
 The compiler automatically infers types when possible:

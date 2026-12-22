@@ -18,25 +18,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whole, a comment on a line of its own may be indented in any way and does
   not end the body, and a string or a comment that starts in the body and
   has no end is refused.
-- The variable of a loop is a name, and its range counts up: anything else
-  is refused, as are a `..=` up to the largest integer and a bound that is
-  not a 64-bit integer. A range that ends where it starts writes nothing.
+- The variable of a loop is a name, and its range counts up. A range that
+  ends before it starts, such as `3..2` or `3..=2`, is refused, as are a
+  `..=` up to the largest integer and a bound that is not a 64-bit integer.
+  `3..3` holds no value: the loop writes nothing.
 - A loop takes at most 10 000 values, loops nest at most 9 levels deep, and
   the loops of a program write at most 1 500 000 bytes in all, counted as
   docs/language/syntax.md says under "Declaration loops". A loop past a
   bound is refused at its line.
-- A `for` line inside a string or a comment is not a loop. A comment may
-  follow the colon of a loop.
-- A line that begins inside a string or a `/* */` comment is not code
-  anywhere in a program: it opens and closes no block, whatever its
+- A `for` line inside a string or a comment is not a loop. A comment on the
+  same line may follow the colon of a loop, and one may stand before the
+  `for`. Any other `for` at the top level is refused, and the error gives the
+  form of a declaration loop.
+- Code after a `/* */` comment goes on with the line where the comment
+  begins, whether the comment takes one line or several. When the comment
+  begins that line, the code is indented as the comment is: a comment before
+  some code changes nothing to the block that code is in. The indentation of
+  a line that starts with `(`, `[` or `-` after a comment is read in the same
+  way. The line that opens a block is one line, from its keyword to its
+  colon.
+- A line that begins inside a string opens and closes no block, whatever its
   indentation. The value of a string that runs over several lines is what is
   written between its quotes, the blanks at both ends of each line included,
   with a line feed between two lines.
 - The blanks at the end of a line of code, a no-break space or any other,
   are dropped wherever the line begins, and the span of a block ends before
   them.
-- A type nests at most 10 levels: `Stream<` counts as a bracket, with `[`,
-  `{` and `(`. The parser reads each level once.
+- The parser reads each level of a type, of an index and of a slice once. A
+  slice that starts with another expression than an arithmetic one, such as
+  `x[a < b:c]`, is refused with what to write.
 - An integer literal that does not fit where it stands is refused, and the
   error gives the integers that do: a core of a `context`, the count of
   `.any()`, the `batch_size`, `device` and `device_id` of a `.score()`, a
@@ -51,8 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 A program that is refused writes instead: each line of the body with the
 indentation of its first, then more if it needs it; a name for the
 variable; a range that counts up; loops that write less, in several
-programs if need be; a `type` for the inner levels of a type; an integer
-the error's range holds.
+programs if need be; an integer the error's range holds.
 
 ### Removed (breaking): the asynchronous engine
 

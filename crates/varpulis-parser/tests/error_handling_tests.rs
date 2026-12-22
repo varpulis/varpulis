@@ -540,3 +540,57 @@ fn an_integer_literal_that_does_not_fit_is_refused_where_it_stands() {
     let error = parse(&format!("let x = {literal}\n")).unwrap_err();
     assert!(error.to_string().contains(&literal), "{error}");
 }
+
+/// An index is any expression and a slice starts with an arithmetic one:
+/// another is refused where it is written, with what to write.
+#[test]
+fn a_slice_starts_with_an_arithmetic_expression() {
+    let read = |brackets: &str| parse(&format!("let v = x[{brackets}]\n"));
+    let refused = |start: &str| {
+        for end in ["", "3"] {
+            match read(&format!("{start}:{end}")) {
+                Err(varpulis_parser::ParseError::Located {
+                    position,
+                    message,
+                    hint,
+                    ..
+                }) => {
+                    assert_eq!(position, "let v = x[".len(), "{start}");
+                    assert_eq!(message, "a slice starts with an arithmetic expression");
+                    assert_eq!(hint.as_deref(), Some("put this one in parentheses"));
+                }
+                other => panic!("{start}: {other:?}"),
+            }
+        }
+    };
+    for start in [
+        "a < b",
+        "a in b",
+        "not a",
+        "a or b",
+        "a and b",
+        "a | b",
+        "a ^ b",
+        "a & b",
+        "a << 1",
+        "1..2",
+        "a => a",
+        "1 + 2 == b",
+    ] {
+        assert!(read(start).is_ok(), "{start}");
+        assert!(read(&format!("({start}):")).is_ok(), "{start}");
+        refused(start);
+    }
+    // Nor is the body of a lambda the start.
+    refused("() => a");
+    for start in [
+        "1",
+        "-a",
+        "a + b * 2",
+        "a ** 2",
+        "f(a)[1]",
+        "if a then b else c",
+    ] {
+        assert!(read(&format!("{start}:")).is_ok(), "{start}");
+    }
+}

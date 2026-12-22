@@ -15,7 +15,7 @@ use pest::iterators::Pairs;
 use pest::{Parser, Token};
 
 use crate::error::ParseError;
-use crate::opaque::{opaque_at, Kind as OpaqueKind};
+use crate::opaque::{lines, opaque_at, Kind as OpaqueKind};
 use crate::pest_parser::{Rule, VarpulisParser};
 use crate::source_map::SourceMap;
 
@@ -130,7 +130,8 @@ impl JoinedLine {
 /// - or it is in the body of a declaration loop and the statement starts
 ///   outside the copy of the body the line is in.
 ///
-/// A line's first code decides, past its blanks and comments. A line is
+/// A line's first code decides, past its blanks and comments, and code after
+/// a comment over lines is on the line where the comment begins. A line is
 /// indented further when its indentation starts with the statement line's
 /// and is longer. A statement is a `top_level_statement` or a `statement`:
 /// a block's lines, a lambda's block's included, are statements of their
@@ -224,12 +225,13 @@ struct Walk<'a> {
     text: &'a str,
     source: &'a str,
     map: &'a SourceMap,
-    lines: Lines,
+    lines: Lines<'a>,
     /// The pairs open where the walk is, innermost last.
     open: Vec<Open>,
     /// Where the text not read yet starts.
     at: usize,
-    /// Only blanks, comments and block markers since the last line end.
+    /// Only blanks, comments and block markers since the last line end that
+    /// is in no comment.
     line_start: bool,
     /// The last byte of code read.
     last_code: Option<usize>,
@@ -309,8 +311,6 @@ impl Walk<'_> {
             if let Some(opaque) = opaque_at(gap, i) {
                 if opaque.kind != OpaqueKind::Comment {
                     self.last_code = Some(at + opaque.end - 1);
-                } else if gap[i..opaque.end].contains('\n') {
-                    self.line_start = true;
                 }
                 i = opaque.end;
                 continue;
@@ -356,10 +356,8 @@ impl Walk<'_> {
         let why = if !self.map.pass_holds(pos, statement.start) {
             Why::Loop
         } else {
-            let line = self.lines.indentation(self.source, self.map.position(pos));
-            let first = self
-                .lines
-                .indentation(self.source, self.map.position(statement.start));
+            let line = self.lines.indentation(self.map.position(pos));
+            let first = self.lines.indentation(self.map.position(statement.start));
             if line.len() > first.len() && line.starts_with(first) {
                 return;
             }
@@ -481,32 +479,29 @@ fn could_end_before(text: &str, statement: Statement, pos: usize, last: usize) -
         .is_some_and(|pair| statement.start + pair.as_span().end() > last)
 }
 
-/// The lines of the caller's source, each with where it starts and where
-/// its code starts, past its blanks.
-struct Lines(Vec<(usize, usize)>);
+/// The lines of the caller's source, each with where it starts and the
+/// blanks that indent it: those of the line where the string or the comment
+/// begins, for one that begins inside.
+struct Lines<'s>(Vec<(usize, &'s str)>);
 
-impl Lines {
-    fn of(source: &str) -> Self {
-        let mut start = 0;
+impl<'s> Lines<'s> {
+    fn of(source: &'s str) -> Self {
+        let mut blanks = "";
         Self(
-            source
-                .split('\n')
+            lines(source)
                 .map(|line| {
-                    let line_start = start;
-                    start += line.len() + 1;
-                    (
-                        line_start,
-                        line_start + line.len() - line.trim_start().len(),
-                    )
+                    if !line.content {
+                        blanks = line.blanks();
+                    }
+                    (line.start, blanks)
                 })
                 .collect(),
         )
     }
 
     /// The blanks that indent the line holding `position`.
-    fn indentation<'s>(&self, source: &'s str, position: usize) -> &'s str {
+    fn indentation(&self, position: usize) -> &'s str {
         // The first line starts at 0: at least one line starts at or before `position`.
-        let (start, code) = self.0[self.0.partition_point(|&(start, _)| start <= position) - 1];
-        &source[start..code]
+        self.0[self.0.partition_point(|&(start, _)| start <= position) - 1].1
     }
 }

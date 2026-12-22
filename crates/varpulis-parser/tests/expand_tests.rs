@@ -346,7 +346,7 @@ fn a_comment_in_a_body_may_be_indented_as_it_likes() {
 }
 
 /// A comment that is not indented and has no code of the body after it is
-/// after the loop, and so is the code that ends its last line.
+/// after the loop, and so is the code after its end.
 #[test]
 fn a_comment_after_the_body_is_after_the_loop() {
     for (after, expanded) in [
@@ -376,19 +376,120 @@ fn a_comment_after_the_body_is_after_the_loop() {
             "{source}"
         );
     }
-    // Code after the end of a comment goes with the line the comment starts
-    // on, and is neither checked nor cut.
-    for source in [
-        "for i in 0..2:\n    context c{i} /* note\n*/ context d{i}\ncontext last\n",
-        "for i in 0..2:\n  /* note\n*/ context c{i}\n    context d{i}\ncontext last\n",
-        "for i in 0..2:\n    context c{i}\n# one\n  /* two\n */ context d{i}\ncontext last\n",
-        "for i in 0..2:\n    context c{i}\n\t/* two\n*/ context d{i}\n# one\ncontext last\n",
+}
+
+/// Code after a comment that begins a line is indented as the comment is,
+/// whether the comment ends on that line or on a later one: it reads as
+/// without the comment, in the body, after it, or refused.
+#[test]
+fn code_after_a_comment_is_indented_as_the_comment() {
+    // `~` stands for a blank or a line end in the comment.
+    for blanks in ["~", "~ ", "~      ", "~\t", "~~            "] {
+        let program = |source: &str, line_end: &str| {
+            source
+                .replace('~', blanks)
+                .replace('~', &format!(" {line_end}"))
+        };
+        for source in [
+            "for i in 0..2:\n    /* a~*/ context c{i}\n    context d{i}\ncontext last\n",
+            "for i in 0..2:\n    context c{i}\n    /* a~*//* b~*/ context d{i}\ncontext last\n",
+            "for i in 0..2:\n  /* a~*/ context c{i}\n  context d{i}\n/* b~*/ context last\n",
+            "for i in 0..2:\n\tcontext c{i} /* a~*/ context d{i}\n/* b~*/ context last\n",
+            "for i in 0..2:\n    context c{i}\n# one\n    /* a~*/ context d{i}\ncontext last\n",
+            "for i in 0..2:\n  context c{i}\n      /* a~*/ context d{i}\ncontext last\n",
+        ] {
+            for line_end in ["", "\n", "\r\n"] {
+                let source = program(source, line_end);
+                assert_eq!(
+                    statements(&source),
+                    statements("context c0\ncontext d0\ncontext c1\ncontext d1\ncontext last\n"),
+                    "{source}"
+                );
+            }
+        }
+        // The comment is indented less than the body, or with other blanks.
+        for (source, first, line, has) in [
+            (
+                "for i in 0..2:\n    context c{i}\n  /* a~*/ context d{i}\n",
+                2,
+                3,
+                "2 spaces",
+            ),
+            (
+                "for i in 0..2:\n    /* a */ context c{i}\n\t/* b~*/ context d{i}\n",
+                2,
+                3,
+                "1 tab",
+            ),
+        ] {
+            for line_end in ["", "\n", "\r\n"] {
+                let source = program(source, line_end);
+                let (at_line, column, message, _) = refusal(&source);
+                // At the comment.
+                assert_eq!(
+                    (at_line, column),
+                    diagnostic_position(&source, source.rfind("/*").unwrap()),
+                    "{message}"
+                );
+                assert_eq!(at_line, line, "{message}");
+                assert_eq!(
+                    message,
+                    format!(
+                        "in the body of the `for` loop on line 1, a line begins with the \
+                         indentation of the first, line {first}: 4 spaces; this one begins with \
+                         {has}"
+                    )
+                );
+            }
+        }
+    }
+}
+
+/// A `for` line with a comment before it is one, and the comment stays.
+#[test]
+fn a_comment_may_stand_before_a_loop() {
+    for (comment, kept) in [
+        ("/* one */ ", "/* one */ \n"),
+        ("/* a */ /* b */", "/* a */ /* b */\n"),
+        ("/* over\n   lines */ ", "/* over\n   lines */ \n"),
+        ("/* over\r\n\tlines */", "/* over\n\tlines */\n"),
     ] {
+        let source = format!("{comment}for i in 0..2:\n    context c{{i}}\n");
         assert_eq!(
-            statements(source),
-            statements("context c0\ncontext d0\ncontext c1\ncontext d1\ncontext last\n"),
-            "{source}"
+            expand_declaration_loops(&source).unwrap(),
+            format!("{kept}context c0\ncontext c1\n")
         );
+        assert_eq!(statements(&source), statements("context c0\ncontext c1\n"));
+        // In a loop's body, whose copies hold it.
+        let source =
+            format!("for i in 0..2:\n  {comment}for j in 0..2:\n    context c{{i}}{{j}}\n");
+        assert_eq!(
+            expand_declaration_loops(&source).unwrap(),
+            format!("{kept}context c00\ncontext c01\n{kept}context c10\ncontext c11\n")
+        );
+        // An error is at the `for`, in the body where the body has it.
+        let source = format!("let a = 1\n{comment}for i in 3..2:\n    context c{{i}}\n");
+        let (line, column, message, _) = refusal(&source);
+        assert_eq!(message, "the range `3..2` ends before it starts");
+        assert_eq!(
+            (line, column),
+            diagnostic_position(&source, source.find("for").unwrap())
+        );
+        let source = format!("{comment}for i in 0..2:\n    let a{{i}} = 1 ?? 2\n");
+        let (line, column, ..) = refusal(&source);
+        assert_eq!(
+            (line, column),
+            diagnostic_position(&source, source.find("??").unwrap())
+        );
+    }
+    // Nor is it one in a comment, before the end of another, or indented.
+    for source in [
+        "/* a */ /* for i in 0..2: */ let a = 1\n",
+        "fn f() -> int:\n    /* a */ for i in 0..2:\n        g(i)\n    return 1\n",
+        "fn f() -> int:\n    /* a\n*/ for i in 0..2:\n        g(i)\n    return 1\n",
+    ] {
+        assert_eq!(expand_declaration_loops(source).unwrap(), source);
+        parsed(source);
     }
 }
 
@@ -537,9 +638,64 @@ fn a_comment_may_follow_the_first_line_of_a_loop() {
             "{source}"
         );
     }
-    // Not one that ends in the body: the grammar refuses the line.
-    let (line, column, ..) = refusal("for i in 0..2: /* two\n  */\n    context c{i}\n");
-    assert_eq!((line, column), (1, 1));
+}
+
+/// A `for` at the top level that is not written as a declaration loop is
+/// refused with the way one is written, at the `for`.
+#[test]
+fn a_for_that_starts_no_loop_is_refused_with_the_way_one_is_written() {
+    let refused = |source: &str| {
+        let (line, column, message, hint) = refusal(source);
+        assert_eq!(
+            message,
+            "a `for` at the top level is written `for NAME in START..END:` or \
+             `for NAME in START..=END:`",
+            "{source}"
+        );
+        assert_eq!(
+            hint,
+            "START and END are integers, the line is not indented and holds nothing after the \
+             colon but a comment that ends on it, and the body is the indented lines that follow; \
+             any other loop goes in a function"
+        );
+        let at = source.find("for").unwrap();
+        assert_eq!((line, column), diagnostic_position(source, at), "{source}");
+    };
+    let before = ["", "let a = 1\n", "stream S = A\n", "# one\n\n"];
+    for header in [
+        "for i in 0..N:",
+        "for i in items:",
+        "for i in [1, 2]:",
+        "for i in 0..2",
+        "for i in 0..2.5:",
+        "for i in range(0, 2):",
+        "for i of 0..2:",
+        "for i in 0..2: context c{i}",
+        // The comment ends in the body.
+        "for i in 0..2: /* two\n  */",
+        "for",
+        "for:",
+    ] {
+        for before in before.iter().chain(&["/* one */ ", "/* one\n  */ "]) {
+            refused(&format!("{before}{header}\n    context c{{i}}\n"));
+        }
+    }
+    for blanks in ["  ", "\t", "  /* one */ ", " /* one\n*/ "] {
+        for before in before {
+            refused(&format!(
+                "{before}{blanks}for i in 0..2:\n        context c{{i}}\n"
+            ));
+        }
+    }
+    // `for` may name a variable, and the start of a name is no word.
+    parsed("for := 1\nformat := 2\nfor_all := 3\n");
+    for source in ["format x\n", "for_all\n", "let a = 1\nforward(a) b\n"] {
+        let (.., message, _) = refusal(source);
+        assert!(!message.contains("a `for`"), "{source}: {message}");
+    }
+    // In a block, the grammar says what it expects.
+    let (.., message, _) = refusal("event E:\n    for i in 0..2:\n        a{i}: int\n");
+    assert!(!message.contains("a `for`"), "{message}");
 }
 
 #[test]
@@ -550,7 +706,12 @@ fn a_loop_whose_range_it_cannot_count_through_is_refused_at_its_line() {
         assert_eq!((line, column), (2, 1), "{range}: {message}");
         message
     };
-    assert_eq!(refused("5..2"), "the range `5..2` ends before it starts");
+    for range in ["5..2", "3..2", "3..=2", "0..=-1"] {
+        assert_eq!(
+            refused(range),
+            format!("the range `{range}` ends before it starts")
+        );
+    }
     assert_eq!(
         refused("0..10001"),
         "the range `0..10001` holds 10001 values, and a `for` loop takes at most 10000"
@@ -564,10 +725,19 @@ fn a_loop_whose_range_it_cannot_count_through_is_refused_at_its_line() {
         "`9223372036854775808` does not fit: the bound of a `for` loop goes from \
          -9223372036854775808 to 9223372036854775807"
     );
-    // A range that ends where it starts holds nothing, as `3..=2` does.
-    for range in ["3..3", "3..=2", "-1..-1"] {
-        let source = format!("for i in {range}:\n    context c{{i}}\nlet a = 1\n");
-        assert_eq!(statements(&source), statements("let a = 1\n"), "{range}");
+    // `START..END` holds nothing when it ends where it starts, and
+    // `START..=END` one value.
+    for (range, written) in [
+        ("3..3", ""),
+        ("-1..-1", ""),
+        ("3..=3", "context c3\n"),
+        ("-1..=0", "context c-1\ncontext c0\n"),
+    ] {
+        assert_eq!(
+            expand_declaration_loops(&format!("for i in {range}:\n    context c{{i}}\n")).unwrap(),
+            written,
+            "{range}"
+        );
     }
     // The bounds of a loop in a loop may come from the outer one.
     assert_eq!(
@@ -575,10 +745,16 @@ fn a_loop_whose_range_it_cannot_count_through_is_refused_at_its_line() {
         statements("context c10\ncontext c20\ncontext c21\n")
     );
     // One that runs backwards for a value is refused where it is written.
-    let source = "for i in 0..3:\n    for j in 1..{i}:\n        context c{i}{j}\n";
-    let (line, column, message, _) = refusal(source);
-    assert_eq!((line, column), (2, 5));
-    assert_eq!(message, "the range `1..0` ends before it starts");
+    for (range, value) in [("1..{i}", "1..0"), ("1..={i}", "1..=0")] {
+        let source =
+            format!("for i in 0..3:\n    for j in {range}:\n        context c{{i}}{{j}}\n");
+        let (line, column, message, _) = refusal(&source);
+        assert_eq!((line, column), (2, 5));
+        assert_eq!(
+            message,
+            format!("the range `{value}` ends before it starts")
+        );
+    }
 }
 
 #[test]

@@ -36,8 +36,9 @@ const MAX_EXPANSION: usize = 1_500_000;
 /// up to the first line of code that is not indented, and a copy leaves out
 /// the indentation of the body's first line of code, which every line of
 /// code in it must begin with. A line that begins inside a string or a
-/// `/* */` comment is content: it is copied whole. So is a line that holds
-/// only a comment and is not indented as the code is.
+/// `/* */` comment is content: it is copied whole, and its code is indented
+/// as the line where the comment begins. A line that holds only a comment and
+/// is not indented as the code is, is copied whole too.
 ///
 /// A loop in a loop's body is expanded in its turn. A program whose loops
 /// write past the bounds, or that has a loop that cannot be expanded, is
@@ -96,7 +97,11 @@ impl<'s> Expansion<'s> {
     /// when it has none.
     fn expand_level(&mut self, text: &str) -> ParseResult<Option<(String, OffsetMap)>> {
         // Most programs have no line that could start one.
-        if !(text.starts_with("for ") || text.contains("\nfor ")) {
+        let starts_a_line = |(at, _): (usize, &str)| {
+            let before = &text[..at];
+            before.is_empty() || before.ends_with('\n') || before.trim_end().ends_with("*/")
+        };
+        if !text.match_indices("for ").any(starts_a_line) {
             return Ok(None);
         }
         let mut out = Output {
@@ -107,26 +112,32 @@ impl<'s> Expansion<'s> {
         let mut lines = lines(text).peekable();
         while let Some(line) = lines.next() {
             // A comment left open on the line would end in the body.
-            let header = if line.content || line.open.is_some() {
-                None
+            let header = if line.indentation == Some("") && line.open.is_none() {
+                read_header(line.code_text())
             } else {
-                read_header(&line.text[..line.code_end.unwrap_or(0)])
+                None
             };
-            let Some(header) = header else {
+            let (Some(header), Some((from, _))) = (header, line.code) else {
                 out.line(&line, line.text);
                 continue;
             };
             found = true;
+            let at = line.start + from;
+            if from > 0 {
+                // The comment before the `for` stays.
+                out.copy(line.start, &line.text[..from]);
+                out.end_line(&line);
+            }
             if self.levels == MAX_LOOP_LEVELS {
                 return Err(self.refuse(
-                    line.start,
+                    at,
                     format!("declaration loops nest at most {MAX_LOOP_LEVELS} levels deep"),
                     None,
                 ));
             }
             let values = header
                 .values()
-                .map_err(|(message, hint)| self.refuse(line.start, message, hint))?;
+                .map_err(|(message, hint)| self.refuse(at, message, hint))?;
             let (body, after) = self.read_body(&line, &mut lines)?;
             let wrote = out.size();
             body.copy(
@@ -137,7 +148,7 @@ impl<'s> Expansion<'s> {
             )
             .map_err(|Full| {
                 self.refuse(
-                    line.start,
+                    at,
                     format!(
                         "this `for` loop takes the program past the {} bytes its \
                              declaration loops may write",
@@ -163,10 +174,9 @@ impl<'s> Expansion<'s> {
     ///
     /// The first line of code that is not indented ends the body, and each
     /// line of code in it begins with the indentation of the first. A line
-    /// that begins inside a string or a comment is neither checked nor cut:
-    /// it goes with the line that opened it, so code after the end of a
-    /// comment that is not indented is after the loop. A comment that is not
-    /// indented is in the body when code of the body comes after it.
+    /// that begins inside a string or a comment goes with the line that
+    /// opened it, whose indentation is the one that counts. A comment that is
+    /// not indented is in the body when code of the body comes after it.
     fn read_body<'t>(
         &self,
         header: &Line<'t>,
@@ -175,25 +185,30 @@ impl<'s> Expansion<'s> {
         let mut read: Vec<Line<'t>> = Vec::new();
         // How many of the lines read are in the body.
         let mut held = 0;
+        // The body's first line of code, or the one the comment before it
+        // begins.
         let mut first: Option<Line<'t>> = None;
-        // The last line read that is not content is not indented.
-        let mut at_margin = false;
+        // The last line read that is not content, which the content goes
+        // with, and whether it is not indented.
+        let mut begins = *header;
+        let mut at_margin = true;
         while let Some(&line) = lines.peek() {
-            let code = line.code_end.is_some();
             if !line.content {
-                at_margin = line.indentation().is_empty();
+                begins = line;
+                at_margin = line.blanks().is_empty();
             }
-            if code && at_margin {
-                break;
-            }
-            if code && !line.content {
-                let first = first.get_or_insert(line);
-                if !line.indentation().starts_with(first.indentation()) {
-                    return Err(self.refuse_indentation(header, first, &line));
+            // The first code of the line, or of the ones its comment runs on.
+            if let Some(blanks) = line.indentation {
+                if at_margin {
+                    break;
+                }
+                let first = first.get_or_insert(begins);
+                if !blanks.starts_with(first.blanks()) {
+                    return Err(self.refuse_indentation(header, first, &begins));
                 }
             }
             let follows = held == read.len();
-            if code || (follows && (line.content || !at_margin || line.text.is_empty())) {
+            if line.code.is_some() || (follows && (!at_margin || line.text.is_empty())) {
                 held = read.len() + 1;
             }
             read.push(line);
@@ -218,19 +233,19 @@ impl<'s> Expansion<'s> {
         Ok((
             Body {
                 lines: read,
-                indentation: first.map_or("", |line| line.indentation()),
+                indentation: first.map_or("", |line| line.blanks()),
             },
             after,
         ))
     }
 
-    /// `line`, in the body of the loop at `header`, does not begin with the
-    /// indentation of the body's `first` line of code.
+    /// `line`, in the body of the loop at `header`, begins with other blanks
+    /// than the body's `first` line of code.
     fn refuse_indentation(&self, header: &Line, first: &Line, line: &Line) -> ParseError {
-        let want = blanks_in_words(self.indentation(first));
-        let has = blanks_in_words(self.indentation(line));
+        let want = blanks_in_words(self.blanks(first));
+        let has = blanks_in_words(self.blanks(line));
         self.refuse(
-            line.start + line.indentation().len(),
+            line.start + line.blanks().len(),
             format!(
                 "in the body of the `for` loop on line {}, a line begins with the indentation \
                  of the first, line {}: {want}; this one begins with {has}",
@@ -244,12 +259,12 @@ impl<'s> Expansion<'s> {
         )
     }
 
-    /// The blanks `line`, a line of code of the text being read, begins with
-    /// in the source: an outer loop's copy leaves out its own.
-    fn indentation(&self, line: &Line) -> &'s str {
-        let code = self.map.position(line.start + line.indentation().len());
-        let start = self.source[..code].rfind('\n').map_or(0, |n| n + 1);
-        &self.source[start..code]
+    /// The blanks `line`, one of the text being read, begins with in the
+    /// source: an outer loop's copy leaves out its own.
+    fn blanks(&self, line: &Line) -> &'s str {
+        let end = self.map.position(line.start + line.blanks().len());
+        let start = self.source[..end].rfind('\n').map_or(0, |n| n + 1);
+        &self.source[start..end]
     }
 
     /// The line of the source that holds `at`, a position in the text being
@@ -311,7 +326,21 @@ struct Body<'t> {
     indentation: &'t str,
 }
 
-impl Body<'_> {
+impl<'t> Body<'t> {
+    /// `line`, one of the body's, without the indentation of the first.
+    fn kept(&self, line: &Line<'t>) -> &'t str {
+        if line.content {
+            line.text
+        } else if line.text.trim().is_empty() {
+            ""
+        } else {
+            // Only a comment may be indented otherwise.
+            line.text
+                .strip_prefix(self.indentation)
+                .unwrap_or(line.text)
+        }
+    }
+
     /// Copy the body once for each of `values`, written for each `{var}`,
     /// until `out` is past `limit` bytes.
     fn copy(
@@ -325,20 +354,12 @@ impl Body<'_> {
             return Ok(());
         }
         let pattern = format!("{{{var}}}");
+        // What each copy takes of a line, so that it reads what it writes.
+        let kept: Vec<&str> = self.lines.iter().map(|line| self.kept(line)).collect();
         for value in values {
             let value = value.to_string();
             let start = out.text.len();
-            for line in &self.lines {
-                let text = if line.content {
-                    line.text
-                } else if line.text.trim().is_empty() {
-                    ""
-                } else {
-                    // Only a comment may be indented otherwise.
-                    line.text
-                        .strip_prefix(self.indentation)
-                        .unwrap_or(line.text)
-                };
+            for (line, text) in self.lines.iter().zip(&kept) {
                 let mut at = line.start + line.text.len() - text.len();
                 for (i, piece) in text.split(pattern.as_str()).enumerate() {
                     if i > 0 {
@@ -425,6 +446,12 @@ impl Header<'_> {
         };
         let start = bound(self.start)?;
         let last = bound(self.end)?;
+        if last < start {
+            return Err((
+                format!("the range `{range}` ends before it starts"),
+                Some("a loop counts up, from the lower bound to the higher".to_string()),
+            ));
+        }
         let end = if self.inclusive {
             last.checked_add(1).ok_or_else(|| {
                 (
@@ -441,12 +468,6 @@ impl Header<'_> {
             last
         };
         let count = value_count(start, end);
-        if count < 0 {
-            return Err((
-                format!("the range `{range}` ends before it starts"),
-                Some("a loop counts up, from the lower bound to the higher".to_string()),
-            ));
-        }
         if count > MAX_LOOP_VALUES {
             return Err((
                 format!(
@@ -460,8 +481,7 @@ impl Header<'_> {
     }
 }
 
-/// How many integers `start..end` holds, for any bounds; negative when it
-/// ends before it starts.
+/// How many integers `start..end` holds, for any bounds that count up.
 fn value_count(start: i64, end: i64) -> i128 {
     i128::from(end) - i128::from(start)
 }
@@ -699,11 +719,10 @@ mod tests {
         for (start, end, count) in [
             (0, 5, 5),
             (3, 3, 0),
-            (5, 2, -3),
+            (-2, 1, 3),
             (i64::MIN, i64::MAX, all - 1),
-            (i64::MAX, i64::MIN, 1 - all),
             (i64::MIN, i64::MIN, 0),
-            (0, i64::MIN, -(1_i128 << 63)),
+            (i64::MIN, 0, 1_i128 << 63),
         ] {
             assert_eq!(value_count(start, end), count, "{start}..{end}");
         }
@@ -713,9 +732,10 @@ mod tests {
     fn a_loop_takes_a_range_it_can_count_through() {
         assert_eq!(values("for x in 0..10000:"), Ok(0..10_000));
         assert_eq!(values("for x in 1..=10000:"), Ok(1..10_001));
-        // A range that ends where it starts holds no value.
+        // `START..END` holds no value when it ends where it starts, and
+        // `START..=END` one.
         assert_eq!(values("for x in 3..3:"), Ok(3..3));
-        assert_eq!(values("for x in 3..=2:"), Ok(3..3));
+        assert_eq!(values("for x in 3..=3:"), Ok(3..4));
         let largest = i64::MAX - 1;
         assert_eq!(
             values(&format!("for x in {largest}..={largest}:")),
@@ -730,8 +750,9 @@ mod tests {
                 "0..=10000",
                 "holds 10001 values, and a `for` loop takes at most 10000",
             ),
-            ("5..2", "ends before it starts"),
-            ("5..=3", "ends before it starts"),
+            ("3..2", "ends before it starts"),
+            ("3..=2", "ends before it starts"),
+            ("-1..=-5", "ends before it starts"),
             (
                 "9223372036854775807..-9223372036854775808",
                 "ends before it starts",

@@ -13,16 +13,10 @@ const BLOCK_KEYWORDS: &[&str] = &[
     "fn ", "if ", "elif ", "else:", "for ", "while ", "config:", "event ",
 ];
 
-/// Whether a line of code, given from its first character on, starts a
-/// block: it starts with a block keyword, and its code ends with a colon. A
-/// comment after the colon does not count, and a colon in a string that goes
-/// on past the line is not code.
-pub(crate) fn is_block_start(line: &str) -> bool {
-    BLOCK_KEYWORDS.iter().any(|kw| line.starts_with(kw))
-        && lines(line).next().is_some_and(|line| {
-            let code = &line.text[..line.code_end.unwrap_or(0)];
-            code.ends_with(':') && !line.ends_in_string()
-        })
+/// Whether `code`, all of a line's, starts a block: it starts with a block
+/// keyword and ends with a colon.
+pub(crate) fn starts_block(code: &str) -> bool {
+    code.ends_with(':') && BLOCK_KEYWORDS.iter().any(|kw| code.starts_with(kw))
 }
 
 /// The block markers the grammar reads.
@@ -39,11 +33,11 @@ pub fn preprocess_indentation(source: &str) -> String {
 ///
 /// The rewrite drops leading and trailing whitespace from code lines, writes
 /// a block marker before the first token of a line that opens or closes a
-/// block, and ends every line with `\n`. A line that begins inside a string
-/// or a `/* */` comment keeps what it begins with, and opens and closes no
-/// block; a line that a string goes on past keeps what it ends with: these
-/// blanks are the string's. The map lets a position the grammar reports in
-/// the output be shown where the user wrote it.
+/// block, past the comments before it, and ends every line with `\n`. A line
+/// that begins inside a string or a `/* */` comment keeps what it begins
+/// with, and a line that a string goes on past what it ends with: these
+/// blanks are the string's or the comment's. The map lets a position the
+/// grammar reports in the output be shown where the user wrote it.
 pub(crate) fn preprocess_indentation_mapped(source: &str) -> (String, OffsetMap) {
     let mut result = String::with_capacity(source.len() + source.len() / 8);
     let mut map = OffsetMap::new(source.len());
@@ -68,40 +62,39 @@ pub(crate) fn preprocess_indentation_mapped(source: &str) -> (String, OffsetMap)
     for line in lines(source) {
         let Line { start, .. } = line;
         let line_end = start + line.text.len() + line.terminator;
-        let line_code_end = line.code_end.map(|e| start + e);
         // Dropped trailing whitespace belongs to the terminator.
-        let text = if line.code_end.is_none() || line.ends_in_string() {
+        let text = if line.code.is_none() || line.ends_in_string() {
             line.text
         } else {
             line.text.trim_end()
         };
         let text_end = start + text.len();
 
-        // Content, empty lines and comments keep what they begin with
-        let trimmed = text.trim_start();
-        if line.content
-            || trimmed.is_empty()
-            || trimmed.starts_with('#')
-            || trimmed.starts_with("/*")
-        {
+        let (Some((from, to)), Some(indentation)) = (line.code, line.indentation) else {
+            // No code, or code that goes on with that of an earlier line
             result.push_str(text);
             map.copy(start, text.len());
             end_line(&mut result, &mut map, text_end, line_end - text_end);
-            code_end = line_code_end.unwrap_or(code_end);
-            if line.content && line.code_end.is_some() {
+            if let Some((_, to)) = line.code {
+                code_end = start + to;
                 // It is the code after a header, if one came before: no
                 // block starts past it.
                 expecting_block = false;
             }
             continue;
-        }
+        };
+
+        // The comments before the code
+        let comments = if line.content { 0 } else { indentation.len() };
+        result.push_str(&text[comments..from]);
+        map.copy(start + comments, from - comments);
 
         // Calculate indentation level
-        let indent = line.indentation().len();
+        let indent = indentation.len();
         let current_indent = *indent_stack.last().unwrap();
         // Where the line's first token sits in the source: markers written
         // before it stand for that place.
-        let code = start + indent;
+        let code = start + from;
 
         if expecting_block && indent > current_indent {
             // New block after block keyword - add INDENT marker
@@ -120,13 +113,13 @@ pub(crate) fn preprocess_indentation_mapped(source: &str) -> (String, OffsetMap)
             // Same level or continuation
             expecting_block = false;
         }
-        result.push_str(trimmed);
-        map.copy(code, trimmed.len());
-        code_end = line_code_end.unwrap_or(code_end);
+        result.push_str(&text[from..]);
+        map.copy(code, text.len() - from);
+        code_end = start + to;
         end_line(&mut result, &mut map, text_end, line_end - text_end);
 
         // Check if this line starts a block
-        if is_block_start(trimmed) {
+        if starts_block(line.code_text()) {
             expecting_block = true;
         }
     }

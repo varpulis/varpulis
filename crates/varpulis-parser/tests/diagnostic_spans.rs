@@ -290,8 +290,10 @@ fn block_spans_end_at_their_last_code() {
 /// marker that closes the block stands before that statement's first token.
 #[test]
 fn parse_error_where_a_block_closes_points_at_the_next_token() {
-    let src = "fn f(x: int) -> int:\n    return x +\n\n# c\n\nstream S = E\n";
-    assert_eq!(parse_error_at(src), find(src, "stream"));
+    for comment in ["", "/* c */ ", "/* c\n   d */"] {
+        let src = format!("fn f(x: int) -> int:\n    return x +\n\n# c\n\n{comment}stream S = E\n");
+        assert_eq!(parse_error_at(&src), find(&src, "stream"));
+    }
 }
 
 /// Comments that open or close a line around code do not move where a
@@ -306,4 +308,30 @@ fn block_spans_skip_block_comments() {
         statement_texts(src)[0],
         "fn f() -> int:\n    let y = 1\n    /* c */ return y"
     );
+
+    // Nor does one before the code that comes after the block.
+    for comment in ["/* c */", "/* c\n    d */", "/* c */ /*\n*/"] {
+        let src = format!("event E:\n    a: int\n\n{comment} stream S = E\n");
+        let texts = statement_texts(&src);
+        assert_eq!(texts[0], "event E:\n    a: int", "{src}");
+        assert!(texts[1].starts_with("stream S = E"), "{src}");
+    }
+}
+
+/// A statement of a loop's body ends in the body where it does when it is
+/// written by hand, whatever its line ends with, and past a value's `{i}`.
+#[test]
+fn a_statement_of_a_loops_body_ends_where_the_body_has_its_end() {
+    for line_end in ["\n", "\r\n", ""] {
+        let statement = format!("stream S = E{line_end}");
+        let src = format!("for i in 0..2:\n    {statement}");
+        assert_eq!(
+            statement_texts(&src),
+            [statement_texts(&statement)[0]; 2],
+            "{src:?}"
+        );
+    }
+    let body = "fn f{i}() -> int:\n        return {i}";
+    let src = format!("for i in 0..2:\n    {body}  # c\n");
+    assert_eq!(statement_texts(&src), [body; 2]);
 }

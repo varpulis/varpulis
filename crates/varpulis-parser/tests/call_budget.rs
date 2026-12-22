@@ -90,9 +90,24 @@ fn long_filters_on_keyword_like_names_parse_fast() {
     }
 }
 
-/// Each level of a type is read once, whether the type is one or fails at
-/// its innermost level: one level more costs the same number of calls at any
-/// depth.
+/// Check that one level more of `open` ... `close` around `inner` costs the
+/// same number of calls at any depth: each level is read once.
+fn a_level_costs_the_same(before: &str, open: &str, inner: &str, close: &str, after: &str) {
+    let deepest = 10 / open.matches(['<', '[', '{', '(']).count();
+    let costs: Vec<usize> = (1..=deepest)
+        .map(|n| {
+            let (open, close) = (open.repeat(n), close.repeat(n));
+            calls(&format!("{before}{open}{inner}{close}{after}"))
+        })
+        .collect();
+    let levels: Vec<usize> = costs.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(
+        levels.iter().all(|cost| *cost == levels[0]),
+        "{before}{open}{inner}{close}: {costs:?}"
+    );
+}
+
+/// Whether the type is one or fails at its innermost level.
 #[test]
 fn a_level_of_a_type_costs_the_same_at_any_depth() {
     let _one = LIMIT.lock().unwrap_or_else(PoisonError::into_inner);
@@ -108,22 +123,31 @@ fn a_level_of_a_type_costs_the_same_at_any_depth() {
         ("{str: ", "1", "}"),
         ("Stream<[", "int??", "]>"),
     ] {
-        for (before, after) in [("event E:\n    f: ", "?\n"), ("let x: ", " = null\n")] {
-            let deepest = 10 / open.matches(['<', '[', '{', '(']).count();
-            let costs: Vec<usize> = (1..=deepest)
-                .map(|n| {
-                    calls(&format!(
-                        "{before}{}{inner}{}{after}",
-                        open.repeat(n),
-                        close.repeat(n)
-                    ))
-                })
-                .collect();
-            let levels: Vec<usize> = costs.windows(2).map(|w| w[1] - w[0]).collect();
-            assert!(
-                levels.iter().all(|cost| *cost == levels[0]),
-                "{before}{open}{inner}{close}: {costs:?}"
-            );
-        }
+        a_level_costs_the_same("event E:\n    f: ", open, inner, close, "?\n");
+        a_level_costs_the_same("let x: ", open, inner, close, " = null\n");
+    }
+}
+
+/// Whether the brackets hold an index or a slice, or neither.
+#[test]
+fn a_level_of_an_index_or_a_slice_costs_the_same_at_any_depth() {
+    let _one = LIMIT.lock().unwrap_or_else(PoisonError::into_inner);
+    for (open, inner, close) in [
+        ("x[", "1", "]"),
+        ("x[", "1", " + 1]"),
+        ("x[", "1", ":]"),
+        ("x[", "1", ":2]"),
+        ("x[:", "1", "]"),
+        ("x[1:", "1", "]"),
+        ("x[1:", "1", " + 1]"),
+        // Neither.
+        ("x[", "?", "]"),
+        ("x[", "1 1", "]"),
+        ("x[", "?", ":2]"),
+        ("x[:", "?", "]"),
+        ("x[1:", "?", "]"),
+        ("x[1:", "1:1", "]"),
+    ] {
+        a_level_costs_the_same("let v = ", open, inner, close, "\n");
     }
 }

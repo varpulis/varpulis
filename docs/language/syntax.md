@@ -11,8 +11,13 @@
 */
 ```
 
-A line that begins inside a multi-line comment, or inside a string, opens
-and closes no block, whatever its indentation.
+Code after a `/* */` comment goes on with the line where the comment
+begins, whether the comment ends there or on a later line. When the comment
+begins that line, the code is indented as the comment is: a comment before
+some code changes nothing to the block that code is in. A line that begins
+inside a string goes on with the line where the string begins. The line that
+opens a block, such as `if x > 1:`, is one line from its keyword to its
+colon.
 
 ## Lines and statements
 
@@ -914,7 +919,8 @@ while condition:
 `for` over a range (`0..n`, `0..=n`, `range(a, b)`) or over an integer `n`
 (0 to `n - 1`) counts through it without building a list. Each pass of a
 loop is a step of the evaluation's budget, and a loop has no other bound:
-one that runs past the budget is cut.
+one that runs past the budget is cut. These loops go in a function: at the
+top level, a `for` is a declaration loop.
 
 ### Declaration loops
 
@@ -935,10 +941,13 @@ for i in 1..=3:
 
 This declares the streams `Hot1`, `Hot2` and `Hot3`.
 
-- **The range** is `START..END`, or `START..=END` to take `END` as well, and
-  its bounds are integers. One that ends where it starts has no value and
-  writes nothing. One that ends before it starts is refused, and so is a
-  `..=` up to the largest integer.
+- **The `for` line** is `for NAME in START..END:`, with `START..=END` to take
+  `END` as well. It is not indented, and nothing follows its colon but a
+  comment that ends on the same line. Any other `for` at the top level is
+  refused.
+- **The range** has integers for bounds, and counts up. `3..3` holds no value,
+  so the loop writes nothing. A range that ends before it starts, such as
+  `3..2` or `3..=2`, is refused, and so is a `..=` up to the largest integer.
 - **The variable** is a name. `{i}` stands for its value anywhere in the
   body: in a name, in an expression, in a string.
 - **The body** is the indented lines after the `for` line, up to the first
@@ -946,20 +955,21 @@ This declares the streams `Hot1`, `Hot2` and `Hot3`.
   same blanks as the first, tab for tab and space for space, and a copy
   leaves those out and keeps everything after them. A line that begins
   otherwise is refused, with the indentation it should have.
-- **Strings and comments** are copied whole: a line that begins inside a
-  string or a `/* */` comment is not code, and a line that holds only a
-  comment may be indented as you like. A string or a comment that starts in
-  the body and has no end is refused. A `for` line inside a string or a
-  comment is not a loop.
+- **Strings and comments** are copied whole, with the blanks their lines
+  begin with. A line that holds only a comment may be indented as you like. A
+  string or a comment that starts in the body and has no end is refused. A
+  `for` line inside a string or a comment is not a loop.
 - **A loop in a loop's body** may use the outer variable, in its range too:
   `for j in 0..{i}:`. Loops nest at most 9 levels deep.
 - **How much they write** is bounded: a loop takes at most 10 000 values,
   and the loops of a program write at most 1 500 000 bytes. At each level of
   loops, a copy counts its text, 16 bytes, and on each line 48 bytes for each
   value and each stretch of text before, between and after the values: the
-  record that lets an error point at the line you wrote. A body of one short
-  line with one `{i}`, such as `context tile{i}`, takes about 175 bytes a
-  value.
+  record that lets an error point at the line you wrote. The line end is part
+  of the stretch before it; with Windows line ends (`\r\n`) it is a stretch of
+  its own, 48 bytes on each line, and so is the end of the file. A body of
+  one short line with one `{i}`, such as `let step{i} = 10`, takes about 175
+  bytes a value.
 
 A loop past a bound is refused, and the error is on its `for` line.
 

@@ -110,23 +110,41 @@ pub(crate) struct Line<'a> {
     /// It begins inside a string or a `/* */` comment that an earlier line
     /// opened: its first bytes are content, not indentation.
     pub(crate) content: bool,
-    /// Where its code ends in `text`: after the last character that is
-    /// neither a blank nor in a comment, or `None` when it holds no code. A
-    /// string is code, its blanks included.
-    pub(crate) code_end: Option<usize>,
+    /// Where its code starts and ends in `text`: at the first character that
+    /// is neither a blank nor in a comment, and after the last. `None` when
+    /// it holds no code. A string is code, its blanks included.
+    pub(crate) code: Option<(usize, usize)>,
+    /// The blanks its code is indented with: those the line begins with, or,
+    /// for the code after a comment that an earlier line begins with, those
+    /// of that line. So a comment before code changes nothing to it, be it on
+    /// one line or over several. `None` when the line holds no code, or code
+    /// that goes on with that of an earlier line.
+    pub(crate) indentation: Option<&'a str>,
     /// The string or the `/* */` comment that is open where the line ends.
     pub(crate) open: Option<Opaque>,
 }
 
 impl<'a> Line<'a> {
-    /// The blanks the line begins with.
-    pub(crate) fn indentation(&self) -> &'a str {
+    /// The blanks the line begins with, content or not.
+    pub(crate) fn blanks(&self) -> &'a str {
         &self.text[..self.text.len() - self.text.trim_start().len()]
+    }
+
+    /// Its code, from the first character to the last, or nothing.
+    pub(crate) fn code_text(&self) -> &'a str {
+        self.code.map_or("", |(from, to)| &self.text[from..to])
     }
 
     /// Whether a string is open where the line ends.
     pub(crate) fn ends_in_string(&self) -> bool {
         self.open.is_some_and(|o| o.kind == Kind::String)
+    }
+
+    /// The code from `from` to `to`, two places in the program's text, is on
+    /// the line, after what is read of it.
+    fn add_code(&mut self, from: usize, to: usize) {
+        let first = self.code.map_or(from - self.start, |(first, _)| first);
+        self.code = Some((first, to - self.start));
     }
 }
 
@@ -135,15 +153,27 @@ impl<'a> Line<'a> {
 pub(crate) fn lines(text: &str) -> impl Iterator<Item = Line<'_>> {
     let bytes = text.as_bytes();
     let mut open: Option<Opaque> = None;
-    lines_with_offsets(text).map(move |(start, line, terminator)| {
-        let content = open.is_some();
-        let end = start + line.len();
-        let mut code_end = None;
+    // The blanks of the last line that is not content, until code comes.
+    let mut blanks = None;
+    lines_with_offsets(text).map(move |(start, text_of_line, terminator)| {
+        let end = start + text_of_line.len();
+        let mut line = Line {
+            start,
+            text: text_of_line,
+            terminator,
+            content: open.is_some(),
+            code: None,
+            indentation: None,
+            open: None,
+        };
+        if !line.content {
+            blanks = Some(line.blanks());
+        }
         let mut at = start;
         while at < end {
             if let Some(opaque) = open.take().or_else(|| opaque_at(text, at)) {
                 if opaque.kind != Kind::Comment {
-                    code_end = Some(opaque.end.min(end) - start);
+                    line.add_code(opaque.start.max(start), opaque.end.min(end));
                 }
                 if opaque.unclosed || opaque.end > end + terminator {
                     open = Some(opaque);
@@ -159,19 +189,15 @@ pub(crate) fn lines(text: &str) -> impl Iterator<Item = Line<'_>> {
                     at += 1;
                 }
                 let code = text[from..at].trim_end();
-                if !code.is_empty() {
-                    code_end = Some(from + code.len() - start);
+                let blank = code.len() - code.trim_start().len();
+                if blank < code.len() {
+                    line.add_code(from + blank, from + code.len());
                 }
             }
         }
-        Line {
-            start,
-            text: line,
-            terminator,
-            content,
-            code_end,
-            open,
-        }
+        line.open = open;
+        line.indentation = line.code.and_then(|_| blanks.take());
+        line
     })
 }
 
@@ -255,45 +281,37 @@ mod tests {
     }
 
     #[test]
-    fn a_lines_code_ends_before_its_comment() {
+    fn a_lines_code_is_between_its_comments() {
         for (line, code) in [
-            ("a: int", Some("a: int")),
-            ("a: int  # note", Some("a: int")),
-            ("x = \"#\" # c", Some("x = \"#\"")),
-            ("x = '#'' ' # c", Some("x = '#'' '")),
-            ("x = `a#b` /* c */", Some("x = `a#b`")),
-            ("x /* c */ + 1", Some("x /* c */ + 1")),
-            ("/* c */ x", Some("/* c */ x")),
-            ("x = \"\\\"#\"", Some("x = \"\\\"#\"")),
-            ("é = \"€\"  ", Some("é = \"€\"")),
-            ("x = é", Some("x = é")),
-            ("    # all comment", None),
-            ("  /* a */ /* b */ # c", None),
-            (" \t ", None),
-            ("", None),
+            ("a: int", "a: int"),
+            ("  a: int  # note", "a: int"),
+            ("x = \"#\" # c", "x = \"#\""),
+            ("x = '#'' ' # c", "x = '#'' '"),
+            ("x = `a#b` /* c */", "x = `a#b`"),
+            ("x /* c */ + 1", "x /* c */ + 1"),
+            ("/* c */ x", "x"),
+            ("\t/* c */ /**/\u{a0}\"x \" ", "\"x \""),
+            ("x = \"\\\"#\"", "x = \"\\\"#\""),
+            ("é = \"€\"  ", "é = \"€\""),
+            ("x = é", "x = é"),
+            ("    # all comment", ""),
+            ("  /* a */ /* b */ # c", ""),
+            (" \t ", ""),
         ] {
             // The text of a line with no terminator is the line.
-            if line.is_empty() {
-                assert!(lines(line).next().is_none());
-                continue;
-            }
             let read = lines(line).next().unwrap();
-            assert_eq!(read.code_end.map(|end| &line[..end]), code, "{line:?}");
+            assert_eq!(read.code_text(), code, "{line:?}");
+            assert_eq!(read.code.is_some(), !code.is_empty(), "{line:?}");
             assert_eq!((read.content, read.open), (false, None), "{line:?}");
         }
+        assert!(lines("").next().is_none());
     }
 
-    /// What [`lines`] says of each line of `text`: its code, `None` when it
-    /// has none, whether it is content, and what is open where it ends.
-    fn told(text: &str) -> Vec<(Option<&str>, bool, Option<Kind>)> {
+    /// What [`lines`] says of each line of `text`: its code, whether it is
+    /// content, and what is open where it ends.
+    fn told(text: &str) -> Vec<(&str, bool, Option<Kind>)> {
         lines(text)
-            .map(|l| {
-                (
-                    l.code_end.map(|end| &l.text[..end]),
-                    l.content,
-                    l.open.map(|o| o.kind),
-                )
-            })
+            .map(|l| (l.code_text(), l.content, l.open.map(|o| o.kind)))
             .collect()
     }
 
@@ -303,23 +321,23 @@ mod tests {
         assert_eq!(
             told("x /* a\n  b # \" \n\nc */ y\nz"),
             [
-                (Some("x"), false, comment),
-                (None, true, comment),
-                (None, true, comment),
-                (Some("c */ y"), true, None),
-                (Some("z"), false, None),
+                ("x", false, comment),
+                ("", true, comment),
+                ("", true, comment),
+                ("y", true, None),
+                ("z", false, None),
             ]
         );
         for quote in ["\"", "'"] {
             assert_eq!(
                 told(&format!("s = {quote}a  \n  # b  \n\n{quote} # c\nz")),
                 [
-                    (Some(format!("s = {quote}a  ").as_str()), false, string),
+                    (format!("s = {quote}a  ").as_str(), false, string),
                     // A string is code, its blanks included.
-                    (Some("  # b  "), true, string),
-                    (None, true, string),
-                    (Some(quote), true, None),
-                    (Some("z"), false, None),
+                    ("  # b  ", true, string),
+                    ("", true, string),
+                    (quote, true, None),
+                    ("z", false, None),
                 ]
             );
         }
@@ -327,12 +345,40 @@ mod tests {
         assert_eq!(
             told("a = \"x\n\" + 'y /*\n' /* z\n*/"),
             [
-                (Some("a = \"x"), false, string),
-                (Some("\" + 'y /*"), true, string),
-                (Some("'"), true, comment),
-                (None, true, None),
+                ("a = \"x", false, string),
+                ("\" + 'y /*", true, string),
+                ("'", true, comment),
+                ("", true, None),
             ]
         );
+    }
+
+    /// The first code of a line is indented as the line where the comment
+    /// before it begins. Code after some other, be it on the line where a
+    /// comment or a string begins, goes on with that.
+    #[test]
+    fn code_is_indented_as_the_line_the_comment_before_it_begins() {
+        for (text, indentations) in [
+            ("  x\ny\n\t z", vec![Some("  "), Some(""), Some("\t ")]),
+            ("  /* a */ x", vec![Some("  ")]),
+            ("  /* a\n     b */ x\n y", vec![None, Some("  "), Some(" ")]),
+            (
+                "  /* a\n\nb */ /* c\n d */ x",
+                vec![None, None, None, Some("  ")],
+            ),
+            // On a line of its own, the code has its own blanks.
+            ("  /* a\n b */\n   x", vec![None, None, Some("   ")]),
+            ("  # a\n x", vec![None, Some(" ")]),
+            ("  x /* a\n b */ y\n z", vec![Some("  "), None, Some(" ")]),
+            (
+                "  \"a\n\n b\" /* c\n*/ y",
+                vec![Some("  "), None, None, None],
+            ),
+            ("  \n\n", vec![None, None]),
+        ] {
+            let read: Vec<Option<&str>> = lines(text).map(|line| line.indentation).collect();
+            assert_eq!(read, indentations, "{text:?}");
+        }
     }
 
     #[test]

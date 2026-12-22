@@ -1,9 +1,6 @@
-//! A keyword is a whole word: it never matches the head of a longer one.
-//!
-//! Matched bare, `or` read `order_id` as `or der_id` and `if` read `ifName`
-//! as the start of an `if` expression: a different program, or, on a chain
-//! of `ifName == ... or ifName == ...`, a parse that backtracked
-//! exponentially (tests/call_budget.rs counts what one costs).
+//! A keyword is a whole word: it never matches the head of a longer one, so
+//! `order_id` and `ifName` are names. tests/call_budget.rs counts what a
+//! long filter on such names costs to read.
 
 use varpulis_core::ast::{BinOp, Expr, Stmt};
 use varpulis_parser::parse;
