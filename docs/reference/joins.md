@@ -66,7 +66,8 @@ stream Settled = join(Order, Payments)
   join that takes it as a source ([A Match as It Is](#a-match-as-it-is)).
 - **`Order.timestamp`** is the time of the order's event, in epoch
   milliseconds, as `alias.timestamp` is in a sequence
-  ([The Times of a Match](#the-times-of-a-match)).
+  ([The Times of a Match](#the-times-of-a-match)), and `Order.event_type` its
+  type.
 
 When an event comes, it is matched with the event of each other source that
 has the same key value and that the join took last, among those the join
@@ -92,8 +93,8 @@ stream Slow = join(Order, Payment)
 ```
 
 - The `.where()`, the `.select()` and the `.emit()` of the join read them,
-  and so do the streams below a join that has neither `.select()` nor
-  `.emit()`, an `.aggregate()` of theirs included:
+  and so do the streams below a join that gives its matches
+  [as they are](#a-match-as-it-is), an `.aggregate()` of theirs included:
   `max(Payment.timestamp - Order.timestamp)`. After a `.select()`, an
   operator or a stream reads what the `.select()` gives, and a time only
   where it names one, `.select(id: Order.id, at: Order.timestamp)`: any
@@ -109,14 +110,15 @@ stream Slow = join(Order, Payment)
 
 ### A Match as It Is
 
-A join with neither `.select()` nor `.emit()` gives its matches as they are,
-to the streams below and to its `.to()`. A `.to()` before one of the two
-takes them so too. Such a match carries each field of an event under its
-source's name, `Payments.amount`, under the source's other name when it has
-one, `Payment.amount`, and under its bare name, `amount`, from the first
-source that carries it. An object that has the name of a source is under the
-name of the source that carries it alone, `Order.Payment`. A `.select()` or
-an `.emit()` gives the fields it names, and nothing else.
+A join with no `.select()`, and no `.emit()` that names fields, gives its
+matches as they are, to the streams below and to its `.to()`. A `.to()`
+before one of the two takes them so too. Such a match carries each field of
+an event under its source's name, `Payments.amount`, under the source's
+other name when it has one, `Payment.amount`, and under its bare name,
+`amount`, from the first source that carries it. An object that has the name
+of a source is under the name of the source that carries it alone,
+`Order.Payment`. A `.select()`, or an `.emit()` that names fields, gives
+these fields and nothing else.
 
 A step of a sequence below reads the bare fields of a match, `m.amount` in
 `Matches as m -> Refund as r`, and not `m.Payment.amount`: name the fields it

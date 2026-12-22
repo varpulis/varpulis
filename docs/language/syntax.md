@@ -623,9 +623,11 @@ the field cannot be read under that name.
 
 `event_type` reads the type of an event, in every place where `timestamp`
 reads its time: in a condition, as the key of a `.partition_by()`, in what
-an aggregate reads, and of an event that a step took (`req.event_type`,
-`first(b).event_type`, `b[0].event_type`), a function given that event
-included. The type of a result is the name of its stream.
+an aggregate reads, of an event that a step took (`req.event_type`,
+`first(b).event_type`, `b[0].event_type`), and of the event that the source
+of a join gave (`Order.event_type`). The type of a result is the name of its
+stream. The event of a `timer()` has the type `Timer_` and the name of its
+stream, `Timer_Beat` in `stream Beat = timer(1m)`.
 
 ```vpl
 stream PerType = merge(Login, Logout)
@@ -640,19 +642,20 @@ its `.emit()` [names one](#the-names-of-output-fields). An event read from
 JSON holds none: that key gives its type.
 
 On the match of a sequence, `a_timestamp` and `a_event_type` read what
-`a.timestamp` and `a.event_type` do, as `a_x` reads `a.x`. An event given
-whole, by `first(b)`, `last(b)`, `b[0]` or `collect(b)`, is a map of its
-fields. It has its type under `event_type` where the program reads that name
-off such an event, in a function it is given to or not, and its time under
-`timestamp` likewise; those of `b[0]` and `collect(b)` always have the time.
-Nothing else adds to it: neither a `.to()` that takes the match whole, nor a
-`.print()`.
+`a.timestamp` and `a.event_type` do, as `a_x` reads `a.x`. An event given as
+a value, by `first(b)`, `last(b)`, `b[0]` or `collect(b)`, is a map of its
+fields, with its time under `timestamp` and its type under `event_type`, as
+these names read on the event itself: `first(b)` of an event
+`B { v: 5.0 }` gives `{v: 5.0, timestamp: 1767261601000, event_type: "B"}`.
+It has no `timestamp` when the event has no usable time.
 
 The type a step reads is that of the event it took. A step on a stream that
 only filters takes the events of that stream's source: with
 `stream Hot = Reading.where(celsius > 80.0)`, `h.event_type` is `Reading` in
-`Hot as h -> Reset`. A named pattern takes the results of `Hot`, and
-`h.event_type` is `Hot` there.
+`Hot as h -> Reset`. Such a stream has at most one `.where()`, settings such
+as `.watermark()`, and nothing else. With any other operator in `Hot`, a
+`.print()` included, the step takes the results of `Hot`, and `h.event_type`
+is `Hot`. A named pattern takes the results of `Hot` in each case.
 
 ### Field names that are not identifiers
 
@@ -823,9 +826,13 @@ key of the pattern's `.partition_by()` under its own name, and the
 [match's own](builtins.md#sequence-pattern-built-in-variables-implemented).
 Of a closure, these are the fields of the last event it took. The output
 does not say how many it took, nor what the others were: name that in the
-`.emit()`, `n: count(b)` or `first: first(b).x`. A stream below reads
-`count(b)` and `first(b).x` off the match, whether this stream names no
-field or has no `.emit()`.
+`.emit()`, `n: count(b)` or `first: first(b).x`. After a join, the output is
+[the join's match](../reference/joins.md#a-match-as-it-is).
+
+Inside the program a match keeps the events it is made of wherever it goes
+as it is, past an `.emit()` that names no field, a window or a `merge()`. A
+stream below reads `b.x`, `count(b)`, `first(b).x` or `sum(b.x)` off it as
+the pattern's own stream does.
 
 A `.to()` with no `.emit()` before it gives the host the same, and a
 `.print()` or a `.log()` that names no value writes the same.
@@ -957,9 +964,16 @@ its name, with as many arguments as it has parameters:
 `calculate_total(price, 3)`. An argument may carry the name of the parameter
 at its place, `calculate_total(price: cost, quantity: 3)`: arguments are read
 in order. A built-in function is a method too, `name.upper()` for
-`upper(name)`; a function of the program is not. A call
-of a function that does not exist (E050), or with other arguments or other
-names than it takes (E051), an aggregate with nothing to compute from
+`upper(name)`; a function of the program is not.
+
+A name of its body that is no parameter and no variable of it reads what the
+expression that calls the function reads by that name: a field of the event,
+the alias of the source, a step of the match, a top-level constant. A
+parameter comes before all of these, and so does that of a lambda: in
+`collect(b).map(b => b.x)`, `b.x` is of each event of the list.
+
+A call of a function that does not exist (E050), or with other arguments or
+other names than it takes (E051), an aggregate with nothing to compute from
 (E053), as in `.having(count() > 2)`, and the events of a step read in the
 condition of a step (E054), as in `-> Logout where count(t) > 2`, are
 refused when the program loads, in every expression of the program. See
@@ -1333,11 +1347,12 @@ stream WetCities = Temperature
 ## Alert Notifications
 
 `.alert(message: "...")` logs a message for each event and passes the event
-on. `{field}` in the message is the event's field, and on the match of a
-sequence `{a_x}` the field `x` of the step `a`. A name that the event does not
-[hold](#the-names-an-event-holds) is refused (E055). The time and the type of
-an event are no fields: give them a name first, `.select(kind: event_type)`,
-and write `{kind}`.
+on. `{name}` in the message is what the name reads in an expression: a field
+of the event, its `{timestamp}` or its `{event_type}`, and on a match `{a.x}`,
+the field `x` of the step `a`. A name that the event does not
+[hold](#the-names-an-event-holds) is refused (E055), and one without a value
+on an event stays as it is written. Braces hold a name and no other
+expression: for `count(b)`, write `.select(n: count(b))` before, and `{n}`.
 
 ```varpulis
 stream FraudAlerts = Login as l -> LargeTransfer as t
@@ -1377,9 +1392,11 @@ results, those of [`varpulis simulate`](../reference/cli-reference.md)
 among them.
 
 `.log()` writes to the engine's log, at the `level` it names: `error`,
-`warn`, `info` (without one), `debug` or `trace`. `varpulis simulate` shows
-every level, on standard error. A host that embeds the engine receives them
-through `tracing`, under the target `varpulis_runtime::program`.
+`warn`, `info` (without one), `debug` or `trace`. Its `data:` is any
+expression, and without one the line has the whole event. `varpulis
+simulate` shows every level, on standard error. A host that embeds the
+engine receives them through `tracing`, under the target
+`varpulis_runtime::program`.
 
 Both write an event on one line, whatever text it holds: a line break or
 another control character is written as its escape, `\n` or `\u{1b}`. So
@@ -1485,7 +1502,9 @@ A topic that no event could have is refused when the program loads (E061),
 in a `connector` and a `.from()` too: null, a duration, a list or a map
 (`topic: 5s`), and in a concatenation a part of the program that is not a
 string (`topic: "shard-" + N` where `N` is a constant of 3: write
-`const N = "3"`). So is a name that the event does not
+`const N = "3"`; `topic: "at-" + timestamp`: write
+`.select(at: to_string(timestamp))` before, and `"at-" + at`). So is a name
+that the event does not
 [hold](#the-names-an-event-holds) where the `.to()` stands (E055): after
 `.emit(n: n)`, `topic: region` reads a field that is no longer there. On the
 match of a sequence, the field `x` of the step `a` is `a_x`, and the key of
