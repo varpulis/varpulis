@@ -109,7 +109,11 @@ A field the event carries under the same name does not change it. What binds
 the name closer wins: a sequence alias (`as a`), a lambda parameter, a
 block's own `let`; and `lower(x)` stays a call to `lower` even next to a
 `let lower`. A `var` is not visible to streams: its value can change, and a
-stream reads the event's field of that name instead.
+stream reads the event's field of that name instead. Nor is a `let` whose
+value is computed when the program loads, `let limit = to_int("5")`. The name
+of either is refused where the event [holds no such
+field](#the-names-an-event-holds) (E055), and warned about on an event from
+outside that is not declared with one (W055).
 
 A function's body, the branches of a `merge(...)` and every operator read
 it too: they read a field of that name before, which had no value. A
@@ -600,6 +604,59 @@ When events of that type also come from outside, it waits for their clock
 as well, whether the type is `T`, a type a function emits or the stream's
 name.
 
+### The names an event holds
+
+An event from outside may carry any field, declared or not, so a read of any
+name loads. After an operator that gives names, the event holds those and no
+other:
+
+| After | The event holds |
+|---|---|
+| `.select(symbol, total: price * volume)` | `symbol` and `total` |
+| `.aggregate(n: count())` | `n`, and the key of `.partition_by()` |
+| `.emit(user: name)`, for the streams that read this one | `user` |
+| the last step of a sequence | the fields of each step under its alias (`a.x`), and the [match's own](builtins.md#sequence-pattern-built-in-variables-implemented) |
+
+Its `timestamp` is read everywhere. A read of another name has no value on
+any event, and is refused when the program loads (E055), with the names the
+event holds. So is a `.window()` or an `.aggregate()` by a key that a
+`.select()` before it leaves out: it would take no event.
+
+```vpl
+stream Failures = Login
+    .where(ok == false)
+    .emit(user: user, host: host)
+
+stream OnDatabase = Failures
+    .where(host == "db1")
+    .emit(user: user)
+```
+
+Without `host: host` in the `.emit()` of `Failures`, `OnDatabase` is
+refused: no event it reads has a `host`.
+
+An event of a `merge()` holds what its branch gives. A bare name is read of
+whichever branch gives it, and `Failed.reason` of the events that come from
+the branch `Failed`: it has no value on the others. A field that `Failed` does
+not give is refused. The events of a branch declared in the merge keep the
+name of what it reads: `Trade.price` for `stream Big = Trade .where(...)`.
+
+An alias alone, or the name of an event's type or of a stream, stands for the
+event, which is no value: `is_valid(o)`, `a == b`, `p is null` and
+`.emit(order: o)` are refused (E055). Give a function the fields it reads,
+compare a field of each, and after a sequence read an event whole as
+`first(p)`: `first(p) is null` holds when the step `p` took none. An event
+from outside may carry a field with the name of its alias: declare it to read
+it so.
+
+Where the names cannot be told, any is accepted: after a `.score()` or a
+`.process()`, in a join, and in the events of a type that an `event`
+declares. So are those of a stream whose name an `event` declares too:
+declare it when events of that name also come from outside. Those of a type
+that a function emits (`emit Note(...)`) and no `event` declares may come
+from outside as well, so a name that no function gives it loads, and
+`varpulis check` warns about it (W055).
+
 ### Stream with Projection
 
 ```varpulis
@@ -724,23 +781,25 @@ several cores, run several programs: in Vejas, each is a `detect` unit.
 
 ## Functions
 
-```varpulis
+```vpl
 fn calculate_total(price: float, quantity: int) -> float:
     return price * quantity
 
-fn is_valid_order(order: OrderEvent) -> bool:
-    return order.quantity > 0 and order.price > 0
+fn is_valid_order(price: float, quantity: int) -> bool:
+    return price > 0 and quantity > 0
 
-# Inline function (lambda)
-let double = x => x * 2
-let add = (a, b) => a + b
+stream ValidOrders = OrderEvent as o
+    .where(is_valid_order(o.price, o.quantity))
+    .emit(id: o.id, total: calculate_total(o.price, o.quantity))
 ```
 
-A function is called by its name, with as many arguments as it has
-parameters: `calculate_total(price, 3)`. An argument may carry the name of
-the parameter at its place, `calculate_total(price: cost, quantity: 3)`:
-arguments are read in order. A built-in function is a method too,
-`name.upper()` for `upper(name)`; a function of the program is not. A call
+A function takes the fields it reads, each a parameter: an alias alone,
+`is_valid_order(o)`, [is no value](#the-names-an-event-holds). It is called by
+its name, with as many arguments as it has parameters:
+`calculate_total(price, 3)`. An argument may carry the name of the parameter
+at its place, `calculate_total(price: cost, quantity: 3)`: arguments are read
+in order. A built-in function is a method too, `name.upper()` for
+`upper(name)`; a function of the program is not. A call
 of a function that does not exist (E050), or with other arguments or other
 names than it takes (E051), an aggregate with nothing to compute from
 (E053), as in `.having(count() > 2)`, and the events of a step read in the
@@ -763,7 +822,8 @@ JavaScript engine's stack, which wasm code cannot grow.
 
 ### A lambda's block
 
-A lambda's body is an expression, or a block in braces: `let` and `var`
+A lambda is written where it is used, `prices.map(p => p * 2)`: it has no
+name. Its body is an expression, or a block in braces: `let` and `var`
 declarations, then the expression that gives the lambda's value. The
 lambda runs each declaration, then the expression.
 
@@ -1113,7 +1173,9 @@ stream WetCities = Temperature
 ## Alert Notifications
 
 `.alert(message: "...")` logs a message for each event and passes the event
-on. `{field}` in the message is the event's field:
+on. `{field}` in the message is the event's field, and on the match of a
+sequence `{a_x}` the field `x` of the step `a`. A name that the event does not
+[hold](#the-names-an-event-holds) is refused (E055):
 
 ```varpulis
 stream FraudAlerts = Login as l -> LargeTransfer as t

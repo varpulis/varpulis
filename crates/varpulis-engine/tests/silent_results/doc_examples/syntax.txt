@@ -68,6 +68,74 @@ expect:
 WebShellProbe { client: "10.0.0.5", query: "f=/up.aspx&CMD=whoami" }
 LoginThenProbe { user: "alice", query: "f=/up.aspx&CMD=whoami" }
 
+example: stream Failures = Login
+says: The names an event holds: "After an operator that gives names, the event
+  holds those and no other"; an `.emit()` gives its fields to "the streams that
+  read this one", here `user` and `host`. ann and bob fail to log in, ann on
+  db1; cam logs in.
+events:
+@0s Login { user: "ann", host: "db1", ok: false }
+@1s Login { user: "bob", host: "web1", ok: false }
+@2s Login { user: "cam", host: "db1", ok: true }
+expect:
+Failures { user: "ann", host: "db1" }
+Failures { user: "bob", host: "web1" }
+OnDatabase { user: "ann" }
+
+statement: a field of one branch of a merge, read by the name of the branch
+program:
+stream Failed = Login
+    .where(ok == false)
+    .emit(user: user, reason: reason)
+
+stream Locked = Lockout
+    .emit(user: user, by: admin)
+
+stream Blocked = merge(Failed, Locked)
+    .emit(user: user, reason: Failed.reason, by: Locked.by)
+says: The names an event holds: "A bare name is read of whichever branch
+  gives it, and `Failed.reason` of the events that come from the branch
+  `Failed`: it has no value on the others". An `.emit()` leaves out a field
+  without a value, and counts it.
+events:
+@0s Login { user: "ann", ok: false, reason: "password" }
+@1s Lockout { user: "bob", admin: "root" }
+expect:
+Failed { user: "ann", reason: "password" }
+Blocked { user: "ann", reason: "password" }
+Locked { user: "bob", by: "root" }
+Blocked { user: "bob", by: "root" }
+losses: values_left_out 2
+
+statement: an event of a sequence read whole, where a step may take none
+program:
+pattern Contact = Call as p or Mail as m within 1m
+
+stream Contacts = Contact
+    .emit(by_mail: first(p) is null)
+says: The names an event holds: "after a sequence read an event whole as
+  `first(p)`: `first(p) is null` holds when the step `p` took none".
+events:
+@0s Call { id: 1 }
+@1s Mail { id: 2 }
+expect:
+Contacts { by_mail: false }
+Contacts { by_mail: true }
+
+statement: a declared field with the name of its event's alias
+program:
+event Sale:
+    amount: float
+
+stream Sales = Sale as amount
+    .emit(total: amount)
+says: The names an event holds: "An event from outside may carry a field with
+  the name of its alias: declare it to read it so".
+events:
+@0s Sale { amount: 2.5 }
+expect:
+Sales { total: 2.5 }
+
 example: stream EnrichedOrders = join(OrderEvent, CustomerEvent)
 says: Joins: "The result gives
   each field under its source." joins.md, Writing a Join: "When an event
@@ -263,6 +331,16 @@ expect:
 Sorted { sensor: "a", value: 120.0 }
 Sorted { sensor: "b" }
 Alerts { sensor: "a", value: 120.0 }
+
+example: stream ValidOrders = OrderEvent as o
+says: Functions: "A function takes the fields it reads, each a parameter ...
+  It is called by its name, with as many arguments as it has parameters". 4 at
+  2.5 are 10.0, and the second order has a quantity of 0.
+events:
+@0s OrderEvent { id: 1, price: 2.5, quantity: 4 }
+@1s OrderEvent { id: 2, price: 3.0, quantity: 0 }
+expect:
+ValidOrders { id: 1, total: 10.0 }
 
 statement: the arguments of a function, each with the name of its parameter
 program:

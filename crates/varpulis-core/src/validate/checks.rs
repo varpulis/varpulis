@@ -477,6 +477,11 @@ fn check_stream_ops(
     // Track which built-in variables are available based on ops
     let mut has_enrich = ops.iter().any(|op| matches!(op, StreamOp::Enrich(_)));
 
+    // The operators up to the first of these read the fields of the source's
+    // event; those after it, the names it gives ([`super::given`]).
+    let names_given = |op: &StreamOp| matches!(op, StreamOp::Select(_) | StreamOp::Aggregate(_));
+    let of_the_source = ops.iter().position(names_given).unwrap_or(ops.len());
+
     for (op_idx, op) in ops.iter().enumerate() {
         // Use per-operation op_span if available, fall back to stream declaration op_span
         let op_span = op_spans.get(op_idx).copied().unwrap_or(span);
@@ -677,7 +682,6 @@ fn check_stream_ops(
                     );
                 }
                 check_boolean_expr(v, expr, ".having()", op_span);
-                check_expr_field_refs(v, expr, &alias_to_event, op_span);
             }
             StreamOp::Aggregate(items) => {
                 if seen_aggregate {
@@ -788,15 +792,17 @@ fn check_stream_ops(
                             .to_string(),
                     );
                 }
-                check_bare_ident_refs(
-                    v,
-                    expr,
-                    &bare_fields,
-                    &alias_to_event,
-                    has_enrich,
-                    ".partition_by()",
-                    op_span,
-                );
+                if op_idx <= of_the_source {
+                    check_bare_ident_refs(
+                        v,
+                        expr,
+                        &bare_fields,
+                        &alias_to_event,
+                        has_enrich,
+                        ".partition_by()",
+                        op_span,
+                    );
+                }
             }
             StreamOp::Within(expr) => {
                 if let StreamSource::Ident(pattern) = source {
@@ -928,16 +934,18 @@ fn check_stream_ops(
             // --- Expression type checks ---
             StreamOp::Where(expr) => {
                 check_boolean_expr(v, expr, ".where()", op_span);
-                check_expr_field_refs(v, expr, &alias_to_event, op_span);
-                check_bare_ident_refs(
-                    v,
-                    expr,
-                    &bare_fields,
-                    &alias_to_event,
-                    has_enrich,
-                    ".where()",
-                    op_span,
-                );
+                if op_idx <= of_the_source {
+                    check_expr_field_refs(v, expr, &alias_to_event, op_span);
+                    check_bare_ident_refs(
+                        v,
+                        expr,
+                        &bare_fields,
+                        &alias_to_event,
+                        has_enrich,
+                        ".where()",
+                        op_span,
+                    );
+                }
             }
             StreamOp::AllowedLateness(expr) => {
                 super::at_load::duration(v, expr, ".allowed_lateness({})", op_span);
@@ -949,8 +957,10 @@ fn check_stream_ops(
                 fields,
                 ..
             } => {
-                for field in fields {
-                    check_expr_field_refs(v, &field.value, &alias_to_event, op_span);
+                if op_idx <= of_the_source {
+                    for field in fields {
+                        check_expr_field_refs(v, &field.value, &alias_to_event, op_span);
+                    }
                 }
                 if let Some(type_name) = output_type {
                     if let Some(event_info) = v.symbols.events.get(type_name) {

@@ -21,10 +21,12 @@
 //! side with no match but its key, so `Payment.status == null` kept no
 //! unmatched order.
 
-use super::calls::{self, At};
+use super::calls::{self, At, Use};
 use super::shapes::{Reads, Shapes};
-use super::{args, Severity, Validator};
-use crate::ast::{Arg, BinOp, Expr, Program, Stmt, StreamOp, UnaryOp};
+use super::{args, given, Severity, Validator};
+use crate::ast::{
+    Arg, BinOp, Expr, FollowedByClause, Program, SelectItem, Stmt, StreamOp, UnaryOp,
+};
 use crate::span::Span;
 use crate::{arith, Value};
 
@@ -87,24 +89,71 @@ fn statement(v: &mut Validator, shapes: &Shapes<'_>, stmt: &Stmt, span: Span) {
             }
         }
         Stmt::StreamDecl {
+            name,
             source,
             ops,
             op_spans,
             ..
         } => {
-            let reads = shapes.stream(source, ops);
+            let reads = shapes.stream(name, source, ops);
             for (e, reads) in &reads.source {
                 expr(v, e, At::of(reads), span);
             }
+            for key in &reads.keys {
+                let written = key.at.and_then(|at| op_spans.get(at));
+                given::check_key(v, key, written.copied().unwrap_or(span));
+            }
             for (i, (op, reads)) in ops.iter().zip(&reads.ops).enumerate() {
                 let op_span = op_spans.get(i).copied().unwrap_or(span);
-                for e in op.expressions() {
-                    expr(v, e, At::of(reads), op_span);
-                }
-                if let StreamOp::Aggregate(items) = op {
-                    for item in items {
-                        by_zero(v, &item.expr, op_span);
+                let at = At::of(reads);
+                match op {
+                    StreamOp::Select(items) => {
+                        for item in items {
+                            match item {
+                                SelectItem::Field(field) => {
+                                    given::check_field(v, field, at, op_span);
+                                }
+                                SelectItem::Alias(name, e) => {
+                                    expr(v, e, at.using(Use::Given(Some(name))), op_span);
+                                }
+                            }
+                        }
                     }
+                    StreamOp::Emit { fields, .. } => {
+                        for field in fields {
+                            let at = at.using(Use::Given(Some(&field.name)));
+                            expr(v, &field.value, at, op_span);
+                        }
+                    }
+                    StreamOp::Print(_) | StreamOp::Log(_) | StreamOp::Tap(_) => {
+                        for e in op.expressions() {
+                            expr(v, e, at.using(Use::Given(None)), op_span);
+                        }
+                    }
+                    op => {
+                        for e in op.expressions() {
+                            expr(v, e, at, op_span);
+                        }
+                    }
+                }
+                match op {
+                    StreamOp::Aggregate(items) => {
+                        for item in items {
+                            by_zero(v, &item.expr, op_span);
+                        }
+                    }
+                    StreamOp::FollowedBy(FollowedByClause {
+                        monotonic: Some(trend),
+                        ..
+                    }) => given::check_field(v, trend.field(), at, op_span),
+                    StreamOp::Alert(args) => {
+                        for arg in args {
+                            if let ("message", Expr::Str(text)) = (arg.name.as_str(), &arg.value) {
+                                given::check_text(v, text, at, op_span);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -116,6 +165,12 @@ fn statement(v: &mut Validator, shapes: &Shapes<'_>, stmt: &Stmt, span: Span) {
         } => {
             for (filter, reads) in &shapes.pattern(pattern) {
                 expr(v, filter, At::of(reads), span);
+            }
+            for item in pattern.items() {
+                if let Some(trend) = &item.monotonic {
+                    let event = Reads::Event(shapes.event(&item.event_type));
+                    given::check_field(v, trend.field(), At::of(&event), span);
+                }
             }
             for e in within.iter().chain(partition_by.iter()) {
                 expr(v, e, At::of(&Reads::AtLoad), span);
@@ -263,8 +318,13 @@ fn is_takes_null(v: &mut Validator, e: &Expr, span: Span) {
 /// The checks of `e`, read where `at` says, and of every expression it
 /// holds.
 fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
+    let said = v.diagnostics.len();
     calls::check(v, e, at, span);
-    let within = at.within(v, e);
+    let refused = v.diagnostics.len() > said;
+    if given::check(v, e, at, span) {
+        return;
+    }
+    let within = at.within(v, e, refused);
     match e {
         Expr::Binary { op, left, right } => {
             if is_arithmetic(*op) {
@@ -355,6 +415,8 @@ fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
                 Expr::Member { expr: of, .. } | Expr::OptionalMember { expr: of, .. } => {
                     expr(v, of, within, span);
                 }
+                // The name of the function.
+                Expr::Ident(_) => {}
                 func => expr(v, func, within, span),
             }
             for Arg::Positional(arg) | Arg::Named(_, arg) in args {
@@ -384,12 +446,12 @@ fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
             }
         }
         Expr::Map(entries) => {
-            for (_, value) in entries {
-                expr(v, value, within, span);
+            for (key, value) in entries {
+                expr(v, value, within.using(Use::Given(Some(key))), span);
             }
         }
         Expr::Lambda { params, body } => {
-            let bound = within.names(params.iter().map(String::as_str));
+            let bound = at.parameters(v, params);
             expr(v, body, within.binding(&bound), span);
         }
         Expr::If {
@@ -397,7 +459,7 @@ fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
             then_branch,
             else_branch,
         } => {
-            expr(v, cond, within, span);
+            expr(v, cond, within.using(Use::Read), span);
             expr(v, then_branch, within, span);
             expr(v, else_branch, within, span);
         }

@@ -365,7 +365,7 @@ passed to a function is `null` in its own position.
 These variables are available in `.where()` and `.emit()` after a sequence pattern match (`->` or `all` Kleene).
 They are the match's own fields: an event's field is read through its step's
 alias (`s.user_id`). A bare name the match does not carry, `.where(x > 1)`,
-has no value, and `varpulis check` warns about it (W034).
+has no value, and is refused when the program loads (E055).
 
 | Variable | Type | Description |
 |----------|------|-------------|

@@ -82,9 +82,18 @@ PerDeviceStats { device: "a", avg_reading: 3.0, readings: 1 }
 PerDeviceStats { device: "b", avg_reading: 4.0, readings: 1 }
 
 example: stream SensorAlerts = SensorReading
-states nothing: a heading and the program, whose `.where()` reads
-  `threshold` and `critical_threshold`, which the program declares nowhere
-  and the aggregate does not give: no result follows from the page.
+says: no prose of its own; Partitioned Windows, and the program: a sensor's
+  minute whose average is over 80 or whose highest value is over 95. s1 has
+  the average, s2 the highest value, and s3 neither, at 80.
+events:
+@0s SensorReading { sensor_id: "s1", value: 82.0 }
+@10s SensorReading { sensor_id: "s2", value: 96.0 }
+@20s SensorReading { sensor_id: "s3", value: 80.0 }
+@30s SensorReading { sensor_id: "s1", value: 84.0 }
+@40s SensorReading { sensor_id: "s2", value: 20.0 }
+expect:
+SensorAlerts { sensor: "s1", avg_value: 83.0, max_value: 84.0 }
+SensorAlerts { sensor: "s2", avg_value: 58.0, max_value: 96.0 }
 
 example: stream RollingStats = MarketData
 says: no prose of its own; Sliding Windows, Behavior (as for RollingAverage)

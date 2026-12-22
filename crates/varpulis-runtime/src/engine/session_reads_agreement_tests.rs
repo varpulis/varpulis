@@ -30,10 +30,11 @@ use super::Engine;
 /// The session window whose events go on, which every program reads.
 const SESSION: &str = "stream Visits = Click\n    .window(session: 5m)\n";
 
-/// [`SESSION`] with an `.aggregate()`: E017 refuses nothing over it, and the
-/// engine compiles a stream that reads it as one that reads [`SESSION`].
-const COUNTED: &str =
-    "stream Visits = Click\n    .window(session: 5m)\n    .aggregate(n: count())\n";
+/// [`SESSION`] with an `.aggregate()` that gives the fields the programs
+/// read: E017 refuses nothing over it, and the engine compiles a stream that
+/// reads it as one that reads [`SESSION`].
+const COUNTED: &str = "stream Visits = Click\n    .window(session: 5m)\n    \
+                       .aggregate(n: count(), x: last(x), y: last(y))\n";
 
 /// Each mode as written, none included.
 const MODES: [&str; 4] = ["", "\n    .each()", "\n    .longest()", "\n    .subsets()"];

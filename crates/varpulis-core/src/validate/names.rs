@@ -20,6 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::results::{stream_results, stream_results_in_full, Results};
+use super::shapes::{self, Naming};
 use super::{Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
     Arg, Expr, KleeneOp, Program, SasePatternExpr, SasePatternItem, SelectItem, Stmt, StreamOp,
@@ -99,6 +100,10 @@ impl Step<'_> {
 struct Sequence<'a> {
     steps: Vec<Step<'a>>,
     after: Vec<(&'static str, &'a Expr, Span)>,
+    /// Those of `after` that read an event whose names the checker knows
+    /// ([`super::given`]): the match, or what a `.select()` made of it, and
+    /// not an event that a function or an enrichment gave fields to.
+    names_known: Vec<bool>,
     /// The expressions after the last step that read the match event,
     /// where a bare name is one of its fields: up to the operator that
     /// makes another event of it (`.emit()`, `.aggregate()`, `.select()`,
@@ -186,8 +191,10 @@ fn stream_steps<'a>(
         return Sequence::default();
     }
     let mut after = Vec::new();
+    let mut names_known = Vec::new();
     let mut reads_match = Vec::new();
     let mut is_match = true;
+    let mut known = true;
     for (i, op) in ops.iter().enumerate() {
         let at = op_spans.get(i).copied().unwrap_or(span);
         match op {
@@ -218,18 +225,10 @@ fn stream_steps<'a>(
                 }
             }
             _ if last_arrow.is_none_or(|last| i > last) => {
-                if matches!(
-                    op,
-                    StreamOp::Map(_)
-                        | StreamOp::Process(_)
-                        | StreamOp::TrendAggregate(_)
-                        | StreamOp::Score(_)
-                        | StreamOp::Forecast
-                        | StreamOp::Enrich(_)
-                        | StreamOp::Fork(_)
-                        | StreamOp::Collect
-                        | StreamOp::Pattern(_)
-                ) {
+                let naming = shapes::naming(op);
+                if matches!(naming, Naming::Adds | Naming::Unknown)
+                    || matches!(op, StreamOp::Pattern(_))
+                {
                     is_match = false;
                 }
                 if let Some((name, exprs)) = op_exprs(op) {
@@ -237,13 +236,18 @@ fn stream_steps<'a>(
                         reads_match.extend(exprs.iter().map(|e| (name, *e, at)));
                     }
                     after.extend(exprs.into_iter().map(|e| (name, e, at)));
+                    // The key of a pattern is read on each step's event.
+                    let of_a_step = matches!(op, StreamOp::PartitionBy(_));
+                    names_known.resize(after.len(), known && !of_a_step);
                 }
-                if matches!(
-                    op,
-                    StreamOp::Emit { .. } | StreamOp::Aggregate(_) | StreamOp::Select(_)
-                ) {
+                if naming == Naming::Gives || matches!(op, StreamOp::Emit { .. }) {
                     is_match = false;
                 }
+                known = match naming {
+                    Naming::Gives => true,
+                    Naming::Adds | Naming::Unknown => false,
+                    Naming::Keeps => known,
+                };
             }
             _ => {}
         }
@@ -257,6 +261,7 @@ fn stream_steps<'a>(
     Sequence {
         steps,
         after,
+        names_known,
         reads_match,
     }
 }
@@ -317,47 +322,27 @@ pub(super) fn op_exprs(op: &StreamOp) -> Option<(&'static str, Vec<&Expr>)> {
     })
 }
 
-/// The names whose member `expr` reads, `z` in `z.k`, outside lambdas,
-/// whose parameters are their own.
+/// The names whose member `expr` reads, `z` in `z.k`, but for the
+/// parameters of its lambdas and the names its blocks declare.
 pub(super) fn member_roots<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
-    match expr {
-        Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. } => match expr.as_ref() {
-            Expr::Ident(root) => out.push(root),
-            inner => member_roots(inner, out),
-        },
-        Expr::Binary { left, right, .. } => {
-            member_roots(left, out);
-            member_roots(right, out);
-        }
-        Expr::Unary { expr, .. } => member_roots(expr, out),
-        Expr::Index { expr, index } => {
-            member_roots(expr, out);
-            member_roots(index, out);
-        }
-        Expr::Call { func, args } => {
-            member_roots(func, out);
-            for arg in args {
-                let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
-                member_roots(e, out);
+    fn roots<'a>(expr: &'a Expr, bound: &mut Vec<&'a str>, out: &mut Vec<&'a str>) {
+        let outer = bound.len();
+        match expr {
+            Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. } => {
+                if let Expr::Ident(root) = expr.as_ref() {
+                    if !bound.contains(&root.as_str()) {
+                        out.push(root);
+                    }
+                }
             }
+            Expr::Lambda { params, .. } => bound.extend(params.iter().map(String::as_str)),
+            Expr::Block { stmts, .. } => bound.extend(stmts.iter().map(|(name, ..)| &**name)),
+            _ => {}
         }
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            member_roots(cond, out);
-            member_roots(then_branch, out);
-            member_roots(else_branch, out);
-        }
-        Expr::Coalesce { expr, default } => {
-            member_roots(expr, out);
-            member_roots(default, out);
-        }
-        Expr::Array(items) => items.iter().for_each(|e| member_roots(e, out)),
-        Expr::Map(entries) => entries.iter().for_each(|(_, e)| member_roots(e, out)),
-        _ => {}
+        expr.each_child(&mut |child| roots(child, bound, out));
+        bound.truncate(outer);
     }
+    roots(expr, &mut Vec::new(), out);
 }
 
 /// The calls `first(z.k)` and `last(z.k)` in `expr`, as (function, `z`,
@@ -609,77 +594,14 @@ fn last_step_hint(steps: &[Step<'_>], root: &str, ty: &str) -> String {
     }
 }
 
-/// The fields a match event carries of its own, which a bare name after the
-/// last step reads; the others are `{alias}_{field}` and those that start
-/// with one of [`MATCH_FIELD_PREFIXES`].
-const MATCH_FIELDS: [&str; 8] = [
-    "match_count",
-    "match_duration_ms",
-    "match_rate",
-    "stream",
-    "timestamp",
-    "event_type",
-    "_kleene_truncated",
-    "_enumeration_truncated",
-];
-/// Those of them that are numbers.
-pub(super) const MATCH_NUMBERS: [&str; 3] = ["match_count", "match_duration_ms", "match_rate"];
-const MATCH_FIELD_PREFIXES: [&str; 5] = ["_count_", "_events_", "_first_", "_last_", "_agg_"];
-
-/// The bare names `expr` reads, each once, in order: not a member's root,
-/// a function's name or a lambda's parameter.
-fn bare_names<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
-    match expr {
-        Expr::Ident(name) => out.push(name),
-        // A member of a bare name reads the name's field, not the name; it
-        // goes to the last arm.
-        Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. }
-            if !matches!(expr.as_ref(), Expr::Ident(_)) =>
-        {
-            bare_names(expr, out);
-        }
-        Expr::Binary { left, right, .. } => {
-            bare_names(left, out);
-            bare_names(right, out);
-        }
-        Expr::Unary { expr, .. } => bare_names(expr, out),
-        Expr::Index { expr, index } => {
-            bare_names(expr, out);
-            bare_names(index, out);
-        }
-        Expr::Call { args, .. } => {
-            for arg in args {
-                let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
-                bare_names(e, out);
-            }
-        }
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            bare_names(cond, out);
-            bare_names(then_branch, out);
-            bare_names(else_branch, out);
-        }
-        Expr::Coalesce { expr, default } => {
-            bare_names(expr, out);
-            bare_names(default, out);
-        }
-        Expr::Array(items) => items.iter().for_each(|e| bare_names(e, out)),
-        Expr::Map(entries) => entries.iter().for_each(|(_, e)| bare_names(e, out)),
-        _ => {}
-    }
-}
-
 /// What the operators after the last step read as `z.k`: an alias of a
 /// step. The match carries no field of its own, so `z.k` reads nothing
 /// unless `z` is one. An event type of the stream is refused (`A.x` read
 /// nothing: a step is read through its alias), except in
 /// `.trend_aggregate()`, whose `sum_trends(Reading.value)` reads the
-/// `Reading` events; any other name is warned about. So is a bare name the
-/// match does not carry, `.where(x > 5)` for `.where(b.x > 5)`, up to the
-/// operator that makes another event of the match.
+/// `Reading` events. Any other name is refused where the checker knows the
+/// names the event holds ([`super::given`]), and warned about here where it
+/// does not.
 fn check_after(v: &mut Validator, sequence: &Sequence<'_>) {
     let steps = &sequence.steps;
     let aliases: Vec<String> = steps
@@ -687,12 +609,13 @@ fn check_after(v: &mut Validator, sequence: &Sequence<'_>) {
         .filter(|s| !s.negated)
         .filter_map(|s| s.alias.map(|a| format!("`{a}`")))
         .collect();
-    for &(op, expr, span) in &sequence.after {
+    for (&(op, expr, span), &known) in sequence.after.iter().zip(&sequence.names_known) {
+        let trend = op == ".trend_aggregate()";
         for root in sorted_roots(expr) {
             let is_type = steps.iter().any(|s| !s.negated && s.event_type == root);
             if steps.iter().any(|s| s.binds(root))
                 || v.symbols.variables.contains_key(root)
-                || (is_type && op == ".trend_aggregate()")
+                || (if is_type { trend } else { known && !trend })
             {
                 continue;
             }
@@ -723,56 +646,6 @@ fn check_after(v: &mut Validator, sequence: &Sequence<'_>) {
                 span,
                 code,
                 format!("`{op}` after the last step reads `{root}.`: {why}"),
-                hint,
-            );
-        }
-    }
-    check_bare_after(v, sequence, &aliases);
-}
-
-/// A bare name after the last step reads the match event's field of that
-/// name, and the match carries few (W034).
-fn check_bare_after(v: &mut Validator, sequence: &Sequence<'_>, aliases: &[String]) {
-    let steps = &sequence.steps;
-    for &(op, expr, span) in &sequence.reads_match {
-        let mut names = Vec::new();
-        bare_names(expr, &mut names);
-        names.sort_unstable();
-        names.dedup();
-        for name in names {
-            let carried = MATCH_FIELDS.contains(&name)
-                || MATCH_FIELD_PREFIXES.iter().any(|p| name.starts_with(p))
-                || steps.iter().any(|s| {
-                    s.binds(name)
-                        || s.alias.is_some_and(|a| {
-                            name.strip_prefix(a).is_some_and(|f| f.starts_with('_'))
-                        })
-                });
-            if carried
-                || v.symbols.variables.contains_key(name)
-                || matches!(name, "true" | "false" | "null")
-            {
-                continue;
-            }
-            let hint = match steps
-                .iter()
-                .rev()
-                .find_map(|s| s.alias.filter(|_| !s.negated))
-            {
-                Some(a) => format!(
-                    "a step's field is read through its alias, `{a}.{name}`; the steps are {}",
-                    aliases.join(", ")
-                ),
-                None => format!("end the step you mean with `as x` and read `x.{name}`"),
-            };
-            v.emit_with_hint(
-                Severity::Warning,
-                span,
-                UNDECLARED_FIELD,
-                format!(
-                    "`{op}` after the last step reads `{name}`, which the match does not carry: \
-                     it has no value"
-                ),
                 hint,
             );
         }

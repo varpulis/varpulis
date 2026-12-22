@@ -126,7 +126,7 @@ stream OrderReceived = Orders
 stream FullDebugPipeline = Orders as order
     -> Payments where order_id == order.order_id as payment
     .log(level: "info", message: "Payment matched")
-    .print("Order", order_id, "paid:", amount)
+    .print("Order", order.order_id, "paid:", payment.amount)
     .within(5m)
     .emit(
         status: "completed",

@@ -21,8 +21,8 @@
 //! is written. A field that no declaration types may hold a list, and
 //! `sum(x)` of it is not refused, but for a field of an event a closure
 //! took: `sum(b.x)` is over the events, and is that of a list the last one
-//! holds once the event declares it. An alias read alone may be given a
-//! value, and is not refused.
+//! holds once the event declares it. An alias that no call here looks at is
+//! left to [`super::given`].
 
 use std::collections::BTreeSet;
 
@@ -30,8 +30,7 @@ use super::args::render;
 use super::builtins::{
     self, Gives, Signature, AGGREGATE_FUNCTIONS, BUILTIN_FUNCTIONS, OVER_A_STEP,
 };
-use super::names::MATCH_NUMBERS;
-use super::shapes::{Reads, Shape, StepReads, Taken};
+use super::shapes::{Reads, Shape, StepReads, Taken, MATCH_NUMBERS};
 use super::suggest::{suggest, usual_name};
 use super::{Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{Arg, BinOp, Expr, UnaryOp};
@@ -80,9 +79,13 @@ const OF_NUMBERS: &[&str] = &[
 /// Where an expression is read, in the walk over it.
 #[derive(Clone, Copy)]
 pub(super) struct At<'a, 'p> {
-    mode: Mode<'a, 'p>,
+    pub(super) mode: Mode<'a, 'p>,
+    /// The expression that holds it, and whether the checks of its calls
+    /// refused it.
+    pub(super) held: Option<(&'a Expr, bool)>,
+    pub(super) used: Use<'a>,
     /// The names bound around it, by a lambda or a block.
-    bound: Option<&'a Bound<'a>>,
+    bound: Option<&'a Bound<'a, 'p>>,
     /// In the argument of an aggregate function.
     aggregated: bool,
     /// The argument of a `count(...)`, where `distinct(x)` is read.
@@ -92,9 +95,18 @@ pub(super) struct At<'a, 'p> {
     operand: bool,
 }
 
+/// What is done with the value of an expression.
+#[derive(Clone, Copy)]
+pub(super) enum Use<'a> {
+    /// It is tested, compared, computed with, or taken as a key.
+    Read,
+    /// It is given as it is, under this name in `.emit(k: v)`, or shown.
+    Given(Option<&'a str>),
+}
+
 /// [`Reads`], borrowed.
 #[derive(Clone, Copy)]
-enum Mode<'a, 'p> {
+pub(super) enum Mode<'a, 'p> {
     Step(&'a StepReads<'p>),
     Event(&'a Shape<'p>),
     Item(&'a Shape<'p>),
@@ -102,9 +114,20 @@ enum Mode<'a, 'p> {
 }
 
 /// The parameters of a lambda, or the names a block declares.
-pub(super) struct Bound<'a> {
-    names: Vec<&'a str>,
+pub(super) struct Bound<'a, 'p> {
+    names: Vec<(&'a str, Bind<'a, 'p>)>,
     outer: Option<&'a Self>,
+}
+
+/// What a name bound by a lambda or a block stands for.
+#[derive(Clone, Copy)]
+pub(super) enum Bind<'a, 'p> {
+    /// A value, of which nothing is known.
+    Value,
+    /// An event.
+    Event(&'a Shape<'p>),
+    /// A list of events, each what this one is.
+    Events(&'a Shape<'p>),
 }
 
 impl<'a, 'p> At<'a, 'p> {
@@ -116,6 +139,8 @@ impl<'a, 'p> At<'a, 'p> {
                 Reads::Item(shape) => Mode::Item(shape),
                 Reads::AtLoad => Mode::AtLoad,
             },
+            held: None,
+            used: Use::Read,
             bound: None,
             aggregated: false,
             counted: false,
@@ -123,9 +148,17 @@ impl<'a, 'p> At<'a, 'p> {
         }
     }
 
-    /// Where the expressions that `e` holds are read.
-    pub(super) fn within(self, v: &Validator, e: &Expr) -> Self {
+    /// Where the expressions that `e` holds are read. `refused`: a check of
+    /// calls refused `e`.
+    pub(super) fn within(self, v: &Validator, e: &'a Expr, refused: bool) -> Self {
         let mut at = Self {
+            held: Some((e, refused)),
+            used: match e {
+                Expr::Array(_) | Expr::Map(_) => Use::Given(None),
+                // A branch is what the whole is.
+                Expr::If { .. } => self.used,
+                _ => Use::Read,
+            },
             counted: matches!(
                 e,
                 Expr::Call { func, args }
@@ -155,23 +188,140 @@ impl<'a, 'p> At<'a, 'p> {
         at
     }
 
+    /// The same place, for a value used so.
+    pub(super) fn using(self, used: Use<'a>) -> Self {
+        Self { used, ..self }
+    }
+
     /// The names of `names`, bound in what is walked next.
-    pub(super) fn names(self, names: impl Iterator<Item = &'a str>) -> Bound<'a> {
+    pub(super) fn names(self, names: impl Iterator<Item = &'a str>) -> Bound<'a, 'p> {
         Bound {
-            names: names.collect(),
+            names: names.map(|name| (name, Bind::Value)).collect(),
             outer: self.bound,
         }
     }
 
-    pub(super) fn binding(self, bound: &'a Bound<'a>) -> Self {
+    /// The parameters of a lambda written here: that of the `.filter()` or
+    /// the `.map()` of a list of events is one of them, and that of the
+    /// matcher of a `.pattern()` the list of the window's, which it reads
+    /// under the name `events` too.
+    pub(super) fn parameters(self, v: &Validator, params: &'a [String]) -> Bound<'a, 'p> {
+        let mut bound = self.names(params.iter().map(String::as_str));
+        match (self.held, self.mode) {
+            (Some((Expr::Call { func, .. }, _)), _) => {
+                if let (Expr::Member { expr, .. }, Some((_, first))) =
+                    (func.as_ref(), bound.names.first_mut())
+                {
+                    if let Some(event) = self.events(v, expr) {
+                        *first = Bind::Event(event);
+                    }
+                }
+            }
+            (None, Mode::Event(shape)) => {
+                if let Some(events) = shape.matcher() {
+                    if let Some((_, first)) = bound.names.first_mut() {
+                        *first = Bind::Events(events);
+                    }
+                    bound.names.push(("events", Bind::Events(events)));
+                }
+            }
+            _ => {}
+        }
+        bound
+    }
+
+    pub(super) fn binding(self, bound: &'a Bound<'a, 'p>) -> Self {
         Self {
             bound: Some(bound),
             ..self
         }
     }
 
-    fn binds(self, name: &str) -> bool {
-        std::iter::successors(self.bound, |b| b.outer).any(|b| b.names.contains(&name))
+    /// What `name` stands for, bound around it.
+    pub(super) fn bind(self, name: &str) -> Option<Bind<'a, 'p>> {
+        std::iter::successors(self.bound, |bound| bound.outer)
+            .flat_map(|bound| &bound.names)
+            .find_map(|&(bound, bind)| (bound == name).then_some(bind))
+    }
+
+    pub(super) fn binds(self, name: &str) -> bool {
+        self.bind(name).is_some()
+    }
+
+    /// What each element of the list `e` is, when it is a list of events:
+    /// `collect(b)`, the parameter of a matcher, and those a `.filter()` or
+    /// a slice keeps of them.
+    fn events(self, v: &Validator, e: &Expr) -> Option<&'a Shape<'p>> {
+        match e {
+            Expr::Ident(name) => match self.bind(name)? {
+                Bind::Events(event) => Some(event),
+                Bind::Event(_) | Bind::Value => None,
+            },
+            Expr::Call { func, args } => match (func.as_ref(), args.as_slice()) {
+                (Expr::Ident(name), [Arg::Positional(Expr::Ident(alias))])
+                    if name == "collect" && !v.symbols.functions.contains_key(name) =>
+                {
+                    self.taken(alias)
+                }
+                (Expr::Member { expr, member }, _) if member == "filter" => self.events(v, expr),
+                _ => None,
+            },
+            Expr::Slice { expr, .. } => self.events(v, expr),
+            _ => None,
+        }
+    }
+
+    /// The event that `e` is: one of a list of events, or of those a step
+    /// took, `first(b)` and `b[0]`.
+    pub(super) fn event_of(self, v: &Validator, e: &Expr) -> Option<&'a Shape<'p>> {
+        if let Expr::Ident(name) = e {
+            return match self.bind(name)? {
+                Bind::Event(event) => Some(event),
+                Bind::Events(_) | Bind::Value => None,
+            };
+        }
+        let list = match e {
+            Expr::Call { func, args } => match (func.as_ref(), args.as_slice()) {
+                (Expr::Member { expr, member }, [])
+                    if matches!(member.as_str(), "first" | "last") =>
+                {
+                    expr
+                }
+                _ => element_of(v, e)?,
+            },
+            _ => element_of(v, e)?,
+        };
+        match list {
+            Expr::Ident(alias) if !self.binds(alias) => self.taken(alias),
+            list => self.events(v, list),
+        }
+    }
+
+    /// The event of the step `alias` of the match read here.
+    fn taken(self, alias: &str) -> Option<&'a Shape<'p>> {
+        match self.mode {
+            Mode::Event(shape) if !self.binds(alias) => Some(&*shape.step(alias)?.event),
+            _ => None,
+        }
+    }
+}
+
+/// The list that `e` takes one element of: `b` for `b[0]`, `first(b)` and
+/// `last(b)`.
+fn element_of<'e>(v: &Validator, e: &'e Expr) -> Option<&'e Expr> {
+    match e {
+        // `b["x"]` reads a key.
+        Expr::Index { expr, index } if !matches!(**index, Expr::Str(_)) => Some(expr),
+        Expr::Call { func, args } => match (func.as_ref(), args.as_slice()) {
+            (Expr::Ident(name), [Arg::Positional(list)])
+                if matches!(name.as_str(), "first" | "last")
+                    && !v.symbols.functions.contains_key(name) =>
+            {
+                Some(list)
+            }
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -247,7 +397,7 @@ pub(super) fn check(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
         Expr::Member { expr, member } if member == "LEN" => {
             if let Expr::Ident(alias) = expr.as_ref() {
                 if let Names::Step(step) = check.names(alias, true) {
-                    if step.closure && !step.fields.declares(member) {
+                    if step.closure && !step.event.fields.declares(member) {
                         let read = render(e);
                         check.on_a_step(&read, alias, &read, Some("LEN: int"));
                     }
@@ -328,14 +478,17 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
             return Names::Unknown;
         };
         let bound = self.at.binds(name);
-        if let Some(step) = event.step(name) {
+        // The alias of the source is before a `.` the event, also when a step
+        // of the match has that alias.
+        let of_the_source = field && event.alias == Some(name);
+        if let Some(step) = event.step(name).filter(|_| !of_the_source) {
             return if bound {
                 Names::Unknown
             } else {
                 Names::Match(step)
             };
         }
-        if let (Mode::Step(reads), false) = (self.at.mode, event.fields.declares(name)) {
+        if let (Mode::Step(reads), false) = (self.at.mode, event.holds(name)) {
             if let Some((_, step)) = reads.alias(name) {
                 return if bound {
                     Names::Unknown
@@ -358,20 +511,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
     /// The step whose event `e` is, by its alias: `b`, the last it took,
     /// and `b[0]`, `first(b)` or `last(b)`.
     fn event_of_a_step<'e>(&self, e: &'e Expr) -> Option<(&'e str, &'a Taken<'p>)> {
-        let of = match e {
-            Expr::Index { expr, index } if !matches!(**index, Expr::Str(_)) => &**expr,
-            Expr::Call { func, args } => match (func.as_ref(), args.as_slice()) {
-                (Expr::Ident(name), [Arg::Positional(of)])
-                    if matches!(name.as_str(), "first" | "last")
-                        && !self.v.symbols.functions.contains_key(name) =>
-                {
-                    of
-                }
-                _ => return None,
-            },
-            _ => e,
-        };
-        let Expr::Ident(alias) = of else {
+        let Expr::Ident(alias) = element_of(self.v, e).unwrap_or(e) else {
             return None;
         };
         match self.names(alias, true) {
@@ -439,13 +579,13 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                     return None;
                 }
                 let counted = named && step.closure && member == "LEN";
-                if member == "timestamp" || (counted && !step.fields.declares(member)) {
+                if member == "timestamp" || (counted && !step.event.fields.declares(member)) {
                     return no_list();
                 }
-                if let Some(ty) = step.fields.never_a_list(member) {
+                if let Some(ty) = step.event.fields.never_a_list(member) {
                     return Some(declared(ty));
                 }
-                (over && step.closure && !step.fields.declares_a_list(member)).then(|| {
+                (over && step.closure && !step.event.fields.declares_a_list(member)).then(|| {
                     format!(
                         "`{}` is a field of one of the events `{alias}` took",
                         render(e)
@@ -960,7 +1100,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                 if let Expr::Ident(alias) = expr.as_ref() {
                     match self.names(alias, true) {
                         Names::Match(step) => {
-                            let one = !step.closure || step.fields.declares_a_list(member);
+                            let one = !step.closure || step.event.fields.declares_a_list(member);
                             match name {
                                 "sum" | "avg" | "min" | "max" if step.numbers => return,
                                 "first" | "last" if self.refused_as(FIRST_OF_A_FIELD) => return,
@@ -978,7 +1118,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                             }
                         }
                         Names::Step(step)
-                            if step.closure && !step.fields.declares_a_list(member) =>
+                            if step.closure && !step.event.fields.declares_a_list(member) =>
                         {
                             let after = match name {
                                 "count" => format!("count({alias})"),
