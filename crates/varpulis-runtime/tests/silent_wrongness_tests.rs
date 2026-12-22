@@ -208,11 +208,10 @@ fn shipped_example_10_computes_a_real_vwap() {
 
 #[test]
 fn partition_by_alias_qualified_field_actually_partitions() {
-    // The form published in docs/usecases-webmethods.md and
-    // docs/comparisons/varpulis-vs-arroyo.md. Discarding it gives an
-    // unpartitioned SASE engine, so a Login for alice correlates with a
-    // Transfer for bob — for a detection rule, kill-chain steps crossing
-    // between users and hosts.
+    // The key read through an alias, as detection rules write it. Discarding
+    // it gives an unpartitioned SASE engine, so a Login for alice correlates
+    // with a Transfer for bob: kill-chain steps crossing between users and
+    // hosts.
     let program = r"
         event Login:
             user_id: str
