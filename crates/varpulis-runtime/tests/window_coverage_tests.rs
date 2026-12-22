@@ -274,7 +274,7 @@ fn partitioned_session_independent_timeouts() {
     w.add_shared(keyed("user", "B", 3));
 
     // At t=6: A's session (last at 0, gap 5) is over; B's (last at 3) is not.
-    let expired = w.check_expired(at(6));
+    let expired = w.close_through(at(6));
     assert_eq!(sizes(expired), vec![("A".to_string(), 1)]);
 }
 
@@ -328,16 +328,16 @@ fn partitioned_session_closes_on_the_clock() {
 }
 
 #[test]
-fn partitioned_session_check_expired_removes_partitions() {
+fn partitioned_session_close_removes_partitions() {
     let mut w = PartitionedSessionWindow::new("user".to_string(), Duration::seconds(3));
 
     w.add_shared(keyed("user", "A", 0));
 
-    let expired = w.check_expired(at(5));
+    let expired = w.close_through(at(5));
     assert_eq!(expired.len(), 1);
 
     // Nothing left to expire.
-    assert!(w.check_expired(at(10)).is_empty());
+    assert!(w.close_through(at(10)).is_empty());
 }
 
 // ============================================================================
@@ -754,17 +754,6 @@ fn session_window_end_of_input_closes_what_is_open() {
     // After the flush, nothing is left.
     assert_eq!(w.flush_shared().len(), 0);
     assert!(!w.has_open_sessions());
-}
-
-#[test]
-fn count_window_flush_columnar() {
-    let mut w = CountWindow::new(10);
-    w.add(Event::new("T").with_field("v", 1i64));
-    w.add(Event::new("T").with_field("v", 2i64));
-
-    let buf = w.flush_columnar();
-    assert_eq!(buf.len(), 2);
-    assert_eq!(w.current_count(), 0);
 }
 
 #[test]

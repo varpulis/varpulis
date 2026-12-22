@@ -213,11 +213,6 @@ pub(crate) fn code_end_in(line: &str, in_comment: &mut bool) -> Option<usize> {
     })
 }
 
-/// Remove INDENT/DEDENT markers (for clean output)
-pub fn remove_indent_markers(source: &str) -> String {
-    source.replace(INDENT, "").replace(DEDENT, "")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

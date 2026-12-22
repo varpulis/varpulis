@@ -276,7 +276,6 @@ impl Engine {
                 let merge_sources: Vec<MergeSource> = decls
                     .iter()
                     .map(|d| MergeSource {
-                        name: d.name.clone(),
                         event_type: d.source.clone(),
                         filter: d.filter.clone(),
                     })
@@ -914,10 +913,7 @@ impl Engine {
                         aggregator = aggregator.add(item.alias.clone(), func, field);
                     }
 
-                    // A window and its aggregator. The aggregator may take
-                    // a large window through its columnar path (`arrow`),
-                    // and gives the same result: the window is the same in
-                    // every build.
+                    // A window and its aggregator.
                     if let Some(ref key) = partition_key {
                         runtime_ops.push(RuntimeOp::PartitionedAggregate(
                             PartitionedAggregatorState::new(key.clone(), aggregator),
@@ -1077,7 +1073,6 @@ impl Engine {
                         .iter()
                         .any(|op| matches!(op, RuntimeOp::Window(_)) || op.is_count_window());
                     runtime_ops.push(RuntimeOp::Pattern(PatternConfig {
-                        name: def.name.clone(),
                         matcher: def.matcher.clone(),
                         windowed,
                     }));

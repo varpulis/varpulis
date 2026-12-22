@@ -24,8 +24,7 @@ FORBIDDEN = {
     "async-nats", "nats", "rdkafka", "rdkafka-sys", "rumqttc", "pulsar", "redis",
     # HTTP / server stacks
     "reqwest", "hyper", "axum", "warp", "tower", "h2",
-    # columnar aggregation, a feature of varpulis-runtime that the engine
-    # turns off
+    # columnar libraries
     "arrow", "arrow-array", "parquet",
 }
 
@@ -34,7 +33,7 @@ FORBIDDEN = {
 # feature and what its own tests and benches take.
 GATES = [
     ("varpulis-engine", ["-e", "normal"], set()),
-    ("varpulis-runtime", ["-e", "normal,dev", "--all-features"], {"arrow-array"}),
+    ("varpulis-runtime", ["-e", "normal,dev", "--all-features"], set()),
 ]
 
 

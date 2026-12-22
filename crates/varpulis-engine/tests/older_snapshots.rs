@@ -191,10 +191,6 @@ fn run(program: &mut Program, events: &[(&str, String)]) -> Vec<Out> {
 /// then goes at A's 12:00, where the run that never stopped puts it at B's
 /// 10:00:30. `G` reads it at both times: it judges lateness on B's clock
 /// alone (H23).
-///
-/// The window streams are compared in every build: with `varpulis-runtime`'s
-/// `arrow` feature a snapshot kept no tumbling window (the audit's H26), and
-/// they were left out there.
 #[test]
 fn a_snapshot_written_before_resumes_as_the_run_that_never_stopped() {
     let fixture = include_str!("fixtures/snapshots_without_placement_times.txt");

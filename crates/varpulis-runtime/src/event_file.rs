@@ -105,15 +105,6 @@ pub struct TimedEvent {
     pub time_offset_ms: u64,
 }
 
-/// Parsed event file
-#[derive(Debug, Clone)]
-pub struct EventFile {
-    /// Name/path of the file
-    pub name: String,
-    /// Parsed events with timing
-    pub events: Vec<TimedEvent>,
-}
-
 /// Event file parser
 #[derive(Debug)]
 pub struct EventFileParser;
@@ -129,20 +120,6 @@ impl EventFileParser {
             .lines()
             .filter_map(|line| lines.next(line).transpose())
             .collect()
-    }
-
-    /// Parse from a file path
-    pub fn parse_file<P: AsRef<Path>>(path: P) -> Result<EventFile, String> {
-        let path = path.as_ref();
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read file {}: {e}", path.display()))?;
-
-        let events = Self::parse(&content)?;
-
-        Ok(EventFile {
-            name: path.to_string_lossy().to_string(),
-            events,
-        })
     }
 
     /// The event of one line, or `None` for a line that holds none: an empty
