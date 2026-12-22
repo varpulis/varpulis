@@ -158,7 +158,7 @@ fn hover_stream_ops_forecast() {
     let text = "forecast params";
     let h = hover_text(text, 0, 0).unwrap();
     assert!(h.contains("forecast"));
-    assert!(h.contains("Predicts"));
+    assert!(h.contains("E090"));
 }
 
 #[test]
@@ -854,7 +854,6 @@ fn completion_after_dot() {
     assert!(labels.contains(&"emit"));
     assert!(labels.contains(&"to"));
     assert!(labels.contains(&"partition_by"));
-    assert!(labels.contains(&"forecast"));
     // `.tap()` and `.merge()` are no operators the engine runs, and it
     // refuses `.enrich()` (E103).
     for refused in ["tap", "merge", "enrich"] {
@@ -867,6 +866,7 @@ fn completion_after_dot() {
         "limit",
         "first",
         "trend_aggregate",
+        "forecast",
         "order_by",
         "join",
         "left_join",

@@ -214,7 +214,6 @@ pub(super) fn check_stream(
                 }
             }
             StreamOp::Aggregate(items) => aggregate_args(v, items, op_span),
-            StreamOp::Forecast(spec) => forecast_args(v, spec, op_span),
             StreamOp::Enrich(spec) => enrich_args(v, spec, op_span),
             StreamOp::Not(clause) if !has_sequence => {
                 v.emit_with_hint(
@@ -297,7 +296,6 @@ fn after_emit(v: &mut Validator, op: &StreamOp, span: Span, has_sequence: bool) 
         | StreamOp::Having(_)
         | StreamOp::Process(_)
         | StreamOp::Score(_)
-        | StreamOp::Forecast(_)
         | StreamOp::TrendAggregate(_)
         | StreamOp::Pattern(_)
         | StreamOp::On(_)
@@ -678,8 +676,8 @@ fn written_twice(
 
 /// The name of an operator that acts on the events that reach it, or
 /// `None` for one that sets how the stream runs (`.within()`, a mode, a
-/// partition), and for `.where()`, which before a `->` filters the step it
-/// follows.
+/// partition), for `.where()`, which before a `->` filters the step it
+/// follows, and for `.forecast()`, refused wherever it is (E090).
 fn acts_on_events(op: &StreamOp) -> Option<&'static str> {
     Some(match op {
         StreamOp::Where(_)
@@ -691,7 +689,8 @@ fn acts_on_events(op: &StreamOp) -> Option<&'static str> {
         | StreamOp::AllowedLateness(_)
         | StreamOp::SelectionMode(_)
         | StreamOp::EmissionMode(_)
-        | StreamOp::Context(_) => return None,
+        | StreamOp::Context(_)
+        | StreamOp::Forecast => return None,
         StreamOp::Emit { .. } => ".emit()",
         StreamOp::Select(_) => ".select()",
         StreamOp::Window(_) => ".window()",
@@ -704,7 +703,6 @@ fn acts_on_events(op: &StreamOp) -> Option<&'static str> {
         StreamOp::Process(_) => ".process()",
         StreamOp::Alert(_) => ".alert()",
         StreamOp::Score(_) => ".score()",
-        StreamOp::Forecast(_) => ".forecast()",
         StreamOp::TrendAggregate(_) => ".trend_aggregate()",
         StreamOp::Pattern(_) => ".pattern()",
         StreamOp::On(_) => ".on()",
@@ -841,7 +839,7 @@ fn join_keys(
 
 /// What the engine runs on a join's matches: each match goes through
 /// `.where()`, `.select()`, `.emit()`, `.to()` and the like. It skipped
-/// `.print()`, `.log()`, `.pattern()` and `.forecast()` there, and ran
+/// `.print()`, `.log()` and `.pattern()` there, and ran
 /// `.aggregate()` on each match alone, since the join's `.window()` keeps
 /// the sources' events for matching and no window gathers the matches
 /// (H36). Each is refused (E016).
@@ -861,7 +859,6 @@ fn join_ops(v: &mut Validator, ops: &[StreamOp], op_spans: &[Span], span: Span) 
             StreamOp::Print(_) => (".print()", "the engine skips it after a join"),
             StreamOp::Log(_) => (".log()", "the engine skips it after a join"),
             StreamOp::Pattern(_) => (".pattern()", "the engine skips it after a join"),
-            StreamOp::Forecast(_) => (".forecast()", "the engine skips it after a join"),
             _ => continue,
         };
         let mut hint =
@@ -880,78 +877,6 @@ fn join_ops(v: &mut Validator, ops: &[StreamOp], op_spans: &[Span], span: Span) 
             format!("`{name}` on a join: {why}"),
             hint,
         );
-    }
-}
-
-/// The arguments of `.forecast()`, read once, at load. Each one the engine
-/// could not read fell back to its mode's default: `confidence: "high"`,
-/// `horizon: 5` or `mode: "fastest"` ran as if not written.
-fn forecast_args(v: &mut Validator, spec: &crate::ast::ForecastSpec, span: Span) {
-    let refuse = |v: &mut Validator, written: String, takes: &str| {
-        v.emit_with_hint(
-            Severity::Error,
-            span,
-            OUT_OF_RANGE,
-            format!("`.forecast({written})`: the engine does not read this value"),
-            format!("it takes {takes}"),
-        );
-    };
-    if let Some(e) = &spec.confidence {
-        let probability = match args::literal(e) {
-            Some(Expr::Int(n)) => Some(n as f64),
-            Some(Expr::Float(f)) => Some(f),
-            _ => None,
-        };
-        if !probability.is_some_and(|p| (0.0..=1.0).contains(&p)) {
-            refuse(
-                v,
-                format!("confidence: {}", args::render(e)),
-                "a probability from 0 to 1: `confidence: 0.8`",
-            );
-        }
-    }
-    if let Some(e) = &spec.horizon {
-        if duration(v, e, ".forecast(horizon: {})", span) == Some(0) {
-            refuse(
-                v,
-                format!("horizon: {}", args::render(e)),
-                "a duration above zero",
-            );
-        }
-    }
-    for (name, e, takes) in [
-        ("warmup", &spec.warmup, 0..=i64::MAX),
-        // 0 reads no context, a model of order zero, which the engine runs.
-        // A deeper context than the bound is a size the program would set.
-        ("max_depth", &spec.max_depth, 0..=args::FORECAST_MAX_DEPTH),
-    ] {
-        let Some(e) = e else { continue };
-        if !matches!(args::literal(e), Some(Expr::Int(n)) if takes.contains(&n)) {
-            refuse(
-                v,
-                format!("{name}: {}", args::render(e)),
-                &args::whole_number(&takes),
-            );
-        }
-    }
-    for (name, e) in [("hawkes", &spec.hawkes), ("conformal", &spec.conformal)] {
-        let Some(e) = e else { continue };
-        if !matches!(e, Expr::Bool(_)) {
-            refuse(
-                v,
-                format!("{name}: {}", args::render(e)),
-                "`true` or `false`",
-            );
-        }
-    }
-    if let Some(e) = &spec.mode {
-        if !matches!(e, Expr::Str(m) if matches!(m.as_str(), "fast" | "balanced" | "accurate")) {
-            refuse(
-                v,
-                format!("mode: {}", args::render(e)),
-                "\"fast\", \"balanced\" or \"accurate\"",
-            );
-        }
     }
 }
 

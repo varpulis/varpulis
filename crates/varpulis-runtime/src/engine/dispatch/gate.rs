@@ -22,7 +22,6 @@
 //! - a join's pair: the time of the later of its two events;
 //! - `.select()`, `.emit()`, `.emit as`: the time of the event they take;
 //! - `.score()`: a copy of the event it takes, with the fields it adds;
-//! - a forecast: the time of the event its stream runs on;
 //! - a `.trend_aggregate()` result: the time of the event it runs on;
 //! - an `emit` in a function that `.process()` calls: the time of the
 //!   event the function runs on;

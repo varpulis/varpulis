@@ -1,8 +1,7 @@
 # Varpulis vs Timeplus Proton — benchmark suite
 
 Reproducible head-to-head benchmark of Varpulis and Timeplus Proton on identical
-workloads. The numbers cited in [`docs/comparisons/varpulis-vs-proton.md`](../../docs/comparisons/varpulis-vs-proton.md)
-come from this suite.
+workloads.
 
 ## Methodology
 
@@ -36,7 +35,7 @@ come from this suite.
 - Stream-stream joins (scenario 3): the join semantics across the two engines
   are not yet apples-to-apples.
 - Multi-stage pipelines (scenario 4): planned, not yet wired up.
-- Native pattern detection workloads (sequence, Kleene closure, forecasting):
+- Native pattern detection workloads (sequence, Kleene closure):
   Proton has no native implementation, so the comparison would be Varpulis's
   NFA vs a hand-coded JavaScript UDAF — not engine-vs-engine.
 

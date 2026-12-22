@@ -478,15 +478,10 @@ fn op_to_node_info(op: &StreamOp) -> (String, String, serde_json::Value) {
                 "batch_size": spec.batch_size,
             }),
         ),
-        StreamOp::Forecast(spec) => (
+        StreamOp::Forecast => (
             ".forecast(...)".to_string(),
             "forecast".to_string(),
-            serde_json::json!({
-                "confidence": spec.confidence.as_ref().map(expr_to_short_string),
-                "horizon": spec.horizon.as_ref().map(expr_to_short_string),
-                "warmup": spec.warmup.as_ref().map(expr_to_short_string),
-                "max_depth": spec.max_depth.as_ref().map(expr_to_short_string),
-            }),
+            serde_json::json!({}),
         ),
         StreamOp::Enrich(spec) => (
             format!(".enrich({})", spec.connector_name),

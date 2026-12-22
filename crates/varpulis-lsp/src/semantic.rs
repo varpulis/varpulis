@@ -282,14 +282,6 @@ fn match_token_ctx(s: &str, after_dot: bool) -> Option<(usize, u32)> {
         "baseline_energy",
         "baseline_volume",
         "ema",
-        "forecast",
-        "forecast_probability",
-        "forecast_confidence",
-        "forecast_time",
-        "forecast_state",
-        "forecast_context_depth",
-        "forecast_lower",
-        "forecast_upper",
         "enrich",
         "enrich_status",
         "enrich_latency_ms",
@@ -308,18 +300,8 @@ fn match_token_ctx(s: &str, after_dot: bool) -> Option<(usize, u32)> {
         }
     }
 
-    // Forecast/enrich built-in variables (not function calls, just identifiers)
-    let builtin_vars = [
-        "forecast_probability",
-        "forecast_confidence",
-        "forecast_time",
-        "forecast_state",
-        "forecast_context_depth",
-        "forecast_lower",
-        "forecast_upper",
-        "enrich_status",
-        "enrich_latency_ms",
-    ];
+    // Enrich built-in variables (not function calls, just identifiers)
+    let builtin_vars = ["enrich_status", "enrich_latency_ms"];
 
     for var in builtin_vars {
         if s.starts_with(var)

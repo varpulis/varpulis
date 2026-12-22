@@ -20,14 +20,13 @@ unit ([ADR-008](adr/008-engine-only-platform-retired.md)).
 - [Windows and aggregations](reference/windows-aggregations.md), [joins](reference/joins.md),
   [outer joins](tutorials/outer-joins-tutorial.md).
 - [Trend aggregation](reference/trend-aggregation.md) (Hamlet, [ADR-005](adr/005-hamlet-trend-aggregation.md),
-  refused at load until it is rewritten),
-  [forecasting](architecture/forecasting.md) (prediction suffix trees).
+  refused at load until it is rewritten).
 
-## Scenarios and comparisons
+## Scenarios and benchmarks
 
 - [Scenarios](scenarios/) — fraud, kill chains, insider trading, patient safety, predictive maintenance.
 - [SIEM evasion lab](siem-evasion-lab-01-psexec.md) — four articles on detections that survive evasion.
-- [Comparisons](comparisons/varpulis-vs-flink.md) — Flink, Proton, Arroyo, Kafka Streams, Esper; [benchmarks](spec/benchmarks.md).
+- [Benchmarks](spec/benchmarks.md) — performance objectives and measured figures.
 
 ## Reference
 

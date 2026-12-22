@@ -104,7 +104,6 @@ fn visit_op(op: &RuntimeOp, cfg: &mut SequenceMatchConfig) {
         | RuntimeOp::Sequence(_)
         | RuntimeOp::TrendAggregate(_)
         | RuntimeOp::Score(_)
-        | RuntimeOp::Forecast(_)
         | RuntimeOp::Alert(_) => {}
     }
 }

@@ -180,7 +180,7 @@ fn translate_ops(ops: &[StreamOp]) -> Result<Vec<LogicalOp>, String> {
             StreamOp::Concurrent(args) => LogicalOp::Concurrent(args.clone()),
             StreamOp::Pattern(def) => LogicalOp::Pattern(def.clone()),
             StreamOp::Score(spec) => LogicalOp::Score(spec.clone()),
-            StreamOp::Forecast(spec) => LogicalOp::Forecast(spec.clone()),
+            StreamOp::Forecast => LogicalOp::Forecast,
             StreamOp::Enrich(spec) => LogicalOp::Enrich(spec.clone()),
             StreamOp::Alert(args) => LogicalOp::Alert(args.clone()),
             StreamOp::TrendAggregate(items) => LogicalOp::TrendAggregate(items.clone()),
@@ -330,5 +330,21 @@ mod tests {
         assert!(text.contains("[0] Alerts"));
         assert!(text.contains("Filter"));
         assert!(text.contains("Emit"));
+    }
+
+    /// The plan is of any program that parses, so it names the operators the
+    /// load refuses (E090) as it names the others.
+    #[test]
+    fn test_explain_names_the_operators_the_load_refuses() {
+        let program = varpulis_parser::parse(
+            "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(confidence: 0.7)\n    \
+             .limit(3)\n    .trend_aggregate(n: count_trends())\n",
+        )
+        .unwrap();
+        let text = logical_plan(&program).unwrap().explain();
+        assert!(
+            text.ends_with("Op 2: Forecast\n    Op 3: Limit\n    Op 4: TrendAggregate(1 fields)\n"),
+            "{text}"
+        );
     }
 }
