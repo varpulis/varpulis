@@ -147,10 +147,14 @@ impl Engine {
                     "Registering stream {} from connector {} for event type {}",
                     name, connector_name, event_type
                 );
+                let topic = output::topic_of(params, declared.get(connector_name.as_str()))
+                    .map_err(|why| {
+                        super::error::EngineError::Compilation(format!("stream '{name}': {why}"))
+                    })?;
                 self.source_bindings.push(SourceBinding {
                     connector_name: connector_name.clone(),
                     event_type: event_type.clone(),
-                    topic_override: output::topic_of(params, declared.get(connector_name.as_str())),
+                    topic_override: topic,
                     extra_params: output::other_params(params),
                 });
                 self.router.add_route(event_type, name);
@@ -397,6 +401,7 @@ impl Engine {
             filters_without_value: 0,
             calls_cut: 0,
             values_left_out: 0,
+            outputs_without_topic: 0,
             statements_without_value: 0,
         };
         stream.place_aggregates();
@@ -1062,7 +1067,9 @@ impl Engine {
                     params,
                 } => {
                     let to = output::To::new(name, connector_name, params, declared);
-                    runtime_ops.push(RuntimeOp::To(to));
+                    runtime_ops.push(RuntimeOp::To(to.map_err(|why| {
+                        super::error::EngineError::Compilation(format!("stream '{name}': {why}"))
+                    })?));
                 }
                 StreamOp::Process(expr) => {
                     runtime_ops.push(RuntimeOp::Process(expr.clone()));

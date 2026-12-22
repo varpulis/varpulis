@@ -224,6 +224,12 @@ fn what_a_run_lost_is_said() {
             Some(("values_left_out", 2)),
         ),
         (
+            "connector Bus = nats(url: \"nats://127.0.0.1:9\")\n\n\
+             stream S = A\n    .to(Bus, topic: \"alerts.\" + zone)\n",
+            "A { v: 1 }\nA { v: 2, zone: \"eu\" }\nA { v: 3 }\n",
+            Some(("outputs_without_topic", 2)),
+        ),
+        (
             "stream S = A\n    .where(w > 1)\n    .emit(v: v)\n",
             "A { v: 1 }\n",
             Some(("filters_without_value", 1)),

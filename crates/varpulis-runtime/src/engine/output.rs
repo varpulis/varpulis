@@ -14,11 +14,12 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use varpulis_core::ast::{ConfigValue, ConnectorParam};
+use varpulis_core::ast::ConnectorParam;
+use varpulis_core::validate::args::{topic_parts, TopicPart};
 
-use super::evaluator::{self, TopicPart};
-use super::pipeline;
+use super::sequence_analysis::AskedAfter;
 use super::types::{RuntimeOp, SinkBinding};
+use super::{evaluator, pipeline};
 use crate::event::{Event, SharedEvent};
 
 /// The parameter that names a topic.
@@ -28,18 +29,27 @@ const TOPIC: &str = "topic";
 /// `.to()` that names none.
 pub type DeclaredTopics<'p> = FxHashMap<&'p str, String>;
 
-/// The topic `params` name for every event, a name being its own text, as a
-/// `connector` or a `.from()` names one, and `declared` when they name none.
-/// One that has no text (a duration, a list, a concatenation of anything but
-/// strings) is none.
-pub fn topic_of(params: &[ConnectorParam], declared: Option<&String>) -> Option<String> {
-    let Some(topic) = params.iter().find(|param| param.name == TOPIC) else {
-        return declared.cloned();
+/// The parts of the topic `params` name, when they name one. `Err`, with what
+/// is wrong, for a value that is the topic of no event ([`topic_parts`]).
+fn own_topic(params: &[ConnectorParam]) -> Result<Option<Vec<TopicPart>>, String> {
+    let own = params.iter().find(|param| param.name == TOPIC);
+    own.map(|param| topic_parts(&param.value)).transpose()
+}
+
+/// The topic the parameters of a `connector` or a `.from()` name, where a
+/// name is its own text, and `declared` when they name none. `Err` as
+/// [`own_topic`] gives it.
+pub fn topic_of(
+    params: &[ConnectorParam],
+    declared: Option<&String>,
+) -> Result<Option<String>, String> {
+    let text = |part: &TopicPart| match part {
+        TopicPart::Text(text) | TopicPart::Name(text) => text.clone(),
     };
-    match &topic.value {
-        ConfigValue::Concat(parts) if parts.iter().any(|part| part.as_string().is_none()) => None,
-        topic => topic.to_value().key_text().map(|text| text.into_owned()),
-    }
+    Ok(match own_topic(params)? {
+        Some(parts) => Some(parts.iter().map(text).collect()),
+        None => declared.cloned(),
+    })
 }
 
 /// The other parameters of a `.from()` or a `.to()`, each as text.
@@ -64,6 +74,10 @@ pub struct Route {
     /// an `.emit()` or a `.process()` makes have their type, and a result has
     /// its own at the end of the pipeline.
     named: bool,
+    /// The fields the event leaves out as it goes out: those a match carries
+    /// for the operators after the `.to()` alone. So what a `.to()` gives does
+    /// not depend on what stands after it.
+    later: Option<AskedAfter>,
 }
 
 impl Route {
@@ -74,6 +88,7 @@ impl Route {
             sink: None,
             topic: Vec::new(),
             named: false,
+            later: None,
         })
     }
 
@@ -88,14 +103,14 @@ impl Route {
     }
 
     /// Give the host `events` this way. One whose topic has no value is not
-    /// given, and counts in `values_left_out`; nor is one whose topic was
-    /// cut, which counts in `calls_cut`.
+    /// given, and counts in `outputs_without_topic`; nor is one whose topic
+    /// was cut, which counts in `calls_cut`.
     pub fn give(
         self: &Arc<Self>,
         events: &[SharedEvent],
         given: &mut OutgoingEvents,
         calls_cut: &mut u64,
-        values_left_out: &mut u64,
+        outputs_without_topic: &mut u64,
     ) {
         let outgoing = |event: &SharedEvent, topic| Outgoing {
             event: Arc::clone(event),
@@ -103,16 +118,19 @@ impl Route {
             topic,
         };
         if self.topic.is_empty() {
-            given.extend(events.iter().map(|event| outgoing(event, None)));
+            for event in events {
+                given.push(outgoing(event, None));
+            }
             return;
         }
-        let (cuts, left_out) = (evaluator::calls_cut(), evaluator::values_left_out());
-        given.extend(events.iter().filter_map(|event| {
-            let topic = evaluator::topic(&self.topic, event)?;
-            Some(outgoing(event, Some(topic)))
-        }));
+        let cuts = evaluator::calls_cut();
+        for event in events {
+            let topic = evaluator::topic(&self.topic, event, outputs_without_topic);
+            if topic.is_some() {
+                given.push(outgoing(event, topic));
+            }
+        }
         *calls_cut += evaluator::calls_cut() - cuts;
-        *values_left_out += evaluator::values_left_out() - left_out;
     }
 }
 
@@ -126,63 +144,44 @@ pub struct To {
 }
 
 impl To {
-    /// `.to(connector, params)` of `stream`, whose place [`place`] sets.
+    /// `.to(connector, params)` of `stream`, whose place [`place`] sets. `Err`
+    /// as [`own_topic`] gives it.
     pub fn new(
         stream: &str,
         connector: &str,
         params: &[ConnectorParam],
         declared: &DeclaredTopics<'_>,
-    ) -> Self {
-        let text = |text: &str| TopicPart::Text(text.into());
-        let part = |part: &ConfigValue| match part {
-            ConfigValue::Str(s) => text(s),
-            ConfigValue::Ident(field) => TopicPart::Field(field.as_str().into()),
-            _ => TopicPart::NoText,
+    ) -> Result<Self, String> {
+        let own = own_topic(params)?;
+        // The same for every event when it is made of texts alone.
+        let text = |part: &TopicPart| match part {
+            TopicPart::Text(text) => Some(text.clone()),
+            TopicPart::Name(_) => None,
         };
-        let own = params.iter().find(|param| param.name == TOPIC);
-        let mut parts = match own.map(|param| &param.value) {
-            None => declared
-                .get(connector)
-                .map(|topic| text(topic))
-                .into_iter()
-                .collect(),
-            Some(ConfigValue::Concat(parts)) => parts.iter().map(part).collect(),
-            Some(name @ ConfigValue::Ident(_)) => vec![part(name)],
-            Some(value) => {
-                let topic = value.to_value();
-                vec![topic
-                    .key_text()
-                    .map_or(TopicPart::NoText, |topic| text(&topic))]
-            }
+        let (topic, computed) = match own {
+            None => (declared.get(connector).cloned(), Vec::new()),
+            Some(parts) => match parts.iter().map(text).collect::<Option<String>>() {
+                Some(topic) => (Some(topic), Vec::new()),
+                None => (None, parts),
+            },
         };
-        // The same for every event when it is made of strings alone.
-        let texts: Option<String> = parts
-            .iter()
-            .map(|part| match part {
-                TopicPart::Text(text) => Some(&**text),
-                _ => None,
-            })
-            .collect();
-        let topic = texts.filter(|_| !parts.is_empty());
-        if topic.is_some() {
-            parts.clear();
-        }
         let sink = SinkBinding {
             stream: stream.to_string(),
             connector_name: connector.to_string(),
             topic,
-            dynamic_topic: !parts.is_empty(),
-            extra_params: other_params(params),
+            dynamic_topic: !computed.is_empty(),
+            extra_params: Arc::new(other_params(params)),
         };
-        Self {
+        Ok(Self {
             route: Arc::new(Route {
                 stream: Arc::from(stream),
                 sink: Some(sink),
-                topic: parts,
+                topic: computed,
                 named: false,
+                later: None,
             }),
             last: false,
-        }
+        })
     }
 }
 
@@ -198,11 +197,16 @@ pub fn place(stream: &Arc<str>, ops: &mut [RuntimeOp]) -> Option<Arc<Route>> {
     });
     let mut results = None;
     let mut named = true;
-    for (i, op) in ops.iter_mut().enumerate() {
-        match op {
+    // The place of the sequence whose matches come this far, when they do.
+    let mut matches = None;
+    for i in 0..ops.len() {
+        let (before, rest) = ops.split_at_mut(i);
+        match &mut rest[0] {
             RuntimeOp::To(to) => {
                 to.last = last == Some(i);
-                Arc::make_mut(&mut to.route).named = named && !to.last;
+                let route = Arc::make_mut(&mut to.route);
+                route.named = named && !to.last;
+                route.later = matches.and_then(|sequence| AskedAfter::new(&before[sequence..]));
                 results = Some(if to.last {
                     Arc::clone(&to.route)
                 } else {
@@ -210,22 +214,23 @@ pub fn place(stream: &Arc<str>, ops: &mut [RuntimeOp]) -> Option<Arc<Route>> {
                 });
             }
             RuntimeOp::Emit(_) | RuntimeOp::EmitExpr(_) | RuntimeOp::Process(_) => {
-                named = false;
+                (named, matches) = (false, None);
                 results = Some(Route::without_to(Arc::clone(stream)));
             }
             // They build events of their own.
+            RuntimeOp::Sequence(_) => (named, matches) = (true, Some(i)),
             RuntimeOp::Aggregate(_)
             | RuntimeOp::PartitionedAggregate(_)
-            | RuntimeOp::Sequence(_)
-            | RuntimeOp::TrendAggregate(_) => named = true,
-            // They pass on the events they take, whole or in part.
+            | RuntimeOp::TrendAggregate(_) => (named, matches) = (true, None),
+            // It passes on the events it takes with the fields it names.
+            RuntimeOp::Select(_) => matches = None,
+            // They pass on the events they take.
             RuntimeOp::WhereClosure(_)
             | RuntimeOp::WhereExpr(_)
             | RuntimeOp::Having(_)
             | RuntimeOp::Window(_)
             | RuntimeOp::PartitionedWindow(_)
             | RuntimeOp::PartitionedSlidingCountWindow(_)
-            | RuntimeOp::Select(_)
             | RuntimeOp::Pattern(_)
             | RuntimeOp::Score(_)
             | RuntimeOp::Print(_)
@@ -260,9 +265,17 @@ impl Outgoing {
     /// event's input event is done, and comes off its bytes (see
     /// `evaluator::hold_copy`): `None` past them, the copy not made.
     pub fn into_output(self) -> Option<Output> {
-        let mut event = match Arc::try_unwrap(self.event) {
-            Ok(event) => event,
-            Err(shared) => pipeline::copied(&shared)?,
+        let later = self.route.later.as_ref();
+        let mut event = match (Arc::try_unwrap(self.event), later) {
+            (Ok(event), None) => event,
+            (Ok(mut event), Some(later)) => {
+                event.data.retain(|name, _| !later.names(name));
+                event
+            }
+            (Err(shared), None) => pipeline::copied(&shared)?,
+            (Err(shared), Some(later)) => {
+                pipeline::copied_fields(&shared, |name| !later.names(name))?
+            }
         };
         if self.route.named {
             event.event_type = Arc::clone(&self.route.stream);

@@ -272,13 +272,25 @@ pub(super) fn copied(event: &Event) -> Option<Event> {
     evaluator::hold_copy(event).then(|| event.clone())
 }
 
+/// A copy of `event` with the fields `kept` takes alone, held as [`copied`]
+/// holds one: the others cost nothing.
+pub(super) fn copied_fields(event: &Event, kept: impl Fn(&str) -> bool) -> Option<Event> {
+    let fields = event.data.iter().filter(|(name, _)| kept(name));
+    evaluator::hold_copy_of(&event.event_type, fields.clone()).then(|| Event {
+        event_type: Arc::clone(&event.event_type),
+        timestamp: event.timestamp,
+        data: fields
+            .map(|(name, value)| (Arc::clone(name), value.clone()))
+            .collect(),
+    })
+}
+
 /// A copy of `event` with the fields of `added`, as a `.score()` passes it
-/// on, held until its input event is done (see
-/// [`evaluator::hold_copy_with`]): `None`, counted in `calls_cut`, past the
-/// bytes that input event has left.
+/// on, held as [`copied`] holds one.
 #[cfg(feature = "onnx")]
 fn copied_with(event: &Event, added: Vec<(Arc<str>, Value)>) -> Option<Event> {
-    if !evaluator::hold_copy_with(event, &added) {
+    let fields = added.iter().map(|(name, value)| (name, value));
+    if !evaluator::hold_copy_of(&event.event_type, event.data.iter().chain(fields)) {
         return None;
     }
     let mut copy = event.clone();
@@ -1317,8 +1329,8 @@ pub fn execute_pipeline_sync(
         // results go by the last one, below.
         if let RuntimeOp::To(to) = op {
             if !to.last {
-                let (cut, left_out) = (&mut stream.calls_cut, &mut stream.values_left_out);
-                to.route.give(&current_events, &mut given, cut, left_out);
+                let (cut, lost) = (&mut stream.calls_cut, &mut stream.outputs_without_topic);
+                to.route.give(&current_events, &mut given, cut, lost);
             }
             continue;
         }
@@ -1369,8 +1381,8 @@ pub fn execute_pipeline_sync(
         renamed
     };
     if let Some(route) = &stream.gives {
-        let (cut, left_out) = (&mut stream.calls_cut, &mut stream.values_left_out);
-        route.give(&output_events, &mut given, cut, left_out);
+        let (cut, lost) = (&mut stream.calls_cut, &mut stream.outputs_without_topic);
+        route.give(&output_events, &mut given, cut, lost);
     }
 
     Ok(StreamProcessResult {

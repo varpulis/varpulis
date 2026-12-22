@@ -66,8 +66,9 @@ for payload in my_bus.next_batch() {
   they went past their budget of steps or bytes or past what their input
   event had left, or because a list or map nested past 64 levels
   (`calls_cut`), values left out of an `.emit()` or
-  an aggregate because their expression had none, and events a `.to()` did
-  not give because their topic had none (`values_left_out`),
+  an aggregate because their expression had none (`values_left_out`),
+  events a `.to()` did not give because the topic it computes had no value
+  on them (`outputs_without_topic`: each is an output that goes nowhere),
   statements of a function body that decided on a value they lacked (an
   `if`, an `elif` or a `while` whose condition did not hold for want of a
   value, a `for` over a range whose bound had no value as an integer or

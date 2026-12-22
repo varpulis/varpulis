@@ -195,9 +195,20 @@ A stream gives its host each event a `.to()` takes, as it is where that
   with one `.to()`, at its end, gives each result once, by it.
 - `Emit::sink` holds the topic of its event: the one the `.to()` names, or
   computes for it (`topic: region`, `topic: "events-" + region`, and
-  `dynamic_topic` is true), else the one its connector declares. An event
-  whose computed topic has no value gives no `Emit` by that `.to()`, and
-  counts in `values_left_out`.
+  `dynamic_topic` is true), else the one its connector declares.
+- An event whose computed topic has no value gives no `Emit` by that `.to()`:
+  `topic: region` on an event without `region`, or where `region` holds null,
+  or `topic: "events-" + region` where `region` is missing or is not a
+  string. It counts in a counter of its own, `outputs_without_topic` of
+  `LossCounters`: an output that goes nowhere. A host that reports its
+  counters by name adds it.
+- A topic that no event could have is refused at load (E061), in a
+  `connector`, a `.from()` and a `.to()`: null, a duration, a list, a map, and
+  in a concatenation a part of the program that is not a string
+  (`"shard-" + N` where `N` is a constant of 3: write `const N = "3"`). So
+  is, in any parameter of the three, a null, or a constant whose value is
+  null, a timestamp or no literal (`const SITE = upper("eu")`): write the
+  value as a string.
 - The `topic:` of a `connector` is that of its `.from()`s and of its `.to()`s
   that name none, in `SourceBinding::topic_override` and in
   `SinkBinding::topic`, and strings joined by `+` (`topic: "in." + "eu"`)
@@ -208,9 +219,12 @@ A stream gives its host each event a `.to()` takes, as it is where that
   order written: its name, its type, and its parameters with their values.
   They can hold a credential, so a host does not log them.
 - `SinkBinding::extra_params` gives the other parameters of the `.to()`
-  (`qos: 1`), as `SourceBinding::extra_params` gives those of a `.from()`,
-  and `SinkBinding` is `#[non_exhaustive]`. Both give a duration or a list as
-  the program writes it (`linger: 5s` is `"5s"`).
+  (`qos: 1`), as `SourceBinding::extra_params` gives those of a `.from()`, in
+  an `Arc` that every `Emit` of that `.to()` shares, and `SinkBinding` is
+  `#[non_exhaustive]`. Both give a duration or a list as the program writes
+  it (`linger: 5s` is `"5s"`).
+- `{program:?}` writes each source and each sink of a `Program` with its
+  connector and its topic, and no other parameter.
 - `Program::sinks()` and `Engine::sink_bindings()` list every `.to()` in the
   order the program writes them.
 - `process_batch_sync_collect` and `take_collected_outputs` of
@@ -1014,11 +1028,6 @@ An operation has a value or none. An expression without a value makes a
   `to_string` writes it. Null, a list, a map, a timestamp and a duration
   give no text, and the topic or the key has no value. Two values with the
   same text are one key.
-- An event whose `.to()` topic has no value is not sent to that connector,
-  and counts in `values_left_out`: `topic: region` on an event without
-  `region`, or where `region` holds null, or `topic: "events-" + region`
-  where `region` is missing or is not a string. The stream outputs the
-  event, and the operators after the `.to()` read it.
 - An `.enrich()` key without a value looks nothing up and caches nothing,
   and counts in `values_left_out`. The event goes on as after a failed
   lookup: with the fallback, `enrich_status` `"error"` and
@@ -1605,7 +1614,8 @@ the snapshot. This holds for the snapshots this version writes.
   them the stream's name, `.emit as T()` the type `T`.
   `Program` gives them in an `Emit` whose `stream` is the stream's name,
   whether a stream reads them or not, and a Vejas detect unit publishes
-  them on `<root>.detect.<unit>.<stream>` when the `.to()` names no topic.
+  them on `<root>.detect.<unit>.<stream>` when neither the `.to()` nor its
+  connector names a topic.
   A consumer that took them under the type a function emits there takes
   them under the stream's name.
 - A stream may read a type a function emits without an `event`

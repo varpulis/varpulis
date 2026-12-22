@@ -64,6 +64,9 @@ pub struct Losses {
     /// aggregate skipped (`max(x ** 2)` past the integers). Once per value
     /// at each operator that leaves it out.
     pub values_left_out: u64,
+    /// Events a `.to()` did not give because the topic it computes had no
+    /// value on them. Once per event at each `.to()`.
+    pub outputs_without_topic: u64,
     /// Statements of a function body that decided on a value they lacked:
     /// an `if`, an `elif` or a `while` whose condition does not hold for
     /// want of a value (it is not `true` or `false`, or it is `false`
@@ -278,6 +281,7 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
         timer_periods_skipped: l.timer_periods_skipped,
         calls_cut: l.calls_cut,
         values_left_out: l.values_left_out,
+        outputs_without_topic: l.outputs_without_topic,
         statements_without_value: l.statements_without_value,
         times_unreadable: l.times_unreadable,
         late_events: l.late_events,

@@ -205,11 +205,18 @@ pub struct Program {
 }
 
 impl std::fmt::Debug for Program {
-    /// Without its connectors, whose parameters can hold a credential.
+    /// Each source as its event type, its connector and its topic, and each
+    /// sink as its stream, its connector and its topic. No other parameter
+    /// the program writes is there, nor its connectors: one can be a
+    /// credential.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sources = self.sources.iter();
+        let sources = sources.map(|s| (&s.event_type, &s.connector_name, &s.topic_override));
+        let sinks = self.sinks.iter();
+        let sinks = sinks.map(|s| (&s.stream, &s.connector_name, &s.topic));
         f.debug_struct("Program")
-            .field("sources", &self.sources)
-            .field("sinks", &self.sinks)
+            .field("sources", &Vec::from_iter(sources))
+            .field("sinks", &Vec::from_iter(sinks))
             .field("vpl_bytes", &self.source_text.len())
             .finish_non_exhaustive()
     }
@@ -256,7 +263,7 @@ pub struct Emit {
     /// drop.
     ///
     /// An event whose computed topic has no value is not given by that
-    /// `.to()`, and counts in [`LossCounters::values_left_out`].
+    /// `.to()`, and counts in [`LossCounters::outputs_without_topic`].
     pub sink: Option<SinkBinding>,
     /// The event itself. Its `event_type` is the stream name, the type the
     /// stream's `.emit as T` names, or, for an event a function's `emit`
@@ -436,8 +443,9 @@ impl Program {
     /// bytes ([`Program::eval_budget`]) or past what their input event had
     /// left ([`Program::event_budget`]), or because a list or map nested
     /// too deep (`calls_cut`), values left out of an `.emit()` or
-    /// an aggregate because their expression had none, and events a `.to()`
-    /// did not give because their topic had none (`values_left_out`),
+    /// an aggregate because their expression had none (`values_left_out`),
+    /// events a `.to()` did not give because the topic it computes had no
+    /// value on them (`outputs_without_topic`),
     /// statements of a function body that decided on a value they lacked: an
     /// `if`, an `elif` or a `while` whose condition did not hold for want of
     /// a value (it was not `true` or `false`, or it was `false` because a

@@ -71,6 +71,14 @@ A parameter is a string unless the table says otherwise. Its value may be a
 other name written without quotes is its own text (`host: localhost`), except
 in the topic of a `.to()`, where it is a field of the event.
 
+A value that no parameter can hold is refused (E061), whatever the connector's
+type: null, and a constant whose value is null, a timestamp or no literal
+(`const SITE = upper("eu")`). So is a topic that has no text. A topic is a
+string, strings joined by `+` (`topic: "in." + SITE`), or a number or a
+boolean, whose text is the one `to_string` writes; in a `.to()` it may name
+fields of the event too
+([The topic of a `.to()`](syntax.md#the-topic-of-a-to)).
+
 ## What the host reads
 
 | In `varpulis-engine` | Gives |

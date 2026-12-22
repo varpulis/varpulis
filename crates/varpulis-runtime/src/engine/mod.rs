@@ -638,7 +638,10 @@ impl Engine {
                 // reads the topic it declares, for the `.from()`s and the
                 // `.to()`s that name none, above it or below.
                 Stmt::ConnectorDecl { name, params, .. } => {
-                    if let Some(topic) = output::topic_of(params, None) {
+                    let topic = output::topic_of(params, None).map_err(|why| {
+                        error::EngineError::Compilation(format!("connector '{name}': {why}"))
+                    })?;
+                    if let Some(topic) = topic {
                         declared.insert(name, topic);
                     }
                     info!("Registered connector: {name}");
@@ -646,8 +649,8 @@ impl Engine {
                 _ => {}
             }
         }
-        // The types each stream's results carry, as the validator and the
-        // hosts read them.
+        // The types each stream's results carry, as the validator reads
+        // them.
         let results = varpulis_core::validate::results::stream_results(program);
         let named = varpulis_core::validate::results::Results::Name;
         for stmt in &program.statements {
@@ -1016,6 +1019,7 @@ impl Engine {
             c.filters_without_value += stream.filters_without_value;
             c.calls_cut += stream.calls_cut;
             c.values_left_out += stream.values_left_out;
+            c.outputs_without_topic += stream.outputs_without_topic;
             c.statements_without_value += stream.statements_without_value;
             if let Some(join) = &stream.join_buffer {
                 c.filters_without_value += join.events_without_key();

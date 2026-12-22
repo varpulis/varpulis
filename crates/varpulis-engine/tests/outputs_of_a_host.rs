@@ -24,8 +24,9 @@
 //!   `>` goes by no `.to()`. `S(X)` is an event of type `X`.
 //! - `end` is the end of the input.
 //! - `shows: a b` compares these fields only. Fields whose name starts with
-//!   `_` are the engine's own, and never compared.
-//! - `left out: 2` is what `values_left_out` counts in all, 0 without one.
+//!   `_` are the engine's own, and not in a row.
+//! - `without topic: 2` is what `outputs_without_topic` counts in all, 0
+//!   without one. A row loses nothing else.
 //!
 //! Each row runs one event at a time, one at a time with a restore into a
 //! new program before each event, as one batch, and in batches of two: a
@@ -247,6 +248,48 @@ T@1000 n=2
   S(X)@1000 > Bus n=2
   S@1000 > Log c=2
 
+# several events at once, before a count window, after it, and after an
+# `.aggregate()`, whose events carry the stream's name again
+fn two(n: int):
+    emit X(n: n)
+    emit Y(n: n + 10)
+
+stream S = T
+    .process(two(n))
+    .to(Log)
+    .window(2)
+    .to(Bus)
+    .aggregate(total: sum(n))
+    .to(Alerts)
+    .having(total > 100)
+--
+T@0 n=1
+  S(X)@0 > Log n=1
+  S(Y)@0 > Log n=11
+  S(X)@0 > Bus n=1
+  S(Y)@0 > Bus n=11
+  S@0 > Alerts:alerts total=12.0
+
+# the matches that one event completes, before a count window and after it
+stream S = A as a
+    -> B as b
+    .within(10s)
+    .to(Log)
+    .window(2)
+    .to(Bus)
+    .aggregate(total: sum(a_n))
+    .to(Alerts)
+--
+shows: a_n b_n total
+A@0 n=1
+A@1000 n=2
+B@2000 n=5
+  S@2000 > Log a_n=1 b_n=5
+  S@2000 > Log a_n=2 b_n=5
+  S@2000 > Bus a_n=1 b_n=5
+  S@2000 > Bus a_n=2 b_n=5
+  S@2000 > Alerts:alerts total=3.0
+
 # between an `.aggregate()` and its `.having()`
 stream S = T
     .window(2)
@@ -446,7 +489,7 @@ T@5000 v=null
 T@6000 v=[1,2]
 T@7000 v={"a":1}
 T@8000 w=1
-left out: 4
+without topic: 4
 
 # a string and a field
 stream S = T
@@ -457,7 +500,7 @@ T@0 region=eu
 T@1000 region=3
 T@2000 n=1
 T@3000 region=null
-left out: 3
+without topic: 3
 
 # two fields and a string
 stream S = T
@@ -467,7 +510,7 @@ T@0 region=eu kind=sale
   S@0 > Bus:eu.sale kind=sale region=eu
 T@1000 region=eu
 T@2000 kind=sale
-left out: 2
+without topic: 2
 
 # two fields: a concatenation joins strings
 stream S = T
@@ -476,7 +519,7 @@ stream S = T
 T@0 a=1 b=2
 T@1000 a=x b=y
   S@1000 > Bus:xy a=x b=y
-left out: 1
+without topic: 1
 
 # from the event as each `.to()` takes it
 stream S = T
@@ -502,7 +545,7 @@ T@0 n=1
 T@1000 n=2
   S@1000 > Log n=2
   R@1000 m=2
-left out: 2
+without topic: 2
 
 # without a value at the last `.to()`: the streams that read this one get
 # the event
@@ -518,7 +561,7 @@ T@0 n=1
 T@1000 n=2 region=eu
   S@1000 > Bus:eu n=2 region=eu
   R@1000 m=2
-left out: 1
+without topic: 1
 
 # without a value at one `.to()` of two
 stream S = T
@@ -528,7 +571,7 @@ stream S = T
 --
 T@0 n=1 region=eu
   S@0 > Log n=1
-left out: 1
+without topic: 1
 
 # top-level constants, which a field of the same name does not change
 const TOPIC = "alerts.high"
@@ -548,21 +591,23 @@ T@0 n=1 region=eu TOPIC=mine PREFIX=my
   S@0 > Bus:alerts.low n=1
   S@0 > Bus:3 n=1
 
-# a number, a boolean, a duration and a list written as the topic
+# a number and a boolean written as the topic
 stream S = T
     .to(Bus, topic: 3)
     .to(Bus, topic: 2.5)
     .to(Bus, topic: true)
-    .to(Bus, topic: 5s)
-    .to(Bus, topic: ["a", "b"])
-    .to(Log)
 --
 T@0 n=1
   S@0 > Bus:3 n=1
   S@0 > Bus:2.5 n=1
   S@0 > Bus:true n=1
-  S@0 > Log n=1
-left out: 2
+
+# strings joined
+stream S = T
+    .to(Bus, topic: "p." + "q")
+--
+T@0 n=1
+  S@0 > Bus:p.q n=1
 
 # declared by the connector alone
 stream S = T
@@ -600,7 +645,7 @@ stream S = T
     .to(Alerts, topic: region)
 --
 T@0 n=1
-left out: 1
+without topic: 1
 
 # two on two connectors, one of which declares one
 stream S = T
@@ -628,7 +673,7 @@ struct Row {
     steps: Vec<Step>,
     end: Vec<String>,
     shows: Vec<String>,
-    left_out: u64,
+    without_topic: u64,
 }
 
 /// The time the rows count from.
@@ -672,7 +717,7 @@ fn rows(table: &str) -> Vec<Row> {
             steps: Vec::new(),
             end: Vec::new(),
             shows: Vec::new(),
-            left_out: 0,
+            without_topic: 0,
         };
         let mut ended = false;
         for line in runs.lines().filter(|line| !line.is_empty()) {
@@ -685,8 +730,8 @@ fn rows(table: &str) -> Vec<Row> {
                 to.push(gives.to_string());
             } else if line == "end" {
                 ended = true;
-            } else if let Some(n) = line.strip_prefix("left out: ") {
-                row.left_out = n.parse().unwrap();
+            } else if let Some(n) = line.strip_prefix("without topic: ") {
+                row.without_topic = n.parse().unwrap();
             } else if let Some(names) = line.strip_prefix("shows: ") {
                 row.shows = names.split(' ').map(str::to_string).collect();
             } else {
@@ -817,7 +862,7 @@ fn holds(table: &str) {
                 .map(|call| call.iter().map(|emit| shown(emit, &row.shows)).collect())
                 .collect();
             let mut losses = LossCounters::default();
-            losses.values_left_out = row.left_out;
+            losses.outputs_without_topic = row.without_topic;
             if given != wanted || lost != losses {
                 writeln!(
                     wrong,
@@ -841,7 +886,8 @@ fn each_to_gives_what_reaches_it() {
 
 /// The topic of an `Emit` is the one its `.to()` names, or computes for that
 /// event, else the one its connector declares. An event whose topic has no
-/// value is not given by that `.to()`, and counts.
+/// value is not given by that `.to()`, and counts in `outputs_without_topic`
+/// alone.
 #[test]
 fn a_topic_is_that_of_the_event() {
     holds(TOPICS);
@@ -941,7 +987,13 @@ const CHAINS: &[&[&str]] = &[
     &[
         "stream S = T as a\n    -> all T where region == a.region as b\n    -> T where n > 5 as c\n    .within(20s)",
         ".where(count(b) > 1)",
-        ".emit(first: a.n, many: count(b), last: c.n)",
+        ".emit(first: a.n, all: collect(b.n), second: b[1].n, total: sum(b.n))",
+    ],
+    &[
+        "stream S = T as a\n    -> all T where region == a.region as b\n    -> T where n > 5 as c\n    .within(20s)",
+        ".where(sum(b.n) > 4)",
+        ".where(b[1].n > 0)",
+        ".emit(mean: avg(b.n), all: collect(b.n), last: c.n)",
     ],
     &[
         "pattern P =\n    T as a\n    -> NOT T where region == a.region\n    within 4s\n\nstream S = P",
@@ -974,7 +1026,8 @@ fn put(chain: &[&str], with: impl Fn(usize) -> String) -> String {
 }
 
 /// What `S` gives of `given`, in order, by its `.to(Bus)` to `topic`, or with
-/// `None` by all but `Bus`: each event as it is, without its connector.
+/// `None` by all but `Bus`: each event whole, the engine's own fields
+/// included, without its connector.
 fn of_s(given: &[Vec<Emit>], topic: Option<&str>) -> Vec<Vec<String>> {
     let by_bus = |emit: &Emit| {
         let sink = emit.sink.clone()?;
@@ -984,9 +1037,9 @@ fn of_s(given: &[Vec<Emit>], topic: Option<&str>) -> Vec<Vec<String>> {
         call.iter()
             .filter(|emit| emit.stream == "S" && by_bus(emit).as_deref() == topic)
             .map(|emit| {
-                let mut emit = emit.clone();
-                emit.sink = None;
-                format!("{} {}", shown(&emit, &[]), emit.event.timestamp)
+                let payload = String::from_utf8(emit.to_payload()).unwrap();
+                let event = &emit.event;
+                format!("{} {} {payload}", event.event_type, event.timestamp)
             })
             .collect()
     };
@@ -1040,6 +1093,90 @@ fn a_to_takes_what_the_chain_cut_there_gives() {
     }
 }
 
+/// A pattern whose closure takes several events, with `ops` after it.
+fn closure(ops: &str) -> String {
+    format!(
+        "{HEAD}stream S = A as a\n    -> all B where k == a.k as b\n    -> C where k == a.k as c\n    \
+         .within(20s){ops}\n"
+    )
+}
+
+/// What `.to(Bus)` gives of `fed`, each event whole, as the bytes a host
+/// publishes, and what the others give.
+fn by_bus_and_others(vpl: &str, fed: &[Event]) -> (Vec<String>, Vec<Emit>) {
+    let mut program = compile(vpl);
+    let mut given = program.feed_batch(fed.to_vec()).unwrap();
+    given.extend(program.end_of_input().unwrap());
+    let to_bus = |emit: &Emit| {
+        let sink = emit.sink.as_ref();
+        sink.is_some_and(|sink| sink.connector_name == "Bus")
+    };
+    let (bus, others) = given.into_iter().partition::<Vec<_>, _>(to_bus);
+    let bus = bus.iter().map(|emit| {
+        assert_eq!(&*emit.event.event_type, "S");
+        String::from_utf8(emit.to_payload()).unwrap()
+    });
+    (bus.collect(), others)
+}
+
+/// What a `.to()` takes does not depend on what stands after it, the fields
+/// that are the engine's own included. A match holds the events a closure
+/// took, and the aggregates over them, for the operators that read them: the
+/// `.to()`s before these operators do not give them.
+#[test]
+fn what_stands_after_a_to_changes_nothing_it_takes() {
+    let fed = [
+        "A@0 k=x n=1",
+        "B@1000 k=x n=2",
+        "B@2000 k=x n=3",
+        "C@3000 k=x n=4",
+    ]
+    .map(event);
+    for before in ["", "\n    .where(sum(b.n) > 0)", "\n    .where(b[0].n > 0)"] {
+        let (alone, _) = by_bus_and_others(&closure(&format!("{before}\n    .to(Bus)")), &fed);
+        assert_eq!(alone.len(), 2, "{before}: {alone:?}");
+        for event in &alone {
+            // What the operators before it read is there, and no more.
+            let holds = |name: &str| event.contains(&format!("\"{name}\":"));
+            assert!(holds("_count_b") && holds("b_n"), "{event}");
+            assert_eq!(holds("_agg_sum_b_n"), before.contains("sum"), "{event}");
+            assert_eq!(holds("_events_b"), before.contains("b[0]"), "{event}");
+        }
+        for (after, others) in [
+            // The match goes on to the `.emit()` alone, and is the `.to()`'s.
+            (
+                ".to(Bus)\n    .emit(l: collect(b.n), i: b[0].n, s: sum(b.n), d: distinct_count(b.n))",
+                2,
+            ),
+            // Another `.to()` takes it too, so one of them takes a copy.
+            (".to(Bus)\n    .to(Log)\n    .emit(l: collect(b.n), s: sum(b.n))", 4),
+            (".to(Log)\n    .to(Bus)\n    .emit(l: collect(b.n), s: sum(b.n))", 4),
+            (".to(Bus)\n    .where(sum(b.n) > 2)\n    .where(b[1].n > 1)", 1),
+            // A window holds it.
+            (".to(Bus)\n    .window(5)\n    .where(avg(b.n) > 2)", 0),
+            (".to(Bus)\n    .select(l: collect(b), m: max(b.n))\n    .emit(m: m)", 2),
+            (".to(Bus)\n    .process(again(b[0].n + distinct_count(b.n)))", 2),
+            // Nothing changes the results after it: they go by it.
+            (".to(Bus)\n    .print(b[0], sum(b.n))", 0),
+            (".where(count(b) > 0)\n    .to(Bus)\n    .print(b[0], sum(b.n))", 0),
+        ] {
+            let vpl = closure(&format!("{before}\n    {after}"));
+            let (bus, rest) = by_bus_and_others(&vpl, &fed);
+            assert_eq!(bus, alone, "{vpl}");
+            assert_eq!(rest.len(), others, "{vpl}");
+        }
+    }
+    // The operators after it read them all the same.
+    let after =
+        ".to(Bus)\n    .emit(l: collect(b.n), i: b[1].n, s: sum(b.n), d: distinct_count(b.n))";
+    let (_, others) = by_bus_and_others(&closure(&format!("\n    {after}")), &fed);
+    let others: Vec<_> = others.iter().map(|emit| shown(emit, &[])).collect();
+    assert_eq!(
+        others,
+        ["S@3000 d=1 l=[2] s=2.0", "S@3000 d=2 i=3 l=[2,3] s=5.0"]
+    );
+}
+
 // --- The bindings ----------------------------------------------------------
 
 /// The parameters `extra` holds, in name order, as `name=text`.
@@ -1068,6 +1205,7 @@ stream A = T
     .to(Alerts)
     .to(Bus, topic: region)
     .to(Alerts, topic: "p." + region)
+    .to(Alerts, topic: "p." + "q")
 "#;
 
 /// `Program::sinks` lists every `.to()` in the order written, with its
@@ -1101,6 +1239,8 @@ fn the_sinks_are_in_the_order_written_with_their_parameters() {
             (("A", "Alerts"), Some("alerts"), false, texts(&[])),
             (("A", "Bus"), None, true, texts(&[])),
             (("A", "Alerts"), None, true, texts(&[])),
+            // Strings joined are the topic of every event.
+            (("A", "Alerts"), Some("p.q"), false, texts(&[])),
         ]
     );
 }
@@ -1134,6 +1274,90 @@ fn a_parameter_the_load_warns_about_is_given() {
     let hook = &program.connectors()[0];
     let color = ("color".to_string(), Value::from("red"));
     assert_eq!(hook.params[1], color);
+}
+
+/// A topic that no event could have, and a constant that is no literal, are
+/// refused where they are written, in a `connector`, a `.from()` and a
+/// `.to()`: `check` says it, and `compile` with the same words.
+#[test]
+fn a_topic_no_event_could_have_is_refused_at_load() {
+    const PER_TO: &str = "a topic is a string, a number or a boolean, a field of the event \
+                          (`topic: region`), or strings and fields joined by `+` \
+                          (`topic: \"events-\" + region`)";
+    const PER_CONNECTOR: &str =
+        "a topic is a string, a number or a boolean, or strings joined by `+`";
+    for (vpl, place, why, hint) in [
+        (
+            "connector Bus = nats(url: \"nats://h\")\nstream S = T\n    .to(Bus, topic: null)\n",
+            "3:14",
+            "`topic: null`: null is not a topic",
+            PER_TO,
+        ),
+        (
+            "connector Bus = nats(url: \"nats://h\")\nconst N = 3\n\n\
+             stream S = T\n    .to(Bus, qos: 1, topic: \"shard-\" + N)\n    .emit(n: n)\n",
+            "5:22",
+            "`topic: \"shard-\" + 3`: `+` joins strings, and `3` is not one",
+            PER_TO,
+        ),
+        (
+            "connector Bus = nats(url: \"nats://h\")\n\
+             stream S = T.from(Bus, topic: [\"a\", \"b\"])\n    .emit(n: n)\n",
+            "2:24",
+            "`topic: [\"a\", \"b\"]`: a list is not a topic",
+            PER_CONNECTOR,
+        ),
+        (
+            "connector Files = file(path: \"f\", topic: 5s)\nstream S = T\n    .to(Files)\n",
+            "1:35",
+            "`topic: 5s`: a duration is not a topic",
+            PER_CONNECTOR,
+        ),
+        (
+            "connector Bus = nats(url: \"nats://h\")\nconst SITE = upper(\"eu\")\n\
+             stream S = T\n    .to(Bus, topic: \"in.\" + SITE)\n",
+            "4:14",
+            "`topic: \"in.\" + SITE`: the constant `SITE` is not a literal a parameter can hold",
+            PER_TO,
+        ),
+    ] {
+        let said = format!("{place}: error[E061] {why}\n  hint: {hint}");
+        for refused in [
+            Program::compile(vpl).map(|_| ()),
+            Program::check(vpl),
+            Program::check_with_warnings(vpl).map(|_| ()),
+        ] {
+            let error = refused.unwrap_err().to_string();
+            assert!(error.contains(&said), "{vpl}wanted {said}\ngot {error}");
+        }
+    }
+}
+
+/// `{program:?}` writes each source and each sink with its connector and its
+/// topic, and no other parameter a `connector`, a `.from()` or a `.to()` has:
+/// one can be a credential.
+#[test]
+fn the_debug_text_of_a_program_writes_no_parameter() {
+    let vpl = "connector Bus = nats(url: \"nats://h\", token: \"secret-1\")\n\n\
+               stream S = T.from(Bus, topic: \"in.t\", password: \"secret-2\")\n    \
+               .to(Bus, topic: region, token: \"secret-3\")\n    \
+               .to(Bus, topic: \"out.s\", token: \"secret-4\")\n";
+    let program = Program::compile(vpl).unwrap();
+    // The host has them all the same.
+    assert_eq!(
+        texts(&program.sources()[0].extra_params),
+        ["password=secret-2"]
+    );
+    assert_eq!(texts(&program.sinks()[1].extra_params), ["token=secret-4"]);
+    assert_eq!(
+        format!("{program:?}"),
+        format!(
+            "Program {{ sources: [(\"T\", \"Bus\", Some(\"in.t\"))], sinks: [(\"S\", \"Bus\", None), \
+             (\"S\", \"Bus\", Some(\"out.s\"))], vpl_bytes: {}, .. }}",
+            vpl.len()
+        )
+    );
+    assert!(!format!("{program:#?}").contains("secret"), "{program:#?}");
 }
 
 /// The topic of a `.from()` is the one it names, by a string, a constant or
@@ -1275,7 +1499,28 @@ fn a_topic_is_the_text_to_string_writes() {
             .feed(Event::new("T").with_field("v", value.clone()))
             .unwrap();
         assert!(given.is_empty(), "{value:?}: {given:?}");
-        assert_eq!(program.losses().values_left_out, n as u64 + 1);
+        let mut lost = LossCounters::default();
+        lost.outputs_without_topic = n as u64 + 1;
+        assert_eq!(program.losses(), lost);
+    }
+}
+
+/// `topic: timestamp` is the event's time, as `timestamp` reads anywhere: in
+/// milliseconds, whatever field of that name the event carries.
+#[test]
+fn a_topic_reads_the_time_of_the_event() {
+    let mut program = compile(&format!(
+        "{HEAD}stream S = T\n    .to(Bus, topic: timestamp)\n"
+    ));
+    for own in [None, Some(Value::Int(5)), Some(Value::from("noon"))] {
+        let mut event = Event::new("T").with_field("n", 1);
+        event.timestamp = start();
+        if let Some(own) = &own {
+            event = event.with_field("timestamp", own.clone());
+        }
+        let given = program.feed(event).unwrap();
+        let topic = given[0].sink.as_ref().unwrap().topic.as_deref();
+        assert_eq!(topic, Some("1796115600000"), "{own:?}");
     }
 }
 
@@ -1321,8 +1566,43 @@ fn what_the_tos_give_comes_off_the_input_events_bytes() {
             );
             assert!(given.len() >= least, "{params}: {} given", given.len());
             assert_eq!(given.len() as u64 * fed + cut, 80 * fed, "{params}");
-            assert_eq!(many.losses().values_left_out, 0, "{params}");
+            let mut lost = LossCounters::default();
+            lost.calls_cut = cut;
+            assert_eq!(many.losses(), lost, "{params}");
         }
+    }
+}
+
+/// The copy of a match that a `.to()` takes is paid for what it holds: not
+/// for the events of the closure, which the `.emit()` after it reads.
+#[test]
+fn a_copy_is_paid_for_the_fields_it_holds() {
+    let long = |ty: &str, n: i64| {
+        let text = Value::from("x".repeat(10_000));
+        let mut event = Event::new(ty).with_field("s", text).with_field("n", n);
+        event.timestamp = start() + chrono::Duration::seconds(n);
+        event.with_field("k", "x")
+    };
+    // Ten events in the closure, so one match of ten events.
+    let fed: Vec<Event> = (1..=10).map(|n| long("B", n)).collect();
+    let fed = [vec![long("A", 0)], fed, vec![long("C", 11)]].concat();
+    let vpl = closure(
+        "\n    .where(count(b) > 9)\n    .to(Log)\n    .to(Bus)\n    .emit(second: b[1].n)",
+    );
+    let steps = EvalBudget::EVENT_DEFAULT.steps();
+    // One copy holds nine of the texts: those of the first and the last event
+    // of each alias, and each alias's fields. With the closure's ten events it
+    // would hold nineteen.
+    for (bytes, given, cut) in [(140_000, 3, 0), (60_000, 2, 1)] {
+        let options = CompileOptions::new().event_budget(EvalBudget::new(steps, bytes));
+        let mut program = Program::compile_with(&vpl, &options).unwrap();
+        let mut all = Vec::new();
+        for event in &fed {
+            all.extend(program.feed(event.clone()).unwrap());
+        }
+        assert_eq!(all.len(), given, "{bytes}");
+        assert_eq!(program.losses().calls_cut, cut, "{bytes}");
+        assert_eq!(shown(all.last().unwrap(), &[]), "S@11000 second=2");
     }
 }
 

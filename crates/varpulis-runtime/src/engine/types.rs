@@ -133,8 +133,8 @@ pub struct LossCounters {
     /// than [`crate::MAX_VALUE_DEPTH`] levels. A `.where()` or a `.pattern()`
     /// matcher that dropped its events, an `.emit()` or a `.process()` that
     /// emitted nothing, a sequence step's condition that matched nothing, an
-    /// alert not logged, an event a `.to()` did not give the host for want of
-    /// its topic, a `.print()` value and each after it in its line, or
+    /// alert not logged, an event a `.to()` did not give the host as its topic
+    /// was cut, a `.print()` value and each after it in its line, or
     /// a `.log()` text, written as `null`. The whole evaluation fails, not
     /// only the part that was cut, so no `coalesce` or `is_null` turns it into
     /// a value. A line in the log says why, at most every ten seconds per
@@ -142,9 +142,10 @@ pub struct LossCounters {
     ///
     /// It counts too each event the engine did not copy because the copy
     /// went past the bytes its input event had left (ADR-009): an event a
-    /// stream passes on under its own name, the output's copy (each `.to()`
-    /// of a stream but the last takes one), the copy a `.score()` makes, the
-    /// copy a side output takes. That event goes no further.
+    /// stream passes on under its own name, the output's copy of an event
+    /// that something else still holds when it goes out (the stream's input,
+    /// a window, a pattern's run, another `.to()`), the copy a `.score()`
+    /// makes, the copy a side output takes. That event goes no further.
     ///
     /// Counted once per event per operator, however many evaluations the
     /// operator made for it: one per run a sequence offered the event to,
@@ -163,12 +164,6 @@ pub struct LossCounters {
     /// and each aggregate a window left out of its result because it is past
     /// the floats or has no value (`sum(x)` over two readings of 1e308, and
     /// `1.0 / sum(x)` with it).
-    ///
-    /// It counts too each event a `.to()` did not give the host because the
-    /// topic it computes had no value: a field the event does not carry, or
-    /// that holds null, a list, a map, a timestamp or a duration, and in a
-    /// concatenation anything but a string. The operators after the `.to()`
-    /// and the streams below read that event.
     ///
     /// It counts in the stream whose operator evaluated the expression,
     /// whatever that operator is: a `.where()`, a `.having()`, a sequence
@@ -214,6 +209,16 @@ pub struct LossCounters {
     /// each event the match took, when a map the match builds of that event
     /// leaves it out, whether an event or time completed the match.
     pub values_left_out: u64,
+    /// Events a `.to()` did not give the host because the topic it computes
+    /// had no value on them: a field the event does not carry, or that holds
+    /// null, a list, a map, a timestamp or a duration, and in a concatenation
+    /// anything but a string. Each is an output that goes nowhere; the
+    /// operators after the `.to()` and the streams below read that event all
+    /// the same.
+    ///
+    /// Counted once per event at each `.to()` that does not give it. An event
+    /// whose topic was cut counts in [`LossCounters::calls_cut`] alone.
+    pub outputs_without_topic: u64,
     /// Statements of a function body that decided on a value they lacked, a
     /// `.process()` function's included, once each time:
     ///
@@ -336,6 +341,7 @@ impl LossCounters {
             timer_periods_skipped,
             calls_cut,
             values_left_out,
+            outputs_without_topic,
             statements_without_value,
             times_unreadable,
             times_unreadable_replaced,
@@ -351,6 +357,7 @@ impl LossCounters {
             ("timer_periods_skipped", timer_periods_skipped),
             ("calls_cut", calls_cut),
             ("values_left_out", values_left_out),
+            ("outputs_without_topic", outputs_without_topic),
             ("statements_without_value", statements_without_value),
             ("times_unreadable", times_unreadable),
             ("times_unreadable_replaced", times_unreadable_replaced),
@@ -373,6 +380,7 @@ impl LossCounters {
             timer_periods_skipped,
             calls_cut,
             values_left_out,
+            outputs_without_topic,
             statements_without_value,
             times_unreadable,
             times_unreadable_replaced,
@@ -388,6 +396,7 @@ impl LossCounters {
             timer_periods_skipped: f(timer_periods_skipped, other.timer_periods_skipped),
             calls_cut: f(calls_cut, other.calls_cut),
             values_left_out: f(values_left_out, other.values_left_out),
+            outputs_without_topic: f(outputs_without_topic, other.outputs_without_topic),
             statements_without_value: f(statements_without_value, other.statements_without_value),
             times_unreadable: f(times_unreadable, other.times_unreadable),
             times_unreadable_replaced: f(
@@ -411,8 +420,7 @@ pub struct SourceBinding {
     pub connector_name: String,
     pub event_type: String,
     /// The topic the `.from()` names, else the one its connector declares:
-    /// `None` when neither names one, or when the one named has no text (a
-    /// duration, a list).
+    /// `None` when neither names one.
     pub topic_override: Option<String>,
     /// The other parameters of the `.from()` (e.g. client_id, qos), each as
     /// text: a string as it is, a number or a boolean as `to_string` writes
@@ -443,9 +451,10 @@ pub struct SinkBinding {
     /// or a concatenation of strings and fields.
     pub dynamic_topic: bool,
     /// The other parameters of the `.to()` (e.g. qos, method), each as text,
-    /// as [`SourceBinding::extra_params`] gives those of a `.from()`. A
-    /// credential the program writes there is one of them.
-    pub extra_params: HashMap<String, String>,
+    /// as [`SourceBinding::extra_params`] gives those of a `.from()`. The
+    /// binding of each event shares them. A credential the program writes
+    /// there is one of them, and `Debug` writes it.
+    pub extra_params: Arc<HashMap<String, String>>,
 }
 
 /// Named SASE+ pattern definition
@@ -515,6 +524,9 @@ pub struct StreamDefinition {
     /// Values this stream left out because their expression had none (see
     /// [`LossCounters::values_left_out`]).
     pub values_left_out: u64,
+    /// Events its `.to()`s did not give for want of a topic (see
+    /// [`LossCounters::outputs_without_topic`]).
+    pub outputs_without_topic: u64,
     /// Statements of the functions this stream's operators called that
     /// decided on a value they lacked (see
     /// [`LossCounters::statements_without_value`]).
@@ -1333,13 +1345,14 @@ mod loss_counters_tests {
             timer_periods_skipped: 4,
             calls_cut: 5,
             values_left_out: 6,
-            statements_without_value: 7,
-            times_unreadable: 8,
-            times_unreadable_replaced: 9,
-            late_events: 10,
-            streams_reset: 11,
-            sequence_steps_out_of_order: 12,
-            inputs_cut: 13,
+            outputs_without_topic: 7,
+            statements_without_value: 8,
+            times_unreadable: 9,
+            times_unreadable_replaced: 10,
+            late_events: 11,
+            streams_reset: 12,
+            sequence_steps_out_of_order: 13,
+            inputs_cut: 14,
         }
     }
 
@@ -1360,9 +1373,9 @@ mod loss_counters_tests {
         }
         assert_eq!(kinds.len(), debug.matches(": ").count(), "{debug}");
         let counts: Vec<u64> = kinds.iter().map(|(_, count)| *count).collect();
-        assert_eq!(counts, (1..=13).collect::<Vec<u64>>());
+        assert_eq!(counts, (1..=14).collect::<Vec<u64>>());
         assert!(LossCounters::default().iter().all(|(_, count)| count == 0));
-        assert_eq!(LossCounters::default().iter().count(), 13);
+        assert_eq!(LossCounters::default().iter().count(), 14);
     }
 
     /// `zip_with` combines two counters kind by kind.
@@ -1374,14 +1387,14 @@ mod loss_counters_tests {
             assert_eq!(twice, 2 * once, "{name}");
         }
         let base = LossCounters {
-            late_events: 11,
+            late_events: 12,
             calls_cut: 2,
             ..LossCounters::default()
         };
         let since = counters.zip_with(base, u64::saturating_sub);
         assert_eq!(
             since.iter().map(|(_, count)| count).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 3, 6, 7, 8, 9, 0, 11, 12, 13]
+            vec![1, 2, 3, 4, 3, 6, 7, 8, 9, 10, 0, 12, 13, 14]
         );
     }
 }

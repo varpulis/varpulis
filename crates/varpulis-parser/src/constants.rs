@@ -349,7 +349,9 @@ fn config_value(
 }
 
 /// A constant's literal as the value of a parameter, or `None` for `null`
-/// and a timestamp, which a parameter does not write: the name then stays.
+/// and a timestamp, which a parameter cannot hold: the name then stays, and
+/// the validator refuses it (E061), as the name of a constant that is no
+/// literal.
 fn config_literal(literal: Expr) -> Option<ConfigValue> {
     Some(match literal {
         Expr::Bool(b) => ConfigValue::Bool(b),

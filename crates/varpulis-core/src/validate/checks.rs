@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use super::args;
 use super::builtins::{
     self, ParamContext, AGGREGATE_FUNCTIONS, AGGREGATE_REQUIRES_FIELD, AGGREGATE_REQUIRES_TWO_ARGS,
     ALERT_PARAMS, LOG_PARAMS, WATERMARK_PARAMS,
@@ -244,6 +245,7 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
                         span,
                     );
                 }
+                check_param_values(v, params, ParamContext::Both, span);
             }
             Stmt::PatternDecl {
                 name, expr, within, ..
@@ -348,6 +350,7 @@ fn check_stream_source(v: &mut Validator, source: &StreamSource, span: Span) {
                     span,
                 );
             }
+            check_param_values(v, params, ParamContext::Source, span);
         }
         StreamSource::Merge(inline_streams) => {
             for s in inline_streams {
@@ -927,6 +930,7 @@ fn check_stream_ops(
                         op_span,
                     );
                 }
+                check_param_values(v, params, ParamContext::Sink, op_span);
             }
             StreamOp::Context(name) => {
                 if !v.symbols.contexts.contains_key(name) {
@@ -1660,6 +1664,8 @@ fn check_connector_params(
                 // Check type match
                 let text = |value: &crate::ast::ConfigValue| value.as_string().is_some();
                 let type_ok = match def.param_type {
+                    // `check_param_values` says what a topic is.
+                    _ if param.name == TOPIC => true,
                     // A concatenation joins strings.
                     builtins::ParamType::Str => match &param.value {
                         crate::ast::ConfigValue::Concat(parts) => parts.iter().all(text),
@@ -1708,6 +1714,74 @@ fn check_connector_params(
                 def.description.to_string(),
             );
         }
+    }
+}
+
+/// The parameter that names a topic.
+const TOPIC: &str = "topic";
+
+/// What the parameters of a `connector`, a `.from()` or a `.to()` hold is
+/// read when the program loads: one that holds nothing the engine can read
+/// is refused at its place (E061), whatever the connector's type.
+fn check_param_values(v: &mut Validator, params: &[ConnectorParam], ctx: ParamContext, span: Span) {
+    let refused: Vec<(usize, String)> = params
+        .iter()
+        .enumerate()
+        .filter_map(|(i, param)| Some((i, refused_value(v, param)?)))
+        .collect();
+    if refused.is_empty() {
+        return;
+    }
+    let names: Vec<&str> = params.iter().map(|param| param.name.as_str()).collect();
+    let at = super::outputs::written_at(v, &names, span);
+    for (i, why) in refused {
+        let holds = match ctx {
+            _ if params[i].name != TOPIC => {
+                "a parameter holds a string, a number, a boolean, a duration, or a list or a map \
+                 of them, written there or as the value of a constant"
+            }
+            ParamContext::Sink => {
+                "a topic is a string, a number or a boolean, a field of the event \
+                 (`topic: region`), or strings and fields joined by `+` \
+                 (`topic: \"events-\" + region`)"
+            }
+            _ => "a topic is a string, a number or a boolean, or strings joined by `+`",
+        };
+        v.emit_with_hint(Severity::Error, at[i], "E061", why, holds.to_string());
+    }
+}
+
+/// Why the engine cannot read the value of `param`: a topic that is the topic
+/// of no event ([`args::topic_parts`]), and in any parameter a `null` or the
+/// name of a constant that is no literal a program writes there (null, a
+/// timestamp, what a call gives, joined strings). Such a name would be read
+/// as a text, or as a field of the event.
+fn refused_value(v: &Validator, param: &ConnectorParam) -> Option<String> {
+    let why = match unread_name(v, &param.value) {
+        Some(name) if name != args::NULL => {
+            format!("the constant `{name}` is not a literal a parameter can hold")
+        }
+        _ if param.name == TOPIC => return args::topic_parts(&param.value).err(),
+        Some(_) => "a parameter cannot hold null".to_string(),
+        None => return None,
+    };
+    let value = args::render_config(&param.value);
+    Some(format!("`{}: {value}`: {why}", param.name))
+}
+
+/// The first name in `value` that is `null`, or a constant's: the parser put
+/// the value of a constant in place of its name where a parameter can hold it.
+fn unread_name<'p>(v: &Validator, value: &'p ConfigValue) -> Option<&'p str> {
+    match value {
+        ConfigValue::Ident(name) => {
+            let constant = v.symbols.variables.get(name).is_some_and(|c| !c.mutable);
+            (constant || name == args::NULL).then_some(name)
+        }
+        ConfigValue::Array(values) | ConfigValue::Concat(values) => {
+            values.iter().find_map(|value| unread_name(v, value))
+        }
+        ConfigValue::Map(entries) => entries.iter().find_map(|(_, value)| unread_name(v, value)),
+        _ => None,
     }
 }
 

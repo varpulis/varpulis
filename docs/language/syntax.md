@@ -115,7 +115,9 @@ A function's body, the branches of a `merge(...)` and every operator read
 it too: they read a field of that name before, which had no value. A
 function's parameters, and the names its body assigns, are its own and
 hide a constant of the same name. The parameters of a `connector`, of a
-`.from()` and of a `.to()` read it as well (`url: API_URL`).
+`.from()` and of a `.to()` read it as well (`url: API_URL`): one that names
+a constant whose value is null, a timestamp or no literal
+(`const SITE = upper("eu")`) is refused (E061).
 
 Some arguments are read once, when the program loads: a `.within()`, a
 window's size, slide and session gap, `.watermark(out_of_order: ...)`,
@@ -263,6 +265,11 @@ deadlines fires once, for the latest, and each of the others counts in
 and in a host of `Program`: `runs_evicted`, the open runs closed early to
 make room for others, and `streams_reset`, which nothing counts.
 
+An event that a `.to()` does not give the host because the topic it computes
+has no value counts in `outputs_without_topic`, once at each such `.to()`:
+an output that goes nowhere (see
+[The topic of a `.to()`](#the-topic-of-a-to)).
+
 An expression without a value outside a condition leaves its value out,
 and counts in `values_left_out`: each field an `.emit()`, a `.select()` or
 an `emit` statement leaves out, a field the event does not carry
@@ -275,9 +282,7 @@ each one it skips because that value is not a number (a string, a bool,
 NaN); it skipped those without a word. An aggregate whose value is an
 operation without one (`count() / count_distinct(k)` over no `k`), or a
 float past the floats (`sum(x)` over two readings of 1e308, and
-`1.0 / sum(x)` with it), is left out of the result and counted. An event
-whose `.to()` topic has no value is not given to the host by that `.to()`,
-and counts (see [The topic of a `.to()`](#the-topic-of-a-to)). After a
+`1.0 / sum(x)` with it), is left out of the result and counted. After a
 sequence, in an `.emit()` or a `.where()`, `collect(b.x)` counts each
 event of `b` it leaves out of its list for want of `x`, and `sum(b.x)` and
 the other numeric aggregates of a closure each value they skip. It counts
@@ -1010,18 +1015,17 @@ reaches: their steps come off its steps, and the events they emit, held
 until it is done, come off its bytes at their whole size, the values in
 their fields included. So do the copies of events the engine makes and
 holds until it is done: an event a stream passes on under its own name,
-the output's copy of an event that something else still holds (each `.to()`
-of a stream but its last takes one), the copy a `.score()` adds its fields
-to, the copy of a late event a side output takes. So does the text of the
-topic a `.to()` computes, which goes out with its event. Every event emitted
-counts once until
-the input event is done, even if a later operator drops it; the events of
-an evaluation that is cut are not emitted and do not count. An `emit`
-statement emits only in a `.process()` call: elsewhere it builds its event
-under the evaluation's budget alone, and drops it. An input event
-is an event given to the engine, a window or a session that time closes,
-or the matches a pattern's absences complete at once: 128 000 000 steps
-and 256 MiB by default.
+the output's copy of an event that something else still holds when it goes
+out (the stream's input, a window, a pattern's run, another `.to()`), the
+copy a `.score()` adds its fields to, the copy of a late event a side output
+takes. So does the text of the topic a `.to()` computes, which goes out with
+its event. Every event emitted counts once until the input event is done,
+even if a later operator drops it; the events of an evaluation that is cut
+are not emitted and do not count. An `emit` statement emits only in a
+`.process()` call: elsewhere it builds its event under the evaluation's
+budget alone, and drops it. An input event is an event given to the engine,
+a window or a session that time closes, or the matches a pattern's absences
+complete at once: 128 000 000 steps and 256 MiB by default.
 An evaluation starts with the lesser of its own budget and what its input
 event has left.
 
@@ -1222,6 +1226,12 @@ that the event does not carry, or that holds something other than a string,
 gives the topic no value.
 
 An event whose topic has no value is not given to the host by that `.to()`,
-whatever topic the connector declares, and counts in `values_left_out`. The
-operators after the `.to()`, and the streams that read this one, get it all
-the same.
+whatever topic the connector declares, and counts in
+`outputs_without_topic`. The operators after the `.to()`, and the streams
+that read this one, get it all the same.
+
+A topic that no event could have is refused when the program loads (E061),
+in a `connector` and a `.from()` too: null, a duration, a list or a map
+(`topic: 5s`), and in a concatenation a part of the program that is not a
+string (`topic: "shard-" + N` where `N` is a constant of 3: write
+`const N = "3"`).
