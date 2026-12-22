@@ -1423,7 +1423,8 @@ the snapshot. This holds for the snapshots this version writes.
   order: those of the windows and absences first, then those of the event.
 - At one instant, a stream comes after those it reads, then in the order the
   program declares them: when several streams read one event, when a pass
-  closes several, and at the end of the input. Their names decide nothing.
+  closes several, when several `timer()`s are due, and at the end of the
+  input. Their names decide nothing.
 
 ### Changed (breaking): an absence waits for what feeds the type it forbids
 

@@ -64,21 +64,21 @@ may never happen.
   several streams, it takes them in time order, the earliest last instant
   first; an absence takes its place at its deadline. At one instant, a
   stream comes after those it reads, then in the order the program declares
-  them, whatever their names, as when several streams read one event. What
-  each close gives reaches the streams below, and the output, before the
-  next close. So one pass gives the results of `.aggregate()`s and the
-  matches of absences in time order, but for two things that come after
-  their time. A window that a `.watermark()` keeps behind an absence above
-  it closes right after the match or the cancellation that lets it. A window
-  whose events go on gives them at their own times when it closes (below),
-  and what they start or feed comes then. Within the pass, a join, a
-  sequence or an absence below two windowed streams takes their results as
-  it takes the same results fed in time order after what the earlier passes
-  gave it, but for those two things. A result behind the clock its type has
-  reached is late, and the lateness rules apply to it as to an input event:
-  for an absence, see [Absence](../language/operators.md#absence-not-b). The
-  end of the input takes no pass: it takes the streams one after another
-  (below).
+  them, whatever their names, as when several streams read one event or
+  several `timer()`s are due. What each close gives reaches the streams
+  below, and the output, before the next close. So one pass gives the
+  results of `.aggregate()`s and the matches of absences in time order, but
+  for two things that come after their time. A window that a `.watermark()`
+  keeps behind an absence above it closes right after the match or the
+  cancellation that lets it. A window whose events go on gives them at their
+  own times when it closes (below), and what they start or feed comes then.
+  Within the pass, a join, a sequence or an absence below two windowed
+  streams takes their results as it takes the same results fed in time order
+  after what the earlier passes gave it, but for those two things. A result
+  behind the clock its type has reached is late, and the lateness rules
+  apply to it as to an input event: for an absence, see
+  [Absence](../language/operators.md#absence-not-b). The end of the input
+  takes no pass: it takes the streams one after another (below).
 - What a window emits reaches the streams below it before their own windows
   close, so a count over a count, or a correlation over a count, sees it in
   the right window. A stream holds the streams below it back to the

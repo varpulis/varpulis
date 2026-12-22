@@ -1189,19 +1189,23 @@ impl Engine {
         self.functions.keys().map(|s| s.as_str()).collect()
     }
 
-    /// Get all timer configurations for spawning timer tasks
+    /// The interval, the initial delay and the event type of each `timer()`
+    /// stream, in the order the program declares them: those due at one
+    /// instant fire in it.
     pub fn get_timers(&self) -> Vec<(u64, Option<u64>, String)> {
         let mut timers = Vec::new();
         for stream in self.streams.values() {
             if let RuntimeSource::Timer(config) = &stream.source {
-                timers.push((
+                let timer = (
                     config.interval_ns,
                     config.initial_delay_ns,
                     config.timer_event_type.clone(),
-                ));
+                );
+                timers.push((stream.declared, timer));
             }
         }
-        timers
+        timers.sort_by_key(|(declared, _)| *declared);
+        timers.into_iter().map(|(_, timer)| timer).collect()
     }
 
     /// Register a native scalar UDF.
