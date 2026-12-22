@@ -1,11 +1,11 @@
 //! A step of a match, as an expression reads it.
 //!
-//! A match holds the events its steps took ([`varpulis_core::parts`]), and
-//! every form that reads them is here but `b.x`, the last event's field
-//! ([`Event::member`]): one event as a map, all of them as a list, and the
-//! aggregates over them. Each is computed when it is read, and paid for as
-//! any value an evaluation builds; a match costs nothing for what the
-//! program does not read of it.
+//! The match of a sequence holds the events its steps took
+//! ([`varpulis_core::parts`]), and every form that reads them is here but
+//! `b.x`, the last event's field ([`Event::member`]): one event as a map, all
+//! of them as a list, and the aggregates over them. Each is computed when it
+//! is read, and paid for as any value an evaluation builds; a match costs
+//! nothing for what the program does not read of it.
 
 use std::sync::LazyLock;
 
@@ -20,16 +20,17 @@ use super::*;
 static TIME_AND_TYPE: LazyLock<[Arc<str>; 2]> =
     LazyLock::new(|| ["timestamp".into(), TYPE_KEY.into()]);
 
-/// The step of the match `event` that `expr` names. `None` when it is no
-/// name, when the program binds the name (a parameter, a variable), which
-/// comes first, and when the name is an alias of the pattern whose condition
-/// is read: `event` is then judged for it, not yet a match of it.
+/// The step of the match `event` that `expr` names, and how many events it
+/// took. `None` when it is no name, when the program binds the name (a
+/// parameter, a variable), which comes first, and when the name is an alias
+/// of the pattern whose condition is read: `event` is then judged for it, not
+/// yet a match of it. A source of a join is no step.
 fn step<'e>(
     expr: &Expr,
     event: &'e Event,
     ctx: &SequenceContext,
     bindings: &FxHashMap<String, Value>,
-) -> Option<&'e Part> {
+) -> Option<(&'e Part, usize)> {
     let Expr::Ident(name) = expr else {
         return None;
     };
@@ -40,7 +41,8 @@ fn step<'e>(
     if bindings.contains_key(name) || ctx.get(name).is_some() || ctx.is_alias(name) {
         return None;
     }
-    event.part(name)
+    let part = event.part(name)?;
+    Some((part, part.count()?))
 }
 
 /// The event that `expr` names whole: `first(b)`, `last(b)` or `b[i]`.
@@ -56,9 +58,9 @@ pub(super) fn event_of<'e>(
 ) -> Option<Option<&'e Event>> {
     let taken = match expr {
         Expr::Index { expr, index } => {
-            let part = step(expr, event, ctx, bindings)?;
+            let (part, count) = step(expr, event, ctx, bindings)?;
             eval_ref(index, event, ctx, functions, bindings).and_then(|index| match &*index {
-                Value::Int(index) => part.all()?.get(position(*index, part.count())?),
+                Value::Int(index) => part.all()?.get(position(*index, count)?),
                 _ => None,
             })
         }
@@ -69,8 +71,8 @@ pub(super) fn event_of<'e>(
                 return None;
             };
             match name.as_str() {
-                "first" => step(arg, event, ctx, bindings)?.first(),
-                "last" => step(arg, event, ctx, bindings)?.last(),
+                "first" => step(arg, event, ctx, bindings)?.0.first(),
+                "last" => step(arg, event, ctx, bindings)?.0.last(),
                 _ => return None,
             }
         }
@@ -108,10 +110,10 @@ pub(super) fn call(
         }
         _ => (of, None),
     };
-    let part = step(of, event, ctx, bindings)?;
+    let (part, count) = step(of, event, ctx, bindings)?;
     let Some(field) = field else {
         return match name {
-            "count" => Some(Some(Value::Int(part.count() as i64))),
+            "count" => Some(Some(Value::Int(count as i64))),
             "collect" => Some(part.all().and_then(maps)),
             _ => None,
         };
@@ -353,7 +355,7 @@ mod tests {
 
     /// The match whose step `b` took `events`, all of them held.
     fn of_b(events: impl IntoIterator<Item = Event>) -> Event {
-        let mut b = Part::new("b".into());
+        let mut b = Part::step("b".into());
         for event in events {
             b.take(Arc::new(event), true);
         }
@@ -431,7 +433,7 @@ mod tests {
     fn what_a_step_does_not_hold_has_no_value() {
         let none = of_b([]);
         let v = |v: i64| Event::new("B").with_field("v", v);
-        let mut ends = Part::new("b".into());
+        let mut ends = Part::step("b".into());
         for event in (0..5).map(v) {
             ends.take(Arc::new(event), false);
         }

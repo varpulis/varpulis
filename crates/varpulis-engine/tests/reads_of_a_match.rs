@@ -1,9 +1,9 @@
-//! What an expression reads of the steps of a match is one value, wherever
-//! the expression is written: in each operator of the pattern's own stream, in
-//! the body of a function, in a lambda, and in every stream that gets the
-//! match as it is. A name that the program binds, a parameter or a variable,
-//! comes before the step of that name; a field of the event is a field,
-//! whatever its name.
+//! What an expression reads of the events of a match, those of the steps of a
+//! sequence or of the sources of a join, is one value, wherever the expression
+//! is written: in each operator of the match's own stream, in the body of a
+//! function, in a lambda, and in every stream that gets the match as it is. A
+//! name that the program binds, a parameter or a variable, comes before the
+//! step of that name; a field of the event is a field, whatever its name.
 //!
 //! The events come with their time beside their fields, and have no field
 //! `timestamp`: a read that finds the field and not the time fails here.
@@ -217,9 +217,11 @@ const OPERATORS: [Place; 8] = [
     }),
 ];
 
-/// What the operators of [`OPERATORS`] read the match from, `@`, and the
-/// streams above.
-const FROM: [(&str, &str, &str); 8] = [
+/// What the operators of [`OPERATORS`] read the match from: its name, the
+/// streams above, and the stream, `@` standing for the match.
+type From = (&'static str, &'static str, &'static str);
+
+const OF_A_SEQUENCE: [From; 11] = [
     ("its own stream", "", MATCH),
     (
         "its own stream, past operators that give it out and read it",
@@ -249,47 +251,189 @@ const FROM: [(&str, &str, &str); 8] = [
         "stream M = @\n\nstream N = M\n    .where(b.v > 0)\n\n",
         "merge(N, Other)",
     ),
+    // A join gives the match of a source by the names it has.
+    (
+        "a join that takes it",
+        "stream M = @\n\n",
+        "join(M, D)\n    .on(M.k == D.k)\n    .window(1m)",
+    ),
+    (
+        "a stream below a join that takes it",
+        "stream M = @\n\nstream J = join(D, M)\n    .on(M.k == D.k)\n    .window(1m)\n\n",
+        "J",
+    ),
+    (
+        "a join of a join that takes it",
+        "stream M = @\n\nstream J = join(M, D)\n    .on(M.k == D.k)\n    .window(1m)\n\n",
+        "join(J, D)\n    .on(J.k == D.k)\n    .window(1m)",
+    ),
 ];
 
-/// The conditions that are read of a match with no operator between.
+/// A join of two sources, one of them a stream that has two names.
+const JOIN: &str = "join(Order, Payments)\n    .on(Order.k == Payments.k)\n    .window(1m)";
+const PAYMENTS: &str = "stream Payments = Payment\n    .where(v > 0)\n\n";
+
+fn events_of_a_join() -> Vec<Event> {
+    vec![
+        event("Order", 1)
+            .with_field("v", 7i64)
+            .with_field("one", 1i64)
+            .with_field("LEN", 40i64),
+        event("Payment", 3)
+            .with_field("v", 9i64)
+            .with_field("tag", "t"),
+        event("D", 7),
+    ]
+}
+
+/// Each form that reads a source, and what it gives.
+fn reads_of_a_join() -> Vec<(&'static str, Value)> {
+    vec![
+        ("Order.v", json!(7)),
+        ("Order?.v", json!(7)),
+        ("Order.timestamp", json!(1000)),
+        ("Order.event_type", json!("Order")),
+        ("Order.LEN", json!(40)),
+        ("Order.tag is null", json!(true)),
+        // Both names of the source.
+        ("Payments.v", json!(9)),
+        ("Payment.v", json!(9)),
+        ("Payments.tag + Payment.tag", json!("tt")),
+        ("Payments.timestamp", json!(3000)),
+        ("Payment.timestamp", json!(3000)),
+        ("Payments.event_type", json!("Payments")),
+        ("Payment.event_type", json!("Payments")),
+        ("Payment.LEN is null", json!(true)),
+        ("Payment.timestamp - Order.timestamp", json!(2000)),
+        (
+            "[Order.v, Payment.v].map(v => v + Order.v)",
+            json!([14, 16]),
+        ),
+        // A parameter comes before the source of its name.
+        ("[{ \"v\": 70 }].map(Order => Order.v)[0]", json!(70)),
+        (
+            "[{ \"v\": 70 }].map(Order => Order.one is null)[0]",
+            json!(true),
+        ),
+        (
+            "[{ \"v\": 70 }].map(Order => Order.timestamp is null)[0]",
+            json!(true),
+        ),
+        // The bare names, of the first source that has them.
+        ("v", json!(7)),
+        ("tag", json!("t")),
+        ("k", json!("x")),
+    ]
+}
+
+const OF_A_JOIN: [From; 8] = [
+    ("its own stream", "", JOIN),
+    (
+        "its own stream, past operators that give it out and read it",
+        "connector Out = console()\n\n",
+        "@\n    .to(Out)\n    .alert(message: \"{Order.v}\")\n    \
+         .where(Payment.timestamp > 0 and v == 7)",
+    ),
+    ("a stream below", "stream M = @\n\n", "M"),
+    (
+        "one below a filter and an `.emit()` without a field",
+        "stream M = @\n    .where(Order.v > 0)\n    .emit()\n\nstream N = M\n\n",
+        "N",
+    ),
+    ("a merge", "stream M = @\n\n", "merge(M, Other)"),
+    (
+        "the branch of a merge",
+        "stream M = @\n\n",
+        "merge(stream Big = M .where(Payment.v > 0), stream Rest = Other)",
+    ),
+    (
+        "a join of the join",
+        "stream M = @\n\n",
+        "join(M, D)\n    .on(M.k == D.k)\n    .window(1m)",
+    ),
+    (
+        "a stream below a join of the join",
+        "stream M = @\n\nstream J = join(D, M)\n    .on(M.k == D.k)\n    .window(1m)\n\n",
+        "J",
+    ),
+];
+
+/// A match and what is read of it, where.
+struct Matched {
+    /// The streams it reads.
+    above: &'static str,
+    text: &'static str,
+    events: Vec<Event>,
+    reads: Vec<(&'static str, Value)>,
+    from: &'static [From],
+}
+
+/// The match of a sequence, and that of a join.
+fn matches() -> [Matched; 2] {
+    [
+        Matched {
+            above: "",
+            text: MATCH,
+            events: events(),
+            reads: reads(),
+            from: &OF_A_SEQUENCE,
+        },
+        Matched {
+            above: PAYMENTS,
+            text: JOIN,
+            events: events_of_a_join(),
+            reads: reads_of_a_join(),
+            from: &OF_A_JOIN,
+        },
+    ]
+}
+
+/// The conditions that are read of a match, `M`, with no operator between.
 const CONDITIONS: [(&str, Writes); 2] = [
     ("the condition of a merge's branch", |reads| {
         format!(
-            "stream M = {MATCH}\n\nstream S = merge(stream Big = M .where({}), stream Rest = \
-             Other)\n    .emit(holds: true)\n",
+            "stream S = merge(stream Big = M .where({}), stream Rest = Other)\n    \
+             .emit(holds: true)\n",
             holds(reads)
         )
     }),
     ("the condition of a step", |reads| {
         format!(
-            "stream M = {MATCH}\n\nstream S = M where {} as m -> D as d\n    .within(1m)\n    \
-             .emit(holds: true)\n",
+            "stream S = M where {} as m -> D as d\n    .within(1m)\n    .emit(holds: true)\n",
             holds(reads)
         )
     }),
 ];
 
-/// A place of a match from somewhere, with the program it makes of the
+/// A place, whether it gives the values, and the program it makes of the
 /// reads.
 type Written = (String, Gives, Box<dyn Fn(&Named<'_>) -> String + Sync>);
 
-/// Every place.
-fn places() -> Vec<Written> {
+/// Every place where the match is read.
+fn places(matched: &Matched) -> Vec<Written> {
+    let Matched { above, text, .. } = *matched;
     let mut places: Vec<Written> = Vec::new();
-    for (from, above, stream) in FROM {
+    for &(from, between, stream) in matched.from {
+        // A join gives each match on its own: nothing gathers them there.
+        let of_a_join = stream.replace('@', text).contains("join(");
         for (operator, gives, program) in OPERATORS {
-            let above = above.replace('@', MATCH);
+            if of_a_join && program(&[]).contains(".window(") {
+                continue;
+            }
+            let above = format!("{above}{between}").replace('@', text);
             places.push((
                 format!("{operator} of {from}"),
                 gives,
                 Box::new(move |reads| {
                     let program = program(reads).replace('@', stream);
-                    format!("{above}{}", program.replace('@', MATCH))
+                    format!("{above}{}", program.replace('@', text))
                 }),
             ));
         }
     }
     for (condition, program) in CONDITIONS {
+        let above = format!("{above}stream M = {text}\n\n");
+        let program = move |reads: &Named<'_>| format!("{above}{}", program(reads));
         places.push((condition.to_string(), Gives::Holds, Box::new(program)));
     }
     places
@@ -362,16 +506,18 @@ fn on_threads<T: Sync>(programs: &[T], each: impl Fn(&T) + Sync) {
     });
 }
 
-/// The reads, each with a name; `alone`, each in a program of its own.
-fn check(reads: &[(&str, Value)], events: &[Event], alone: bool) {
-    let named: Vec<(String, &str, &Value)> = reads
+/// The reads of `matched`, each with a name; `alone`, each in a program of
+/// its own.
+fn check(matched: &Matched, alone: bool) {
+    let named: Vec<(String, &str, &Value)> = matched
+        .reads
         .iter()
         .enumerate()
         .map(|(i, (read, value))| (format!("x{i}"), *read, value))
         .collect();
     let each = if alone { 1 } else { named.len() };
     let mut programs = Vec::new();
-    for (place, gives, program) in places() {
+    for (place, gives, program) in places(matched) {
         for reads in named.chunks(each) {
             let expected = match gives {
                 Gives::Values => {
@@ -386,22 +532,26 @@ fn check(reads: &[(&str, Value)], events: &[Event], alone: bool) {
         }
     }
     on_threads(&programs, |(place, vpl, expected)| {
-        let given = given(vpl, events, !alone);
+        let given = given(vpl, &matched.events, !alone);
         assert_eq!(given, std::slice::from_ref(expected), "in {place}:\n{vpl}");
     });
 }
 
 /// Every read in each place, all of them in one program.
 #[test]
-fn a_read_of_a_step_gives_one_value_wherever_it_is_written() {
-    check(&reads(), &events(), false);
+fn a_read_of_a_match_gives_one_value_wherever_it_is_written() {
+    for matched in matches() {
+        check(&matched, false);
+    }
 }
 
 /// The same with each read alone: what the program reads beside it changes
 /// nothing.
 #[test]
-fn a_read_of_a_step_gives_one_value_with_no_other_beside_it() {
-    check(&reads(), &events(), true);
+fn a_read_of_a_match_gives_one_value_with_no_other_beside_it() {
+    for matched in matches() {
+        check(&matched, true);
+    }
 }
 
 /// [`given`] is `expected`, in the program that never stopped and in one
@@ -496,6 +646,43 @@ fn a_step_that_took_nothing_has_a_count_and_no_value() {
         let own = format!("{pattern}stream S = P\n    .emit(x: {read})\n");
         let below = format!("{pattern}stream M = P\n\nstream S = M\n    .emit(x: {read})\n");
         for vpl in [own, below] {
+            check_given(&vpl, &events, &[json!({ "x": gives })]);
+        }
+    }
+}
+
+/// The side of an outer join that has no event has its key, `null`, and no
+/// other value: on the match, below it, and in a join of the join.
+#[test]
+fn a_side_without_an_event_has_its_key_and_no_value() {
+    let reads = [
+        ("Payment.k", json!(null)),
+        ("Payments.k is null", json!(true)),
+        ("Payment.v is null", json!(true)),
+        ("Payments.timestamp is null", json!(true)),
+        ("Payment.event_type is null", json!(true)),
+        ("coalesce(Payment.timestamp, Order.timestamp)", json!(1000)),
+        ("Order.k", json!("x")),
+        // The match has a field `v` of the order's, and its own time.
+        ("v", json!(7)),
+    ];
+    let events = [
+        event("Order", 1).with_field("v", 7i64),
+        // It is no payment, and has what a payment would.
+        event("D", 2)
+            .with_field("v", 8i64)
+            .with_field("Payment.v", 9i64),
+    ];
+    for (read, gives) in reads {
+        let join = format!("left_{JOIN}");
+        let of_the_join = "join(M, D)\n    .on(M.k == D.k)\n    .window(1m)";
+        for vpl in [
+            format!("{PAYMENTS}stream S = {join}\n    .emit(x: {read})\n"),
+            format!("{PAYMENTS}stream M = {join}\n\nstream S = M\n    .emit(x: {read})\n"),
+            format!(
+                "{PAYMENTS}stream M = {join}\n\nstream S = {of_the_join}\n    .emit(x: {read})\n"
+            ),
+        ] {
             check_given(&vpl, &events, &[json!({ "x": gives })]);
         }
     }

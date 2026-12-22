@@ -431,8 +431,7 @@ impl Engine {
                 .with_join_type(join_type)
                 .with_second_names(second_names)
                 .with_carried_names(&carried)
-                .with_delay(delay)
-                .with_source_times(true);
+                .with_delay(delay);
             Some(match lag {
                 Some(lag) => join.with_lag(lag),
                 None => join,

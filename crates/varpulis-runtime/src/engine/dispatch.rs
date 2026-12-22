@@ -2196,7 +2196,7 @@ impl Engine {
             let joined = stream
                 .join_buffer
                 .as_mut()
-                .and_then(|buffer| buffer.add_event(source, (*event).clone()));
+                .and_then(|buffer| buffer.add_shared(source, Arc::clone(&event)));
             let Some(mut joined) = joined else {
                 return Ok(StreamProcessResult::default());
             };

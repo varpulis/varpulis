@@ -1308,56 +1308,6 @@ mod tests {
         }
     }
 
-    /// A join's result carries the times of its sources' events where
-    /// something may read `A.timestamp`: an operator of the join, a function
-    /// it calls, itself or through another, or, where the join makes no event
-    /// of its own, a stream below. A function that reads none asks for none.
-    #[test]
-    fn a_join_carries_the_times_of_its_sources_where_something_may_read_them() {
-        const JOIN: &str = "stream J = join(A, B)\n    .on(A.k == B.k)\n    .window(1m)\n";
-        const WAIT: &str = "fn wait():\n    return B.timestamp - A.timestamp\n\n\
-                            fn seconds():\n    return wait() / 1000\n\n\
-                            fn key():\n    return A.k\n\n\
-                            fn slow():\n    emit Slow(ms: seconds())\n\n\
-                            fn matched():\n    emit Matched(k: key())\n\n";
-        for (before, ops, carried) in [
-            ("", "", true),
-            ("", "    .where(A.v > 1)\n", true),
-            ("", "    .emit(k: A.k)\n", false),
-            ("", "    .select(k: A.k)\n", false),
-            ("", "    .select(k: A.k)\n    .emit(k: k)\n", false),
-            ("", "    .select(k: A.k, at: B.timestamp)\n", true),
-            ("", "    .emit(k: A.k, at: B.timestamp)\n", true),
-            (
-                "",
-                "    .where(B.timestamp > A.timestamp)\n    .emit(k: A.k)\n",
-                true,
-            ),
-            (WAIT, "    .select(k: A.k, ms: wait())\n", true),
-            (WAIT, "    .emit(k: A.k, ms: wait())\n", true),
-            (WAIT, "    .emit(k: A.k, s: seconds())\n", true),
-            (WAIT, "    .where(seconds() > 1)\n    .emit(k: A.k)\n", true),
-            (WAIT, "    .process(slow())\n", true),
-            (WAIT, "    .emit(k: key())\n", false),
-            (WAIT, "    .select(k: key())\n    .emit(k: k)\n", false),
-            (WAIT, "    .process(matched())\n", false),
-        ] {
-            let vpl = format!("{before}{JOIN}{ops}");
-            let program = varpulis_parser::parse(&vpl).unwrap();
-            assert!(
-                crate::engine::Engine::validate(None, &program).is_ok(),
-                "{vpl}"
-            );
-            let mut engine = crate::engine::Engine::new_sync();
-            engine.load_unchecked(&program).unwrap();
-            let join = engine.streams["J"]
-                .join_buffer
-                .as_ref()
-                .expect("a join buffer");
-            assert_eq!(join.carries_source_times(), carried, "{vpl}");
-        }
-    }
-
     /// The engine's own guard, behind the validator (E061): a topic that is
     /// the topic of no event is refused, in a `connector`, a `.from()` and a
     /// `.to()`.

@@ -43,7 +43,7 @@ fn held(window: &str, others: &str) -> Vec<SerializableEvent> {
 fn of_tick(matches: &[SerializableEvent]) -> Vec<(usize, usize)> {
     let step = |held: &SerializableEvent| {
         let step = held.steps.iter().find(|step| step.name == "tick").unwrap();
-        (step.count, step.events.len())
+        (step.count.unwrap(), step.events.len())
     };
     matches.iter().map(step).collect()
 }
@@ -88,7 +88,7 @@ fn a_snapshot_writes_each_event_of_a_match_once() {
         let [s, t] = held.steps.as_slice() else {
             panic!("{:?}", held.steps);
         };
-        assert_eq!((s.count, t.count), (1, 1));
+        assert_eq!((s.count, t.count), (Some(1), Some(1)));
         let types = held.taken.iter().map(|event| event.event_type.as_str());
         let mut written: Vec<_> = types
             .zip(held.taken.iter().map(|e| e.timestamp_ms))

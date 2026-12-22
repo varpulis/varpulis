@@ -36,8 +36,8 @@ pub struct SerializableEvent {
     /// nanoseconds, which fall back to the milliseconds.
     #[serde(default)]
     pub timestamp_ns: Option<i64>,
-    /// The steps of the match this event is. Absent of any other event, and
-    /// from the checkpoints of v0.11.0.
+    /// The steps, or the sources, of the match this event is. Absent of any
+    /// other event, and from the checkpoints of v0.11.0.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<SerializableStep>,
     /// The events the match is made of, and those that a match among them is
@@ -47,15 +47,18 @@ pub struct SerializableEvent {
     pub taken: Vec<Self>,
 }
 
-/// A step of a match, as a checkpoint holds it.
+/// A step of a sequence's match, or a source of a join's, as a checkpoint
+/// holds it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SerializableStep {
-    /// The step's name.
+    /// Its name.
     pub name: String,
-    /// How many events it took.
-    pub count: usize,
-    /// Those of them the match holds, in their order: their places in
-    /// [`SerializableEvent::taken`].
+    /// How many events the step took: `None` for a source of a join.
+    pub count: Option<usize>,
+    /// The other name of a source.
+    pub second: Option<String>,
+    /// The events of it that the match holds, in their order: their places
+    /// in [`SerializableEvent::taken`].
     pub events: Vec<usize>,
 }
 
@@ -65,6 +68,7 @@ impl SerializableEvent {
         let step = |part: &Part| SerializableStep {
             name: part.name().to_string(),
             count: part.count(),
+            second: part.second().map(ToString::to_string),
             events: part
                 .held()
                 .iter()
@@ -94,8 +98,12 @@ impl SerializableEvent {
         }
         let part = |step: SerializableStep| {
             let held = step.events.into_iter();
-            let held = held.filter_map(|place| taken.get(place).cloned()).collect();
-            Part::restored(step.name.into(), step.count, held)
+            let mut held = held.filter_map(|place| taken.get(place).cloned());
+            let name = step.name.into();
+            match step.count {
+                Some(count) => Part::restored(name, count, held.collect()),
+                None => Part::source(name, step.second.map(Into::into), held.next()),
+            }
         };
         event.made_of(self.steps.into_iter().map(part).collect())
     }

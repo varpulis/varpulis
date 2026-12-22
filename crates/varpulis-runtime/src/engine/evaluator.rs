@@ -1870,17 +1870,16 @@ fn writable(value: &Value) -> Option<()> {
 
 /// An event's fields as `{:?}` writes a map of them, in their output form:
 /// the reserved time field left out when it does not say `true`, as
-/// [`varpulis_core::event_time::as_output`] leaves it out, and the times of a
-/// join's sources, which are no field. Nothing is copied.
+/// [`varpulis_core::event_time::as_output`] leaves it out. Nothing is
+/// copied.
 struct OutputFields<'e>(&'e Event);
 
 impl std::fmt::Debug for OutputFields<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        use varpulis_core::event_time::{is_reserved, TIME_UNREADABLE_FIELD};
+        use varpulis_core::event_time::TIME_UNREADABLE_FIELD;
         f.debug_map()
             .entries(self.0.data.iter().filter(|(key, value)| {
-                !is_reserved(key)
-                    || (&***key == TIME_UNREADABLE_FIELD && matches!(value, Value::Bool(true)))
+                &***key != TIME_UNREADABLE_FIELD || matches!(value, Value::Bool(true))
             }))
             .finish()
     }
@@ -4770,28 +4769,6 @@ mod tests {
         }
     }
 
-    /// A print, a log and an alert of a whole event write the fields an
-    /// output carries. The match of a join carries the times of its sources'
-    /// events too, which are no fields of it.
-    #[test]
-    fn a_whole_match_is_written_without_the_times_of_its_sources() {
-        use varpulis_core::event_time::{as_output, stamp_sources, SOURCE_TIMES_FIELD};
-        let times = [("Order".into(), Value::Timestamp(1))];
-        let mut matched = Event::new("Paid").with_field("Order.id", 1i64);
-        stamp_sources(&mut matched, times.into_iter().collect());
-        assert!(matched.get(SOURCE_TIMES_FIELD).is_some());
-        let mut shown = matched.clone();
-        as_output(&mut shown);
-        let fields = format!("{:?}", shown.data);
-        assert_eq!(fields, r#"{"Order.id": Int(1)}"#);
-        assert_eq!(alert_message(None, &matched), Some(fields.clone()));
-        assert_eq!(log_text(&matched, None), Some(fields.clone()));
-        assert_eq!(
-            print_line(&[], "S", &matched),
-            format!("[S] Paid: {fields}")
-        );
-    }
-
     #[test]
     fn a_select_whose_field_is_cut_on_its_calls_drops_its_event() {
         std::thread::spawn(|| {
@@ -5325,7 +5302,7 @@ mod tests {
         let bindings: FxHashMap<String, Value> = FxHashMap::default();
         // The match whose step `b` took 100 events, each of one field.
         let taken = |field: &str| {
-            let mut b = varpulis_core::parts::Part::new("b".into());
+            let mut b = varpulis_core::parts::Part::step("b".into());
             for i in 0..100i64 {
                 b.take(Arc::new(Event::new("B").with_field(field, i)), true);
             }

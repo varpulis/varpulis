@@ -229,7 +229,7 @@ pub(super) fn sequence_match_event(
     let mut parts: Vec<Part> = seq_cfg
         .steps
         .iter()
-        .map(|step| Part::new(Arc::clone(&step.alias)))
+        .map(|step| Part::step(Arc::clone(&step.alias)))
         .collect();
     for entry in stack {
         let named = |step: &NamedStep| entry.alias.as_deref() == Some(&*step.alias);

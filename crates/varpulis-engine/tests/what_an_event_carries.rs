@@ -317,6 +317,62 @@ fn a_match_that_a_step_took_goes_out_with_the_same_fields() {
     check(&vpl, TRANSFERS, &[taken(20, 10, 2), taken(30, 20, 3)]);
 }
 
+/// Eight patterns, each over the matches of the one before: the last match
+/// holds each event of the chain once, and goes out with its fields under
+/// the names of the steps it went through, nine more at each level. A window
+/// holds two of them, across the snapshots [`run`] takes.
+#[test]
+fn a_match_of_a_match_holds_each_event_once() {
+    const LEVELS: u32 = 8;
+    let mut vpl = "stream M0 = A as a -> T0 as b\n    .within(1h)\n\n".to_string();
+    for level in 1..LEVELS {
+        vpl += &format!(
+            "stream M{level} = M{} as s -> T{level} as b\n    .within(1h)\n\n",
+            level - 1
+        );
+    }
+    vpl += &format!("stream S = M{}\n    .window(2)\n    .emit()\n", LEVELS - 1);
+
+    let types: Vec<String> = (0..LEVELS).map(|level| format!("T{level}")).collect();
+    let mut events = Vec::new();
+    for start in [0, 100] {
+        events.push((start, "A", r#""n": 0"#));
+        let after = (start + 1..).zip(&types);
+        events.extend(after.map(|(second, of)| (second, of.as_str(), r#""n": 1"#)));
+    }
+
+    // The match of the level `level`, whose first event comes at `start`.
+    let matched = |start: u32, level: u32, taken: Option<&Value>| {
+        let second = start + 1 + level;
+        let mut fields = json!({
+            "stream": format!("M{level}"), "match_count": 2, "match_duration_ms": 1000,
+            "match_rate": 2.0,
+            "b_n": 1, "b_timestamp": millis(second), "b_event_type": format!("T{level}"),
+        });
+        let (step, of) = match taken {
+            Some(taken) => {
+                for (name, value) in taken.as_object().unwrap() {
+                    fields[format!("s_{name}")] = value.clone();
+                }
+                ("s", format!("M{}", level - 1))
+            }
+            None => {
+                fields["a_n"] = json!(0);
+                ("a", "A".to_string())
+            }
+        };
+        fields[format!("{step}_timestamp")] = millis(second - 1).into();
+        fields[format!("{step}_event_type")] = of.into();
+        assert_eq!(fields.as_object().unwrap().len() as u32, 10 + 9 * level);
+        fields
+    };
+    let last = [0, 100].map(|start| {
+        let first = matched(start, 0, None);
+        (1..LEVELS).fold(first, |taken, level| matched(start, level, Some(&taken)))
+    });
+    check(&vpl, &events, &last);
+}
+
 // ---------------------------------------------------------------------------
 // The key of a match
 // ---------------------------------------------------------------------------
