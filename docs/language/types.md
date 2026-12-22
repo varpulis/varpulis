@@ -59,6 +59,9 @@ stream TempExec = SysmonProcessCreate
 const QUOTE = 'it''s'   # it's
 ```
 
+A string may run over several lines. Its value keeps each as it is written,
+blanks included, with a line feed between two of them.
+
 ## Composite Types
 
 ### Arrays

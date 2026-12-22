@@ -238,7 +238,7 @@ postfix         ::= primary (postfix_op)*
 postfix_op      ::= '.' (IDENTIFIER | QUOTED_NAME)
                   | '?.' IDENTIFIER
                   | '[' expr ']'
-                  | '[' expr? ':' expr? ']'
+                  | '[' additive? ':' additive? ']'
                   | '(' arg_list? ')'
 
 primary         ::= literal

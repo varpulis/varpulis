@@ -386,21 +386,31 @@ fn a_line_indented_less_or_below_comments_is_refused() {
     assert_eq!(place, (3, 5));
 }
 
-/// A line's first code decides, past a comment that starts the line.
+/// A line's first code decides, past a comment that starts the line, and is
+/// on the line where that comment starts, however many lines it takes.
 #[test]
 fn a_sign_after_a_comment_that_starts_the_line_is_refused() {
     for src in [
         "let a = b\n/* c */ -1\n",
         "let a = b\n/* c\n*/ -1\n",
-        "let a = b /* c\n*/ -1\n",
+        "let a = b\n/* c\n    */ -1\n",
+        "  let a = b\n  /* c\n\n      */ /* d */ -1\n",
+        "let a = b /* c\n*/\n-1\n",
     ] {
         let (refused, _, _) = refusal(src, src.find("-1").unwrap());
         assert_eq!(refused, message("-", 1, "a subtraction"), "{src}");
     }
-    assert_eq!(
-        let_value("let a = b\n    /* c */ -1\n"),
-        sub(ident("b"), Expr::Int(1))
-    );
+    // Indented further, or after a comment that starts no line.
+    for src in [
+        "let a = b\n    /* c */ -1\n",
+        "let a = b\n    /* c\n*/ -1\n",
+        "/* c\n    */ let a = b\n  -1\n",
+        "let a = b /* c */ -1\n",
+        "let a = b /* c\n*/ -1\n",
+        "let a = b /* c\n    */ -1\n",
+    ] {
+        assert_eq!(let_value(src), sub(ident("b"), Expr::Int(1)), "{src}");
+    }
 }
 
 /// A declaration loop's variable that starts a line stands for its value:
