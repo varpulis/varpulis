@@ -15,7 +15,9 @@ use std::arch::x86_64::*;
 // =============================================================================
 
 /// SIMD-optimized sum of f64 values
-/// Uses AVX2 (256-bit) when available, falls back to scalar
+/// Uses AVX2 (256-bit) when available, falls back to scalar: both make the
+/// same additions in the same order, so a sum has the same bits on every
+/// machine
 #[inline]
 pub fn sum_f64(values: &[f64]) -> f64 {
     #[cfg(target_arch = "x86_64")]
@@ -57,18 +59,21 @@ fn sum_f64_scalar(values: &[f64]) -> f64 {
         }
     }
 
-    // Handle remainder
+    // The four sums together, then the remainder, one value after the other:
+    // the additions of `sum_f64_avx2`, in its order, which decides the last
+    // digits of a float sum.
+    let mut total = sum0 + sum1 + sum2 + sum3;
     let base = chunks * 4;
     for i in 0..remainder {
         // SAFETY: remainder = len % 4, so base + i = chunks*4 + i where i < remainder.
         // Thus base + i < chunks*4 + remainder = chunks*4 + (len % 4) = len.
         // All indices are within bounds.
         unsafe {
-            sum0 += *values.get_unchecked(base + i);
+            total += *values.get_unchecked(base + i);
         }
     }
 
-    sum0 + sum1 + sum2 + sum3
+    total
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -591,18 +596,38 @@ mod tests {
         assert_eq!(tracker.max(), Some(5.0));
     }
 
+    /// A float sum rounds at each addition, so its last digits depend on the
+    /// order: the plain loop and AVX2 give the same bits for the same values.
     #[test]
     fn test_sum_scalar_vs_avx2() {
-        // Test that scalar and AVX2 produce same results
-        let values: Vec<f64> = (1..=1000).map(|x| x as f64).collect();
-        let scalar = sum_f64_scalar(&values);
+        // Another order gives 238.20000000000002.
+        let readings = [23.8, 54.4, 37.0, 60.4, 62.6];
+        assert_eq!(sum_f64_scalar(&readings).to_bits(), 238.2_f64.to_bits());
 
         #[cfg(target_arch = "x86_64")]
-        {
-            if is_x86_feature_detected!("avx2") {
-                let avx2 = unsafe { sum_f64_avx2(&values) };
-                assert!((scalar - avx2).abs() < 0.001);
+        if is_x86_feature_detected!("avx2") {
+            // One decimal; those of both signs; and of magnitudes far apart.
+            let one_decimal = |i: u32| f64::from(i * 7919 % 1000) / 10.0;
+            let sign = |i: u32| if i.is_multiple_of(3) { -1.0 } else { 1.0 };
+            let signed = |i: u32| sign(i) * one_decimal(i);
+            let scales = [1e-7, 1.0, 1e9, 1e-3, 1e16];
+            let far_apart = |i: u32| signed(i) * scales[(i % 5) as usize];
+            let kinds: [&dyn Fn(u32) -> f64; 3] = [&one_decimal, &signed, &far_apart];
+            // The lists whose sum depends on the order.
+            let mut told_apart = 0;
+            for value in kinds {
+                for first in 0..50 {
+                    for length in 0..=64 {
+                        let values: Vec<f64> = (first..first + length).map(value).collect();
+                        let scalar = sum_f64_scalar(&values);
+                        // SAFETY: AVX2 is available, as checked above.
+                        let avx2 = unsafe { sum_f64_avx2(&values) };
+                        assert_eq!(scalar.to_bits(), avx2.to_bits(), "{values:?}");
+                        told_apart += usize::from(scalar != values.iter().sum::<f64>());
+                    }
+                }
             }
+            assert!(told_apart > 3000, "{told_apart}");
         }
     }
 }

@@ -4,11 +4,9 @@
 //! events, read its outputs, in a browser or any JavaScript runtime. It is
 //! the engine that the `varpulis` command runs and that a host embeds
 //! ([`varpulis_engine::Program`]): the same program and the same events give
-//! the same results. Only the last digits of a float may differ: in a `sum`
-//! or an `avg`, whose numbers the command adds in another order on a
-//! processor with AVX2, and where `exp`, `log`, `pow` or a trigonometric
-//! function computes it, which the command has from the machine's math
-//! library.
+//! the same results. Only the last digits of a float may differ, where `exp`,
+//! `log`, `pow`, `**` or `sin` computes it: the command has them from the
+//! machine's math library.
 //!
 //! ## Usage (JavaScript/TypeScript)
 //!

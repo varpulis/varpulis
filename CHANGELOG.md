@@ -35,6 +35,12 @@ the class changes this:
 `losses()` gives the counters of `simulate`. For a host, `Program` has
 `read_json`, `streams`, `graph`, `set_trace` and `take_trace`.
 
+### Changed: a float `sum` or `avg` is the same on every machine
+
+A machine without AVX2 (an ARM server, the browser) adds the numbers of a
+`sum` or an `avg` in the order that one with AVX2 does. There, the last digits
+of a float `sum` or `avg` change; on a machine with AVX2, nothing does.
+
 ### Changed (breaking): `.forecast()` is refused until it is rewritten
 
 `varpulis check`, `varpulis simulate` and every load refuse `.forecast()` at
