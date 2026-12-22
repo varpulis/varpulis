@@ -1141,6 +1141,28 @@ const RESULTS: &[(&str, &str, &str)] = &[
         "5:5",
         "what the `.select()` before gives",
     ),
+    // Where several streams give the events, or one that gives no such result
+    // too, who gives it is not said.
+    (
+        "stream T = A\n    .emit(total: v)\nstream M = merge(T, C)\nstream S = M\n    \
+         .where(total > 50)\n    .emit(x: 1)\n",
+        "6:5",
+        "a result that the stream reads",
+    ),
+    // A block's own `let` is read from there on.
+    (
+        "stream T = A\n    .emit(total: v)\nstream S = T\n    .emit(x: [1].map(e => { let y = total\n\
+         let total = e\ny + total }))\n",
+        "5:5",
+        "a result of `T`",
+    ),
+    // A value made of the constant is another.
+    (
+        "stream S = A\n    .window(1)\n    .aggregate(total: sum(total))\n    \
+         .where(total > 50)\n    .emit(x: 1)\n",
+        "5:5",
+        "what the `.aggregate()` before gives",
+    ),
 ];
 
 /// A result with the name of a constant: what the name says below is not
@@ -1161,6 +1183,13 @@ fn a_result_does_not_take_the_name_of_a_constant() {
         let renamed = format!("const highest = 100\n{program}");
         assert!(Program::compile(&renamed).is_ok(), "{}", refused(&renamed));
     }
+    // Alone in an `.aggregate()`, it is that before being a field out of a
+    // function (E073).
+    let alone = "const total = 100\nstream T = A\n    .emit(total: v)\nstream S = T\n    \
+                 .window(1)\n    .aggregate(x: total)\n    .emit(x: x)\n";
+    let says = "`total` says two things here: a constant, and a result of `T`";
+    check_refused(alone, "6:5", ONE_NAME, &[says]);
+    once(alone);
     // The alias of the source, in a topic, where a name alone may be either.
     let alias = |constant: &str| {
         format!(
@@ -1176,6 +1205,37 @@ fn a_result_does_not_take_the_name_of_a_constant() {
         &[says, "hint: rename one of them"],
     );
     once(&alias("a"));
+}
+
+/// A key is the name of a field: a constant of that name is not read there.
+#[test]
+fn a_key_does_not_take_the_name_of_a_constant() {
+    let says = [
+        "`k` says two things here: a constant, and the field to partition by",
+        "hint: rename one of them: a key is the name of a field, and no constant is read there",
+    ];
+    for (place, program) in [
+        (
+            "3:5",
+            "stream S = A\n    .partition_by(k)\n    .window(1)\n    .aggregate(x: count())\n    \
+             .emit(x: x)\n",
+        ),
+        (
+            "4:5",
+            "stream S = A as a -> B as b\n    .within(1m)\n    .partition_by(k)\n    \
+             .emit(x: 1)\n",
+        ),
+        (
+            "2:1",
+            "pattern P = A as a -> B as b within 1m partition by k\nstream S = P\n    \
+             .emit(x: 1)\n",
+        ),
+    ] {
+        let program = format!("const k = \"z\"\n{program}");
+        check_refused(&program, place, ONE_NAME, &says);
+        once(&program);
+        check_gives(&program.replace("const k", "const zone"), &json!(1));
+    }
 }
 
 /// The name of a constant is the constant's wherever no result has it.
@@ -1204,6 +1264,18 @@ fn a_constant_is_read_where_no_result_has_its_name() {
             "const lim = 1\nstream T = A\n    .emit(v: v, lim: 1)\nstream S = T\n    \
              .where(v > lim)\n    .emit(x: v)\n",
             json!(5.0),
+        ),
+        // So it is through an `.aggregate()`, whose window has it alone.
+        (
+            "const site = \"rome\"\nstream S = A\n    .window(1)\n    \
+             .aggregate(n: count(), site: last(site))\n    .where(n == 1)\n    \
+             .emit(x: site)\n",
+            json!("rome"),
+        ),
+        (
+            "const lim = 4\nstream S = A\n    .window(1)\n    \
+             .aggregate(v: last(v), lim: lim)\n    .where(v > lim)\n    .emit(x: lim)\n",
+            json!(4),
         ),
         // The alias says which of the two is read.
         (
@@ -1236,16 +1308,27 @@ fn a_constant_is_read_where_no_result_has_its_name() {
              .emit(x: 1)\n",
             json!(1),
         ),
-        // The name in a `.select()` alone is that of a field.
+        // The name in a `.select()` alone is that of a field, and so is the
+        // one that a trend compares.
         (
             "const total = 100\nstream S = A\n    .select(total: v)\n    .select(total)\n    \
              .emit(x: 1)\n",
             json!(1),
         ),
+        (
+            "const v = 100\nstream S = A as a -> all B.increasing(v) as b\n    .within(1m)\n    \
+             .emit(x: count(b))\n",
+            json!(2),
+        ),
     ];
     for (program, gives) in programs {
         check_gives(program, gives);
     }
+    // A parameter of a `.to()` that is no topic is read when the program loads.
+    let program = "const level = 1\nconnector Out = mqtt(host: \"localhost\")\nstream S = A\n    \
+                   .emit(level: v)\n    .to(Out, topic: \"t\", qos: level)\n";
+    let loaded = Program::compile(program).unwrap();
+    assert_eq!(loaded.sinks()[0].extra_params["qos"], "1");
 }
 
 /// The value of a `let` may be an expression of the constants before it.

@@ -24,10 +24,13 @@
 //! about (W055). So is a `var` that a stream or a function reads, and a field
 //! that the program's own `.emit as T(...)` leaves out of the type it names.
 //!
-//! A result may have the name of a constant. The name reads the result there
-//! (`varpulis-parser` leaves it), and a reader may take it for either: refused
-//! (E018). `None` and `True` are names of fields, where `null` and `true` are
-//! meant (E055).
+//! A result may have the name of a constant, and a reader may take the name for
+//! either. `varpulis-parser` alone says where that is: it puts the value of a
+//! constant in the place of its name, and leaves the name there. So the name
+//! of a constant that a stream still reads, and that nothing closer binds, is
+//! refused (E018), whether or not it is known here who gives the result.
+//! `None` and `True` are names of fields, where `null` and `true` are meant
+//! (E055).
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -57,15 +60,19 @@ type Origins<'g, 'p> = &'g [Rc<Given<'p>>];
 /// The name `e` reads, `x` or `x.y`, where `at` says it is read. False when
 /// `e` is another expression, whose parts are the walk's to visit.
 pub(super) fn check(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) -> bool {
+    let read = match e {
+        Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. } => expr,
+        e => e,
+    };
+    if matches!(read, Expr::Ident(name) if a_constant_too(v, name, at, span)) {
+        return true;
+    }
     let missing = |(event, field): &(&Shape<'_>, &str)| event.left_out(field).is_some();
     if let Some((event, field)) = at.field(v, e).filter(missing) {
         left_out(v, &render(e), field, event, span);
     }
     let (of, member) = match e {
         Expr::Ident(name) => {
-            if a_constant_too(v, name, at, span) {
-                return true;
-            }
             let around = around(v, at, name);
             check_name(v, name, around, at, span);
             return true;
@@ -109,28 +116,26 @@ pub(super) fn check(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) -> 
     true
 }
 
-/// E018 on the bare name `name`, where it reads a result and is a constant of
-/// the program too.
+/// E018 on the bare name `name`, where the parser left it and a constant of the
+/// program has it too.
 fn a_constant_too(v: &mut Validator, name: &str, at: At<'_, '_>, span: Span) -> bool {
-    let (Some(&constant), Mode::Step(_) | Mode::Event(_)) = (v.constants.get(name), at.mode) else {
+    let constant = v.constants.get(name).copied();
+    let Some(constant) = constant.filter(|_| at.leaves_a_constant(name)) else {
         return false;
     };
-    let event = at.event().filter(|event| event.alias != Some(name));
-    let result = match event.and_then(|event| event.giver(name)) {
-        Some(By::Operator(op)) => format!("what the `{op}` before gives"),
-        Some(By::Stream(stream, _)) => format!("a result of `{stream}`"),
-        _ => return false,
+    let mut hint = "rename one of them".to_string();
+    let other = match (at.mode, at.event().and_then(|event| event.giver(name))) {
+        // Of what is read at load, a key alone is a name.
+        (Mode::AtLoad, _) => {
+            hint.push_str(": a key is the name of a field, and no constant is read there");
+            "the field to partition by".to_string()
+        }
+        (_, Some(By::Operator(op))) => format!("what the `{op}` before gives"),
+        (_, Some(By::Stream(stream, _))) => format!("a result of `{stream}`"),
+        _ => "a result that the stream reads".to_string(),
     };
-    if at.binds(name) {
-        return false;
-    }
-    one_name(
-        v,
-        format!("`{name}` says two things here: a constant, and {result}"),
-        "rename one of them".to_string(),
-        span,
-        constant.span,
-    );
+    let message = format!("`{name}` says two things here: a constant, and {other}");
+    one_name(v, message, hint, span, constant.span);
     true
 }
 
@@ -204,6 +209,9 @@ enum Around<'e> {
     /// It is given under its own name, or names a field by its place:
     /// `.emit(x: x)`, `.select(x)`.
     Field,
+    /// It names the field that a trend compares, `.increasing(x)`, and stands
+    /// for nothing of the program.
+    Trend,
     /// The checks of calls have looked at it.
     Looked,
 }
@@ -324,13 +332,27 @@ fn stands_for<'a, 'p>(at: At<'a, 'p>, name: &str) -> Option<Stood<'a, 'p>> {
     event.branch(name).filter(|_| listed).map(whole)
 }
 
-/// The field `name` that an operator names by its place: `.select(x)`,
-/// `.increasing(x)`.
+/// The field `name` that `.select(x)` names by its place.
 pub(super) fn check_field(v: &mut Validator, name: &str, at: At<'_, '_>, span: Span) {
+    named_by_its_place(v, name, Around::Field, at, span);
+}
+
+/// The field `name` of a trend, `.increasing(x)`.
+pub(super) fn check_trend(v: &mut Validator, name: &str, at: At<'_, '_>, span: Span) {
+    named_by_its_place(v, name, Around::Trend, at, span);
+}
+
+fn named_by_its_place(
+    v: &mut Validator,
+    name: &str,
+    around: Around<'_>,
+    at: At<'_, '_>,
+    span: Span,
+) {
     if let Some(event) = at.event() {
         left_out(v, name, name, event, span);
     }
-    check_name(v, name, Around::Field, at, span);
+    check_name(v, name, around, at, span);
 }
 
 /// A bare name: a field of the event. An alias, or the name of the event's
@@ -358,14 +380,16 @@ fn check_name(v: &mut Validator, name: &str, around: Around<'_>, at: At<'_, '_>,
         event.is_named(object) || event.step(object).is_some() || event.branch(object).is_some()
     };
     let two = name.split_once('.').is_some_and(|(o, _)| read_as_two(o));
+    let of_a_trend = matches!(around, Around::Trend);
     match &event.names {
         Names::Given(given) if !two && !event.gives(name) => {
-            let hint = of_the_program(v, name, at)
-                .unwrap_or_else(|| how_to_read(name, None, name, event, given));
+            let of_the_program = of_the_program(v, name, at).filter(|_| !of_a_trend);
+            let hint =
+                of_the_program.unwrap_or_else(|| how_to_read(name, None, name, event, given));
             refuse(v, name, given, hint, span);
         }
-        Names::Given(_) => {}
-        Names::Open => named_as_a_variable(v, name, name, event, at, span),
+        Names::Open if !of_a_trend => named_as_a_variable(v, name, name, event, at, span),
+        Names::Given(_) | Names::Open => {}
     }
 }
 
@@ -681,15 +705,11 @@ fn of_the_program(v: &Validator, name: &str, at: At<'_, '_>) -> Option<String> {
         format!("a stream reads no `var`, whose value changes: declare it `let {name} = ...`")
     } else if v.constants.contains_key(name) && at.is_in_a_body() {
         format!("the function gives `{name}` a value further down: rename one of the two")
+    } else if v.constants.contains_key(name) && at.names_an_event(name) {
+        format!("`{name}` is the name of an event there: rename one of the two")
     } else if v.constants.contains_key(name) {
-        let names = |event: &Shape<'_>| {
-            event.is_named(name) || event.branch(name).is_some() || event.joins(name)
-        };
-        if at.event().is_some_and(names) {
-            format!("`{name}` is the name of an event there: rename one of the two")
-        } else {
-            format!("a name alone there is that of a field: write `{name}: {name}`")
-        }
+        // `.select(x)`: the parser leaves no other.
+        format!("a name alone there is that of a field: write `{name}: {name}`")
     } else {
         format!(
             "a {reader} reads a `let` whose value is a literal, and `{name}` is computed: write \

@@ -369,17 +369,18 @@ A stream gives its host each event a `.to()` takes, as it is where that
 on any event, with its line and what to write instead.
 
 - A condition, or an operand of `and` or `or`, that is neither true nor false
-  (E060), wherever it stands: write `status in ["failed", "denied"]` for
+  (E060): write `status in ["failed", "denied"]` for
   `status == "failed" or "denied"`, `coalesce(user, "unknown")` for
   `user or "unknown"`, `.where(len(tags) > 0)` for `.where(len(tags))`. A field
-  loads, and so does what a function of the program gives, or what a constant
-  decides (`LIMIT == "none" or n > LIMIT`). See
+  loads, and so does what a function of the program gives. See
   [What a condition is](docs/language/syntax.md#what-a-condition-is).
 - An operation on two values it does not take (E062): write
   `b.timestamp - a.timestamp <= 5000` for `<= 5s`, a difference of two times
   being a number of milliseconds; `x > 1 and y > 2` for `(x > 1) & (y > 2)`;
   `port in (1..1024)` for `port in 1..1024`; `sum(if x > 7 then 1 else 0)` for
-  `sum(x > 7)`.
+  `sum(x > 7)`. In a stream or a function where a constant decides a test
+  (`LIMIT == "none" or n > LIMIT`), of these two only the conditions of a
+  `.where()`, a `.having()` and a `where` are judged, each as a whole.
 - A statement of a function that does nothing (E019): a call or an operation
   before the last statement whose value nothing reads, for which a list or a
   map is kept by `out := push(out, a)` and not by `out.push(a)`; a `stream`, an
@@ -387,8 +388,11 @@ on any event, with its line and what to write instead.
   loop.
 - One name for two things (E018): two `let`, `const` or `var` of one name at
   the top level, unless they are the same line twice; two parameters of a
-  function or of a lambda, unless they start with `_`; and a name read where a
-  result of an `.aggregate()`, a `.select()` or an `.emit()` has the name of a
+  function or of a lambda, unless they start with `_`; the name of a constant,
+  read where an `.aggregate()`, an `.emit()` or a `.select(total: ...)` above,
+  or of the stream that is read, gives a result of that name, unless it gives
+  the constant itself (`limit: limit`, `limit: last(limit)`); and a key,
+  `.partition_by(user)` or `partition by user`, that has the name of a
   constant. Rename one of the two.
 - A key given twice in a map (E049), and an argument given twice in a
   `connector`, a `.from()`, a `.to()`, a `.log()` or an `.alert()` (E080).

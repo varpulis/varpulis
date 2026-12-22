@@ -29,7 +29,7 @@ use std::collections::BTreeSet;
 use super::calls::{self, At, Mode, Use};
 use super::kinds::WITHOUT_A_VALUE;
 use super::shapes::{Reads, Shapes};
-use super::{args, bodies, given, kinds, results, Severity, Validator};
+use super::{args, bodies, given, kinds, names, results, Severity, Validator};
 use crate::ast::{
     Arg, BinOp, Expr, FollowedByClause, Program, SelectItem, Stmt, StreamOp, StreamSource, UnaryOp,
 };
@@ -102,8 +102,9 @@ fn statement(
             ..
         } => {
             let reads = shapes.stream(v, name, source, ops);
+            let events = names::of_the_events(source, ops);
             for (e, reads) in &reads.source {
-                let at = At::of(reads).decided(decided);
+                let at = At::of(reads).decided(decided).over(&events);
                 let place = match (reads, source) {
                     (Reads::Step(step), _) => step.place(),
                     (Reads::Event(_), StreamSource::IdentWithFilterAndAlias { name, .. }) => {
@@ -124,7 +125,7 @@ fn statement(
             }
             for (i, (op, reads)) in ops.iter().zip(&reads.ops).enumerate() {
                 let op_span = op_spans.get(i).copied().unwrap_or(span);
-                let at = At::of(reads).decided(decided);
+                let at = At::of(reads).decided(decided).over(&events);
                 match op {
                     StreamOp::Select(items) => {
                         for item in items {
@@ -178,7 +179,7 @@ fn statement(
                     StreamOp::FollowedBy(FollowedByClause {
                         monotonic: Some(trend),
                         ..
-                    }) => given::check_field(v, trend.field(), at, op_span),
+                    }) => given::check_trend(v, trend.field(), at, op_span),
                     StreamOp::Alert(args) => {
                         for arg in args {
                             if let ("message", Expr::Str(text)) = (arg.name.as_str(), &arg.value) {
@@ -197,19 +198,21 @@ fn statement(
             partition_by,
             ..
         } => {
+            let events = names::of_the_steps(pattern);
             for (e, reads) in &shapes.pattern(pattern) {
                 if let Reads::Step(step) = reads {
-                    filter(v, e, At::of(reads).decided(decided), &step.place(), span);
+                    let at = At::of(reads).decided(decided).over(&events);
+                    filter(v, e, at, &step.place(), span);
                 }
             }
             for item in pattern.items() {
                 if let Some(trend) = &item.monotonic {
                     let event = Reads::Event(shapes.event(&item.event_type));
-                    given::check_field(v, trend.field(), At::of(&event).decided(decided), span);
+                    given::check_trend(v, trend.field(), At::of(&event).over(&events), span);
                 }
             }
             for e in within.iter().chain(partition_by.iter()) {
-                expr(v, e, At::of(&Reads::AtLoad).decided(decided), span);
+                expr(v, e, At::of(&Reads::AtLoad).over(&events), span);
             }
         }
         Stmt::ConnectorDecl { .. }
@@ -593,9 +596,11 @@ pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
             }
         }
         Expr::Block { stmts, result } => {
-            let bound = within.names(stmts.iter().map(|(name, ..)| name.as_str()));
-            for (_, _, value, _) in stmts {
+            // Each name is bound from its `let` on.
+            let mut bound = within.names(std::iter::empty());
+            for (name, _, value, _) in stmts {
                 expr(v, value, within.binding(&bound), span);
+                bound.bind(name);
             }
             expr(v, result, within.binding(&bound), span);
         }

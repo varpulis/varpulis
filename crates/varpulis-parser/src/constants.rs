@@ -14,8 +14,9 @@
 //! first, in order (one may use an earlier one), so a stream can use a
 //! constant declared below it. The name is left alone where something closer
 //! binds it: a sequence alias, a lambda parameter, a block's own `let`, and
-//! the function position of a call. A `var` is never substituted, since its
-//! value can change.
+//! the function position of a call; and in a key, `.partition_by(user)`, which
+//! is the name of a field. A `var` is never substituted, since its value can
+//! change.
 //!
 //! The same holds in a function's body, in the branches of a merge, in a
 //! join's `on`, and in every operator (`.select()`, `.pattern()`, `.fork()`
@@ -28,16 +29,20 @@
 //!
 //! A result is closer than a constant too: after `.aggregate(total: sum(x))`,
 //! `total` is the sum, for the operators below and for what reads the stream by
-//! its name ([`Results`]). The name is left alone there, and the checker refuses
-//! it (E018), since a reader may take it for either.
+//! its name ([`Results`]). The name is left alone there, since a reader may take
+//! it for either. The checker refuses each name of a constant that is left and
+//! that nothing closer binds (E018): what this module leaves is refused, whoever
+//! gives the result.
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use varpulis_core::ast::*;
 use varpulis_core::span::Spanned;
+use varpulis_core::validate::args::TOPIC;
+use varpulis_core::validate::names::{of_the_events, of_the_steps};
 
 use crate::error::{ParseError, ParseResult};
 use crate::pest_parser::MAX_EXPRESSION_DEPTH;
@@ -279,6 +284,13 @@ impl From<HashSet<String>> for Bound<'_> {
     }
 }
 
+impl From<BTreeSet<&str>> for Bound<'_> {
+    fn from(names: BTreeSet<&str>) -> Self {
+        let names: HashSet<String> = names.into_iter().map(String::from).collect();
+        names.into()
+    }
+}
+
 /// The names of constants that an event holds as results: a set for each
 /// operator that may have given it, several after a `merge()`.
 type Held = Rc<[Rc<HashSet<String>>]>;
@@ -386,15 +398,19 @@ fn sources(source: &StreamSource) -> Vec<&str> {
 }
 
 /// What `op` gives of an event that holds `held`; `None` when it passes the
-/// event on. A constant given under its own name (`limit: limit`) is the
-/// constant still.
+/// event on. A constant given under its own name (`limit: limit`, and
+/// `limit: last(limit)` in an `.aggregate()`) is the constant still.
 fn given(op: &StreamOp, held: &Held, sub: &Substitution) -> Option<Held> {
     let is_the_constant = |name: &String, value: &Expr| {
         matches!(value, Expr::Ident(read) if read == name && !holds(held, name))
             || sub.known.get(name).is_some_and(|c| c.value == *value)
     };
     let names: Vec<&String> = match op {
-        StreamOp::Aggregate(items) => items.iter().map(|item| &item.alias).collect(),
+        StreamOp::Aggregate(items) => items
+            .iter()
+            .filter(|item| !is_the_constant(&item.alias, one_of_its_values(&item.expr)))
+            .map(|item| &item.alias)
+            .collect(),
         StreamOp::Select(items) => items
             .iter()
             .filter_map(|item| match item {
@@ -441,6 +457,22 @@ fn given(op: &StreamOp, held: &Held, sub: &Substitution) -> Option<Held> {
     })
 }
 
+/// `x` where `item`, of an `.aggregate()`, gives one of the values that `x` has
+/// on the events of the window; `item` itself where it gives another.
+fn one_of_its_values(item: &Expr) -> &Expr {
+    let Expr::Call { func, args } = item else {
+        return item;
+    };
+    match (&**func, args.as_slice()) {
+        (Expr::Ident(name), [Arg::Positional(value)])
+            if matches!(name.as_str(), "last" | "first" | "min" | "max") =>
+        {
+            value
+        }
+        _ => item,
+    }
+}
+
 /// Whether the expressions of `op`, and the topic of a `.to()`, are read on
 /// the event it gets.
 fn reads_the_event(op: &StreamOp) -> bool {
@@ -469,7 +501,7 @@ fn stmt(node: Stmt, sub: &Substitution, results: &Results) -> Stmt {
             ops,
             op_spans,
         } => {
-            let bound = Bound::from(bound_by_stream(&source, &ops));
+            let bound = Bound::from(of_the_events(&source, &ops));
             // The operators before the last `->` read the event of a step,
             // those after it the match.
             let last_arrow = ops
@@ -515,20 +547,13 @@ fn stmt(node: Stmt, sub: &Substitution, results: &Results) -> Stmt {
             within,
             partition_by,
         } => {
-            // Every step binds its type and alias for the whole pattern,
-            // whichever `and` / `or` it sits in.
-            let names: HashSet<String> = pattern
-                .items()
-                .into_iter()
-                .flat_map(|i| [Some(i.event_type.clone()), i.alias.clone()])
-                .flatten()
-                .collect();
-            let bound = Bound::from(names);
+            let bound = Bound::from(of_the_steps(&pattern));
             Stmt::PatternDecl {
                 name,
                 expr: pattern_expr(pattern, sub, &bound, results),
                 within: within.map(|w| expr(w, sub, &bound, 1)),
-                partition_by: partition_by.map(|p| expr(p, sub, &bound, 1)),
+                // The name of a field.
+                partition_by,
             }
         }
         // A function a stream calls reads the constants too. Its parameters
@@ -563,17 +588,22 @@ fn stmt(node: Stmt, sub: &Substitution, results: &Results) -> Stmt {
 }
 
 /// The parameters of a connector, a `.from()` or a `.to()`, each constant
-/// they name replaced by its value.
+/// they name replaced by its value. The topic of a `.to()` is read on an event,
+/// where `bound` are other names; the others when the program loads.
 fn connector_params(
     params: Vec<ConnectorParam>,
     sub: &Substitution,
     bound: &Bound<'_>,
 ) -> Vec<ConnectorParam> {
+    let at_load = Bound::default();
     params
         .into_iter()
-        .map(|param| ConnectorParam {
-            name: param.name,
-            value: config_value(param.value, sub, bound, 1),
+        .map(|param| {
+            let bound = if param.name == TOPIC { bound } else { &at_load };
+            ConnectorParam {
+                value: config_value(param.value, sub, bound, 1),
+                name: param.name,
+            }
         })
         .collect()
 }
@@ -778,53 +808,6 @@ fn pattern_expr(
     }
 }
 
-/// Names a stream binds itself: its source and its aliases.
-fn bound_by_stream(source: &StreamSource, ops: &[StreamOp]) -> HashSet<String> {
-    let mut bound = HashSet::new();
-    match source {
-        StreamSource::Ident(name) => {
-            bound.insert(name.clone());
-        }
-        StreamSource::IdentWithAlias { name, alias } => {
-            bound.insert(name.clone());
-            bound.insert(alias.clone());
-        }
-        StreamSource::IdentWithFilterAndAlias { name, alias, .. }
-        | StreamSource::AllWithAlias { name, alias } => {
-            bound.insert(name.clone());
-            bound.extend(alias.clone());
-        }
-        StreamSource::Sequence(decl) => {
-            for step in &decl.steps {
-                bound.insert(step.alias.clone());
-                bound.insert(step.event_type.clone());
-            }
-        }
-        // A branch and a joined stream are read by their names
-        // (`A.symbol == B.symbol`).
-        StreamSource::Merge(decls) => {
-            for decl in decls {
-                bound.insert(decl.name.clone());
-                bound.insert(decl.source.clone());
-            }
-        }
-        StreamSource::Join(clauses) => {
-            for clause in clauses {
-                bound.insert(clause.name.clone());
-                bound.insert(clause.source.clone());
-            }
-        }
-        _ => {}
-    }
-    for op in ops {
-        if let StreamOp::FollowedBy(clause) | StreamOp::Not(clause) = op {
-            bound.insert(clause.event_type.clone());
-            bound.extend(clause.alias.clone());
-        }
-    }
-    bound
-}
-
 fn stream_source(
     source: StreamSource,
     sub: &Substitution,
@@ -880,7 +863,7 @@ fn stream_source(
         } => StreamSource::FromConnector {
             event_type,
             connector_name,
-            params: connector_params(params, sub, bound),
+            params: connector_params(params, sub, &Bound::default()),
         },
         other => other,
     }
@@ -900,7 +883,6 @@ fn stream_op(op: StreamOp, sub: &Substitution, bound: &Bound<'_>) -> StreamOp {
         StreamOp::Where(x) => StreamOp::Where(e(x)),
         StreamOp::Filter(x) => StreamOp::Filter(e(x)),
         StreamOp::Having(x) => StreamOp::Having(e(x)),
-        StreamOp::PartitionBy(x) => StreamOp::PartitionBy(e(x)),
         StreamOp::Within(x) => StreamOp::Within(e(x)),
         StreamOp::Limit(x) => StreamOp::Limit(e(x)),
         StreamOp::AllowedLateness(x) => StreamOp::AllowedLateness(e(x)),
@@ -1009,8 +991,9 @@ fn stream_op(op: StreamOp, sub: &Substitution, bound: &Bound<'_>) -> StreamOp {
             connector_name,
             params: connector_params(params, sub, bound),
         },
-        // No expression: settings.
-        other @ (StreamOp::Collect
+        // No value: the name of a field, and settings.
+        other @ (StreamOp::PartitionBy(_)
+        | StreamOp::Collect
         | StreamOp::Any(_)
         | StreamOp::All
         | StreamOp::First

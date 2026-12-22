@@ -240,6 +240,11 @@ fn fits_a_parameter(e: &Expr) -> bool {
 /// E018 on a name that says two things: the one of `span`, and the one
 /// declared at `first`.
 pub(super) fn one_name(v: &mut Validator, message: String, hint: String, span: Span, first: Span) {
+    // Read twice in one expression, it is one mistake.
+    let mut said = v.diagnostics.iter().rev().take_while(|d| d.span == span);
+    if said.any(|d| d.message == message) {
+        return;
+    }
     v.diagnostics.push(Diagnostic {
         severity: Severity::Error,
         span,
@@ -809,7 +814,8 @@ fn check_stream_ops(
                     );
                 }
                 seen_aggregate = true;
-                check_aggregate_items(v, items, op_span);
+                let events = super::names::of_the_events(source, ops);
+                check_aggregate_items(v, items, &events, op_span);
                 // Aggregate output fields become available to downstream ops
                 for item in items {
                     if !bare_fields.contains(&item.alias) {
@@ -1830,9 +1836,20 @@ fn given_twice<'a>(
 // Aggregate validation
 // ---------------------------------------------------------------------------
 
-fn check_aggregate_items(v: &mut Validator, items: &[AggItem], span: Span) {
+/// The items of an `.aggregate()`, in a stream where the names of `events` stand
+/// for its events.
+fn check_aggregate_items(
+    v: &mut Validator,
+    items: &[AggItem],
+    events: &BTreeSet<&str>,
+    span: Span,
+) {
     for item in items {
         if let Expr::Ident(name) = &item.expr {
+            // The name of a constant that a result has too (E018).
+            if v.constants.contains_key(name) && !events.contains(name.as_str()) {
+                continue;
+            }
             // Bare field reference without aggregate function
             v.emit_with_hint(
                 Severity::Error,

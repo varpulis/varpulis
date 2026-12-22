@@ -161,8 +161,10 @@ outside that is not declared with one (W055), and in a function (W055), which
 keeps nothing from a call to the next.
 
 A name says one thing. Two `let`, `const` or `var` of one name at the top
-level are refused (E018), unless they are the same line twice. So is a name
-read where a result has the name of a constant:
+level are refused (E018), unless they are the same line twice. So is the name
+of a constant, read where an `.aggregate()`, an `.emit()` or a
+`.select(total: ...)` above, or of the stream that is read, gives a result of
+that name:
 
 ```vpl
 const highest = 100
@@ -175,7 +177,11 @@ stream Sums = Sale
 ```
 
 Were the constant named `total`, the `total` of the `.where()` would say
-either of the two: rename one of them.
+either of the two: rename one of them. A constant given on under its own name
+is the constant still: `limit: limit`, and in an `.aggregate()` also
+`limit: last(limit)`, or `first`, `min` or `max` of it. A key is the name of a
+field, and is refused where a constant has that name: `.partition_by(user)`
+next to a `const user`.
 
 A function's body, the branches of a `merge(...)` and every operator read
 it too: they read a field of that name before, which had no value. A
@@ -253,8 +259,10 @@ refused too (E062):
 A field may hold a value of any kind, and so may what a function of the
 program gives: nothing is refused for those. A name that an `.aggregate()`, a
 `.select()` or an `.emit()` gives is what its expression gives, a number for
-`n: count()`. What a constant decides is not judged:
-`LIMIT == "none" or n * 2 > LIMIT` loads with a `LIMIT` of `"none"`.
+`n: count()`. Where a constant decides a test, as `LIMIT == "none"` does in
+`LIMIT == "none" or n * 2 > LIMIT`, the rest of the stream, or of the function,
+may be written for another value of the constant: only the conditions of its
+`.where()`, `.having()` and `where` are judged, each as a whole.
 
 `varpulis check` warns about a field alone as a condition, `.where(active)`,
 unless its event declares it `bool` (W061), and about `not` of a number or a

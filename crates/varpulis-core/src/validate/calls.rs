@@ -90,6 +90,9 @@ pub(super) struct At<'a, 'p> {
     bound: Option<&'a Bound<'a, 'p>>,
     /// In the body of a function, the names its statements bind so far.
     locals: Option<&'a HashSet<&'a str>>,
+    /// In a stream or a pattern, the names that stand for its events
+    /// ([`super::names::of_the_events`]).
+    events: Option<&'a BTreeSet<&'a str>>,
     /// In the argument of an aggregate function.
     aggregated: bool,
     /// The argument of a `count(...)`, where `distinct(x)` is read.
@@ -129,6 +132,13 @@ pub(super) struct Bound<'a, 'p> {
     outer: Option<&'a Self>,
 }
 
+impl<'a> Bound<'a, '_> {
+    /// Binds `name`, of which nothing is known, in what is walked next.
+    pub(super) fn bind(&mut self, name: &'a str) {
+        self.names.push((name, Bind::Value));
+    }
+}
+
 /// What a name bound by a lambda or a block stands for.
 #[derive(Clone, Copy)]
 pub(super) enum Bind<'a, 'p> {
@@ -153,6 +163,7 @@ impl<'a, 'p> At<'a, 'p> {
             used: Use::Read,
             bound: None,
             locals: None,
+            events: None,
             aggregated: false,
             counted: false,
             operand: false,
@@ -171,6 +182,15 @@ impl<'a, 'p> At<'a, 'p> {
     pub(super) fn narrow(self) -> Self {
         Self {
             narrow: true,
+            ..self
+        }
+    }
+
+    /// The same place, in a stream or a pattern where the names of `events`
+    /// stand for its events.
+    pub(super) fn over(self, events: &'a BTreeSet<&'a str>) -> Self {
+        Self {
+            events: Some(events),
             ..self
         }
     }
@@ -308,6 +328,19 @@ impl<'a, 'p> At<'a, 'p> {
     /// Whether it is read in the body of a function.
     pub(super) fn is_in_a_body(self) -> bool {
         self.locals.is_some()
+    }
+
+    /// Whether `name` stands for an event of the stream, or of the pattern.
+    pub(super) fn names_an_event(self, name: &str) -> bool {
+        self.events.is_some_and(|events| events.contains(name))
+    }
+
+    /// Whether `name`, there where a constant of the program has it, is the
+    /// name of a field: a stream or a pattern reads it, and nothing binds it.
+    /// The parser has put the value of the constant in the place of every
+    /// other.
+    pub(super) fn leaves_a_constant(self, name: &str) -> bool {
+        self.events.is_some() && !self.names_an_event(name) && !self.binds(name)
     }
 
     /// What each element of the list `e` is, when it is a list of events:

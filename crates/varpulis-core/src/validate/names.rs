@@ -522,6 +522,66 @@ pub fn step_aliases<'a>(
     aliases
 }
 
+/// The names that stand for an event in the stream that reads `source` through
+/// `ops`: the types and the streams it reads, its branches, and their aliases.
+///
+/// Where a constant of the program has such a name, the name is the event's:
+/// the parser leaves it, and the checker reads it so.
+#[doc(hidden)]
+pub fn of_the_events<'a>(source: &'a StreamSource, ops: &'a [StreamOp]) -> BTreeSet<&'a str> {
+    let mut names = BTreeSet::new();
+    match source {
+        StreamSource::Ident(name) => {
+            names.insert(name.as_str());
+        }
+        StreamSource::IdentWithAlias { name, alias } => {
+            names.extend([name.as_str(), alias]);
+        }
+        StreamSource::IdentWithFilterAndAlias { name, alias, .. }
+        | StreamSource::AllWithAlias { name, alias } => {
+            names.insert(name);
+            names.extend(alias.as_deref());
+        }
+        StreamSource::Sequence(decl) => {
+            for step in &decl.steps {
+                names.extend([step.alias.as_str(), &step.event_type]);
+            }
+        }
+        // A branch and a joined stream are read by their names
+        // (`A.symbol == B.symbol`).
+        StreamSource::Merge(branches) => {
+            for branch in branches {
+                names.extend([branch.name.as_str(), &branch.source]);
+            }
+        }
+        StreamSource::Join(clauses) => {
+            for clause in clauses {
+                names.extend([clause.name.as_str(), &clause.source]);
+            }
+        }
+        StreamSource::FromConnector { .. } | StreamSource::Timer(_) => {}
+    }
+    for op in ops {
+        if let StreamOp::FollowedBy(clause) | StreamOp::Not(clause) = op {
+            names.insert(&clause.event_type);
+            names.extend(clause.alias.as_deref());
+        }
+    }
+    names
+}
+
+/// The names that stand for an event in a named pattern ([`of_the_events`]):
+/// each step binds its type and its alias for the whole pattern, whichever
+/// `and` or `or` it sits in.
+#[doc(hidden)]
+pub fn of_the_steps(pattern: &SasePatternExpr) -> BTreeSet<&str> {
+    let items = pattern.items().into_iter();
+    items
+        .flat_map(|item| [Some(item.event_type.as_str()), item.alias.as_deref()])
+        .flatten()
+        .collect()
+}
+
 /// The names a condition of `steps` reads a member of where no step has
 /// taken an event under them.
 fn roots_read_as_fields<'a>(steps: &[Step<'a>]) -> Vec<&'a str> {
