@@ -264,6 +264,33 @@ Sorted { sensor: "a", value: 120.0 }
 Sorted { sensor: "b" }
 Alerts { sensor: "a", value: 120.0 }
 
+statement: the arguments of a function, each with the name of its parameter
+program:
+fn calculate_total(price: float, quantity: int) -> float:
+    return price * quantity
+
+stream Totals = Sale
+    .emit(named: calculate_total(price: cost, quantity: 3), bare: calculate_total(cost, 3))
+says: Functions: "An argument may carry the name of the parameter at its
+  place, `calculate_total(price: cost, quantity: 3)`: arguments are read in
+  order, whatever their names". 2.5 times 3 is 7.5.
+events:
+@0s Sale { cost: 2.5 }
+expect:
+Totals { named: 7.5, bare: 7.5 }
+
+example: stream Report = Job
+says: Loops: "A job of `steps: [20.0, 30.5, 40.0, 5.0]` and `tries: 3` gives
+  `used: 50.5`, `waited: 60` and `halvings: 6`". 20.0 and 30.5 fit in 60.0,
+  40.0 more does not and the loop stops there; 10, 20 and 30 are 60; 50.5
+  halved six times is 0.79. A job of no step and no try runs no pass.
+events:
+@0s Job { steps: [20.0, 30.5, 40.0, 5.0], tries: 3 }
+@1s Job { steps: [], tries: 0 }
+expect:
+Report { used: 50.5, waited: 60, halvings: 6 }
+Report { used: 0.0, waited: 0, halvings: 0 }
+
 example: stream Hot{i} = Reading
 says: Declaration loops: "its body is copied once for each value, with the
   value written for each `{i}`"; "`START..=END` to take `END` as well"; "This
@@ -288,3 +315,13 @@ events:
 expect:
 Hot { sensor: "s1" }
 losses: none
+
+example: stream Alerts = Detection
+says: Output Routing: "Use `.to()` to route stream output to declared
+  connectors"; "it gives what the stream outputs to its host, with the
+  connector and the topic of its `.to()`, and the host sends it". The time of
+  an event: "`timestamp` reads it, in epoch milliseconds".
+events:
+@5s Detection { host: "ws-1" }
+expect:
+Alerts { severity: "high", host: "ws-1", detected_at: 5000 }

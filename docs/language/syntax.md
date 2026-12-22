@@ -736,6 +736,18 @@ let double = x => x * 2
 let add = (a, b) => a + b
 ```
 
+A function is called by its name, with as many arguments as it has
+parameters: `calculate_total(price, 3)`. An argument may carry the name of
+the parameter at its place, `calculate_total(price: cost, quantity: 3)`:
+arguments are read in order. A built-in function is a method too,
+`name.upper()` for `upper(name)`; a function of the program is not. A call
+of a function that does not exist (E050), or with other arguments or other
+names than it takes (E051), an aggregate with nothing to compute from
+(E053), as in `.having(count() > 2)`, and the events of a step read in the
+condition of a step (E054), as in `-> Logout where count(t) > 2`, are
+refused when the program loads, in every expression of the program. See
+[How a Function Is Called](builtins.md#how-a-function-is-called).
+
 A function may call itself or another function, up to 256 calls deep, the
 same in every build; 64 in WebAssembly (the browser playground, wasm
 embedders). A call nested deeper is cut, and the cut
@@ -898,18 +910,43 @@ of an expression without a value counts where the call's value goes:
 
 ### Loops
 
-```varpulis
-for item in items:
-    process(item)
+```vpl
+event Job:
+    steps: [float]
+    tries: int
 
-for i in 0..10:
-    print(i)
+# The seconds of the steps that fit in the limit.
+fn used(steps: [float], limit: float) -> float:
+    var seconds = 0.0
+    for step in steps:
+        if seconds + step > limit:
+            break
+        seconds := seconds + step
+    return seconds
 
-while condition:
-    do_something()
-    if should_stop:
-        break
+# A first try waits 10 seconds, a second 20, a third 30.
+fn waited(tries: int) -> int:
+    var seconds = 0
+    for n in 1..=tries:
+        seconds := seconds + 10 * n
+    return seconds
+
+# How many times to halve a time to come under a second.
+fn halvings(seconds: float) -> int:
+    var left = seconds
+    var count = 0
+    while left >= 1.0:
+        left := left / 2.0
+        count := count + 1
+    return count
+
+stream Report = Job
+    .select(used: used(steps, 60.0), tries: tries)
+    .emit(used: used, waited: waited(tries), halvings: halvings(used))
 ```
+
+A job of `steps: [20.0, 30.5, 40.0, 5.0]` and `tries: 3` gives `used: 50.5`,
+`waited: 60` and `halvings: 6`.
 
 `for` over a range (`0..n`, `0..=n`, `range(a, b)`) or over an integer `n`
 (0 to `n - 1`) counts through it without building a list. Each pass of a
@@ -1130,18 +1167,14 @@ does the message of an `.alert()`.
 
 Use `.to()` to route stream output to declared connectors:
 
-```varpulis
+```vpl
 connector AlertKafka = kafka (
     brokers: ["broker:9092"],
     topic: "alerts"
 )
 
-stream Alerts = DetectedPatterns
-    .emit(
-        alert_id: uuid(),
-        severity: "high",
-        timestamp: now()
-    )
+stream Alerts = Detection
+    .emit(severity: "high", host: host, detected_at: timestamp)
     .to(AlertKafka)
 ```
 

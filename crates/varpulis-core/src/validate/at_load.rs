@@ -1276,7 +1276,7 @@ fn aggregate_args(v: &mut Validator, items: &[AggItem], span: Span) {
 
 /// The aggregate calls of an `.aggregate()` item, arithmetic between them
 /// included (`last(x) - ema(x, 9)`).
-fn aggregate_calls<'a>(expr: &'a Expr, out: &mut Vec<(&'a str, &'a [Arg])>) {
+pub(super) fn aggregate_calls<'a>(expr: &'a Expr, out: &mut Vec<(&'a str, &'a [Arg])>) {
     match expr {
         Expr::Call { func, args } => {
             if let Expr::Ident(name) = func.as_ref() {
@@ -1339,34 +1339,7 @@ fn aggregate_arity(v: &mut Validator, name: &str, args: &[Arg], span: Span) {
         );
         return;
     }
-    let number = |e: &Expr| match e {
-        Expr::Int(n) => Some(*n as f64),
-        Expr::Float(f) => Some(*f),
-        _ => None,
-    };
     match (name, positional.as_slice()) {
-        ("percentile", [_, q]) if !number(q).is_some_and(|q| (0.0..=1.0).contains(&q)) => {
-            v.emit_with_hint(
-                Severity::Error,
-                span,
-                OUT_OF_RANGE,
-                format!(
-                    "`{written}`: the quantile is a number from 0 to 1, written as a number or a `const`"
-                ),
-                "write the 95th percentile `percentile(x, 0.95)`".to_string(),
-            );
-        }
-        ("ema", [_, n]) if !number(n).is_some_and(|n| n >= 1.0 && n.fract() == 0.0) => {
-            v.emit_with_hint(
-                Severity::Error,
-                span,
-                OUT_OF_RANGE,
-                format!(
-                    "`{written}`: the period is a whole number of events above zero, written as a number or a `const`"
-                ),
-                "write `ema(x, 12)`".to_string(),
-            );
-        }
         ("count", [Expr::Call { func, args: inner }])
             if matches!(func.as_ref(), Expr::Ident(f) if f == "distinct") && inner.len() != 1 =>
         {
@@ -1379,8 +1352,44 @@ fn aggregate_arity(v: &mut Validator, name: &str, args: &[Arg], span: Span) {
                     .to_string(),
             );
         }
+        (_, [_, second]) => second_argument(v, name, second, &written, span),
         _ => {}
     }
+}
+
+/// The second argument of `percentile` and of `ema`, a number the engine
+/// reads as it loads the program, in the range the function takes (E081).
+/// `written` is the call, in an `.aggregate()` or on the events of a step.
+pub(super) fn second_argument(
+    v: &mut Validator,
+    name: &str,
+    second: &Expr,
+    written: &str,
+    span: Span,
+) {
+    let number = match second {
+        Expr::Int(n) => Some(*n as f64),
+        Expr::Float(f) => Some(*f),
+        _ => None,
+    };
+    let (what, usage) = match name {
+        "percentile" if !number.is_some_and(|q| (0.0..=1.0).contains(&q)) => (
+            "the quantile is a number from 0 to 1",
+            "write the 95th percentile `percentile(x, 0.95)`",
+        ),
+        "ema" if !number.is_some_and(|n| n >= 1.0 && n.fract() == 0.0) => (
+            "the period is a whole number of events above zero",
+            "write `ema(x, 12)`",
+        ),
+        _ => return,
+    };
+    v.emit_with_hint(
+        Severity::Error,
+        span,
+        OUT_OF_RANGE,
+        format!("`{written}`: {what}, written as a number or a `const`"),
+        usage.to_string(),
+    );
 }
 
 /// A stream with no `.emit()` and no `.to()` that no other stream reads:
