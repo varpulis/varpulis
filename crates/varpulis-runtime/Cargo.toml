@@ -180,10 +180,6 @@ name = "hamlet_zdd_benchmark"
 harness = false
 
 [[bench]]
-name = "eventflux_comparison"
-harness = false
-
-[[bench]]
 name = "dispatch_benchmark"
 harness = false
 
