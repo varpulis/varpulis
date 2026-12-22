@@ -336,7 +336,7 @@ pub(crate) struct Ahead {
 /// `Engine::hold_in_pass` (`Engine::close_collected_async`), or as the
 /// pass gives what the patterns hold (`Engine::give_held_async`): a call
 /// the host drops in a pass leaves the hold `Off` or `On`, never
-/// `Pending`.
+/// `Pending`. One dropped at the end of the input leaves it `On`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PassHold {
     /// No pass of several streams is under way, and none left the patterns
@@ -352,7 +352,8 @@ pub(crate) enum PassHold {
     /// The patterns hold what the pass gives them, from the first close of
     /// the pass that ran something ([`Engine::hold_in_pass`]), or from its
     /// start when a call dropped in an earlier pass left them holding
-    /// ([`Engine::begin_hold`]). Between calls the hold is `On` only after
+    /// ([`Engine::begin_hold`]); or what the end of the input gives them,
+    /// from its start (`drain`). Between calls the hold is `On` only after
     /// a dropped call.
     On,
 }
@@ -2140,14 +2141,7 @@ impl Engine {
             self.pass_hold = PassHold::Off;
             return closed;
         }
-        debug_assert!(
-            closed.is_err() || self.earliest_held(&order).is_none(),
-            "a pass left a match held"
-        );
-        let given = self.give_held(&order, inputs, emitted_batch);
-        self.set_in_pass(&order, false);
-        self.pass_hold = PassHold::Off;
-        closed.and(given)
+        self.end_hold(&order, closed, inputs, emitted_batch)
     }
 
     /// Read the clock of each type feeding the streams of a pass of several
@@ -2193,7 +2187,8 @@ impl Engine {
     }
 
     /// [`Self::hold_in_pass`] at the first close of the pass that runs
-    /// something, and [`Self::begin_hold`] after a dropped call.
+    /// something, [`Self::begin_hold`] after a dropped call, and the end of
+    /// the input as it starts (`drain`).
     #[inline(never)]
     fn start_holding(&mut self) {
         self.pass_hold = PassHold::On;
@@ -2212,6 +2207,26 @@ impl Engine {
                 sase.set_in_pass(in_pass);
             }
         }
+    }
+
+    /// As a pass that held, or the end of the input, is over, having `ran`:
+    /// the patterns of `order` give what they still hold, nothing unless it
+    /// failed ([`Self::give_held`]), and the hold ends.
+    fn end_hold(
+        &mut self,
+        order: &[WindowCloser],
+        ran: Result<(), super::error::EngineError>,
+        inputs: &mut Inputs,
+        emitted_batch: &mut Vec<Emitted>,
+    ) -> Result<(), super::error::EngineError> {
+        debug_assert!(
+            ran.is_err() || self.earliest_held(order).is_none(),
+            "a pass left a match held"
+        );
+        let given = self.give_held(order, inputs, emitted_batch);
+        self.set_in_pass(order, false);
+        self.pass_hold = PassHold::Off;
+        ran.and(given)
     }
 
     /// The pattern of `order` that holds the earliest match, and that
@@ -2683,14 +2698,24 @@ impl Engine {
             self.pass_hold = PassHold::Off;
             return closed;
         }
+        self.end_hold_async(&order, closed).await
+    }
+
+    /// [`Self::end_hold`] on the async runtime (async-runtime only).
+    #[cfg(feature = "async-runtime")]
+    async fn end_hold_async(
+        &mut self,
+        order: &[WindowCloser],
+        ran: Result<(), super::error::EngineError>,
+    ) -> Result<(), super::error::EngineError> {
         debug_assert!(
-            closed.is_err() || self.earliest_held(&order).is_none(),
+            ran.is_err() || self.earliest_held(order).is_none(),
             "a pass left a match held"
         );
-        let given = self.give_held_async(&order).await;
-        self.set_in_pass(&order, false);
+        let given = self.give_held_async(order).await;
+        self.set_in_pass(order, false);
         self.pass_hold = PassHold::Off;
-        closed.and(given)
+        ran.and(given)
     }
 
     /// [`Self::give_held`] on the async runtime (async-runtime only).

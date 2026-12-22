@@ -99,7 +99,7 @@
 //!
 //! The end of the input takes no pass: it takes the streams one after
 //! another, upstream first, each once the streams above have given all
-//! they give at the end (`drain`).
+//! they give at the end, and its patterns hold as in a pass (`drain`).
 
 use std::cmp::Ordering;
 

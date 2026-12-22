@@ -11,7 +11,10 @@
 //!   one instant in the order the clock would give it ([`Turn`]); before
 //!   each result, it closes what it has due before that result's time: the
 //!   waits of its pattern whose deadline that time has passed, then its
-//!   windows that end by it, as the clock at that time would;
+//!   windows that end by it, as the clock at that time would. A wait that
+//!   a result completes past that result's time, since the pattern's own
+//!   clock has passed its deadline already, is held to its deadline, as in
+//!   a pass (`pass`);
 //! - then closes everything the end of the input closes in it
 //!   ([`Engine::close_times`]): every window, and every wait whose deadline
 //!   the latest time its stream read has passed, the results it read at the
@@ -44,7 +47,7 @@ use super::super::types::StreamProcessResult;
 use super::super::{OutputChannel, ToOutput};
 use super::{
     date_aggregates, output_routed, undate_aggregates, CloseAt, CloseTimes, Emitted, Engine,
-    PassHold, WindowCloser, CLOSES_AT_ONCE,
+    WindowCloser, CLOSES_AT_ONCE,
 };
 use crate::event::SharedEvent;
 use crate::window::WindowEnd;
@@ -52,13 +55,16 @@ use crate::window::WindowEnd;
 /// Where a result comes among those of its instant, as the clock gives them:
 /// one close after another, the earliest due first, upstream first among
 /// those due together, and what a close gives breadth first through the
-/// streams below.
+/// streams below. A close comes no earlier than what its stream read for
+/// it: what a window passes on, and what the streams below make of it,
+/// comes once the window closes.
 #[derive(Clone, PartialEq, Eq)]
 struct Turn {
     /// When the close it comes from is due: the last instant of the window,
-    /// or the deadline of the wait. The result itself can be dated later (a
-    /// batch completes a match with an event read before it) or earlier (a
-    /// window's events that go on).
+    /// or the deadline of the wait, or the latest due of what the stream
+    /// had read by then ([`Drain::read_due`]). The result itself can be
+    /// dated later (a batch completes a match with an event read before it)
+    /// or earlier (a window's events that go on).
     due: DateTime<Utc>,
     /// That close: the place of its stream, and its number in what the end
     /// does.
@@ -124,9 +130,9 @@ enum What {
     Window(DateTime<Utc>),
     /// The waits a close ends, each due at the time of its match.
     Waits,
-    /// A result read: its time, its turn, and the place of the stream among
-    /// those that read it.
-    Read(DateTime<Utc>, Turn, usize),
+    /// A result read: its turn, and the place of the stream among those that
+    /// read it.
+    Read(Turn, usize),
 }
 
 /// The streams in the order the end of the input takes them, and what they
@@ -148,6 +154,10 @@ pub(super) struct Drain {
     count: u64,
     /// The place of the stream reading now.
     now: usize,
+    /// The latest due ([`Turn::due`]) of what the stream reading now has
+    /// read in its turn: later than its own next close only below a window
+    /// whose events go on.
+    read_due: Option<DateTime<Utc>>,
     /// The place of the earliest stream given something once its turn has
     /// come: by a type the load did not see a stream's results carry, or by
     /// a circle it did not see. Its turn comes again.
@@ -175,26 +185,24 @@ impl Drain {
     /// The event of `given`, which the stream whose turn it is reads, and
     /// the source of what the stream gives as it does.
     fn read(&mut self, given: Given) -> (SharedEvent, Source) {
-        let what = What::Read(given.event.timestamp, given.turn, given.reader);
+        self.read_due = self.read_due.max(Some(given.turn.due));
+        let what = What::Read(given.turn, given.reader);
         (given.event, self.source(what, given.depth, given.input))
     }
 
     /// The turn of `event`, the result at `index` of those `source` gave.
     fn turn_of(&self, event: &SharedEvent, index: usize, source: &Source) -> Turn {
-        let at = event.timestamp;
         let due = match &source.what {
-            What::Read(read, turn, reader) if at >= *read => {
+            What::Read(turn, reader) => {
                 let mut turn = turn.clone();
                 turn.way.push((*reader, index));
                 return turn;
             }
             What::Window(ended) => *ended,
-            // A result dated before the one read is of a wait that the read
-            // completes: due at its own time, as those a close ends.
-            What::Waits | What::Read(..) => at,
+            What::Waits => event.timestamp,
         };
         Turn {
-            due,
+            due: self.read_due.map_or(due, |read| read.max(due)),
             close: (self.now, source.number),
             way: smallvec::smallvec![(0, index)],
         }
@@ -240,8 +248,9 @@ impl Drain {
         self.out.drain(..).map(|given| (given.event, given.input))
     }
 
-    /// What the stream at `place` has to read, in order.
+    /// What the stream at `place` has to read, in order, as its turn starts.
     fn take_inbox(&mut self, place: usize) -> Vec<Given> {
+        self.read_due = None;
         let mut items = std::mem::take(&mut self.inboxes[place]);
         items.sort_by(Given::order);
         items
@@ -296,6 +305,7 @@ impl Engine {
             out: Vec::new(),
             count: 0,
             now: 0,
+            read_due: None,
             behind: None,
         }
     }
@@ -330,16 +340,12 @@ impl Engine {
     ) -> Result<(), super::super::error::EngineError> {
         let closers = self.window_close_order();
         let mut drain = self.drain_order(&closers);
-        // A call dropped in a pass leaves the patterns holding: what they
-        // hold comes at its time, and the hold ends with the end.
-        let held = self.pass_hold == PassHold::On;
+        // What a call dropped in a pass left the patterns holding comes at
+        // its time too.
+        self.start_holding();
         let ran = self.drain_streams(&closers, &mut drain, inputs);
         emitted.extend(drain.output());
-        if held && ran.is_ok() {
-            self.set_in_pass(&closers, false);
-            self.pass_hold = PassHold::Off;
-        }
-        ran
+        self.end_hold(&closers, ran, inputs, emitted)
     }
 
     /// Every stream's turn at the end of the input, in order.
@@ -396,7 +402,7 @@ impl Engine {
     }
 
     /// The close times of the stream of `closer` that `due` calls for, and
-    /// how far the matches a dropped call left held go.
+    /// how far the matches its pattern holds go.
     fn due_times(
         &mut self,
         closer: &WindowCloser,
@@ -586,7 +592,7 @@ impl Engine {
     ) -> Result<(), super::super::error::EngineError> {
         let closers = self.window_close_order();
         let mut drain = self.drain_order(&closers);
-        let held = self.pass_hold == PassHold::On;
+        self.start_holding();
         let mut inputs = Inputs::new(self.event_budget, 0);
         let ran = self
             .drain_streams_async(&closers, &mut drain, &mut inputs)
@@ -595,11 +601,7 @@ impl Engine {
             let send = std::pin::pin!(self.send_output_shared_async(event));
             super::super::budget::lending(inputs.meter(input), send).await;
         }
-        if held && ran.is_ok() {
-            self.set_in_pass(&closers, false);
-            self.pass_hold = PassHold::Off;
-        }
-        ran
+        self.end_hold_async(&closers, ran).await
     }
 
     /// [`Self::drain_streams`] on the async runtime (async-runtime only).
