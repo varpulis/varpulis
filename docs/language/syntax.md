@@ -783,6 +783,16 @@ let double = x => x * 2
 let add = (a, b) => a + b
 ```
 
+A function is called by its name, with as many arguments as it has
+parameters: `calculate_total(price, 3)`. A built-in function is a method
+too, `name.upper()` for `upper(name)`; a function of the program is not. A
+call of a function that does not exist (E050) or with other arguments than
+it takes (E051), an aggregate with nothing to compute from (E053), as in
+`.having(count() > 2)`, and the events of a step read in the condition of a
+step (E054), as in `-> Logout where count(t) > 2`, are refused when the
+program loads, in every expression of the program. See
+[How a Function Is Called](builtins.md#how-a-function-is-called).
+
 A function may call itself or another function, up to 256 calls deep, the
 same in every build; 64 in WebAssembly (the browser playground, wasm
 embedders). A call nested deeper is cut, and the cut

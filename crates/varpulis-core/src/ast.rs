@@ -1097,6 +1097,71 @@ impl Expr {
         }
     }
 
+    /// Calls `f` with each expression this one holds directly: a call's
+    /// function, then its arguments, a lambda's body, the values of a
+    /// block, then its result.
+    pub(crate) fn each_child<'e>(&'e self, f: &mut dyn FnMut(&'e Self)) {
+        match self {
+            Self::Null
+            | Self::Bool(_)
+            | Self::Int(_)
+            | Self::Float(_)
+            | Self::Str(_)
+            | Self::Duration(_)
+            | Self::Timestamp(_)
+            | Self::Ident(_) => {}
+            Self::Array(items) => items.iter().for_each(f),
+            Self::Map(entries) => entries.iter().for_each(|(_, value)| f(value)),
+            Self::Binary { left, right, .. } => {
+                f(left);
+                f(right);
+            }
+            Self::Unary { expr, .. }
+            | Self::Member { expr, .. }
+            | Self::OptionalMember { expr, .. } => f(expr),
+            Self::Index { expr, index } => {
+                f(expr);
+                f(index);
+            }
+            Self::Slice { expr, start, end } => {
+                f(expr);
+                for bound in [start, end].into_iter().flatten() {
+                    f(bound);
+                }
+            }
+            Self::Call { func, args } => {
+                f(func);
+                for Arg::Positional(arg) | Arg::Named(_, arg) in args {
+                    f(arg);
+                }
+            }
+            Self::Lambda { body, .. } => f(body),
+            Self::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                f(cond);
+                f(then_branch);
+                f(else_branch);
+            }
+            Self::Coalesce { expr, default } => {
+                f(expr);
+                f(default);
+            }
+            Self::Range { start, end, .. } => {
+                f(start);
+                f(end);
+            }
+            Self::Block { stmts, result } => {
+                for (_, _, value, _) in stmts {
+                    f(value);
+                }
+                f(result);
+            }
+        }
+    }
+
     /// Whether the expression reads the event a pattern captured as
     /// `alias`: `alias.field`, `alias?.field`, `alias[i]`, at any depth.
     ///

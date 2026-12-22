@@ -355,6 +355,30 @@ at load, with the line, the construct as written and what is accepted.
   `.aggregate()`, and in `.emit()` a name between backticks as a bare
   one. `event_type:` is not refused: it sets the type the output is
   published with (below, "an output names its `event_type` once").
+- A call of a function that does not exist (E050), and a `regex_match`
+  pattern that does not compile (E052), in every expression of a program:
+  a method too (`name.to_lower()`), and in `.print()`, `.process()`, a step
+  of `sequence(...)`, a branch of `merge()`, the argument of an aggregate
+  and a function's body. A function of the program is no method: write
+  `f(x)` for `x.f()`.
+- A built-in called with other arguments than it reads (E051), the value
+  before the dot of a method among them: `round(x, 1, 2)`, `substring(s)`,
+  a named one, `round(x, decimals: 2)`, and `.filter()` or `.map()` without
+  a lambda.
+- An aggregate with nothing to compute from (E053): outside an
+  `.aggregate()`, `.having(count() > 2)`, `.where(stddev(v) > 1)`,
+  `.emit(n: count_distinct(user))` or `sum(v)` of a field declared as a
+  number; in the argument of another aggregate, `max(v - avg(v))`; over the
+  alias of a step, `sum(b.x * 2)`, `count(b.x)` or `len(b)`. Name the
+  aggregate in the `.aggregate()` and read the name,
+  `.aggregate(n: count()).having(n > 2)`; over a step, write
+  `sum(collect(b).map(e => e.x * 2))` and `count(b)`. Where `b.x` is a list,
+  declare the field so: `count(b.x)` is then its length.
+- The events of a step read in the condition of a step (E054): `count(f)`,
+  `f.LEN`, `first(f).x`, `f[0].x` or `sum(f.x)` in the `where` of a step, of
+  a named pattern's step or of a `.not()`, or in a `.where()` before a `->`.
+  They are known once the match is whole: write the condition in a
+  `.where()` after the last step.
 
 ### Changed (breaking): a forecast deeper than 32 is refused
 

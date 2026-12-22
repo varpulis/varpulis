@@ -265,7 +265,7 @@ fn stream_steps<'a>(
 /// sequence, unless it is a closure or an absence follows it, and each
 /// branch of an `or` that ends the pattern. An `and` ends with whichever
 /// operand comes last, so a run may be in flight after each of them.
-fn ending_items(expr: &SasePatternExpr) -> Vec<&SasePatternItem> {
+pub(super) fn ending_items(expr: &SasePatternExpr) -> Vec<&SasePatternItem> {
     match expr {
         SasePatternExpr::Seq(items) => items
             .last()

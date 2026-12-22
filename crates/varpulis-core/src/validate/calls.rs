@@ -1,0 +1,1265 @@
+//! The calls of an expression, wherever it is written: each names a function
+//! the engine runs, with the arguments it reads, and has a value on some
+//! event.
+//!
+//! A call without a value makes a `.where()` drop every event and leaves its
+//! field out of every `.emit()`: the rule loads and never fires. Refused
+//! here:
+//! - a function or a method the engine does not know (E050), one called with
+//!   more or fewer arguments than it reads, or with a named one (E051), and
+//!   a `regex_match` whose pattern does not compile (E052);
+//! - an aggregate where nothing gives it several values (E053): `count()`,
+//!   `stddev(v)` or `sum(v)` of a number outside an `.aggregate()`,
+//!   `sum(b.x * 2)` of a closure's alias, which reads its last event;
+//! - the events of a step, read in the condition of a step (E054):
+//!   `count(f)`, `f.LEN`, `first(f)`, `f[0]`, `sum(f.x)` are known once the
+//!   match is whole.
+//!
+//! The walk is the one of [`super::values`], which visits every expression
+//! of a program; [`super::shapes`] says what an expression can read where it
+//! is written. A field that no declaration types may hold a list, and an
+//! alias read alone may be given a value: neither is refused.
+
+use std::collections::BTreeSet;
+
+use super::args::render;
+use super::builtins::{
+    self, Gives, Signature, AGGREGATE_FUNCTIONS, BUILTIN_FUNCTIONS, OVER_A_STEP,
+};
+use super::shapes::{Reads, Shape, StepReads, Taken};
+use super::suggest::suggest;
+use super::{RelatedSpan, Severity, Validator};
+use crate::ast::{Arg, BinOp, Expr, UnaryOp};
+use crate::span::Span;
+
+/// A function or a method the engine does not know.
+const UNKNOWN_FUNCTION: &str = "E050";
+/// A call with other arguments than the function reads.
+const WRONG_ARGUMENTS: &str = "E051";
+/// A regular expression that does not compile.
+const BAD_REGEX: &str = "E052";
+/// An aggregate where nothing gives it several values.
+const NOT_AGGREGATED: &str = "E053";
+/// The events of a step, read in the condition of a step.
+const READ_ON_A_STEP: &str = "E054";
+/// `first(b.x)` where an operator reads the match ([`super::names`]).
+const FIRST_OF_A_FIELD: &str = "E046";
+
+/// The functions that compute from a list, which an event is not.
+const OF_A_LIST: &[&str] = &[
+    "count",
+    "sum",
+    "avg",
+    "min",
+    "max",
+    "first",
+    "last",
+    "variance",
+    "sort",
+    "unique",
+    "reverse",
+    "pop",
+    "push",
+    "flatten",
+    "sliding_pairs",
+    "join",
+];
+
+/// The functions of numbers: an argument that is a list leaves them without
+/// a value.
+const OF_NUMBERS: &[&str] = &[
+    "abs", "sqrt", "floor", "ceil", "round", "log", "log10", "exp", "pow", "sin", "cos", "tan",
+    "clamp",
+];
+
+/// Where an expression is read, in the walk over it.
+#[derive(Clone, Copy)]
+pub(super) struct At<'a, 'p> {
+    mode: Mode<'a, 'p>,
+    /// The names bound around it, by a lambda or a block.
+    bound: Option<&'a Bound<'a>>,
+    /// In the argument of an aggregate function.
+    aggregated: bool,
+    /// The argument of a `count(...)`, where `distinct(x)` is read.
+    counted: bool,
+    /// An operand of an operation already looked at whole
+    /// ([`Check::read_two_ways`]).
+    operand: bool,
+}
+
+/// [`Reads`], borrowed.
+#[derive(Clone, Copy)]
+enum Mode<'a, 'p> {
+    Step(&'a StepReads<'p>),
+    Event(&'a Shape<'p>),
+    Item(&'a Shape<'p>),
+    AtLoad,
+}
+
+/// The parameters of a lambda, or the names a block declares.
+pub(super) struct Bound<'a> {
+    names: Vec<&'a str>,
+    outer: Option<&'a Self>,
+}
+
+impl<'a, 'p> At<'a, 'p> {
+    pub(super) fn of(reads: &'a Reads<'p>) -> Self {
+        At {
+            mode: match reads {
+                Reads::Step(step) => Mode::Step(step),
+                Reads::Event(shape) => Mode::Event(shape),
+                Reads::Item(shape) => Mode::Item(shape),
+                Reads::AtLoad => Mode::AtLoad,
+            },
+            bound: None,
+            aggregated: false,
+            counted: false,
+            operand: false,
+        }
+    }
+
+    /// Where the expressions that `e` holds are read.
+    pub(super) fn within(self, v: &Validator, e: &Expr) -> Self {
+        let mut at = Self {
+            counted: matches!(
+                e,
+                Expr::Call { func, args }
+                    if args.len() == 1 && matches!(&**func, Expr::Ident(f) if f == "count")
+            ),
+            operand: takes_one_value(v, e),
+            ..self
+        };
+        if let Mode::Item(shape) = self.mode {
+            // An item is aggregate calls, and arithmetic on them; any other
+            // expression there is refused at load.
+            at.mode = match e {
+                Expr::Binary { .. } | Expr::Unary { .. } => Mode::Item(shape),
+                Expr::Call { func, .. } => match func.as_ref() {
+                    Expr::Ident(name)
+                        if builtins::is_aggregate_function(name)
+                            || v.host.knows_aggregate(name) =>
+                    {
+                        at.aggregated = true;
+                        Mode::Event(shape)
+                    }
+                    _ => Mode::AtLoad,
+                },
+                _ => Mode::AtLoad,
+            };
+        }
+        at
+    }
+
+    /// The names of `names`, bound in what is walked next.
+    pub(super) fn names(self, names: impl Iterator<Item = &'a str>) -> Bound<'a> {
+        Bound {
+            names: names.collect(),
+            outer: self.bound,
+        }
+    }
+
+    pub(super) fn binding(self, bound: &'a Bound<'a>) -> Self {
+        Self {
+            bound: Some(bound),
+            ..self
+        }
+    }
+
+    fn binds(self, name: &str) -> bool {
+        std::iter::successors(self.bound, |b| b.outer).any(|b| b.names.contains(&name))
+    }
+}
+
+/// Whether an operand or an argument of `e` that is a list leaves it
+/// without a value: arithmetic, an ordering, a function of numbers.
+fn takes_one_value(v: &Validator, e: &Expr) -> bool {
+    match e {
+        Expr::Binary { op, .. } => matches!(
+            op,
+            BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Mod
+                | BinOp::Pow
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr
+        ),
+        Expr::Unary { op, .. } => matches!(op, UnaryOp::Neg | UnaryOp::BitNot),
+        Expr::Call { func, .. } => matches!(
+            &**func,
+            Expr::Ident(name)
+                if OF_NUMBERS.contains(&name.as_str()) && !v.symbols.functions.contains_key(name)
+        ),
+        _ => false,
+    }
+}
+
+/// What a name stands for, before a `.` or alone, where it is read.
+enum Names<'s, 'p> {
+    /// The events a step took, on the match.
+    Match(&'s Taken<'p>),
+    /// Those of a step, in the condition of a step.
+    Step(&'s Taken<'p>),
+    /// An alias the condition cannot read, which another check refuses.
+    RefusedElsewhere,
+    /// The one event the expression is read on.
+    Event,
+    /// No event: a field, or nothing.
+    None,
+    /// The checker cannot tell.
+    Unknown,
+}
+
+/// The checks of `e`, where `at` says it is read. The expressions it holds
+/// are the walk's to visit.
+pub(super) fn check(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
+    if matches!(at.mode, Mode::Item(_) | Mode::AtLoad) {
+        return;
+    }
+    let mut check = Check { v, at, span };
+    match e {
+        Expr::Call { func, args } => {
+            match func.as_ref() {
+                Expr::Ident(name) => check.by_name(e, name, args),
+                Expr::Member {
+                    expr: receiver,
+                    member,
+                } => check.method(e, receiver, member, args),
+                _ => check.no_function(e, func),
+            }
+            check.regex(func, args);
+        }
+        // The number of events a closure took; of a step that takes one,
+        // a field named so.
+        Expr::Member { expr, member } if member == "LEN" => {
+            if let Expr::Ident(alias) = expr.as_ref() {
+                if let Names::Step(step) = check.names(alias, true) {
+                    if step.closure && !step.fields.declares(member) {
+                        let read = render(e);
+                        check.on_a_step(&read, alias, &read, Some("LEN: int"));
+                    }
+                }
+            }
+        }
+        // `f["x"]` reads a key; a position is one of the step's events.
+        Expr::Index { expr, index } if !matches!(**index, Expr::Str(_)) => {
+            if let Expr::Ident(alias) = expr.as_ref() {
+                let read = render(e);
+                match check.names(alias, false) {
+                    Names::Step(_) => check.on_a_step(&read, alias, &read, None),
+                    Names::Match(step) if !step.events => check.not_carried(&read),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    if !at.operand && takes_one_value(check.v, e) {
+        check.read_two_ways(e);
+    }
+}
+
+struct Check<'v, 'a, 'p> {
+    v: &'v mut Validator,
+    at: At<'a, 'p>,
+    span: Span,
+}
+
+impl<'a, 'p> Check<'_, 'a, 'p> {
+    fn refuse(&mut self, code: &'static str, message: String, hint: String) {
+        // The same call twice in one expression is one mistake.
+        let said = self.v.diagnostics.last().is_some_and(|last| {
+            last.code == Some(code) && last.span == self.span && last.message == message
+        });
+        if !said {
+            self.v
+                .emit_with_hint(Severity::Error, self.span, code, message, hint);
+        }
+    }
+
+    /// Whether another check refused something where the expression is
+    /// written, under `code`.
+    fn refused_as(&self, code: &str) -> bool {
+        let mut said = self.v.diagnostics.iter();
+        said.any(|d| d.span == self.span && d.code == Some(code))
+    }
+
+    /// The event the expression is read on.
+    fn event(&self) -> Option<&'a Shape<'p>> {
+        match self.at.mode {
+            Mode::Step(reads) => Some(&reads.event),
+            Mode::Event(shape) | Mode::Item(shape) => Some(shape),
+            Mode::AtLoad => None,
+        }
+    }
+
+    /// What `name` stands for: `field` when one of its fields is read.
+    fn names(&self, name: &str, field: bool) -> Names<'a, 'p> {
+        let Some(event) = self.event() else {
+            return Names::Unknown;
+        };
+        let bound = self.at.binds(name);
+        if let Some(step) = event.step(name) {
+            return if bound {
+                Names::Unknown
+            } else {
+                Names::Match(step)
+            };
+        }
+        if let (Mode::Step(reads), false) = (self.at.mode, event.fields.declares(name)) {
+            if let Some((_, step)) = reads.alias(name) {
+                return if bound {
+                    Names::Unknown
+                } else if reads.refused_elsewhere(name, field) {
+                    Names::RefusedElsewhere
+                } else {
+                    Names::Step(step)
+                };
+            }
+        }
+        if !event.known {
+            Names::Unknown
+        } else if !bound && event.is_itself(name, field) {
+            Names::Event
+        } else {
+            Names::None
+        }
+    }
+
+    /// Why `e` is never a list, or `None` when it may be one.
+    fn never_a_list(&self, e: &Expr) -> Option<String> {
+        let no_list = || Some(format!("`{}` is no list", render(e)));
+        let declared = |ty: &crate::types::Type| format!("`{}` is declared `{ty}`", render(e));
+        match e {
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::Str(_)
+            | Expr::Duration(_)
+            | Expr::Timestamp(_)
+            | Expr::Map(_)
+            | Expr::Binary { .. }
+            | Expr::Unary { .. }
+            | Expr::Lambda { .. } => no_list(),
+            Expr::Ident(name) => {
+                if self.at.binds(name) {
+                    return None;
+                }
+                if name == "timestamp" {
+                    return no_list();
+                }
+                if let Some(ty) = self.event()?.fields.never_a_list(name) {
+                    return Some(declared(ty));
+                }
+                match self.names(name, false) {
+                    Names::Match(_) | Names::Step(_) | Names::Event => {
+                        Some(format!("`{name}` stands for an event"))
+                    }
+                    Names::RefusedElsewhere | Names::None | Names::Unknown => None,
+                }
+            }
+            Expr::Member { expr, member } => {
+                let Expr::Ident(name) = expr.as_ref() else {
+                    return None;
+                };
+                let fields = match self.names(name, true) {
+                    Names::Match(step) | Names::Step(step) => &step.fields,
+                    Names::Event => &self.event()?.fields,
+                    Names::RefusedElsewhere | Names::None | Names::Unknown => return None,
+                };
+                if member == "timestamp" {
+                    return no_list();
+                }
+                fields.never_a_list(member).map(declared)
+            }
+            Expr::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.never_a_list(then_branch)?;
+                self.never_a_list(else_branch)?;
+                no_list()
+            }
+            Expr::Coalesce { expr, default } => {
+                self.never_a_list(expr)?;
+                self.never_a_list(default)?;
+                no_list()
+            }
+            Expr::Call { func, .. } => {
+                let name = match func.as_ref() {
+                    Expr::Ident(name) if self.v.symbols.functions.contains_key(name) => {
+                        return None;
+                    }
+                    Expr::Ident(name) | Expr::Member { member: name, .. } => name,
+                    _ => return None,
+                };
+                (builtins::signature(name)?.gives == Gives::One)
+                    .then(no_list)
+                    .flatten()
+            }
+            Expr::Array(_)
+            | Expr::Range { .. }
+            | Expr::Slice { .. }
+            | Expr::Index { .. }
+            | Expr::OptionalMember { .. }
+            | Expr::Block { .. } => None,
+        }
+    }
+
+    /// `f(args)`.
+    fn by_name(&mut self, call: &Expr, name: &str, args: &[Arg]) {
+        if let Some(function) = self.v.symbols.functions.get(name) {
+            let (declared, takes) = (function.span, function.param_count);
+            let given = args
+                .iter()
+                .filter(|a| matches!(a, Arg::Positional(_)))
+                .count();
+            if given != takes {
+                self.v.emit_with_related(
+                    Severity::Error,
+                    self.span,
+                    WRONG_ARGUMENTS,
+                    format!("function '{name}' expects {takes} argument(s), but {given} provided"),
+                    vec![RelatedSpan {
+                        span: declared,
+                        message: "function declared here".to_string(),
+                    }],
+                );
+            }
+            return;
+        }
+        if name == "distinct" {
+            if !self.at.counted {
+                self.refuse(
+                    UNKNOWN_FUNCTION,
+                    "unknown function 'distinct': it is read in `count(distinct(x))` only"
+                        .to_string(),
+                    "in an `.aggregate()`, `count(distinct(x))` and `count_distinct(x)` count \
+                     the distinct values of `x`"
+                        .to_string(),
+                );
+            }
+            return;
+        }
+        let Some(signature) = builtins::signature(name) else {
+            return self.unknown_function(name, args);
+        };
+        let aggregate = builtins::is_aggregate_function(name);
+        if args.is_empty() && aggregate {
+            return self.no_argument(call, name);
+        }
+        if !self.arguments(call, signature, args, false) {
+            return;
+        }
+        let Some(Arg::Positional(first)) = args.first() else {
+            return;
+        };
+        let said = self.v.diagnostics.len();
+        if OVER_A_STEP.contains(&name) {
+            self.over_a_step(call, name, first);
+        } else if args.len() == 1 && (aggregate || name == "variance") {
+            self.over_a_list(call, name, first);
+        } else {
+            self.alias_as_a_list(call, name, first);
+        }
+        if let ([_, Arg::Positional(second)], true) = (args, said == self.v.diagnostics.len()) {
+            super::at_load::second_argument(self.v, name, second, &render(call), self.span);
+        }
+    }
+
+    /// `receiver.name(args)`: a built-in with the receiver as its first
+    /// argument, or `filter` and `map` with a lambda.
+    fn method(&mut self, call: &Expr, receiver: &Expr, name: &str, args: &[Arg]) {
+        if matches!(name, "filter" | "map") {
+            if !matches!(args, [Arg::Positional(Expr::Lambda { .. })]) {
+                let (example, reads) = if name == "filter" {
+                    ("xs.filter(x => x > 2)", "a condition")
+                } else {
+                    ("xs.map(x => x * 2)", "a value")
+                };
+                return self.refuse(
+                    WRONG_ARGUMENTS,
+                    format!(
+                        "`{}`: `.{name}()` takes one lambda, {reads} for each element of the list",
+                        render(call)
+                    ),
+                    format!("write `{example}`"),
+                );
+            }
+            return self.alias_as_a_list(call, name, receiver);
+        }
+        if let (Some(signature), false) = (builtins::signature(name), OVER_A_STEP.contains(&name)) {
+            if !self.arguments(call, signature, args, true) {
+                return;
+            }
+            let aggregate = builtins::is_aggregate_function(name) || name == "variance";
+            match receiver {
+                Expr::Ident(_) => self.alias_as_a_list(call, name, receiver),
+                _ if aggregate && args.is_empty() => {}
+                _ => return,
+            }
+            if aggregate && args.is_empty() && !self.is_an_alias(receiver) {
+                if let Some(why) = self.never_a_list(receiver) {
+                    self.no_list(call, name, receiver, &why);
+                }
+            }
+            return;
+        }
+        if OVER_A_STEP.contains(&name) {
+            let (written, takes) = match receiver {
+                Expr::Member { .. } => (render(receiver), "a field of a step's alias"),
+                Expr::Ident(_) if name == "collect" => (render(receiver), "a step's alias"),
+                _ => ("b.x".to_string(), "a field of a step's alias"),
+            };
+            let second = match args {
+                [Arg::Positional(second)] => format!(", {}", render(second)),
+                _ => String::new(),
+            };
+            return self.refuse(
+                NOT_AGGREGATED,
+                format!(
+                    "`{}` has no value: `{name}` is no method, it takes {takes}",
+                    render(call)
+                ),
+                format!("write `{name}({written}{second})`"),
+            );
+        }
+        let (message, hint) = if self.v.symbols.functions.contains_key(name) {
+            let written: Vec<_> = std::iter::once(receiver)
+                .chain(args.iter().map(|(Arg::Positional(e) | Arg::Named(_, e))| e))
+                .map(render)
+                .collect();
+            (
+                format!("unknown method '.{name}()': `{name}` is a function of the program"),
+                format!("call it by its name: `{name}({})`", written.join(", ")),
+            )
+        } else {
+            let mut known: Vec<&str> = BUILTIN_FUNCTIONS
+                .iter()
+                .copied()
+                .filter(|f| !OVER_A_STEP.contains(f))
+                .collect();
+            known.extend(["filter", "map"]);
+            (
+                format!("unknown method '.{name}()'"),
+                match suggest(name, &known) {
+                    Some(near) => format!("did you mean '.{near}()'?"),
+                    // `sequence(a: A, b: B where v > 1 .within(1m))`.
+                    None if name == "within" => {
+                        "a sequence takes one bound, counted from its first event: write \
+                         `.within(...)` after the last step"
+                            .to_string()
+                    }
+                    None => "a method is a built-in function with the value before the dot as its \
+                             first argument, `x.trim()` for `trim(x)`, or `.filter()` and \
+                             `.map()` of a list"
+                        .to_string(),
+                },
+            )
+        };
+        self.refuse(UNKNOWN_FUNCTION, message, hint);
+    }
+
+    /// A call of something that is neither a name nor a method.
+    fn no_function(&mut self, call: &Expr, func: &Expr) {
+        let hint = match func {
+            Expr::OptionalMember { expr, member } => format!(
+                "write `{}.{member}(...)`: a method of a field the event does not carry has no \
+                 value",
+                render(expr)
+            ),
+            _ => "a call is `f(x)`, of a function by its name, or `x.f()`, of a method".to_string(),
+        };
+        self.refuse(
+            UNKNOWN_FUNCTION,
+            format!("`{}` calls no function", render(call)),
+            hint,
+        );
+    }
+
+    fn unknown_function(&mut self, name: &str, args: &[Arg]) {
+        let hint = if matches!(name, "filter" | "map") {
+            let list = match args.first() {
+                Some(Arg::Positional(e @ (Expr::Ident(_) | Expr::Member { .. }))) => render(e),
+                _ => "xs".to_string(),
+            };
+            format!("it is a method of a list: `{list}.{name}(x => ...)`")
+        } else {
+            let mut candidates: Vec<&str> = BUILTIN_FUNCTIONS.to_vec();
+            candidates.extend(AGGREGATE_FUNCTIONS);
+            candidates.extend(self.v.symbols.function_names());
+            match suggest(name, &candidates) {
+                Some(s) => format!("did you mean '{s}'?"),
+                None => "check the function name or declare it with fn".to_string(),
+            }
+        };
+        self.refuse(UNKNOWN_FUNCTION, format!("unknown function '{name}'"), hint);
+    }
+
+    /// Whether the call gives the function the arguments it reads (E051):
+    /// no named one, and as many as its signature says, the value a method
+    /// is called on among them.
+    fn arguments(
+        &mut self,
+        call: &Expr,
+        signature: &Signature,
+        args: &[Arg],
+        method: bool,
+    ) -> bool {
+        let name = signature.name;
+        let usage = format!("write {}", quoted_usage(signature));
+        if let Some(arg) = args.iter().find_map(|a| match a {
+            Arg::Named(arg, _) => Some(arg),
+            Arg::Positional(_) => None,
+        }) {
+            self.refuse(
+                WRONG_ARGUMENTS,
+                format!(
+                    "`{}`: function '{name}' takes its arguments in order, and does not read the \
+                     name `{arg}:`",
+                    render(call)
+                ),
+                usage,
+            );
+            return false;
+        }
+        let given = args.len() + usize::from(method);
+        let (least, most) = (signature.least, signature.most);
+        if given >= least && most.is_none_or(|most| given <= most) {
+            return true;
+        }
+        let takes = match most {
+            Some(most) if most == least => format!("{least}"),
+            Some(most) => format!("{least} or {most}"),
+            None => format!("{least} or more"),
+        };
+        self.refuse(
+            WRONG_ARGUMENTS,
+            format!(
+                "`{}`: function '{name}' expects {takes} argument(s){}, but {given} provided",
+                render(call),
+                if method {
+                    ", the value before the dot among them"
+                } else {
+                    ""
+                }
+            ),
+            usage,
+        );
+        false
+    }
+
+    /// What `name` takes where the call is written, for a message.
+    fn takes(&self, name: &str, what: &str) -> String {
+        if self.at.aggregated {
+            format!(
+                "the argument of an aggregate is computed on each event, where `{name}` takes \
+                 {what}"
+            )
+        } else if builtins::is_aggregate_function(name) {
+            format!("outside an `.aggregate()`, `{name}` takes {what}")
+        } else {
+            format!("`{name}` takes {what}")
+        }
+    }
+
+    /// `count()` outside an `.aggregate()`.
+    fn no_argument(&mut self, call: &Expr, name: &str) {
+        let takes = if OVER_A_STEP.contains(&name) {
+            "a field of a step's alias, after a sequence"
+        } else if matches!(name, "count" | "first" | "last") {
+            "a list, or a step's alias after a sequence"
+        } else {
+            "a list, or a field of a step's alias after a sequence"
+        };
+        let message = format!(
+            "`{}` has no value here: {}",
+            render(call),
+            self.takes(name, takes)
+        );
+        let hint = self.name_it(call, name);
+        self.refuse(NOT_AGGREGATED, message, hint);
+    }
+
+    /// The way to write an aggregate `call`, for a hint: over the events of
+    /// a step, or in an `.aggregate()`.
+    fn name_it(&self, call: &Expr, name: &str) -> String {
+        if self.at.aggregated {
+            return "combine aggregates outside their arguments, as in `max(x) - avg(x)`; to \
+                    aggregate what another gives, name it in a first stream's `.aggregate()` and \
+                    read the name in a second stream"
+                .to_string();
+        }
+        if let Some(alias) = self.several() {
+            let of = match name {
+                "count" => format!("count({alias})"),
+                "first" | "last" => format!("{name}({alias}).x"),
+                "percentile" => format!("percentile({alias}.x, 0.95)"),
+                "ema" => format!("ema({alias}.x, 12)"),
+                _ => format!("{name}({alias}.x)"),
+            };
+            return format!("`{of}` reads the events the step `{alias}` took");
+        }
+        // An `.aggregate()` takes no method, and has no `variance`.
+        let called = if name == "variance" { "stddev" } else { name };
+        let called = match call {
+            Expr::Call { func, args } => {
+                let of = match func.as_ref() {
+                    Expr::Member { expr, .. } => Some(&**expr),
+                    _ => None,
+                };
+                let args: Vec<_> = of
+                    .into_iter()
+                    .chain(args.iter().map(|(Arg::Positional(e) | Arg::Named(_, e))| e))
+                    .map(render)
+                    .collect();
+                format!("{called}({})", args.join(", "))
+            }
+            _ => render(call),
+        };
+        let read = if name.starts_with("count") { "n" } else { "x" };
+        format!(
+            "name it in the `.aggregate()` of a window and read the name: \
+             `.aggregate({read}: {called}).having({read} > 2)`"
+        )
+    }
+
+    /// The alias of a step of the match read, one that takes several events
+    /// when there is one.
+    fn several(&self) -> Option<&'p str> {
+        let Mode::Event(shape) = self.at.mode else {
+            return None;
+        };
+        let aliased = || shape.matched.iter().filter(|s| s.alias.is_some());
+        aliased()
+            .find(|s| s.closure)
+            .or_else(|| aliased().next_back())
+            .and_then(|s| s.alias)
+    }
+
+    /// `stddev(b.x)`, `collect(b)`: functions of the events a step took and
+    /// of nothing else.
+    fn over_a_step(&mut self, call: &Expr, name: &str, of: &Expr) {
+        let written = render(call);
+        let (alias, field) = match of {
+            Expr::Ident(alias) if name == "collect" => (Some(alias), None),
+            Expr::Member { expr, member } => match expr.as_ref() {
+                Expr::Ident(alias) => (Some(alias), Some(member.as_str())),
+                _ => (None, None),
+            },
+            _ => (None, None),
+        };
+        if let Some(alias) = alias {
+            match self.names(alias, field.is_some()) {
+                Names::Match(step) => {
+                    if field == Some("timestamp") && !matches!(name, "collect" | "distinct_count") {
+                        self.refuse(
+                            NOT_AGGREGATED,
+                            format!(
+                                "`{written}` has no value: `{name}` reads a field of the events \
+                                 `{alias}` took, and `timestamp` is their time"
+                            ),
+                            format!(
+                                "`min({alias}.timestamp)` and `max({alias}.timestamp)` read the \
+                                 first time and the last"
+                            ),
+                        );
+                    } else if name == "stddev" && !step.closure {
+                        self.refuse(
+                            NOT_AGGREGATED,
+                            format!(
+                                "`{written}` has no value: the step `{alias}` takes one event, \
+                                 and a deviation is that of two or more"
+                            ),
+                            format!("`{}` reads the field of its event", render(of)),
+                        );
+                    } else if !(if name == "distinct_count" {
+                        step.numbers
+                    } else {
+                        step.events
+                    }) {
+                        self.not_carried(&written);
+                    }
+                    return;
+                }
+                Names::Step(_) => return self.on_a_step(&written, alias, &written, None),
+                Names::RefusedElsewhere | Names::Unknown => return,
+                Names::Event | Names::None => {}
+            }
+        }
+        let takes = if name == "collect" {
+            "a step's alias or one of its fields, after a sequence"
+        } else {
+            "a field of a step's alias, after a sequence"
+        };
+        let message = format!("`{written}` has no value here: {}", self.takes(name, takes));
+        let hint = match self.of_each_event(call, name, of) {
+            Some(hint) => hint,
+            None if matches!(name, "collect" | "distinct_count") && self.several().is_none() => {
+                format!(
+                    "`A as a -> all B as b` takes the events of a step under `b`, and \
+                     `{name}(b.x)` reads them"
+                )
+            }
+            None => self.name_it(call, name),
+        };
+        self.refuse(NOT_AGGREGATED, message, hint);
+    }
+
+    /// `sum(x)`, `count(x)`, `first(x)`: of a step's alias, or of a list.
+    fn over_a_list(&mut self, call: &Expr, name: &str, of: &Expr) {
+        let written = render(call);
+        match of {
+            Expr::Ident(alias) if matches!(name, "count" | "first" | "last") => {
+                match self.names(alias, false) {
+                    Names::Match(_) | Names::RefusedElsewhere | Names::Unknown => return,
+                    Names::Step(_) => return self.on_a_step(&written, alias, &written, None),
+                    Names::Event | Names::None => {}
+                }
+            }
+            Expr::Member { expr, member } => {
+                if let Expr::Ident(alias) = expr.as_ref() {
+                    match self.names(alias, true) {
+                        Names::Match(step) => {
+                            let one = !step.closure || step.fields.declares_a_list(member);
+                            match name {
+                                "sum" | "avg" | "min" | "max" if step.numbers => return,
+                                "first" | "last" if self.refused_as(FIRST_OF_A_FIELD) => return,
+                                "sum" | "avg" | "min" | "max" if !one => {
+                                    return self.not_carried(&written);
+                                }
+                                "count" if !one => {
+                                    return self.count_of_a_field(&written, alias, member);
+                                }
+                                _ => {}
+                            }
+                        }
+                        Names::Step(step)
+                            if step.closure && !step.fields.declares_a_list(member) =>
+                        {
+                            let after = match name {
+                                "count" => format!("count({alias})"),
+                                "first" | "last" => format!("{name}({alias}).{member}"),
+                                _ => written.clone(),
+                            };
+                            let list = format!("{member}: [float]");
+                            return self.on_a_step(&written, alias, &after, Some(&list));
+                        }
+                        Names::RefusedElsewhere => return,
+                        Names::Step(_) | Names::Event | Names::None | Names::Unknown => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if self.is_an_alias(of) {
+            return self.alias_as_a_list(call, name, of);
+        }
+        // `count(distinct(x))`, as in an `.aggregate()`.
+        let distinct = matches!(
+            of,
+            Expr::Call { func, .. } if matches!(&**func, Expr::Ident(f) if f == "distinct")
+        );
+        if name == "count" && distinct && !self.v.symbols.functions.contains_key("distinct") {
+            let message = format!(
+                "`{written}` has no value here: it counts the distinct values of the events of a \
+                 window, in an `.aggregate()`"
+            );
+            let hint = match self.several() {
+                Some(alias) => format!(
+                    "`count_distinct({alias}.x)` counts the distinct values of a field of the \
+                     events the step `{alias}` took"
+                ),
+                None => self.name_it(call, name),
+            };
+            return self.refuse(NOT_AGGREGATED, message, hint);
+        }
+        if let Some(why) = self.never_a_list(of) {
+            self.no_list(call, name, of, &why);
+        }
+    }
+
+    /// Whether `e` is an alias, or the type read, alone.
+    fn is_an_alias(&self, e: &Expr) -> bool {
+        matches!(
+            e,
+            Expr::Ident(name) if !self.at.binds(name) && matches!(
+                self.names(name, false),
+                Names::Match(_) | Names::Step(_) | Names::Event
+            )
+        )
+    }
+
+    /// A function of lists given the alias of a step alone: `len(b)`,
+    /// `sort(b)`, `b.count()`. The alias stands for an event.
+    fn alias_as_a_list(&mut self, call: &Expr, name: &str, of: &Expr) {
+        let Expr::Ident(alias) = of else {
+            return;
+        };
+        let is_step = match self.names(alias, false) {
+            Names::Match(step) => {
+                // Of one event, `len` may be the number of its fields.
+                if name == "len" && !step.closure {
+                    return;
+                }
+                false
+            }
+            Names::Step(step) => {
+                if name == "len" && !step.closure {
+                    return;
+                }
+                true
+            }
+            Names::Event if name != "len" => false,
+            _ => return,
+        };
+        if name != "len" && !matches!(name, "filter" | "map") && !OF_A_LIST.contains(&name) {
+            return;
+        }
+        let written = render(call);
+        let after = match name {
+            "count" | "len" => format!("count({alias})"),
+            "first" | "last" => format!("{name}({alias}).x"),
+            "sum" | "avg" | "min" | "max" => format!("{name}({alias}.x)"),
+            "filter" | "map" => format!("collect({alias}).{name}(...)"),
+            _ => format!("collect({alias}.x)"),
+        };
+        if is_step {
+            return self.on_a_step(&written, alias, &after, None);
+        }
+        let message = format!(
+            "`{written}` has no value: `{alias}` stands for an event, and `{name}` takes a list"
+        );
+        let hint = if self.event().is_some_and(|e| e.step(alias).is_some()) {
+            format!("`{after}` reads the events the step `{alias}` took")
+        } else if name == "count" {
+            "count the events of a window in its `.aggregate()` and read the name: \
+             `.aggregate(n: count()).having(n > 2)`"
+                .to_string()
+        } else if builtins::is_aggregate_function(name) {
+            format!(
+                "in the `.aggregate()` of a window, `{name}({alias}.x)` is computed from a field \
+                 of its events"
+            )
+        } else {
+            format!("read a list the event carries, `{alias}.xs`")
+        };
+        self.refuse(NOT_AGGREGATED, message, hint);
+    }
+
+    /// `sum(of)` where `of` is known to be no list.
+    fn no_list(&mut self, call: &Expr, name: &str, of: &Expr, why: &str) {
+        let message = format!(
+            "`{}` has no value here: {}, and {why}",
+            render(call),
+            self.takes(name, "a list")
+        );
+        let hint = self
+            .of_each_event(call, name, of)
+            .unwrap_or_else(|| self.name_it(call, name));
+        self.refuse(NOT_AGGREGATED, message, hint);
+    }
+
+    /// The way to compute `of`, an expression of the fields `b.x` of a
+    /// closure's alias, for each event the closure took.
+    fn of_each_event(&self, call: &Expr, name: &str, of: &Expr) -> Option<String> {
+        let steps = match self.at.mode {
+            Mode::Event(shape) => &shape.matched,
+            Mode::Step(reads) => &reads.steps,
+            Mode::Item(_) | Mode::AtLoad => return None,
+        };
+        let alias = steps
+            .iter()
+            .filter(|step| step.closure)
+            .find_map(|step| step.alias.filter(|a| of.reads_alias(a)))?;
+        if self.at.aggregated {
+            return None;
+        }
+        let each = with_field_of(of, alias, "e").filter(|_| !of.mentions_name("e"));
+        let list = match &each {
+            Some(each) => format!("collect({alias}).map(e => {})", render(each)),
+            None => format!("collect({alias}).map(e => ...)"),
+        };
+        Some(match name {
+            "count" => format!("`count({alias})` counts the events `{alias}` took"),
+            "first" | "last" => {
+                format!("`{name}({alias})` is an event `{alias}` took: read its fields, `{name}({alias}).x`")
+            }
+            "sum" | "avg" | "min" | "max" | "variance" => {
+                let after = if matches!(self.at.mode, Mode::Step(_)) {
+                    ", in a `.where()` after the last step"
+                } else {
+                    ""
+                };
+                format!(
+                    "`{}` reads the last event `{alias}` took; for each of them, write \
+                     `{name}({list})`{after}",
+                    render(of)
+                )
+            }
+            _ => format!(
+                "`{}` takes a field of the alias, `{name}({alias}.x)`; `{list}` is the list of \
+                 a value computed for each event",
+                call_name(call)
+            ),
+        })
+    }
+
+    /// `count(b.x)` of a closure's alias, where `x` is not declared a list.
+    fn count_of_a_field(&mut self, written: &str, alias: &str, field: &str) {
+        self.refuse(
+            NOT_AGGREGATED,
+            format!(
+                "`{written}` counts no event: `{alias}.{field}` is a field of the last event \
+                 `{alias}` took"
+            ),
+            format!(
+                "`count({alias})` counts the events `{alias}` took, and \
+                 `count_distinct({alias}.{field})` the values of the field; `len({alias}.{field})` \
+                 is the length of a list the last event holds"
+            ),
+        );
+    }
+
+    /// A read of a step's events the match does not carry for the operator
+    /// that reads it.
+    fn not_carried(&mut self, written: &str) {
+        self.refuse(
+            NOT_AGGREGATED,
+            format!(
+                "`{written}` has no value here: it is read in the stream of the sequence, before \
+                 its `.aggregate()`"
+            ),
+            format!("name it there, `.select(x: {written})`, and read the name"),
+        );
+    }
+
+    /// `read`, of the events of the step `alias`, in the condition of a
+    /// step (E054). `after` is how an operator after the last step reads
+    /// it, and `field` declares the field of the event that would make it
+    /// one's own.
+    fn on_a_step(&mut self, read: &str, alias: &str, after: &str, field: Option<&str>) {
+        let Mode::Step(reads) = self.at.mode else {
+            return;
+        };
+        let Some((_, step)) = reads.alias(alias) else {
+            return;
+        };
+        let judged = &reads.steps[reads.at];
+        let place = if judged.negated {
+            format!("the `where` of `.not({})`", judged.event_type)
+        } else if reads.moved {
+            format!("the `.where()` after step '{}'", judged.event_type)
+        } else {
+            format!("the `where` of step '{}'", judged.event_type)
+        };
+        let (why, mut hint) = if step.closure {
+            (
+                format!(
+                    "a step is judged while the pattern still takes events, and reads `{alias}.x` \
+                     of the last event `{alias}` took"
+                ),
+                format!("read `{after}` in a `.where()` after the last step, on the whole match"),
+            )
+        } else {
+            (
+                format!("`{alias}` takes one event, whose fields a step reads as `{alias}.x`"),
+                format!(
+                    "`all {} as {alias}` takes several, and a `.where()` after the last step \
+                     reads `{after}`",
+                    step.event_type
+                ),
+            )
+        };
+        if let Some(field) = field {
+            hint.push_str(&format!(
+                "; a field the event holds is read there once declared, `{field}`"
+            ));
+        }
+        self.refuse(
+            READ_ON_A_STEP,
+            format!("{place} reads `{read}`, which has no value there: {why}"),
+            hint,
+        );
+    }
+
+    /// An operation that reads a field as one value beside a function that
+    /// reads it as a list, `amount > avg(amount)`: one of them has none.
+    fn read_two_ways(&mut self, operation: &Expr) {
+        let Some(event) = self.event() else {
+            return;
+        };
+        let mut values = BTreeSet::new();
+        let mut lists = Vec::new();
+        self.operands(operation, event, &mut values, &mut lists);
+        for (field, call, of) in lists {
+            // One the fields' types refuse is refused as the walk comes to
+            // it.
+            if values.contains(field) && self.never_a_list(of).is_none() {
+                let why = format!("`{}` is read as one value beside it", render(of));
+                self.no_list(call, call_name(call), of, &why);
+            }
+        }
+    }
+
+    /// The fields the operation `e` reads as one value, and the calls in it
+    /// that read a field as a list.
+    fn operands<'e>(
+        &self,
+        e: &'e Expr,
+        event: &Shape<'_>,
+        values: &mut BTreeSet<&'e str>,
+        lists: &mut Vec<(&'e str, &'e Expr, &'e Expr)>,
+    ) {
+        let mut each = |operand: &'e Expr| {
+            if let Some(field) = event.field(operand) {
+                values.insert(field);
+            } else if takes_one_value(self.v, operand) {
+                self.operands(operand, event, values, lists);
+            } else if let Expr::Call { func, args } = operand {
+                let (name, of) = match (func.as_ref(), args.as_slice()) {
+                    (Expr::Ident(name), [Arg::Positional(of)])
+                        if !self.v.symbols.functions.contains_key(name) =>
+                    {
+                        (name, of)
+                    }
+                    (Expr::Member { expr, member }, []) => (member, expr.as_ref()),
+                    _ => return,
+                };
+                let of_a_list = matches!(
+                    name.as_str(),
+                    "count" | "sum" | "avg" | "min" | "max" | "variance"
+                );
+                if let (true, Some(field)) = (of_a_list, event.field(of)) {
+                    lists.push((field, operand, of));
+                }
+            }
+        };
+        match e {
+            Expr::Call { args, .. } => args
+                .iter()
+                .for_each(|(Arg::Positional(arg) | Arg::Named(_, arg))| each(arg)),
+            _ => e.each_child(&mut each),
+        }
+    }
+
+    /// Report a `regex_match` whose pattern is a literal the engine cannot
+    /// compile (E052). At run time such a pattern makes every call answer
+    /// "no value", so the rule would load, run and never fire. The engine is
+    /// Rust's `regex` (linear time, no backtracking): look-around and
+    /// back-references, common in PCRE rules, are the usual reason.
+    fn regex(&mut self, func: &Expr, args: &[Arg]) {
+        let pattern = match (func, args) {
+            (Expr::Ident(name), [_, Arg::Positional(Expr::Str(pattern))])
+            | (Expr::Member { member: name, .. }, [Arg::Positional(Expr::Str(pattern))])
+                if name == "regex_match" =>
+            {
+                pattern
+            }
+            _ => return,
+        };
+        if let Err(e) = regex::Regex::new(pattern) {
+            // The regex crate's message ends with the reason on its own
+            // line, after the pattern and a caret under it.
+            let text = e.to_string();
+            let last = text.lines().last().unwrap_or(&text).trim();
+            let reason = last.strip_prefix("error: ").unwrap_or(last);
+            self.refuse(
+                BAD_REGEX,
+                format!("regex_match pattern does not compile: {reason}"),
+                "the engine is Rust's regex crate: no look-around, no back-references".to_string(),
+            );
+        }
+    }
+}
+
+/// The name of the function `call` calls.
+fn call_name(call: &Expr) -> &str {
+    match call {
+        Expr::Call { func, .. } => match func.as_ref() {
+            Expr::Ident(name) | Expr::Member { member: name, .. } => name,
+            _ => "",
+        },
+        _ => "",
+    }
+}
+
+/// The calls of a signature, quoted for a hint.
+fn quoted_usage(signature: &Signature) -> String {
+    let usage = signature.usage;
+    // The call ends at its last `)`; what follows says what it is.
+    let end = usage.rfind(')').map_or(usage.len(), |at| at + 1);
+    let (calls, says) = usage.split_at(end);
+    let calls = ["), or ", ") or "]
+        .iter()
+        .find_map(|or| {
+            calls
+                .split_once(or)
+                .map(|(a, b)| format!("`{a})` or `{b}`"))
+        })
+        .unwrap_or_else(|| format!("`{calls}`"));
+    format!("{calls}{says}")
+}
+
+/// `e` with each `alias.x` read as `to.x`; `None` when it reads the alias
+/// another way, or holds what the copy does not cover.
+fn with_field_of(e: &Expr, alias: &str, to: &str) -> Option<Expr> {
+    Some(match e {
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::Duration(_)
+        | Expr::Timestamp(_) => e.clone(),
+        Expr::Ident(name) => {
+            if name == alias {
+                return None;
+            }
+            e.clone()
+        }
+        Expr::Member { expr, member } => {
+            let object = match expr.as_ref() {
+                Expr::Ident(name) if name == alias => Expr::Ident(to.to_string()),
+                other => with_field_of(other, alias, to)?,
+            };
+            Expr::Member {
+                expr: Box::new(object),
+                member: member.clone(),
+            }
+        }
+        Expr::Binary { op, left, right } => Expr::Binary {
+            op: *op,
+            left: Box::new(with_field_of(left, alias, to)?),
+            right: Box::new(with_field_of(right, alias, to)?),
+        },
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(with_field_of(expr, alias, to)?),
+        },
+        Expr::Call { func, args } => Expr::Call {
+            func: match func.as_ref() {
+                name @ Expr::Ident(_) => Box::new(name.clone()),
+                other => Box::new(with_field_of(other, alias, to)?),
+            },
+            args: args
+                .iter()
+                .map(|arg| match arg {
+                    Arg::Positional(e) => with_field_of(e, alias, to).map(Arg::Positional),
+                    Arg::Named(..) => None,
+                })
+                .collect::<Option<_>>()?,
+        },
+        _ => return None,
+    })
+}

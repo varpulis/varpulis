@@ -6,6 +6,33 @@ This document lists all built-in functions in VPL. Functions are marked as:
 
 ---
 
+## How a Function Is Called
+
+A call names a built-in function or a function of the program, and gives it
+its arguments in order. A built-in is a method too: `x.f(y)` is `f(x, y)`.
+`filter` and `map` are methods only, of a list, and take a lambda. A
+function of the program is called by its name.
+
+A call without a value makes a `.where()` drop its event and an `.emit()`
+leave its field out, so a call that can have none is refused when the
+program loads, wherever it is written: in an operator, the `where` of a
+step, a branch of a `merge()`, the argument of an aggregate, a lambda, a
+function's body.
+
+| Refused | Why | Written instead |
+|---|---|---|
+| `to_lower(name)`, `name.to_lower()` | No such function (E050); the message gives the nearest name | `lower(name)`, `name.lower()` |
+| `x.double()`, `double` a function of the program | No such method (E050) | `double(x)` |
+| `filter(xs, x => x > 2)` | `filter` and `map` are methods (E050) | `xs.filter(x => x > 2)` |
+| `round(x, 1, 2)`, `substring(s)` | Other arguments than the function reads (E051), the value before the dot of a method among them | `round(x, 1)`, `substring(s, 0)` |
+| `round(x, decimals: 2)` | A built-in reads no name (E051) | `round(x, 2)` |
+| `xs.filter(y > 2)` | `.filter()` and `.map()` take one lambda (E051) | `xs.filter(x => x > 2)` |
+| `regex_match(s, '(?=a)')` | The pattern does not compile (E052, [below](#regular-expressions)) | |
+| `.having(count() > 2)` | An aggregate outside an `.aggregate()` (E053, [below](#aggregates-outside-an-aggregate)) | `.aggregate(n: count()).having(n > 2)` |
+| `-> B where count(a) > 2` | The events of a step, read in the condition of a step (E054, [below](#kleene-aggregate-functions-implemented)) | `.where(count(a) > 2)` after the last step |
+
+---
+
 ## Aggregation Functions (Implemented)
 
 These functions work within `.aggregate()` blocks on windowed streams.
@@ -42,6 +69,38 @@ aggregates and numbers with `+`, `-`, `*` and `/`:
 Anything else in an `.aggregate()` field (another function, `%`, a
 comparison, a bare field) is refused when the program loads, with the name
 of the field.
+
+The argument of an aggregate is an expression, computed on each event of
+the window: `sum(price * volume)`, `avg(round(x, 1))`. An aggregate in it
+takes a list that the event carries, `sum(avg(readings))`; one that has
+nothing to compute from there, `max(x - avg(x))` or `sum(count())`, is
+refused (E053). Combine aggregates outside their arguments:
+`max(x) - avg(x)`.
+
+### Aggregates outside an `.aggregate()`
+
+A `.where()`, a `.having()`, a `.select()` or an `.emit()` reads one event,
+or one result of the window. There, `count`, `sum`, `avg`, `min`, `max`,
+`first` and `last` take a list, or a step's alias after a sequence, and the
+other aggregates a field of a step's alias only
+([below](#kleene-aggregate-functions-implemented)). A call with neither is
+refused when the program loads (E053): `.having(count() > 2)`,
+`.where(stddev(latency) > 1)`, `.emit(users: count_distinct(user))`,
+`.where(latency > avg(latency))`, or `sum(latency)` of a field the event
+declares as `float`. Name the aggregate in the `.aggregate()`, and read the
+name:
+
+```vpl
+stream Busy = Login
+    .partition_by(user)
+    .window(1m)
+    .aggregate(logins: count())
+    .having(logins > 2)
+    .emit(user: user, logins: logins)
+```
+
+A field that no declaration types may hold a list, so `sum(latency)` of it
+loads, and has a value for the events where it does.
 
 ### Aggregation Example
 
@@ -348,6 +407,43 @@ where it holds something else (a string, NaN) is skipped and counted in
 the last row had no value, and the `.emit()` left their field out.
 `collect(alias.field)` counts each event it leaves out of its list for want
 of the field.
+
+They take the alias or one field of it. The others below have no value,
+and are refused when the program loads (E053):
+
+| Refused | Written instead |
+|---|---|
+| `sum(t.price * t.volume)` | `sum(collect(t).map(e => e.price * e.volume))` |
+| `count(t.amount)`, `len(t)`, `t.count()` | `count(t)`, or `t.LEN` |
+| `t.map(e => e.amount)`, `sort(t)` | `collect(t).map(e => e.amount)`, `sort(collect(t.amount))` |
+| `t.amount.stddev()` | `stddev(t.amount)` |
+
+`t.x` is the field of the last event `t` took. Where that field holds a
+list, declare it (`event transfer: tags: [str]`): `count(t.tags)` is then
+its length, as `len(t.tags)` is.
+
+These functions read a whole match, in an operator after the last step. The
+`where` of a step is judged on one event while the pattern still takes
+others, and so are a `.where()` before a `->` and the `where` of a
+`.not()`: they read `t.amount`, of the last event the alias took, and
+`count(t)`, `t.LEN`, `t[0]`, `first(t)`, `collect(t)` or `sum(t.amount)` is
+refused there (E054). Write the condition in a `.where()` after the last
+step:
+
+```vpl
+stream ManyTransfers = login as l
+    -> all transfer as t
+    -> logout as o
+    .within(10m)
+    .longest()
+    .where(count(t) >= 3)
+    .emit(user: l.user_id, transfers: count(t))
+```
+
+A stream that reads the matches of another by its name reads `count(t)`,
+`t.LEN` and `first(t).amount` as well. The numbers of a field and the list
+of the events are the pattern's stream's to read: name them there,
+`.select(total: sum(t.amount))`, and read the name.
 
 A float is finite here too: `sum(t.amount)` of two amounts of 1.0e308, or
 `stddev(t.amount)` of 1.0e200 and -1.0e200, has no value. The `.emit()`

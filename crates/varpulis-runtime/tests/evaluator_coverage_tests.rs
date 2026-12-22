@@ -1454,23 +1454,23 @@ async fn map_in_and_set() {
 }
 
 // =============================================================================
-// Filter on array with index
+// Filter on an array
 // =============================================================================
 
 #[tokio::test]
-async fn filter_array_builtin() {
+async fn filter_array_method() {
     let code = r"
         fn gen():
             let arr = [1, 2, 3, 4, 5, 6]
-            let evens = filter(arr, 2)
+            let evens = arr.filter(x => x % 2 == 0)
             emit R(l: len(evens))
 
         stream S = Trigger
             .process(gen())
     ";
     let out = run(code, Event::new("Trigger")).await;
-    // filter might not work as expected with int arg, just ensure no crash
     assert_eq!(out.len(), 1);
+    assert_eq!(out[0].data.get("l"), Some(&Value::Int(3)));
 }
 
 // =============================================================================

@@ -1,4 +1,10 @@
-//! Expressions whose value is known at load to be none.
+//! The walk over every expression of a program, and the expressions whose
+//! value is known at load to be none.
+//!
+//! Every statement, source, operator and expression is visited: a kind of
+//! one added to the syntax does not compile until the walk says what it
+//! holds. The calls are checked on the way ([`super::calls`]), where
+//! [`super::shapes`] says what an expression can read.
 //!
 //! An operation on two literals that has no value has none on every event:
 //! `9223372036854775807 + 1` is past the 64-bit integers,
@@ -15,6 +21,8 @@
 //! side with no match but its key, so `Payment.status == null` kept no
 //! unmatched order.
 
+use super::calls::{self, At};
+use super::shapes::{Reads, Shapes};
 use super::{args, Severity, Validator};
 use crate::ast::{Arg, BinOp, Expr, Program, Stmt, StreamOp, UnaryOp};
 use crate::span::Span;
@@ -29,26 +37,31 @@ const COMPARED_WITH_NULL: &str = "E064";
 
 /// The checks of every expression of `program`.
 pub(super) fn check_program(v: &mut Validator, program: &Program) {
+    let shapes = Shapes::of(program);
     for stmt in &program.statements {
-        statement(v, &stmt.node, stmt.span);
+        statement(v, &shapes, &stmt.node, stmt.span);
     }
 }
 
-fn statement(v: &mut Validator, stmt: &Stmt, span: Span) {
+fn statement(v: &mut Validator, shapes: &Shapes<'_>, stmt: &Stmt, span: Span) {
+    // A function is called for any event, and a statement of the program
+    // for none: what a name of theirs holds is not looked at.
+    let anywhere = Reads::anywhere();
+    let at = At::of(&anywhere);
     match stmt {
         Stmt::VarDecl { value, .. }
         | Stmt::ConstDecl { value, .. }
         | Stmt::Assignment { value, .. }
         | Stmt::Expr(value)
-        | Stmt::Return(Some(value)) => expr(v, value, span),
-        Stmt::FnDecl { body, .. } => block(v, body),
+        | Stmt::Return(Some(value)) => expr(v, value, at, span),
+        Stmt::FnDecl { body, .. } => block(v, shapes, body),
         Stmt::While { cond, body } => {
-            expr(v, cond, span);
-            block(v, body);
+            expr(v, cond, at, span);
+            block(v, shapes, body);
         }
         Stmt::For { iter, body, .. } => {
-            expr(v, iter, span);
-            block(v, body);
+            expr(v, iter, at, span);
+            block(v, shapes, body);
         }
         Stmt::If {
             cond,
@@ -56,21 +69,21 @@ fn statement(v: &mut Validator, stmt: &Stmt, span: Span) {
             elif_branches,
             else_branch,
         } => {
-            expr(v, cond, span);
+            expr(v, cond, at, span);
             for (c, _) in elif_branches {
-                expr(v, c, span);
+                expr(v, c, at, span);
             }
-            block(v, then_branch);
+            block(v, shapes, then_branch);
             for (_, branch) in elif_branches {
-                block(v, branch);
+                block(v, shapes, branch);
             }
             if let Some(branch) = else_branch {
-                block(v, branch);
+                block(v, shapes, branch);
             }
         }
         Stmt::Emit { fields, .. } => {
             for field in fields {
-                expr(v, &field.value, span);
+                expr(v, &field.value, at, span);
             }
         }
         Stmt::StreamDecl {
@@ -79,13 +92,14 @@ fn statement(v: &mut Validator, stmt: &Stmt, span: Span) {
             op_spans,
             ..
         } => {
-            for e in source.expressions() {
-                expr(v, e, span);
+            let reads = shapes.stream(source, ops);
+            for (e, reads) in &reads.source {
+                expr(v, e, At::of(reads), span);
             }
-            for (i, op) in ops.iter().enumerate() {
+            for (i, (op, reads)) in ops.iter().zip(&reads.ops).enumerate() {
                 let op_span = op_spans.get(i).copied().unwrap_or(span);
                 for e in op.expressions() {
-                    expr(v, e, op_span);
+                    expr(v, e, At::of(reads), op_span);
                 }
                 if let StreamOp::Aggregate(items) = op {
                     for item in items {
@@ -100,22 +114,29 @@ fn statement(v: &mut Validator, stmt: &Stmt, span: Span) {
             partition_by,
             ..
         } => {
-            for item in pattern.items() {
-                if let Some(filter) = &item.filter {
-                    expr(v, filter, span);
-                }
+            for (filter, reads) in &shapes.pattern(pattern) {
+                expr(v, filter, At::of(reads), span);
             }
             for e in within.iter().chain(partition_by.iter()) {
-                expr(v, e, span);
+                expr(v, e, At::of(&Reads::AtLoad), span);
             }
         }
-        _ => {}
+        Stmt::ConnectorDecl { .. }
+        | Stmt::ContextDecl { .. }
+        | Stmt::EventDecl { .. }
+        | Stmt::TypeDecl { .. }
+        | Stmt::Config { .. }
+        | Stmt::Import { .. }
+        | Stmt::ImportWasmFn { .. }
+        | Stmt::Return(None)
+        | Stmt::Break
+        | Stmt::Continue => {}
     }
 }
 
-fn block(v: &mut Validator, body: &[crate::span::Spanned<Stmt>]) {
+fn block(v: &mut Validator, shapes: &Shapes<'_>, body: &[crate::span::Spanned<Stmt>]) {
     for s in body {
-        statement(v, &s.node, s.span);
+        statement(v, shapes, &s.node, s.span);
     }
 }
 
@@ -239,7 +260,11 @@ fn is_takes_null(v: &mut Validator, e: &Expr, span: Span) {
     );
 }
 
-fn expr(v: &mut Validator, e: &Expr, span: Span) {
+/// The checks of `e`, read where `at` says, and of every expression it
+/// holds.
+fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
+    calls::check(v, e, at, span);
+    let within = at.within(v, e);
     match e {
         Expr::Binary { op, left, right } => {
             if is_arithmetic(*op) {
@@ -284,8 +309,8 @@ fn expr(v: &mut Validator, e: &Expr, span: Span) {
             if *op == BinOp::Is && !matches!(**right, Expr::Null) {
                 is_takes_null(v, e, span);
             }
-            expr(v, left, span);
-            expr(v, right, span);
+            expr(v, left, within, span);
+            expr(v, right, within, span);
         }
         // `x is not 3` is `not (x is 3)`: quoted as written.
         Expr::Unary {
@@ -295,8 +320,8 @@ fn expr(v: &mut Validator, e: &Expr, span: Span) {
         {
             is_takes_null(v, e, span);
             if let Expr::Binary { left, right, .. } = &**inner {
-                expr(v, left, span);
-                expr(v, right, span);
+                expr(v, left, within, span);
+                expr(v, right, within, span);
             }
         }
         Expr::Unary { op, expr: inner } => {
@@ -322,71 +347,77 @@ fn expr(v: &mut Validator, e: &Expr, span: Span) {
                         .to_string(),
                 );
             }
-            expr(v, inner, span);
+            expr(v, inner, within, span);
         }
         Expr::Call { func, args } => {
-            expr(v, func, span);
-            for arg in args {
-                match arg {
-                    crate::ast::Arg::Positional(a) | crate::ast::Arg::Named(_, a) => {
-                        expr(v, a, span);
-                    }
+            match func.as_ref() {
+                // A method, of the value before the dot.
+                Expr::Member { expr: of, .. } | Expr::OptionalMember { expr: of, .. } => {
+                    expr(v, of, within, span);
                 }
+                func => expr(v, func, within, span),
+            }
+            for Arg::Positional(arg) | Arg::Named(_, arg) in args {
+                expr(v, arg, within, span);
             }
         }
         Expr::Member { expr: inner, .. } | Expr::OptionalMember { expr: inner, .. } => {
-            expr(v, inner, span);
+            expr(v, inner, within, span);
         }
         Expr::Index { expr: inner, index } => {
-            expr(v, inner, span);
-            expr(v, index, span);
+            expr(v, inner, within, span);
+            expr(v, index, within, span);
         }
         Expr::Slice {
             expr: inner,
             start,
             end,
         } => {
-            expr(v, inner, span);
+            expr(v, inner, within, span);
             for bound in start.iter().chain(end.iter()) {
-                expr(v, bound, span);
+                expr(v, bound, within, span);
             }
         }
         Expr::Array(items) => {
             for item in items {
-                expr(v, item, span);
+                expr(v, item, within, span);
             }
         }
         Expr::Map(entries) => {
             for (_, value) in entries {
-                expr(v, value, span);
+                expr(v, value, within, span);
             }
         }
-        Expr::Lambda { body, .. } => expr(v, body, span),
+        Expr::Lambda { params, body } => {
+            let bound = within.names(params.iter().map(String::as_str));
+            expr(v, body, within.binding(&bound), span);
+        }
         Expr::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            expr(v, cond, span);
-            expr(v, then_branch, span);
-            expr(v, else_branch, span);
+            expr(v, cond, within, span);
+            expr(v, then_branch, within, span);
+            expr(v, else_branch, within, span);
         }
         Expr::Coalesce {
             expr: inner,
             default,
         } => {
-            expr(v, inner, span);
-            expr(v, default, span);
+            expr(v, inner, within, span);
+            expr(v, default, within, span);
         }
         Expr::Range { start, end, .. } => {
-            expr(v, start, span);
-            expr(v, end, span);
+            expr(v, start, within, span);
+            expr(v, end, within, span);
         }
         Expr::Block { stmts, result } => {
+            let bound = within.names(stmts.iter().map(|(name, ..)| name.as_str()));
             for (_, _, value, _) in stmts {
-                expr(v, value, span);
+                expr(v, value, within.binding(&bound), span);
             }
-            expr(v, result, span);
+            expr(v, result, within.binding(&bound), span);
         }
         Expr::Null
         | Expr::Bool(_)

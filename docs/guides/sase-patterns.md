@@ -298,6 +298,13 @@ stream X = Start -> all Reading as b -> End
 
 **Note**: `b.field` (without `.LEN` or indexing) returns the **last** captured event's field. This is a Varpulis-specific ergonomic shortcut. To get a specific element, use `b[i].field`. To get a list, use `collect(b.field)`. `first()` and `last()` take the closure, not one of its fields: `first(b.field)` is refused (E046), write `first(b).field`.
 
+`b.LEN`, `b[0]`, `count(b)`, `first(b)`, `collect(b)` and `sum(b.field)`
+read the whole match, in an operator after the last step. The `where` of a
+step is judged on one event while the pattern still takes others, and so
+are a `.where()` written before a `->` and the `where` of a `.not()`: there
+`b.field` reads the last event `b` took, and the others are refused (E054).
+Write the condition in a `.where()` after the last step.
+
 > **Paper reference**: SASE+ (SIGMOD 2008) Query 3 uses `a.LEN` for sequence length and `a[a.LEN]` for the last element. Varpulis uses zero-indexing (`b[0]`, `b[b.LEN - 1]`) following common programming conventions.
 
 ### Comparison Table

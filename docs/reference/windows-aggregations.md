@@ -602,6 +602,21 @@ fewer than two. `sum` gave 0.0 there, so `.where(s < 1)` held for a window
 with nothing to sum; the strings were skipped without a word, and a NaN
 made `stddev` and `ema` NaN.
 
+An aggregate is computed in an `.aggregate()`, under a name that the
+operators after it read. Written elsewhere it has nothing to compute from,
+and the program is refused when it loads (E053): `.having(count() > 2)`,
+`.where(stddev(value) > 1)`, `.emit(n: count_distinct(user))`. Write
+`.aggregate(n: count()).having(n > 2)`. `count`, `sum`, `avg`, `min`, `max`,
+`first` and `last` also read a list that an event carries, `sum(readings)`,
+and every aggregate the events a step took, after a sequence: `count(b)`,
+`stddev(b.value)`
+([builtins](../language/builtins.md#aggregates-outside-an-aggregate)).
+
+The argument is an expression, computed on each event: `sum(price * qty)`.
+An aggregate inside it takes a list the event carries;
+`max(value - avg(value))` is refused (E053), and `max(value) - avg(value)`
+is the difference.
+
 ### `count()` and `count(x)`
 
 `count()` counts the events in the window. `count(x)` counts the events in

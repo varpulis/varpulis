@@ -7,6 +7,7 @@
 pub mod args;
 mod at_load;
 pub mod builtins;
+mod calls;
 mod checks;
 pub mod join;
 pub mod names;
@@ -14,6 +15,7 @@ mod outputs;
 pub mod results;
 pub mod scope;
 pub mod session_reads;
+mod shapes;
 mod suggest;
 pub mod support;
 mod values;
