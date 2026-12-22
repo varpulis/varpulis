@@ -21,8 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the type.
 - On a match, `a_timestamp` and `a_event_type` read what `a.timestamp` and
   `a.event_type` do, whatever other operators the stream has. An event given
-  whole, by `first(b)` or `b[0]`, is a map of its fields: it has `event_type`
-  where the program reads that name off such an event.
+  whole, by `first(b)` or `last(b)`, is a map of its fields: it has
+  `timestamp` or `event_type` where the program reads that name off such an
+  event, `first(b).timestamp`, and nowhere else.
 - A match carries the key of its pattern's `.partition_by()`, or of a named
   pattern's `partition by`, under the key's name: `.partition_by(user)`
   gives `user` to what comes after the pattern, the topic of a `.to()`

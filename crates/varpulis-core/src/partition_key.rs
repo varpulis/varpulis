@@ -1,12 +1,11 @@
 //! The key of a partition, `.partition_by(<field>)`, for patterns, windows,
 //! aggregates and joins alike.
 
-use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::event::Event;
+use crate::event::{every_event_has, Event};
 use crate::value::{FxIndexMap, Value};
 
 /// Put before the text of a key that is not a string, in a snapshot, which
@@ -49,10 +48,11 @@ impl PartitionKey {
     #[doc(hidden)]
     #[inline]
     pub fn read(event: &Event, field: &str) -> Option<Self> {
-        event.read(field).map(|value| match value {
-            Cow::Borrowed(value) => Self::of(value),
-            Cow::Owned(value) => Self::from_value(value),
-        })
+        if every_event_has(field) {
+            let value = event.read(field)?;
+            return Some(Self::from_value(value.into_owned()));
+        }
+        event.get(field).map(Self::of)
     }
 
     /// [`Self::of`], taking the value.
@@ -61,6 +61,18 @@ impl PartitionKey {
             Value::Float(f) => Self(integral(f).map_or(Value::Float(f), Value::Int)),
             other => Self(other),
         }
+    }
+
+    /// Whether `event` has this key for `.partition_by(<field>)`:
+    /// [`Self::read`], without building it.
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_read_on(&self, event: &Event, field: &str) -> bool {
+        if every_event_has(field) {
+            let value = event.read(field);
+            return value.is_some_and(|value| self.is_key_of(&value));
+        }
+        event.get(field).is_some_and(|value| self.is_key_of(value))
     }
 
     /// Whether `value` gives this key: [`Self::of`], without building it.

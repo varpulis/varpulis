@@ -589,7 +589,8 @@ whole, by `first(b)`, `last(b)`, `b[0]` or `collect(b)`, is a map of its
 fields. It has its type under `event_type` where the program reads that name
 off such an event, in a function it is given to or not, and its time under
 `timestamp` likewise; those of `b[0]` and `collect(b)` always have the time.
-The other operators of the stream change nothing in it.
+Nothing else adds to it: neither a `.to()` that takes the match whole, nor a
+`.print()`.
 
 The type a step reads is that of the event it took. A step on a stream that
 only filters takes the events of that stream's source: with

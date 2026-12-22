@@ -1094,10 +1094,10 @@ impl PartitionedAggregatorState {
         // nothing to group.
         let first = events.first();
         if let Some(key) = first.and_then(|e| PartitionKey::read(e, &self.partition_key)) {
-            if events[1..].iter().all(|e| {
-                e.read(&self.partition_key)
-                    .is_some_and(|value| key.is_key_of(&value))
-            }) {
+            if events[1..]
+                .iter()
+                .all(|e| key.is_read_on(e, &self.partition_key))
+            {
                 return vec![(key, self.aggregator_template.apply_shared(events))];
             }
         }

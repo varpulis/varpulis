@@ -209,16 +209,22 @@ impl Engine {
     /// `first(b).timestamp`. Each comes with what the events it reads hold.
     fn find_reads_below(&mut self, readers: &[(String, Arc<Internals>)]) {
         let mut found: FxHashMap<&Arc<str>, TimesAndTypes> = FxHashMap::default();
+        // The names of the steps of all the matches a reader reads: many
+        // streams may read the same.
+        let mut named: FxHashMap<*const Internals, Vec<&str>> = FxHashMap::default();
         for (name, held) in readers {
-            let steps = held.matches().flat_map(|(_, steps)| steps);
-            let mut aliases: Vec<&str> = steps.map(|(alias, _)| &**alias).collect();
-            aliases.sort_unstable();
-            aliases.dedup();
+            let aliases = named.entry(Arc::as_ptr(held)).or_insert_with(|| {
+                let steps = held.matches().flat_map(|(_, steps)| steps);
+                let mut aliases: Vec<&str> = steps.map(|(alias, _)| &**alias).collect();
+                aliases.sort_unstable();
+                aliases.dedup();
+                aliases
+            });
             // Past an operator that makes events of its own, none reads one.
             let ops = &self.streams[name].operations;
             let own = ops.iter().position(RuntimeOp::makes_events);
             let ops = &ops[..own.map_or(ops.len(), |at| at + 1)];
-            let read = analyze_downstream_alias_needs(ops, &aliases, &self.functions).in_the_maps;
+            let read = analyze_downstream_alias_needs(ops, aliases, &self.functions).in_the_maps;
             if read.is_empty() {
                 continue;
             }
