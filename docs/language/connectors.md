@@ -109,7 +109,9 @@ In the browser build, each output of `processEvent`, `processBatch` and
 `event_type`, a string, is the event's type; without one, the type is the one
 the host gives, which is the `.from()`'s. Every other key is a field of the
 event, one named `type` or `data` included, and `timestamp` gives its time
-(see [The time of an event](syntax.md#the-time-of-an-event)):
+(see [The time of an event](syntax.md#the-time-of-an-event)). An integer in a
+field that the program declares `float` is a float
+([An Integer in a `float`](types.md#an-integer-in-a-float)):
 
 ```json
 {

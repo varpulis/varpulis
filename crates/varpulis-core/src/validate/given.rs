@@ -39,7 +39,7 @@ use super::called::Events;
 use super::calls::{At, Bind, Mode, Use};
 use super::checks::undeclared_field;
 use super::join::{free_name, JOIN_ON};
-use super::shapes::{By, Given, Key, Names, Reads, Shape, Taken, Under, OF_A_MATCH};
+use super::shapes::{is_no_string, By, Given, Key, Names, Reads, Shape, Taken, Under, OF_A_MATCH};
 use super::suggest::suggest;
 use super::{RelatedSpan, Severity, Validator};
 use crate::ast::{Arg, BinOp, ConnectorParam, Expr};
@@ -53,6 +53,8 @@ const MAY_BE_CARRIED: &str = "W055";
 const UNDECLARED_FIELD: &str = "W034";
 /// A key of `.partition_by()` that is not one name.
 const NO_NAME: &str = "E092";
+/// A topic that is the topic of no event.
+const NOT_A_TOPIC: &str = "E061";
 
 /// Why the name of an event has no value.
 const ALONE: &str = "alone, it stands for an event, which is read by its fields";
@@ -1411,8 +1413,9 @@ fn is_of_a_join(v: &mut Validator, name: &str, read: &str, event: &Shape<'_>, sp
 }
 
 /// The names that the topic of a `.to()` reads, each a field of the event it
-/// takes: one the event does not hold gives no topic. A topic holds no
-/// expression, so a step's field is read as the match holds it, `a_x`.
+/// takes: one the event does not hold gives no topic, nor does one joined by
+/// `+` that holds no string (E061). A topic holds no expression, so a step's
+/// field is read as the match holds it, `a_x`.
 pub(super) fn check_topic(
     v: &mut Validator,
     params: &[ConnectorParam],
@@ -1422,10 +1425,12 @@ pub(super) fn check_topic(
     let Mode::Event(event) = at.mode else {
         return;
     };
-    let topic = params.iter().find(|param| param.name == args::TOPIC);
+    let Some(topic) = params.iter().find(|param| param.name == args::TOPIC) else {
+        return;
+    };
     // What is no topic is refused as such (E061), a constant that is no
     // literal among them.
-    let Some(Ok(parts)) = topic.map(|topic| args::topic_parts(&topic.value)) else {
+    let Ok(parts) = args::topic_parts(&topic.value) else {
         return;
     };
     for part in &parts {
@@ -1448,6 +1453,23 @@ pub(super) fn check_topic(
                  `{given}`"
             );
             read.alone_in_a_text(v, name, &under, &write);
+            continue;
+        }
+        let no_string = if &**name == "timestamp" {
+            Some("the time of the event, an integer".to_string())
+        } else {
+            let ty = event.fields.declared_as(name, is_no_string);
+            ty.map(|ty| format!("declared `{ty}`"))
+        };
+        if let (Some(what), true) = (no_string, parts.len() > 1) {
+            let topic = args::render_config(&topic.value);
+            let message = format!("`topic: {topic}`: `+` joins strings, and `{name}` is {what}");
+            let hint = format!(
+                "a topic calls no function: give its text a name in the operator before the \
+                 `.to()`, `{name}_text: to_string({name})`, and join that name"
+            );
+            let at = super::outputs::written_at(v, &[args::TOPIC], span)[0];
+            say(v, Severity::Error, NOT_A_TOPIC, message, hint, at);
             continue;
         }
         let Names::Given(given) = &event.names else {

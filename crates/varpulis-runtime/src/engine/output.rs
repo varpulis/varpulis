@@ -282,6 +282,7 @@ impl Outgoing {
         };
         if self.route.named {
             event.event_type = Arc::clone(&self.route.stream);
+            evaluator::as_its_type(&mut event);
         }
         varpulis_core::event_time::as_output(&mut event);
         Some(Output {

@@ -99,7 +99,7 @@ They take integers and give one. `>>` keeps the sign (`-8 >> 1` is -4).
 `a << b` is `a * 2 ** b`, exact as `*` is: it has no value when a bit
 would pass the top (`3 << 62`, `1 << 63`). A
 shift by a count outside 0 to 63, or an operand that is not an integer,
-has no value.
+has no value ([Where an Integer Is Read](#where-an-integer-is-read)).
 
 ## Assignment Operators
 
@@ -153,6 +153,44 @@ A bound is an integer, or a float within the integers, truncated toward
 zero (`0..2.9` is `[0, 1]`). A range with a bound that has no value, or
 that is not a number, has no value, and a `for` over it runs no pass (see
 [Conditions without a value](syntax.md#conditions-without-a-value)).
+
+## Where an Integer Is Read
+
+Where the engine reads an integer, a float that equals one is that integer:
+`xs[2.0]` is `xs[2]`. It reads one:
+
+- as an index, `xs[i]` or `s[i]`, and as the position in `get(xs, i)` and
+  `set(xs, i, v)`;
+- in the bounds of `range(start, end)`, the decimals of `round(x, n)` and the
+  positions of `substring(s, start, end)`;
+- on either side of `&`, `|`, `^`, `<<` and `>>`, and after `~`;
+- as what a `for` counts to, `for i in n:`;
+- as the number of events that a window counts, `.window(N)`, and slides by,
+  `.window(N, sliding: M)`.
+
+So a field or a constant
+[declared `float`](types.md#an-integer-in-a-float) can be an index:
+
+```vpl
+const LAST: float = 2
+
+event Reading:
+    samples: [float]
+    rank: float
+
+stream Picked = Reading
+    .emit(last: samples[LAST], ranked: samples[rank])
+```
+
+A `rank` of 1 and one of 1.0 pick the second sample. Any other float, with a
+fraction or past the 64-bit integers, has no value there: with a `rank` of 0.5,
+the result has no `ranked`, which counts in `values_left_out`. A number that
+equals no integer is refused when the program writes it there itself (E062, and
+E061 or E013 for a window): `samples[2.5]`, `range(0, 1.5)`, and
+`samples[LAST]` with `const LAST: float = 2.5`.
+
+The bounds of a slice and of `a..b` take any float within the integers,
+truncated.
 
 ## Lambda Operators
 

@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): a field declared `float` holds a float
+
+An integer that comes where a program declares a `float` is a float from there
+on ([An Integer in a `float`](docs/language/types.md#an-integer-in-a-float)).
+With `price: float`, the event `{"price": 5}` holds 5.0, and a rule on a rise
+of 5 %, `price / a.price > 1.05`, reads whole prices as it reads decimal ones.
+
+- It is so in a field of an event, one from outside or one the program makes,
+  in a parameter and the result of a function, and in a `let`, a `const` or a
+  `var`, each `:=` included. The type may hold the `float` further in:
+  `float?`, `[float]`, `{str: float}`, a tuple, an alias, a struct, a field of
+  the event that another extends.
+- Where whole numbers come in such a field, an output writes `5.0`, and `/`
+  gives a decimal quotient: write `to_int(price) / 2` for a whole one, or
+  declare the field `int`.
+- An integer past 2^53 in such a field is the nearest float: declare an id
+  `int` or `str`. One past the 64-bit integers, which comes as the string of
+  its digits, is the nearest float too. Any other value stays as it comes.
+- Where the engine reads an integer, a float that equals one is that integer:
+  `xs[2.0]` is `xs[2]`, and a field or a constant declared `float` can be an
+  index
+  ([Where an Integer Is Read](docs/language/operators.md#where-an-integer-is-read)).
+  Any other float has no value there.
+- A stream that only filters gives the events it reads as they come, and so does
+  a chain of such streams. A `float` that the `event` of its name declares is
+  refused there (E024), unless those events hold it already: their own `event`
+  declares it, with the same type.
+- A list, a map or a struct given to a parameter, a result or a variable whose
+  type holds a `float`, `[float]`, is gone through each time: a step of the
+  evaluation's budget for every four values.
+- The key of a window's result is as the first event of the window holds it,
+  7.0 when a 7.0 comes first. `7` and `7.0` stay one key.
+- A snapshot of an earlier version restores. The events that its windows,
+  sequences and joins hold stay as they were saved.
+
+In `varpulis-runtime`, `PartitionedAggregatorState::apply` gives each key as a
+`Value`, and `Engine::get_function` the types of a function as its calls read
+them: `Any`, or none, for one that holds no `float`.
+
 ### Changed (breaking): the browser build's class reads events as a host does
 
 `WasmEngine` runs a program as `varpulis simulate` and a host of
@@ -336,6 +375,11 @@ A stream gives its host each event a `.to()` takes, as it is where that
 - A topic that reads a name the event does not hold where the `.to()` stands
   is refused at load (E055): `topic: region` after `.emit(n: n)`. Give the
   field in that `.emit()`.
+- A concatenation joins no field declared `int`, `float` or `bool`, or as a
+  list, a tuple or a map, and no `timestamp`, which is an integer:
+  `topic: "shard-" + shard` with `shard: int` is refused at load (E061). Name
+  the text before the `.to()`, `.emit(shard_text: to_string(shard))`, and join
+  that name.
 - The `topic:` of a `connector` is that of its `.from()`s and of its `.to()`s
   that name none, in `SourceBinding::topic_override` and in
   `SinkBinding::topic`, and strings joined by `+` (`topic: "in." + "eu"`)
@@ -842,6 +886,14 @@ at load, with the line, the construct as written and what is accepted.
   the event holds no field of that name (E055): neither gives a stream a
   value. Declare it `let limit = 5`. On an event from outside that is not
   declared with the field, it is warned about (W055).
+- A number that equals no integer, written where an integer is read (E062): an
+  index, `xs[2.5]`, the bounds of `range()`, the decimals of `round(x, n)`, the
+  positions of `substring()`, `get()` and `set()`, what a `for` counts to, and
+  the operands of `&`, `|`, `^`, `~`, `<<` and `>>`. It has no value there, nor
+  has a constant that holds one.
+- An event that extends itself, by way of others or not, or more than 32 events
+  one above the other, and events that have more than 1,000,000 fields, all
+  counted, from those they extend (E021).
 
 ### Fixed: an event is declared with the fields of the one it extends
 
