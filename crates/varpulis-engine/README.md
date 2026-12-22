@@ -128,7 +128,10 @@ also tries a rule from a script, in any language.
   `losses().times_unreadable`.
 - **`Program::max_runs` / `set_max_runs`** — the cap on concurrent runs of
   each pattern, 10 000 by default. A partitioned pattern applies it to each
-  partition, so its memory grows with partitions × `max_runs`.
+  partition, so its memory grows with partitions × `max_runs`. The runs past
+  their `within` that still wait for a step, of a source that lags or of a
+  rare type, make room at the cap, and a partitioned pattern keeps at most
+  `max_runs` of them in all.
 
 ## What the engine refuses
 

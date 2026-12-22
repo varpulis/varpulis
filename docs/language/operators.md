@@ -294,6 +294,14 @@ both hold it, and in `A -> all B -> NOT C` too: the run takes the Bs that
 come before its deadline. The alert is dated at the deadline, whichever
 event moved the clock past it.
 
+A run that has not reached the absence yet does not go by that clock. In
+`A -> C -> NOT Ack`, a run that waits for its C stays open until no C can come
+inside the `within` ([Timeout
+Handling](../guides/sase-patterns.md#timeout-handling)), though an `Ack` stamped
+past its deadline has been read. A C that comes then, stamped inside the
+`within`, starts the wait, and the alert follows at once: the clock of `Ack` has
+passed the deadline.
+
 A step that reads a stream waits for the input types feeding that stream,
 through any chain of streams, and not for the stream to give something. So
 the same event passes a deadline whether the filter is in the step (`-> NOT

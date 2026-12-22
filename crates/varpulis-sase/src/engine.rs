@@ -27,6 +27,7 @@ use super::partition::Partition;
 use super::predicate::take_without_value;
 use super::run::{OrFamily, Run};
 use super::run_index::{in_reading_order, Earlier, IndexPlan, ParkKey, RunIndex};
+use super::steps::{is_wait, without_a_few, Kept, StepClocks, Steps, FEW_KEPT};
 use super::types::{
     EmissionMode, GlobalNegation, MatchResult, Predicate, SasePattern, SaseStats,
     SelectionStrategy, SharedEvent, StackEntry, TimeSemantics, MAX_ENUMERATION_RESULTS,
@@ -67,12 +68,16 @@ pub struct SaseEngine {
     /// waiting runs in its own predicate index (`Partition`).
     pub partitioned_runs: FxHashMap<PartitionKey, Partition>,
     /// The event-time deadlines the partitioned runs hold, each with its
-    /// partition, in order: the watermark sweep visits the partitions
-    /// holding a run it has made due, instead of every partition on every
-    /// event. Exact between two events: a pair is here exactly while a run
-    /// of its partition holds its deadline, as a restore builds it
-    /// (`held_partition_deadlines`).
+    /// partition, in order.
     partition_deadlines: PartitionDeadlines,
+    /// What its runs wait for, when its host gives the clock of each type
+    /// ([`Self::follow_step_clocks`]).
+    steps: Option<Steps>,
+    /// The first of `runs` that are kept past their end ([`Kept`]): no event
+    /// the pattern's clock has not passed visits them.
+    kept_first: usize,
+    /// All of `runs` that are kept, as the last sweep found them.
+    kept_listed: usize,
     /// Global negation conditions that invalidate active runs
     global_negations: Vec<GlobalNegation>,
     /// Time semantics (processing time vs event time)
@@ -277,13 +282,13 @@ fn retain_and_evict_empty_partitions<F: Fn(&Run) -> bool>(
         partition.runs.retain(|run| {
             let kept = keep(run);
             if !kept {
-                deadlines.release(run, key);
+                deadlines.release(None, run, key);
             }
             kept
         });
         if let Some(index) = partition.index.as_mut() {
             index.expire_processing_time(now, |run| {
-                deadlines.release(&run, key);
+                deadlines.release(None, &run, key);
             });
         }
         !partition.is_empty()
@@ -329,6 +334,7 @@ fn sync_partition_index(
         }
     }
     leaving.take_out(&mut partition.runs, Some(&mut index), drop);
+    partition.kept_first = 0;
     // The list keeps its capacity otherwise: as many whole runs again, empty,
     // in every partition that moved its runs in.
     partition.runs.shrink_to(partition.runs.len());
@@ -515,6 +521,105 @@ fn back_in_creation_order(runs: &mut [Run]) {
     if !runs.is_sorted_by_key(|r| r.seq) {
         runs.sort_by_key(|r| r.seq);
     }
+}
+
+/// Drop, of the runs of one list and of its index that are kept past their
+/// end, those for which `gone` holds. How many stay.
+fn drop_kept(
+    runs: &mut Vec<Run>,
+    first: &mut usize,
+    index: Option<&mut RunIndex>,
+    kept: Kept<'_>,
+    gone: impl Fn(&Run) -> bool,
+) -> usize {
+    let mut left = 0;
+    runs.retain(|run| {
+        let stays = !kept.has(run) || !gone(run);
+        left += usize::from(stays && kept.has(run));
+        stays
+    });
+    *first = 0;
+    if let Some(index) = index {
+        index.keep_passed(kept.at);
+        index.drop_kept(gone);
+        left += index.kept();
+    }
+    left
+}
+
+/// [`drop_kept`] in the partitions `keys`, of which those with a run that
+/// stays stay.
+fn drop_kept_of(
+    partitioned_runs: &mut FxHashMap<PartitionKey, Partition>,
+    keys: &mut Vec<PartitionKey>,
+    kept: Kept<'_>,
+    gone: impl Fn(&Run) -> bool,
+) -> usize {
+    let mut left = 0;
+    keys.retain(|key| {
+        let Some(partition) = partitioned_runs.get_mut(key) else {
+            return false;
+        };
+        let index = partition.index.as_deref_mut();
+        let here = drop_kept(
+            &mut partition.runs,
+            &mut partition.kept_first,
+            index,
+            kept,
+            &gone,
+        );
+        if partition.is_empty() {
+            partitioned_runs.remove(key);
+        }
+        left += here;
+        here > 0
+    });
+    left
+}
+
+/// Room for a new run where the cap leaves none: of the runs of one list and
+/// of its index that are kept past their end, those that are over leave, and
+/// where that is [`too_little`], the half that ends first. Whether any left.
+pub(crate) fn make_room(
+    runs: &mut Vec<Run>,
+    first: &mut usize,
+    mut index: Option<&mut RunIndex>,
+    kept: Kept<'_>,
+    clocks: &StepClocks<'_>,
+) -> bool {
+    let held = |runs: &[Run], index: &Option<&mut RunIndex>| {
+        runs.len() + index.as_ref().map_or(0, |index| index.len())
+    };
+    let before = held(runs, &index);
+    let over = |run: &Run| run.invalidated || kept.is_over(run, clocks);
+    let left = drop_kept(runs, first, index.as_deref_mut(), kept, over);
+    if left > 0 && before - held(runs, &index) <= too_little(before) {
+        let filed = index.iter().flat_map(|index| index.kept_runs());
+        let half = half_of(runs.iter().filter(|run| kept.has(run)).chain(filed));
+        let earlier = |run: &Run| Some(place(run)) <= half;
+        drop_kept(runs, first, index.as_deref_mut(), kept, earlier);
+    }
+    held(runs, &index) < before
+}
+
+/// The room, at a cap, that is too little for the pass over the runs that
+/// makes it. A pattern whose runs hover about its cap would else make one
+/// such pass for each new run.
+const fn too_little(cap: usize) -> usize {
+    cap / 64
+}
+
+/// Where a run stands among those that end one after the other: of two that
+/// end at one instant, the one created first goes first.
+fn place(run: &Run) -> (Option<DateTime<Utc>>, u64) {
+    (run.end(), run.seq)
+}
+
+/// The [`place`] of the last run of the half of `runs` that ends first.
+fn half_of<'a>(runs: impl Iterator<Item = &'a Run>) -> Option<(Option<DateTime<Utc>>, u64)> {
+    let mut places: Vec<_> = runs.map(place).collect();
+    let middle = places.len().checked_sub(1)? / 2;
+    Some(*places.select_nth_unstable(middle).1)
 }
 
 /// The listed runs that leave the list, by position in increasing order,
@@ -1133,6 +1238,9 @@ impl SaseEngine {
             partition_by: None,
             partitioned_runs: FxHashMap::default(),
             partition_deadlines: PartitionDeadlines::default(),
+            steps: None,
+            kept_first: 0,
+            kept_listed: 0,
             global_negations: Vec::new(),
             // WITHIN measures the distance between the events themselves, not
             // the distance between their arrivals. Defaulting to event time is
@@ -1265,6 +1373,7 @@ impl SaseEngine {
         if let Some(mut index) = self.run_index.take() {
             self.runs.extend(index.drain());
             back_in_creation_order(&mut self.runs);
+            self.kept_first = 0;
         }
         for partition in self.partitioned_runs.values_mut() {
             partition.release_index();
@@ -1337,11 +1446,10 @@ impl SaseEngine {
     /// release it if the engine no longer does.
     fn sync_run_index(&mut self) {
         let usable = self.index_usable() && self.partition_by.is_none();
-        let wanted = usable
-            && self.index_mode.wants(
-                self.runs.len() + self.listed_parked_count(),
-                self.run_index.is_some(),
-            );
+        let index = self.run_index.as_ref();
+        let kept = self.kept_listed + index.map_or(0, RunIndex::kept);
+        let runs = without_a_few(self.runs.len() + self.listed_parked_count(), kept);
+        let wanted = usable && self.index_mode.wants(runs, index.is_some());
         self.set_run_index(wanted);
     }
 
@@ -1369,6 +1477,7 @@ impl SaseEngine {
                         }
                     }
                     leaving.take_out(&mut self.runs, Some(index), drop);
+                    self.kept_first = 0;
                 }
             }
         }
@@ -1423,19 +1532,10 @@ impl SaseEngine {
             .nfa
             .states
             .iter()
-            .filter_map(|state| match (&state.state_type, &state.negation_info) {
-                (StateType::Negation, Some(info))
-                    if super::advance::negation_ends_pattern(&self.nfa, info) =>
-                {
-                    Some(info.forbidden_type.as_str())
-                }
-                (StateType::Kleene, _)
-                    if (closure_extends && state.self_loop && state.has_epsilon_to_accept)
-                        || super::advance::absence_follows_closure(&self.nfa, state) =>
-                {
-                    state.event_type.as_deref()
-                }
-                _ => None,
+            .filter(|state| is_wait(&self.nfa, state, closure_extends))
+            .filter_map(|state| match &state.negation_info {
+                Some(info) => Some(info.forbidden_type.as_str()),
+                None => state.event_type.as_deref(),
             })
             .collect();
         if ending.is_empty() {
@@ -1463,6 +1563,53 @@ impl SaseEngine {
         if self.time_semantics == TimeSemantics::EventTime && !self.holding_types().is_empty() {
             self.clock = Clock::Host;
         }
+    }
+
+    /// Keep the runs that wait for a step for as long as an event they need
+    /// can come, which a host that knows what feeds each type gives with
+    /// each event ([`Self::process_shared_by`]). A run ends then once both
+    /// the pattern's clock has passed its deadline and that of a type it
+    /// waits for ([`Self::step_types`]), so a source that lags finds the runs
+    /// that wait for it. On its own, the pattern ends them on its own clock,
+    /// the latest time read of any type.
+    ///
+    /// At the run cap, runs the pattern's clock has passed make room for a
+    /// new one, half of them at a time, the earliest deadlines first; and
+    /// under `partition by`, whose keys each have a cap of their own, the
+    /// earlier half of them goes when they are more than one cap in all. The
+    /// host sets it once the pattern has its modes.
+    pub fn follow_step_clocks(&mut self) {
+        if self.time_semantics == TimeSemantics::EventTime {
+            let closure_waits = self.resolved_emission_mode() != EmissionMode::Each;
+            self.steps = Steps::new(&self.nfa, closure_waits);
+        }
+    }
+
+    /// The types the pattern's runs wait for at a step, in the order
+    /// [`StepClocks`] asks for their clocks. Empty before
+    /// [`Self::follow_step_clocks`], and when no run waits for a step.
+    pub fn step_types(&self) -> &[Arc<str>] {
+        self.steps.as_ref().map_or(&[], Steps::types)
+    }
+
+    /// Whether a run that waits for a step can come to wait for time, as in
+    /// `A -> B -> NOT C`: with a deadline the clocks have passed, when the
+    /// step's event comes behind them ([`Self::follow_step_clocks`]).
+    pub fn waits_after_a_step(&self) -> bool {
+        self.steps.as_ref().is_some_and(|steps| steps.has_waits)
+    }
+
+    /// How many runs are open. The engine holds a few more: those that are
+    /// over by `clocks`, until it sorts them out
+    /// ([`Self::follow_step_clocks`]).
+    pub fn open_run_count(&self, clocks: &StepClocks<'_>) -> usize {
+        let kept = Kept::by(&self.steps, self.watermark);
+        let partitioned = self.partitioned_runs.values();
+        let partitioned = partitioned.flat_map(Partition::all_runs);
+        let held = self.runs.iter().chain(self.parked_runs());
+        held.chain(partitioned)
+            .filter(|run| !kept.is_some_and(|kept| kept.is_over(run, clocks)))
+            .count()
     }
 
     /// Whether its host gives the pattern its clock
@@ -1645,28 +1792,37 @@ impl SaseEngine {
 
     /// The earliest event-time deadline of the runs held: a match that time
     /// completes from now on is dated at its deadline
-    /// ([`MatchResult::completed_at`]), so none is dated before it. `None`
-    /// when no run has a deadline.
+    /// ([`MatchResult::completed_at`]), so none is dated before it. A run
+    /// that waits for a step past the pattern's clock holds none: its match
+    /// comes with an event. `None` when no run has a deadline.
     pub fn earliest_deadline(&self) -> Option<DateTime<Utc>> {
-        self.runs
-            .iter()
-            .chain(self.parked_runs())
-            .filter_map(|run| run.event_time_deadline)
-            .chain(self.partition_deadlines.first())
-            .min()
+        self.first_end(None)
     }
 
     /// What [`Self::earliest_deadline`] gives once time has completed the
     /// pattern by `at` ([`Self::complete_through`]): the earliest deadline
     /// at `at` or later.
     pub fn earliest_deadline_from(&self, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        self.runs
-            .iter()
-            .chain(self.parked_runs())
-            .filter_map(|run| run.event_time_deadline)
-            .chain(self.partition_deadlines.first_from(at))
-            .filter(|deadline| *deadline >= at)
-            .min()
+        self.first_end(Some(at))
+    }
+
+    fn first_end(&self, from: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+        let kept = Kept::by(&self.steps, self.watermark);
+        let listed = self.runs.iter().skip(self.kept_first);
+        let listed = listed
+            .filter(|run| !kept.is_some_and(|kept| kept.has(run)))
+            .filter_map(Run::end)
+            .filter(|end| from.is_none_or(|from| *end >= from))
+            .min();
+        // The runs an index files wait for a step.
+        let filed_from = from.max(kept.map(|kept| kept.at));
+        let filed = self.run_index.as_ref();
+        let filed = filed.and_then(|index| index.first_end(filed_from));
+        let partitioned = match from {
+            Some(from) => self.partition_deadlines.first_from(from),
+            None => self.partition_deadlines.first(),
+        };
+        [listed, filed, partitioned].into_iter().flatten().min()
     }
 
     /// Manually advance the watermark (useful for testing or external control)
@@ -1721,14 +1877,61 @@ impl SaseEngine {
     /// The cleanup an event starts with, before it runs: on its own clock,
     /// the pattern ends the runs whose deadline it has passed, and returns
     /// the matches that completes, in time order. On its host's, the host
-    /// ends them ([`Self::complete_through`]).
-    fn cleanup_before(&mut self, event: &varpulis_core::Event) -> Vec<MatchResult> {
+    /// ends them ([`Self::complete_through`]). The runs kept past their end
+    /// are sorted out when there are twice as many as were left the last
+    /// time, or more in all partitions than one may hold.
+    fn cleanup_before(
+        &mut self,
+        event: &varpulis_core::Event,
+        clocks: &StepClocks<'_>,
+    ) -> Vec<MatchResult> {
         let completed = match self.clock {
             Clock::Own => self.cleanup_timeouts(),
             Clock::Host => Vec::new(),
         };
         self.note_behind(event.timestamp);
+        if let Some(steps) = &self.steps {
+            let kept = if self.partition_by.is_some() {
+                self.partition_deadlines.kept()
+            } else {
+                self.kept_listed + self.run_index.as_ref().map_or(0, RunIndex::kept)
+            };
+            if kept >= steps.sort_out_at || (kept > self.max_runs && self.partition_by.is_some()) {
+                self.sort_out_kept(clocks);
+            }
+        }
         completed
+    }
+
+    /// End the runs kept past their end that are over. Under `partition by`,
+    /// where each key has a run cap of its own, the pattern keeps no more
+    /// than one cap in all: past that, the earlier half of them goes.
+    fn sort_out_kept(&mut self, clocks: &StepClocks<'_>) {
+        let Some(kept) = Kept::by(&self.steps, self.watermark) else {
+            return;
+        };
+        let over = |run: &Run| run.invalidated || kept.is_over(run, clocks);
+        let left = if self.partition_by.is_some() {
+            let mut keys = self.partition_deadlines.take_keeping();
+            let mut left = drop_kept_of(&mut self.partitioned_runs, &mut keys, kept, over);
+            if left + too_little(self.max_runs) > self.max_runs {
+                let parts = keys.iter().filter_map(|key| self.partitioned_runs.get(key));
+                let runs = parts.flat_map(Partition::all_runs);
+                let half = half_of(runs.filter(|run| kept.has(run)));
+                let earlier = |run: &Run| Some(place(run)) <= half;
+                left = drop_kept_of(&mut self.partitioned_runs, &mut keys, kept, earlier);
+            }
+            self.partition_deadlines.sorted_out(keys, left);
+            left
+        } else {
+            let index = self.run_index.as_mut();
+            let left = drop_kept(&mut self.runs, &mut self.kept_first, index, kept, over);
+            self.kept_listed = left - self.run_index.as_ref().map_or(0, RunIndex::kept);
+            left
+        };
+        if let Some(steps) = self.steps.as_mut() {
+            steps.sort_out_at = (2 * left).max(FEW_KEPT);
+        }
     }
 
     /// After the cleanup an event starts with: a run the event starts or
@@ -1753,6 +1956,8 @@ impl SaseEngine {
         self.restore_pending_negations();
         self.restore_closures();
         self.rebuild_partition_deadlines();
+        self.kept_first = 0;
+        self.kept_listed = 0;
         let own = self.watermark;
         self.behind_from = self
             .earliest_deadline()
@@ -2133,10 +2338,10 @@ impl SaseEngine {
     /// The deadlines the partitioned runs there are now hold, each counted
     /// once per run.
     fn held_partition_deadlines(&self) -> PartitionDeadlines {
-        let mut held = PartitionDeadlines::default();
+        let mut held = PartitionDeadlines::from(self.watermark);
         for (key, partition) in &self.partitioned_runs {
             for run in partition.all_runs() {
-                held.hold(run, key);
+                held.hold(self.steps.as_ref(), run, key);
             }
         }
         held
@@ -2153,9 +2358,9 @@ impl SaseEngine {
     fn check_partition_deadlines(&self) {
         if cfg!(debug_assertions) {
             let partitions = self.partitioned_runs.iter();
-            let runs = partitions
-                .flat_map(|(key, partition)| partition.all_runs().map(move |run| (key, run)));
-            self.partition_deadlines.check(runs);
+            let runs =
+                partitions.flat_map(|(key, part)| part.all_runs().map(move |run| (key, run)));
+            self.partition_deadlines.check(self.steps.as_ref(), runs);
         }
     }
 
@@ -2362,7 +2567,8 @@ impl SaseEngine {
         // as well as expire a run, so what it returns is carried into this
         // call's output rather than dropped.
         let runs_before_cleanup = self.total_run_count();
-        let timeout_matches = self.cleanup_before(&shared_event);
+        let clocks = StepClocks::own();
+        let timeout_matches = self.cleanup_before(&shared_event, &clocks);
         let expired_count = runs_before_cleanup.saturating_sub(self.total_run_count());
         for _ in 0..expired_count {
             self.metrics.record_run_expired();
@@ -2390,7 +2596,7 @@ impl SaseEngine {
             };
 
             let (advanced, offered) =
-                self.process_partition_shared(&partition_key, Arc::clone(&shared_event));
+                self.process_partition_shared(&partition_key, Arc::clone(&shared_event), &clocks);
             completed.extend(advanced);
             // A run a `within` ends at an event counts as one the clock ends.
             let mut ended = offered.ended;
@@ -2398,6 +2604,7 @@ impl SaseEngine {
                 &shared_event,
                 Some(&partition_key),
                 offered,
+                &clocks,
                 &mut completed,
                 Self::record_opened,
             );
@@ -2405,13 +2612,14 @@ impl SaseEngine {
                 self.metrics.record_run_expired();
             }
         } else {
-            let (advanced, offered) = self.process_runs_shared(Arc::clone(&shared_event));
+            let (advanced, offered) = self.process_runs_shared(Arc::clone(&shared_event), &clocks);
             completed.extend(advanced);
             let mut ended = offered.ended;
             ended += self.open_runs(
                 &shared_event,
                 None,
                 offered,
+                &clocks,
                 &mut completed,
                 Self::record_opened,
             );
@@ -2476,7 +2684,8 @@ impl SaseEngine {
         }
 
         // Clean up timed-out runs (a deadline can complete a negated step)
-        let timeout_matches = self.cleanup_before(&event);
+        let clocks = StepClocks::own();
+        let timeout_matches = self.cleanup_before(&event, &clocks);
 
         // Check global negations
         self.check_global_negations(&event);
@@ -2504,19 +2713,20 @@ impl SaseEngine {
             };
 
             let (advanced, offered) =
-                self.process_partition_shared(&partition_key, Arc::clone(&event));
+                self.process_partition_shared(&partition_key, Arc::clone(&event), &clocks);
             completed.extend(advanced);
             self.open_runs(
                 &event,
                 Some(&partition_key),
                 offered,
+                &clocks,
                 &mut completed,
                 &mut opened,
             );
         } else {
-            let (advanced, offered) = self.process_runs_shared(Arc::clone(&event));
+            let (advanced, offered) = self.process_runs_shared(Arc::clone(&event), &clocks);
             completed.extend(advanced);
-            self.open_runs(&event, None, offered, &mut completed, &mut opened);
+            self.open_runs(&event, None, offered, &clocks, &mut completed, &mut opened);
         }
 
         stats.runs_completed = completed.len();
@@ -2585,7 +2795,18 @@ impl SaseEngine {
 
     /// Process a shared event reference (avoids redundant cloning)
     pub fn process_shared(&mut self, event: SharedEvent) -> Vec<MatchResult> {
-        self.counting_without_value(|this| this.process_shared_inner(event))
+        self.process_shared_by(event, &StepClocks::own())
+    }
+
+    /// [`Self::process_shared`] for a host that knows the clock of each type
+    /// the pattern's runs wait for ([`Self::follow_step_clocks`]): `clocks`,
+    /// as `event` finds them.
+    pub fn process_shared_by(
+        &mut self,
+        event: SharedEvent,
+        clocks: &StepClocks<'_>,
+    ) -> Vec<MatchResult> {
+        self.counting_without_value(|this| this.process_shared_inner(event, clocks))
     }
 
     /// Run `process` for one event, and count the event in
@@ -2600,7 +2821,11 @@ impl SaseEngine {
         result
     }
 
-    fn process_shared_inner(&mut self, event: SharedEvent) -> Vec<MatchResult> {
+    fn process_shared_inner(
+        &mut self,
+        event: SharedEvent,
+        clocks: &StepClocks<'_>,
+    ) -> Vec<MatchResult> {
         let mut completed = Vec::with_capacity(8);
 
         // Update watermark tracking for event-time processing
@@ -2610,7 +2835,7 @@ impl SaseEngine {
 
         // Clean up timed-out runs (uses watermark in EventTime mode). A
         // deadline can complete a negated step, so keep what it returns.
-        completed.extend(self.cleanup_before(&event));
+        completed.extend(self.cleanup_before(&event, clocks));
 
         // Check global negations - invalidate runs that match
         self.check_global_negations(&event);
@@ -2624,20 +2849,21 @@ impl SaseEngine {
 
             // Process partitioned runs
             let (advanced, offered) =
-                self.process_partition_shared(&partition_key, Arc::clone(&event));
+                self.process_partition_shared(&partition_key, Arc::clone(&event), clocks);
             completed.extend(advanced);
             self.open_runs(
                 &event,
                 Some(&partition_key),
                 offered,
+                clocks,
                 &mut completed,
                 |_, _, _| {},
             );
         } else {
             // Non-partitioned processing
-            let (advanced, offered) = self.process_runs_shared(Arc::clone(&event));
+            let (advanced, offered) = self.process_runs_shared(Arc::clone(&event), clocks);
             completed.extend(advanced);
-            self.open_runs(&event, None, offered, &mut completed, |_, _, _| {});
+            self.open_runs(&event, None, offered, clocks, &mut completed, |_, _, _| {});
         }
 
         self.total_runs_completed += completed.len() as u64;
@@ -2670,6 +2896,7 @@ impl SaseEngine {
         event: &SharedEvent,
         key: Option<&PartitionKey>,
         offered: Offered,
+        clocks: &StepClocks<'_>,
         completed: &mut Vec<MatchResult>,
         mut opened: impl FnMut(&mut Self, bool, Option<ProcessWarning>),
     ) -> usize {
@@ -2693,7 +2920,8 @@ impl SaseEngine {
                     return expired;
                 }
             }
-        } else if self.nfa.is_kleene_final_from_start() && self.holds_a_run_for(key, event) {
+        } else if self.nfa.is_kleene_final_from_start() && self.holds_a_run_for(key, event, clocks)
+        {
             return expired;
         }
         let mut rest = Vec::new();
@@ -2713,8 +2941,9 @@ impl SaseEngine {
                 !(at_site && offered.group_holds)
             } else if at_site || !offered.arrived.is_empty() {
                 let opening = first.as_ref().filter(|_| at_site);
+                let arrived = &offered.arrived;
                 let (stays, ended) =
-                    self.settle_arrivals(key, event, &offered.arrived, opening, completed);
+                    self.settle_arrivals(key, event, arrived, opening, clocks, completed);
                 expired = ended;
                 stays
             } else {
@@ -2734,7 +2963,7 @@ impl SaseEngine {
             if let Some(m) = this.post_start_kleene_handling(&mut run, event, mode) {
                 completed.push(m);
             }
-            let (added, warning) = this.admit_new_run(run, key, completed);
+            let (added, warning) = this.admit_new_run(run, key, clocks, completed);
             if added {
                 this.total_runs_created += 1;
             }
@@ -2763,12 +2992,16 @@ impl SaseEngine {
         key: Option<&PartitionKey>,
         waiting: u64,
     ) -> Option<bool> {
-        let (parked, runs) = match key {
+        let (parked, runs, kept_first) = match key {
             Some(key) => {
                 let partition = self.partitioned_runs.get_mut(key)?;
-                (partition.parked_run_count(), &mut partition.runs)
+                let parked = partition.parked_run_count();
+                (parked, &mut partition.runs, &mut partition.kept_first)
             }
-            None => (self.listed_parked_count(), &mut self.runs),
+            None => {
+                let parked = self.listed_parked_count();
+                (parked, &mut self.runs, &mut self.kept_first)
+            }
         };
         if runs.len() + parked > self.max_runs {
             return None;
@@ -2786,7 +3019,8 @@ impl SaseEngine {
         };
         let step = &nfa.states[anchor];
         let run = &mut runs[at];
-        let deadline = run.event_time_deadline;
+        let steps = self.steps.as_ref();
+        let was = self.partition_deadlines.end_of(steps, run);
         run.restart(
             anchor,
             Arc::clone(event),
@@ -2796,8 +3030,9 @@ impl SaseEngine {
         );
         super::advance::enter_negation_if_next(nfa, run);
         if let Some(key) = key {
-            self.partition_deadlines.moved(deadline, run, key);
+            self.partition_deadlines.moved(was, steps, run, key);
         }
+        *kept_first = at.min(*kept_first);
         if at + 1 < runs.len() {
             let run = runs.remove(at);
             runs.push(run);
@@ -2819,7 +3054,8 @@ impl SaseEngine {
     /// event (stamped before its latest event) or the event says nothing
     /// about the trend. A run of the group past its `within` at the event
     /// ends first, as the clock would end it (its matches on `completed`),
-    /// and counts as no run of the group. Returns whether `opening` stays,
+    /// unless it waits for a step that can still come, and counts as no run
+    /// of the group. Returns whether `opening` stays,
     /// and how many runs a `within` ended.
     fn settle_arrivals(
         &mut self,
@@ -2827,9 +3063,12 @@ impl SaseEngine {
         event: &SharedEvent,
         arrived: &[u64],
         opening: Option<&Run>,
+        clocks: &StepClocks<'_>,
         completed: &mut Vec<MatchResult>,
     ) -> (bool, usize) {
         let ordered = self.time_semantics == TimeSemantics::EventTime && !event.time_unreadable();
+        let steps = self.steps.as_ref();
+        let kept = Kept::by(&self.steps, self.watermark);
         let runs: &[Run] = match key {
             Some(key) => self
                 .partitioned_runs
@@ -2872,8 +3111,11 @@ impl SaseEngine {
                 .iter()
                 .filter(|r| !r.invalidated && !arrived.contains(&r.seq) && group(r))
             {
-                if ordered && run.event_time_excludes(event.timestamp) {
-                    expired.push(run.seq);
+                let aside = kept.is_some_and(|kept| kept.has(run));
+                if (ordered || aside) && run.event_time_excludes(event.timestamp) {
+                    if !aside && steps.is_none_or(|steps| steps.ends_at_once(run, clocks)) {
+                        expired.push(run.seq);
+                    }
                     continue;
                 }
                 let site = at(run).unwrap_or(site);
@@ -2936,16 +3178,20 @@ impl SaseEngine {
                 let Some(partition) = self.partitioned_runs.get_mut(key) else {
                     return;
                 };
-                let deadlines = &mut self.partition_deadlines;
+                let (steps, deadlines) = (self.steps.as_ref(), &mut self.partition_deadlines);
                 partition.runs.retain(|r| {
                     let gone = leaves(r);
                     if gone {
-                        deadlines.release(r, key);
+                        deadlines.release(steps, r, key);
                     }
                     !gone
                 });
+                partition.kept_first = 0;
             }
-            None => self.runs.retain(|r| !leaves(r)),
+            None => {
+                self.runs.retain(|r| !leaves(r));
+                self.kept_first = 0;
+            }
         }
     }
 
@@ -2957,12 +3203,24 @@ impl SaseEngine {
     /// late: it takes no event past it, so such an event opens the next
     /// run. An event that comes late, stamped before the run's first, opens
     /// its own; one whose time could not be read counts at the time it was
-    /// placed at, as for the run that would take it.
-    fn holds_a_run_for(&self, key: Option<&PartitionKey>, event: &SharedEvent) -> bool {
+    /// placed at, as for the run that would take it. A run kept for the
+    /// events that come late ([`Kept`]) counts for those it takes.
+    fn holds_a_run_for(
+        &self,
+        key: Option<&PartitionKey>,
+        event: &SharedEvent,
+        clocks: &StepClocks<'_>,
+    ) -> bool {
         let ordered = self.time_semantics == TimeSemantics::EventTime && !event.time_unreadable();
         let at = event.timestamp;
+        let kept = Kept::by(&self.steps, self.watermark);
         let covers = |r: &Run| {
-            !(r.invalidated || r.event_time_excludes(at) || (ordered && r.began_after(at)))
+            !(r.invalidated
+                || r.event_time_excludes(at)
+                || (ordered && r.began_after(at))
+                || kept.is_some_and(|kept| {
+                    kept.is_over(r, clocks) || (kept.has(r) && ordered && r.hides(at))
+                }))
         };
         // The latest run first: it is the one that still takes events.
         match key {
@@ -2990,6 +3248,7 @@ impl SaseEngine {
         &mut self,
         mut run: Run,
         partition_key: Option<&PartitionKey>,
+        clocks: &StepClocks<'_>,
         completed: &mut Vec<MatchResult>,
     ) -> (bool, Option<ProcessWarning>) {
         if self.nfa.states[run.current_state].state_type == StateType::Accept {
@@ -2997,15 +3256,25 @@ impl SaseEngine {
             return (true, None);
         }
         match partition_key {
-            Some(key) => self.handle_backpressure_partitioned(key, run),
-            None => self.handle_backpressure(run),
+            Some(key) => self.handle_backpressure_partitioned(key, run, clocks),
+            None => self.handle_backpressure(run, clocks),
         }
     }
 
     /// BP-01: Handle backpressure for non-partitioned runs
     /// Returns (was_added, optional_warning)
-    fn handle_backpressure(&mut self, run: Run) -> (bool, Option<ProcessWarning>) {
-        if self.runs.len() + self.listed_parked_count() < self.max_runs {
+    fn handle_backpressure(
+        &mut self,
+        run: Run,
+        clocks: &StepClocks<'_>,
+    ) -> (bool, Option<ProcessWarning>) {
+        let kept = Kept::by(&self.steps, self.watermark);
+        let room = self.runs.len() + self.listed_parked_count() < self.max_runs
+            || kept.is_some_and(|kept| {
+                let index = self.run_index.as_mut();
+                make_room(&mut self.runs, &mut self.kept_first, index, kept, clocks)
+            });
+        if room {
             // IDX-02: the event that started this run has already been
             // looked up, so filing it now cannot offer it that event again.
             self.file_run(run);
@@ -3117,6 +3386,7 @@ impl SaseEngine {
             (None, Some((_, slot))) => self.run_index.as_mut()?.remove(slot),
             (None, None) => return None,
         };
+        self.kept_first = 0;
         if !victim.or_families.is_empty() {
             let mut released = Vec::new();
             released_alternatives(&self.nfa, &victim, &mut released);
@@ -3131,18 +3401,21 @@ impl SaseEngine {
         &mut self,
         partition_key: &PartitionKey,
         run: Run,
+        clocks: &StepClocks<'_>,
     ) -> (bool, Option<ProcessWarning>) {
         let nfa = &self.nfa;
+        let steps = self.steps.as_ref();
+        let kept = Kept::by(&self.steps, self.watermark);
         let deadlines = &mut self.partition_deadlines;
         let partition = self
             .partitioned_runs
             .entry(partition_key.clone())
             .or_default();
 
-        if partition.len() < self.max_runs {
+        if partition.len() < self.max_runs || partition.make_room(kept, clocks) {
             // IDX-03: the event that started this run has already been
             // looked up, so filing it now cannot offer it that event again.
-            deadlines.hold(&run, partition_key);
+            deadlines.hold(steps, &run, partition_key);
             partition.file_run(run);
             return (true, None);
         }
@@ -3156,11 +3429,11 @@ impl SaseEngine {
                 partition.remove_min_by_key_except(|r| (r.stack.len(), r.seq), |_| false)
             };
             let age = victim.map(|victim| {
-                deadlines.release(&victim, partition_key);
+                deadlines.release(steps, &victim, partition_key);
                 release_evicted(nfa, &mut partition.runs, &victim);
                 victim.started_at.elapsed()
             });
-            deadlines.hold(&run, partition_key);
+            deadlines.hold(steps, &run, partition_key);
             partition.file_run(run);
             age
         };
@@ -3242,6 +3515,7 @@ impl SaseEngine {
         &mut self,
         partition_key: &PartitionKey,
         event: SharedEvent,
+        clocks: &StepClocks<'_>,
     ) -> (Vec<MatchResult>, Offered) {
         let usable = self.index_usable();
         let mut completed = Vec::with_capacity(4);
@@ -3268,7 +3542,13 @@ impl SaseEngine {
         let trends = &self.trends;
         let strategy = self.strategy;
         let evaluator = self.evaluator.as_deref();
+        let steps = self.steps.as_ref();
         let deadlines = &mut self.partition_deadlines;
+        // The runs kept past their end: only an event behind the pattern's
+        // clock is for them.
+        let kept = Kept::by(&self.steps, self.watermark);
+        let behind = kept.filter(|kept| event.timestamp < kept.at);
+        let past = kept.filter(|_| behind.is_none());
         let leaving = &mut self.leaving;
         let metrics = &self.metrics;
         let parts = &mut self.parts;
@@ -3276,8 +3556,12 @@ impl SaseEngine {
         if let Some(partition) = self.partitioned_runs.get_mut(partition_key) {
             // IDX-03: the partition's own index, under the same thresholds as
             // the non-partitioned one, counted on this partition's runs.
+            if let Some(kept) = kept {
+                partition.set_kept_apart(kept);
+            }
             let indexed = partition.index.is_some();
-            let wanted = usable && self.index_mode.wants(partition.len(), indexed);
+            let runs = without_a_few(partition.len(), partition.kept());
+            let wanted = usable && self.index_mode.wants(runs, indexed);
             if wanted != indexed {
                 sync_partition_index(
                     partition,
@@ -3287,6 +3571,9 @@ impl SaseEngine {
                     nfa,
                     evaluator.is_some_and(ExprEvaluator::indexable_comparisons),
                 );
+                if let Some(kept) = kept {
+                    partition.set_kept_apart(kept);
+                }
             }
 
             // IDX-03: as for the non-partitioned index, a parked run whose
@@ -3294,7 +3581,7 @@ impl SaseEngine {
             if processing_time {
                 if let Some(index) = partition.index.as_mut() {
                     index.expire_processing_time(now, |run| {
-                        deadlines.release(&run, partition_key);
+                        deadlines.release(steps, &run, partition_key);
                     });
                 }
             }
@@ -3305,6 +3592,7 @@ impl SaseEngine {
                     nfa,
                     &partition.runs,
                     partition.index.as_deref(),
+                    past,
                     &event,
                     now,
                     evaluator,
@@ -3342,7 +3630,7 @@ impl SaseEngine {
              -> Visit {
                 // An `and` that takes an event stamped before the run's start
                 // moves the run's window, deadline included, earlier.
-                let deadline_before = run.event_time_deadline;
+                let was = deadlines.end_of(steps, run);
                 let before = run.current_state;
                 let advanced = advance_run_shared(
                     nfa,
@@ -3359,7 +3647,7 @@ impl SaseEngine {
                 if !effects.is_empty() {
                     pass.take(&mut effects);
                 }
-                deadlines.moved(deadline_before, run, partition_key);
+                deadlines.moved(was, steps, run, partition_key);
                 if matches!(advanced, RunAdvanceResult::Invalidate) && !run.or_families.is_empty() {
                     pass.release(nfa, run);
                 }
@@ -3383,7 +3671,7 @@ impl SaseEngine {
             debug_assert!(partition.runs.is_sorted_by_key(|r| r.seq));
             // The runs of a trend's other groups are left alone.
             fingerprints.start_pass(strategy, partition.runs.len());
-            let mut next = 0;
+            let mut next = past.map_or(0, |_| partition.kept_first);
             while let Some(i) = fingerprints.next_run(nfa, &mut partition.runs, next, &event) {
                 next = i + 1;
                 let run = &mut partition.runs[i];
@@ -3401,7 +3689,10 @@ impl SaseEngine {
                 // thing that can promise no such event is coming.
                 if run.event_time_excludes(event.timestamp) {
                     // One run per trend, as in `process_runs_shared`.
-                    if trend && trends.ends_at(nfa, run, &event) {
+                    if trend
+                        && trends.ends_at(nfa, run, &event)
+                        && steps.is_none_or(|steps| steps.ends_at_once(run, clocks))
+                    {
                         let ending = Ending {
                             nfa,
                             watermark: event.timestamp,
@@ -3416,6 +3707,11 @@ impl SaseEngine {
                         }
                         leaving.end(i);
                     }
+                    continue;
+                }
+                // No event it needs can come any more: this one is late.
+                if behind.is_some_and(|kept| kept.is_over(run, clocks)) {
+                    leaving.end(i);
                     continue;
                 }
                 if passes_over(nfa, strategy, run, &event) {
@@ -3460,7 +3756,7 @@ impl SaseEngine {
                 }
             }
             leaving.take_out(&mut partition.runs, partition.index.as_deref_mut(), |run| {
-                deadlines.release(&run, partition_key);
+                deadlines.release(steps, &run, partition_key);
             });
 
             // IDX-03: the woken runs, exactly as the pass above treats a run,
@@ -3476,12 +3772,18 @@ impl SaseEngine {
                     let run = index.run_mut(slot);
                     if run.is_timed_out() || run.invalidated {
                         let run = index.remove(slot);
-                        deadlines.release(&run, partition_key);
+                        deadlines.release(steps, &run, partition_key);
                         continue;
                     }
-                    if run.event_time_excludes(event.timestamp)
-                        || passes_over(nfa, strategy, run, &event)
-                    {
+                    if run.event_time_excludes(event.timestamp) {
+                        continue;
+                    }
+                    if behind.is_some_and(|kept| kept.is_over(run, clocks)) {
+                        let run = index.remove(slot);
+                        deadlines.release(steps, &run, partition_key);
+                        continue;
+                    }
+                    if passes_over(nfa, strategy, run, &event) {
                         continue;
                     }
                     if ordered && run.hides(event.timestamp) {
@@ -3493,16 +3795,22 @@ impl SaseEngine {
                         Visit::Moved => moved.push(index.remove(slot)),
                         Visit::Ended => {
                             let run = index.remove(slot);
-                            deadlines.release(&run, partition_key);
+                            deadlines.release(steps, &run, partition_key);
                         }
                     }
                 }
+            }
+            // The kept runs come first, but for one an event behind the
+            // clock moved, or one put back among them.
+            if behind.is_some() {
+                partition.kept_first = 0;
             }
             for run in moved {
                 partition.file_run(run);
             }
             if partition.runs.len() > listed {
                 back_in_creation_order(&mut partition.runs);
+                partition.kept_first = 0;
             }
             for (seq, done) in ended {
                 completed_seq.push(seq);
@@ -3518,10 +3826,11 @@ impl SaseEngine {
                 let losers = pass.settle(&mut partition.runs);
                 partition.runs.retain(|r| {
                     if r.invalidated {
-                        deadlines.release(r, partition_key);
+                        deadlines.release(steps, r, partition_key);
                     }
                     !r.invalidated
                 });
+                partition.kept_first = 0;
                 if !losers.is_empty() {
                     let mut seqs = completed_seq.iter();
                     completed.retain(|_| seqs.next().is_some_and(|s| !losers.contains(s)));
@@ -3542,11 +3851,11 @@ impl SaseEngine {
             // No run waits in this partition: nothing is read before the
             // runs. The call opens this event's pass, so that a start finds
             // no verdict of an earlier event.
-            parts.read_before_runs(nfa, &[], None, &event, now, evaluator);
+            parts.read_before_runs(nfa, &[], None, None, &event, now, evaluator);
         }
         self.parts.end_pass();
         for (fork, parent) in in_parent_order(std::mem::take(&mut pass.forks)) {
-            self.admit_fork(fork, parent, Some(partition_key));
+            self.admit_fork(fork, parent, Some(partition_key), clocks);
         }
         self.check_partition_deadlines();
 
@@ -3568,7 +3877,13 @@ impl SaseEngine {
     /// the parent commits to the alternative itself: the copy takes its
     /// place, and the alternatives the parent still held open are lost,
     /// counted as a dropped run.
-    fn admit_fork(&mut self, fork: Run, parent: u64, partition_key: Option<&PartitionKey>) {
+    fn admit_fork(
+        &mut self,
+        fork: Run,
+        parent: u64,
+        partition_key: Option<&PartitionKey>,
+        clocks: &StepClocks<'_>,
+    ) {
         // Cancelled as it was copied (`Run::let_pass`).
         if fork.invalidated {
             return;
@@ -3583,7 +3898,18 @@ impl SaseEngine {
             self.backpressure,
             BackpressureStrategy::EvictOldest | BackpressureStrategy::EvictLeastProgress
         );
-        let mut room = held < self.max_runs;
+        let kept = Kept::by(&self.steps, self.watermark);
+        let mut room = held < self.max_runs
+            || match partition_key {
+                Some(key) => {
+                    let partition = self.partitioned_runs.get_mut(key);
+                    partition.is_some_and(|partition| partition.make_room(kept, clocks))
+                }
+                None => kept.is_some_and(|kept| {
+                    let index = self.run_index.as_mut();
+                    make_room(&mut self.runs, &mut self.kept_first, index, kept, clocks)
+                }),
+            };
         if !room && evicting {
             let oldest = matches!(self.backpressure, BackpressureStrategy::EvictOldest);
             let evicted = match partition_key {
@@ -3591,6 +3917,7 @@ impl SaseEngine {
                 None => self.evict_min_by_key_except(|r| (r.stack.len(), r.seq), kin),
                 Some(key) => {
                     let nfa = &self.nfa;
+                    let steps = self.steps.as_ref();
                     let deadlines = &mut self.partition_deadlines;
                     self.partitioned_runs.get_mut(key).and_then(|partition| {
                         let victim = if oldest {
@@ -3598,7 +3925,7 @@ impl SaseEngine {
                         } else {
                             partition.remove_min_by_key_except(|r| (r.stack.len(), r.seq), kin)
                         }?;
-                        deadlines.release(&victim, key);
+                        deadlines.release(steps, &victim, key);
                         release_evicted(nfa, &mut partition.runs, &victim);
                         Some(victim.started_at.elapsed())
                     })
@@ -3613,7 +3940,8 @@ impl SaseEngine {
             // A member of an `or` family: never parked.
             let runs = match partition_key {
                 Some(key) => {
-                    self.partition_deadlines.hold(&fork, key);
+                    let steps = self.steps.as_ref();
+                    self.partition_deadlines.hold(steps, &fork, key);
                     &mut self.partitioned_runs.entry(key.clone()).or_default().runs
                 }
                 None => &mut self.runs,
@@ -3623,23 +3951,31 @@ impl SaseEngine {
             return;
         }
         // No room: the parent commits to this alternative.
-        let runs = match partition_key {
-            Some(key) => &mut self.partitioned_runs.entry(key.clone()).or_default().runs,
-            None => &mut self.runs,
+        let (runs, kept_first) = match partition_key {
+            Some(key) => {
+                let partition = self.partitioned_runs.entry(key.clone()).or_default();
+                (&mut partition.runs, &mut partition.kept_first)
+            }
+            None => (&mut self.runs, &mut self.kept_first),
         };
         if let Some(slot) = runs.iter().position(|r| r.seq == parent && !r.invalidated) {
             if let Some(key) = partition_key {
-                let deadlines = &mut self.partition_deadlines;
-                deadlines.release(&runs[slot], key);
-                deadlines.hold(&fork, key);
+                let (steps, deadlines) = (self.steps.as_ref(), &mut self.partition_deadlines);
+                deadlines.release(steps, &runs[slot], key);
+                deadlines.hold(steps, &fork, key);
             }
             runs[slot] = fork;
             back_in_creation_order(runs);
+            *kept_first = 0;
         }
         self.total_runs_dropped += 1;
     }
 
-    fn process_runs_shared(&mut self, event: SharedEvent) -> (Vec<MatchResult>, Offered) {
+    fn process_runs_shared(
+        &mut self,
+        event: SharedEvent,
+        clocks: &StepClocks<'_>,
+    ) -> (Vec<MatchResult>, Offered) {
         self.sync_run_index();
         // IDX-02: under processing time a listed run whose deadline has
         // passed leaves when this pass reaches it. A parked run must leave at
@@ -3667,6 +4003,18 @@ impl SaseEngine {
         let event_time =
             self.time_semantics == TimeSemantics::EventTime && !event.time_unreadable();
         let mut hidden = false;
+        // The runs kept past their end: only an event behind the pattern's
+        // clock is for them.
+        let steps = self.steps.as_ref();
+        let kept = Kept::by(&self.steps, self.watermark);
+        let behind = kept.filter(|kept| event.timestamp < kept.at);
+        let past = kept.filter(|_| behind.is_none());
+        if let Some(kept) = kept {
+            if let Some(index) = self.run_index.as_mut() {
+                index.keep_passed(kept.at);
+            }
+            kept.count_first(&self.runs, &mut self.kept_first);
+        }
 
         // The parts of each condition that read the event alone, once,
         // before any run.
@@ -3675,6 +4023,7 @@ impl SaseEngine {
                 &self.nfa,
                 &self.runs,
                 self.run_index.as_ref(),
+                past,
                 &event,
                 now,
                 self.evaluator.as_deref(),
@@ -3703,7 +4052,7 @@ impl SaseEngine {
         // The runs of a trend's other groups are left alone.
         self.fingerprints.start_pass(self.strategy, self.runs.len());
         let leaving = &mut self.leaving;
-        let mut next = 0;
+        let mut next = past.map_or(0, |_| self.kept_first);
         while let Some(i) = self
             .fingerprints
             .next_run(&self.nfa, &mut self.runs, next, &event)
@@ -3738,7 +4087,10 @@ impl SaseEngine {
             // trend: a run at a trend, or waiting for it, ends at such an
             // event of its group, as the clock would end it.
             if run.event_time_excludes(event.timestamp) {
-                if trend && self.trends.ends_at(&self.nfa, run, &event) {
+                if trend
+                    && self.trends.ends_at(&self.nfa, run, &event)
+                    && steps.is_none_or(|steps| steps.ends_at_once(run, clocks))
+                {
                     let ending = Ending {
                         nfa: &self.nfa,
                         watermark: event.timestamp,
@@ -3758,6 +4110,11 @@ impl SaseEngine {
                     }
                     leaving.end(i);
                 }
+                continue;
+            }
+            // No event it needs can come any more: this one is late.
+            if behind.is_some_and(|kept| kept.is_over(run, clocks)) {
+                leaving.end(i);
                 continue;
             }
             if passes_over(&self.nfa, self.strategy, run, &event) {
@@ -3874,9 +4231,14 @@ impl SaseEngine {
                     drop(index.remove(slot));
                     continue;
                 }
-                if run.event_time_excludes(event.timestamp)
-                    || passes_over(&self.nfa, self.strategy, run, &event)
-                {
+                if run.event_time_excludes(event.timestamp) {
+                    continue;
+                }
+                if behind.is_some_and(|kept| kept.is_over(run, clocks)) {
+                    drop(index.remove(slot));
+                    continue;
+                }
+                if passes_over(&self.nfa, self.strategy, run, &event) {
                     continue;
                 }
                 if event_time && run.hides(event.timestamp) {
@@ -3931,11 +4293,17 @@ impl SaseEngine {
                 }
             }
         }
+        // The kept runs come first, but for one an event behind the clock
+        // moved, or one put back among them.
+        if behind.is_some() {
+            self.kept_first = 0;
+        }
         for run in moved {
             self.file_run(run);
         }
         if self.runs.len() > listed {
             back_in_creation_order(&mut self.runs);
+            self.kept_first = 0;
         }
         // Runs of an `or` family stay listed (the index does not park them),
         // so ending a family's other members is a sweep of the list.
@@ -3945,6 +4313,7 @@ impl SaseEngine {
                 let left = pass.left_seqs();
                 let losers = pass.settle(&mut self.runs);
                 self.runs.retain(|r| !r.invalidated);
+                self.kept_first = 0;
                 if !losers.is_empty() {
                     let keep: Vec<bool> =
                         completed_seq.iter().map(|s| !losers.contains(s)).collect();
@@ -3959,7 +4328,7 @@ impl SaseEngine {
                 }
             }
             for (fork, parent) in in_parent_order(std::mem::take(&mut pass.forks)) {
-                self.admit_fork(fork, parent, None);
+                self.admit_fork(fork, parent, None, clocks);
             }
         }
         self.parts.end_pass();
@@ -4375,6 +4744,10 @@ impl SaseEngine {
         // throw away the match the confirmation just produced. The same
         // holds for a closure that ends the pattern, which the deadline
         // completes under `.longest()` and `.subsets()`.
+        //
+        // A run that waits for a step a host keeps the clock of
+        // ([`Self::follow_step_clocks`]) stays, for the events that can
+        // still come.
         let ending = Ending {
             nfa: &self.nfa,
             watermark,
@@ -4382,14 +4755,27 @@ impl SaseEngine {
             evaluator: self.evaluator.as_deref(),
             mode: self.resolved_emission_mode(),
         };
-        let ends = |r: &Run| r.is_timed_out_event_time(watermark) || r.invalidated;
+        let steps = self.steps.as_ref();
+        let kept = steps.and_then(|_| Kept::by(&self.steps, Some(watermark)));
+        let ends = |r: &Run| {
+            r.invalidated
+                || (r.is_timed_out_event_time(watermark)
+                    && !steps.is_some_and(|steps| steps.waits_for_a_step(r.current_state)))
+        };
         let mut keyed = Vec::new();
-        // Every event walks every listed run here, and as a rule ends none.
+        // Every event walks every listed run here but the first ones kept,
+        // and as a rule ends none.
         let mut some_end = false;
-        for run in &mut self.runs {
-            if ends(run) {
-                ending.end(run, &mut keyed);
-                some_end = true;
+        let first = self.kept_first.min(self.runs.len());
+        let mut kept_listed = first;
+        for run in &mut self.runs[first..] {
+            if run.invalidated || run.is_timed_out_event_time(watermark) {
+                if ends(run) {
+                    ending.end(run, &mut keyed);
+                    some_end = true;
+                } else {
+                    kept_listed += 1;
+                }
                 continue;
             }
             // The deadline of an absence is its run's: none is due here.
@@ -4400,12 +4786,20 @@ impl SaseEngine {
         }
         let mut completed = in_creation_order(keyed);
         if some_end {
-            self.runs.retain(|r| !ends(r));
+            self.runs
+                .extract_if(first.., |run| ends(run))
+                .for_each(drop);
         }
+        self.kept_listed = kept_listed;
         // IDX-02: parked runs have no pending negation to confirm; expiring
-        // them is all the watermark does, in deadline order.
+        // them, or keeping them, is all the watermark does, in deadline
+        // order.
         if let Some(index) = self.run_index.as_mut() {
-            index.expire_event_time(watermark, drop);
+            if kept.is_some() {
+                index.keep_passed(watermark);
+            } else {
+                index.expire_event_time(watermark, drop);
+            }
         }
 
         // Partitioned runs: only the partitions holding a run whose deadline
@@ -4413,51 +4807,75 @@ impl SaseEngine {
         // end runs there, however many keys are open (orders awaiting an
         // acknowledgement under an absence). A partition is visited for the
         // first of its pairs the watermark has passed. The visit ends every
-        // run of the partition the watermark has passed: those that hold
-        // that pair, taken out before the visit, and the others, whose
-        // deadlines it releases.
+        // run of the partition the watermark has passed, or keeps it: those
+        // that hold that pair, taken out before the visit, and the others,
+        // whose deadlines it releases. Where no run of the pattern waits for
+        // time, all of them are kept, and no partition is visited.
         let deadlines = &mut self.partition_deadlines;
         let mut by_key = Vec::new();
         let mut visited = false;
-        // The watermark has passed every run that holds the first pair, and
-        // the visit ends them all: the pair goes first, and they are counted
-        // against it.
         while let Some(((due, key), held)) = deadlines.take_passed(watermark) {
+            let held = held as usize;
+            if steps.is_some_and(|steps| !steps.has_waits) {
+                deadlines.keep(key, held);
+                continue;
+            }
             visited = true;
-            let mut ended = 0;
+            let (mut passed, mut keeps) = (0, 0);
+            // `run` is counted no more: against the pair taken out, or at
+            // its own.
             let mut release = |deadlines: &mut PartitionDeadlines, run: &Run| {
-                if run.event_time_deadline == Some(due) {
-                    ended += 1;
+                if deadlines.end_of(steps, run) == Some(due) {
+                    passed += 1;
                 } else {
-                    deadlines.release(run, &key);
+                    deadlines.release(steps, run, &key);
                 }
             };
             let mut keyed = Vec::new();
             if let Some(partition) = self.partitioned_runs.get_mut(&key) {
-                for run in &mut partition.runs {
+                for run in partition.runs.iter_mut().filter(|run| ends(run)) {
                     ending.end(run, &mut keyed);
                 }
                 partition.runs.retain(|r| {
-                    let kept = !r.is_timed_out_event_time(watermark) && !r.invalidated;
-                    if !kept {
+                    if ends(r) {
                         release(deadlines, r);
+                        return false;
                     }
-                    kept
+                    if kept.is_some_and(|kept| kept.has(r)) && deadlines.end_of(steps, r).is_some()
+                    {
+                        release(deadlines, r);
+                        keeps += 1;
+                    }
+                    true
                 });
-                // IDX-03: as for the non-partitioned index, expiring is all
-                // the watermark does to parked runs.
+                partition.kept_first = 0;
+                // IDX-03: as for the non-partitioned index, expiring them, or
+                // keeping them, is all the watermark does to parked runs.
                 if let Some(index) = partition.index.as_mut() {
-                    index.expire_event_time(watermark, |run| release(deadlines, &run));
+                    if kept.is_some() {
+                        index.keep_passed_each(watermark, |run| {
+                            if deadlines.end_of(steps, run).is_some() {
+                                release(deadlines, run);
+                                keeps += 1;
+                            }
+                        });
+                    } else {
+                        index.expire_event_time(watermark, |run| release(deadlines, &run));
+                    }
                 }
                 if partition.is_empty() {
                     self.partitioned_runs.remove(&key);
                 }
             }
-            debug_assert_eq!(ended, held, "the runs that held the pair swept");
+            debug_assert_eq!(passed, held, "the runs that held the pair swept");
+            if keeps > 0 {
+                deadlines.keep(key.clone(), keeps);
+            }
             if !keyed.is_empty() {
                 by_key.push((key, in_creation_order(keyed)));
             }
         }
+        deadlines.swept_to(watermark);
         if visited {
             self.check_partition_deadlines();
         }
@@ -4535,6 +4953,12 @@ impl SaseEngine {
         // judged in the order it arrives.
         let ordered = self.time_semantics == TimeSemantics::EventTime && !event.time_unreadable();
         let evaluator = self.evaluator.as_deref();
+        // An event that the pattern's clock has not passed is for none of
+        // the runs kept past their end.
+        let past = Kept::by(&self.steps, self.watermark);
+        let past = past.filter(|kept| event.timestamp >= kept.at);
+        let there = |run: &Run| !past.is_some_and(|past| past.has(run));
+        let first = |kept_first: usize| past.map_or(0, |_| kept_first);
         for (clause, negation) in self.global_negations.iter().enumerate() {
             // Check if event type matches the negation
             if *event.event_type != negation.event_type {
@@ -4546,14 +4970,15 @@ impl SaseEngine {
                 .partition_by
                 .as_ref()
                 .map(|field| event.get(field.as_str()).map(PartitionKey::of));
-            let judged = !self.runs.is_empty()
+            let in_partition = |partition: &Partition| {
+                let there_first = first(partition.kept_first);
+                partition.runs.iter().skip(there_first).any(there)
+            };
+            let judged = self.runs.iter().skip(first(self.kept_first)).any(there)
                 || match &key {
-                    None => self.partitioned_runs.values().any(|p| !p.runs.is_empty()),
+                    None => self.partitioned_runs.values().any(in_partition),
                     Some(None) => false,
-                    Some(Some(key)) => self
-                        .partitioned_runs
-                        .get(key)
-                        .is_some_and(|p| !p.runs.is_empty()),
+                    Some(Some(key)) => self.partitioned_runs.get(key).is_some_and(in_partition),
                 };
             if !judged {
                 continue;
@@ -4570,7 +4995,7 @@ impl SaseEngine {
 
             // Invalidate runs where the predicate matches (or all runs if no
             // predicate), as `judge_not` judges each.
-            for run in &mut self.runs {
+            for run in self.runs.iter_mut().skip(first(self.kept_first)) {
                 judge_not(run, rest, event, ordered, evaluator);
             }
 
@@ -4596,14 +5021,16 @@ impl SaseEngine {
                 // of the partition is parked.
                 Some(Some(key)) => {
                     if let Some(partition) = self.partitioned_runs.get_mut(&key) {
-                        for run in &mut partition.runs {
+                        let first = first(partition.kept_first);
+                        for run in partition.runs.iter_mut().skip(first) {
                             judge_not(run, rest, event, ordered, evaluator);
                         }
                     }
                 }
                 None => {
                     for partition in self.partitioned_runs.values_mut() {
-                        for run in &mut partition.runs {
+                        let first = first(partition.kept_first);
+                        for run in partition.runs.iter_mut().skip(first) {
                             judge_not(run, rest, event, ordered, evaluator);
                         }
                     }

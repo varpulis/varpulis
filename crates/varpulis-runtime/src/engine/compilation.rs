@@ -171,9 +171,11 @@ impl Engine {
         let (mut runtime_ops, mut sase_engine, sequence_event_types, hamlet_aggregator) =
             self.compile_ops_with_sequences(name, source, completed.as_ref(), ops, &around.topics)?;
         // The engine knows what feeds each type the pattern reads: it gives
-        // it its clock (`dispatch::PatternClock`).
+        // it its clock (`dispatch::PatternClock`), and those of its steps
+        // (`dispatch::StepTimes`).
         if let Some(sase) = &mut sase_engine {
             sase.follow_host_clock();
+            sase.follow_step_clocks();
         }
 
         // Mapping from event_type to source name (for join streams)

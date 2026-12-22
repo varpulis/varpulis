@@ -42,6 +42,7 @@ mod partition;
 pub(crate) mod predicate;
 mod run;
 mod run_index;
+mod steps;
 #[cfg(test)]
 mod trend_differential;
 mod types;
@@ -69,6 +70,7 @@ pub use run::{OrFamily, Run};
 // Expression evaluator trait (abstraction for engine dependency)
 // ---------------------------------------------------------------------------
 use rustc_hash::FxHashMap;
+pub use steps::StepClocks;
 pub use types::{
     CompareOp, EmissionMode, GlobalNegation, MatchResult, Predicate, SasePattern, SaseStats,
     SelectionStrategy, SharedEvent, StackEntry, TimeSemantics, MAX_ENUMERATION_RESULTS,

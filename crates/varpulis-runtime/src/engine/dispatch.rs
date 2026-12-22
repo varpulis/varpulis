@@ -28,6 +28,7 @@ use super::types::{
 };
 use super::{evaluator, pipeline, Engine};
 use crate::event::{Event, SharedEvent};
+use crate::sase::StepClocks;
 use crate::sequence::SequenceContext;
 use crate::window::WindowEnd;
 
@@ -95,19 +96,21 @@ type Reached = Vec<(usize, Option<Duration>)>;
 /// passed its deadline ([`Self::slowest`]), in the pass that finds it has
 /// ([`pass`]). The type that starts the pattern is not in it, nor a faster
 /// one: neither can change a wait.
-struct PatternClock {
-    /// Each input event type feeding a type that can cancel or extend a
-    /// wait ([`crate::sase::SaseEngine::holding_types`]), with how far
-    /// behind that type's clock this one stays: as far as the streams in
-    /// between may still date what they give, as for a window
-    /// ([`WindowCloser::sources`]), and the `.watermark()` of the pattern's
-    /// own stream. A type that streams make is read once the input types
-    /// feeding it are, whether or not the streams have given one. The waits
-    /// open in a stream in between hold this clock back no further: each
-    /// goes by some of these types, held back no more than here, and is
-    /// complete once they have passed its deadline. They do hold back the
-    /// clock of a window ([`WindowCloser::held_by`]), which goes on without
-    /// a type not read yet.
+///
+/// Each type a run can wait for at a step has one too ([`StepInputs`]).
+#[derive(Debug)]
+pub(crate) struct PatternClock {
+    /// Each input event type feeding a type that can cancel or extend a wait
+    /// ([`crate::sase::SaseEngine::holding_types`]), or the type a step takes,
+    /// with how far behind that type's clock this one stays: as far as the
+    /// streams in between may still date what they give, as for a window
+    /// ([`WindowCloser::sources`]), and the `.watermark()` of the pattern's own
+    /// stream. A type that streams make is read once the input types feeding it
+    /// are, whether or not the streams have given one. The waits open in a
+    /// stream in between hold this clock back no further: each goes by some of
+    /// these types, held back no more than here, and is complete once they have
+    /// passed its deadline. They do hold back the clock of a window
+    /// ([`WindowCloser::held_by`]), which goes on without a type not read yet.
     types: Box<[(String, Duration)]>,
 }
 
@@ -124,13 +127,79 @@ impl PatternClock {
         clocks: &FxHashMap<String, DateTime<Utc>>,
         unread: Option<DateTime<Utc>>,
     ) -> Option<DateTime<Utc>> {
+        self.slowest_of(|source| clocks.get(source).copied().or(unread))
+    }
+
+    /// The slowest of its types' clocks, as `clock_of` gives them, each held
+    /// back. `None` when one of them has none.
+    #[inline]
+    fn slowest_of(
+        &self,
+        clock_of: impl Fn(&str) -> Option<DateTime<Utc>>,
+    ) -> Option<DateTime<Utc>> {
         let mut slowest: Option<DateTime<Utc>> = None;
         for (source, behind) in &*self.types {
-            let clock = clocks.get(source.as_str()).copied().or(unread)?;
-            let clock = before(clock, *behind);
+            let clock = before(clock_of(source)?, *behind);
             slowest = Some(slowest.map_or(clock, |slowest| slowest.min(clock)));
         }
         slowest
+    }
+}
+
+/// By stream, the clock of each type the runs of its pattern wait for at a
+/// step, in the order of [`crate::sase::SaseEngine::step_types`]. `None` for
+/// one that nothing bounds how far back an event of it is dated
+/// ([`gives_undated`]): the pattern's own clock ends the runs that wait for
+/// it.
+pub(crate) type StepInputs = FxHashMap<String, Box<[Option<PatternClock>]>>;
+
+/// What a pattern can still take at its steps when it reads an event:
+/// nothing dated before the clock of the step's type
+/// ([`crate::sase::StepClocks`]).
+pub(super) enum StepTimes<'a> {
+    /// The clocks, as an input event or a close finds them.
+    Clocks {
+        steps: Option<&'a StepInputs>,
+        /// The clock of each input type read.
+        read: &'a FxHashMap<String, DateTime<Utc>>,
+        /// The clock of a type not read yet, as for
+        /// [`PatternClock::slowest`].
+        unread: Option<DateTime<Utc>>,
+        /// No clock is past it. A pass gives what the clocks have passed in
+        /// time order: what a close gives finds them no further than the
+        /// instant it closes, since the rest is still to come. An input
+        /// event finds nothing due, and the last time there is here.
+        upto: DateTime<Utc>,
+    },
+    /// The end of the input, which a stream reads in time order
+    /// ([`drain`]): nothing it still has to read is dated before this time.
+    From(DateTime<Utc>),
+}
+
+/// For the operations that follow a window or a pattern: none of them is a
+/// pattern.
+const NO_STEP: StepTimes<'static> = StepTimes::From(DateTime::<Utc>::MAX_UTC);
+
+impl StepTimes<'_> {
+    /// The clock of the `step`th type the runs of the pattern of `stream`
+    /// wait for. `None` while a type feeding it has none: it ends no run.
+    pub(super) fn of(&self, stream: &str, step: usize) -> Option<DateTime<Utc>> {
+        let (steps, read, unread, upto) = match *self {
+            Self::Clocks {
+                steps,
+                read,
+                unread,
+                upto,
+            } => (steps?, read, unread, upto),
+            Self::From(at) => return Some(at),
+        };
+        match steps.get(stream)?.get(step)? {
+            Some(clock) => clock.slowest_of(|source| {
+                let clock = read.get(source).copied().or(unread)?;
+                Some(clock.min(upto))
+            }),
+            None => Some(DateTime::<Utc>::MAX_UTC),
+        }
     }
 }
 
@@ -426,6 +495,11 @@ fn least_behind(types: &[(String, Duration)]) -> Duration {
 pub(crate) struct Upstream {
     types: Vec<(String, Duration)>,
     held_by: Vec<(String, Duration)>,
+    /// A stream on the way gives its events with nothing to bound how far
+    /// behind these clocks they are dated ([`gives_undated`]). No stream
+    /// that closes on the clock reads one: the load refuses it (E017). A
+    /// step can.
+    undated: bool,
 }
 
 impl Upstream {
@@ -448,7 +522,23 @@ impl Upstream {
         for (name, b) in &other.held_by {
             Self::note(&mut self.held_by, name, further(b));
         }
+        self.undated |= other.undated;
     }
+}
+
+/// Whether `stream` gives events at their own times with nothing to bound
+/// how far behind its clock they are: those a count window or a session
+/// window lets go on, without an `.aggregate()`.
+fn gives_undated(stream: &StreamDefinition) -> bool {
+    let session = |op: &RuntimeOp| {
+        matches!(
+            op,
+            RuntimeOp::Window(WindowType::Session(_) | WindowType::PartitionedSession(_))
+        )
+    };
+    gate::count_window_goes_on(stream)
+        || (gate::first_time_window(stream).is_some_and(session)
+            && Engine::window_span(stream).is_some())
 }
 
 /// The streams and what each reads, for [`Upstream`].
@@ -528,13 +618,31 @@ impl<'a> Graph<'a> {
     fn pattern_input(&mut self, name: &str) -> Option<Vec<(String, Duration)>> {
         let sase = completed_by_time(self.streams.get(name)?)?;
         let holding = sase.holding_types();
-        let input = self.input_through(name, |ty| holding.iter().any(|held| **held == *ty));
-        let mut waits = Upstream::default();
-        waits.add(
+        let holds = |ty: &str| holding.iter().any(|held| **held == *ty);
+        Some(self.reaching_steps(name, holds).types)
+    }
+
+    /// What the clock of a step of the stream `name` that takes the type
+    /// `ty` waits for, the stream's own `.watermark()` included. `None` when
+    /// nothing bounds how far back an event of it is dated
+    /// ([`gives_undated`]).
+    fn step_input(&mut self, name: &str, ty: &str) -> Option<PatternClock> {
+        let input = self.reaching_steps(name, |input| input == ty);
+        (!input.undated).then(|| PatternClock {
+            types: input.types.into_boxed_slice(),
+        })
+    }
+
+    /// What reaches the pattern of the stream `name` through the types that
+    /// are `among` those it reads, held back by the stream's `.watermark()`.
+    fn reaching_steps(&mut self, name: &str, among: impl Fn(&str) -> bool) -> Upstream {
+        let input = self.input_through(name, among);
+        let mut held = Upstream::default();
+        held.add(
             &input,
             self.out_of_order.get(name).copied().unwrap_or_default(),
         );
-        Some(waits.types)
+        held
     }
 
     /// What the output of the stream `name` waits for: what reaches its
@@ -561,6 +669,7 @@ impl<'a> Graph<'a> {
             if Engine::completes_on_time(stream) {
                 Upstream::note(&mut output.held_by, name, span);
             }
+            output.undated |= gives_undated(stream);
         }
         self.outputs.insert(name, Some(output.clone()));
         output
@@ -819,9 +928,30 @@ impl Engine {
         sources
     }
 
+    /// What the runs of each pattern wait for at a step ([`StepInputs`]).
+    /// Worked out once per set of streams, and again when a type that
+    /// streams make first comes from outside ([`Self::start_clock`]).
+    fn work_out_step_inputs(&mut self) {
+        let mut graph = self.graph();
+        let mut inputs = StepInputs::default();
+        for (name, stream) in &self.streams {
+            let steps = stream
+                .sase_engine
+                .as_ref()
+                .map_or(&[][..], |s| s.step_types());
+            if !steps.is_empty() {
+                let of = steps.iter().map(|ty| graph.step_input(name, ty)).collect();
+                inputs.insert(name.clone(), of);
+            }
+        }
+        let unclocked: Vec<String> = graph.unclocked.iter().map(|t| t.to_string()).collect();
+        self.made_unclocked.extend(unclocked);
+        self.step_inputs = Some(inputs);
+    }
+
     /// The streams and what each reads, as loaded, with the clocks read so
-    /// far, for [`Self::window_close_order`] and [`Self::lateness_sources`]
-    /// to work out what reaches each stream.
+    /// far, for [`Self::window_close_order`], [`Self::lateness_sources`] and
+    /// [`Self::work_out_step_inputs`] to work out what reaches each stream.
     fn graph(&self) -> Graph<'_> {
         Graph {
             inputs: stream_inputs(self.router.all_routes()),
@@ -840,6 +970,7 @@ impl Engine {
     pub(super) fn forget_what_clocks_wait_for(&mut self) {
         self.window_close_order = None;
         self.lateness_sources = None;
+        self.step_inputs = None;
         self.batch_gate_shape = None;
         self.made_unclocked.clear();
     }
@@ -997,6 +1128,7 @@ impl Engine {
                 current_event,
                 depth,
                 late_for.as_deref(),
+                DateTime::<Utc>::MAX_UTC,
                 input,
                 pending,
                 emitted,
@@ -1934,6 +2066,8 @@ impl Engine {
         };
         let routed = output_routed(&self.router, stream);
         let dated = date_aggregates(stream, start_idx, ended);
+        // Waits complete at their deadline, the time of their matches.
+        let deadline = events.first().map(|event| event.timestamp);
         let result = pipeline::execute_pipeline_sync(
             stream,
             events,
@@ -1941,6 +2075,7 @@ impl Engine {
             skip_flags,
             &self.functions,
             false,
+            &NO_STEP,
         );
         if let Some(from) = dated {
             undate_aggregates(stream, from);
@@ -1948,7 +2083,14 @@ impl Engine {
         let result = result?;
         if self.trace_collector.is_enabled() {
             let closed = Some(start_idx - 1);
-            Self::record_trace_for_result(&mut self.trace_collector, stream, &result, closed);
+            let times = StepTimes::Clocks {
+                steps: self.step_inputs.as_ref(),
+                read: &self.source_clocks,
+                unread: self.unread_clock,
+                upto: DateTime::<Utc>::MAX_UTC,
+            };
+            let trace = &mut self.trace_collector;
+            Self::record_trace_for_result(trace, stream, &result, closed, &times);
         }
         // What goes out does as when an event runs. A stream with no
         // `.emit()`, no `.process()` and no `.to()` gives the host nothing,
@@ -1956,6 +2098,8 @@ impl Engine {
         self.output_events_emitted += result.given.len() as u64;
         emitted_batch.extend(result.given.into_iter().map(|e| (e, input)));
         if routed {
+            let closed = ended.map(WindowEnd::last_instant).or(deadline);
+            let upto = closed.unwrap_or(DateTime::<Utc>::MAX_UTC);
             let mut downstream: VecDeque<Queued> = result
                 .output_events
                 .into_iter()
@@ -1969,6 +2113,7 @@ impl Engine {
                     event,
                     depth,
                     None,
+                    upto,
                     input,
                     &mut downstream,
                     emitted_batch,
@@ -2075,16 +2220,28 @@ impl Engine {
     /// Route one event to the streams that read its type, except those it
     /// came too late for, run each of them, and queue what they output for
     /// the streams below, as caused by the same input event, `input`. It
-    /// completes no wait by its time: a pass does ([`pass`]).
+    /// completes no wait by its time: a pass does ([`pass`]). What a pass
+    /// gives finds the clocks no further than `upto` ([`StepTimes`]).
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_sync_event(
         &mut self,
         current_event: SharedEvent,
         depth: usize,
         late_for: Option<&[String]>,
+        upto: DateTime<Utc>,
         input: InputId,
         pending_events: &mut VecDeque<Queued>,
         emitted_batch: &mut Vec<Emitted>,
     ) -> Result<(), super::error::EngineError> {
+        if self.step_inputs.is_none() {
+            self.work_out_step_inputs();
+        }
+        let times = StepTimes::Clocks {
+            steps: self.step_inputs.as_ref(),
+            read: &self.source_clocks,
+            unread: self.unread_clock,
+            upto,
+        };
         // Get stream names (Arc clone is O(1))
         let stream_names: Arc<[String]> = self
             .router
@@ -2116,11 +2273,13 @@ impl Engine {
                     Arc::clone(&current_event),
                     &self.functions,
                     !routed,
+                    &times,
                 )?;
 
                 // Record trace: pipeline result
                 if self.trace_collector.is_enabled() {
-                    Self::record_trace_for_result(&mut self.trace_collector, stream, &result, None);
+                    let trace = &mut self.trace_collector;
+                    Self::record_trace_for_result(trace, stream, &result, None, &times);
                 }
 
                 // Collect what goes out for batch sending
@@ -2142,12 +2301,14 @@ impl Engine {
     /// Run one event through a stream: past the filter of its source in a
     /// merge, matched with what the other sources gave in a join, then
     /// through its pipeline. `unread`: no stream reads the stream's results
-    /// ([`pipeline::execute_pipeline_sync`]).
+    /// ([`pipeline::execute_pipeline_sync`]). `times`: the clocks its
+    /// pattern's steps go by.
     fn process_stream_sync(
         stream: &mut StreamDefinition,
         event: SharedEvent,
         functions: &FxHashMap<String, UserFunction>,
         unread: bool,
+        times: &StepTimes<'_>,
     ) -> Result<StreamProcessResult, super::error::EngineError> {
         // For merge sources, check if the event passes the appropriate filter
         if let RuntimeSource::Merge(ref sources) = stream.source {
@@ -2210,6 +2371,7 @@ impl Engine {
                 pipeline::SkipFlags::for_join(),
                 functions,
                 unread,
+                times,
             );
         }
 
@@ -2220,6 +2382,7 @@ impl Engine {
             pipeline::SkipFlags::none(),
             functions,
             unread,
+            times,
         )
     }
 
@@ -2232,12 +2395,14 @@ impl Engine {
     /// Inspects the stream's operations and the result to produce per-operator
     /// trace entries and, for SASE streams, pattern-state entries. `closed`:
     /// the op a close of the clocks took it from, a window or a pattern. The
-    /// ops before that one did not run, and it gave what it held.
+    /// ops before that one did not run, and it gave what it held. `times`: the
+    /// clocks that say which runs of the pattern are open.
     fn record_trace_for_result(
         trace: &mut super::trace::TraceCollector,
         stream: &StreamDefinition,
         result: &StreamProcessResult,
         closed: Option<usize>,
+        times: &StepTimes<'_>,
     ) {
         let stream_name = stream.name.as_str();
         // Record per-operator summary based on the stream's operations
@@ -2287,17 +2452,11 @@ impl Engine {
 
         // Record SASE pattern state
         if let Some(ref sase) = stream.sase_engine {
-            let active_runs = sase.runs.len()
-                + sase.parked_run_count()
-                + sase
-                    .partitioned_runs
-                    .values()
-                    .map(|partition| partition.runs.len())
-                    .sum::<usize>();
+            let clock_of = |step| times.of(stream_name, step);
             let completed = result.output_events.len();
             trace.record(TraceEntry::PatternState {
                 stream_name: stream_name.to_string(),
-                active_runs,
+                active_runs: sase.open_run_count(&StepClocks::new(&clock_of)),
                 completed,
             });
         }

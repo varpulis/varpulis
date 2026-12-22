@@ -38,18 +38,28 @@ LateralMovement { rule: "lateral_movement_smb", mitre: "T1021.002", source_host:
 
 example: stream LateralMovement = Smb as smb
 says: Lateral movement over SMB, the late sample: "the process start, stamped
-  40 s, arrives after an SMB connection stamped 200 s, and nothing fires";
-  Three tests: "a partial match expires as soon as the pattern sees an event
-  stamped after its deadline, so a late process start finds nothing left to
-  complete". The connection at 200 s goes to another host, so its own run
-  does not take the process start.
+  40 s, arrives after an SMB connection stamped 200 s, past the end of the
+  two minutes, and the rule fires: the partial match waits for the process
+  starts, whatever has been read of the connections". The connection at
+  200 s goes to another host, so its own run does not take the process start.
 events:
 @10s NetworkConnection { host: "ws-07", dst_host: "srv-db-02", dst_ip: "10.1.2.20", dst_port: 445 }
 @200s NetworkConnection { host: "ws-12", dst_host: "srv-files-01", dst_ip: "10.1.2.30", dst_port: 445 }
 @40s ProcessCreation { host: "srv-db-02", image: "PSEXESVC.exe", parent_image: "C:\Windows\System32\services.exe", command_line: "PSEXESVC.exe", user: "SYSTEM" }
+expect:
+LateralMovement { rule: "lateral_movement_smb", mitre: "T1021.002", source_host: "ws-07", target_host: "srv-db-02", target_ip: "10.1.2.20", image: "PSEXESVC.exe", command_line: "PSEXESVC.exe", user: "SYSTEM" }
+
+example: stream LateralMovement = Smb as smb
+says: Three tests: "where one host's process starts come behind another's,
+  theirs can find their partial match expired". The process start of another
+  host, at 200 s, takes the clock of the process starts past 130 s.
+events:
+@10s NetworkConnection { host: "ws-07", dst_host: "srv-db-02", dst_ip: "10.1.2.20", dst_port: 445 }
+@200s ProcessCreation { host: "srv-files-01", image: "spoolhelper.exe", parent_image: "C:\Windows\System32\services.exe", command_line: "spoolhelper.exe -service", user: "SYSTEM" }
+@40s ProcessCreation { host: "srv-db-02", image: "PSEXESVC.exe", parent_image: "C:\Windows\System32\services.exe", command_line: "PSEXESVC.exe", user: "SYSTEM" }
 expect: nothing
 
-statement: LateralMovement with `.watermark(out_of_order: 5m)` under `.within(2m)`, on the late sample
+statement: LateralMovement with `.watermark(out_of_order: 10m)` under `.within(2m)`, one host's process starts behind another's
 program:
 connector Bus = nats (
     url: "ignored: the bus is NATS_URL"
@@ -80,7 +90,7 @@ stream ServiceChild = ProcessCreation
 stream LateralMovement = Smb as smb
     -> ServiceChild where host == smb.dst_host as exec
     .within(2m)
-    .watermark(out_of_order: 5m)
+    .watermark(out_of_order: 10m)
     .emit(
         rule: "lateral_movement_smb",
         mitre: "T1021.002",
@@ -92,13 +102,11 @@ stream LateralMovement = Smb as smb
         user: exec.user
     )
     .to(Bus, topic: "vx.alerts.lateral")
-says: Lateral movement over SMB: "Add `.watermark(out_of_order: 5m)` under
-  `.within(2m)`, run it again, and it fires."; Three tests: "Declaring
-  `.watermark(out_of_order: 10m)` on the stream that holds the sequence
-  keeps its partial matches open ten more minutes."
+says: Three tests: "Declaring `.watermark(out_of_order: 10m)` on the stream
+  that holds the sequence keeps its partial matches open ten more minutes."
 events:
 @10s NetworkConnection { host: "ws-07", dst_host: "srv-db-02", dst_ip: "10.1.2.20", dst_port: 445 }
-@200s NetworkConnection { host: "ws-12", dst_host: "srv-files-01", dst_ip: "10.1.2.30", dst_port: 445 }
+@200s ProcessCreation { host: "srv-files-01", image: "spoolhelper.exe", parent_image: "C:\Windows\System32\services.exe", command_line: "spoolhelper.exe -service", user: "SYSTEM" }
 @40s ProcessCreation { host: "srv-db-02", image: "PSEXESVC.exe", parent_image: "C:\Windows\System32\services.exe", command_line: "PSEXESVC.exe", user: "SYSTEM" }
 expect:
 LateralMovement { rule: "lateral_movement_smb", mitre: "T1021.002", source_host: "ws-07", target_host: "srv-db-02", target_ip: "10.1.2.20", image: "PSEXESVC.exe", command_line: "PSEXESVC.exe", user: "SYSTEM" }

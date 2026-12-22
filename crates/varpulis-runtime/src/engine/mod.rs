@@ -176,16 +176,21 @@ pub struct Engine {
     /// a clock (`made_unclocked`). An input type is in it before it has a
     /// clock, and holds nothing back until then.
     pub(super) lateness_sources: Option<Arc<FxHashMap<String, dispatch::Upstream>>>,
+    /// What the runs of each pattern wait for at a step
+    /// (`dispatch::StepInputs`); `None` once the streams have changed, after a
+    /// restore, and once a type that streams make gets a clock
+    /// (`made_unclocked`).
+    pub(super) step_inputs: Option<dispatch::StepInputs>,
     /// What an event can make due itself, and which passes a batch may leave
     /// out (`dispatch::GateShape`): worked out with `window_close_order`, and
     /// forgotten with it and once a type is first read.
     pub(super) batch_gate_shape: Option<dispatch::GateShape>,
     /// The types that streams make, that a stream reads, and that
-    /// `window_close_order` or `lateness_sources` left out for having no
-    /// clock yet: the first event of one from outside with a usable time
-    /// starts its clock, whether a stream reads that event or every stream
-    /// of the type drops it for coming too late, and both are worked out
-    /// again with it.
+    /// `window_close_order`, `lateness_sources` or `step_inputs` left out for
+    /// having no clock yet: the first event of one from outside with a usable
+    /// time starts its clock, whether a stream reads that event or every
+    /// stream of the type drops it for coming too late, and all three are
+    /// worked out again with it.
     pub(super) made_unclocked: rustc_hash::FxHashSet<String>,
     /// What a stream declared with `.watermark(out_of_order: X)`: its windows
     /// close that much later on the clock.
@@ -248,6 +253,7 @@ impl Engine {
             pass_sources: Vec::new(),
             pass_clocks: Vec::new(),
             lateness_sources: None,
+            step_inputs: None,
             made_unclocked: rustc_hash::FxHashSet::default(),
             window_out_of_order: FxHashMap::default(),
             late_data_configs: FxHashMap::default(),

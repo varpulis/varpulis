@@ -776,21 +776,60 @@ counted from its first event. In `MustBeQuick` above, Start at 10:00, Middle at
 10:14:30 do.
 
 The bound is inclusive: an event stamped exactly `within` after the first one
-is inside it, and End at 10:15 still matches the Start at 10:10. The run ends
-once event time passes that instant.
+is inside it, and End at 10:15 still matches the Start at 10:10. An event
+stamped later never joins the run, however long the run stays open for the
+others (below).
 
 ### Timeout Handling
 
-When a pattern's `within` passes before its last step, the run is dropped
-and emits nothing. Two runs are matches then:
+A run that waits for a step ends, and emits nothing, once no event it still
+needs can come inside its `within`: once the clock of a type it waits for has
+passed its deadline. A type's clock is the latest time read of it. For a step
+that reads a stream, it is the slowest clock of the input types feeding that
+stream, less what the streams on the way hold back, as for an
+[absence](../language/operators.md#absence-not-b). What is read of another type
+does not end the run. So the events of a source that lags behind those of the
+earlier steps find the runs that wait for them, whatever the lag.
+
+```vpl
+stream Exfiltration = Login as l
+    -> Upload where user == l.user as u
+    .within(10m)
+    .emit(user: l.user, bytes: u.bytes)
+```
+
+Where the uploads are read fifteen minutes behind the logins, a login stamped
+10:00 waits for them. It ends once an upload stamped after 10:10 is read, though
+a login stamped 10:25 has been read by then.
+
+- In `A -> B -> C`, a run that holds its A needs a B and a C: it ends once the
+  clock of either has passed its deadline. One that waits for `B or C` ends once
+  both clocks have, and so does one that holds one event of `B and C`.
+- A type not read yet has no clock, and ends no run. On a live stream, the idle
+  grace moves the clock of a quiet type on with the wall clock, as for an
+  absence.
+- A step fed through a count window, or a session window, whose events go on
+  without an `.aggregate()` is not waited for, since nothing bounds how far back
+  those events are dated. A run that needs one ends once the latest time the
+  pattern has read, of any type, less its `.watermark()`, has passed its
+  deadline.
+- Runs that wait for a rare type stay open, and count against the pattern's
+  maximum of [10,000](../language/syntax.md#conditions-without-a-value). Where a
+  new run would go past it, those at a step whose deadline that latest time has
+  passed make room, half of them at a time, the earliest deadlines first. With
+  `partition by`, each key has a maximum of its own, and the runs whose deadline
+  that time has passed are at most as many over all the keys: past that, the
+  earlier half of them goes.
+
+Two runs are matches when their `within` passes:
 
 - a run in a closure that ends the pattern. Under `.each()` it has already
   emitted one match per event it took; under `.longest()` and `.subsets()`
   its match comes out now (see [`.longest()`](#longest--emit-once-at-completion));
 - a run waiting out an absence (`-> NOT B`), which the deadline completes.
 
-The deadline is judged in event time, as an absence's is (see
-[Absence](../language/operators.md#absence-not-b)). When the clock passes
+Their deadline is judged on the clock of what can still cancel or extend them
+(see [Absence](../language/operators.md#absence-not-b)). When it passes
 several deadlines at once, their matches come out in the order of the
 deadlines; those of one deadline by partition key, as windows that end at
 one instant do, and those of one key, or with no `partition by`, in the
@@ -846,8 +885,8 @@ Readings 10, 9, 8, 9, 12, then 11, of one sensor, give one alert, at the 11: `st
 3. **While the trend lasts,** an event of its type and group that does not continue it ends a trend that ends the pattern: the match comes out, and the event, which is not in the trend, opens the next run, under `.stnm()` as under the default. A reading of another sensor is such an event unless a key or `.partition_by()` sets the sensors apart. In a trend followed by another step, an event of its group that the next step does not take is a dip: the trend skips it, and it opens no run in the group. A run of the group that completes the anchor step while the trend lasts leaves, with the events it holds. In `(T as s and U as u) -> all T.increasing(v) as t`, a `U` completes the runs of the `T`s before it, and opens a run that waits for a `T`. When the next `T` starts or continues the trend, that run completes the `and` while the trend lasts, and leaves: a second rise after the first, with no `U` between them, gives no match, since the `U` went with the run that left.
 4. **An event that says nothing about the trend** opens no run in a group that has one, and neither moves the base, continues, ends nor dips the trend: an event of the trend's type that its condition does not take and that lacks a value the trend compares through the closure's own alias (no such field, or `null` there: the field of `.increasing()` and `.decreasing()` among them), and, on the events' time, an event stamped before the latest event of the group's run, which is hidden from that run (see [Sequence](#sequence)). An event the condition takes is in the trend, whatever it lacks: `where temperature > rising.temperature or alarm == true` takes a reading without `temperature` whose `alarm` is `true`. In a group that has no run, such an event is read as any other.
 5. **An event of another group** goes to its group's run, or opens one.
-6. **At most one run per group is past its anchor step,** and it stays until it completes, its `within` passes or the run cap drops it. Runs inside the anchor step and in the steps before it follow the selection and its bounds (`within`, the clock, the run cap), as in a pattern without a trend. A run's `within` starts at its first event: a run that takes another's place starts its own.
-7. **A run past its `within` ends at its group's next event.** An event stamped past the `within` of its group's run ends that run, as the clock passing its deadline would, and so does an event so stamped that completes the anchor step for a run of the group: a trend that ends the pattern gives its match, dated at the end of the `within`; a run waiting for its trend, or a trend followed by a step, is dropped, and counted as expired. The event then counts as if the group had no run, and may open the next one. Under a `.watermark()` that lets events arrive late, an event that comes after, stamped inside the ended run's window, is stamped before the group's new run, which hides it (point 4).
+6. **At most one run per group is past its anchor step inside its `within`,** and it stays until it completes, its `within` passes or the run cap drops it. Runs inside the anchor step and in the steps before it follow the selection and its bounds (`within`, the clock, the run cap), as in a pattern without a trend. A run's `within` starts at its first event: a run that takes another's place starts its own.
+7. **A run past its `within` ends at its group's next event.** An event stamped past the `within` of its group's run ends that run, as the clock passing its deadline would, and so does an event so stamped that completes the anchor step for a run of the group: a trend that ends the pattern gives its match, dated at the end of the `within`. The event then counts as if the group had no run, and may open the next one. A run waiting for its trend, or a trend followed by a step, is over for that event in the same way, but stays open for the events it still needs, while they can come ([Timeout Handling](#timeout-handling)). Under a `.watermark()` that lets events arrive late, an event that comes after, stamped inside the ended run's window, is stamped before the group's new run, which hides it (point 4).
 
 A step before the anchor step follows the selection. In `Start -> TempReading as first -> all TempReading.increasing(temperature) as rising`, each `Start` opens a run, as under the default selection: each such run is a group of its own, and moves its anchor in place until its trend's first point.
 

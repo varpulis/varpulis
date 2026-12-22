@@ -1722,6 +1722,32 @@ the snapshot. This holds for the snapshots this version writes.
   each type calls `follow_host_clock`, then says what its clock has passed
   (`complete_through`).
 
+### Changed (breaking): a run waits for the types it needs
+
+- A run that waits for a step ends once no event it still needs can come
+  inside its `within`: once the clock of a type it waits for has passed its
+  deadline. That clock is the one an absence waits for: the slowest of the
+  input types feeding the step, through any chain of streams, less what the
+  streams on the way hold back. The latest time read of another type does
+  not end the run. It holds for a plain sequence, an `and`, an `or`, a
+  closure or a trend that a step follows, and the steps before an absence.
+- So the events of a source that lags behind those of the earlier steps find
+  the runs that wait for them, whatever the lag, and a rule over several
+  sources can give matches it did not give. An event stamped past a run's
+  deadline never joins it. A `.watermark()` that a rule declares only for a
+  lag between its sources can go; it is still what covers events out of
+  order inside one type.
+- A pattern whose next step is rare keeps its runs longer, up to its maximum
+  (10,000 for each key). There, the runs that wait past the latest time read
+  make room for the new ones, half of them at a time, the earliest deadlines
+  first, so no start is refused for them. With `partition by`, a pattern
+  keeps at most as many of those in all. A restored snapshot keeps them.
+- A step fed through a count or session window whose events go on is not
+  waited for: such a run goes by the latest time the pattern read.
+- `SaseEngine` alone (`varpulis-sase`) goes by its own clock here too. A host
+  that knows the clock of each type calls `follow_step_clocks`, then gives
+  them with each event (`process_shared_by`).
+
 ### Fixed: a snapshot of v0.11.0 restores the runs of its patterns
 
 - A MessagePack snapshot (`binary-codec`) that v0.11.0 wrote restores with

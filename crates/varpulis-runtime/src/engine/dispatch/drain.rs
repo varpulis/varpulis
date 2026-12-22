@@ -42,7 +42,7 @@ use super::super::trace::TraceEntry;
 use super::super::types::StreamProcessResult;
 use super::{
     by_deadline, date_aggregates, output_routed, undate_aggregates, CloseAt, CloseTimes, Emitted,
-    Engine, WindowCloser, CLOSES_AT_ONCE,
+    Engine, StepTimes, WindowCloser, CLOSES_AT_ONCE, NO_STEP,
 };
 use crate::event::{Event, SharedEvent};
 use crate::window::WindowEnd;
@@ -471,6 +471,7 @@ impl Engine {
         };
         let routed = output_routed(&self.router, stream);
         let dated = date_aggregates(stream, start_idx, ended);
+        let at = events.first().map(|event| event.timestamp);
         let result = pipeline::execute_pipeline_sync(
             stream,
             events,
@@ -478,6 +479,7 @@ impl Engine {
             skip_flags,
             &self.functions,
             false,
+            &NO_STEP,
         );
         if let Some(from) = dated {
             undate_aggregates(stream, from);
@@ -485,7 +487,9 @@ impl Engine {
         let result = result?;
         if self.trace_collector.is_enabled() {
             let closed = Some(start_idx - 1);
-            Self::record_trace_for_result(&mut self.trace_collector, stream, &result, closed);
+            let times = at.map_or(NO_STEP, StepTimes::From);
+            let trace = &mut self.trace_collector;
+            Self::record_trace_for_result(trace, stream, &result, closed, &times);
         }
         let source = drain.close(ended, input);
         self.give_result(result, routed, &source, drain);
@@ -513,9 +517,12 @@ impl Engine {
             });
         }
         let routed = output_routed(&self.router, stream);
-        let result = Self::process_stream_sync(stream, event, &self.functions, !routed)?;
+        // What it reads next is dated no earlier.
+        let times = StepTimes::From(event.timestamp);
+        let result = Self::process_stream_sync(stream, event, &self.functions, !routed, &times)?;
         if self.trace_collector.is_enabled() {
-            Self::record_trace_for_result(&mut self.trace_collector, stream, &result, None);
+            let trace = &mut self.trace_collector;
+            Self::record_trace_for_result(trace, stream, &result, None, &times);
         }
         self.give_result(result, routed, &source, drain);
         Ok(())

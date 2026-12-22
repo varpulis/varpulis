@@ -14,7 +14,8 @@
 //! follows the event then ([`Engine::made_due`]):
 //!
 //! - a wait it starts with a deadline they have passed: an event behind the
-//!   latest clock by more than the `within`;
+//!   latest clock by more than the `within`, or one behind it by less that
+//!   finds a run at the step before the wait;
 //! - a window that a wait held back, once the event cancels the wait: the
 //!   clock of a wait stands still until each type that can cancel it has
 //!   been read, and the window's goes on without them. Once they are read,
@@ -107,8 +108,10 @@ pub(crate) struct GateShape {
     /// How far behind the latest clock an event is, at the least, that
     /// starts a wait the clocks have passed: the shortest `within` of the
     /// patterns that time completes matches of, or ends runs of, with how
-    /// far behind the latest clock theirs stay (`WindowCloser::lag`). `None`
-    /// without such a pattern.
+    /// far behind the latest clock theirs stay (`WindowCloser::lag`); that
+    /// alone when the event can find a run at a step before the wait, whose
+    /// deadline the clocks can have passed long ago. `None` without such a
+    /// pattern.
     starts: Option<Duration>,
     /// A wait goes by the clock of a type not read yet, which an idle grace
     /// moves.
@@ -414,7 +417,13 @@ impl Engine {
             let within = (closer.absences.then(|| shortest_within(stream))).flatten();
             let least = |a: Option<Duration>, b: Duration| Some(a.map_or(b, |a| a.min(b)));
             if let Some(within) = within {
-                let behind = within.checked_add(&closer.lag).unwrap_or(Duration::MAX);
+                let sase = stream.sase_engine.as_ref();
+                let after = if sase.is_some_and(crate::sase::SaseEngine::waits_after_a_step) {
+                    Duration::zero()
+                } else {
+                    within
+                };
+                let behind = after.checked_add(&closer.lag).unwrap_or(Duration::MAX);
                 shape.starts = least(shape.starts, behind);
             }
             let Some(own) = within
@@ -620,9 +629,10 @@ stream S = A
 
     /// What an event of a program can make due itself, by how far behind the
     /// latest clock it is: nothing without a pattern that time completes; a
-    /// wait it starts, once it is the `within` behind, with how far behind
-    /// the clocks the wait stays; and with a type that can cancel a wait not
-    /// read yet, anything a wait above holds back.
+    /// wait it starts, once it is the `within` behind, or behind at all when
+    /// a step comes before the wait, with how far behind the clocks the wait
+    /// stays; and with a type that can cancel a wait not read yet, anything
+    /// a wait above holds back.
     #[test]
     fn what_an_event_can_make_due_itself() {
         let secs = |s: i64| DateTime::from_timestamp(1_600_000_000 + s, 0).unwrap();
@@ -660,6 +670,19 @@ stream S = P
         );
         assert!(!after(held, &["A", "B"], 15));
         assert!(after(held, &["A", "B"], 16));
+        // A run can have waited for its step past its end.
+        let after_a_step = "pattern P = A as a -> C -> NOT B within 10s
+
+stream S = P
+";
+        assert!(!after(after_a_step, &["A", "B", "C"], 0));
+        assert!(after(after_a_step, &["A", "B", "C"], 1));
+        let held = &format!(
+            "{after_a_step}    .watermark(out_of_order: 5s)
+"
+        );
+        assert!(!after(held, &["A", "B", "C"], 5));
+        assert!(after(held, &["A", "B", "C"], 6));
         let below = &format!("{absence}\nstream W = S\n    .window(1m)\n");
         assert!(after(below, &["A"], 0), "the wait holds the window back");
         assert!(!after(below, &["A", "B"], 0));

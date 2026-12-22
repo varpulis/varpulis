@@ -372,12 +372,18 @@ struct Parked {
     plain_pos: usize,
     /// See [`ParkKey::text_bounds`].
     text_bounds: u64,
+    /// The run's end ([`Run::end`]) as it was filed.
+    end: Option<DateTime<Utc>>,
+    /// Kept past its end ([`RunIndex::keep_passed`]).
+    kept: bool,
 }
 
 /// The runs filed in one NFA state, and the kind of their bounds.
 #[derive(Debug, Default)]
 struct Filed {
     runs: usize,
+    /// Those kept past their end ([`RunIndex::keep_passed`]).
+    kept: usize,
     /// For each ordering of the state's plan (`StatePlan::others`), the
     /// runs filed under a string bound for it; the other runs are filed
     /// under a number.
@@ -433,8 +439,11 @@ pub(crate) struct RunIndex {
     len: usize,
     /// Wall-clock deadlines, for processing-time expiry.
     deadlines: BTreeSet<(Timestamp, Slot)>,
-    /// Event-time deadlines, for watermark expiry.
+    /// Event-time ends, for watermark expiry: those of the kept runs left out.
     event_time_deadlines: BTreeSet<(DateTime<Utc>, Slot)>,
+    /// The kept runs, each with its end. One that left since leaves its entry
+    /// here until they are sorted out ([`RunIndex::drop_kept`]).
+    kept: Vec<(DateTime<Utc>, Slot)>,
     /// Reused between lookups.
     scratch: Vec<Slot>,
 }
@@ -497,6 +506,7 @@ impl RunIndex {
                 .iter()
                 .map(|state| Filed {
                     runs: 0,
+                    kept: 0,
                     text: vec![0; state.as_ref().map_or(0, |plan| plan.others.len())].into(),
                 })
                 .collect(),
@@ -506,6 +516,7 @@ impl RunIndex {
             len: 0,
             deadlines: BTreeSet::new(),
             event_time_deadlines: BTreeSet::new(),
+            kept: Vec::new(),
             scratch: Vec::new(),
         }
     }
@@ -630,7 +641,7 @@ impl RunIndex {
     pub(crate) fn insert(&mut self, run: Run, key: ParkKey) {
         let state = run.current_state;
         let deadline = run.deadline;
-        let event_time_deadline = run.event_time_deadline;
+        let end = run.end();
         let ParkKey {
             eq_hash,
             range,
@@ -644,6 +655,8 @@ impl RunIndex {
             range: range.clone(),
             plain_pos: 0,
             text_bounds,
+            end,
+            kept: false,
         });
         self.filed[state].add(text_bounds);
 
@@ -690,8 +703,8 @@ impl RunIndex {
         if let Some(deadline) = deadline {
             self.deadlines.insert((deadline, slot));
         }
-        if let Some(deadline) = event_time_deadline {
-            self.event_time_deadlines.insert((deadline, slot));
+        if let Some(end) = end {
+            self.event_time_deadlines.insert((end, slot));
         }
         self.len += 1;
     }
@@ -825,15 +838,23 @@ impl RunIndex {
         self.scratch = slots;
     }
 
-    /// The states whose filed runs wait for an event of type `event_type`.
-    pub(crate) fn filed_states<'a>(&'a self, event_type: &str) -> impl Iterator<Item = usize> + 'a {
+    /// The states whose filed runs wait for an event of type `event_type`:
+    /// for the `kept` runs too, or only for the others.
+    pub(crate) fn filed_states<'a>(
+        &'a self,
+        event_type: &str,
+        kept: bool,
+    ) -> impl Iterator<Item = usize> + 'a {
         self.plan
             .by_type
             .get(event_type)
             .into_iter()
             .flatten()
             .copied()
-            .filter(|&state| self.filed[state].runs > 0)
+            .filter(move |&state| {
+                let filed = &self.filed[state];
+                filed.runs > if kept { 0 } else { filed.kept }
+            })
     }
 
     /// The run filed at `slot`, as [`RunIndex::candidates`] hands it.
@@ -890,6 +911,81 @@ impl RunIndex {
         count
     }
 
+    /// Keep the runs whose end the watermark has passed, for the events
+    /// behind it: each filed run waits for a step ([`crate::steps::Kept`]).
+    /// They stay where they are filed.
+    #[inline]
+    pub(crate) fn keep_passed(&mut self, watermark: DateTime<Utc>) {
+        self.keep_passed_each(watermark, |_| {});
+    }
+
+    /// [`Self::keep_passed`], each run it keeps handed to `keeps`.
+    #[inline]
+    pub(crate) fn keep_passed_each(
+        &mut self,
+        watermark: DateTime<Utc>,
+        mut keeps: impl FnMut(&Run),
+    ) {
+        while let Some(&(end, slot)) = self.event_time_deadlines.first() {
+            if watermark <= end {
+                break;
+            }
+            self.event_time_deadlines.pop_first();
+            if let Some(parked) = self.slab[slot as usize].as_mut() {
+                parked.kept = true;
+                self.filed[parked.state].kept += 1;
+                self.kept.push((end, slot));
+                keeps(&parked.run);
+            }
+        }
+    }
+
+    /// How many runs are kept past their end, those that left since they
+    /// were last sorted out included.
+    pub(crate) fn kept(&self) -> usize {
+        self.kept.len()
+    }
+
+    /// The runs kept past their end.
+    pub(crate) fn kept_runs(&self) -> impl Iterator<Item = &Run> {
+        self.kept
+            .iter()
+            .filter_map(|&(end, slot)| self.kept_at(end, slot))
+    }
+
+    /// The run kept at `slot` since `end`, if it is still there.
+    fn kept_at(&self, end: DateTime<Utc>, slot: Slot) -> Option<&Run> {
+        let parked = self.slab.get(slot as usize)?.as_ref()?;
+        (parked.kept && parked.end == Some(end)).then_some(&parked.run)
+    }
+
+    /// Drop the kept runs for which `gone` holds.
+    pub(crate) fn drop_kept(&mut self, gone: impl Fn(&Run) -> bool) {
+        let mut kept = std::mem::take(&mut self.kept);
+        // A slot filed again since, at the same end, is there twice.
+        kept.sort_unstable();
+        kept.dedup();
+        kept.retain(|&(end, slot)| match self.kept_at(end, slot).map(&gone) {
+            None => false,
+            Some(true) => {
+                drop(self.take(slot));
+                false
+            }
+            Some(false) => true,
+        });
+        self.kept = kept;
+    }
+
+    /// The first end of the runs filed, those kept past theirs left out: at
+    /// `from` or later, if there is one.
+    pub(crate) fn first_end(&self, from: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+        let first = match from {
+            Some(from) => self.event_time_deadlines.range((from, 0)..).next(),
+            None => self.event_time_deadlines.first(),
+        };
+        first.map(|(end, _)| *end)
+    }
+
     /// Take every run out, leaving the index empty.
     pub(crate) fn drain(&mut self) -> Vec<Run> {
         let runs = self
@@ -903,11 +999,13 @@ impl RunIndex {
         }
         for filed in &mut self.filed {
             filed.runs = 0;
+            filed.kept = 0;
             filed.text.fill(0);
         }
         self.free.clear();
         self.deadlines.clear();
         self.event_time_deadlines.clear();
+        self.kept.clear();
         self.len = 0;
         runs
     }
@@ -992,12 +1090,11 @@ impl RunIndex {
             let found = self.deadlines.remove(&(deadline, slot));
             debug_assert!(found, "a filed run's deadline moved while it was filed");
         }
-        if let Some(deadline) = parked.run.event_time_deadline {
-            let found = self.event_time_deadlines.remove(&(deadline, slot));
-            debug_assert!(
-                found,
-                "a filed run's event-time deadline moved while it was filed"
-            );
+        if parked.kept {
+            self.filed[parked.state].kept -= 1;
+        } else if let Some(end) = parked.end {
+            let found = self.event_time_deadlines.remove(&(end, slot));
+            debug_assert!(found, "a filed run's end is not in order");
         }
         parked.run
     }
