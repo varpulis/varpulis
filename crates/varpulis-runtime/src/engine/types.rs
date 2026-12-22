@@ -296,8 +296,7 @@ pub struct LossCounters {
     /// windows of two streams let go of counts at each of them. A late
     /// event routed to a side output is not counted.
     pub late_events: u64,
-    /// Streams started over when a program replaced the one loaded. Always
-    /// 0: an engine keeps the program it loaded.
+    /// Always 0: only a reload starts a stream over, and the engine has none.
     pub streams_reset: u64,
     /// Events a sequence's open run did not take because they are stamped
     /// before the latest event the run had taken, when the run could have

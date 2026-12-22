@@ -92,8 +92,6 @@ The most powerful signals come from **indicator confluence** - when multiple ind
 | **Code complexity** | 500+ lines | ~400 lines (declarative) |
 | **Multi-indicator join** | Manual state management | Native stream joins |
 | **Pattern detection** | Custom implementation | Built-in SASE+ |
-| **Scaling** | Manual threading | Declarative parallelization |
-| **Observability** | Add-on libraries | Built-in metrics |
 
 ## Risk Disclaimer
 

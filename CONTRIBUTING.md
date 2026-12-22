@@ -12,7 +12,7 @@ Join our [Discord](https://discord.gg/nVyctE8vPz) to ask questions or discuss id
    cd varpulis
    ```
 
-2. Install [Rust 1.85+](https://rustup.rs/):
+2. Install [Rust 1.93+](https://rustup.rs/):
    ```bash
    rustup update stable
    ```
@@ -27,11 +27,6 @@ Join our [Discord](https://discord.gg/nVyctE8vPz) to ask questions or discuss id
    cargo test --workspace
    ```
 
-For the Web UI (optional):
-```bash
-cd web-ui && npm ci && npm run type-check
-```
-
 ## Scope of Contributions
 
 Varpulis is open-source under MIT/Apache-2.0 and we welcome contributions across most of the codebase:
@@ -41,21 +36,21 @@ Varpulis is open-source under MIT/Apache-2.0 and we welcome contributions across
 - **VPL language** (`crates/varpulis-parser/`, `crates/varpulis-core/`) — grammar, AST, type/semantic checks, new operators.
 - **CLI** (`crates/varpulis-cli/`) — commands, output formats, ergonomics.
 - **Security demo & detection rules** (`examples/security-demo/`) — new MITRE ATT&CK detections, evasion-resistant rules, Sigma-comparison pairs, MORDOR/APT dataset coverage.
-- **LSP / MCP** (`crates/varpulis-lsp/`, `crates/varpulis-mcp/`) — diagnostics, completion, AI-assisted authoring.
+- **LSP** (`crates/varpulis-lsp/`) — diagnostics, completion, hovers.
 - **Documentation** (`docs/`, examples, READMEs, tutorials, ADRs).
 - **Tests, benchmarks, CI hardening, performance work** anywhere in the workspace.
 
 **Out of scope for OSS contributions:**
 - **Managed cloud control plane** — multi-tenant orchestration, billing, customer onboarding flows.
 
-PRs touching those areas will be redirected — usually to a discussion about whether the same need can be met by an OSS extension point (a connector trait, a webhook, a plugin), which we are happy to add. Open an issue first if you're unsure where a change lands.
+PRs touching those areas will be redirected — usually to a discussion about whether the same need can be met by an OSS extension point (a call of `varpulis-engine` that a host builds on, a plugin), which we are happy to add. Open an issue first if you're unsure where a change lands.
 
 ## Maintainer & Review Cadence
 
 Varpulis is maintained by a solo author today. That has practical consequences for contributors:
 
 - **Review SLA is best-effort.** First response usually within a few business days; complex PRs can take longer. If a PR has been quiet for more than two weeks, ping the issue or the [Discord](https://discord.gg/nVyctE8vPz) — it's not personal, it's bandwidth.
-- **Open an issue for non-trivial work first.** A 50-line bug fix or doc tweak is fine to send directly. A new operator, connector, or refactor is much faster to land if we agree on direction first — saves you rework and saves me a hard "no" review.
+- **Open an issue for non-trivial work first.** A 50-line bug fix or doc tweak is fine to send directly. A new operator or a refactor is much faster to land if we agree on direction first — saves you rework and saves me a hard "no" review.
 - **Small, focused PRs land fastest.** One logical change, tests included, CI green. PRs that bundle five unrelated changes will be asked to split.
 - **Be patient with breaking-change discussions.** Anything that touches public APIs, the VPL grammar, wire formats, or persisted state needs an ADR (see Pull Request Process below) and may take a release cycle to land.
 
@@ -96,8 +91,6 @@ cargo test -p varpulis-runtime test_name
 | **Unit** | Inline `#[cfg(test)]` modules | `cargo test --workspace` |
 | **Integration** | `crates/*/tests/` | `cargo test --workspace` |
 
-Chaos tests are inherently flaky and run with `continue-on-error` in CI. They require a release binary built beforehand (`cargo build --release -p varpulis-cli`).
-
 ## Commit Conventions
 
 Use [Conventional Commits](https://www.conventionalcommits.org/) with imperative mood:
@@ -105,18 +98,18 @@ Use [Conventional Commits](https://www.conventionalcommits.org/) with imperative
 ```
 feat(engine): add sliding window support
 fix(parser): handle escaped quotes in string literals
-refactor(runtime): extract connector trait into separate module
+refactor(runtime): split the dispatch into modules
 docs(guides): add SASE+ pattern examples
 test(sase): add Kleene closure restore tests
 ci: add cargo-deny advisory check
 perf(sase): optimize NFA state transitions
 ```
 
-Scopes are optional but encouraged. Common scopes: `engine`, `parser`, `runtime`, `cli`, `lsp`, `zdd`, `web-ui`, `security`, `docs`.
+Scopes are optional but encouraged. Common scopes: `engine`, `parser`, `runtime`, `cli`, `lsp`, `zdd`, `security`, `docs`.
 
 ## Pull Request Process
 
-1. Branch from `main`. Use descriptive branch names (e.g., `feat/sliding-windows`, `fix/mqtt-reconnect`).
+1. Branch from `main`. Use descriptive branch names (e.g., `feat/sliding-windows`, `fix/late-events`).
 2. Keep each PR to **one logical change**. Split large features into incremental PRs.
 3. Include tests for new functionality. Bug fixes should include a regression test.
 4. All CI checks must pass:
@@ -127,7 +120,6 @@ Scopes are optional but encouraged. Common scopes: `engine`, `parser`, `runtime`
    - `cargo audit`
    - `cargo deny check`
    - Feature flag matrix (see below)
-   - Web UI type-check and unit tests
    - Coverage threshold
 5. Update relevant documentation if your change affects user-facing behavior.
 6. For changes that affect public APIs, wire formats, or performance characteristics, write an Architecture Decision Record (ADR). See the template in the ADR directory.

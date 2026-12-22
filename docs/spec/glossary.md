@@ -65,7 +65,7 @@ Time elapsed between receiving an event and producing the result.
 ## P
 
 ### Partition
-Logical division of a stream to enable parallel processing.
+Division of a stream by the value of a key: the events of each key have their own windows and runs.
 
 ### Pattern
 Detection rule defining a sequence or combination of events to identify.

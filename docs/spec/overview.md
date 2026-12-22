@@ -60,7 +60,6 @@ Varpulis is a next-generation streaming analytics engine combining:
 |---------|-------|----------|
 | **Language** | EPL (SQL-like) | VPL (Python-like) |
 | **Runtime** | JVM | Native (Rust) |
-| **Observability** | Manual | Automatic metrics/traces |
 
 ### Summary: When to use Varpulis
 
@@ -80,7 +79,7 @@ Varpulis is a next-generation streaming analytics engine combining:
 3. **Pattern Matcher** - Pattern detection via hypertrees
 4. **Hamlet Engine** - Multi-query trend aggregation, refused at load until it is rewritten (E090)
 5. **State** - In memory, given to the host as a snapshot and restored from one
-6. **Observability Layer** - Metrics, traces, logs
+6. **Loss counters** - What the engine dropped, which the host reads (`Program::losses`)
 
 ## Feature Status
 
