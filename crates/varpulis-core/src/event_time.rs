@@ -339,10 +339,17 @@ pub fn inherit(derived: &mut Event, source: &Event) {
 /// ([`SOURCE_TIMES_FIELD`]).
 pub fn as_output(event: &mut Event) {
     if needs_output_form(event) {
-        event.data.shift_remove(SOURCE_TIMES_FIELD);
-        if !event.time_unreadable() {
-            event.data.shift_remove(TIME_UNREADABLE_FIELD);
-        }
+        leave_out(event);
+    }
+}
+
+/// Drop from `event` what [`as_output`] drops: apart, as few events carry
+/// any of it and each output asks.
+#[cold]
+fn leave_out(event: &mut Event) {
+    event.data.shift_remove(SOURCE_TIMES_FIELD);
+    if !event.time_unreadable() {
+        event.data.shift_remove(TIME_UNREADABLE_FIELD);
     }
 }
 
@@ -359,10 +366,12 @@ fn needs_output_form(event: &Event) -> bool {
     event
         .data
         .get(TIME_UNREADABLE_FIELD)
-        .is_some_and(|v| match v {
-            Value::Bool(true) => event.data.contains_key(SOURCE_TIMES_FIELD),
-            _ => true,
-        })
+        .is_some_and(|mark| !matches!(mark, Value::Bool(true)) || carries_source_times(event))
+}
+
+#[cold]
+fn carries_source_times(event: &Event) -> bool {
+    event.data.contains_key(SOURCE_TIMES_FIELD)
 }
 
 /// `event` in its output form ([`as_output`]), taken out of its `Arc` when
