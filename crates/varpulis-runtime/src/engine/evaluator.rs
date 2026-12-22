@@ -1725,9 +1725,9 @@ pub fn eval_filter_expr(
 /// `timestamp` read on an event: the event's time, in epoch milliseconds,
 /// the clock `.within()`, windows and timers use. One clock: a field of that
 /// name the event carries is shadowed. The decoder takes such a field as the
-/// event's time when no `@timestamp` or `ts` comes before it, and a timer's
-/// event carries its deadline in it, so the two agree but where an event
-/// carries a second time of its own.
+/// event's time when no `@timestamp` comes before it, and a timer's event
+/// carries its deadline in it, so the two agree but where an event carries a
+/// second time of its own.
 ///
 /// An event the engine makes up to evaluate an expression that has no event
 /// of its own (a `.pattern()` matcher, a variable's value) has the wall

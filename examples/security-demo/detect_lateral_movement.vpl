@@ -25,7 +25,7 @@ event SysmonProcessCreate:
 
 # Pre-filter: SMB connections (port 445)
 stream SMBConnections = SysmonNetworkConnect
-    .where(DestinationPort == 445)
+    .where(to_int(DestinationPort) == 445)
 
 # Pre-filter: processes spawned by services.exe or PSEXESVC.exe (remote service execution)
 # PSEXESVC.exe is PsExec's remote service agent, spawned by services.exe on the target

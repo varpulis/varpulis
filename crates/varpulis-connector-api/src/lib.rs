@@ -20,10 +20,11 @@ pub mod converter;
 pub mod decode {
     pub use varpulis_core::decode::*;
 
-    /// The decoder and `helpers::json_to_event` must agree on every payload:
-    /// the decoder exists to replace that helper on the hot path without
-    /// changing a single decoded event. Kept here because the helper lives
-    /// here; the decoder's own tests are in `varpulis-core`.
+    /// The decoder and `helpers::json_to_event` must agree on every payload,
+    /// but for what the helper is not given (see there): the decoder exists
+    /// to replace that helper on the hot path without changing a single
+    /// decoded event. Kept here because the helper lives here; the decoder's
+    /// own tests are in `varpulis-core`.
     #[cfg(test)]
     mod equivalence {
         use varpulis_core::Event;
@@ -69,6 +70,8 @@ pub mod decode {
             assert_equivalent(r#"{"event_type": "Tick", "price": 1}"#);
             assert_equivalent(r#"{"@timestamp": "2030-01-01T00:00:00Z", "device_id": "dev_0"}"#);
             assert_equivalent(r#"{"timestamp": "2030-01-01T00:00:00Z", "device_id": "dev_0"}"#);
+            assert_equivalent(r#"{"ts": 1795946401000, "timestamp": 1795946402000}"#);
+            assert_equivalent(r#"{"ts": 1795946401000, "timestamp": 1795946402000000000}"#);
             assert_equivalent(r#"{"ts": 1795946401000000000, "timestamp": 1795946402000}"#);
             assert_equivalent(r#"{"ts": 1795946401000000000, "timestamp": "2030-01-01T00:00:00"}"#);
             assert_equivalent(r#"{"ts": 1000, "ts": "late", "timestamp": 2000}"#);
@@ -84,7 +87,9 @@ pub mod decode {
                 r#"{"@timestamp": "2030-01-01T00:00:00Z", "ts": 1775990400000, "device_id": "dev_0"}"#,
             );
             assert_equivalent(r#"{"nested": {"a": 1, "b": [1, 2.5, "x", null, true]}, "ts": 5}"#);
-            assert_equivalent(r#"{"neg": -42, "big": 18446744073709551615, "f": 1e10, "ts": 1}"#);
+            assert_equivalent(
+                r#"{"neg": -42, "big": 18446744073709551615, "id": 9223372036854775808, "f": 1e10, "ts": 1}"#,
+            );
             assert_equivalent(r#"{"event_type": 123, "x": 1, "ts": 2}"#);
             assert_equivalent("{}");
             assert_equivalent("[1, 2, 3]");
@@ -112,7 +117,7 @@ pub mod decode {
                     "{payload}"
                 );
             }
-            let falls_through = r#"{"ts": 9223372036855, "timestamp": 2000}"#;
+            let falls_through = r#"{"ts": 2000, "timestamp": 9223372036855}"#;
             assert_equivalent(falls_through);
             assert_eq!(decode(falls_through).timestamp.timestamp_millis(), 2000);
         }

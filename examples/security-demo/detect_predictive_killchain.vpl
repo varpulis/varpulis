@@ -48,14 +48,14 @@ stream CredAccess = SysmonProcessAccess
 
 # Step 3: Lateral movement (SMB)
 stream SMBLateral = SysmonNetworkConnect
-    .where(DestinationPort == 445)
+    .where(to_int(DestinationPort) == 445)
 
 # Step 4: External exfiltration
 stream ExternalExfil = SysmonNetworkConnect
     .where(not (DestinationIp.starts_with("10."))
         and not (DestinationIp.starts_with("192.168."))
         and not (DestinationIp.starts_with("172."))
-        and DestinationPort != 53)
+        and to_int(DestinationPort) != 53)
 
 # Predictive kill chain: forecast fires BEFORE step 4 completes
 stream PredictiveKillChain = ScriptExec as script

@@ -112,52 +112,29 @@ fn show(emits: &[Value]) -> String {
         .join("\n")
 }
 
-const LOSSES: [&str; 9] = [
-    "runs_dropped",
-    "runs_evicted",
-    "filters_without_value",
-    "timer_periods_skipped",
-    "calls_cut",
-    "values_left_out",
-    "statements_without_value",
-    "times_unreadable",
-    "late_events",
-];
-
-/// What a run may let go: the entry's `losses`, each counter 0 when not
+/// Check what a run let go: the entry's `losses`, each counter 0 when not
 /// listed. A control that removes what the example depends on can show a
 /// loss (without its watermark, late readings are dropped and counted).
-fn want_losses(id: &str, entry: &Value) -> [u64; 9] {
+fn assert_losses(id: &str, what: &str, losses: &LossCounters, entry: &Value) {
     if let Some(listed) = entry.get("losses") {
         let listed = listed
             .as_object()
             .unwrap_or_else(|| panic!("{id}: losses is not an object"));
         for key in listed.keys() {
             assert!(
-                LOSSES.contains(&key.as_str()),
+                losses.iter().any(|(kind, _)| kind == key),
                 "{id}: no loss counter {key}"
             );
         }
     }
-    LOSSES.map(|key| entry["losses"][key].as_u64().unwrap_or(0))
-}
-
-fn assert_losses(id: &str, what: &str, losses: &LossCounters, want: [u64; 9]) {
-    assert_eq!(
-        [
-            losses.runs_dropped,
-            losses.runs_evicted,
-            losses.filters_without_value,
-            losses.timer_periods_skipped,
-            losses.calls_cut,
-            losses.values_left_out,
-            losses.statements_without_value,
-            losses.times_unreadable,
-            losses.late_events
-        ],
-        want,
-        "{id} ({what}): the engine let go of other events than listed: {losses:?}"
-    );
+    for (kind, count) in losses.iter() {
+        let want = entry["losses"][kind].as_u64().unwrap_or(0);
+        assert_eq!(
+            count, want,
+            "{id} ({what}): the engine let go of other events than listed, \
+             in {kind}: {losses:?}"
+        );
+    }
 }
 
 #[test]
@@ -176,7 +153,7 @@ fn every_example_raises_exactly_its_detections() {
         let got = run(id, &vpl, &evt);
         assert!(got.events <= MAX_EVENTS_PER_RUN, "{id}: too many events");
         assert!(vpl.len() <= MAX_VPL_LENGTH, "{id}: program too long");
-        assert_losses(id, "as shipped", &got.losses, want_losses(id, &entry));
+        assert_losses(id, "as shipped", &got.losses, &entry);
         if got.emits != expect {
             failures.push(format!(
                 "{id}: expected\n{}\n  got\n{}",
@@ -213,7 +190,7 @@ fn every_control_changes_the_outcome() {
                 "{id} ({what}): a control that changes nothing proves nothing"
             );
             let got = run(id, &vpl, &evt);
-            assert_losses(id, what, &got.losses, want_losses(id, control));
+            assert_losses(id, what, &got.losses, control);
             if got.emits != want {
                 failures.push(format!(
                     "{id} ({what}): expected\n{}\n  got\n{}",

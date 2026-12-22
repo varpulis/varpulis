@@ -462,19 +462,13 @@ fn shipped_lateral_movement_rule_stops_firing_when_the_chain_spans_days() {
 
 #[test]
 fn batch_zero_stamps_jsonl_events_from_the_epoch() {
-    // `BATCH 0` is an explicit statement about event time. Testing
-    // `current_batch_time > 0` instead read it as "no timing given", so a
-    // JSONL line carrying no embedded timestamp kept the `Utc::now()` that
-    // `parse_jsonl_line` had put there — landing decades *after* its
-    // `BATCH 60000` sibling, which is stamped from the epoch. Event time is
-    // meaningless on a file whose first event is newer than its last.
-    // (`.evt`-format lines were already stamped from the epoch by
-    // `parse_event_line`, so only the JSONL path exposes this.)
+    // `BATCH 0` is an explicit statement about event time: a JSON line with
+    // no time of its own is at the epoch, before its `BATCH 60000` sibling.
     let source = concat!(
         "BATCH 0\n",
-        r#"{"event_type": "Login", "data": {"user_id": "a"}}"#,
+        r#"{"event_type": "Login", "user_id": "a"}"#,
         "\nBATCH 60000\n",
-        r#"{"event_type": "Login", "data": {"user_id": "b"}}"#,
+        r#"{"event_type": "Login", "user_id": "b"}"#,
         "\n"
     );
     let events = EventFileParser::parse(source).expect("parse");

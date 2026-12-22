@@ -33,10 +33,10 @@ event SysmonProcessCreate:
 # - 135: RPC/WMI/DCOM endpoint mapper
 # - 5985/5986: WinRM HTTP/HTTPS
 stream RemoteExecConnection = SysmonNetworkConnect
-    .where(DestinationPort == 445
-        or DestinationPort == 135
-        or DestinationPort == 5985
-        or DestinationPort == 5986)
+    .where(to_int(DestinationPort) == 445
+        or to_int(DestinationPort) == 135
+        or to_int(DestinationPort) == 5985
+        or to_int(DestinationPort) == 5986)
 
 # Step 2: Process spawned by ANY remote execution parent
 # - services.exe: SMB service creation (PsExec-like)

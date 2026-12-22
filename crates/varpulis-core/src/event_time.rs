@@ -23,12 +23,14 @@ use crate::{Event, Value};
 /// clocks ([`crate::time_range::holds`]), gives it.
 ///
 /// - `@timestamp`: RFC 3339, with `Z` or an offset.
+/// - `timestamp`: an integer, epoch milliseconds, or RFC 3339. An output
+///   carries its time there, so one that has a `ts` of its own is read back
+///   at its time.
 /// - `ts`: an integer, epoch milliseconds.
-/// - `timestamp`: an integer, epoch milliseconds, or RFC 3339.
 /// - `UtcTime`: RFC 3339, or a date and time without an offset
 ///   (`2020-10-18 07:50:05.917`), which that field gives in UTC.
 /// - `TimeCreated`: RFC 3339.
-pub const TIME_FIELDS: [&str; 5] = ["@timestamp", "ts", "timestamp", "UtcTime", "TimeCreated"];
+pub const TIME_FIELDS: [&str; 5] = ["@timestamp", "timestamp", "ts", "UtcTime", "TimeCreated"];
 
 /// The field that marks an event with no usable time:
 /// `@time_unreadable: true`, present only then.
@@ -114,7 +116,7 @@ pub fn event_time<'a>(mut field: impl FnMut(usize, &str) -> Option<TimeValue<'a>
         present = true;
         let time = match (i, value) {
             (1 | 2, TimeValue::Int(ms)) => DateTime::from_timestamp_millis(ms),
-            (0 | 2 | 4, TimeValue::Str(s)) => rfc3339(s),
+            (0 | 1 | 4, TimeValue::Str(s)) => rfc3339(s),
             (3, TimeValue::Str(s)) => rfc3339(s).or_else(|| {
                 ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S"]
                     .iter()
@@ -376,7 +378,12 @@ mod tests {
             time_of(r#"{"@timestamp": "2020-01-01T01:00:01+01:00"}"#),
             at(1_577_836_801_000)
         );
-        assert_eq!(time_of(r#"{"ts": 1000, "timestamp": 2000}"#), at(1000));
+        assert_eq!(time_of(r#"{"ts": 1000}"#), at(1000));
+        assert_eq!(time_of(r#"{"ts": 1000, "timestamp": 2000}"#), at(2000));
+        assert_eq!(
+            time_of(r#"{"ts": 1000, "timestamp": "2020-01-01T00:00:01Z"}"#),
+            at(1_577_836_801_000)
+        );
         assert_eq!(
             time_of(r#"{"timestamp": "2020-01-01T00:00:01Z"}"#),
             at(1_577_836_801_000)
@@ -391,7 +398,7 @@ mod tests {
         );
         // A field that gives no time leaves the next one to give it.
         assert_eq!(
-            time_of(r#"{"ts": 1795946401000000000, "timestamp": 2000}"#),
+            time_of(r#"{"ts": 2000, "timestamp": 1795946401000000000}"#),
             at(2000)
         );
         assert_eq!(time_of(r#"{"k": 1}"#), EventTime::Absent);
@@ -536,7 +543,7 @@ mod tests {
         }
         // A field outside the range leaves the next one to give the time.
         assert_eq!(
-            time_of(r#"{"ts": 9223372036855, "timestamp": 2000}"#),
+            time_of(r#"{"ts": 2000, "timestamp": 9223372036855}"#),
             EventTime::At(DateTime::from_timestamp_millis(2000).unwrap())
         );
     }

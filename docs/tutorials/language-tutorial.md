@@ -117,7 +117,8 @@ stream EnhancedTemps = TemperatureReading
 
 ### Emitting Alerts and Logs
 
-Use `.emit()` and `.print()` to output data when conditions are met:
+Use `.emit()` to output data when conditions are met, and `.print()` to
+write a line on standard error:
 
 ```vpl
 # Emit an alert
@@ -125,7 +126,7 @@ stream TempAlerts = TemperatureReading
     .where(temperature > 100)
     .emit(alert_type: "HighTemperature", sensor_id: sensor_id, temperature: temperature)
 
-# Print to log
+# Print a line for each event, on standard error
 stream TempLog = TemperatureReading
     .print("Received:", sensor_id, temperature)
 
@@ -804,7 +805,7 @@ varpulis simulate -p program.vpl -e test_events.evt --verbose
 | Partition | `.partition_by(field)` | Process per-key |
 | Context | `.context(name)` | Assign to execution context |
 | Emit | `.emit(field: value, ...)` | Output alert/event |
-| Print | `.print("message")` | Output log message |
+| Print | `.print("message")` | Write a line on standard error |
 | Having | `.having(condition)` | Post-aggregation filter |
 
 ### Pattern Operators

@@ -8,6 +8,11 @@ varpulis parse program.vpl                     # the syntax tree
 varpulis simulate -p program.vpl -e events.evt # run it over an event file; one JSON object per emit
 ```
 
+Results go to stdout, and nothing else does: warnings, what the program
+prints and logs, and what the run lost go to stderr. The
+[command reference](https://github.com/varpulis/varpulis/blob/main/docs/reference/cli-reference.md)
+describes the event files `simulate` reads.
+
 Running a program on a bus is a host's job. The reference host is
 [Vejas](https://github.com/cpoder/vejas), where a `.vpl` file under
 `detects/` is a unit with a durable consumer, snapshots and replay.

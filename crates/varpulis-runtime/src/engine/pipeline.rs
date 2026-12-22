@@ -4,6 +4,7 @@
 //! event from the first, a join's result, and what a window closes from
 //! the operation after the window.
 
+use std::io::Write as _;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -12,8 +13,8 @@ use tracing::warn;
 use varpulis_core::Value;
 
 use super::budget::{InputId, Inputs};
-use super::evaluator;
 use super::types::*;
+use super::{evaluator, PROGRAM_LOG_TARGET};
 use crate::event::{Event, SharedEvent};
 use crate::sequence::SequenceContext;
 
@@ -955,7 +956,7 @@ async fn execute_op(
                     }
                 });
             } else {
-                tracing::info!(stream = %stream_name, "Alert: {message}");
+                tracing::info!(target: PROGRAM_LOG_TARGET, stream = %stream_name, "Alert: {message}");
             }
         }
         // Events continue downstream (not consumed)
@@ -1601,10 +1602,10 @@ fn execute_op_common(
         RuntimeOp::Print(config) => {
             for (i, event) in current_events.iter().enumerate() {
                 let _input = meters.lend(i);
-                println!(
-                    "[PRINT] {}",
-                    evaluator::print_line(&config.exprs, stream_name, event)
-                );
+                let line = evaluator::print_line(&config.exprs, stream_name, event);
+                // On stderr: stdout is the host's, for its results. A line
+                // that cannot be written is lost, and the run goes on.
+                let _ = writeln!(std::io::stderr(), "[PRINT] {line}");
             }
         }
 
@@ -1625,19 +1626,19 @@ fn execute_op_common(
 
                 match config.level.as_str() {
                     "error" => {
-                        tracing::error!(stream = %stream_name, message = %msg, data = %data, "Stream log");
+                        tracing::error!(target: PROGRAM_LOG_TARGET, stream = %stream_name, data = %data, "{msg}");
                     }
                     "warn" | "warning" => {
-                        tracing::warn!(stream = %stream_name, message = %msg, data = %data, "Stream log");
+                        tracing::warn!(target: PROGRAM_LOG_TARGET, stream = %stream_name, data = %data, "{msg}");
                     }
                     "debug" => {
-                        tracing::debug!(stream = %stream_name, message = %msg, data = %data, "Stream log");
+                        tracing::debug!(target: PROGRAM_LOG_TARGET, stream = %stream_name, data = %data, "{msg}");
                     }
                     "trace" => {
-                        tracing::trace!(stream = %stream_name, message = %msg, data = %data, "Stream log");
+                        tracing::trace!(target: PROGRAM_LOG_TARGET, stream = %stream_name, data = %data, "{msg}");
                     }
                     _ => {
-                        tracing::info!(stream = %stream_name, message = %msg, data = %data, "Stream log");
+                        tracing::info!(target: PROGRAM_LOG_TARGET, stream = %stream_name, data = %data, "{msg}");
                     }
                 }
             }
@@ -2017,7 +2018,7 @@ fn execute_op_common(
                     if let Some(message) =
                         evaluator::alert_message(config.message_template.as_deref(), event)
                     {
-                        tracing::info!(stream = %stream_name, "Alert: {message}");
+                        tracing::info!(target: PROGRAM_LOG_TARGET, stream = %stream_name, "Alert: {message}");
                     }
                 }
             }

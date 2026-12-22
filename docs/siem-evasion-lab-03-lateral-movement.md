@@ -160,11 +160,12 @@ event SysmonProcessCreate:
     ParentProcessId: int
 
 # Step 1: Network connection to remote execution ports (SMB, WMI/DCOM, WinRM)
+# (`to_int`: some exporters write the port as a string)
 stream RemoteExecConnection = SysmonNetworkConnect
-    .where(DestinationPort == 445
-        or DestinationPort == 135
-        or DestinationPort == 5985
-        or DestinationPort == 5986)
+    .where(to_int(DestinationPort) == 445
+        or to_int(DestinationPort) == 135
+        or to_int(DestinationPort) == 5985
+        or to_int(DestinationPort) == 5986)
 
 # Step 2: Process spawned by ANY remote execution parent
 stream RemoteExecChild = SysmonProcessCreate

@@ -28,7 +28,7 @@ event SysmonProcessCreate:
 
 # Step 1: SMB connection (PsExec uses port 445 to create a remote service)
 stream SMBServicePipe = SysmonNetworkConnect
-    .where(DestinationPort == 445)
+    .where(to_int(DestinationPort) == 445)
 
 # Step 2: Process spawned by services.exe (remote service execution indicator)
 stream RemoteServiceExec = SysmonProcessCreate

@@ -2270,18 +2270,12 @@ fn a_partitioned_session_drops_a_chain_that_reaches_back_past_its_bound() {
     assert_eq!(losses.late_events, 1, "{losses:?}");
 }
 
-/// L25. cli-reference.md gives an event file line as `Type { field: value,
-/// ... }`; the reader takes a key written in quotes with its quotes, so the
-/// field reaches the program under another name and every filter on it
-/// drops the event, with no error. Fixed, the reader either refuses the line
-/// or reads the key without its quotes, as a VPL map literal does.
+/// L25. cli-reference.md: the name of a field of an event file may be in
+/// quotes, which are not part of it, as in a VPL map literal.
 #[test]
-#[ignore = "L25: the event file reader keeps the quotes of a quoted key in the field name"]
-fn an_event_file_key_in_quotes_is_read_without_them_or_refused() {
+fn an_event_file_key_in_quotes_is_read_without_them() {
     use varpulis_runtime::event_file::EventFileParser;
-    let Ok(events) = EventFileParser::parse("Proxy { \"c-ip\": \"10.0.0.5\" }\n") else {
-        return;
-    };
+    let events = EventFileParser::parse("Proxy { \"c-ip\": \"10.0.0.5\" }\n").unwrap();
     let keys: Vec<String> = events[0]
         .event
         .data

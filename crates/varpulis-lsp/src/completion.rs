@@ -344,7 +344,7 @@ fn get_stream_operation_completions() -> Vec<CompletionItem> {
         completion_item(
             "print",
             CompletionItemKind::METHOD,
-            "Print events to stdout",
+            "Print a line for each event, on stderr",
             "print()",
             Some(".print()"),
         ),

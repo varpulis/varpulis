@@ -21,8 +21,15 @@
 //! - The same resource limits as `json_to_event` are enforced
 //!   ([`limits::MAX_FIELDS_PER_EVENT`], [`limits::MAX_STRING_VALUE_BYTES`],
 //!   [`limits::MAX_JSON_DEPTH`], [`limits::MAX_ARRAY_ELEMENTS`]), and the
-//!   event time is read by the same function ([`crate::event_time`]).
-
+//!   event time is read by the same function ([`crate::event_time`]). An
+//!   event that one of them cut is counted ([`EventDecoder::inputs_cut`]).
+//!
+//! # The form of an event
+//!
+//! One flat JSON object: `event_type`, when it is a string, names the type,
+//! and every other field is a field of the event, one named `type` or `data`
+//! included. An integer that no `i64` holds is read as its digits, a string,
+//! so that two ids that differ stay two ids.
 //!
 //! The decoder is intentionally `&mut self` and cache-carrying: create one per
 //! connector consume task and reuse it for every record.
@@ -53,8 +60,8 @@ enum KeyTag {
     Plain,
     EventType,
     AtTimestamp,
-    Ts,
     Timestamp,
+    Ts,
     UtcTime,
     TimeCreated,
     TimeUnreadable,
@@ -65,8 +72,8 @@ impl KeyTag {
     const fn time_slot(self) -> Option<usize> {
         match self {
             Self::AtTimestamp => Some(0),
-            Self::Ts => Some(1),
-            Self::Timestamp => Some(2),
+            Self::Timestamp => Some(1),
+            Self::Ts => Some(2),
             Self::UtcTime => Some(3),
             Self::TimeCreated => Some(4),
             Self::Plain | Self::EventType | Self::TimeUnreadable => None,
@@ -78,12 +85,48 @@ fn classify_key(key: &str) -> KeyTag {
     match key {
         "event_type" => KeyTag::EventType,
         "@timestamp" => KeyTag::AtTimestamp,
-        "ts" => KeyTag::Ts,
         "timestamp" => KeyTag::Timestamp,
+        "ts" => KeyTag::Ts,
         "UtcTime" => KeyTag::UtcTime,
         "TimeCreated" => KeyTag::TimeCreated,
         crate::event_time::TIME_UNREADABLE_FIELD => KeyTag::TimeUnreadable,
         _ => KeyTag::Plain,
+    }
+}
+
+/// What a limit of [`limits`] cut from an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    Fields,
+    Text,
+    List,
+    Depth,
+}
+
+impl fmt::Display for Cut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fields => write!(
+                f,
+                "an object of more than {} fields",
+                limits::MAX_FIELDS_PER_EVENT
+            ),
+            Self::Text => write!(
+                f,
+                "a text of more than {} bytes",
+                limits::MAX_STRING_VALUE_BYTES
+            ),
+            Self::List => write!(
+                f,
+                "a list of more than {} elements",
+                limits::MAX_ARRAY_ELEMENTS
+            ),
+            Self::Depth => write!(
+                f,
+                "a value nested deeper than {} levels",
+                limits::MAX_JSON_DEPTH
+            ),
+        }
     }
 }
 
@@ -98,6 +141,13 @@ pub struct EventDecoder {
     /// Field count of the last decoded event — used to pre-size the next
     /// event's map, since streams overwhelmingly carry a fixed schema.
     capacity_hint: usize,
+    /// The first thing a limit cut from the payload being read.
+    cut: Option<Cut>,
+    /// Whether the payload being read holds a number that may be an integer
+    /// no `u64` holds, which the JSON reader gives as a float.
+    past_u64: bool,
+    /// See [`EventDecoder::inputs_cut`].
+    inputs_cut: u64,
 }
 
 impl Default for EventDecoder {
@@ -108,12 +158,29 @@ impl Default for EventDecoder {
 
 impl EventDecoder {
     /// Create an empty decoder.
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            keys: FxHashMap::default(),
-            types: FxHashMap::default(),
+            keys: FxHashMap::with_hasher(FxBuildHasher),
+            types: FxHashMap::with_hasher(FxBuildHasher),
             capacity_hint: 8,
+            cut: None,
+            past_u64: false,
+            inputs_cut: 0,
         }
+    }
+
+    /// The events this decoder gave with something of theirs left out for
+    /// going past a limit of [`limits`]: the fields of an object past the
+    /// first [`limits::MAX_FIELDS_PER_EVENT`], in the payload's order, the
+    /// end of a text past [`limits::MAX_STRING_VALUE_BYTES`], the elements
+    /// of a list past [`limits::MAX_ARRAY_ELEMENTS`], a value nested deeper
+    /// than [`limits::MAX_JSON_DEPTH`] levels. Once per event, whatever was
+    /// cut from it.
+    ///
+    /// The log says what was cut from the first of them, then from the
+    /// second, the fourth, and so on by powers of two.
+    pub const fn inputs_cut(&self) -> u64 {
+        self.inputs_cut
     }
 
     /// Decode a JSON payload into an [`Event`].
@@ -133,7 +200,8 @@ impl EventDecoder {
     /// [`EventDecoder::decode`], with a time the host knows for the event.
     ///
     /// The hint is weighed with the event's time fields in the same pass
-    /// ([`crate::event_time::take_time`]): the payload is read once. With
+    /// ([`crate::event_time::take_time`]): the payload is read once, or
+    /// twice when it holds an integer no `u64` holds. With
     /// [`TimeHint::None`] the event is the one [`EventDecoder::decode`]
     /// gives. A payload that is not a JSON object has no time field.
     /// Returns the event and where its time came from.
@@ -143,6 +211,37 @@ impl EventDecoder {
         payload: &[u8],
         hint: TimeHint,
     ) -> Result<(Event, TimeTaken), serde_json::Error> {
+        let mut decoded = self.read(default_event_type, payload, hint);
+        // The JSON reader gives an integer that no `u64` holds as a float,
+        // which has lost its last digits, and refuses one past the floats.
+        if self.past_u64 || decoded.is_err() {
+            if let Some(payload) = long_integers_as_text(payload) {
+                decoded = self.read(default_event_type, &payload, hint).or(decoded);
+            }
+        }
+        let decoded = decoded?;
+        if let Some(cut) = self.cut {
+            self.inputs_cut += 1;
+            if self.inputs_cut.is_power_of_two() {
+                warn!(
+                    event_type = %decoded.0.event_type,
+                    inputs_cut = self.inputs_cut,
+                    "an event was cut to the limits of an input: {cut}"
+                );
+            }
+        }
+        Ok(decoded)
+    }
+
+    /// One reading of `payload`.
+    fn read(
+        &mut self,
+        default_event_type: &str,
+        payload: &[u8],
+        hint: TimeHint,
+    ) -> Result<(Event, TimeTaken), serde_json::Error> {
+        self.cut = None;
+        self.past_u64 = false;
         let mut de = serde_json::Deserializer::from_slice(payload);
         let decoded = EventSeed {
             decoder: self,
@@ -152,6 +251,11 @@ impl EventDecoder {
         .deserialize(&mut de)?;
         de.end()?;
         Ok(decoded)
+    }
+
+    /// Note that a limit cut something from the payload being read.
+    fn note_cut(&mut self, cut: Cut) {
+        self.cut.get_or_insert(cut);
     }
 
     fn intern_key(&mut self, raw: &str) -> (Arc<str>, KeyTag) {
@@ -176,6 +280,77 @@ impl EventDecoder {
         }
         arc
     }
+}
+
+/// `payload` with each integer that no `i64` holds written as a string of its
+/// digits, or `None` when it holds none. The number under a top-level
+/// `event_type` stays one: it names no type.
+///
+/// In JSON, a digit or a `-` outside a string starts a number. A payload that
+/// is not JSON gives none, or another that is not JSON: a string stands where
+/// a number does, but for a key, which ends the search.
+fn long_integers_as_text(payload: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    // Up to where `payload` is in `out`.
+    let mut copied = 0;
+    let mut depth = 0usize;
+    let mut key: &[u8] = &[];
+    let mut i = 0;
+    while let Some(&byte) = payload.get(i) {
+        let start = i;
+        i += 1;
+        match byte {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b'"' => {
+                while let Some(&byte) = payload.get(i) {
+                    match byte {
+                        b'"' => break,
+                        b'\\' => i += 2,
+                        _ => i += 1,
+                    }
+                }
+                if depth == 1 {
+                    key = payload.get(start + 1..i)?;
+                }
+                i += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                while matches!(
+                    payload.get(i),
+                    Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+                ) {
+                    i += 1;
+                }
+                let number = &payload[start..i];
+                let names_the_type = depth == 1 && key == b"event_type";
+                if is_long_integer(number) && !names_the_type {
+                    let next = payload[i..].iter().find(|b| !b.is_ascii_whitespace());
+                    if next == Some(&b':') {
+                        return None;
+                    }
+                    out.extend_from_slice(&payload[copied..start]);
+                    out.push(b'"');
+                    out.extend_from_slice(number);
+                    out.push(b'"');
+                    copied = i;
+                }
+            }
+            _ => {}
+        }
+    }
+    (copied > 0).then(|| {
+        out.extend_from_slice(&payload[copied..]);
+        out
+    })
+}
+
+/// Whether `number` is an integer as JSON writes one, with no zero in front,
+/// that no `i64` holds.
+fn is_long_integer(number: &[u8]) -> bool {
+    let digits = number.strip_prefix(b"-").unwrap_or(number);
+    matches!(digits, [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
+        && std::str::from_utf8(number).is_ok_and(|n| n.parse::<i64>().is_err())
 }
 
 // ---------------------------------------------------------------------------
@@ -246,7 +421,6 @@ impl<'de> Visitor<'de> for EventSeed<'_, '_> {
         // place and takes the last value, as a JSON map reads it.
         let mut time_slots: [Option<usize>; 5] = [None; 5];
         let mut flag_slot: Option<usize> = None;
-        let mut overflowed = false;
 
         while let Some((key, tag)) = map.next_key_seed(KeySeed {
             decoder: self.decoder,
@@ -264,13 +438,7 @@ impl<'de> Visitor<'de> for EventSeed<'_, '_> {
 
             if data.len() >= limits::MAX_FIELDS_PER_EVENT {
                 // Cap reached: consume and drop the remaining fields.
-                if !overflowed {
-                    overflowed = true;
-                    warn!(
-                        "Event exceeded max field count ({}), remaining fields dropped",
-                        limits::MAX_FIELDS_PER_EVENT
-                    );
-                }
+                self.decoder.note_cut(Cut::Fields);
                 map.next_value::<IgnoredAny>()?;
                 continue;
             }
@@ -458,6 +626,7 @@ impl<'de> DeserializeSeed<'de> for ValueSeed<'_> {
         D: Deserializer<'de>,
     {
         if self.depth == 0 {
+            self.decoder.note_cut(Cut::Depth);
             IgnoredAny::deserialize(deserializer)?;
             return Ok(None);
         }
@@ -481,23 +650,25 @@ impl<'de> Visitor<'de> for ValueSeed<'_> {
     }
 
     fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
-        // Same fallback as `serde_json::Number::as_i64().or(as_f64())`.
-        Ok(Some(
-            i64::try_from(v).map_or(Value::Float(v as f64), Value::Int),
-        ))
+        // Past an `i64`, its digits: a float would round them.
+        Ok(Some(i64::try_from(v).map_or_else(
+            |_| Value::Str(v.to_string().into()),
+            Value::Int,
+        )))
     }
 
     fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        // 2^63: from there on, the number may be an integer that the JSON
+        // reader gives as a float.
+        if v.abs() >= 9_223_372_036_854_775_808.0 {
+            self.decoder.past_u64 = true;
+        }
         Ok(Some(Value::Float(v)))
     }
 
     fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
         if v.len() > limits::MAX_STRING_VALUE_BYTES {
-            warn!(
-                len = v.len(),
-                "String value exceeds max size ({}), truncated",
-                limits::MAX_STRING_VALUE_BYTES
-            );
+            self.decoder.note_cut(Cut::Text);
             let truncated = &v[..v.floor_char_boundary(limits::MAX_STRING_VALUE_BYTES)];
             Ok(Some(Value::Str(truncated.into())))
         } else {
@@ -517,16 +688,8 @@ impl<'de> Visitor<'de> for ValueSeed<'_> {
         let mut seen = 0usize;
         loop {
             if seen >= limits::MAX_ARRAY_ELEMENTS {
-                let mut extra = 0usize;
                 while seq.next_element::<IgnoredAny>()?.is_some() {
-                    extra += 1;
-                }
-                if extra > 0 {
-                    warn!(
-                        len = seen + extra,
-                        "Array exceeds max elements ({}), truncated",
-                        limits::MAX_ARRAY_ELEMENTS
-                    );
+                    self.decoder.note_cut(Cut::List);
                 }
                 break;
             }
@@ -555,6 +718,7 @@ impl<'de> Visitor<'de> for ValueSeed<'_> {
             decoder: self.decoder,
         })? {
             if nested.len() >= limits::MAX_FIELDS_PER_EVENT {
+                self.decoder.note_cut(Cut::Fields);
                 map.next_value::<IgnoredAny>()?;
                 continue;
             }
@@ -580,22 +744,96 @@ mod tests {
             .unwrap()
     }
 
-    /// The decoder must produce the same Event as the legacy two-pass path.
+    /// `@timestamp`, then `timestamp` in either form, then `ts`, whatever
+    /// their order in the payload.
     #[test]
     fn timestamp_field_priority() {
-        let e = decode(r#"{"timestamp": 1000, "ts": 2000}"#);
+        let at = |payload: &str| decode(payload).timestamp.timestamp_millis();
+        assert_eq!(at(r#"{"timestamp": 1000}"#), 1000);
+        assert_eq!(at(r#"{"ts": 2000}"#), 2000);
+        assert_eq!(at(r#"{"timestamp": 1000, "ts": 2000}"#), 1000);
+        assert_eq!(at(r#"{"ts": 2000, "timestamp": 1000}"#), 1000);
         assert_eq!(
-            e.timestamp.timestamp_millis(),
-            2000,
-            "ts wins over timestamp"
+            at(r#"{"ts": 2000, "timestamp": "2020-01-01T00:00:01Z"}"#),
+            1_577_836_801_000
         );
-        let e = decode(r#"{"timestamp": 1000}"#);
-        assert_eq!(e.timestamp.timestamp_millis(), 1000);
-        // An RFC 3339 `timestamp`, after `@timestamp` and `ts`.
-        let e = decode(r#"{"timestamp": "2020-01-01T00:00:01Z"}"#);
-        assert_eq!(e.timestamp.timestamp_millis(), 1_577_836_801_000);
-        let e = decode(r#"{"timestamp": "2020-01-01T00:00:01Z", "ts": 2000}"#);
-        assert_eq!(e.timestamp.timestamp_millis(), 2000);
+        assert_eq!(
+            at(r#"{"ts": 2000, "timestamp": 1000, "@timestamp": "2020-01-01T00:00:01Z"}"#),
+            1_577_836_801_000
+        );
+        // A `timestamp` that holds no time leaves `ts` to give it.
+        assert_eq!(at(r#"{"ts": 2000, "timestamp": "late"}"#), 2000);
+    }
+
+    /// An integer that no `i64` holds is a string of its digits, whatever its
+    /// length and wherever it stands; a float stays a float, and an integer
+    /// an `i64` holds stays an integer.
+    #[test]
+    fn an_integer_past_64_bits_is_its_digits() {
+        let text = |t: &str| Value::Str(t.into());
+        for digits in [
+            "9223372036854775808",
+            "18446744073709551615",
+            "18446744073709551616",
+            "-9223372036854775809",
+            "340282366920938463463374607431768211455",
+            &"9".repeat(400),
+            &format!("-{}", "1".repeat(400)),
+        ] {
+            let e = decode(&format!(
+                r#"{{"v": {digits}, "in": {{"l": [1, {digits}, 2.5]}}, "s": "{digits}"}}"#
+            ));
+            assert_eq!(e.data.get("v"), Some(&text(digits)), "{digits}");
+            assert_eq!(e.data.get("s"), Some(&text(digits)), "{digits}");
+            let Some(Value::Map(map)) = e.data.get("in") else {
+                panic!("{e:?}");
+            };
+            let list = vec![Value::Int(1), text(digits), Value::Float(2.5)];
+            assert_eq!(map.get("l"), Some(&Value::array(list)), "{digits}");
+        }
+        // Beside one, every other number is what it is alone, and a string
+        // that holds a quote, a backslash and digits is that string.
+        let e = decode(
+            r#"{"a": 99999999999999999999, "b": 1e19, "c": -1.5E300, "d": 10000000000000000000.0,
+                "e": 9223372036854775807, "f": -9223372036854775808, "g": -0.0,
+                "h \" 99999999999999999999": "\\\" 99999999999999999999 \\"}"#,
+        );
+        assert_eq!(e.data.get("a"), Some(&text("99999999999999999999")));
+        assert_eq!(e.data.get("b"), Some(&Value::Float(1e19)));
+        assert_eq!(e.data.get("c"), Some(&Value::Float(-1.5e300)));
+        assert_eq!(e.data.get("d"), Some(&Value::Float(1e19)));
+        assert_eq!(e.data.get("e"), Some(&Value::Int(i64::MAX)));
+        assert_eq!(e.data.get("f"), Some(&Value::Int(i64::MIN)));
+        assert_eq!(e.data.get("g"), Some(&Value::Float(-0.0)));
+        assert_eq!(
+            e.data.get("h \" 99999999999999999999"),
+            Some(&text("\\\" 99999999999999999999 \\"))
+        );
+        // It names no type, and gives no time.
+        let e = decode(r#"{"event_type": 99999999999999999999, "k": 99999999999999999999}"#);
+        assert_eq!(&*e.event_type, "KafkaEvent");
+        for field in ["timestamp", "ts", "@timestamp", "UtcTime", "TimeCreated"] {
+            let e = decode(&format!(r#"{{"{field}": 99999999999999999999}}"#));
+            assert!(e.time_unreadable(), "{field}");
+        }
+        // What is not JSON stays refused with one in it: a float past the
+        // floats, a zero in front, a number for a key, a missing comma.
+        let mut dec = EventDecoder::new();
+        for payload in [
+            r#"{"v": 1e400}"#,
+            r#"{"v": 1e400, "w": 99999999999999999999}"#,
+            r#"{"v": 099999999999999999999}"#,
+            r#"{"v": -099999999999999999999}"#,
+            r"{99999999999999999999: 1}",
+            r#"{"v": 1, 99999999999999999999 : 1}"#,
+            r#"{"v": 99999999999999999999 "w": 1}"#,
+            r#"{"v": 99999999999999999999"#,
+            r#"{"v": 99999999999999999999, "w"#,
+            r#"{"v": 99999999999999999999, "w\"#,
+            r#"99999999999999999999 "v""#,
+        ] {
+            assert!(dec.decode("T", payload.as_bytes()).is_err(), "{payload}");
+        }
     }
 
     /// `@time_unreadable: true`, the field an engine writes on an event it
@@ -841,6 +1079,63 @@ mod tests {
         assert_eq!(e.data.len(), limits::MAX_FIELDS_PER_EVENT);
     }
 
+    /// Each limit, at it and one past it: an event is counted once, whatever
+    /// was cut from it, and one that holds all it came with is not.
+    #[test]
+    fn an_event_that_is_cut_is_counted_once() {
+        let object = |n: usize| {
+            let fields: Vec<String> = (0..n).map(|i| format!("\"k{i}\": {i}")).collect();
+            format!("{{{}}}", fields.join(","))
+        };
+        let list = |n: usize| format!("[{}]", vec!["1"; n].join(","));
+        let text = |n: usize| format!("\"{}\"", "x".repeat(n));
+        // `n` levels of lists around a number.
+        let deep = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
+        let field = |value: String| format!("{{\"id\": 1, \"v\": {value}}}");
+        let mut dec = EventDecoder::new();
+        let mut cut = |payload: &str| {
+            let before = dec.inputs_cut();
+            dec.decode("T", payload.as_bytes()).unwrap();
+            dec.inputs_cut() - before
+        };
+        for (whole, past) in [
+            (
+                object(limits::MAX_FIELDS_PER_EVENT),
+                object(limits::MAX_FIELDS_PER_EVENT + 1),
+            ),
+            (
+                field(object(limits::MAX_FIELDS_PER_EVENT)),
+                field(object(limits::MAX_FIELDS_PER_EVENT + 1)),
+            ),
+            (
+                field(list(limits::MAX_ARRAY_ELEMENTS)),
+                field(list(limits::MAX_ARRAY_ELEMENTS + 1)),
+            ),
+            (
+                field(text(limits::MAX_STRING_VALUE_BYTES)),
+                field(text(limits::MAX_STRING_VALUE_BYTES + 1)),
+            ),
+            (
+                field(deep(limits::MAX_JSON_DEPTH - 1)),
+                field(deep(limits::MAX_JSON_DEPTH)),
+            ),
+        ] {
+            assert_eq!(cut(&whole), 0, "{:.60}", whole);
+            assert_eq!(cut(&past), 1, "{:.60}", past);
+        }
+        // Three things cut from one event, and an integer that has it read
+        // twice.
+        let all = format!(
+            "{{\"a\": {}, \"b\": {}, \"c\": {}, \"d\": 99999999999999999999}}",
+            list(limits::MAX_ARRAY_ELEMENTS + 1),
+            text(limits::MAX_STRING_VALUE_BYTES + 1),
+            deep(limits::MAX_JSON_DEPTH),
+        );
+        assert_eq!(cut(&all), 1);
+        assert_eq!(cut(r#"{"id": 1}"#), 0);
+        assert_eq!(dec.inputs_cut(), 6);
+    }
+
     #[test]
     fn depth_cap_drops_deep_subtrees() {
         // Build nesting deeper than MAX_JSON_DEPTH: {"a":{"a":{... 40 deep}}}
@@ -851,7 +1146,7 @@ mod tests {
         payload.push('1');
         payload.push_str(&"}".repeat(40));
         let e = decode(&payload);
-        // Must parse without stack overflow; the over-deep subtree is dropped.
+        // The over-deep subtree is dropped.
         assert!(e.data.contains_key("a"));
     }
 
