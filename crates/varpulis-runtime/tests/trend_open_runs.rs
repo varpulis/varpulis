@@ -936,16 +936,16 @@ fn numbered_of(out: &[Event]) -> Vec<String> {
 }
 
 /// The runs the program's patterns hold inside their `within`, read from a
-/// snapshot: one whose deadline the pattern's clock has passed waits only
-/// for events that come behind that clock.
+/// snapshot: one whose deadline the latest time read has passed waits only
+/// for events stamped before that time.
 fn runs_held(engine: &Engine) -> usize {
     let held = |s: &SaseCheckpoint| {
         s.active_runs
             .iter()
             .chain(s.partitioned_runs.values().flatten())
             .filter(|run| {
-                let deadline = run.event_time_deadline_ms.zip(s.watermark_ms);
-                deadline.is_none_or(|(deadline, clock)| deadline >= clock)
+                let deadline = run.event_time_deadline_ms.zip(s.max_timestamp_ms);
+                deadline.is_none_or(|(deadline, latest)| deadline >= latest)
             })
             .count()
     };

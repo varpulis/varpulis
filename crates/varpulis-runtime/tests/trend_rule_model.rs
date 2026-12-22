@@ -1579,8 +1579,8 @@ fn past_anchor_states(src: &str) -> Vec<bool> {
 }
 
 /// The runs the program's pattern holds past its anchor step and inside
-/// their `within`: one whose deadline the pattern's clock has passed waits
-/// only for events that come behind that clock.
+/// their `within`: one whose deadline the latest time read has passed waits
+/// only for events stamped before that time.
 fn past_anchor_held(engine: &Engine, states: &[bool]) -> usize {
     engine
         .create_checkpoint()
@@ -1592,8 +1592,8 @@ fn past_anchor_held(engine: &Engine, states: &[bool]) -> usize {
                 .chain(s.partitioned_runs.values().flatten())
                 .filter(|r| states.get(r.current_state).copied().unwrap_or(false))
                 .filter(|r| {
-                    let deadline = r.event_time_deadline_ms.zip(s.watermark_ms);
-                    deadline.is_none_or(|(deadline, clock)| deadline >= clock)
+                    let deadline = r.event_time_deadline_ms.zip(s.max_timestamp_ms);
+                    deadline.is_none_or(|(deadline, latest)| deadline >= latest)
                 })
                 .count()
         })
