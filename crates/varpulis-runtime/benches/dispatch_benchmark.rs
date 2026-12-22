@@ -2,15 +2,12 @@
 //! `engine.process_batch_sync` on scenario 02's shape WITHOUT Kafka.
 //!
 //! This isolates the engine's pipeline dispatch overhead from Kafka
-//! consumer/producer I/O, network, and JSON serialization. The gap
-//! between this number and the Criterion columnar-agg bench tells us
-//! how much time the per-event dispatch machinery eats.
+//! consumer/producer I/O, network, and JSON serialization.
 //!
 //! The `session_window` group is the engine on session windows by key.
 //!
 //! ```sh
-//! cargo bench -p varpulis-runtime --features arrow \
-//!     --bench dispatch_benchmark
+//! cargo bench -p varpulis-runtime --bench dispatch_benchmark
 //! ```
 
 use std::hint::black_box;

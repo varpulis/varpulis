@@ -49,12 +49,6 @@ impl EventRouter {
     }
 }
 
-impl Default for EventRouter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -26,7 +26,6 @@ ignore = [
     "RUSTSEC-2026-0173",
 
     # RUSTSEC-2026-0543: chrono unmaintained, no patched release. Direct dep of
-    # several crates and transitive via arrow. Migration to jiff or time is
-    # separate work. Re-check 2027-02-27. Mirrored from deny.toml.
+    # several crates. Migration to jiff or time is separate work. Re-check 2027-02-27. Mirrored from deny.toml.
     "RUSTSEC-2026-0543",
 ]
