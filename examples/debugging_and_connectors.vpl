@@ -1,7 +1,7 @@
 # VPL - Debugging and Connectors Example
 #
 # This example demonstrates:
-# 1. print() - Write to console/stdout
+# 1. print() - Write a line to the console (standard error)
 # 2. log() - Structured logging with levels
 # 3. Connector configuration for external systems
 
@@ -109,7 +109,7 @@ stream LogErrors = Alerts
     .where(severity == "critical")
     .log(level: "error", message: "Critical alert triggered")
 
-# Debug log (only visible with RUST_LOG=debug)
+# Debug log (`varpulis simulate` shows every level on standard error)
 stream DebugLog = Orders
     .log(level: "debug", message: "Order processing")
 

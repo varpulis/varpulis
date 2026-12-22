@@ -259,7 +259,7 @@ pub struct LossCounters {
     /// run: one that runs as the program loads, in a function that a
     /// top-level `var`, `let` or `:=` calls, counts nowhere.
     pub statements_without_value: u64,
-    /// Events whose time fields (`@timestamp`, `ts`, `timestamp`, `UtcTime`,
+    /// Events whose time fields (`@timestamp`, `timestamp`, `ts`, `UtcTime`,
     /// `TimeCreated`) gave no time in an accepted form, or that came in with
     /// `@time_unreadable: true`: each was placed at the latest time the
     /// engine had read of its type, else of any type, else left at its
@@ -320,6 +320,18 @@ pub struct LossCounters {
     /// its `.strict()` contiguity, is not counted: the run is right to
     /// ignore it. A pattern under processing time hides nothing.
     pub sequence_steps_out_of_order: u64,
+    /// Input events that a limit of an input cut ([`varpulis_core::limits`]):
+    /// the fields of an object past the first 1,024, the end of a text past
+    /// 262,144 bytes, the elements of a list past 10,000 or a value nested
+    /// deeper than 32 levels did not come in, and what reads them reads less
+    /// than what was sent. Counted once per event, whatever was cut from it.
+    ///
+    /// Counted by the JSON decoder
+    /// ([`varpulis_core::decode::EventDecoder::inputs_cut`]):
+    /// `varpulis-engine`'s `Program` gives the count of its `feed_json`, and
+    /// `varpulis simulate` that of its event file. An [`crate::Engine`] is
+    /// given events, not payloads, and leaves it at 0.
+    pub inputs_cut: u64,
 }
 
 impl LossCounters {
@@ -345,6 +357,7 @@ impl LossCounters {
             late_events,
             streams_reset,
             sequence_steps_out_of_order,
+            inputs_cut,
         } = *self;
         [
             ("runs_dropped", runs_dropped),
@@ -359,6 +372,7 @@ impl LossCounters {
             ("late_events", late_events),
             ("streams_reset", streams_reset),
             ("sequence_steps_out_of_order", sequence_steps_out_of_order),
+            ("inputs_cut", inputs_cut),
         ]
         .into_iter()
     }
@@ -380,6 +394,7 @@ impl LossCounters {
             late_events,
             streams_reset,
             sequence_steps_out_of_order,
+            inputs_cut,
         } = self;
         Self {
             runs_dropped: f(runs_dropped, other.runs_dropped),
@@ -400,6 +415,7 @@ impl LossCounters {
                 sequence_steps_out_of_order,
                 other.sequence_steps_out_of_order,
             ),
+            inputs_cut: f(inputs_cut, other.inputs_cut),
         }
     }
 }
@@ -714,7 +730,7 @@ pub enum RuntimeOp {
     Emit(EmitConfig),
     /// Emit with expression evaluation for computed fields
     EmitExpr(EmitExprConfig),
-    /// Print to stdout
+    /// Print a line for each event on standard error
     Print(PrintConfig),
     /// Log with level
     Log(LogConfig),
@@ -1974,6 +1990,7 @@ mod loss_counters_tests {
             late_events: 10,
             streams_reset: 11,
             sequence_steps_out_of_order: 12,
+            inputs_cut: 13,
         }
     }
 
@@ -1994,9 +2011,9 @@ mod loss_counters_tests {
         }
         assert_eq!(kinds.len(), debug.matches(": ").count(), "{debug}");
         let counts: Vec<u64> = kinds.iter().map(|(_, count)| *count).collect();
-        assert_eq!(counts, (1..=12).collect::<Vec<u64>>());
+        assert_eq!(counts, (1..=13).collect::<Vec<u64>>());
         assert!(LossCounters::default().iter().all(|(_, count)| count == 0));
-        assert_eq!(LossCounters::default().iter().count(), 12);
+        assert_eq!(LossCounters::default().iter().count(), 13);
     }
 
     /// `zip_with` combines two counters kind by kind.
@@ -2015,7 +2032,7 @@ mod loss_counters_tests {
         let since = counters.zip_with(base, u64::saturating_sub);
         assert_eq!(
             since.iter().map(|(_, count)| count).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 3, 6, 7, 8, 9, 0, 11, 12]
+            vec![1, 2, 3, 4, 3, 6, 7, 8, 9, 0, 11, 12, 13]
         );
     }
 }

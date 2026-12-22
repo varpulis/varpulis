@@ -239,6 +239,21 @@ the function, a `.process()` included. A statement that runs as the program
 loads, in a function that a top-level `var`, `let` or `:=` calls, counts
 nowhere. What each statement does then is in [Conditions](#conditions).
 
+A JSON event that holds more than an event can (a text of more than
+262,144 bytes, a list of more than 10,000 elements) comes in without the
+rest, and counts once in `inputs_cut`. See
+[What one JSON event may hold](types.md#what-one-json-event-may-hold).
+
+A pattern holds at most 10,000 open runs, for each key with
+`.partition_by()`, unless its host sets another number. Past it, each run
+it does not open counts in `runs_dropped`: the match that run would have
+led to is not found. A `timer()` whose clock jumps over several of its
+deadlines fires once, for the latest, and each of the others counts in
+`timer_periods_skipped`. Two counters stay at 0 under `varpulis simulate`
+and in a host of `Program`: `runs_evicted`, the open runs closed early to
+make room for others, and `streams_reset`, the streams a reload starts
+over.
+
 An expression without a value outside a condition leaves its value out,
 and counts in `values_left_out`: each field an `.emit()`, a `.select()` or
 an `emit` statement leaves out, a field the event does not carry
@@ -442,13 +457,15 @@ an accepted form, and in no other form:
 | Field | Accepted form |
 |-------|---------------|
 | `@timestamp` | RFC 3339, with `Z` or an offset: `2026-11-29T10:00:01Z` |
-| `ts` | an integer, epoch milliseconds |
 | `timestamp` | an integer, epoch milliseconds, or RFC 3339 |
+| `ts` | an integer, epoch milliseconds |
 | `UtcTime` | RFC 3339, or `2026-11-29 10:00:01.000`, which that field gives in UTC |
 | `TimeCreated` | RFC 3339 |
 
 No other form is guessed: not a date without an offset, epoch seconds,
-nanoseconds, a float, or a number in a string.
+nanoseconds, a float, or a number in a string. An output carries its time
+under `timestamp`, which comes before `ts`: one with a `ts` of its own is
+read back at its time.
 
 A time in an accepted form counts only inside the range of the engine's
 clocks, nanoseconds since the epoch in a 64-bit integer: from
@@ -465,9 +482,13 @@ type, else at its arrival time. Its own type comes first because windows and the
 watermark go by type: at a later time of another type, it would make the
 next events of its type late. Only the event types the program reads
 count, and a `timer()` fire does not. `timestamp` has no value on it, and
-it counts in the `times_unreadable` loss counter. In an event file,
-`@5s` gives the time, and an `@` time past 2262 gives none. Naming the
-field that holds the time, or its format, is not possible yet.
+it counts in the `times_unreadable` loss counter. Naming the field that
+holds the time, or its format, is not possible yet.
+
+An event file has a clock, which stands for the arrival: an event with none
+of these fields is at the time of the line before it. An `@` or a `BATCH`
+gives the time in place of the fields, and one past 2262 gives none. See
+[The time of a line](../reference/cli-reference.md#the-time-of-a-line).
 
 The event moves no type's clock, no watermark and no sequence's
 watermark, so a replay does not jump to the present, and the runs and
@@ -1230,6 +1251,41 @@ stream FraudAlerts = Login as l -> LargeTransfer as t
 The alert is fire-and-forget — failed webhooks are logged as warnings but never
 block the pipeline. Works with any HTTP endpoint including Slack webhooks,
 PagerDuty, Datadog, or custom services.
+
+Without a `webhook`, the message goes to the engine's log, as a `.log()`
+does.
+
+## Print and Log
+
+`.print()` and `.log()` write a line for each event that passes, and let it
+go on down the stream:
+
+```vpl
+stream Hot = Reading
+    .where(celsius > 80.0)
+    .print("hot:", sensor, celsius)
+    .log(level: "warn", message: "over the limit", data: celsius)
+    .emit(sensor: sensor)
+```
+
+```
+[PRINT] "hot:" "s1" 91.5
+ WARN over the limit stream=Hot data=91.5
+```
+
+`.print()` writes its values with a space between them, or the whole event
+when it is given none. It writes on standard error: standard output is for
+results, those of [`varpulis simulate`](../reference/cli-reference.md)
+among them.
+
+`.log()` writes to the engine's log, at the `level` it names: `error`,
+`warn`, `info` (without one), `debug` or `trace`. `varpulis simulate` shows
+every level, on standard error. A host that embeds the engine receives them
+through `tracing`, under the target `varpulis_runtime::program`.
+
+Both write an event on one line, whatever text it holds: a line break or
+another control character is written as its escape, `\n` or `\u{1b}`. So
+does an `.alert()` without a `webhook`.
 
 ---
 

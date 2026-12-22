@@ -1,55 +1,89 @@
-//! Event file parser for VPL
-//!
-//! This module provides a line-based `.evt` event file format with:
-//! - Event file parsing with timing control
-//! - BATCH tags for grouping events with delays
-//! - Support for JSON-style event representation
-//!
-//! # Event File Format
+//! Event files: events written one per line, read to replay a program.
 //!
 //! ```text
-//! # Comment line
-//! // Also a comment
+//! # A comment
+//! // Another one
 //!
-//! # Simple event (sent immediately)
-//! StockTick { symbol: "AAPL", price: 150.0, volume: 1000 }
+//! StockTick { symbol: "AAPL", price: 150.0, volume: 1000 }   # and another
+//! {"event_type": "StockTick", "symbol": "AAPL", "price": 150.0}
 //!
-//! # Batch with delay (wait 100ms before sending)
+//! # 100 ms after the start of the file
 //! BATCH 100
 //! Order { id: 1, symbol: "AAPL", quantity: 100 }
 //! Order { id: 2, symbol: "GOOG", quantity: 50 }
 //!
-//! # Another batch at 200ms from start
-//! BATCH 200
-//! Payment { order_id: 1, amount: 15000.0 }
+//! # An event at a time of its own: 5 s after the start
+//! @5s Payment { order_id: 1, amount: 15000.0 }
 //! ```
 //!
-//! A value is `true`, `false`, `null` (or `nil`), a quoted string, an
-//! integer, a float, a list `[...]`, or else the text as written. A number
-//! is finite: text that reads as a float past the floats or not a number
-//! (`inf`, `-inf`, `nan`, `Infinity`, `1e400`) is read as that text, a
-//! string.
+//! # `Type { field: value, ... }`
+//!
+//! The type is a name of letters, digits, `_` and `.`. The name of a field
+//! that holds a space, a quote, a `:`, a comma or a bracket is written in
+//! quotes or in backquotes, which are not part of it.
+//!
+//! A value is `true`, `false`, `null` (or `nil`), an integer, a float, a
+//! list `[...]`, a string in quotes, or else the text as written, up to the
+//! comma or the closing bracket after it: `f(a, b)` is one text, its comma
+//! being between brackets of its own. A string in quotes is read as a
+//! program reads one: between double quotes a backslash and the character
+//! after it both stay, between single quotes `''` stands for one quote, and
+//! nothing else is an escape. An integer that no `i64` holds, and a number
+//! past the floats or not a number (`1e400`, `inf`, `nan`), are read as the
+//! text they are.
+//!
+//! # JSON
+//!
+//! A line that starts with `{` is a JSON object, read by the decoder of a
+//! host ([`EventDecoder`]). Its type is the text under `event_type`. Without
+//! one it is the text under `type`, or the name of a Windows event, which
+//! its `EventID` and `Channel` give: `SysmonProcessCreate`, `WinEvent4624`.
+//! These stay fields of the event.
+//!
+//! # The clock
+//!
+//! A file has a clock: the time of its last line that has one, and the epoch
+//! at its start. `BATCH 100` puts it at 100 ms after the epoch. An event's
+//! time is, in this order:
+//!
+//! 1. the time written in front of it, after the epoch: `@100ms`, `@5s`,
+//!    `@2m`, or `@100` in milliseconds;
+//! 2. the clock, once the file has a `BATCH`;
+//! 3. the time its fields give, as every decoder reads it
+//!    ([`varpulis_core::event_time`]);
+//! 4. the clock.
+//!
+//! An event whose time fields hold no usable time is marked, as a decoder
+//! marks it, and placed at the clock. So is an event at an `@` or a `BATCH`
+//! outside the range of the engine's clocks ([`varpulis_core::time_range`]).
+
+mod scanner;
 
 use std::cell::RefCell;
 #[cfg(feature = "async-runtime")]
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 #[cfg(feature = "async-runtime")]
 use std::time::Duration;
+use std::{fmt, fs};
 
-use indexmap::IndexMap;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use chrono::{DateTime, Utc};
+use rustc_hash::FxHashMap;
 #[cfg(feature = "async-runtime")]
 use tokio::sync::mpsc;
 #[cfg(feature = "async-runtime")]
 use tokio::time;
 #[cfg(feature = "async-runtime")]
 use tracing::{debug, info};
+use varpulis_core::decode::EventDecoder;
+use varpulis_core::event_time::{
+    event_time, stamp, take_time, EventTime, TimeHint, TimeTaken, TimeValue, TIME_UNREADABLE_FIELD,
+};
 use varpulis_core::Value;
 
 use crate::event::Event;
+use crate::limits::MAX_LINE_LENGTH;
 
 thread_local! {
     static FIELD_INTERNER: RefCell<FxHashMap<Box<str>, Arc<str>>> =
@@ -76,7 +110,8 @@ fn intern_field_name(name: &str) -> Arc<str> {
 pub struct TimedEvent {
     /// The event to send
     pub event: Event,
-    /// Time offset from start (in milliseconds)
+    /// The offset of the last `@` or `BATCH` up to the event, in
+    /// milliseconds from the start: when `EventFilePlayer` sends it
     pub time_offset_ms: u64,
 }
 
@@ -94,331 +129,16 @@ pub struct EventFile {
 pub struct EventFileParser;
 
 impl EventFileParser {
-    /// Parse an event file from a string (supports both .evt and JSONL formats)
+    /// The events of an event file's text. An error names its line.
+    ///
+    /// [`StreamingEventReader`] reads the same events one at a time, and
+    /// says how many were cut to the limits of an input.
     pub fn parse(source: &str) -> Result<Vec<TimedEvent>, String> {
-        let mut events = Vec::new();
-        let mut current_batch_time: u64 = 0;
-        // A `BATCH` directive is an explicit statement about event time, even
-        // when the offset it names is 0. Testing `current_batch_time > 0`
-        // instead read `BATCH 0` as "no timing given", so a JSONL line under it
-        // kept the `Utc::now()` that `parse_jsonl_line` had assigned while its
-        // `BATCH n > 0` siblings were stamped from the epoch — putting the
-        // file's first event decades *after* its last.
-        let mut batch_seen = false;
-
-        for (line_num, line) in source.lines().enumerate() {
-            let line = line.trim();
-
-            // Skip empty lines and comments
-            if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
-                continue;
-            }
-
-            // Check for BATCH directive
-            if line.starts_with("BATCH") {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    current_batch_time = parts[1]
-                        .parse()
-                        .map_err(|_| format!("Invalid BATCH time at line {}", line_num + 1))?;
-                    batch_seen = true;
-                }
-                continue;
-            }
-
-            // Check for @Ns timing prefix: @0s EventType { ... }
-            let (time_offset, event_line, has_explicit_timing) = if line.starts_with('@') {
-                let (t, e) = Self::parse_timing_prefix(line)
-                    .map_err(|e| format!("Error at line {}: {}", line_num + 1, e))?;
-                (t, e, true)
-            } else {
-                (current_batch_time, line, batch_seen)
-            };
-
-            // Parse event - try JSONL first, then .evt format
-            let event = if event_line.starts_with('{') {
-                Self::parse_jsonl_line(event_line)
-                    .map_err(|e| format!("Error at line {}: {}", line_num + 1, e))?
-            } else {
-                Self::parse_event_line(event_line)
-                    .map_err(|e| format!("Error at line {}: {}", line_num + 1, e))?
-            };
-
-            // Apply timing offset to event timestamp so time-based windows
-            // and watermarks work correctly with .evt files.
-            // For JSONL with embedded timestamps (e.g. Sysmon @timestamp),
-            // preserve the parsed timestamp when no explicit timing directive is used.
-            let mut event = event;
-            if has_explicit_timing {
-                // A time outside the range of the engine's clocks is no
-                // time, as in a time field: the event is marked, and the
-                // engine places it.
-                match i64::try_from(time_offset)
-                    .ok()
-                    .and_then(chrono::TimeDelta::try_milliseconds)
-                    .and_then(|offset| chrono::DateTime::UNIX_EPOCH.checked_add_signed(offset))
-                    .filter(|at| varpulis_core::time_range::holds(*at))
-                {
-                    Some(at) => event.timestamp = at,
-                    None => varpulis_core::event_time::stamp(
-                        &mut event,
-                        varpulis_core::event_time::EventTime::Unreadable,
-                    ),
-                }
-            }
-
-            events.push(TimedEvent {
-                event,
-                time_offset_ms: time_offset,
-            });
-        }
-
-        Ok(events)
-    }
-
-    /// Parse @Ns timing prefix and return (time_ms, rest_of_line)
-    fn parse_timing_prefix(line: &str) -> Result<(u64, &str), String> {
-        // Format: @10s EventType { ... } or @100ms EventType { ... }
-        let line = line.trim_start_matches('@');
-
-        // Find first space to separate timing from event
-        let space_pos = line
-            .find(char::is_whitespace)
-            .ok_or_else(|| "Invalid timing prefix format".to_string())?;
-
-        let timing_str = &line[..space_pos];
-        let rest = line[space_pos..].trim();
-
-        // Parse timing value with unit
-        let time_ms = if timing_str.ends_with("ms") {
-            timing_str
-                .trim_end_matches("ms")
-                .parse::<u64>()
-                .map_err(|_| format!("Invalid timing value: {timing_str}"))?
-        } else if timing_str.ends_with('s') {
-            let secs = timing_str
-                .trim_end_matches('s')
-                .parse::<u64>()
-                .map_err(|_| format!("Invalid timing value: {timing_str}"))?;
-            secs.checked_mul(1000)
-                .ok_or_else(|| format!("Timing value overflow: {timing_str}"))?
-        } else if timing_str.ends_with('m') {
-            let mins = timing_str
-                .trim_end_matches('m')
-                .parse::<u64>()
-                .map_err(|_| format!("Invalid timing value: {timing_str}"))?;
-            mins.checked_mul(60_000)
-                .ok_or_else(|| format!("Timing value overflow: {timing_str}"))?
-        } else {
-            // Assume milliseconds if no unit
-            timing_str
-                .parse::<u64>()
-                .map_err(|_| format!("Invalid timing value: {timing_str}"))?
-        };
-
-        Ok((time_ms, rest))
-    }
-
-    /// Parse a single event line
-    fn parse_event_line(line: &str) -> Result<Event, String> {
-        // Format: EventType { field: value, field2: value2 }
-        // Or: EventType(value1, value2) - positional format
-
-        let line = line.trim().trim_end_matches(';');
-
-        // Find event type name
-        let (event_type, rest) = if let Some(brace_pos) = line.find('{') {
-            (&line[..brace_pos].trim(), &line[brace_pos..])
-        } else if let Some(paren_pos) = line.find('(') {
-            (&line[..paren_pos].trim(), &line[paren_pos..])
-        } else {
-            return Err(format!("Invalid event format: {line}"));
-        };
-
-        // Parse fields
-        if rest.starts_with('{') {
-            // JSON-style: { field: value, ... }
-            let content = rest.trim_start_matches('{').trim_end_matches('}').trim();
-            let fields = Self::split_fields(content);
-
-            // Pre-allocate event with known capacity, skip Utc::now() syscall
-            let mut event =
-                Event::with_capacity_at(*event_type, fields.len(), chrono::DateTime::UNIX_EPOCH);
-
-            for field_str in &fields {
-                let field_str = field_str.trim();
-                if field_str.is_empty() {
-                    continue;
-                }
-
-                let colon_pos = field_str
-                    .find(':')
-                    .ok_or_else(|| format!("Invalid field format: {field_str}"))?;
-                let field_name = field_str[..colon_pos].trim();
-                let field_value = Self::parse_value(field_str[colon_pos + 1..].trim())?;
-                event
-                    .data
-                    .insert(intern_field_name(field_name), field_value);
-            }
-
-            Ok(event)
-        } else if rest.starts_with('(') {
-            // Positional: (value1, value2, ...)
-            let content = rest.trim_start_matches('(').trim_end_matches(')').trim();
-            let fields = Self::split_fields(content);
-
-            let mut event =
-                Event::with_capacity_at(*event_type, fields.len(), chrono::DateTime::UNIX_EPOCH);
-
-            for (i, value_str) in fields.iter().enumerate() {
-                let value_str = value_str.trim();
-                if value_str.is_empty() {
-                    continue;
-                }
-
-                let field_value = Self::parse_value(value_str)?;
-                event.data.insert(format!("field_{i}").into(), field_value);
-            }
-
-            Ok(event)
-        } else {
-            Ok(Event::new_at(*event_type, chrono::DateTime::UNIX_EPOCH))
-        }
-    }
-
-    /// Split fields by comma, respecting nested structures.
-    /// Uses byte-level scanning since all delimiters are ASCII.
-    /// Returns slices into the original content string to avoid allocations.
-    fn split_fields(content: &str) -> Vec<&str> {
-        let bytes = content.as_bytes();
-        let mut fields = Vec::new();
-        let mut field_start = 0;
-        let mut depth = 0i32;
-        let mut in_string = false;
-        let mut escape_next = false;
-
-        for i in 0..bytes.len() {
-            if escape_next {
-                escape_next = false;
-                continue;
-            }
-            match bytes[i] {
-                b'\\' => {
-                    escape_next = true;
-                }
-                b'"' => {
-                    in_string = !in_string;
-                }
-                b'{' | b'[' | b'(' if !in_string => {
-                    depth += 1;
-                }
-                b'}' | b']' | b')' if !in_string => {
-                    depth -= 1;
-                }
-                b',' if !in_string && depth == 0 => {
-                    let field = content[field_start..i].trim();
-                    if !field.is_empty() {
-                        fields.push(field);
-                    }
-                    field_start = i + 1;
-                }
-                _ => {}
-            }
-        }
-
-        let last = content[field_start..].trim();
-        if !last.is_empty() {
-            fields.push(last);
-        }
-
-        fields
-    }
-
-    /// Parse a value string into a Value
-    fn parse_value(s: &str) -> Result<Value, String> {
-        Self::parse_value_bounded(s, crate::limits::MAX_JSON_DEPTH)
-    }
-
-    /// Depth-bounded value parsing to prevent stack overflow on nested arrays.
-    fn parse_value_bounded(s: &str, depth: usize) -> Result<Value, String> {
-        let s = s.trim();
-
-        // Boolean
-        if s == "true" {
-            return Ok(Value::Bool(true));
-        }
-        if s == "false" {
-            return Ok(Value::Bool(false));
-        }
-
-        // Null
-        if s == "null" || s == "nil" {
-            return Ok(Value::Null);
-        }
-
-        // String (quoted) — require at least 2 chars for open+close quotes
-        if s.len() >= 2
-            && ((s.starts_with('"') && s.ends_with('"'))
-                || (s.starts_with('\'') && s.ends_with('\'')))
-        {
-            let inner = &s[1..s.len() - 1];
-            // Fast path: no escape sequences (common case) — zero allocations
-            if !inner.contains('\\') {
-                return Ok(Value::Str(inner.into()));
-            }
-            // Slow path: single-pass escape processing
-            let mut result = String::with_capacity(inner.len());
-            let mut chars = inner.chars();
-            while let Some(ch) = chars.next() {
-                if ch == '\\' {
-                    match chars.next() {
-                        Some('n') => result.push('\n'),
-                        Some('t') => result.push('\t'),
-                        Some('"') => result.push('"'),
-                        Some('\'') => result.push('\''),
-                        Some('\\') => result.push('\\'),
-                        Some(other) => {
-                            result.push('\\');
-                            result.push(other);
-                        }
-                        None => result.push('\\'),
-                    }
-                } else {
-                    result.push(ch);
-                }
-            }
-            return Ok(Value::Str(result.into()));
-        }
-
-        // Integer
-        if let Ok(i) = s.parse::<i64>() {
-            return Ok(Value::Int(i));
-        }
-
-        // Float, when finite. One past the floats or not a number (`inf`,
-        // `nan`, `1e400`) is read as the text it is, below.
-        if let Ok(f) = s.parse::<f64>() {
-            if f.is_finite() {
-                return Ok(Value::Float(f));
-            }
-        }
-
-        // Array [v1, v2, ...]
-        if s.starts_with('[') && s.ends_with(']') {
-            if depth == 0 {
-                return Err("Array nesting too deep".to_string());
-            }
-            let inner = &s[1..s.len() - 1];
-            let items: Result<Vec<Value>, String> = Self::split_fields(inner)
-                .iter()
-                .filter(|s| !s.is_empty())
-                .map(|item| Self::parse_value_bounded(item, depth - 1))
-                .collect();
-            return Ok(Value::array(items?));
-        }
-
-        // Unquoted string (identifier-like)
-        Ok(Value::Str(s.to_string().into()))
+        let mut lines = LineReader::new();
+        source
+            .lines()
+            .filter_map(|line| lines.next(line).transpose())
+            .collect()
     }
 
     /// Parse from a file path
@@ -435,247 +155,258 @@ impl EventFileParser {
         })
     }
 
-    /// Parse a single line (either .evt format or JSONL)
+    /// The event of one line, or `None` for a line that holds none: an empty
+    /// one, a comment, a `BATCH`.
     ///
-    /// In streaming mode, events get `Utc::now()` timestamps since there is
-    /// no batch-level timing context. Lines with `@Ns` timing prefixes are
-    /// parsed normally (the prefix is stripped and the event gets wall-clock time).
+    /// The line is read as the only one of a file: an event with no time of
+    /// its own is at the epoch.
     pub fn parse_line(line: &str) -> Result<Option<Event>, String> {
-        let line = line.trim();
-
-        // Skip empty lines and comments
-        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
-            return Ok(None);
-        }
-
-        // Skip BATCH directives (not meaningful in streaming mode)
-        if line.starts_with("BATCH") {
-            return Ok(None);
-        }
-
-        // Strip @Ns timing prefix if present (timing is wall-clock in streaming mode)
-        let line = if line.starts_with('@') {
-            let (_, rest) = Self::parse_timing_prefix(line)?;
-            rest.trim()
-        } else {
-            line
-        };
-
-        // Try JSONL format first: {"event_type": "X", "data": {...}} or Sysmon flat JSON
-        if line.starts_with('{') {
-            let event = Self::parse_jsonl_line(line)?;
-            // Preserve timestamp if extracted from JSON (e.g. Sysmon @timestamp);
-            // only override with wall-clock time for native JSONL without embedded timestamps.
-            return Ok(Some(event));
-        }
-
-        // Fall back to .evt format: EventType { field: value, ... }
-        let mut event = Self::parse_event_line(line)?;
-        event.timestamp = chrono::Utc::now();
-        Ok(Some(event))
-    }
-
-    /// Parse a JSONL line.
-    ///
-    /// Supports three formats, tried in this order:
-    /// 1. **Varpulis native**: `{"event_type": "X", "data": {...}}`
-    /// 2. **Flat JSONL with a `type`**: `{"type": "Login", "user": "..."}`.
-    /// 3. **Sysmon / Windows event log**: `{"EventID": 1, "Channel": "...", ...}`,
-    ///    typed from the EventID when no `event_type` or `type` says otherwise
-    ///    (`SysmonProcessCreate`, ..., `WinEvent4624`); EventID and Channel
-    ///    remain fields of the event.
-    fn parse_jsonl_line(line: &str) -> Result<Event, String> {
-        // Enforce payload size limit before parsing
-        if line.len() > crate::limits::MAX_EVENT_PAYLOAD_BYTES {
-            return Err(format!(
-                "JSONL line too large ({} bytes, max {})",
-                line.len(),
-                crate::limits::MAX_EVENT_PAYLOAD_BYTES
-            ));
-        }
-
-        let json: serde_json::Value =
-            serde_json::from_str(line).map_err(|e| format!("Invalid JSON: {e}"))?;
-
-        // 1. Varpulis native format: {"event_type": "X", "data": {...}}
-        if let Some(event_type) = json.get("event_type").and_then(|v| v.as_str()) {
-            let mut event = Event::new(event_type);
-            if let Some(data) = json.get("data").and_then(|v| v.as_object()) {
-                for (key, value) in data.iter().take(crate::limits::MAX_FIELDS_PER_EVENT) {
-                    event
-                        .data
-                        .insert(key.as_str().into(), Self::json_to_value(value));
-                }
-            }
-            // Honor optional top-level @timestamp / UtcTime / TimeCreated so
-            // benchmarks and replays can preserve event-time. Without this,
-            // time-based windows would never advance because every event
-            // would get Utc::now() (cf. backpressure-fix benchmark work).
-            Self::apply_json_timestamp(&json, &mut event);
-            return Ok(event);
-        }
-
-        // 2. Generic flat JSONL with a "type" field. An explicit type wins over
-        //    the EventID guess below, so a Windows line can be tagged with the
-        //    type the program reads (`{"type": "WindowsSecurity", "EventID": 4625}`).
-        if let Some(event_type) = json.get("type").and_then(|v| v.as_str()) {
-            let mut event = Event::new(event_type);
-            Self::promote_flat_json_fields(&json, &mut event);
-            Self::apply_json_timestamp(&json, &mut event);
-            return Ok(event);
-        }
-
-        // 3. Sysmon / Windows Event Log format: {"EventID": N, "Channel": "...", ...}
-        if let Some(event_id) = json.get("EventID").and_then(|v| v.as_i64()) {
-            let channel = json.get("Channel").and_then(|v| v.as_str()).unwrap_or("");
-            let event_type = if channel.contains("Sysmon") {
-                match event_id {
-                    1 => "SysmonProcessCreate".to_string(),
-                    2 => "SysmonFileCreateTime".to_string(),
-                    3 => "SysmonNetworkConnect".to_string(),
-                    5 => "SysmonProcessTerminate".to_string(),
-                    7 => "SysmonImageLoad".to_string(),
-                    8 => "SysmonCreateRemoteThread".to_string(),
-                    10 => "SysmonProcessAccess".to_string(),
-                    11 => "SysmonFileCreate".to_string(),
-                    12 => "SysmonRegistryAddDel".to_string(),
-                    13 => "SysmonRegistryValueSet".to_string(),
-                    15 => "SysmonFileCreateStreamHash".to_string(),
-                    17 => "SysmonPipeCreated".to_string(),
-                    18 => "SysmonPipeConnected".to_string(),
-                    22 => "SysmonDnsQuery".to_string(),
-                    23 => "SysmonFileDelete".to_string(),
-                    other => format!("Sysmon{other}"),
-                }
-            } else {
-                format!("WinEvent{event_id}")
-            };
-
-            let mut event = Event::new(&*event_type);
-
-            // Promote all top-level fields except metadata
-            Self::promote_flat_json_fields(&json, &mut event);
-
-            // Extract timestamp from Sysmon/Windows fields
-            Self::apply_json_timestamp(&json, &mut event);
-            return Ok(event);
-        }
-
-        Err(
-            "Missing event_type field (expected 'event_type', 'EventID'+'Channel', or 'type')"
-                .to_string(),
-        )
-    }
-
-    /// Give `event`, once its fields are in, the time of its JSON fields.
-    ///
-    /// The time is read as every decoder reads it
-    /// ([`varpulis_core::event_time`]). A `@time_unreadable: true` among
-    /// the fields, at the top level or in `data`, makes it unreadable.
-    fn apply_json_timestamp(json: &serde_json::Value, event: &mut Event) {
-        if let Some(obj) = json.as_object() {
-            let time = varpulis_core::event_time::json_event_time(obj);
-            varpulis_core::event_time::stamp(
-                event,
-                varpulis_core::event_time::flagged(event.time_unreadable(), time),
-            );
-        }
-    }
-
-    /// Promote all top-level JSON keys as event fields, skipping metadata keys.
-    /// String values that look like pure integers (e.g. "8524") are coerced to
-    /// `Value::Int` so VPL comparisons like `DestinationPort == 445` work with
-    /// data sources that serialize numbers as strings (e.g. NXLog/MORDOR).
-    fn promote_flat_json_fields(json: &serde_json::Value, event: &mut Event) {
-        // Routing keys only. `EventID` and `Channel` stay: rules test them, and
-        // the decoder a live source uses (`varpulis_core::decode`) keeps them.
-        static SKIP_KEYS: &[&str] = &["@timestamp", "@version", "type", "event_type"];
-
-        if let Some(obj) = json.as_object() {
-            for (key, value) in obj.iter().take(crate::limits::MAX_FIELDS_PER_EVENT) {
-                if !SKIP_KEYS.contains(&key.as_str()) {
-                    let v = Self::json_to_value_coerced(value);
-                    event.data.insert(intern_field_name(key), v);
-                }
-            }
-        }
-    }
-
-    /// Like `json_to_value` but coerces string values that look like pure
-    /// integers (e.g. "8524", "-1") to `Value::Int`. Hex strings like "0x1010"
-    /// and floats like "3.14" are kept as strings to preserve their format.
-    fn json_to_value_coerced(v: &serde_json::Value) -> Value {
-        if let Some(s) = v.as_str() {
-            if !s.is_empty() && s.len() <= 19 {
-                if let Ok(n) = s.parse::<i64>() {
-                    return Value::Int(n);
-                }
-            }
-            return Self::json_to_value(v);
-        }
-        Self::json_to_value(v)
-    }
-
-    /// Convert serde_json::Value to varpulis Value (depth-bounded to prevent stack overflow)
-    fn json_to_value(v: &serde_json::Value) -> Value {
-        Self::json_to_value_bounded(v, crate::limits::MAX_JSON_DEPTH)
-    }
-
-    fn json_to_value_bounded(v: &serde_json::Value, depth: usize) -> Value {
-        if depth == 0 {
-            return Value::Null;
-        }
-        match v {
-            serde_json::Value::Null => Value::Null,
-            serde_json::Value::Bool(b) => Value::Bool(*b),
-            serde_json::Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    Value::Int(i)
-                } else if let Some(f) = n.as_f64() {
-                    Value::Float(f)
-                } else {
-                    Value::Null
-                }
-            }
-            serde_json::Value::String(s) => {
-                if s.len() > crate::limits::MAX_STRING_VALUE_BYTES {
-                    let truncated =
-                        &s[..s.floor_char_boundary(crate::limits::MAX_STRING_VALUE_BYTES)];
-                    Value::Str(truncated.into())
-                } else {
-                    Value::Str(s.clone().into())
-                }
-            }
-            serde_json::Value::Array(arr) => {
-                let capped = arr.len().min(crate::limits::MAX_ARRAY_ELEMENTS);
-                Value::array(
-                    arr.iter()
-                        .take(capped)
-                        .map(|v| Self::json_to_value_bounded(v, depth - 1))
-                        .collect(),
-                )
-            }
-            serde_json::Value::Object(obj) => {
-                let mut map: IndexMap<std::sync::Arc<str>, Value, FxBuildHasher> =
-                    IndexMap::with_hasher(FxBuildHasher);
-                for (k, v) in obj.iter().take(crate::limits::MAX_FIELDS_PER_EVENT) {
-                    map.insert(k.as_str().into(), Self::json_to_value_bounded(v, depth - 1));
-                }
-                Value::map(map)
-            }
-        }
+        let timed = LineReader::new().read(line)?;
+        Ok(timed.map(|timed| timed.event))
     }
 }
 
-/// Streaming event file reader - reads events one at a time without loading entire file
+/// Reads the lines of a file, one after the other.
+struct LineReader {
+    decoder: EventDecoder,
+    /// The lines read.
+    lines: usize,
+    /// The clock of the file.
+    clock: DateTime<Utc>,
+    /// Whether the line that has the clock's time is an `@` or a `BATCH`
+    /// outside the range of the engine's clocks: `clock` is then the last
+    /// time inside it.
+    out_of_range: bool,
+    /// Whether a `BATCH` was read: the clock then comes before the time an
+    /// event's fields give.
+    batch: bool,
+    /// The offset of the last `@` or `BATCH`.
+    offset_ms: u64,
+}
+
+impl LineReader {
+    const fn new() -> Self {
+        Self {
+            decoder: EventDecoder::new(),
+            lines: 0,
+            clock: DateTime::UNIX_EPOCH,
+            out_of_range: false,
+            batch: false,
+            offset_ms: 0,
+        }
+    }
+
+    /// [`LineReader::read`], with the number of the line in the error.
+    fn next(&mut self, line: &str) -> Result<Option<TimedEvent>, String> {
+        self.read(line)
+            .map_err(|e| format!("Error at line {}: {e}", self.lines))
+    }
+
+    /// The event of the file's next line, if it holds one.
+    fn read(&mut self, line: &str) -> Result<Option<TimedEvent>, String> {
+        self.lines += 1;
+        // The mark some editors put at the start of a file is no part of it.
+        let line = match line.strip_prefix('\u{feff}') {
+            Some(line) if self.lines == 1 => line,
+            _ => line,
+        };
+        let line = line.trim();
+        if line.is_empty() || scanner::is_comment(line) {
+            return Ok(None);
+        }
+        if line.len() > MAX_LINE_LENGTH {
+            return Err(format!(
+                "a line of {} bytes, past the limit of {MAX_LINE_LENGTH}",
+                line.len()
+            ));
+        }
+        if let Some(offset_ms) = batch_offset(line)? {
+            self.move_clock(offset_ms);
+            self.batch = true;
+            return Ok(None);
+        }
+        let (line, at_clock) = match line.strip_prefix('@') {
+            Some(timed) => {
+                let (offset_ms, event) = split_time(timed)?;
+                self.move_clock(offset_ms);
+                (event, true)
+            }
+            None => (line, self.batch),
+        };
+        let hint = if at_clock {
+            TimeHint::Override(self.clock)
+        } else {
+            TimeHint::None
+        };
+        let (mut event, taken) = if line.starts_with('{') {
+            self.json_event(line, hint)?
+        } else {
+            own_form_event(line, hint)?
+        };
+        if let TimeTaken::Fields(EventTime::At(time)) = taken {
+            self.clock = time;
+            self.out_of_range = false;
+        } else {
+            event.timestamp = self.clock;
+            if self.out_of_range {
+                stamp(&mut event, EventTime::Unreadable);
+            }
+        }
+        Ok(Some(TimedEvent {
+            event,
+            time_offset_ms: self.offset_ms,
+        }))
+    }
+
+    /// Put the clock at `offset_ms` after the epoch.
+    fn move_clock(&mut self, offset_ms: u64) {
+        let time = i64::try_from(offset_ms)
+            .ok()
+            .and_then(DateTime::from_timestamp_millis)
+            .filter(|time| varpulis_core::time_range::holds(*time));
+        self.out_of_range = time.is_none();
+        self.clock = time.unwrap_or(self.clock);
+        self.offset_ms = offset_ms;
+    }
+
+    /// The event of a JSON line, as a host reads it, and where its time came
+    /// from.
+    fn json_event(&mut self, line: &str, hint: TimeHint) -> Result<(Event, TimeTaken), String> {
+        self.decoder
+            .decode_typed_by(line.as_bytes(), hint, other_event_type)
+            .map_err(|e| format!("Invalid JSON: {e}"))?
+            .ok_or_else(|| {
+                "Missing event_type field (or a text under 'type', or an 'EventID')".to_string()
+            })
+    }
+}
+
+/// The event of a line in the file's own form, and where its time came from:
+/// `hint` and its fields are weighed as a decoder weighs them.
+fn own_form_event(line: &str, hint: TimeHint) -> Result<(Event, TimeTaken), String> {
+    let mut event = scanner::event(line)?;
+    let taken = take_time(hint, event.time_unreadable(), || {
+        event_time(|_, name| event.data.get(name).map(TimeValue::of))
+    });
+    match taken {
+        TimeTaken::Fields(time) => stamp(&mut event, time),
+        // The event has the hint's time, and no mark of having none.
+        _ if event.time_unreadable() => {
+            event.data.shift_remove(TIME_UNREADABLE_FIELD);
+        }
+        _ => {}
+    }
+    Ok((event, taken))
+}
+
+/// The offset a `BATCH` line gives, in milliseconds, or `None` for a line
+/// whose first word is another.
+fn batch_offset(line: &str) -> Result<Option<u64>, String> {
+    let Some(rest) = line.strip_prefix("BATCH") else {
+        return Ok(None);
+    };
+    if rest.starts_with(scanner::is_name_char) {
+        return Ok(None);
+    }
+    let rest = rest.trim_start();
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let (offset, after) = rest.split_at(end);
+    let after = after.trim_start();
+    match offset.parse() {
+        Ok(offset) if after.is_empty() || scanner::is_comment(after) => Ok(Some(offset)),
+        _ => Err(format!(
+            "Invalid BATCH time: expected milliseconds, as in `BATCH 100`, found `{}`",
+            scanner::excerpt(rest)
+        )),
+    }
+}
+
+/// The offset and the event of `5s Type { ... }`, what stands after an `@`.
+/// The unit is `ms`, `s` or `m`, and milliseconds without one.
+fn split_time(timed: &str) -> Result<(u64, &str), String> {
+    let (time, event) = timed
+        .split_once(char::is_whitespace)
+        .ok_or("expected an event after its `@` time")?;
+    let digits = time
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(time.len());
+    let (count, unit) = time.split_at(digits);
+    let unit_ms = match unit {
+        "" | "ms" => Some(1),
+        "s" => Some(1_000),
+        "m" => Some(60_000),
+        _ => None,
+    };
+    let offset_ms = count
+        .parse::<u64>()
+        .ok()
+        .and_then(|count| count.checked_mul(unit_ms?));
+    match offset_ms {
+        Some(offset_ms) => Ok((offset_ms, event.trim_start())),
+        None => Err(format!(
+            "Invalid timing value: expected `@100ms`, `@5s` or `@2m`, found `@{}`",
+            scanner::excerpt(time)
+        )),
+    }
+}
+
+/// The type that the fields of a JSON line name without an `event_type`: the
+/// text under `type`, or that of a Windows event.
+fn other_event_type(event: &Event) -> Option<Arc<str>> {
+    if let Some(event_type) = event.get_str("type") {
+        return Some(event_type.into());
+    }
+    let id = match event.get("EventID")? {
+        Value::Int(id) => *id,
+        // Some exporters write it as a string.
+        Value::Str(id) => id.parse().ok()?,
+        _ => return None,
+    };
+    let channel = event.get_str("Channel").unwrap_or_default();
+    Some(windows_event_type(id, channel).into())
+}
+
+/// The type of a Windows event: the event `id` of the log `channel`.
+fn windows_event_type(id: i64, channel: &str) -> String {
+    if !channel.contains("Sysmon") {
+        return format!("WinEvent{id}");
+    }
+    let name = match id {
+        1 => "ProcessCreate",
+        2 => "FileCreateTime",
+        3 => "NetworkConnect",
+        5 => "ProcessTerminate",
+        7 => "ImageLoad",
+        8 => "CreateRemoteThread",
+        10 => "ProcessAccess",
+        11 => "FileCreate",
+        12 => "RegistryAddDel",
+        13 => "RegistryValueSet",
+        15 => "FileCreateStreamHash",
+        17 => "PipeCreated",
+        18 => "PipeConnected",
+        22 => "DnsQuery",
+        23 => "FileDelete",
+        _ => return format!("Sysmon{id}"),
+    };
+    format!("Sysmon{name}")
+}
+
+/// Reads an event file one event at a time, without holding the file.
+///
+/// The events are those of [`EventFileParser::parse`], and an error names
+/// its line.
 pub struct StreamingEventReader<R: std::io::BufRead> {
     reader: R,
     line_buffer: String,
+    lines: LineReader,
     events_read: usize,
 }
 
-impl<R: std::io::BufRead> std::fmt::Debug for StreamingEventReader<R> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<R: std::io::BufRead> fmt::Debug for StreamingEventReader<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StreamingEventReader")
             .field("events_read", &self.events_read)
             .finish_non_exhaustive()
@@ -683,10 +414,12 @@ impl<R: std::io::BufRead> std::fmt::Debug for StreamingEventReader<R> {
 }
 
 impl<R: std::io::BufRead> StreamingEventReader<R> {
+    /// A reader of the event file `reader` gives.
     pub const fn new(reader: R) -> Self {
         Self {
             reader,
             line_buffer: String::new(),
+            lines: LineReader::new(),
             events_read: 0,
         }
     }
@@ -695,13 +428,23 @@ impl<R: std::io::BufRead> StreamingEventReader<R> {
     pub const fn events_read(&self) -> usize {
         self.events_read
     }
+
+    /// The events read so far from JSON lines with something of theirs left
+    /// out for going past a limit of an input
+    /// ([`EventDecoder::inputs_cut`]).
+    ///
+    /// The program they are given to does not know of it: whoever reads a
+    /// file for it adds this to the loss counters.
+    pub fn inputs_cut(&self) -> u64 {
+        self.lines.decoder.inputs_cut()
+    }
 }
 
-impl StreamingEventReader<std::io::BufReader<std::fs::File>> {
+impl StreamingEventReader<std::io::BufReader<fs::File>> {
     /// Create a streaming reader from a file path with large buffer for performance
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, String> {
         let file =
-            std::fs::File::open(path.as_ref()).map_err(|e| format!("Failed to open file: {e}"))?;
+            fs::File::open(path.as_ref()).map_err(|e| format!("Failed to open file: {e}"))?;
         // Use 64KB buffer for better I/O performance
         Ok(Self::new(std::io::BufReader::with_capacity(
             64 * 1024,
@@ -718,28 +461,18 @@ impl<R: std::io::BufRead> Iterator for StreamingEventReader<R> {
             self.line_buffer.clear();
             match self.reader.read_line(&mut self.line_buffer) {
                 Ok(0) => return None, // EOF
-                Ok(_) => {
-                    // Enforce line length limit to prevent OOM from single huge lines
-                    if self.line_buffer.len() > crate::limits::MAX_LINE_LENGTH {
-                        tracing::warn!(
-                            len = self.line_buffer.len(),
-                            "Skipping oversized line ({} bytes, max {})",
-                            self.line_buffer.len(),
-                            crate::limits::MAX_LINE_LENGTH
-                        );
-                        self.line_buffer.clear();
-                        continue;
+                Ok(_) => match self.lines.next(&self.line_buffer) {
+                    Ok(Some(timed)) => {
+                        self.events_read += 1;
+                        return Some(Ok(timed.event));
                     }
-                    match EventFileParser::parse_line(&self.line_buffer) {
-                        Ok(Some(event)) => {
-                            self.events_read += 1;
-                            return Some(Ok(event));
-                        }
-                        Ok(None) => continue, // Skip empty/comment lines
-                        Err(e) => return Some(Err(e)),
-                    }
+                    Ok(None) => {} // An empty line, a comment, a BATCH
+                    Err(e) => return Some(Err(e)),
+                },
+                Err(e) => {
+                    let line = self.lines.lines + 1;
+                    return Some(Err(format!("Error at line {line}: {e}")));
                 }
-                Err(e) => return Some(Err(format!("Read error: {e}"))),
             }
         }
     }
@@ -828,6 +561,13 @@ impl EventFilePlayer {
 mod tests {
     use super::*;
 
+    /// The event of a line, which holds one.
+    fn event_of(line: &str) -> Event {
+        EventFileParser::parse_line(line)
+            .unwrap_or_else(|e| panic!("{line}: {e}"))
+            .unwrap_or_else(|| panic!("{line}: no event"))
+    }
+
     #[test]
     fn test_parse_simple_event() {
         let source = r#"
@@ -875,22 +615,6 @@ mod tests {
 
         assert_eq!(events[3].time_offset_ms, 200);
         assert_eq!(&*events[3].event.event_type, "Confirmation");
-    }
-
-    #[test]
-    fn test_parse_positional_format() {
-        let source = r#"
-            StockPrice("AAPL", 150.5)
-        "#;
-
-        let events = EventFileParser::parse(source).unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(&*events[0].event.event_type, "StockPrice");
-        assert_eq!(
-            events[0].event.get("field_0"),
-            Some(&Value::Str("AAPL".into()))
-        );
-        assert_eq!(events[0].event.get("field_1"), Some(&Value::Float(150.5)));
     }
 
     #[test]
@@ -988,17 +712,18 @@ mod tests {
         assert_eq!(events[0].event.get("other"), Some(&Value::Null));
     }
 
+    /// A string in quotes is what is between them, as in a program.
     #[test]
-    fn test_parse_escape_sequences() {
+    fn a_backslash_stays_a_backslash() {
         let source = r#"
-            Message { text: "Hello\nWorld", path: "C:\\Users\\test" }
+            Message { text: "Hello\nWorld", path: 'C:\Users\test', image: C:\temp\new.exe }
         "#;
 
         let events = EventFileParser::parse(source).unwrap();
-        let text = events[0].event.get("text").unwrap();
-        if let Value::Str(s) = text {
-            assert!(s.contains('\n'));
-        }
+        let event = &events[0].event;
+        assert_eq!(event.get_str("text"), Some(r"Hello\nWorld"));
+        assert_eq!(event.get_str("path"), Some(r"C:\Users\test"));
+        assert_eq!(event.get_str("image"), Some(r"C:\temp\new.exe"));
     }
 
     #[test]
@@ -1043,13 +768,12 @@ mod tests {
     }
 
     /// A value that reads as a float past the floats or not a number is
-    /// read as its text, in both forms of a line; a finite float as one.
+    /// read as its text; a finite float as one.
     #[test]
     fn a_number_that_is_not_finite_is_read_as_its_text() {
         for word in ["inf", "-inf", "nan", "NaN", "Infinity", "1e400", "-1e400"] {
             let events =
-                EventFileParser::parse(&format!("Data {{ v: {word}, w: 1e300 }}\nData({word})"))
-                    .unwrap();
+                EventFileParser::parse(&format!("Data {{ v: {word}, w: 1e300 }}")).unwrap();
             assert_eq!(
                 events[0].event.get("v"),
                 Some(&Value::Str(word.into())),
@@ -1058,11 +782,6 @@ mod tests {
             assert_eq!(
                 events[0].event.get("w"),
                 Some(&Value::Float(1e300)),
-                "{word}"
-            );
-            assert_eq!(
-                events[1].event.get("field_0"),
-                Some(&Value::Str(word.into())),
                 "{word}"
             );
         }
@@ -1139,13 +858,6 @@ mod tests {
         let events = EventFileParser::parse(source).unwrap();
         assert_eq!(events.len(), 1);
         assert!(events[0].event.data.is_empty());
-    }
-
-    #[test]
-    fn test_parse_semicolon_terminated() {
-        let source = "Event { x: 1 };";
-        let events = EventFileParser::parse(source).unwrap();
-        assert_eq!(events.len(), 1);
     }
 
     #[test]
@@ -1234,7 +946,7 @@ mod tests {
     #[test]
     fn test_parse_sysmon_process_create() {
         let line = r#"{"EventID": 1, "Channel": "Microsoft-Windows-Sysmon/Operational", "Image": "C:\\Windows\\System32\\cmd.exe", "CommandLine": "cmd.exe /c whoami", "ParentImage": "C:\\Windows\\explorer.exe", "User": "CORP\\admin", "Hostname": "WS01", "ProcessId": 1234}"#;
-        let event = EventFileParser::parse_jsonl_line(line).unwrap();
+        let event = event_of(line);
         assert_eq!(event.event_type.as_ref(), "SysmonProcessCreate");
         assert_eq!(
             event.get_str("Image"),
@@ -1249,10 +961,7 @@ mod tests {
         assert_eq!(event.get_str("Hostname"), Some("WS01"));
         assert_eq!(event.get_int("ProcessId"), Some(1234));
         // EventID and Channel type the event and stay fields of it: detection
-        // rules test them (`EventID == 4625`, Sigma's `EventID: 4625`), and
-        // the engine's own JSON decoder, the one Vejas feeds, keeps them. They
-        // used to be dropped here, so such a rule fired on the bus and never
-        // in `varpulis simulate`.
+        // rules test them (`EventID == 4625`, Sigma's `EventID: 4625`).
         assert_eq!(event.get_int("EventID"), Some(1));
         assert_eq!(
             event.get_str("Channel"),
@@ -1264,17 +973,75 @@ mod tests {
     fn an_explicit_type_wins_over_the_event_id_guess() {
         // A Windows Security line tagged with the type the program reads.
         let line = r#"{"type": "WindowsSecurity", "EventID": 4625, "Channel": "Security", "IpAddress": "10.0.0.66"}"#;
-        let event = EventFileParser::parse_jsonl_line(line).unwrap();
+        let event = event_of(line);
         assert_eq!(event.event_type.as_ref(), "WindowsSecurity");
         assert_eq!(event.get_int("EventID"), Some(4625));
         assert_eq!(event.get_str("Channel"), Some("Security"));
-        assert!(event.data.get("type").is_none(), "the type is not a field");
+        assert_eq!(event.get_str("type"), Some("WindowsSecurity"));
+    }
+
+    /// A text under `event_type` names the type, as for a host; without one,
+    /// a text under `type`, then the number of a Windows event.
+    #[test]
+    fn what_names_the_type_of_a_json_line() {
+        for (line, event_type) in [
+            (r#"{"event_type": "A", "type": "B", "EventID": 1}"#, "A"),
+            (r#"{"type": "B", "event_type": "A"}"#, "A"),
+            (r#"{"event_type": "A", "event_type": 5, "type": "B"}"#, "A"),
+            (r#"{"event_type": "", "type": "B"}"#, ""),
+            (r#"{"event_type": 5, "type": "B", "EventID": 1}"#, "B"),
+            (r#"{"event_type": null, "type": "B"}"#, "B"),
+            (r#"{"type": "B", "type": "C"}"#, "C"),
+            (r#"{"type": 5, "EventID": 1}"#, "WinEvent1"),
+            (
+                r#"{"type": {"type": "B"}, "EventID": 4624}"#,
+                "WinEvent4624",
+            ),
+        ] {
+            assert_eq!(&*event_of(line).event_type, event_type, "{line}");
+        }
+    }
+
+    /// A line is read by the decoder alone: whatever it can take under any
+    /// name, the line can hold.
+    #[test]
+    fn a_line_holds_what_the_decoder_takes() {
+        let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        let digits = "9".repeat(400);
+        for value in [deep, digits] {
+            let line =
+                format!(r#"{{"event_type": "A", "type": {value}, "Channel": {value}, "n": 1}}"#);
+            let event = event_of(&line);
+            assert_eq!(&*event.event_type, "A");
+            assert_eq!(event.get_int("n"), Some(1));
+        }
+    }
+
+    /// An `EventID` written as a string names the type as the number does,
+    /// and stays the string it is.
+    #[test]
+    fn an_event_id_in_a_string_names_the_type() {
+        for (line, event_type) in [
+            (
+                r#"{"EventID": "1", "Channel": "Microsoft-Windows-Sysmon/Operational"}"#,
+                "SysmonProcessCreate",
+            ),
+            (
+                r#"{"EventID": "4624", "Channel": "Security"}"#,
+                "WinEvent4624",
+            ),
+            (r#"{"EventID": "4624"}"#, "WinEvent4624"),
+        ] {
+            let event = event_of(line);
+            assert_eq!(&*event.event_type, event_type, "{line}");
+            assert!(event.get_str("EventID").is_some(), "{line}");
+        }
     }
 
     #[test]
     fn test_parse_sysmon_network_connect() {
         let line = r#"{"EventID": 3, "Channel": "Microsoft-Windows-Sysmon/Operational", "Image": "C:\\Windows\\System32\\svchost.exe", "SourceIp": "10.0.0.5", "DestinationIp": "192.168.1.100", "DestinationPort": 445, "Protocol": "tcp", "Hostname": "WS01"}"#;
-        let event = EventFileParser::parse_jsonl_line(line).unwrap();
+        let event = event_of(line);
         assert_eq!(event.event_type.as_ref(), "SysmonNetworkConnect");
         assert_eq!(event.get_str("SourceIp"), Some("10.0.0.5"));
         assert_eq!(event.get_str("DestinationIp"), Some("192.168.1.100"));
@@ -1285,7 +1052,7 @@ mod tests {
     #[test]
     fn test_parse_sysmon_process_access() {
         let line = r#"{"EventID": 10, "Channel": "Microsoft-Windows-Sysmon/Operational", "SourceImage": "C:\\tools\\mimikatz.exe", "TargetImage": "C:\\Windows\\System32\\lsass.exe", "GrantedAccess": "0x1010"}"#;
-        let event = EventFileParser::parse_jsonl_line(line).unwrap();
+        let event = event_of(line);
         assert_eq!(event.event_type.as_ref(), "SysmonProcessAccess");
         assert_eq!(
             event.get_str("TargetImage"),
@@ -1297,7 +1064,7 @@ mod tests {
     #[test]
     fn test_parse_sysmon_file_create() {
         let line = r#"{"EventID": 11, "Channel": "Microsoft-Windows-Sysmon/Operational", "Image": "C:\\Windows\\System32\\cmd.exe", "TargetFilename": "C:\\temp\\data.zip"}"#;
-        let event = EventFileParser::parse_jsonl_line(line).unwrap();
+        let event = event_of(line);
         assert_eq!(event.event_type.as_ref(), "SysmonFileCreate");
         assert_eq!(event.get_str("TargetFilename"), Some("C:\\temp\\data.zip"));
     }
@@ -1305,7 +1072,7 @@ mod tests {
     #[test]
     fn test_parse_sysmon_registry_value_set() {
         let line = r#"{"EventID": 13, "Channel": "Microsoft-Windows-Sysmon/Operational", "Image": "C:\\Windows\\regedit.exe", "TargetObject": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\\backdoor", "Details": "C:\\malware\\payload.exe"}"#;
-        let event = EventFileParser::parse_jsonl_line(line).unwrap();
+        let event = event_of(line);
         assert_eq!(event.event_type.as_ref(), "SysmonRegistryValueSet");
         assert!(event.get_str("TargetObject").unwrap().contains("\\Run\\"));
     }
@@ -1313,7 +1080,7 @@ mod tests {
     #[test]
     fn test_parse_sysmon_unknown_event_id() {
         let line = r#"{"EventID": 99, "Channel": "Microsoft-Windows-Sysmon/Operational", "SomeField": "value"}"#;
-        let event = EventFileParser::parse_jsonl_line(line).unwrap();
+        let event = event_of(line);
         assert_eq!(event.event_type.as_ref(), "Sysmon99");
         assert_eq!(event.get_str("SomeField"), Some("value"));
     }
@@ -1321,52 +1088,345 @@ mod tests {
     #[test]
     fn test_parse_winevent_non_sysmon() {
         let line = r#"{"EventID": 4624, "Channel": "Security", "LogonType": 3, "TargetUserName": "admin"}"#;
-        let event = EventFileParser::parse_jsonl_line(line).unwrap();
+        let event = event_of(line);
         assert_eq!(event.event_type.as_ref(), "WinEvent4624");
         assert_eq!(event.get_int("LogonType"), Some(3));
         assert_eq!(event.get_str("TargetUserName"), Some("admin"));
     }
 
     #[test]
-    fn jsonl_reads_the_time_as_every_decoder_does() {
-        let at = |line: &str| {
-            EventFileParser::parse_jsonl_line(line)
-                .unwrap()
-                .timestamp
-                .timestamp_millis()
-        };
-        assert_eq!(
-            at(r#"{"type": "A", "k": "x", "timestamp": "2026-11-29T10:00:01Z"}"#),
-            1_795_946_401_000
-        );
-        assert_eq!(
-            at(r#"{"type": "A", "k": "y", "timestamp": 1795946402000}"#),
-            1_795_946_402_000
-        );
-        assert_eq!(
-            at(r#"{"event_type": "A", "ts": 1795946403000, "data": {"k": "z"}}"#),
-            1_795_946_403_000
-        );
-        let event = EventFileParser::parse_jsonl_line(r#"{"type": "A", "timestamp": "yesterday"}"#)
-            .unwrap();
-        assert!(event.time_unreadable());
-
-        // The field an engine writes on an event it read no time for: the
-        // event is placed at its arrival, whatever its time fields say.
-        for line in [
-            r#"{"type": "A", "timestamp": "2020-01-01T00:00:01Z", "@time_unreadable": true}"#,
-            r#"{"event_type": "A", "ts": 1577836801000, "data": {"@time_unreadable": true}}"#,
-            r#"{"event_type": "A", "ts": 1577836801000, "@time_unreadable": true, "data": {}}"#,
+    fn the_fields_give_the_time_as_every_decoder_reads_it() {
+        for (json, own, time) in [
+            (
+                r#""timestamp": "2026-11-29T10:00:01Z""#,
+                r#"timestamp: "2026-11-29T10:00:01Z""#,
+                Some(1_795_946_401_000),
+            ),
+            (
+                r#""timestamp": 1795946402000"#,
+                "timestamp: 1795946402000",
+                Some(1_795_946_402_000),
+            ),
+            (
+                r#""ts": 1795946403000"#,
+                "ts: 1795946403000",
+                Some(1_795_946_403_000),
+            ),
+            (
+                r#""ts": 1795946403000, "timestamp": 1000"#,
+                "ts: 1795946403000, timestamp: 1000",
+                Some(1000),
+            ),
+            (
+                r#""ts": 1, "@timestamp": "1970-01-01T00:00:02Z""#,
+                r#"ts: 1, "@timestamp": "1970-01-01T00:00:02Z""#,
+                Some(2000),
+            ),
+            // No accepted form: the event is marked.
+            (r#""timestamp": "yesterday""#, "timestamp: yesterday", None),
+            (r#""ts": "1000""#, r#"ts: "1000""#, None),
+            (r#""ts": 1000.5"#, "ts: 1000.5", None),
+            // The mark an engine writes on an event it read no time for.
+            (
+                r#""ts": 1000, "@time_unreadable": true"#,
+                "ts: 1000, @time_unreadable: true",
+                None,
+            ),
+            // Any other value of it marks nothing.
+            (
+                r#""ts": 1000, "@time_unreadable": "yes""#,
+                "ts: 1000, @time_unreadable: yes",
+                Some(1000),
+            ),
+            // A time under `data` is a field of a field.
+            (r#""data": {"ts": 1000}"#, "data: {ts: 1000}", Some(0)),
         ] {
-            let event = EventFileParser::parse_jsonl_line(line).unwrap();
-            assert!(event.time_unreadable(), "{line}");
-            assert!(event.timestamp.year() > 2020, "{line}");
+            let json = event_of(&format!(r#"{{"event_type": "A", {json}}}"#));
+            assert_eq!(json.time_millis(), time, "{json:?}");
+            let own = event_of(&format!("A {{ {own} }}"));
+            assert_eq!(own.time_millis(), time, "{own:?}");
         }
-        // Any other value of it marks nothing.
+    }
+
+    /// The number `n` and the time of each event of a file, `None` for no
+    /// usable time.
+    fn times(source: &str) -> Vec<(i64, Option<i64>)> {
+        let events = EventFileParser::parse(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        let read: Vec<_> = events
+            .iter()
+            .map(|t| (t.event.get_int("n").unwrap(), t.event.time_millis()))
+            .collect();
+        // One event at a time gives the same ones.
+        let mut one_by_one = StreamingEventReader::new(source.as_bytes());
+        let again: Vec<Event> = one_by_one.by_ref().map(Result::unwrap).collect();
+        let events: Vec<Event> = events.into_iter().map(|t| t.event).collect();
+        assert_eq!(format!("{again:?}"), format!("{events:?}"));
+        assert_eq!(one_by_one.events_read(), events.len());
+        read
+    }
+
+    /// The clock of a file: each event with its number and its time, one line
+    /// after the other.
+    #[test]
+    fn a_line_without_a_time_is_at_the_time_of_the_last_one() {
+        let at = |n: i64, ms: i64| (n, Some(ms));
+
+        // The epoch, until a line has a time.
         assert_eq!(
-            at(r#"{"type": "A", "ts": 1577836801000, "@time_unreadable": "yes"}"#),
-            1_577_836_801_000
+            times("A { n: 1 }\n{\"type\": \"A\", \"n\": 2}\n@100s A { n: 3 }\nA { n: 4 }\n"),
+            [at(1, 0), at(2, 0), at(3, 100_000), at(4, 100_000)]
         );
+        // In both forms, and whatever gives the time.
+        assert_eq!(
+            times(
+                r#"
+                {"event_type": "A", "n": 1, "ts": 5000}
+                {"event_type": "A", "n": 2}
+                A { n: 3 }
+                A { n: 4, timestamp: "1970-01-01T00:00:07Z" }
+                {"type": "A", "n": 5}
+                @9000 {"type": "A", "n": 6, "ts": 1}
+                {"type": "A", "n": 7}
+                A { n: 8, ts: 3000 }
+                A { n: 9 }
+                "#
+            ),
+            [
+                at(1, 5000),
+                at(2, 5000),
+                at(3, 5000),
+                at(4, 7000),
+                at(5, 7000),
+                at(6, 9000),
+                at(7, 9000),
+                at(8, 3000),
+                at(9, 3000),
+            ]
+        );
+        // Once the file has a `BATCH`, the events' own times give way to it,
+        // at 0 too; an `@` still moves the clock.
+        assert_eq!(
+            times(
+                r#"
+                A { n: 1, ts: 500 }
+                BATCH 0
+                {"type": "A", "n": 2, "ts": 1795946403000}
+                A { n: 3, ts: 1795946403000 }
+                BATCH 100 # a comment
+                {"type": "A", "n": 4, "timestamp": "yesterday"}
+                @1m A { n: 5, ts: 7 }
+                A { n: 6, ts: 7 }
+                BATCH 200
+                A { n: 7 }
+                "#
+            ),
+            [
+                at(1, 500),
+                at(2, 0),
+                at(3, 0),
+                at(4, 100),
+                at(5, 60_000),
+                at(6, 60_000),
+                at(7, 200),
+            ]
+        );
+        // An event with no usable time does not move it, and is placed at it.
+        let source = "@2s A { n: 1 }\nA { n: 2, ts: soon }\nA { n: 3 }\n";
+        assert_eq!(times(source), [at(1, 2000), (2, None), at(3, 2000)]);
+        let events = EventFileParser::parse(source).unwrap();
+        assert_eq!(events[1].event.timestamp.timestamp_millis(), 2000);
+    }
+
+    /// After an `@` time outside the range of the clocks, an event with a
+    /// good time of its own puts the file's clock there: it has a time, and
+    /// so has the line after it.
+    #[test]
+    fn a_time_of_its_own_ends_a_time_out_of_range() {
+        for (second, third) in [
+            ("A { n: 2, ts: 1000 }", "A { n: 3 }"),
+            (r#"{"type": "A", "n": 2, "ts": 1000}"#, "A { n: 3 }"),
+            ("A { n: 2, ts: 1000 }", r#"{"type": "A", "n": 3}"#),
+        ] {
+            assert_eq!(
+                times(&format!("@9223372036855 A {{ n: 1 }}\n{second}\n{third}\n")),
+                [(1, None), (2, Some(1000)), (3, Some(1000))],
+                "{second} {third}"
+            );
+        }
+    }
+
+    /// An event that an `@` or a `BATCH` times has that time, and not the
+    /// mark of having none, though the file writes it.
+    #[test]
+    fn a_mark_of_no_time_goes_where_the_file_gives_one() {
+        for event in [
+            "A { n: 1, @time_unreadable: true }",
+            r#"{"type": "A", "n": 1, "@time_unreadable": true}"#,
+        ] {
+            assert_eq!(times(event), [(1, None)]);
+            for timed in [format!("@5s {event}"), format!("BATCH 5000\n{event}")] {
+                assert_eq!(times(&timed), [(1, Some(5000))], "{timed}");
+            }
+        }
+    }
+
+    /// The player waits for the `@` and the `BATCH` of a file, not for the
+    /// times its events carry.
+    #[test]
+    fn an_offset_is_the_last_one_written() {
+        let events = EventFileParser::parse(
+            "A { ts: 1795946403000 }\n@50 A { n: 1 }\nA { n: 2 }\nBATCH 20\nA { n: 3 }\n",
+        )
+        .unwrap();
+        let offsets: Vec<u64> = events.iter().map(|t| t.time_offset_ms).collect();
+        assert_eq!(offsets, [0, 50, 50, 20]);
+    }
+
+    /// A time in front of an event, and a `BATCH`.
+    #[test]
+    fn the_forms_of_a_time() {
+        for (time, ms) in [
+            ("@0", 0),
+            ("@7", 7),
+            ("@7ms", 7),
+            ("@7s", 7000),
+            ("@7m", 420_000),
+        ] {
+            for event in ["A { v: 1 }", r#"{"type": "A"}"#, "BATCH { v: 1 }"] {
+                let line = format!("{time} \t {event}");
+                assert_eq!(event_of(&line).time_millis(), Some(ms), "{line}");
+            }
+        }
+        for line in [
+            "@",
+            "@5s",
+            "@s A { }",
+            "@5h A { }",
+            "@5sA { }",
+            "@@5s A { }",
+            "@ 5s A { }",
+            "@-5s A { }",
+            "@+5s A { }",
+            "@5.5s A { }",
+            "@5s 5s A { }",
+            "@5s BATCH 100",
+            "@18446744073709551615m A { }",
+            "@18446744073709551616 A { }",
+        ] {
+            assert!(EventFileParser::parse_line(line).is_err(), "{line}");
+        }
+        // `BATCH` is a word: a type can start with it.
+        for line in ["BATCH 100", "BATCH\t0", "BATCH 7 // seven", "BATCH 7#"] {
+            let event = EventFileParser::parse_line(line).unwrap();
+            assert!(event.is_none(), "{line}: {event:?}");
+        }
+        for (line, event_type) in [
+            ("BATCH_START{ id: 1 }", "BATCH_START"),
+            ("BATCHDONE { id: 1 }", "BATCHDONE"),
+            ("BATCH.END { id: 1 }", "BATCH.END"),
+        ] {
+            assert_eq!(&*event_of(line).event_type, event_type);
+        }
+        for line in [
+            "BATCH",
+            "BATCH # 5",
+            "BATCH soon",
+            "BATCH -1",
+            "BATCH 5s",
+            "BATCH 1.5",
+            "BATCH 5 6",
+            "BATCH { id: 1 }",
+            "BATCH100",
+            "BATCH 18446744073709551616",
+        ] {
+            assert!(EventFileParser::parse_line(line).is_err(), "{line}");
+        }
+    }
+
+    /// An error names the line, the same whichever way the file is read, and
+    /// comes from both forms.
+    #[test]
+    fn an_error_names_its_line() {
+        for line in [
+            "A { id = 1 }",
+            "A { id: 1 } A { id: 2 }",
+            "BATCH soon",
+            "@5x A { id: 1 }",
+            r#"{"event_type": "A", "id": }"#,
+            r#"{"event_type": "A"} # a comment"#,
+            r#"{"id": 1}"#,
+            r#"{"event_type": 5, "type": ["A"], "EventID": "one"}"#,
+            r#"[{"event_type": "A"}]"#,
+        ] {
+            let source = format!("# The third line\nA {{ id: 0 }}\n{line}\nA {{ id: 3 }}\n");
+            let error = EventFileParser::parse(&source).unwrap_err();
+            assert!(error.starts_with("Error at line 3: "), "{line}: {error}");
+            let one_by_one = StreamingEventReader::new(source.as_bytes());
+            let errors: Vec<String> = one_by_one.filter_map(Result::err).collect();
+            assert_eq!(errors, [error], "{line}");
+        }
+        // A line that is not text.
+        let mut one_by_one = StreamingEventReader::new(&b"A { id: 1 }\nA { id: \xff }\n"[..]);
+        assert!(one_by_one.next().unwrap().is_ok());
+        let error = one_by_one.next().unwrap().unwrap_err();
+        assert!(error.starts_with("Error at line 2: "), "{error}");
+    }
+
+    /// The mark of the encoding, at the start of a file, is no part of it.
+    #[test]
+    fn a_byte_order_mark_is_skipped() {
+        for first in [
+            "A { id: 1 }",
+            r#"{"type": "A", "id": 1}"#,
+            "@0 A { id: 1 }",
+            "BATCH 0\nA { id: 1 }",
+            "# A comment\nA { id: 1 }",
+        ] {
+            let source = format!("\u{feff}{first}\r\nA {{ id: 2 }}\r\n");
+            let events = EventFileParser::parse(&source).unwrap();
+            let ids: Vec<_> = events.iter().map(|t| t.event.get_int("id")).collect();
+            assert_eq!(ids, [Some(1), Some(2)], "{first}");
+            assert!(
+                events.iter().all(|t| &*t.event.event_type == "A"),
+                "{first}"
+            );
+        }
+        assert!(EventFileParser::parse("A { id: 1 }\n\u{feff}A { id: 2 }\n").is_err());
+    }
+
+    /// A line longer than an input can be is an error, in both forms.
+    #[test]
+    fn a_line_has_a_length_limit() {
+        for (start, end) in [("A { v: \"", "\" }"), (r#"{"type": "A", "v": ""#, "\"}")] {
+            let line = |len: usize| {
+                let text = "x".repeat(len - start.len() - end.len());
+                format!("{start}{text}{end}")
+            };
+            assert!(EventFileParser::parse(&line(MAX_LINE_LENGTH)).is_ok());
+            let past = line(MAX_LINE_LENGTH + 1);
+            let error = EventFileParser::parse(&past).unwrap_err();
+            assert!(error.contains("past the limit"), "{error}");
+            let mut one_by_one = StreamingEventReader::new(past.as_bytes());
+            assert_eq!(one_by_one.next().unwrap().unwrap_err(), error);
+        }
+    }
+
+    /// The reader counts the events it cut, for whoever reads a file for a
+    /// program.
+    #[test]
+    fn the_events_cut_are_counted() {
+        let long = "x".repeat(crate::limits::MAX_STRING_VALUE_BYTES + 1);
+        let source =
+            format!("{{\"type\": \"A\", \"v\": \"{long}\"}}\n{{\"type\": \"A\", \"v\": 1}}\n");
+        let mut reader = StreamingEventReader::new(source.as_bytes());
+        assert_eq!(reader.inputs_cut(), 0);
+        let events: Vec<Event> = reader.by_ref().map(Result::unwrap).collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0].get_str("v").map(str::len),
+            Some(crate::limits::MAX_STRING_VALUE_BYTES)
+        );
+        assert_eq!(reader.inputs_cut(), 1);
     }
 
     #[test]
@@ -1377,7 +1437,7 @@ mod tests {
             r#"{"type": "A", "timestamp": "3000-01-01T00:00:00Z"}"#,
             r#"{"type": "A", "@timestamp": "1600-01-01T00:00:00Z"}"#,
         ] {
-            let event = EventFileParser::parse_jsonl_line(line).unwrap();
+            let event = event_of(line);
             assert!(event.time_unreadable(), "{line}");
         }
         // In an `@` time or a `BATCH`: the last millisecond the clocks hold
@@ -1415,7 +1475,7 @@ mod tests {
     #[test]
     fn test_parse_sysmon_timestamp_rfc3339() {
         let line = r#"{"EventID": 1, "Channel": "Microsoft-Windows-Sysmon/Operational", "@timestamp": "2020-10-18T07:50:05.917Z", "Image": "cmd.exe"}"#;
-        let event = EventFileParser::parse_jsonl_line(line).unwrap();
+        let event = event_of(line);
         assert_eq!(event.timestamp.year(), 2020);
         assert_eq!(event.timestamp.month(), 10);
         assert_eq!(event.timestamp.day(), 18);
@@ -1426,7 +1486,7 @@ mod tests {
     #[test]
     fn test_parse_sysmon_timestamp_utctime() {
         let line = r#"{"EventID": 1, "Channel": "Microsoft-Windows-Sysmon/Operational", "UtcTime": "2020-10-18 07:50:05.917", "Image": "cmd.exe"}"#;
-        let event = EventFileParser::parse_jsonl_line(line).unwrap();
+        let event = event_of(line);
         assert_eq!(event.timestamp.year(), 2020);
         assert_eq!(event.timestamp.month(), 10);
         assert_eq!(event.timestamp.day(), 18);
@@ -1435,20 +1495,35 @@ mod tests {
     #[test]
     fn test_parse_flat_jsonl_with_type_field() {
         let line = r#"{"type": "Login", "user": "admin", "ip": "10.0.0.1"}"#;
-        let event = EventFileParser::parse_jsonl_line(line).unwrap();
+        let event = event_of(line);
         assert_eq!(event.event_type.as_ref(), "Login");
         assert_eq!(event.get_str("user"), Some("admin"));
         assert_eq!(event.get_str("ip"), Some("10.0.0.1"));
-        // "type" should be skipped
-        assert!(event.data.get("type").is_none());
+        assert_eq!(event.get_str("type"), Some("Login"));
+    }
+
+    /// `event_type` names the type, and any other field is one of the event:
+    /// `type` and `data` too.
+    #[test]
+    fn a_json_event_is_flat() {
+        let event = event_of(
+            r#"{"event_type": "Order", "type": "limit", "data": {"price": 9}, "price": 7}"#,
+        );
+        assert_eq!(&*event.event_type, "Order");
+        assert!(event.data.get("event_type").is_none());
+        assert_eq!(event.get_str("type"), Some("limit"));
+        assert_eq!(event.get_int("price"), Some(7));
+        let Some(Value::Map(data)) = event.data.get("data") else {
+            panic!("{event:?}");
+        };
+        assert_eq!(data.get("price"), Some(&Value::Int(9)));
     }
 
     #[test]
     fn test_parse_jsonl_missing_all_type_fields() {
         let line = r#"{"foo": "bar"}"#;
-        let result = EventFileParser::parse_jsonl_line(line);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Missing event_type field"));
+        let error = EventFileParser::parse(line).unwrap_err();
+        assert!(error.contains("Missing event_type field"), "{error}");
     }
 
     #[test]
@@ -1477,27 +1552,14 @@ mod tests {
         assert_eq!(events[0].event.timestamp.year(), 1970);
     }
 
+    /// A string of digits is a string, as in a host.
     #[test]
-    fn test_sysmon_string_to_int_coercion() {
-        // MORDOR/NXLog serializes numeric fields as strings: "8524", "445"
-        // The parser should coerce these to Value::Int for VPL comparisons
-        let line = r#"{"EventID": 3, "Channel": "Microsoft-Windows-Sysmon/Operational", "DestinationPort": "445", "ProcessId": "8524", "SourceIp": "10.0.0.5", "GrantedAccess": "0x1010", "Hostname": "WS01"}"#;
-        let event = EventFileParser::parse_jsonl_line(line).unwrap();
-        // Pure numeric strings → Int
-        assert_eq!(event.get_int("DestinationPort"), Some(445));
+    fn a_string_of_digits_stays_a_string() {
+        let line = r#"{"EventID": 3, "Channel": "Microsoft-Windows-Sysmon/Operational", "DestinationPort": "445", "ProcessId": 8524, "Phone": "+33612345678", "Badge": "007"}"#;
+        let event = event_of(line);
+        assert_eq!(event.get_str("DestinationPort"), Some("445"));
         assert_eq!(event.get_int("ProcessId"), Some(8524));
-        // Hex string stays as Str (not pure decimal)
-        assert_eq!(event.get_str("GrantedAccess"), Some("0x1010"));
-        // IP address stays as Str
-        assert_eq!(event.get_str("SourceIp"), Some("10.0.0.5"));
-    }
-
-    #[test]
-    fn test_native_jsonl_still_works() {
-        // Existing Varpulis JSONL format should continue working
-        let source = r#"{"event_type": "StockTick", "data": {"symbol": "AAPL", "price": 150.5}}"#;
-        let events = EventFileParser::parse(source).unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event.event_type.as_ref(), "StockTick");
+        assert_eq!(event.get_str("Phone"), Some("+33612345678"));
+        assert_eq!(event.get_str("Badge"), Some("007"));
     }
 }

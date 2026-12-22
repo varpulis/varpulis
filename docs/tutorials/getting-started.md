@@ -50,7 +50,9 @@ an event type, and so does the check.
 
 ## Feed it events
 
-`lateral.evt` — one event per line, `BATCH <ms>` advances the clock:
+`lateral.evt` — one event per line, `BATCH <ms>` sets the clock (an
+[event file](../reference/cli-reference.md#event-files) can hold JSON lines
+too):
 
 ```
 SmbConnect { host: "ws-1", target: "srv-9" }
@@ -63,7 +65,7 @@ varpulis simulate -p lateral.vpl -e lateral.evt
 ```
 
 ```json
-{"event_type":"LateralMovement","rule":"lateral_movement","from":"ws-1","to":"srv-9","image":"psexesvc.exe","timestamp":"1970-01-01T00:01:00Z"}
+{"event_type":"LateralMovement","from":"ws-1","image":"psexesvc.exe","rule":"lateral_movement","timestamp":"1970-01-01T00:01:00Z","to":"srv-9"}
 ```
 
 Make the second batch `BATCH 180000` — three minutes — and nothing is
@@ -86,9 +88,10 @@ let emits = program.feed_json("ServiceStart", br#"{"@timestamp":"2026-09-21T10:0
 assert_eq!(emits[0].to_json()["rule"], "lateral_movement");
 ```
 
-A payload's `@timestamp` (RFC 3339), else `ts` or `timestamp` (epoch
-milliseconds), is the event's time; a string `event_type` names its type,
-else the one you pass. If your bus knows when it wrote each payload,
+A payload's `@timestamp` (RFC 3339), else its `timestamp` (epoch
+milliseconds or RFC 3339), else its `ts` (epoch milliseconds), is the
+event's time; a string `event_type` names its type, else the one you pass.
+If your bus knows when it wrote each payload,
 `program.feed_json_with_time(event_type, payload, TimeHint::Fallback(written))`
 gives that time to a payload whose fields give none.
 `program.snapshot()` gives you the engine's state as

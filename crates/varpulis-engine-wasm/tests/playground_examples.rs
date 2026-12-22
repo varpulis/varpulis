@@ -38,6 +38,7 @@ fn check(id: &str, what: &str, vpl: &str, evt: &str, entry: &Value) {
         times_unreadable: listed("times_unreadable"),
         late_events: listed("late_events"),
         sequence_steps_out_of_order: listed("sequence_steps_out_of_order"),
+        inputs_cut: listed("inputs_cut"),
     };
     assert_eq!(out.losses, losses, "{id} ({what})");
     assert_eq!(&Value::Array(out.emits), want, "{id} ({what})");

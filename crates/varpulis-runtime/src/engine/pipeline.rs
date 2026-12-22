@@ -4,6 +4,7 @@
 //! event from the first, a join's result, and what a window closes from
 //! the operation after the window.
 
+use std::io::Write as _;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -12,8 +13,8 @@ use tracing::warn;
 use varpulis_core::Value;
 
 use super::budget::{InputId, Inputs};
-use super::evaluator;
 use super::types::*;
+use super::{evaluator, PROGRAM_LOG_TARGET};
 use crate::event::{Event, SharedEvent};
 use crate::sequence::SequenceContext;
 
@@ -972,7 +973,8 @@ async fn execute_op(
                     }
                 });
             } else {
-                tracing::info!(stream = %stream_name, "Alert: {message}");
+                let message = evaluator::OneLine(message);
+                tracing::info!(target: PROGRAM_LOG_TARGET, stream = %stream_name, "Alert: {message}");
             }
         }
         // Events continue downstream (not consumed)
@@ -1618,10 +1620,10 @@ fn execute_op_common(
         RuntimeOp::Print(config) => {
             for (i, event) in current_events.iter().enumerate() {
                 let _input = meters.lend(i);
-                println!(
-                    "[PRINT] {}",
-                    evaluator::print_line(&config.exprs, stream_name, event)
-                );
+                let line = evaluator::print_line(&config.exprs, stream_name, event);
+                // On stderr: stdout is the host's, for its results. A line
+                // that cannot be written is lost, and the run goes on.
+                let _ = writeln!(std::io::stderr(), "[PRINT] {line}");
             }
         }
 
@@ -1639,22 +1641,23 @@ fn execute_op_common(
                 // reads `null`, as a value cut short does.
                 let data = evaluator::log_text(event, config.data_field.as_deref())
                     .unwrap_or_else(|| evaluator::CUT_TEXT.to_string());
+                let msg = evaluator::OneLine(msg);
 
                 match config.level.as_str() {
                     "error" => {
-                        tracing::error!(stream = %stream_name, message = %msg, data = %data, "Stream log");
+                        tracing::error!(target: PROGRAM_LOG_TARGET, stream = %stream_name, data = %data, "{msg}");
                     }
                     "warn" | "warning" => {
-                        tracing::warn!(stream = %stream_name, message = %msg, data = %data, "Stream log");
+                        tracing::warn!(target: PROGRAM_LOG_TARGET, stream = %stream_name, data = %data, "{msg}");
                     }
                     "debug" => {
-                        tracing::debug!(stream = %stream_name, message = %msg, data = %data, "Stream log");
+                        tracing::debug!(target: PROGRAM_LOG_TARGET, stream = %stream_name, data = %data, "{msg}");
                     }
                     "trace" => {
-                        tracing::trace!(stream = %stream_name, message = %msg, data = %data, "Stream log");
+                        tracing::trace!(target: PROGRAM_LOG_TARGET, stream = %stream_name, data = %data, "{msg}");
                     }
                     _ => {
-                        tracing::info!(stream = %stream_name, message = %msg, data = %data, "Stream log");
+                        tracing::info!(target: PROGRAM_LOG_TARGET, stream = %stream_name, data = %data, "{msg}");
                     }
                 }
             }
@@ -2034,7 +2037,8 @@ fn execute_op_common(
                     if let Some(message) =
                         evaluator::alert_message(config.message_template.as_deref(), event)
                     {
-                        tracing::info!(stream = %stream_name, "Alert: {message}");
+                        let message = evaluator::OneLine(message);
+                        tracing::info!(target: PROGRAM_LOG_TARGET, stream = %stream_name, "Alert: {message}");
                     }
                 }
             }
@@ -2305,6 +2309,29 @@ mod tests {
             line.capacity(),
             budget.bytes()
         );
+    }
+
+    /// A line break, or another control character, in a text is written as
+    /// its escape, and paid for at the length it is written.
+    #[test]
+    fn a_text_is_printed_and_logged_on_one_line() {
+        let text = "a\nb\r\u{1b}[2K\t\u{7f}\u{85}\u{2028}\u{e9} \\n";
+        let written = "\"a\\nb\\r\\u{1b}[2K\\t\\u{7f}\\u{85}\\u{2028}\u{e9} \\n\"";
+        let event = Event::new("T")
+            .with_field("s", text)
+            .with_field("l", Value::array(vec![Value::Str(text.into())]));
+        for (field, line) in [("s", written.to_string()), ("l", format!("[{written}]"))] {
+            let exprs = [Expr::Ident(field.to_string())];
+            assert_eq!(print_line(&exprs, "S", &event), line);
+            assert_eq!(evaluator::log_text(&event, Some(field)), Some(line));
+        }
+        // A thousand line breaks take 2 002 bytes, the quotes among them.
+        let event = Event::new("T").with_field("s", "\n".repeat(1000));
+        for (bytes, len) in [(1500, None), (2500, Some(2002))] {
+            let _budget = super::super::budget::enter(EvalBudget::new(1_000_000, bytes));
+            let logged = evaluator::log_text(&event, Some("s"));
+            assert_eq!(logged.map(|text| text.len()), len);
+        }
     }
 
     fn tick(price: f64) -> Event {

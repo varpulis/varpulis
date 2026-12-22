@@ -55,6 +55,7 @@ const LOSSES = [
   ["times_unreadable", "Events with no usable time"],
   ["late_events", "Late events dropped"],
   ["sequence_steps_out_of_order", "Sequence steps out of order"],
+  ["inputs_cut", "Events cut to the limits of an input"],
 ];
 const SHARED = "__shared__";
 let current = null; // the example on screen, or null for a shared program

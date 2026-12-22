@@ -154,17 +154,29 @@ sensors/+/temp       # Matches sensors/zone1/temp, sensors/zone2/temp
 
 ### Event Format
 
-Events received from MQTT must be JSON with an `event_type` field (or `type` for short):
+An event is one flat JSON object. `event_type` names its type, and every
+other field is a field of the event, under its own name and with the value
+it has:
 
 ```json
 {
-  "type": "TemperatureReading",
+  "event_type": "TemperatureReading",
+  "timestamp": 1706400000000,
   "sensor_id": "sensor-1",
   "zone": "lobby",
-  "value": 23.5,
-  "timestamp": 1706400000
+  "value": 23.5
 }
 ```
+
+`timestamp` is the event's time, in epoch milliseconds or in RFC 3339 (see
+[The time of an event](syntax.md#the-time-of-an-event)).
+
+An event without an `event_type` is of the type its stream reads: one that
+comes in on the topic of
+`TemperatureReading.from(MqttSensors, topic: "sensors/#")` is a
+`TemperatureReading`. The host gives that type with the payload, as the
+first argument of `Program::feed_json`. A field named `type` or `data` is a
+field like any other: `type == "limit"` and `data.price > 100` read them.
 
 ### Output Format
 
@@ -424,19 +436,16 @@ market.>               # Matches market.trades.AAPL, market.quotes.AAPL, etc.
 
 ### Event Format
 
-Events received from NATS must be JSON. Two formats are supported:
+An event is one flat JSON object, [as on MQTT](#event-format): its type
+under `event_type`, its time under `timestamp`, and its fields beside them.
 
-**Flat format** (recommended):
 ```json
-{"type": "Trade", "symbol": "AAPL", "price": 150.25, "volume": 1000}
+{"event_type": "Trade", "timestamp": 1706400000000, "symbol": "AAPL", "price": 150.25, "volume": 1000}
 ```
 
-**Nested format** (with `data` envelope):
-```json
-{"event_type": "Trade", "data": {"symbol": "AAPL", "price": 150.25, "volume": 1000}}
-```
-
-The `type` or `event_type` field determines which VPL stream processes the event. If neither is present, the last `.`-delimited segment of the NATS subject is used as the event type.
+An event without an `event_type` is of the type the stream bound to its
+subject reads: a `Trade` on the subjects of
+`Trade.from(NatsMarket, topic: "trades.>")`.
 
 ### Queue Groups (Load Balancing)
 
@@ -522,7 +531,7 @@ docker run -d -p 4222:4222 nats:latest
 varpulis check market_pipeline.vpl
 
 # Publish test events
-nats pub market.trades.NYSE '{"type":"Trade","symbol":"AAPL","price":150.25,"volume":15000,"exchange":"NYSE"}'
+nats pub market.trades.NYSE '{"event_type":"Trade","symbol":"AAPL","price":150.25,"volume":15000,"exchange":"NYSE"}'
 ```
 
 ### Building with NATS
@@ -651,7 +660,9 @@ cargo build --release --features cdc
 
 ## Console Connector
 
-For debugging, stream output is printed to stdout when no `.to()` connector is specified:
+For debugging, [`varpulis simulate`](../reference/cli-reference.md) prints
+what every stream emits on stdout, with a `.to()` or without one, and sends
+nothing to a connector:
 
 ```varpulis
 stream DebugOutput = SomeStream

@@ -73,6 +73,15 @@ use crate::udf::UdfRegistry;
 use crate::watermark::PerSourceWatermarkTracker;
 use crate::window::{CountWindow, SlidingCountWindow};
 
+/// The `tracing` target of what a program writes itself: `.log()`, at the
+/// level it names, and `.alert(message: ...)`, at `info`.
+pub const PROGRAM_LOG_TARGET: &str = "varpulis_runtime::program";
+
+/// The `tracing` target of the warnings a load logs for its program, which
+/// the validator gives with their place
+/// ([`varpulis_core::validate::validate_hosted`]).
+pub const VALIDATOR_LOG_TARGET: &str = "varpulis_runtime::validator";
+
 /// Output channel type enumeration for zero-copy or owned event sending.
 /// Only available with async-runtime (requires tokio mpsc channels).
 #[cfg(feature = "async-runtime")]
@@ -332,6 +341,11 @@ pub struct Engine {
     /// Connector credentials store for secure profile resolution (async-runtime only)
     #[cfg(feature = "async-runtime")]
     pub(super) credentials_store: Option<Arc<connector::credentials::CredentialsStore>>,
+    /// Whether the engine sends to the connectors its program names in
+    /// `.to()`. One made by [`Engine::new_sync`] does not: it resolves no
+    /// credentials, builds no sink and opens no dead letter queue.
+    #[cfg(feature = "async-runtime")]
+    pub(super) delivers: bool,
     /// Custom DLQ file path (defaults to "varpulis-dlq.jsonl")
     pub(super) dlq_path: Option<std::path::PathBuf>,
     /// DLQ configuration (rotation limits etc.)
@@ -500,6 +514,7 @@ impl Engine {
             #[cfg(feature = "async-runtime")]
             async_checkpoint_manager: None,
             credentials_store: None,
+            delivers: true,
             dlq_path: None,
             dlq_config: crate::dead_letter::DlqConfig::default(),
             dlq: None,
@@ -525,10 +540,16 @@ impl Engine {
 
     /// Constructor for sync-only / WASM builds (no tokio, no output channel).
     /// Outputs are collected internally and returned via `process_batch_sync_collect()`.
+    ///
+    /// The engine sends nothing: the connectors its program names are for the
+    /// host to open ([`Engine::sink_bindings`]). A load resolves no
+    /// credentials and creates no file, and its verdict is the same with the
+    /// `async-runtime` feature and without it.
     pub fn new_sync() -> Self {
         #[cfg(feature = "async-runtime")]
         {
             let mut engine = Self::new_internal(None);
+            engine.delivers = false;
             engine.collected_outputs = Vec::new();
             engine
         }
@@ -1083,7 +1104,7 @@ impl Engine {
             .iter()
             .filter(|d| d.severity == varpulis_core::validate::Severity::Warning)
         {
-            warn!("{}", warning.message);
+            warn!(target: VALIDATOR_LOG_TARGET, "{}", warning.message);
         }
         Ok(())
     }
@@ -1226,8 +1247,14 @@ impl Engine {
                     let mut config =
                         sink_factory::connector_params_to_config(connector_type, params);
 
-                    // Resolve credentials profile if specified
-                    if let Some(profile_name) = config.properties.swap_remove("profile") {
+                    // Resolve credentials profile if specified. An engine that
+                    // sends nothing leaves its name to the host.
+                    let profile = if self.delivers {
+                        config.properties.swap_remove("profile")
+                    } else {
+                        None
+                    };
+                    if let Some(profile_name) = profile {
                         if let Some(ref store) = self.credentials_store {
                             store
                                 .merge_profile(&profile_name, &mut config)
@@ -1254,12 +1281,10 @@ impl Engine {
 
                     self.connectors.insert(name.clone(), config);
                 }
+                // This build delivers nothing: the connector is the host's.
                 #[cfg(not(feature = "async-runtime"))]
                 Stmt::ConnectorDecl { name, .. } => {
-                    warn!(
-                        "Connector '{}' declarations require async-runtime feature; ignoring",
-                        name
-                    );
+                    info!("Registered connector: {name}");
                 }
                 _ => {}
             }
@@ -1448,9 +1473,11 @@ impl Engine {
                         cores: cores.clone(),
                     });
                 }
+                // This build runs every stream on one thread. The host of such
+                // an engine refuses a context (`check_engine_support`).
                 #[cfg(not(feature = "async-runtime"))]
-                Stmt::ContextDecl { .. } => {
-                    warn!("Context declarations require async-runtime feature; ignoring");
+                Stmt::ContextDecl { name, .. } => {
+                    info!("Registered context: {name}");
                 }
                 _ => {
                     tracing::debug!("Skipping statement: {:?}", stmt.node);
@@ -1463,7 +1490,7 @@ impl Engine {
 
         // Build sinks and connectors (async-runtime only — requires tokio for async I/O)
         #[cfg(feature = "async-runtime")]
-        {
+        if self.delivers {
             // Collect all sink_keys actually referenced by stream operations
             let mut referenced_sink_keys: FxHashSet<String> = FxHashSet::default();
             let mut topic_overrides: Vec<(String, String, String)> = Vec::new();
@@ -2216,6 +2243,7 @@ impl Engine {
         let old_streams: FxHashSet<String> = self.streams.keys().cloned().collect();
 
         let mut new_engine = Self::new_internal(self.clone_output_channel());
+        new_engine.delivers = self.delivers;
         new_engine.credentials_store = self.credentials_store.clone();
         new_engine.udf_registry = self.udf_registry.clone();
         new_engine.eval_budget = self.eval_budget;

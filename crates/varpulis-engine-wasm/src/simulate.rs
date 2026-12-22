@@ -13,7 +13,7 @@ use serde::Serialize;
 use varpulis_core::validate::support::{check_engine_support, EngineSupport};
 use varpulis_core::validate::{diagnostic_position, Diagnostic, Severity};
 use varpulis_engine::{CompileOptions, Program, TimerClock};
-use varpulis_runtime::event_file::EventFileParser;
+use varpulis_runtime::event_file::StreamingEventReader;
 
 /// One message about the program or the events, with where it points.
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -85,6 +85,10 @@ pub struct Losses {
     /// before the latest event the run had taken, when the run could have
     /// taken them in a step. Once per event at each pattern.
     pub sequence_steps_out_of_order: u64,
+    /// JSON events that came in without all they were written with, for
+    /// going past a limit of an input: 1,024 fields, a text of 262,144
+    /// bytes, a list of 10,000 elements, 32 levels. Once per event.
+    pub inputs_cut: u64,
 }
 
 /// The result of one run.
@@ -169,8 +173,8 @@ fn from_parse_error(vpl: &str, e: &varpulis_parser::ParseError) -> Note {
     }
 }
 
-/// `EventFileParser` reports `... line N: ...`; the number is lifted out so
-/// the page can point at the line.
+/// The reader of event files reports `... line N: ...`; the number is lifted
+/// out so the page can point at the line.
 fn from_events_error(message: String) -> Note {
     let line = message
         .find("line ")
@@ -215,18 +219,21 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
             return Outcome::stopped(notes);
         }
     };
-    let timed = match EventFileParser::parse(events) {
-        Ok(t) => t,
+    // All the events first, so that a line that is none stops the run
+    // before it gives anything.
+    let mut reader = StreamingEventReader::new(events.as_bytes());
+    let events = match reader.by_ref().collect::<Result<Vec<_>, _>>() {
+        Ok(events) => events,
         Err(e) => {
             notes.push(from_events_error(e));
             return Outcome::stopped(notes);
         }
     };
-    let events_in = timed.len();
+    let events_in = events.len();
     let mut emits = Vec::new();
     let mut failed = None;
-    for t in timed {
-        match program.feed(t.event) {
+    for event in events {
+        match program.feed(event) {
             Ok(out) => emits.extend(out.iter().map(|e| e.to_json())),
             Err(e) => {
                 failed = Some(e);
@@ -252,6 +259,7 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
         times_unreadable: l.times_unreadable,
         late_events: l.late_events,
         sequence_steps_out_of_order: l.sequence_steps_out_of_order,
+        inputs_cut: reader.inputs_cut(),
     };
     let ok = failed.is_none();
     if let Some(e) = failed {
@@ -326,5 +334,14 @@ mod tests {
         let out = run(VPL, "@0s T { y: 5 }\n");
         assert!(out.ok, "{:?}", out.notes);
         assert_eq!(out.losses.filters_without_value, 1);
+        // A list of more elements than an event can hold.
+        let list = vec!["1"; 10_001].join(",");
+        let out = run(
+            VPL,
+            &format!("{{\"event_type\": \"T\", \"x\": 42, \"l\": [{list}]}}\n"),
+        );
+        assert!(out.ok, "{:?}", out.notes);
+        assert_eq!(out.emits.len(), 1);
+        assert_eq!(out.losses.inputs_cut, 1);
     }
 }

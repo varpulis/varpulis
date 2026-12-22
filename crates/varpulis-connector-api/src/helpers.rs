@@ -9,12 +9,16 @@ use crate::limits;
 
 /// Convert JSON value to Event with resource limits enforced.
 ///
-/// The resulting event's `timestamp` field is populated from the first
-/// available of `@timestamp` (RFC3339 string), `ts` (integer epoch
-/// milliseconds), or `timestamp` (integer epoch milliseconds). This is
-/// critical for time-based windows: without an event-time timestamp,
-/// Kafka-sourced events all get wall-clock time and collapse into a
-/// single window.
+/// The event's time comes from its fields as every decoder reads it
+/// ([`varpulis_core::event_time::TIME_FIELDS`]): `@timestamp`, then
+/// `timestamp`, then `ts`, and so on. This is critical for time-based
+/// windows: without a time of their own, events all get wall-clock time and
+/// collapse into a single window.
+///
+/// The event is the one [`crate::EventDecoder`] reads from the payload, but
+/// for what a `serde_json::Value` does not keep: the digits of an integer
+/// that no `u64` holds, which it holds as a float, and the order of the
+/// fields, which says the ones left out past the limit.
 pub fn json_to_event(event_type: &str, json: &serde_json::Value) -> Event {
     let Some(obj) = json.as_object() else {
         return Event::new(event_type);
@@ -62,9 +66,11 @@ fn json_to_value_bounded(json: &serde_json::Value, depth: usize) -> Option<varpu
     match json {
         serde_json::Value::Null => Some(Value::Null),
         serde_json::Value::Bool(b) => Some(Value::Bool(*b)),
+        // An integer past an `i64` is its digits: a float would round them.
         serde_json::Value::Number(n) => n
             .as_i64()
             .map(Value::Int)
+            .or_else(|| n.as_u64().map(|n| Value::Str(n.to_string().into())))
             .or_else(|| n.as_f64().map(Value::Float)),
         serde_json::Value::String(s) => {
             if s.len() > limits::MAX_STRING_VALUE_BYTES {

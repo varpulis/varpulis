@@ -107,8 +107,9 @@ Here's how this looks in VPL (Varpulis Pattern Language):
 
 ```vpl
 # Step 1: SMB connection (PsExec uses port 445 to create a remote service)
+# (`to_int`: some exporters write the port as a string)
 stream SMBServicePipe = SysmonNetworkConnect
-    .where(DestinationPort == 445)
+    .where(to_int(DestinationPort) == 445)
 
 # Step 2: Process spawned by services.exe (remote service execution)
 stream RemoteServiceExec = SysmonProcessCreate

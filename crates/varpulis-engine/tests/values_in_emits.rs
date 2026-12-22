@@ -171,13 +171,14 @@ fn timestamp_is_the_events_time_when_it_has_no_such_field() {
 #[test]
 fn the_events_time_shadows_a_timestamp_field() {
     let mut program = compile(STAMPS);
-    // `ts` stamps the event, and `timestamp` reads that time.
+    // `@timestamp` stamps the event, and `timestamp` reads that time.
     let out = run(
         &mut program,
         "Late",
         &[(
             "A",
-            r#"{"ts": 1795946405000, "timestamp": 1795946409000, "k": "z"}"#.to_string(),
+            r#"{"@timestamp": "2026-11-29T10:00:05Z", "timestamp": 1795946409000, "k": "z"}"#
+                .to_string(),
         )],
     );
     assert_eq!(out.len(), 1, "{out:?}");
