@@ -96,11 +96,13 @@ fn a_key_a_map_literal_leaves_out_counts_whatever_operator_evaluated_it() {
             &two_x,
             (2, 2),
         ),
+        // The aggregate gives `k`, which is no map and has no entry.
         (
             "having",
             format!(
                 "stream S = X\n    .window(1)\n    .aggregate(k: last(k), n: count())\n    \
-                 .having({MAP} == 1)\n    .emit(n: n)\n"
+                 .having({} == 1)\n    .emit(n: n)\n",
+                MAP.replace("missing", "k.missing")
             ),
             &two_x,
             (2, 2),
@@ -116,7 +118,7 @@ fn a_key_a_map_literal_leaves_out_counts_whatever_operator_evaluated_it() {
         ),
         (
             "pattern",
-            "stream S = X\n    .pattern(p: events => len({\"gone\": missing, \"kept\": len(events)}) == 1)\n    \
+            "stream S = X\n    .pattern(p: events => len({\"gone\": events[0].missing, \"kept\": len(events)}) == 1)\n    \
              .emit(k: k)\n"
                 .to_string(),
             &two_x,

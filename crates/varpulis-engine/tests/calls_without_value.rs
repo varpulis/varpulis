@@ -7,100 +7,11 @@
 //! with the code, the place and what the message says to write, then the
 //! programs that work, run, with what they give.
 
+mod common;
+
+use common::{check_gives, check_refused, refused, DECLARED, TWICE};
 use serde_json::{json, Value};
 use varpulis_engine::Program;
-
-/// Events of a second each, `(type, fields)`.
-type Events<'a> = &'a [(&'a str, &'a str)];
-
-/// One event of each type a sequence of the tables takes, two of `B`.
-const EVENTS: Events<'_> = &[
-    (
-        "A",
-        r#""k": "a", "v": 5.0, "w": 2.0, "xs": [1, 2, 3], "s": "abc""#,
-    ),
-    ("B", r#""k": "a", "v": 7.0, "xs": [4, 5]"#),
-    ("B", r#""k": "a", "v": 9.0, "xs": [6]"#),
-    ("C", r#""k": "a", "v": 1.0, "ys": [1, 1]"#),
-    ("D", r#""k": "a", "v": 1.0"#),
-];
-
-/// The error of a program that does not load, as `line:column: error[code]
-/// message` and `hint: ...`.
-fn refused(program: &str) -> String {
-    match Program::compile(program) {
-        Ok(_) => panic!("loaded:\n{program}"),
-        Err(e) => e.to_string(),
-    }
-}
-
-/// What the stream `S` of `program` gives for `events`, then at the end of
-/// the input: the fields of each result.
-fn results(program: &str, events: Events<'_>) -> Vec<Value> {
-    let mut loaded = Program::compile(program).unwrap_or_else(|e| panic!("{program}\n{e}"));
-    let mut emits = Vec::new();
-    for (second, (event_type, fields)) in events.iter().enumerate() {
-        let json = format!(r#"{{"@timestamp": "2026-12-22T10:00:0{second}Z", {fields}}}"#);
-        emits.extend(loaded.feed_json(event_type, json.as_bytes()).unwrap());
-    }
-    emits.extend(loaded.end_of_input().unwrap());
-    let fields = |emit: &varpulis_engine::Emit| {
-        let mut json = emit.to_json();
-        let map = json.as_object_mut().unwrap();
-        map.remove("event_type");
-        map.remove("timestamp");
-        json
-    };
-    emits
-        .iter()
-        .filter(|e| e.stream == "S")
-        .map(fields)
-        .collect()
-}
-
-/// `program` is refused with `code` at `place`, and its message and hint say
-/// each of `says`.
-fn check_refused(program: &str, place: &str, code: &str, says: &[&str]) {
-    let error = refused(program);
-    let at = format!("{place}: error[{code}] ");
-    assert!(error.contains(&at), "{at}\n{program}\n{error}");
-    for text in says {
-        assert!(error.contains(text), "{text}\n{program}\n{error}");
-    }
-    // One mistake, said once.
-    let line = error
-        .lines()
-        .find(|line| line.contains(&at))
-        .unwrap()
-        .to_string();
-    let times = error.lines().filter(|l| *l == line).count();
-    assert_eq!(times, 1, "{program}\n{error}");
-}
-
-/// The value `x` of the last result of `program`.
-fn check_gives(program: &str, value: &Value) {
-    let out = results(program, EVENTS);
-    let last = out.last().unwrap_or_else(|| panic!("nothing:\n{program}"));
-    assert_eq!(&last["x"], value, "{program}\n{out:?}");
-}
-
-/// The declarations of the four types. A program that declares one declares
-/// each it reads.
-const DECLARED: &str = "\
-event A:
-    v: float
-    xs: [int]
-event B:
-    v: float
-    xs: [int]
-event C:
-    v: float
-    ys: [int]
-event D:
-    v: float
-";
-
-const TWICE: &str = "fn twice(x: float) -> float:\n    return x * 2\n";
 
 /// `x: call` on each `A`.
 fn on_a(call: &str) -> String {

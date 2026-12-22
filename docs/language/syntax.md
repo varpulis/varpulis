@@ -596,6 +596,45 @@ When events of that type also come from outside, it waits for their clock
 as well, whether the type is `T`, a type a function emits or the stream's
 name.
 
+### The names an event holds
+
+An event from outside may carry any field, declared or not, so a read of any
+name loads. After an operator that gives names, the event holds those and no
+other:
+
+| After | The event holds |
+|---|---|
+| `.select(symbol, total: price * volume)` | `symbol` and `total` |
+| `.aggregate(n: count())` | `n`, and the key of `.partition_by()` |
+| `.emit(user: name)`, for the streams that read this one | `user` |
+| the last step of a sequence | the fields of each step under its alias (`a.x`), and the [match's own](builtins.md#sequence-pattern-built-in-variables-implemented) |
+
+Its `timestamp` is read everywhere. A read of another name has no value on
+any event, and is refused when the program loads (E055), with the names the
+event holds. So is a `.window()` or an `.aggregate()` by a key that a
+`.select()` before it leaves out: it would take no event.
+
+```vpl
+stream Failures = Login
+    .where(ok == false)
+    .emit(user: user, host: host)
+
+stream OnDatabase = Failures
+    .where(host == "db1")
+    .emit(user: user)
+```
+
+Without `host: host` in the `.emit()` of `Failures`, `OnDatabase` is
+refused: no event it reads has a `host`.
+
+Where the names cannot be told, any is accepted: after `.forecast()` or
+`.process()`, in a join, and in the events of a type that an `event`
+declares. So are those of a stream whose name an `event` declares too:
+declare it when events of that name also come from outside. Those of a type
+that a function emits (`emit Note(...)`) and no `event` declares may come
+from outside as well, so a name that no function gives it loads, and
+`varpulis check` warns about it (W055).
+
 ### Stream with Projection
 
 ```varpulis

@@ -10,6 +10,8 @@ pub mod compiler;
 mod dispatch;
 pub mod error;
 pub mod evaluator;
+#[cfg(test)]
+mod given_names_tests;
 pub mod graph;
 mod pattern_analyzer;
 pub mod physical_plan;

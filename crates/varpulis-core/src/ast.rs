@@ -486,6 +486,15 @@ pub enum MonotonicOp {
     Decreasing(String),
 }
 
+impl MonotonicOp {
+    /// The field whose values rise or fall.
+    pub(crate) fn field(&self) -> &str {
+        match self {
+            Self::Increasing(field) | Self::Decreasing(field) => field,
+        }
+    }
+}
+
 /// Stream source
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum StreamSource {

@@ -1350,24 +1350,20 @@ fn a_step_whose_event_lacks_the_partition_key_is_warned_about() {
 }
 
 /// N4: after the last step, a bare name reads the match, which carries no
-/// field of an event: warned about (W034), as `q.x` is.
+/// field of an event: refused (E055), as `q.x` is.
 #[test]
-fn a_bare_name_after_the_steps_is_warned_about() {
+fn a_bare_name_after_the_steps_is_refused() {
     let vpl = "stream S = A as a -> B as b\n    .within(10s)\n    .where(x > 1)\n    \
                .emit(ax: a.x, n: match_count)\n";
-    let program = Program::compile(vpl).unwrap_or_else(|e| panic!("{e}"));
-    let warned = program.warnings();
+    let refused = Program::check(vpl).unwrap_err().to_string();
     assert!(
-        warned.iter().any(|w| w.starts_with("3:5: warning[W034]")
-            && w.contains(
-                "`.where()` after the last step reads `x`, which the match does not carry"
-            )),
-        "{warned:?}"
+        refused.contains("3:5: error[E055] `x` has no value here: the match does not carry it"),
+        "{refused}"
     );
     assert_eq!(
-        warned.iter().filter(|w| w.contains("warning[")).count(),
+        refused.matches("error[").count(),
         1,
-        "match_count is the match's own: {warned:?}"
+        "match_count is the match's own: {refused}"
     );
 }
 
@@ -1549,36 +1545,22 @@ fn a_ladder_of_diamonds_loads_at_once() {
     );
 }
 
-/// M2: `q.k` where no step is `q` reads nothing in a `.not()` clause and
-/// after the steps: the match carries no field of its own. Warned about
-/// (W034), as in a step's `where`: `q` may be a map field `C` carries.
+/// M2: `q.k` where no step is `q`. After the steps it reads nothing, as the
+/// match carries no field of its own: refused (E055). In a `.not()` clause,
+/// as in a step's `where`, `q` may be a map field `C` carries: warned about
+/// (W034).
 #[test]
-fn a_name_no_step_binds_is_warned_about_in_a_not_and_after_the_steps() {
+fn a_name_no_step_binds_is_refused_after_the_steps_and_warned_about_in_a_not() {
     let vpl = "event A:\n    k: str\nevent B:\n    k: str\nevent C:\n    k: str\n\
                stream S = A as a\n    -> B where k == a.k as b\n    .not(C where k == q.k)\n    \
                .within(10s)\n    .where(q.x > 1)\n    .emit(ak: a.k, qx: q.x)\n";
-    let program = Program::compile(vpl).unwrap_or_else(|e| panic!("{e}"));
-    let warned = program.warnings();
-    for (at, what) in [
-        (
-            "9:5:",
-            "the `where` of `.not(C)` reads `q.`: no step before it is named `q`",
-        ),
-        (
-            "11:5:",
-            "`.where()` after the last step reads `q.`: no step is named `q`",
-        ),
-        (
-            "12:5:",
-            "`.emit()` after the last step reads `q.`: no step is named `q`",
-        ),
+    let refused = Program::check(vpl).unwrap_err().to_string();
+    for said in [
+        "9:5: warning[W034] the `where` of `.not(C)` reads `q.`: no step before it is named `q`",
+        "11:5: error[E055] `q.x` has no value here: the match does not carry it",
+        "12:5: error[E055] `q.x` has no value here: the match does not carry it",
     ] {
-        assert!(
-            warned
-                .iter()
-                .any(|w| w.starts_with(&format!("{at} warning[W034]")) && w.contains(what)),
-            "{at} {what}\n{warned:?}"
-        );
+        assert!(refused.contains(said), "{said}\n{refused}");
     }
 }
 

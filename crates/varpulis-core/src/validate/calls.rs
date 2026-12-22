@@ -75,7 +75,7 @@ const OF_NUMBERS: &[&str] = &[
 /// Where an expression is read, in the walk over it.
 #[derive(Clone, Copy)]
 pub(super) struct At<'a, 'p> {
-    mode: Mode<'a, 'p>,
+    pub(super) mode: Mode<'a, 'p>,
     /// The names bound around it, by a lambda or a block.
     bound: Option<&'a Bound<'a>>,
     /// In the argument of an aggregate function.
@@ -89,7 +89,7 @@ pub(super) struct At<'a, 'p> {
 
 /// [`Reads`], borrowed.
 #[derive(Clone, Copy)]
-enum Mode<'a, 'p> {
+pub(super) enum Mode<'a, 'p> {
     Step(&'a StepReads<'p>),
     Event(&'a Shape<'p>),
     Item(&'a Shape<'p>),
@@ -165,7 +165,7 @@ impl<'a, 'p> At<'a, 'p> {
         }
     }
 
-    fn binds(self, name: &str) -> bool {
+    pub(super) fn binds(self, name: &str) -> bool {
         std::iter::successors(self.bound, |b| b.outer).any(|b| b.names.contains(&name))
     }
 }
@@ -242,7 +242,7 @@ pub(super) fn check(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
         Expr::Member { expr, member } if member == "LEN" => {
             if let Expr::Ident(alias) = expr.as_ref() {
                 if let Names::Step(step) = check.names(alias, true) {
-                    if step.closure && !step.fields.declares(member) {
+                    if step.closure && !step.event.fields.declares(member) {
                         let read = render(e);
                         check.on_a_step(&read, alias, &read, Some("LEN: int"));
                     }
@@ -372,7 +372,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                     return None;
                 };
                 let fields = match self.names(name, true) {
-                    Names::Match(step) | Names::Step(step) => &step.fields,
+                    Names::Match(step) | Names::Step(step) => &step.event.fields,
                     Names::Event => &self.event()?.fields,
                     Names::RefusedElsewhere | Names::None | Names::Unknown => return None,
                 };
@@ -837,7 +837,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                 if let Expr::Ident(alias) = expr.as_ref() {
                     match self.names(alias, true) {
                         Names::Match(step) => {
-                            let one = !step.closure || step.fields.declares_a_list(member);
+                            let one = !step.closure || step.event.fields.declares_a_list(member);
                             match name {
                                 "sum" | "avg" | "min" | "max" if step.numbers => return,
                                 "first" | "last" if self.refused_as(FIRST_OF_A_FIELD) => return,
@@ -851,7 +851,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                             }
                         }
                         Names::Step(step)
-                            if step.closure && !step.fields.declares_a_list(member) =>
+                            if step.closure && !step.event.fields.declares_a_list(member) =>
                         {
                             let after = match name {
                                 "count" => format!("count({alias})"),

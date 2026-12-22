@@ -99,6 +99,10 @@ impl Step<'_> {
 struct Sequence<'a> {
     steps: Vec<Step<'a>>,
     after: Vec<(&'static str, &'a Expr, Span)>,
+    /// Those of `after` that read an event whose names the checker knows
+    /// ([`super::given`]): the match, or what a `.select()` made of it, and
+    /// not an event that a function or an enrichment gave fields to.
+    names_known: Vec<bool>,
     /// The expressions after the last step that read the match event,
     /// where a bare name is one of its fields: up to the operator that
     /// makes another event of it (`.emit()`, `.aggregate()`, `.select()`,
@@ -186,8 +190,10 @@ fn stream_steps<'a>(
         return Sequence::default();
     }
     let mut after = Vec::new();
+    let mut names_known = Vec::new();
     let mut reads_match = Vec::new();
     let mut is_match = true;
+    let mut known = true;
     for (i, op) in ops.iter().enumerate() {
         let at = op_spans.get(i).copied().unwrap_or(span);
         match op {
@@ -237,6 +243,9 @@ fn stream_steps<'a>(
                         reads_match.extend(exprs.iter().map(|e| (name, *e, at)));
                     }
                     after.extend(exprs.into_iter().map(|e| (name, e, at)));
+                    // The key of a pattern is read on each step's event.
+                    let of_a_step = matches!(op, StreamOp::PartitionBy(_));
+                    names_known.resize(after.len(), known && !of_a_step);
                 }
                 if matches!(
                     op,
@@ -244,6 +253,22 @@ fn stream_steps<'a>(
                 ) {
                     is_match = false;
                 }
+                known = match op {
+                    StreamOp::Emit { fields, .. } if !fields.is_empty() => true,
+                    StreamOp::Aggregate(_) | StreamOp::Select(_) => true,
+                    StreamOp::Process(_)
+                    | StreamOp::Enrich(_)
+                    | StreamOp::Score(_)
+                    | StreamOp::Forecast(_)
+                    | StreamOp::TrendAggregate(_)
+                    | StreamOp::Map(_)
+                    | StreamOp::Fork(_)
+                    | StreamOp::Collect
+                    | StreamOp::Any(_)
+                    | StreamOp::All
+                    | StreamOp::First => false,
+                    _ => known,
+                };
             }
             _ => {}
         }
@@ -257,6 +282,7 @@ fn stream_steps<'a>(
     Sequence {
         steps,
         after,
+        names_known,
         reads_match,
     }
 }
@@ -612,75 +638,14 @@ fn last_step_hint(steps: &[Step<'_>], root: &str, ty: &str) -> String {
     }
 }
 
-/// The fields a match event carries of its own, which a bare name after the
-/// last step reads; the others are `{alias}_{field}` and those that start
-/// with one of [`MATCH_FIELD_PREFIXES`].
-const MATCH_FIELDS: [&str; 8] = [
-    "match_count",
-    "match_duration_ms",
-    "match_rate",
-    "stream",
-    "timestamp",
-    "event_type",
-    "_kleene_truncated",
-    "_enumeration_truncated",
-];
-const MATCH_FIELD_PREFIXES: [&str; 5] = ["_count_", "_events_", "_first_", "_last_", "_agg_"];
-
-/// The bare names `expr` reads, each once, in order: not a member's root,
-/// a function's name or a lambda's parameter.
-fn bare_names<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
-    match expr {
-        Expr::Ident(name) => out.push(name),
-        // A member of a bare name reads the name's field, not the name; it
-        // goes to the last arm.
-        Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. }
-            if !matches!(expr.as_ref(), Expr::Ident(_)) =>
-        {
-            bare_names(expr, out);
-        }
-        Expr::Binary { left, right, .. } => {
-            bare_names(left, out);
-            bare_names(right, out);
-        }
-        Expr::Unary { expr, .. } => bare_names(expr, out),
-        Expr::Index { expr, index } => {
-            bare_names(expr, out);
-            bare_names(index, out);
-        }
-        Expr::Call { args, .. } => {
-            for arg in args {
-                let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
-                bare_names(e, out);
-            }
-        }
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            bare_names(cond, out);
-            bare_names(then_branch, out);
-            bare_names(else_branch, out);
-        }
-        Expr::Coalesce { expr, default } => {
-            bare_names(expr, out);
-            bare_names(default, out);
-        }
-        Expr::Array(items) => items.iter().for_each(|e| bare_names(e, out)),
-        Expr::Map(entries) => entries.iter().for_each(|(_, e)| bare_names(e, out)),
-        _ => {}
-    }
-}
-
 /// What the operators after the last step read as `z.k`: an alias of a
 /// step. The match carries no field of its own, so `z.k` reads nothing
 /// unless `z` is one. An event type of the stream is refused (`A.x` read
 /// nothing: a step is read through its alias), except in
 /// `.trend_aggregate()`, whose `sum_trends(Reading.value)` reads the
-/// `Reading` events; any other name is warned about. So is a bare name the
-/// match does not carry, `.where(x > 5)` for `.where(b.x > 5)`, up to the
-/// operator that makes another event of the match.
+/// `Reading` events. Any other name is refused where the checker knows the
+/// names the event holds ([`super::given`]), and warned about here where it
+/// does not.
 fn check_after(v: &mut Validator, sequence: &Sequence<'_>) {
     let steps = &sequence.steps;
     let aliases: Vec<String> = steps
@@ -688,12 +653,13 @@ fn check_after(v: &mut Validator, sequence: &Sequence<'_>) {
         .filter(|s| !s.negated)
         .filter_map(|s| s.alias.map(|a| format!("`{a}`")))
         .collect();
-    for &(op, expr, span) in &sequence.after {
+    for (&(op, expr, span), &known) in sequence.after.iter().zip(&sequence.names_known) {
+        let trend = op == ".trend_aggregate()";
         for root in sorted_roots(expr) {
             let is_type = steps.iter().any(|s| !s.negated && s.event_type == root);
             if steps.iter().any(|s| s.binds(root))
                 || v.symbols.variables.contains_key(root)
-                || (is_type && op == ".trend_aggregate()")
+                || (if is_type { trend } else { known && !trend })
             {
                 continue;
             }
@@ -724,56 +690,6 @@ fn check_after(v: &mut Validator, sequence: &Sequence<'_>) {
                 span,
                 code,
                 format!("`{op}` after the last step reads `{root}.`: {why}"),
-                hint,
-            );
-        }
-    }
-    check_bare_after(v, sequence, &aliases);
-}
-
-/// A bare name after the last step reads the match event's field of that
-/// name, and the match carries few (W034).
-fn check_bare_after(v: &mut Validator, sequence: &Sequence<'_>, aliases: &[String]) {
-    let steps = &sequence.steps;
-    for &(op, expr, span) in &sequence.reads_match {
-        let mut names = Vec::new();
-        bare_names(expr, &mut names);
-        names.sort_unstable();
-        names.dedup();
-        for name in names {
-            let carried = MATCH_FIELDS.contains(&name)
-                || MATCH_FIELD_PREFIXES.iter().any(|p| name.starts_with(p))
-                || steps.iter().any(|s| {
-                    s.binds(name)
-                        || s.alias.is_some_and(|a| {
-                            name.strip_prefix(a).is_some_and(|f| f.starts_with('_'))
-                        })
-                });
-            if carried
-                || v.symbols.variables.contains_key(name)
-                || matches!(name, "true" | "false" | "null")
-            {
-                continue;
-            }
-            let hint = match steps
-                .iter()
-                .rev()
-                .find_map(|s| s.alias.filter(|_| !s.negated))
-            {
-                Some(a) => format!(
-                    "a step's field is read through its alias, `{a}.{name}`; the steps are {}",
-                    aliases.join(", ")
-                ),
-                None => format!("end the step you mean with `as x` and read `x.{name}`"),
-            };
-            v.emit_with_hint(
-                Severity::Warning,
-                span,
-                UNDECLARED_FIELD,
-                format!(
-                    "`{op}` after the last step reads `{name}`, which the match does not carry: \
-                     it has no value"
-                ),
                 hint,
             );
         }

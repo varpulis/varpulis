@@ -23,8 +23,10 @@
 
 use super::calls::{self, At};
 use super::shapes::{Reads, Shapes};
-use super::{args, Severity, Validator};
-use crate::ast::{Arg, BinOp, Expr, Program, Stmt, StreamOp, UnaryOp};
+use super::{args, given, Severity, Validator};
+use crate::ast::{
+    Arg, BinOp, Expr, FollowedByClause, Program, SelectItem, Stmt, StreamOp, UnaryOp,
+};
 use crate::span::Span;
 use crate::{arith, Value};
 
@@ -87,14 +89,19 @@ fn statement(v: &mut Validator, shapes: &Shapes<'_>, stmt: &Stmt, span: Span) {
             }
         }
         Stmt::StreamDecl {
+            name,
             source,
             ops,
             op_spans,
             ..
         } => {
-            let reads = shapes.stream(source, ops);
+            let reads = shapes.stream(name, source, ops);
             for (e, reads) in &reads.source {
                 expr(v, e, At::of(reads), span);
+            }
+            for key in &reads.keys {
+                let written = key.at.and_then(|at| op_spans.get(at));
+                given::check_key(v, key, written.copied().unwrap_or(span));
             }
             for (i, (op, reads)) in ops.iter().zip(&reads.ops).enumerate() {
                 let op_span = op_spans.get(i).copied().unwrap_or(span);
@@ -104,6 +111,20 @@ fn statement(v: &mut Validator, shapes: &Shapes<'_>, stmt: &Stmt, span: Span) {
                 if let StreamOp::Aggregate(items) = op {
                     for item in items {
                         by_zero(v, &item.expr, op_span);
+                    }
+                }
+                if let StreamOp::FollowedBy(FollowedByClause {
+                    monotonic: Some(trend),
+                    ..
+                }) = op
+                {
+                    given::check_name(v, trend.field(), At::of(reads), op_span);
+                }
+                if let StreamOp::Select(items) = op {
+                    for item in items {
+                        if let SelectItem::Field(field) = item {
+                            given::check_name(v, field, At::of(reads), op_span);
+                        }
                     }
                 }
             }
@@ -116,6 +137,12 @@ fn statement(v: &mut Validator, shapes: &Shapes<'_>, stmt: &Stmt, span: Span) {
         } => {
             for (filter, reads) in &shapes.pattern(pattern) {
                 expr(v, filter, At::of(reads), span);
+            }
+            for item in pattern.items() {
+                if let Some(trend) = &item.monotonic {
+                    let event = Reads::Event(shapes.event(&item.event_type));
+                    given::check_name(v, trend.field(), At::of(&event), span);
+                }
             }
             for e in within.iter().chain(partition_by.iter()) {
                 expr(v, e, At::of(&Reads::AtLoad), span);
@@ -264,6 +291,9 @@ fn is_takes_null(v: &mut Validator, e: &Expr, span: Span) {
 /// holds.
 fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
     calls::check(v, e, at, span);
+    if given::check(v, e, at, span) {
+        return;
+    }
     let within = at.within(v, e);
     match e {
         Expr::Binary { op, left, right } => {
@@ -355,6 +385,8 @@ fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
                 Expr::Member { expr: of, .. } | Expr::OptionalMember { expr: of, .. } => {
                     expr(v, of, within, span);
                 }
+                // The name of the function.
+                Expr::Ident(_) => {}
                 func => expr(v, func, within, span),
             }
             for Arg::Positional(arg) | Arg::Named(_, arg) in args {

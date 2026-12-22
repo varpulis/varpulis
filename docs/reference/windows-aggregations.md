@@ -948,7 +948,7 @@ stream SensorAlerts = SensorReading
         max_value: max(value),
         readings: count()
     )
-    .where(avg_value > threshold or max_value > critical_threshold)
+    .where(avg_value > 80 or max_value > 95)
     .emit(sensor: sensor, avg_value: avg_value, max_value: max_value)
 ```
 

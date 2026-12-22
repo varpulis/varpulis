@@ -68,6 +68,20 @@ expect:
 WebShellProbe { client: "10.0.0.5", query: "f=/up.aspx&CMD=whoami" }
 LoginThenProbe { user: "alice", query: "f=/up.aspx&CMD=whoami" }
 
+example: stream Failures = Login
+says: The names an event holds: "After an operator that gives names, the event
+  holds those and no other"; an `.emit()` gives its fields to "the streams that
+  read this one", here `user` and `host`. ann and bob fail to log in, ann on
+  db1; cam logs in.
+events:
+@0s Login { user: "ann", host: "db1", ok: false }
+@1s Login { user: "bob", host: "web1", ok: false }
+@2s Login { user: "cam", host: "db1", ok: true }
+expect:
+Failures { user: "ann", host: "db1" }
+Failures { user: "bob", host: "web1" }
+OnDatabase { user: "ann" }
+
 example: stream EnrichedOrders = join(OrderEvent, CustomerEvent)
 says: Joins: "The result gives
   each field under its source." joins.md, Writing a Join: "When an event
