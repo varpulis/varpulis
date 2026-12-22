@@ -75,25 +75,14 @@ pub(crate) fn takes_on_first_entry(
 }
 
 /// The value `event` holds at `path`, as the evaluator reads the path
-/// written on the event's side of a condition: a field (`sensor_id`), or a
-/// path (`meta.site`), whose first two names are read together
-/// ([`varpulis_core::Event::member`]), the rest inside each value read.
+/// written on the event's side of a condition ([`varpulis_core::Event::path`]).
 /// `None` for no value, and for `null`.
 pub(crate) fn read_in_event<'a>(
     event: &'a varpulis_core::Event,
     path: &[String],
 ) -> Option<Cow<'a, Value>> {
-    let value = match path {
-        [] => None,
-        [field] => event.get(field).map(Cow::Borrowed),
-        [root, member] => event.member(root, member),
-        [root, member, inside @ ..] => match event.member(root, member)? {
-            Cow::Borrowed(value) => inside_of(Some(value), inside).map(Cow::Borrowed),
-            // A count, a time or a type: nothing is inside it.
-            Cow::Owned(_) => None,
-        },
-    };
-    value.filter(|v| !matches!(**v, Value::Null))
+    let value = event.path(path.iter().map(String::as_str))?;
+    (*value != Value::Null).then_some(value)
 }
 
 /// The value `held`, an event a run holds under an alias, holds at `path`,

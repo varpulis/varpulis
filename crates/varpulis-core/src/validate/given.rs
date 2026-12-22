@@ -32,13 +32,15 @@ use super::shapes::{By, Given, Key, Names, Shape, Taken, OF_A_MATCH};
 use super::suggest::suggest;
 use super::{Severity, Validator};
 use crate::ast::{Arg, BinOp, ConnectorParam, Expr};
-use crate::event::{every_event_has, TIME_KEY};
+use crate::event::TIME_KEY;
 use crate::span::Span;
 
 /// A name that no event read here holds.
 const NOT_GIVEN: &str = "E055";
 /// The same, where the event may also come from outside: a warning.
 const MAY_BE_CARRIED: &str = "W055";
+/// A topic that no event could have.
+const NOT_A_TOPIC: &str = "E061";
 /// A field that the type of the event is not declared with.
 const UNDECLARED_FIELD: &str = "W034";
 
@@ -458,38 +460,21 @@ fn check_field_of(v: &mut Validator, object: &str, member: &str, event: &Shape<'
     }
 }
 
-/// The fields that `{x}` names in the text of an `.alert()`: one the event
-/// does not carry is left as written.
+/// The names in braces in the text of an `.alert()`: each is read as an
+/// expression reads it, and left as written where it has no value. The field
+/// that has all of it for a name, `{J.Order.id}`, is read too.
 pub(super) fn check_text(v: &mut Validator, text: &str, at: At<'_, '_>, span: Span) {
     let Mode::Event(event) = at.mode else {
         return;
     };
-    let Names::Given(given) = &event.names else {
-        return;
-    };
-    for name in named_in(text) {
-        if event.carries(name) {
-            continue;
-        }
-        let (object, member) = match name.rsplit_once('.') {
-            Some((object, member)) => (Some(object), member),
-            None => (None, name),
-        };
-        let hint = match object {
-            _ if every_event_has(name) => as_a_field(given, name),
-            // A match holds the field `x` of its step `a` as `a_x`.
-            Some(object) if event.carries(&format!("{object}_{member}")) => {
-                format!("write `{{{object}_{member}}}`")
-            }
-            Some(_) if event.carries(member) => format!("write `{{{member}}}`"),
-            _ => match aliased(&event.matched) {
-                Some(alias) => {
-                    format!("a match holds a step's field under its alias: `{{{alias}_{member}}}`")
-                }
-                None => how_to_read(name, None, member, event, given),
-            },
-        };
-        refuse(v, &format!("{{{name}}}"), given, hint, span);
+    for name in named_in(text).filter(|name| !event.holds(name)) {
+        let mut names = name.split('.').map(str::to_string);
+        let first = Expr::Ident(names.next().unwrap_or_default());
+        let read = names.fold(first, |object, member| Expr::Member {
+            expr: Box::new(object),
+            member,
+        });
+        super::values::expr(v, &read, at.using(Use::Given(None)), span);
     }
 }
 
@@ -505,10 +490,12 @@ pub(super) fn check_topic(
     let Mode::Event(event) = at.mode else {
         return;
     };
-    let topic = params.iter().find(|param| param.name == args::TOPIC);
+    let Some(topic) = params.iter().find(|param| param.name == args::TOPIC) else {
+        return;
+    };
     // What is no topic is refused as such (E061), a constant that is no
     // literal among them.
-    let Some(Ok(parts)) = topic.map(|topic| args::topic_parts(&topic.value)) else {
+    let Ok(parts) = args::topic_parts(&topic.value) else {
         return;
     };
     for part in &parts {
@@ -516,6 +503,15 @@ pub(super) fn check_topic(
             continue;
         };
         if v.symbols.variables.get(&**name).is_some_and(|c| !c.mutable) {
+            continue;
+        }
+        if parts.len() > 1 && **name == *TIME_KEY {
+            let topic = args::render_config(&topic.value);
+            let message = format!("`topic: {topic}`: `+` joins strings, and `{name}` is a number");
+            let hint = format!(
+                "name its text in a `.select()` before, `at: to_string({name})`, and write `at`"
+            );
+            say(v, Severity::Error, NOT_A_TOPIC, message, hint, span);
             continue;
         }
         let Names::Given(given) = &event.names else {
@@ -815,13 +811,6 @@ fn of_a_step(read: &str, event: &Shape<'_>) -> String {
         ),
         None => format!("end the step you mean with `as x` and read `x.{field}`"),
     }
-}
-
-/// How to give an event its time or its type under a name, and read it in
-/// the text of an `.alert()`: neither is a field.
-fn as_a_field(given: Origins<'_, '_>, name: &str) -> String {
-    let field = if name == TIME_KEY { "at" } else { "kind" };
-    format!("{}, and write `{{{field}}}`", add(given, field, name))
 }
 
 /// The key of `.partition_by()`, which a window, an aggregate or a pattern

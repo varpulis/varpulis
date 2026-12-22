@@ -1910,16 +1910,19 @@ impl<T: std::fmt::Display> std::fmt::Display for OneLine<T> {
     }
 }
 
-/// A piece of an alert's template: its own text, or a field `{field}` names.
+/// A piece of an alert's template: its own text, or what a name in braces
+/// reads.
 enum Piece<'t, 'e> {
     Text(&'t str),
-    Field(&'e Value),
+    Read(Cow<'e, Value>),
 }
 
-/// Run `each` on the pieces of `template`, in order: each `{field}` the
-/// event carries is the field, everything else the template's text. The
-/// template is read once: a `}` found is not looked for again. With
-/// `paid`, a step for each `{` and each 256 bytes of the names looked up.
+/// Run `each` on the pieces of `template`, in order: what each `{name}` with
+/// a value on the event reads, everything else as the template's text. A name
+/// reads what it reads in an expression, `a.x` included ([`Event::path`]), or
+/// the field that has all of it for a name, `J.Order.id`. The template is
+/// read once: a `}` found is not looked for again. With `paid`, a step for
+/// each `{` and each 256 bytes of the names looked up.
 fn template_pieces<'t, 'e>(
     template: &'t str,
     event: &'e Event,
@@ -1944,9 +1947,10 @@ fn template_pieces<'t, 'e>(
         if paid {
             pay_steps(1u64.saturating_add((name.len() / WALK) as u64))?;
         }
-        match event.data.get(name) {
+        let read = event.path(name.split('.'));
+        match read.or_else(|| event.get(name).map(Cow::Borrowed)) {
             Some(value) => {
-                each(Piece::Field(value))?;
+                each(Piece::Read(value))?;
                 at = end + 1;
             }
             None => {
@@ -2008,8 +2012,7 @@ pub(crate) const CUT_TEXT: &str = "null";
 /// each of `exprs` as `Display` writes it, but for [`OneLine`], `null` for
 /// one with no value, a space between two; or, when it names none, the
 /// stream's name, the event's type and its fields in their output form
-/// ([`OutputFields`]) as `{:?}` writes them. User functions are not called
-/// there.
+/// ([`OutputFields`]) as `{:?}` writes them.
 ///
 /// The line is one text, paid for as it grows, as `to_string` pays for its
 /// own: each value's text is measured, then written into it. It keeps room,
@@ -2019,12 +2022,14 @@ pub(crate) const CUT_TEXT: &str = "null";
 /// [`calls_cut`]. The line takes no more than the evaluation's bytes,
 /// unless they cannot hold the line with a `null` for each value: that line
 /// is written all the same.
-pub(crate) fn print_line(exprs: &[Expr], stream_name: &str, event: &Event) -> String {
+pub(crate) fn print_line(
+    exprs: &[Expr],
+    stream_name: &str,
+    event: &Event,
+    functions: &FxHashMap<String, UserFunction>,
+) -> String {
     use std::fmt::Write as _;
-    thread_local! {
-        static EMPTY_FUNCTIONS: FxHashMap<String, UserFunction> = FxHashMap::default();
-        static EMPTY_BINDINGS: FxHashMap<String, Value> = FxHashMap::default();
-    }
+    let names = FxHashMap::default();
     /// What a `null` after the first takes in the line, with its space.
     const NULL: usize = CUT_TEXT.len() + 1;
     /// With no value named, the line starts with the stream's name and the
@@ -2063,11 +2068,7 @@ pub(crate) fn print_line(exprs: &[Expr], stream_name: &str, event: &Event) -> St
             return Some(());
         }
         for (i, expr) in exprs.iter().enumerate() {
-            let value = EMPTY_FUNCTIONS.with(|functions| {
-                EMPTY_BINDINGS.with(|bindings| {
-                    eval_inner(expr, event, SequenceContext::empty(), functions, bindings)
-                })
-            });
+            let value = eval_inner(expr, event, SequenceContext::empty(), functions, &names);
             if is_cut() {
                 return None;
             }
@@ -2103,16 +2104,26 @@ pub(crate) fn print_line(exprs: &[Expr], stream_name: &str, event: &Event) -> St
     line
 }
 
-/// The text `.log()` writes for `event`: the value of its field `field` as
-/// `Display` writes it, but for [`OneLine`], nothing when it has no such
-/// field, or its fields in their output form ([`OutputFields`]) as `{:?}`
-/// writes them when no field is named. One evaluation pays for the text, as
-/// `to_string` pays for its own. `None` when it was cut, which counts in
-/// [`calls_cut`].
-pub(crate) fn log_text(event: &Event, field: Option<&str>) -> Option<String> {
-    evaluation(None, || match field {
-        Some(field) => event.get(field).map_or(Some(String::new()), display_paid),
-        None => debug_paid(event.data.values(), OutputFields(event)),
+/// The text `.log()` writes for `event`: the value of `data` as `Display`
+/// writes it, but for [`OneLine`], nothing when it has none, or the event's
+/// fields in their output form ([`OutputFields`]) as `{:?}` writes them when
+/// no data is named. One evaluation pays for the text, as `to_string` pays
+/// for its own. `None` when it was cut, which counts in [`calls_cut`].
+pub(crate) fn log_text(
+    event: &Event,
+    data: Option<&Expr>,
+    functions: &FxHashMap<String, UserFunction>,
+) -> Option<String> {
+    let names = FxHashMap::default();
+    evaluation(None, || {
+        let Some(data) = data else {
+            return debug_paid(event.data.values(), OutputFields(event));
+        };
+        match eval_ref(data, event, SequenceContext::empty(), functions, &names) {
+            Some(value) => display_paid(&value),
+            None if is_cut() => None,
+            None => Some(String::new()),
+        }
     })
 }
 
@@ -2151,15 +2162,16 @@ fn debug_paid<'v>(
 }
 
 /// An alert's message, built as an evaluation is, under its budget:
-/// `template` with each `{field}` in it replaced by the text of the event's
-/// field of that name, in one pass, or the event's fields in their output
-/// form ([`OutputFields`]) when there is no template. A name the event does
-/// not carry is left as written, and the text put in is not read again.
+/// `template` with each `{name}` in it replaced by the text of what the name
+/// reads ([`template_pieces`]), in one pass, or the event's fields in their
+/// output form ([`OutputFields`]) when there is no template. A name with no
+/// value on the event is left as written, and the text put in is not read
+/// again.
 ///
 /// The message is paid for before it is built: the template, and the text
-/// of a field for each `{field}` that names it. A step for each 256 bytes
-/// of the template and of the text put in, and for each `{`. `None` when it
-/// was cut, which counts in [`calls_cut`].
+/// put in for each `{name}`. A step for each 256 bytes of the template and
+/// of the text put in, and for each `{`. `None` when it was cut, which
+/// counts in [`calls_cut`].
 pub(crate) fn alert_message(template: Option<&str>, event: &Event) -> Option<String> {
     use std::fmt::Write as _;
     evaluation(None, || {
@@ -2176,8 +2188,8 @@ pub(crate) fn alert_message(template: Option<&str>, event: &Event) -> Option<Str
         pay_walk(template.len())?;
         let mut len = template.len();
         template_pieces(template, event, true, |piece| {
-            if let Piece::Field(value) = piece {
-                let text = match value {
+            if let Piece::Read(value) = piece {
+                let text = match &*value {
                     // Written quoted.
                     Value::Str(s) => s.len().saturating_add(2),
                     other => {
@@ -2195,7 +2207,7 @@ pub(crate) fn alert_message(template: Option<&str>, event: &Event) -> Option<Str
         template_pieces(template, event, false, |piece| {
             match piece {
                 Piece::Text(text) => message.push_str(text),
-                Piece::Field(value) => write!(message, "{value}").ok()?,
+                Piece::Read(value) => write!(message, "{value}").ok()?,
             }
             Some(())
         })?;
@@ -4767,6 +4779,66 @@ mod tests {
             let expected = format!("{:?}", shown.data);
             assert_eq!(alert_message(None, &stamped), Some(expected));
         }
+    }
+
+    /// A name in braces reads what an expression reads by it: the time and
+    /// the type of the event, a step's, and what is inside a map.
+    #[test]
+    fn an_alert_message_reads_a_name_as_an_expression_does() {
+        let at = |ms| chrono::DateTime::from_timestamp_millis(ms).unwrap();
+        let mut taken = varpulis_core::parts::Part::step("b".into());
+        for v in [7i64, 8] {
+            let event = Event::new_at("B", at(v * 1000)).with_field("v", v);
+            taken.take(Arc::new(event), false);
+        }
+        let mut inside = varpulis_core::value::FxIndexMap::default();
+        inside.insert("city".into(), Value::str("Lyon"));
+        let mut meta = varpulis_core::value::FxIndexMap::default();
+        meta.insert("site".into(), Value::map(inside));
+        let event = Event::new_at("S", at(9000))
+            .with_field("meta", Value::map(meta))
+            .with_field("J.Order.id", 3i64)
+            .made_of(vec![taken]);
+        for (template, message) in [
+            ("{event_type} at {timestamp}", "\"S\" at 9000"),
+            ("{b.v} of {b.LEN}", "8 of 2"),
+            ("{b.event_type} at {b.timestamp}", "\"B\" at 8000"),
+            ("{meta.site.city} {J.Order.id}", "\"Lyon\" 3"),
+            (
+                "{b} {b.w} {meta.site.x} {b.v.x}",
+                "{b} {b.w} {meta.site.x} {b.v.x}",
+            ),
+        ] {
+            assert_eq!(
+                alert_message(Some(template), &event).as_deref(),
+                Some(message)
+            );
+        }
+    }
+
+    /// What `.print()` and `.log()` write of a value is what an expression
+    /// gives, a function of the program called.
+    #[test]
+    fn a_line_and_a_log_write_what_an_expression_gives() {
+        let program = varpulis_parser::parse(
+            "fn double(n: int) -> int:\n    return n * 2\n\n\
+             stream S = A\n    .print(double(v), event_type, timestamp, w)\n",
+        )
+        .unwrap();
+        let mut engine = crate::engine::Engine::new_sync();
+        engine.load(&program).unwrap();
+        let functions = &engine.functions;
+        let Stmt::StreamDecl { ops, .. } = &program.statements[1].node else {
+            panic!("{:?}", program.statements[1]);
+        };
+        let values: Vec<Expr> = ops[0].expressions().into_iter().cloned().collect();
+        let at = chrono::DateTime::from_timestamp_millis(5000).unwrap();
+        let event = Event::new_at("A", at).with_field("v", 4i64);
+        let line = print_line(&values, "S", &event, functions);
+        assert_eq!(line, "8 \"A\" 5000 null");
+        let logged = |data| log_text(&event, Some(data), functions).unwrap();
+        let logged: Vec<String> = values.iter().map(logged).collect();
+        assert_eq!(logged, ["8", "\"A\"", "5000", ""]);
     }
 
     #[test]

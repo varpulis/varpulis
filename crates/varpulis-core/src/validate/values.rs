@@ -352,7 +352,7 @@ fn is_null(v: &Validator, tested: &Expr, is: &str) -> String {
 
 /// The checks of `e`, read where `at` says, and of every expression it
 /// holds.
-fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
+pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
     let said = v.diagnostics.len();
     calls::check(v, e, at, span);
     let refused = v.diagnostics.len() > said;

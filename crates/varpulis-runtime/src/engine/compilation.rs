@@ -1076,7 +1076,7 @@ impl Engine {
                 StreamOp::Log(args) => {
                     let mut level = "info".to_string();
                     let mut message = None;
-                    let mut data_field = None;
+                    let mut data = None;
 
                     for arg in args {
                         match arg.name.as_str() {
@@ -1090,11 +1090,7 @@ impl Engine {
                                     message = Some(s.clone());
                                 }
                             }
-                            "data" => {
-                                if let varpulis_core::ast::Expr::Ident(s) = &arg.value {
-                                    data_field = Some(s.clone());
-                                }
-                            }
+                            "data" => data = Some(arg.value.clone()),
                             _ => {}
                         }
                     }
@@ -1102,7 +1098,7 @@ impl Engine {
                     runtime_ops.push(RuntimeOp::Log(LogConfig {
                         level,
                         message,
-                        data_field,
+                        data,
                     }));
                 }
                 StreamOp::Alert(args) => {

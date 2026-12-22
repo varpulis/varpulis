@@ -1034,7 +1034,8 @@ pub struct PrintConfig {
 pub struct LogConfig {
     pub level: String,
     pub message: Option<String>,
-    pub data_field: Option<String>,
+    /// What it writes of the event; all its fields without one.
+    pub data: Option<varpulis_core::ast::Expr>,
 }
 
 /// Types of windows supported

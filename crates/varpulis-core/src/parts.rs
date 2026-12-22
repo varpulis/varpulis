@@ -223,6 +223,21 @@ impl Event {
         }
     }
 
+    /// What the names `a`, `b`, `c` of `a.b.c` read of the event, one inside
+    /// the other as an expression reads them: one alone as
+    /// [`read`](Self::read) does, the first two as [`member`](Self::member)
+    /// does, and each after them in the map read so far.
+    pub fn path<'n>(&self, mut names: impl Iterator<Item = &'n str>) -> Option<Cow<'_, Value>> {
+        let first = names.next()?;
+        let Some(member) = names.next() else {
+            return self.read(first);
+        };
+        names.try_fold(self.member(first, member)?, |value, name| match value {
+            Cow::Borrowed(Value::Map(entries)) => entries.get(name).map(Cow::Borrowed),
+            _ => None,
+        })
+    }
+
     /// The field `name.member`.
     fn field_of(&self, name: &str, member: &str) -> Option<Cow<'_, Value>> {
         self.get(&[name, ".", member].concat()).map(Cow::Borrowed)

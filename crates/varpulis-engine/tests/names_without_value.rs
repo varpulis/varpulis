@@ -930,10 +930,10 @@ fn a_stream_reads_no_var() {
     assert_eq!(warned(outside), "");
 }
 
-/// The text of an `.alert()` shows the fields it names in braces, and leaves
-/// one the event does not carry as it is written.
+/// A name in braces in the text of an `.alert()` reads what it reads in an
+/// expression, and one that the event does not carry is left as written.
 #[test]
-fn the_text_of_an_alert_names_fields_of_the_event() {
+fn the_text_of_an_alert_names_what_an_expression_reads() {
     let of_a_match = "stream S = A as a -> C as c\n    .within(1m)\n    \
                       .alert(message: \"v is {@}\")\n    .emit(x: a.v)\n";
     check(vec![
@@ -943,7 +943,7 @@ fn the_text_of_an_alert_names_fields_of_the_event() {
                 "v",
                 "3:5",
                 [
-                    "`{v}` has no value here: the `.select()` before gives `u` and nothing else",
+                    "`v` has no value here: the `.select()` before gives `u` and nothing else",
                     "hint: give it in the `.select()`: `v: v`",
                 ],
             ),
@@ -951,8 +951,8 @@ fn the_text_of_an_alert_names_fields_of_the_event() {
         ),
         row(
             of_a_match,
-            ("a.v", "3:5", ["`{a.v}` has no value here", "write `{a_v}`"]),
-            ("a_v", json!(5.0)),
+            ("q.v", "3:5", ["`q.v` has no value here", "`c.v`"]),
+            ("a.v", json!(5.0)),
         ),
         row(
             of_a_match,
@@ -960,8 +960,8 @@ fn the_text_of_an_alert_names_fields_of_the_event() {
                 "v",
                 "3:5",
                 [
-                    "`{v}` has no value here",
-                    "a match holds a step's field under its alias: `{c_v}`",
+                    "`v` has no value here",
+                    "a step's field is read through its alias, `c.v`",
                 ],
             ),
             ("c_v", json!(5.0)),
@@ -972,10 +972,7 @@ fn the_text_of_an_alert_names_fields_of_the_event() {
             (
                 "total",
                 "4:5",
-                [
-                    "`{total}` has no value here",
-                    "name it in the `.aggregate()`",
-                ],
+                ["`total` has no value here", "name it in the `.aggregate()`"],
             ),
             ("n", json!(1)),
         ),
@@ -983,41 +980,22 @@ fn the_text_of_an_alert_names_fields_of_the_event() {
             format!(
                 "{LOW_HIGH}stream S = High\n    .alert(message: \"{{@}}\")\n    .emit(x: high)\n"
             ),
-            (
-                "High.high",
-                "6:5",
-                ["`{High.high}` has no value here", "write `{high}`"],
-            ),
-            ("high", json!(9.0)),
-        ),
-        // The text names fields: the event's time and its type are none.
-        row(
-            "stream S = A\n    .select(v, at: timestamp)\n    .alert(message: \"{@}\")\n    \
-             .emit(x: v)\n",
-            (
-                "timestamp",
-                "3:5",
-                [
-                    "`{timestamp}` has no value here",
-                    "give it in the `.select()`: `at: timestamp`, and write `{at}`",
-                ],
-            ),
-            ("at", json!(5.0)),
-        ),
-        row(
-            "stream S = A\n    .select(v, kind: event_type)\n    .alert(message: \"{@}\")\n    \
-             .emit(x: v)\n",
-            (
-                "event_type",
-                "3:5",
-                [
-                    "`{event_type}` has no value here",
-                    "give it in the `.select()`: `kind: event_type`, and write `{kind}`",
-                ],
-            ),
-            ("kind", json!(5.0)),
+            ("High.low", "6:5", ["`High.low` has no value here", ""]),
+            ("High.high", json!(9.0)),
         ),
     ]);
+    for name in [
+        "timestamp",
+        "event_type",
+        "A.v",
+        "A.timestamp",
+        "A.event_type",
+    ] {
+        let given = format!(
+            "stream S = A\n    .select(v)\n    .alert(message: \"{{{name}}}\")\n    .emit(x: v)\n"
+        );
+        check_gives(&given, &json!(5.0));
+    }
     // Braces around anything else are text, and an event of the outside
     // carries what it carries.
     for text in ["{not a name}", "{}", "{1}", "{u} and {u}", "{u"] {
@@ -1143,6 +1121,23 @@ fn the_topic_of_a_to_names_fields_of_the_event() {
             "{works}"
         );
     }
+
+    // A concatenation joins strings: the type of an event is one, and its time
+    // is a number.
+    let program = format!("{BUS}stream S = A\n    .to(Bus, topic: \"at.\" + @)\n");
+    check_refused(
+        &program.replace('@', "timestamp"),
+        "3:5",
+        "E061",
+        &[
+            "`topic: \"at.\" + timestamp`: `+` joins strings, and `timestamp` is a number",
+            "name its text in a `.select()` before, `at: to_string(timestamp)`, and write `at`",
+        ],
+    );
+    assert_eq!(
+        sent(&program.replace('@', "event_type"), EVENTS),
+        (vec!["at.A".to_string()], 0)
+    );
 
     // An event from outside may carry any field, declared or not: the program
     // loads, and the events that carry the field go out.

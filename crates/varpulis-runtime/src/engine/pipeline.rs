@@ -569,7 +569,7 @@ fn execute_op_sync(
 
         RuntimeOp::Print(config) => {
             for event in current_events.iter() {
-                let line = evaluator::print_line(&config.exprs, stream_name, event);
+                let line = evaluator::print_line(&config.exprs, stream_name, event, functions);
                 // On stderr: stdout is the host's, for its results. A line
                 // that cannot be written is lost, and the run goes on.
                 let _ = writeln!(std::io::stderr(), "[PRINT] {line}");
@@ -587,7 +587,7 @@ fn execute_op_sync(
                 };
                 // Written under an evaluation's budget: a text cut short
                 // reads `null`, as a value cut short does.
-                let data = evaluator::log_text(event, config.data_field.as_deref())
+                let data = evaluator::log_text(event, config.data.as_ref(), functions)
                     .unwrap_or_else(|| evaluator::CUT_TEXT.to_string());
                 let msg = evaluator::OneLine(msg);
 
@@ -1013,9 +1013,18 @@ mod tests {
     use varpulis_core::ast::Expr;
     use varpulis_core::Value;
 
-    use super::evaluator::{self, print_line};
+    use super::evaluator;
     use crate::event::Event;
     use crate::EvalBudget;
+
+    fn print_line(exprs: &[Expr], stream: &str, event: &Event) -> String {
+        evaluator::print_line(exprs, stream, event, &rustc_hash::FxHashMap::default())
+    }
+
+    fn log_text(event: &Event, field: &str) -> Option<String> {
+        let data = Expr::Ident(field.to_string());
+        evaluator::log_text(event, Some(&data), &rustc_hash::FxHashMap::default())
+    }
 
     #[test]
     fn a_print_whose_text_passes_the_byte_budget_writes_null_and_is_counted() {
@@ -1115,13 +1124,13 @@ mod tests {
         for (field, line) in [("s", written.to_string()), ("l", format!("[{written}]"))] {
             let exprs = [Expr::Ident(field.to_string())];
             assert_eq!(print_line(&exprs, "S", &event), line);
-            assert_eq!(evaluator::log_text(&event, Some(field)), Some(line));
+            assert_eq!(log_text(&event, field), Some(line));
         }
         // A thousand line breaks take 2 002 bytes, the quotes among them.
         let event = Event::new("T").with_field("s", "\n".repeat(1000));
         for (bytes, len) in [(1500, None), (2500, Some(2002))] {
             let _budget = super::super::budget::enter(EvalBudget::new(1_000_000, bytes));
-            let logged = evaluator::log_text(&event, Some("s"));
+            let logged = log_text(&event, "s");
             assert_eq!(logged.map(|text| text.len()), len);
         }
     }

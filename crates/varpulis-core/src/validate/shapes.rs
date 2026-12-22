@@ -307,14 +307,10 @@ impl<'p> Shape<'p> {
     /// Whether `name` may have a value read on the event: a field it may
     /// carry, or its time or type.
     pub(super) fn gives(&self, name: &str) -> bool {
-        every_event_has(name) || self.carries(name)
-    }
-
-    /// Whether the event may carry the field `name`: the text of an
-    /// `.alert()` reads no other `timestamp` or `event_type` than a field of
-    /// that name.
-    pub(super) fn carries(&self, name: &str) -> bool {
-        matches!(self.names, Names::Open) || self.holds(name) || self.gives_of_a_step(name)
+        every_event_has(name)
+            || matches!(self.names, Names::Open)
+            || self.holds(name)
+            || self.gives_of_a_step(name)
     }
 
     /// Whether the event is known to hold the field `name`: an operator gave
