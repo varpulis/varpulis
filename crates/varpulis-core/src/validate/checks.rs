@@ -1,17 +1,18 @@
 //! Semantic check implementations for Pass 1 and Pass 2.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::builtins::{
     self, ParamContext, AGGREGATE_FUNCTIONS, AGGREGATE_REQUIRES_FIELD, AGGREGATE_REQUIRES_TWO_ARGS,
     ALERT_PARAMS, LOG_PARAMS, WATERMARK_PARAMS,
 };
 use super::scope::*;
+use super::shapes::OF_A_MATCH;
 use super::suggest::did_you_mean;
 use super::{args, RelatedSpan, Severity, Validator};
 use crate::arith::integral;
 use crate::ast::*;
-use crate::event::every_event_has;
+use crate::event::{every_event_has, TIME_KEY, TYPE_KEY};
 use crate::span::Span;
 
 // ---------------------------------------------------------------------------
@@ -488,6 +489,11 @@ fn check_stream_ops(
     // event; those after it, the names it gives ([`super::given`]).
     let names_given = |op: &StreamOp| matches!(op, StreamOp::Select(_) | StreamOp::Aggregate(_));
     let of_the_source = ops.iter().position(names_given).unwrap_or(ops.len());
+    // Those after the last step read the match.
+    let last_step = ops
+        .iter()
+        .rposition(|op| matches!(op, StreamOp::FollowedBy(_)));
+    let of_the_match = |at| is_sequence_source(source) || last_step.is_some_and(|step| step < at);
 
     for (op_idx, op) in ops.iter().enumerate() {
         // Use per-operation op_span if available, fall back to stream declaration op_span
@@ -944,10 +950,17 @@ fn check_stream_ops(
                 check_boolean_expr(v, expr, ".where()", op_span);
                 if op_idx <= of_the_source {
                     check_expr_field_refs(v, expr, &alias_to_event, op_span);
+                    let of_a_match;
+                    let names = if of_the_match(op_idx) {
+                        of_a_match = names_of_a_match(v, &bare_fields, &alias_to_event);
+                        &of_a_match
+                    } else {
+                        &bare_fields
+                    };
                     check_bare_ident_refs(
                         v,
                         expr,
-                        &bare_fields,
+                        names,
                         &alias_to_event,
                         has_enrich,
                         ".where()",
@@ -1314,6 +1327,29 @@ fn check_expr_field_refs(
 // ---------------------------------------------------------------------------
 // Bare identifier validation
 // ---------------------------------------------------------------------------
+
+/// The names that `.where()` knows on the match of `steps`, each an alias and
+/// the type of its event: `declared`, the fields of their types, which
+/// [`super::given`] refuses there; the match's own; and `a_x` for each field
+/// of a step. None when a step takes what a stream gives, which nothing
+/// declares.
+fn names_of_a_match(
+    v: &Validator,
+    declared: &[String],
+    steps: &HashMap<String, String>,
+) -> Vec<String> {
+    let mut names = declared.to_vec();
+    names.extend(OF_A_MATCH.map(String::from));
+    for (alias, event) in steps.iter().collect::<BTreeMap<_, _>>() {
+        let fields = v.declared.names(event);
+        if fields.is_empty() {
+            return Vec::new();
+        }
+        let fields = fields.into_iter().chain([TIME_KEY, TYPE_KEY]);
+        names.extend(fields.map(|field| format!("{alias}_{field}")));
+    }
+    names
+}
 
 /// Walk an expression and warn about bare identifiers that don't match any
 /// known event field, alias, variable, or built-in variable.

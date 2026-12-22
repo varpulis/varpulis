@@ -1630,11 +1630,12 @@ fn a_name_that_no_function_gives_is_warned_about() {
     assert_eq!(warned(&declared), Vec::<String>::new());
 }
 
-/// A name that a `.select()` or an `.aggregate()` gives is looked for among
-/// the names it gives, not among the fields the source's event declares.
+/// A name that a match, a `.select()` or an `.aggregate()` gives is looked
+/// for among the names it gives, not among the fields the source's event
+/// declares.
 #[test]
 fn a_name_an_operator_gives_is_not_warned_about() {
-    let declared = "event A:\n    v: float\n    w: float\n";
+    let declared = "event A:\n    v: float\n    w: float\nevent B:\n    v: float\n";
     for (stream, value) in [
         (
             "stream S = A\n    .select(total: v * w)\n    .where(total > 1)\n    .emit(x: total)\n",
@@ -1645,16 +1646,28 @@ fn a_name_an_operator_gives_is_not_warned_about() {
              .select(mean: s / n)\n    .where(mean > 1)\n    .emit(x: mean)\n",
             json!(5.0),
         ),
+        (
+            "stream S = A as a\n    -> B as b\n    .within(1m)\n    \
+             .where(match_count == 2 and a_v == 5.0)\n    \
+             .where(b_timestamp > a_timestamp and b_event_type == \"B\")\n    .emit(x: b_v)\n",
+            json!(7.0),
+        ),
     ] {
         let program = format!("{declared}{stream}");
         let warned = Program::check_with_warnings(&program).unwrap();
         assert_eq!(warned, Vec::<String>::new(), "{program}");
         check_gives(&program, &value);
     }
-    let typo = format!("{declared}stream S = A\n    .where(vv > 1)\n    .emit(x: v)\n");
-    let warned = Program::check_with_warnings(&typo).unwrap();
-    assert!(
-        warned.iter().any(|w| w.contains("warning[W035]")),
-        "{warned:?}"
-    );
+    for (typo, near) in [
+        ("A\n    .where(vv > 1)\n    .emit(x: v)", "'v'"),
+        (
+            "A as a\n    -> B as b\n    .where(a_vv > 1)\n    .emit(x: a.v)",
+            "'a_v'",
+        ),
+    ] {
+        let program = format!("{declared}stream S = {typo}\n");
+        let warned = Program::check_with_warnings(&program).unwrap();
+        let says = |w: &String| w.contains("warning[W035]") && w.contains(near);
+        assert!(warned.iter().any(says), "{program}\n{warned:?}");
+    }
 }

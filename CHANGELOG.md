@@ -61,8 +61,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The alias of a source, `s` in `Reading as s`, names its event in the body
   of a function that the stream calls, too: `s.x`, and of a match `s.b.x`.
 - `varpulis check` says nothing of `event_type` nor of `timestamp` on an
-  event declared without them (W034, W035). A name such as `_count_b` is
-  refused (E055), with `count(b)` to write.
+  event declared without them (W034, W035), nor of the names that a match
+  has, `match_count` or `a_x`, in a `.where()` after the pattern (W035). A
+  name such as `_count_b` is refused (E055), with `count(b)` to write.
 - Refused at load too (E055): `count(b)`, `first(b)` and `last(b)` as an
   aggregate of a window, which goes over the matches: `sum(count(b))` is the
   number of events. And in the matcher of a `.pattern()`, `timestamp` or

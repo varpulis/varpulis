@@ -121,7 +121,7 @@ fn a_float_that_equals_an_integer_is_that_integer() {
 /// `b[i]` is the event of the closure `b` that `i` gives.
 #[test]
 fn an_index_picks_an_event_of_a_closure_alike() {
-    let program = "event C:\n    at: float\n\n\
+    let program = "event A:\n    v: int\nevent B:\n    v: int\nevent C:\n    at: float\n\n\
                    stream S = A as a\n    -> all B as b\n    -> C as c\n    \
                    .emit(v: b[c.at].v, whole: get(b[c.at], \"v\"))\n";
     let of = |v: i64| json!({"v": v, "whole": v});

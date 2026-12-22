@@ -405,6 +405,10 @@ T {"n": 5}
 
 # the match of a sequence, in the stream that an event has the name of: its
 # fields, and not the events it is made of
+event T:
+    n: int
+event U:
+    n: int
 event S:
     a_n: float
     match_count: float
@@ -438,6 +442,8 @@ Trade {"paid": 150, "k": 7}
   Paid {"part": 1.5, "of_the_source": 1}
 
 # the result of an aggregate, in such a stream, and the `.select()` after it
+event T:
+    n: int
 event S:
     n: float
     one: float
@@ -454,6 +460,9 @@ T {"n": 2}
   S {"quarter": 0.5, "half": 0.5}
 
 # the same by a key
+event T:
+    k: int
+    n: int
 event S:
     k: float
     n: float
@@ -469,6 +478,8 @@ T {"k": 5, "n": 2}
   S {"half": 2.5, "quarter": 0.5, "key": 2}
 
 # an event that an `.emit()` with no field passes on
+event T:
+    n: int
 event Low:
     n: float
 
