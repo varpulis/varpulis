@@ -123,6 +123,33 @@ fn the_grace_holds_the_window_for_events_still_in_flight() {
     assert!(tick_at(&mut program, Instant::now() + Duration::from_mins(6)).is_empty());
 }
 
+/// The event that ends a silence is judged on the clock as it was before it,
+/// not on the wall clock of the silence: it joins the window that the grace
+/// would have closed by then.
+#[test]
+fn an_event_after_a_silence_is_judged_on_the_clock_before_it() {
+    let mut program = Program::compile(BRUTE_FORCE).unwrap();
+    program.set_idle_grace(Some(Duration::from_millis(200)));
+    let mut out = Vec::new();
+    for (i, (time, ip)) in [
+        ("10:00:00", "10.0.0.66"),
+        ("10:04:59.900", "10.0.0.66"),
+        ("10:04:59.950", "10.0.0.66"),
+        ("10:05:01", "10.0.0.7"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i == 2 {
+            // The grace takes the type past 10:05 in the meantime.
+            sleep(Duration::from_millis(400));
+        }
+        out.extend(feed(&mut program, "Vpn", &vpn(time, ip, "failure")));
+    }
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0]["n"], 3);
+}
+
 #[test]
 fn a_restored_program_knows_where_its_sources_were() {
     let mut program = Program::compile(BRUTE_FORCE).unwrap();
