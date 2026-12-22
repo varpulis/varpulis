@@ -549,16 +549,17 @@ pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
             expr(v, default, within, span);
         }
         Expr::Range { start, end, .. } => {
-            let refused = kinds::range(v, e, start, within, span);
-            match start.as_ref() {
-                // `port in 1..1024`: the test is judged with the range.
-                Expr::Binary { left, right, .. } if refused => {
-                    expr(v, left, within, span);
-                    expr(v, right, within, span);
-                }
-                start => expr(v, start, within, span),
+            let mut sides = Vec::new();
+            if kinds::range(v, e, start, within, span) {
+                // `port in 1..1024 and on`: its tests are judged with it.
+                kinds::parts(start, &mut sides);
+                kinds::parts(end, &mut sides);
+            } else {
+                sides.extend([start.as_ref(), end.as_ref()]);
             }
-            expr(v, end, within, span);
+            for side in sides {
+                expr(v, side, within, span);
+            }
         }
         Expr::Block { stmts, result } => {
             let bound = within.names(stmts.iter().map(|(name, ..)| name.as_str()));

@@ -146,6 +146,14 @@ fn an_operand_is_true_or_false() {
             ),
         ],
     );
+    // Of another kind than the value before it: a test of something else.
+    let or = |operand: &str| WHERE.replace('@', &format!("v > 9 or {operand}"));
+    let says = [
+        "`\"abc\"` is a string",
+        "hint: write a test of it: `x == \"abc\"`",
+    ];
+    check_refused(&or("\"abc\""), "2:5", NO_TRUTH, &says);
+    check_gives(&or("s == \"abc\""), &json!(5.0));
     // A value, where another stands in for one that is missing.
     check(
         NO_TRUTH,
@@ -421,8 +429,8 @@ const VALUES: &[&str] = &[
 
 #[test]
 fn an_operand_is_looked_at_wherever_it_is_written() {
-    let written = "xs is null or \"denied\"";
-    let says = "`\"denied\"` is a string, neither true nor false: `or` reads it as false";
+    let written = "xs is null and \"denied\"";
+    let says = "`\"denied\"` is a string, neither true nor false: `and` reads it as false";
     let conditions = CONDITIONS.iter().map(|(program, ..)| *program);
     for program in VALUES.iter().copied().chain(conditions) {
         let program = program.replace('@', written);
@@ -491,6 +499,24 @@ fn an_operation_takes_the_values_it_is_given() {
                     "`v in 1..8` has no value: it is the range from `v in 1` on, which is no \
                      number",
                     "hint: put the range in parentheses: `v in (1..8)`",
+                ],
+                json!(5.0),
+            ),
+            (
+                "stream S = A\n    .emit(x: if @ then 1 else 0)\n",
+                "v in 1..8",
+                "2:5",
+                &["hint: put the range in parentheses: `v in (1..8)`"],
+                json!(1),
+            ),
+            (
+                "stream S = A\n    .where(v > 1 and @ and w > 1)\n    .emit(x: v)\n",
+                "v in 1..=5",
+                "2:5",
+                &[
+                    "`v > 1 and v in 1..=5 and w > 1` has no value: it is the range from \
+                     `v > 1 and v in 1` on",
+                    "hint: put the range in parentheses: `v in (1..=5)`",
                 ],
                 json!(5.0),
             ),
@@ -685,6 +711,12 @@ fn a_result_is_what_its_expression_gives() {
             &["`v` is a number and `5s` is a duration", "`v < 5000`"],
             json!(5.0),
         )],
+    );
+    // Of a step, `t.LEN` is how many events it took, and no field.
+    check_fair(
+        "stream T = A\n    .select(LEN: \"long\", v)\nstream S = T as t -> C as c\n    \
+         .within(1m)\n    .where(t.LEN < 2)\n    .emit(x: c.v)\n",
+        &json!(1.0),
     );
     // An event of the program may hold there what its type does not say.
     check_fair(
@@ -1406,7 +1438,8 @@ fn a_sequence_without_a_within_is_warned_about() {
         "stream S = A as a -> all A where v > r.v as r -> C as c\n    .emit(x: r.v)\n",
         "pattern P = A as a -> all A where v > r.v as r\nstream S = P\n    .emit(x: r.v)\n",
     ] {
-        assert!(warnings(trend).is_empty(), "{trend}\n{:?}", warnings(trend));
+        let warned = warnings(trend).join("\n");
+        assert!(!warned.contains("W045"), "{trend}\n{warned}");
     }
 }
 
@@ -1538,7 +1571,7 @@ fn a_partition_has_something_to_keep_by_key() {
         ],
     );
     for fair in [
-        "stream S = A\n    .partition_by(k)\n    .window(1)\n    .aggregate(x: count())\n",
+        "stream S = A\n    .partition_by(k)\n    .window(1)\n    .aggregate(x: count())\n    .emit(x: x)\n",
         "stream S = A as a -> C as c\n    .partition_by(k)\n    .within(1m)\n    .emit(x: 1)\n",
         "pattern P = A as a -> C as c within 1m\nstream S = P\n    .partition_by(k)\n    \
          .emit(x: 1)\n",

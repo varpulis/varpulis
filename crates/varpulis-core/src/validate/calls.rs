@@ -483,7 +483,10 @@ impl<'a, 'p> At<'a, 'p> {
         if self.a_number(v, e) {
             return Kinds::NUMBER;
         }
+        // `a.LEN` can be how many events the step took, whatever its event
+        // holds under that name.
         self.field(v, e)
+            .filter(|(_, field)| *field != "LEN")
             .map_or(Kinds::ANY, |(event, field)| event.kinds(field))
     }
 

@@ -115,7 +115,10 @@ pub(super) fn of(v: &Validator, e: &Expr, at: At<'_, '_>) -> Kinds {
         Expr::Bool(_) => Kinds::TRUTH,
         Expr::Int(_) | Expr::Float(_) => Kinds::NUMBER,
         Expr::Str(_) => Kinds::STRING,
-        Expr::Array(_) | Expr::Range { .. } => Kinds::LIST,
+        Expr::Array(_) => Kinds::LIST,
+        // `port in 1..1024` starts at no number: refused itself ([`range`]).
+        Expr::Range { start, .. } if inner(start).meets(Kinds::NUMBER) => Kinds::LIST,
+        Expr::Range { .. } => Kinds::NEVER,
         Expr::Map(_) => Kinds::MAP,
         Expr::Duration(_) => Kinds::DURATION,
         Expr::Timestamp(_) => Kinds::TIME,
@@ -339,7 +342,7 @@ pub(super) fn operands(v: &mut Validator, e: &Expr, op: BinOp, at: At<'_, '_>, s
     let Some((chain, idle, kinds)) = idle_operand(v, e, op, at) else {
         return;
     };
-    let hint = match meant(e, op, &chain, idle, at) {
+    let hint = match meant(v, e, op, (&chain, idle), at) {
         Some(meant) => format!("write {}", quoted(&meant)),
         None => test_of(chain[idle], kinds),
     };
@@ -480,7 +483,13 @@ fn test_of(e: &Expr, kinds: Kinds) -> String {
 
 /// What the chain `whole` of `op` means, whose operand `chain[idle]` is a
 /// literal, where what stands beside it says so.
-fn meant(whole: &Expr, op: BinOp, chain: &[&Expr], idle: usize, at: At<'_, '_>) -> Option<Expr> {
+fn meant(
+    v: &Validator,
+    whole: &Expr,
+    op: BinOp,
+    (chain, idle): (&[&Expr], usize),
+    at: At<'_, '_>,
+) -> Option<Expr> {
     let literals = chain[idle..].iter().take_while(|e| is_plain(e));
     let values: Vec<Expr> = literals.map(|e| (*e).clone()).collect();
     let ends = !values.is_empty() && idle + values.len() == chain.len();
@@ -492,8 +501,14 @@ fn meant(whole: &Expr, op: BinOp, chain: &[&Expr], idle: usize, at: At<'_, '_>) 
                 left,
                 right,
             } if compares(*compared) && !values.is_empty() => {
-                let values = std::iter::once((**right).clone()).chain(values);
-                Some(compared_with(op, *compared, left, values, at.narrow))
+                // `x > 1 or "denied"` does not mean `x > "denied"`.
+                let within = at.within(v, whole, false);
+                let compared_to = of(v, right, within);
+                let alike = |value: &Expr| of(v, value, within).meets(compared_to);
+                values.iter().all(alike).then(|| {
+                    let values = std::iter::once((**right).clone()).chain(values);
+                    compared_with(op, *compared, left, values, at.narrow)
+                })
             }
             // `user or "unknown"`, as a value.
             _ if op == BinOp::Or && ends && !is_tested(at) => {
@@ -668,8 +683,49 @@ pub(super) fn unary(
     v.emit_with_hint(Severity::Error, span, NO_VALUE, message, hint);
 }
 
-/// E062 on the range `e` from `start`, when it starts at no number: `port in
-/// 1..1024` is the range from `port in 1`. Whether it is refused.
+/// The last test `x in y` of `e`: `port in 1` of `on and port in 1`.
+fn last_in(e: &Expr) -> Option<(BinOp, &Expr, &Expr)> {
+    match e {
+        Expr::Binary {
+            op: op @ (BinOp::In | BinOp::NotIn),
+            left,
+            right,
+        } => Some((*op, left, right)),
+        Expr::Binary {
+            op: BinOp::And | BinOp::Or,
+            right: last,
+            ..
+        }
+        | Expr::Unary {
+            op: UnaryOp::Not,
+            expr: last,
+        } => last_in(last),
+        _ => None,
+    }
+}
+
+/// The operands of `e` under `and`, `or`, `not` and `in`.
+pub(super) fn parts<'e>(e: &'e Expr, all: &mut Vec<&'e Expr>) {
+    match e {
+        Expr::Binary {
+            op: BinOp::And | BinOp::Or | BinOp::In | BinOp::NotIn,
+            left,
+            right,
+        } => {
+            parts(left, all);
+            parts(right, all);
+        }
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } => parts(expr, all),
+        e => all.push(e),
+    }
+}
+
+/// E062 on the range `e` from `start`, when it starts at no number: `on and
+/// port in 1..1024` is the range from `on and port in 1`. Whether it is
+/// refused.
 pub(super) fn range(
     v: &mut Validator,
     e: &Expr,
@@ -678,25 +734,21 @@ pub(super) fn range(
     span: Span,
 ) -> bool {
     let kinds = of(v, start, within);
-    let looked_for = matches!(
-        start,
-        Expr::Binary {
-            op: BinOp::In | BinOp::NotIn,
-            ..
-        }
-    );
-    let of_a_number = kinds.meets(Kinds::NUMBER) || (kinds.is_never() && !looked_for);
+    let test = last_in(start);
+    let of_a_number = kinds.meets(Kinds::NUMBER) || (kinds.is_never() && test.is_none());
     if of_a_number || !within.judged() {
         return false;
     }
-    let hint = match (start, e) {
-        (Expr::Binary { op, left, right }, Expr::Range { end, inclusive, .. }) if looked_for => {
+    let hint = match (test, e) {
+        (Some((op, value, from)), Expr::Range { end, inclusive, .. }) => {
+            let mut to = Vec::new();
+            parts(end, &mut to);
             let range = Expr::Range {
-                start: right.clone(),
-                end: end.clone(),
+                start: Box::new(from.clone()),
+                end: Box::new(to[0].clone()),
                 inclusive: *inclusive,
             };
-            let test = binary(*op, (**left).clone(), range);
+            let test = binary(op, value.clone(), range);
             format!("put the range in parentheses: {}", quoted(&test))
         }
         _ => "a range goes from an integer to another: `1..10`".to_string(),

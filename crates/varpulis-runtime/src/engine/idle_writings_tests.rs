@@ -6,6 +6,7 @@
 //! between two operands of a list, on events whose two fields hold a value of
 //! each kind, or none. What the checker refuses, loaded without it, holds on
 //! none of them and has a value on none; what it accepts has a value on some.
+//! The calls of the built-ins are asked the same.
 //!
 //! The steps of a sequence are judged by another part of the engine, on the
 //! event of the step and the one before: the same answers are asked of it.
@@ -18,6 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chrono::{DateTime, Utc};
 use varpulis_core::ast::Program;
+use varpulis_core::validate::builtins::{Signature, BUILTIN_FUNCTIONS, SIGNATURES};
 use varpulis_core::validate::{validate, Severity};
 use varpulis_core::value::FxIndexMap;
 use varpulis_core::Value;
@@ -45,7 +47,7 @@ fn values() -> Vec<Option<Value>> {
     ]
 }
 
-fn at(second: i64) -> DateTime<Utc> {
+pub(super) fn at(second: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(1_767_225_600 + second, 0).expect("a time")
 }
 
@@ -86,7 +88,7 @@ fn steps() -> Vec<Event> {
 }
 
 /// The outputs of `program`, loaded without the checker.
-fn outputs(vpl: &str, program: &Program, events: &[Event]) -> Vec<Event> {
+pub(super) fn outputs(vpl: &str, program: &Program, events: &[Event]) -> Vec<Event> {
     let mut engine = Engine::new_sync();
     if let Err(e) = engine.load_unchecked(program) {
         panic!("{vpl}\n{e}");
@@ -99,7 +101,10 @@ fn outputs(vpl: &str, program: &Program, events: &[Event]) -> Vec<Event> {
 
 /// Runs `judge` on each of `items`, on threads: the parser waits for its own
 /// in steps of a few milliseconds.
-fn on_threads<T: Sync, R: Send>(items: &[T], judge: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub(super) fn on_threads<'t, T: Sync, R: Send>(
+    items: &'t [T],
+    judge: impl Fn(&'t T) -> R + Sync,
+) -> Vec<R> {
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..16)
@@ -328,6 +333,56 @@ fn an_expression_is_refused_exactly_when_it_does_nothing_on_every_event() {
     assert!(kinds.values().all(|n| *n > 50), "{kinds:?}");
 }
 
+/// What the checker says that a built-in gives is what it gives: an operation
+/// on a value of another kind is refused, and has a value on no event.
+#[test]
+fn a_built_in_gives_what_the_checker_says() {
+    // A condition, then operations that take one kind of value, or two.
+    const ON_A_KIND: [&str; 7] = [
+        "$",
+        "$ - 1",
+        "$ + \"a\"",
+        "5 in $",
+        "\"a\" in $",
+        "$ - 5s",
+        "$ < @2026-01-01",
+    ];
+    let mut family = Vec::new();
+    // These two read the events of a step and nothing else.
+    let of_a_step = |name: &str| matches!(name, "collect" | "distinct_count");
+    let called = |s: &&Signature| BUILTIN_FUNCTIONS.contains(&s.name) && !of_a_step(s.name);
+    for signature in SIGNATURES.iter().filter(called) {
+        let mut given = vec![vec!["x"]];
+        for more in 1..=signature.most.unwrap_or(2) {
+            for args in given.iter().filter(|_| more >= signature.least.max(1)) {
+                let call = format!("{}({})", signature.name, args.join(", "));
+                family.extend(ON_A_KIND.map(|on| on.replace('$', &call)));
+            }
+            let and = |args: &Vec<&'static str>, arg| args.iter().copied().chain([arg]).collect();
+            let with = |args| ["y", "0", "\"a\""].map(|arg| and(args, arg));
+            given = given.iter().flat_map(with).collect();
+        }
+    }
+    let events = pairs();
+    let judge = |e: &String| {
+        let (said, gives) = judged(e, &events);
+        let kind = match (said.idle, said.never_holds) {
+            (true, _) if gives.something => "refused, and has a value",
+            (false, true) if gives.a_truth() => "refused, and holds or not",
+            (true, _) | (_, true) => "refused, and does nothing",
+            _ if gives.something => "accepted, and has a value",
+            _ => "accepted, and has none here",
+        };
+        let against = kind.starts_with("refused") && kind != "refused, and does nothing";
+        (kind, against.then(|| format!("{e}: {kind}")))
+    };
+    let judged = on_threads(&family, judge);
+    let kinds = count(judged.iter().map(|(kind, _)| *kind));
+    none_against(judged.into_iter().filter_map(|(_, e)| e).collect());
+    assert!(kinds["refused, and does nothing"] > 300, "{kinds:?}");
+    assert!(kinds["accepted, and has a value"] > 100, "{kinds:?}");
+}
+
 /// The same operands in the condition of a step, which compares the event of
 /// the step with the one before it. What is refused there completes no match.
 #[test]
@@ -391,10 +446,10 @@ const STATEMENTS: [&str; 16] = [
     "note(v)",
     "abs(note(v))",
     "double(note(v))",
-    "[v].map(a => note(a))",
-    "[v].map(a => double(a))",
+    "few.map(a => note(a))",
+    "few.map(a => double(a))",
     "if v > 1 then 1 else 2",
-    "[t, v]",
+    "not (v > 1)",
     "v",
     "\"a text\"",
 ];
@@ -416,7 +471,7 @@ fn a_statement_is_refused_exactly_when_its_results_stay_without_it() {
         format!(
             "fn double(v: int) -> int:\n    return v * 2\n\
              fn note(v: int) -> int:\n    emit Note(v: v)\n    return v\n\
-             fn f(v: int) -> any:\n    var t = 0\n    var out = []\n    {}\n\
+             fn f(v: int) -> any:\n    var t = 0\n    var out = []\n    let few = [v]\n    {}\n\
              fn run(v: int):\n    let given = f(v)\n    emit Gives(f: given)\n\
              stream S = L\n    .process(run(v))\n",
             body.replace('@', statement)
