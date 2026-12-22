@@ -23,9 +23,17 @@ pub(super) fn read_whole(program: &Program) -> FxHashSet<&str> {
     for stmt in &program.statements {
         match &stmt.node {
             Stmt::StreamDecl { source, ops, .. } => {
-                let ops = ops.iter().flat_map(StreamOp::expressions);
-                for expr in source.expressions().into_iter().chain(ops) {
+                for expr in source.expressions() {
                     walk(expr, &mut names);
+                }
+                for op in ops {
+                    let walk = match op {
+                        StreamOp::Aggregate(_) => walk_aggregate,
+                        _ => walk,
+                    };
+                    for expr in op.expressions() {
+                        walk(expr, &mut names);
+                    }
                 }
             }
             Stmt::PatternDecl { expr, .. } => {
@@ -53,6 +61,24 @@ fn insert<'e>(expr: &'e Expr, names: &mut FxHashSet<&'e str>) {
             if matches!(**of, Expr::Ident(_)) =>
         {
             names.insert(member);
+        }
+        _ => walk(expr, names),
+    }
+}
+
+/// [`walk`] for an item of an `.aggregate()`: its functions are over the
+/// matches of a window, and read of each what their arguments do. `sum(b.x)`
+/// adds the `b.x` of each match.
+fn walk_aggregate<'e>(expr: &'e Expr, names: &mut FxHashSet<&'e str>) {
+    match expr {
+        Expr::Call { args, .. } => {
+            for Arg::Positional(arg) | Arg::Named(_, arg) in args {
+                walk(arg, names);
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            walk_aggregate(left, names);
+            walk_aggregate(right, names);
         }
         _ => walk(expr, names),
     }
@@ -167,6 +193,29 @@ mod tests {
             "b[0:2]",
         ] {
             assert!(whole(&emitted(expr)), "{expr}");
+        }
+    }
+
+    /// The function of an `.aggregate()` is over the window's matches, and
+    /// `b.x` is what it reads of each.
+    #[test]
+    fn an_aggregate_reads_of_each_match_what_its_argument_does() {
+        let aggregated = |expr: &str| {
+            whole(&format!(
+                "stream S = A as a -> all B as b\n    .window(5)\n    .aggregate(x: {expr})\n"
+            ))
+        };
+        for expr in [
+            "sum(b.x)",
+            "max(b.x) - min(b.x)",
+            "count_distinct(b.x)",
+            "sum(count(b))",
+            "first(first(b).x)",
+        ] {
+            assert!(!aggregated(expr), "{expr}");
+        }
+        for expr in ["sum(sum(b.x))", "1 + max(b[1].x)", "collect(b)"] {
+            assert!(aggregated(expr), "{expr}");
         }
     }
 

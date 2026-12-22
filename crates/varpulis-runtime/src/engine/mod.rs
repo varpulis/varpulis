@@ -1401,10 +1401,10 @@ impl Engine {
     /// elsewhere.
     ///
     /// A checkpoint that holds a list or a map nested past
-    /// [`MAX_VALUE_DEPTH`] levels, or files a partition under a key nested
-    /// that deep, is refused before anything changes. A value is refused
-    /// with the error [`codec::serialize`](crate::codec::serialize) gives
-    /// for it.
+    /// [`MAX_VALUE_DEPTH`] levels, files a partition under a key nested that
+    /// deep, or holds a match without an event that a step of it took, is
+    /// refused before anything changes. A value is refused with the error
+    /// [`codec::serialize`](crate::codec::serialize) gives for it.
     pub fn restore_checkpoint(
         &mut self,
         cp: &crate::persistence::EngineCheckpoint,
@@ -1412,7 +1412,7 @@ impl Engine {
         let mut migrated = cp.clone();
         migrated.validate_and_migrate()?;
         cp.check_partition_texts()?;
-        cp.check_value_depths()?;
+        cp.check_contents()?;
 
         self.events_processed = cp.events_processed;
         self.output_events_emitted = cp.output_events_emitted;

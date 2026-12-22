@@ -905,9 +905,10 @@ impl Program {
     /// because a window by key holds it without its key.
     ///
     /// A snapshot whose checkpoint nests deeper than any checkpoint can, a
-    /// value or a partition key in it nested past 64 levels, and a float
-    /// written as anything but a number, `"NaN"`, `"inf"` or `"-inf"` are
-    /// refused ([`Error::Snapshot`]); the program is left as it was.
+    /// value or a partition key in it nested past 64 levels, a match without
+    /// an event that a step of it took, and a float written as anything but
+    /// a number, `"NaN"`, `"inf"` or `"-inf"` are refused
+    /// ([`Error::Snapshot`]); the program is left as it was.
     pub fn restore(&mut self, snapshot: &[u8]) -> Result<(), Error> {
         let checkpoint: varpulis_runtime::persistence::EngineCheckpoint =
             varpulis_runtime::codec::deserialize(snapshot)

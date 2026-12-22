@@ -62,6 +62,20 @@ pub struct SerializableStep {
     pub events: Vec<usize>,
 }
 
+impl SerializableStep {
+    /// Whether a match at `place` in the list, or after it, holds what the
+    /// step says: all the events it took, or the first and the last of them,
+    /// each before the match.
+    fn is_held(&self, place: usize) -> bool {
+        let held = self.events.len();
+        let as_many = match self.count {
+            Some(count) => held == count || (held == 2 && count > 2),
+            None => held <= 1,
+        };
+        as_many && self.events.iter().all(|&event| event < place)
+    }
+}
+
 impl SerializableEvent {
     /// `event`, its steps' events at `places`, without the list of them.
     fn of(event: &Event, places: &FxHashMap<*const Event, usize>) -> Self {
@@ -1063,12 +1077,13 @@ impl EngineCheckpoint {
         Ok(())
     }
 
-    /// Refuses a checkpoint that holds a list or a map nested deeper than
+    /// Refuses a checkpoint that holds a match without an event that a step
+    /// of it took; or a list or a map nested deeper than
     /// [`MAX_VALUE_DEPTH`](crate::MAX_VALUE_DEPTH) levels, with the error
-    /// writing it gives. A checkpoint read from bytes holds none, as reading
-    /// refuses them; one made in memory can. A restore calls it before it
+    /// writing it gives: one read from bytes holds none, as reading refuses
+    /// them, and one made in memory can. A restore calls it before it
     /// changes anything.
-    pub(crate) fn check_value_depths(&self) -> Result<(), StoreError> {
+    pub(crate) fn check_contents(&self) -> Result<(), StoreError> {
         // Every field is named, so that a field added to hold values is
         // checked here or said to hold none.
         let Self {
@@ -1088,8 +1103,8 @@ impl EngineCheckpoint {
             latest_event_time: _,
             latest_event_time_by_type: _,
         } = self;
-        let windows = window_states.values().all(window_within);
-        let patterns = sase_states.values().all(|pattern| {
+        window_states.values().try_for_each(window_within)?;
+        for pattern in sase_states.values() {
             let SaseCheckpoint {
                 active_runs,
                 partitioned_runs,
@@ -1107,12 +1122,13 @@ impl EngineCheckpoint {
                 max_timestamp_ns: _,
                 type_clocks_ns: _,
             } = pattern;
+            let partitioned = partitioned_runs.values().flatten();
             active_runs
                 .iter()
-                .chain(partitioned_runs.values().flatten())
-                .all(run_within)
-        });
-        let joins = join_states.values().all(|join| {
+                .chain(partitioned)
+                .try_for_each(run_within)?;
+        }
+        for join in join_states.values() {
             let JoinCheckpoint {
                 buffers,
                 sources: _,
@@ -1120,17 +1136,10 @@ impl EngineCheckpoint {
                 window_duration_ms: _,
                 source_latest_ns: _,
             } = join;
-            buffers
-                .values()
-                .flat_map(HashMap::values)
-                .flatten()
-                .all(|(_, event)| event_within(event))
-        });
-        if windows && patterns && joins && variables.values().all(value_within) {
-            Ok(())
-        } else {
-            Err(StoreError::SerializationError(value_format::too_deep()))
+            let mut events = buffers.values().flat_map(HashMap::values).flatten();
+            events.try_for_each(|(_, event)| event_within(event))?;
         }
+        variables.values().try_for_each(value_within)
     }
 }
 
@@ -1154,27 +1163,38 @@ fn nests_within(value: &SerializableValue, room: usize) -> bool {
     }
 }
 
-/// [`EngineCheckpoint::check_value_depths`]'s test for one value.
-fn value_within(value: &SerializableValue) -> bool {
-    nests_within(value, crate::MAX_VALUE_DEPTH)
+/// [`EngineCheckpoint::check_contents`]'s test for one value.
+fn value_within(value: &SerializableValue) -> Result<(), StoreError> {
+    if nests_within(value, crate::MAX_VALUE_DEPTH) {
+        Ok(())
+    } else {
+        Err(StoreError::SerializationError(value_format::too_deep()))
+    }
 }
 
-fn event_within(event: &SerializableEvent) -> bool {
-    let SerializableEvent {
-        event_type: _,
-        timestamp_ms: _,
-        fields,
-        timestamp_ns: _,
-        steps: _,
-        taken,
-    } = event;
+fn event_within(event: &SerializableEvent) -> Result<(), StoreError> {
     // No event in the list has a list of its own.
-    let events = taken.iter().map(|event| &event.fields);
-    let mut events = std::iter::once(fields).chain(events);
-    events.all(|fields| fields.values().all(value_within))
+    for (place, event) in event.taken.iter().chain([event]).enumerate() {
+        let SerializableEvent {
+            event_type: _,
+            timestamp_ms: _,
+            fields,
+            timestamp_ns: _,
+            steps,
+            taken: _,
+        } = event;
+        fields.values().try_for_each(value_within)?;
+        if let Some(step) = steps.iter().find(|step| !step.is_held(place)) {
+            return Err(StoreError::SerializationError(format!(
+                "a match without an event that its step '{}' took",
+                step.name
+            )));
+        }
+    }
+    Ok(())
 }
 
-fn window_within(window: &WindowCheckpoint) -> bool {
+fn window_within(window: &WindowCheckpoint) -> Result<(), StoreError> {
     let WindowCheckpoint {
         events,
         window_start_ms: _,
@@ -1187,22 +1207,23 @@ fn window_within(window: &WindowCheckpoint) -> bool {
         clock_ns: _,
         window_start_ns: _,
     } = window;
-    events.iter().all(event_within)
-        && partitions.values().all(|partition| {
-            let PartitionedWindowCheckpoint {
-                events,
-                window_start_ms: _,
-                closed_through_ms: _,
-                since_emit: _,
-                key,
-                closed_through_ns: _,
-                window_start_ns: _,
-            } = partition;
-            events.iter().all(event_within) && key.iter().all(value_within)
-        })
+    events.iter().try_for_each(event_within)?;
+    partitions.values().try_for_each(|partition| {
+        let PartitionedWindowCheckpoint {
+            events,
+            window_start_ms: _,
+            closed_through_ms: _,
+            since_emit: _,
+            key,
+            closed_through_ns: _,
+            window_start_ns: _,
+        } = partition;
+        events.iter().try_for_each(event_within)?;
+        key.iter().try_for_each(value_within)
+    })
 }
 
-fn run_within(run: &RunCheckpoint) -> bool {
+fn run_within(run: &RunCheckpoint) -> Result<(), StoreError> {
     let RunCheckpoint {
         current_state: _,
         stack,
@@ -1230,13 +1251,15 @@ fn run_within(run: &RunCheckpoint) -> bool {
         event_time_started_at_ns: _,
         event_time_deadline_ns: _,
     } = run;
-    stack.iter().all(|entry| {
-        let StackEntryCheckpoint { event, alias: _ } = entry;
-        event_within(event)
-    }) && captured.values().all(event_within)
-        && partition_key.iter().all(value_within)
-        && kleene_events.iter().flatten().all(event_within)
-        && and_waiting.iter().all(event_within)
+    let stacked = stack
+        .iter()
+        .map(|StackEntryCheckpoint { event, alias: _ }| event);
+    stacked
+        .chain(captured.values())
+        .chain(kleene_events.iter().flatten())
+        .chain(and_waiting)
+        .try_for_each(event_within)?;
+    partition_key.iter().try_for_each(value_within)
 }
 
 /// The key a snapshot filed a partition under `text`, nested at most

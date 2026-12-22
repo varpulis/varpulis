@@ -137,7 +137,7 @@ fn event_key(event: &persistence::SerializableEvent) -> String {
 
 /// `value` with the entries of its maps, at every level, in the order of
 /// their keys. A restore reads no value nested deeper than
-/// `EngineCheckpoint::check_value_depths` allows.
+/// `EngineCheckpoint::check_contents` allows.
 fn in_key_order(value: &persistence::SerializableValue) -> persistence::SerializableValue {
     use persistence::SerializableValue as V;
     match value {

@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{json, Value};
 use varpulis_engine::{event_from_json, Emit, LossCounters, Program};
+use varpulis_runtime::codec::{deserialize, serialize, CheckpointFormat};
+use varpulis_runtime::persistence::EngineCheckpoint;
 
 /// Events in the order they come: the second each is stamped at, its type
 /// and its fields.
@@ -613,6 +615,66 @@ fn a_match_of_an_older_snapshot_has_its_fields_alone() {
     };
     let given = ["fields", "steps", "n", "first"].map(|name| emit.to_json()[name].clone());
     assert_eq!(given, [json!(10.0), json!(7.0), json!(2.0), json!(2000)]);
+}
+
+/// A snapshot with a match that lacks an event one of its steps took is
+/// refused, wherever it holds the match, and leaves the program as it was.
+#[test]
+fn a_match_without_an_event_of_its_steps_is_not_restored() {
+    /// Change the step `b` of each match in `snapshot`; how many there are.
+    fn change(snapshot: &mut Value, how: fn(&mut Value)) -> usize {
+        match snapshot {
+            Value::Object(fields) => match fields.get_mut("steps") {
+                Some(steps) => {
+                    how(&mut steps[1]);
+                    1
+                }
+                None => fields.values_mut().map(|v| change(v, how)).sum(),
+            },
+            Value::Array(items) => items.iter_mut().map(|v| change(v, how)).sum(),
+            _ => 0,
+        }
+    }
+    // Of a list of five events, the step took those at 1, 2 and 3.
+    let changes: [fn(&mut Value); 5] = [
+        |b| b["events"][1] = json!(33),
+        |b| b["events"][1] = json!(5),
+        |b| b["events"] = json!([]),
+        |b| b["count"] = json!(2),
+        |b| b["count"] = json!(5),
+    ];
+    for reader in [
+        "M\n    .window(2)\n    .aggregate(n: count())\n    .emit(n: n)",
+        "M\n    .partition_by(k)\n    .window(2)\n    .aggregate(n: count())\n    .emit(n: n)",
+        "M as m -> D as d\n    .within(1m)\n    .emit(v: m.b_v)",
+        "join(M, D)\n    .on(M.k == D.k)\n    .window(1m)\n    .emit(v: M.b_v)",
+    ] {
+        let vpl = format!(
+            "stream M = A as a -> all B as b -> C as c\n    .partition_by(k)\n    .within(1m)\n    \
+             .longest()\n    .where(sum(b.v) > 0)\n\nstream S = {reader}\n"
+        );
+        let mut program = Program::compile(&vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+        for (v, ty) in ["A", "B", "B", "B", "C"].into_iter().enumerate() {
+            let payload = format!(r#"{{"timestamp": {}, "k": 1, "v": {v}}}"#, v * 1000);
+            program.feed_json(ty, payload.as_bytes()).unwrap();
+        }
+        let held = |program: &Program| -> Value {
+            let checkpoint: EngineCheckpoint = deserialize(&program.snapshot().unwrap()).unwrap();
+            serde_json::to_value(checkpoint).unwrap()
+        };
+        let before = held(&program);
+        for (i, how) in changes.into_iter().enumerate() {
+            let mut changed = before.clone();
+            assert_ne!(change(&mut changed, how), 0, "{vpl}");
+            let changed: EngineCheckpoint = serde_json::from_value(changed).unwrap();
+            let changed = serialize(&changed, CheckpointFormat::active()).unwrap();
+            let refused = program.restore(&changed).map_err(|e| e.to_string());
+            let why =
+                "snapshot: Serialization error: a match without an event that its step 'b' took";
+            assert_eq!(refused, Err(why.into()), "change {i}:\n{vpl}");
+            assert_eq!(held(&program), before, "change {i}:\n{vpl}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

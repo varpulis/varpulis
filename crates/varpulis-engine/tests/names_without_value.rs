@@ -1658,16 +1658,17 @@ fn a_name_an_operator_gives_is_not_warned_about() {
         assert_eq!(warned, Vec::<String>::new(), "{program}");
         check_gives(&program, &value);
     }
-    for (typo, near) in [
-        ("A\n    .where(vv > 1)\n    .emit(x: v)", "'v'"),
+    for (typo, stream) in [
+        ("vv", "A\n    .where(vv > 1)\n    .emit(x: v)"),
         (
+            "a_vv",
             "A as a\n    -> B as b\n    .where(a_vv > 1)\n    .emit(x: a.v)",
-            "'a_v'",
         ),
     ] {
-        let program = format!("{declared}stream S = {typo}\n");
+        let program = format!("{declared}stream S = {stream}\n");
         let warned = Program::check_with_warnings(&program).unwrap();
-        let says = |w: &String| w.contains("warning[W035]") && w.contains(near);
-        assert!(warned.iter().any(says), "{program}\n{warned:?}");
+        let says = format!("warning[W035] unknown field '{typo}'");
+        let said = warned.iter().any(|w| w.contains(&says));
+        assert!(said, "{program}\n{warned:?}");
     }
 }

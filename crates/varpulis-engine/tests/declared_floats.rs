@@ -403,8 +403,7 @@ T {"n": 5}
   Sent {"n": 5.0}
   S {"half": 1.5}
 
-# the match of a sequence, in the stream that an event has the name of: its
-# fields, and not the events it is made of
+# the fields of a sequence's match, in a stream that has an event's name
 event T:
     n: int
 event U:
