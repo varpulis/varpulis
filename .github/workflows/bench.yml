@@ -11,9 +11,8 @@ name: Performance Tracking
 # quick-mode Criterion keeps the run inside the timeout, results land on
 # the gh-pages dashboard (dev/bench), and a 150% alert threshold flags
 # only order-of-magnitude regressions — the level of signal shared
-# runners can actually support. Authoritative numbers come from the
-# local suites under benchmarks/ (arroyo/proton comparisons) run
-# on dedicated hardware.
+# runners can actually support. A figure to quote comes from a run on
+# dedicated hardware.
 
 on:
   workflow_dispatch:

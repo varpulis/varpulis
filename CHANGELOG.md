@@ -120,11 +120,14 @@ No result changes. A user of the crates changes this:
   `varpulis-core` (`varpulis-simd`); `get_node_from_ref`,
   `try_get_node_from_ref` and `try_get_node` (`varpulis-zdd`).
 
-### Removed: the comparison pages
+### Removed: the comparisons with other engines
 
 `docs/comparisons/` is gone. Its pages compared other products with a platform
 this repository no longer holds
-([ADR-008](docs/adr/008-engine-only-platform-retired.md)).
+([ADR-008](docs/adr/008-engine-only-platform-retired.md)). So are the
+comparison tables of `docs/spec/overview.md`, and the suites that timed another
+engine beside this one: `benchmarks/{arroyo,eventflux,flink,proton}-comparison`
+and the bench `eventflux_comparison` of `varpulis-runtime`.
 
 ### Changed (breaking): a declaration loop keeps its body, and what bounds a parse is counted
 
