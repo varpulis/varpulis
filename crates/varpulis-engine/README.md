@@ -43,6 +43,9 @@ also tries a rule from a script, in any language.
   program's `connector`, `.from()` and `.to()` declarations, for the host to
   connect, subscribe and publish. Nothing here opens a socket. A connector's
   parameters may hold a credential: keep them out of the logs.
+- **`Program::streams` / `Program::graph`**: the names of the program's
+  streams, and their sources and operators as a graph, for a host that shows
+  them.
 - **`Program::feed` / `feed_json` / `feed_batch`** — events in, `Emit`s out.
   Time is **event time**: a payload's `@timestamp` (or else its `timestamp`,
   or else its `ts`) is the event's time, so a replay reproduces the same
@@ -55,6 +58,9 @@ also tries a rule from a script, in any language.
   an accepted form takes `t` too, and is counted in
   `times_unreadable_replaced`. `TimeHint::Override(t)` is the time whatever
   the fields hold. The hint costs no second reading.
+- **`Program::read_json`**: the event of a payload that says its own type,
+  for a host that has no type to give, or that feeds several payloads
+  together with `feed_batch`. It feeds nothing.
 - **`Emit::to_json`** — the payload to publish,
   `{"event_type", "timestamp", …fields}`.
 - **`Emit::sink`**: the `.to()` that took the event, with its connector, the
@@ -63,6 +69,9 @@ also tries a rule from a script, in any language.
   them take is published twice. It is `None` for a result that goes by no
   `.to()`: the host decides where that one goes, if anywhere.
 - **`Program::end_of_input`** — close open windows, for bounded input.
+- **`Program::set_trace` / `take_trace`**: the streams that read each event,
+  whether each gave a result, the open runs of its pattern and what it emits,
+  for a host that explains a rule.
 - **`Program::losses`** — what the program let go of without an error:
   pattern runs not opened because a pattern was at its cap
   (`runs_dropped`), events a join let go of at 1,000 of a key, while a match
