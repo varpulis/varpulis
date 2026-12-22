@@ -512,21 +512,35 @@ at load, with the line, the construct as written and what is accepted.
 - A built-in called with other arguments than it reads (E051), the value
   before the dot of a method among them: `round(x, 1, 2)`, `substring(s)`,
   a named one, `round(x, decimals: 2)`, and `.filter()` or `.map()` without
-  a lambda.
+  a lambda. In a call of a function of the program, `fn area(w, h)`, each
+  argument may carry the name of the parameter at its place,
+  `area(w: x, h: 3)`, wherever the call is written; another name, or
+  `area(h: 3, w: x)`, is refused.
 - An aggregate with nothing to compute from (E053): outside an
   `.aggregate()`, `.having(count() > 2)`, `.where(stddev(v) > 1)`,
   `.emit(n: count_distinct(user))` or `sum(v)` of a field declared as a
   number; in the argument of another aggregate, `max(v - avg(v))`; over the
-  alias of a step, `sum(b.x * 2)`, `count(b.x)` or `len(b)`. Name the
-  aggregate in the `.aggregate()` and read the name,
-  `.aggregate(n: count()).having(n > 2)`; over a step, write
-  `sum(collect(b).map(e => e.x * 2))` and `count(b)`. Where `b.x` is a list,
-  declare the field so: `count(b.x)` is then its length.
+  alias of a step, `sum(b.x * 2)`, `sum(coalesce(b.x, 0))`, `sum(b[0].x)`,
+  `count(b.x)` or `len(b)`. Name the aggregate in the `.aggregate()` and
+  read the name, `.aggregate(n: count()).having(n > 2)`; over a step, write
+  `sum(collect(b).map(e => e.x * 2))`, `sum(b.x)` and `count(b)`. Where
+  `b.x` is a list, declare the field so: `count(b.x)` is then its length,
+  and in a stream that reads the matches by their name `sum(b.x)` its sum.
+  Declare it too when it is named as its event or the event's alias.
+- A method of the alias of the source, `a.len()` (E053) or `a.upper()`
+  (E051) for `A as a`: the alias is the event, and a method is called on a
+  field of it, `a.items.len()`.
 - The events of a step read in the condition of a step (E054): `count(f)`,
   `f.LEN`, `first(f).x`, `f[0].x` or `sum(f.x)` in the `where` of a step, of
   a named pattern's step or of a `.not()`, or in a `.where()` before a `->`.
   They are known once the match is whole: write the condition in a
   `.where()` after the last step.
+
+### Fixed: an event is declared with the fields of the one it extends
+
+`event Login extends Base:` has the fields of `Base`, and of what `Base`
+extends, wherever each is declared. A field or a partition key that only
+the parent declares is read without a warning (W034, W035).
 
 ### Changed (breaking): a forecast deeper than 32 is refused
 

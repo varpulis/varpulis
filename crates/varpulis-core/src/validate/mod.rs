@@ -9,6 +9,7 @@ mod at_load;
 pub mod builtins;
 mod calls;
 mod checks;
+mod declared;
 pub mod join;
 pub mod names;
 mod outputs;
@@ -20,6 +21,10 @@ mod suggest;
 pub mod support;
 mod values;
 
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use declared::Declared;
 use scope::SymbolTable;
 
 use crate::ast::Program;
@@ -179,6 +184,11 @@ struct Validator {
     /// them as it reads a declared event type
     /// ([`results::stream_results`]).
     made_types: std::collections::BTreeSet<String>,
+    /// The fields of the event types the program declares.
+    declared: Rc<Declared>,
+    /// The names of the parameters of each function of the program, in
+    /// order.
+    parameters: HashMap<String, Vec<String>>,
 }
 
 impl Validator {
@@ -189,6 +199,8 @@ impl Validator {
             diagnostics: Vec::new(),
             host: host.clone(),
             made_types: std::collections::BTreeSet::new(),
+            declared: Rc::default(),
+            parameters: HashMap::new(),
         }
     }
 
@@ -284,6 +296,7 @@ fn validate_inner(
         })
         .flatten()
         .collect();
+    v.declared = Rc::new(Declared::of(program));
 
     // Pass 1: collect declarations and detect duplicates
     checks::pass1_declarations(&mut v, program);

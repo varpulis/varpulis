@@ -1,6 +1,6 @@
 //! Semantic check implementations for Pass 1 and Pass 2.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use super::builtins::{
     self, ParamContext, AGGREGATE_FUNCTIONS, AGGREGATE_REQUIRES_FIELD, AGGREGATE_REQUIRES_TWO_ARGS,
@@ -83,6 +83,8 @@ pub fn pass1_declarations(v: &mut Validator, program: &Program) {
                             param_count: params.len(),
                         },
                     );
+                    let parameters = params.iter().map(|p| p.name.clone()).collect();
+                    v.parameters.insert(name.clone(), parameters);
                 }
             }
             Stmt::ConnectorDecl {
@@ -463,13 +465,12 @@ fn check_stream_ops(
     }
 
     // Collect valid bare field names from all source event types
+    let events: BTreeSet<&String> = alias_to_event.values().collect();
     let mut bare_fields: Vec<String> = Vec::new();
-    for event_name in alias_to_event.values() {
-        if let Some(fields) = v.symbols.event_field_names(event_name) {
-            for f in fields {
-                if !bare_fields.contains(f) {
-                    bare_fields.push(f.clone());
-                }
+    for event_name in events {
+        for field in v.declared.names(event_name) {
+            if !bare_fields.iter().any(|f| f == field) {
+                bare_fields.push(field.to_string());
             }
         }
     }
@@ -1122,6 +1123,26 @@ fn collect_member_chain(expr: &Expr) -> Option<(String, Vec<String>)> {
     }
 }
 
+/// W034 on a field that `event`, which declares some, is not declared with.
+fn check_declared_field(v: &mut Validator, event: &str, field: &str, span: Span) {
+    if v.declared.field(event, field).is_some() {
+        return;
+    }
+    let fields = v.declared.names(event);
+    if fields.is_empty() {
+        return;
+    }
+    let suggestion = did_you_mean(field, &fields);
+    let declared = fields.join(", ");
+    v.emit_with_hint(
+        Severity::Warning,
+        span,
+        "W034",
+        format!("reference to undeclared field '{field}' on event '{event}'"),
+        format!("declared fields: {declared}{suggestion}"),
+    );
+}
+
 /// Walk an expression tree and warn about references to undeclared fields on known events.
 fn check_expr_field_refs(
     v: &mut Validator,
@@ -1141,28 +1162,7 @@ fn check_expr_field_refs(
                     // Skip `LEN` which is a special accessor for Kleene-bound
                     // aliases (returns the count of captured events).
                     if chain[0] != "LEN" {
-                        if let Some(fields) = v.symbols.event_field_names(event_name) {
-                            if !fields.is_empty() && !fields.iter().any(|f| f == &chain[0]) {
-                                let suggestion = did_you_mean(
-                                    &chain[0],
-                                    &fields.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-                                );
-                                v.emit_with_hint(
-                                    Severity::Warning,
-                                    span,
-                                    "W034",
-                                    format!(
-                                        "reference to undeclared field '{}' on event '{event_name}'",
-                                        chain[0]
-                                    ),
-                                    format!(
-                                        "declared fields: {}{}",
-                                        fields.join(", "),
-                                        suggestion
-                                    ),
-                                );
-                            }
-                        }
+                        check_declared_field(v, event_name, &chain[0], span);
                     }
 
                     // Validate deeper fields through struct type chain
@@ -1240,23 +1240,7 @@ fn check_expr_field_refs(
             } else if let Expr::Ident(name) = inner.as_ref() {
                 // Simple one-level access (fallback for non-chain expressions)
                 if let Some(event_name) = alias_to_event.get(name) {
-                    if let Some(fields) = v.symbols.event_field_names(event_name) {
-                        if !fields.is_empty() && !fields.iter().any(|f| f == member) {
-                            let suggestion = did_you_mean(
-                                member,
-                                &fields.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-                            );
-                            v.emit_with_hint(
-                                Severity::Warning,
-                                span,
-                                "W034",
-                                format!(
-                                    "reference to undeclared field '{member}' on event '{event_name}'"
-                                ),
-                                format!("declared fields: {}{}", fields.join(", "), suggestion),
-                            );
-                        }
-                    }
+                    check_declared_field(v, event_name, member, span);
                 }
             }
             // Also recurse into inner expression for nested checks

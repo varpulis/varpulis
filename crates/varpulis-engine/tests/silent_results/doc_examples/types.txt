@@ -16,6 +16,34 @@ events:
 expect:
 TempExec { image: "C:\Users\Bob\AppData\Local\Temp\dropper.exe", parent: "C:\Windows\explorer.exe" }
 
+example: stream Typed = Reading
+says: Type Conversions: "A reading of `{ raw: "42", count: 7 }` gives
+  `whole: 42`, `exact: 7.0` and `text: "7"`. A text that is no such number,
+  as `"4 cm"`, or `"4.5"` for `to_int`, gives no value, and the `.emit()`
+  leaves its field out".
+events:
+@0s Reading { raw: "42", count: 7 }
+@1s Reading { raw: "4 cm", count: 8 }
+@2s Reading { raw: "4.5", count: 9 }
+expect:
+Typed { whole: 42, exact: 7.0, text: "7" }
+Typed { exact: 8.0, text: "8" }
+Typed { exact: 9.0, text: "9" }
+losses: values_left_out 2
+
+statement: a value in the place of a text that is no number
+program:
+stream Counted = Reading
+    .emit(whole: coalesce(to_int(raw), 0))
+says: Type Conversions: "write `coalesce(to_int(raw), 0)` for a value in its
+  place".
+events:
+@0s Reading { raw: "42" }
+@1s Reading { raw: "4 cm" }
+expect:
+Counted { whole: 42 }
+Counted { whole: 0 }
+
 statement: the constant QUOTE of the example
 program:
 const QUOTE = 'it''s'

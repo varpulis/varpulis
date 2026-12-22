@@ -77,6 +77,22 @@ fn check_refused(program: &str, place: &str, code: &str, says: &[&str]) {
     assert_eq!(times, 1, "{program}\n{error}");
 }
 
+/// `program`, which is refused, with what its hint says to write in place
+/// of `call`.
+fn followed(program: &str, call: &str) -> String {
+    let error = refused(program);
+    // A warning said before it has a hint of its own.
+    let of_the_error = error.split_once("error[").map_or("", |(_, rest)| rest);
+    let hint = of_the_error.split("hint: ").nth(1).unwrap_or_default();
+    let code = hint.split_once("write `").map_or_else(
+        || hint.split('`').nth(1),
+        |(_, written)| written.split('`').next(),
+    );
+    let code = code.unwrap_or_else(|| panic!("nothing to write:\n{program}\n{error}"));
+    assert_eq!(program.matches(call).count(), 1, "{call}\n{program}");
+    program.replace(call, code)
+}
+
 /// The value `x` of the last result of `program`.
 fn check_gives(program: &str, value: &Value) {
     let out = results(program, EVENTS);
@@ -200,9 +216,30 @@ fn a_method_is_a_built_in_or_takes_a_lambda() {
             "xs[0]()",
             ["`xs[0]()` calls no function", "a call is `f(x)`"],
         ),
+        // Far from every name.
+        (
+            "random(v)",
+            [
+                "unknown function 'random'",
+                "hint: check the function name or declare it with fn",
+            ],
+        ),
+        (
+            "now()",
+            [
+                "unknown function 'now'",
+                "the time of the event is `timestamp`",
+            ],
+        ),
     ] {
         check_refused(&on_a(call), "4:5", "E050", &says);
     }
+    check_refused(
+        "fn show(x: float):\n    print(x)\nstream S = A\n    .process(show(v))\n",
+        "2:5",
+        "E050",
+        &["unknown function 'print'", "with its operator `.print(x)`"],
+    );
     // A chain of calls is refused where it first calls no function.
     let chain = refused(&on_a("twice(v)()()()"));
     assert!(chain.contains("`twice(v)()` calls no function"), "{chain}");
@@ -221,6 +258,31 @@ fn a_method_is_a_built_in_or_takes_a_lambda() {
     check_gives(&on_a("xs.map(e => e + 1)"), &json!([2, 3, 4]));
     check_gives(&on_a("xs.filter(e => e > 1)"), &json!([2, 3]));
     check_gives(&on_a("xs.sum()"), &json!(6.0));
+
+    // The names that other languages give the functions, and the near ones.
+    for (call, means, value) in [
+        ("mean(xs)", "avg", json!(2.0)),
+        ("average(xs)", "avg", json!(2.0)),
+        ("xs.mean()", ".avg", json!(2.0)),
+        ("size(xs)", "len", json!(3)),
+        ("s.length()", ".len", json!(3)),
+        ("str(3)", "to_string", json!("3")),
+        ("string(3)", "to_string", json!("3")),
+        ("int(v)", "to_int", json!(5)),
+        ("float(3)", "to_float", json!(3.0)),
+        ("s.to_upper()", ".upper", json!("ABC")),
+        ("power(v, 2)", "pow", json!(25.0)),
+        ("ifnull(q, 1)", "coalesce", json!(1)),
+        ("substrin(s, 1)", "substring", json!("bc")),
+    ] {
+        let program = on_a(call);
+        let says = format!("did you mean '{means}");
+        check_refused(&program, "4:5", "E050", &["unknown ", &says]);
+        let name = call.split('(').next().unwrap();
+        let name = name.rsplit('.').next().unwrap();
+        let right = call.replacen(name, means.trim_start_matches('.'), 1);
+        check_gives(&on_a(&right), &value);
+    }
 
     // The bound of a sequence, written in the condition of its last step.
     let steps = "stream S = sequence(a: A, c: C where v == 1";
@@ -297,6 +359,128 @@ fn a_built_in_takes_the_arguments_it_reads() {
     check_gives(&on_a("s.replace(\"a\", \"x\")"), &json!("xbc"));
     check_gives(&on_a("sum(xs)"), &json!(6.0));
     check_gives(&on_a("coalesce(q, 3)"), &json!(3));
+}
+
+/// `program` with each of its names in braces, `{w: }`, written or left
+/// out: every way of it.
+fn named_or_not(program: &str) -> Vec<String> {
+    let Some((before, after)) = program.split_once('{') else {
+        return vec![program.to_string()];
+    };
+    let (name, after) = after.split_once('}').unwrap();
+    named_or_not(after)
+        .iter()
+        .flat_map(|after| [format!("{before}{after}"), format!("{before}{name}{after}")])
+        .collect()
+}
+
+/// An argument may carry the name of the parameter at its place: the call
+/// gives what it gives without the name, wherever an expression stands.
+#[test]
+fn an_argument_may_carry_the_name_of_its_parameter() {
+    const FUNCTIONS: &str = "\
+fn area(w: float, h: float) -> float:
+    return w * h
+fn far(a: float, b: float) -> bool:
+    return abs(a - b) > 1
+fn note(v: float, k: str):
+    emit Note(x: v, k: k)
+";
+    for (program, value) in [
+        ("stream S = A\n    .emit(x: area({w: }v, {h: }w))\n", json!(10.0)),
+        ("stream S = A\n    .select(x: area({w: }v, {h: }w))\n    .emit(x: x)\n", json!(10.0)),
+        ("stream S = A\n    .where(far({a: }v, {b: }w))\n    .emit(x: v)\n", json!(5.0)),
+        ("stream S = A where far({a: }v, {b: }w) as a\n    .emit(x: a.v)\n", json!(5.0)),
+        (
+            "stream S = merge(stream L = A.where(far({a: }v, {b: }w)), stream R = Other)\n    \
+             .emit(x: v)\n",
+            json!(5.0),
+        ),
+        ("stream S = A\n    .emit(x: xs.map(e => area({w: }e, {h: }2)).sum())\n", json!(12.0)),
+        (
+            "stream S = A\n    .window(1)\n    .aggregate(x: max(area({w: }v, {h: }w)))\n    \
+             .emit(x: x)\n",
+            json!(10.0),
+        ),
+        (
+            "stream S = A\n    .window(1)\n    .aggregate(x: sum(v))\n    \
+             .having(area({w: }x, {h: }2) > 9)\n    .emit(x: x)\n",
+            json!(5.0),
+        ),
+        (
+            "fn cube(x: float) -> float:\n    return area({w: }area(x, {h: }x), {h: }x)\n\
+             stream S = A\n    .emit(x: cube({x: }v))\n",
+            json!(125.0),
+        ),
+        (
+            "fn size(n: float) -> str:\n    if far({a: }n, {b: }0):\n        return \"big\"\n    \
+             return \"small\"\nstream S = A\n    .emit(x: size({n: }v))\n",
+            json!("big"),
+        ),
+        (
+            "stream N = A\n    .process(note({v: }v, {k: }k))\nstream S = Note\n    .emit(x: x)\n",
+            json!(5.0),
+        ),
+        (
+            "stream S = A as a -> B where far({a: }v, {b: }a.v) as b\n    .within(1m)\n    \
+             .emit(x: b.v)\n",
+            json!(7.0),
+        ),
+        (
+            "stream S = A as a\n    .where(far({a: }v, {b: }w))\n    -> B as b\n    .within(1m)\n    \
+             .emit(x: b.v)\n",
+            json!(7.0),
+        ),
+        (
+            "pattern P = A as a -> B where far({a: }v, {b: }a.v) as b within 1m\nstream S = P\n    \
+             .emit(x: b.v)\n",
+            json!(7.0),
+        ),
+        // A `B` that is far enough cancels the match.
+        (
+            "stream S = A as a -> C as c\n    .not(B where far({a: }v, {b: }a.v))\n    \
+             .within(1m)\n    .emit(x: c.v)\n",
+            json!(null),
+        ),
+    ] {
+        for program in named_or_not(program) {
+            let program = format!("{FUNCTIONS}{program}");
+            if value.is_null() {
+                assert_eq!(results(&program, EVENTS), Vec::<Value>::new(), "{program}");
+            } else {
+                check_gives(&program, &value);
+            }
+        }
+    }
+
+    // A name that is no parameter, or not the one at its place.
+    for (call, says) in [
+        (
+            "area(h: v, w: 3)",
+            "`area(h: v, w: 3)`: function 'area' reads its arguments in order, and `h:` stands \
+             at the place of `w`",
+        ),
+        ("area(v, w: 3)", "`w:` stands at the place of `h`"),
+        ("area(w: v, w: 3)", "`w:` stands at the place of `h`"),
+        (
+            "area(width: v, h: 3)",
+            "`area(width: v, h: 3)`: function 'area' has no parameter `width`",
+        ),
+    ] {
+        let program = format!("{FUNCTIONS}stream S = A\n    .emit(x: {call})\n");
+        let declared = "1:1: function declared here";
+        check_refused(&program, "8:5", "E051", &[says, "write `area(", declared]);
+        check_gives(&followed(&program, call), &json!(15.0));
+    }
+    check_refused(
+        &format!("{FUNCTIONS}stream S = A\n    .emit(x: area(w: v))\n"),
+        "8:5",
+        "E051",
+        &[
+            "function 'area' expects 2 argument(s), but 1 provided",
+            "write `area(w, h)`",
+        ],
+    );
 }
 
 #[test]
@@ -405,6 +589,24 @@ fn an_aggregate_is_computed_in_the_aggregate_of_a_window() {
             ["`v.stddev()` has no value: `stddev` is no method", "write `stddev("],
         ),
         (
+            "stream S = A\n    .where(median() > 2)\n    .emit(x: v)\n".into(),
+            "2:5",
+            [
+                "`median()` has no value here",
+                "`.aggregate(x: median(v)).having(x > 2)`",
+            ],
+        ),
+        (
+            "event A:\n    v: float\nstream S = A\n    .where(variance(v) > 2)\n    .emit(x: v)\n"
+                .into(),
+            "4:5",
+            [
+                "`variance(v)` has no value here",
+                "whose square is the variance of a sample: \
+                 `.aggregate(x: stddev(v)).having(x * x > 2)`",
+            ],
+        ),
+        (
             "fn total() -> int:\n    return count()\nstream S = A\n    .emit(x: total())\n".into(),
             "2:5",
             ["`count()` has no value here", named],
@@ -423,6 +625,11 @@ fn an_aggregate_is_computed_in_the_aggregate_of_a_window() {
         &named("stddev(v)", "x > 3"),
         &json!(3.577_708_763_999_663_4),
     );
+    check_gives(
+        &named("stddev(v)", "x * x > 2"),
+        &json!(3.577_708_763_999_663_4),
+    );
+    check_gives(&named("median(v)", "x > 2"), &json!(5.0));
     check_gives(&named("count_distinct(k)", "x > 0"), &json!(1));
     check_gives(&named("percentile(v, 0.95)", "x > 0"), &json!(8.6));
     check_gives(&named("count(distinct(k))", "x > 0"), &json!(1));
@@ -625,13 +832,333 @@ fn an_aggregate_of_a_step_takes_its_alias_or_a_field_of_it() {
     }
 }
 
+/// An aggregate over a value read from one event of a closure is written
+/// over each of them. Each hint, written in place of the call, gives what
+/// its row says.
+#[test]
+fn an_aggregate_over_one_event_of_a_closure_is_written_over_each() {
+    for (call, why, value) in [
+        (
+            "sum(coalesce(b.v, 0))",
+            "`coalesce(b.v, 0)` is no list",
+            json!(16.0),
+        ),
+        (
+            "avg(coalesce(b.v, 0))",
+            "`coalesce(b.v, 0)` is no list",
+            json!(8.0),
+        ),
+        (
+            "min(coalesce(b.v, 0))",
+            "`coalesce(b.v, 0)` is no list",
+            json!(7.0),
+        ),
+        (
+            "max(coalesce(b?.v, 0))",
+            "`coalesce(b?.v, 0)` is no list",
+            json!(9.0),
+        ),
+        (
+            "variance(coalesce(b.v, 0))",
+            "`coalesce(b.v, 0)` is no list",
+            json!(1.0),
+        ),
+        (
+            "count(coalesce(b.v, 0))",
+            "`coalesce(b.v, 0)` is no list",
+            json!(2),
+        ),
+        ("sum(coalesce(b[0].v, b.w, 0))", "is no list", json!(16.0)),
+        (
+            "sum(if b.v > 8 then b.v else 0)",
+            "`if b.v > 8 then b.v else 0` is no list",
+            json!(9.0),
+        ),
+        (
+            "sum(b?.v)",
+            "`b?.v` is a field of one of the events `b` took",
+            json!(16.0),
+        ),
+        (
+            "avg(b[0].v)",
+            "`b[0].v` is a field of one of the events `b` took",
+            json!(8.0),
+        ),
+        (
+            "sum(first(b).v)",
+            "`first(b).v` is a field of one of the events",
+            json!(16.0),
+        ),
+        (
+            "max(last(b).v)",
+            "`last(b).v` is a field of one of the events",
+            json!(9.0),
+        ),
+        (
+            "variance(b.v)",
+            "`b.v` is a field of one of the events",
+            json!(1.0),
+        ),
+        (
+            "count(b?.v)",
+            "`b?.v` is a field of one of the events",
+            json!(2),
+        ),
+        (
+            "first(b?.v)",
+            "`b?.v` is a field of one of the events",
+            json!(7.0),
+        ),
+        (
+            "last(b[0].v)",
+            "`b[0].v` is a field of one of the events",
+            json!(9.0),
+        ),
+    ] {
+        let program = on_a_match(call);
+        let has_none = format!("`{call}` has no value here");
+        check_refused(&program, "4:5", "E053", &[&has_none, why]);
+        check_gives(&followed(&program, call), &value);
+        // Once the event declares the field a number too, `last` of a
+        // value aside: a field of the last event is read as a list there.
+        let declared = format!("{DECLARED}{program}");
+        check_refused(&declared, "15:5", "E053", &[&has_none]);
+        check_gives(&followed(&declared, call), &value);
+    }
+
+    // In a step's condition, where the match carries none of it yet.
+    for (program, place, _) in conditions("sum(coalesce(b.v, 0)) > 0") {
+        let says = "write `sum(collect(b).map(e => coalesce(e.v, 0)))`, in a `.where()` after \
+                    the last step";
+        check_refused(&program, place, "E053", &[says]);
+    }
+
+    // Of a list that the event declares, they are the last event's, or the
+    // first one's.
+    for (call, value) in [
+        ("sum(coalesce(b.xs, 0))", json!(6.0)),
+        ("sum(b?.xs)", json!(6.0)),
+        ("sum(b[0].xs)", json!(9.0)),
+        ("avg(first(b).xs)", json!(4.5)),
+        ("variance(first(b).xs)", json!(0.25)),
+        ("count(first(b).xs)", json!(2)),
+        ("last(first(b).xs)", json!(5)),
+    ] {
+        check_refused(&on_a_match(call), "4:5", "E053", &["has no value here"]);
+        check_gives(&format!("{DECLARED}{}", on_a_match(call)), &value);
+    }
+    for (call, method) in [
+        (
+            "sum(b?.xs)",
+            "`b?.xs.sum()` is that of a list the event holds",
+        ),
+        ("avg(first(b).xs)", "`first(b).xs.avg()` is that of a list"),
+        ("last(first(b).xs)", "`first(b).xs.last()` the last element"),
+        ("count(first(b).xs)", "`len(first(b).xs)` is the length"),
+    ] {
+        check_refused(&on_a_match(call), "4:5", "E053", &[method]);
+    }
+    for (call, value) in [
+        ("b?.xs.sum()", json!(6.0)),
+        ("first(b).xs.avg()", json!(4.5)),
+        ("first(b).xs.last()", json!(5)),
+        ("len(first(b).xs)", json!(2)),
+        // A list among the values may be the one that `coalesce` gives.
+        ("sum(coalesce(b.q, [1, 2]))", json!(3.0)),
+    ] {
+        check_gives(&on_a_match(call), &value);
+    }
+}
+
 /// `count(b.xs)` is the length of the list the last event holds once `xs` is
-/// declared one.
+/// declared one, by the event or by one it extends.
 #[test]
 fn a_declared_list_of_a_closure_is_counted() {
     let program = on_a_match("count(b.xs)");
     check_refused(&program, "4:5", "E053", &["`len(b.xs)`"]);
     check_gives(&format!("{DECLARED}{program}"), &json!(1));
+}
+
+/// An event has the fields of those it extends, with their types, wherever
+/// each is written.
+#[test]
+fn a_field_of_an_extended_event_is_declared() {
+    let root = "event Root:\n    v: float\n    xs: [int]\n    k: str\n";
+    let middle = "event Middle extends Root:\n    w: float\n";
+    let b = "event B extends Middle:\n    u: float\n";
+    let others = "event A:\n    v: float\n    k: str\nevent C:\n    v: float\n    k: str\n";
+    for events in [[root, middle, b], [b, middle, root], [middle, b, root]] {
+        let events = format!("{others}{}", events.concat());
+        let lines = events.lines().count();
+        let program = |call: &str| format!("{events}{}", on_a_match(call));
+        for (call, value) in [
+            ("count(b.xs)", json!(1)),
+            ("sum(b?.xs)", json!(6.0)),
+            ("first(b).v", json!(7.0)),
+        ] {
+            check_gives(&program(call), &value);
+        }
+        let place = format!("{}:5", lines + 4);
+        check_refused(
+            &program("b.v.sum()"),
+            &place,
+            "E053",
+            &["`b.v` is declared `float`"],
+        );
+        let place = format!("{}:33", lines + 1);
+        for (condition, says) in [
+            ("sum(b.v) > 1", "`sum(b.v)`"),
+            ("count(b.w) > 1", "`count(b.w)`"),
+        ] {
+            let (step, _, _) = conditions(condition).swap_remove(0);
+            check_refused(&format!("{events}{step}"), &place, "E054", &[says]);
+        }
+        let (step, _, _) = conditions("sum(b.xs) > 1 and count(b.xs) > 0").swap_remove(0);
+        check_gives(&format!("{events}{step}"), &json!(5.0));
+
+        // No warning says that one of them is not declared.
+        let program = format!(
+            "{events}stream S = A as a -> B where v > a.v and xs is not null as b\n    \
+             .within(1m)\n    .partition_by(k)\n    .where(b.v > 0 and b.k == a.k)\n    \
+             .emit(x: b.v + b.w)\n"
+        );
+        let warnings = Program::check_with_warnings(&program).unwrap();
+        assert_eq!(warnings, Vec::<String>::new(), "{program}");
+        // One that is not in any of them is said, with those they have.
+        let program = program.replace("b.w", "b.q");
+        let warnings = Program::check_with_warnings(&program).unwrap().join("\n");
+        assert_eq!(warnings.matches("warning[").count(), 1, "{warnings}");
+        let says = "warning[W034] reference to undeclared field 'q' on event 'B'";
+        assert!(warnings.contains(says), "{warnings}");
+    }
+    // Two that extend each other have the fields of both.
+    let circle =
+        format!("{others}event B extends E:\n    v: float\nevent E extends B:\n    xs: [int]\n");
+    check_gives(&format!("{circle}{}", on_a_match("count(b.xs)")), &json!(1));
+}
+
+/// A field may have the name of the event's alias or of its type: a list
+/// once declared. The type of an event that nothing declares is read as the
+/// field.
+#[test]
+fn a_list_named_as_its_event_is_read_once_declared() {
+    let events: Events<'_> = &[("xs", r#""xs": [1, 2, 3], "ys": [4, 5]"#)];
+    let gives = |program: &str, value: &Value| {
+        let out = results(program, events);
+        assert_eq!(&out.last().unwrap()["x"], value, "{program}");
+    };
+    let of_xs = [json!(3), json!(3.0), json!(1)];
+    let of_ys = [json!(2), json!(5.0), json!(4)];
+    for (stream, name, values) in [
+        ("stream S = xs", "xs", &of_xs),
+        ("stream S = xs as ys", "ys", &of_ys),
+        ("stream S = xs as ys", "xs", &of_xs),
+    ] {
+        for (function, value) in ["count", "max", "first"].iter().zip(values) {
+            // Before a `.`, the alias of the source is the event, whatever
+            // the event declares: its field of that name is `ys.ys`.
+            let method = format!("{stream}\n    .emit(x: {name}.{function}())\n");
+            if name == "ys" {
+                let hint = format!("for a field named `ys`, write `ys.ys.{function}()`");
+                check_refused(&method, "2:5", "E053", &[&hint]);
+                let declared = format!("event xs:\n    ys: [int]\n{method}");
+                check_refused(&declared, "4:5", "E053", &[&hint]);
+                gives(&method.replace("ys.", "ys.ys."), value);
+            } else {
+                gives(&method, value);
+            }
+            let program = format!("{stream}\n    .emit(x: {function}({name}))\n");
+            let says = [
+                format!("`{function}({name})` has no value: `{name}` stands for an event"),
+                format!(
+                    "a field the event holds under the name `{name}` is read once declared, \
+                     `{name}: [float]`"
+                ),
+            ];
+            let without = format!("event xs:\n    v: int\n{program}");
+            check_refused(&without, "4:5", "E053", &[&says[0], &says[1]]);
+            if name == "ys" {
+                check_refused(&program, "2:5", "E053", &[&says[0], &says[1]]);
+            } else {
+                gives(&program, value);
+            }
+            let list = format!("event xs:\n    xs: [int]\n    ys: [int]\n{program}");
+            gives(&list, value);
+        }
+    }
+    // The alias of a step, in its own condition.
+    let step = "stream S = A as a -> C where count(ys) == 2 as ys\n    .within(1m)\n    \
+                .emit(x: a.v)\n";
+    check_refused(step, "1:19", "E054", &["`count(ys)`", "`ys: [float]`"]);
+    check_gives(&format!("{DECLARED}{step}"), &json!(5.0));
+}
+
+/// A method is called on a value: the alias of the source is the event
+/// before a `.`, also where a field of the event has its name.
+#[test]
+fn a_method_of_the_sources_alias_is_called_on_nothing() {
+    let fields = "event A:\n    xs: [int]\n    s: str\n    v: float\n    w: float\n";
+    for (alias, method, code, value) in [
+        ("xs", "len()", "E053", json!(3)),
+        ("xs", "sum()", "E053", json!(6.0)),
+        ("xs", "sort()", "E053", json!([1, 2, 3])),
+        ("xs", "contains(2)", "E051", json!(true)),
+        ("s", "upper()", "E051", json!("ABC")),
+        ("s", "starts_with(\"a\")", "E051", json!(true)),
+        ("v", "round(0)", "E051", json!(5.0)),
+        ("v", "is_null()", "E051", json!(false)),
+        ("v", "coalesce(0)", "E051", json!(5.0)),
+    ] {
+        let call = format!("{alias}.{method}");
+        let stream = format!("stream S = A as {alias}\n    .emit(x: {call})\n");
+        let says = format!("`{call}` has no value: `{alias}` stands for an event");
+        for (program, place) in [
+            (stream.clone(), "2:5"),
+            (format!("{fields}{stream}"), "7:5"),
+        ] {
+            check_refused(&program, place, code, &[&says]);
+            check_gives(&followed(&program, &call), &value);
+        }
+    }
+    // Of a field, in every operator.
+    let on = |call: &str| format!("stream S = A as a\n    .where({call} > 2)\n    .emit(x: a.v)\n");
+    let hint = "call it on a field of the event, `a.x.len()`";
+    check_refused(&on("a.len()"), "2:5", "E053", &[hint]);
+    check_gives(&on("a.xs.len()"), &json!(5.0));
+    let list = "stream S = A as xs\n    .emit(x: xs.map(e => e + 1))\n";
+    let hint = "for a field named `xs`, write `xs.xs.map(...)`";
+    check_refused(list, "2:5", "E053", &[hint]);
+    check_gives(&list.replace("xs.map", "xs.xs.map"), &json!([2, 3, 4]));
+    check_refused(
+        "stream S = A as a\n    .where(a.get(\"v\") > 2)\n    .emit(x: a.v)\n",
+        "2:5",
+        "E051",
+        &["`a.get(\"v\")` has no value", "write `a.v`"],
+    );
+    // A parameter of that name is a value.
+    check_gives(
+        "stream S = A as a\n    .emit(x: [a.xs].map(a => a.len()))\n",
+        &json!([3]),
+    );
+}
+
+/// A deviation is that of several events: a step that takes one has none.
+#[test]
+fn a_deviation_is_that_of_a_closure() {
+    let on = |step: &str, call: &str| {
+        format!(
+            "stream S = A as a -> {step} as b -> C\n    .within(1m)\n    .longest()\n    \
+             .emit(x: {call})\n"
+        )
+    };
+    let hint = "`all B as b` takes several, and `stddev(b.x)` reads them";
+    for call in ["stddev()", "stddev(5)"] {
+        check_refused(&on("B", call), "4:5", "E053", &[hint]);
+    }
+    check_gives(
+        &on("all B", "stddev(b.v)"),
+        &json!(std::f64::consts::SQRT_2),
+    );
 }
 
 /// What a match carries of a step's events follows it into the stream that
@@ -652,6 +1179,64 @@ fn a_stream_of_matches_reads_what_they_carry() {
         ("collect(b.v)", "name it there, `.select(x: collect(b.v))`"),
     ] {
         check_refused(&read("", call), "6:5", "E053", &[says, named]);
+    }
+    // A list that the last event holds, undeclared: by its method, or once
+    // declared.
+    for (function, value) in [
+        ("sum", json!(6.0)),
+        ("avg", json!(6.0)),
+        ("min", json!(6.0)),
+        ("max", json!(6.0)),
+        ("first", json!(6)),
+        ("last", json!(6)),
+    ] {
+        let program = read("", &format!("{function}(b.xs)"));
+        let method = format!("b.xs.{function}()");
+        check_refused(&program, "6:5", "E053", &[&format!("`{method}`")]);
+        check_gives(&read("", &method), &value);
+        check_gives(&format!("{DECLARED}{program}"), &value);
+    }
+    check_refused(
+        &read("", "first(b.v)"),
+        "6:5",
+        "E053",
+        &[
+            "`first(b.v)` takes no event: `b.v` is a field of the last event `b` took",
+            "`first(b).v` reads the field of the first event `b` took",
+        ],
+    );
+    // Over an expression of each event, the stream of the sequence too.
+    let each = "sum(collect(b).map(e => coalesce(e.v, 0)))";
+    check_refused(
+        &read("", "sum(coalesce(b.v, 0))"),
+        "6:5",
+        "E053",
+        &[&format!(
+            "name it in the stream of the sequence, `.select(x: {each})`, and read the name"
+        )],
+    );
+    check_gives(&read(&format!("    .select(x: {each})"), "x"), &json!(16.0));
+
+    // In that stream itself, an operator the match carries nothing for.
+    let log = |own: &str, data: &str| {
+        format!(
+            "stream S = A as a -> all B as b -> C as c\n    .within(1m)\n    \
+             .longest()\n{own}    .log(message: \"m\", data: {data})\n    .emit(x: 1)\n"
+        )
+    };
+    for call in ["sum(b.v)", "stddev(b.v)", "collect(b.v)"] {
+        let named = format!("name it in a `.select()` before, `.select(x: {call})`");
+        check_refused(
+            &log("", call),
+            "4:5",
+            "E053",
+            &[
+                "a match carries it for a `.where()`, a `.select()`, an `.emit()`, a `.print()` \
+                 or a `.process()` that reads it, and not for a `.log()`",
+                &named,
+            ],
+        );
+        check_gives(&log(&format!("    .select(x: {call})\n"), "x"), &json!(1));
     }
     check_gives(&read("", "count(b)"), &json!(2));
     check_gives(&read("", "b.LEN"), &json!(2));
