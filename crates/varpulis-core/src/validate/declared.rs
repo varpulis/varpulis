@@ -147,7 +147,7 @@ pub(super) fn check_extends(v: &mut Validator, event: &str, span: Span) {
 
 /// A set of declared event types, a bit for each by its place. The merges
 /// of a chain that adds a type at each hold a set each.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(super) struct Types(Rc<[u64]>);
 
 impl Types {

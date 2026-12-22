@@ -189,9 +189,9 @@ integer, so declare an id `int` or `str`. One past the 64-bit integers, which
 comes as the string of its digits, becomes the nearest float too. `timestamp`
 is the time of the event, an integer, whatever its declaration says.
 
-A float is no index, nor anything else that is read as an integer
-([Operators](operators.md#where-an-integer-is-read)): declare a count or a
-position `int`.
+Where the engine reads an integer, as an index is, a float that equals one is
+that integer, and any other float has no value
+([Operators](operators.md#where-an-integer-is-read)).
 
 A window, a sequence or a join that goes on from a snapshot keeps the events of
 the snapshot as they were saved.

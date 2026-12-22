@@ -30,9 +30,9 @@ use super::args::render;
 use super::builtins::{
     self, Gives, Signature, AGGREGATE_FUNCTIONS, BUILTIN_FUNCTIONS, OVER_A_STEP,
 };
-use super::shapes::{is_a_float, Reads, Shape, StepReads, Taken, MATCH_NUMBERS};
+use super::shapes::{Reads, Shape, StepReads, Taken, MATCH_NUMBERS};
 use super::suggest::{suggest, usual_name};
-use super::values::{is_float, NO_VALUE};
+use super::values::{is_no_integer, NO_VALUE, WRITE_AN_INTEGER};
 use super::{Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{Arg, BinOp, Expr, UnaryOp};
 use crate::span::Span;
@@ -418,7 +418,7 @@ pub(super) fn check(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
         }
         _ => {}
     }
-    check.float_for_an_integer(e);
+    check.no_integer(e);
     if !at.operand && takes_one_value(check.v, e) {
         check.read_two_ways(e);
     }
@@ -1534,28 +1534,32 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
         }
     }
 
-    /// Report a float where an integer is read, for which there is no value:
-    /// `xs[2.0]`, `round(x, 2.0)`, `n & 1.0`. A constant has given its value
-    /// in place of its name, a field declared `float` holds a float, and
-    /// arithmetic on one gives one.
-    fn float_for_an_integer(&mut self, e: &Expr) {
+    /// Report a number that is read as an integer and equals none, for which
+    /// there is no value on any event: `xs[2.5]`, `round(x, 0.5)`,
+    /// `n & 1.5`. A constant has given its value in place of its name.
+    fn no_integer(&mut self, e: &Expr) {
         use BinOp::{BitAnd, BitOr, BitXor, Shl, Shr};
-        let number = |e: &Expr| matches!(e, Expr::Int(_) | Expr::Float(_));
+        let literal = |e: &Expr| matches!(e, Expr::Int(_) | Expr::Float(_));
         let (read, takes): (Vec<&Expr>, _) = match e {
-            Expr::Index { index, .. } => (vec![index], "an index is an integer".to_string()),
-            // Numbers alone are said in [`super::values`].
+            Expr::Index { index, .. } => {
+                let takes = "an index is an integer, or in a map a text".to_string();
+                (vec![index], takes)
+            }
+            // Literals alone are said in [`super::values`].
             Expr::Binary {
                 op: op @ (BitAnd | BitOr | BitXor | Shl | Shr),
                 left,
                 right,
-            } if !number(left) || !number(right) => {
+            } if !literal(left) || !literal(right) => {
                 let takes = format!("`{}` takes two integers", op.as_str());
                 (vec![left, right], takes)
             }
             Expr::Unary {
                 op: UnaryOp::BitNot,
                 expr,
-            } if !number(expr) => (vec![expr], "`~` takes an integer".to_string()),
+            } if !literal(expr) => (vec![expr], "`~` takes an integer".to_string()),
+            // An argument with a name is refused for its name.
+            Expr::Call { args, .. } if args.iter().any(|a| matches!(a, Arg::Named(..))) => return,
             Expr::Call { func, args } => {
                 let name = call_name(e);
                 let (first, count) = match name {
@@ -1570,51 +1574,14 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
             }
             _ => return,
         };
-        let named = |e: &Expr| self.is_declared_float(e);
-        let Some(read) = read.into_iter().find(|e| is_float(e, &named)) else {
-            return;
-        };
-        let (written, float) = (render(e), render(read));
-        let (what, hint) = match read {
-            Expr::Float(_) => (
-                "a float",
-                "write an integer, or declare `int` the constant that holds it".to_string(),
-            ),
-            Expr::Binary { .. } | Expr::Unary { .. } => (
-                "a float",
-                format!("write `to_int({float})`, or declare `int` what it is computed from"),
-            ),
-            _ => (
-                "declared `float`",
-                format!("declare the field `int`, or write `to_int({float})`"),
-            ),
-        };
-        let message = format!("`{written}` has no value: `{float}` is {what}, where {takes}");
-        self.refuse(NO_VALUE, message, hint);
-    }
-
-    /// Whether `e` reads a field that the type of its event declares `float`.
-    /// The time of an event is an integer whatever its type says.
-    fn is_declared_float(&self, e: &Expr) -> bool {
-        let (event, field) = match e {
-            Expr::Ident(name) if !self.at.binds(name) => (self.event(), name),
-            Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
-                let event = match (self.event_of_a_step(expr), expr.as_ref()) {
-                    (Some((_, step)), _) => Some(&*step.event),
-                    (None, Expr::Ident(name)) if matches!(self.names(name, true), Names::Event) => {
-                        self.event()
-                    }
-                    (None, Expr::Ident(name)) if !self.at.binds(name) => {
-                        self.event().and_then(|event| event.of_the_source(name))
-                    }
-                    _ => None,
-                };
-                (event, member)
-            }
-            _ => return false,
-        };
-        let declared = event.and_then(|event| event.fields.declared_as(field, is_a_float));
-        field != "timestamp" && declared.is_some()
+        if let Some(number) = read.into_iter().find(|e| is_no_integer(e)) {
+            let (written, number) = (render(e), render(number));
+            self.refuse(
+                NO_VALUE,
+                format!("`{written}` has no value: `{number}` is no 64-bit integer, and {takes}"),
+                WRITE_AN_INTEGER.to_string(),
+            );
+        }
     }
 
     /// Report a `regex_match` whose pattern is a literal the engine cannot

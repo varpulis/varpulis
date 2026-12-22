@@ -156,7 +156,8 @@ that is not a number, has no value, and a `for` over it runs no pass (see
 
 ## Where an Integer Is Read
 
-A float has no value where an integer is read, 2.0 as well as 2.5:
+Where the engine reads an integer, a float that equals one is that integer:
+`xs[2.0]` is `xs[2]`. It reads one:
 
 - as an index, `xs[i]` or `s[i]`, and as the position in `get(xs, i)` and
   `set(xs, i, v)`;
@@ -165,26 +166,29 @@ A float has no value where an integer is read, 2.0 as well as 2.5:
 - on either side of `&`, `|`, `^`, `<<` and `>>`, and after `~`;
 - as what a `for` counts to, `for i in n:`.
 
-A float that the program writes there is refused when it loads (E062). So are a
-constant and a field that it
-[declares `float`](types.md#an-integer-in-a-float), whether they are given a
-whole number or not, and arithmetic on one:
+So a field or a constant
+[declared `float`](types.md#an-integer-in-a-float) can be an index:
 
 ```vpl
-const LAST: int = 2
+const LAST: float = 2
 
 event Reading:
     samples: [float]
-    rank: int
+    rank: float
 
 stream Picked = Reading
     .emit(last: samples[LAST], ranked: samples[rank])
 ```
 
-With `const LAST: float = 2`, `samples[LAST]` is refused, and so are
-`samples[rank]` and `samples[rank + 1]` with `rank: float`: declare such a
-number `int`, or write `to_int(rank)`. The bounds of a slice and of `a..b` take
-a float, truncated.
+A `rank` of 1 and one of 1.0 pick the second sample. Any other float, with a
+fraction or past the 64-bit integers, has no value there: with a `rank` of 0.5,
+the result has no `ranked`, which counts in `values_left_out`. A number that
+equals no integer is refused when the program writes it there itself (E062):
+`samples[2.5]`, `range(0, 1.5)`, and `samples[LAST]` with
+`const LAST: float = 2.5`.
+
+The bounds of a slice and of `a..b` take any float within the integers,
+truncated.
 
 ## Lambda Operators
 

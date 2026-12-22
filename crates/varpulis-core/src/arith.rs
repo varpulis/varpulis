@@ -17,7 +17,8 @@
 //!   ([`finite`]): `1.0e200 * 1.0e200`, `2.0 ** 4294967297`,
 //!   `(-8.0) ** 0.5`. A float is an integer ([`whole`]) when it is finite
 //!   and within the integers, truncated toward zero.
-//! - Bits, on integers only: `& | ^ ~`, and `<< >>` by 0 to 63 places.
+//! - Bits, on integers, a float that equals one ([`Value::as_exact_int`])
+//!   among them: `& | ^ ~`, and `<< >>` by 0 to 63 places.
 //!   `>>` keeps the sign. `a << b` is `a * 2 ** b`, exact as `*`: none when
 //!   a bit would pass the top (`3 << 62`).
 //! - Durations, as an argument read at load evaluates them
@@ -80,6 +81,10 @@ pub fn finite(f: f64) -> Option<Value> {
 /// [`binary`], for every case it does not write out.
 #[inline(never)]
 fn binary_rest(op: BinOp, left: &Value, right: &Value) -> Option<Value> {
+    use BinOp::{BitAnd, BitOr, BitXor, Shl, Shr};
+    if matches!(op, BitAnd | BitOr | BitXor | Shl | Shr) {
+        return ints(op, left.as_exact_int()?, right.as_exact_int()?);
+    }
     match (left, right) {
         (Value::Int(a), Value::Int(b)) => ints(op, *a, *b),
         (Value::Float(a), Value::Float(b)) => floats(op, *a, *b),
@@ -115,10 +120,7 @@ pub fn negate(value: &Value) -> Option<Value> {
 /// `~value`, on an integer.
 #[inline]
 pub fn bit_not(value: &Value) -> Option<Value> {
-    match value {
-        Value::Int(n) => Some(Value::Int(!n)),
-        _ => None,
-    }
+    value.as_exact_int().map(|n| Value::Int(!n))
 }
 
 /// `|n|`, on an integer or a float. The least integer has none.
@@ -162,6 +164,16 @@ pub const fn whole(f: f64) -> Option<i64> {
     } else {
         None
     }
+}
+
+/// The integer a float equals, when it has no fraction and an `i64` holds it.
+/// [`whole`] truncates.
+#[inline]
+pub(crate) fn integral(f: f64) -> Option<i64> {
+    // Every i64 lies in [-2^63, 2^63), and every float in that range with
+    // no fraction converts to one exactly.
+    (f.fract() == 0.0 && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f))
+        .then_some(f as i64)
 }
 
 #[inline]
@@ -369,11 +381,16 @@ mod tests {
         assert_eq!(int(BinOp::Shl, 1, 64), None);
         assert_eq!(int(BinOp::Shr, 1, -1), None);
         assert_eq!(bit_not(&Value::Int(0)), Some(Value::Int(-1)));
-        assert_eq!(
-            binary(BinOp::BitAnd, &Value::Float(3.0), &Value::Int(1)),
-            None
-        );
-        assert_eq!(bit_not(&Value::Float(0.0)), None);
+        // A float that equals an integer is one, and no other float is.
+        let and = |a: f64, b: i64| binary(BinOp::BitAnd, &Value::Float(a), &Value::Int(b));
+        assert_eq!(and(3.0, 1), Some(Value::Int(1)));
+        assert_eq!(and(1.0, i64::MAX), Some(Value::Int(1)));
+        assert_eq!(and(i64::MIN as f64, i64::MIN), Some(Value::Int(i64::MIN)));
+        assert_eq!(bit_not(&Value::Float(-0.0)), Some(Value::Int(-1)));
+        for none in [2.5, -0.5, 1e300, i64::MAX as f64, f64::NAN, f64::INFINITY] {
+            assert_eq!(and(none, 1), None, "{none}");
+            assert_eq!(bit_not(&Value::Float(none)), None, "{none}");
+        }
     }
 
     #[test]

@@ -1,9 +1,10 @@
 //! An index, the bounds of `range`, the digits of `round`, the positions of
 //! `substring`, `get` and `set`, what a `for` counts to, and what a bit
-//! operator takes are integers: a float there has no value, whatever the
-//! event. One that the program writes there is refused when it loads (E062),
-//! and so are the value of a constant, a field declared `float`, and
-//! arithmetic on one (`docs/language/operators.md`, Where an Integer Is Read).
+//! operator takes are integers, and a float that equals one is that integer:
+//! `xs[2.0]` is `xs[2]`. A float with a fraction, or past the 64-bit
+//! integers, has no value there and is counted; a number that the program
+//! writes there and that equals no integer is refused when it loads (E062)
+//! (`docs/language/operators.md`, Where an Integer Is Read).
 //!
 //! An event that extends itself, or more than 32 events one above the other,
 //! is refused too (E021, `docs/language/types.md`).
@@ -12,136 +13,209 @@ mod common;
 
 use std::fmt::Write as _;
 
-use common::{check_refused, results};
-use serde_json::json;
+use common::{check_refused, given, refused, results};
+use serde_json::{json, Value};
 use varpulis_engine::Program;
 
-const HEAD: &str = "\
-const N: float = 2.0
+/// Each place that reads an integer, the `I`, and its value for 2.
+fn places() -> Vec<(&'static str, Value)> {
+    vec![
+        ("xs[I]", json!(30)),
+        ("xs[-I]", json!(30)),
+        ("s[I]", json!("c")),
+        ("get(xs, I)", json!(30)),
+        ("xs.get(I - 1)", json!(20)),
+        ("set(xs, I, 0)", json!([10, 20, 0, 40])),
+        ("range(I)", json!([0, 1])),
+        ("range(I, 4)", json!([2, 3])),
+        ("range(1, I)", json!([1])),
+        ("round(1.2345, I)", json!(1.23)),
+        ("substring(s, I)", json!("cd")),
+        ("s.substring(0, I)", json!("ab")),
+        ("I & 3", json!(2)),
+        ("1 | I", json!(3)),
+        ("I ^ 3", json!(1)),
+        ("I << 1", json!(4)),
+        ("1 << I", json!(4)),
+        ("8 >> I", json!(2)),
+        ("~I", json!(-3)),
+    ]
+}
+
+/// How a number gets there: a program that reads it, the place in it written
+/// `{}`, and the name the number has there. The event holds it in each of
+/// its fields, and no type declares `raw`.
+const READERS: &[(&str, &str)] = &[
+    ("stream S = E\n    .emit(x: {})\n", "rank"),
+    ("stream S = E\n    .emit(x: {})\n", "maybe"),
+    ("stream S = E\n    .emit(x: {})\n", "rate"),
+    ("stream S = E\n    .emit(x: {})\n", "at.row"),
+    ("stream S = E\n    .emit(x: {})\n", "at.cell[0]"),
+    ("stream S = E\n    .emit(x: {})\n", "raw"),
+    ("stream S = E\n    .emit(x: {})\n", "(raw * 1.0)"),
+    ("stream S = E as e\n    .emit(x: {})\n", "e.rank"),
+    (
+        "fn f(xs: [int], s: str, i: float):\n    return {}\n\
+         stream S = E\n    .emit(x: f(xs, s, raw))\n",
+        "i",
+    ),
+    (
+        "fn f(xs: [int], s: str, n):\n    let i: float = n\n    return {}\n\
+         stream S = E\n    .emit(x: f(xs, s, raw))\n",
+        "i",
+    ),
+    (
+        "fn f(n) -> float:\n    return n\nstream S = E\n    .emit(x: {})\n",
+        "f(raw)",
+    ),
+    (
+        "stream S = E\n    .window(1)\n    \
+         .aggregate(xs: last(xs), s: last(s), i: last(rank))\n    .emit(x: {})\n",
+        "i",
+    ),
+];
+
+const TYPES: &str = "\
+type Rate = float
+type Place:
+    row: float
+    cell: [Rate]
 event E:
     xs: [int]
     s: str
     n: int
-    f: float
-    g: float?
-    timestamp: float
+    rank: float
+    maybe: float?
+    rate: Rate
+    at: Place
 
 ";
 
-const EVENTS: common::Events<'_> = &[(
-    "E",
-    r#""xs": [1, 2, 3], "s": "abc", "n": 1, "f": 1.5, "g": 2.0, "k": 1"#,
-)];
-
-/// An expression, the float it holds as the message says it, and what is read
-/// there.
-const NO_VALUE: &[(&str, &str, &str)] = &[
-    ("xs[2.0]", "`2.0` is a float", "an index is an integer"),
-    ("s[1.0]", "`1.0` is a float", "an index is an integer"),
-    ("xs[-1.0]", "`-1.0` is a float", "an index is an integer"),
-    ("xs[N]", "`2.0` is a float", "an index is an integer"),
-    ("xs[f]", "`f` is declared `float`", "an index is an integer"),
-    ("xs[g]", "`g` is declared `float`", "an index is an integer"),
-    (
-        "xs[e.f]",
-        "`e.f` is declared `float`",
-        "an index is an integer",
-    ),
-    (
-        "range(0, 2.0)",
-        "`2.0` is a float",
-        "`range` takes an integer",
-    ),
-    (
-        "range(0.0, 2)",
-        "`0.0` is a float",
-        "`range` takes an integer",
-    ),
-    ("range(N)", "`2.0` is a float", "`range` takes an integer"),
-    (
-        "round(1.234, 2.0)",
-        "`2.0` is a float",
-        "`round` takes an integer",
-    ),
-    ("f.round(N)", "`2.0` is a float", "`round` takes an integer"),
-    (
-        "round(1.234, f)",
-        "`f` is declared `float`",
-        "`round` takes an integer",
-    ),
-    (
-        "substring(s, 1.0)",
-        "`1.0` is a float",
-        "`substring` takes an integer",
-    ),
-    (
-        "s.substring(0, 2.0)",
-        "`2.0` is a float",
-        "`substring` takes an integer",
-    ),
-    ("get(xs, 1.0)", "`1.0` is a float", "`get` takes an integer"),
-    (
-        "xs.set(1.0, 5)",
-        "`1.0` is a float",
-        "`set` takes an integer",
-    ),
-    ("n & 1.0", "`1.0` is a float", "`&` takes two integers"),
-    ("1.0 | n", "`1.0` is a float", "`|` takes two integers"),
-    ("n ^ f", "`f` is declared `float`", "`^` takes two integers"),
-    ("n << 1.0", "`1.0` is a float", "`<<` takes two integers"),
-    (
-        "f >> n",
-        "`f` is declared `float`",
-        "`>>` takes two integers",
-    ),
-    ("~f", "`f` is declared `float`", "`~` takes an integer"),
-    // Arithmetic on a float gives one.
-    (
-        "xs[N - 1]",
-        "`2.0 - 1` is a float",
-        "an index is an integer",
-    ),
-    ("xs[-f]", "`-f` is a float", "an index is an integer"),
-    (
-        "range(0, n + f * 2)",
-        "`n + f * 2` is a float",
-        "`range` takes an integer",
-    ),
-    (
-        "n & n ** g",
-        "`n ** g` is a float",
-        "`&` takes two integers",
-    ),
-];
+/// An event of type `E` that holds `number` in each field that `TYPES` gives
+/// a `float`, and in `raw`.
+fn event(number: &str) -> String {
+    format!(
+        r#""xs": [10, 20, 30, 40], "s": "abcd", "n": 1, "raw": {number}, "rank": {number},
+           "maybe": {number}, "rate": {number}, "at": {{"row": {number}, "cell": [{number}]}}"#
+    )
+}
 
 #[test]
-fn a_float_where_an_integer_is_read_is_refused_at_load() {
-    for (read, float, takes) in NO_VALUE {
-        let program = format!("{HEAD}stream S = E as e\n    .emit(x: {read})\n");
-        // The value of a constant is in the place of its name.
-        let read = read.replace('N', "2.0");
-        let says = format!("`{read}` has no value: {float}, where {takes}");
-        let float = float.split('`').nth(1).unwrap();
-        let to_int = format!("to_int({float})");
-        let (integer, hint) = if float.parse::<f64>().is_ok() {
-            let hint = "write an integer, or declare `int` the constant that holds it";
-            ("1", hint.to_string())
-        } else if float.contains([' ', '-']) {
-            let hint = format!("write `{to_int}`, or declare `int` what it is computed from");
-            (&*to_int, hint)
-        } else {
-            (
-                &*to_int,
-                format!("declare the field `int`, or write `{to_int}`"),
-            )
-        };
-        check_refused(&program, "11:5", "E062", &[&says, &hint]);
-        // What the hint says to write has a value.
-        let read = read.replace(float, integer);
-        let program = format!("{HEAD}stream S = E as e\n    .emit(x: {read})\n");
-        let given = results(&program, EVENTS);
-        assert!(given[0]["x"] != json!(null), "{program}\n{given:?}");
+fn a_float_that_equals_an_integer_is_that_integer() {
+    let numbers = ["2", "2.0", "2.5", "1e300"].map(event);
+    let events = numbers.each_ref().map(|fields| ("E", fields.as_str()));
+    for (program, number) in READERS {
+        for (place, value) in places() {
+            let read = place.replace('I', number);
+            let program = format!("{TYPES}{}", program.replace("{}", &read));
+            let read = json!({ "x": value });
+            let given_for = [read.clone(), read, json!({}), json!({})];
+            assert_eq!(results(&program, &events), given_for, "{program}");
+            let (_, losses) = given(&program, &events[2..]);
+            assert_ne!(losses.values_left_out, 0, "{program}");
+        }
     }
+}
+
+/// The programs that write `number` in `place`: itself, by a constant that
+/// holds it, by arithmetic on one, and out of a list.
+fn written(place: &str, number: &str) -> [String; 4] {
+    ["(NUMBER)", "N", "(N * 1)", "AT[0]"].map(|by| {
+        format!(
+            "{TYPES}const N: float = {number}\nconst AT: [float] = [{number}]\n\
+             stream S = E\n    .emit(x: {})\n",
+            place.replace('I', by).replace("NUMBER", number)
+        )
+    })
+}
+
+/// A number that the program writes there is read alike, and one that equals
+/// no integer is refused at load, once. A list is read on each event.
+#[test]
+fn a_number_written_there_equals_an_integer_or_is_refused() {
+    let event = event("0");
+    let events = [("E", event.as_str())];
+    for (place, value) in places() {
+        for number in ["2", "2.0"] {
+            for program in written(place, number) {
+                assert_eq!(
+                    results(&program, &events),
+                    [json!({ "x": value })],
+                    "{program}"
+                );
+            }
+        }
+        for number in ["2.5", "-0.5", "1e300"] {
+            let [refused_at_load @ .., by_a_list] = written(place, number);
+            for program in refused_at_load {
+                check_refused(&program, "17:5", "E062", &["has no value: "]);
+                assert_eq!(
+                    refused(&program).matches(": error[").count(),
+                    1,
+                    "{program}"
+                );
+            }
+            assert_eq!(results(&by_a_list, &events), [json!({})], "{by_a_list}");
+        }
+    }
+}
+
+#[test]
+fn the_refusal_says_the_number_and_what_reads_it() {
+    for (read, number, takes) in [
+        (
+            "xs[2.5]",
+            "2.5",
+            "an index is an integer, or in a map a text",
+        ),
+        (
+            "s[-0.5]",
+            "-0.5",
+            "an index is an integer, or in a map a text",
+        ),
+        (
+            "xs[N - 1]",
+            "2.5 - 1",
+            "an index is an integer, or in a map a text",
+        ),
+        ("range(0, 5.0 / 2)", "5.0 / 2", "`range` takes an integer"),
+        ("rank.round(N)", "2.5", "`round` takes an integer"),
+        (
+            "substring(s, 1.5, 2)",
+            "1.5",
+            "`substring` takes an integer",
+        ),
+        ("get(xs, 0.5)", "0.5", "`get` takes an integer"),
+        ("xs.set(0.5, 1)", "0.5", "`set` takes an integer"),
+        ("n & 1.5", "1.5", "`&` takes two integers"),
+        ("N >> n", "2.5", "`>>` takes two integers"),
+        ("~(N + 1)", "2.5 + 1", "`~` takes an integer"),
+    ] {
+        let program = format!("{TYPES}const N: float = 2.5\nstream S = E\n    .emit(x: {read})\n");
+        // The value of a constant is in the place of its name.
+        let read = read.replace('N', "2.5");
+        let says = format!("`{read}` has no value: `{number}` is no 64-bit integer, and {takes}");
+        let hint = "write an integer, here or in the constant that gives this value";
+        check_refused(&program, "16:5", "E062", &[&says, hint]);
+    }
+    for (read, why) in [
+        ("3 & 1.5", "the bit operators take two integers"),
+        ("~2.5", "`~` takes an integer"),
+        ("1 << 64.0", "an integer shifts by 0 to 63 places"),
+        ("3.0 << 62", "the result is past the 64-bit integers"),
+    ] {
+        let program = format!("{TYPES}stream S = E\n    .emit(x: {read})\n");
+        check_refused(
+            &program,
+            "15:5",
+            "E062",
+            &[&format!("`{read}` has no value: {why}")],
+        );
+    }
+    // An argument with a name is refused for its name, and for that alone.
+    let named = format!("{TYPES}stream S = E\n    .emit(x: round(n: 1, x: 2.5))\n");
+    check_refused(&named, "15:5", "E051", &["`n:`"]);
+    assert_eq!(refused(&named).matches(": error[").count(), 1, "{named}");
 }
 
 /// Wherever the expression stands.
@@ -149,104 +223,88 @@ fn a_float_where_an_integer_is_read_is_refused_at_load() {
 fn it_is_refused_in_every_place_an_expression_has() {
     for (ops, place) in [
         (
-            "stream S = E\n    .where(xs[2.0] > 1)\n    .emit(n: n)\n",
-            "11:5",
-        ),
-        (
-            "stream S = E as a\n    -> E where xs[2.0] > a.n as b\n    .emit(n: b.n)\n",
-            "11:5",
-        ),
-        (
-            "stream S = E as a\n    -> E as b\n    .emit(x: a.xs[b.f])\n",
-            "12:5",
-        ),
-        (
-            "stream S = E\n    .window(2)\n    .aggregate(x: sum(n & 1.0))\n    .emit(x: x)\n",
-            "12:5",
-        ),
-        (
-            "event F:\n    n: int\nstream S = join(E, F)\n    .on(E.n == F.n)\n    .window(1m)\n    \
-             .emit(x: E.xs[E.f])\n",
+            "stream S = E\n    .where(xs[2.5] > 1)\n    .emit(n: n)\n",
             "15:5",
         ),
         (
-            "event F:\n    n: int\nstream P = E\n    .where(n > 0)\nstream J = join(P, F)\n    \
-             .on(P.n == F.n)\n    .window(1m)\nstream S = J\n    .emit(x: P.xs[E.g + 1])\n",
-            "18:5",
+            "stream S = E as a\n    -> E where xs[2.5] > a.n as b\n    .emit(n: b.n)\n",
+            "15:5",
         ),
         (
-            "fn at(xs: [int]):\n    return xs[2.0]\nstream S = E\n    .emit(x: at(xs))\n",
-            "11:5",
+            "stream S = E\n    .window(2)\n    .aggregate(x: sum(n & 1.5))\n    .emit(x: x)\n",
+            "16:5",
         ),
-        ("stream S = E\n    .emit(x: xs.map(x => x & 1.0))\n", "11:5"),
         (
-            "stream S = E\n    .emit(x: if n > 1 then xs[1.0] else 0)\n",
-            "11:5",
+            "fn at(xs: [int]):\n    return xs[2.5]\nstream S = E\n    .emit(x: at(xs))\n",
+            "15:5",
+        ),
+        ("stream S = E\n    .emit(x: xs.map(x => x & 1.5))\n", "15:5"),
+        (
+            "stream S = E\n    .emit(x: if n > 1 then xs[1.5] else 0)\n",
+            "15:5",
         ),
     ] {
-        check_refused(&format!("{HEAD}{ops}"), place, "E062", &["is"]);
+        let program = format!("{TYPES}{ops}");
+        check_refused(&program, place, "E062", &["is no 64-bit integer"]);
     }
 }
 
-/// A `for` over an integer counts from 0, and one over a float runs no pass.
+/// A `for` over a number counts from 0 to the integer it equals. Over one
+/// that equals none it runs no pass, and is counted.
 #[test]
 fn a_loop_counts_to_an_integer() {
     let program = |to: &str| {
         format!(
-            "const N: float = 2.0\nfn passes():\n    var n = 0\n    for i in {to}:\n        \
-             n := n + 1\n    return n\nstream S = E\n    .emit(x: passes())\n"
+            "const N: float = 2\nfn passes(m: float):\n    var n = 0\n    for i in {to}:\n        \
+             n := n + 1\n    return n\nstream S = E\n    .emit(x: passes(m))\n"
         )
     };
-    for (to, float) in [("N", "2.0"), ("2.0", "2.0"), ("N - 1", "2.0 - 1")] {
+    let two = [("E", r#""m": 2"#)];
+    for to in [
+        "2", "2.0", "N", "N * 1", "m", "range(m)", "0..m", "0..2.5", "0..N",
+    ] {
+        assert_eq!(results(&program(to), &two), [json!({"x": 2})], "{to}");
+    }
+    let none = [("E", r#""m": 2.5"#), ("E", r#""m": 1e300"#)];
+    for to in ["m", "range(m)", "range(0, m)"] {
+        let (emits, losses) = given(&program(to), &none);
+        let passes = emits.iter().map(|emit| emit.to_json()["x"].clone());
+        assert_eq!(passes.collect::<Vec<_>>(), [0, 0], "{to}");
+        assert_eq!(losses.statements_without_value, 2, "{to}");
+    }
+    for (to, number) in [("2.5", "2.5"), ("N / 4", "2.0 / 4"), ("-0.5", "-0.5")] {
         let says = format!(
-            "`for i in {float}` runs no pass: `{float}` is a float, where a loop counts to an integer"
+            "`for i in {number}` runs no pass: `{number}` is no 64-bit integer, and a loop counts \
+             to one"
         );
-        let hint = "write an integer, or declare `int` the constant that holds it";
+        let hint = "write an integer, here or in the constant that gives this value";
         check_refused(&program(to), "4:5", "E062", &[&says, hint]);
     }
-    for to in ["2", "0..N", "to_int(N)"] {
-        assert_eq!(results(&program(to), EVENTS), [json!({"x": 2})], "{to}");
-    }
 }
 
-/// What reads a float as an integer, a field that may be one, and a function
-/// of the program with the name of a built-in.
+/// A slice and a range `a..b` cut the fraction of a bound, arithmetic gives
+/// an integer or not, and a function of the program takes what it declares,
+/// whatever built-in has its name.
 #[test]
 fn what_has_a_value_loads_and_gives_it() {
+    let event = event("0.5");
     for (read, gives) in [
-        ("xs[n]", json!(2)),
-        ("xs[1.0:2.0]", json!([2])),
-        ("xs[N:]", json!([3])),
-        ("0..N", json!([0, 1])),
-        ("round(f, 1)", json!(1.5)),
-        ("round(2.5)", json!(3)),
-        ("range(n)", json!([0])),
-        ("n & 1", json!(1)),
-        ("k & 1", json!(1)),
-        ("xs[k]", json!(2)),
-        ("get(xs, to_int(2.0))", json!(3)),
-        ("timestamp & 0", json!(0)),
-        ("half(xs, 2.0)", json!(1.0)),
-        ("substring(s, 2.0)", json!([2.0])),
+        ("xs[1.5:2.5]", json!([20])),
+        ("xs[0.5:]", json!([10, 20, 30, 40])),
+        ("0..2.5", json!([0, 1])),
+        ("xs[5 / 2]", json!(30)),
+        ("xs[2 * 0.5]", json!(20)),
+        ("xs[2 * rank]", json!(20)),
+        ("round(rank, 1)", json!(0.5)),
+        ("substring(s, 2.5)", json!([2.5])),
     ] {
         let program = format!(
-            "{HEAD}fn half(xs: [int], n: float):\n    return n / 2\n\
-             fn substring(s: str, n: float):\n    return [n]\n\
+            "{TYPES}fn substring(s: str, n: float):\n    return [n]\n\
              stream S = E\n    .emit(x: {read})\n"
         );
-        let given = results(&program, EVENTS);
+        let given = results(&program, &[("E", &event)]);
         assert_eq!(given, [json!({ "x": gives })], "{program}");
     }
-}
-
-/// A field that one of the types of an event declares otherwise may hold an
-/// integer.
-#[test]
-fn a_field_that_may_be_an_integer_is_read() {
-    let program = "event A:\n    xs: [int]\n    i: float\nevent B:\n    xs: [int]\n    i: int\n\
-                   stream S = merge(A, B)\n    .emit(x: xs[i])\n";
-    let given = results(program, &[("B", r#""xs": [4, 5], "i": 1"#)]);
-    assert_eq!(given, [json!({"x": 5})]);
 }
 
 /// `event E0`, and each of the others extends the one before.

@@ -641,18 +641,10 @@ fn what_an_idle_source_gives_is_held_too() {
     assert_eq!(given(&quiet), [("S".to_string(), json!({"half": 0.5}))]);
 }
 
-/// A constant declared `float` is a float where an integer is read, which has
-/// no value there: the program is refused.
+/// A window's size is an integer that counts events, or a duration.
 #[test]
-fn a_constant_declared_float_is_no_integer() {
+fn a_constant_declared_float_is_no_count_of_events() {
     for (op, code, says) in [
-        (".emit(x: xs[N])", "E062", "`xs[2.0]` has no value"),
-        (
-            ".emit(x: round(n, N))",
-            "E062",
-            "`round(n, 2.0)` has no value",
-        ),
-        (".emit(x: n & M)", "E062", "`n & 2.0` has no value"),
         (".window(N)", "E061", "`.window(2.0)`"),
         (
             ".window(4, sliding: N)",
@@ -660,14 +652,9 @@ fn a_constant_declared_float_is_no_integer() {
             "`.window(N, sliding: 2.0)`",
         ),
     ] {
-        let program = format!(
-            "type Whole = float\nconst N: float = 2\nlet M: Whole? = 2\nstream S = T\n    {op}\n"
-        );
-        check_refused(&program, "5:5", code, &[says]);
+        let program = format!("const N: float = 2\nstream S = T\n    {op}\n");
+        check_refused(&program, "3:5", code, &[says]);
     }
-    let passes = "const N: float = 2\nfn passes():\n    for i in N:\n        emit T(i: i)\n\
-                  stream S = U\n    .process(passes())\n";
-    check_refused(passes, "3:5", "E062", &["`for i in 2.0` runs no pass"]);
 }
 
 /// A stream that only filters gives the events of its source as they come: a

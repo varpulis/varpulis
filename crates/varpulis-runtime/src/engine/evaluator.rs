@@ -338,16 +338,18 @@ fn eval_stmt_inner(
                     }
                 }
                 // An integer `n` counts from 0 to `n - 1`.
-                Some(Value::Int(n)) => {
-                    for i in 0..n {
-                        if let Some(out) =
-                            for_pass(var, Value::Int(i), body, event, ctx, functions, bindings)
-                        {
-                            return out;
+                value => match value.and_then(|v| v.as_exact_int()) {
+                    Some(n) => {
+                        for i in 0..n {
+                            if let Some(out) =
+                                for_pass(var, Value::Int(i), body, event, ctx, functions, bindings)
+                            {
+                                return out;
+                            }
                         }
                     }
-                }
-                _ => count_statement_without_value(),
+                    None => count_statement_without_value(),
+                },
             }
 
             (StmtResult::Continue, None)
@@ -746,14 +748,8 @@ fn lazy_range(
 fn range_bounds(args: &[Cow<'_, Value>]) -> Option<(i64, i64)> {
     match args {
         [] => None,
-        [n] => match &**n {
-            Value::Int(n) => Some((0, *n)),
-            _ => None,
-        },
-        [a, b, ..] => match (&**a, &**b) {
-            (Value::Int(a), Value::Int(b)) => Some((*a, *b)),
-            _ => None,
-        },
+        [n] => Some((0, n.as_exact_int()?)),
+        [a, b, ..] => Some((a.as_exact_int()?, b.as_exact_int()?)),
     }
 }
 
@@ -2545,10 +2541,7 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
         // from zero as `x * 10^n` is computed. The second argument used to
         // be ignored.
         "round" if args.len() == 2 => {
-            let decimals = match b? {
-                Value::Int(n) if (0..=15).contains(n) => *n as i32,
-                _ => return None,
-            };
+            let decimals = b?.as_exact_int().filter(|n| (0..=15).contains(n))? as i32;
             let x = match a? {
                 Value::Int(n) => *n as f64,
                 Value::Float(f) => *f,
@@ -2808,13 +2801,13 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
         "get" if args.len() == 2 => {
             let mut args = args.into_iter();
             let (container, key) = (args.next()?, args.next()?);
-            match &*key {
+            match (&*container, &*key) {
                 // As an index: below 0 from the end, none outside the list.
-                Value::Int(idx) if matches!(&*container, Value::Array(_)) => {
-                    let idx = *idx;
+                (Value::Array(_), key) => {
+                    let idx = key.as_exact_int()?;
                     take_item(container, |items| position(idx, items.len()))
                 }
-                Value::Str(key) if matches!(&*container, Value::Map(_)) => {
+                (Value::Map(_), Value::Str(key)) => {
                     pay_walk(key.len())?;
                     take_entry(container, key)
                 }
@@ -2824,24 +2817,20 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
         "set" if args.len() == 3 => {
             let mut args = args.into_iter();
             let (container, key, val) = (args.next()?, args.next()?, args.next()?);
-            match &*key {
+            match (&*container, &*key) {
                 // As an index: below 0 from the end. A position outside the
                 // list has no value.
-                Value::Int(idx) if matches!(&*container, Value::Array(_)) => {
-                    let len = match &*container {
-                        Value::Array(items) => items.len(),
-                        _ => return None,
-                    };
-                    let at = position(*idx, len)?;
+                (Value::Array(items), key) => {
+                    let at = position(key.as_exact_int()?, items.len())?;
                     let mut items = own_items(container)?;
                     items[at] = held(val)?;
                     Some(Value::array(items))
                 }
                 // A key the map holds takes the new value in place; a new
                 // one needs room for its entry, and its own text.
-                Value::Str(key) if matches!(&*container, Value::Map(_)) => {
+                (Value::Map(entries), Value::Str(key)) => {
                     pay_walk(key.len())?;
-                    let held_key = matches!(&*container, Value::Map(m) if m.contains_key(&**key));
+                    let held_key = entries.contains_key(&**key);
                     let val = held(val)?;
                     if held_key {
                         let mut entries = own_entries(container)?;
@@ -3049,19 +3038,13 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
         },
         "substring" if args.len() >= 2 => match a? {
             Value::Str(s) => {
-                let start = match b? {
-                    Value::Int(n) => *n as usize,
-                    _ => return None,
-                };
+                let start = b?.as_exact_int()? as usize;
                 pay_walk(s.len())?;
                 let chars = s.chars().count();
                 // In characters, as `start`: the default end was the byte
                 // length, past the last character of a non-ASCII string.
                 let end = if args.len() >= 3 {
-                    match c? {
-                        Value::Int(n) => *n as usize,
-                        _ => return None,
-                    }
+                    c?.as_exact_int()? as usize
                 } else {
                     chars
                 };
@@ -3813,16 +3796,19 @@ fn eval_inner(
             let index_val = eval_ref(index, event, ctx, functions, bindings)?;
 
             match (&*container_val, &*index_val) {
-                (Value::Array(arr), Value::Int(idx)) => copy(&arr[position(*idx, arr.len())?]),
+                (Value::Array(arr), index) => {
+                    copy(&arr[position(index.as_exact_int()?, arr.len())?])
+                }
                 (Value::Map(m), Value::Str(key)) => {
                     pay_walk(key.len())?;
                     copy(m.get(&**key)?)
                 }
-                (Value::Str(s), Value::Int(idx)) => {
+                (Value::Str(s), index) => {
+                    let idx = index.as_exact_int()?;
                     pay_walk(s.len())?;
-                    let at = match usize::try_from(*idx) {
+                    let at = match usize::try_from(idx) {
                         Ok(at) => at,
-                        Err(_) => position(*idx, s.chars().count())?,
+                        Err(_) => position(idx, s.chars().count())?,
                     };
                     let c = s.chars().nth(at)?;
                     pay_string(c.len_utf8())?;

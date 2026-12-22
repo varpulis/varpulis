@@ -25,9 +25,11 @@ of 5 %, `price / a.price > 1.05`, reads whole prices as it reads decimal ones.
 - An integer past 2^53 in such a field is the nearest float: declare an id
   `int` or `str`. One past the 64-bit integers, which comes as the string of
   its digits, is the nearest float too. Any other value stays as it comes.
-- An index, `range()` and what else reads an integer takes no float: a constant
-  or a field declared `float` that is read there is refused at load (E062,
-  below). Declare it `int`.
+- Where the engine reads an integer, a float that equals one is that integer:
+  `xs[2.0]` is `xs[2]`, and a field or a constant declared `float` can be an
+  index
+  ([Where an Integer Is Read](docs/language/operators.md#where-an-integer-is-read)).
+  Any other float has no value there.
 - A stream that only filters gives the events of its source as they come. A
   `float` that the `event` of its name declares is refused there (E024), unless
   the `event` of its source declares it too.
@@ -814,13 +816,11 @@ at load, with the line, the construct as written and what is accepted.
   the event holds no field of that name (E055): neither gives a stream a
   value. Declare it `let limit = 5`. On an event from outside that is not
   declared with the field, it is warned about (W055).
-- A float where an integer is read (E062): an index, `xs[2.0]`, the bounds of
-  `range()`, the decimals of `round(x, n)`, the positions of `substring()`,
-  `get()` and `set()`, what a `for` counts to, and the operands of `&`, `|`,
-  `^`, `~`, `<<` and `>>`. It has no value there. A constant and a field
-  declared `float` are refused there too, `xs[rank]` with `rank: float`, and
-  so is arithmetic on one, `xs[rank + 1]`: declare such a number `int`, or
-  write `to_int(rank)`.
+- A number that equals no integer, written where an integer is read (E062): an
+  index, `xs[2.5]`, the bounds of `range()`, the decimals of `round(x, n)`, the
+  positions of `substring()`, `get()` and `set()`, what a `for` counts to, and
+  the operands of `&`, `|`, `^`, `~`, `<<` and `>>`. It has no value there, nor
+  has a constant that holds one.
 - An event that extends itself, by way of others or not, or more than 32 events
   one above the other (E021).
 

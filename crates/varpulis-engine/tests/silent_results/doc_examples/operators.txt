@@ -2,13 +2,16 @@
 page: docs/language/operators.md
 
 example: stream Picked = Reading
-says: Where an Integer Is Read: `const LAST: int = 2`, `samples[LAST]` and
-  `samples[rank]`; Collection Operators: "An index of a list or a string is an
-  integer. It counts from 0 at the start, and from -1 at the end".
+says: Where an Integer Is Read: "a float that equals one is that integer:
+  `xs[2.0]` is `xs[2]`", "with a `rank` of 0.5, the result has no `ranked`,
+  which counts in `values_left_out`"; Collection Operators: "It counts from 0
+  at the start, and from -1 at the end".
 events:
-@0s Reading { samples: [1.5, 2.5, 3.5], rank: 0 }
-@1s Reading { samples: [4.5, 5.5, 6.5], rank: -1 }
+@0s Reading { samples: [1.5, 2.5, 3.5], rank: 1 }
+@1s Reading { samples: [4.5, 5.5, 6.5], rank: -1.0 }
+@2s Reading { samples: [7.5, 8.5, 9.5], rank: 0.5 }
 expect:
-Picked { last: 3.5, ranked: 1.5 }
+Picked { last: 3.5, ranked: 2.5 }
 Picked { last: 6.5, ranked: 6.5 }
-losses: none
+Picked { last: 9.5 }
+losses: values_left_out 1
