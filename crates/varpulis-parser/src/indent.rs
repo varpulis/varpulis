@@ -5,23 +5,18 @@
 //!
 //! Only adds markers for block-introducing keywords: fn, if, elif, else, for, while, config
 
-use crate::source_map::{lines_with_offsets, OffsetMap};
+use crate::opaque::{lines, Line};
+use crate::source_map::OffsetMap;
 
 /// Keywords that introduce indented blocks
 const BLOCK_KEYWORDS: &[&str] = &[
     "fn ", "if ", "elif ", "else:", "for ", "while ", "config:", "event ",
 ];
 
-/// Check if a line ends with a block-introducing pattern
-fn is_block_start(line: &str) -> bool {
-    let trimmed = line.trim();
-    // The code must end with a colon; a trailing comment does not count.
-    let code = code_end_in(trimmed, &mut false).map_or("", |e| &trimmed[..e]);
-    if !code.ends_with(':') {
-        return false;
-    }
-    // Must start with a block keyword
-    BLOCK_KEYWORDS.iter().any(|kw| trimmed.starts_with(kw))
+/// Whether `code`, all of a line's, starts a block: it starts with a block
+/// keyword and ends with a colon.
+pub(crate) fn starts_block(code: &str) -> bool {
+    code.ends_with(':') && BLOCK_KEYWORDS.iter().any(|kw| code.starts_with(kw))
 }
 
 /// The block markers the grammar reads.
@@ -38,19 +33,19 @@ pub fn preprocess_indentation(source: &str) -> String {
 ///
 /// The rewrite drops leading and trailing whitespace from code lines, writes
 /// a block marker before the first token of a line that opens or closes a
-/// block, and ends every line with `\n`. The map lets a position the
+/// block, past the comments before it, and ends every line with `\n`. A line
+/// that begins inside a string or a `/* */` comment keeps what it begins
+/// with, and a line that a string goes on past what it ends with: these
+/// blanks are the string's or the comment's. The map lets a position the
 /// grammar reports in the output be shown where the user wrote it.
 pub(crate) fn preprocess_indentation_mapped(source: &str) -> (String, OffsetMap) {
     let mut result = String::with_capacity(source.len() + source.len() / 8);
     let mut map = OffsetMap::new(source.len());
     let mut indent_stack: Vec<usize> = vec![0];
     let mut expecting_block = false;
-    let mut in_block_comment = false;
     // Where the code of the last code line ends: a block closed by a marker
     // ends there, not at the blank or comment lines before the marker.
     let mut code_end = 0;
-    // A `/* */` comment is open, as far as finding where code ends goes.
-    let mut code_in_comment = false;
 
     // Write the `\n` that ends a line. It stands for the `len` bytes at `at`
     // the line ended with: `\n`, `\r\n`, dropped trailing whitespace, or
@@ -64,50 +59,42 @@ pub(crate) fn preprocess_indentation_mapped(source: &str) -> (String, OffsetMap)
         }
     };
 
-    for (start, line, terminator) in lines_with_offsets(source) {
-        let line_end = start + line.len();
-        let line_code_end = code_end_in(line, &mut code_in_comment).map(|e| start + e);
+    for line in lines(source) {
+        let Line { start, .. } = line;
+        let line_end = start + line.text.len() + line.terminator;
+        // Dropped trailing whitespace belongs to the terminator.
+        let text = if line.code.is_none() || line.ends_in_string() {
+            line.text
+        } else {
+            line.text.trim_end()
+        };
+        let text_end = start + text.len();
 
-        // Handle block comments
-        if in_block_comment {
-            result.push_str(line);
-            map.copy(start, line.len());
-            end_line(&mut result, &mut map, line_end, terminator);
-            if line.contains("*/") {
-                in_block_comment = false;
+        let (Some((from, to)), Some(indentation)) = (line.code, line.indentation) else {
+            // No code, or code that goes on with that of an earlier line
+            result.push_str(text);
+            map.copy(start, text.len());
+            end_line(&mut result, &mut map, text_end, line_end - text_end);
+            if let Some((_, to)) = line.code {
+                code_end = start + to;
+                // It is the code after a header, if one came before: no
+                // block starts past it.
+                expecting_block = false;
             }
-            code_end = line_code_end.unwrap_or(code_end);
             continue;
-        }
+        };
 
-        if line.trim_start().starts_with("/*") {
-            in_block_comment = true;
-            result.push_str(line);
-            map.copy(start, line.len());
-            end_line(&mut result, &mut map, line_end, terminator);
-            if line.contains("*/") {
-                in_block_comment = false;
-            }
-            code_end = line_code_end.unwrap_or(code_end);
-            continue;
-        }
-
-        // Skip empty lines and comments
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            result.push_str(line);
-            map.copy(start, line.len());
-            end_line(&mut result, &mut map, line_end, terminator);
-            code_end = line_code_end.unwrap_or(code_end);
-            continue;
-        }
+        // The comments before the code
+        let comments = if line.content { 0 } else { indentation.len() };
+        result.push_str(&text[comments..from]);
+        map.copy(start + comments, from - comments);
 
         // Calculate indentation level
-        let indent = line.len() - line.trim_start().len();
+        let indent = indentation.len();
         let current_indent = *indent_stack.last().unwrap();
         // Where the line's first token sits in the source: markers written
         // before it stand for that place.
-        let code = start + indent;
+        let code = start + from;
 
         if expecting_block && indent > current_indent {
             // New block after block keyword - add INDENT marker
@@ -126,19 +113,13 @@ pub(crate) fn preprocess_indentation_mapped(source: &str) -> (String, OffsetMap)
             // Same level or continuation
             expecting_block = false;
         }
-        result.push_str(trimmed);
-        map.copy(code, trimmed.len());
-        code_end = line_code_end.unwrap_or(code_end);
-        // Trailing whitespace dropped with `trim` belongs to the terminator.
-        end_line(
-            &mut result,
-            &mut map,
-            code + trimmed.len(),
-            line_end + terminator - (code + trimmed.len()),
-        );
+        result.push_str(&text[from..]);
+        map.copy(code, text.len() - from);
+        code_end = start + to;
+        end_line(&mut result, &mut map, text_end, line_end - text_end);
 
         // Check if this line starts a block
-        if is_block_start(trimmed) {
+        if starts_block(line.code_text()) {
             expecting_block = true;
         }
     }
@@ -151,66 +132,6 @@ pub(crate) fn preprocess_indentation_mapped(source: &str) -> (String, OffsetMap)
     }
 
     (result, map)
-}
-
-/// Where the code on `line` ends: after its last character that is
-/// neither whitespace nor inside a `#` or `/* */` comment, or `None` when the
-/// line holds no code. `in_comment` says whether a `/* */` comment is open
-/// where the line starts, and is left saying whether one is open where it
-/// ends.
-pub(crate) fn code_end_in(line: &str, in_comment: &mut bool) -> Option<usize> {
-    let bytes = line.as_bytes();
-    let mut end = None;
-    let mut i = 0;
-    if *in_comment {
-        match line.find("*/") {
-            Some(n) => {
-                *in_comment = false;
-                i = n + 2;
-            }
-            None => return None,
-        }
-    }
-    while i < bytes.len() {
-        match bytes[i] {
-            b'#' => break,
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                match line[i + 2..].find("*/") {
-                    Some(n) => i += n + 4,
-                    None => {
-                        *in_comment = true;
-                        break;
-                    }
-                }
-                continue;
-            }
-            quote @ (b'"' | b'\'' | b'`') => {
-                // To the closing quote, or the end of the line if it has none.
-                i += 1;
-                while i < bytes.len() && bytes[i] != quote {
-                    i += if quote == b'"' && bytes[i] == b'\\' {
-                        2
-                    } else {
-                        1
-                    };
-                }
-                i = (i + 1).min(bytes.len());
-                end = Some(i);
-                continue;
-            }
-            b if b.is_ascii_whitespace() => {}
-            _ => end = Some(i + 1),
-        }
-        i += 1;
-    }
-    // `end` falls after an ASCII byte or at the end of the line, so it is
-    // a character boundary; widen it over a multi-byte character's tail.
-    end.map(|mut e| {
-        while !line.is_char_boundary(e) {
-            e += 1;
-        }
-        e
-    })
 }
 
 /// Remove INDENT/DEDENT markers (for clean output)
@@ -287,32 +208,5 @@ mod tests {
         let input = "stream A = B.where(x > 0)\n";
         let output = preprocess_indentation(input);
         assert!(!output.contains("«INDENT»"));
-    }
-
-    #[test]
-    fn code_end_stops_before_comments() {
-        for (line, code) in [
-            ("a: int", "a: int"),
-            ("a: int  # note", "a: int"),
-            ("x = \"#\" # c", "x = \"#\""),
-            ("x = '#'' ' # c", "x = '#'' '"),
-            ("x = `a#b` /* c */", "x = `a#b`"),
-            ("x /* c */ + 1", "x /* c */ + 1"),
-            ("/* c */ x", "/* c */ x"),
-            ("x = \"\\\"#\"", "x = \"\\\"#\""),
-            ("é = \"€\"", "é = \"€\""),
-        ] {
-            let end = code_end_in(line, &mut false).unwrap();
-            assert_eq!(&line[..end], code, "{line:?}");
-        }
-        assert_eq!(code_end_in("# all comment", &mut false), None);
-
-        // A comment left open runs over the next lines until it closes.
-        let mut open = false;
-        assert_eq!(code_end_in("x /* start", &mut open), Some(1));
-        assert!(open);
-        assert_eq!(code_end_in("  still # in", &mut open), None);
-        assert_eq!(code_end_in("end */ y", &mut open), Some(8));
-        assert!(!open);
     }
 }
