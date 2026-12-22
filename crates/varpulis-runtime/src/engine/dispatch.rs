@@ -982,12 +982,13 @@ impl Engine {
         }
     }
 
-    /// The clock a stream's `.allowed_lateness()` is measured from: the
-    /// clock its windows close on, whether it holds a window or not. That is
-    /// the slowest clock of the types feeding it, each held back by what the
-    /// streams in between may still give, and by the patterns above it that
-    /// time completes ([`Self::slowest_clock`] over what reaches it,
-    /// `upstream`), less its `.watermark(out_of_order: ...)`. A type not
+    /// The clock a stream's `.allowed_lateness()` is measured from, whether
+    /// it holds a window or not: the slowest clock of the types feeding it,
+    /// each held back by what the streams in between may still give, and by
+    /// the patterns above it that time completes ([`Self::slowest_clock`]
+    /// over what reaches it, `upstream`), less its
+    /// `.watermark(out_of_order: ...)`. Its windows close on it, but where
+    /// they wait for its own pattern ([`behind_its_pattern`]). A type not
     /// read yet holds nothing back; `None` while none has been read.
     fn lateness_clock(&self, stream: &str, upstream: &Upstream) -> Option<DateTime<Utc>> {
         let slowest = self.slowest_clock(&upstream.types, &upstream.held_by)?;
@@ -2668,7 +2669,12 @@ impl Engine {
                     .is_some_and(|sase| sase.awaits_an_unread_type());
                 if awaits {
                     let given = unread_clock.map(|clock| tolerated(closer, clock).min(wm));
-                    return Some((behind_its_pattern(stream, given, wm), given));
+                    let windows_at = if closer.windows {
+                        behind_its_pattern(stream, given, wm)
+                    } else {
+                        wm
+                    };
+                    return Some((windows_at, given));
                 }
                 if let Some(read) = self.patterns_read.get_mut(closer.place) {
                     *read = true;

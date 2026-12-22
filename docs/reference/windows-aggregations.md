@@ -160,11 +160,14 @@ may never happen.
   time order too. At one instant, the streams read it, and the output takes
   it, in the order the clock gives it: one close after another, the one due
   first before the others, upstream first among those due together, and
-  what each gives breadth first through the streams below. What a stream
-  sends through `.to()`, or does through `.process()`, with what it reads at
-  the end happens as it reads, stream by stream. A result the end gives that
-  is dated before an event or a result its reader took during the input
-  reaches that reader after it, as an event that comes late does.
+  what each gives breadth first through the streams below. Only below a time
+  window whose events go on can two closes of one instant come the other way
+  round: the clock gives what the first one lets go before the second
+  closes. What a stream sends through `.to()`, or does through
+  `.process()`, with what it reads at the end happens as it reads, stream by
+  stream. A result the end gives that is dated before an event or a result
+  its reader took during the input reaches that reader after it, as an event
+  that comes late does.
 - An event that comes too late is dropped and counted in `late_events`: one
   stamped before the end of a window that has given its result (for a
   session window, within the gap of a session that has given its result),

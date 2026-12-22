@@ -178,11 +178,12 @@ An event dropped for coming too late counts in `late_events`. Two places
 count one:
 
 - a stream that declares `.allowed_lateness()` drops, before reading it,
-  an event stamped before its clock less that lateness. Its clock is the
-  one its windows close on, whether it holds a window or not, a join
-  included: the slowest clock of the types feeding it, each held back by
-  what the streams in between may still give, and by the patterns above
-  it that time completes, less its `.watermark(out_of_order: ...)` (see
+  an event stamped before its clock less that lateness. Its clock, whether
+  it holds a window or not, a join included, is the slowest clock of the
+  types feeding it, each held back by what the streams in between may
+  still give, and by the patterns above it that time completes, less its
+  `.watermark(out_of_order: ...)`. Its windows close on that clock, but
+  where they wait for its own pattern (see
   [When windows close](../reference/windows-aggregations.md#when-windows-close)).
   The other streams of the event's type read it, those without
   `.allowed_lateness()` included. The lateness judges the event on the

@@ -341,7 +341,7 @@ impl RunOwners<'_> {
 async fn execute_pipeline_by(
     stream: &mut StreamDefinition,
     initial_events: Vec<SharedEvent>,
-    by_input: Option<RunOwners<'_>>,
+    mut by_input: Option<RunOwners<'_>>,
     start_idx: usize,
     skip_flags: SkipFlags,
     functions: &FxHashMap<String, UserFunction>,
@@ -352,29 +352,7 @@ async fn execute_pipeline_by(
     if stream.pst_forecaster.is_some() {
         stream.last_raw_event = initial_events.first().cloned();
     }
-    run_ops(
-        stream,
-        initial_events,
-        by_input,
-        start_idx,
-        skip_flags,
-        functions,
-        sinks,
-    )
-    .await
-}
 
-/// The ops of [`execute_pipeline_by`].
-#[cfg(feature = "async-runtime")]
-async fn run_ops(
-    stream: &mut StreamDefinition,
-    initial_events: Vec<SharedEvent>,
-    mut by_input: Option<RunOwners<'_>>,
-    start_idx: usize,
-    skip_flags: SkipFlags,
-    functions: &FxHashMap<String, UserFunction>,
-    sinks: &FxHashMap<String, Arc<dyn crate::sink::Sink>>,
-) -> Result<StreamProcessResult, super::error::EngineError> {
     let mut current_events = initial_events;
     let mut emitted_events: Vec<SharedEvent> = Vec::new();
     let mut sink_events_sent: u64 = 0;
@@ -398,8 +376,7 @@ async fn run_ops(
                 sink_events_sent,
             };
             for event in current_events {
-                let events = vec![event];
-                let one = run_ops(stream, events, None, idx, skip_flags, functions, sinks);
+                let one = execute_pipeline(stream, vec![event], idx, skip_flags, functions, sinks);
                 all.take(Box::pin(one).await?);
             }
             return Ok(all);
@@ -2096,29 +2073,11 @@ pub fn execute_pipeline_sync(
     if stream.pst_forecaster.is_some() {
         stream.last_raw_event = initial_events.first().cloned();
     }
-    run_ops_sync(
-        stream,
-        initial_events,
-        start_idx,
-        skip_flags,
-        functions,
-        unread,
-    )
-}
 
-/// The ops of [`execute_pipeline_sync`].
-fn run_ops_sync(
-    stream: &mut StreamDefinition,
-    initial_events: Vec<SharedEvent>,
-    start_idx: usize,
-    skip_flags: SkipFlags,
-    functions: &FxHashMap<String, UserFunction>,
-    unread: bool,
-) -> Result<StreamProcessResult, super::error::EngineError> {
     let mut current_events = initial_events;
     let mut emitted_events: Vec<SharedEvent> = Vec::new();
     let has_forecast = stream.pst_forecaster.is_some();
-    // As in `run_ops`.
+    // As in `execute_pipeline_by`.
     let mut filled_at = None;
 
     // Iterate operations starting from start_idx
@@ -2128,7 +2087,7 @@ fn run_ops_sync(
             continue;
         }
 
-        // As in `run_ops`.
+        // As in `execute_pipeline_by`.
         if current_events.len() > 1 && op.takes_one_at_a_time() {
             let mut all = StreamProcessResult {
                 emitted_events,
@@ -2136,9 +2095,13 @@ fn run_ops_sync(
                 sink_events_sent: 0,
             };
             for event in current_events {
-                let events = vec![event];
-                all.take(run_ops_sync(
-                    stream, events, idx, skip_flags, functions, unread,
+                all.take(execute_pipeline_sync(
+                    stream,
+                    vec![event],
+                    idx,
+                    skip_flags,
+                    functions,
+                    unread,
                 )?);
             }
             return Ok(all);
