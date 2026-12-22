@@ -472,14 +472,29 @@ fn check_field_of(v: &mut Validator, object: &str, member: &str, event: &Shape<'
     }
 }
 
-/// The names in braces in the text of an `.alert()`: each is read as an
-/// expression reads it, and left as written where it has no value. The field
-/// that has all of it for a name, `{J.Order.id}`, is read too.
+/// The names in braces in the text of an `.alert()`: each is read of the
+/// event as an expression reads it, and left as written where it has no
+/// value. The field that has all of it for a name, `{J.Order.id}`, is read
+/// too.
 pub(super) fn check_text(v: &mut Validator, text: &str, at: At<'_, '_>, span: Span) {
     let Mode::Event(event) = at.mode else {
         return;
     };
     for name in named_in(text).filter(|name| !event.holds(name)) {
+        // The value of a constant takes the place of its name in an
+        // expression, and not in a text.
+        let declared = v.symbols.variables.get(name);
+        if declared.is_some_and(|declared| !declared.mutable) {
+            let hint = format!(
+                "the text of an `.alert()` reads the event: give it in a `.select()` before, \
+                 `{name}: {name}`"
+            );
+            match &event.names {
+                Names::Given(given) => refuse(v, name, given, hint, span),
+                _ => may_be_carried(v, name, name, hint, event, span),
+            }
+            continue;
+        }
         let mut names = name.split('.').map(str::to_string);
         let first = Expr::Ident(names.next().unwrap_or_default());
         let read = names.fold(first, |object, member| Expr::Member {
@@ -580,10 +595,20 @@ fn of_the_program(v: &Validator, name: &str) -> Option<String> {
 /// W055 on `read`, a field of `event`, which comes from outside, when `name`
 /// is one the program declares and the event's type does not.
 fn named_as_a_variable(v: &mut Validator, read: &str, name: &str, event: &Shape<'_>, span: Span) {
-    if !event.known || event.holds(name) {
-        return;
-    }
     if let Some(hint) = of_the_program(v, name) {
+        may_be_carried(v, read, name, hint, event, span);
+    }
+}
+
+fn may_be_carried(
+    v: &mut Validator,
+    read: &str,
+    name: &str,
+    hint: String,
+    event: &Shape<'_>,
+    span: Span,
+) {
+    if event.known && !event.holds(name) {
         let message =
             format!("`{read}` has no value here unless the event carries a field `{name}`");
         say(v, Severity::Warning, MAY_BE_CARRIED, message, hint, span);

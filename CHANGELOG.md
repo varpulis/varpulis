@@ -53,11 +53,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   aggregate's result and of a join's is the name of their stream, in that
   stream too: `.print()` and `.log()` write it. A field named `event_type`
   comes before the type.
-- The braces of an `.alert()` read what an expression reads by that name:
-  `{timestamp}`, `{event_type}`, `{a.x}`. The `data:` of a `.log()` is any
+- The braces of an `.alert()` read what an expression reads of the event by
+  that name: `{timestamp}`, `{event_type}`, `{a.x}`. The `data:` of a `.log()` is any
   expression, and `.print()` and `data:` call the program's functions.
 - The alias of a source, `s` in `Reading as s`, names its event in the body
-  of a function that the stream calls, too.
+  of a function that the stream calls, too: `s.x`, and of a match `s.b.x`.
 - `varpulis check` says nothing of `event_type` nor of `timestamp` on an
   event declared without them (W034, W035). A name such as `_count_b` is
   refused (E055), with `count(b)` to write.
@@ -69,10 +69,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A run restored from an earlier snapshot gives its match all of this. The
   matches that such a snapshot holds, in a window or in a run, stay as the
   version that wrote it made them: they have its fields, `b_x` among them,
-  and neither the events of their steps nor their key. `b.x` and `count(b)`
-  have no value on them, counted as any other, and one that a window takes
-  by the pattern's key counts in `filters_without_value`. In a window of
-  their own stream, their `event_type` is `SequenceMatch`.
+  and neither the events of their steps, or of a join's sources, nor their
+  key. `b.x` and `count(b)` have no value on them, counted as any other, and
+  one that a window takes by the pattern's key counts in
+  `filters_without_value`. In a window of their own stream, their
+  `event_type` is `SequenceMatch`.
 - A user of the crates builds an `Event` with `Event::new` or the
   constructors beside it, `Event::from_fields_with_timestamp` for the three
   fields of a literal: the events a match is made of are beside them.

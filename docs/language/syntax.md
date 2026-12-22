@@ -832,7 +832,8 @@ does not say how many it took, nor what the others were: name that in the
 Inside the program a match keeps the events it is made of wherever it goes
 as it is, past an `.emit()` that names no field, a window or a `merge()`. A
 stream below reads `b.x`, `count(b)`, `first(b).x` or `sum(b.x)` off it as
-the pattern's own stream does.
+the pattern's own stream does. Where it names its source, `Matches as m`,
+`m.b.x` is `b.x`, and a step alone keeps its own name, `count(b)`.
 
 A `.to()` with no `.emit()` before it gives the host the same, and a
 `.print()` or a `.log()` that names no value writes the same.
@@ -1347,12 +1348,13 @@ stream WetCities = Temperature
 ## Alert Notifications
 
 `.alert(message: "...")` logs a message for each event and passes the event
-on. `{name}` in the message is what the name reads in an expression: a field
-of the event, its `{timestamp}` or its `{event_type}`, and on a match `{a.x}`,
-the field `x` of the step `a`. A name that the event does not
+on. `{name}` in the message is what an expression reads of the event by that
+name: a field, its `{timestamp}` or its `{event_type}`, and on a match
+`{a.x}`, the field `x` of the step `a`. A name that the event does not
 [hold](#the-names-an-event-holds) is refused (E055), and one without a value
-on an event stays as it is written. Braces hold a name and no other
-expression: for `count(b)`, write `.select(n: count(b))` before, and `{n}`.
+on an event stays as it is written. Braces hold a name of the event and no
+other expression: for `count(b)`, write `.select(n: count(b))` before, and
+`{n}`; for a constant `LIMIT`, `.select(limit: LIMIT)` and `{limit}`.
 
 ```varpulis
 stream FraudAlerts = Login as l -> LargeTransfer as t

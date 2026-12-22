@@ -149,11 +149,15 @@ impl Event {
     }
 
     /// [`Self::part`], and the match it is a part of.
+    #[inline]
     fn match_with(&self, name: &str) -> Option<(&Self, &Part)> {
-        let parts = self.parts();
-        if let Some(part) = parts.iter().find(|part| part.is_named(name)) {
-            return Some((self, part));
-        }
+        let parts = self.parts.as_deref()?;
+        let own = parts.iter().find(|part| part.is_named(name));
+        own.map(|part| (self, part))
+            .or_else(|| Self::in_a_source(parts, name))
+    }
+
+    fn in_a_source<'a>(parts: &'a [Part], name: &str) -> Option<(&'a Self, &'a Part)> {
         let sources = parts.iter().filter(|part| part.count().is_none());
         sources
             .filter_map(Part::last)
@@ -240,6 +244,7 @@ impl Event {
     }
 
     /// The field `name.member`.
+    #[inline]
     fn field_of(&self, name: &str, member: &str) -> Option<Cow<'_, Value>> {
         self.get(&[name, ".", member].concat()).map(Cow::Borrowed)
     }

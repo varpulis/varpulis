@@ -1028,6 +1028,20 @@ fn the_text_of_an_alert_names_what_an_expression_reads() {
             ("High.low", "6:5", ["`High.low` has no value here", ""]),
             ("High.high", json!(9.0)),
         ),
+        // A constant is no name of the event.
+        row(
+            "const LIMIT = 5\nstream S = A\n    .select(u: v, LIMIT: LIMIT)\n    .select(u)\n    \
+             .alert(message: \"over {@}\")\n    .emit(x: u)\n",
+            (
+                "LIMIT",
+                "5:5",
+                [
+                    "`LIMIT` has no value here: the `.select()` before gives `u` and nothing else",
+                    "give it in a `.select()` before, `LIMIT: LIMIT`",
+                ],
+            ),
+            ("u", json!(5.0)),
+        ),
     ]);
     for name in [
         "timestamp",
@@ -1053,6 +1067,21 @@ fn the_text_of_an_alert_names_what_an_expression_reads() {
         "stream S = A\n    .alert(message: \"{nowhere}\")\n    .emit(x: v)\n",
         &json!(5.0),
     );
+    let warned = |select: &str| {
+        let program = format!(
+            "const LIMIT = 5\nstream S = A{select}\n    .alert(message: \"{{LIMIT}}\")\n    \
+             .emit(x: v)\n"
+        );
+        Program::check_with_warnings(&program).unwrap().join("\n")
+    };
+    let warnings = warned("");
+    for says in [
+        "3:5: warning[W055] `LIMIT` has no value here unless the event carries a field `LIMIT`",
+        "give it in a `.select()` before, `LIMIT: LIMIT`",
+    ] {
+        assert!(warnings.contains(says), "{warnings}");
+    }
+    assert_eq!(warned(".select(v, LIMIT: LIMIT)"), "");
 }
 
 /// The topic of a `.to()` is read on the event it takes: a name that no event

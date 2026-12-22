@@ -4009,40 +4009,33 @@ fn member_of(
 ) -> Option<Value> {
     pay_steps(1)?;
     pay_walk(member.len())?;
-    if let Some(name) = read_by_the_alias(object, ctx, bindings) {
-        pay_walk(name.len())?;
-        return own(event.member_with(name, member, type_text)?);
-    }
-    let bound;
-    let of = match object {
-        Expr::Ident(name) => {
-            pay_walk(name.len())?;
-            match bindings.get(name) {
-                Some(value) => value,
-                None => {
-                    let value = match ctx.get(name) {
-                        _ if ctx.names_the_event(name) => read(event, member),
-                        Some(captured) => read(captured, member),
-                        None if ctx.is_alias(name) => None,
-                        None => event.member_with(name, member, type_text),
-                    };
-                    return own(value?);
-                }
-            }
-        }
-        _ => {
-            if let Some(taken) = steps::event_of(object, event, ctx, functions, bindings) {
-                pay_steps(1)?;
-                return own(read(taken?, member)?);
-            }
-            bound = eval_inner(object, event, ctx, functions, bindings)?;
-            &bound
-        }
-    };
-    match of {
+    let entry = |of: &Value| match of {
         Value::Map(entries) => copy(entries.get(member)?),
         _ => None,
-    }
+    };
+    let name = if let Expr::Ident(name) = object {
+        pay_walk(name.len())?;
+        if let Some(value) = bindings.get(name) {
+            return entry(value);
+        }
+        let at_hand = ctx.names_the_event(name).then_some(event);
+        if let Some(whole) = at_hand.or_else(|| ctx.get(name)) {
+            return own(read(whole, member)?);
+        }
+        if ctx.is_alias(name) {
+            return None;
+        }
+        name
+    } else if let Some(name) = read_by_the_alias(object, ctx, bindings) {
+        pay_walk(name.len())?;
+        name
+    } else if let Some(taken) = steps::event_of(object, event, ctx, functions, bindings) {
+        pay_steps(1)?;
+        return own(read(taken?, member)?);
+    } else {
+        return entry(&eval_inner(object, event, ctx, functions, bindings)?);
+    };
+    own(event.member_with(name, member, type_text)?)
 }
 
 /// `left op right`, for every operator but `and`, `or`, `xor` and `is`. A

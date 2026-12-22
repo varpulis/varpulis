@@ -718,8 +718,13 @@ fn a_match_is_read_through_the_alias_of_its_source() {
         ("@.k", json!("x")),
         ("@.timestamp", json!(6000)),
         ("@.event_type", json!("M")),
+        // A step alone, whose name may be that of the alias.
+        ("count(b)", json!(3)),
+        ("first(b).v + last(b).v", json!(5)),
+        ("b[1].timestamp", json!(3000)),
+        ("len(collect(b))", json!(3)),
     ];
-    // `check` asks an operator for the name of the step alone, `count(b)`.
+    // `check` takes a step alone by its own name in an operator.
     let in_a_function = [
         ("count(@.b)", json!(3)),
         ("first(@.b).v", json!(2)),
