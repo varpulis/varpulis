@@ -83,6 +83,16 @@ pub struct LossCounters {
     /// Open pattern runs closed early to make room for a new one, under an
     /// eviction backpressure strategy. Not used by the default strategy.
     pub runs_evicted: u64,
+    /// Events a join let go of while a match could still take them. It holds
+    /// at most 1,000 events of a key for each of its sources: past them, it
+    /// lets go of the first it took for each one it takes. A match that one
+    /// would have been in takes another event of its source, or is not
+    /// found.
+    ///
+    /// Counted once per event at each join, on an event and at a restore. An
+    /// event that the join's clocks have passed, which no event to come can
+    /// match, is not counted when the join lets go of it.
+    pub join_events_evicted: u64,
     /// Events discarded because a condition had no true/false value: a
     /// missing field, a type mismatch, a failed call. The event was treated
     /// as not matching.
@@ -330,6 +340,7 @@ impl LossCounters {
         let Self {
             runs_dropped,
             runs_evicted,
+            join_events_evicted,
             filters_without_value,
             timer_periods_skipped,
             calls_cut,
@@ -345,6 +356,7 @@ impl LossCounters {
         [
             ("runs_dropped", runs_dropped),
             ("runs_evicted", runs_evicted),
+            ("join_events_evicted", join_events_evicted),
             ("filters_without_value", filters_without_value),
             ("timer_periods_skipped", timer_periods_skipped),
             ("calls_cut", calls_cut),
@@ -367,6 +379,7 @@ impl LossCounters {
         let Self {
             runs_dropped,
             runs_evicted,
+            join_events_evicted,
             filters_without_value,
             timer_periods_skipped,
             calls_cut,
@@ -382,6 +395,7 @@ impl LossCounters {
         Self {
             runs_dropped: f(runs_dropped, other.runs_dropped),
             runs_evicted: f(runs_evicted, other.runs_evicted),
+            join_events_evicted: f(join_events_evicted, other.join_events_evicted),
             filters_without_value: f(filters_without_value, other.filters_without_value),
             timer_periods_skipped: f(timer_periods_skipped, other.timer_periods_skipped),
             calls_cut: f(calls_cut, other.calls_cut),
@@ -474,6 +488,10 @@ pub struct StreamDefinition {
     /// (`dispatch::date_aggregates`). Derived from `operations` by
     /// [`Self::place_aggregates`].
     pub aggregates: Box<[usize]>,
+    /// The aliases of its sequence that a condition of a step reads as the
+    /// pattern's, whatever the event at hand carries
+    /// ([`varpulis_core::validate::names::step_aliases`]). Set at load.
+    pub step_aliases: Arc<[String]>,
     /// SASE+ pattern matching engine (NFA-based, primary engine for sequences)
     pub sase_engine: Option<SaseEngine>,
     /// Join buffer for correlating events from multiple sources
@@ -1350,17 +1368,18 @@ mod loss_counters_tests {
         LossCounters {
             runs_dropped: 1,
             runs_evicted: 2,
-            filters_without_value: 3,
-            timer_periods_skipped: 4,
-            calls_cut: 5,
-            values_left_out: 6,
-            statements_without_value: 7,
-            times_unreadable: 8,
-            times_unreadable_replaced: 9,
-            late_events: 10,
-            streams_reset: 11,
-            sequence_steps_out_of_order: 12,
-            inputs_cut: 13,
+            join_events_evicted: 3,
+            filters_without_value: 4,
+            timer_periods_skipped: 5,
+            calls_cut: 6,
+            values_left_out: 7,
+            statements_without_value: 8,
+            times_unreadable: 9,
+            times_unreadable_replaced: 10,
+            late_events: 11,
+            streams_reset: 12,
+            sequence_steps_out_of_order: 13,
+            inputs_cut: 14,
         }
     }
 
@@ -1381,9 +1400,9 @@ mod loss_counters_tests {
         }
         assert_eq!(kinds.len(), debug.matches(": ").count(), "{debug}");
         let counts: Vec<u64> = kinds.iter().map(|(_, count)| *count).collect();
-        assert_eq!(counts, (1..=13).collect::<Vec<u64>>());
+        assert_eq!(counts, (1..=14).collect::<Vec<u64>>());
         assert!(LossCounters::default().iter().all(|(_, count)| count == 0));
-        assert_eq!(LossCounters::default().iter().count(), 13);
+        assert_eq!(LossCounters::default().iter().count(), 14);
     }
 
     /// `zip_with` combines two counters kind by kind.
@@ -1402,7 +1421,7 @@ mod loss_counters_tests {
         let since = counters.zip_with(base, u64::saturating_sub);
         assert_eq!(
             since.iter().map(|(_, count)| count).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 3, 6, 7, 8, 9, 0, 11, 12, 13]
+            vec![1, 2, 3, 4, 5, 4, 7, 8, 9, 10, 0, 12, 13, 14]
         );
     }
 }

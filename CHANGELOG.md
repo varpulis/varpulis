@@ -171,6 +171,21 @@ are about parts that went with it.
   below wait `d` longer with the first and do not with the second.
 - A match that holds an event with no usable time carries
   `@time_unreadable: true`, as a sequence's match does.
+- The events of a match are all within the join's window of one another. In a
+  join of three sources or more, each source gives the event it took last,
+  and when those are too far apart the join takes the latest ones that fit
+  together. The order of the names in `join(...)` changes nothing.
+- `timestamp` in an `.on()` is the time of the event, in milliseconds:
+  `.on(Order.timestamp == Payment.timestamp)` matches two events of one
+  instant, however each writes it.
+- A join holds at most 1,000 events of a key for each of its sources. Each
+  event it lets go of there, while a match could still take it, counts in
+  `join_events_evicted`, a new count of `LossCounters`: `Program::losses`
+  gives it, and `simulate` reports it.
+- A key in an `.on()` that the declared type of its source does not have gets
+  a warning (W035), as one in a `.partition_by()` does.
+- In the browser build, `simulate` reads the times the events carry, and
+  `WasmEngine` dates an event when it is given.
 - `Order.timestamp` in a join, and `a.timestamp` in a sequence, are no longer
   told undeclared (W034) when the type declares its fields.
 - `examples/hvac_demo.vpl` and `examples/financial_markets.vpl` come with
@@ -195,7 +210,24 @@ are about parts that went with it.
   that judges an event before the step it reads, and after the other
   alternative of an `or`. `.not(Refund where lower(payment_id) ==
   lower(payment.id))` no longer reads the refund's own `payment_id` for
-  `payment.id`.
+  `payment.id`, nor an object `payment` of the refund.
+- A match of a join carries an object named as a source under the source that
+  carries it alone: an order's object `Payment` is `Order.Payment`, and
+  `Payment.amount` is the amount of a payment. So it is for `@timestamp`,
+  `Order.@timestamp`: a match read back keeps its own time. A program that
+  reads one of them by its bare name writes the source before it.
+- Of a sequence's match that a join reads as it is, the fields of a step that
+  has the name of another source of the join are read as
+  `Paid.payment_amount`, and not as `payment.amount`.
+- A stream that reads a sequence has one name in a join, its own, whichever
+  way the sequence is written: for `stream Paid = Order as o -> Payment as
+  p`, `Paid.id` and not `Order.id`.
+- `meta.site` in a trend's condition, `all Reading where meta.site ==
+  first.meta.site`, reads the `site` of the object `meta`, and not a field
+  `meta_site`.
+- A function called on the match of a sequence reads what an operator reads
+  there: `b.timestamp`, `b.event_type`, `sum(b.v)` and `collect(b)` in its
+  body have the values they have in the `.emit()` that calls it.
 
 ### Changed (breaking): `varpulis simulate` reads and reports as a host does
 

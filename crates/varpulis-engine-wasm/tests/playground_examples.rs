@@ -30,6 +30,7 @@ fn check(id: &str, what: &str, vpl: &str, evt: &str, entry: &Value) {
     let losses = Losses {
         runs_dropped: listed("runs_dropped"),
         runs_evicted: listed("runs_evicted"),
+        join_events_evicted: listed("join_events_evicted"),
         filters_without_value: listed("filters_without_value"),
         timer_periods_skipped: listed("timer_periods_skipped"),
         calls_cut: listed("calls_cut"),

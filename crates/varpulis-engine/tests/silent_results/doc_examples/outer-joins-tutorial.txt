@@ -4,8 +4,8 @@ page: docs/tutorials/outer-joins-tutorial.md
 
 example: stream PaidOrders = join(OrderEvent, PaymentEvent)
 says: Part 1: Inner Join Recap, its table (3s: O1, 100, 100; 4s: O3, 300,
-  150): "Each payment is matched with the latest order of its key. O2 has no
-  payment and O4 no order: neither comes out."
+  150): "Each payment is matched with the order of its key that the join took
+  last. O2 has no payment and O4 no order: neither comes out."
 events:
 @0s OrderEvent { order_id: "O1", customer: "alice", amount: 100 }
 @1s OrderEvent { order_id: "O2", customer: "bob", amount: 200 }

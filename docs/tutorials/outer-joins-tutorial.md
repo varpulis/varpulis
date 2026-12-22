@@ -45,8 +45,8 @@ stream PaidOrders = join(OrderEvent, PaymentEvent)
 | 3s | O1 | 100 | 100 |
 | 4s | O3 | 300 | 150 |
 
-Each payment is matched with the latest order of its key. O2 has no payment and
-O4 no order: neither comes out.
+Each payment is matched with the order of its key that the join took last. O2
+has no payment and O4 no order: neither comes out.
 
 ---
 
@@ -224,7 +224,7 @@ Part 5.
 
 | Pattern | Purpose |
 |---------|---------|
-| `B.k is null` | The event had no match on `B` when it came out |
+| `B.k is null` | The event had no match on `B` when it came out, or its key is `null` itself: two events whose key is `null` match |
 | `B.k is not null` | The event was matched on `B` |
 | `if B.f is null then default else B.f` | A default for a field of an unmatched side |
 | `A as a -> NOT B where k == a.k within 5m` | The `A` that no `B` follows |

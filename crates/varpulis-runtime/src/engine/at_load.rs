@@ -1186,11 +1186,9 @@ mod tests {
         }
     }
 
-    /// A join the engine would not key as written is refused by the engine
-    /// itself, behind the validator, which refuses it first (E016): it
-    /// keyed a join with no `.on()` by `symbol`, kept the last field of a
-    /// source, read `.on()` on a stream that is no join as nothing, and
-    /// gave the events of one type to one plain source only (H33 to H35).
+    /// A join whose `.on()` does not give each source one key is refused by
+    /// the engine itself, behind the validator, which refuses it first
+    /// (E016), and so is an `.on()` on a stream that is no join.
     #[test]
     fn the_engine_refuses_a_join_it_would_not_key_as_written() {
         const STREAMS: &str = "stream L = LeftEvent\nstream R = RightEvent\n";
@@ -1220,6 +1218,13 @@ mod tests {
                 "stream S = LeftEvent\n    .on(LeftEvent.k == RightEvent.k)\n".to_string(),
                 "stream 'S': `.on()` keys a join, and this stream reads none",
             ),
+            (
+                format!(
+                    "{STREAMS}stream J = left_join(L, R, Third)\n    \
+                     .on(L.k == R.k and R.k == Third.k)\n    .window(1m)\n"
+                ),
+                "stream 'J': an outer join has two sources",
+            ),
         ] {
             let program = varpulis_parser::parse(&vpl).unwrap();
             assert!(crate::engine::Engine::validate(None, &program).is_err(), "{vpl}");
@@ -1230,20 +1235,25 @@ mod tests {
             assert!(err.contains(refused), "{vpl}: {err}");
         }
         // The engine names a source by what its stream reads, as `check`
-        // does, and keys each source by its own field.
-        let program = varpulis_parser::parse(&format!(
-            "{STREAMS}stream J = join(L, R)\n    .on(LeftEvent.k == R.zone)\n    .window(1m)\n"
-        ))
-        .unwrap();
-        let mut engine = crate::engine::Engine::new_sync();
-        engine.load_unchecked(&program).unwrap();
-        let keys = engine.streams["J"]
-            .join_buffer
-            .as_ref()
-            .expect("a join buffer")
-            .join_keys();
-        assert_eq!(keys.get("L").map(String::as_str), Some("k"));
-        assert_eq!(keys.get("R").map(String::as_str), Some("zone"));
+        // does, and keys each source by its own field: the stream is declared
+        // above the join or below it.
+        let join = "stream J = join(L, R)\n    .on(LeftEvent.k == R.zone)\n    .window(1m)\n";
+        for vpl in [format!("{STREAMS}{join}"), format!("{join}{STREAMS}")] {
+            let program = varpulis_parser::parse(&vpl).unwrap();
+            assert!(
+                crate::engine::Engine::validate(None, &program).is_ok(),
+                "{vpl}"
+            );
+            let mut engine = crate::engine::Engine::new_sync();
+            engine.load_unchecked(&program).unwrap();
+            let keys = engine.streams["J"]
+                .join_buffer
+                .as_ref()
+                .expect("a join buffer")
+                .join_keys();
+            assert_eq!(keys.get("L").map(String::as_str), Some("k"), "{vpl}");
+            assert_eq!(keys.get("R").map(String::as_str), Some("zone"), "{vpl}");
+        }
     }
 
     /// The engine's own guard, behind the validator (E080, E061): `lag:` on
@@ -1318,11 +1328,16 @@ mod tests {
 
     /// A join's result carries the times of its sources' events where
     /// something may read `A.timestamp`: an operator of the join, a function
-    /// it calls, or, with neither `.select()` nor `.emit()`, a stream below.
+    /// it calls, itself or through another, or, where the join makes no event
+    /// of its own, a stream below. A function that reads none asks for none.
     #[test]
     fn a_join_carries_the_times_of_its_sources_where_something_may_read_them() {
         const JOIN: &str = "stream J = join(A, B)\n    .on(A.k == B.k)\n    .window(1m)\n";
-        const WAIT: &str = "fn wait():\n    return B.timestamp - A.timestamp\n\n";
+        const WAIT: &str = "fn wait():\n    return B.timestamp - A.timestamp\n\n\
+                            fn seconds():\n    return wait() / 1000\n\n\
+                            fn key():\n    return A.k\n\n\
+                            fn slow():\n    emit Slow(ms: seconds())\n\n\
+                            fn matched():\n    emit Matched(k: key())\n\n";
         for (before, ops, carried) in [
             ("", "", true),
             ("", "    .where(A.v > 1)\n", true),
@@ -1338,6 +1353,12 @@ mod tests {
             ),
             (WAIT, "    .select(k: A.k, ms: wait())\n", true),
             (WAIT, "    .emit(k: A.k, ms: wait())\n", true),
+            (WAIT, "    .emit(k: A.k, s: seconds())\n", true),
+            (WAIT, "    .where(seconds() > 1)\n    .emit(k: A.k)\n", true),
+            (WAIT, "    .process(slow())\n", true),
+            (WAIT, "    .emit(k: key())\n", false),
+            (WAIT, "    .select(k: key())\n    .emit(k: k)\n", false),
+            (WAIT, "    .process(matched())\n", false),
         ] {
             let vpl = format!("{before}{JOIN}{ops}");
             let program = varpulis_parser::parse(&vpl).unwrap();

@@ -4167,7 +4167,9 @@ fn eval_inner(
 /// `object`, of a map bound to it, of the event a join's source `object`
 /// gave its match, of the step `object` of a sequence's match, or of the
 /// event itself when `object` names its type; else the entry `member` of the
-/// map `object` evaluates to. A step, and one for each 256 bytes of the
+/// map `object` evaluates to. In a step's condition, an alias of the pattern
+/// under which nothing is captured has no value
+/// ([`SequenceContext::aliases`]). A step, and one for each 256 bytes of the
 /// names it looks up.
 fn member_of(
     object: &Expr,
@@ -4182,14 +4184,6 @@ fn member_of(
     // Handle alias.field access (e.g., order.id, MarketA.price)
     if let Expr::Ident(alias) = object {
         pay_walk(alias.len())?;
-        // Special: alias.LEN → Kleene capture count
-        // (mirrors SASE+ paper notation a.LEN for sequence length)
-        if member == "LEN" {
-            if let Some(v) = event.get(format!("_count_{alias}").as_str()) {
-                return copy(v);
-            }
-        }
-
         // First check sequence context for captured events
         if let Some(captured) = ctx.get(alias.as_str()) {
             return match event_time_field(captured, member) {
@@ -4203,6 +4197,16 @@ fn member_of(
                 return copy(v);
             }
         }
+        if ctx.is_alias(alias) {
+            return None;
+        }
+        // Special: alias.LEN → Kleene capture count
+        // (mirrors SASE+ paper notation a.LEN for sequence length)
+        if member == "LEN" {
+            if let Some(v) = event.get(format!("_count_{alias}").as_str()) {
+                return copy(v);
+            }
+        }
         // The time of the event a join's source gave the match, before any
         // field that has the name.
         if member == "timestamp" {
@@ -4210,27 +4214,8 @@ fn member_of(
                 return Some(Value::Int(ms));
             }
         }
-        // The names a match has the field under, all in one text: a join's
-        // match has `alias.member`, and a sequence's, which has
-        // `_count_alias` for each step it holds, `alias_member`. On any
-        // other event a field `alias_member` is no field of `alias`.
-        const COUNT: &str = "_count_";
-        let dot = COUNT.len() + alias.len();
-        let mut names = String::with_capacity(dot + 1 + member.len());
-        names.push_str(COUNT);
-        names.push_str(alias);
-        names.push('.');
-        names.push_str(member);
-        if let Some(value) = event.get(&names[COUNT.len()..]) {
+        if let Some(value) = event.field_of(alias, member) {
             return copy(value);
-        }
-        if event.get(&names[..dot]).is_some() {
-            names.truncate(dot);
-            names.push('_');
-            names.push_str(member);
-            if let Some(value) = event.get(&names[COUNT.len()..]) {
-                return copy(value);
-            }
         }
         // Also try the member directly if alias matches event type
         if alias == &*event.event_type {
@@ -4549,7 +4534,7 @@ impl varpulis_sase::ExprEvaluator for RuntimeExprEvaluator {
             .collect();
         let ctx = SequenceContext {
             captured: captured_events,
-            previous: None,
+            ..SequenceContext::default()
         };
         eval_filter_expr(expr, event, &ctx)
     }
@@ -4662,25 +4647,42 @@ fn calls_only_builtins(expr: &Expr, functions: &FxHashMap<String, UserFunction>)
 /// condition is read as a `.where()` reads it, with the program's functions
 /// and the events the run captured.
 ///
+/// An alias of the pattern reads the event captured under it, and has no
+/// value while there is none ([`SequenceContext::aliases`]).
+///
 /// A call cut past [`MAX_CALL_DEPTH`] fails the condition and counts in
 /// [`calls_cut`], as in a `.where()`. A condition the step took from the
-/// stream it names is read on the event alone and counts nothing: the
-/// stream counts it.
+/// stream it names is read on the event alone, no alias in it, and counts
+/// nothing: the stream counts it.
 pub(crate) struct ProgramExprEvaluator {
     functions: std::sync::Arc<FxHashMap<String, UserFunction>>,
+    /// What a condition reads while nothing is captured: the pattern's
+    /// aliases, and no event.
+    before: SequenceContext,
 }
 
 impl ProgramExprEvaluator {
-    pub(crate) const fn new(functions: std::sync::Arc<FxHashMap<String, UserFunction>>) -> Self {
-        Self { functions }
+    /// The evaluator of a pattern whose steps bind `aliases`.
+    pub(crate) fn new(
+        functions: std::sync::Arc<FxHashMap<String, UserFunction>>,
+        aliases: std::sync::Arc<[String]>,
+    ) -> Self {
+        Self {
+            functions,
+            before: SequenceContext {
+                aliases: Some(aliases).filter(|aliases| !aliases.is_empty()),
+                ..SequenceContext::default()
+            },
+        }
     }
 
     /// The captured events as the evaluator reads them.
     fn context(
+        &self,
         captured: &rustc_hash::FxHashMap<String, varpulis_sase::SharedEvent>,
-    ) -> std::borrow::Cow<'static, SequenceContext> {
+    ) -> std::borrow::Cow<'_, SequenceContext> {
         if captured.is_empty() {
-            return std::borrow::Cow::Borrowed(SequenceContext::empty());
+            return std::borrow::Cow::Borrowed(&self.before);
         }
         std::borrow::Cow::Owned(SequenceContext {
             captured: captured
@@ -4688,6 +4690,7 @@ impl ProgramExprEvaluator {
                 .map(|(k, v)| (k.clone(), (**v).clone()))
                 .collect(),
             previous: None,
+            aliases: self.before.aliases.clone(),
         })
     }
 }
@@ -4711,7 +4714,7 @@ impl varpulis_sase::ExprEvaluator for ProgramExprEvaluator {
         event: &Event,
         captured: &rustc_hash::FxHashMap<String, varpulis_sase::SharedEvent>,
     ) -> Option<Value> {
-        let ctx = Self::context(captured);
+        let ctx = self.context(captured);
         NO_BINDINGS
             .with(|bindings| eval_expr_with_functions(expr, event, &ctx, &self.functions, bindings))
     }
@@ -4722,7 +4725,7 @@ impl varpulis_sase::ExprEvaluator for ProgramExprEvaluator {
         event: &Event,
         captured: &rustc_hash::FxHashMap<String, varpulis_sase::SharedEvent>,
     ) -> (bool, bool) {
-        let ctx = Self::context(captured);
+        let ctx = self.context(captured);
         NO_BINDINGS.with(|bindings| filter_verdict(expr, event, &ctx, &self.functions, bindings))
     }
 
@@ -4733,6 +4736,15 @@ impl varpulis_sase::ExprEvaluator for ProgramExprEvaluator {
         captured: &rustc_hash::FxHashMap<String, varpulis_sase::SharedEvent>,
     ) -> Option<Value> {
         uncounted(|| self.eval(expr, event, captured))
+    }
+
+    fn eval_inherited(&self, expr: &varpulis_core::ast::Expr, event: &Event) -> Option<Value> {
+        let ctx = SequenceContext::empty();
+        uncounted(|| {
+            NO_BINDINGS.with(|bindings| {
+                eval_expr_with_functions(expr, event, ctx, &self.functions, bindings)
+            })
+        })
     }
 
     /// As for [`RuntimeExprEvaluator`]: names, members, arithmetic and
@@ -4994,6 +5006,28 @@ mod tests {
             let expected = format!("{:?}", shown.data);
             assert_eq!(alert_message(None, &stamped), Some(expected));
         }
+    }
+
+    /// A print, a log and an alert of a whole event write the fields an
+    /// output carries. The match of a join carries the times of its sources'
+    /// events too, which are no fields of it.
+    #[test]
+    fn a_whole_match_is_written_without_the_times_of_its_sources() {
+        use varpulis_core::event_time::{as_output, stamp_sources, SOURCE_TIMES_FIELD};
+        let times = [("Order".into(), Value::Timestamp(1))];
+        let mut matched = Event::new("Paid").with_field("Order.id", 1i64);
+        stamp_sources(&mut matched, times.into_iter().collect());
+        assert!(matched.get(SOURCE_TIMES_FIELD).is_some());
+        let mut shown = matched.clone();
+        as_output(&mut shown);
+        let fields = format!("{:?}", shown.data);
+        assert_eq!(fields, r#"{"Order.id": Int(1)}"#);
+        assert_eq!(alert_message(None, &matched), Some(fields.clone()));
+        assert_eq!(log_text(&matched, None), Some(fields.clone()));
+        assert_eq!(
+            print_line(&[], "S", &matched),
+            format!("[S] Paid: {fields}")
+        );
     }
 
     #[test]

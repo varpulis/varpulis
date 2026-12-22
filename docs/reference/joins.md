@@ -7,7 +7,7 @@ in time, whichever comes first. A sequence correlates two event types too,
 `A as a -> B as b .where(b.key == a.key).within(5m)`, and differs from a
 join twice. It matches a `B` that comes after its `A` only. And a `B` pairs
 with each `A` of its key still waiting: two `A` with one key, then one `B`,
-give two results, where a join gives one, with the latest `A`.
+give two results, where a join gives one, with the `A` it took last.
 
 ## Join Types
 
@@ -35,14 +35,19 @@ stream Settled = join(Order, Payments)
     .emit(order: Order.order_id, amount: Order.amount, paid: Payments.amount)
 ```
 
-- **A source** is an event type, or a stream declared above the join.
+- **A source** is an event type, or a stream, declared above the join or
+  below it.
 - **`.on()`** holds equalities between a field of one source and a field of
   another, joined by `and`. Each source appears with one field, its key, and
   the equalities link every source: `.on(A.k == B.k and B.k == C.k)` keys
   three sources by `k`. The fields may have different names:
-  `.on(Order.id == Payment.order_id)`. A source may be named by the event
-  type its stream reads, `Payment.order_id` for `Payments` above, when no
-  other source reads that type.
+  `.on(Order.id == Payment.order_id)`. `timestamp` there is the time of the
+  event, in milliseconds, as everywhere else:
+  `.on(Order.timestamp == Payment.timestamp)` matches two events of one
+  instant, however each writes it. A source may be named by the event type
+  its stream reads, `Payment.order_id` for `Payments` above, when no other
+  source reads that type. A sequence, a join or a merge reads several events
+  or types: as a source it has its own name only.
 - **`.window(<duration>)`** is how far apart in time two events can be and
   still match. A join without one is refused (E013). How long the join waits
   for a source that runs behind, or for events out of order, is set beside
@@ -52,9 +57,13 @@ stream Settled = join(Order, Payments)
   `Payment.amount` for `Payments` above, when no other source reads
   `Payment`. Where two sources read it, `Payment.amount` is refused when
   the program loads, as `.on()` refuses `Payment` (E016). Each field is also
-  given under its bare name, from the first source that carries it.
+  given under its bare name, from the first source that carries it, but for
+  `timestamp` and `@timestamp`: the match has its own time.
   `Payment.amount` is the field of a payment and of nothing else: a match
-  without one has none, whatever fields its order carries.
+  without one has none, whatever its order carries, an object `Payment` with
+  an `amount` included, which is `Order.Payment`. It reads so wherever the
+  match goes as it is: in the streams below, in the functions they call, in a
+  join that takes it as a source ([A Match as It Is](#a-match-as-it-is)).
 - **`Order.timestamp`** is the time of the order's event, in epoch
   milliseconds, as `alias.timestamp` is in a sequence
   ([The Times of a Match](#the-times-of-a-match)).
@@ -85,7 +94,9 @@ stream Slow = join(Order, Payment)
 - The `.where()`, the `.select()` and the `.emit()` of the join read them,
   and so do the streams below a join that has neither `.select()` nor
   `.emit()`, an `.aggregate()` of theirs included:
-  `max(Payment.timestamp - Order.timestamp)`.
+  `max(Payment.timestamp - Order.timestamp)`. After a `.select()`, an
+  operator or a stream reads what the `.select()` gives, and a time only
+  where it names one: `.select(id: Order.id, at: Order.timestamp)`.
 - A side with no event, in an outer join, has no time:
   `Payment.timestamp is null` holds.
 - They are no fields of the result: an output carries one only where an
@@ -94,6 +105,20 @@ stream Slow = join(Order, Payment)
   that holds one carries `"@time_unreadable": true`
   ([The time of an event](../language/syntax.md#the-time-of-an-event)).
 
+### A Match as It Is
+
+A join with neither `.select()` nor `.emit()` gives its matches as they are,
+to the streams below and to its `.to()`. Such a match carries each field of
+an event under its source's name, `Payments.amount`, under the source's other
+name when it has one, `Payment.amount`, and under its bare name, `amount`,
+from the first source that carries it. An object that has the name of a
+source is under the name of the source that carries it alone, `Order.Payment`.
+A `.select()` or an `.emit()` gives the fields it names, and nothing else.
+
+A step of a sequence below reads the bare fields of a match, `m.amount` in
+`Matches as m -> Refund as r`, and not `m.Payment.amount`: name the fields it
+needs in an `.emit()` of the join.
+
 ### What a join refuses
 
 These are refused when the program loads (E016), by `check` and by the
@@ -101,21 +126,22 @@ engine:
 
 | Written | Why it is refused | Write instead |
 |---|---|---|
-| `join(stream Left = LeftEvent, ...)` | a source is an event type or a stream declared above: `Left` is neither | declare `stream Left = LeftEvent` above the join and write `join(Left, ...)`, or `join(LeftEvent, ...)` |
+| `join(stream Left = LeftEvent, ...)` | a source is an event type or a stream of the program: `Left` is neither | declare `stream Left = LeftEvent` outside the join and write `join(Left, ...)`, or `join(LeftEvent, ...)` |
 | `RightEvent.on(...)` inside `join(...)` | one `.on()` keys every source | write `.on(...)` once, after the join |
 | `.on(order_id)`, or no `.on()` | it does not say which field keys each source | `.on(Order.order_id == Payment.order_id)` |
 | `.on(A.a == B.a and A.b == B.b)` | a source has one key | one field per source; a key of several fields is not read yet |
+| `.on(Auth.source.ip == Flow.source.ip)` | a key is a field of the event, not a path inside one | declare `stream AuthIp = Auth.emit(ip: source.ip, user: user)`, the same for `Flow`, and join `AuthIp` and `FlowIp` on `ip` |
 | `.on(A.k == B.k and A.n > B.n)`, `or`, a constant | `.on()` holds equalities between two sources, and nothing else | a condition on a match goes in `.where()` after the join |
 | `.on(A.k == B.k and C.k == D.k)` | nothing links `A` and `B` to `C` and `D` | link the two groups: `and B.k == C.k` |
 | `left_join(A, B, C)`, or a `right_join` or a `full_join` of more than two | an outer join has two sources, the side it keeps and the other | join the third to the result, [below](#multi-source-joins) |
 | `join(A, B)` where `A` and `B` both read `Login` with no operator, or `join(Login, Login)` | each `Login` would be on both sides | a sequence, below |
 | `.aggregate()` on a join | no window gathers the matches: it would aggregate each one alone | read the join from a stream with a time window, [below](#aggregating-matches) |
-| `.partition_by()`, `.print()`, `.log()`, `.pattern()`, `.forecast()` on a join | a join runs `.where()`, `.select()`, `.emit()` and `.to()` on each match | read the join from another stream |
+| `.partition_by()`, `.print()`, `.log()`, `.pattern()`, `.forecast()` on a join | a join runs `.where()`, `.select()`, `.emit()`, `.to()`, `.process()` and `.alert()` on each match | read the join from another stream |
 
 A `.watermark()` or an `.allowed_lateness()` on a source with no operator,
 `stream O = Order.watermark(out_of_order: 10s)`, is refused too (E024): the
-join reads such a source by its event type, so the setting would not reach
-it. Write it on the join, after `join(...)`, where it applies to every
+join takes the events of such a source as they come, so the setting would not
+reach it. Write it on the join, after `join(...)`, where it applies to every
 source.
 
 A refused form, for reference:
@@ -201,9 +227,10 @@ stream Paid = left_join(Order, Payment)
 
 - **An unmatched event comes out at once**, with the other side's key field
   `null` and none of the other side's fields: `Payment.order_id` is `null`,
-  `Payment.paid` is not there. It is not held until the window closes. An
-  `.emit()` that reads `Payment.paid` leaves it out, and counts it in
-  `values_left_out`.
+  `Payment.paid` is not there. The key is `null` under that side's name only:
+  the bare `order_id` is the order's. The event is not held until the window
+  closes. An `.emit()` that reads `Payment.paid` leaves it out, and counts it
+  in `values_left_out`.
 - **It comes out again when its match arrives**: in a left join, an order paid
   after it was placed is emitted twice, first unmatched, then matched.
 - **Test the missing side with `is null`**: `Payment.order_id is null` and
@@ -266,9 +293,14 @@ stream Fulfilled = join(Order, Shipment, Invoice)
     .emit(order: Order.order_id, carrier: Shipment.carrier, total: Invoice.total)
 ```
 
-An event is matched with the event of each other source that has its key
-value and that the join took last within the window: the join emits once
-all three have one.
+The join emits once all three have an event of the key, all within the
+window of one another. Each source gives the event it took last. When those
+are too far apart, the join takes the latest ones that fit together: with
+`.window(10m)`, a shipment at 9:12, an order at 9:00 and then an invoice at
+9:05 give nothing, and with another shipment at 9:01, taken before, they give
+the match of 9:00, 9:01 and 9:05. The order of the names in `join(...)`
+changes nothing, and with one event of the key a source, neither does the
+order in which they arrive.
 
 An outer join has two sources. To keep the events of one through a third,
 join the third to the result of the first two:
@@ -294,6 +326,22 @@ paid included:
 | 10 min | `Shipment { order_id: "o1", carrier: "DHL" }` | o1, no `paid`, carrier DHL |
 | 20 min | `Payment { order_id: "o1", paid: 10.0 }` | o1, paid 10.0, carrier DHL |
 
+A `full_join` keeps the events of both its sides, so the key of its result
+is on one side or on the other. Give it from whichever has it, or the events
+of one side reach the next join without a key:
+
+```vpl
+stream Billed = full_join(Order, Payment)
+    .on(Order.id == Payment.order)
+    .window(1h)
+    .emit(id: coalesce(Order.id, Payment.order), paid: Payment.paid)
+
+stream All = full_join(Billed, Shipment)
+    .on(Billed.id == Shipment.order)
+    .window(1h)
+    .emit(id: coalesce(Billed.id, Shipment.order), paid: Billed.paid, carrier: Shipment.carrier)
+```
+
 ---
 
 ## Window Interaction
@@ -301,7 +349,8 @@ paid included:
 A join needs a time window, `.window(<duration>)`: two events match when
 they are stamped at most that far apart, either way. Two keys are one when
 `==` calls them equal, as for a partition: `7` and `7.0` join, `7` and `"7"`
-do not. An event without its key field joins nothing, gives nothing in an
+do not. `null` is a key like another: two events whose key is `null` match.
+An event without its key field joins nothing, gives nothing in an
 outer join either and moves no clock; it counts in `filters_without_value`.
 A join without a window, or with a count, a slide or a session gap, is
 refused when the program loads (E013).
@@ -351,8 +400,11 @@ newest clock.
 When an event comes, it moves its source's clock to its time if it is
 later. It is then matched, for each other source, with the event of its key
 that the join took last among those the source holds that are stamped at
-most a window before or after it. The event is held if it is not older than
-its source's bound.
+most a window before or after it. With three sources or more, two of those
+can be more than a window apart: the join then takes the latest span, one
+window long, that holds the new event and an event of each other source, and
+in it the event each took last; with no such span, there is no match. The
+event is held if it is not older than its source's bound.
 
 A longer lag or delay costs memory. Of each source, the join holds at most:
 
@@ -377,8 +429,10 @@ An event out of order that is not too late is matched as any other: its
 match can be stamped after it.
 
 Each key keeps its events in the order the join took them. When a key holds
-1,000 events of one source, the join lets go of those older than the
-source's bound, then of the first it took, before it holds the next.
+1,000 events of one source, the join lets go of the first it took before it
+holds the next. A later event could still have matched it, so it counts in
+`join_events_evicted`. An event the join lets go of as older than its source's
+bound does not: nothing could match it any more.
 
 ### Window Results
 

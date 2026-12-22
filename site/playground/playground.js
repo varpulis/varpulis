@@ -47,6 +47,7 @@ const ui = {
 const LOSSES = [
   ["runs_dropped", "Pattern runs not opened (run cap reached)"],
   ["runs_evicted", "Pattern runs evicted early"],
+  ["join_events_evicted", "Events a join let go of early"],
   ["filters_without_value", "Events a filter could not judge"],
   ["timer_periods_skipped", "Timer periods skipped"],
   ["calls_cut", "Evaluations cut (calls too deep, budget spent)"],

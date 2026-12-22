@@ -54,7 +54,9 @@ for payload in my_bus.next_batch() {
 - **`Program::end_of_input`** — close open windows, for bounded input.
 - **`Program::losses`** — what the program let go of without an error:
   pattern runs not opened because a pattern was at its cap
-  (`runs_dropped`), and events a `.where()` discarded because its predicate
+  (`runs_dropped`), events a join let go of at 1,000 of a key, while a match
+  could still take them (`join_events_evicted`), events a `.where()`
+  discarded because its predicate
   had no value (`filters_without_value`), evaluations cut because a
   user-function call nested more than 256 deep (64 in WebAssembly), because
   they went past their budget of steps or bytes or past what their input

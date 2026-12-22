@@ -400,7 +400,9 @@ impl Program {
     /// events whose time fields held no time in an accepted form and that
     /// took the host's time instead (`times_unreadable_replaced`, see
     /// [`Program::feed_json_with_time`]),
-    /// events dropped for coming too late (`late_events`), events a
+    /// events dropped for coming too late (`late_events`), events a join let
+    /// go of while a match could still take them, past the number it holds
+    /// of a key (`join_events_evicted`), events a
     /// sequence's open run did not take because they are stamped before
     /// the run's latest event (`sequence_steps_out_of_order`), and payloads
     /// that a limit of an input cut (`inputs_cut`, see

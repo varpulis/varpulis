@@ -74,11 +74,10 @@ pub(crate) fn takes_on_first_entry(
 
 /// The value `event` holds at `path`, as the evaluator reads the path
 /// written on the event's side of a condition: a field (`sensor_id`), or
-/// a path (`meta.site`), whose first two names are read as one field
-/// first (`meta.site`, then `meta_site`, as a join writes them), then as
-/// a field of an event of the type the first names, then inside the
-/// first field; the rest inside each value read. `None` for no value, and
-/// for `null`.
+/// a path (`meta.site`), whose first two names are read as one field of a
+/// match first ([`varpulis_core::Event::field_of`]), then as a field of an
+/// event of the type the first names, then inside the first field; the rest
+/// inside each value read. `None` for no value, and for `null`.
 pub(crate) fn read_in_event<'a>(
     event: &'a varpulis_core::Event,
     path: &[String],
@@ -93,8 +92,7 @@ pub(crate) fn read_in_event<'a>(
                 None
             };
             first
-                .or_else(|| event.get(&format!("{root}.{member}")))
-                .or_else(|| event.get(&format!("{root}_{member}")))
+                .or_else(|| event.field_of(root, member))
                 .or_else(|| {
                     if **root == *event.event_type {
                         event.get(member)
@@ -1654,6 +1652,14 @@ impl ExprEvaluator for Uncounted<'_> {
         captured: &rustc_hash::FxHashMap<String, SharedEvent>,
     ) -> Option<varpulis_core::Value> {
         self.0.eval_uncounted(expr, event, captured)
+    }
+
+    fn eval_inherited(
+        &self,
+        expr: &varpulis_core::ast::Expr,
+        event: &varpulis_core::Event,
+    ) -> Option<varpulis_core::Value> {
+        self.0.eval_inherited(expr, event)
     }
 
     fn indexable_comparisons(&self) -> bool {

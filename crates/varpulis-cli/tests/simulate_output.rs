@@ -140,6 +140,48 @@ stream Seen = Reading
     assert_eq!(dir.simulate(program, events), said);
 }
 
+/// A stream below a join writes a match as its fields: `.print()` and
+/// `.log()` of the whole event leave out the times of the sources' events,
+/// which the match carries for what reads `Order.timestamp`.
+#[test]
+fn a_match_below_a_join_is_written_as_its_fields() {
+    let dir = Dir::new("match");
+    let program = r#"
+connector Out = console()
+
+stream Paid = join(Order, Payment)
+    .on(Order.id == Payment.id)
+    .window(1m)
+
+stream Seen = Paid
+    .print()
+    .log(message: "logged")
+    .alert(message: "paid {Order.id}")
+    .print("after", Payment.timestamp - Order.timestamp)
+    .to(Out)
+"#;
+    let said = dir.simulate(program, "@1s Order { id: 7 }\n@3s Payment { id: 7 }\n");
+    assert_eq!(
+        said.stderr,
+        r#"[PRINT] [Seen] Paid: {"Order.id": Int(7), "id": Int(7), "Payment.id": Int(7)}
+ INFO logged stream=Seen data={"Order.id": Int(7), "id": Int(7), "Payment.id": Int(7)}
+ INFO Alert: paid 7 stream=Seen
+[PRINT] "after" 2000
+2 events in, 1 emitted
+"#
+    );
+    assert_eq!(
+        said.results(),
+        [json!({
+            "event_type": "Seen",
+            "timestamp": "1970-01-01T00:00:03Z",
+            "Order.id": 7,
+            "Payment.id": 7,
+            "id": 7,
+        })]
+    );
+}
+
 /// What a program writes of an event is one line, whatever text the event
 /// holds: no event can write a line of its own, one that gives a loss among
 /// them.
@@ -255,6 +297,12 @@ fn what_a_run_lost_is_said() {
             Some(("sequence_steps_out_of_order", 1)),
         ),
         (&keyed, &keys, Some(("runs_dropped", 2))),
+        // Two events of a key past the 1,000 a join holds of a source.
+        (
+            "stream S = join(A, B)\n    .on(A.k == B.k)\n    .window(1m)\n    .emit(k: A.k)\n",
+            &step(0, "A { k: 1 }").repeat(1_002),
+            Some(("join_events_evicted", 2)),
+        ),
         (
             "stream Beat = timer(1s)\n    .emit(at: timestamp)\n",
             "@1s A { v: 1 }\n@5s A { v: 1 }\n",

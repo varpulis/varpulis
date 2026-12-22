@@ -569,15 +569,14 @@ stream UserAttacks = UserFailures
 ## Part 5: Joins
 
 Join multiple event streams on a key. A join pairs the events of a key
-whichever comes first, each with the last one of the other source. To match
+whichever comes first, each with the one it took last of the other. To match
 them in one order, or every pair of them, use a sequence:
 `A as a -> B as b .where(b.key == a.key).within(5m)`.
 
 ### Basic Join
 
-A join names its sources, event types or streams declared above it, then the
-field of each that is its key in `.on()`. The result gives each field under
-its source:
+A join names its sources, event types or streams, then the field of each that
+is its key in `.on()`. The result gives each field under its source:
 
 ```vpl
 stream EnrichedOrders = join(OrderEvent, CustomerEvent)
@@ -607,9 +606,12 @@ stream FullOrderDetails = join(OrderEvent, ShipmentEvent, InvoiceEvent)
     )
 ```
 
-A join runs `.where()`, `.select()`, `.emit()` and `.to()` on each match. It
-takes no `.aggregate()` (E016): it would aggregate each match alone. To
-aggregate the matches, read the join from a stream with a time window, as in
+The three events of a match are all within the window of one another.
+
+A join runs `.where()`, `.select()`, `.emit()`, `.to()`, `.process()` and
+`.alert()` on each match. It takes no `.aggregate()` (E016): it would
+aggregate each match alone. To aggregate the matches, read the join from a
+stream with a time window, as in
 [Aggregating Matches](../reference/joins.md#aggregating-matches). The
 [Joins Reference](../reference/joins.md#what-a-join-refuses) lists what a join
 refuses, and what to write instead.

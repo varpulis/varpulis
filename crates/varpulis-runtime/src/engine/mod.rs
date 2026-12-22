@@ -651,13 +651,14 @@ impl Engine {
         // hosts read them.
         let results = varpulis_core::validate::results::stream_results(program);
         let named = varpulis_core::validate::results::Results::Name;
+        let carried_names = varpulis_core::validate::join::carried_names(program);
         for stmt in &program.statements {
             match &stmt.node {
                 Stmt::StreamDecl {
                     name, source, ops, ..
                 } => {
                     let given = results.get(name.as_str()).unwrap_or(&named);
-                    self.register_stream(name, source, ops, given)?;
+                    self.register_stream(name, source, ops, given, program, &carried_names)?;
                 }
                 Stmt::EventDecl { name, fields, .. } => {
                     info!(
@@ -1021,6 +1022,7 @@ impl Engine {
             if let Some(join) = &stream.join_buffer {
                 c.filters_without_value += join.events_without_key();
                 c.late_events += join.late_events();
+                c.join_events_evicted += join.events_evicted();
             }
             if let Some(sase) = &stream.sase_engine {
                 c.runs_dropped += sase.total_runs_dropped;
@@ -1062,6 +1064,7 @@ impl Engine {
             if let Some(sase) = &mut stream.sase_engine {
                 sase.set_evaluator(std::sync::Arc::new(evaluator::ProgramExprEvaluator::new(
                     std::sync::Arc::clone(&functions),
+                    std::sync::Arc::clone(&stream.step_aliases),
                 )));
             }
         }

@@ -215,9 +215,8 @@ count one:
   the join waits, whatever its sources are. Its `.watermark(out_of_order:
   ...)` and its `.allowed_lateness()` are part of that wait (see [How Long
   a Join Waits](../reference/joins.md#how-long-a-join-waits)). On a source
-  declared above it with no operator, which the join reads by its event
-  type, neither would reach the join, and both are refused (E024): declare
-  them on the join;
+  with no operator, whose events the join takes as they come, neither would
+  reach the join, and both are refused (E024): declare them on the join;
 - at a time window (tumbling, sliding or session, partitioned or not), an
   event stamped before the end of a window that has given its result (for
   a session window, within the gap of a session that has given its
@@ -264,6 +263,12 @@ deadlines fires once, for the latest, and each of the others counts in
 `timer_periods_skipped`. Two counters stay at 0 under `varpulis simulate`
 and in a host of `Program`: `runs_evicted`, the open runs closed early to
 make room for others, and `streams_reset`, which nothing counts.
+
+A join holds at most 1,000 events of a key for each of its sources. Past
+it, each event it lets go of while a match could still take it counts in
+`join_events_evicted`, once at each join: that match takes another event of
+the source, or is not found. See
+[Events Out of Order](../reference/joins.md#events-out-of-order).
 
 An expression without a value outside a condition leaves its value out,
 and counts in `values_left_out`: each field an `.emit()`, a `.select()` or
@@ -676,12 +681,12 @@ stream BuildingMetrics = merge(
 
 ## Joins
 
-A join names its sources, event types or streams declared above it, keys each
-by one field in `.on()`, and keeps their events for its `.window()`. The
-window may set the join's lag: `.window(5m, lag: 10m)` lets a source run
-behind the newest by up to the lag and the window, and the lag is one window
-when it sets none. The result gives each field under its source, and
-`OrderEvent.timestamp` is the time of that source's event.
+A join names its sources, event types or streams, keys each by one field in
+`.on()`, and keeps their events for its `.window()`. The window may set the
+join's lag: `.window(5m, lag: 10m)` lets a source run behind the newest by up
+to the lag and the window, and the lag is one window when it sets none. The
+result gives each field under its source, and `OrderEvent.timestamp` is the
+time of that source's event.
 
 ### Inner Join
 
