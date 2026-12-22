@@ -4,9 +4,13 @@
 //! events, read its outputs, in a browser or any JavaScript runtime. It is
 //! the engine that the `varpulis` command runs and that a host embeds
 //! ([`varpulis_engine::Program`]): the same program and the same events give
-//! the same results. Only the last digits of a float may differ, where `exp`,
-//! `log`, `pow`, `**` or `sin` computes it: the command has them from the
-//! machine's math library.
+//! the same results, but for the last digits of a float, the sign of a zero,
+//! and calls that nest deep. The last digits may differ where `exp`, `log`,
+//! `log10`, `pow`, `**`, `sin`, `cos` or `tan` computes the float: the command
+//! has them from the machine's math library. Calls of functions nest 64 deep
+//! here and 256 in the command (`docs/language/syntax.md`, Functions): an
+//! expression that goes deeper has no value, and a program that computes one
+//! as it loads is refused.
 //!
 //! ## Usage (JavaScript/TypeScript)
 //!
@@ -39,8 +43,8 @@
 //! under `event_type` is its type; without one, the type is the text under
 //! `type`, or the name of a Windows event, from its `EventID` and its
 //! `Channel`. Every other field is a field of the event with the value it
-//! has, a list or an object included. An integer that 64 bits do not hold is
-//! the text of its digits.
+//! has, a list or an object included. An integer past the signed 64-bit ones
+//! is the text of its digits.
 //!
 //! ## Time
 //!
@@ -50,17 +54,28 @@
 //! gives it.
 //!
 //! Windows, joins, `.within()` and `timer()` go by the times of the events,
-//! not by the clock of the page: what is due at a time comes out when the page
-//! gives an event of that time or later. `finish()` ends the input: the time
-//! windows still open give what they hold, as at the end of the file that
-//! `varpulis simulate` reads. A page that does not call it gets what the times
-//! of its events have closed.
+//! not by the clock of the page. A `timer()` fires when the page gives an
+//! event of its time or later, whatever its type. A time window closes by the
+//! clocks of the types it reads, and so does an absence
+//! (`docs/reference/windows-aggregations.md`, When windows close): an event of
+//! another type does not close it. A page that wants its windows closed while
+//! a type is silent calls `finish()` at the end: the time windows still open
+//! give what they hold, as at the end of the file that `varpulis simulate`
+//! reads.
 //!
 //! ## What is left out
 //!
 //! `losses()` counts what the program let go of without an error, such as an
 //! event that had no value for a condition, that came too late, or that was
 //! cut to the limits of an event.
+//!
+//! ## When a method throws
+//!
+//! What is wrong with a program or an event is in the answer, under `error`.
+//! A method that throws has stopped the engine. After a `RangeError`, which
+//! says that the page's stack ran out, make a new `WasmEngine`: the one that
+//! threw cannot be used again. After any other error, load the module again:
+//! `lastPanic()` says why, when it was a panic.
 
 use std::sync::Arc;
 
@@ -195,7 +210,8 @@ impl WasmEngine {
     /// Load a program, in place of the one loaded before. Returns JSON:
     /// `{ ok, streams, error?, warnings? }`: the program's streams in the
     /// order written, then the errors of a program that is refused, or the
-    /// warnings on one that is not, as `varpulis check` gives them.
+    /// warnings on one that is not, as `varpulis check` gives them. `warnings`
+    /// has a text for each line: the hint of a warning is one of its own.
     ///
     /// The program starts from nothing: what the one before held, its losses
     /// and its trace go with it. A program that is refused changes nothing:
@@ -267,8 +283,9 @@ impl WasmEngine {
     }
 
     /// End the input, as at the end of the file that `varpulis simulate`
-    /// reads: every time window still open gives its result, and so does an
-    /// absence that still waits though the events have passed its time.
+    /// reads: every time window still open gives its result, and so does what
+    /// still waits though the events have passed its time, an absence or a
+    /// closure that ends its pattern under `.longest()` or `.subsets()`.
     /// Returns JSON as `processEvent` does.
     ///
     /// It is the last call of an input: `load` the program again to give it
@@ -327,7 +344,7 @@ impl WasmEngine {
     }
 
     /// What `load` would say of a program, without loading it. Returns JSON:
-    /// `{ ok, error?, warnings? }`.
+    /// `{ ok, error?, warnings? }`, the warnings as `load` gives them.
     pub fn validate(&self, vpl: &str) -> String {
         after_trap();
         let program = compile(vpl);

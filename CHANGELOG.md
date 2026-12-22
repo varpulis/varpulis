@@ -10,9 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed (breaking): the browser build's class reads events as a host does
 
 `WasmEngine` runs a program as `varpulis simulate` and a host of
-`varpulis-engine` do: the same events give the same results. A page that uses
-the class changes this:
+`varpulis-engine` do: the same events give the same results, but for the last
+digits of a float, the sign of a zero, and calls that nest deep. The last
+digits may differ where `exp`, `log`, `log10`, `pow`, `**`, `sin`, `cos` or
+`tan` computes the float. Calls of functions nest
+[64 deep in the browser](docs/language/syntax.md#functions) and 256 in the
+command: an expression that goes deeper has no value, and a program that
+computes one as it loads is refused. A page that uses the class changes this:
 
+- Make an engine for each program: a second `load()` takes the place of the
+  first program, which used to run beside it.
 - Load a program before the first event: with none, `processEvent` and
   `processBatch` answer
   `{"ok":false,"outputs":[],"error":"no program is loaded"}`.
@@ -28,9 +35,16 @@ the class changes this:
 - Match an error of `load()` or `validate()` on the text that `varpulis
   check` prints. A program that is refused leaves the one loaded before it as
   it was.
+- Expect `validate()` to refuse what `load()` refuses, and to give `warnings`.
 - Give `processBatch` an array of events only: with an element that is not
-  one, the program takes none of them, and `error` names the element
-  (`events[2]: ...`).
+  one, the program takes none of them, and `error` names the element, then
+  says what is wrong with it (`events[2]: event: ...`).
+- Match an error of `processEvent` on the same text, as in
+  `event: Missing event_type field (or a text under 'type', or an 'EventID')`.
+- Expect an event without `event_type` to be read by its `type`, or by its
+  `EventID` and its `Channel`.
+- Read an integer past the signed 64-bit ones as the text of its digits, such
+  as `"9223372036854775808"`.
 
 `losses()` gives the counters of `simulate`. For a host, `Program` has
 `read_json`, `streams`, `graph`, `set_trace` and `take_trace`.
