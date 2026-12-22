@@ -306,7 +306,7 @@ T@3000 n=4
   S@3000 > Bus total=7.0
   S@3000 > Log total=7.0
 
-# before a time window: a window closes after the event that passes its end
+# before a time window: a window closes before the event that passes its end
 stream S = T
     .to(Bus)
     .window(5s)
@@ -318,8 +318,8 @@ T@0 n=1
 T@1000 n=2
   S@1000 > Bus n=2
 T@6000 n=3
-  S@6000 > Bus n=3
   S@4999 > Log c=2
+  S@6000 > Bus n=3
 end
   S@10999 > Log c=1
 

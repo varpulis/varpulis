@@ -541,6 +541,24 @@ pub(crate) fn negation_ends_pattern(nfa: &Nfa, info: &NegationInfo) -> bool {
         })
 }
 
+/// Whether an absence that ends the pattern follows the closure of `state`
+/// (`A -> all B -> NOT C`): a run waits for its deadline in the closure
+/// ([`watch_absence_after_closure`]), and takes the B's that come by then.
+pub(crate) fn absence_follows_closure(nfa: &Nfa, state: &State) -> bool {
+    state.state_type == StateType::Kleene
+        && state.self_loop
+        && state
+            .epsilon_transitions
+            .iter()
+            .flat_map(|&exit| &nfa.states[exit].transitions)
+            .any(|&next| {
+                nfa.states[next]
+                    .negation_info
+                    .as_ref()
+                    .is_some_and(|info| negation_ends_pattern(nfa, info))
+            })
+}
+
 /// The constraint a run watches for the negated step `info`.
 ///
 /// A negated step in the middle of the pattern holds until the run takes

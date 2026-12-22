@@ -1050,10 +1050,9 @@ stream Q = Gap
 ";
 
 /// An event behind the clocks can open what they have passed already: the
-/// event at 300 s starts a wait that ends at 600 s, which the clock of `A`
-/// has passed, and the pattern's own clock, held to the results of `X`,
-/// has not. One event at a time closes it after that event; so does a
-/// batch, before its next event runs.
+/// event at 300 s starts a wait that ends at 600 s, which the clock of
+/// `A`, the one it goes by through `X`, has passed. One event at a time
+/// closes it after that event; so does a batch, before its next event runs.
 #[test]
 fn a_wait_an_event_behind_the_clocks_starts_and_they_passed_ends_before_the_next_event() {
     let src = format!("{EVENTS}{ABSENT_RESULT}");
@@ -1107,8 +1106,8 @@ fn the_results_of_a_batch_come_in_the_order_its_events_give_them() {
 /// its events can go from the clock the events before it moved, as one
 /// event at a time. User `z`'s session opens at 1,055 s with the clock at
 /// 1,050 s, which takes its events back to 930 s, two gaps before: its
-/// events at 1,000 s and 945 s join it, each less than a gap before the
-/// earliest so far, and the one at 890 s comes too late.
+/// events at 1,000 s, 945 s and 932 s join it, each less than a gap before
+/// the earliest so far, and the one at 890 s comes too late.
 #[test]
 fn a_key_a_session_window_opens_in_a_batch_takes_its_bound_from_the_events_before_it() {
     let src = format!(
@@ -1124,7 +1123,8 @@ fn a_key_a_session_window_opens_in_a_batch_takes_its_bound_from_the_events_befor
         a("z", 1055, 2),
         a("z", 1000, 4),
         a("z", 945, 8),
-        a("z", 890, 16),
+        a("z", 932, 16),
+        a("z", 890, 32),
     ]);
     let paths = every_batch_path(&src, &input);
     assert_eq!(differing(&paths), Vec::<String>::new());
@@ -1132,7 +1132,7 @@ fn a_key_a_session_window_opens_in_a_batch_takes_its_bound_from_the_events_befor
         let z: Vec<&String> = got.0.iter().filter(|r| r.contains("u=\"z\"")).collect();
         assert_eq!(z.len(), 1, "{path}: {got:?}");
         assert!(
-            z[0].contains("n=3") && z[0].contains("v=14"),
+            z[0].contains("n=4") && z[0].contains("v=30"),
             "{path}: {got:?}"
         );
         assert_eq!(got.1.late_events, 1, "{path}: {got:?}");
@@ -1280,11 +1280,11 @@ stream T = merge(
 
 /// The first event of a type held back on its way to a stream starts its
 /// clock below the others, even in time order, and lowers the time the
-/// stream's windows close at. One event at a time, the pass after `B` at
-/// 6 s has moved `T`'s windows to 6 s, and the first `A`, at 12 s, which
-/// holds `T` back to 2 s, does not move them back: `B` at 0 s comes too
-/// late. A batch runs the pass it left out before that first `A`, and
-/// judges `B` at 0 s the same, on every batch path.
+/// stream's windows close at. One event at a time, `B` at 6 s has moved
+/// `T`'s windows to 6 s, and the first `A`, at 12 s, which holds `T` back
+/// to 2 s, does not move them back: `B` at 0 s comes too late. A batch runs
+/// the pass it left out before that first `A`, and judges `B` at 0 s the
+/// same, on every batch path.
 #[test]
 fn the_first_event_of_a_type_held_back_on_its_way_judges_a_batch_as_one_at_a_time() {
     let input = [b("x", 6, 1), a("x", 12, 1), b("x", 0, 1), b("x", 40, 1)];
@@ -1343,8 +1343,8 @@ stream W = Alert
 
     // `H`'s `.watermark()` holds `Alert` back 10 s on its way to `T`, and
     // no `A` comes: the first `Alert`, at 12 s, after `B` at 6 s, holds `T`
-    // back to 2 s. One event at a time, the pass after `B` at 6 s has moved
-    // `T`'s windows to 6 s, and `B` at 0 s comes too late.
+    // back to 2 s. One event at a time, `B` at 6 s has moved `T`'s windows
+    // to 6 s, and `B` at 0 s comes too late.
     let src = format!(
         "{EVENTS}stream S = A
     .where(v >= 0)

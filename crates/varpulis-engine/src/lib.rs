@@ -626,10 +626,10 @@ impl Program {
     /// its time and as a `timestamp` field (epoch milliseconds), and goes
     /// through the stream's operators like any other event. It is never late:
     /// a declared `.watermark()` judges the data, not the timers. The timers
-    /// due together fire in time order, then in the order of their streams'
-    /// names, as one batch, which gives what their events give one at a
-    /// time: a window that one of them closes gives its result before the
-    /// next one fires.
+    /// due together fire in time order, then in the order the program
+    /// declares their streams, as one batch, which gives what their events
+    /// give one at a time: a window that one of them closes gives its result
+    /// before the next one fires.
     ///
     /// A `now` outside what the timers can hold (nanoseconds since the epoch
     /// in an `i64`: years 1677 to 2262) is an [`Error::Time`], and the clock

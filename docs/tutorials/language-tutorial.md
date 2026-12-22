@@ -483,10 +483,11 @@ pattern UnconfirmedOrder =
     partition by order_id
 ```
 
-The deadline is judged in event time: the alert comes out once a later event
-takes the time of the pattern's sources past it or, in a live host with an
-idle grace, once a quiet source's time has moved past it with the wall clock;
-see [Absence](../language/operators.md#absence-not-b).
+The deadline is judged in event time, on the clock of the type that can cancel
+the run: the alert comes out with the first `PaymentComplete` stamped past it,
+of any payment, or, in a live host with an idle grace, once the time of that
+type has moved past it with the wall clock; see
+[Absence](../language/operators.md#absence-not-b).
 
 ### Both, in Any Order
 
