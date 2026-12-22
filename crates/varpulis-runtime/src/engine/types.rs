@@ -131,24 +131,23 @@ pub struct LossCounters {
     /// Events an evaluation was cut for: a user-function call in it nested
     /// deeper than the runtime's limit (`MAX_CALL_DEPTH`: 256 calls, 64 in
     /// WebAssembly), it went past its budget of steps or bytes
-    /// ([`crate::EvalBudget`]) or past what the budget of the input event
-    /// that caused it had left (ADR-009), or a list or map it built nested
-    /// deeper than [`crate::MAX_VALUE_DEPTH`] levels. A `.where()` or a
-    /// `.pattern()` matcher that dropped its events, an `.emit()` or a
-    /// `.process()` that emitted nothing, an `.enrich()` key that looked
-    /// nothing up, a sequence step's condition that matched nothing, an
-    /// alert not sent, a `.print()` value and each after it in its line, or
+    /// ([`crate::EvalBudget`]) or past what the budget of the input event that
+    /// caused it had left (ADR-009), or a list or map it built nested deeper
+    /// than [`crate::MAX_VALUE_DEPTH`] levels. A `.where()` or a `.pattern()`
+    /// matcher that dropped its events, an `.emit()` or a `.process()` that
+    /// emitted nothing, a sequence step's condition that matched nothing, an
+    /// alert not logged, a `.print()` value and each after it in its line, or
     /// a `.log()` text, written as `null`. The whole evaluation fails, not
-    /// only the part that was cut, so no `coalesce` or `is_null` turns it
-    /// into a value. A line in the log says why, at most every ten seconds
-    /// per thread.
+    /// only the part that was cut, so no `coalesce` or `is_null` turns it into
+    /// a value. A line in the log says why, at most every ten seconds per
+    /// thread.
     ///
     /// It counts too each event the engine did not copy because the copy
     /// went past the bytes its input event had left (ADR-009): an event a
-    /// stream passes on under its own name, the output's copy, the copy an
-    /// `.enrich()` or a `.score()` makes, the event a `.forecast()` makes
-    /// with the fields of the event it forecasts on, the copy a side output
-    /// takes. That event goes no further.
+    /// stream passes on under its own name, the output's copy, the copy a
+    /// `.score()` makes, the event a `.forecast()` makes with the fields of
+    /// the event it forecasts on, the copy a side output takes. That event
+    /// goes no further.
     ///
     /// Counted once per event per operator, however many evaluations the
     /// operator made for it: one per run a sequence offered the event to,
@@ -169,19 +168,11 @@ pub struct LossCounters {
     /// `1.0 / sum(x)` with it), and each `forecast_time` a forecast left
     /// out because its expected wait is past the 64-bit integers.
     ///
-    /// It counts too each `.to()` topic without a value, whose event is not
-    /// sent to that connector, and each `.enrich()` key without a value,
-    /// which looks nothing up and caches nothing: its event goes on with the
-    /// fallback, or no further. A topic and a key are text: a string as it
-    /// is, and an integer, a float or a boolean as `to_string` writes it.
-    /// Null, a list, a map, a timestamp and a duration give none, and are a
-    /// topic or a key without a value.
-    ///
     /// It counts in the stream whose operator evaluated the expression,
     /// whatever that operator is: a `.where()`, a `.having()`, a sequence
     /// step's condition, a `.pattern()` matcher, a `merge()` source's
-    /// `.where()`, an `.enrich()` key. A step's condition counts a value it
-    /// leaves out in the order the step reads its parts (see
+    /// `.where()`. A step's condition counts a value it leaves out in the
+    /// order the step reads its parts (see
     /// [`LossCounters::filters_without_value`]): once per event in a part that
     /// reads the event alone, which the step reads once per event before any
     /// run whenever a run waits there, even one that hides the event, and once
@@ -189,10 +180,10 @@ pub struct LossCounters {
     /// closure waits at the closure and at the step after it, and a run before
     /// an `or` waits at each alternative it is still open to: the parts read
     /// once of each of these steps count, even when another of them takes the
-    /// event. A part read after the comparisons with earlier events counts only
-    /// for the runs whose comparisons hold. While the input event's budget
-    /// lasts, the count does not depend on how the engine finds the runs, with
-    /// the predicate index or without.
+    /// event. A part read after the comparisons with earlier events counts
+    /// only for the runs whose comparisons hold. While the input event's
+    /// budget lasts, the count does not depend on how the engine finds the
+    /// runs, with the predicate index or without.
     ///
     /// The causes are those of a condition without a value: a field the
     /// event does not carry, a division by zero, an integer past 64 bits, a
@@ -252,12 +243,12 @@ pub struct LossCounters {
     ///
     /// It counts in the stream whose operator called the function, whatever
     /// that operator is (a `.where()`, an `.emit()`, a `.process()`, an
-    /// aggregate, a sequence step's condition, an `.enrich()` key), as
-    /// [`LossCounters::values_left_out`] does. A step's condition reads a
-    /// part that calls a function once for each run that reads it, and each
-    /// read counts. The count covers the statements a stream's operators
-    /// run: one that runs as the program loads, in a function that a
-    /// top-level `var`, `let` or `:=` calls, counts nowhere.
+    /// aggregate, a sequence step's condition), as
+    /// [`LossCounters::values_left_out`] does. A step's condition reads a part
+    /// that calls a function once for each run that reads it, and each read
+    /// counts. The count covers the statements a stream's operators run: one
+    /// that runs as the program loads, in a function that a top-level `var`,
+    /// `let` or `:=` calls, counts nowhere.
     pub statements_without_value: u64,
     /// Events whose time fields (`@timestamp`, `timestamp`, `ts`, `UtcTime`,
     /// `TimeCreated`) gave no time in an accepted form, or that came in with
@@ -664,7 +655,8 @@ pub enum RuntimeOp {
     Pattern(PatternConfig),
     /// Process with expression: `.process(expr)` - evaluates for side effects (emit)
     Process(varpulis_core::ast::Expr),
-    /// Send to connector: `.to(ConnectorName)`
+    /// `.to(ConnectorName)`: the host sends that connector what the stream
+    /// outputs
     To(ToConfig),
     /// Trend aggregation via Hamlet engine (replaces Sequence for this stream)
     TrendAggregate(TrendAggregateConfig),
@@ -673,9 +665,7 @@ pub enum RuntimeOp {
     Score(ScoreConfig),
     /// PST-based pattern forecasting: predict pattern completion probability and time
     Forecast(ForecastConfig),
-    /// External connector enrichment: lookup reference data and inject fields
-    Enrich(EnrichConfig),
-    /// Alert notification: send webhook with event data as side-effect
+    /// Log a message for each event: `.alert(message: "...")`
     Alert(AlertConfig),
 }
 
@@ -727,7 +717,6 @@ impl RuntimeOp {
             Self::TrendAggregate(_) => "TrendAggregate",
             Self::Score(_) => "Score",
             Self::Forecast(_) => "Forecast",
-            Self::Enrich(_) => "Enrich",
             Self::Alert(_) => "Alert",
         }
     }
@@ -781,30 +770,10 @@ pub struct ForecastConfig {
     pub conformal: bool,
 }
 
-/// Configuration for `.alert()` webhook notifications
+/// Configuration for `.alert()`
 pub struct AlertConfig {
-    /// Webhook URL to POST alert payload
-    pub webhook_url: Option<String>,
     /// Optional message template with `{field}` interpolation
     pub message_template: Option<String>,
-}
-
-/// Configuration for external connector enrichment
-#[allow(dead_code)]
-pub struct EnrichConfig {
-    /// Name of the connector to use for lookups
-    pub connector_name: String,
-    /// Expression to evaluate as the lookup key
-    pub key_expr: varpulis_core::ast::Expr,
-    /// Fields to extract from the enrichment response
-    pub fields: Vec<String>,
-    /// Cache TTL in nanoseconds (None = no caching)
-    pub cache_ttl_ns: Option<u64>,
-    /// Timeout in nanoseconds (default 5s)
-    pub timeout_ns: u64,
-    /// Fallback value when there is no lookup result: the lookup failed or
-    /// timed out, or the key had no value (None = skip event)
-    pub fallback: Option<varpulis_core::Value>,
 }
 
 /// Configuration for ONNX model scoring
@@ -1292,7 +1261,6 @@ pub struct EmitConfig {
     /// per-event emit loop clones a pointer instead of re-allocating the key
     /// for every emitted event.
     pub fields: Vec<(std::sync::Arc<str>, EmitSource)>,
-    pub target_context: Option<String>,
     /// `.emit as Alert(...)`: the type of the emitted events; the stream's
     /// name when `None`.
     pub event_type: Option<std::sync::Arc<str>>,
@@ -1303,7 +1271,6 @@ pub struct EmitConfig {
 pub struct EmitExprConfig {
     /// (output_name, expression) with pre-interned output names.
     pub fields: Vec<(std::sync::Arc<str>, varpulis_core::ast::Expr)>,
-    pub target_context: Option<String>,
     /// `.emit as Alert(...)`: the type of the emitted events; the stream's
     /// name when `None`.
     pub event_type: Option<std::sync::Arc<str>>,

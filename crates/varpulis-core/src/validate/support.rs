@@ -6,8 +6,8 @@
 //! lookup, a `context` moves nothing to another thread, an `import` is logged
 //! and forgotten. A rule that compiles and then silently does less than it
 //! says is worse than one that is refused, so these are refused at load, each
-//! with a code and a hint. So is a join, which `varpulis-runtime`'s own
-//! `Engine` runs.
+//! with a code and a hint. So is a join, except by `varpulis-runtime`'s own
+//! `Engine`, which runs one.
 //!
 //! `timer()` is run by `Program` when its host says, at load, which clock
 //! drives the timers; without that it is refused, as it is by the WASM build,
@@ -16,8 +16,8 @@
 //! drives the timers, the one the editor shows.
 //!
 //! This is a separate check from [`super::validate`]: the validator describes
-//! the language, this describes what the hosts named above run.
-//! `varpulis-runtime`'s own `Engine` does not call it.
+//! the language, this describes what the engine runs. `varpulis-runtime`'s own
+//! `Engine` makes it at each load too.
 
 use super::{Diagnostic, Severity, ValidationResult};
 use crate::ast::{Program, Stmt, StreamOp, StreamSource, TimerDecl};

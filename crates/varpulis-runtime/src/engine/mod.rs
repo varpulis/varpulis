@@ -44,6 +44,8 @@ pub use types::{
 // Re-export internal types for use within the engine module
 use types::{RuntimeOp, RuntimeSource, StreamDefinition, WindowType};
 use varpulis_core::ast::{ConfigItem, Program, Stmt};
+use varpulis_core::validate::support::{check_engine_support, EngineSupport, JOIN_UNSUPPORTED};
+use varpulis_core::validate::ValidationResult;
 use varpulis_core::{time_range, Value};
 
 use crate::event::{Event, SharedEvent};
@@ -424,36 +426,48 @@ impl Engine {
 
     /// Load a program into the engine, validated as `varpulis check`
     /// validates it: what the validator refuses is refused here, with the
-    /// line and column of each error in `source`.
+    /// line and column of each error in `source`, and so is what the engine
+    /// does not run: an `import` (E100), a `context` (E101), a `timer()` it
+    /// cannot fire as written (E102), an `.enrich()` (E103) and an
+    /// `.alert(webhook: ...)` (E104). A join, which `check` refuses (E105),
+    /// loads and runs.
     pub fn load_with_source(
         &mut self,
         source: &str,
         program: &Program,
     ) -> Result<(), error::EngineError> {
         self.check(Some(source), program)?;
+        Self::check_support(Some(source), program)?;
         self.load_program(program)
     }
 
-    /// Load a program into the engine, validated as `varpulis check`
-    /// validates it. With no source text, an error names no position:
-    /// [`Engine::load_with_source`] gives them.
+    /// [`Engine::load_with_source`] with no source text: an error names no
+    /// position.
     pub fn load(&mut self, program: &Program) -> Result<(), error::EngineError> {
         self.check(None, program)?;
+        Self::check_support(None, program)?;
         self.load_program(program)
     }
 
-    /// Load without validating: a part of a program the validator passed
-    /// whole (the streams of one context, which alone may read what another
-    /// part declares); and, in this crate's tests, a program that reaches
-    /// the engine's own guards.
+    /// The error a load of `program` gives beside the constructs the engine
+    /// does not run, for a host that has refused those in its own words
+    /// ([`check_engine_support`]) and says what else is wrong. It takes the
+    /// engine, so nothing runs a program that a load refuses.
+    pub fn error_beside(mut self, program: &Program) -> Option<error::EngineError> {
+        self.check(None, program)
+            .and_then(|()| self.load_program(program))
+            .err()
+    }
+
+    /// Load without validating, in this crate's tests: a program that
+    /// reaches the engine's own guards.
     #[cfg(test)]
     pub(crate) fn load_unchecked(&mut self, program: &Program) -> Result<(), error::EngineError> {
         self.load_program(program)
     }
 
     /// Refuse `program` when the validator refuses it, as `varpulis check`
-    /// does, and log its warnings. Every load runs it: what
-    /// `check` refuses loads nowhere.
+    /// does, and log its warnings. Every load runs it.
     pub fn validate(source: Option<&str>, program: &Program) -> Result<(), error::EngineError> {
         Self::validate_hosted(
             source,
@@ -468,6 +482,34 @@ impl Engine {
         Self::validate_hosted(source, program, &self.udf_registry.host_functions())
     }
 
+    /// Refuse what the engine does not run, by the check its hosts run. They
+    /// refuse a join (E105), which this engine runs.
+    fn check_support(source: Option<&str>, program: &Program) -> Result<(), error::EngineError> {
+        let mut found = check_engine_support(program, EngineSupport::WITH_TIMERS);
+        found
+            .diagnostics
+            .retain(|d| d.code != Some(JOIN_UNSUPPORTED));
+        Self::refuse_errors(source, &found)
+    }
+
+    /// The errors of `found` as the error of a load, placed when there is a
+    /// source.
+    fn refuse_errors(
+        source: Option<&str>,
+        found: &ValidationResult,
+    ) -> Result<(), error::EngineError> {
+        if !found.has_errors() {
+            return Ok(());
+        }
+        let refused = match source {
+            Some(source) => found.format(source),
+            None => found.format_unplaced(),
+        };
+        Err(error::EngineError::Compilation(
+            refused.trim_end().to_string(),
+        ))
+    }
+
     fn validate_hosted(
         source: Option<&str>,
         program: &Program,
@@ -475,15 +517,7 @@ impl Engine {
     ) -> Result<(), error::EngineError> {
         let validation =
             varpulis_core::validate::validate_hosted(source.unwrap_or_default(), program, host);
-        if validation.has_errors() {
-            let refused = match source {
-                Some(source) => validation.format(source),
-                None => validation.format_unplaced(),
-            };
-            return Err(error::EngineError::Compilation(
-                refused.trim_end().to_string(),
-            ));
-        }
+        Self::refuse_errors(source, &validation)?;
         for warning in validation
             .diagnostics
             .iter()
@@ -583,14 +617,12 @@ impl Engine {
             )));
         }
 
-        // Patterns, functions and connectors first: a stream reads a
-        // pattern declared above or below it, as it reads a stream
-        // (syntax.md). Read in order, a pattern declared below was taken as
-        // an event type that never comes. An aggregate's expression takes
-        // the functions declared when its stream compiles, so one declared
-        // below would have no value there (H38). A connector declared below
-        // gave `.enrich()` no provider, and every event went on without its
-        // lookup.
+        // Patterns and functions first: a stream reads a pattern declared
+        // above or below it, as it reads a stream (syntax.md). Read in order,
+        // a pattern declared below was taken as an event type that never
+        // comes. An aggregate's expression takes the functions declared when
+        // its stream compiles, so one declared below would have no value
+        // there (H38).
         for stmt in &program.statements {
             match &stmt.node {
                 Stmt::PatternDecl {
@@ -804,11 +836,6 @@ impl Engine {
 
                     info!("Assigned variable: {} = {:?}", name, new_value);
                     self.variables.insert(name.clone(), new_value);
-                }
-                // The engine runs every stream on one thread, and its host
-                // refuses a context (`check_engine_support`).
-                Stmt::ContextDecl { name, .. } => {
-                    info!("Registered context: {name}");
                 }
                 _ => {
                     tracing::debug!("Skipping statement: {:?}", stmt.node);
@@ -1702,9 +1729,8 @@ impl Engine {
     /// others, upstream first among those due together, and what each gives
     /// breadth first through the streams below; but below a time window whose
     /// events go on, two closes of one instant can come the other way round.
-    /// What a stream sends through `.to()`, or does through `.process()`, with
-    /// what it reads at the end happens as it reads, stream by stream, each in
-    /// time order.
+    /// What a stream does through `.process()` with what it reads at the end
+    /// happens as it reads, stream by stream, each in time order.
     ///
     /// A host whose input has no end does not call it: there, a window that
     /// has not closed is still filling. It is the last call of an input: the

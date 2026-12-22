@@ -13,11 +13,10 @@ use tracing::{debug, info, warn};
 use varpulis_core::ast::{Expr, StreamOp, StreamSource};
 
 use super::types::{
-    AlertConfig, EmitConfig, EmitExprConfig, EmitSource, EnrichConfig, FieldAggregateInfo,
-    ForecastConfig, LogConfig, MergeSource, PartitionedAggregatorState,
-    PartitionedSlidingCountWindowState, PartitionedWindowState, PatternConfig, PrintConfig,
-    RuntimeOp, RuntimeSource, SelectConfig, SourceBinding, StreamDefinition, TimerConfig, ToConfig,
-    TrendAggregateConfig, WindowType,
+    AlertConfig, EmitConfig, EmitExprConfig, EmitSource, FieldAggregateInfo, ForecastConfig,
+    LogConfig, MergeSource, PartitionedAggregatorState, PartitionedSlidingCountWindowState,
+    PartitionedWindowState, PatternConfig, PrintConfig, RuntimeOp, RuntimeSource, SelectConfig,
+    SourceBinding, StreamDefinition, TimerConfig, ToConfig, TrendAggregateConfig, WindowType,
 };
 use super::{compiler, pattern_analyzer, Engine};
 use crate::aggregation::Aggregator;
@@ -649,62 +648,6 @@ impl Engine {
                     emission_mode_override = Some(*mode);
                     continue;
                 }
-                StreamOp::Enrich(spec) => {
-                    // The timeout and the cache's time to live are read
-                    // once, as every duration argument is (the validator
-                    // refuses what this refuses): a timeout that was not a
-                    // duration literal was 5 seconds, a time to live none.
-                    let read = |written: &str, e: &varpulis_core::ast::Expr| {
-                        varpulis_core::validate::args::duration_ns(e).map_err(|why| {
-                            super::error::EngineError::Compilation(format!(
-                                "`{}`: {why}",
-                                written.replace("{}", &varpulis_core::validate::args::render(e))
-                            ))
-                        })
-                    };
-                    let timeout_ns = match &spec.timeout {
-                        // A timeout of zero times every lookup out, as the
-                        // validator says (E081).
-                        Some(e) => match read(".enrich(..., timeout: {})", e)? {
-                            0 => {
-                                return Err(super::error::EngineError::Compilation(format!(
-                                    "`.enrich(..., timeout: {})`: every lookup would time out",
-                                    varpulis_core::validate::args::render(e)
-                                )))
-                            }
-                            ns => ns,
-                        },
-                        None => 5_000_000_000u64,
-                    };
-                    let cache_ttl_ns = spec
-                        .cache_ttl
-                        .as_ref()
-                        .map(|e| read(".enrich(..., cache_ttl: {})", e))
-                        .transpose()?;
-                    // The grammar takes a literal; each kind is a value.
-                    let fallback = spec.fallback.as_ref().map(|e| match e {
-                        varpulis_core::ast::Expr::Str(s) => varpulis_core::Value::str(s.as_str()),
-                        varpulis_core::ast::Expr::Int(i) => varpulis_core::Value::Int(*i),
-                        varpulis_core::ast::Expr::Float(f) => varpulis_core::Value::Float(*f),
-                        varpulis_core::ast::Expr::Bool(b) => varpulis_core::Value::Bool(*b),
-                        varpulis_core::ast::Expr::Duration(ns) => {
-                            varpulis_core::Value::Duration(*ns)
-                        }
-                        varpulis_core::ast::Expr::Timestamp(ns) => {
-                            varpulis_core::Value::Timestamp(*ns)
-                        }
-                        _ => varpulis_core::Value::Null,
-                    });
-                    runtime_ops.push(RuntimeOp::Enrich(EnrichConfig {
-                        connector_name: spec.connector_name.clone(),
-                        key_expr: (*spec.key_expr).clone(),
-                        fields: spec.fields.clone(),
-                        cache_ttl_ns,
-                        timeout_ns,
-                        fallback,
-                    }));
-                    continue;
-                }
                 StreamOp::Score(spec) => {
                     #[cfg(feature = "onnx")]
                     {
@@ -750,11 +693,10 @@ impl Engine {
                         spec.model_path
                     )));
                 }
-                StreamOp::Context(_) => {
-                    // Context assignment is metadata, not a runtime operation.
-                    // Handled by the engine's load() method via context_map.
-                    continue;
-                }
+                // A load refuses them (`Engine::check_support`): they are
+                // passed over where the rest is read for its errors
+                // (`Engine::error_beside`).
+                StreamOp::Context(_) | StreamOp::Enrich(_) => continue,
                 StreamOp::Watermark(_) | StreamOp::AllowedLateness(_) => {
                     // Handled in register_stream() as metadata ops
                     continue;
@@ -1004,7 +946,7 @@ impl Engine {
                 StreamOp::Emit {
                     output_type,
                     fields: args,
-                    target_context,
+                    ..
                 } => {
                     // `.emit as Alert(...)` emits `Alert` events: the type
                     // was checked, then the stream's name was used.
@@ -1035,11 +977,8 @@ impl Engine {
                             .iter()
                             .map(|arg| (std::sync::Arc::from(arg.name.as_str()), arg.value.clone()))
                             .collect();
-                        runtime_ops.push(RuntimeOp::EmitExpr(EmitExprConfig {
-                            fields,
-                            target_context: target_context.clone(),
-                            event_type,
-                        }));
+                        runtime_ops
+                            .push(RuntimeOp::EmitExpr(EmitExprConfig { fields, event_type }));
                     } else {
                         // Literals and field references, kept apart.
                         let fields: Vec<(std::sync::Arc<str>, EmitSource)> = args
@@ -1066,11 +1005,7 @@ impl Engine {
                                 Some((std::sync::Arc::from(arg.name.as_str()), source))
                             })
                             .collect();
-                        runtime_ops.push(RuntimeOp::Emit(EmitConfig {
-                            fields,
-                            target_context: target_context.clone(),
-                            event_type,
-                        }));
+                        runtime_ops.push(RuntimeOp::Emit(EmitConfig { fields, event_type }));
                     }
                 }
                 StreamOp::Print(exprs) => {
@@ -1111,29 +1046,15 @@ impl Engine {
                     }));
                 }
                 StreamOp::Alert(args) => {
-                    let mut webhook_url = None;
                     let mut message_template = None;
-
                     for arg in args {
-                        match arg.name.as_str() {
-                            "webhook" => {
-                                if let varpulis_core::ast::Expr::Str(s) = &arg.value {
-                                    webhook_url = Some(s.clone());
-                                }
-                            }
-                            "message" => {
-                                if let varpulis_core::ast::Expr::Str(s) = &arg.value {
-                                    message_template = Some(s.clone());
-                                }
-                            }
-                            _ => {}
+                        if let ("message", varpulis_core::ast::Expr::Str(s)) =
+                            (arg.name.as_str(), &arg.value)
+                        {
+                            message_template = Some(s.clone());
                         }
                     }
-
-                    runtime_ops.push(RuntimeOp::Alert(AlertConfig {
-                        webhook_url,
-                        message_template,
-                    }));
+                    runtime_ops.push(RuntimeOp::Alert(AlertConfig { message_template }));
                 }
                 StreamOp::Where(expr) => {
                     // Store expression for runtime evaluation with user functions

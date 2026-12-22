@@ -1,5 +1,6 @@
-//! What the parser, the validator and the load read of an `.enrich()`: its
-//! arguments, the connector it names, its durations.
+//! What the parser and the validator read of an `.enrich()`: its arguments,
+//! the connector it names, its durations. The engine makes no lookup, and
+//! every load refuses one (E103).
 
 use varpulis_core::ast::*;
 use varpulis_parser::parse;
@@ -140,62 +141,34 @@ fn test_enrich_chained_with_where_emit() {
 }
 
 // ============================================================================
-// Engine load tests
+// Validator tests
 // ============================================================================
 
-#[test]
-fn test_enrich_engine_loads() {
-    let code = r#"
-        connector API = http(url: "https://example.com/api")
-        stream Enriched = Event as e
-            .enrich(API, key: e.id, fields: [name, category], cache_ttl: 5m)
-            .emit()
-    "#;
-
-    let program = parse(code).expect("parse");
-    let mut engine = Engine::new_sync();
-    let result = engine.load(&program);
-
-    assert!(
-        result.is_ok(),
-        "Engine should load .enrich() program successfully, got: {:?}",
-        result.err()
-    );
-
-    assert!(
-        engine.stream_names().contains(&"Enriched"),
-        "Stream 'Enriched' should be registered"
-    );
-}
-
-/// `.enrich()` reads its timeout and its cache's time to live once, at
-/// load, as every duration argument is read. A timeout that was not a
-/// duration literal was 5 seconds, and such a time to live turned the cache
-/// off: they are refused, and a constant that holds a duration is read.
+/// The timeout and the cache's time to live of an `.enrich()` are read as
+/// every duration argument is: a value that is no duration is refused, and a
+/// constant that holds one is read.
 #[test]
 fn an_enrich_duration_is_read_as_written_or_refused() {
-    let load = |args: &str| {
+    let validated = |args: &str| {
         let code = format!(
             "const T = 2s\nconnector API = http(url: \"https://example.com/api\")\n\
              stream Enriched = Event\n    .enrich(API, key: id, fields: [name], {args})\n    .emit()\n"
         );
         let program = parse(&code).expect("parse");
-        let mut engine = Engine::new_sync();
-        engine.load(&program).map_err(|e| e.to_string())
+        Engine::validate(Some(&code), &program).map_err(|e| e.to_string())
     };
     for (args, written) in [
         ("timeout: 5", "`.enrich(..., timeout: 5)`"),
         ("timeout: \"2s\"", "`.enrich(..., timeout: \"2s\")`"),
         ("cache_ttl: 300", "`.enrich(..., cache_ttl: 300)`"),
     ] {
-        let refused = load(args).expect_err(args);
+        let refused = validated(args).expect_err(args);
         assert!(refused.contains(written), "{args}: {refused}");
     }
-    load("timeout: T, cache_ttl: 2 * T").expect("a constant and a duration expression");
+    validated("timeout: T, cache_ttl: 2 * T").expect("a constant and a duration expression");
 }
 
-/// The validator refuses what the load would: an `.enrich()` timeout of
-/// zero times every lookup out.
+/// An `.enrich()` timeout of zero times every lookup out.
 #[test]
 fn an_enrich_timeout_of_zero_is_refused() {
     let code = r#"
@@ -255,24 +228,6 @@ fn test_enrich_requires_compatible_connector() {
         "Should reject mqtt connector for .enrich(), got diagnostics: {:?}",
         diagnostics.diagnostics
     );
-}
-
-/// The load registers every connector before the streams, so an `.enrich()`
-/// reads a connector declared below it.
-#[test]
-fn an_enrich_reads_a_connector_declared_below_it() {
-    let stream = "stream Enriched = Event\n    \
-                  .enrich(API, key: id, fields: [name], timeout: 10s, fallback: \"none\")\n    \
-                  .emit(id: id, name: name, status: enrich_status)\n";
-    let connector = "connector API = http(url: \"http://127.0.0.1:9/lookup\")\n";
-    for code in [
-        format!("{connector}{stream}"),
-        format!("{stream}{connector}"),
-    ] {
-        let program = parse(&code).expect("parse");
-        let loaded = Engine::new_sync().load(&program);
-        assert!(loaded.is_ok(), "{code}: {loaded:?}");
-    }
 }
 
 /// `check` names `http`, the one type `.enrich()` reads: `database` and

@@ -248,16 +248,6 @@ stream S = A
         false,
     ),
     (
-        "enrich",
-        "connector Api = http(url: \"not a url\")
-
-stream S = A
-    .enrich(Api, key: u, fields: [name], timeout: 1s, fallback: \"none\")
-    {EMIT}(u: u, n: 1, v: v)
-",
-        false,
-    ),
-    (
         "sequence",
         "stream S = A as a
     -> A where u == a.u as b

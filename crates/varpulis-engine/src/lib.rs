@@ -301,17 +301,16 @@ impl Program {
         let mut engine = Engine::new_sync();
         engine.set_eval_budget(options.eval_budget);
         engine.set_event_budget(options.event_budget);
-        let loaded = engine.load(&program);
         if unsupported.has_errors() {
-            // The load still ran, so a program refused for a construct is
-            // also reported for anything else wrong with it.
+            // A program refused for a construct is also reported for
+            // anything else wrong with it.
             let mut msg = unsupported.format(vpl).trim_end().to_string();
-            if let Err(e) = loaded {
+            if let Some(e) = engine.error_beside(&program) {
                 msg.push_str(&format!("\nerror: {e}"));
             }
             return Err(Error::Invalid(msg));
         }
-        loaded?;
+        engine.load(&program)?;
         let warnings = validation.format(vpl).lines().map(str::to_string).collect();
         let sources = engine.source_bindings().to_vec();
         let sinks = engine.sink_bindings();
@@ -912,6 +911,21 @@ mod tests {
             // `check` gives the same verdict as `compile`.
             assert!(Program::check(&vpl).is_err(), "{code}");
         }
+    }
+
+    /// A program refused for a construct is also reported for anything else
+    /// its load refuses, here a value that only the load computes.
+    #[test]
+    fn a_refusal_says_what_else_is_wrong() {
+        let msg = refusal("context ingest\nlet x = get([1], 5)\nstream S = A\n    .emit(x: x)\n");
+        assert_eq!(msg.matches("error[").count(), 1, "{msg}");
+        assert!(msg.contains("1:1: error[E101]"), "{msg}");
+        assert!(
+            msg.ends_with(
+                "\nerror: compilation error: Failed to evaluate initial value for variable 'x'"
+            ),
+            "{msg}"
+        );
     }
 
     #[test]

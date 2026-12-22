@@ -21,6 +21,12 @@ the `varpulis` command and the browser build run (ADR-008, #375). A host of
   `process_batch`, `process_shared` and `process_batch_shared`.
   `flush_watermark_sync`, `flush_final_watermark_sync` and
   `flush_end_of_input_sync` take the place of the same calls without `_sync`.
+- `Engine::load` and `Engine::load_with_source` refuse what `Program`
+  refuses, with the same codes: an `import` (E100), a `context` (E101), a
+  `timer()` that cannot fire as written (E102), an `.enrich()` (E103) and an
+  `.alert(webhook: ...)` (E104). They take a join, which `Program` refuses
+  (E105). `Engine::error_beside` says what else is wrong with a program that
+  holds one of these.
 - An idle grace closes the windows of an input that goes quiet
   (`set_idle_grace`, then `tick_sync_at` from the host's own loop), in place
   of `flush_expired_sessions` and `advance_external_watermark`.

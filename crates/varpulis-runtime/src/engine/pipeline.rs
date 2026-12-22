@@ -1358,34 +1358,28 @@ fn execute_op_sync(
 
         RuntimeOp::Alert(config) => {
             // Side-effect operator: log the alert message, don't consume events.
-            // An alert with a webhook, which the engine's hosts refuse at load
-            // (E104), is not logged.
-            if config.webhook_url.is_none() {
-                for event in current_events.iter() {
-                    // A message cut is not logged, and counts in `calls_cut`.
-                    if let Some(message) =
-                        evaluator::alert_message(config.message_template.as_deref(), event)
-                    {
-                        let message = evaluator::OneLine(message);
-                        tracing::info!(target: PROGRAM_LOG_TARGET, stream = %stream_name, "Alert: {message}");
-                    }
+            for event in current_events.iter() {
+                // A message cut is not logged, and counts in `calls_cut`.
+                if let Some(message) =
+                    evaluator::alert_message(config.message_template.as_deref(), event)
+                {
+                    let message = evaluator::OneLine(message);
+                    tracing::info!(target: PROGRAM_LOG_TARGET, stream = %stream_name, "Alert: {message}");
                 }
             }
             // Events continue downstream (not consumed)
         }
 
-        // `execute_pipeline_sync` leaves them out.
-        RuntimeOp::To(_) | RuntimeOp::Enrich(_) => {}
+        // `execute_pipeline_sync` leaves it out.
+        RuntimeOp::To(_) => {}
     }
 
     Ok(())
 }
 
 /// Run the operations of `stream` from the one at `start_idx` on
-/// `initial_events`, leaving out those `skip_flags` names. A `.to()` and an
-/// `.enrich()` pass on the events they take: the host sends what the stream
-/// outputs, and an `.enrich()` is refused at load (E103) by the hosts of
-/// this engine, which makes no lookup.
+/// `initial_events`, leaving out those `skip_flags` names. A `.to()` passes
+/// on the events it takes: the host sends what the stream outputs.
 ///
 /// `unread`: no stream reads the stream's results. They then pass through
 /// without the copy that gives them the stream's name, unless the stream
@@ -1437,8 +1431,8 @@ pub fn execute_pipeline_sync(
             return Ok(all);
         }
 
-        // They pass on the events they take.
-        if matches!(op, RuntimeOp::To(_) | RuntimeOp::Enrich(_)) {
+        // It passes on the events it takes.
+        if matches!(op, RuntimeOp::To(_)) {
             continue;
         }
 

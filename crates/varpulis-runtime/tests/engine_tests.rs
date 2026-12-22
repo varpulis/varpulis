@@ -1636,29 +1636,60 @@ fn test_engine_merge_streams() {
 }
 
 // ==========================================================================
-// Import Statement Test
+// What the engine does not run
 // ==========================================================================
 
+/// Each load refuses what the engine does not run, with the code its hosts
+/// give, and keeps nothing of the program. A join, which the hosts refuse
+/// (E105), loads.
 #[test]
-fn test_engine_import_statement() {
-    // Import statements are logged but not yet fully implemented
-    let source = r#"
-        import "some/path.vpl"
-        import "another/module" as mod
-
-        stream Test = EventA
-            .emit(ok: "yes")
-    "#;
-
-    let program = parse_program(source);
-    let (tx, rx) = mpsc::channel();
-    let mut engine = Engine::new(tx);
-    // load() should succeed even with import statements (they are no-ops for now)
-    engine.load(&program).unwrap();
-
-    engine.process(Event::new("EventA")).unwrap();
-    let output = rx.try_recv().expect("Should have output");
-    assert_eq!(output.data.get("ok"), Some(&Value::Str("yes".into())));
+fn a_load_refuses_what_the_engine_does_not_run() {
+    let over = |op: &str| format!("stream S = A\n    {op}\n    .emit(x: x)\n");
+    for (code, source) in [
+        (
+            "E100",
+            format!("import \"other.vpl\"\n{}", over(".where(x > 0)")),
+        ),
+        ("E101", format!("context c\n{}", over(".where(x > 0)"))),
+        ("E101", format!("context c\n{}", over(".context(c)"))),
+        (
+            "E101",
+            "stream S = A\n    .emit(context: c, x: x)\n".to_string(),
+        ),
+        (
+            "E102",
+            "stream S = timer(0s)\n    .emit(x: 1)\n".to_string(),
+        ),
+        (
+            "E103",
+            format!(
+                "connector Api = http(url: \"https://example.com\")\n{}",
+                over(".enrich(Api, key: x, fields: [name])")
+            ),
+        ),
+        (
+            "E104",
+            over(".alert(webhook: \"https://example.com/hook\", message: \"{x}\")"),
+        ),
+    ] {
+        let program = parse_program(&source);
+        let mut engine = varpulis_runtime::Engine::new_sync();
+        for loaded in [
+            engine.load(&program),
+            engine.load_with_source(&source, &program),
+        ] {
+            let refused = loaded.expect_err(&source).to_string();
+            assert!(
+                refused.contains(&format!("error[{code}]")),
+                "{source}\n{refused}"
+            );
+        }
+        assert!(engine.stream_names().is_empty(), "{source}");
+    }
+    let join = "stream J = join(A, B)\n    .on(A.k == B.k)\n    .window(5m)\n    .emit(k: A.k)\n";
+    let mut engine = varpulis_runtime::Engine::new_sync();
+    engine.load(&parse_program(join)).unwrap();
+    assert_eq!(engine.stream_names(), ["J"]);
 }
 
 #[test]
@@ -3027,26 +3058,11 @@ fn test_transaction_monitoring_detection_mode() {
 // =============================================================================
 
 #[test]
-fn test_alert_parses_and_loads() {
-    let source = r#"
-        stream Alerts = Event
-            .where(amount > 10000)
-            .alert(webhook: "https://example.com/hook", message: "High amount: {amount}")
-            .emit(amount: amount)
-    "#;
-
-    let program = parse_program(source);
-    let (tx, _rx) = mpsc::channel();
-    let mut engine = Engine::new(tx);
-    engine.load(&program).unwrap();
-}
-
-#[test]
 fn test_alert_does_not_consume_events() {
     // Alert should be a side-effect: events must continue downstream to .emit()
     let source = r#"
         stream Alerts = Event
-            .alert(webhook: "https://example.com/hook", message: "Alert: {value}")
+            .alert(message: "Alert: {value}")
             .emit(value: value)
     "#;
 
@@ -3065,34 +3081,13 @@ fn test_alert_does_not_consume_events() {
 }
 
 #[test]
-fn test_alert_without_webhook_still_passes_events() {
-    // Alert with no webhook URL should still let events through
-    let source = r#"
-        stream Alerts = Event
-            .alert(message: "Something happened: {name}")
-            .emit(name: name)
-    "#;
-
-    let program = parse_program(source);
-    let (tx, rx) = mpsc::channel();
-    let mut engine = Engine::new(tx);
-    engine.load(&program).unwrap();
-
-    let event = Event::new("Event").with_field("name", "test_event");
-    engine.process(event).unwrap();
-
-    let output = rx.try_recv().expect("Event should pass through alert");
-    assert_eq!(&*output.event_type, "Alerts");
-}
-
-#[test]
 fn test_alert_in_sequence_pipeline() {
     // Alert should work in a sequence pattern pipeline
     let source = r#"
         stream FraudAlerts = Login as l
             -> LargeTransfer as t
             .within(10s)
-            .alert(webhook: "https://example.com/fraud", message: "Fraud by {user}")
+            .alert(message: "Fraud by {user}")
             .emit(user: l.user_id, amount: t.amount)
     "#;
 
