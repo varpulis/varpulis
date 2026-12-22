@@ -1388,10 +1388,17 @@ fn lookup<'a>(
     pay_walk(name.len())?;
     match bindings.get(name) {
         Some(value) => Some(Cow::Borrowed(value)),
-        None => match event_time_field(event, name) {
-            Some(time) => time.map(Cow::Owned),
-            None => event.get(name).map(Cow::Borrowed),
-        },
+        None => field(name, event),
+    }
+}
+
+/// What a name that nothing binds reads of `event`: its time under
+/// `timestamp`, its field of that name otherwise.
+#[inline]
+fn field<'a>(name: &str, event: &'a Event) -> Option<Cow<'a, Value>> {
+    match event_time_field(event, name) {
+        Some(time) => time.map(Cow::Owned),
+        None => event.get(name).map(Cow::Borrowed),
     }
 }
 
@@ -2254,6 +2261,74 @@ pub(crate) fn alert_message(template: Option<&str>, event: &Event) -> Option<Str
         })?;
         Some(message)
     })
+}
+
+/// A part of the topic a `.to()` computes for each event.
+#[derive(Debug, Clone)]
+pub(crate) enum TopicPart {
+    /// A string of the program.
+    Text(Box<str>),
+    /// A field of the event.
+    Field(Box<str>),
+    /// A value of the program that gives a topic no text: a duration, a
+    /// list, or in a concatenation anything but a string.
+    NoText,
+}
+
+/// The topic a `.to()` computes for `event`: the text of a field
+/// ([`Value::key_text`]), or its parts joined, each of them a string. `None`
+/// when a part has no such text, which counts in [`values_left_out`], and
+/// when the evaluation was cut, which counts in [`calls_cut`].
+///
+/// A step for each part, and for each 256 bytes of the text. The text is
+/// held until the input event is done, so its bytes come off that event's
+/// too.
+pub(crate) fn topic(parts: &[TopicPart], event: &Event) -> Option<Box<str>> {
+    evaluation(None, || {
+        let topic = topic_text(parts, event);
+        if topic.is_none() && !is_cut() {
+            count_left_out(1);
+        }
+        topic
+    })
+}
+
+fn topic_text(parts: &[TopicPart], event: &Event) -> Option<Box<str>> {
+    pay_steps(parts.len() as u64)?;
+    if let [TopicPart::Field(name)] = parts {
+        pay_walk(name.len())?;
+        let value = field(name, event)?;
+        let text = value.key_text()?;
+        hold_text(text.len())?;
+        return Some(text.into());
+    }
+    let mut texts: Vec<&str> = Vec::with_capacity(parts.len());
+    for part in parts {
+        texts.push(match part {
+            TopicPart::Text(text) => text,
+            TopicPart::Field(name) => {
+                pay_walk(name.len())?;
+                match field(name, event)? {
+                    Cow::Borrowed(Value::Str(text)) => text,
+                    _ => return None,
+                }
+            }
+            TopicPart::NoText => return None,
+        });
+    }
+    hold_text(texts.iter().map(|text| text.len()).sum())?;
+    Some(texts.concat().into())
+}
+
+/// Pay for a text of `len` bytes that is held until the input event is done.
+fn hold_text(len: usize) -> Option<()> {
+    pay_walk(len)?;
+    if budget::take_kept((len as u64).saturating_add(ALLOC)) {
+        Some(())
+    } else {
+        cut(Cut::Bytes);
+        None
+    }
 }
 
 /// The characters of `s` from the `start`-th up to the `end`-th, `end` left

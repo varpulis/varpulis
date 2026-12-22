@@ -39,8 +39,9 @@ one event, or once: a `.where()` on one event, the fields of an `.emit()`
 or of a `.select()` on one event, the call of a `.process()` function, a
 sequence step's condition, a top-level variable's initial value, an
 alert's message, the line `.print()` writes for one event, the text
-`.log()` writes. Each starts with a full `EvalBudget`, which the
-evaluations nested in it (the calls it makes) share:
+`.log()` writes, the topic a `.to()` computes for one event. Each starts
+with a full `EvalBudget`, which the evaluations nested in it (the calls it
+makes) share:
 
 - **Steps.** A step is a unit of work bounded by a constant, whatever the
   size of the program and of its input: a node of an expression evaluated, a
@@ -126,13 +127,14 @@ both:
   input event, and holds until the input event is done, comes off its bytes
   too, at its whole size, before it is made: an event a stream passes on
   under its own name, the output's copy of an event that something else
-  still holds, the copy a `.score()` adds its fields to,
-  the event a `.forecast()` makes with the fields of the event it forecasts
-  on, the copy of a late event a side output takes. Every event emitted
-  counts once until the input event is done, even if a later operator drops
-  it; the events of an evaluation that is cut are not emitted and do not
-  count. What an evaluation builds and frees along the way is bounded by its
-  own bytes.
+  still holds (each `.to()` of a stream but its last takes one), the copy a
+  `.score()` adds its fields to, the event a `.forecast()` makes with the
+  fields of the event it forecasts on, the copy of a late event a side
+  output takes. So does the text of the topic a `.to()` computes, which goes
+  out with its event. Every event emitted counts once until the input event
+  is done, even if a later operator drops it; the events of an evaluation
+  that is cut are not emitted and do not count. What an evaluation builds
+  and frees along the way is bounded by its own bytes.
 
 An evaluation starts with the lesser of its own budget and what the input
 event has left. One that goes past what the input event has left is cut,

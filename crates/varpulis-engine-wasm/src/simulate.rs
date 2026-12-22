@@ -5,14 +5,15 @@
 //! validator, what this engine runs), compiled with timers on event time,
 //! fed every event of the file in order, then closed with `end_of_input`.
 //! Every emit of every stream is returned, in the sink's own JSON encoding,
-//! with the engine's loss counters. This is the run the playground examples'
-//! golden test (`crates/varpulis-engine/tests/playground_examples.rs`) pins,
-//! so the page shows what that test asserts.
+//! with where it goes and the engine's loss counters. This is the run the
+//! playground examples' golden test
+//! (`crates/varpulis-engine/tests/playground_examples.rs`) pins, so the page
+//! shows what that test asserts.
 
 use serde::Serialize;
 use varpulis_core::validate::support::{check_engine_support, EngineSupport};
 use varpulis_core::validate::{diagnostic_position, Diagnostic, Severity};
-use varpulis_engine::{CompileOptions, Program, TimerClock};
+use varpulis_engine::{CompileOptions, Emit, Program, TimerClock};
 use varpulis_runtime::event_file::StreamingEventReader;
 
 /// One message about the program or the events, with where it points.
@@ -91,6 +92,16 @@ pub struct Losses {
     pub inputs_cut: u64,
 }
 
+/// Where an emit goes: the `.to()` it goes by.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct SentTo {
+    /// The connector the `.to()` names.
+    pub connector: String,
+    /// The topic of that event, when the `.to()` or its connector names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+}
+
 /// The result of one run.
 #[derive(Debug, Serialize)]
 pub struct Outcome {
@@ -102,6 +113,8 @@ pub struct Outcome {
     pub events_in: usize,
     /// Every emit, `{"event_type", "timestamp", fields...}`.
     pub emits: Vec<serde_json::Value>,
+    /// Where each of them goes, in the same order: `None` by no `.to()`.
+    pub sent_to: Vec<Option<SentTo>>,
     /// What the engine let go of, zeros included.
     pub losses: Losses,
 }
@@ -113,6 +126,7 @@ impl Outcome {
             notes,
             events_in: 0,
             emits: Vec::new(),
+            sent_to: Vec::new(),
             losses: Losses::default(),
         }
     }
@@ -230,11 +244,20 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
         }
     };
     let events_in = events.len();
-    let mut emits = Vec::new();
+    let (mut emits, mut sent_to) = (Vec::new(), Vec::new());
+    let mut give = |out: Vec<Emit>| {
+        for emit in out {
+            emits.push(emit.to_json());
+            sent_to.push(emit.sink.map(|sink| SentTo {
+                connector: sink.connector_name,
+                topic: sink.topic,
+            }));
+        }
+    };
     let mut failed = None;
     for event in events {
         match program.feed(event) {
-            Ok(out) => emits.extend(out.iter().map(|e| e.to_json())),
+            Ok(out) => give(out),
             Err(e) => {
                 failed = Some(e);
                 break;
@@ -243,7 +266,7 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
     }
     if failed.is_none() {
         match program.end_of_input() {
-            Ok(out) => emits.extend(out.iter().map(|e| e.to_json())),
+            Ok(out) => give(out),
             Err(e) => failed = Some(e),
         }
     }
@@ -270,6 +293,7 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
         notes,
         events_in,
         emits,
+        sent_to,
         losses,
     }
 }
@@ -289,6 +313,23 @@ mod tests {
         assert_eq!(out.emits[0]["v"], 42);
         assert_eq!(out.emits[0]["timestamp"], "1970-01-01T00:00:02Z");
         assert_eq!(out.losses, Losses::default());
+    }
+
+    #[test]
+    fn each_emit_says_where_it_goes() {
+        let vpl = "connector Bus = kafka(topic: \"all\")\n\
+                   stream S = T .to(Bus, topic: k) .to(Bus) .where(n > 1)\n";
+        let out = run(vpl, "@0s T { k: \"a\", n: 1 }\n@1s T { k: \"b\", n: 2 }\n");
+        assert!(out.ok, "{:?}", out.notes);
+        let to = |topic: &str| {
+            Some(SentTo {
+                connector: "Bus".into(),
+                topic: Some(topic.into()),
+            })
+        };
+        assert_eq!(out.sent_to, [to("a"), to("all"), to("b"), to("all"), None]);
+        let ns: Vec<_> = out.emits.iter().map(|e| e["n"].as_i64()).collect();
+        assert_eq!(ns, [1, 1, 2, 2, 2].map(Some));
     }
 
     #[test]

@@ -267,13 +267,21 @@ function showStopped(notes) {
 
 const fmt = (v) => (v === null ? "null" : typeof v === "object" ? JSON.stringify(v) : String(v));
 
-function renderEmits(emits) {
+// `sentTo` says where each emit goes, for a column the table has when one goes
+// by a `.to()`.
+function renderEmits(emits, sentTo) {
   const cols = ["event_type", "timestamp"];
   for (const e of emits) for (const k of Object.keys(e)) if (!cols.includes(k)) cols.push(k);
+  const sent = sentTo.some((to) => to);
+  const dest = (to) => (to ? [to.connector, to.topic].filter(Boolean).join(" · ") : "");
   const head = el("tr", {}, ...cols.map((c) => el("th", { scope: "col", text: c === "event_type" ? "stream" : c })));
+  if (sent) head.append(el("th", { scope: "col", text: ".to()" }));
   ui.table.tHead.replaceChildren(head);
-  ui.table.tBodies[0].replaceChildren(...emits.map((e) =>
-    el("tr", {}, ...cols.map((c) => el("td", { class: typeof e[c] === "number" ? "num" : "", text: c in e ? fmt(e[c]) : "" })))));
+  ui.table.tBodies[0].replaceChildren(...emits.map((e, i) => {
+    const row = el("tr", {}, ...cols.map((c) => el("td", { class: typeof e[c] === "number" ? "num" : "", text: c in e ? fmt(e[c]) : "" })));
+    if (sent) row.append(el("td", { text: dest(sentTo[i]) }));
+    return row;
+  }));
   ui.json.textContent = JSON.stringify(emits, null, 2);
   ui.detections.hidden = emits.length === 0;
 }
@@ -310,7 +318,7 @@ function run() {
   renderLosses(out.ok || out.events_in > 0 ? out.losses : null);
   if (!out.ok) { showStopped(out.notes); revealResults(); return; }
   renderNotes(out.notes);
-  renderEmits(out.emits);
+  renderEmits(out.emits, out.sent_to);
   const n = out.emits.length;
   const lost = Object.values(out.losses).reduce((a, b) => a + b, 0);
   ui.summary.className = "summary";

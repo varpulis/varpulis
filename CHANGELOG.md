@@ -108,8 +108,48 @@ variant that is gone. A user of the other crates changes this:
   `varpulis-enrichment` and `varpulis-dead-letter`.
 
 The entries below that speak of a context, a tenant, a reload, a sink, the
-topic of a `.to()`, the key of an `.enrich()` or a sweep of the wall clock
-are about parts that went with it.
+key of an `.enrich()` or a sweep of the wall clock are about parts that went
+with it.
+
+### Changed (breaking): a host gets an output for each `.to()`, with its topic
+
+A stream gives its host each event a `.to()` takes, as it is where that
+`.to()` stands, with the connector and the topic it goes to
+([Output Routing](docs/language/syntax.md#output-routing)).
+
+- An event a `.to()` takes goes on to the operators after it, and each
+  `.to()` of a stream gives an `Emit` of its own: an event that two of them
+  take is two, in the order written. What comes out of the operators after
+  the last `.to()` (`.to(Bus).where(x > 5)`) is a result of the stream, with
+  `sink: None`, as the results of a stream without a `.to()` are. A stream
+  with one `.to()`, at its end, gives each result once, by it.
+- `Emit::sink` holds the topic of its event: the one the `.to()` names, or
+  computes for it (`topic: region`, `topic: "events-" + region`, and
+  `dynamic_topic` is true), else the one its connector declares. An event
+  whose computed topic has no value gives no `Emit` by that `.to()`, and
+  counts in `values_left_out`.
+- The `topic:` of a `connector` is that of its `.from()`s and of its `.to()`s
+  that name none, in `SourceBinding::topic_override` and in
+  `SinkBinding::topic`. A host that picks a topic when a binding has none
+  picks it for fewer of them. No program that Vejas ships declares a topic on
+  a connector.
+- `Program::connectors()` gives each `connector` the program declares, in the
+  order written: its name, its type, and its parameters with their values.
+  They can hold a credential, so a host does not log them.
+- `SinkBinding::extra_params` gives the other parameters of the `.to()`
+  (`qos: 1`), as `SourceBinding::extra_params` gives those of a `.from()`,
+  and `SinkBinding` is `#[non_exhaustive]`. Both give a duration or a list as
+  the program writes it (`linger: 5s` is `"5s"`).
+- `Program::sinks()` and `Engine::sink_bindings()` list every `.to()` in the
+  order the program writes them.
+- `process_batch_sync_collect` and `take_collected_outputs` of
+  `varpulis-runtime`'s `Engine` give the same events, without the `.to()`
+  each goes by.
+- The parameters of a `connector`, of a `.from()` and of a `.to()` read a
+  top-level constant (`url: API_URL`).
+- `varpulis simulate` prints a line for each output. An output of the browser
+  build names the `connector` and the `topic` it goes to, and the playground
+  shows them in a column.
 
 ### Added: a join runs on the synchronous engine
 

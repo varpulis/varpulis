@@ -40,9 +40,11 @@
 //!   payload, such as when its log wrote it, gives it with
 //!   [`Program::feed_json_with_time`]: the time of a payload whose fields
 //!   give none, or the time whatever they hold ([`TimeHint`]).
-//! - **`.from()` and `.to()` are declarations, not connections.** They are
-//!   reported through [`Program::sources`] and [`Program::sinks`] for the
-//!   host to honour. Nothing in this crate opens a socket.
+//! - **`connector`, `.from()` and `.to()` are declarations, not
+//!   connections.** They are reported through [`Program::connectors`],
+//!   [`Program::sources`] and [`Program::sinks`] for the host to honour, and
+//!   each [`Emit`] says which `.to()` it goes by. Nothing in this crate opens
+//!   a socket.
 //! - **Timers run on the host's clock, if the host asks.** A `timer()`
 //!   source has no thread, so a program with one compiles only through
 //!   [`Program::compile_with`] and a [`CompileOptions::timer_clock`]: with
@@ -75,6 +77,7 @@ pub use varpulis_core::decode::EventDecoder;
 pub use varpulis_core::event_time::{TimeHint, TimeTaken};
 use varpulis_core::validate::support::{check_engine_support, EngineSupport};
 pub use varpulis_core::{Event, Value};
+use varpulis_runtime::engine::Output;
 use varpulis_runtime::Engine;
 pub use varpulis_runtime::{EngineError, EvalBudget, LossCounters, SinkBinding, SourceBinding};
 
@@ -177,6 +180,7 @@ impl CompileOptions {
 /// owns its input.
 pub struct Program {
     engine: Engine,
+    connectors: Vec<Connector>,
     sources: Vec<SourceBinding>,
     sinks: Vec<SinkBinding>,
     source_text: String,
@@ -198,13 +202,10 @@ pub struct Program {
     timer_clock: Option<TimerClock>,
     /// The validator's warnings, formatted (see [`Program::warnings`]).
     warnings: Vec<String>,
-    /// The types the results of streams carry in place of their names (an
-    /// `.emit as T`, or an `emit` in a function their `.process()` calls),
-    /// each with its stream.
-    emitted_types: std::collections::BTreeMap<String, String>,
 }
 
 impl std::fmt::Debug for Program {
+    /// Without its connectors, whose parameters can hold a credential.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Program")
             .field("sources", &self.sources)
@@ -214,13 +215,48 @@ impl std::fmt::Debug for Program {
     }
 }
 
-/// One output event, with where the program said it goes.
+/// A connector the program declares, as
+/// `connector Bus = nats(url: "nats://localhost:4222")` does.
+///
+/// Its `Debug` writes its parameters, and a credential among them
+/// ([`Program::connectors`]).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Connector {
+    /// The name a `.from()` or a `.to()` gives it by
+    /// ([`SourceBinding::connector_name`], [`SinkBinding::connector_name`]).
+    pub name: String,
+    /// Its type, as the program writes it: `nats`, `kafka`, `http`.
+    pub connector_type: String,
+    /// Its parameters with their values, in the order written: a string, an
+    /// integer, a float, a boolean or a duration as such, a list as a
+    /// [`Value::Array`], a map as a [`Value::Map`]. A bare name the program
+    /// declares as a constant is that constant's value; any other
+    /// (`acks: all`) is its own text.
+    pub params: Vec<(String, Value)>,
+}
+
+/// One event the program gives its host, with where the program said it goes.
+///
+/// A stream gives the host an event for each of its `.to()`s, taken where
+/// that `.to()` stands: before what a later `.where()`, `.select()` or
+/// `.emit()` does to it. Its results come once: by its last `.to()` when no
+/// operator after it changes them, and with no `sink` when the stream has no
+/// `.to()` but an `.emit()` or a `.process()`, or when operators go on after
+/// its last `.to()` (`.to(Bus).where(x > 5)` gives `Bus` every event, and
+/// what passes the `.where()` with no `sink`). An event a `.to()` takes comes
+/// before what the operators after it make of it.
 #[derive(Debug, Clone)]
 pub struct Emit {
-    /// The stream that produced it.
+    /// The stream that gives it.
     pub stream: String,
-    /// The `.to()` binding of that stream, when it has one. A stream without
-    /// one is an intermediate result the host may log, forward, or drop.
+    /// The `.to()` it goes by, with the topic of this event: the one the
+    /// `.to()` names or computes for it, else the one its connector declares.
+    /// `None` when it goes by none: a result the host may log, forward, or
+    /// drop.
+    ///
+    /// An event whose computed topic has no value is not given by that
+    /// `.to()`, and counts in [`LossCounters::values_left_out`].
     pub sink: Option<SinkBinding>,
     /// The event itself. Its `event_type` is the stream name, the type the
     /// stream's `.emit as T` names, or, for an event a function's `emit`
@@ -312,12 +348,14 @@ impl Program {
         }
         engine.load(&program)?;
         let warnings = validation.format(vpl).lines().map(str::to_string).collect();
+        let connectors = program.statements.iter().filter_map(declared).collect();
         let sources = engine.source_bindings().to_vec();
         let sinks = engine.sink_bindings();
         let timers =
             timers::Timers::new(engine.get_timers(), options.timer_clock.unwrap_or_default());
         Ok(Self {
             engine,
+            connectors,
             sources,
             sinks,
             source_text: vpl.to_string(),
@@ -328,7 +366,6 @@ impl Program {
             timers,
             timer_clock: options.timer_clock,
             warnings,
-            emitted_types: varpulis_core::validate::names::emitted_types(&program),
         })
     }
 
@@ -362,13 +399,25 @@ impl Program {
         Self::check_with(vpl, &CompileOptions::default())
     }
 
-    /// The `.from()` bindings: what the host must subscribe to, and the event
-    /// type each subject's payloads are decoded as.
+    /// The connectors the program declares, in the order written: the
+    /// addresses and the settings the host opens its connections with, as it
+    /// decides.
+    ///
+    /// **They can hold a credential**: a password or a token written in the
+    /// program is given like any other parameter. A host does not log them.
+    pub fn connectors(&self) -> &[Connector] {
+        &self.connectors
+    }
+
+    /// The `.from()` bindings, in the order written: what the host must
+    /// subscribe to, and the event type each subject's payloads are decoded
+    /// as.
     pub fn sources(&self) -> &[SourceBinding] {
         &self.sources
     }
 
-    /// The `.to()` bindings: where the host must publish each stream's emits.
+    /// The `.to()` bindings, in the order written: where the host publishes
+    /// what the program gives it. Each [`Emit`] holds its own.
     pub fn sinks(&self) -> &[SinkBinding] {
         &self.sinks
     }
@@ -387,7 +436,8 @@ impl Program {
     /// bytes ([`Program::eval_budget`]) or past what their input event had
     /// left ([`Program::event_budget`]), or because a list or map nested
     /// too deep (`calls_cut`), values left out of an `.emit()` or
-    /// an aggregate because their expression had none (`values_left_out`),
+    /// an aggregate because their expression had none, and events a `.to()`
+    /// did not give because their topic had none (`values_left_out`),
     /// statements of a function body that decided on a value they lacked: an
     /// `if`, an `elif` or a `while` whose condition did not hold for want of
     /// a value (it was not `true` or `false`, or it was `false` because a
@@ -439,7 +489,8 @@ impl Program {
     /// `.where()` on an event, the fields of an `.emit()` or of a
     /// `.select()` on an event, a `.process()` call, a sequence step's
     /// condition, the line `.print()` writes for an event, the text `.log()`
-    /// writes. [`EvalBudget::DEFAULT`] unless
+    /// writes, the topic a `.to()` computes for an event.
+    /// [`EvalBudget::DEFAULT`] unless
     /// [`CompileOptions::eval_budget`] or [`Program::set_eval_budget`]
     /// changed it.
     pub fn eval_budget(&self) -> EvalBudget {
@@ -508,8 +559,7 @@ impl Program {
     /// which has none (see [`Program::feed`]).
     pub fn feed_batch(&mut self, events: Vec<Event>) -> Result<Vec<Emit>, Error> {
         if !self.timers.follows_events() {
-            let out = self.engine.process_batch_sync_collect(events)?;
-            return Ok(self.route(out));
+            return Ok(route(self.engine.process_batch_sync_outputs(events)?));
         }
         let mut emits = Vec::new();
         let mut run: Vec<Event> = Vec::with_capacity(events.len());
@@ -524,19 +574,15 @@ impl Program {
             };
             if !fired.is_empty() {
                 if !run.is_empty() {
-                    let out = self
-                        .engine
-                        .process_batch_sync_collect(std::mem::take(&mut run))?;
-                    emits.extend(self.route(out));
+                    let run = std::mem::take(&mut run);
+                    emits.extend(route(self.engine.process_batch_sync_outputs(run)?));
                 }
-                let out = self.engine.process_batch_sync_collect(fired)?;
-                emits.extend(self.route(out));
+                emits.extend(route(self.engine.process_batch_sync_outputs(fired)?));
             }
             run.push(event);
         }
         if !run.is_empty() {
-            let out = self.engine.process_batch_sync_collect(run)?;
-            emits.extend(self.route(out));
+            emits.extend(route(self.engine.process_batch_sync_outputs(run)?));
         }
         Ok(emits)
     }
@@ -588,8 +634,7 @@ impl Program {
         if fired.is_empty() {
             return Ok(Vec::new());
         }
-        let out = self.engine.process_batch_sync_collect(fired)?;
-        Ok(self.route(out))
+        Ok(route(self.engine.process_batch_sync_outputs(fired)?))
     }
 
     /// What moves the timers: the [`CompileOptions::timer_clock`] the
@@ -714,8 +759,7 @@ impl Program {
     /// [`Program::tick`] as of `now`.
     pub fn tick_at(&mut self, now: std::time::Instant) -> Result<Vec<Emit>, Error> {
         self.engine.tick_sync_at(now)?;
-        let out = self.engine.take_collected_outputs();
-        Ok(self.route(out))
+        Ok(route(self.engine.take_outputs()))
     }
 
     /// Close every open window as if no further event will ever arrive, and
@@ -740,8 +784,7 @@ impl Program {
     /// reached.
     pub fn end_of_input(&mut self) -> Result<Vec<Emit>, Error> {
         self.engine.flush_end_of_input_sync()?;
-        let out = self.engine.take_collected_outputs();
-        Ok(self.route(out))
+        Ok(route(self.engine.take_outputs()))
     }
 
     /// The program's state as bytes: open sequences with their event-time
@@ -816,27 +859,37 @@ impl Program {
         }
         restored
     }
+}
 
-    fn route(&self, events: Vec<Event>) -> Vec<Emit> {
-        events
-            .into_iter()
-            .map(|event| {
-                // An event's type is its stream's name, or a type its
-                // stream's results carry in place of it.
-                let stream = self
-                    .emitted_types
-                    .get(event.event_type.as_ref())
-                    .cloned()
-                    .unwrap_or_else(|| event.event_type.to_string());
-                let sink = self.sinks.iter().find(|s| s.stream == stream).cloned();
-                Emit {
-                    stream,
-                    sink,
-                    event,
-                }
-            })
-            .collect()
-    }
+/// The connector `stmt` declares, if it is a `connector`.
+fn declared(stmt: &varpulis_core::span::Spanned<varpulis_core::Stmt>) -> Option<Connector> {
+    let varpulis_core::Stmt::ConnectorDecl {
+        name,
+        connector_type,
+        params,
+    } = &stmt.node
+    else {
+        return None;
+    };
+    let params = params.iter().map(|p| (p.name.clone(), p.value.to_value()));
+    Some(Connector {
+        name: name.clone(),
+        connector_type: connector_type.clone(),
+        params: params.collect(),
+    })
+}
+
+/// What the engine collected, for the host.
+fn route(outputs: Vec<Output>) -> Vec<Emit> {
+    let emit = |output: Output| {
+        let (stream, sink, event) = output.into_parts();
+        Emit {
+            stream: stream.to_string(),
+            sink,
+            event,
+        }
+    };
+    outputs.into_iter().map(emit).collect()
 }
 
 /// Decode a JSON payload into an [`Event`], with a fresh decoder.

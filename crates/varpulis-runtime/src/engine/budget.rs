@@ -6,7 +6,8 @@
 //! `.select()` on an event, the call of a `.process()` function, a sequence
 //! step's condition, a top-level variable's initial value, an alert's
 //! message, the line `.print()` writes for an event, the text `.log()`
-//! writes. Each one starts with a full [`EvalBudget`]:
+//! writes, the topic a `.to()` computes for an event. Each one starts with a
+//! full [`EvalBudget`]:
 //!
 //! - **steps**: a step is a unit of work bounded by a constant, whatever
 //!   the size of the program and of its input: a node of an expression
@@ -79,8 +80,9 @@ use std::cell::Cell;
 /// An outermost evaluation is a `.where()` on one event, the fields of an
 /// `.emit()` or of a `.select()` on one event, the call of a `.process()`
 /// function, a sequence step's condition, a top-level variable's initial
-/// value, an alert's message, the line `.print()` writes for one event, or
-/// the text `.log()` writes; the calls it makes share its budget. A step is
+/// value, an alert's message, the line `.print()` writes for one event, the
+/// text `.log()` writes, or the topic a `.to()` computes for one event; the
+/// calls it makes share its budget. A step is
 /// a unit of work bounded by a constant: a node of an expression, a
 /// statement run, a condition of an `if` or of an `elif`, a loop pass, a
 /// user-function call, an element a built-in function or the nesting check

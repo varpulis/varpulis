@@ -284,7 +284,8 @@ fn a_command_leaves_no_file_and_asks_for_no_credentials() {
                    connector Bus = nats(url: \"nats://127.0.0.1:9\", profile: \"production\")\n\n\
                    stream S = A\n    .emit(v: v)\n    .to(Alerts)\n    .to(Bus, topic: \"s\")\n";
     let said = dir.simulate(program, "A { v: 1 }\n");
-    assert_eq!(said.results().len(), 1, "{said:?}");
+    // A line for each `.to()` that takes the result.
+    assert_eq!(said.results().len(), 2, "{said:?}");
     let check = dir.varpulis(&["check", "p.vpl"]);
     assert_eq!((check.ok, &*check.stdout), (true, "ok\n"), "{check:?}");
     let mut left: Vec<_> = std::fs::read_dir(&dir.0)

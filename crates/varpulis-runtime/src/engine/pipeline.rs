@@ -664,7 +664,6 @@ fn execute_op_sync(
     pst_forecaster: &mut Option<crate::pst::PatternMarkovChain>,
     last_raw_event: &Option<SharedEvent>,
     current_events: &mut Vec<SharedEvent>,
-    emitted_events: &mut Vec<SharedEvent>,
     functions: &FxHashMap<String, UserFunction>,
     filters_without_value: &mut u64,
     values_left_out: &mut u64,
@@ -877,7 +876,7 @@ fn execute_op_sync(
             );
             let shell =
                 evaluator::emitted_size(config.fields.len(), names).saturating_add(literals);
-            let emitted = made_of(current_events, |event| {
+            *current_events = made_of(current_events, |event| {
                 let mut held = evaluator::Held::start(shell)?;
                 let mut new_event = Event::with_capacity_at(
                     Arc::clone(&event_type),
@@ -916,14 +915,12 @@ fn execute_op_sync(
                 evaluator::count_left_out(left_out);
                 Some(Arc::new(new_event))
             });
-            emitted_events.extend(emitted.iter().map(Arc::clone));
-            *current_events = emitted;
         }
 
         RuntimeOp::EmitExpr(config) => {
             // An `.emit()` of field names and literals alone compiles to
             // `RuntimeOp::Emit`, so this op always has a field to compute.
-            let emitted = made_of(current_events, |event| {
+            *current_events = made_of(current_events, |event| {
                 let mut new_event = Event::with_capacity_at(
                     config
                         .event_type
@@ -944,8 +941,6 @@ fn execute_op_sync(
                 )?;
                 Some(Arc::new(new_event))
             });
-            emitted_events.extend(emitted.iter().map(Arc::clone));
-            *current_events = emitted;
         }
 
         RuntimeOp::Print(config) => {
@@ -1370,7 +1365,7 @@ fn execute_op_sync(
             // Events continue downstream (not consumed)
         }
 
-        // `execute_pipeline_sync` leaves it out.
+        // `execute_pipeline_sync` runs it.
         RuntimeOp::To(_) => {}
     }
 
@@ -1378,13 +1373,13 @@ fn execute_op_sync(
 }
 
 /// Run the operations of `stream` from the one at `start_idx` on
-/// `initial_events`, leaving out those `skip_flags` names. A `.to()` passes
-/// on the events it takes: the host sends what the stream outputs.
+/// `initial_events`, leaving out those `skip_flags` names. A `.to()` gives
+/// the host the events that reach it, and passes them on; the stream's
+/// results come after what its `.to()`s took.
 ///
 /// `unread`: no stream reads the stream's results. They then pass through
-/// without the copy that gives them the stream's name, unless the stream
-/// forwards them to the output ([`StreamDefinition::forwards_outputs`]),
-/// where they carry its name. The events a
+/// without the copy that gives them the stream's name, unless they go out
+/// ([`StreamDefinition::gives`]), where they carry its name. The events a
 /// `.process()` made keep the types their `emit` names.
 pub fn execute_pipeline_sync(
     stream: &mut StreamDefinition,
@@ -1400,7 +1395,7 @@ pub fn execute_pipeline_sync(
     }
 
     let mut current_events = initial_events;
-    let mut emitted_events: Vec<SharedEvent> = Vec::new();
+    let mut given = Vec::new();
     let has_forecast = stream.pst_forecaster.is_some();
     let mut filled_at = None;
 
@@ -1415,7 +1410,7 @@ pub fn execute_pipeline_sync(
         // next.
         if current_events.len() > 1 && op.takes_one_at_a_time() {
             let mut all = StreamProcessResult {
-                emitted_events,
+                given,
                 output_events: vec![],
             };
             for event in current_events {
@@ -1431,8 +1426,13 @@ pub fn execute_pipeline_sync(
             return Ok(all);
         }
 
-        // It passes on the events it takes.
-        if matches!(op, RuntimeOp::To(_)) {
+        // It gives the host the events that reach it, which go on. The
+        // results go by the last one, below.
+        if let RuntimeOp::To(to) = op {
+            if !to.last {
+                let (cut, left_out) = (&mut stream.calls_cut, &mut stream.values_left_out);
+                to.route.give(&current_events, &mut given, cut, left_out);
+            }
             continue;
         }
 
@@ -1450,7 +1450,6 @@ pub fn execute_pipeline_sync(
             &mut stream.pst_forecaster,
             &stream.last_raw_event,
             &mut current_events,
-            &mut emitted_events,
             functions,
             &mut stream.filters_without_value,
             &mut stream.values_left_out,
@@ -1463,35 +1462,35 @@ pub fn execute_pipeline_sync(
         // Don't exit early if the Forecast op hasn't run yet
         if current_events.is_empty() && !(has_forecast && matches!(op, RuntimeOp::Sequence(_))) {
             return Ok(StreamProcessResult {
-                emitted_events,
+                given,
                 output_events: vec![],
             });
         }
     }
 
-    // Skip rename + clone for the events a `.process()` made; when
-    // emitted_events is non-empty, as the caller ignores output_events
-    // then, and the deep clone would cost an Arc::try_unwrap and an
-    // Event::clone per emitted event; and when no one sees the type: no
-    // stream reads the results and the stream does not forward them.
-    let output_events =
-        if stream.keeps_types || !emitted_events.is_empty() || (unread && !stream.forwards_outputs)
-        {
-            current_events
-        } else {
-            // Each copy comes off the bytes of the input event in force.
-            let cuts = evaluator::calls_cut();
-            let name = &stream.name_arc;
-            let renamed = current_events
-                .into_iter()
-                .filter_map(|e| renamed(e, name))
-                .collect();
-            stream.calls_cut += evaluator::calls_cut() - cuts;
-            renamed
-        };
+    // Skip rename + clone for the events an `.emit()` or a `.process()`
+    // made, which have their type, and when no one sees the type: no stream
+    // reads the results and they do not go out.
+    let output_events = if stream.keeps_types || (unread && stream.gives.is_none()) {
+        current_events
+    } else {
+        // Each copy comes off the bytes of the input event in force.
+        let cuts = evaluator::calls_cut();
+        let name = &stream.name_arc;
+        let renamed = current_events
+            .into_iter()
+            .filter_map(|e| renamed(e, name))
+            .collect();
+        stream.calls_cut += evaluator::calls_cut() - cuts;
+        renamed
+    };
+    if let Some(route) = &stream.gives {
+        let (cut, left_out) = (&mut stream.calls_cut, &mut stream.values_left_out);
+        route.give(&output_events, &mut given, cut, left_out);
+    }
 
     Ok(StreamProcessResult {
-        emitted_events,
+        given,
         output_events,
     })
 }

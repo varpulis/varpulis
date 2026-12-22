@@ -288,3 +288,17 @@ events:
 expect:
 Hot { sensor: "s1" }
 losses: none
+
+example: stream Readings = Reading
+says: Where a `.to()` stands: "Every reading goes to `readings` with its three
+  fields. One whose value is above 100 goes to `alerts.` and the name of its
+  sensor too, with the two fields of the `.select()`: the host gets two
+  outputs for it, in that order." a1 reads 20.0, a2 reads 120.0.
+events:
+@0s Reading { sensor: "a1", value: 20.0, battery: 90 }
+=> Readings { sensor: "a1", value: 20.0, battery: 90 }
+@1s Reading { sensor: "a2", value: 120.0, battery: 80 }
+=> Readings { sensor: "a2", value: 120.0, battery: 80 }
+=> Readings { sensor: "a2", value: 120.0 }
+end
+losses: none

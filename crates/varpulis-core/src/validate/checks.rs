@@ -1687,13 +1687,13 @@ fn check_connector_params(
                 }
 
                 // Check type match
+                let text = |value: &crate::ast::ConfigValue| value.as_string().is_some();
                 let type_ok = match def.param_type {
-                    builtins::ParamType::Str => matches!(
-                        param.value,
-                        crate::ast::ConfigValue::Str(_)
-                            | crate::ast::ConfigValue::Ident(_)
-                            | crate::ast::ConfigValue::Concat(_)
-                    ),
+                    // A concatenation joins strings.
+                    builtins::ParamType::Str => match &param.value {
+                        crate::ast::ConfigValue::Concat(parts) => parts.iter().all(text),
+                        value => text(value),
+                    },
                     builtins::ParamType::Int => {
                         matches!(param.value, crate::ast::ConfigValue::Int(_))
                     }

@@ -361,7 +361,9 @@ stream Hot = Reading
         "to",
         r#"## .to()
 
-Sends what the stream outputs to a connector: `.to(Connector, param: value, ...)`.
+Sends the events that reach it to a connector: `.to(Connector, param: value, ...)`. They go on to the operators after it, and a stream may have several.
+
+The topic is a string, a field (`topic: region`) or a concatenation (`topic: "alerts." + region`); without one, it is the one the connector declares. An event whose topic has no value is not sent, and counts in `values_left_out`.
 
 ```vpl
 connector Broker = mqtt(host: "localhost", port: 1883)

@@ -1399,27 +1399,6 @@ pub(super) fn stream_reads(program: &Program) -> StreamReads<'_> {
     (reads, outputs)
 }
 
-/// The types the results of streams carry in place of their names, each
-/// with the stream that gives it.
-///
-/// These are the type of an `.emit as T`, and each type an `emit` names in
-/// the functions a stream's `.process()` calls, when those events are its
-/// results ([`stream_results`]). A result of type `T` came from that
-/// stream: the validator refuses a type two streams give, and one that is
-/// another stream's name, so each type has one stream.
-pub fn emitted_types(program: &Program) -> std::collections::BTreeMap<String, String> {
-    let mut types = std::collections::BTreeMap::new();
-    for (stream, results) in stream_results(program) {
-        if results == Results::Name {
-            continue;
-        }
-        for ty in results.types(stream) {
-            types.insert(ty.to_string(), stream.to_string());
-        }
-    }
-    types
-}
-
 /// The types the results of streams carry in place of their names
 /// ([`stream_results`]): `.emit as Alert(...)` gives `Alert` events, and so
 /// does a function that runs `emit Alert(...)` in a stream's `.process()`.

@@ -114,7 +114,8 @@ stream reads the event's field of that name instead.
 A function's body, the branches of a `merge(...)` and every operator read
 it too: they read a field of that name before, which had no value. A
 function's parameters, and the names its body assigns, are its own and
-hide a constant of the same name.
+hide a constant of the same name. The parameters of a `connector`, of a
+`.from()` and of a `.to()` read it as well (`url: API_URL`).
 
 Some arguments are read once, when the program loads: a `.within()`, a
 window's size, slide and session gap, `.watermark(out_of_order: ...)`,
@@ -277,9 +278,11 @@ operation without one (`count() / count_distinct(k)` over no `k`), or a
 float past the floats (`sum(x)` over two readings of 1e308, and
 `1.0 / sum(x)` with it), is left out of the result and counted. A
 forecast whose expected wait is past the 64-bit integers leaves
-`forecast_time` out, and counts it. After a sequence, in an `.emit()` or
-a `.where()`, `collect(b.x)` counts each event of `b` it leaves out of its
-list for want of `x`, and `sum(b.x)` and the other numeric aggregates of
+`forecast_time` out, and counts it. An event whose `.to()` topic has no
+value is not given to the host by that `.to()`, and counts (see
+[The topic of a `.to()`](#the-topic-of-a-to)). After a sequence, in an
+`.emit()` or a `.where()`, `collect(b.x)` counts each event of `b` it leaves
+out of its list for want of `x`, and `sum(b.x)` and the other numeric aggregates of
 a closure each value they skip. It counts at each operator, so one event can count at several: a `.select()` field that a
 later `.emit()` reads again counts at both, and an event that several
 sliding windows hold counts at the aggregate of each. It counts in the
@@ -978,8 +981,9 @@ A loop past a bound is refused, and the error is on its `for` line.
 Each evaluation the engine makes (a `.where()` on one event, the fields of
 an `.emit()` or of a `.select()` on one event, the call of a `.process()`
 function, a sequence step's condition, a top-level variable's initial
-value, an alert's message, the line `.print()` writes for one event, the
-text `.log()` writes) runs under a budget:
+value, the topic of a `.to()` for one event, an alert's message, the line
+`.print()` writes for one event, the text `.log()` writes) runs under a
+budget:
 
 - **steps**: a step is a unit of work bounded by a constant. Each node of
   an expression evaluated, statement run, condition of an `if` or of an
@@ -1011,10 +1015,12 @@ reaches: their steps come off its steps, and the events they emit, held
 until it is done, come off its bytes at their whole size, the values in
 their fields included. So do the copies of events the engine makes and
 holds until it is done: an event a stream passes on under its own name,
-the output's copy of an event that something else still holds, the copy
-a `.score()` adds its fields to, the event a
-`.forecast()` makes with the fields of the event it forecasts on, the copy
-of a late event a side output takes. Every event emitted counts once until
+the output's copy of an event that something else still holds (each `.to()`
+of a stream but its last takes one), the copy a `.score()` adds its fields
+to, the event a `.forecast()` makes with the fields of the event it
+forecasts on, the copy of a late event a side output takes. So does the text
+of the topic a `.to()` computes, which goes out with its event. Every event
+emitted counts once until
 the input event is done, even if a later operator drops it; the events of
 an evaluation that is cut are not emitted and do not count. An `emit`
 statement emits only in a `.process()` call: elsewhere it builds its event
@@ -1028,7 +1034,8 @@ event has left.
 An evaluation that goes past its steps or its bytes, past what its input
 event has left, or would build a value nested deeper, is cut as a call
 nested too deep is: it has no value, the `.where()` and the `.select()`
-drop their event, the `.emit()` emits nothing, an alert's message is not
+drop their event, the `.emit()` emits nothing, a `.to()` gives the host
+nothing for that event, an alert's message is not
 logged, a text `.log()` writes is written as `null`, as are the value a
 `.print()` was writing and each after it in its line, and it counts in
 `calls_cut`. A copy past the bytes its input event has left is not made:
@@ -1043,7 +1050,7 @@ in `varpulis-runtime`).
 ## Connectors
 
 A `connector` names a broker or a service, `.from()` reads an event type from
-it, and `.to()` sends it what a stream emits:
+it, and `.to()` sends it the events of a stream that reach it:
 
 ```varpulis
 connector Broker = mqtt (
@@ -1219,17 +1226,81 @@ stream Alerts = DetectedPatterns
     .emit(
         alert_id: uuid(),
         severity: "high",
-        timestamp: now()
+        raised_at: now()
     )
     .to(AlertKafka)
 ```
 
-The engine sends nothing itself: it gives what the stream outputs to its host,
-with the connector and the topic of its `.to()`, and the host sends it. A
-topic is a string (`topic: "alerts.high"`), the same for every event. A field
-(`topic: region`) or a concatenation of strings and fields
-(`topic: "events-" + region`) loads, and the engine computes no topic from it:
-the host reads that the program names one that depends on the event
-(`SinkBinding::dynamic_topic`), and not which. To route by a field, emit the
-field, or write a stream for each topic. An event a `.to()` sends goes on to
-the operators after it.
+The engine sends nothing itself: it gives its host each event a `.to()` takes,
+with the connector and the topic it goes to, and the host sends it. See
+[What the host reads](connectors.md#what-the-host-reads).
+
+### Where a `.to()` stands
+
+A `.to()` takes the events that reach it, as they are there, and passes them
+on to the operators after it. Each `.to()` of a stream takes its own:
+
+```vpl
+connector Bus = nats (
+    url: "nats://localhost:4222",
+    topic: "readings"
+)
+
+event Reading:
+    sensor: str
+    value: float
+    battery: int
+
+stream Readings = Reading
+    .to(Bus)
+    .where(value > 100)
+    .select(sensor: sensor, value: value)
+    .to(Bus, topic: "alerts." + sensor)
+```
+
+Every reading goes to `readings` with its three fields. One whose value is
+above 100 goes to `alerts.` and the name of its sensor too, with the two
+fields of the `.select()`: the host gets two outputs for it, in that order.
+
+What a `.to()` takes carries the type the stream's results would have there:
+the stream's name, the `T` of an `.emit as T()` before it, or the type a
+function's `emit` gave it in a `.process()`.
+
+A stream with an `.emit()`, a `.process()` or a `.to()` gives the host its
+results, each once:
+
+- by its last `.to()`, when nothing after it changes them. `.print()`,
+  `.log()` and `.alert()` do not;
+- by no `.to()`, when it has none or when operators go on after its last one.
+  In `.to(Bus).where(x > 5)`, `Bus` gets every event, and what passes the
+  `.where()` is a result of the stream that names no connector: the host gets
+  it too, and decides where it goes.
+
+An event a `.to()` takes comes before what the operators after it make of it,
+and what one input event gives comes before what the next one gives. The end
+of the input gives everything in time order, and what has the same time in
+that order.
+
+### The topic of a `.to()`
+
+The topic is the one the `.to()` names, else the one its connector declares:
+`.to(AlertKafka)` goes to `alerts`. When neither names one, the host decides.
+
+A string (`topic: "alerts.high"`) is the topic of every event, and so is a
+[top-level constant](#variable-declaration). A field (`topic: region`) or a
+concatenation of strings and fields (`topic: "events-" + region`) is computed
+for each event, from the event as the `.to()` takes it. The event then decides
+it: one that starts with a string of the program stays under it, whatever the
+fields hold.
+
+A topic is text: a string gives it as it is, and an integer, a float or a
+boolean gives the text `to_string` writes for it (`topic: shard` on a `shard`
+of 3 gives `"3"`). Null, a list, a map, a timestamp and a duration give no
+text, and the topic has no value. A concatenation joins strings, so a part
+that the event does not carry, or that holds something other than a string,
+gives the topic no value.
+
+An event whose topic has no value is not given to the host by that `.to()`,
+whatever topic the connector declares, and counts in `values_left_out`. The
+operators after the `.to()`, and the streams that read this one, get it all
+the same.

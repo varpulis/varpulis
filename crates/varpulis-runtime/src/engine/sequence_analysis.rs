@@ -29,7 +29,7 @@
 
 use varpulis_core::ast::{Arg, Expr};
 
-use super::types::{RuntimeOp, SequenceMatchConfig, TopicSpec};
+use super::types::{RuntimeOp, SequenceMatchConfig};
 
 /// Analyze the downstream operators of a sequence stream and return which
 /// aliases need the expensive per-alias structures built.
@@ -42,9 +42,15 @@ pub(super) fn analyze_downstream_alias_needs(ops: &[RuntimeOp]) -> SequenceMatch
     for op in ops {
         visit_op(op, &mut cfg);
     }
-    cfg.all_timestamps = !ops
-        .iter()
-        .any(|op| matches!(op, RuntimeOp::Emit(_) | RuntimeOp::EmitExpr(_)));
+    // The match goes out as it is by a `.to()`, and to the streams below at
+    // the end, unless an `.emit()` comes first.
+    let first = ops.iter().find(|op| {
+        matches!(
+            op,
+            RuntimeOp::Emit(_) | RuntimeOp::EmitExpr(_) | RuntimeOp::To(_)
+        )
+    });
+    cfg.all_timestamps = matches!(first, None | Some(RuntimeOp::To(_)));
     cfg
 }
 
@@ -82,18 +88,15 @@ fn visit_op(op: &RuntimeOp, cfg: &mut SequenceMatchConfig) {
             }
         }
         RuntimeOp::Pattern(config) => visit_expr(&config.matcher, cfg),
-        RuntimeOp::To(config) => {
-            if let Some(TopicSpec::Dynamic(expr)) = &config.topic {
-                visit_expr(expr, cfg);
-            }
-        }
 
         // --- Operators with no downstream-readable expressions -----------------
         // `WhereClosure` is an opaque boxed `Fn` and cannot be introspected; a
         // sequence filter compiled to a closure never reads the `_events_`/`_agg_`
         // structures (it filters raw captured events), so skipping it is safe.
-        // `Emit` only carries source-field names / literals, not expressions.
+        // `Emit` only carries source-field names / literals, not expressions,
+        // and so does the topic of a `To`.
         RuntimeOp::WhereClosure(_)
+        | RuntimeOp::To(_)
         | RuntimeOp::Window(_)
         | RuntimeOp::PartitionedWindow(_)
         | RuntimeOp::PartitionedSlidingCountWindow(_)

@@ -136,7 +136,8 @@ pub struct LossCounters {
     /// than [`crate::MAX_VALUE_DEPTH`] levels. A `.where()` or a `.pattern()`
     /// matcher that dropped its events, an `.emit()` or a `.process()` that
     /// emitted nothing, a sequence step's condition that matched nothing, an
-    /// alert not logged, a `.print()` value and each after it in its line, or
+    /// alert not logged, an event a `.to()` did not give the host for want of
+    /// its topic, a `.print()` value and each after it in its line, or
     /// a `.log()` text, written as `null`. The whole evaluation fails, not
     /// only the part that was cut, so no `coalesce` or `is_null` turns it into
     /// a value. A line in the log says why, at most every ten seconds per
@@ -144,7 +145,8 @@ pub struct LossCounters {
     ///
     /// It counts too each event the engine did not copy because the copy
     /// went past the bytes its input event had left (ADR-009): an event a
-    /// stream passes on under its own name, the output's copy, the copy a
+    /// stream passes on under its own name, the output's copy (each `.to()`
+    /// of a stream but the last takes one), the copy a
     /// `.score()` makes, the event a `.forecast()` makes with the fields of
     /// the event it forecasts on, the copy a side output takes. That event
     /// goes no further.
@@ -167,6 +169,12 @@ pub struct LossCounters {
     /// the floats or has no value (`sum(x)` over two readings of 1e308, and
     /// `1.0 / sum(x)` with it), and each `forecast_time` a forecast left
     /// out because its expected wait is past the 64-bit integers.
+    ///
+    /// It counts too each event a `.to()` did not give the host because the
+    /// topic it computes had no value: a field the event does not carry, or
+    /// that holds null, a list, a map, a timestamp or a duration, and in a
+    /// concatenation anything but a string. The operators after the `.to()`
+    /// and the streams below read that event.
     ///
     /// It counts in the stream whose operator evaluated the expression,
     /// whatever that operator is: a `.where()`, a `.having()`, a sequence
@@ -408,25 +416,43 @@ impl LossCounters {
 pub struct SourceBinding {
     pub connector_name: String,
     pub event_type: String,
+    /// The topic the `.from()` names, else the one its connector declares:
+    /// `None` when neither names one, or when the one named has no text (a
+    /// duration, a list).
     pub topic_override: Option<String>,
-    /// Extra parameters from .from() (e.g., client_id, qos) — excludes topic
+    /// The other parameters of the `.from()` (e.g. client_id, qos), each as
+    /// text: a string as it is, a number or a boolean as `to_string` writes
+    /// it, and a duration or a list as the program writes it.
     pub extra_params: HashMap<String, String>,
 }
 
-/// Sink connector binding from a stream's `.to()` declaration.
+/// Sink connector binding from a stream's `.to()` declaration: what an
+/// embedding host needs to publish an event the `.to()` takes.
 ///
-/// What an embedding host needs to publish an output event: which stream it
-/// came from, which connector it was routed to, and the topic when the
-/// program named one statically. A topic computed per event
-/// (`dynamic_topic`) is not resolved here; the host reads it from the event.
+/// [`crate::Engine::sink_bindings`] gives one for each `.to()` of the
+/// program, and `varpulis-engine`'s `Emit` the one its event goes by, which
+/// then holds the topic of that event.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SinkBinding {
+    /// The stream the `.to()` is written in.
     pub stream: String,
+    /// The connector it names.
     pub connector_name: String,
-    /// Static topic from `.to(connector, topic: "...")`, if any.
+    /// The topic the `.to()` names, else the one its connector declares:
+    /// `None` when neither names one, for the host to decide. A topic the
+    /// program computes for each event (`dynamic_topic`) is `None` in the
+    /// list of the program's `.to()`s, whatever the connector declares, and
+    /// the text computed for its event in an `Emit`.
     pub topic: Option<String>,
-    /// The topic is an expression evaluated per event.
+    /// Whether the program computes the topic for each event, from a field
+    /// or a concatenation of strings and fields. The event's fields then
+    /// decide it: a host checks it as it checks what comes from outside.
     pub dynamic_topic: bool,
+    /// The other parameters of the `.to()` (e.g. qos, method), each as text,
+    /// as [`SourceBinding::extra_params`] gives those of a `.from()`. A
+    /// credential the program writes there is one of them.
+    pub extra_params: HashMap<String, String>,
 }
 
 /// Named SASE+ pattern definition
@@ -458,13 +484,15 @@ pub struct StreamDefinition {
     /// last `.process()` calls ([`varpulis_core::validate::results`]). The
     /// streams below it read them. Set at load.
     pub carries: Box<[Arc<str>]>,
-    /// Whether its results are the events its last `.process()` makes,
-    /// which keep the types their `emit` names: the end of its pipeline
-    /// passes them on without giving them its name.
+    /// Whether its results have their type as they are made: the events of
+    /// its last `.process()`, which keep the types their `emit` names, or
+    /// those of its `.emit()`. The end of its pipeline passes them on
+    /// without giving them its name.
     pub keeps_types: bool,
-    /// Whether its results reach the output when it emits nothing: it has
-    /// a `.process()` or a `.to()`. Set at load from its operators.
-    pub forwards_outputs: bool,
+    /// The way its results go out: `None` when they do not, the stream
+    /// having no `.emit()`, no `.process()` and no `.to()`. Set at load from
+    /// its operators ([`super::output::place`]).
+    pub gives: Option<Arc<super::output::Route>>,
     pub source: RuntimeSource,
     /// What the stream runs. A path that changes them places its
     /// `.aggregate()`s anew ([`Self::place_aggregates`]).
@@ -612,8 +640,9 @@ pub struct SequenceMatchConfig {
     /// Aliases read as `alias.event_type` and its kin. The match event then
     /// carries each captured event's type.
     pub event_type_aliases: FxHashSet<String>,
-    /// The stream has no `.emit()`: its match events go on as they are to
-    /// the streams that read it, which may read any alias's time or type.
+    /// The match events go on as they are: to the streams that read this
+    /// one, which may read any alias's time or type, when it has no
+    /// `.emit()`, and to the host when a `.to()` stands before its `.emit()`.
     pub all_timestamps: bool,
 }
 
@@ -655,9 +684,9 @@ pub enum RuntimeOp {
     Pattern(PatternConfig),
     /// Process with expression: `.process(expr)` - evaluates for side effects (emit)
     Process(varpulis_core::ast::Expr),
-    /// `.to(ConnectorName)`: the host sends that connector what the stream
-    /// outputs
-    To(ToConfig),
+    /// `.to(ConnectorName)`: the host sends that connector the events that
+    /// reach it, which go on
+    To(super::output::To),
     /// Trend aggregation via Hamlet engine (replaces Sequence for this stream)
     TrendAggregate(TrendAggregateConfig),
     /// ONNX model scoring: extract input fields, run inference, add output fields
@@ -786,26 +815,6 @@ pub struct ScoreConfig {
     pub batch_size: usize,
 }
 
-/// Topic specification for `.to()` operations — static or dynamic
-#[allow(dead_code)]
-pub enum TopicSpec {
-    /// Static topic string resolved at compile time (current behavior)
-    Static(String),
-    /// Dynamic topic resolved per event from an expression
-    Dynamic(varpulis_core::ast::Expr),
-}
-
-/// Configuration for .to() connector routing
-#[allow(dead_code)]
-pub struct ToConfig {
-    pub connector_name: String,
-    /// Topic specification: static string, dynamic expression, or None (use connector default)
-    pub topic: Option<TopicSpec>,
-    /// Extra parameters from .to() (e.g., client_id, qos) — excludes topic
-    #[allow(dead_code)]
-    pub extra_params: HashMap<String, String>,
-}
-
 /// Configuration for select/projection operation
 pub struct SelectConfig {
     /// Fields to include: (output_name, expression) with pre-interned names.
@@ -813,17 +822,19 @@ pub struct SelectConfig {
 }
 
 /// Result of processing a stream
+#[derive(Default)]
 pub struct StreamProcessResult {
-    /// Events produced by `.emit()`, for the output and the streams below
-    pub emitted_events: Vec<SharedEvent>,
-    /// Output events to feed to dependent streams (with stream name as event_type)
+    /// What goes out to the host, in order: the events its `.to()`s took,
+    /// and its results when they go out.
+    pub given: Vec<super::output::Outgoing>,
+    /// The stream's results, for the streams that read it.
     pub output_events: Vec<SharedEvent>,
 }
 
 impl StreamProcessResult {
     /// What `next` gave, after what this one holds.
     pub(super) fn take(&mut self, next: Self) {
-        self.emitted_events.extend(next.emitted_events);
+        self.given.extend(next.given);
         self.output_events.extend(next.output_events);
     }
 }
