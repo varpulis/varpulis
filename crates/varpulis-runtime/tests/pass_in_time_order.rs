@@ -1493,9 +1493,9 @@ stream Q1 = G1
     .emit(n: x.n, g: x.g)
 ";
 
-/// The pass after the event at 195 s gives the first window of `U1`, and
-/// closes the window of `M0` its events fill, in the same call, with or
-/// without the absence.
+/// The event at 195 s gives the first window of `U1`, and closes the window
+/// of `M0` that its events fill, in the same call, with or without the
+/// absence.
 #[test]
 fn one_event_at_a_time_a_window_below_one_whose_events_go_on_closes_in_the_same_call() {
     let input = vec![

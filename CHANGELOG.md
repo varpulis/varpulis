@@ -1518,7 +1518,9 @@ the snapshot. This holds for the snapshots this version writes.
   have passed closes, in time order, then the streams read the event. Last, a
   wait that the event itself started behind the clocks completes, its
   deadline passed already. The order is the same in every program, whatever
-  its other streams are, one event at a time and in batches.
+  its other streams are, one event at a time and in batches. With an idle
+  grace, what a quiet type held back comes after the event being read when
+  the grace runs out.
 - So what a window or an absence gives comes before the event that ended it,
   for the output and for a stream that reads both. In
 

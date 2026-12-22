@@ -41,7 +41,9 @@ may never happen.
   moves its type's clock, every window and absence the clocks have passed
   closes, then the streams read the event. So over `Load =
   Login.window(10s).aggregate(n: count())`, `Load as l -> Login as x` pairs
-  each count with the login that ended its window.
+  each count with the login that ended its window. With an idle grace, what
+  a quiet type held back comes after the event being read when the grace
+  runs out: the wall clock moves that type, not the event.
 - Events come one at a time, as `varpulis simulate` and a Vejas detect unit
   feed them, or in batches: a batch gives what its events give one at a
   time, the same results at the same times and in the same order. The timers
@@ -180,11 +182,12 @@ may never happen.
   than three gaps past the last event of the key's last session.
 - A key's session window, opened by the key's first event or by its first
   event after the key was forgotten, takes no event stamped more than two
-  gaps before the clock at that moment: such an event is late. Only a
-  chain of events out of order reaches that far and joins a session:
-  events of the key, each at most a gap before the earliest so far. One
-  event cannot, since an event that opens a session is at most a gap
-  behind the clock, and one that joins it at most a gap before that.
+  gaps before the clock that the events before that one had reached: such
+  an event is late. Only a chain of events out of order reaches that far
+  and joins a session: events of the key, each at most a gap before the
+  earliest so far. One event cannot, since an event that opens a session
+  is at most a gap behind the clock, and one that joins it at most a gap
+  before that.
   Without `.partition_by()`, nothing is forgotten and there is no such
   bound.
 - A stream with no `.emit()`, `.to()` or `.process()` sends nothing to the
