@@ -430,10 +430,16 @@ fn one_or_zero(e: &Expr) -> Expr {
 
 /// Whether `e` is a literal of one value.
 fn is_plain(e: &Expr) -> bool {
-    matches!(
-        e,
-        Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Duration(_) | Expr::Timestamp(_)
-    )
+    match e {
+        Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Duration(_) | Expr::Timestamp(_) => {
+            true
+        }
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => matches!(**expr, Expr::Int(_) | Expr::Float(_)),
+        _ => false,
+    }
 }
 
 const fn compares(op: BinOp) -> bool {
