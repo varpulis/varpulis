@@ -244,6 +244,17 @@ and then to build it. Each search pays for the string and for the
 pattern, which a search walks however short the string is; a pattern
 longer than the string is not searched for.
 
+### A type that holds a `float` is paid for by the value
+
+An integer bound to a parameter, a result or a variable declared `float`
+becomes one. When the type holds the `float` further in, `[float]` or a
+struct, the value is gone through: a step for every four elements, entries or
+fields, and for each 256 bytes of a field's name, whatever the size of the
+type. The types that a function declares are read once, when the program
+loads, and one that holds no `float` costs nothing. That of a `let` or a `var`
+in a lambda's block is read each time the block runs, a step for each type
+written in it: one for `[float]`, two for `{str: int}`.
+
 ### Alert messages
 
 `.alert(message: "... {field} ...")` puts each field's text in place of its

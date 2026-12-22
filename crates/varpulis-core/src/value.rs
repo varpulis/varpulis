@@ -176,6 +176,20 @@ impl Value {
         }
     }
 
+    /// The integer this number equals: 2 for 2 and for 2.0, as `2 == 2.0`.
+    /// None for a float with a fraction or past the integers, which
+    /// [`Self::as_int`] truncates or refuses, and for any other value.
+    ///
+    /// Whatever the engine takes as an integer is read with it: an index, the
+    /// bounds of `range()`, the operands of `&`.
+    pub fn as_exact_int(&self) -> Option<i64> {
+        match self {
+            Self::Int(n) => Some(*n),
+            Self::Float(f) => crate::arith::integral(*f),
+            _ => None,
+        }
+    }
+
     /// Extracts a float value, coercing integers by widening.
     pub const fn as_float(&self) -> Option<f64> {
         match self {

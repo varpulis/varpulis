@@ -40,6 +40,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use varpulis_core::ast::*;
+use varpulis_core::floats::Floats;
 use varpulis_core::span::Spanned;
 use varpulis_core::validate::args::TOPIC;
 use varpulis_core::validate::names::{of_the_events, of_the_steps};
@@ -71,7 +72,9 @@ pub(crate) fn propagate(mut program: Program) -> ParseResult<Program> {
         counting: Cell::new(true),
         overflow: Cell::new(None),
     };
-    gather(&mut program.statements, &mut substitution)?;
+    let mut floats = Floats::default();
+    floats.add(&program);
+    gather(&mut program.statements, &floats, &mut substitution)?;
     substitution.counting.set(false);
     if substitution.known.is_empty() {
         return Ok(program);
@@ -157,9 +160,14 @@ impl Substitution {
 }
 
 /// The top-level `let` and `const` values that are literals once the earlier
-/// constants are in: each declaration holds its value so. A name declared
-/// `var` anywhere is left out.
-fn gather(statements: &mut [Spanned<Stmt>], substitution: &mut Substitution) -> ParseResult<()> {
+/// constants are in, each as its declared type holds it: 5.0 for
+/// `const N: float = 5` ([`Floats`]). Each declaration holds its value so. A
+/// name declared `var` anywhere is left out.
+fn gather(
+    statements: &mut [Spanned<Stmt>],
+    floats: &Floats,
+    substitution: &mut Substitution,
+) -> ParseResult<()> {
     let mutable: HashSet<String> = statements
         .iter()
         .filter_map(|s| match &s.node {
@@ -173,14 +181,14 @@ fn gather(statements: &mut [Spanned<Stmt>], substitution: &mut Substitution) -> 
         .collect();
     let nothing = Bound::default();
     for s in statements {
-        let (name, declared) = match &mut s.node {
+        let (name, ty, declared) = match &mut s.node {
             Stmt::VarDecl {
                 mutable: false,
                 name,
+                ty,
                 value,
-                ..
             }
-            | Stmt::ConstDecl { name, value, .. } => (name, value),
+            | Stmt::ConstDecl { name, ty, value } => (name, ty, value),
             _ => continue,
         };
         if mutable.contains(name.as_str()) {
@@ -193,10 +201,13 @@ fn gather(statements: &mut [Spanned<Stmt>], substitution: &mut Substitution) -> 
         // Arithmetic on a duration, or on an integer and a float, which the
         // optimizer leaves as written, is evaluated by the rule a duration
         // argument is read with: `const W = 2 * 5s` holds `10s`.
-        let value = match measure(&value) {
+        let mut value = match measure(&value) {
             Some(_) => value,
             None => varpulis_core::validate::args::literal(&value).unwrap_or(value),
         };
+        if let Some(ty) = ty {
+            floats.hold_literal(&mut value, ty);
+        }
         declared.clone_from(&value);
         match measure(&value) {
             Some((depth, nodes)) => {

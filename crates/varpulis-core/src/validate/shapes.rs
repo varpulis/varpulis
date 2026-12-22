@@ -39,9 +39,15 @@ impl Fields {
     /// The type `field` is declared with, when the event holds no list in
     /// it whichever of its types it has.
     pub(super) fn never_a_list(&self, field: &str) -> Option<&Type> {
+        self.declared_as(field, |ty| !may_be_a_list(ty))
+    }
+
+    /// The type `field` is declared with, when each of the event's types
+    /// declares it with one that `is` looked for.
+    pub(super) fn declared_as(&self, field: &str, is: fn(&Type) -> bool) -> Option<&Type> {
         let mut first = None;
         for ty in self.declared(field) {
-            let ty = ty.filter(|ty| !may_be_a_list(ty))?;
+            let ty = ty.filter(|ty| is(ty))?;
             first.get_or_insert(ty);
         }
         first
@@ -56,13 +62,6 @@ impl Fields {
     /// Whether one of the event's types is declared with `field`.
     pub(super) fn declares(&self, field: &str) -> bool {
         self.declared(field).flatten().next().is_some()
-    }
-
-    /// Whether each of the event's types declares `field` with a type that
-    /// `is` one looked for.
-    pub(super) fn declared_as(&self, field: &str, is: &dyn Fn(&Type) -> bool) -> bool {
-        let mut types = self.declared(field).peekable();
-        types.peek().is_some() && types.all(|ty| ty.is_some_and(is))
     }
 
     /// What each of the event's types declares `field` with.
@@ -109,6 +108,16 @@ fn may_be_a_list(ty: &Type) -> bool {
         | Type::Null
         | Type::Map(..)
         | Type::Record(_) => false,
+    }
+}
+
+/// Whether no value of type `ty` is a string. JSON writes a timestamp and a
+/// duration as one, and a named type may be an alias of one.
+pub(super) fn is_no_string(ty: &Type) -> bool {
+    use Type::{Array, Bool, Float, Int, Map, Optional, Tuple};
+    match ty {
+        Optional(inner) => is_no_string(inner),
+        ty => matches!(ty, Int | Float | Bool | Array(_) | Tuple(_) | Map(..)),
     }
 }
 
@@ -418,13 +427,13 @@ impl<'p> Shape<'p> {
         &self,
         source: Option<&str>,
         field: &str,
-        is: &dyn Fn(&Type) -> bool,
+        is: fn(&Type) -> bool,
     ) -> bool {
         let read = |(name, _): &&(&str, _)| source.is_none_or(|source| source == *name);
         let declares = |event: &&Rc<Self>| event.fields.declares(field);
         let read = self.joined.iter().filter(read).map(|(_, event)| event);
         let mut read = read.filter(declares).peekable();
-        read.peek().is_some() && read.all(|event| event.fields.declared_as(field, is))
+        read.peek().is_some() && read.all(|event| event.fields.declared_as(field, is).is_some())
     }
 
     /// Whether the event holds the names it was given and no other. One of a

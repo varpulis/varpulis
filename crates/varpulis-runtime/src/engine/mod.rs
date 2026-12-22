@@ -50,6 +50,7 @@ pub use types::{
 // Re-export internal types for use within the engine module
 use types::{RuntimeOp, RuntimeSource, StreamDefinition, WindowType};
 use varpulis_core::ast::{ConfigItem, Program, Stmt};
+use varpulis_core::floats::Floats;
 use varpulis_core::validate::support::{check_engine_support, EngineSupport};
 use varpulis_core::validate::ValidationResult;
 use varpulis_core::{time_range, Value};
@@ -86,6 +87,9 @@ pub struct Engine {
     pub(super) variables: FxHashMap<String, Value>,
     /// Tracks which variables are declared as mutable (var vs let)
     pub(super) mutable_vars: FxHashSet<String>,
+    /// The types the program names that hold a `float`: what comes in, and
+    /// what the program makes, is held to them.
+    pub(super) floats: Arc<Floats>,
     /// What each evaluation of the program's expressions may spend.
     pub(super) eval_budget: EvalBudget,
     /// What each input event may spend across the evaluations it causes.
@@ -229,6 +233,7 @@ impl Engine {
             configs: FxHashMap::default(),
             variables: FxHashMap::default(),
             mutable_vars: FxHashSet::default(),
+            floats: Arc::default(),
             eval_budget: EvalBudget::DEFAULT,
             event_budget: EvalBudget::EVENT_DEFAULT,
             source_bindings: Vec::new(),
@@ -585,6 +590,8 @@ impl Engine {
         // its stream compiles, so one declared below would have no value
         // there (H38).
         let mut declared = output::DeclaredTopics::default();
+        let mut floats = Floats::clone(&self.floats);
+        floats.add(program);
         for stmt in &program.statements {
             match &stmt.node {
                 Stmt::PatternDecl {
@@ -601,7 +608,7 @@ impl Engine {
                     ret,
                     body,
                 } => {
-                    let user_fn = UserFunction {
+                    let mut user_fn = UserFunction {
                         name: name.clone(),
                         params: params
                             .iter()
@@ -610,6 +617,8 @@ impl Engine {
                         return_type: ret.clone(),
                         body: body.clone(),
                     };
+                    let f = &mut user_fn;
+                    floats.name_function(&mut f.params, &mut f.return_type, &mut f.body);
                     info!(
                         "Registered function: {}({} params)",
                         name,
@@ -632,6 +641,7 @@ impl Engine {
                 _ => {}
             }
         }
+        self.floats = Arc::new(floats);
         // The types each stream's results carry, as the validator reads
         // them.
         let results = varpulis_core::validate::results::stream_results(program);
@@ -1588,6 +1598,7 @@ impl Engine {
     /// emitted is collected like the output of a batch.
     pub fn flush_watermark_sync(&mut self) -> Result<(), error::EngineError> {
         let _budget = budget::enter(self.eval_budget);
+        let _floats = evaluator::enter_types(&self.floats);
         let _outside = budget::begin_input(None);
         if self.idle_grace.is_some() {
             self.advance_quiet_sources(std::time::Instant::now());
@@ -1642,6 +1653,7 @@ impl Engine {
     /// after it that would have come late.
     pub fn flush_end_of_input_sync(&mut self) -> Result<(), error::EngineError> {
         let _budget = budget::enter(self.eval_budget);
+        let _floats = evaluator::enter_types(&self.floats);
         let _outside = budget::begin_input(None);
         self.close_windows_sync(dispatch::CloseAt::EndOfInput)
     }

@@ -10,6 +10,7 @@ use super::builtins::{
 use super::scope::*;
 use super::suggest::did_you_mean;
 use super::{args, Constant, Diagnostic, RelatedSpan, Severity, Validator};
+use crate::arith::integral;
 use crate::ast::*;
 use crate::span::Span;
 
@@ -291,6 +292,7 @@ pub(super) fn one_name(v: &mut Validator, message: String, hint: String, span: S
 // ---------------------------------------------------------------------------
 
 pub fn pass2_semantic(v: &mut Validator, program: &Program) {
+    super::declared::check_extends(v, program);
     for stmt in &program.statements {
         let span = stmt.span;
         match &stmt.node {
@@ -358,6 +360,7 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
         }
     }
     super::at_load::check_unread_streams(v, program);
+    super::at_load::check_floats_of_filters(v, program);
     super::at_load::check_pattern_partitions(v, program);
     super::names::check_stream_circles(v, program);
     super::session_reads::check_session_reads(v, program);
@@ -866,10 +869,9 @@ fn check_stream_ops(
                 // at compile time; report it here too so `varpulis check`
                 // agrees with what running the program will do. A join takes no
                 // count, whatever its size.
-                let size = super::args::literal(&args.duration);
-                if let (Some(Expr::Int(count)), false) =
-                    (size, matches!(source, StreamSource::Join(_)))
-                {
+                let count = super::args::count(&args.duration);
+                let count = count.filter(|_| !matches!(source, StreamSource::Join(_)));
+                if let Some(count) = count {
                     if count <= 0 {
                         v.emit(
                             Severity::Error,
@@ -1696,9 +1698,11 @@ fn check_connector_params(
                         crate::ast::ConfigValue::Concat(parts) => parts.iter().all(text),
                         value => text(value),
                     },
-                    builtins::ParamType::Int => {
-                        matches!(param.value, crate::ast::ConfigValue::Int(_))
-                    }
+                    builtins::ParamType::Int => match param.value {
+                        crate::ast::ConfigValue::Int(_) => true,
+                        crate::ast::ConfigValue::Float(f) => integral(f).is_some(),
+                        _ => false,
+                    },
                     builtins::ParamType::Bool => {
                         matches!(param.value, crate::ast::ConfigValue::Bool(_))
                     }

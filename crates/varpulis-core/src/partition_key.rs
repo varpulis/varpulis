@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::arith::integral;
 use crate::value::{FxIndexMap, Value};
 
 /// Put before the text of a key that is not a string, in a snapshot, which
@@ -273,14 +274,6 @@ fn read_sized(text: &str) -> Option<(&str, &str)> {
     let (length, rest) = text.split_once(':')?;
     let length: usize = length.parse().ok()?;
     Some((rest.get(..length)?, rest.get(length..)?))
-}
-
-/// The integer a float equals, when it is integral and an `i64` holds it.
-fn integral(f: f64) -> Option<i64> {
-    // Every i64 lies in [-2^63, 2^63), and every float in that range with
-    // no fraction converts to one exactly.
-    (f.fract() == 0.0 && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f))
-        .then_some(f as i64)
 }
 
 impl fmt::Display for PartitionKey {

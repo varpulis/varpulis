@@ -1387,6 +1387,6 @@ stream Spread = A
     assert_eq!(out.len(), 1, "{out:?}");
     assert_eq!(out[0]["k"], "ok");
     assert_eq!(out[0]["low"], 1.0);
-    assert_eq!(out[0]["doubled"], serde_json::json!([2, 4, 6]));
+    assert_eq!(out[0]["doubled"], serde_json::json!([2.0, 4.0, 6.0]));
     assert_eq!(program.losses().filters_without_value, 2);
 }

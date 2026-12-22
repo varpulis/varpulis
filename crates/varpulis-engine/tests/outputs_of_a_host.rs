@@ -1375,6 +1375,19 @@ fn a_parameter_the_load_warns_about_is_given() {
     assert_eq!(hook.params[1], color);
 }
 
+/// A parameter that is an integer takes a float that equals one.
+#[test]
+fn an_integer_parameter_takes_a_constant_declared_float() {
+    for (port, warned) in [("1883", false), ("1883.0", false), ("1883.5", true)] {
+        let vpl = format!(
+            "const PORT: float = {port}\nconnector Bus = mqtt(host: \"h\", port: PORT)\n\n\
+             stream S = T\n    .to(Bus, topic: \"t\")\n"
+        );
+        let warnings = Program::check_with_warnings(&vpl).unwrap().join("\n");
+        assert_eq!(warnings.contains("W081"), warned, "{port}: {warnings}");
+    }
+}
+
 /// A topic that no event could have, and a constant that is no literal, are
 /// refused where they are written, in a `connector`, a `.from()` and a
 /// `.to()`: `check` says it, and `compile` with the same words.
@@ -1419,6 +1432,23 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
             "`topic: \"in.\" + SITE`: the constant `SITE` is not a literal a parameter can hold",
             PER_TO,
         ),
+        (
+            "connector Bus = nats(url: \"nats://h\")\nevent T:\n    n: int?\n\
+             stream S = T\n    .to(Bus, topic: \"shard-\" + n)\n",
+            "5:14",
+            "`topic: \"shard-\" + n`: `+` joins strings, and `n` is declared `int?`",
+            "a topic calls no function: give its text a name in the operator before the `.to()`, \
+             `n_text: to_string(n)`, and join that name",
+        ),
+        (
+            "connector Bus = nats(url: \"nats://h\")\n\
+             stream S = T\n    .to(Bus, qos: 1, topic: \"at.\" + timestamp)\n    .emit(n: n)\n",
+            "3:22",
+            "`topic: \"at.\" + timestamp`: `+` joins strings, and `timestamp` is the time of the \
+             event, an integer",
+            "a topic calls no function: give its text a name in the operator before the `.to()`, \
+             `timestamp_text: to_string(timestamp)`, and join that name",
+        ),
     ] {
         let said = format!("{place}: error[E061] {why}\n  hint: {hint}");
         for refused in [
@@ -1429,6 +1459,32 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
             let error = refused.unwrap_err().to_string();
             assert!(error.contains(&said), "{vpl}wanted {said}\ngot {error}");
         }
+    }
+}
+
+/// A field that may hold a string is joined, and one alone is the topic
+/// whatever number it is declared: JSON writes a timestamp and a duration as
+/// strings, and one of the types of a merge may declare one.
+#[test]
+fn a_topic_joins_the_fields_that_may_be_strings() {
+    let types = "type Name = str\nevent A:\n    s: str\n    o: str?\n    t: timestamp\n    \
+                 d: duration\n    a: Name\n    n: int\n    b: str\nevent B:\n    b: bool\n";
+    for (source, topic, given) in [
+        ("A", "\"x.\" + s", "x.v"),
+        ("A", "\"x.\" + o", "x.v"),
+        ("A", "\"x.\" + t", "x.v"),
+        ("A", "\"x.\" + d", "x.v"),
+        ("A", "\"x.\" + a", "x.v"),
+        ("A", "\"x.\" + other", "x.v"),
+        ("merge(A, B)", "\"x.\" + b", "x.v"),
+        ("A", "n", "7"),
+    ] {
+        let vpl = format!("{HEAD}{types}stream S = {source}\n    .to(Bus, topic: {topic})\n");
+        let event = event("A@1000 s=v o=v t=v d=v a=v b=v other=v n=7");
+        let emits = compile(&vpl).feed(event).unwrap();
+        let sinks = emits.iter().map(|emit| emit.sink.as_ref().unwrap());
+        let topics: Vec<_> = sinks.map(|sink| sink.topic.as_deref()).collect();
+        assert_eq!(topics, [Some(given)], "{vpl}");
     }
 }
 

@@ -29,7 +29,7 @@
 
 use super::args::{self, render};
 use super::calls::{values_given, At, Mode, Use};
-use super::values::NO_VALUE;
+use super::values::{is_no_integer, NO_VALUE, WRITE_AN_INTEGER};
 use super::{builtins, Severity, Validator};
 use crate::ast::{Arg, BinOp, Expr, Stmt, StreamOp, UnaryOp};
 use crate::span::{Span, Spanned};
@@ -315,7 +315,7 @@ fn bare_field(v: &mut Validator, e: &Expr, at: At<'_, '_>, place: &str, span: Sp
         },
         _ => return,
     };
-    if at.declared_as(v, e, &|ty| is_a(ty, &[Type::Bool])) {
+    if at.declared_as(v, e, |ty| is_a(ty, &[Type::Bool])) {
         return;
     }
     let field = render(e);
@@ -619,7 +619,7 @@ pub(super) fn operation(
     let beside = |e: &Expr, kinds: Kinds, other: Kinds| {
         let a_number = |ty: &Type| is_a(ty, &[Type::Int, Type::Float]);
         let declared = within.field(v, e).is_some_and(|(event, field)| {
-            !event.made_here && event.fields.declared_as(field, &a_number)
+            !event.made_here && event.fields.declared_as(field, a_number).is_some()
         });
         if other == Kinds::DURATION && declared {
             Kinds::NUMBER
@@ -723,15 +723,22 @@ pub(super) fn unary(
     v.emit_with_hint(Severity::Error, span, NO_VALUE, message, hint);
 }
 
-/// E062 on `e`, what a `for` goes through, when that is a list, a map or a
-/// number on no event: the `for` runs no pass.
-pub(super) fn gone_through(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
+/// E062 on `e`, what the `for` of `var` goes through, when that is a list, a
+/// map or an integer on no event: the `for` runs no pass.
+pub(super) fn gone_through(v: &mut Validator, var: &str, e: &Expr, at: At<'_, '_>, span: Span) {
+    let written = quoted(e);
+    let what = format!("`for {var} in {}` runs no pass", written.trim_matches('`'));
+    if is_no_integer(e) {
+        let message = format!("{what}: {written} is no 64-bit integer, and a loop counts to one");
+        let hint = WRITE_AN_INTEGER.to_string();
+        v.emit_with_hint(Severity::Error, span, NO_VALUE, message, hint);
+        return;
+    }
     let kinds = of(v, e, at);
     let taken = Kinds::LIST.or(Kinds::MAP).or(Kinds::NUMBER);
     if !at.judged() || kinds.meets(taken) || kinds.is_never() {
         return;
     }
-    let written = quoted(e);
     let hint = if kinds == Kinds::STRING {
         let i = || Expr::Ident("i".to_string());
         let places = Expr::Range {
@@ -749,10 +756,8 @@ pub(super) fn gone_through(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Sp
     } else {
         "a `for` goes through a list, `for x in xs:`, or counts, `for i in 0..10:`".to_string()
     };
-    let message = format!(
-        "the `for` runs no pass: {written} is {kinds}, where a `for` takes a list, a map or an \
-         integer"
-    );
+    let message =
+        format!("{what}: {written} is {kinds}, where a `for` takes a list, a map or an integer");
     v.emit_with_hint(Severity::Error, span, NO_VALUE, message, hint);
 }
 
@@ -1013,11 +1018,7 @@ const MS: u64 = 1_000_000;
 /// the time a match took, or a number made of those: a millisecond for
 /// `b.timestamp - a.timestamp`, a second for a thousandth of it.
 fn unit(e: &Expr) -> Option<u64> {
-    let whole = |e: &Expr| match args::literal(e) {
-        Some(Expr::Int(n)) => u64::try_from(n).ok().filter(|n| *n > 0),
-        Some(Expr::Float(f)) if (1.0..1e15).contains(&f) && f.fract() == 0.0 => Some(f as u64),
-        _ => None,
-    };
+    let whole = |e: &Expr| u64::try_from(args::count(e)?).ok().filter(|n| *n > 0);
     match e {
         Expr::Ident(name)
         | Expr::Member { member: name, .. }

@@ -133,6 +133,9 @@ const MAX_RETRIES = 3
 const API_URL = "https://api.example.com"
 ```
 
+One declared `float` holds a float: `const LIMIT: float = 5` is 5.0
+([An Integer in a `float`](types.md#an-integer-in-a-float)).
+
 A top-level `let` or `const` whose value is a literal (or folds to one, like
 `let limit = base * 2`) is what a stream reads under that name, anywhere in
 the program, above or below its declaration:
@@ -945,7 +948,9 @@ its name, with as many arguments as it has parameters:
 `calculate_total(price, 3)`. An argument may carry the name of the parameter
 at its place, `calculate_total(price: cost, quantity: 3)`: arguments are read
 in order. A built-in function is a method too, `name.upper()` for
-`upper(name)`; a function of the program is not. A call
+`upper(name)`; a function of the program is not. A parameter and a result
+declared `float` are floats: `calculate_total(12, 3)` is 36.0
+([An Integer in a `float`](types.md#an-integer-in-a-float)). A call
 of a function that does not exist (E050), or with other arguments or other
 names than it takes (E051), an aggregate with nothing to compute from
 (E053), as in `.having(count() > 2)`, and the events of a step read in the
@@ -1257,7 +1262,10 @@ budget:
   `replace` replaces, a comparison `unique` makes) and each 256 bytes
   read, hashed, compared or copied, the pattern of a search included each
   time it is searched for. Matching a regular expression is the one
-  exception. 1 000 000 by default.
+  exception. A list or a map given to a parameter, a result or a variable
+  whose type holds a `float` (`xs: [float]`) is
+  [gone through](types.md#an-integer-in-a-float), a step for every four
+  values in it. 1 000 000 by default.
 - **bytes**: each value it builds pays what it allocates before it is
   built: a string its bytes, a list its own allocation and 24 bytes a
   slot, a map its own allocation and an entry for each key, an emitted
@@ -1503,3 +1511,10 @@ match of a sequence, the field `x` of the step `a` is `a_x`. On the match of a
 join, a topic reads a field by its bare name, from the first source that
 carries it: name another source's in a `.select()` before the `.to()`,
 `.select(site: Badge.site)` for `topic: "site." + site`.
+
+Nor does a concatenation join a field that holds no string (E061). Where
+`shard` is declared `int`, `float` or `bool`, or as a list, a tuple or a map,
+`topic: "shard-" + shard` is refused, and so is `topic: "at-" + timestamp`
+everywhere: the time of an event is an integer. A topic calls no function:
+name the text in the operator before the `.to()`,
+`.emit(shard_text: to_string(shard))`, and join that name.

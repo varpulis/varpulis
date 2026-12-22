@@ -20,6 +20,7 @@
 //! A topic is read there too, by [`topic_parts`], for the validator and for
 //! the engine.
 
+use crate::arith::integral;
 use crate::ast::{Arg, BinOp, ConfigValue, Expr, StreamSource, UnaryOp};
 
 /// The longest duration the engine holds, in nanoseconds: an `i64`, about
@@ -100,6 +101,16 @@ pub fn literal(expr: &Expr) -> Option<Expr> {
             .map(Expr::Duration),
         Quantity::Int(n) => i64::try_from(n).ok().map(Expr::Int),
         Quantity::Float(f) => f.is_finite().then_some(Expr::Float(f)),
+    }
+}
+
+/// How many events a window counts, or slides by: `100`, `5 * 2`, `2.0`.
+/// `None` for a fraction, and for what is no number.
+pub fn count(expr: &Expr) -> Option<i64> {
+    match literal(expr)? {
+        Expr::Int(n) => Some(n),
+        Expr::Float(f) => integral(f),
+        _ => None,
     }
 }
 

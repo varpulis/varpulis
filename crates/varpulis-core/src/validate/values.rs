@@ -38,6 +38,9 @@ use crate::{arith, Value};
 
 /// An operation that has no value.
 pub(super) const NO_VALUE: &str = "E062";
+/// The hint on a number that is read as an integer and equals none.
+pub(super) const WRITE_AN_INTEGER: &str =
+    "write an integer, here or in the constant that gives this value";
 /// `is` with anything but `null` on its right.
 const IS_TAKES_NULL: &str = "E063";
 /// `==` or `!=` with `null`.
@@ -284,24 +287,51 @@ const fn is_arithmetic(op: BinOp) -> bool {
     )
 }
 
+/// Whether `e` is a number that equals no 64-bit integer.
+pub(super) fn is_no_integer(e: &Expr) -> bool {
+    number(e).is_some_and(|number| number.as_exact_int().is_none())
+}
+
+/// The number that a literal, or arithmetic on some, gives.
+fn number(e: &Expr) -> Option<Value> {
+    use BinOp::{Add, Div, Mod, Mul, Pow, Sub};
+    match e {
+        Expr::Int(_) | Expr::Float(_) => literal(e),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => arith::negate(&number(expr)?),
+        Expr::Binary {
+            op: op @ (Add | Sub | Mul | Div | Mod | Pow),
+            left,
+            right,
+        } => arith::binary(*op, &number(left)?, &number(right)?),
+        _ => None,
+    }
+}
+
 /// Why `left op right`, two literals, has no value.
 fn why(op: BinOp, left: &Value, right: &Value) -> &'static str {
+    use BinOp::{BitAnd, BitOr, BitXor, Shl, Shr};
+    if matches!(op, BitAnd | BitOr | BitXor | Shl | Shr) {
+        return match (left.as_exact_int(), right.as_exact_int()) {
+            (Some(_), Some(by)) if matches!(op, Shl | Shr) && !(0..64).contains(&by) => {
+                "an integer shifts by 0 to 63 places"
+            }
+            (Some(_), Some(_)) => "the result is past the 64-bit integers",
+            _ => "the bit operators take two integers",
+        };
+    }
     match (op, left, right) {
         (BinOp::Div | BinOp::Mod, _, Value::Int(0)) => "a division by zero has no value",
         (BinOp::Div | BinOp::Mod, _, Value::Float(f)) if *f == 0.0 => {
             "a division by zero has no value"
         }
         (BinOp::Div | BinOp::Mod, _, Value::Duration(0)) => "a division by zero has no value",
-        (BinOp::Shl | BinOp::Shr, Value::Int(_), Value::Int(by)) if !(0..64).contains(by) => {
-            "an integer shifts by 0 to 63 places"
-        }
         (BinOp::Pow, Value::Int(0), Value::Int(exponent)) if *exponent < 0 => {
             "zero to a power below zero has no value"
         }
         (_, Value::Int(_), Value::Int(_)) => "the result is past the 64-bit integers",
-        (BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr, _, _) => {
-            "the bit operators take two integers"
-        }
         // `powf` of a number below zero to a power that is not whole.
         (BinOp::Pow, base, Value::Float(exponent))
             if base.as_float().is_some_and(|b| b < 0.0) && exponent.fract() != 0.0 =>
@@ -453,7 +483,7 @@ pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
                         WITHOUT_A_VALUE.to_string(),
                     );
                 }
-            } else {
+            } else if !refused {
                 kinds::operation(v, e, (left, *op, right), within, span);
             }
             if matches!(op, BinOp::And | BinOp::Or) {

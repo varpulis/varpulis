@@ -170,7 +170,7 @@ impl<'p> Body<'p> {
                 self.value(v, iter, Use::Read, span);
                 if v.diagnostics.len() == said {
                     let anywhere = Reads::anywhere();
-                    kinds::gone_through(v, iter, self.at(&anywhere), span);
+                    kinds::gone_through(v, var, iter, self.at(&anywhere), span);
                 }
                 self.names.insert(var);
                 self.of_a_for.insert(var);

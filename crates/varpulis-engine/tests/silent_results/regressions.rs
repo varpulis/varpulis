@@ -836,15 +836,15 @@ fn a_number_and_a_string_are_two_window_keys() {
 }
 
 /// windows-aggregations.md, "Partitioned Windows": a result carries its
-/// key under the key field's name, as the key's value, an integral float as
-/// the int. An aggregate of that name takes the key's place, so
-/// `k: last(k)` keeps the event's own value; Vejas's window detects write
+/// key under the key field's name, as the first event of the window holds
+/// it. An aggregate of that name takes the key's place, so `k: last(k)`
+/// gives it as the last one does; Vejas's window detects write
 /// `ip: last(ip)` over `.partition_by(ip)`.
 #[test]
 fn an_aggregate_named_like_the_key_takes_its_place() {
     let events = [
         ("A", 0, r#""k":7.0"#),
-        ("A", 1, r#""k":7.0"#),
+        ("A", 1, r#""k":7"#),
         ("A", 20, r#""k":8.5"#),
     ];
     let results = |aggregate: &str, emit: &str| {
@@ -857,14 +857,14 @@ fn an_aggregate_named_like_the_key_takes_its_place() {
     assert_eq!(
         results("n: count()", "k: k, n: n"),
         vec![
-            serde_json::json!({"k": 7, "n": 2}),
+            serde_json::json!({"k": 7.0, "n": 2}),
             serde_json::json!({"k": 8.5, "n": 1}),
         ]
     );
     assert_eq!(
         results("k: last(k), n: count()", "k: k, n: n"),
         vec![
-            serde_json::json!({"k": 7.0, "n": 2}),
+            serde_json::json!({"k": 7, "n": 2}),
             serde_json::json!({"k": 8.5, "n": 1}),
         ]
     );
