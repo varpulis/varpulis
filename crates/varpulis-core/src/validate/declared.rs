@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
-use crate::ast::{Program, Stmt};
+use crate::ast::{Field, Program, Stmt};
 use crate::types::Type;
 
 /// The event types a program declares.
@@ -42,12 +42,16 @@ impl Declared {
             }
             let place = declared.events.len();
             declared.places.insert(name.clone(), place);
+            // `[int]?`, which the parser keeps as a list and an option.
+            let ty = |f: &Field| match (f.optional, &f.ty) {
+                (true, ty) if !matches!(ty, Type::Optional(_)) => {
+                    Type::Optional(Box::new(ty.clone()))
+                }
+                (_, ty) => ty.clone(),
+            };
             declared.events.push(Event {
                 names: fields.iter().map(|f| f.name.clone()).collect(),
-                types: fields
-                    .iter()
-                    .map(|f| (f.name.clone(), f.ty.clone()))
-                    .collect(),
+                types: fields.iter().map(|f| (f.name.clone(), ty(f))).collect(),
                 extends: extends.clone(),
             });
         }
@@ -85,6 +89,14 @@ impl Declared {
             .map(String::as_str)
             .filter(|name| seen.insert(*name))
             .collect()
+    }
+
+    /// The names of the fields of `event` that its declaration does not let
+    /// be missing: `x: int`, and not `x: int?`.
+    pub(super) fn required(&self, event: &str) -> Vec<&str> {
+        let mut names = self.names(event);
+        names.retain(|name| !matches!(self.field(event, name), Some(Type::Optional(_))));
+        names
     }
 
     /// The set of `event` alone; `None` when it is not declared.
@@ -137,7 +149,6 @@ impl Types {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::ast::Field;
     use crate::span::Spanned;
 
     fn event(name: &str, extends: Option<&str>, fields: &[(&str, Type)]) -> Spanned<Stmt> {

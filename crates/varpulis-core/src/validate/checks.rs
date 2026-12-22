@@ -6,9 +6,10 @@ use super::builtins::{
     self, ParamContext, AGGREGATE_FUNCTIONS, AGGREGATE_REQUIRES_FIELD, AGGREGATE_REQUIRES_TWO_ARGS,
     ALERT_PARAMS, LOG_PARAMS, WATERMARK_PARAMS,
 };
+use super::bodies::ONE_NAME;
 use super::scope::*;
 use super::suggest::did_you_mean;
-use super::{RelatedSpan, Severity, Validator};
+use super::{Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::*;
 use crate::span::Span;
 
@@ -22,6 +23,7 @@ use crate::span::Span;
 const MAX_COUNT_WINDOW_EVENTS: u64 = 10_000_000;
 
 pub fn pass1_declarations(v: &mut Validator, program: &Program) {
+    let mut values: HashMap<&str, &Expr> = HashMap::new();
     for stmt in &program.statements {
         let span = stmt.span;
         match &stmt.node {
@@ -149,23 +151,28 @@ pub fn pass1_declarations(v: &mut Validator, program: &Program) {
                         .insert(name.clone(), PatternInfo { span });
                 }
             }
-            Stmt::VarDecl { name, mutable, .. } => {
-                v.symbols.variables.insert(
-                    name.clone(),
-                    VarInfo {
-                        span,
-                        mutable: *mutable,
-                    },
-                );
-            }
-            Stmt::ConstDecl { name, .. } => {
-                v.symbols.variables.insert(
-                    name.clone(),
-                    VarInfo {
-                        span,
-                        mutable: false,
-                    },
-                );
+            Stmt::VarDecl { name, value, .. } | Stmt::ConstDecl { name, value, .. } => {
+                let mutable = matches!(stmt.node, Stmt::VarDecl { mutable: true, .. });
+                if let Some(first) = v.symbols.variables.get(name) {
+                    // The same line written twice says one thing.
+                    if first.mutable != mutable || values.get(name.as_str()) != Some(&value) {
+                        let first = first.span;
+                        one_name(
+                            v,
+                            format!("`{name}` is declared twice, and the program reads one value"),
+                            "rename one of them".to_string(),
+                            span,
+                            first,
+                        );
+                    }
+                } else {
+                    values.insert(name, value);
+                    let declared = VarInfo { span, mutable };
+                    v.symbols.variables.insert(name.clone(), declared);
+                    if !mutable && is_literal(value) {
+                        v.constants.insert(name.clone(), span);
+                    }
+                }
             }
             Stmt::TypeDecl { name, fields, .. } => {
                 if let Some(prev) = v.symbols.types.get(name) {
@@ -195,6 +202,43 @@ pub fn pass1_declarations(v: &mut Validator, program: &Program) {
             _ => {}
         }
     }
+}
+
+/// Whether `e` is a literal: the parser puts a constant that holds one in the
+/// place of its name.
+fn is_literal(e: &Expr) -> bool {
+    match e {
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::Duration(_)
+        | Expr::Timestamp(_) => true,
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => matches!(**expr, Expr::Int(_) | Expr::Float(_)),
+        Expr::Array(items) => items.iter().all(is_literal),
+        Expr::Map(entries) => entries.iter().all(|(_, value)| is_literal(value)),
+        _ => false,
+    }
+}
+
+/// E018 on a name that says two things: the one of `span`, and the one
+/// declared at `first`.
+pub(super) fn one_name(v: &mut Validator, message: String, hint: String, span: Span, first: Span) {
+    v.diagnostics.push(Diagnostic {
+        severity: Severity::Error,
+        span,
+        message,
+        code: Some(ONE_NAME),
+        hint: Some(hint),
+        related: vec![RelatedSpan {
+            span: first,
+            message: "declared here first".to_string(),
+        }],
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -262,6 +306,7 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
                 }
             }
             Stmt::Assignment { name, .. } => check_assignment(v, name, span),
+            Stmt::Config { name, .. } => check_config(v, name, span),
             _ => {}
         }
     }
@@ -271,6 +316,26 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
     super::session_reads::check_session_reads(v, program);
     super::names::check_result_types(v, program);
     super::names::check_stream_pattern_names(v, program);
+}
+
+/// W106 on a `config` block: the engine keeps its values for the program it
+/// is built into, and reads none.
+fn check_config(v: &mut Validator, name: &str, span: Span) {
+    let hint = if builtins::is_known_connector_type(name) {
+        format!(
+            "declare the connection, `connector Name = {name} (...)`, and name it in a \
+             `.from()` or a `.to()`"
+        )
+    } else {
+        "take it out, unless the program that the engine is built into reads it".to_string()
+    };
+    v.emit_with_hint(
+        Severity::Warning,
+        span,
+        "W106",
+        format!("no stream and no connector reads the block `config {name}`"),
+        hint,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -482,6 +547,24 @@ fn check_stream_ops(
     let names_given = |op: &StreamOp| matches!(op, StreamOp::Select(_) | StreamOp::Aggregate(_));
     let of_the_source = ops.iter().position(names_given).unwrap_or(ops.len());
 
+    // What keeps its events by the key of `.partition_by()`. A join refuses
+    // one (E016).
+    let by_key = |op: &StreamOp| {
+        matches!(
+            op,
+            StreamOp::Window(_)
+                | StreamOp::Aggregate(_)
+                | StreamOp::TrendAggregate(_)
+                | StreamOp::FollowedBy(_)
+        )
+    };
+    let reads_a_key = ops.iter().any(by_key)
+        || matches!(
+            source,
+            StreamSource::Sequence(_) | StreamSource::AllWithAlias { .. } | StreamSource::Join(_)
+        )
+        || matches!(source, StreamSource::Ident(name) if v.symbols.patterns.contains_key(name));
+
     for (op_idx, op) in ops.iter().enumerate() {
         // Use per-operation op_span if available, fall back to stream declaration op_span
         let op_span = op_spans.get(op_idx).copied().unwrap_or(span);
@@ -671,7 +754,7 @@ fn check_stream_ops(
             }
 
             // --- Operation ordering ---
-            StreamOp::Having(expr) => {
+            StreamOp::Having(_) => {
                 if !seen_aggregate {
                     v.emit_with_hint(
                         Severity::Error,
@@ -681,7 +764,6 @@ fn check_stream_ops(
                         "add .aggregate(...) before .having()".to_string(),
                     );
                 }
-                check_boolean_expr(v, expr, ".having()", op_span);
             }
             StreamOp::Aggregate(items) => {
                 if seen_aggregate {
@@ -766,6 +848,16 @@ fn check_stream_ops(
                         "W002",
                         ".partition_by() after .window() — partitioning should come before windowing".to_string(),
                         "move .partition_by() before .window() for correct behavior".to_string(),
+                    );
+                } else if !reads_a_key {
+                    v.emit_with_hint(
+                        Severity::Warning,
+                        op_span,
+                        "W002",
+                        ".partition_by() partitions nothing here: a window, an aggregate or a \
+                         sequence keeps its events by the key, and the stream has none"
+                            .to_string(),
+                        "remove it, or write the .window() it is for after it".to_string(),
                     );
                 }
                 // A partition key is resolved per *incoming* event, so only a
@@ -933,7 +1025,6 @@ fn check_stream_ops(
 
             // --- Expression type checks ---
             StreamOp::Where(expr) => {
-                check_boolean_expr(v, expr, ".where()", op_span);
                 if op_idx <= of_the_source {
                     check_expr_field_refs(v, expr, &alias_to_event, op_span);
                     check_bare_ident_refs(
@@ -1340,8 +1431,11 @@ fn check_bare_ident_refs(
             if builtins::is_known_function(name) {
                 return;
             }
-            // Skip boolean literals and common constants
-            if matches!(name.as_str(), "true" | "false" | "null") {
+            // Skip boolean literals and common constants, and the words
+            // refused for them (E055)
+            if matches!(name.as_str(), "true" | "false" | "null")
+                || super::given::meant_for(name).is_some()
+            {
                 return;
             }
             // Skip enrich built-in variables
@@ -1468,104 +1562,6 @@ fn check_bare_ident_refs(
 }
 
 // ---------------------------------------------------------------------------
-// Expression type checks
-// ---------------------------------------------------------------------------
-
-fn check_boolean_expr(v: &mut Validator, expr: &Expr, context: &str, span: Span) {
-    match expr {
-        // Literal non-bools are errors
-        Expr::Int(_)
-        | Expr::Float(_)
-        | Expr::Str(_)
-        | Expr::Array(_)
-        | Expr::Map(_)
-        | Expr::Null
-        | Expr::Duration(_)
-        | Expr::Timestamp(_) => {
-            v.emit_with_hint(
-                Severity::Error,
-                span,
-                "E060",
-                format!(
-                    "{} condition must be a boolean expression, got {} literal",
-                    context,
-                    literal_type_name(expr)
-                ),
-                "use a comparison like field > value or a boolean expression".to_string(),
-            );
-        }
-        // Bare identifier is not a boolean condition (except true/false)
-        Expr::Ident(name) if !matches!(name.as_str(), "true" | "false") => {
-            v.emit_with_hint(
-                Severity::Warning,
-                span,
-                "W061",
-                format!(
-                    "{context} condition is a bare identifier '{name}', expected a boolean expression"
-                ),
-                format!(
-                    "use a comparison like {name} > value or {name} == value"
-                ),
-            );
-        }
-        // Member access alone is not a boolean condition
-        Expr::Member {
-            expr: inner,
-            member,
-        } => {
-            if let Expr::Ident(obj) = inner.as_ref() {
-                v.emit_with_hint(
-                    Severity::Warning,
-                    span,
-                    "W061",
-                    format!(
-                        "{context} condition is a field access '{obj}.{member}', expected a boolean expression"
-                    ),
-                    format!(
-                        "use a comparison like {obj}.{member} > value or {obj}.{member} == value"
-                    ),
-                );
-            }
-        }
-        // Arithmetic expressions are suspicious
-        Expr::Binary { op, .. }
-            if matches!(
-                op,
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow
-            ) =>
-        {
-            v.emit_with_hint(
-                Severity::Warning,
-                span,
-                "W060",
-                format!(
-                    "{} condition is an arithmetic expression ({}), expected boolean",
-                    context,
-                    op.as_str()
-                ),
-                "use a comparison operator (==, !=, <, >, <=, >=)".to_string(),
-            );
-        }
-        _ => {} // Bool literal, comparison, logical, call — all ok
-    }
-}
-
-const fn literal_type_name(expr: &Expr) -> &'static str {
-    match expr {
-        Expr::Int(_) => "integer",
-        Expr::Float(_) => "float",
-        Expr::Str(_) => "string",
-        Expr::Bool(_) => "boolean",
-        Expr::Null => "null",
-        Expr::Duration(_) => "duration",
-        Expr::Timestamp(_) => "timestamp",
-        Expr::Array(_) => "array",
-        Expr::Map(_) => "map",
-        _ => "expression",
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Connector parameter validation
 // ---------------------------------------------------------------------------
 
@@ -1577,6 +1573,8 @@ fn check_connector_params(
     op_name: &str,
     span: Span,
 ) {
+    let names = params.iter().map(|param| param.name.as_str());
+    given_twice(v, op_name, names, span);
     let schema = match builtins::connector_params_for_type(connector_type) {
         Some(s) => s,
         None => return, // unknown connector type — skip validation for forward compat
@@ -1699,6 +1697,7 @@ fn check_named_params(
     context: &str,
     span: Span,
 ) {
+    given_twice(v, context, args.iter().map(|arg| arg.name.as_str()), span);
     for arg in args {
         if !valid.contains(&arg.name.as_str()) {
             let suggestion = did_you_mean(&arg.name, valid);
@@ -1708,6 +1707,33 @@ fn check_named_params(
                 "E080",
                 format!("unknown parameter '{}' for {}", arg.name, context),
                 format!("valid parameters: {}{}", valid.join(", "), suggestion),
+            );
+        }
+    }
+}
+
+/// E080 on a name that `names`, the arguments of `context`, give twice: one
+/// of the two is read.
+fn given_twice<'a>(
+    v: &mut Validator,
+    context: &str,
+    names: impl Iterator<Item = &'a str>,
+    span: Span,
+) {
+    let context = if context.starts_with('.') {
+        format!("`{context}`")
+    } else {
+        format!("the {context}")
+    };
+    let mut seen = BTreeSet::new();
+    for name in names {
+        if !seen.insert(name) {
+            v.emit_with_hint(
+                Severity::Error,
+                span,
+                "E080",
+                format!("{context} is given `{name}:` twice"),
+                "give each argument once".to_string(),
             );
         }
     }

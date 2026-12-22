@@ -4,7 +4,10 @@
 //! Every statement, source, operator and expression is visited: a kind of
 //! one added to the syntax does not compile until the walk says what it
 //! holds. The calls are checked on the way ([`super::calls`]), where
-//! [`super::shapes`] says what an expression can read.
+//! [`super::shapes`] says what an expression can read, and so are the
+//! conditions, the operands and the operations, by what each can be
+//! ([`super::kinds`]). The statements of a function are read by
+//! [`super::bodies`].
 //!
 //! An operation on two literals that has no value has none on every event:
 //! `9223372036854775807 + 1` is past the 64-bit integers,
@@ -21,72 +24,62 @@
 //! side with no match but its key, so `Payment.status == null` kept no
 //! unmatched order.
 
-use super::calls::{self, At, Use};
+use std::collections::BTreeSet;
+
+use super::calls::{self, At, Mode, Use};
+use super::kinds::WITHOUT_A_VALUE;
 use super::shapes::{Reads, Shapes};
-use super::{args, given, Severity, Validator};
+use super::{args, bodies, given, kinds, results, Severity, Validator};
 use crate::ast::{
-    Arg, BinOp, Expr, FollowedByClause, Program, SelectItem, Stmt, StreamOp, UnaryOp,
+    Arg, BinOp, Expr, FollowedByClause, Program, SelectItem, Stmt, StreamOp, StreamSource, UnaryOp,
 };
-use crate::span::Span;
+use crate::span::{Span, Spanned};
 use crate::{arith, Value};
 
-/// An operation on literals that has no value.
-const NO_VALUE: &str = "E062";
+/// An operation that has no value.
+pub(super) const NO_VALUE: &str = "E062";
 /// `is` with anything but `null` on its right.
 const IS_TAKES_NULL: &str = "E063";
 /// `==` or `!=` with `null`.
 const COMPARED_WITH_NULL: &str = "E064";
+/// Two values under one name, of which one is kept ([`super::outputs`]).
+const GIVEN_TWICE: &str = "E049";
 
 /// The checks of every expression of `program`.
 pub(super) fn check_program(v: &mut Validator, program: &Program) {
-    let shapes = Shapes::of(program, &v.declared);
+    let shapes = Shapes::of(program, v);
+    let emitting = results::functions_that_emit(program);
     for stmt in &program.statements {
-        statement(v, &shapes, &stmt.node, stmt.span);
+        statement(v, &shapes, &emitting, stmt);
     }
 }
 
-fn statement(v: &mut Validator, shapes: &Shapes<'_>, stmt: &Stmt, span: Span) {
-    // A function is called for any event, and a statement of the program
-    // for none: what a name of theirs holds is not looked at.
-    let anywhere = Reads::anywhere();
-    let at = At::of(&anywhere);
-    match stmt {
+/// The checks of `stmt`, a statement of the program, where the functions of
+/// `emitting` reach an `emit`.
+fn statement(
+    v: &mut Validator,
+    shapes: &Shapes<'_>,
+    emitting: &BTreeSet<&str>,
+    stmt: &Spanned<Stmt>,
+) {
+    let span = stmt.span;
+    let decided = kinds::decided(v, &stmt.node);
+    let at_of = |reads| At::of(reads).decided(decided);
+    match &stmt.node {
+        // A statement of the program is computed for no event: what a name
+        // of theirs holds is not looked at.
         Stmt::VarDecl { value, .. }
         | Stmt::ConstDecl { value, .. }
-        | Stmt::Assignment { value, .. }
-        | Stmt::Expr(value)
-        | Stmt::Return(Some(value)) => expr(v, value, at, span),
-        Stmt::FnDecl { body, .. } => block(v, shapes, body),
-        Stmt::While { cond, body } => {
-            expr(v, cond, at, span);
-            block(v, shapes, body);
+        | Stmt::Assignment { value, .. } => {
+            let anywhere = Reads::anywhere();
+            expr(v, value, at_of(&anywhere).using(Use::Given(None)), span);
         }
-        Stmt::For { iter, body, .. } => {
-            expr(v, iter, at, span);
-            block(v, shapes, body);
-        }
-        Stmt::If {
-            cond,
-            then_branch,
-            elif_branches,
-            else_branch,
+        Stmt::FnDecl {
+            name, params, body, ..
         } => {
-            expr(v, cond, at, span);
-            for (c, _) in elif_branches {
-                expr(v, c, at, span);
-            }
-            block(v, shapes, then_branch);
-            for (_, branch) in elif_branches {
-                block(v, shapes, branch);
-            }
-            if let Some(branch) = else_branch {
-                block(v, shapes, branch);
-            }
-        }
-        Stmt::Emit { fields, .. } => {
-            for field in fields {
-                expr(v, &field.value, at, span);
-            }
+            let named = params.iter().map(|p| p.name.as_str());
+            bodies::parameters(v, &format!("function '{name}'"), named, span);
+            bodies::check(v, params, body, emitting, decided);
         }
         Stmt::StreamDecl {
             name,
@@ -95,9 +88,22 @@ fn statement(v: &mut Validator, shapes: &Shapes<'_>, stmt: &Stmt, span: Span) {
             op_spans,
             ..
         } => {
-            let reads = shapes.stream(name, source, ops);
+            let reads = shapes.stream(v, name, source, ops);
             for (e, reads) in &reads.source {
-                expr(v, e, At::of(reads), span);
+                let at = at_of(reads);
+                let place = match (reads, source) {
+                    (Reads::Step(step), _) => step.place(),
+                    (Reads::Event(_), StreamSource::IdentWithFilterAndAlias { name, .. }) => {
+                        format!("the `where` of '{name}'")
+                    }
+                    (Reads::Event(_), _) => "the `.where()` of a branch".to_string(),
+                    (Reads::Item(_) | Reads::AtLoad, _) => {
+                        expr(v, e, at, span);
+                        continue;
+                    }
+                };
+                let narrow = matches!(source, StreamSource::IdentWithFilterAndAlias { .. });
+                filter(v, e, if narrow { at.narrow() } else { at }, &place, span);
             }
             for key in &reads.keys {
                 let written = key.at.and_then(|at| op_spans.get(at));
@@ -105,7 +111,7 @@ fn statement(v: &mut Validator, shapes: &Shapes<'_>, stmt: &Stmt, span: Span) {
             }
             for (i, (op, reads)) in ops.iter().zip(&reads.ops).enumerate() {
                 let op_span = op_spans.get(i).copied().unwrap_or(span);
-                let at = At::of(reads);
+                let at = at_of(reads);
                 match op {
                     StreamOp::Select(items) => {
                         for item in items {
@@ -130,9 +136,23 @@ fn statement(v: &mut Validator, shapes: &Shapes<'_>, stmt: &Stmt, span: Span) {
                             expr(v, e, at.using(Use::Given(None)), op_span);
                         }
                     }
+                    StreamOp::Where(e) => {
+                        let place = match reads {
+                            Reads::Step(step) => step.place(),
+                            _ => "the `.where()`".to_string(),
+                        };
+                        filter(v, e, at, &place, op_span);
+                    }
+                    StreamOp::Having(e) => filter(v, e, at, "the `.having()`", op_span),
                     op => {
                         for e in op.expressions() {
-                            expr(v, e, at, op_span);
+                            match reads {
+                                // The `where` of a `->` or of a `.not()`.
+                                Reads::Step(step) => {
+                                    filter(v, e, at.narrow(), &step.place(), op_span);
+                                }
+                                _ => expr(v, e, at, op_span),
+                            }
                         }
                     }
                 }
@@ -163,17 +183,19 @@ fn statement(v: &mut Validator, shapes: &Shapes<'_>, stmt: &Stmt, span: Span) {
             partition_by,
             ..
         } => {
-            for (filter, reads) in &shapes.pattern(pattern) {
-                expr(v, filter, At::of(reads), span);
+            for (e, reads) in &shapes.pattern(pattern) {
+                if let Reads::Step(step) = reads {
+                    filter(v, e, at_of(reads), &step.place(), span);
+                }
             }
             for item in pattern.items() {
                 if let Some(trend) = &item.monotonic {
                     let event = Reads::Event(shapes.event(&item.event_type));
-                    given::check_field(v, trend.field(), At::of(&event), span);
+                    given::check_field(v, trend.field(), at_of(&event), span);
                 }
             }
             for e in within.iter().chain(partition_by.iter()) {
-                expr(v, e, At::of(&Reads::AtLoad), span);
+                expr(v, e, at_of(&Reads::AtLoad), span);
             }
         }
         Stmt::ConnectorDecl { .. }
@@ -182,16 +204,28 @@ fn statement(v: &mut Validator, shapes: &Shapes<'_>, stmt: &Stmt, span: Span) {
         | Stmt::TypeDecl { .. }
         | Stmt::Config { .. }
         | Stmt::Import { .. }
-        | Stmt::ImportWasmFn { .. }
-        | Stmt::Return(None)
+        | Stmt::ImportWasmFn { .. } => {}
+        // The grammar reads these in the body of a function alone.
+        Stmt::Expr(_)
+        | Stmt::If { .. }
+        | Stmt::For { .. }
+        | Stmt::While { .. }
+        | Stmt::Return(_)
         | Stmt::Break
-        | Stmt::Continue => {}
+        | Stmt::Continue
+        | Stmt::Emit { .. } => {
+            bodies::check(v, &[], std::slice::from_ref(stmt), emitting, decided);
+        }
     }
 }
 
-fn block(v: &mut Validator, shapes: &Shapes<'_>, body: &[crate::span::Spanned<Stmt>]) {
-    for s in body {
-        statement(v, shapes, &s.node, s.span);
+/// The checks of `e`, the condition of `place` ([`kinds::filter`]).
+fn filter(v: &mut Validator, e: &Expr, at: At<'_, '_>, place: &str, span: Span) {
+    let said = v.diagnostics.len();
+    expr(v, e, at, span);
+    let refused = |d: &super::Diagnostic| d.severity == Severity::Error;
+    if !v.diagnostics[said..].iter().any(refused) {
+        kinds::filter(v, e, at, place, span);
     }
 }
 
@@ -315,9 +349,24 @@ fn is_takes_null(v: &mut Validator, e: &Expr, span: Span) {
     );
 }
 
+/// The checks of the sides of an `is` that [`is_takes_null`] refuses: a name
+/// on its right, `None` in `x is None`, is said with it.
+fn compared_with_another(
+    v: &mut Validator,
+    left: &Expr,
+    right: &Expr,
+    within: At<'_, '_>,
+    span: Span,
+) {
+    expr(v, left, within, span);
+    if !matches!(right, Expr::Ident(_)) {
+        expr(v, right, within, span);
+    }
+}
+
 /// The checks of `e`, read where `at` says, and of every expression it
 /// holds.
-fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
+pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
     let said = v.diagnostics.len();
     calls::check(v, e, at, span);
     let refused = v.diagnostics.len() > said;
@@ -327,20 +376,21 @@ fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
     let within = at.within(v, e, refused);
     match e {
         Expr::Binary { op, left, right } => {
-            if is_arithmetic(*op) {
-                if let (Some(l), Some(r)) = (literal(left), literal(right)) {
-                    if arith::binary(*op, &l, &r).is_none() {
-                        v.emit_with_hint(
-                            Severity::Error,
-                            span,
-                            NO_VALUE,
-                            format!("`{}` has no value: {}", args::render(e), why(*op, &l, &r)),
-                            "an expression with no value drops every event in a `.where()` \
-                             and leaves its field out of every `.emit()`"
-                                .to_string(),
-                        );
-                    }
+            if let (Some(l), Some(r)) = (literal(left), literal(right)) {
+                if is_arithmetic(*op) && arith::binary(*op, &l, &r).is_none() {
+                    v.emit_with_hint(
+                        Severity::Error,
+                        span,
+                        NO_VALUE,
+                        format!("`{}` has no value: {}", args::render(e), why(*op, &l, &r)),
+                        WITHOUT_A_VALUE.to_string(),
+                    );
                 }
+            } else {
+                kinds::operation(v, e, (left, *op, right), within, span);
+            }
+            if matches!(op, BinOp::And | BinOp::Or) {
+                kinds::operands(v, e, *op, at, span);
             }
             if matches!(op, BinOp::Eq | BinOp::NotEq)
                 && (matches!(**left, Expr::Null) || matches!(**right, Expr::Null))
@@ -368,6 +418,7 @@ fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
             }
             if *op == BinOp::Is && !matches!(**right, Expr::Null) {
                 is_takes_null(v, e, span);
+                return compared_with_another(v, left, right, within, span);
             }
             expr(v, left, within, span);
             expr(v, right, within, span);
@@ -380,8 +431,7 @@ fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
         {
             is_takes_null(v, e, span);
             if let Expr::Binary { left, right, .. } = &**inner {
-                expr(v, left, within, span);
-                expr(v, right, within, span);
+                compared_with_another(v, left, right, within, span);
             }
         }
         Expr::Unary { op, expr: inner } => {
@@ -402,14 +452,21 @@ fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
                     span,
                     NO_VALUE,
                     format!("`{}` has no value: {what}", args::render(e)),
-                    "an expression with no value drops every event in a `.where()` and \
-                     leaves its field out of every `.emit()`"
-                        .to_string(),
+                    WITHOUT_A_VALUE.to_string(),
                 );
+            } else if *op == UnaryOp::Not {
+                kinds::negated(v, inner, within, span);
+            } else {
+                kinds::unary(v, e, (*op, inner), within, span);
             }
             expr(v, inner, within, span);
         }
         Expr::Call { func, args } => {
+            if let (Mode::Item(_), Expr::Ident(name), Some(Arg::Positional(value))) =
+                (at.mode, func.as_ref(), args.first())
+            {
+                kinds::aggregate(v, e, (name, value), within, span);
+            }
             match func.as_ref() {
                 // A method, of the value before the dot.
                 Expr::Member { expr: of, .. } | Expr::OptionalMember { expr: of, .. } => {
@@ -446,19 +503,35 @@ fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
             }
         }
         Expr::Map(entries) => {
+            let mut keys = BTreeSet::new();
             for (key, value) in entries {
+                if !keys.insert(key) {
+                    v.emit_with_hint(
+                        Severity::Error,
+                        span,
+                        GIVEN_TWICE,
+                        format!("a map gives its key `{key}` twice, and keeps the last"),
+                        "take one out, or give it another name".to_string(),
+                    );
+                }
                 expr(v, value, within.using(Use::Given(Some(key))), span);
             }
         }
         Expr::Lambda { params, body } => {
+            bodies::parameters(v, "a lambda", params.iter().map(String::as_str), span);
             let bound = at.parameters(v, params);
-            expr(v, body, within.binding(&bound), span);
+            let within = within.binding(&bound);
+            if let Some(place) = at.condition_of_a_lambda() {
+                kinds::test(v, body, within, place, span);
+            }
+            expr(v, body, within, span);
         }
         Expr::If {
             cond,
             then_branch,
             else_branch,
         } => {
+            kinds::test(v, cond, within.using(Use::Read), "the `if`", span);
             expr(v, cond, within.using(Use::Read), span);
             expr(v, then_branch, within, span);
             expr(v, else_branch, within, span);
@@ -471,7 +544,15 @@ fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
             expr(v, default, within, span);
         }
         Expr::Range { start, end, .. } => {
-            expr(v, start, within, span);
+            let refused = kinds::range(v, e, start, within, span);
+            match start.as_ref() {
+                // `port in 1..1024`: the test is judged with the range.
+                Expr::Binary { left, right, .. } if refused => {
+                    expr(v, left, within, span);
+                    expr(v, right, within, span);
+                }
+                start => expr(v, start, within, span),
+            }
             expr(v, end, within, span);
         }
         Expr::Block { stmts, result } => {

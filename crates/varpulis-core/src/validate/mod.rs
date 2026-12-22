@@ -6,12 +6,14 @@
 
 pub mod args;
 mod at_load;
+mod bodies;
 pub mod builtins;
 mod calls;
 mod checks;
 mod declared;
 mod given;
 pub mod join;
+mod kinds;
 pub mod names;
 mod outputs;
 pub mod results;
@@ -190,6 +192,10 @@ struct Validator {
     /// The names of the parameters of each function of the program, in
     /// order.
     parameters: HashMap<String, Vec<String>>,
+    /// The `let`s and the `const`s of the program that hold a literal, each
+    /// with its declaration. The parser puts the value in the place of the
+    /// name, but where a result has that name.
+    constants: HashMap<String, Span>,
 }
 
 impl Validator {
@@ -202,6 +208,7 @@ impl Validator {
             made_types: std::collections::BTreeSet::new(),
             declared: Rc::default(),
             parameters: HashMap::new(),
+            constants: HashMap::new(),
         }
     }
 

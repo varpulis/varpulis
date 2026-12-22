@@ -20,13 +20,20 @@
 //! tell (an event of the outside, what a `.process()` gives), nothing is
 //! refused. A type that a function of the program emits, and that nothing
 //! declares, may also come from outside: a name no function gives it is warned
-//! about (W055).
+//! about (W055). So is a `var` that a stream or a function reads, and a field
+//! that the program's own `.emit as T(...)` leaves out of the type it names.
+//!
+//! A result may have the name of a constant. The name reads the result there
+//! (`varpulis-parser` leaves it), and a reader may take it for either: refused
+//! (E018). `None` and `True` are names of fields, where `null` and `true` are
+//! meant (E055).
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use super::args::render;
 use super::calls::{At, Bind, Mode, Use};
+use super::checks::one_name;
 use super::shapes::{By, Given, Key, Names, Shape, Taken, OF_A_MATCH};
 use super::suggest::suggest;
 use super::{Severity, Validator};
@@ -49,8 +56,15 @@ type Origins<'g, 'p> = &'g [Rc<Given<'p>>];
 /// The name `e` reads, `x` or `x.y`, where `at` says it is read. False when
 /// `e` is another expression, whose parts are the walk's to visit.
 pub(super) fn check(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) -> bool {
+    let missing = |(event, field): &(&Shape<'_>, &str)| event.left_out(field).is_some();
+    if let Some((event, field)) = at.field(v, e).filter(missing) {
+        left_out(v, &render(e), field, event, span);
+    }
     let (of, member) = match e {
         Expr::Ident(name) => {
+            if a_constant_too(v, name, at, span) {
+                return true;
+            }
             let around = around(v, at, name);
             check_name(v, name, around, at, span);
             return true;
@@ -92,6 +106,79 @@ pub(super) fn check(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) -> 
         }
     }
     true
+}
+
+/// E018 on the bare name `name`, where it reads a result and is a constant of
+/// the program too.
+fn a_constant_too(v: &mut Validator, name: &str, at: At<'_, '_>, span: Span) -> bool {
+    let (Some(&declared), Mode::Step(_) | Mode::Event(_)) = (v.constants.get(name), at.mode) else {
+        return false;
+    };
+    let event = at.event().filter(|event| event.alias != Some(name));
+    let result = match event.and_then(|event| event.giver(name)) {
+        Some(By::Operator(op)) => format!("what the `{op}` before gives"),
+        Some(By::Stream(stream, _)) => format!("a result of `{stream}`"),
+        _ => return false,
+    };
+    if at.binds(name) {
+        return false;
+    }
+    one_name(
+        v,
+        format!("`{name}` says two things here: a constant, and {result}"),
+        "rename one of them".to_string(),
+        span,
+        declared,
+    );
+    true
+}
+
+/// W055 on `read`, the field `field` of `event`, when a stream of the program
+/// makes events of that type without it.
+fn left_out(v: &mut Validator, read: &str, field: &str, event: &Shape<'_>, span: Span) {
+    let (Some(stream), Some(event_type)) = (event.left_out(field), event.declared_type()) else {
+        return;
+    };
+    let message = format!(
+        "`{read}` has no value here for the events of `{stream}`: its `.emit as {event_type}(...)` \
+         leaves out `{field}`, which `event {event_type}` declares"
+    );
+    let hint = format!(
+        "give it there, `{field}: ...`, or end its type with `?` in `event {event_type}` if it \
+         may be missing"
+    );
+    say(v, Severity::Warning, MAY_BE_CARRIED, message, hint, span);
+}
+
+/// The word of the language that `name` is written for.
+pub(super) fn meant_for(name: &str) -> Option<&'static str> {
+    match name {
+        "True" | "TRUE" => Some("true"),
+        "False" | "FALSE" => Some("false"),
+        "None" | "NULL" | "Null" => Some("null"),
+        _ => None,
+    }
+}
+
+/// E055 on `name`, written for `word`, which is not a name.
+fn another_word(v: &mut Validator, name: &str, word: &str, at: At<'_, '_>, span: Span) {
+    let is_name = |e: &Expr| matches!(e, Expr::Ident(read) if read == name);
+    let write = match at.held {
+        Some((Expr::Binary { op, left, right }, _))
+            if word == "null" && matches!(op, BinOp::Eq | BinOp::NotEq) =>
+        {
+            let other = if is_name(right) { left } else { right };
+            let is = if *op == BinOp::Eq { "is" } else { "is not" };
+            format!("{} {is} null", render(other))
+        }
+        _ => word.to_string(),
+    };
+    let message = format!("`{name}` has no value here: it is read as a field of the event");
+    let hint = format!(
+        "write `{write}`; a field that the event holds under the name `{name}` is read once \
+         declared"
+    );
+    say(v, Severity::Error, NOT_GIVEN, message, hint, span);
 }
 
 /// What stands around a bare name: what it may be there, and what to write
@@ -239,6 +326,9 @@ fn stands_for<'a, 'p>(at: At<'a, 'p>, name: &str) -> Option<Stood<'a, 'p>> {
 /// The field `name` that an operator names by its place: `.select(x)`,
 /// `.increasing(x)`.
 pub(super) fn check_field(v: &mut Validator, name: &str, at: At<'_, '_>, span: Span) {
+    if let Some(event) = at.event() {
+        left_out(v, name, name, event, span);
+    }
     check_name(v, name, Around::Field, at, span);
 }
 
@@ -258,6 +348,10 @@ fn check_name(v: &mut Validator, name: &str, around: Around<'_>, at: At<'_, '_>,
     if let Some(stood) = stands_for(at, name) {
         return alone(v, name, around, event, &stood, at, span);
     }
+    let named = event.holds(name) || v.symbols.variables.contains_key(name);
+    if let Some(word) = meant_for(name).filter(|_| !named) {
+        return another_word(v, name, word, at, span);
+    }
     // `a.x` in backquotes is one name, which a step may read as two.
     let read_as_two = |object| {
         event.is_named(object) || event.step(object).is_some() || event.branch(object).is_some()
@@ -265,12 +359,12 @@ fn check_name(v: &mut Validator, name: &str, around: Around<'_>, at: At<'_, '_>,
     let two = name.split_once('.').is_some_and(|(o, _)| read_as_two(o));
     match &event.names {
         Names::Given(given) if !two && !event.gives(name) => {
-            let hint = of_the_program(v, name)
+            let hint = of_the_program(v, name, at)
                 .unwrap_or_else(|| how_to_read(name, None, name, event, given));
             refuse(v, name, given, hint, span);
         }
         Names::Given(_) => {}
-        Names::Open => named_as_a_variable(v, name, name, event, span),
+        Names::Open => named_as_a_variable(v, name, name, event, at, span),
     }
 }
 
@@ -432,7 +526,7 @@ fn check_member(v: &mut Validator, object: &str, member: &str, at: At<'_, '_>, s
         return say(v, Severity::Error, NOT_GIVEN, message, hint, span);
     }
     let Names::Given(given) = &of.names else {
-        return named_as_a_variable(v, &read, object, event, span);
+        return named_as_a_variable(v, &read, object, event, at, span);
     };
     // A step read by the type of its event is refused as such (E039).
     let by_type = |step: &Taken<'_>| step.event_type == object;
@@ -441,7 +535,7 @@ fn check_member(v: &mut Validator, object: &str, member: &str, at: At<'_, '_>, s
         return;
     }
     let field = if itself { member } else { object };
-    let hint = of_the_program(v, object)
+    let hint = of_the_program(v, object, at)
         .unwrap_or_else(|| how_to_read(&read, branch.map(|_| object), field, of, given));
     refuse(v, &read, given, hint, span);
 }
@@ -508,27 +602,50 @@ fn named_in(text: &str) -> impl Iterator<Item = &str> {
         .filter(is_a_name)
 }
 
-/// How to read `name`, which the program declares and no stream reads: a
-/// `let` or a `const` that holds a literal has taken the place of its name.
-fn of_the_program(v: &Validator, name: &str) -> Option<String> {
+/// How to read `name`, which the program declares and which is not read where
+/// `at` says: a `let` or a `const` that holds a literal has taken the place of
+/// its name.
+fn of_the_program(v: &Validator, name: &str, at: At<'_, '_>) -> Option<String> {
     let declared = v.symbols.variables.get(name)?;
-    Some(if declared.mutable {
+    let reader = if at.is_in_a_body() {
+        "function"
+    } else {
+        "stream"
+    };
+    Some(if declared.mutable && at.is_in_a_body() {
+        format!(
+            "a function reads no `var`, whose value changes, and keeps nothing from a call to \
+             the next: declare it `let {name} = ...`, or count in an `.aggregate()`"
+        )
+    } else if declared.mutable {
         format!("a stream reads no `var`, whose value changes: declare it `let {name} = ...`")
+    } else if v.constants.contains_key(name) && at.is_in_a_body() {
+        format!("the function gives `{name}` a value further down: rename one of the two")
+    } else if v.constants.contains_key(name) {
+        format!("a name alone there is that of a field: write `{name}: {name}`")
     } else {
         format!(
-            "a stream reads a `let` whose value is a literal, and `{name}` is computed: write the \
-             expression in its place"
+            "a {reader} reads a `let` whose value is a literal, and `{name}` is computed: write \
+             the expression in its place"
         )
     })
 }
 
 /// W055 on `read`, a field of `event`, which comes from outside, when `name`
-/// is one the program declares and the event's type does not.
-fn named_as_a_variable(v: &mut Validator, read: &str, name: &str, event: &Shape<'_>, span: Span) {
-    if !event.known || event.holds(name) {
+/// is one the program declares and the event's type does not. In the body of a
+/// function, what the event holds is not looked at.
+fn named_as_a_variable(
+    v: &mut Validator,
+    read: &str,
+    name: &str,
+    event: &Shape<'_>,
+    at: At<'_, '_>,
+    span: Span,
+) {
+    if event.holds(name) || !(event.known || at.is_in_a_body()) {
         return;
     }
-    if let Some(hint) = of_the_program(v, name) {
+    if let Some(hint) = of_the_program(v, name, at) {
         let message =
             format!("`{read}` has no value here unless the event carries a field `{name}`");
         say(v, Severity::Warning, MAY_BE_CARRIED, message, hint, span);

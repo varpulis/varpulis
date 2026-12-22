@@ -339,7 +339,22 @@ pub fn render(expr: &Expr) -> String {
                 operand(right, on_right)
             )
         }
-        _ => "...".to_string(),
+        Expr::Range {
+            start,
+            end,
+            inclusive,
+        } => {
+            let to = if *inclusive { "..=" } else { ".." };
+            format!("{}{to}{}", operand(start, OR), operand(end, OR))
+        }
+        Expr::Lambda { params, body } => {
+            let params: Vec<String> = params.iter().map(|p| name_literal(p)).collect();
+            match params.as_slice() {
+                [one] => format!("{one} => {}", render(body)),
+                all => format!("({}) => {}", all.join(", "), render(body)),
+            }
+        }
+        Expr::Block { .. } | Expr::Coalesce { .. } => "...".to_string(),
     }
 }
 
