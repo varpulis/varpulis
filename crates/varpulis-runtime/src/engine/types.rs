@@ -80,6 +80,16 @@ pub struct LossCounters {
     /// Open pattern runs closed early to make room for a new one, under an
     /// eviction backpressure strategy. Not used by the default strategy.
     pub runs_evicted: u64,
+    /// Events a join let go of while a match could still take them. It holds
+    /// at most 1,000 events of a key for each of its sources: past them, it
+    /// lets go of the first it took for each one it takes. A match that one
+    /// would have been in takes another event of its source, or is not
+    /// found.
+    ///
+    /// Counted once per event at each join, on an event and at a restore. An
+    /// event that the join's clocks have passed, which no event to come can
+    /// match, is not counted when the join lets go of it.
+    pub join_events_evicted: u64,
     /// Events discarded because a condition had no true/false value: a
     /// missing field, a type mismatch, a failed call. The event was treated
     /// as not matching.
@@ -133,7 +143,8 @@ pub struct LossCounters {
     /// than [`crate::MAX_VALUE_DEPTH`] levels. A `.where()` or a `.pattern()`
     /// matcher that dropped its events, an `.emit()` or a `.process()` that
     /// emitted nothing, a sequence step's condition that matched nothing, an
-    /// alert not logged, a `.print()` value and each after it in its line, or
+    /// alert not logged, an event a `.to()` did not give the host as its topic
+    /// was cut, a `.print()` value and each after it in its line, or
     /// a `.log()` text, written as `null`. The whole evaluation fails, not
     /// only the part that was cut, so no `coalesce` or `is_null` turns it into
     /// a value. A line in the log says why, at most every ten seconds per
@@ -141,9 +152,10 @@ pub struct LossCounters {
     ///
     /// It counts too each event the engine did not copy because the copy
     /// went past the bytes its input event had left (ADR-009): an event a
-    /// stream passes on under its own name, the output's copy, the copy a
-    /// `.score()` makes, the copy a side output takes. That event goes no
-    /// further.
+    /// stream passes on under its own name, the output's copy of an event
+    /// that something else still holds when it goes out (the stream's input,
+    /// a window, a pattern's run, another `.to()`), the copy a `.score()`
+    /// makes, the copy a side output takes. That event goes no further.
     ///
     /// Counted once per event per operator, however many evaluations the
     /// operator made for it: one per run a sequence offered the event to,
@@ -207,6 +219,16 @@ pub struct LossCounters {
     /// each event the match took, when a map the match builds of that event
     /// leaves it out, whether an event or time completed the match.
     pub values_left_out: u64,
+    /// Events a `.to()` did not give the host because the topic it computes
+    /// had no value on them: a field the event does not carry, or that holds
+    /// null, a list, a map, a timestamp or a duration, and in a concatenation
+    /// anything but a string. Each is an output that goes nowhere; the
+    /// operators after the `.to()` and the streams below read that event all
+    /// the same.
+    ///
+    /// Counted once per event at each `.to()` that does not give it. An event
+    /// whose topic was cut counts in [`LossCounters::calls_cut`] alone.
+    pub outputs_without_topic: u64,
     /// Statements of a function body that decided on a value they lacked, a
     /// `.process()` function's included, once each time:
     ///
@@ -325,10 +347,12 @@ impl LossCounters {
         let Self {
             runs_dropped,
             runs_evicted,
+            join_events_evicted,
             filters_without_value,
             timer_periods_skipped,
             calls_cut,
             values_left_out,
+            outputs_without_topic,
             statements_without_value,
             times_unreadable,
             times_unreadable_replaced,
@@ -340,10 +364,12 @@ impl LossCounters {
         [
             ("runs_dropped", runs_dropped),
             ("runs_evicted", runs_evicted),
+            ("join_events_evicted", join_events_evicted),
             ("filters_without_value", filters_without_value),
             ("timer_periods_skipped", timer_periods_skipped),
             ("calls_cut", calls_cut),
             ("values_left_out", values_left_out),
+            ("outputs_without_topic", outputs_without_topic),
             ("statements_without_value", statements_without_value),
             ("times_unreadable", times_unreadable),
             ("times_unreadable_replaced", times_unreadable_replaced),
@@ -362,10 +388,12 @@ impl LossCounters {
         let Self {
             runs_dropped,
             runs_evicted,
+            join_events_evicted,
             filters_without_value,
             timer_periods_skipped,
             calls_cut,
             values_left_out,
+            outputs_without_topic,
             statements_without_value,
             times_unreadable,
             times_unreadable_replaced,
@@ -377,10 +405,12 @@ impl LossCounters {
         Self {
             runs_dropped: f(runs_dropped, other.runs_dropped),
             runs_evicted: f(runs_evicted, other.runs_evicted),
+            join_events_evicted: f(join_events_evicted, other.join_events_evicted),
             filters_without_value: f(filters_without_value, other.filters_without_value),
             timer_periods_skipped: f(timer_periods_skipped, other.timer_periods_skipped),
             calls_cut: f(calls_cut, other.calls_cut),
             values_left_out: f(values_left_out, other.values_left_out),
+            outputs_without_topic: f(outputs_without_topic, other.outputs_without_topic),
             statements_without_value: f(statements_without_value, other.statements_without_value),
             times_unreadable: f(times_unreadable, other.times_unreadable),
             times_unreadable_replaced: f(
@@ -403,25 +433,42 @@ impl LossCounters {
 pub struct SourceBinding {
     pub connector_name: String,
     pub event_type: String,
+    /// The topic the `.from()` names, else the one its connector declares:
+    /// `None` when neither names one.
     pub topic_override: Option<String>,
-    /// Extra parameters from .from() (e.g., client_id, qos) — excludes topic
+    /// The other parameters of the `.from()` (e.g. client_id, qos), each as
+    /// text: a string as it is, a number or a boolean as `to_string` writes
+    /// it, and a duration or a list as the program writes it.
     pub extra_params: HashMap<String, String>,
 }
 
-/// Sink connector binding from a stream's `.to()` declaration.
+/// Sink connector binding from a stream's `.to()` declaration: what an
+/// embedding host needs to publish an event the `.to()` takes.
 ///
-/// What an embedding host needs to publish an output event: which stream it
-/// came from, which connector it was routed to, and the topic when the
-/// program named one statically. A topic computed per event
-/// (`dynamic_topic`) is not resolved here; the host reads it from the event.
+/// [`crate::Engine::sink_bindings`] gives one for each `.to()` of the
+/// program, and `varpulis-engine`'s `Emit` the one its event goes by, which
+/// then holds the topic of that event.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SinkBinding {
+    /// The stream the `.to()` is written in.
     pub stream: String,
+    /// The connector it names.
     pub connector_name: String,
-    /// Static topic from `.to(connector, topic: "...")`, if any.
+    /// The topic the `.to()` names, else the one its connector declares:
+    /// `None` when neither names one, for the host to decide. A topic the
+    /// program computes for each event (`dynamic_topic`) is `None` in the
+    /// list of the program's `.to()`s, whatever the connector declares, and
+    /// the text computed for its event in an `Emit`.
     pub topic: Option<String>,
-    /// The topic is an expression evaluated per event.
+    /// Whether the program computes the topic for each event, from a field
+    /// or a concatenation of strings and fields.
     pub dynamic_topic: bool,
+    /// The other parameters of the `.to()` (e.g. qos, method), each as text,
+    /// as [`SourceBinding::extra_params`] gives those of a `.from()`. The
+    /// binding of each event shares them. A credential the program writes
+    /// there is one of them, and `Debug` writes it.
+    pub extra_params: Arc<HashMap<String, String>>,
 }
 
 /// Named SASE+ pattern definition
@@ -445,6 +492,10 @@ pub struct NamedPattern {
 #[allow(dead_code)]
 pub struct StreamDefinition {
     pub name: String,
+    /// Its place among the streams of the program, in the order they are
+    /// declared: what decides between two streams at one instant when
+    /// neither reads what the other gives (`Engine::upstream_first`).
+    pub declared: usize,
     /// Cached `Arc<str>` of the stream name — avoids repeated `String→Arc<str>` conversions
     /// in the hot path (output event renaming, emit/sequence event construction).
     pub name_arc: Arc<str>,
@@ -453,13 +504,15 @@ pub struct StreamDefinition {
     /// last `.process()` calls ([`varpulis_core::validate::results`]). The
     /// streams below it read them. Set at load.
     pub carries: Box<[Arc<str>]>,
-    /// Whether its results are the events its last `.process()` makes,
-    /// which keep the types their `emit` names: the end of its pipeline
-    /// passes them on without giving them its name.
+    /// Whether its results have their type as they are made: the events of
+    /// its last `.process()`, which keep the types their `emit` names, or
+    /// those of its `.emit()`. The end of its pipeline passes them on
+    /// without giving them its name.
     pub keeps_types: bool,
-    /// Whether its results reach the output when it emits nothing: it has
-    /// a `.process()` or a `.to()`. Set at load from its operators.
-    pub forwards_outputs: bool,
+    /// The way its results go out: `None` when they do not, the stream
+    /// having no `.emit()`, no `.process()` and no `.to()`. Set at load from
+    /// its operators ([`super::output::place`]).
+    pub gives: Option<Arc<super::output::Route>>,
     pub source: RuntimeSource,
     /// What the stream runs. A path that changes them places its
     /// `.aggregate()`s anew ([`Self::place_aggregates`]).
@@ -469,8 +522,17 @@ pub struct StreamDefinition {
     /// (`dispatch::date_aggregates`). Derived from `operations` by
     /// [`Self::place_aggregates`].
     pub aggregates: Box<[usize]>,
+    /// The aliases of its sequence that a condition of a step reads as the
+    /// pattern's, whatever the event at hand carries
+    /// ([`varpulis_core::validate::names::step_aliases`]). Set at load.
+    pub step_aliases: Arc<[String]>,
     /// SASE+ pattern matching engine (NFA-based, primary engine for sequences)
     pub sase_engine: Option<SaseEngine>,
+    /// The streams that only filter among those its source, its steps and
+    /// its `.not()`s name. A step reads such a stream at the stream's own
+    /// source, held back by its `.watermark()`
+    /// (`dispatch::Graph::steps_behind`).
+    pub filters_read: Box<[String]>,
     /// Join buffer for correlating events from multiple sources
     pub join_buffer: Option<JoinBuffer>,
     /// Mapping from event type to join source name (for join streams)
@@ -489,6 +551,9 @@ pub struct StreamDefinition {
     /// Values this stream left out because their expression had none (see
     /// [`LossCounters::values_left_out`]).
     pub values_left_out: u64,
+    /// Events its `.to()`s did not give for want of a topic (see
+    /// [`LossCounters::outputs_without_topic`]).
+    pub outputs_without_topic: u64,
     /// Statements of the functions this stream's operators called that
     /// decided on a value they lacked (see
     /// [`LossCounters::statements_without_value`]).
@@ -600,8 +665,9 @@ pub struct SequenceMatchConfig {
     /// Aliases read as `alias.event_type` and its kin. The match event then
     /// carries each captured event's type.
     pub event_type_aliases: FxHashSet<String>,
-    /// The stream has no `.emit()`: its match events go on as they are to
-    /// the streams that read it, which may read any alias's time or type.
+    /// The match events go on as they are: to the streams that read this
+    /// one, which may read any alias's time or type, when it has no
+    /// `.emit()`, and to the host when a `.to()` stands before its `.emit()`.
     pub all_timestamps: bool,
 }
 
@@ -643,9 +709,9 @@ pub enum RuntimeOp {
     Pattern(PatternConfig),
     /// Process with expression: `.process(expr)` - evaluates for side effects (emit)
     Process(varpulis_core::ast::Expr),
-    /// `.to(ConnectorName)`: the host sends that connector what the stream
-    /// outputs
-    To(ToConfig),
+    /// `.to(ConnectorName)`: the host sends that connector the events that
+    /// reach it, which go on
+    To(super::output::To),
     /// Trend aggregation via Hamlet engine (replaces Sequence for this stream)
     TrendAggregate(TrendAggregateConfig),
     /// ONNX model scoring: extract input fields, run inference, add output fields
@@ -754,26 +820,6 @@ pub struct ScoreConfig {
     pub batch_size: usize,
 }
 
-/// Topic specification for `.to()` operations — static or dynamic
-#[allow(dead_code)]
-pub enum TopicSpec {
-    /// Static topic string resolved at compile time (current behavior)
-    Static(String),
-    /// Dynamic topic resolved per event from an expression
-    Dynamic(varpulis_core::ast::Expr),
-}
-
-/// Configuration for .to() connector routing
-#[allow(dead_code)]
-pub struct ToConfig {
-    pub connector_name: String,
-    /// Topic specification: static string, dynamic expression, or None (use connector default)
-    pub topic: Option<TopicSpec>,
-    /// Extra parameters from .to() (e.g., client_id, qos) — excludes topic
-    #[allow(dead_code)]
-    pub extra_params: HashMap<String, String>,
-}
-
 /// Configuration for select/projection operation
 pub struct SelectConfig {
     /// Fields to include: (output_name, expression) with pre-interned names.
@@ -781,17 +827,19 @@ pub struct SelectConfig {
 }
 
 /// Result of processing a stream
+#[derive(Default)]
 pub struct StreamProcessResult {
-    /// Events produced by `.emit()`, for the output and the streams below
-    pub emitted_events: Vec<SharedEvent>,
-    /// Output events to feed to dependent streams (with stream name as event_type)
+    /// What goes out to the host, in order: the events its `.to()`s took,
+    /// and its results when they go out.
+    pub given: super::output::OutgoingEvents,
+    /// The stream's results, for the streams that read it.
     pub output_events: Vec<SharedEvent>,
 }
 
 impl StreamProcessResult {
     /// What `next` gave, after what this one holds.
     pub(super) fn take(&mut self, next: Self) {
-        self.emitted_events.extend(next.emitted_events);
+        self.given.extend(next.given);
         self.output_events.extend(next.output_events);
     }
 }
@@ -1320,17 +1368,19 @@ mod loss_counters_tests {
         LossCounters {
             runs_dropped: 1,
             runs_evicted: 2,
-            filters_without_value: 3,
-            timer_periods_skipped: 4,
-            calls_cut: 5,
-            values_left_out: 6,
-            statements_without_value: 7,
-            times_unreadable: 8,
-            times_unreadable_replaced: 9,
-            late_events: 10,
-            streams_reset: 11,
-            sequence_steps_out_of_order: 12,
-            inputs_cut: 13,
+            join_events_evicted: 3,
+            filters_without_value: 4,
+            timer_periods_skipped: 5,
+            calls_cut: 6,
+            values_left_out: 7,
+            outputs_without_topic: 8,
+            statements_without_value: 9,
+            times_unreadable: 10,
+            times_unreadable_replaced: 11,
+            late_events: 12,
+            streams_reset: 13,
+            sequence_steps_out_of_order: 14,
+            inputs_cut: 15,
         }
     }
 
@@ -1351,9 +1401,9 @@ mod loss_counters_tests {
         }
         assert_eq!(kinds.len(), debug.matches(": ").count(), "{debug}");
         let counts: Vec<u64> = kinds.iter().map(|(_, count)| *count).collect();
-        assert_eq!(counts, (1..=13).collect::<Vec<u64>>());
+        assert_eq!(counts, (1..=15).collect::<Vec<u64>>());
         assert!(LossCounters::default().iter().all(|(_, count)| count == 0));
-        assert_eq!(LossCounters::default().iter().count(), 13);
+        assert_eq!(LossCounters::default().iter().count(), 15);
     }
 
     /// `zip_with` combines two counters kind by kind.
@@ -1365,14 +1415,14 @@ mod loss_counters_tests {
             assert_eq!(twice, 2 * once, "{name}");
         }
         let base = LossCounters {
-            late_events: 11,
+            late_events: 12,
             calls_cut: 2,
             ..LossCounters::default()
         };
         let since = counters.zip_with(base, u64::saturating_sub);
         assert_eq!(
             since.iter().map(|(_, count)| count).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 3, 6, 7, 8, 9, 0, 11, 12, 13]
+            vec![1, 2, 3, 4, 5, 4, 7, 8, 9, 10, 11, 0, 13, 14, 15]
         );
     }
 }

@@ -152,7 +152,7 @@ stream_source   ::= IDENTIFIER
 
 stream_list     ::= stream_decl (',' stream_decl)*
 
-join_clause     ::= IDENTIFIER                 (* an event type, or a stream declared above *)
+join_clause     ::= IDENTIFIER                 (* an event type or a stream *)
                   | 'stream' IDENTIFIER '=' IDENTIFIER ('.on' '(' expr ')')?
                                                (* parsed, and refused at load (E016) *)
 

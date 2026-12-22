@@ -116,10 +116,12 @@ fn meaning(counter: &str) -> &'static str {
     match counter {
         "runs_dropped" => "pattern runs not opened: the pattern held all it can",
         "runs_evicted" => "pattern runs closed early to make room",
+        "join_events_evicted" => "events a join let go of while a match could take them",
         "filters_without_value" => "events dropped because a condition had no value",
         "timer_periods_skipped" => "timer periods that passed without firing",
         "calls_cut" => "evaluations cut: calls too deep, or a budget spent",
         "values_left_out" => "fields and aggregated values left out, having no value",
+        "outputs_without_topic" => "outputs not given: the topic of their `.to()` had no value",
         "statements_without_value" => "statements of a function that had no value to decide on",
         "times_unreadable" => "events with no usable time",
         "times_unreadable_replaced" => "events that took their host's time, having none usable",

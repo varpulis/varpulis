@@ -907,15 +907,15 @@ stream Stale = Unanswered
     )
 }
 
-/// The order of `east` at 0 s is overdue at 10 s, during the input, once
-/// the batch of `north` at 19.999 s has come: it waits until 35 s for an
-/// alert of its group. The shipment of `east` at 8 s waits until 33 s, the
-/// order of `west` at 27 s until 37 s. The batch of `south`, at 39.999 s,
-/// which the end of the input gives, passes both: the alert, at 33 s,
-/// comes first and cancels the stale order's wait, then the overdue order
-/// of `west`, at 37 s, which passes that wait's deadline, whichever
-/// pattern comes first in the program. So it is one event at a time, in
-/// one batch and after a restore.
+/// The order of `east` at 0 s is overdue at 10 s, which the sale at 20 s
+/// passes, before the end of the batch of `north` at 19.999 s: it waits
+/// until 35 s for an alert of its group. The shipment of `east` at 8 s
+/// waits until 33 s, the order of `west` at 27 s until 37 s. The batch of
+/// `south`, at 39.999 s, which the end of the input gives, passes both: the
+/// alert, at 33 s, comes first and cancels the stale order's wait, then the
+/// overdue order of `west`, at 37 s, which passes that wait's deadline,
+/// whichever pattern comes first in the program. So it is one event at a
+/// time, in one batch and after a restore.
 #[test]
 fn the_waits_a_result_passes_complete_in_time_order_across_patterns() {
     let input = [
@@ -936,8 +936,8 @@ fn the_waits_a_result_passes_complete_in_time_order_across_patterns() {
         let got = on_every_path(&src, &input, &types);
         let mut calls = ending_with(&input, &wanted);
         calls[3] = vec![
-            "Batch@19999ms g=\"north\" n=1".to_string(),
             "Overdue@10000ms g=\"east\"".to_string(),
+            "Batch@19999ms g=\"north\" n=1".to_string(),
         ];
         assert_eq!(got, calls, "{src}");
         let got = after_a_restore(&src, &input, &types);
@@ -1404,8 +1404,6 @@ struct Pattern {
     reads: Vec<String>,
     /// Its `within`, in milliseconds.
     within: i64,
-    /// Whether the stream that reads it holds a watermark.
-    held: bool,
     /// The stream of the window below it, if any.
     below: Option<String>,
 }
@@ -1454,9 +1452,8 @@ fn maybe_held(rng: &mut Rng) -> String {
 /// and maybe with a window below that counts its matches. No pattern reads
 /// another's matches, nor the results of two windows over two types.
 ///
-/// In `chains`, the windows are over `A`, two or three patterns read what
-/// [`chained`] says, each maybe the matches of those before it, and only
-/// the last maybe under a watermark below.
+/// In `chains`, the windows are over `A`, and two or three patterns read
+/// what [`chained`] says, each maybe the matches of those before it.
 fn generated(rng: &mut Rng, chains: bool) -> Generated {
     let mut src = String::new();
     for ty in OUTSIDE {
@@ -1529,15 +1526,7 @@ fn generated(rng: &mut Rng, chains: bool) -> Generated {
             (start, forbidden)
         };
         let within = rng.range(5, 30);
-        // In a chain, a watermark below a pattern holds its matches on the
-        // clock until a later result passes them: the late events then give
-        // the patterns below what the end of the input does not
-        // ([`check`]). Only the last pattern holds one.
-        let held = if chains && j + 1 < count {
-            String::new()
-        } else {
-            maybe_held(rng)
-        };
+        let held = maybe_held(rng);
         src.push_str(&format!(
             "pattern P{j} =
     {start} as x
@@ -1565,7 +1554,6 @@ stream Q{j} = P{j}{held}
             stream: format!("Q{j}"),
             reads: vec![start, forbidden],
             within: within * 1000,
-            held: !held.is_empty(),
             below,
         });
     }
@@ -1690,9 +1678,6 @@ struct Met {
     /// no later than the result that completes the match, cancels: the
     /// pattern below takes the match before that result.
     cancelled_below: usize,
-    /// Patterns below one whose forbidden type the input never gave, cut
-    /// off at the first match the late events give of the one above.
-    cut_off_below: usize,
 }
 
 impl Met {
@@ -1701,7 +1686,6 @@ impl Met {
         self.below_past_the_input += case.below_past_the_input;
         self.chained_past_the_input += case.chained_past_the_input;
         self.cancelled_below += case.cancelled_below;
-        self.cut_off_below += case.cut_off_below;
     }
 }
 
@@ -1750,16 +1734,6 @@ fn check(program: &Generated, input: &[Event]) -> Met {
     let mut met = Met::default();
     // Each pattern's stream, and the cutoff of what reads its matches.
     let mut cutoffs: Vec<(&str, DateTime<Utc>)> = Vec::new();
-    // The patterns whose matches the late events may give a stream below
-    // after the result that completed them, and the patterns below those.
-    let mut unordered: Vec<&str> = Vec::new();
-    let read_in_the_input = |ty: &str| {
-        input.iter().any(|e| &*e.event_type == ty)
-            || given_by(&ended, ..input.len())
-                .iter()
-                .any(|e| &*e.event_type == ty)
-    };
-    let late = given_by(&then, input.len()..);
     for pattern in &program.patterns {
         let (stream, reads) = (&pattern.stream, &pattern.reads);
         let feeding = program.feeding(reads);
@@ -1782,28 +1756,7 @@ fn check(program: &Generated, input: &[Event]) -> Met {
             .filter(|(above, _)| reads.iter().any(|read| read == above))
             .map(|(_, at)| *at)
             .fold(released, DateTime::min);
-        // On the clock, a pattern that has read nothing of what it forbids
-        // holds its waits until the first of it comes, and completes them
-        // as that first result reaches it; a watermark below a pattern
-        // holds its matches until a later result passes them. Either way,
-        // a stream below that reads that result may take it before the
-        // matches. The late events then give the patterns below what the
-        // end of the input does not, from the first match they give on.
-        let below_unordered = reads.iter().any(|read| unordered.contains(&&**read));
-        if below_unordered {
-            met.cut_off_below += 1;
-        }
-        if !read_in_the_input(&reads[1]) || pattern.held || below_unordered {
-            unordered.push(stream);
-            let first = late
-                .iter()
-                .filter(|e| *e.event_type == **stream)
-                .map(|e| e.timestamp)
-                .min();
-            cutoffs.push((stream, first.map_or(cutoff, |at| at.min(cutoff))));
-        } else {
-            cutoffs.push((stream, cutoff));
-        }
+        cutoffs.push((stream, cutoff));
         let matches = before(&ended, stream, all);
         assert_eq!(
             matches,
@@ -1836,7 +1789,7 @@ fn check(program: &Generated, input: &[Event]) -> Met {
             .iter()
             .find(|above| above.stream == reads[0])
         {
-            let end = given_by(&ended, input.len()..);
+            let end = at_the_end(&ended);
             met.cancelled_below += cancelled_below(end, above, &reads[1], pattern.within)
                 .filter(|at| *at < cutoff)
                 .count();
@@ -1858,21 +1811,9 @@ fn check(program: &Generated, input: &[Event]) -> Met {
     met
 }
 
-/// What the calls of `run` in `calls` gave: the input's first, the end of
-/// the input last.
-fn given_by(run: &Run, calls: impl std::ops::RangeBounds<usize>) -> &[Event] {
-    let at = |call: usize| if call == 0 { 0 } else { run.marks[call - 1] };
-    let from = match calls.start_bound() {
-        std::ops::Bound::Included(&call) => at(call),
-        std::ops::Bound::Excluded(&call) => at(call + 1),
-        std::ops::Bound::Unbounded => 0,
-    };
-    let to = match calls.end_bound() {
-        std::ops::Bound::Included(&call) => at(call + 1),
-        std::ops::Bound::Excluded(&call) => at(call),
-        std::ops::Bound::Unbounded => run.out.len(),
-    };
-    &run.out[from..to]
+/// What the end of the input gave in `run`.
+fn at_the_end(run: &Run) -> &[Event] {
+    &run.out[run.marks[run.marks.len() - 2]..]
 }
 
 /// The deadlines of the waits on the matches of `above` in `given`, which
@@ -1948,13 +1889,11 @@ fn patterns_below_patterns_take_at_the_end_what_a_late_event_lets_complete() {
     }
     println!(
         "{cases} cases: {} matches past the input, {} of a pattern below another, \
-         {} cancelled below by a later result, {} results below that count one, \
-         {} patterns below cut off",
+         {} cancelled below by a later result, {} results below that count one",
         met.past_the_input,
         met.chained_past_the_input,
         met.cancelled_below,
-        met.below_past_the_input,
-        met.cut_off_below
+        met.below_past_the_input
     );
     assert!(
         met.chained_past_the_input >= 40,
@@ -2336,7 +2275,8 @@ stream Tally = Sold
 /// At the end of the input, the stream below reads the sales at 6 s, 13 s
 /// and 20 s, and before each it closes its windows that end by then: the
 /// count of the window from 13 s, at 17.999 s, comes before the sale at 20
-/// s, so what the end of the input gives comes in time order.
+/// s, so what the end of the input gives comes in time order. Its first
+/// `.to()` takes each sale as it reads it, under its own name.
 #[test]
 fn at_the_end_a_stream_closes_its_windows_before_it_reads_past_them() {
     let input = [
@@ -2346,10 +2286,13 @@ fn at_the_end_a_stream_closes_its_windows_before_it_reads_past_them() {
     ];
     let wanted = [
         "Sold@6000ms g=\"a\"",
+        "Tally@6000ms g=\"a\"",
         "Tally@10999ms n=1",
         "Sold@13000ms g=\"a\"",
+        "Tally@13000ms g=\"a\"",
         "Tally@17999ms n=1",
         "Sold@20000ms g=\"a\"",
+        "Tally@20000ms g=\"a\"",
         "Tally@24999ms n=1",
     ];
     assert_eq!(

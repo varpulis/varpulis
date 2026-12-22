@@ -1,16 +1,18 @@
 //! The order in which one pass closes what the clocks have passed.
 //!
 //! A pass closes, in every stream that holds a time window or an absence,
-//! what the clocks of the types feeding it have passed: after an event, at
-//! a watermark a host gives, and at an idle tick. One pass can close the
+//! what the clocks of the types feeding it have passed: once an input event
+//! has moved the clock of its type and before any stream reads the event,
+//! once more after it when it made something due itself ([`super::gate`]),
+//! when the host says so, and at an idle tick. One pass can close the
 //! windows of several streams: when one type feeds them all, when the clock
 //! jumps. It takes their closes in one order:
 //!
 //! - the earliest last instant first, an absence at its deadline, the time
 //!   its match carries;
-//! - at one instant, upstream first, in close order
-//!   ([`Engine::window_close_order`]); within a stream, its absences before
-//!   its windows, and its windows by key;
+//! - at one instant, upstream first, then as the program declares the
+//!   streams, in close order ([`Engine::window_close_order`]); within a
+//!   stream, its absences before its windows, and its windows by key;
 //! - what a close gives runs through the streams below before the next
 //!   close, so each stream below, and the output, take what the pass gives
 //!   in that order;
@@ -19,8 +21,8 @@
 //!
 //! So the pass gives the results of `.aggregate()`s and the matches of
 //! absences in time order, but for two things that come after their time.
-//! The absences that a later result makes due come right after that
-//! result, in time order, before the windows that wait for them. A window
+//! A window that a `.watermark()` keeps behind an absence above it closes
+//! right after the match or the cancellation that lets it. A window
 //! whose events go on gives them at their own times when it closes, and
 //! what they start or feed comes then. Within the pass, a stream below two
 //! windowed streams, a join, a sequence or an absence, takes their results
@@ -47,10 +49,9 @@
 //! however far back: the load refuses a stream that holds a time window or
 //! an absence below one (E017). A time window whose events go on holds the
 //! streams below it back to the earliest time it can still give in the
-//! pass, its open window's start ([`Engine::held_from`]). A stream below an
-//! absence waits for a wait whose deadline it would pass, while a stream
-//! whose results can complete the wait, on its forbidden side or above it,
-//! still has a close due in the pass ([`WindowCloser::completers`]).
+//! pass, its open window's start ([`Engine::held_from`]). The clock that
+//! completes a wait does not move in a pass, so a wait is due from the start
+//! of the pass, or from the result that starts it, or not at all.
 //!
 //! A pass goes through the streams upstream first, as long as their closes
 //! come in time order that way:
@@ -78,25 +79,16 @@
 //! has more due than it can close at its turn, the pass puts the closes of
 //! all the streams in order ([`Engine::pass_order`]).
 //!
-//! A wait that an event behind its pattern's own clock starts can have a
-//! deadline that clock has passed already. A pass completes it once the
-//! clocks of the types its stream reads have passed its deadline, and
-//! gives the match at its place, as any other: the pattern completes what
-//! a clock has passed without taking its own clock back
-//! ([`crate::sase::SaseEngine::complete_through`]). Until then, the next
-//! event the pattern takes completes it, in the cleanup that event starts
-//! with, as every wait the pattern's clock has passed, and the end of the
-//! input at the latest. An input event gives that match in its call. In a
-//! pass, the pattern holds a match that a result so completes, dated after
-//! that result, while the pass runs
-//! ([`crate::sase::SaseEngine::set_in_pass`]): the match counts among the
-//! closes due, and the pass gives it at its deadline, or before the first
-//! result it gives the pattern past that deadline. The pass gives every
-//! match it holds before it ends.
+//! A wait completes once the clock of what can still cancel or extend it
+//! ([`super::PatternClock`]) has passed its deadline: its pattern keeps no
+//! clock of its own. Passes alone complete the waits, as their other
+//! closes. An event, or a result a pass gives the pattern, completes none:
+//! it only starts, cancels or extends them. A wait that an event starts
+//! with a deadline the clock has passed already completes in the same call.
 //!
 //! The end of the input takes no pass: it takes the streams one after
 //! another, upstream first, each once the streams above have given all
-//! they give at the end, and its patterns hold as in a pass (`drain`).
+//! they give at the end (`drain`).
 
 use std::cmp::Ordering;
 
@@ -105,7 +97,7 @@ use varpulis_core::time_range;
 
 use super::super::types::{RuntimeOp, StreamDefinition, WindowType};
 use super::gate::{first_time_window, held, move_window_clock, next_close};
-use super::{before, Ahead, CloseAt, CloseTimes, Engine, PassHold, WindowCloser};
+use super::{before, Ahead, CloseAt, CloseTimes, Engine, WindowCloser};
 use crate::event::SharedEvent;
 
 /// Where each stream of a pass stands, by its place in close order.
@@ -117,10 +109,6 @@ pub(super) struct PassOrder {
     /// what the streams above it have due can reach it
     /// ([`Engine::step_reach`]).
     capped: Vec<Option<CloseTimes>>,
-    /// How far what the streams above it have due lets a step take it
-    /// ([`Engine::step_reach`]): the matches its pattern holds go no
-    /// further. `None` when nothing holds it back.
-    reach: Vec<Option<DateTime<Utc>>>,
     /// The clock at which its earliest close by `capped` comes due
     /// ([`Engine::due_by`]); empty when the closes need no order.
     due: Vec<Option<DateTime<Utc>>>,
@@ -148,9 +136,6 @@ pub(super) struct PassStep {
     pub(super) idx: usize,
     pub(super) windows_at: DateTime<Utc>,
     pub(super) absences_at: Option<DateTime<Utc>>,
-    /// The matches its pattern holds that are dated before it go
-    /// ([`crate::sase::SaseEngine::take_held_before`]).
-    pub(super) held_at: DateTime<Utc>,
 }
 
 impl PassOrder {
@@ -158,12 +143,10 @@ impl PassOrder {
     pub(super) fn next_step(&self, order: &[WindowCloser]) -> Option<PassStep> {
         let (idx, through) = next_due(order, &self.due)?;
         let (windows_at, absences_at) = self.capped.get(idx).copied().flatten()?;
-        let reach = self.reach.get(idx).copied().flatten();
         Some(PassStep {
             idx,
             windows_at: windows_at.min(through),
             absences_at: absences_at.map(|at| at.min(through)),
-            held_at: reach.map_or(through, |reach| reach.min(through)),
         })
     }
 }
@@ -324,7 +307,7 @@ impl Engine {
                     .streams
                     .get(&closer.stream)
                     .and_then(|stream| next_close(stream, closer.absences)),
-                _ => self.due_by(closer, times, None),
+                _ => self.due_by(closer, times),
             };
             match next {
                 Some(next) => through = through.min(next),
@@ -376,14 +359,13 @@ impl Engine {
             .flatten()
             .filter(|due| *due <= wm);
         if closer.absences {
-            let holding = self.pass_hold == PassHold::On;
-            due = pattern_due(stream, due, absences_at, holding.then_some(None));
+            due = pattern_due(stream, due, absences_at);
         }
         if let Some(due) = due {
             return Settle::Due(due);
         }
         if absences_at.is_some() {
-            return Settle::Close(Self::collect_absences(stream, absences_at, wm));
+            return Settle::Close(Self::collect_absences(stream, absences_at));
         }
         move_window_clock(stream, wm);
         Settle::Quiet
@@ -400,7 +382,6 @@ impl Engine {
         let mut pass = PassOrder {
             times,
             capped: vec![None; order.len()],
-            reach: vec![None; order.len()],
             due: vec![None; order.len()],
         };
         for idx in 0..order.len() {
@@ -434,9 +415,10 @@ impl Engine {
         }
         for &below in &order[idx].below {
             let closer = &order[below];
-            // Only a pattern above, which holds its clock back, and the
-            // types its own pattern reads move a stream's close times in a
-            // pass: the clocks of the types feeding it do not move.
+            // Only a pattern above, which holds its clock back, and its own
+            // pattern, whose waits its windows stay behind, move a stream's
+            // close times in a pass: the clocks of the types feeding it do
+            // not move.
             if closer.absences || !closer.held_by.is_empty() {
                 pass.times[below] = self.close_times::<true>(closer, at);
             }
@@ -455,8 +437,7 @@ impl Engine {
             None => (wm, absences_at),
         });
         pass.capped[idx] = capped;
-        pass.reach[idx] = cap;
-        pass.due[idx] = capped.and_then(|times| self.due_by(closer, times, cap));
+        pass.due[idx] = capped.and_then(|times| self.due_by(closer, times));
     }
 
     /// How far a step may take the stream at `idx` in close order while the
@@ -477,12 +458,6 @@ impl Engine {
     ///   times, from its open window's start, once it closes them: while it
     ///   has a close due by its close times, or a pattern above it can move
     ///   them ([`Engine::held_from`]).
-    /// - A pattern above completes a wait at its deadline, and the result
-    ///   that completes it can come later in the pass: while a stream whose
-    ///   results can complete it has a close due
-    ///   ([`WindowCloser::completers`]), no later than the pattern's
-    ///   earliest deadline, as far behind it as the pattern holds the
-    ///   stream's clock.
     fn step_reach(
         &self,
         order: &[WindowCloser],
@@ -506,19 +481,6 @@ impl Engine {
                 if let Some(from) = self.held_from(order, pass, above) {
                     cap(from);
                 }
-            }
-        }
-        for &(pattern, behind) in &closer.held_at {
-            if !order[pattern].completers.iter().any(|&c| due(c).is_some()) {
-                continue;
-            }
-            let deadline = self
-                .streams
-                .get(&order[pattern].stream)
-                .and_then(|stream| stream.sase_engine.as_ref())
-                .and_then(|sase| sase.earliest_deadline());
-            if let Some(deadline) = deadline {
-                cap(before(deadline, behind));
             }
         }
         reach
@@ -553,17 +515,14 @@ impl Engine {
     }
 
     /// The clock at which a stream's earliest close due by `times` comes
-    /// due: its first time window's next window, or the next key whose
-    /// window it closes or drops; or a nanosecond past the earliest
-    /// deadline of its pattern, when time completes it; or a nanosecond
-    /// past the earliest match its pattern holds in a pass, by `held_by`
-    /// when given ([`held_due`]). `None` when nothing is due.
+    /// due: its first time window's next window, or its next key's; or a
+    /// nanosecond past the earliest deadline of its pattern, when time
+    /// completes it. `None` when nothing is due.
     #[inline]
     fn due_by(
         &self,
         closer: &WindowCloser,
         (wm, absences_at): CloseTimes,
-        held_by: Option<DateTime<Utc>>,
     ) -> Option<DateTime<Utc>> {
         let stream = self.streams.get(&closer.stream)?;
         let mut due = closer
@@ -572,10 +531,20 @@ impl Engine {
             .flatten()
             .filter(|due| *due <= wm);
         if closer.absences {
-            let holding = self.pass_hold == PassHold::On;
-            due = pattern_due(stream, due, absences_at, holding.then_some(held_by));
+            due = pattern_due(stream, due, absences_at);
         }
         due
+    }
+
+    /// Whether no stream holds anything the clocks have passed, as a pass
+    /// leaves them. A call checks it in a debug build once it is done with
+    /// an event.
+    pub(super) fn nothing_due(&self) -> bool {
+        let order = self.window_close_order.iter();
+        order.flat_map(|order| order.iter()).all(|closer| {
+            self.close_times::<false>(closer, CloseAt::Clock)
+                .is_none_or(|times| self.due_by(closer, times).is_none())
+        })
     }
 }
 
@@ -611,35 +580,16 @@ pub(super) fn opens_after(stream: &StreamDefinition, absences: bool) -> Duration
 }
 
 /// The earliest close `stream` has due ([`Engine::due_by`]): `windows`, the
-/// one of its windows, or one of its pattern's: what time completes by
-/// `absences_at`, and, while the pass holds what it gives the pattern
-/// (`held` is `Some`), the earliest match it holds, if it comes no later
-/// than the time `held` carries, when it carries one.
-#[allow(clippy::option_option)] // whether the pass holds, and the time it holds to if any
+/// one of its windows, or what time completes in its pattern by
+/// `absences_at`.
 #[inline(never)]
 fn pattern_due(
     stream: &StreamDefinition,
     windows: Option<DateTime<Utc>>,
     absences_at: Option<DateTime<Utc>>,
-    held: Option<Option<DateTime<Utc>>>,
 ) -> Option<DateTime<Utc>> {
-    let due = earliest(windows, absences_at.and_then(|at| absence_due(stream, at)));
-    match held {
-        Some(by) => {
-            let held = held_due(stream).filter(|due| by.is_none_or(|by| *due <= by));
-            earliest(due, held)
-        }
-        None => due,
-    }
-}
-
-/// The earlier of two times, either of which may be missing.
-fn earliest(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, None) => a,
-        (None, b) => b,
-    }
+    let absences = absences_at.and_then(|at| absence_due(stream, at));
+    windows.into_iter().chain(absences).min()
 }
 
 /// The clock at which a close takes something from the first time window of
@@ -666,10 +616,10 @@ fn window_due(stream: &StreamDefinition) -> Option<DateTime<Utc>> {
 
 /// The clock at which a close completes something in the pattern of
 /// `stream` when time completes it by `at`: a nanosecond past its earliest
-/// deadline, which a clock must pass. A wait that an event behind the
-/// pattern's own clock started, whose deadline that clock has passed
-/// already, completes there too ([`crate::sase::SaseEngine::complete_through`]).
-/// `None` when no deadline is before `at`.
+/// deadline, which a clock must pass. A wait that an event started with a
+/// deadline the clock had passed already completes there too
+/// ([`crate::sase::SaseEngine::complete_through`]). `None` when no deadline
+/// is before `at`.
 fn absence_due(stream: &StreamDefinition, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let sase = stream.sase_engine.as_ref()?;
     if !sase.may_end_runs_by(at) {
@@ -677,23 +627,6 @@ fn absence_due(stream: &StreamDefinition, at: DateTime<Utc>) -> Option<DateTime<
     }
     let deadline = sase.earliest_deadline().filter(|deadline| *deadline < at)?;
     Some(time_range::add(deadline, Duration::nanoseconds(1)))
-}
-
-/// The clock at which a pass gives the earliest match the pattern of
-/// `stream` holds ([`crate::sase::SaseEngine::set_in_pass`]): a nanosecond
-/// past its time, as a match time completes there. The match is complete
-/// already, so the stream's close times do not hold it back. `None` when
-/// the pattern holds none.
-pub(super) fn held_due(stream: &StreamDefinition) -> Option<DateTime<Utc>> {
-    let held = stream.sase_engine.as_ref()?.earliest_held()?;
-    Some(time_range::add(held, Duration::nanoseconds(1)))
-}
-
-/// A nanosecond past the latest match the pattern of `stream` holds in a
-/// pass: a close through it gives them all. `None` when it holds none.
-pub(super) fn held_through(stream: &StreamDefinition) -> Option<DateTime<Utc>> {
-    let held = stream.sase_engine.as_ref()?.latest_held()?;
-    Some(time_range::add(held, Duration::nanoseconds(1)))
 }
 
 #[cfg(test)]

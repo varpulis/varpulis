@@ -1640,8 +1640,7 @@ fn test_engine_merge_streams() {
 // ==========================================================================
 
 /// Each load refuses what the engine does not run, with the code its hosts
-/// give, and keeps nothing of the program. A join, which the hosts refuse
-/// (E105), loads.
+/// give, and keeps nothing of the program.
 #[test]
 fn a_load_refuses_what_the_engine_does_not_run() {
     let over = |op: &str| format!("stream S = A\n    {op}\n    .emit(x: x)\n");
@@ -1686,10 +1685,6 @@ fn a_load_refuses_what_the_engine_does_not_run() {
         }
         assert!(engine.stream_names().is_empty(), "{source}");
     }
-    let join = "stream J = join(A, B)\n    .on(A.k == B.k)\n    .window(5m)\n    .emit(k: A.k)\n";
-    let mut engine = varpulis_runtime::Engine::new_sync();
-    engine.load(&parse_program(join)).unwrap();
-    assert_eq!(engine.stream_names(), ["J"]);
 }
 
 #[test]

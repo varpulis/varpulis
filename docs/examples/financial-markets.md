@@ -109,16 +109,15 @@ The most powerful signals come from **indicator confluence** - when multiple ind
 # Parse and validate
 varpulis check examples/financial_markets.vpl
 
-# Run with event file simulation
-varpulis simulate -p examples/financial_markets.vpl -e market_data.evt
-
+# Run over the shipped events
+varpulis simulate -p examples/financial_markets.vpl -e examples/financial_markets.evt
 
 # On a bus, the program is a Vejas detect unit: put it under detects/
 ```
 
-Both commands refuse this program as it ships (E105): its `MACD` and
-`TechnicalAnalysis` streams are joins, which `varpulis-runtime`'s own
-`Engine` alone runs.
+The events are 52 one-minute candles of one symbol, and a news item. Their
+header lists the 138 results they give, six signals among them: a MACD
+crossover, a golden cross, three overbought readings and a move on the news.
 
 ## See Also
 

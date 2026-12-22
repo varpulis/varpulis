@@ -5,14 +5,15 @@
 //! validator, what this engine runs), compiled with timers on event time,
 //! fed every event of the file in order, then closed with `end_of_input`.
 //! Every emit of every stream is returned, in the sink's own JSON encoding,
-//! with the engine's loss counters. This is the run the playground examples'
-//! golden test (`crates/varpulis-engine/tests/playground_examples.rs`) pins,
-//! so the page shows what that test asserts.
+//! with where it goes and the engine's loss counters. This is the run the
+//! playground examples' golden test
+//! (`crates/varpulis-engine/tests/playground_examples.rs`) pins, so the page
+//! shows what that test asserts.
 
 use serde::Serialize;
 use varpulis_core::validate::support::{check_engine_support, EngineSupport};
 use varpulis_core::validate::{diagnostic_position, Diagnostic, Severity};
-use varpulis_engine::{CompileOptions, Program, TimerClock};
+use varpulis_engine::{CompileOptions, Emit, Program, TimerClock};
 use varpulis_runtime::event_file::StreamingEventReader;
 
 /// One message about the program or the events, with where it points.
@@ -46,6 +47,10 @@ pub struct Losses {
     pub runs_dropped: u64,
     /// Open runs closed early to make room for a new one.
     pub runs_evicted: u64,
+    /// Events a join let go of while a match could still take them: the
+    /// first it took of a source's key, for each one past the 1,000 it
+    /// holds. Once per event at each join.
+    pub join_events_evicted: u64,
     /// Events discarded because a condition had no value: a `.where()`, a
     /// `.pattern()` matcher, or a sequence step's condition, once per event
     /// however many runs waited at the step.
@@ -63,6 +68,9 @@ pub struct Losses {
     /// aggregate skipped (`max(x ** 2)` past the integers). Once per value
     /// at each operator that leaves it out.
     pub values_left_out: u64,
+    /// Events a `.to()` did not give because the topic it computes had no
+    /// value on them. Once per event at each `.to()`.
+    pub outputs_without_topic: u64,
     /// Statements of a function body that decided on a value they lacked:
     /// an `if`, an `elif` or a `while` whose condition does not hold for
     /// want of a value (it is not `true` or `false`, or it is `false`
@@ -91,6 +99,16 @@ pub struct Losses {
     pub inputs_cut: u64,
 }
 
+/// Where an emit goes: the `.to()` it goes by.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct SentTo {
+    /// The connector the `.to()` names.
+    pub connector: String,
+    /// The topic of that event, when the `.to()` or its connector names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+}
+
 /// The result of one run.
 #[derive(Debug, Serialize)]
 pub struct Outcome {
@@ -102,6 +120,8 @@ pub struct Outcome {
     pub events_in: usize,
     /// Every emit, `{"event_type", "timestamp", fields...}`.
     pub emits: Vec<serde_json::Value>,
+    /// Where each of them goes, in the same order: `None` by no `.to()`.
+    pub sent_to: Vec<Option<SentTo>>,
     /// What the engine let go of, zeros included.
     pub losses: Losses,
 }
@@ -113,6 +133,7 @@ impl Outcome {
             notes,
             events_in: 0,
             emits: Vec::new(),
+            sent_to: Vec::new(),
             losses: Losses::default(),
         }
     }
@@ -230,11 +251,20 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
         }
     };
     let events_in = events.len();
-    let mut emits = Vec::new();
+    let (mut emits, mut sent_to) = (Vec::new(), Vec::new());
+    let mut give = |out: Vec<Emit>| {
+        for emit in out {
+            emits.push(emit.to_json());
+            sent_to.push(emit.sink.map(|sink| SentTo {
+                connector: sink.connector_name,
+                topic: sink.topic,
+            }));
+        }
+    };
     let mut failed = None;
     for event in events {
         match program.feed(event) {
-            Ok(out) => emits.extend(out.iter().map(|e| e.to_json())),
+            Ok(out) => give(out),
             Err(e) => {
                 failed = Some(e);
                 break;
@@ -243,7 +273,7 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
     }
     if failed.is_none() {
         match program.end_of_input() {
-            Ok(out) => emits.extend(out.iter().map(|e| e.to_json())),
+            Ok(out) => give(out),
             Err(e) => failed = Some(e),
         }
     }
@@ -251,10 +281,12 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
     let losses = Losses {
         runs_dropped: l.runs_dropped,
         runs_evicted: l.runs_evicted,
+        join_events_evicted: l.join_events_evicted,
         filters_without_value: l.filters_without_value,
         timer_periods_skipped: l.timer_periods_skipped,
         calls_cut: l.calls_cut,
         values_left_out: l.values_left_out,
+        outputs_without_topic: l.outputs_without_topic,
         statements_without_value: l.statements_without_value,
         times_unreadable: l.times_unreadable,
         late_events: l.late_events,
@@ -270,6 +302,7 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
         notes,
         events_in,
         emits,
+        sent_to,
         losses,
     }
 }
@@ -292,6 +325,23 @@ mod tests {
     }
 
     #[test]
+    fn each_emit_says_where_it_goes() {
+        let vpl = "connector Bus = kafka(topic: \"all\")\n\
+                   stream S = T .to(Bus, topic: k) .to(Bus) .where(n > 1)\n";
+        let out = run(vpl, "@0s T { k: \"a\", n: 1 }\n@1s T { k: \"b\", n: 2 }\n");
+        assert!(out.ok, "{:?}", out.notes);
+        let to = |topic: &str| {
+            Some(SentTo {
+                connector: "Bus".into(),
+                topic: Some(topic.into()),
+            })
+        };
+        assert_eq!(out.sent_to, [to("a"), to("all"), to("b"), to("all"), None]);
+        let ns: Vec<_> = out.emits.iter().map(|e| e["n"].as_i64()).collect();
+        assert_eq!(ns, [1, 1, 2, 2, 2].map(Some));
+    }
+
+    #[test]
     fn an_unreadable_time_counts_and_shows_in_the_output() {
         let vpl = "event T:\n    x: int\n\nstream S = T .where(x > 10) .emit(x: x, t: timestamp)\n";
         let out = run(
@@ -307,6 +357,36 @@ mod tests {
         assert!(unreadable.get("t").is_none(), "{unreadable}");
         assert_eq!(unreadable["@time_unreadable"], true, "{unreadable}");
         assert_eq!(out.losses.times_unreadable, 1);
+    }
+
+    /// A join runs on the times its events carry, in either form a line gives
+    /// them, and its losses are told: here an order too late for its window.
+    #[test]
+    fn a_join_runs_on_the_times_of_its_events() {
+        let vpl = "stream Paid = join(Order, Payment)\n    .on(Order.id == Payment.id)\n    \
+                   .window(1m)\n    \
+                   .emit(order: Order.id, ms: Payment.timestamp - Order.timestamp)\n";
+        let out = run(
+            vpl,
+            "@0s Order { id: 1 }\n\
+             {\"event_type\": \"Order\", \"timestamp\": 300000, \"id\": 2}\n\
+             {\"event_type\": \"Payment\", \"timestamp\": \"1970-01-01T00:00:30Z\", \"id\": 1}\n\
+             @330s Payment { id: 2 }\n\
+             @10s Order { id: 3 }\n",
+        );
+        assert!(out.ok, "{:?}", out.notes);
+        assert_eq!(out.emits.len(), 1, "{:?}", out.emits);
+        let paid = &out.emits[0];
+        assert_eq!(paid["order"], 2, "{paid}");
+        assert_eq!(paid["ms"], 30_000, "{paid}");
+        assert_eq!(paid["timestamp"], "1970-01-01T00:05:30Z");
+        assert_eq!(
+            out.losses,
+            Losses {
+                late_events: 2,
+                ..Losses::default()
+            }
+        );
     }
 
     #[test]

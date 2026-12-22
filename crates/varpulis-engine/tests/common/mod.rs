@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use serde_json::Value;
-use varpulis_engine::Program;
+use varpulis_engine::{Emit, LossCounters, Program};
 
 /// Events of a second each, `(type, fields)`.
 pub type Events<'a> = &'a [(&'a str, &'a str)];
@@ -30,8 +30,8 @@ pub fn refused(program: &str) -> String {
 }
 
 /// What the stream `S` of `program` gives for `events`, then at the end of
-/// the input: the fields of each result.
-pub fn results(program: &str, events: Events<'_>) -> Vec<Value> {
+/// the input, and what the program lost.
+pub fn given(program: &str, events: Events<'_>) -> (Vec<Emit>, LossCounters) {
     let mut loaded = Program::compile(program).unwrap_or_else(|e| panic!("{program}\n{e}"));
     let mut emits = Vec::new();
     for (second, (event_type, fields)) in events.iter().enumerate() {
@@ -39,18 +39,21 @@ pub fn results(program: &str, events: Events<'_>) -> Vec<Value> {
         emits.extend(loaded.feed_json(event_type, json.as_bytes()).unwrap());
     }
     emits.extend(loaded.end_of_input().unwrap());
-    let fields = |emit: &varpulis_engine::Emit| {
+    emits.retain(|emit| emit.stream == "S");
+    (emits, loaded.losses())
+}
+
+/// The fields of each result the stream `S` of `program` gives for `events`,
+/// then at the end of the input.
+pub fn results(program: &str, events: Events<'_>) -> Vec<Value> {
+    let fields = |emit: &Emit| {
         let mut json = emit.to_json();
         let map = json.as_object_mut().unwrap();
         map.remove("event_type");
         map.remove("timestamp");
         json
     };
-    emits
-        .iter()
-        .filter(|e| e.stream == "S")
-        .map(fields)
-        .collect()
+    given(program, events).0.iter().map(fields).collect()
 }
 
 /// `program` is refused with `code` at `place`, and its message and hint say

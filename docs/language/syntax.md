@@ -152,7 +152,10 @@ outside that is not declared with one (W055).
 A function's body, the branches of a `merge(...)` and every operator read
 it too: they read a field of that name before, which had no value. A
 function's parameters, and the names its body assigns, are its own and
-hide a constant of the same name.
+hide a constant of the same name. The parameters of a `connector`, of a
+`.from()` and of a `.to()` read it as well (`url: API_URL`): one that names
+a constant whose value is null, a timestamp or no literal
+(`const SITE = upper("eu")`) is refused (E061).
 
 Some arguments are read once, when the program loads: a `.within()`, a
 window's size, slide and session gap, `.watermark(out_of_order: ...)`,
@@ -221,12 +224,12 @@ judgments: one event that several operators judge (the `.where()` of two
 streams) can count at each of them. An event
 whose time fields hold no time in an accepted form counts once in
 `times_unreadable` (see [The time of an event](#the-time-of-an-event)).
-An event dropped for coming too late counts in `late_events`. Two places
+An event dropped for coming too late counts in `late_events`. Three places
 count one:
 
-- a stream that declares `.allowed_lateness()` drops, before reading it,
-  an event stamped before its clock less that lateness. Its clock, whether
-  it holds a window or not, a join included, is the slowest clock of the
+- a stream that declares `.allowed_lateness()`, a join aside, drops, before
+  reading it, an event stamped before its clock less that lateness. Its
+  clock, whether it holds a window or not, is the slowest clock of the
   types feeding it, each held back by what the streams in between may
   still give, and by the patterns above it that time completes, less its
   `.watermark(out_of_order: ...)`. Its windows close on that clock, but
@@ -241,30 +244,32 @@ count one:
   another stream's `.emit as`, it judges the events of that type that
   come from outside: the results of the stream above are not input
   events. It applies to input events only: on a stream that reads another
-  stream (as its source, a branch of a merge or a join, a step of its
-  sequence, a `.not()`, or a step of the named pattern it reads), it is
-  refused when the program loads (E024). Two exceptions read an event type
-  directly, and the lateness drops a late event of it. A step of the
-  stream's own sequence, the first included, or a `.not()`, that names a
-  stream declared above it which only filters an event type (one
-  `.where()`, settings such as `.watermark()` and `.partition_by()` aside)
-  reads that type with that `.where()` (see below). A join's source
-  declared above it with no operator, settings aside, is read by the event
-  type it reads. On such a join source, `.watermark()` and
-  `.allowed_lateness()` do not reach the join and are refused (E024):
-  declare them on the join;
+  stream (as its source, a branch of a merge, a step of its sequence, a
+  `.not()`, or a step of the named pattern it reads), it is refused when
+  the program loads (E024). One exception reads an event type directly, and
+  the lateness drops a late event of it: a step of the stream's own
+  sequence, the first included, or a `.not()`, that names a stream declared
+  above it which only filters an event type (one `.where()`, settings such
+  as `.watermark()` and `.partition_by()` aside) reads that type with that
+  `.where()` (see below);
+- a join drops an event that comes further behind its sources' clocks than
+  the join waits, whatever its sources are. Its `.watermark(out_of_order:
+  ...)` and its `.allowed_lateness()` are part of that wait (see [How Long
+  a Join Waits](../reference/joins.md#how-long-a-join-waits)). On a source
+  with no operator, whose events the join takes as they come, neither would
+  reach the join, and both are refused (E024): declare them on the join;
 - at a time window (tumbling, sliding or session, partitioned or not), an
   event stamped before the end of a window that has given its result (for
   a session window, within the gap of a session that has given its
   result), or one that would open a window its stream's clock has already
   passed, goes in no window. So does, at a partitioned session window, an
   event stamped more than two gaps before the clock at which its key's
-  window opened: at the key's first event, or at its first event once the
-  clock was more than three gaps past the last event of the key's last
-  session.
+  window opened, the one the events before had reached: at the key's first
+  event, or at its first event once the clock was more than three gaps past
+  the last event of the key's last session.
 
-It counts once per event at each place that drops it, each stream and
-each window; a late event sent to a side output does not count. A count
+It counts once per event at each place that drops it, each stream, each join
+and each window; a late event sent to a side output does not count. A count
 window takes every event, late or not. See
 [When windows close](../reference/windows-aggregations.md#when-windows-close).
 
@@ -299,6 +304,17 @@ deadlines fires once, for the latest, and each of the others counts in
 `timer_periods_skipped`. Two counters stay at 0 under `varpulis simulate`
 and in a host of `Program`: `runs_evicted`, the open runs closed early to
 make room for others, and `streams_reset`, which nothing counts.
+
+A join holds at most 1,000 events of a key for each of its sources. Past
+it, each event it lets go of while a match could still take it counts in
+`join_events_evicted`, once at each join: that match takes another event of
+the source, or is not found. See
+[Events Out of Order](../reference/joins.md#events-out-of-order).
+
+An event that a `.to()` does not give the host because the topic it computes
+has no value counts in `outputs_without_topic`, once at each such `.to()`:
+an output that goes nowhere (see
+[The topic of a `.to()`](#the-topic-of-a-to)).
 
 An expression without a value outside a condition leaves its value out,
 and counts in `values_left_out`: each field an `.emit()`, a `.select()` or
@@ -442,7 +458,10 @@ functions included. A step that names a stream which only filters
 (`stream Failed = Auth.where(status in ["failed", "locked"])`, then
 `Failed as f -> ...`) applies that stream's `.where()` to the events of its
 source type, and leaves the count of that `.where()` to the stream, which
-judges the same events.
+judges the same events. The `.watermark()` of such a stream holds that type
+back in the clock of the stream that has the step, the deadlines of its
+pattern included; where several steps read one type so, the longest of them
+holds it.
 
 A closure reads its first event once (`all B where v > x.v as x`, before
 the closure gives `x` a value). When the event the step before took
@@ -488,6 +507,10 @@ stream Slow = Request as req
     .within(1m)
     .emit(id: req.id, ms: resp.timestamp - req.timestamp)
 ```
+
+After a join, `Order.timestamp` reads the time of the event that the source
+`Order` gave the match (see
+[The Times of a Match](../reference/joins.md#the-times-of-a-match)).
 
 An event gets its time from the first of these fields that holds one in
 an accepted form, and in no other form:
@@ -648,7 +671,7 @@ other:
 |---|---|
 | `.select(symbol, total: price * volume)` | `symbol` and `total` |
 | `.aggregate(n: count())` | `n`, and the key of `.partition_by()` |
-| `.emit(user: name)`, for the streams that read this one | `user` |
+| `.emit(user: name)`, for a `.to()` after it and the streams that read this one | `user` |
 | the last step of a sequence | the fields of each step under its alias (`a.x`), and the [match's own](builtins.md#sequence-pattern-built-in-variables-implemented) |
 
 Its `timestamp` is read everywhere. A read of another name has no value on
@@ -756,18 +779,15 @@ stream BuildingMetrics = merge(
 
 ## Joins
 
-A join names its sources, event types or streams declared above it, keys each
-by one field in `.on()`, and keeps their events for its `.window()`. The
-window may set the join's lag: `.window(5m, lag: 10m)` lets a source run
-behind the newest by up to the lag and the window, and the lag is one window
-when it sets none. The result gives each field under its source. `Program`,
-and with it `varpulis check`, `varpulis simulate`, a Vejas detect unit and
-the browser build, refuses a join at load (E105); `varpulis-runtime`'s own
-`Engine` runs it.
+A join names its sources, event types or streams, keys each by one field in
+`.on()`, and keeps their events for its `.window()`. The window may set the
+join's lag: `.window(5m, lag: 10m)` lets a source run behind the newest by up
+to the lag and the window, and the lag is one window when it sets none. The
+result gives each field under its source, and `OrderEvent.timestamp` is the
+time of that source's event.
 
 ### Inner Join
 
-<!-- engine-refuses: E105 -->
 ```vpl
 stream EnrichedOrders = join(OrderEvent, CustomerEvent)
     .on(OrderEvent.customer_id == CustomerEvent.id)
@@ -781,7 +801,6 @@ stream EnrichedOrders = join(OrderEvent, CustomerEvent)
 
 ### Outer Joins
 
-<!-- engine-refuses: E105 -->
 ```vpl
 # LEFT JOIN: every order, at once, and again when its payment arrives
 stream WithPayments = left_join(OrderEvent, PaymentEvent)
@@ -803,7 +822,8 @@ stream Reconciliation = full_join(OrderEvent, PaymentEvent)
 ```
 
 A side with no match gives its key as `null` and none of its other fields:
-test it with `is null`.
+test it with `is null`. An outer join has two sources; a third is joined to
+the result.
 
 See the [Joins Reference](../reference/joins.md) for complete semantics and the [Outer Joins Tutorial](../tutorials/outer-joins-tutorial.md) for step-by-step examples.
 
@@ -1103,8 +1123,9 @@ A loop past a bound is refused, and the error is on its `for` line.
 Each evaluation the engine makes (a `.where()` on one event, the fields of
 an `.emit()` or of a `.select()` on one event, the call of a `.process()`
 function, a sequence step's condition, a top-level variable's initial
-value, an alert's message, the line `.print()` writes for one event, the
-text `.log()` writes) runs under a budget:
+value, the topic of a `.to()` for one event, an alert's message, the line
+`.print()` writes for one event, the text `.log()` writes) runs under a
+budget:
 
 - **steps**: a step is a unit of work bounded by a constant. Each node of
   an expression evaluated, statement run, condition of an `if` or of an
@@ -1136,23 +1157,25 @@ reaches: their steps come off its steps, and the events they emit, held
 until it is done, come off its bytes at their whole size, the values in
 their fields included. So do the copies of events the engine makes and
 holds until it is done: an event a stream passes on under its own name,
-the output's copy of an event that something else still holds, the copy
-a `.score()` adds its fields to, the copy of a late event a side output
-takes. Every event emitted counts once until
-the input event is done, even if a later operator drops it; the events of
-an evaluation that is cut are not emitted and do not count. An `emit`
-statement emits only in a `.process()` call: elsewhere it builds its event
-under the evaluation's budget alone, and drops it. An input event
-is an event given to the engine, a window or a session that time closes,
-or the matches a pattern's absences complete at once: 128 000 000 steps
-and 256 MiB by default.
+the output's copy of an event that something else still holds when it goes
+out (the stream's input, a window, a pattern's run, another `.to()`), the
+copy a `.score()` adds its fields to, the copy of a late event a side output
+takes. So does the text of the topic a `.to()` computes, which goes out with
+its event. Every event emitted counts once until the input event is done,
+even if a later operator drops it; the events of an evaluation that is cut
+are not emitted and do not count. An `emit` statement emits only in a
+`.process()` call: elsewhere it builds its event under the evaluation's
+budget alone, and drops it. An input event is an event given to the engine,
+a window or a session that time closes, or the matches a pattern's absences
+complete at one deadline: 128 000 000 steps and 256 MiB by default.
 An evaluation starts with the lesser of its own budget and what its input
 event has left.
 
 An evaluation that goes past its steps or its bytes, past what its input
 event has left, or would build a value nested deeper, is cut as a call
 nested too deep is: it has no value, the `.where()` and the `.select()`
-drop their event, the `.emit()` emits nothing, an alert's message is not
+drop their event, the `.emit()` emits nothing, a `.to()` gives the host
+nothing for that event, an alert's message is not
 logged, a text `.log()` writes is written as `null`, as are the value a
 `.print()` was writing and each after it in its line, and it counts in
 `calls_cut`. A copy past the bytes its input event has left is not made:
@@ -1167,7 +1190,7 @@ in `varpulis-runtime`).
 ## Connectors
 
 A `connector` names a broker or a service, `.from()` reads an event type from
-it, and `.to()` sends it what a stream emits:
+it, and `.to()` sends it the events of a stream that reach it:
 
 ```varpulis
 connector Broker = mqtt (
@@ -1273,12 +1296,88 @@ stream Alerts = Detection
     .to(AlertKafka)
 ```
 
-The engine sends nothing itself: it gives what the stream outputs to its host,
-with the connector and the topic of its `.to()`, and the host sends it. A
-topic is a string (`topic: "alerts.high"`), the same for every event. A field
-(`topic: region`) or a concatenation of strings and fields
-(`topic: "events-" + region`) loads, and the engine computes no topic from it:
-the host reads that the program names one that depends on the event
-(`SinkBinding::dynamic_topic`), and not which. To route by a field, emit the
-field, or write a stream for each topic. An event a `.to()` sends goes on to
-the operators after it.
+The engine sends nothing itself: it gives its host each event a `.to()` takes,
+with the connector and the topic it goes to, and the host sends it. See
+[What the host reads](connectors.md#what-the-host-reads).
+
+### Where a `.to()` stands
+
+A `.to()` takes the events that reach it, as they are there, and passes them
+on to the operators after it. Each `.to()` of a stream takes its own:
+
+```vpl
+connector Bus = nats (
+    url: "nats://localhost:4222",
+    topic: "readings"
+)
+
+event Reading:
+    sensor: str
+    value: float
+    battery: int
+
+stream Readings = Reading
+    .to(Bus)
+    .where(value > 100)
+    .select(sensor: sensor, value: value)
+    .to(Bus, topic: "alerts." + sensor)
+```
+
+Every reading goes to `readings` with its three fields. One whose value is
+above 100 goes to `alerts.` and the name of its sensor too, with the two
+fields of the `.select()`: the host gets two outputs for it, in that order.
+
+What a `.to()` takes carries the type the stream's results would have there:
+the stream's name, the `T` of an `.emit as T()` before it, or the type a
+function's `emit` gave it in a `.process()`.
+
+A stream with an `.emit()`, a `.process()` or a `.to()` gives the host its
+results, each once:
+
+- by its last `.to()`, when nothing after it changes them. `.print()`,
+  `.log()` and `.alert()` do not;
+- by no `.to()`, when it has none or when operators go on after its last one.
+  In `.to(Bus).where(x > 5)`, `Bus` gets every event, and what passes the
+  `.where()` is a result of the stream that names no connector: the host gets
+  it too, and decides where it goes.
+
+An event a `.to()` takes comes before what the operators after it make of it,
+and what one input event gives comes before what the next one gives. The end
+of the input gives everything in time order, and what has the same time in
+that order.
+
+### The topic of a `.to()`
+
+The topic is the one the `.to()` names, else the one its connector declares:
+`.to(AlertKafka)` goes to `alerts`. When neither names one, the host decides.
+
+A string (`topic: "alerts.high"`) is the topic of every event, and so is a
+[top-level constant](#variable-declaration). A field (`topic: region`) or a
+concatenation of strings and fields (`topic: "events-" + region`) is computed
+for each event, from the event as the `.to()` takes it. With a field alone the
+event chooses the whole topic, so a rule starts it with a string of its own:
+`topic: "events-" + region`.
+
+A topic is text: a string gives it as it is, and an integer, a float or a
+boolean gives the text `to_string` writes for it (`topic: shard` on a `shard`
+of 3 gives `"3"`). Null, a list, a map, a timestamp and a duration give no
+text, and the topic has no value. A concatenation joins strings, so a part
+that the event does not carry, or that holds something other than a string,
+gives the topic no value.
+
+An event whose topic has no value is not given to the host by that `.to()`,
+whatever topic the connector declares, and counts in
+`outputs_without_topic`. The operators after the `.to()`, and the streams
+that read this one, get it all the same.
+
+A topic that no event could have is refused when the program loads (E061),
+in a `connector` and a `.from()` too: null, a duration, a list or a map
+(`topic: 5s`), and in a concatenation a part of the program that is not a
+string (`topic: "shard-" + N` where `N` is a constant of 3: write
+`const N = "3"`). So is a name that the event does not
+[hold](#the-names-an-event-holds) where the `.to()` stands (E055): after
+`.emit(n: n)`, `topic: region` reads a field that is no longer there. On the
+match of a sequence, the field `x` of the step `a` is `a_x`. On the match of a
+join, a topic reads a field by its bare name, from the first source that
+carries it: name another source's in a `.select()` before the `.to()`,
+`.select(site: Badge.site)` for `topic: "site." + site`.

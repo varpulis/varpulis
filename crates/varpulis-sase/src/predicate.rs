@@ -201,8 +201,8 @@ impl Truth {
 /// not exclude every event that lacks the filter's field).
 ///
 /// `quiet`: the condition is one a step took from the stream it names
-/// ([`Predicate::inherited`]); its expressions are evaluated without
-/// counting anything.
+/// ([`Predicate::inherited`]); its expressions are evaluated as the stream
+/// reads them, without counting anything.
 fn truth<H: Held>(
     predicate: &Predicate,
     event: &Event,
@@ -249,9 +249,7 @@ fn truth<H: Held>(
         Predicate::Expr(expr) => match (expr.as_ref(), evaluator) {
             // A literal needs no evaluator.
             (varpulis_core::ast::Expr::Bool(b), _) => Truth::of(*b),
-            (_, Some(eval)) if quiet => {
-                Truth::of_value(eval.eval_uncounted(expr, event, captured.all()))
-            }
+            (_, Some(eval)) if quiet => Truth::of_value(eval.eval_inherited(expr, event)),
             (_, Some(eval)) => Truth::of_value(eval.eval(expr, event, captured.all())),
             // Without an evaluator an expression has no value.
             (_, None) => Truth::Missing,

@@ -852,7 +852,9 @@ impl<'p> Shapes<'p> {
                 | StreamOp::Alert(_)
                 | StreamOp::Process(_)
                 // The key; what else it takes is a literal.
-                | StreamOp::Enrich(_) => on_event(),
+                | StreamOp::Enrich(_)
+                // The names of its topic.
+                | StreamOp::To { .. } => on_event(),
                 // The matcher reads the events of the window through its
                 // parameter, and nothing of the event the window gives. One
                 // that is no lambda is refused as such (E014).
@@ -872,7 +874,6 @@ impl<'p> Shapes<'p> {
                 | StreamOp::Distinct(_)
                 | StreamOp::Map(_)
                 | StreamOp::Filter(_)
-                | StreamOp::To { .. }
                 | StreamOp::ToExpr(_)
                 | StreamOp::Concurrent(_)
                 | StreamOp::OnError(_)
@@ -1223,7 +1224,7 @@ fn matched<'p>(
 
 /// The aliases whose events, or their numbers, an expression reads, as the
 /// engine finds them when it loads the stream (`sequence_analysis.rs` in
-/// varpulis-runtime).
+/// varpulis-runtime), but for those that only a function it calls reads.
 #[derive(Default)]
 struct Carried<'p> {
     events: BTreeSet<&'p str>,

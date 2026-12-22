@@ -268,8 +268,7 @@ fn an_absence_after_an_and_starts_when_the_and_completes() {
             10,
         )
     };
-    // A C past the deadline cancels nothing and moves C's clock, which
-    // holds the absence until then.
+    // A C past the deadline cancels nothing and moves the clock past it.
     let mut e = engine(p()).with_event_time();
     let got = run(
         &mut e,
@@ -293,8 +292,8 @@ fn an_absence_after_an_and_starts_when_the_and_completes() {
 #[test]
 fn an_absence_after_an_and_in_a_partition_fires_on_the_moved_window() {
     // B@20 then A@12 move the run's window to [12, 22]; the absence must be
-    // confirmed once the watermark passes 22, not 30. The C of another key
-    // moves C's clock, which holds the absence until then.
+    // confirmed once the watermark passes 22, not 30, where the C of another
+    // key takes it.
     let p = within(
         SasePattern::Seq(vec![
             and(step("A", "a"), step("B", "b")),
@@ -551,7 +550,7 @@ fn an_absence_after_a_closure_completes_when_its_window_ends() {
         at(ev("B", 2), 1),
         at(ev("Z", 3), 2),
         at(ev("B", 4), 3),
-        // Past the deadline: it cancels nothing and moves C's clock.
+        // Past the deadline: it cancels nothing and moves the clock.
         at(ev("C", 5), 30),
     ]
     .iter()
@@ -813,10 +812,10 @@ fn a_fork_past_the_run_cap_keeps_its_deadline_in_a_partition() {
     // partition. E@5 moves the window to [5, 15]: the events of an `and`
     // that starts the pattern come in any order. B@12 completes the `and`
     // in the copy that replaces its parent at the cap. The absence must be
-    // confirmed once the watermark passes 15, which only a filed deadline
-    // makes the sweep visit. The F of another key moves F's clock, which
-    // holds the absence until then. (The window used to move with a C@5
-    // after A@10, which a step after A no longer takes: H45.)
+    // confirmed once the watermark passes 15, where the F of another key
+    // takes it, which only a filed deadline makes the sweep visit. (The
+    // window used to move with a C@5 after A@10, which a step after A no
+    // longer takes: H45.)
     let p = within(
         SasePattern::Seq(vec![
             and(step("A", "a"), step("E", "e")),

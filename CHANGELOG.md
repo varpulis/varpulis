@@ -203,9 +203,8 @@ variant that is gone. A user of the other crates changes this:
 - `Engine::load` and `Engine::load_with_source` refuse what `Program`
   refuses, with the same codes: an `import` (E100), a `context` (E101), a
   `timer()` that cannot fire as written (E102), an `.enrich()` (E103) and an
-  `.alert(webhook: ...)` (E104). They take a join, which `Program` refuses
-  (E105). `Engine::error_beside` says what else is wrong with a program that
-  holds one of these.
+  `.alert(webhook: ...)` (E104). `Engine::error_beside` says what else is
+  wrong with a program that holds one of these.
 - An idle grace closes the windows of an input that goes quiet
   (`set_idle_grace`, then `tick_sync_at` from the host's own loop), in place
   of `flush_expired_sessions` and `advance_external_watermark`.
@@ -231,15 +230,142 @@ variant that is gone. A user of the other crates changes this:
   `varpulis-enrichment` and `varpulis-dead-letter`.
 
 The entries below that speak of a context, a tenant, a reload, a sink, the
-topic of a `.to()`, the key of an `.enrich()` or a sweep of the wall clock
-are about parts that went with it.
+key of an `.enrich()` or a sweep of the wall clock are about parts that went
+with it.
 
-### Added: a join runs on the synchronous engine
+### Changed (breaking): a host gets an output for each `.to()`, with its topic
 
-- `varpulis-runtime`'s `Engine` runs a join in `process_batch_sync`: its
-  results, its snapshots, its clock and the end of the input as documented in
-  `docs/reference/joins.md`. `Program`, `varpulis check` and `simulate`, the
-  browser build and the editor go on refusing one at load (E105).
+A stream gives its host each event a `.to()` takes, as it is where that
+`.to()` stands, with the connector and the topic it goes to
+([Output Routing](docs/language/syntax.md#output-routing)).
+
+- An event a `.to()` takes goes on to the operators after it, and each
+  `.to()` of a stream gives an `Emit` of its own: an event that two of them
+  take is two, in the order written. What comes out of the operators after
+  the last `.to()` (`.to(Bus).where(x > 5)`) is a result of the stream, with
+  `sink: None`, as the results of a stream without a `.to()` are. A stream
+  with one `.to()`, at its end, gives each result once, by it.
+- `Emit::sink` holds the topic of its event: the one the `.to()` names, or
+  computes for it (`topic: region`, `topic: "events-" + region`, and
+  `dynamic_topic` is true), else the one its connector declares.
+- An event whose computed topic has no value gives no `Emit` by that `.to()`:
+  `topic: region` on an event without `region`, or where `region` holds null,
+  or `topic: "events-" + region` where `region` is missing or is not a
+  string. It counts in a counter of its own, `outputs_without_topic` of
+  `LossCounters`: an output that goes nowhere. A host that reports its
+  counters by name adds it.
+- A topic that no event could have is refused at load (E061), in a
+  `connector`, a `.from()` and a `.to()`: null, a duration, a list, a map, and
+  in a concatenation a part of the program that is not a string
+  (`"shard-" + N` where `N` is a constant of 3: write `const N = "3"`). So
+  is, in any parameter of the three, a null, or a constant whose value is
+  null, a timestamp or no literal (`const SITE = upper("eu")`): write the
+  value as a string.
+- A topic that reads a name the event does not hold where the `.to()` stands
+  is refused at load (E055): `topic: region` after `.emit(n: n)`. Give the
+  field in that `.emit()`.
+- The `topic:` of a `connector` is that of its `.from()`s and of its `.to()`s
+  that name none, in `SourceBinding::topic_override` and in
+  `SinkBinding::topic`, and strings joined by `+` (`topic: "in." + "eu"`)
+  name a topic there as one string does. A host that picks a topic when a
+  binding has none picks it for fewer of them. No program that Vejas ships
+  declares a topic on a connector.
+- `Program::connectors()` gives each `connector` the program declares, in the
+  order written: its name, its type, and its parameters with their values.
+  They can hold a credential, so a host does not log them.
+- `SinkBinding::extra_params` gives the other parameters of the `.to()`
+  (`qos: 1`), as `SourceBinding::extra_params` gives those of a `.from()`, in
+  an `Arc` that every `Emit` of that `.to()` shares, and `SinkBinding` is
+  `#[non_exhaustive]`. Both give a duration or a list as the program writes
+  it (`linger: 5s` is `"5s"`).
+- `{program:?}` writes each source and each sink of a `Program` with its
+  connector and its topic, and no other parameter.
+- `Program::sinks()` and `Engine::sink_bindings()` list every `.to()` in the
+  order the program writes them.
+- `process_batch_sync_collect` and `take_collected_outputs` of
+  `varpulis-runtime`'s `Engine` give the same events, without the `.to()`
+  each goes by.
+- The parameters of a `connector`, of a `.from()` and of a `.to()` read a
+  top-level constant (`url: API_URL`).
+- `varpulis simulate` prints a line for each output. An output of the browser
+  build names the `connector` and the `topic` it goes to, and the playground
+  shows them in a column.
+
+### Added: joins run in `Program`
+
+- A join loads and runs in `Program`, and with it in `varpulis check` and
+  `simulate`, a Vejas detect unit and the browser build: its results, its
+  snapshots, its clocks and the end of the input as documented in
+  [the joins reference](docs/reference/joins.md). The editor offers one, and
+  its hovers show it.
+- `Order.timestamp` on a match reads the time of the event that the source
+  `Order` gave it, in the join's `.where()`, `.select()` and `.emit()`, and in
+  the streams below a join that has neither of the last two. A side with no
+  event has no time: `Payment.timestamp is null` holds.
+- `.watermark(out_of_order: d)` and `.allowed_lateness(d)` on a join say how
+  far out of order its events can come and still match, whatever its sources
+  are: the join reads their clocks `d` behind, the two added up. The windows
+  below wait `d` longer with the first and do not with the second.
+- A match that holds an event with no usable time carries
+  `@time_unreadable: true`, as a sequence's match does.
+- The events of a match are all within the join's window of one another. In a
+  join of three sources or more, each source gives the event it took last,
+  and when those are too far apart the join takes the latest ones that fit
+  together. The order of the names in `join(...)` changes nothing.
+- `timestamp` in an `.on()` is the time of the event, in milliseconds:
+  `.on(Order.timestamp == Payment.timestamp)` matches two events of one
+  instant, however each writes it.
+- A join holds at most 1,000 events of a key for each of its sources. Each
+  event it lets go of there, while a match could still take it, counts in
+  `join_events_evicted`, a new count of `LossCounters`: `Program::losses`
+  gives it, and `simulate` reports it.
+- A key in an `.on()` that the declared type of its source does not have gets
+  a warning (W035), as one in a `.partition_by()` does.
+- In the browser build, `simulate` reads the times the events carry, and
+  `WasmEngine` dates an event when it is given.
+- `Order.timestamp` in a join, and `a.timestamp` in a sequence, are no longer
+  told undeclared (W034) when the type declares its fields.
+- `examples/hvac_demo.vpl` and `examples/financial_markets.vpl` come with
+  their events and the results these give.
+
+### Changed (breaking): an outer join has two sources
+
+- A `left_join`, a `right_join` or a `full_join` of three sources or more is
+  refused at load (E016). Join the third to the result of the first two:
+  `stream Paid = left_join(Order, Payment)...`, then
+  `stream Shipped = left_join(Paid, Shipment)...`. Each part then comes out
+  when it arrives, the shipment of an order nobody has paid included. An
+  inner join takes any number of sources.
+
+### Changed (breaking): `alias.field` reads the field of `alias` alone
+
+- `Payment.paid` no longer reads a field named `Payment_paid` that an event
+  carries. A program that means that field names it: `Payment_paid`. The
+  steps of a sequence are read as they were, `a.x` after the last step and in
+  the streams below included.
+- In a sequence, an alias that has taken no event has no value, whatever the
+  event at hand carries: in a `.not()` that judges an event before the step
+  it reads, and after the other alternative of an `or`. In `.not(Refund where
+  lower(payment_id) == lower(payment.id))`, a refund that comes before the
+  payment is compared with none. A program that means an object `payment` of
+  the refund gives the step another alias.
+- A match of a join carries an object named as a source under the source that
+  carries it alone: an order's object `Payment` is `Order.Payment`, and
+  `Payment.amount` is the amount of a payment. So it is for `@timestamp`,
+  `Order.@timestamp`: a match read back keeps its own time. A program that
+  reads one of them by its bare name writes the source before it.
+- Of a sequence's match that a join reads as it is, the fields of a step that
+  has the name of another source of the join are read as
+  `Paid.payment_amount`, and not as `payment.amount`.
+- A stream that reads a sequence has one name in a join, its own, whichever
+  way the sequence is written: for `stream Paid = Order as o -> Payment as
+  p`, `Paid.id` and not `Order.id`.
+- `meta.site` in a trend's condition, `all Reading where meta.site ==
+  first.meta.site`, reads the `site` of the object `meta`, and not a field
+  `meta_site`.
+- A function called on the match of a sequence reads what an operator reads
+  there: `b.timestamp`, `b.event_type`, `sum(b.v)` and `collect(b)` in its
+  body have the values they have in the `.emit()` that calls it.
 
 ### Changed (breaking): `varpulis simulate` reads and reports as a host does
 
@@ -613,15 +739,16 @@ at load, with the line, the construct as written and what is accepted.
   streams and steps that read it, `.having(total > 3)` after
   `.aggregate(n: count())`; after a sequence, a bare name or a name that is
   no step (`.where(x > 1)`: write `b.x`); a name between braces in the text
-  of an `.alert()`; and the key of `.partition_by()` that a `.select()`
-  leaves out before the `.window()` or the `.aggregate()` that reads it. On
-  a `merge()`, `Failed.reason` reads the events that come from the branch
-  `Failed`, and is refused where that branch does not give `reason`. An
-  event from outside may carry any field, and nothing is said of a read of
-  it. `varpulis check` no longer warns (W035) that a name a `.select()` or
-  an `.aggregate()` gives is not a field of the source's event. A type that
-  a function emits and no `event` declares may come from outside too: a
-  name that no function gives it is warned about (W055).
+  of an `.alert()`; one that the topic of a `.to()` reads; and the key of
+  `.partition_by()` that a `.select()` leaves out before the `.window()` or
+  the `.aggregate()` that reads it. On a `merge()`, `Failed.reason` reads
+  the events that come from the branch `Failed`, and is refused where that
+  branch does not give `reason`. An event from outside may carry any field,
+  and nothing is said of a read of it. `varpulis check` no longer warns
+  (W035) that a name a `.select()` or an `.aggregate()` gives is not a field
+  of the source's event. A type that a function emits and no `event`
+  declares may come from outside too: a name that no function gives it is
+  warned about (W055).
 - An alias read alone, or the name of an event's type or of a stream
   (E055): `is_valid(o)`, `a == b`, `p is null`, `.emit(order: o)`. It
   stands for the event, which is no value: give a function the fields it
@@ -741,13 +868,12 @@ What a program gave before, and what it gives now, as the docs say.
   .watermark(out_of_order: 30s)` over A at 0 s, C at 12 s, then B at 5 s
   now matches: the C, past the ten seconds, cancels nothing.
 - Absences, and closures that end the pattern under `.longest()` or
-  `.subsets()`, of several partitions that one watermark passes complete
-  partition by partition, in the order of the earliest deadline each
-  partition's runs hold, and each partition's in the order the engine
-  created its runs. A run that completed or was cancelled before its
-  deadline holds none, and a window below the pattern does not wait for
-  it. A sequence restored from a snapshot completes them in the same
-  order.
+  `.subsets()`, that one watermark passes complete in the order of their
+  deadlines, one partition or several: those of one deadline by partition
+  key, and those of one key in the order the engine created their runs. A
+  run that completed or was cancelled before its deadline holds none, and a
+  window below the pattern does not wait for it. A sequence restored from a
+  snapshot completes them in the same order.
 
 Results unchanged, now warned about: a step whose declared event lacks the
 partition key, whose events no run takes (W035). `.partition_by(a.user)`
@@ -894,9 +1020,9 @@ evaluations it causes.
   drops it. An evaluation starts with the lesser of its own budget and what
   the input event has left. An input event is an event given to the engine,
   each event of a batch included, each window or session that time closes,
-  and the matches a pattern's absences complete at once; each session that a
-  sweep of the wall clock finds expired is one too. The defaults are
-  128 000 000 steps and 256 MiB per input event
+  and the matches a pattern's absences complete at one deadline; each
+  session that a sweep of the wall clock finds expired is one too. The
+  defaults are 128 000 000 steps and 256 MiB per input event
   (`EvalBudget::EVENT_DEFAULT`). Over the repository's tests, examples and
   documented programs, the most one input event took is 1 004 500 steps and
   237 140 bytes of emitted events and of the copies it held, their values
@@ -1086,11 +1212,6 @@ An operation has a value or none. An expression without a value makes a
   `to_string` writes it. Null, a list, a map, a timestamp and a duration
   give no text, and the topic or the key has no value. Two values with the
   same text are one key.
-- An event whose `.to()` topic has no value is not sent to that connector,
-  and counts in `values_left_out`: `topic: region` on an event without
-  `region`, or where `region` holds null, or `topic: "events-" + region`
-  where `region` is missing or is not a string. The stream outputs the
-  event, and the operators after the `.to()` read it.
 - An `.enrich()` key without a value looks nothing up and caches nothing,
   and counts in `values_left_out`. The event goes on as after a failed
   lookup: with the fallback, `enrich_status` `"error"` and
@@ -1204,13 +1325,12 @@ An operation has a value or none. An expression without a value makes a
   the order the engine created them. A run that leaves an `or` is filed in
   the index when the pass that settles its families ends.
 - A snapshot keeps a pattern's times to the nanosecond: its watermark, its
-  latest time, its clock per event type, and each run's start and
-  deadline, in `_ns` fields beside the millisecond ones, which stay. Each
-  event a snapshot holds keeps its time in `timestamp_ns` beside
-  `timestamp_ms`, when that time is between the years 1677 and 2262, so
-  `match_duration_ms` and `match_rate` read the same after a restore. A
-  restore reads the nanosecond fields when present. Windows and joins keep
-  theirs to the nanosecond too (below).
+  latest time, and each run's start and deadline, in `_ns` fields beside
+  the millisecond ones, which stay. Each event a snapshot holds keeps its
+  time in `timestamp_ns` beside `timestamp_ms`, when that time is between
+  the years 1677 and 2262, so `match_duration_ms` and `match_rate` read the
+  same after a restore. A restore reads the nanosecond fields when present.
+  Windows and joins keep theirs to the nanosecond too (below).
 - Under processing time (`VARPULIS_SASE_TIME=processing`), deadlines
   follow the wall clock, which goes on while a program is stopped: a
   restore can give other matches there.
@@ -1401,8 +1521,8 @@ the snapshot. This holds for the snapshots this version writes.
   above, and no node for the type.
 - `.allowed_lateness()` judges an event on the clock the stream's windows
   close on, held back the same way, whether the stream holds a window or
-  not, a join included. On a stream that reads the type of an `.emit as`,
-  it judges the events of that type that come from outside.
+  not. On a stream that reads the type of an `.emit as`, it judges the
+  events of that type that come from outside.
 - A type that streams make has a clock of its own only when events of that
   type also come from outside. A stream that reads such a type waits for
   that clock as well as for what the streams that make it wait for. A
@@ -1424,11 +1544,11 @@ the snapshot. This holds for the snapshots this version writes.
 
 - A batch gives what its events give fed one at a time, in
   `Engine::process_batch_sync` and in the hosts that feed batches, such as
-  `Program::feed_batch` and the WASM build's `processBatch`. After each
-  event, the windows and absences its clocks close give their results, which
-  reach the streams below and the output before the next event of the batch
-  runs. Each stream gives the same results, at the same times and in the
-  same order, and the same counts.
+  `Program::feed_batch` and the WASM build's `processBatch`. The windows and
+  absences that each event ends give their results, which reach the streams
+  below and the output before the next event of the batch runs. Each stream
+  gives the same results, at the same times and in the same order, and the
+  same counts.
 - An event stamped before another of its batch is late once that one has
   closed its window, as fed one at a time. `.watermark(out_of_order: ...)`
   holds the windows for it.
@@ -1449,22 +1569,18 @@ the snapshot. This holds for the snapshots this version writes.
 
 ### Fixed: one pass takes its closes in time order
 
-- When one pass closes the windows and absences of several streams, after
-  an event that moves the clocks far, at a watermark a host gives
-  (`Engine::advance_external_watermark`) or at an idle tick, it takes their
-  closes in time order: the earliest last instant first, and at one instant
-  a stream before the streams that read it. An absence takes its place at
-  its deadline, or, when a later result makes it due, right after that
-  result. A wait that a result behind the pattern's own clock starts takes
-  its place at its deadline too, as does a match that such a result
-  completes as it reaches the pattern. What each close gives reaches the
-  streams below, and the output, before the next close. The end of the
-  input takes the streams one after another instead (see "the end of the
-  input completes every wait its results pass").
+- When one pass closes the windows and absences of several streams, for an
+  event that moves the clocks far or at an idle tick, it takes their closes
+  in time order: the earliest last instant first, and at one instant a
+  stream before the streams that read it. An absence takes its place at its
+  deadline. What each close gives reaches the streams below, and the output,
+  before the next close. The end of the input takes the streams one after
+  another instead (see "the end of the input completes every wait its results
+  pass").
 - So one pass gives the results of `.aggregate()`s and the matches of
   absences in time order, but for two things that come after their time.
-  The absences that a later result makes due come right after that
-  result, in time order, before the windows that wait for them. A window
+  A window that a `.watermark()` keeps behind an absence above it closes
+  right after the match or the cancellation that lets it. A window
   whose events go on gives them at their own times when it closes, and
   what they start or feed comes then.
 - Within the pass, a join, a sequence or an absence below two windowed
@@ -1475,20 +1591,10 @@ the snapshot. This holds for the snapshots this version writes.
   is late, and the lateness rules apply to it as to an input event.
 - The end of the input completes every absence whose deadline the latest
   time read of the types feeding its pattern, or of the events and results
-  the pattern reads, has passed, a wait that an event behind the pattern's
-  own clock started included (see "the end of the input completes every
+  the pattern reads, has passed (see "the end of the input completes every
   wait its results pass").
 - A sweep of the wall clock (`Engine::flush_expired_sessions`) takes the
   sessions of several streams in the same order.
-- A wait that an event behind the clocks starts, and that the clocks have
-  passed already, ends before the next event of its batch runs, as fed one
-  event at a time.
-- A host that feeds one event at a time (`varpulis simulate`, a Vejas
-  detect unit) gets the match of a wait that an event behind the pattern's
-  own clock starts in that event's call, when the clocks of the types the
-  pattern's stream reads have passed the wait's deadline; otherwise in the
-  call of the next event the pattern takes, and at the end of the input at
-  the latest.
 
 ### Fixed: the end of the input completes every wait its results pass
 
@@ -1525,6 +1631,79 @@ the snapshot. This holds for the snapshots this version writes.
   `.process()`, with what it reads at the end happens as it reads, stream by
   stream, each in time order.
 - The same fed one event at a time or in batches, and after a restore.
+
+### Changed (breaking): what ended before an event comes before it
+
+- An event moves the clock of its type, every window and absence the clocks
+  have passed closes, in time order, then the streams read the event. Last, a
+  wait that the event itself started behind the clocks completes, its
+  deadline passed already. The order is the same in every program, whatever
+  its other streams are, one event at a time and in batches. With an idle
+  grace, what a quiet type held back comes after the event being read when
+  the grace runs out.
+- So what a window or an absence gives comes before the event that ended it,
+  for the output and for a stream that reads both. In
+
+  ```vpl
+  stream Load = Login
+      .window(10s)
+      .aggregate(n: count())
+
+  stream After = Load as l
+      -> Login as x
+      .within(1m)
+      .emit(user: x.user, n: l.n)
+  ```
+
+  the login that ends a window pairs with its count. A rule that needs the
+  first login after that one asks for it: `Load as l -> Login as x -> Login
+  as y`.
+- So a rule that reads what a window or an absence gives and the type that
+  ends it can give other matches, and a call can give its results in another
+  order: those of the windows and absences first, then those of the event.
+- At one instant, a stream comes after those it reads, then in the order the
+  program declares them: when several streams read one event, when a pass
+  closes several, when several `timer()`s are due, and at the end of the
+  input. Their names decide nothing.
+
+### Changed (breaking): an absence waits for what feeds the type it forbids
+
+- An absence (`-> NOT B within 4h`), and a closure that ends its pattern
+  under `.longest()` or `.subsets()`, completes once every input type that
+  can still bring what would cancel or extend it, its `.not()` clauses
+  included, has passed its deadline: on the slowest clock of the input
+  types feeding those steps, through any chain of streams. Each is held
+  back as for a window below the same streams: by the `.watermark()` of a
+  stream on the way, and by the length of a window whose events go on.
+  Neither the type that starts the run nor a faster one decides it. An
+  absence that follows a closure (`-> all B -> NOT C`) waits for the
+  closure's type too, whose events the run still takes. A type that streams
+  make counts as read once the input types feeding it are, whether or not a
+  stream has given anything.
+- So the same event passes a deadline whether the filter of what cancels the
+  wait is in the step or in a stream that the step names. Below a `merge()`,
+  an absence waits for the slowest source, and for one that has not been read
+  yet, which the idle grace or the end of the input releases, as for a type
+  not read yet. An absence of what another absence gives waits for the input
+  types feeding that one, the type that starts its runs included.
+- A step written in a stream, or a `.not()`, that names a stream which only
+  filters reads that stream's source, and the `.watermark()` of that stream
+  holds that type back for the stream that has the step: for its pattern,
+  its windows and the streams below. Where several steps read one type so,
+  the longest of them holds it.
+- The matches that one clock completes come in the order of their
+  deadlines, one key or several; those of one deadline by partition key,
+  then in the order their runs started. The order is the same for an event,
+  in a batch, at a tick, at the end of the input and after a restore.
+- A program keeps a clock for each input type that a stream reads, and a
+  snapshot holds those.
+- With the trace on, what the clocks close leaves its entries as what an
+  event gives does: the window or the pattern, the operators after it, and
+  what the stream emits.
+- `SaseEngine` alone (`varpulis-sase`) goes by its own clock, the latest
+  time read of any type less its tolerance. A host that knows what feeds
+  each type calls `follow_host_clock`, then says what its clock has passed
+  (`complete_through`).
 
 ### Fixed: a snapshot of v0.11.0 restores the runs of its patterns
 
@@ -1677,7 +1856,8 @@ the snapshot. This holds for the snapshots this version writes.
   them the stream's name, `.emit as T()` the type `T`.
   `Program` gives them in an `Emit` whose `stream` is the stream's name,
   whether a stream reads them or not, and a Vejas detect unit publishes
-  them on `<root>.detect.<unit>.<stream>` when the `.to()` names no topic.
+  them on `<root>.detect.<unit>.<stream>` when neither the `.to()` nor its
+  connector names a topic.
   A consumer that took them under the type a function emits there takes
   them under the stream's name.
 - A stream may read a type a function emits without an `event`
@@ -2097,11 +2277,6 @@ It is the same window in every build.
 
 ### Changed (breaking): joins are read as the engine runs them, or refused
 
-Joins run on `varpulis-runtime`'s own `Engine`. `Program`, `varpulis check`
-and `simulate`, the WASM build and the editor refuse a join at load (E105).
-The hint gives the form that runs there, a sequence:
-`A as a -> B as b .where(a.k == b.k).within(5m)`.
-
 What a join reads, the validator and the engine now read alike, and each
 form below is refused at load (E016), with the form that works:
 
@@ -2217,10 +2392,10 @@ follows are an absence, `A as a -> NOT B where k == a.k within 5m`.
   operator, `stream O = Order.watermark(out_of_order: 10s)`, are refused at
   load (E024): the join reads such a source by its event type, so they did
   not reach it. Written on the join, they apply.
-- E024 accepts `.allowed_lateness()` on a join over such a source, and on a
-  sequence step naming a stream that only partitions, or partitions and
-  filters: the engine reads the event type there and drops a late event
-  of it. It refused them, and its hint led to a stream whose lateness did
+- E024 accepts `.allowed_lateness()` on a join, and on a sequence step
+  naming a stream that only partitions, or partitions and filters: the
+  engine reads the event type there and drops a late event of it. It
+  refused them, and its hint led to a stream whose lateness did
   not apply. A `.partition_by()` that nothing after it reads is a setting,
   as `.watermark()` is.
 
@@ -2309,9 +2484,8 @@ and of `Emit::to_payload` and `Emit::to_json`.
   `.window(tumbling(5m))`, `sliding(...)` and `session_window(...)` (E061),
   `.aggregate({ ... })` (did not parse), or a join as a method (did not
   parse) or without a time window (E013). It offers `.window(5m)`,
-  `10m, sliding: 1m` and `session: 30s` in a window, and
-  `.aggregate(n: count())`. It offers no join, which the shipped engine
-  refuses (E105), and its hovers say so.
+  `10m, sliding: 1m` and `session: 30s` in a window,
+  `.aggregate(n: count())`, and `join(A, B)` with its `.on()` and its window.
 - Nor `.select({ ... })`, `.tap(|e| => ...)`, `.merge(a, b)`, `match`, a
   function whose body is in braces (they do not parse), `.alert(webhook:
   ...)` (E104), `.enrich(...)` (E103), `context` (E101), `now()`, `map()`,

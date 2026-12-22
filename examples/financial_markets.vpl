@@ -1,7 +1,4 @@
 # Financial Markets - Technical Analysis & Pattern Detection
-# engine-refuses: E105
-#   The varpulis CLI, the varpulis-engine library and the WASM build refuse a
-#   join at load; varpulis-runtime's own Engine runs it.
 # Varpulis CEP Engine Example
 #
 # This example demonstrates real-time trading signals using:
@@ -142,9 +139,11 @@ stream EMA26 = OHLCV
 # MACD (Moving Average Convergence Divergence)
 # =============================================================================
 
+# The candles come a minute apart: within 30 seconds, the two averages of one
+# candle match, and never those of two.
 stream MACD = join(EMA12, EMA26)
     .on(EMA12.symbol == EMA26.symbol)
-    .window(1m)
+    .window(30s)
     .select(
         symbol: EMA12.symbol,
         macd_line: EMA12.ema_12 - EMA26.ema_26,
@@ -257,6 +256,7 @@ stream BollingerBands = OHLCV
 # Combined Technical Indicators
 # =============================================================================
 
+# One result per candle, once its five indicators are there: from the 50th.
 stream TechnicalAnalysis = join(
     SMA20,
     SMA50,
@@ -270,7 +270,7 @@ stream TechnicalAnalysis = join(
     RSI.symbol == BollingerBands.symbol and
     BollingerBands.symbol == MACDSignal.symbol
 )
-.window(1m)
+.window(30s)
 .select(
     symbol: SMA20.symbol,
     price: BollingerBands.close,
@@ -290,36 +290,39 @@ stream TechnicalAnalysis = join(
 # Trading Signals
 # =============================================================================
 
-# Golden Cross (SMA20 crosses above SMA50) - Bullish
-stream GoldenCross = TechnicalAnalysis
+# The moving averages of each candle and of the one before it
+stream Averages = TechnicalAnalysis
     .partition_by(symbol)
-    .window(2)
-    .where(
-        first(sma_20) < first(sma_50) and
-        last(sma_20) > last(sma_50)
+    .window(2, sliding: 1)
+    .aggregate(
+        symbol: last(symbol),
+        price: last(price),
+        previous_20: first(sma_20),
+        previous_50: first(sma_50),
+        sma_20: last(sma_20),
+        sma_50: last(sma_50)
     )
+
+# Golden Cross (SMA20 crosses above SMA50) - Bullish
+stream GoldenCross = Averages
+    .where(previous_20 < previous_50 and sma_20 > sma_50)
     .emit(
         signal_type: "GOLDEN_CROSS",
         direction: "BUY",
-        symbol: last(symbol),
-        price: last(price),
+        symbol: symbol,
+        price: price,
         confidence: 0.7,
         reason: "SMA20 crossed above SMA50 - bullish trend reversal"
     )
 
 # Death Cross (SMA20 crosses below SMA50) - Bearish
-stream DeathCross = TechnicalAnalysis
-    .partition_by(symbol)
-    .window(2)
-    .where(
-        first(sma_20) > first(sma_50) and
-        last(sma_20) < last(sma_50)
-    )
+stream DeathCross = Averages
+    .where(previous_20 > previous_50 and sma_20 < sma_50)
     .emit(
         signal_type: "DEATH_CROSS",
         direction: "SELL",
-        symbol: last(symbol),
-        price: last(price),
+        symbol: symbol,
+        price: price,
         confidence: 0.7,
         reason: "SMA20 crossed below SMA50 - bearish trend reversal"
     )
@@ -389,38 +392,40 @@ stream BBBreakoutDown = BollingerBands
         reason: "Price broke below lower Bollinger Band"
     )
 
-# MACD Bullish Crossover
-stream MACDBullish = MACDSignal
+# The MACD and its signal line at each candle and at the one before it
+stream MACDPair = MACDSignal
     .partition_by(symbol)
-    .window(2)
-    .where(
-        first(macd_line) < first(signal_line) and
-        last(macd_line) > last(signal_line)
+    .window(2, sliding: 1)
+    .aggregate(
+        symbol: last(symbol),
+        previous_macd: first(macd_line),
+        previous_signal: first(signal_line),
+        macd_line: last(macd_line),
+        signal_line: last(signal_line)
     )
+
+# MACD Bullish Crossover
+stream MACDBullish = MACDPair
+    .where(previous_macd < previous_signal and macd_line > signal_line)
     .emit(
         signal_type: "MACD_BULLISH",
         direction: "BUY",
-        symbol: last(symbol),
-        macd: last(macd_line),
-        signal: last(signal_line),
+        symbol: symbol,
+        macd: macd_line,
+        signal: signal_line,
         confidence: 0.65,
         reason: "MACD crossed above signal line"
     )
 
 # MACD Bearish Crossover
-stream MACDBearish = MACDSignal
-    .partition_by(symbol)
-    .window(2)
-    .where(
-        first(macd_line) > first(signal_line) and
-        last(macd_line) < last(signal_line)
-    )
+stream MACDBearish = MACDPair
+    .where(previous_macd > previous_signal and macd_line < signal_line)
     .emit(
         signal_type: "MACD_BEARISH",
         direction: "SELL",
-        symbol: last(symbol),
-        macd: last(macd_line),
-        signal: last(signal_line),
+        symbol: symbol,
+        macd: macd_line,
+        signal: signal_line,
         confidence: 0.65,
         reason: "MACD crossed below signal line"
     )
@@ -616,5 +621,5 @@ stream AllSignals = merge(
     SpreadWidening,
     MomentumUp
 )
-.emit()
+.emit(signal_type: signal_type, symbol: symbol)
 

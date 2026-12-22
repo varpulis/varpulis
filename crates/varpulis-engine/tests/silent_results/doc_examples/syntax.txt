@@ -143,7 +143,6 @@ says: Joins: "The result gives
   the same key value. An inner join emits one result per event that finds a
   match on every other source"; Window Interaction: "stamped at most that long
   before it". c2 arrives after its order; o3 comes 10 minutes after c1.
-engine: runtime
 events:
 @0s CustomerEvent { id: "c1", name: "Alice" }
 @10s OrderEvent { id: "o1", customer_id: "c1", amount: 50.0 }
@@ -161,7 +160,6 @@ says: Outer Joins: "LEFT JOIN: every order, at once, and again when its
   gives its key as `null` and none of its other fields". joins.md, Outer
   Joins: "An unmatched event comes out at once ... An `.emit()` that reads
   `Payment.paid` leaves it out", and its table, whose events these are.
-engine: runtime
 events:
 @0ms OrderEvent { order_id: "o1", amount: 10.0 }
 @10ms OrderEvent { order_id: "o2", amount: 20.0 }
@@ -396,10 +394,24 @@ losses: none
 
 example: stream Alerts = Detection
 says: Output Routing: "Use `.to()` to route stream output to declared
-  connectors"; "it gives what the stream outputs to its host, with the
-  connector and the topic of its `.to()`, and the host sends it". The time of
-  an event: "`timestamp` reads it, in epoch milliseconds".
+  connectors"; "it gives its host each event a `.to()` takes, with the
+  connector and the topic it goes to, and the host sends it". The time of an
+  event: "`timestamp` reads it, in epoch milliseconds".
 events:
 @5s Detection { host: "ws-1" }
 expect:
 Alerts { severity: "high", host: "ws-1", detected_at: 5000 }
+
+example: stream Readings = Reading
+says: Where a `.to()` stands: "Every reading goes to `readings` with its three
+  fields. One whose value is above 100 goes to `alerts.` and the name of its
+  sensor too, with the two fields of the `.select()`: the host gets two
+  outputs for it, in that order." a1 reads 20.0, a2 reads 120.0.
+events:
+@0s Reading { sensor: "a1", value: 20.0, battery: 90 }
+=> Readings { sensor: "a1", value: 20.0, battery: 90 }
+@1s Reading { sensor: "a2", value: 120.0, battery: 80 }
+=> Readings { sensor: "a2", value: 120.0, battery: 80 }
+=> Readings { sensor: "a2", value: 120.0 }
+end
+losses: none

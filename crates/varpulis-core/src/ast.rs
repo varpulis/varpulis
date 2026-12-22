@@ -1516,7 +1516,7 @@ pub enum ConfigValue {
     /// Map of key-value pairs.
     Map(Vec<(String, Self)>),
     /// String concatenation: `"prefix-" + field_name + "-suffix"`
-    /// Elements are `Str` or `Ident` only.
+    /// Elements are `Str` or `Ident`, or the value of a top-level constant.
     Concat(Vec<Self>),
 }
 
@@ -1555,6 +1555,64 @@ impl ConfigValue {
         match self {
             Self::Bool(b) => Some(*b),
             _ => None,
+        }
+    }
+
+    /// The value as an event holds one: a list is a list, and a duration a
+    /// duration. A name written without quotes is its own text, and a
+    /// concatenation the texts of its parts, joined.
+    pub fn to_value(&self) -> crate::Value {
+        use crate::Value;
+        match self {
+            Self::Bool(b) => Value::Bool(*b),
+            Self::Int(n) => Value::Int(*n),
+            Self::Float(f) => Value::Float(*f),
+            Self::Duration(ns) => Value::Duration(*ns),
+            Self::Str(_) | Self::Ident(_) | Self::Concat(_) => Value::from(self.to_text()),
+            Self::Array(items) => Value::array(items.iter().map(Self::to_value).collect()),
+            Self::Map(entries) => {
+                let entries = entries.iter();
+                Value::map(
+                    entries
+                        .map(|(key, value)| (key.as_str().into(), value.to_value()))
+                        .collect(),
+                )
+            }
+        }
+    }
+
+    /// The value as one text: a string as it is, a number or a boolean as
+    /// VPL's `to_string` writes it, and a duration, a list or a map as a
+    /// program writes it (`5s`, `["a", "b"]`). A name written without quotes
+    /// is its own text, and a concatenation the texts of its parts, joined.
+    pub fn to_text(&self) -> String {
+        match self {
+            Self::Bool(b) => b.to_string(),
+            Self::Int(n) => n.to_string(),
+            Self::Float(f) => f.to_string(),
+            Self::Str(s) | Self::Ident(s) => s.clone(),
+            Self::Concat(parts) => parts.iter().map(Self::to_text).collect(),
+            Self::Duration(_) | Self::Array(_) | Self::Map(_) => {
+                crate::validate::args::render(&self.to_expr())
+            }
+        }
+    }
+
+    /// The literal an expression writes for this value.
+    fn to_expr(&self) -> Expr {
+        match self {
+            Self::Bool(b) => Expr::Bool(*b),
+            Self::Int(n) => Expr::Int(*n),
+            Self::Float(f) => Expr::Float(*f),
+            Self::Duration(ns) => Expr::Duration(*ns),
+            Self::Str(_) | Self::Ident(_) | Self::Concat(_) => Expr::Str(self.to_text()),
+            Self::Array(items) => Expr::Array(items.iter().map(Self::to_expr).collect()),
+            Self::Map(entries) => Expr::Map(
+                entries
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.to_expr()))
+                    .collect(),
+            ),
         }
     }
 }

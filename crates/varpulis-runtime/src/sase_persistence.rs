@@ -417,9 +417,6 @@ pub trait SaseCheckpointExt {
 impl SaseCheckpointExt for SaseEngine {
     /// Create a checkpoint of the entire SASE engine state.
     fn checkpoint(&self) -> persistence::SaseCheckpoint {
-        // A pass gives every match it holds before it ends, and no snapshot
-        // is taken in a pass.
-        debug_assert!(!self.holds_matches(), "a snapshot of a pattern in a pass");
         // Runs parked in the predicate index are active runs too. They are
         // written in creation order, which a restore keeps (`Run::seq`).
         let mut runs: Vec<&Run> = self.runs.iter().chain(self.parked_runs()).collect();
@@ -448,12 +445,7 @@ impl SaseCheckpointExt for SaseEngine {
             total_runs_completed: self.total_runs_completed,
             total_runs_dropped: self.total_runs_dropped,
             total_runs_evicted: self.total_runs_evicted,
-            type_clocks_ms: Some(
-                self.type_clocks
-                    .iter()
-                    .map(|(ty, clock)| (ty.to_string(), clock.timestamp_millis()))
-                    .collect(),
-            ),
+            type_clocks_ms: None,
             total_steps_out_of_order: self.total_steps_out_of_order,
             run_index_on: Some(self.is_indexed()),
             indexed_partitions: Some({
@@ -468,12 +460,7 @@ impl SaseCheckpointExt for SaseEngine {
             }),
             watermark_ns: self.watermark.map(time_range::nanos),
             max_timestamp_ns: self.max_timestamp.map(time_range::nanos),
-            type_clocks_ns: Some(
-                self.type_clocks
-                    .iter()
-                    .map(|(ty, clock)| (ty.to_string(), time_range::nanos(*clock)))
-                    .collect(),
-            ),
+            type_clocks_ns: None,
         }
     }
 
@@ -566,19 +553,6 @@ pub(crate) fn restore_placing(
     engine.total_runs_dropped = cp.total_runs_dropped.saturating_add(dropped);
     engine.total_runs_evicted = cp.total_runs_evicted;
     engine.total_steps_out_of_order = cp.total_steps_out_of_order;
-    // `None` from a snapshot written before: the program seeds them.
-    engine.type_clocks = match &cp.type_clocks_ns {
-        Some(clocks) => clocks
-            .iter()
-            .map(|(ty, ns)| (Arc::from(ty.as_str()), DateTime::from_timestamp_nanos(*ns)))
-            .collect(),
-        None => cp
-            .type_clocks_ms
-            .iter()
-            .flatten()
-            .map(|(ty, ms)| (Arc::from(ty.as_str()), time_range::from_millis(*ms)))
-            .collect(),
-    };
     // Not in the checkpoint: rebuilt from the runs.
     engine.resume_after_restore();
     // Each index on or off as it was, whatever the number of runs now.

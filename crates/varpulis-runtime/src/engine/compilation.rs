@@ -4,7 +4,6 @@
 //! into runtime stream definitions, including SASE+ pattern compilation and Hamlet
 //! aggregator setup.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::Duration;
@@ -16,9 +15,9 @@ use super::types::{
     AlertConfig, EmitConfig, EmitExprConfig, EmitSource, FieldAggregateInfo, LogConfig,
     MergeSource, PartitionedAggregatorState, PartitionedSlidingCountWindowState,
     PartitionedWindowState, PatternConfig, PrintConfig, RuntimeOp, RuntimeSource, SelectConfig,
-    SourceBinding, StreamDefinition, TimerConfig, ToConfig, TrendAggregateConfig, WindowType,
+    SourceBinding, StreamDefinition, TimerConfig, TrendAggregateConfig, WindowType,
 };
-use super::{compiler, pattern_analyzer, Engine};
+use super::{compiler, output, pattern_analyzer, Engine};
 use crate::aggregation::Aggregator;
 use crate::join::JoinBuffer;
 use crate::sase::SaseEngine;
@@ -44,6 +43,19 @@ fn filters_only(stream: &StreamDefinition) -> bool {
     matches!(stream.operations.as_slice(), [] | [RuntimeOp::WhereExpr(_)])
 }
 
+/// The type a sequence step naming `stream` reads in its place, its source,
+/// when the stream only filters ([`filters_only`]); `None` when the step
+/// reads what the stream outputs, under its name.
+pub(super) fn filtered_source(stream: &StreamDefinition) -> Option<&str> {
+    if !filters_only(stream) {
+        return None;
+    }
+    match &stream.source {
+        RuntimeSource::EventType(source) | RuntimeSource::Stream(source) => Some(source),
+        _ => None,
+    }
+}
+
 /// A duration of the program, in nanoseconds, as a span, exact however
 /// long: `as i64` turned one past 292 years into a negative span.
 fn span(ns: u64) -> Duration {
@@ -60,6 +72,15 @@ fn not_read(what: &str, expr: &Expr) -> super::error::EngineError {
     ))
 }
 
+/// What the compilation of a stream reads of the rest of its program.
+pub(super) struct Around<'p> {
+    pub program: &'p varpulis_core::Program,
+    /// The names each stream's events give fields under, for a join that
+    /// reads it ([`varpulis_core::validate::join::carried_names`]).
+    pub carried_names: &'p dyn Fn(&str) -> std::collections::BTreeSet<String>,
+    pub topics: output::DeclaredTopics<'p>,
+}
+
 impl Engine {
     pub(super) fn register_stream(
         &mut self,
@@ -67,7 +88,15 @@ impl Engine {
         source: &StreamSource,
         ops: &[StreamOp],
         results: &varpulis_core::validate::results::Results<'_>,
+        around: &Around<'_>,
     ) -> Result<(), super::error::EngineError> {
+        // The names a step's condition reads as the pattern's, as the
+        // validator reads them in the program.
+        let step_aliases =
+            varpulis_core::validate::names::step_aliases(around.program, source, ops)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
         // Every argument read at load evaluated, or the load refused; a
         // `.where()` before the first `->` made the first step's condition.
         let (source, mut ops) = super::at_load::resolve(name, source, ops)?;
@@ -81,6 +110,10 @@ impl Engine {
             _ => None,
         };
         let (source, ops) = (&source, ops.as_slice());
+        // How far behind a join reads its sources' clocks: its
+        // `.watermark(out_of_order:)` and its `.allowed_lateness()`, one on
+        // top of the other as on any stream.
+        let mut delay = Duration::zero();
         for op in ops {
             match op {
                 StreamOp::Watermark(args) => {
@@ -97,6 +130,7 @@ impl Engine {
                     // The stream's windows close this much later on the
                     // program's event clock.
                     self.window_out_of_order.insert(name.to_string(), max_ooo);
+                    delay += max_ooo;
                     let source_et = match source {
                         StreamSource::Ident(s) => Some(s.as_str()),
                         StreamSource::IdentWithAlias { name: et, .. }
@@ -116,6 +150,11 @@ impl Engine {
                         varpulis_core::ast::Expr::Duration(ns) => span(*ns),
                         _ => Duration::zero(),
                     };
+                    // A join judges by itself which events come too late.
+                    if matches!(source, StreamSource::Join(_)) {
+                        delay += lateness;
+                        continue;
+                    }
                     self.late_data_configs.insert(
                         name.to_string(),
                         super::types::LateDataConfig {
@@ -129,8 +168,13 @@ impl Engine {
         }
 
         // Check if we have sequence operations and build SASE+ engine
-        let (runtime_ops, sase_engine, sequence_event_types, hamlet_aggregator) =
-            self.compile_ops_with_sequences(source, completed.as_ref(), ops)?;
+        let (mut runtime_ops, mut sase_engine, sequence_event_types, hamlet_aggregator) =
+            self.compile_ops_with_sequences(name, source, completed.as_ref(), ops, &around.topics)?;
+        // The engine knows what feeds each type the pattern reads: it gives
+        // it its clock (`dispatch::PatternClock`).
+        if let Some(sase) = &mut sase_engine {
+            sase.follow_host_clock();
+        }
 
         // Mapping from event_type to source name (for join streams)
         let mut event_type_to_source: FxHashMap<String, String> = FxHashMap::default();
@@ -147,30 +191,15 @@ impl Engine {
                     "Registering stream {} from connector {} for event type {}",
                     name, connector_name, event_type
                 );
-                let topic_override = params
-                    .iter()
-                    .find(|p| p.name == "topic")
-                    .and_then(|p| p.value.as_string().map(|s| s.to_string()));
-                let extra_params: HashMap<String, String> = params
-                    .iter()
-                    .filter(|p| p.name != "topic")
-                    .filter_map(|p| {
-                        let val = match &p.value {
-                            varpulis_core::ast::ConfigValue::Str(s) => s.clone(),
-                            varpulis_core::ast::ConfigValue::Ident(s) => s.clone(),
-                            varpulis_core::ast::ConfigValue::Int(i) => i.to_string(),
-                            varpulis_core::ast::ConfigValue::Bool(b) => b.to_string(),
-                            varpulis_core::ast::ConfigValue::Float(f) => f.to_string(),
-                            _ => return None,
-                        };
-                        Some((p.name.clone(), val))
-                    })
-                    .collect();
+                let topic = output::topic_of(params, around.topics.get(connector_name.as_str()))
+                    .map_err(|why| {
+                        super::error::EngineError::Compilation(format!("stream '{name}': {why}"))
+                    })?;
                 self.source_bindings.push(SourceBinding {
                     connector_name: connector_name.clone(),
                     event_type: event_type.clone(),
-                    topic_override,
-                    extra_params,
+                    topic_override: topic,
+                    extra_params: output::other_params(params),
                 });
                 self.router.add_route(event_type, name);
                 RuntimeSource::EventType(event_type.clone())
@@ -343,16 +372,34 @@ impl Engine {
         // Create JoinBuffer for Join sources
         let join_buffer = if let StreamSource::Join(clauses) = source {
             let join_sources: Vec<String> = clauses.iter().map(|c| c.source.clone()).collect();
-            let join_keys = self.extract_join_keys(name, clauses, ops)?;
+            // What a source reads, as `check` reads it: a source with no
+            // operator is read at its own events when its stream is loaded,
+            // so declared above the join, and by its name otherwise.
+            let source_of = |source: &str| {
+                let is_pattern = |name: &str| self.patterns.contains_key(name);
+                let read = varpulis_core::validate::join::declared_read(
+                    &around.program.statements,
+                    source,
+                    &is_pattern,
+                )?;
+                Some(varpulis_core::validate::join::Read {
+                    plain: read.plain && self.streams.contains_key(source),
+                    ..read
+                })
+            };
+            let join_keys = Self::extract_join_keys(name, clauses, ops, &source_of)?;
             // The name `.on()` also takes for a source, the type its stream
-            // reads: the result reads it too (J1).
+            // reads: the result reads it too.
             let second_names: FxHashMap<String, String> = join_sources
                 .iter()
                 .zip(varpulis_core::validate::join::second_names(
-                    clauses,
-                    &|source| self.join_read(source),
+                    clauses, &source_of,
                 ))
                 .filter_map(|(source, second)| Some((source.clone(), second?)))
+                .collect();
+            let carried: Vec<_> = join_sources
+                .iter()
+                .map(|s| (around.carried_names)(s))
                 .collect();
             // The validator refuses a join without one (E013).
             let window_duration = self.extract_window_duration(ops).ok_or_else(|| {
@@ -369,15 +416,36 @@ impl Engine {
                 name, join_type, join_sources, join_keys, window_duration, lag
             );
 
+            // The times of the sources' events, for `Source.timestamp`: built
+            // when an operator of the join reads one, itself or in a function
+            // it calls, or when its matches go on as they are to streams that
+            // may.
+            let read = super::sequence_analysis::analyze_downstream_alias_needs(
+                &runtime_ops,
+                &self.functions,
+            );
+            let makes_events = runtime_ops.iter().any(|op| {
+                matches!(
+                    op,
+                    RuntimeOp::Select(_)
+                        | RuntimeOp::Emit(_)
+                        | RuntimeOp::EmitExpr(_)
+                        | RuntimeOp::Process(_)
+                )
+            });
+            let source_times = !makes_events || !read.timestamp_aliases.is_empty();
             let join = JoinBuffer::new(join_sources, join_keys, window_duration)
                 .with_join_type(join_type)
-                .with_second_names(second_names);
+                .with_second_names(second_names)
+                .with_carried_names(&carried)
+                .with_delay(delay)
+                .with_source_times(source_times);
             Some(match lag {
                 Some(lag) => join.with_lag(lag),
                 None => join,
             })
         } else if ops.iter().any(|op| matches!(op, StreamOp::On(_))) {
-            // The validator refuses it too (E016): it keyed nothing.
+            // The validator refuses it too (E016).
             return Err(super::error::EngineError::Compilation(format!(
                 "stream '{name}': `.on()` keys a join, and this stream reads none"
             )));
@@ -389,19 +457,29 @@ impl Engine {
         let source_desc = runtime_source.describe();
 
         self.forget_what_clocks_wait_for();
-        let forwards_outputs = runtime_ops
-            .iter()
-            .any(|op| matches!(op, RuntimeOp::Process(_) | RuntimeOp::To(_)));
+        let name_arc: Arc<str> = Arc::from(name);
+        let gives = output::place(&name_arc, &mut runtime_ops, &self.functions);
+        // In the place of those it had when it is loaded again.
+        self.sinks.retain(|route| route.stream() != name);
+        self.sinks
+            .extend(runtime_ops.iter().filter_map(|op| match op {
+                RuntimeOp::To(to) => Some(Arc::clone(&to.route)),
+                _ => None,
+            }));
+        let emits = |op: &RuntimeOp| matches!(op, RuntimeOp::Emit(_) | RuntimeOp::EmitExpr(_));
         let mut stream = StreamDefinition {
             name: name.to_string(),
-            name_arc: Arc::from(name),
+            declared: self.streams.len(),
+            name_arc,
             carries: results.types(name).into_iter().map(Arc::from).collect(),
-            keeps_types: results.made(),
-            forwards_outputs,
+            keeps_types: results.made() || runtime_ops.iter().any(emits),
+            gives,
             source: runtime_source,
             operations: runtime_ops,
             aggregates: Box::default(),
+            step_aliases,
             sase_engine,
+            filters_read: self.filters_read(source, ops),
             join_buffer,
             event_type_to_source,
             hamlet_aggregator,
@@ -409,6 +487,7 @@ impl Engine {
             filters_without_value: 0,
             calls_cut: 0,
             values_left_out: 0,
+            outputs_without_topic: 0,
             statements_without_value: 0,
         };
         stream.place_aggregates();
@@ -421,9 +500,11 @@ impl Engine {
     #[allow(clippy::type_complexity)]
     pub(super) fn compile_ops_with_sequences(
         &self,
+        name: &str,
         source: &StreamSource,
         completed: Option<&varpulis_core::ast::SasePatternExpr>,
         ops: &[StreamOp],
+        declared: &output::DeclaredTopics<'_>,
     ) -> Result<
         (
             Vec<RuntimeOp>,
@@ -479,18 +560,11 @@ impl Engine {
 
         // Helper closure to resolve a stream/event name to the underlying event type
         let resolve_event_type = |name: &str| -> String {
-            match self.streams.get(name) {
-                // A stream that only filters is read at its source, its
-                // filter becoming the step's predicate.
-                Some(stream_def) if filters_only(stream_def) => match &stream_def.source {
-                    RuntimeSource::EventType(et) => et.clone(),
-                    RuntimeSource::Stream(s) => s.clone(),
-                    _ => name.to_string(),
-                },
-                // Any other stream is read by what it outputs, under its own
-                // name; an event type is itself.
-                _ => name.to_string(),
-            }
+            // A stream that only filters is read at its source, its filter
+            // becoming the step's predicate. Any other stream is read by
+            // what it outputs, under its own name; an event type is itself.
+            let source = self.streams.get(name).and_then(filtered_source);
+            source.unwrap_or(name).to_string()
         };
 
         // Collect sequence event types from source (with stream resolution)
@@ -1071,46 +1145,10 @@ impl Engine {
                     connector_name,
                     params,
                 } => {
-                    let topic_param = params.iter().find(|p| p.name == "topic");
-                    let topic_spec = if let Some(tp) = topic_param {
-                        match &tp.value {
-                            // Static string topic
-                            varpulis_core::ast::ConfigValue::Str(s) => {
-                                Some(super::types::TopicSpec::Static(s.clone()))
-                            }
-                            // Bare identifier — dynamic field reference
-                            varpulis_core::ast::ConfigValue::Ident(field) => {
-                                Some(super::types::TopicSpec::Dynamic(Expr::Ident(field.clone())))
-                            }
-                            // Concatenation — dynamic expression
-                            varpulis_core::ast::ConfigValue::Concat(parts) => {
-                                Some(super::types::TopicSpec::Dynamic(build_concat_expr(parts)))
-                            }
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-                    let extra_params: HashMap<String, String> = params
-                        .iter()
-                        .filter(|p| p.name != "topic")
-                        .filter_map(|p| {
-                            let val = match &p.value {
-                                varpulis_core::ast::ConfigValue::Str(s) => s.clone(),
-                                varpulis_core::ast::ConfigValue::Ident(s) => s.clone(),
-                                varpulis_core::ast::ConfigValue::Int(i) => i.to_string(),
-                                varpulis_core::ast::ConfigValue::Bool(b) => b.to_string(),
-                                varpulis_core::ast::ConfigValue::Float(f) => f.to_string(),
-                                _ => return None,
-                            };
-                            Some((p.name.clone(), val))
-                        })
-                        .collect();
-                    runtime_ops.push(RuntimeOp::To(ToConfig {
-                        connector_name: connector_name.clone(),
-                        topic: topic_spec,
-                        extra_params,
-                    }));
+                    let to = output::To::new(name, connector_name, params, declared);
+                    runtime_ops.push(RuntimeOp::To(to.map_err(|why| {
+                        super::error::EngineError::Compilation(format!("stream '{name}': {why}"))
+                    })?));
                 }
                 StreamOp::Process(expr) => {
                     runtime_ops.push(RuntimeOp::Process(expr.clone()));
@@ -1504,6 +1542,28 @@ impl Engine {
         Ok((runtime_ops, None, sequence_event_types, Some(aggregator)))
     }
 
+    /// The streams that only filter among those that a stream's `source`,
+    /// its steps and its `.not()`s name ([`StreamDefinition::filters_read`]).
+    fn filters_read(&self, source: &StreamSource, ops: &[StreamOp]) -> Box<[String]> {
+        let first = match source {
+            StreamSource::Ident(name)
+            | StreamSource::IdentWithAlias { name, .. }
+            | StreamSource::IdentWithFilterAndAlias { name, .. }
+            | StreamSource::AllWithAlias { name, .. } => Some(name),
+            _ => None,
+        };
+        let next = ops.iter().filter_map(|op| match op {
+            StreamOp::FollowedBy(clause) | StreamOp::Not(clause) => Some(&clause.event_type),
+            _ => None,
+        });
+        first
+            .into_iter()
+            .chain(next)
+            .filter(|name| self.streams.get(*name).is_some_and(filters_only))
+            .cloned()
+            .collect()
+    }
+
     /// Build the SASE+ detection engine from sequence patterns or named pattern references.
     ///
     /// Returns `Some(SaseEngine)` when the stream has followed-by clauses, a Sequence source,
@@ -1533,17 +1593,9 @@ impl Engine {
             let stream_def = self.streams.get(name)?;
             // Only a stream that does nothing but filter can be read at
             // its source; any other (a window, an aggregate, a second
-            // filter...) is read by what it outputs, under its own name.
-            if !filters_only(stream_def) {
-                return None;
-            }
-
-            // Extract event type from the stream source
-            let event_type = match &stream_def.source {
-                RuntimeSource::EventType(et) => et.clone(),
-                RuntimeSource::Stream(s) => s.clone(),
-                _ => return None, // Join/Merge sources not supported as derived streams
-            };
+            // filter, a merge...) is read by what it outputs, under its own
+            // name.
+            let event_type = filtered_source(stream_def)?.to_string();
 
             // Find the first WhereExpr in operations (the stream's filter)
             let filter = stream_def.operations.iter().find_map(|op| {
@@ -1563,7 +1615,10 @@ impl Engine {
             // Sequence op is prepended below), so analyze them first to learn
             // which Kleene aliases are actually referenced and gate the
             // expensive per-alias build in pipeline.rs on the result.
-            let seq_cfg = super::sequence_analysis::analyze_downstream_alias_needs(runtime_ops);
+            let seq_cfg = super::sequence_analysis::analyze_downstream_alias_needs(
+                runtime_ops,
+                &self.functions,
+            );
             runtime_ops.insert(0, RuntimeOp::Sequence(seq_cfg));
 
             // Compile to SASE+ pattern with stream resolution
@@ -1652,7 +1707,10 @@ impl Engine {
             // Add Sequence operation marker.
             // `runtime_ops` currently holds exactly the DOWNSTREAM ops, so
             // analyze them first to gate the expensive per-alias build.
-            let seq_cfg = super::sequence_analysis::analyze_downstream_alias_needs(runtime_ops);
+            let seq_cfg = super::sequence_analysis::analyze_downstream_alias_needs(
+                runtime_ops,
+                &self.functions,
+            );
             runtime_ops.insert(0, RuntimeOp::Sequence(seq_cfg));
 
             // Compile the named pattern expression to a SASE pattern: the
@@ -1701,17 +1759,13 @@ impl Engine {
     /// it: [`varpulis_core::validate::join::keys`]. A source of the join
     /// may be named in `.on()` by what its stream reads, `LeftEvent.key`
     /// for `stream L = LeftEvent`.
-    ///
-    /// It used to keep the last field written for each source, drop every
-    /// term but the equalities, key a join with no `.on()` by `symbol`, and
-    /// leave the buffer to guess a key for a source with none (H33, H34).
-    pub(super) fn extract_join_keys(
-        &self,
+    fn extract_join_keys(
         name: &str,
         clauses: &[varpulis_core::ast::JoinClause],
         ops: &[StreamOp],
+        source_of: &dyn Fn(&str) -> Option<varpulis_core::validate::join::Read>,
     ) -> Result<FxHashMap<String, String>, super::error::EngineError> {
-        varpulis_core::validate::join::keys(clauses, ops, &|source| self.join_read(source))
+        varpulis_core::validate::join::keys(clauses, ops, source_of)
             .map(|keys| keys.into_iter().collect())
             .map_err(|refused| {
                 super::error::EngineError::Compilation(format!(
@@ -1719,21 +1773,6 @@ impl Engine {
                     refused.message, refused.hint
                 ))
             })
-    }
-
-    /// What a source of a join reads, when it is a stream loaded above the
-    /// join: [`varpulis_core::validate::join::Read`].
-    fn join_read(&self, source: &str) -> Option<varpulis_core::validate::join::Read> {
-        let stream = self.streams.get(source)?;
-        match &stream.source {
-            RuntimeSource::EventType(read) | RuntimeSource::Stream(read) => {
-                Some(varpulis_core::validate::join::Read {
-                    reads: read.clone(),
-                    plain: stream.operations.is_empty(),
-                })
-            }
-            _ => None,
-        }
     }
 
     /// The size of a join's time window, which is how long it keeps each
@@ -1763,24 +1802,6 @@ impl Engine {
             Some(other) => Err(not_read("the lag of .window()", other)),
         }
     }
-}
-
-/// Build an `Expr` from a `ConfigValue::Concat` parts list.
-///
-/// Converts `["prefix-", field, "-suffix"]` into nested
-/// `Expr::Binary { op: Add, left, right }` tree (left-associative).
-fn build_concat_expr(parts: &[varpulis_core::ast::ConfigValue]) -> Expr {
-    let mut iter = parts.iter().map(|p| match p {
-        varpulis_core::ast::ConfigValue::Str(s) => Expr::Str(s.clone()),
-        varpulis_core::ast::ConfigValue::Ident(f) => Expr::Ident(f.clone()),
-        _ => Expr::Str(String::new()),
-    });
-    let first = iter.next().unwrap_or(Expr::Str(String::new()));
-    iter.fold(first, |acc, part| Expr::Binary {
-        op: varpulis_core::ast::BinOp::Add,
-        left: Box::new(acc),
-        right: Box::new(part),
-    })
 }
 
 /// How a stream's SASE `.within()` bounds are measured.
@@ -1988,207 +2009,5 @@ pub(super) fn extract_equality_join_key(expr: &varpulis_core::ast::Expr) -> Opti
             extract_equality_join_key(left).or_else(|| extract_equality_join_key(right))
         }
         _ => None,
-    }
-}
-
-// =============================================================================
-// Topic-routing compilation tests
-// =============================================================================
-//
-// Verify that the compiler maps `topic:` param variants to the correct
-// `TopicSpec` enum values in the resulting `RuntimeOp::To(ToConfig)`.
-
-#[cfg(test)]
-mod topic_routing_tests {
-    use varpulis_core::ast::{BinOp, Expr};
-
-    use super::super::types::{RuntimeOp, TopicSpec};
-    use crate::engine::Engine;
-
-    #[test]
-    fn static_topic_produces_static_spec() {
-        let source = r#"
-            connector Broker = kafka(brokers: "localhost:9092")
-            stream Out = Input.to(Broker, topic: "events")
-        "#;
-        let mut engine = Engine::new_sync();
-        let program = varpulis_parser::parse(source).expect("parse");
-        engine.load(&program).expect("load");
-        let stream = engine.streams.values().next().expect("stream");
-        let to_config = stream
-            .operations
-            .iter()
-            .find_map(|op| {
-                if let RuntimeOp::To(c) = op {
-                    Some(c)
-                } else {
-                    None
-                }
-            })
-            .expect("To op");
-
-        assert!(matches!(&to_config.topic, Some(TopicSpec::Static(s)) if s == "events"));
-        assert_eq!(to_config.connector_name, "Broker");
-    }
-
-    #[test]
-    fn ident_topic_produces_dynamic_spec() {
-        let source = r#"
-            connector Broker = kafka(brokers: "localhost:9092")
-            stream Out = Input.to(Broker, topic: category)
-        "#;
-        let mut engine = Engine::new_sync();
-        let program = varpulis_parser::parse(source).expect("parse");
-        engine.load(&program).expect("load");
-        let stream = engine.streams.values().next().expect("stream");
-        let to_config = stream
-            .operations
-            .iter()
-            .find_map(|op| {
-                if let RuntimeOp::To(c) = op {
-                    Some(c)
-                } else {
-                    None
-                }
-            })
-            .expect("To op");
-
-        match &to_config.topic {
-            Some(TopicSpec::Dynamic(Expr::Ident(field))) => {
-                assert_eq!(field, "category");
-            }
-            other => panic!("Expected Dynamic(Ident), got {:?}", other.is_some()),
-        }
-    }
-
-    #[test]
-    fn concat_topic_produces_dynamic_spec() {
-        let source = r#"
-            connector Broker = kafka(brokers: "localhost:9092")
-            stream Out = Input.to(Broker, topic: "events-" + region)
-        "#;
-        let mut engine = Engine::new_sync();
-        let program = varpulis_parser::parse(source).expect("parse");
-        engine.load(&program).expect("load");
-        let stream = engine.streams.values().next().expect("stream");
-        let to_config = stream
-            .operations
-            .iter()
-            .find_map(|op| {
-                if let RuntimeOp::To(c) = op {
-                    Some(c)
-                } else {
-                    None
-                }
-            })
-            .expect("To op");
-
-        match &to_config.topic {
-            Some(TopicSpec::Dynamic(Expr::Binary { op, left, right })) => {
-                assert!(matches!(op, BinOp::Add));
-                assert!(matches!(left.as_ref(), Expr::Str(s) if s == "events-"));
-                assert!(matches!(right.as_ref(), Expr::Ident(s) if s == "region"));
-            }
-            other => panic!("Expected Dynamic(Binary), got {:?}", other.is_some()),
-        }
-    }
-
-    #[test]
-    fn concat_three_parts_produces_nested_binary() {
-        let source = r#"
-            connector Broker = kafka(brokers: "localhost:9092")
-            stream Out = Input.to(Broker, topic: "tenant." + tenant_id + ".events")
-        "#;
-        let mut engine = Engine::new_sync();
-        let program = varpulis_parser::parse(source).expect("parse");
-        engine.load(&program).expect("load");
-        let stream = engine.streams.values().next().expect("stream");
-        let to_config = stream
-            .operations
-            .iter()
-            .find_map(|op| {
-                if let RuntimeOp::To(c) = op {
-                    Some(c)
-                } else {
-                    None
-                }
-            })
-            .expect("To op");
-
-        // Should be: ("tenant." + tenant_id) + ".events"  -- left-associative
-        match &to_config.topic {
-            Some(TopicSpec::Dynamic(Expr::Binary { op, left, right })) => {
-                assert!(matches!(op, BinOp::Add));
-                assert!(matches!(right.as_ref(), Expr::Str(s) if s == ".events"));
-                match left.as_ref() {
-                    Expr::Binary {
-                        op: inner_op,
-                        left: inner_l,
-                        right: inner_r,
-                    } => {
-                        assert!(matches!(inner_op, BinOp::Add));
-                        assert!(matches!(inner_l.as_ref(), Expr::Str(s) if s == "tenant."));
-                        assert!(matches!(inner_r.as_ref(), Expr::Ident(s) if s == "tenant_id"));
-                    }
-                    other => panic!("Expected nested Binary, got {:?}", other),
-                }
-            }
-            other => panic!("Expected Dynamic(Binary), got {:?}", other.is_some()),
-        }
-    }
-
-    #[test]
-    fn no_topic_param_produces_none() {
-        let source = r"
-            connector out = console()
-            stream Out = Input.to(out)
-        ";
-        let mut engine = Engine::new_sync();
-        let program = varpulis_parser::parse(source).expect("parse");
-        engine.load(&program).expect("load");
-        let stream = engine.streams.values().next().expect("stream");
-        let to_config = stream
-            .operations
-            .iter()
-            .find_map(|op| {
-                if let RuntimeOp::To(c) = op {
-                    Some(c)
-                } else {
-                    None
-                }
-            })
-            .expect("To op");
-
-        assert!(to_config.topic.is_none());
-        assert_eq!(to_config.connector_name, "out");
-    }
-
-    #[test]
-    fn extra_params_preserved_alongside_topic() {
-        let source = r#"
-            connector Broker = kafka(brokers: "localhost:9092")
-            stream Out = Input.to(Broker, topic: category, client_id: "myapp")
-        "#;
-        let mut engine = Engine::new_sync();
-        let program = varpulis_parser::parse(source).expect("parse");
-        engine.load(&program).expect("load");
-        let stream = engine.streams.values().next().expect("stream");
-        let to_config = stream
-            .operations
-            .iter()
-            .find_map(|op| {
-                if let RuntimeOp::To(c) = op {
-                    Some(c)
-                } else {
-                    None
-                }
-            })
-            .expect("To op");
-
-        assert!(matches!(&to_config.topic, Some(TopicSpec::Dynamic(_))));
-        assert_eq!(
-            to_config.extra_params.get("client_id"),
-            Some(&"myapp".to_string())
-        );
     }
 }

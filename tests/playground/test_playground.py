@@ -6,8 +6,9 @@ the example, press Run, and compare what the page shows (its JSON view, its
 table, its loss counters) with the example's `expect` and `losses`; then press each
 control's "Try it" and compare with that control's `expect`; then copy the
 share link, open it in a fresh page and check the same program, events and
-detections come back. Also: a program that does not parse points at its
-line and column, and the page raises no Content Security Policy violation.
+detections come back. Also: a program with `.to()`s shows where each output
+goes, a program that does not parse points at its line and column, and the
+page raises no Content Security Policy violation.
 
 Usage: test_playground.py DIST_DIR [--report FILE]
 
@@ -31,16 +32,38 @@ EXAMPLES = os.path.join(ROOT, "examples", "playground", "examples.json")
 LOSSES = [
     "runs_dropped",
     "runs_evicted",
+    "join_events_evicted",
     "filters_without_value",
     "timer_periods_skipped",
     "calls_cut",
     "values_left_out",
+    "outputs_without_topic",
     "statements_without_value",
     "times_unreadable",
     "late_events",
     "sequence_steps_out_of_order",
     "inputs_cut",
 ]
+
+
+# A program whose outputs go by three `.to()`s and by none, its events, and
+# what the table's column of `.to()` shows for each output, in order. The
+# second reading has no zone, so the third `.to()` has no topic for it.
+SENT_VPL = """\
+connector Bus = nats(url: "nats://localhost:4222")
+connector Log = console()
+
+stream Readings = Reading
+    .to(Bus, topic: "readings")
+    .to(Log)
+    .to(Bus, topic: "alerts." + zone)
+    .where(value > 100)
+"""
+SENT_EVENTS = """\
+@0ms Reading { value: 5, zone: "eu" }
+@1000ms Reading { value: 200 }
+"""
+SENT_TO = ["Bus · readings", "Log", "Bus · alerts.eu", "Bus · readings", "Log", ""]
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -176,6 +199,25 @@ def main():
                 failures.append(f"{id_}: the share link did not round-trip ({len(link)} chars)")
             rows.append((id_, describe(ex["expect"]), describe(got[1] or []), ok, controls, sok, len(link)))
 
+        # Where each output goes: a last column, `.to()`, which the examples
+        # do not have, since none of their outputs goes by one.
+        columns = page.locator("#emits thead th")
+        page.select_option("#example", manifest[0]["id"])
+        run_page(page)
+        if ".to()" in columns.all_text_contents():
+            failures.append(f"a column `.to()` for {manifest[0]['id']}, which has none")
+        for tab, field, text in [("program", "#vpl", SENT_VPL), ("events", "#events", SENT_EVENTS)]:
+            page.click(f"#tab-{tab}")
+            page.fill(field, text)
+        state, shown, _, losses, notes = run_page(page)
+        head = columns.all_text_contents()
+        sent = page.locator("#emits tbody tr td:last-child").all_text_contents()
+        lost = {k: n for k, n in losses.items() if n != "0"}
+        if state != "done" or head[-1:] != [".to()"] or sent != SENT_TO or lost != {"outputs_without_topic": "1"}:
+            failures.append(
+                f"where the outputs go: expected {SENT_TO}\n  page showed {state} {head} {sent}, "
+                f"lost {lost}, {notes}, {shown}")
+
         # A program that does not parse says where.
         page.select_option("#example", manifest[0]["id"])
         page.click("#tab-program")
@@ -208,6 +250,8 @@ def main():
         ctl = "<br>".join(f"{w}: {e} / {o} {'ok' if c else 'FAIL'}" for w, e, o, c in controls)
         all_ok = ok and sok and all(c for *_, c in controls)
         lines.append(f"| {id_} | {exp} | {obs} | {ctl} | {'ok' if sok else 'FAIL'} ({n} chars) | {'pass' if all_ok else 'FAIL'} |")
+    lines.append("")
+    lines.append(f"Outputs by `.to()`: {', '.join(to or 'none' for to in sent)}")
     lines.append("")
     lines.append(f"Parse error shown at {parse_case}")
     report = "\n".join(lines)

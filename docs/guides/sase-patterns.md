@@ -529,12 +529,14 @@ stream Unconfirmed = UnconfirmedOrder
 3. If the negated event occurs before timeout, the pattern fails
 4. If timeout expires without the event, the pattern succeeds
 
-The timeout is judged in event time. Orders o1 at 10:00 and o2 at 10:05, a
-confirmation for o2 at 10:10, then another order at 11:30: the alert for o1
-comes out with that 11:30 event, nothing comes out for o2, and nothing for the
-11:30 order either, whose hour has not passed when the input ends. On a live
-stream that goes silent, a host with an idle grace raises the alert without
-waiting for an event; see [Absence](../language/operators.md#absence-not-b).
+The timeout is judged in event time, on the clock of the type that can cancel
+the run. Orders o1 at 10:00 and o2 at 10:05, a confirmation for o2 at 10:10,
+another order at 11:30, then its confirmation at 11:31: the alert for o1 comes
+out with that 11:31 event, and nothing comes out for the two others. The 11:30
+order does not bring it out: a confirmation of o1 stamped before 11:00 can
+still come. On a live stream that goes silent, a host with an idle grace raises
+the alert without waiting for an event; see
+[Absence](../language/operators.md#absence-not-b).
 
 **Between two steps.** `A -> NOT B -> C` reads "A, then C, with no B in
 between": a B matching the step's `where` that arrives after A and before
@@ -789,10 +791,10 @@ and emits nothing. Two runs are matches then:
 
 The deadline is judged in event time, as an absence's is (see
 [Absence](../language/operators.md#absence-not-b)). When the clock passes
-the deadlines of several partitions at once, their matches come out
-partition by partition, in the order of the earliest deadline each
-partition's runs hold, and each partition's in the order the engine
-created its runs. A run that completed or was cancelled before its
+several deadlines at once, their matches come out in the order of the
+deadlines; those of one deadline by partition key, as windows that end at
+one instant do, and those of one key, or with no `partition by`, in the
+order their runs started. A run that completed or was cancelled before its
 deadline holds none, and a window below the pattern does not wait for it.
 
 ---
