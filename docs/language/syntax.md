@@ -728,9 +728,8 @@ from outside may carry a field with the name of its alias: declare it to read
 it so.
 
 The body of a function reads the fields of the event it is called for, beside
-its parameters and each `let` and `const` of the program. A name that no match
-of a join it is called for holds is refused where the body reads it, and so is a
-`var`.
+its parameters. A name that no match of a join it is called for holds is
+refused where the body reads it.
 
 Where the names cannot be told, any is accepted: after a `.score()` or a
 `.process()`, and in the events of a type that an `event` declares.

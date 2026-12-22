@@ -129,11 +129,6 @@ fn check_on_each(
     events: &Events<'_>,
     span: Span,
 ) -> bool {
-    // A body reads the constants of the program, and no `var`.
-    let declared = root(e).and_then(|name| v.symbols.variables.get(name));
-    if declared.is_some_and(|declared| !declared.mutable) {
-        return true;
-    }
     let before = std::mem::take(&mut v.diagnostics);
     let mut said = Vec::new();
     let mut whole = false;
@@ -165,15 +160,6 @@ fn check_on_each(
         }
     }
     whole
-}
-
-/// The name that `e` starts with: `x`, `x.y`.
-fn root(e: &Expr) -> Option<&str> {
-    match e {
-        Expr::Ident(name) => Some(name),
-        Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. } => root(expr),
-        _ => None,
-    }
 }
 
 /// `object.member`, as a program writes it.
@@ -252,11 +238,11 @@ fn check_through(v: &mut Validator, of: &Expr, member: &str, at: At<'_, '_>, spa
         return looked_at && read.no_source(v, (object, member), object);
     };
     let Some(&(source, _)) = under.events.first() else {
-        read.could_be_either(v, (object, member), &under);
+        read.could_be_either(v, (object, member), &under, &[object]);
         return true;
     };
     // Another event read here may hold an object of that name.
-    let Some(severity) = read.severity(object, &under, true) else {
+    let Some(severity) = read.severity(&[object], &under, true) else {
         return false;
     };
     let refused = severity == Severity::Error;
@@ -733,20 +719,25 @@ impl OnAMatch<'_, '_> {
         );
     }
 
-    /// What is said of `name`, which the match gives fields `under`, where it
-    /// is read as a field. It is refused where no event read here can hold
-    /// one: each gives its names, or gives none to an object of that name,
-    /// which is what `an_object` reads. Else an event of the outside may
-    /// carry it, whatever its type declares: a warning where nothing but a
-    /// plain value is read so, where the types are declared without it, and
-    /// where the name is that of two sources.
-    fn severity(&self, name: &str, under: &Under<'_, '_>, an_object: bool) -> Option<Severity> {
+    /// What is said of a name that the match gives fields `under`, where it is
+    /// read as a field, one of `fields`. It is refused where no event read
+    /// here can hold one: each gives its names, or gives none to an object of
+    /// that name, which is what `an_object` reads. Else an event of the
+    /// outside may carry it, whatever its type declares: a warning where
+    /// nothing but a plain value is read so, where the types are declared
+    /// without it, and where the name is that of two sources.
+    fn severity(
+        &self,
+        fields: &[&str],
+        under: &Under<'_, '_>,
+        an_object: bool,
+    ) -> Option<Severity> {
         let event = self.event;
-        let may_hold = event.may_hold(name);
+        let may_hold = event.may_hold(fields);
         let of_two = event.is_of_one_join() && !under.either.is_empty();
         if an_object && !may_hold {
             Some(Severity::Error)
-        } else if event.is_held(name) {
+        } else if fields.iter().any(|field| event.is_held(field)) {
             None
         } else if event.closed() {
             Some(Severity::Error)
@@ -786,7 +777,7 @@ impl OnAMatch<'_, '_> {
                 | Around::Key(_)
                 | Around::Value
         );
-        let Some(severity) = self.severity(name, under, the_event) else {
+        let Some(severity) = self.severity(&[name], under, the_event) else {
             return;
         };
         let refused = severity == Severity::Error;
@@ -843,7 +834,7 @@ impl OnAMatch<'_, '_> {
     /// It is `name`, a source alone, in a text, a topic or a key, which read
     /// a field by its name: `write` says what gives one of its fields there.
     fn alone_in_a_text(&self, v: &mut Validator, name: &str, under: &Under<'_, '_>, write: &str) {
-        match self.severity(name, under, false) {
+        match self.severity(&[name], under, false) {
             Some(Severity::Error) => self.refuse(v, ALONE, write.to_string()),
             Some(_) => self.reads_a_field(v, name, &not_the_event(name, under), write),
             None => {}
@@ -859,12 +850,13 @@ impl OnAMatch<'_, '_> {
     }
 
     /// It is `object.member`, where two sources of the join read `object` and
-    /// none is named so.
+    /// none is named so. It has a value where an event holds one of `fields`.
     fn could_be_either(
         &self,
         v: &mut Validator,
         (object, member): (&str, &str),
         under: &Under<'_, '_>,
+        fields: &[&str],
     ) {
         // On the join itself, the check of its sources has said so.
         let mut said = v.diagnostics.iter();
@@ -873,15 +865,15 @@ impl OnAMatch<'_, '_> {
         }
         let names = either_of(under.either.iter().map(|side| side.source));
         let sources = under.either.iter().map(|side| side.source);
-        let fields = sources.filter_map(|source| self.field_of(source, member));
-        let fields: Vec<String> = fields.map(|field| quoted(&field)).collect();
-        let hint = if fields.is_empty() {
+        let write = sources.filter_map(|source| self.field_of(source, member));
+        let write: Vec<String> = write.map(|field| quoted(&field)).collect();
+        let hint = if write.is_empty() {
             format!("read a field by the name of its source, {names}")
         } else {
-            format!("write {}", fields.join(" or "))
+            format!("write {}", write.join(" or "))
         };
         let why = format!("`{object}` could be {names}, and");
-        match self.severity(object, under, false) {
+        match self.severity(fields, under, false) {
             Some(Severity::Error) => {
                 let why =
                     format!("{why} the match gives the fields of each source under its own name");
@@ -889,7 +881,7 @@ impl OnAMatch<'_, '_> {
             }
             Some(_) => {
                 let why = format!(": {why} a source is read by its own name");
-                self.reads_a_field(v, object, &why, &hint);
+                self.reads_a_field(v, fields[0], &why, &hint);
             }
             None => {}
         }
@@ -967,10 +959,10 @@ impl OnAMatch<'_, '_> {
             return;
         };
         let Some(&(source, _)) = under.events.first() else {
-            return self.could_be_either(v, (object, field), &under);
+            return self.could_be_either(v, (object, field), &under, &[&name]);
         };
         // Another event read here may hold it, in one name.
-        if event.may_hold(&name) {
+        if event.may_hold(&[&name]) {
             return;
         }
         if !source.gives(field) {
@@ -1258,6 +1250,8 @@ fn check_field_of_a_source(
     if member == "LEN" {
         return;
     }
+    // An event may hold an object of that name, or the field in one name.
+    let fields = [object, &format!("{object}.{member}")];
     let Some(&(source, _)) = under.events.first() else {
         let read = OnAMatch {
             read: &member_of(object, member),
@@ -1265,10 +1259,9 @@ fn check_field_of_a_source(
             way: Way::TwoNames,
             span,
         };
-        return read.could_be_either(v, (object, member), under);
+        return read.could_be_either(v, (object, member), under, &fields);
     };
-    // Another event read here may hold an object of that name.
-    if event.may_hold(object) {
+    if event.may_hold(&fields) {
         return;
     }
     let of_a_match = under.events.len() == 1

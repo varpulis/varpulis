@@ -495,7 +495,7 @@ impl<'p> Shape<'p> {
             if field != "timestamp" && events.any(|(event, _)| event.carries(field)) {
                 return true;
             }
-            if !self.may_hold(name) {
+            if !self.may_hold(&[name]) {
                 return false;
             }
         }
@@ -567,18 +567,19 @@ impl<'p> Shape<'p> {
         one_of.chain(of_the_match.map(|side| &*side.event))
     }
 
-    /// Whether an event read here may hold the field `field` of its own, for
-    /// what is known of it: an object, whose entry `x` is then read as
-    /// `field.x`, or a field whose name has a dot. One of the outside may
-    /// hold any.
+    /// Whether an event read here may hold one of `fields` of its own, for
+    /// what is known of it: an object `user`, whose entry `name` is then read
+    /// as `user.name`, or a field `user.name`, whose name has a dot. They
+    /// begin with one name. An event of the outside may hold any.
     ///
     /// The match of a join gives it as its event holds it, but where its name,
     /// or what stands before the dot, is that of a source, or one that the
     /// events of another source give fields under (`JoinBuffer::gives_bare` in
     /// varpulis-runtime). A value that is no object it gives all the same:
     /// that is not looked at.
-    pub(super) fn may_hold(&self, field: &str) -> bool {
-        let name = field.split_once('.').map_or(field, |(name, _)| name);
+    pub(super) fn may_hold(&self, fields: &[&str]) -> bool {
+        let name = fields[0];
+        let name = name.split_once('.').map_or(name, |(name, _)| name);
         if self.names_a_source(name) {
             return false;
         }
@@ -593,7 +594,7 @@ impl<'p> Shape<'p> {
             if !event.is_of_one_join() {
                 if event.is_of_a_join() {
                     todo.extend(event.made_of());
-                } else if !event.closed() || event.carries(field) {
+                } else if !event.closed() || fields.iter().any(|field| event.carries(field)) {
                     return true;
                 }
                 continue;

@@ -1580,7 +1580,7 @@ fn a_match_of_a_join_holds_the_fields_of_its_sources() {
                 "8:5",
                 [
                     "`{Hgh.high}` has no value here: `Hgh` is no source of the join",
-                    "did you mean `High.high`?",
+                    "did you mean `{High.high}`?",
                 ],
             ),
             ("High.high", json!(9.0)),
@@ -1848,7 +1848,7 @@ fn a_name_that_two_sources_read_has_no_value() {
     ];
     for (stream, read, value, write) in [
         (below, "B.v", json!(4), "write `Big.v` or `Small.v`"),
-        (below, "J.B.v", json!(4), "write `Big.v` or `Small.v`"),
+        (below, "J.B.v", json!(4), "write J.`Big.v` or J.`Small.v`"),
         (below, "B[\"v\"]", json!(4), "write `Big.v`"),
         (below, "B is null", json!(false), "its key: `Big.k is null`"),
         (step, "m.B.v", json!(4), "write m.`Big.v` or m.`Small.v`"),
@@ -1870,6 +1870,23 @@ fn a_name_that_two_sources_read_has_no_value() {
             let program = format!("{joined}{stream}    .emit(x: {read})\n");
             check_reads(&program, events, &value);
         }
+    }
+    // A field that each source gives, whose name has a dot. A step reads it in
+    // one name alone.
+    let events: Events<'_> = &[
+        ("B", r#""k": 1, "v": 9, "B.v": 4"#),
+        ("B", r#""k": 1, "v": 7"#),
+        ("C", r#""k": 1"#),
+    ];
+    let given = open.replace("8)\n", "8)\n    .emit(k: k, v: v, `B.v`: `B.v`)\n");
+    for (stream, read) in [
+        (below, "B.v"),
+        (below, "`B.v`"),
+        (below, "J.`B.v`"),
+        (step, "m.`B.v`"),
+    ] {
+        let program = format!("{given}{stream}    .emit(x: {read})\n");
+        check_reads(&program, events, &json!(4));
     }
 }
 
@@ -2049,7 +2066,7 @@ fn a_function_reads_the_matches_it_is_called_for() {
         &twice,
         "6:5",
         NAMES,
-        &["  12:5: the function is called here"],
+        &["  13:5: the function is called here"],
     );
 }
 
@@ -2069,11 +2086,20 @@ fn a_body_reads_constants_and_its_own_names() {
         let program = format!("fn f() -> int:\n{body}    return 0\n{streams}    .emit(x: f())\n");
         check_reads(&program, EVENTS, &json!(value));
     }
-    let computed =
-        format!("let limit = 1 + 2\nfn f():\n    return limit\n{streams}    .emit(x: f())\n");
-    check_reads(&computed, EVENTS, &json!(3));
     let types = format!("stream S = {OF_TYPES}");
     check(vec![
+        row(
+            format!("let limit = @\nfn f():\n    return limit\n{streams}    .emit(x: f())\n"),
+            (
+                "len([1, 2, 3])",
+                "3:5",
+                [
+                    "`limit` has no value here",
+                    "a stream reads a `let` whose value is a literal, and `limit` is computed",
+                ],
+            ),
+            ("1 + 2", json!(3)),
+        ),
         row(
             format!("@ limit = 3\nfn f():\n    return limit\n{streams}    .emit(x: f())\n"),
             (
@@ -2609,6 +2635,7 @@ fn a_name_that_another_event_gives_is_read() {
     );
     for (stream, value) in [
         ("stream S = N\n    .emit(x: `Low.n`)\n", json!(1.0)),
+        ("stream S = N\n    .emit(x: Low.n)\n", json!(1.0)),
         ("stream S = N\n    .emit(x: N.`Low.n`)\n", json!(1.0)),
         (
             "stream S = N as m -> C as t\n    .within(1m)\n    .emit(x: m.`Low.n`)\n",
@@ -2616,6 +2643,10 @@ fn a_name_that_another_event_gives_is_read() {
         ),
         (
             "stream S = join(N, C)\n    .on(N.k == C.k)\n    .window(1m)\n    .emit(x: N.`Low.n`)\n",
+            json!(1.0),
+        ),
+        (
+            "stream S = join(N, C)\n    .on(N.k == C.k)\n    .window(1m)\n    .emit(x: Low.n)\n",
             json!(1.0),
         ),
         (
@@ -2758,10 +2789,10 @@ fn what_a_hint_writes_has_a_value() {
         (taken.clone(), "m.b", "m.b_v", json!(9.0)),
         (taken.clone(), "b.v", "m.b_v", json!(9.0)),
         (taken.clone(), "m.Q.b_v", "m.`Q.b_v`", json!(9.0)),
-        (taken, "m.Q", "m.`Q.c_v`", json!(1.0)),
+        (taken, "m.Q", "m.`Q.a_k`", json!("a")),
         (again.clone(), "J.b.v", "b.v", json!(9.0)),
         (again.clone(), "J.b", "J.b_v", json!(9.0)),
-        (again, "J.Q", "J.`Q.c_v`", json!(1.0)),
+        (again, "J.Q", "J.`Q.a_k`", json!("a")),
         (of_it.clone(), "`High.high`", "b.`High.high`", json!(9.0)),
         (of_it.clone(), "High.high", "b.`High.high`", json!(9.0)),
         (of_it, "high", "b.high", json!(9.0)),
