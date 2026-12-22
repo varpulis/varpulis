@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed (breaking): the asynchronous engine
 
 `varpulis-runtime` has one engine, the synchronous one that `varpulis-engine`,
-the `varpulis` command and the browser build run (ADR-008, #NNN). A host of
+the `varpulis` command and the browser build run (ADR-008, #375). A host of
 `varpulis-engine` changes nothing. A user of the other crates changes this:
 
 - `Engine::new_sync()` builds an engine, in place of `Engine::new`,

@@ -1,6 +1,6 @@
 # ADR-008: Varpulis Is Its Engine — the Platform Is Retired in Favour of Vejas
 
-**Status:** Accepted; the runtime's async paths were removed in #NNN (2026-12-22)
+**Status:** Accepted; the runtime's async paths were removed in #375 (2026-12-22)
 **Date:** 2026-09-22
 **Authors:** Varpulis Team
 
@@ -57,7 +57,7 @@ It removes the platform:
   and the 22 features that only the platform used — connectors, persistence
   backends, encryption at rest, the interactive shell. Its `async-runtime`
   feature, tokio only and used by its tests and benches, went in a change of
-  its own (#NNN), with `varpulis-dead-letter` and what was left of the
+  its own (#375), with `varpulis-dead-letter` and what was left of the
   connector and enrichment crates, which only it used;
 - `deploy/`, the Docker-bound test suites, `demos/`, `integrations/`,
   `starters/`, the stream builder and the public site sources, the SaaS and

@@ -51,37 +51,11 @@ run_step() {
         "$GREEN" "$label" "$RESET" "$DIM" "$duration_ms" "$RESET"
 }
 
-# ----- clippy strategy ------------------------------------------------------
-#
-# Clippy runs as one workspace pass. It used to need a second, per-crate pass
-# for three connectors whose optional features dragged `openssl-sys` and
-# `rdkafka-sys` into a workspace-wide feature unification; those connectors
-# were retired with the platform (ADR-008), so the list is empty and the
-# second pass does nothing. It is kept because a connector with the same
-# trap would need it again: put such a crate in CONNECTOR_CRATES and the
-# workspace pass will exclude it.
-CONNECTOR_CRATES=()
-
 # Anchor to repo root so relative paths inside cargo behave the same
 # regardless of the caller's CWD.
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 cd "$REPO_ROOT"
-
-# Make sure openssl-sys can find the system OpenSSL via pkg-config.
-# Connectors that route through reqwest's native-tls (elasticsearch,
-# slack, splunk, etc.) compile openssl-sys without the rdkafka-sys
-# vendored fallback, and the build script aborts if pkg-config cannot
-# resolve `openssl.pc`. Some shells ship pkg-config without the
-# default search paths, so we prepend the multi-arch dir if it
-# exists and the user hasn't already set PKG_CONFIG_PATH.
-for _candidate in /usr/lib/x86_64-linux-gnu/pkgconfig /usr/lib64/pkgconfig /usr/lib/pkgconfig; do
-    if [[ -f "${_candidate}/openssl.pc" ]]; then
-        export PKG_CONFIG_PATH="${PKG_CONFIG_PATH:+${PKG_CONFIG_PATH}:}${_candidate}"
-        break
-    fi
-done
-unset _candidate
 
 OVERALL_START=$(date +%s%N)
 echo "${BOLD}verify suite${RESET}  ${DIM}(${REPO_ROOT})${RESET}"
@@ -120,23 +94,9 @@ else
     echo "${YELLOW}  · skipping deny (SKIP_DENY=1)${RESET}"
 fi
 
-# ----- 4. clippy (workspace pass + per-crate excluded connectors) ----------
+# ----- 4. clippy -------------------------------------------------------------
 clippy_step() {
-    # Pass 1: single workspace clippy excluding the openssl-sys connectors.
-    # Same exclude list CI uses for `cargo check --workspace`.
-    printf '  %s· workspace (excluding openssl-sys connectors)%s\n' "$DIM" "$RESET"
-    local exclude_args=()
-    for c in "${CONNECTOR_CRATES[@]}"; do
-        exclude_args+=("--exclude" "$c")
-    done
-    cargo clippy --workspace "${exclude_args[@]}" --all-targets -- -D warnings
-
-    # Pass 2: per-crate for the excluded connectors (avoids feature
-    # unification triggering openssl-sys with the wrong feature set).
-    for crate in "${CONNECTOR_CRATES[@]}"; do
-        printf '  %s· clippy %s%s\n' "$DIM" "$crate" "$RESET"
-        cargo clippy -p "$crate" --all-targets -- -D warnings
-    done
+    cargo clippy --workspace --all-targets -- -D warnings
 }
 if [[ "${SKIP_CLIPPY:-0}" != "1" ]]; then
     run_step "cargo clippy (workspace, -D warnings)" clippy_step
@@ -158,10 +118,7 @@ fi
 # The nightly job stays as the backstop.
 #
 # CI's four single-gate jobs call this script with the other steps skipped, and
-# they set SKIP_DOC=1 too — they have a Documentation job of their own, and
-# three of them (Format, Audit, Deny) do not install the system dependencies a
-# workspace build needs, so a doc build there fails on `protoc` rather than on
-# anything it was asked to check.
+# they set SKIP_DOC=1 too: the documentation has a job of its own.
 doc_step() {
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 }

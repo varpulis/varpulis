@@ -34,8 +34,8 @@ What actually happened. Include error messages or unexpected output.
 - **OS**: (e.g., Ubuntu 24.04, macOS 15)
 - **Rust version**: (`rustc --version`)
 - **Varpulis version**: (`varpulis --version`)
-- **Feature flags**: (e.g., `--features kafka,database`)
-- **Connector**: (e.g., MQTT, Kafka, CLI)
+- **Host**: (the `varpulis` command, a program that embeds `varpulis-engine`, Vejas, the browser playground)
+- **Feature flags**: (those of `varpulis-runtime`, if you set any)
 
 ## Logs
 
