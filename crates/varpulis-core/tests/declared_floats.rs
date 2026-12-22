@@ -240,6 +240,48 @@ fn an_event_has_the_types_of_the_ones_above_it() {
     }
 }
 
+/// Each value that its type makes a float is one, whatever number of the
+/// others is a float already, and beside any number of fields that no type
+/// declares.
+#[test]
+fn a_value_to_change_is_found_among_floats() {
+    let floats = floats(
+        "type Leg:\n    price: float\n\
+         event E:\n    a: float\n    b: float\n    c: float\n    d: float\n    \
+         id: float\n    list: [float]\n    map: {str: float}\n    leg: Leg\n",
+    );
+    let past = 9_223_372_036_854_775_808_u64;
+    let fields = [
+        ("a", json!(1), json!(1.0)),
+        ("list", json!([2]), json!([2.0])),
+        ("b", json!(3), json!(3.0)),
+        ("id", json!(past), json!(past as f64)),
+        ("leg", json!({"price": 4}), json!({"price": 4.0})),
+        ("c", json!(5), json!(5.0)),
+        ("map", json!({"k": 6}), json!({"k": 6.0})),
+        ("d", json!(7), json!(7.0)),
+    ];
+    for others in [0, 1, 8, 40] {
+        // Each way to have some of the eight to change, the others 0.5.
+        for some in 0..1_u32 << fields.len() {
+            let mut given = serde_json::Map::new();
+            for i in 0..others {
+                given.insert(format!("n{i}"), json!(i));
+            }
+            let mut is = given.clone();
+            for (i, (name, comes, float)) in fields.iter().enumerate() {
+                let changes = (some >> i) & 1 == 1;
+                let [comes, float] =
+                    [comes, float].map(|v| if changes { v.clone() } else { json!(0.5) });
+                given.insert((*name).to_string(), comes);
+                is.insert((*name).to_string(), float);
+            }
+            let given = Json::Object(given);
+            assert_eq!(held(&floats, &given), Json::Object(is), "{given}");
+        }
+    }
+}
+
 /// An event has the fields of the 32 above it. More of them, a circle and
 /// too many fields from others are refused when the program is checked: the
 /// types are read before, in a time and a memory that have a bound.
@@ -395,6 +437,8 @@ fn a_value_is_paid_for_by_what_it_holds() {
         ("[Leg]", legs(4), 2, 1),
         ("Long", json!({ &*long: 1, "a": 1, "b": 2 }), 8, 0),
         ("Long", json!({ &*long: 1 }), 4, 0),
+        // The name of a value that is a float already is not looked for.
+        ("Long", json!({ &*long: 1.5 }), 0, 0),
         ("[(Rate?, {int: [int]})]", json!([[1], [2]]), 1, 7),
     ] {
         let program = format!("{types}fn f(x: {ty}):\n    return x\n");
