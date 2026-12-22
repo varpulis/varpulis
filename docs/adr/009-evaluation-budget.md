@@ -58,9 +58,11 @@ makes) share:
   change prices.
 - **Bytes.** Each value the evaluation builds pays what it allocates, before
   it is allocated: a string its bytes, a list its own allocation and a slot
-  per element (the size of a `Value`, 24 bytes on 64-bit targets), a map its
-  own allocation, its table and an entry per key with the key's bytes, an
-  emitted event the size it takes once emitted. A list, a map or a text that
+  per element (24 bytes, the size of a `Value`), a map its own allocation,
+  its table and an entry per key with the key's bytes, an emitted event the
+  size it takes once emitted. The sizes are those of a 64-bit machine, on
+  any machine, so that an evaluation is cut at the same place in WebAssembly,
+  where a value takes less. A list, a map or a text that
   grows pays for each allocation it grows into: `push` on a full list, `set`
   of a new key, the text `to_string`, `join`, `lower` and `upper` write, the
   line `.print()` writes and the text `.log()` writes. The text of a number,

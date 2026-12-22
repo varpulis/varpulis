@@ -668,7 +668,7 @@ fn the_market_indicators_are_what_their_formulas_give() {
         let band = |at: usize| {
             let w = last(&closes, at, 20);
             let m = average(&w);
-            let squares = w.iter().map(|x| (x - m).powi(2)).sum::<f64>();
+            let squares = w.iter().map(|x| (x - m) * (x - m)).sum::<f64>();
             m + side * 2.0 * (squares / 19.0).sqrt()
         };
         from(20).map(band).collect::<Vec<f64>>()

@@ -887,9 +887,10 @@ array of floats, then add or compare them there. On an x86_64 processor with
 AVX2, detected when the program runs, that last pass (`sum_f64`, `min_f64`,
 `max_f64` in the `varpulis-simd` crate) takes four numbers per instruction.
 Elsewhere, the browser build included, it is a plain loop, unrolled by four
-for the sum. It makes the additions of the sum in the same order, so a `sum`
-or an `avg` is the same on every machine, to the last digit. Reading the
-events is not vectorised, and no other aggregate is.
+for the sum. It makes the additions of the sum in the same order, and both
+put -0.0 below 0.0, so the four aggregates are the same on every machine, to
+the last digit and to the sign of a zero. Reading the events is not
+vectorised, and no other aggregate is.
 
 ### Fallback
 

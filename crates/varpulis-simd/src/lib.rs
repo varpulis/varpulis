@@ -1,6 +1,7 @@
 //! SIMD-optimized operations for high-performance event processing
 //!
-//! This crate provides vectorized implementations of common operations:
+//! This crate provides vectorized implementations of common operations, which
+//! give the same bits on every processor:
 //! - Aggregations (sum, min, max, avg)
 //! - Batch comparisons for filtering
 //! - Incremental aggregation accumulators
@@ -108,7 +109,30 @@ unsafe fn sum_f64_avx2(values: &[f64]) -> f64 {
     total
 }
 
-/// SIMD-optimized min of f64 values
+/// The least of two numbers, -0.0 below 0.0, as [`f64::total_cmp`] orders
+/// them: the same bits whichever comes first. `b` when `a` is a NaN.
+#[inline]
+pub fn least(a: f64, b: f64) -> f64 {
+    if a < b || (a == b && a.is_sign_negative()) {
+        a
+    } else {
+        b
+    }
+}
+
+/// The greatest of two numbers, 0.0 above -0.0, as [`f64::total_cmp`] orders
+/// them: the same bits whichever comes first. `b` when `a` is a NaN.
+#[inline]
+pub fn greatest(a: f64, b: f64) -> f64 {
+    if a > b || (a == b && a.is_sign_positive()) {
+        a
+    } else {
+        b
+    }
+}
+
+/// SIMD-optimized min of f64 values, as [`least`] orders them: the same bits
+/// with AVX2 and without. A NaN among them is passed over.
 #[inline]
 pub fn min_f64(values: &[f64]) -> Option<f64> {
     if values.is_empty() {
@@ -132,13 +156,9 @@ pub fn min_f64(values: &[f64]) -> Option<f64> {
 
 #[inline]
 fn min_f64_scalar(values: &[f64]) -> f64 {
-    let mut min = f64::INFINITY;
-    for &v in values {
-        if v < min {
-            min = v;
-        }
-    }
-    min
+    values
+        .iter()
+        .fold(f64::INFINITY, |min, &value| least(value, min))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -153,29 +173,32 @@ unsafe fn min_f64_avx2(values: &[f64]) -> f64 {
         // SAFETY: i * 4 + 3 < chunks * 4 <= values.len(), pointer arithmetic in bounds.
         let ptr = values.as_ptr().add(i * 4);
         let v = _mm256_loadu_pd(ptr);
-        min_vec = _mm256_min_pd(min_vec, v);
+        // The second operand where the first is a NaN or the two are equal.
+        // Equal and not the same bits, they are 0.0 and -0.0: the sign of
+        // either.
+        let less = _mm256_min_pd(v, min_vec);
+        let equal = _mm256_cmp_pd(v, min_vec, _CMP_EQ_OQ);
+        min_vec = _mm256_or_pd(less, _mm256_and_pd(equal, v));
     }
 
     // Horizontal min
     let mut result = [0.0f64; 4];
     // SAFETY: result is correctly sized for 256-bit store.
     _mm256_storeu_pd(result.as_mut_ptr(), min_vec);
-    let mut min = result[0].min(result[1]).min(result[2]).min(result[3]);
+    let mut min = min_f64_scalar(&result);
 
     // Handle remainder
     let base = chunks * 4;
     for i in base..values.len() {
         // SAFETY: Loop range [base, len) ensures i is in bounds.
-        let v = *values.get_unchecked(i);
-        if v < min {
-            min = v;
-        }
+        min = least(*values.get_unchecked(i), min);
     }
 
     min
 }
 
-/// SIMD-optimized max of f64 values
+/// SIMD-optimized max of f64 values, as [`greatest`] orders them: the same
+/// bits with AVX2 and without. A NaN among them is passed over.
 #[inline]
 pub fn max_f64(values: &[f64]) -> Option<f64> {
     if values.is_empty() {
@@ -199,13 +222,9 @@ pub fn max_f64(values: &[f64]) -> Option<f64> {
 
 #[inline]
 fn max_f64_scalar(values: &[f64]) -> f64 {
-    let mut max = f64::NEG_INFINITY;
-    for &v in values {
-        if v > max {
-            max = v;
-        }
-    }
-    max
+    values
+        .iter()
+        .fold(f64::NEG_INFINITY, |max, &value| greatest(value, max))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -220,23 +239,24 @@ unsafe fn max_f64_avx2(values: &[f64]) -> f64 {
         // SAFETY: i * 4 + 3 < chunks * 4 <= values.len(), pointer arithmetic in bounds.
         let ptr = values.as_ptr().add(i * 4);
         let v = _mm256_loadu_pd(ptr);
-        max_vec = _mm256_max_pd(max_vec, v);
+        // As for the least. Equal and not the same bits, they are 0.0 and
+        // -0.0: the sign of both.
+        let greater = _mm256_max_pd(v, max_vec);
+        let apart = _mm256_cmp_pd(v, max_vec, _CMP_NEQ_UQ);
+        max_vec = _mm256_and_pd(greater, _mm256_or_pd(apart, v));
     }
 
     // Horizontal max
     let mut result = [0.0f64; 4];
     // SAFETY: result is correctly sized for 256-bit store.
     _mm256_storeu_pd(result.as_mut_ptr(), max_vec);
-    let mut max = result[0].max(result[1]).max(result[2]).max(result[3]);
+    let mut max = max_f64_scalar(&result);
 
     // Handle remainder
     let base = chunks * 4;
     for i in base..values.len() {
         // SAFETY: Loop range [base, len) ensures i is in bounds.
-        let v = *values.get_unchecked(i);
-        if v > max {
-            max = v;
-        }
+        max = greatest(*values.get_unchecked(i), max);
     }
 
     max
@@ -546,6 +566,41 @@ mod tests {
     fn test_max_f64() {
         assert_eq!(max_f64(&[3.0, 1.0, 4.0, 1.0, 5.0]), Some(5.0));
         assert_eq!(max_f64(&[]), None);
+    }
+
+    /// -0.0 is below 0.0 and a NaN is passed over, wherever they stand: the
+    /// plain loop and AVX2 give the same bits for every list of up to five of
+    /// these values, and for every one of up to nine of the first three, which
+    /// fills two vectors and leaves a remainder.
+    #[test]
+    fn test_min_max_scalar_vs_avx2() {
+        const VALUES: [f64; 5] = [-0.0, 0.0, f64::NAN, 1.5, -2.5];
+        for length in 1..=9 {
+            let values = if length <= 5 { &VALUES } else { &VALUES[..3] };
+            for list in 0..values.len().pow(length) {
+                let list: Vec<f64> = (0..length)
+                    .map(|i| values[list / values.len().pow(i) % values.len()])
+                    .collect();
+                let numbers = || list.iter().copied().filter(|value| !value.is_nan());
+                let min = numbers().min_by(f64::total_cmp).unwrap_or(f64::INFINITY);
+                let max = numbers()
+                    .max_by(f64::total_cmp)
+                    .unwrap_or(f64::NEG_INFINITY);
+                assert_eq!(min_f64_scalar(&list).to_bits(), min.to_bits(), "{list:?}");
+                assert_eq!(max_f64_scalar(&list).to_bits(), max.to_bits(), "{list:?}");
+                // With AVX2, where the machine has it.
+                assert_eq!(
+                    min_f64(&list).map(f64::to_bits),
+                    Some(min.to_bits()),
+                    "{list:?}"
+                );
+                assert_eq!(
+                    max_f64(&list).map(f64::to_bits),
+                    Some(max.to_bits()),
+                    "{list:?}"
+                );
+            }
+        }
     }
 
     #[test]

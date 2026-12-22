@@ -264,7 +264,8 @@ and count it in `values_left_out`.
 | `round(x)` / `floor(x)` / `ceil(x)` | To an integer: nearest, down, up |
 | `round(x, n)` | To `n` decimals, `n` from 0 to 15, as a float |
 | `sqrt(x)` / `pow(x, y)` | Power functions |
-| `log(x)` / `exp(x)` | Logarithm/exponential |
+| `log(x)` / `log10(x)` / `exp(x)` | Natural logarithm, base 10 logarithm, exponential |
+| `sin(x)` / `cos(x)` / `tan(x)` | Sine, cosine and tangent of an angle in radians |
 | `min(a, b)` / `max(a, b)` | Min/max of two values: an integer for two integers, a float otherwise |
 | `clamp(x, lo, hi)` | Clamp to range |
 
@@ -280,6 +281,14 @@ decimals as written nor the float exactly: `round(2.675, 2)` is 2.68, as
 `round(x, n)` has no value when the product is past the floats
 (`round(1.0e300, 15)`). `min` and `max` have no value when
 one side is a NaN, and `abs` none for the least integer.
+
+A program computes the same number on every machine, and in the browser, to
+the last digit. No float holds the exact result of most logarithms,
+exponentials, sines, cosines, tangents and powers: the engine computes them
+itself, within one unit in the last place, where a machine's own library
+would round the last digit its own way. `x ** 2` is `x * x`. `min` and `max`,
+of two values, of a list or of a window, put -0.0 below 0.0:
+`min(0.0, -0.0)` is -0.0, and `max(-0.0, 0.0)` is 0.0.
 
 ### Type Functions (Implemented)
 

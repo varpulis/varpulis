@@ -187,13 +187,11 @@ fn cloned_within(value: &Value, room: usize) -> Option<Value> {
 /// only. A read of one it does not carry, when it carries another of the
 /// four, has no value.
 fn insert_number_aggregates(seq_event: &mut Event, alias: &str, field: &str, vals: &[f64]) {
-    if vals.is_empty() {
-        return;
-    }
     let sum: f64 = vals.iter().sum();
     let avg = sum / vals.len() as f64;
-    let min = vals.iter().copied().fold(f64::INFINITY, f64::min);
-    let max = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let (Some(min), Some(max)) = (crate::simd::min_f64(vals), crate::simd::max_f64(vals)) else {
+        return;
+    };
     for (name, value) in [("sum", sum), ("avg", avg), ("min", min), ("max", max)] {
         if let Some(value) = varpulis_core::arith::finite(value) {
             seq_event
@@ -1123,17 +1121,15 @@ fn execute_op_sync(
 
                             if !values.is_empty() {
                                 let result = match info.func.as_str() {
-                                    "sum" => values.iter().sum::<f64>(),
-                                    "avg" => values.iter().sum::<f64>() / values.len() as f64,
-                                    "min" => values.iter().copied().fold(f64::INFINITY, f64::min),
-                                    "max" => {
-                                        values.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-                                    }
-                                    _ => 0.0,
+                                    "sum" => Some(values.iter().sum::<f64>()),
+                                    "avg" => Some(values.iter().sum::<f64>() / values.len() as f64),
+                                    "min" => crate::simd::min_f64(&values),
+                                    "max" => crate::simd::max_f64(&values),
+                                    _ => Some(0.0),
                                 };
                                 // A result past the floats has no value: left
                                 // out, and counted, as a window's aggregate.
-                                match varpulis_core::arith::finite(result) {
+                                match result.and_then(varpulis_core::arith::finite) {
                                     Some(value) => {
                                         trend_event
                                             .data

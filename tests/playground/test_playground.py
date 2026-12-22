@@ -8,7 +8,9 @@ control's "Try it" and compare with that control's `expect`; then copy the
 share link, open it in a fresh page and check the same program, events and
 detections come back. Also: a program with `.to()`s shows where each output
 goes, a program that does not parse points at its line and column, and the
-page raises no Content Security Policy violation.
+page raises no Content Security Policy violation. And the engine of the page
+computes the numbers of digits.tsv, to the last bit, as the native one does
+(crates/varpulis-engine-wasm/tests/digits.rs).
 
 Usage: test_playground.py DIST_DIR [--report FILE]
 
@@ -20,6 +22,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import sys
 import threading
 from functools import partial
@@ -29,6 +32,7 @@ from playwright.sync_api import sync_playwright
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 EXAMPLES = os.path.join(ROOT, "examples", "playground", "examples.json")
+DIGITS = os.path.join(ROOT, "tests", "playground", "digits.tsv")
 LOSSES = [
     "runs_dropped",
     "runs_evicted",
@@ -125,6 +129,61 @@ def same(page_result, want, listed):
         and rows == len(want)
         and losses == {k: str(listed.get(k, 0)) for k in LOSSES}
     )
+
+
+def digits(page):
+    """Run the rows of digits.tsv in the page's engine. Returns how many there
+    are, and what is wrong: a row whose expression gives another number than
+    the table's, on an event or written with literals."""
+    lines = [line.split("\t") for line in open(DIGITS, encoding="utf-8").read().splitlines()
+             if not line.startswith("#")]
+    rows = [(expression, x.split(" "), y, result) for expression, x, y, result in lines]
+    streams, program, events, literals = {}, [], [], []
+    for n, (expression, xs, y, result) in enumerate(rows):
+        of_a_step = "b.x" in expression
+        name = streams.get((expression, len(xs)))
+        if name is None:
+            name = streams[expression, len(xs)] = f"E{len(streams)}"
+            if of_a_step:
+                computes = (f"Start{name} as a\n    -> all {name} as b\n    -> End{name}\n"
+                            f"    .emit(n: a.n, given: {expression})")
+            elif len(xs) == 1:
+                computes = f"{name}\n    .emit(n: n, given: {expression})"
+            else:
+                computes = f"{name}\n    .window({len(xs)})\n    .aggregate(n: last(n), given: {expression})"
+            program.append(f"stream S{name} = {computes}\n")
+        second = "" if y == "-" else f',"y":{y}'
+        fed = [(name, f',"x":{x}{second}') for x in xs]
+        if of_a_step:
+            fed = [(f"Start{name}", ""), *fed, (f"End{name}", "")]
+        events += [f'{{"event_type":"{event_type}","n":{n}{fields}}}\n' for event_type, fields in fed]
+        if len(xs) == 1 and result not in ("none", "cut"):
+            values = {"x": xs[0], "y": y}
+            literals.append(f"w{n}: " + re.sub(r"\b[xy]\b", lambda m: f"({values[m[0]]})", expression))
+    for i in range(0, len(literals), 100):
+        program.append(f"stream W{i} = Start\n    .emit({', '.join(literals[i:i + 100])})\n")
+    events.append('{"event_type":"Start"}\n')
+    out = json.loads(page.evaluate(
+        "async ([vpl, events]) => {"
+        "  const engine = await import('/playground/pkg/varpulis_engine_wasm.js');"
+        "  await engine.default();"
+        "  return engine.simulate(vpl, events);"
+        "}", ["".join(program), "".join(events)]))
+    if not out["ok"]:
+        return len(rows), [str([note for note in out["notes"] if note["severity"] == "error"])]
+    on_events = {emit["n"]: emit.get("given") for emit in out["emits"] if "n" in emit}
+    written = {name: value for emit in out["emits"] if "n" not in emit for name, value in emit.items()}
+    wrong = []
+    for n, (expression, xs, y, result) in enumerate(rows):
+        # `repr` tells -0.0 from 0.0 and 8.0 from 8, and each float from the next.
+        expected = {"none": None, "cut": "cut"}[result] if result in ("none", "cut") else json.loads(result)
+        ways = {"on an event": on_events.get(n, "cut")}
+        if len(xs) == 1 and result not in ("none", "cut"):
+            ways["written"] = written.get(f"w{n}")
+        for way, given in ways.items():
+            if repr(given) != repr(expected):
+                wrong.append(f"{expression} for {' '.join(xs)}, {y}, {way}: {given!r}, not {expected!r}")
+    return len(rows), wrong
 
 
 def describe(want):
@@ -234,6 +293,10 @@ def main():
                 failures.append(f"'Show line {line}' put the caret on {caret}")
         parse_case = f"line {line}, column {col}: {notes[0] if notes else ''}"
 
+        computed, wrong = digits(page)
+        if wrong:
+            failures.append(f"digits.tsv: {len(wrong)} wrong of {computed} rows\n  " + "\n  ".join(wrong[:40]))
+
         # The counters show even at zero, and before a run.
         page.select_option("#example", manifest[1]["id"])
         zeros = [page.text_content(f"[data-loss={k}] dd") for k in LOSSES]
@@ -254,6 +317,8 @@ def main():
     lines.append(f"Outputs by `.to()`: {', '.join(to or 'none' for to in sent)}")
     lines.append("")
     lines.append(f"Parse error shown at {parse_case}")
+    lines.append("")
+    lines.append(f"Numbers of digits.tsv computed in the page: {computed}, {len(wrong)} of them otherwise")
     report = "\n".join(lines)
     print(report)
     if args.report:

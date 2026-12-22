@@ -49,10 +49,8 @@ them: `Any`, or none, for one that holds no `float`.
 ### Changed (breaking): the browser build's class reads events as a host does
 
 `WasmEngine` runs a program as `varpulis simulate` and a host of
-`varpulis-engine` do: the same events give the same results, but for the last
-digits of a float, the sign of a zero, and calls that nest deep. The last
-digits may differ where `exp`, `log`, `log10`, `pow`, `**`, `sin`, `cos` or
-`tan` computes the float. Calls of functions nest
+`varpulis-engine` do: the same events give the same results, to the last digit
+of a float, but for calls that nest deep. Calls of functions nest
 [64 deep in the browser](docs/language/syntax.md#functions) and 256 in the
 command: an expression that goes deeper has no value, and a program that
 computes one as it loads is refused. A page that uses the class changes this:
@@ -95,11 +93,26 @@ A user of `varpulis-runtime` changes this: a `match` on `TraceEntry` takes a
 `_` arm, and a node that `program_to_graph` gives has the names of a
 connector's parameters, and the value of the topic alone.
 
-### Changed: a float `sum` or `avg` is the same on every machine
+### Changed: a computation gives the same number on every machine
 
-A machine without AVX2 (an ARM server, the browser) adds the numbers of a
-`sum` or an `avg` in the order that one with AVX2 does. There, the last digits
-of a float `sum` or `avg` change; on a machine with AVX2, nothing does.
+The same program over the same events gives the same numbers on every machine
+and in the browser, to the last digit and to the sign of a zero
+([Math Functions](docs/language/builtins.md#math-functions-implemented)).
+
+- `exp`, `log`, `log10`, `sin`, `cos`, `tan`, `pow` and a `**` that gives a
+  float are computed by the engine itself, within one unit in the last place.
+  Their last digit may differ from the one an earlier version gives on the
+  same machine, and the last few of a float to a whole power, `rate ** 60`.
+  From now on they are the same everywhere. A saved output that holds such a
+  number, or a rule that compares one with `==`, may need the new digits.
+- `min` and `max`, of two values, of a list, of a window or of the events of a
+  step, put -0.0 below 0.0.
+- A machine without AVX2 (an ARM server, the browser) adds the numbers of a
+  `sum` or an `avg` in the order that one with AVX2 does. There, the last
+  digits of a float `sum` or `avg` change; on a machine with AVX2, nothing
+  does.
+- What an evaluation may take in memory is counted in the sizes of a 64-bit
+  machine everywhere: the browser cuts it where the command does.
 
 ### Changed (breaking): a line of code is in a block above it, or is refused
 

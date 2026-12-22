@@ -25,7 +25,9 @@ A float is finite. An operation on floats has no value when its result is
 past the floats, about 1.8e308 on either side of zero (`1.0e200 * 1.0e200`,
 `2.0 ** 4294967297`), or is not a number (`(-8.0) ** 0.5`), as it has none
 when it divides by zero. The built-ins and the aggregates follow the same
-rule (see [Built-in Functions](builtins.md)).
+rule (see [Built-in Functions](builtins.md)). An operation gives the same
+float on every machine, `**` included
+([Math Functions](builtins.md#math-functions-implemented)).
 
 Durations add to durations and subtract from them (`1s + 500ms`), and
 multiply or divide by a number (`2 * 5s`, `10s / 4`); a duration divided by

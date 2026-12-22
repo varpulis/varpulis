@@ -69,6 +69,11 @@ indexmap = { workspace = true }
 rustc-hash = { workspace = true }
 tracing = { workspace = true }
 miette = { workspace = true }
+# Named by `math.rs` alone. This version exactly: another may round a last
+# digit otherwise, and a program must print the same number in every build,
+# that of a host with its own lock file included. The table of
+# `tests/playground/digits.tsv` says what a new version moves.
+libm = "=0.2.16"
 
 [dev-dependencies]
 varpulis-parser = { path = "../varpulis-parser" }
