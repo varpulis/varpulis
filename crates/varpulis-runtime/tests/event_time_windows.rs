@@ -289,7 +289,7 @@ fn each_stream_that_drops_a_late_event_counts_it() {
 /// A late event is dropped for the streams it is late for only, one event at
 /// a time and in one batch.
 #[test]
-fn the_async_paths_drop_a_late_event_for_its_streams_only() {
+fn a_late_event_is_dropped_only_for_the_streams_it_is_late_for() {
     const PROGRAM: &str = r"
         stream W = SensorEvent
             .watermark(out_of_order: 0s)

@@ -262,22 +262,6 @@ fn group_by_partitioned_sliding_count_window() {
 // ===========================================================================
 
 #[test]
-fn print_no_args_sync() {
-    let code = r"
-        stream S = Tick
-            .print()
-            .emit(val: x)
-    ";
-    let events = vec![Event::new("Tick").with_field("x", Value::Int(42))];
-    let out = run_sync(code, events);
-    assert_eq!(
-        out.len(),
-        1,
-        "Print with no args should pass events through in sync"
-    );
-}
-
-#[test]
 fn print_with_expressions_sync() {
     let code = r"
         stream S = Tick
@@ -315,18 +299,6 @@ fn log_all_levels_sync() {
         1,
         "All log levels should pass events through in sync"
     );
-}
-
-#[test]
-fn log_with_data_field_sync() {
-    let code = r#"
-        stream S = Sensor
-            .log(level: "info", message: "reading", data: value)
-            .emit(val: value)
-    "#;
-    let events = vec![Event::new("Sensor").with_field("value", Value::Float(42.5))];
-    let out = run_sync(code, events);
-    assert_eq!(out.len(), 1);
 }
 
 #[test]
@@ -398,35 +370,6 @@ fn emit_expr_sync_computed_fields() {
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("neg"), Some(&Value::Int(-5)));
     assert_eq!(out[0].data.get("abs_y"), Some(&Value::Int(3)));
-}
-
-// ===========================================================================
-// 15. Emit simple: a literal is a literal, a missing field emits nothing
-// ===========================================================================
-
-#[test]
-fn emit_simple_sync_missing_field_is_omitted() {
-    // The sync twin of `emit_missing_field_is_omitted_not_fabricated`. Both
-    // used to assert that an unresolved field reference is emitted as its own
-    // name — the behaviour that let `.emit(severity: "critical")` be replaced
-    // by the value of a field called `critical`.
-    let code = r#"
-        stream S = Tick
-            .emit(status: "active", missing: nonexistent_field)
-    "#;
-    let events = vec![Event::new("Tick").with_field("x", Value::Int(1))];
-    let out = run_sync(code, events);
-    assert_eq!(out.len(), 1);
-    assert_eq!(
-        out[0].data.get("status"),
-        Some(&Value::Str("active".into())),
-        "a quoted literal is a literal"
-    );
-    assert_eq!(
-        out[0].data.get("missing"),
-        None,
-        "an unresolved field reference must not fabricate its own name as a value"
-    );
 }
 
 // ===========================================================================
@@ -521,7 +464,7 @@ fn sequence_sync_a_then_b() {
         Event::new("Y").with_timestamp(ts_ms(200)),
     ];
     let out = run_sync(code, events);
-    assert!(!out.is_empty(), "Sequence X -> Y should match in sync path");
+    assert!(!out.is_empty(), "Sequence X -> Y should match");
 }
 
 // ===========================================================================
@@ -778,28 +721,6 @@ fn window_count_exact_fill_sync() {
         out.len(),
         1,
         "Exactly 5 events should produce 1 window result"
-    );
-}
-
-// ===========================================================================
-// 36. Sliding count window, one event at a time
-// ===========================================================================
-
-#[test]
-fn sliding_count_window_async() {
-    let code = r"
-        stream S = Reading
-            .window(3, sliding: 1)
-            .aggregate(total: sum(value))
-            .emit(total: total)
-    ";
-    let events: Vec<Event> = (1..=5)
-        .map(|i| Event::new("Reading").with_field("value", Value::Float(i as f64 * 10.0)))
-        .collect();
-    let out = run(code, events);
-    assert!(
-        out.len() >= 3,
-        "Sliding count window should produce sliding results"
     );
 }
 

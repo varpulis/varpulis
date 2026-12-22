@@ -884,7 +884,7 @@ fn chain_depth_three_levels() {
 // ===========================================================================
 
 #[test]
-fn process_batch_async_produces_output() {
+fn process_batch_gives_what_each_event_emits() {
     let code = r"
         stream S = Tick
             .where(x > 5)

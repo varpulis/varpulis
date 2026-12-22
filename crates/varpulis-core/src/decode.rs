@@ -877,6 +877,32 @@ mod tests {
         }
     }
 
+    /// A value in a list or a map is the one the payload writes there, a null
+    /// too, and a payload that is no object is an event without fields.
+    #[test]
+    fn a_payload_is_read_value_by_value() {
+        let e = decode(r#"{"in": {"a": 1, "l": [1, 2.5, "x", null, true], "n": null}, "n": null}"#);
+        let Some(Value::Map(map)) = e.data.get("in") else {
+            panic!("{e:?}");
+        };
+        let list = vec![
+            Value::Int(1),
+            Value::Float(2.5),
+            Value::str("x"),
+            Value::Null,
+            Value::Bool(true),
+        ];
+        assert_eq!(map.get("a"), Some(&Value::Int(1)));
+        assert_eq!(map.get("l"), Some(&Value::array(list)));
+        assert_eq!(map.get("n"), Some(&Value::Null));
+        assert_eq!(e.data.get("n"), Some(&Value::Null));
+        for payload in ["{}", "[1, 2, 3]", r#""text""#, "42", "-4.5", "true", "null"] {
+            let e = decode(payload);
+            assert_eq!(&*e.event_type, "KafkaEvent", "{payload}");
+            assert!(e.data.is_empty(), "{payload}: {e:?}");
+        }
+    }
+
     /// `@time_unreadable: true`, the field an engine writes on an event it
     /// read no time for, makes the time unreadable whatever the time fields
     /// hold: the event is placed at its arrival. Any other value marks

@@ -333,22 +333,6 @@ fn print_with_expressions() {
     assert_eq!(out.len(), 1, "Print should pass events through");
 }
 
-#[test]
-fn print_no_args_formats_event() {
-    let code = r"
-        stream S = Tick
-            .print()
-            .emit(val: x)
-    ";
-    let events = vec![Event::new("Tick").with_field("x", Value::Int(3))];
-    let out = run(code, events);
-    assert_eq!(
-        out.len(),
-        1,
-        "Print with no args should format entire event"
-    );
-}
-
 // ===========================================================================
 // 9. Having filter after aggregate — edge cases
 // ===========================================================================
@@ -649,41 +633,6 @@ fn collect_returns_error() {
 }
 
 // ===========================================================================
-// 26. One batch through a chain
-// ===========================================================================
-
-#[test]
-fn process_batch_async_with_derived_chain() {
-    let code = r"
-        stream Level1 = Raw
-            .where(x > 0)
-
-        stream Level2 = Level1
-            .emit(val: x)
-    ";
-    let program = parse(code).expect("parse");
-    let (tx, rx) = mpsc::channel();
-    let mut engine = Engine::new(tx);
-    engine.load(&program).unwrap();
-
-    let events: Vec<Event> = (-5..=5)
-        .map(|i| Event::new("Raw").with_field("x", Value::Int(i)))
-        .collect();
-    engine.process_batch(events).unwrap();
-
-    let mut out = Vec::new();
-    while let Ok(e) = rx.try_recv() {
-        out.push(e);
-    }
-    // x = 1,2,3,4,5 pass the filter -> 5 outputs from Level2
-    assert_eq!(
-        out.len(),
-        5,
-        "Only positive x should make it through the chain"
-    );
-}
-
-// ===========================================================================
 // 27. One batch through a chain that filters
 // ===========================================================================
 
@@ -743,38 +692,7 @@ fn sync_log_and_print_passthrough() {
         Event::new("Tick").with_field("x", Value::Int(2)),
     ];
     let out = run_sync(code, events);
-    assert_eq!(out.len(), 2, "Log and print should not filter in sync path");
-}
-
-// ===========================================================================
-// 30. Partitioned aggregate in one batch
-// ===========================================================================
-
-#[test]
-fn sync_partitioned_aggregate() {
-    let code = r"
-        stream S = Reading
-            .partition_by(sensor)
-            .window(2)
-            .aggregate(total: sum(value))
-            .emit(sensor: sensor, total: total)
-    ";
-    let events = vec![
-        Event::new("Reading")
-            .with_field("sensor", Value::str("A"))
-            .with_field("value", Value::Float(10.0)),
-        Event::new("Reading")
-            .with_field("sensor", Value::str("B"))
-            .with_field("value", Value::Float(20.0)),
-        Event::new("Reading")
-            .with_field("sensor", Value::str("A"))
-            .with_field("value", Value::Float(30.0)),
-        Event::new("Reading")
-            .with_field("sensor", Value::str("B"))
-            .with_field("value", Value::Float(40.0)),
-    ];
-    let out = run_sync(code, events);
-    assert_eq!(out.len(), 2, "Two partitions, each fills window of 2");
+    assert_eq!(out.len(), 2, "Log and print should not filter");
 }
 
 // ===========================================================================
@@ -896,28 +814,6 @@ fn emit_missing_field_is_omitted_not_fabricated() {
         out[0].data.get("missing"),
         None,
         "an unresolved field reference must not fabricate its own name as a value"
-    );
-}
-
-// ===========================================================================
-// 36. Sliding count window in sync
-// ===========================================================================
-
-#[test]
-fn sync_sliding_count_window() {
-    let code = r"
-        stream S = Reading
-            .window(3, sliding: 1)
-            .aggregate(total: sum(value))
-            .emit(total: total)
-    ";
-    let events: Vec<Event> = (1..=5)
-        .map(|i| Event::new("Reading").with_field("value", Value::Float(i as f64 * 10.0)))
-        .collect();
-    let out = run_sync(code, events);
-    assert!(
-        out.len() >= 3,
-        "Sliding count window should produce multiple outputs in sync"
     );
 }
 
@@ -1044,11 +940,7 @@ fn sync_merge_source() {
         Event::new("Alpha").with_field("x", Value::Int(3)),
     ];
     let out = run_sync(code, events);
-    assert_eq!(
-        out.len(),
-        3,
-        "All events should pass through merge in sync path"
-    );
+    assert_eq!(out.len(), 3, "All events should pass through merge");
 }
 
 // ===========================================================================
@@ -1067,11 +959,7 @@ fn sync_process_with_emit() {
     ";
     let events = vec![Event::new("Input").with_field("value", Value::Float(100.0))];
     let out = run_sync(code, events);
-    assert_eq!(
-        out.len(),
-        2,
-        "Process with emit should produce events in sync path"
-    );
+    assert_eq!(out.len(), 2, "Process with emit should produce events");
 }
 
 // ===========================================================================

@@ -36,8 +36,8 @@
 //!   milliseconds), is the event's time, as
 //!   [`varpulis_core::decode::EventDecoder`] reads it; none of them means
 //!   "now". Every `.within()` and window is evaluated against it, so replaying
-//!   the same events yields the same emits. A host that knows a time for a payload,
-//!   such as when its log wrote it, gives it with
+//!   the same events yields the same emits. A host that knows a time for a
+//!   payload, such as when its log wrote it, gives it with
 //!   [`Program::feed_json_with_time`]: the time of a payload whose fields
 //!   give none, or the time whatever they hold ([`TimeHint`]).
 //! - **`.from()` and `.to()` are declarations, not connections.** They are

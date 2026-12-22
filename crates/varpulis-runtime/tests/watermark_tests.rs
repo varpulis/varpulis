@@ -133,12 +133,8 @@ fn test_per_source_watermark_with_engine() {
 }
 
 // =============================================================================
-// Audit C2a — watermark observation + late-data handling were wired ONLY into
-// the single-event `process_inner` path. The batch paths (process_batch /
-// process_batch_sync — the default `run`/`simulate` ingestion) silently skipped
-// them: late events were folded into windows as if on-time, and the watermark
-// never advanced under batch ingestion. Fix: a shared `pre_dispatch_watermark`
-// pre-pass runs on every dispatch path.
+// A batch moves the watermark, and drops what is late, before its events are
+// dispatched (`pre_dispatch_watermark`).
 // =============================================================================
 
 /// Fixed event-time clock (deterministic, no `Utc::now()`).
@@ -149,9 +145,7 @@ fn c2_ts(secs: i64) -> chrono::DateTime<Utc> {
 #[test]
 fn late_event_via_process_batch_sync_is_dropped() {
     // out_of_order:0 + allowed_lateness:0 → any event behind the watermark is
-    // dropped. Feeding a late event through the SYNC batch path must exclude it
-    // from the window aggregate. Before C2a the sync path never checked
-    // lateness, so the count came out 4 instead of 3.
+    // dropped: a late event of the batch stays out of the window's aggregate.
     let code = r"
         stream Windowed = SensorEvent
             .watermark(out_of_order: 0s)
@@ -191,9 +185,7 @@ fn late_event_via_process_batch_sync_is_dropped() {
 
 #[test]
 fn effective_watermark_advances_via_batch_ingestion() {
-    // The batch paths now observe events into the watermark tracker, so the
-    // effective watermark advances under batch ingestion. Before C2a only the
-    // single-event process() path observed, so this accessor stayed None.
+    // The events of a batch move the effective watermark.
     let code = r"
         stream W = SensorEvent
             .watermark(out_of_order: 0s)
@@ -222,7 +214,7 @@ fn effective_watermark_advances_via_batch_ingestion() {
 
     assert!(
         engine.effective_watermark().is_some(),
-        "batch ingestion must advance the effective watermark (was None before C2a)"
+        "a batch must advance the effective watermark"
     );
     assert_eq!(
         engine.effective_watermark(),

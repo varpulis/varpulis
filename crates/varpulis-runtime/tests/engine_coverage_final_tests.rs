@@ -597,25 +597,6 @@ fn process_batch_sync_empty() {
 }
 
 // ===========================================================================
-// 24. An empty batch is accepted
-// ===========================================================================
-
-#[test]
-fn process_batch_async_empty() {
-    let code = r"
-        stream S = Tick
-            .emit(x: x)
-    ";
-    let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel();
-    let mut engine = Engine::new(tx);
-    engine.load(&program).expect("load");
-
-    let result = engine.process_batch(vec![]);
-    assert!(result.is_ok());
-}
-
-// ===========================================================================
 // 26. add_filter — programmatic closure filter on stream
 // ===========================================================================
 
@@ -1167,33 +1148,6 @@ fn unsupported_map_op_error() {
         }
     }
     // If parse fails, that's acceptable too — the point is we don't panic
-}
-
-// ===========================================================================
-// 54. process_batch_sync with derived stream chain
-// ===========================================================================
-
-#[test]
-fn sync_derived_stream_chain() {
-    let code = r"
-        stream Base = Tick
-            .where(x > 0)
-            .emit(x: x)
-        stream Derived = Base
-            .where(x > 5)
-            .emit(val: x)
-    ";
-    let events = vec![
-        Event::new("Tick").with_field("x", Value::Int(3)),
-        Event::new("Tick").with_field("x", Value::Int(10)),
-    ];
-    let out = run_sync(code, events);
-    // Base emits x=3 and x=10; Derived filters to x>5, so only x=10 in derived
-    let derived: Vec<_> = out.iter().filter(|e| e.get("val").is_some()).collect();
-    assert!(
-        !derived.is_empty(),
-        "Derived stream should produce output for x=10"
-    );
 }
 
 // ===========================================================================

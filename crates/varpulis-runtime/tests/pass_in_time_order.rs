@@ -1025,27 +1025,34 @@ fn close_together_input() -> Vec<Event> {
 /// The pass that closes the windows of `Y` completes each wait they start
 /// behind the pattern's clock at its end: each match comes in time order
 /// among the results of `Y`, after the two results before its end, one
-/// event at a time and in one batch. The join below drops none as late, as
-/// it drops none of the same results fed in time order.
+/// event at a time and in one batch, with a join below and without one. The
+/// join drops none as late, as it drops none of the same results fed in
+/// time order.
 #[test]
 fn the_waits_a_pass_starts_behind_the_patterns_clock_end_at_their_end() {
-    let with_join = format!("{AB}{WAITS_CLOSE_TOGETHER}{JOIN_QY}");
+    let without_join = format!("{AB}{WAITS_CLOSE_TOGETHER}");
+    let with_join = format!("{without_join}{JOIN_QY}");
     let input = close_together_input();
     for feed in FEEDS {
-        let run = run_sync(&with_join, &input, feed);
-        let end = of(run.end(), &["Y", "Q"]);
-        let what = format!("{feed:?}: {end:?}");
-        assert!(of(run.end(), &["Q"]).len() >= 10, "{what}");
-        assert!(in_order(&in_time_order(run.end(), &["Y", "Q"])), "{what}");
-        assert_eq!(
-            of(&in_time_order(run.end(), &["Y", "Q"]), &["Y", "Q"]),
-            end,
-            "{what}"
-        );
-        assert_eq!(run.late, 0, "{what}");
-        let reference = fed_in_time_order(JOIN_QY_FED, &in_time_order(&run.out, &["Q", "Y"]));
-        assert_eq!(run.of(&["J"]), reference.of(&["J"]), "{what}");
-        assert_eq!(reference.late, 0, "{what}");
+        for (src, joined) in [(&without_join, false), (&with_join, true)] {
+            let run = run_sync(src, &input, feed);
+            let end = of(run.end(), &["Y", "Q"]);
+            let what = format!("joined {joined}, {feed:?}: {end:?}");
+            assert!(of(run.end(), &["Q"]).len() >= 10, "{what}");
+            assert!(in_order(&in_time_order(run.end(), &["Y", "Q"])), "{what}");
+            assert_eq!(
+                of(&in_time_order(run.end(), &["Y", "Q"]), &["Y", "Q"]),
+                end,
+                "{what}"
+            );
+            assert_eq!(run.late, 0, "{what}");
+            if joined {
+                let reference =
+                    fed_in_time_order(JOIN_QY_FED, &in_time_order(&run.out, &["Q", "Y"]));
+                assert_eq!(run.of(&["J"]), reference.of(&["J"]), "{what}");
+                assert_eq!(reference.late, 0, "{what}");
+            }
+        }
     }
 }
 
@@ -1637,34 +1644,37 @@ stream J = join(W, U)
 /// window after the result of `U` at 60 s, and the first result of `W`,
 /// which they fill, comes right after them, before the next result of `U`;
 /// so does every result of `W`, right after the events of `V` that fill
-/// it. So it is one event at a time and in one batch. The join below `W`
-/// and `U` drops none as late.
+/// it. So it is one event at a time and in one batch, with a join below `W`
+/// and `U` and without one. The join drops none as late.
 #[test]
 fn a_window_below_one_whose_events_go_on_closes_right_after_it_gives_them() {
-    let with_join = format!("{AB}{GO_ON_CHAIN}{JOIN_WU}");
+    let without_join = format!("{AB}{GO_ON_CHAIN}");
+    let with_join = format!("{without_join}{JOIN_WU}");
     let mut input: Vec<Event> = (0..150).map(|i| ev("A", "a", "k", i)).collect();
     input.push(ev("A", "z", "k", 1800));
     for feed in FEEDS {
-        let run = run_sync(&with_join, &input, feed);
-        let pass = run.last_call();
-        let shown = of(pass, &["U", "V", "W"]);
-        let what = format!("{feed:?}: {shown:?}");
-        let at = |prefix: &str| shown.iter().position(|e| e.starts_with(prefix));
-        let last_of_v = at("V@59999999999").expect(&what);
-        assert_eq!(at("W@39999999998"), Some(last_of_v + 1), "{what}");
-        assert!(at("W@39999999998") < at("U@69999999999"), "{what}");
-        assert_eq!(of(pass, &["W"]).len(), 5, "{what}");
-        for (i, result) in shown.iter().enumerate() {
-            if result.starts_with('W') {
-                let before = i.checked_sub(1).map(|j| shown[j].as_str());
-                assert!(
-                    before.is_some_and(|before| !before.starts_with('U')),
-                    "{result} after {before:?}: {what}"
-                );
+        for (src, joined) in [(&without_join, false), (&with_join, true)] {
+            let run = run_sync(src, &input, feed);
+            let pass = run.last_call();
+            let shown = of(pass, &["U", "V", "W"]);
+            let what = format!("joined {joined}, {feed:?}: {shown:?}");
+            let at = |prefix: &str| shown.iter().position(|e| e.starts_with(prefix));
+            let last_of_v = at("V@59999999999").expect(&what);
+            assert_eq!(at("W@39999999998"), Some(last_of_v + 1), "{what}");
+            assert!(at("W@39999999998") < at("U@69999999999"), "{what}");
+            assert_eq!(of(pass, &["W"]).len(), 5, "{what}");
+            for (i, result) in shown.iter().enumerate() {
+                if result.starts_with('W') {
+                    let before = i.checked_sub(1).map(|j| shown[j].as_str());
+                    assert!(
+                        before.is_some_and(|before| !before.starts_with('U')),
+                        "{result} after {before:?}: {what}"
+                    );
+                }
             }
+            assert_eq!(run.late, 0, "{what}");
+            assert_eq!(run.of(&["J"]).is_empty(), !joined, "{what}");
         }
-        assert_eq!(run.late, 0, "{what}");
-        assert!(!run.of(&["J"]).is_empty(), "{what}");
     }
 }
 
