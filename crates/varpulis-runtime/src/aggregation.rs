@@ -5,29 +5,29 @@
 //!
 //! # Available Aggregations
 //!
-//! | Function | Description | SIMD Optimized |
-//! |----------|-------------|----------------|
-//! | [`Count`] | Count events | No |
-//! | [`Sum`] | Sum of field values | Yes (AVX2) |
-//! | [`Avg`] | Average of field values | Yes (AVX2) |
-//! | [`Min`] | Minimum value | Yes (AVX2) |
-//! | [`Max`] | Maximum value | Yes (AVX2) |
-//! | [`StdDev`] | Standard deviation (Welford's) | No |
-//! | [`First`] | First value in window | No |
-//! | [`Last`] | Last value in window | No |
-//! | [`CountDistinct`] | Count unique values | No |
-//! | [`Ema`] | Exponential moving average | No |
-//! | [`Percentile`] | Configurable percentile (0.0–1.0) | No |
-//! | [`Median`] | Median (p50) | No |
-//! | [`P50`] | 50th percentile | No |
-//! | [`P95`] | 95th percentile | No |
-//! | [`P99`] | 99th percentile | No |
+//! | Function | Description |
+//! |----------|-------------|
+//! | [`Count`] | Count events |
+//! | [`Sum`] | Sum of field values |
+//! | [`Avg`] | Average of field values |
+//! | [`Min`] | Minimum value |
+//! | [`Max`] | Maximum value |
+//! | [`StdDev`] | Standard deviation (Welford's) |
+//! | [`First`] | First value in window |
+//! | [`Last`] | Last value in window |
+//! | [`CountDistinct`] | Count unique values |
+//! | [`Ema`] | Exponential moving average |
+//! | [`Percentile`] | Configurable percentile (0.0–1.0) |
+//! | [`Median`] | Median (p50) |
+//! | [`P50`] | 50th percentile |
+//! | [`P95`] | 95th percentile |
+//! | [`P99`] | 99th percentile |
 //!
 //! # Performance
 //!
-//! Aggregations use SIMD (AVX2) vectorization when available on x86_64:
-//! - `Sum`, `Avg`, `Min`, `Max` achieve ~4x speedup with AVX2
-//! - Fallback to 4-way loop unrolling on other architectures
+//! `sum`, `avg`, `min` and `max` copy the numbers of their field into an array
+//! and add or compare them there, with AVX2 where the x86_64 processor has it
+//! and a plain loop elsewhere.
 //!
 //! # Example
 //!
@@ -82,7 +82,6 @@ use std::hash::{Hash, Hasher};
 use indexmap::IndexMap;
 use varpulis_core::Value;
 
-use crate::columnar::ColumnarBuffer;
 use crate::event::{Event, SharedEvent};
 
 /// Result type for aggregation outputs.
@@ -142,27 +141,6 @@ pub trait AggregateFunc: Send + Sync {
         let owned: Vec<Event> = events.iter().map(|e| (*e).clone()).collect();
         self.apply(&owned, field)
     }
-
-    /// Apply aggregation to a columnar buffer.
-    ///
-    /// The default reads the buffer's events, as `apply_shared` does. An
-    /// override must give the value `apply_shared` gives, and count the
-    /// values it skips the same way; `sum`, `avg`, `min` and `max` have none.
-    fn apply_columnar(&self, buffer: &mut ColumnarBuffer, field: Option<&str>) -> Value {
-        // Default: fall back to shared event access
-        self.apply_shared(buffer.events(), field)
-    }
-
-    /// Apply aggregation to an Arrow RecordBatch.
-    ///
-    /// The default turns the batch into events and calls `apply_shared`.
-    /// An override must give the same value, as for `apply_columnar`.
-    #[cfg(feature = "arrow")]
-    fn apply_arrow(&self, batch: &arrow_array::RecordBatch, field: Option<&str>) -> Value {
-        let event_type: std::sync::Arc<str> = "arrow_agg".into();
-        let events = crate::arrow_bridge::record_batch_to_events(batch, &event_type);
-        self.apply_shared(&events, field)
-    }
 }
 
 /// Count aggregation
@@ -180,15 +158,6 @@ impl AggregateFunc for Count {
 
     fn apply_refs(&self, events: &[&Event], _field: Option<&str>) -> Value {
         Value::Int(events.len() as i64)
-    }
-
-    fn apply_columnar(&self, buffer: &mut ColumnarBuffer, _field: Option<&str>) -> Value {
-        Value::Int(buffer.len() as i64)
-    }
-
-    #[cfg(feature = "arrow")]
-    fn apply_arrow(&self, batch: &arrow_array::RecordBatch, _field: Option<&str>) -> Value {
-        Value::Int(batch.num_rows() as i64)
     }
 }
 
@@ -607,10 +576,6 @@ static EMPTY_BINDINGS: std::sync::LazyLock<rustc_hash::FxHashMap<String, Value>>
     std::sync::LazyLock::new(rustc_hash::FxHashMap::default);
 
 impl AggregateFunc for ProjectedAggregate {
-    /// Deliberately *not* the inner function's name: `Aggregator::supported_for_columnar`
-    /// dispatches on that name, and the columnar/Arrow paths key off a real
-    /// column. Reporting a distinct name keeps a projected aggregate on the
-    /// row-oriented path, which is the only one that can evaluate an expression.
     fn name(&self) -> &str {
         "projected"
     }
@@ -629,10 +594,6 @@ impl AggregateFunc for ProjectedAggregate {
     fn apply_shared(&self, events: &[SharedEvent], _field: Option<&str>) -> Value {
         let refs: Vec<&Event> = events.iter().map(|e| e.as_ref()).collect();
         self.apply_refs(&refs, None)
-    }
-
-    fn apply_columnar(&self, buffer: &mut ColumnarBuffer, _field: Option<&str>) -> Value {
-        self.apply_shared(buffer.events(), None)
     }
 }
 
@@ -655,15 +616,6 @@ impl AggregateFunc for ConstantAggregate {
     }
 
     fn apply_refs(&self, _events: &[&Event], _field: Option<&str>) -> Value {
-        self.0.clone()
-    }
-
-    fn apply_columnar(&self, _buffer: &mut ColumnarBuffer, _field: Option<&str>) -> Value {
-        self.0.clone()
-    }
-
-    #[cfg(feature = "arrow")]
-    fn apply_arrow(&self, _batch: &arrow_array::RecordBatch, _field: Option<&str>) -> Value {
         self.0.clone()
     }
 }
@@ -900,8 +852,7 @@ impl AggregateFunc for P99 {
 /// Put `value` in `result` under `alias`, unless it is a float that is not
 /// finite: no value ([`NO_VALUE`], NaN), or a result past the floats (a
 /// `sum` or an `avg` of large numbers). That one is left out of the
-/// window's result, and counted in `values_left_out`. The columnar path
-/// puts its results here too.
+/// window's result, and counted in `values_left_out`.
 pub(crate) fn put(result: &mut AggResult, alias: &str, value: Value) {
     if matches!(value, Value::Float(f) if !f.is_finite()) {
         crate::engine::evaluator::count_left_out(1);
@@ -966,72 +917,6 @@ impl Aggregator {
             );
         }
         result
-    }
-
-    /// Apply aggregations to a columnar buffer (SIMD-optimized).
-    ///
-    /// This method uses lazy column extraction for SIMD operations on contiguous memory.
-    /// Each field is extracted once and cached for subsequent aggregations on the same field.
-    ///
-    /// # Example
-    ///
-    /// ```text
-    /// let aggregator = Aggregator::new()
-    ///     .add("total", Box::new(Sum), Some("price".to_string()))
-    ///     .add("avg_price", Box::new(Avg), Some("price".to_string()))
-    ///     .add("count", Box::new(Count), None);
-    ///
-    /// let mut window = TumblingWindow::new(Duration::seconds(60));
-    /// // ... add events ...
-    /// let mut buffer = window.flush_columnar();
-    /// let results = aggregator.apply_columnar(&mut buffer);
-    /// ```
-    pub fn apply_columnar(&self, buffer: &mut ColumnarBuffer) -> AggResult {
-        let mut result = IndexMap::new();
-        for (alias, func, field) in &self.aggregations {
-            put(
-                &mut result,
-                alias,
-                func.apply_columnar(buffer, field.as_deref()),
-            );
-        }
-        result
-    }
-
-    /// Apply aggregations to an Arrow RecordBatch (vectorized via Arrow compute).
-    #[cfg(feature = "arrow")]
-    pub fn apply_arrow(&self, batch: &arrow_array::RecordBatch) -> AggResult {
-        let mut result = IndexMap::new();
-        for (alias, func, field) in &self.aggregations {
-            put(
-                &mut result,
-                alias,
-                func.apply_arrow(batch, field.as_deref()),
-            );
-        }
-        result
-    }
-
-    /// True iff every registered aggregation function has a
-    /// `ColumnarAccumulator` implementation in phase 1 (sum, avg, min,
-    /// max, count). Used by `PartitionedAggregatorState::apply` to gate
-    /// the streaming columnar fast path.
-    #[cfg(feature = "arrow")]
-    pub fn supported_for_columnar(&self) -> bool {
-        self.aggregations
-            .iter()
-            .all(|(_, f, _)| matches!(f.name(), "sum" | "avg" | "min" | "max" | "count"))
-    }
-
-    /// Expose `(alias, func_name, field)` for every registered aggregation
-    /// in declaration order, so the columnar driver can build matching
-    /// accumulators via `arrow_aggregate::make_accumulator_for`. Callers
-    /// must gate with `supported_for_columnar()` first.
-    #[cfg(feature = "arrow")]
-    pub fn iter_specs(&self) -> impl Iterator<Item = (&String, &str, &Option<String>)> {
-        self.aggregations
-            .iter()
-            .map(|(alias, f, field)| (alias, f.name(), field))
     }
 }
 
@@ -1445,105 +1330,28 @@ mod tests {
     }
 
     // ==========================================================================
-    // Columnar Aggregation Tests
+    // Values that are missing or are no number
     // ==========================================================================
 
     use std::sync::Arc;
 
-    use crate::columnar::ColumnarBuffer;
-
-    fn make_columnar_buffer() -> ColumnarBuffer {
+    #[test]
+    fn a_missing_value_is_passed_over() {
         let events = vec![
             Arc::new(Event::new("Test").with_field("value", 10.0)),
-            Arc::new(Event::new("Test").with_field("value", 20.0)),
+            Arc::new(Event::new("Test")),
             Arc::new(Event::new("Test").with_field("value", 30.0)),
         ];
-        ColumnarBuffer::from_events(events)
+        assert_eq!(Sum.apply_shared(&events, Some("value")), Value::Float(40.0));
+        assert_eq!(Avg.apply_shared(&events, Some("value")), Value::Float(20.0));
+        assert_eq!(Min.apply_shared(&events, Some("value")), Value::Float(10.0));
+        assert_eq!(Max.apply_shared(&events, Some("value")), Value::Float(30.0));
     }
 
+    /// `sum`, `avg`, `min` and `max` each pass over a string among the
+    /// numbers, and count it (M22).
     #[test]
-    fn test_columnar_count() {
-        let mut buffer = make_columnar_buffer();
-        let result = Count.apply_columnar(&mut buffer, None);
-        assert_eq!(result, Value::Int(3));
-    }
-
-    #[test]
-    fn test_columnar_sum() {
-        let mut buffer = make_columnar_buffer();
-        let result = Sum.apply_columnar(&mut buffer, Some("value"));
-        assert_eq!(result, Value::Float(60.0));
-    }
-
-    #[test]
-    fn test_columnar_avg() {
-        let mut buffer = make_columnar_buffer();
-        let result = Avg.apply_columnar(&mut buffer, Some("value"));
-        assert_eq!(result, Value::Float(20.0));
-    }
-
-    #[test]
-    fn test_columnar_min() {
-        let mut buffer = make_columnar_buffer();
-        let result = Min.apply_columnar(&mut buffer, Some("value"));
-        assert_eq!(result, Value::Float(10.0));
-    }
-
-    #[test]
-    fn test_columnar_max() {
-        let mut buffer = make_columnar_buffer();
-        let result = Max.apply_columnar(&mut buffer, Some("value"));
-        assert_eq!(result, Value::Float(30.0));
-    }
-
-    #[test]
-    fn test_columnar_with_nan() {
-        let events = vec![
-            Arc::new(Event::new("Test").with_field("value", 10.0)),
-            Arc::new(Event::new("Test")), // Missing value -> NaN
-            Arc::new(Event::new("Test").with_field("value", 30.0)),
-        ];
-        let mut buffer = ColumnarBuffer::from_events(events);
-
-        // Sum should ignore NaN
-        let sum_result = Sum.apply_columnar(&mut buffer, Some("value"));
-        assert_eq!(sum_result, Value::Float(40.0));
-
-        // Avg should only count non-NaN values
-        let avg_result = Avg.apply_columnar(&mut buffer, Some("value"));
-        assert_eq!(avg_result, Value::Float(20.0)); // 40/2
-
-        // Min/Max should ignore NaN
-        let min_result = Min.apply_columnar(&mut buffer, Some("value"));
-        assert_eq!(min_result, Value::Float(10.0));
-        let max_result = Max.apply_columnar(&mut buffer, Some("value"));
-        assert_eq!(max_result, Value::Float(30.0));
-    }
-
-    #[test]
-    fn test_columnar_aggregator() {
-        let mut buffer = make_columnar_buffer();
-        let aggregator = Aggregator::new()
-            .add("count", Box::new(Count), None)
-            .add("sum", Box::new(Sum), Some("value".to_string()))
-            .add("avg", Box::new(Avg), Some("value".to_string()))
-            .add("min", Box::new(Min), Some("value".to_string()))
-            .add("max", Box::new(Max), Some("value".to_string()));
-
-        let result = aggregator.apply_columnar(&mut buffer);
-        assert_eq!(result.get("count"), Some(&Value::Int(3)));
-        assert_eq!(result.get("sum"), Some(&Value::Float(60.0)));
-        assert_eq!(result.get("avg"), Some(&Value::Float(20.0)));
-        assert_eq!(result.get("min"), Some(&Value::Float(10.0)));
-        assert_eq!(result.get("max"), Some(&Value::Float(30.0)));
-    }
-
-    /// The columnar path of `sum`, `avg`, `min` and `max` reads the events
-    /// as their row path does: its float column made a string, a missing
-    /// value and a NaN alike, so it could not count the string it skipped
-    /// (M22).
-    #[test]
-    fn test_columnar_reads_as_the_row_path() {
+    fn a_string_among_the_numbers_is_counted() {
         use crate::engine::evaluator::values_left_out;
         let events = vec![
             Arc::new(Event::new("Test").with_field("value", 10.0)),
@@ -1551,27 +1359,23 @@ mod tests {
             Arc::new(Event::new("Test")),
             Arc::new(Event::new("Test").with_field("value", 30.0)),
         ];
-        let mut buffer = ColumnarBuffer::from_events(events.clone());
-        let funcs: [&dyn AggregateFunc; 4] = [&Sum, &Avg, &Min, &Max];
-        for func in funcs {
+        let cases: [(&dyn AggregateFunc, f64); 4] =
+            [(&Sum, 40.0), (&Avg, 20.0), (&Min, 10.0), (&Max, 30.0)];
+        for (func, expected) in cases {
             let before = values_left_out();
-            let row = func.apply_shared(&events, Some("value"));
-            assert_eq!(values_left_out() - before, 1, "{}", func.name());
-            let before = values_left_out();
-            assert_eq!(func.apply_columnar(&mut buffer, Some("value")), row);
+            let result = func.apply_shared(&events, Some("value"));
+            assert_eq!(result, Value::Float(expected), "{}", func.name());
             assert_eq!(values_left_out() - before, 1, "{}", func.name());
         }
     }
 
     #[test]
-    fn test_columnar_empty_buffer() {
-        let mut buffer = ColumnarBuffer::new();
-
-        assert_eq!(Count.apply_columnar(&mut buffer, None), Value::Int(0));
-        assert_eq!(Sum.apply_columnar(&mut buffer, Some("value")), Value::Null);
-        assert_eq!(Avg.apply_columnar(&mut buffer, Some("value")), Value::Null);
-        assert_eq!(Min.apply_columnar(&mut buffer, Some("value")), Value::Null);
-        assert_eq!(Max.apply_columnar(&mut buffer, Some("value")), Value::Null);
+    fn an_empty_slice_has_no_sum() {
+        assert_eq!(Count.apply_shared(&[], None), Value::Int(0));
+        assert_eq!(Sum.apply_shared(&[], Some("value")), Value::Null);
+        assert_eq!(Avg.apply_shared(&[], Some("value")), Value::Null);
+        assert_eq!(Min.apply_shared(&[], Some("value")), Value::Null);
+        assert_eq!(Max.apply_shared(&[], Some("value")), Value::Null);
     }
 
     // ==========================================================================

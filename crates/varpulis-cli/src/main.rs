@@ -124,7 +124,7 @@ fn meaning(counter: &str) -> &'static str {
         "times_unreadable" => "events with no usable time",
         "times_unreadable_replaced" => "events that took their host's time, having none usable",
         "late_events" => "events dropped for coming too late",
-        "streams_reset" => "streams that a reload started over",
+        "streams_reset" => "streams started over: nothing counts one",
         "sequence_steps_out_of_order" => {
             "events a sequence did not take: stamped before the last one it took"
         }

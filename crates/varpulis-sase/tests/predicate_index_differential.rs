@@ -608,6 +608,10 @@ fn compare_processing_time(
     seed: u64,
     bursts: usize,
 ) -> (usize, usize, u64) {
+    // The clock is set before the engines are made: each counts from there
+    // the time to its next cleanup.
+    let mut clock = TestClock::start();
+    clock.tick();
     let mut plain = processing_time_engine(pattern, strategy, max_runs, backpressure, Some(false));
     let mut indexed = processing_time_engine(pattern, strategy, max_runs, backpressure, Some(true));
     let mut auto = processing_time_engine(pattern, strategy, max_runs, backpressure, None);
@@ -616,7 +620,6 @@ fn compare_processing_time(
     let mut matches = 0;
     let mut most_parked = 0;
 
-    let mut clock = TestClock::start();
     for burst in 0..bursts {
         if burst > 0 {
             clock.pause();

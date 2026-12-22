@@ -29,13 +29,6 @@ pub struct AndBranch {
     pub options: Vec<AndOption>,
 }
 
-impl AndBranch {
-    /// Whether some option of this branch takes events of `event_type`.
-    pub fn accepts_type(&self, event_type: &str) -> bool {
-        self.options.iter().any(|o| o.event_type == event_type)
-    }
-}
-
 /// Configuration for AND states in the NFA
 #[derive(Debug, Clone)]
 pub struct AndConfig {

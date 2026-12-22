@@ -11,6 +11,14 @@
 */
 ```
 
+Code after a `/* */` comment goes on with the line where the comment
+begins, whether the comment ends there or on a later line. When the comment
+begins that line, the code is indented as the comment is: a comment before
+some code changes nothing to the block that code is in. A line that begins
+inside a string goes on with the line where the string begins. The line that
+opens a block, such as `if x > 1:`, is one line from its keyword to its
+colon.
+
 ## Lines and statements
 
 A line ends at a line feed, alone or after a carriage return (`\r\n`). A
@@ -58,9 +66,10 @@ A line the statement cannot end without goes on at any indentation: after
 inside a bracket the statement opened, and a line that starts with a sign
 no statement starts with, such as `.`, `+` or `->`.
 
-The body of a declaration loop (`for i in 0..3:` at the top level) is
-copied once for each value, and a line in it that starts with `(`, `[` or
-`-` continues only a statement of its own copy, whatever its indentation.
+The body of a [declaration loop](#declaration-loops) (`for i in 0..3:` at
+the top level) is copied once for each value, and a line in it that starts
+with `(`, `[` or `-` continues only a statement of its own copy, whatever
+its indentation.
 A loop's variable at the start of a line counts as its value, `-1` for
 `{i}` when `i` is -1.
 
@@ -251,8 +260,7 @@ led to is not found. A `timer()` whose clock jumps over several of its
 deadlines fires once, for the latest, and each of the others counts in
 `timer_periods_skipped`. Two counters stay at 0 under `varpulis simulate`
 and in a host of `Program`: `runs_evicted`, the open runs closed early to
-make room for others, and `streams_reset`, the streams a reload starts
-over.
+make room for others, and `streams_reset`, which nothing counts.
 
 An expression without a value outside a condition leaves its value out,
 and counts in `values_left_out`: each field an `.emit()`, a `.select()` or
@@ -920,7 +928,59 @@ while condition:
 `for` over a range (`0..n`, `0..=n`, `range(a, b)`) or over an integer `n`
 (0 to `n - 1`) counts through it without building a list. Each pass of a
 loop is a step of the evaluation's budget, and a loop has no other bound:
-one that runs past the budget is cut.
+one that runs past the budget is cut. These loops go in a function: at the
+top level, a `for` is a declaration loop.
+
+### Declaration loops
+
+At the top level, a `for` over a range of integers writes declarations: its
+body is copied once for each value, with the value written for each `{i}`,
+and the program is read then.
+
+```vpl
+event Reading:
+    sensor: int
+    value: float
+
+for i in 1..=3:
+    stream Hot{i} = Reading
+        .where(sensor == {i} and value > 80.0)
+        .emit(alert: "sensor {i} is hot", value: value)
+```
+
+This declares the streams `Hot1`, `Hot2` and `Hot3`.
+
+- **The `for` line** is `for NAME in START..END:`, with `START..=END` to take
+  `END` as well. It is not indented, and nothing follows its colon but a
+  comment that ends on the same line. Any other `for` at the top level is
+  refused.
+- **The range** has integers for bounds, and counts up. `3..3` holds no value,
+  so the loop writes nothing. A range that ends before it starts, such as
+  `3..2` or `3..=2`, is refused, and so is a `..=` up to the largest integer.
+- **The variable** is a name. `{i}` stands for its value anywhere in the
+  body: in a name, in an expression, in a string.
+- **The body** is the indented lines after the `for` line, up to the first
+  line of code that is not indented. Each line of code in it begins with the
+  same blanks as the first, tab for tab and space for space, and a copy
+  leaves those out and keeps everything after them. A line that begins
+  otherwise is refused, with the indentation it should have.
+- **Strings and comments** are copied whole, with the blanks their lines
+  begin with. A line that holds only a comment may be indented as you like. A
+  string or a comment that starts in the body and has no end is refused. A
+  `for` line inside a string or a comment is not a loop.
+- **A loop in a loop's body** may use the outer variable, in its range too:
+  `for j in 0..{i}:`. Loops nest at most 9 levels deep.
+- **How much they write** is bounded: a loop takes at most 10 000 values,
+  and the loops of a program write at most 1 500 000 bytes. At each level of
+  loops, a copy counts its text, 16 bytes, and on each line 48 bytes for each
+  value and each stretch of text before, between and after the values: the
+  record that lets an error point at the line you wrote. The line end is part
+  of the stretch before it; with Windows line ends (`\r\n`) it is a stretch of
+  its own, 48 bytes on each line, and so is the end of the file. A body of
+  one short line with one `{i}`, such as `let step{i} = 10`, takes about 175
+  bytes a value.
+
+A loop past a bound is refused, and the error is on its `for` line.
 
 ### What an evaluation may spend
 
@@ -1117,8 +1177,7 @@ stream FraudAlerts = Login as l -> LargeTransfer as t
 `.alert(webhook: ...)` is refused at load (E104): the engine calls no
 webhook. Route the stream with `.to()`, and the host delivers it.
 
-Without a `webhook`, the message goes to the engine's log, as a `.log()`
-does.
+The message goes to the engine's log, as a `.log()` does.
 
 ## Print and Log
 
@@ -1150,7 +1209,7 @@ through `tracing`, under the target `varpulis_runtime::program`.
 
 Both write an event on one line, whatever text it holds: a line break or
 another control character is written as its escape, `\n` or `\u{1b}`. So
-does an `.alert()` without a `webhook`.
+does the message of an `.alert()`.
 
 ---
 

@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use varpulis_core::Value;
 use varpulis_runtime::aggregation::*;
-use varpulis_runtime::columnar::ColumnarBuffer;
 use varpulis_runtime::Event;
 
 // ==========================================================================
@@ -1178,30 +1177,6 @@ fn aggregator_apply_shared() {
 }
 
 #[test]
-fn aggregator_apply_columnar() {
-    let events = vec![
-        Arc::new(Event::new("Test").with_field("value", 10.0)),
-        Arc::new(Event::new("Test").with_field("value", 20.0)),
-        Arc::new(Event::new("Test").with_field("value", 30.0)),
-    ];
-    let mut buffer = ColumnarBuffer::from_events(events);
-
-    let aggregator = Aggregator::new()
-        .add("count", Box::new(Count), None)
-        .add("sum", Box::new(Sum), Some("value".to_string()))
-        .add("avg", Box::new(Avg), Some("value".to_string()))
-        .add("min", Box::new(Min), Some("value".to_string()))
-        .add("max", Box::new(Max), Some("value".to_string()));
-
-    let result = aggregator.apply_columnar(&mut buffer);
-    assert_eq!(result.get("count"), Some(&Value::Int(3)));
-    assert_eq!(result.get("sum"), Some(&Value::Float(60.0)));
-    assert_eq!(result.get("avg"), Some(&Value::Float(20.0)));
-    assert_eq!(result.get("min"), Some(&Value::Float(10.0)));
-    assert_eq!(result.get("max"), Some(&Value::Float(30.0)));
-}
-
-#[test]
 fn aggregator_default_is_empty() {
     let agg = Aggregator::default();
     let events = make_events(&[1.0]);
@@ -1236,15 +1211,11 @@ fn all_aggs_default_to_value_field() {
 }
 
 // ==========================================================================
-// With `arrow`, a window of 32 events or more reads its values whole
+// A window of 40 events whose fields mix kinds
 // ==========================================================================
 
-/// The columnar path reads each field as its first event carries it: a
-/// batch that mixes kinds takes the row path, so a time window gives what a
-/// build without `arrow` gives (`cm1` to `cm6`, `cmc` in the review of the
-/// windows PR).
-#[cfg(feature = "arrow")]
-mod columnar_mixes {
+/// A field or a key that changes kind within a window is read event by event.
+mod mixed_kinds {
     use varpulis_core::Value;
     use varpulis_runtime::engine::Engine;
     use varpulis_runtime::Event;
@@ -1318,7 +1289,7 @@ mod columnar_mixes {
             ("a", 1.4875),
         ]);
         assert_eq!(out, vec![whole]);
-        // A count window of 40 took the columnar path on main too.
+        // As a count window.
         let out = run(
             "stream S = A.window(40).aggregate(s: sum(x), n: count()).emit(s: s, n: n)",
             events,

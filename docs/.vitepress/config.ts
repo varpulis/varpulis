@@ -16,8 +16,6 @@ export default defineConfig({
   lang: 'en-US',
 
   base: '/docs/',
-  // Internal design notes live next to the docs but are not part of the site.
-  srcExclude: ['development/columnar-aggregation-plan.md'],
   // A section's README is its index page, so /scenarios/ and /adr/ resolve.
   rewrites: {
     'scenarios/README.md': 'scenarios/index.md',

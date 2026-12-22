@@ -89,6 +89,9 @@ pub mod helpers;
 pub mod indent;
 /// Logos-based lexer producing spanned tokens for VPL source.
 pub mod lexer;
+/// Which of a program's text is code, and which is comments, strings and
+/// names between backticks.
+mod opaque;
 /// AST-level constant folding optimization pass.
 pub mod optimize;
 /// Rule-based logical plan optimizer (filter pushdown, window merge, etc.).

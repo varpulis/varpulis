@@ -1,7 +1,7 @@
 //! In-process CPU profile of `process_batch_sync_collect`.
 //! Uses the pprof crate for timer-signal-based sampling (no perf needed).
 //! Unix-only (pprof depends on POSIX signal handling).
-//! Run: cargo test -p varpulis-runtime --features arrow --test profile_batch_dispatch --release -- --nocapture
+//! Run: cargo test -p varpulis-runtime --test profile_batch_dispatch --release -- --nocapture
 #![cfg(unix)]
 
 use varpulis_core::Value;
