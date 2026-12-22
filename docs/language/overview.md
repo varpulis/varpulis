@@ -7,7 +7,7 @@
 - **Composable**: Operations chain naturally
 - **Type-safe**: Error detection at compile time
 - **Observable**: The engine counts what it drops, and its host reads the counts
-- **Pythonic**: Python-inspired syntax (optional indentation, clarity)
+- **Pythonic**: Python-inspired syntax (blocks told by their indentation, clarity)
 
 ## Quick Example
 
@@ -40,7 +40,7 @@ stream FraudAlert = Trades
 |--------|--------|------------|
 | **Paradigm** | Imperative/OO | Declarative/Stream |
 | **Typing** | Dynamic | Static with inference |
-| **Indentation** | Required | Optional (preferred) |
+| **Indentation** | Required | Required in [blocks](syntax.md#blocks) |
 | **Async** | `async/await` | None: events are processed one at a time, in order |
 | **Null** | `None` | `null` with optional types |
 

@@ -1,19 +1,20 @@
 //! Which of a program's text is code, read before the grammar runs.
 //!
 //! A comment, a string and a name between backticks are read whole: a
-//! bracket, a keyword or a blank inside one is not code. [`opaque_at`] says
+//! bracket, a keyword or a blank inside one is not code. `opaque_at` says
 //! where each ends, as the grammar's `COMMENT`, `string` and
-//! `quoted_identifier` rules read it, and [`lines`] reads a text line by
+//! `quoted_identifier` rules read it, and `lines` reads a text line by
 //! line on top of it. Every pass that reads the text itself goes through
 //! this module, so that all of them read the same code: the expansion of
 //! declaration loops, the indentation pass, the pre-scan and the walk over
-//! continued lines.
+//! continued lines, and the scans of the language server, which is why the
+//! module is public, out of the documentation.
 
 use crate::source_map::lines_with_offsets;
 
 /// What a stretch of text read whole is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Kind {
+pub enum Kind {
     /// From `#` to the end of its line, or from `/*` to `*/`.
     Comment,
     /// `"…"` or `'…'`, which may run over lines.
@@ -24,20 +25,20 @@ pub(crate) enum Kind {
 
 /// A stretch of text read whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Opaque {
-    pub(crate) kind: Kind,
+pub struct Opaque {
+    pub kind: Kind,
     /// Where it starts, at its opening mark.
-    pub(crate) start: usize,
+    pub start: usize,
     /// Where it ends, after its closing mark. Without one, a string and a
     /// `/* */` comment end with the text, and a name with its line.
-    pub(crate) end: usize,
+    pub end: usize,
     /// It is a string or a `/* */` comment that has no closing mark.
-    pub(crate) unclosed: bool,
+    pub unclosed: bool,
 }
 
 /// The comment, the string or the name between backticks that starts at byte
 /// `start` of `text`, or `None` when the byte is code of another kind.
-pub(crate) fn opaque_at(text: &str, start: usize) -> Option<Opaque> {
+pub fn opaque_at(text: &str, start: usize) -> Option<Opaque> {
     let bytes = text.as_bytes();
     let (kind, end) = match bytes.get(start)? {
         b'#' => (Kind::Comment, Some(line_end(text, start))),
@@ -100,43 +101,44 @@ fn raw_quote_end(bytes: &[u8], mut at: usize) -> Option<usize> {
 
 /// A line of a program's text.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Line<'a> {
+pub struct Line<'a> {
     /// Where it starts in the text.
-    pub(crate) start: usize,
+    pub start: usize,
     /// Its text, without its terminator.
-    pub(crate) text: &'a str,
-    /// The bytes its terminator takes (see [`lines_with_offsets`]).
-    pub(crate) terminator: usize,
+    pub text: &'a str,
+    /// The bytes its terminator takes: 1 for `\n`, 2 for `\r\n`, 0 for a last
+    /// line without one.
+    pub terminator: usize,
     /// It begins inside a string or a `/* */` comment that an earlier line
     /// opened: its first bytes are content, not indentation.
-    pub(crate) content: bool,
+    pub content: bool,
+    /// The blanks it begins with, content or not.
+    pub blanks: &'a str,
     /// Where its code starts and ends in `text`: at the first character that
     /// is neither a blank nor in a comment, and after the last. `None` when
     /// it holds no code. A string is code, its blanks included.
-    pub(crate) code: Option<(usize, usize)>,
+    pub code: Option<(usize, usize)>,
     /// The blanks its code is indented with: those the line begins with, or,
     /// for the code after a comment that an earlier line begins with, those
     /// of that line. So a comment before code changes nothing to it, be it on
     /// one line or over several. `None` when the line holds no code, or code
     /// that goes on with that of an earlier line.
-    pub(crate) indentation: Option<&'a str>,
+    pub indentation: Option<&'a str>,
+    /// Where the line that begins with these blanks starts in the text: this
+    /// line, or, when it is content, the last one above that is not.
+    pub begins: usize,
     /// The string or the `/* */` comment that is open where the line ends.
-    pub(crate) open: Option<Opaque>,
+    pub open: Option<Opaque>,
 }
 
 impl<'a> Line<'a> {
-    /// The blanks the line begins with, content or not.
-    pub(crate) fn blanks(&self) -> &'a str {
-        &self.text[..self.text.len() - self.text.trim_start().len()]
-    }
-
     /// Its code, from the first character to the last, or nothing.
-    pub(crate) fn code_text(&self) -> &'a str {
+    pub fn code_text(&self) -> &'a str {
         self.code.map_or("", |(from, to)| &self.text[from..to])
     }
 
     /// Whether a string is open where the line ends.
-    pub(crate) fn ends_in_string(&self) -> bool {
+    pub fn ends_in_string(&self) -> bool {
         self.open.is_some_and(|o| o.kind == Kind::String)
     }
 
@@ -150,26 +152,35 @@ impl<'a> Line<'a> {
 
 /// The lines of `text`. Each stretch read whole is read once, so reading all
 /// the lines takes a time linear in the text.
-pub(crate) fn lines(text: &str) -> impl Iterator<Item = Line<'_>> {
+pub fn lines(text: &str) -> impl Iterator<Item = Line<'_>> {
     let bytes = text.as_bytes();
     let mut open: Option<Opaque> = None;
-    // The blanks of the last line that is not content, until code comes.
+    // The blanks of the last line that is not content, until code comes, and
+    // where that line starts.
     let mut blanks = None;
+    let mut begins = 0;
     lines_with_offsets(text).map(move |(start, text_of_line, terminator)| {
         let end = start + text_of_line.len();
+        let own = &text_of_line[..text_of_line.len() - text_of_line.trim_start().len()];
         let mut line = Line {
             start,
             text: text_of_line,
             terminator,
             content: open.is_some(),
+            blanks: own,
             code: None,
             indentation: None,
+            begins,
             open: None,
         };
-        if !line.content {
-            blanks = Some(line.blanks());
-        }
         let mut at = start;
+        if !line.content {
+            blanks = Some(own);
+            begins = start;
+            line.begins = start;
+            // The code starts after them.
+            at += own.len();
+        }
         while at < end {
             if let Some(opaque) = open.take().or_else(|| opaque_at(text, at)) {
                 if opaque.kind != Kind::Comment {
@@ -199,6 +210,38 @@ pub(crate) fn lines(text: &str) -> impl Iterator<Item = Line<'_>> {
         line.indentation = line.code.and_then(|_| blanks.take());
         line
     })
+}
+
+/// `text` with blanks for its comments and for what is between the marks of a
+/// string or of a name between backticks.
+///
+/// What is left is code, on the line, at the byte and at the column where it
+/// was: line ends stay, and so do the characters that take more than one byte.
+pub fn code_only(text: &str) -> String {
+    let mut code = text.as_bytes().to_vec();
+    let mut at = 0;
+    while at < code.len() {
+        let Some(Opaque {
+            kind, start, end, ..
+        }) = opaque_at(text, at)
+        else {
+            at += 1;
+            continue;
+        };
+        let mark = code[start];
+        let inside = match kind {
+            Kind::Comment => start..end,
+            _ if end - start > 1 && code[end - 1] == mark => start + 1..end - 1,
+            _ => start + 1..end,
+        };
+        for byte in &mut code[inside] {
+            if byte.is_ascii() && !matches!(*byte, b'\n' | b'\r') {
+                *byte = b' ';
+            }
+        }
+        at = end;
+    }
+    String::from_utf8(code).expect("an ASCII character replaces another")
 }
 
 #[cfg(test)]
@@ -396,6 +439,26 @@ mod tests {
         }
         let read: Vec<Line> = lines("\"a\r\nb\"").collect();
         assert!(read[0].ends_in_string() && read[1].content);
+    }
+
+    #[test]
+    fn code_only_blanks_what_is_no_code_where_it_is() {
+        for (text, code) in [
+            ("a # b\nc", "a    \nc"),
+            ("a /* b\r\n c */ d", "a     \r\n      d"),
+            ("f(\"a.b\", 'c''d', `e-f`)", "f(\"   \", '    ', `   `)"),
+            ("x = \"a\\\"\n# b\" + c", "x = \"   \n   \" + c"),
+            // Without a closing mark.
+            ("a \"b\n#", "a \" \n "),
+            ("a `b\nc", "a ` \nc"),
+            ("`", "`"),
+            ("a /* b", "a     "),
+            // A character of several bytes keeps its place and its width.
+            ("# é\nx", "  é\nx"),
+        ] {
+            assert_eq!(code_only(text), code, "{text:?}");
+            assert_eq!(code_only(text).len(), text.len(), "{text:?}");
+        }
     }
 
     /// What is open where the last line ends has no closing mark.
