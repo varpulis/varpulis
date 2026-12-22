@@ -242,9 +242,7 @@ impl LineReader {
         self.decoder
             .decode_typed_by(line.as_bytes(), hint, other_event_type)
             .map_err(|e| format!("Invalid JSON: {e}"))?
-            .ok_or_else(|| {
-                "Missing event_type field (or a text under 'type', or an 'EventID')".to_string()
-            })
+            .ok_or_else(|| NO_EVENT_TYPE_ERROR.to_string())
     }
 }
 
@@ -319,9 +317,16 @@ fn split_time(timed: &str) -> Result<(u64, &str), String> {
     }
 }
 
-/// The type that the fields of a JSON line name without an `event_type`: the
-/// text under `type`, or that of a Windows event.
-fn other_event_type(event: &Event) -> Option<Arc<str>> {
+/// What is wrong with a JSON event that names no type.
+#[doc(hidden)]
+pub const NO_EVENT_TYPE_ERROR: &str =
+    "Missing event_type field (or a text under 'type', or an 'EventID')";
+
+/// The type that the fields of a JSON event name without an `event_type`: the
+/// text under `type`, or that of a Windows event. `varpulis-engine` shares
+/// it: its `Program::read_json` types a payload as a file types a line.
+#[doc(hidden)]
+pub fn other_event_type(event: &Event) -> Option<Arc<str>> {
     if let Some(event_type) = event.get_str("type") {
         return Some(event_type.into());
     }

@@ -245,6 +245,18 @@ fn a_json_line_is_the_event_a_host_reads() {
             || fields[TIME_UNREADABLE_FIELD] == json!(true);
 
         let sent = event_from_json(&own_type, line.as_bytes()).unwrap();
+        // The payload says its type: `read_json` is given none.
+        let said = host.read_json(line.as_bytes()).unwrap();
+        assert_eq!(said.event_type, sent.event_type, "{line}");
+        assert_eq!(
+            format!("{:?}", said.data),
+            format!("{:?}", sent.data),
+            "{line}"
+        );
+        assert_eq!(said.time_unreadable(), sent.time_unreadable(), "{line}");
+        if has_time && sent.time_millis().is_some() {
+            assert_eq!(said.timestamp, sent.timestamp, "{line}");
+        }
         assert_eq!(read.event_type, sent.event_type, "{line}");
         assert_eq!(&*read.event_type, own_type, "{line}");
         assert_eq!(
@@ -347,6 +359,41 @@ fn a_file_and_a_host_cut_the_same_events_and_count_them() {
         .feed_json("", lines[2].trim_end_matches('}').as_bytes())
         .is_err());
     assert_eq!(program.losses().inputs_cut, 5);
+    // A payload read apart from its feeding counts when it is read.
+    let event = program.read_json(lines[2].as_bytes()).unwrap();
+    assert_eq!(program.losses().inputs_cut, 6);
+    program.feed(event).unwrap();
+    assert_eq!(program.losses().inputs_cut, 6);
+}
+
+/// A payload that says no type is no event for `read_json`, which has none
+/// to give it, nor for a file; one that is not JSON is the error
+/// `feed_json` gives. Neither feeds anything.
+#[test]
+fn a_payload_that_says_no_type_is_an_error() {
+    let mut program = compile(PASS_ON);
+    for payload in [
+        r#"{"v": 1}"#,
+        r#"{"event_type": 7, "type": null, "v": 1}"#,
+        r#"{"EventID": "none", "v": 1}"#,
+        "{}",
+        r#"[{"event_type": "A"}]"#,
+        "7",
+        "null",
+    ] {
+        let error = program.read_json(payload.as_bytes()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "event: Missing event_type field (or a text under 'type', or an 'EventID')",
+            "{payload}"
+        );
+        assert!(EventFileParser::parse(payload).is_err(), "{payload}");
+    }
+    for payload in ["", "{", r#"{"event_type": "A""#, r#"{"event_type": "A"} 1"#] {
+        let error = program.read_json(payload.as_bytes()).unwrap_err();
+        let fed = program.feed_json("A", payload.as_bytes()).unwrap_err();
+        assert_eq!(error.to_string(), fed.to_string(), "{payload}");
+    }
 }
 
 /// Two ids that no signed 64-bit integer holds are two ids: a sequence that
