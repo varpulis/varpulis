@@ -1,7 +1,5 @@
 //! SASE+ Engine
 
-use std::borrow::Borrow;
-use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -17,6 +15,7 @@ use super::and_op::AndConfig;
 use super::backpressure::{
     BackpressureStrategy, ProcessResult, ProcessStats, ProcessWarning, SaseExtendedStats,
 };
+use super::deadlines::PartitionDeadlines;
 use super::event_index::EventTypeIndex;
 use super::event_parts::{rest_holds, EventParts};
 use super::event_time::{EventTimeConfig, EventTimeManager, EventTimeResult};
@@ -35,87 +34,6 @@ use super::types::{
 };
 use crate::clock::Timestamp;
 use crate::ExprEvaluator;
-
-/// The event-time deadlines the partitioned runs hold: each with its
-/// partition, and the number of runs of that partition that hold it.
-type PartitionDeadlines = BTreeMap<(DateTime<Utc>, PartitionKey), u32>;
-
-/// A `(deadline, partition)` pair of [`PartitionDeadlines`], looked up
-/// without a copy of the partition's key.
-trait DeadlinePair {
-    fn pair(&self) -> (DateTime<Utc>, &PartitionKey);
-}
-
-impl DeadlinePair for (DateTime<Utc>, PartitionKey) {
-    fn pair(&self) -> (DateTime<Utc>, &PartitionKey) {
-        (self.0, &self.1)
-    }
-}
-
-impl DeadlinePair for (DateTime<Utc>, &PartitionKey) {
-    fn pair(&self) -> (DateTime<Utc>, &PartitionKey) {
-        (self.0, self.1)
-    }
-}
-
-impl<'a> Borrow<dyn DeadlinePair + 'a> for (DateTime<Utc>, PartitionKey) {
-    fn borrow(&self) -> &(dyn DeadlinePair + 'a) {
-        self
-    }
-}
-
-impl PartialEq for dyn DeadlinePair + '_ {
-    fn eq(&self, other: &Self) -> bool {
-        self.pair() == other.pair()
-    }
-}
-
-impl Eq for dyn DeadlinePair + '_ {}
-
-impl PartialOrd for dyn DeadlinePair + '_ {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for dyn DeadlinePair + '_ {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.pair().cmp(&other.pair())
-    }
-}
-
-/// A run of partition `key` holds `deadline` from now on: the one it was
-/// created with, or the one an `and` moved it to.
-fn hold_deadline(
-    deadlines: &mut PartitionDeadlines,
-    deadline: Option<DateTime<Utc>>,
-    key: &PartitionKey,
-) {
-    if let Some(deadline) = deadline {
-        *deadlines.entry((deadline, key.clone())).or_insert(0) += 1;
-    }
-}
-
-/// A run of partition `key` no longer holds `deadline`: it ended, however
-/// it ended, or an `and` moved it. The pair goes when no run holds it.
-fn release_deadline(
-    deadlines: &mut PartitionDeadlines,
-    deadline: Option<DateTime<Utc>>,
-    key: &PartitionKey,
-) {
-    let Some(deadline) = deadline else {
-        return;
-    };
-    let pair: &dyn DeadlinePair = &(deadline, key);
-    match deadlines.remove_entry(pair) {
-        // Another run of the partition holds it too.
-        Some((pair, held)) if held > 1 => {
-            deadlines.insert(pair, held - 1);
-        }
-        Some(_) => {}
-        None => debug_assert!(false, "a run released a deadline no run held"),
-    }
-}
 
 /// PERF: Static empty captured map to avoid allocations in try_start_run
 static EMPTY_CAPTURED: LazyLock<FxHashMap<String, SharedEvent>> = LazyLock::new(FxHashMap::default);
@@ -359,13 +277,13 @@ fn retain_and_evict_empty_partitions<F: Fn(&Run) -> bool>(
         partition.runs.retain(|run| {
             let kept = keep(run);
             if !kept {
-                release_deadline(deadlines, run.event_time_deadline, key);
+                deadlines.release(run, key);
             }
             kept
         });
         if let Some(index) = partition.index.as_mut() {
             index.expire_processing_time(now, |run| {
-                release_deadline(deadlines, run.event_time_deadline, key);
+                deadlines.release(&run, key);
             });
         }
         !partition.is_empty()
@@ -1214,7 +1132,7 @@ impl SaseEngine {
             strategy: SelectionStrategy::SkipTillAnyMatch,
             partition_by: None,
             partitioned_runs: FxHashMap::default(),
-            partition_deadlines: PartitionDeadlines::new(),
+            partition_deadlines: PartitionDeadlines::default(),
             global_negations: Vec::new(),
             // WITHIN measures the distance between the events themselves, not
             // the distance between their arrivals. Defaulting to event time is
@@ -1730,15 +1648,11 @@ impl SaseEngine {
     /// ([`MatchResult::completed_at`]), so none is dated before it. `None`
     /// when no run has a deadline.
     pub fn earliest_deadline(&self) -> Option<DateTime<Utc>> {
-        let partitioned = self
-            .partition_deadlines
-            .first_key_value()
-            .map(|((deadline, _), _)| *deadline);
         self.runs
             .iter()
             .chain(self.parked_runs())
             .filter_map(|run| run.event_time_deadline)
-            .chain(partitioned)
+            .chain(self.partition_deadlines.first())
             .min()
     }
 
@@ -1746,15 +1660,11 @@ impl SaseEngine {
     /// pattern by `at` ([`Self::complete_through`]): the earliest deadline
     /// at `at` or later.
     pub fn earliest_deadline_from(&self, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        // No key comes before a null.
-        let first = (at, PartitionKey::of(&varpulis_core::Value::Null));
-        let mut partitioned = self.partition_deadlines.range(first..);
-        let partitioned = partitioned.next().map(|((deadline, _), _)| *deadline);
         self.runs
             .iter()
             .chain(self.parked_runs())
             .filter_map(|run| run.event_time_deadline)
-            .chain(partitioned)
+            .chain(self.partition_deadlines.first_from(at))
             .filter(|deadline| *deadline >= at)
             .min()
     }
@@ -2223,10 +2133,10 @@ impl SaseEngine {
     /// The deadlines the partitioned runs there are now hold, each counted
     /// once per run.
     fn held_partition_deadlines(&self) -> PartitionDeadlines {
-        let mut held = PartitionDeadlines::new();
+        let mut held = PartitionDeadlines::default();
         for (key, partition) in &self.partitioned_runs {
             for run in partition.all_runs() {
-                hold_deadline(&mut held, run.event_time_deadline, key);
+                held.hold(run, key);
             }
         }
         held
@@ -2241,26 +2151,12 @@ impl SaseEngine {
     /// The deadlines counted are those the partitioned runs hold, checked
     /// at the end of each pass in a debug build.
     fn check_partition_deadlines(&self) {
-        if !cfg!(debug_assertions) {
-            return;
+        if cfg!(debug_assertions) {
+            let partitions = self.partitioned_runs.iter();
+            let runs = partitions
+                .flat_map(|(key, partition)| partition.all_runs().map(move |run| (key, run)));
+            self.partition_deadlines.check(runs);
         }
-        let mut held: BTreeMap<(DateTime<Utc>, &PartitionKey), u32> = BTreeMap::new();
-        for (key, partition) in &self.partitioned_runs {
-            for deadline in partition
-                .all_runs()
-                .filter_map(|run| run.event_time_deadline)
-            {
-                *held.entry((deadline, key)).or_insert(0) += 1;
-            }
-        }
-        let counted = self
-            .partition_deadlines
-            .iter()
-            .map(|((d, k), n)| ((*d, k), *n));
-        assert!(
-            counted.eq(held),
-            "the deadlines counted are not those the runs hold"
-        );
     }
 
     /// Give each run waiting out a negated step its constraint back.
@@ -2899,9 +2795,8 @@ impl SaseEngine {
             step.timeout,
         );
         super::advance::enter_negation_if_next(nfa, run);
-        if let Some(key) = key.filter(|_| run.event_time_deadline != deadline) {
-            release_deadline(&mut self.partition_deadlines, deadline, key);
-            hold_deadline(&mut self.partition_deadlines, run.event_time_deadline, key);
+        if let Some(key) = key {
+            self.partition_deadlines.moved(deadline, run, key);
         }
         if at + 1 < runs.len() {
             let run = runs.remove(at);
@@ -3045,7 +2940,7 @@ impl SaseEngine {
                 partition.runs.retain(|r| {
                     let gone = leaves(r);
                     if gone {
-                        release_deadline(deadlines, r.event_time_deadline, key);
+                        deadlines.release(r, key);
                     }
                     !gone
                 });
@@ -3247,7 +3142,7 @@ impl SaseEngine {
         if partition.len() < self.max_runs {
             // IDX-03: the event that started this run has already been
             // looked up, so filing it now cannot offer it that event again.
-            hold_deadline(deadlines, run.event_time_deadline, partition_key);
+            deadlines.hold(&run, partition_key);
             partition.file_run(run);
             return (true, None);
         }
@@ -3261,11 +3156,11 @@ impl SaseEngine {
                 partition.remove_min_by_key_except(|r| (r.stack.len(), r.seq), |_| false)
             };
             let age = victim.map(|victim| {
-                release_deadline(deadlines, victim.event_time_deadline, partition_key);
+                deadlines.release(&victim, partition_key);
                 release_evicted(nfa, &mut partition.runs, &victim);
                 victim.started_at.elapsed()
             });
-            hold_deadline(deadlines, run.event_time_deadline, partition_key);
+            deadlines.hold(&run, partition_key);
             partition.file_run(run);
             age
         };
@@ -3399,7 +3294,7 @@ impl SaseEngine {
             if processing_time {
                 if let Some(index) = partition.index.as_mut() {
                     index.expire_processing_time(now, |run| {
-                        release_deadline(deadlines, run.event_time_deadline, partition_key);
+                        deadlines.release(&run, partition_key);
                     });
                 }
             }
@@ -3464,10 +3359,7 @@ impl SaseEngine {
                 if !effects.is_empty() {
                     pass.take(&mut effects);
                 }
-                if run.event_time_deadline != deadline_before {
-                    release_deadline(deadlines, deadline_before, partition_key);
-                    hold_deadline(deadlines, run.event_time_deadline, partition_key);
-                }
+                deadlines.moved(deadline_before, run, partition_key);
                 if matches!(advanced, RunAdvanceResult::Invalidate) && !run.or_families.is_empty() {
                     pass.release(nfa, run);
                 }
@@ -3568,7 +3460,7 @@ impl SaseEngine {
                 }
             }
             leaving.take_out(&mut partition.runs, partition.index.as_deref_mut(), |run| {
-                release_deadline(deadlines, run.event_time_deadline, partition_key);
+                deadlines.release(&run, partition_key);
             });
 
             // IDX-03: the woken runs, exactly as the pass above treats a run,
@@ -3584,7 +3476,7 @@ impl SaseEngine {
                     let run = index.run_mut(slot);
                     if run.is_timed_out() || run.invalidated {
                         let run = index.remove(slot);
-                        release_deadline(deadlines, run.event_time_deadline, partition_key);
+                        deadlines.release(&run, partition_key);
                         continue;
                     }
                     if run.event_time_excludes(event.timestamp)
@@ -3601,7 +3493,7 @@ impl SaseEngine {
                         Visit::Moved => moved.push(index.remove(slot)),
                         Visit::Ended => {
                             let run = index.remove(slot);
-                            release_deadline(deadlines, run.event_time_deadline, partition_key);
+                            deadlines.release(&run, partition_key);
                         }
                     }
                 }
@@ -3626,7 +3518,7 @@ impl SaseEngine {
                 let losers = pass.settle(&mut partition.runs);
                 partition.runs.retain(|r| {
                     if r.invalidated {
-                        release_deadline(deadlines, r.event_time_deadline, partition_key);
+                        deadlines.release(r, partition_key);
                     }
                     !r.invalidated
                 });
@@ -3706,7 +3598,7 @@ impl SaseEngine {
                         } else {
                             partition.remove_min_by_key_except(|r| (r.stack.len(), r.seq), kin)
                         }?;
-                        release_deadline(deadlines, victim.event_time_deadline, key);
+                        deadlines.release(&victim, key);
                         release_evicted(nfa, &mut partition.runs, &victim);
                         Some(victim.started_at.elapsed())
                     })
@@ -3721,7 +3613,7 @@ impl SaseEngine {
             // A member of an `or` family: never parked.
             let runs = match partition_key {
                 Some(key) => {
-                    hold_deadline(&mut self.partition_deadlines, fork.event_time_deadline, key);
+                    self.partition_deadlines.hold(&fork, key);
                     &mut self.partitioned_runs.entry(key.clone()).or_default().runs
                 }
                 None => &mut self.runs,
@@ -3738,8 +3630,8 @@ impl SaseEngine {
         if let Some(slot) = runs.iter().position(|r| r.seq == parent && !r.invalidated) {
             if let Some(key) = partition_key {
                 let deadlines = &mut self.partition_deadlines;
-                release_deadline(deadlines, runs[slot].event_time_deadline, key);
-                hold_deadline(deadlines, fork.event_time_deadline, key);
+                deadlines.release(&runs[slot], key);
+                deadlines.hold(&fork, key);
             }
             runs[slot] = fork;
             back_in_creation_order(runs);
@@ -4527,23 +4419,17 @@ impl SaseEngine {
         let deadlines = &mut self.partition_deadlines;
         let mut by_key = Vec::new();
         let mut visited = false;
-        while deadlines
-            .first_key_value()
-            .is_some_and(|((due, _), _)| watermark > *due)
-        {
+        // The watermark has passed every run that holds the first pair, and
+        // the visit ends them all: the pair goes first, and they are counted
+        // against it.
+        while let Some(((due, key), held)) = deadlines.take_passed(watermark) {
             visited = true;
-            // The watermark has passed every run that holds the first pair,
-            // and the visit ends them all: the pair goes first, and they are
-            // counted against it.
-            let Some(((due, key), held)) = deadlines.pop_first() else {
-                break;
-            };
             let mut ended = 0;
-            let mut release = |deadlines: &mut PartitionDeadlines, deadline| {
-                if deadline == Some(due) {
+            let mut release = |deadlines: &mut PartitionDeadlines, run: &Run| {
+                if run.event_time_deadline == Some(due) {
                     ended += 1;
                 } else {
-                    release_deadline(deadlines, deadline, &key);
+                    deadlines.release(run, &key);
                 }
             };
             let mut keyed = Vec::new();
@@ -4554,16 +4440,14 @@ impl SaseEngine {
                 partition.runs.retain(|r| {
                     let kept = !r.is_timed_out_event_time(watermark) && !r.invalidated;
                     if !kept {
-                        release(deadlines, r.event_time_deadline);
+                        release(deadlines, r);
                     }
                     kept
                 });
                 // IDX-03: as for the non-partitioned index, expiring is all
                 // the watermark does to parked runs.
                 if let Some(index) = partition.index.as_mut() {
-                    index.expire_event_time(watermark, |run| {
-                        release(deadlines, run.event_time_deadline);
-                    });
+                    index.expire_event_time(watermark, |run| release(deadlines, &run));
                 }
                 if partition.is_empty() {
                     self.partitioned_runs.remove(&key);
@@ -4846,7 +4730,7 @@ mod tests {
         parts.insert(key("keep"), vec![Run::new(0), dead()].into()); // one survives
         parts.insert(key("poison"), vec![dead(), dead()].into()); // all die
 
-        let mut deadlines = PartitionDeadlines::new();
+        let mut deadlines = PartitionDeadlines::default();
         retain_and_evict_empty_partitions(
             &mut parts,
             &mut deadlines,
@@ -5100,11 +4984,7 @@ mod tests {
             assert_eq!(engine.process(&keyed("B", &key, i)).len(), 1);
         }
         assert_eq!(engine.stats().partitions, 0);
-        assert!(
-            engine.partition_deadlines.is_empty(),
-            "{} entries for no open run",
-            engine.partition_deadlines.len()
-        );
+        assert_eq!(engine.partition_deadlines.len(), 0, "for no open run");
     }
 
     #[test]

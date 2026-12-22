@@ -26,6 +26,7 @@ mod and_op;
 mod backpressure;
 mod builder;
 pub mod clock;
+mod deadlines;
 mod engine;
 mod enumeration;
 mod event_index;
