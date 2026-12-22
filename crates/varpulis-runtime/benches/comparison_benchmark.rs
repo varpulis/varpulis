@@ -13,8 +13,6 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
 use varpulis_core::Program;
 use varpulis_parser::parse;
 use varpulis_runtime::{Engine, Event};
@@ -81,7 +79,6 @@ fn generate_sensor_events(count: usize) -> Vec<Event> {
 // =============================================================================
 
 fn bench_simple_filter(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("filter_baseline");
 
     let source = r#"
@@ -114,16 +111,15 @@ fn bench_simple_filter(c: &mut Criterion) {
             &events,
             |b, events| {
                 b.iter(|| {
-                    rt.block_on(async {
-                        let (tx, mut rx) = mpsc::channel(size * 2);
-                        let mut engine = Engine::new(tx);
-                        engine.load(&program).unwrap();
-                        for event in events {
-                            engine.process(black_box(event.clone())).await.unwrap();
-                        }
-                        // Drain output
-                        while rx.try_recv().is_ok() {}
-                    });
+                    let mut engine = Engine::new_sync();
+                    engine.load(&program).unwrap();
+                    for event in events {
+                        black_box(
+                            engine
+                                .process_batch_sync_collect(vec![event.clone()])
+                                .unwrap(),
+                        );
+                    }
                 });
             },
         );
@@ -138,7 +134,6 @@ fn bench_simple_filter(c: &mut Criterion) {
 // =============================================================================
 
 fn bench_windowed_aggregation(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("windowed_aggregation");
     group.sample_size(50);
 
@@ -176,15 +171,15 @@ fn bench_windowed_aggregation(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("vwap_100", size), &events, |b, events| {
             b.iter(|| {
-                rt.block_on(async {
-                    let (tx, mut rx) = mpsc::channel(size);
-                    let mut engine = Engine::new(tx);
-                    engine.load(&program).unwrap();
-                    for event in events {
-                        engine.process(black_box(event.clone())).await.unwrap();
-                    }
-                    while rx.try_recv().is_ok() {}
-                });
+                let mut engine = Engine::new_sync();
+                engine.load(&program).unwrap();
+                for event in events {
+                    black_box(
+                        engine
+                            .process_batch_sync_collect(vec![event.clone()])
+                            .unwrap(),
+                    );
+                }
             });
         });
     }
@@ -198,7 +193,6 @@ fn bench_windowed_aggregation(c: &mut Criterion) {
 // =============================================================================
 
 fn bench_multi_aggregate(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("multi_aggregate");
     group.sample_size(50);
 
@@ -249,15 +243,15 @@ fn bench_multi_aggregate(c: &mut Criterion) {
             &events,
             |b, events| {
                 b.iter(|| {
-                    rt.block_on(async {
-                        let (tx, mut rx) = mpsc::channel(size);
-                        let mut engine = Engine::new(tx);
-                        engine.load(&program).unwrap();
-                        for event in events {
-                            engine.process(black_box(event.clone())).await.unwrap();
-                        }
-                        while rx.try_recv().is_ok() {}
-                    });
+                    let mut engine = Engine::new_sync();
+                    engine.load(&program).unwrap();
+                    for event in events {
+                        black_box(
+                            engine
+                                .process_batch_sync_collect(vec![event.clone()])
+                                .unwrap(),
+                        );
+                    }
                 });
             },
         );
@@ -272,7 +266,6 @@ fn bench_multi_aggregate(c: &mut Criterion) {
 // =============================================================================
 
 fn bench_filter_aggregate_pipeline(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("filter_aggregate_pipeline");
     group.sample_size(50);
 
@@ -315,15 +308,15 @@ fn bench_filter_aggregate_pipeline(c: &mut Criterion) {
             &events,
             |b, events| {
                 b.iter(|| {
-                    rt.block_on(async {
-                        let (tx, mut rx) = mpsc::channel(size);
-                        let mut engine = Engine::new(tx);
-                        engine.load(&program).unwrap();
-                        for event in events {
-                            engine.process(black_box(event.clone())).await.unwrap();
-                        }
-                        while rx.try_recv().is_ok() {}
-                    });
+                    let mut engine = Engine::new_sync();
+                    engine.load(&program).unwrap();
+                    for event in events {
+                        black_box(
+                            engine
+                                .process_batch_sync_collect(vec![event.clone()])
+                                .unwrap(),
+                        );
+                    }
                 });
             },
         );
@@ -338,7 +331,6 @@ fn bench_filter_aggregate_pipeline(c: &mut Criterion) {
 // =============================================================================
 
 fn bench_anomaly_detection(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("anomaly_detection");
     group.sample_size(50);
 
@@ -377,15 +369,15 @@ fn bench_anomaly_detection(c: &mut Criterion) {
             &events,
             |b, events| {
                 b.iter(|| {
-                    rt.block_on(async {
-                        let (tx, mut rx) = mpsc::channel(size);
-                        let mut engine = Engine::new(tx);
-                        engine.load(&program).unwrap();
-                        for event in events {
-                            engine.process(black_box(event.clone())).await.unwrap();
-                        }
-                        while rx.try_recv().is_ok() {}
-                    });
+                    let mut engine = Engine::new_sync();
+                    engine.load(&program).unwrap();
+                    for event in events {
+                        black_box(
+                            engine
+                                .process_batch_sync_collect(vec![event.clone()])
+                                .unwrap(),
+                        );
+                    }
                 });
             },
         );
@@ -400,7 +392,6 @@ fn bench_anomaly_detection(c: &mut Criterion) {
 // =============================================================================
 
 fn bench_complex_udf(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("complex_udf");
     group.sample_size(50);
 
@@ -453,15 +444,15 @@ fn bench_complex_udf(c: &mut Criterion) {
             &events,
             |b, events| {
                 b.iter(|| {
-                    rt.block_on(async {
-                        let (tx, mut rx) = mpsc::channel(size);
-                        let mut engine = Engine::new(tx);
-                        engine.load(&program).unwrap();
-                        for event in events {
-                            engine.process(black_box(event.clone())).await.unwrap();
-                        }
-                        while rx.try_recv().is_ok() {}
-                    });
+                    let mut engine = Engine::new_sync();
+                    engine.load(&program).unwrap();
+                    for event in events {
+                        black_box(
+                            engine
+                                .process_batch_sync_collect(vec![event.clone()])
+                                .unwrap(),
+                        );
+                    }
                 });
             },
         );
@@ -476,7 +467,6 @@ fn bench_complex_udf(c: &mut Criterion) {
 // =============================================================================
 
 fn bench_multi_stream(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("multi_stream");
     group.sample_size(30);
 
@@ -544,15 +534,15 @@ fn bench_multi_stream(c: &mut Criterion) {
             &events,
             |b, events| {
                 b.iter(|| {
-                    rt.block_on(async {
-                        let (tx, mut rx) = mpsc::channel(size * 3);
-                        let mut engine = Engine::new(tx);
-                        engine.load(&program).unwrap();
-                        for event in events {
-                            engine.process(black_box(event.clone())).await.unwrap();
-                        }
-                        while rx.try_recv().is_ok() {}
-                    });
+                    let mut engine = Engine::new_sync();
+                    engine.load(&program).unwrap();
+                    for event in events {
+                        black_box(
+                            engine
+                                .process_batch_sync_collect(vec![event.clone()])
+                                .unwrap(),
+                        );
+                    }
                 });
             },
         );
@@ -567,7 +557,6 @@ fn bench_multi_stream(c: &mut Criterion) {
 // =============================================================================
 
 fn bench_scalability(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("scalability");
     group.sample_size(10);
     group.measurement_time(Duration::from_secs(15));
@@ -593,15 +582,15 @@ fn bench_scalability(c: &mut Criterion) {
     group.throughput(Throughput::Elements(100_000));
     group.bench_function("filter_100k", |b| {
         b.iter(|| {
-            rt.block_on(async {
-                let (tx, mut rx) = mpsc::channel(100_000);
-                let mut engine = Engine::new(tx);
-                engine.load(&simple_program).unwrap();
-                for event in &events_100k {
-                    engine.process(black_box(event.clone())).await.unwrap();
-                }
-                while rx.try_recv().is_ok() {}
-            });
+            let mut engine = Engine::new_sync();
+            engine.load(&simple_program).unwrap();
+            for event in &events_100k {
+                black_box(
+                    engine
+                        .process_batch_sync_collect(vec![event.clone()])
+                        .unwrap(),
+                );
+            }
         });
     });
 
@@ -625,15 +614,15 @@ fn bench_scalability(c: &mut Criterion) {
 
     group.bench_function("aggregate_100k", |b| {
         b.iter(|| {
-            rt.block_on(async {
-                let (tx, mut rx) = mpsc::channel(100_000);
-                let mut engine = Engine::new(tx);
-                engine.load(&agg_program).unwrap();
-                for event in &events_100k {
-                    engine.process(black_box(event.clone())).await.unwrap();
-                }
-                while rx.try_recv().is_ok() {}
-            });
+            let mut engine = Engine::new_sync();
+            engine.load(&agg_program).unwrap();
+            for event in &events_100k {
+                black_box(
+                    engine
+                        .process_batch_sync_collect(vec![event.clone()])
+                        .unwrap(),
+                );
+            }
         });
     });
 

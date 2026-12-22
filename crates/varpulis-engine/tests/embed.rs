@@ -90,7 +90,7 @@ fn an_emit_carries_the_sink_its_program_routed_it_to() {
     assert_eq!(json["country"], "FR");
     assert!(
         json["timestamp"].is_string(),
-        "the NATS sink's payload shape, timestamp included"
+        "the payload's shape, timestamp included"
     );
 }
 

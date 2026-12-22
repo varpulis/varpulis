@@ -3,10 +3,13 @@
 //! Nested queries allow streams to reference other streams as their source,
 //! enabling multi-stage event processing pipelines.
 
-use tokio::sync::mpsc;
+mod common;
+
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_core::Value;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 
 /// Helper to create an event with data
@@ -18,8 +21,8 @@ fn make_event(event_type: &str, data: Vec<(&str, Value)>) -> Event {
     event
 }
 
-#[tokio::test]
-async fn test_basic_stream_reference() {
+#[test]
+fn test_basic_stream_reference() {
     // Stream B references Stream A
     let code = r#"
         stream Ticks = Tick
@@ -31,7 +34,7 @@ async fn test_basic_stream_reference() {
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, _output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, _output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     engine.load(&program).expect("Failed to load program");
 
@@ -44,10 +47,7 @@ async fn test_basic_stream_reference() {
         ],
     );
 
-    engine
-        .process(ibm_tick)
-        .await
-        .expect("Process should succeed");
+    engine.process(ibm_tick).expect("Process should succeed");
 
     // Send AAPL tick - should be filtered out
     let aapl_tick = make_event(
@@ -58,17 +58,14 @@ async fn test_basic_stream_reference() {
         ],
     );
 
-    engine
-        .process(aapl_tick)
-        .await
-        .expect("Process should succeed");
+    engine.process(aapl_tick).expect("Process should succeed");
 
     let metrics = engine.metrics();
     assert_eq!(metrics.events_processed, 2);
 }
 
-#[tokio::test]
-async fn test_three_stage_pipeline() {
+#[test]
+fn test_three_stage_pipeline() {
     // Three-stage pipeline: Raw -> Filtered -> Aggregated
     let code = r"
         stream RawTicks = Tick
@@ -83,7 +80,7 @@ async fn test_three_stage_pipeline() {
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, _output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, _output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     engine.load(&program).expect("Failed to load program");
 
@@ -96,15 +93,15 @@ async fn test_three_stage_pipeline() {
                 ("price", Value::Float(price)),
             ],
         );
-        engine.process(tick).await.expect("Process should succeed");
+        engine.process(tick).expect("Process should succeed");
     }
 
     let metrics = engine.metrics();
     assert_eq!(metrics.events_processed, 3);
 }
 
-#[tokio::test]
-async fn test_nested_with_output_event() {
+#[test]
+fn test_nested_with_output_event() {
     // Nested stream that generates output events
     let code = r#"
         stream Ticks = Tick
@@ -122,7 +119,7 @@ async fn test_nested_with_output_event() {
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, mut output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     engine.load(&program).expect("Failed to load program");
 
@@ -135,15 +132,15 @@ async fn test_nested_with_output_event() {
         ],
     );
 
-    engine.process(tick).await.expect("Process should succeed");
+    engine.process(tick).expect("Process should succeed");
 
     // Check output event was generated
     let output = output_rx.try_recv();
     assert!(output.is_ok(), "Should receive an output event");
 }
 
-#[tokio::test]
-async fn test_parallel_derived_streams() {
+#[test]
+fn test_parallel_derived_streams() {
     // Two streams derive from the same source
     let code = r"
         stream Ticks = Tick
@@ -157,22 +154,22 @@ async fn test_parallel_derived_streams() {
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, _output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, _output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     engine.load(&program).expect("Failed to load program");
 
     // Send ticks at different price levels
     for price in [25.0, 100.0, 200.0] {
         let tick = make_event("Tick", vec![("price", Value::Float(price))]);
-        engine.process(tick).await.expect("Process should succeed");
+        engine.process(tick).expect("Process should succeed");
     }
 
     let metrics = engine.metrics();
     assert_eq!(metrics.events_processed, 3);
 }
 
-#[tokio::test]
-async fn test_diamond_dependency() {
+#[test]
+fn test_diamond_dependency() {
     // Diamond pattern: A -> B, A -> C, B+C -> D (join)
     let code = r#"
         stream Source = Event
@@ -186,7 +183,7 @@ async fn test_diamond_dependency() {
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, _output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, _output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     engine.load(&program).expect("Failed to load program");
 
@@ -194,21 +191,15 @@ async fn test_diamond_dependency() {
     let event_a = make_event("Event", vec![("type", Value::Str("a".into()))]);
     let event_b = make_event("Event", vec![("type", Value::Str("b".into()))]);
 
-    engine
-        .process(event_a)
-        .await
-        .expect("Process should succeed");
-    engine
-        .process(event_b)
-        .await
-        .expect("Process should succeed");
+    engine.process(event_a).expect("Process should succeed");
+    engine.process(event_b).expect("Process should succeed");
 
     let metrics = engine.metrics();
     assert_eq!(metrics.events_processed, 2);
 }
 
-#[tokio::test]
-async fn test_deep_nesting() {
+#[test]
+fn test_deep_nesting() {
     // Deep pipeline: 5 stages
     let code = r"
         stream L1 = Event
@@ -220,21 +211,21 @@ async fn test_deep_nesting() {
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, _output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, _output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     engine.load(&program).expect("Failed to load program");
 
     // Event with level 5 should pass all stages
     let event = make_event("Event", vec![("level", Value::Int(5))]);
 
-    engine.process(event).await.expect("Process should succeed");
+    engine.process(event).expect("Process should succeed");
 
     let metrics = engine.metrics();
     assert_eq!(metrics.events_processed, 1);
 }
 
-#[tokio::test]
-async fn test_nested_with_aggregation_window() {
+#[test]
+fn test_nested_with_aggregation_window() {
     // Nested stream with windowing and aggregation
     let code = r"
         stream Trades = Trade
@@ -253,7 +244,7 @@ async fn test_nested_with_aggregation_window() {
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, _output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, _output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     engine.load(&program).expect("Failed to load program");
 
@@ -266,15 +257,15 @@ async fn test_nested_with_aggregation_window() {
                 ("symbol", Value::Str("BTC".into())),
             ],
         );
-        engine.process(trade).await.expect("Process should succeed");
+        engine.process(trade).expect("Process should succeed");
     }
 
     let metrics = engine.metrics();
     assert_eq!(metrics.events_processed, 5);
 }
 
-#[tokio::test]
-async fn test_nested_with_partition() {
+#[test]
+fn test_nested_with_partition() {
     // Nested stream with partitioning
     let code = r"
         stream Orders = Order
@@ -290,7 +281,7 @@ async fn test_nested_with_partition() {
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, _output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, _output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     engine.load(&program).expect("Failed to load program");
 
@@ -303,15 +294,15 @@ async fn test_nested_with_partition() {
                 ("total", Value::Float(total)),
             ],
         );
-        engine.process(order).await.expect("Process should succeed");
+        engine.process(order).expect("Process should succeed");
     }
 
     let metrics = engine.metrics();
     assert_eq!(metrics.events_processed, 3);
 }
 
-#[tokio::test]
-async fn test_stream_from_event_type_vs_stream() {
+#[test]
+fn test_stream_from_event_type_vs_stream() {
     // Verify that stream source is correctly resolved
     let code = r"
         # Direct from event type
@@ -324,7 +315,7 @@ async fn test_stream_from_event_type_vs_stream() {
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, _output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, _output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     engine.load(&program).expect("Failed to load program");
 
@@ -336,17 +327,14 @@ async fn test_stream_from_event_type_vs_stream() {
         ],
     );
 
-    engine
-        .process(reading)
-        .await
-        .expect("Process should succeed");
+    engine.process(reading).expect("Process should succeed");
 
     let metrics = engine.metrics();
     assert_eq!(metrics.events_processed, 1);
 }
 
-#[tokio::test]
-async fn test_chained_transforms() {
+#[test]
+fn test_chained_transforms() {
     // Multiple transforms in a chain
     let code = r"
         stream Raw = Measurement
@@ -364,7 +352,7 @@ async fn test_chained_transforms() {
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, _output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, _output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     engine.load(&program).expect("Failed to load program");
 
@@ -377,10 +365,7 @@ async fn test_chained_transforms() {
         ],
     );
 
-    engine
-        .process(measurement)
-        .await
-        .expect("Process should succeed");
+    engine.process(measurement).expect("Process should succeed");
 
     let metrics = engine.metrics();
     assert_eq!(metrics.events_processed, 1);

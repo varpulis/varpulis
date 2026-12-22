@@ -5,11 +5,15 @@
 //! snapshot's watermarks do not name has seen nothing, and a stream the
 //! snapshot holds nothing of starts afresh.
 
+mod common;
+
+use std::sync::mpsc;
+
 use chrono::{DateTime, Utc};
-use tokio::sync::mpsc;
+use common::Engine;
 use varpulis_runtime::codec::{deserialize, serialize, CheckpointFormat};
 use varpulis_runtime::persistence::EngineCheckpoint;
-use varpulis_runtime::{Engine, Event};
+use varpulis_runtime::Event;
 
 const S: i64 = 1_000_000_000;
 
@@ -28,15 +32,15 @@ struct Running {
 
 impl Running {
     fn new(src: &str) -> Self {
-        let (tx, rx) = mpsc::channel(1 << 10);
+        let (tx, rx) = mpsc::channel();
         let mut engine = Engine::new(tx);
         engine.load(&varpulis_parser::parse(src).unwrap()).unwrap();
         Self { engine, rx }
     }
 
     /// What the engine gives for `event`, each result's fields in order.
-    async fn feed(&mut self, event: Event) -> Vec<String> {
-        self.engine.process(event).await.unwrap();
+    fn feed(&mut self, event: Event) -> Vec<String> {
+        self.engine.process(event).unwrap();
         let mut out = Vec::new();
         while let Ok(e) = self.rx.try_recv() {
             let mut fields: Vec<String> = e.data.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -71,19 +75,19 @@ stream SB = B
 /// effective watermark, the lowest of the sources', falls to 10 s. Rolled
 /// back, B has seen nothing: after an A at 101 s the effective watermark
 /// is 100 s, as in the engine that never took the B.
-#[tokio::test]
-async fn a_rollback_forgets_the_watermark_of_a_source_first_seen_since() {
+#[test]
+fn a_rollback_forgets_the_watermark_of_a_source_first_seen_since() {
     let mut never = Running::new(WATERMARKED);
     let mut back = Running::new(WATERMARKED);
     for run in [&mut never, &mut back] {
-        run.feed(event("A", 100)).await;
+        run.feed(event("A", 100));
     }
     let cp = back.snapshot();
-    back.feed(event("B", 10)).await;
+    back.feed(event("B", 10));
     assert_eq!(back.engine.effective_watermark(), Some(time(10)));
     back.engine.restore_checkpoint(&cp).unwrap();
     for run in [&mut never, &mut back] {
-        run.feed(event("A", 101)).await;
+        run.feed(event("A", 101));
     }
     assert_eq!(never.engine.effective_watermark(), Some(time(100)));
     assert_eq!(back.engine.effective_watermark(), Some(time(100)));
@@ -105,18 +109,18 @@ stream W = A
 /// takes two more A after it, then is rolled back: W starts afresh, and
 /// the A at 25 s gives what it gives in an engine just loaded and
 /// restored from the same snapshot.
-#[tokio::test]
-async fn a_rollback_starts_afresh_a_stream_the_snapshot_holds_nothing_of() {
+#[test]
+fn a_rollback_starts_afresh_a_stream_the_snapshot_holds_nothing_of() {
     let mut back = Running::new(COUNTED);
-    back.feed(event("A", 1)).await;
+    back.feed(event("A", 1));
     let mut cp = back.snapshot();
     assert!(cp.window_states.remove("W").is_some());
     for s in [2, 3] {
-        back.feed(event("A", s)).await;
+        back.feed(event("A", s));
     }
     back.engine.restore_checkpoint(&cp).unwrap();
     let mut loaded = Running::new(COUNTED);
     loaded.engine.restore_checkpoint(&cp).unwrap();
-    let want = loaded.feed(event("A", 25)).await;
-    assert_eq!(back.feed(event("A", 25)).await, want);
+    let want = loaded.feed(event("A", 25));
+    assert_eq!(back.feed(event("A", 25)), want);
 }

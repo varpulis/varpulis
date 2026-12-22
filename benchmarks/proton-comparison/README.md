@@ -113,12 +113,10 @@ Two real Varpulis bugs were uncovered and fixed during the benchmark setup
    retry loop so events are NEVER dropped — backpressure is applied
    cooperatively. Regression test: `tests/output_backpressure_tests.rs`.
 
-2. **Native JSONL ignored top-level `@timestamp`.** The Varpulis native
-   format `{"event_type":"X","data":{...}}` did not call `apply_json_timestamp`,
-   so any top-level `@timestamp` field was silently ignored. This meant
-   replaying historical data through `varpulis simulate` would assign every
-   event the wall-clock time and time-based windows would never advance.
-   The fix calls the timestamp parser in the native path. Regression test:
+2. **JSON lines ignored a top-level `@timestamp`.** Replaying historical
+   data through `varpulis simulate` would assign every event the wall-clock
+   time and time-based windows would never advance. An event file now has the
+   times of its events and no other clock. Regression test:
    `tests/native_jsonl_timestamp_tests.rs`.
 
 This is exactly what benchmarks are for.

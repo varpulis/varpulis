@@ -3,14 +3,17 @@
 //! Tests count windows, session windows, tumbling windows, aggregate/having,
 //! and multi-partition windowing through the full engine pipeline.
 
-use tokio::sync::mpsc;
+mod common;
+
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 use varpulis_runtime::event_file::EventFileParser;
 
-async fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
-    let (tx, mut rx) = mpsc::channel::<Event>(1000);
+fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
+    let (tx, rx) = mpsc::channel::<Event>();
 
     let program = parse(program_source).expect("Failed to parse program");
     let mut engine = Engine::new(tx);
@@ -20,7 +23,6 @@ async fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
     for timed_event in events {
         engine
             .process(timed_event.event)
-            .await
             .expect("Failed to process event");
     }
 
@@ -35,8 +37,8 @@ async fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
 // Count Window Tests
 // =============================================================================
 
-#[tokio::test]
-async fn count_window_exact_fill() {
+#[test]
+fn count_window_exact_fill() {
     // .window(3) with exactly 3 events → 1 output
     let program = r"
         stream CountExact = Reading
@@ -51,7 +53,7 @@ async fn count_window_exact_fill() {
         Reading { value: 30.0 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert_eq!(
         results.len(),
         1,
@@ -62,8 +64,8 @@ async fn count_window_exact_fill() {
     }
 }
 
-#[tokio::test]
-async fn count_window_fewer_events() {
+#[test]
+fn count_window_fewer_events() {
     // .window(10) with only 5 events → 0 output (window not full)
     let program = r"
         stream CountFewer = Reading
@@ -80,7 +82,7 @@ async fn count_window_fewer_events() {
         Reading { value: 50.0 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert_eq!(
         results.len(),
         0,
@@ -88,8 +90,8 @@ async fn count_window_fewer_events() {
     );
 }
 
-#[tokio::test]
-async fn count_window_overflow() {
+#[test]
+fn count_window_overflow() {
     // .window(3) with 7 events → 2 outputs (windows 1-3, 4-6; 7th pending)
     let program = r"
         stream CountOverflow = Reading
@@ -108,7 +110,7 @@ async fn count_window_overflow() {
         Reading { value: 7.0 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert_eq!(
         results.len(),
         2,
@@ -131,8 +133,8 @@ async fn count_window_overflow() {
     }
 }
 
-#[tokio::test]
-async fn aggregate_having_filters_all() {
+#[test]
+fn aggregate_having_filters_all() {
     // .having(total > 1000000) when all totals < 1M → 0 output
     let program = r"
         stream HavingFilter = Sale
@@ -148,7 +150,7 @@ async fn aggregate_having_filters_all() {
         Sale { amount: 300.0 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert_eq!(
         results.len(),
         0,
@@ -156,8 +158,8 @@ async fn aggregate_having_filters_all() {
     );
 }
 
-#[tokio::test]
-async fn aggregate_having_passes() {
+#[test]
+fn aggregate_having_passes() {
     // .having(total > 50) when total = 60 → 1 output
     let program = r"
         stream HavingPass = Sale
@@ -173,7 +175,7 @@ async fn aggregate_having_passes() {
         Sale { amount: 30.0 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert_eq!(
         results.len(),
         1,
@@ -181,8 +183,8 @@ async fn aggregate_having_passes() {
     );
 }
 
-#[tokio::test]
-async fn aggregate_multiple_functions() {
+#[test]
+fn aggregate_multiple_functions() {
     // count + sum + avg + min + max in one aggregate → all fields present
     let program = r"
         stream MultiAgg = Metric
@@ -210,7 +212,7 @@ async fn aggregate_multiple_functions() {
         Metric { value: 40.0 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert_eq!(results.len(), 1, "4 events should fill 1 window");
 
     let result = &results[0];
@@ -238,8 +240,8 @@ async fn aggregate_multiple_functions() {
     }
 }
 
-#[tokio::test]
-async fn empty_partition_no_output() {
+#[test]
+fn empty_partition_no_output() {
     // Partition key with 0 matching events produces nothing
     let program = r#"
         stream PartitionEmpty = Reading
@@ -255,7 +257,7 @@ async fn empty_partition_no_output() {
         Reading { zone: "normal", value: 30.0 }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert_eq!(
         results.len(),
         0,
@@ -263,8 +265,8 @@ async fn empty_partition_no_output() {
     );
 }
 
-#[tokio::test]
-async fn window_with_where_before() {
+#[test]
+fn window_with_where_before() {
     // .where(value > 50).window(3).aggregate(...) — filter then window
     let program = r"
         stream FilterThenWindow = Reading
@@ -282,7 +284,7 @@ async fn window_with_where_before() {
         Reading { value: 20.0 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     // Only 80 and 90 pass the filter → 1 window of size 2
     assert_eq!(
         results.len(),
@@ -297,8 +299,8 @@ async fn window_with_where_before() {
     }
 }
 
-#[tokio::test]
-async fn session_window_basic() {
+#[test]
+fn session_window_basic() {
     // Session window with gap — events within gap form one session
     let program = r"
         stream SessionTest = Activity
@@ -319,7 +321,7 @@ async fn session_window_basic() {
         Activity { action: "click", user: "alice" }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     // Session hasn't closed yet (no gap > 30s), so may have 0 output
     // or 1 output if engine flushes on completion
     assert!(

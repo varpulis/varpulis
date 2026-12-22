@@ -18,35 +18,13 @@ on:
           - varpulis-parser
           - varpulis-simd
           - varpulis-hamlet
-          - varpulis-dead-letter
           - varpulis-sase
-          - varpulis-connector-api
-          - varpulis-connector-http
-          - varpulis-connectors
-          - varpulis-enrichment
           - varpulis-wasm
           - varpulis-runtime
           - varpulis-engine
           - varpulis-engine-wasm
           - varpulis-lsp
           - varpulis-cli
-          - varpulis-connector-s3
-          - varpulis-connector-database
-          - varpulis-connector-http
-          - varpulis-connector-slack
-          - varpulis-connector-splunk
-          - varpulis-connector-syslog
-          - varpulis-connector-cdc
-          - varpulis-connectors
-          - varpulis-sase
-          - varpulis-enrichment
-          - varpulis-lsp
-          - varpulis-mcp
-          - varpulis-wasm
-          - varpulis-engine-wasm
-          - varpulis-runtime
-          - varpulis-cli
-          - varpulis
         default: 'all'
   release:
     types: [published]
@@ -111,12 +89,7 @@ jobs:
             "varpulis-parser"
             "varpulis-simd"
             "varpulis-hamlet"
-            "varpulis-dead-letter"
             "varpulis-sase"
-            "varpulis-connector-api"
-            "varpulis-connector-http"
-            "varpulis-connectors"
-            "varpulis-enrichment"
             "varpulis-wasm"
             "varpulis-runtime"
             "varpulis-engine"

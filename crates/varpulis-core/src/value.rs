@@ -217,10 +217,10 @@ impl Value {
         }
     }
 
-    /// The text a `.to()` topic or an `.enrich()` key is: a string as it is,
-    /// and an integer, a float and a boolean as VPL's `to_string` writes
-    /// them. Any other value gives none: null, a list, a map, a timestamp
-    /// and a duration are no topic and no key.
+    /// The value as the name of a topic or the key of a lookup: a string as
+    /// it is, and an integer, a float and a boolean as VPL's `to_string`
+    /// writes them. Null, a list, a map, a timestamp and a duration give
+    /// none.
     pub fn key_text(&self) -> Option<std::borrow::Cow<'_, str>> {
         use std::borrow::Cow;
         match self {

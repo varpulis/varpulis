@@ -6,15 +6,18 @@
 
 #![allow(clippy::redundant_pattern_matching)]
 
-use tokio::sync::mpsc;
+mod common;
+
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 use varpulis_runtime::event_file::EventFileParser;
 
 /// Helper to run a scenario and collect output events
-async fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
-    let (tx, mut rx) = mpsc::channel::<Event>(100);
+fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
+    let (tx, rx) = mpsc::channel::<Event>();
 
     // Parse and load program
     let program = parse(program_source).expect("Failed to parse program");
@@ -28,7 +31,6 @@ async fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
     for timed_event in events {
         engine
             .process(timed_event.event)
-            .await
             .expect("Failed to process event");
     }
 
@@ -45,8 +47,8 @@ async fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
 // Order-Payment Sequence Tests
 // =============================================================================
 
-#[tokio::test]
-async fn test_order_payment_sequence_match() {
+#[test]
+fn test_order_payment_sequence_match() {
     let program = r#"
         stream OrderPaymentMatch = Order as order
             -> Payment where order_id == order.id as payment
@@ -61,7 +63,7 @@ async fn test_order_payment_sequence_match() {
         Payment { order_id: 1, amount: 100.0 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     assert_eq!(results.len(), 1, "Should generate exactly one output event");
     assert_eq!(
@@ -70,8 +72,8 @@ async fn test_order_payment_sequence_match() {
     );
 }
 
-#[tokio::test]
-async fn test_order_payment_no_match_wrong_id() {
+#[test]
+fn test_order_payment_no_match_wrong_id() {
     let program = r#"
         stream OrderPaymentMatch = Order as order
             -> Payment where order_id == order.id
@@ -83,13 +85,13 @@ async fn test_order_payment_no_match_wrong_id() {
         Payment { order_id: 999, amount: 100.0 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     assert_eq!(results.len(), 0, "Should not match with wrong order_id");
 }
 
-#[tokio::test]
-async fn test_order_payment_multiple_orders_one_payment() {
+#[test]
+fn test_order_payment_multiple_orders_one_payment() {
     let program = r#"
         stream OrderPaymentMatch = Order as order
             -> Payment where order_id == order.id
@@ -103,13 +105,13 @@ async fn test_order_payment_multiple_orders_one_payment() {
         Payment { order_id: 1, amount: 100.0 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     assert_eq!(results.len(), 1, "Should match only order 1");
 }
 
-#[tokio::test]
-async fn test_order_payment_wrong_sequence() {
+#[test]
+fn test_order_payment_wrong_sequence() {
     let program = r#"
         stream OrderPaymentMatch = Order as order
             -> Payment where order_id == order.id
@@ -122,7 +124,7 @@ async fn test_order_payment_wrong_sequence() {
         Order { id: 1 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     assert_eq!(
         results.len(),
@@ -135,8 +137,8 @@ async fn test_order_payment_wrong_sequence() {
 // Three-Step Sequence Tests
 // =============================================================================
 
-#[tokio::test]
-async fn test_three_step_sequence() {
+#[test]
+fn test_three_step_sequence() {
     let program = r#"
         stream ThreeStep = A -> B -> C
             .emit(status: "complete")
@@ -148,13 +150,13 @@ async fn test_three_step_sequence() {
         C {}
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     assert_eq!(results.len(), 1, "Should complete three-step sequence");
 }
 
-#[tokio::test]
-async fn test_three_step_incomplete() {
+#[test]
+fn test_three_step_incomplete() {
     let program = r#"
         stream ThreeStep = A -> B -> C
             .emit(status: "complete")
@@ -165,13 +167,13 @@ async fn test_three_step_incomplete() {
         B {}
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     assert_eq!(results.len(), 0, "Incomplete sequence should not emit");
 }
 
-#[tokio::test]
-async fn test_three_step_wrong_order() {
+#[test]
+fn test_three_step_wrong_order() {
     let program = r#"
         stream ThreeStep = A -> B -> C
             .emit(status: "complete")
@@ -183,7 +185,7 @@ async fn test_three_step_wrong_order() {
         B {}
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     assert_eq!(results.len(), 0, "Wrong order should not match");
 }
@@ -192,8 +194,8 @@ async fn test_three_step_wrong_order() {
 // Correlation Tests
 // =============================================================================
 
-#[tokio::test]
-async fn test_correlation_by_field() {
+#[test]
+fn test_correlation_by_field() {
     let program = r#"
         stream RequestResponse = Request as req
             -> Response where request_id == req.id as resp
@@ -209,7 +211,7 @@ async fn test_correlation_by_field() {
         Response { request_id: "abc123", result: "success" }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     assert_eq!(results.len(), 1, "Should correlate request-response pair");
 }
@@ -218,8 +220,8 @@ async fn test_correlation_by_field() {
 // Batch Timing Tests
 // =============================================================================
 
-#[tokio::test]
-async fn test_batch_events_parsed_correctly() {
+#[test]
+fn test_batch_events_parsed_correctly() {
     let events_source = r"
         # First batch at t=0
         BATCH 0
@@ -243,14 +245,14 @@ async fn test_batch_events_parsed_correctly() {
 // Edge Cases
 // =============================================================================
 
-#[tokio::test]
-async fn test_empty_event_file() {
+#[test]
+fn test_empty_event_file() {
     let events = EventFileParser::parse("# Just a comment\n").expect("Failed to parse");
     assert_eq!(events.len(), 0);
 }
 
-#[tokio::test]
-async fn test_event_with_array_field() {
+#[test]
+fn test_event_with_array_field() {
     let program = r#"
         stream Test = ComplexEvent as e
             .emit(status: "received")
@@ -261,13 +263,13 @@ async fn test_event_with_array_field() {
         ComplexEvent { id: 1, tags: ["a", "b", "c"], metadata: "test" }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     assert_eq!(results.len(), 1);
 }
 
-#[tokio::test]
-async fn test_single_event_triggers_alert() {
+#[test]
+fn test_single_event_triggers_alert() {
     let program = r#"
         stream OrderAlert = Order as o
             .emit(status: "order_received", id: o.id)
@@ -277,7 +279,7 @@ async fn test_single_event_triggers_alert() {
         Order { id: 42 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     assert_eq!(results.len(), 1, "Single event should trigger output event");
 }
@@ -286,8 +288,8 @@ async fn test_single_event_triggers_alert() {
 // Numeric and Boolean Fields
 // =============================================================================
 
-#[tokio::test]
-async fn test_sequence_with_numeric_field() {
+#[test]
+fn test_sequence_with_numeric_field() {
     let program = r#"
         stream HighValueOrder = Order as o
             -> Payment where order_id == o.id
@@ -299,13 +301,13 @@ async fn test_sequence_with_numeric_field() {
         Payment { order_id: 100, amount: 1500 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     assert_eq!(results.len(), 1, "Should match order-payment sequence");
 }
 
-#[tokio::test]
-async fn test_sequence_with_boolean_field() {
+#[test]
+fn test_sequence_with_boolean_field() {
     let program = r#"
         stream CriticalFlow = Start as s
             -> End where completed == true
@@ -317,7 +319,7 @@ async fn test_sequence_with_boolean_field() {
         End { completed: true }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     assert_eq!(results.len(), 1, "Should match completed flow");
 }
@@ -326,8 +328,8 @@ async fn test_sequence_with_boolean_field() {
 // String Matching
 // =============================================================================
 
-#[tokio::test]
-async fn test_sequence_with_string_match() {
+#[test]
+fn test_sequence_with_string_match() {
     let program = r#"
         stream ErrorAck = Error as e
             -> Ack where error_id == e.id
@@ -339,7 +341,7 @@ async fn test_sequence_with_string_match() {
         Ack { error_id: "err001" }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     assert_eq!(results.len(), 1, "Should match error-ack sequence");
 }
@@ -351,9 +353,9 @@ async fn test_sequence_with_string_match() {
 /// Regression test: Ensure output event channel remains open during event processing
 /// Bug: When loading via WebSocket, output_tx receiver was dropped immediately
 /// Fix: Use shared output_tx from ServerState
-#[tokio::test]
-async fn test_regression_output_channel_stays_open() {
-    let (tx, mut rx) = mpsc::channel::<Event>(100);
+#[test]
+fn test_regression_output_channel_stays_open() {
+    let (tx, rx) = mpsc::channel::<Event>();
 
     let program = parse(
         r#"
@@ -370,7 +372,7 @@ async fn test_regression_output_channel_stays_open() {
     for i in 1..=5 {
         let mut event = varpulis_runtime::event::Event::new("Event");
         event.data.insert("id".into(), varpulis_core::Value::Int(i));
-        engine.process(event).await.expect("Failed to process");
+        engine.process(event).expect("Failed to process");
     }
 
     // All 5 output events should be received (channel not closed)
@@ -387,9 +389,9 @@ async fn test_regression_output_channel_stays_open() {
 
 /// Regression test: Output events work correctly after multiple load operations
 /// This simulates reloading a program (like VSCode reload)
-#[tokio::test]
-async fn test_regression_output_events_after_reload() {
-    let (tx, mut rx) = mpsc::channel::<Event>(100);
+#[test]
+fn test_regression_output_events_after_reload() {
+    let (tx, rx) = mpsc::channel::<Event>();
 
     // First load
     let program1 = parse(
@@ -404,7 +406,7 @@ async fn test_regression_output_events_after_reload() {
     engine.load(&program1).expect("Failed to load");
 
     let event1 = varpulis_runtime::event::Event::new("Event");
-    engine.process(event1).await.expect("Failed to process");
+    engine.process(event1).expect("Failed to process");
 
     // Second load (simulates VSCode reload with same tx)
     let program2 = parse(
@@ -419,7 +421,7 @@ async fn test_regression_output_events_after_reload() {
     engine2.load(&program2).expect("Failed to load");
 
     let event2 = varpulis_runtime::event::Event::new("Event");
-    engine2.process(event2).await.expect("Failed to process");
+    engine2.process(event2).expect("Failed to process");
 
     // Both output events should be received
     let mut count = 0;
@@ -439,12 +441,12 @@ async fn test_regression_output_events_after_reload() {
 
 /// Regression test: Events with various field types are processed correctly
 /// Bug: json_to_value conversion was missing some types
-#[tokio::test]
-async fn test_regression_event_field_types() {
+#[test]
+fn test_regression_event_field_types() {
     use varpulis_core::Value;
     use varpulis_runtime::event::Event;
 
-    let (tx, mut rx) = mpsc::channel::<Event>(100);
+    let (tx, rx) = mpsc::channel::<Event>();
 
     let program = parse(
         r"
@@ -469,7 +471,6 @@ async fn test_regression_event_field_types() {
 
     engine
         .process(event)
-        .await
         .expect("Failed to process event with various types");
 
     assert!(
@@ -479,9 +480,9 @@ async fn test_regression_event_field_types() {
 }
 
 /// Regression test: Rapid event injection doesn't cause output event channel issues
-#[tokio::test]
-async fn test_regression_rapid_event_injection() {
-    let (tx, mut rx) = mpsc::channel::<Event>(1000);
+#[test]
+fn test_regression_rapid_event_injection() {
+    let (tx, rx) = mpsc::channel::<Event>();
 
     let program = parse(
         r"
@@ -500,7 +501,6 @@ async fn test_regression_rapid_event_injection() {
         event.data.insert("n".into(), varpulis_core::Value::Int(i));
         engine
             .process(event)
-            .await
             .expect("Rapid injection should not fail");
     }
 
@@ -516,9 +516,9 @@ async fn test_regression_rapid_event_injection() {
 }
 
 /// Regression test: Output event channel works with sequence patterns
-#[tokio::test]
-async fn test_regression_sequence_output_channel() {
-    let (tx, mut rx) = mpsc::channel::<Event>(100);
+#[test]
+fn test_regression_sequence_output_channel() {
+    let (tx, rx) = mpsc::channel::<Event>();
 
     let program = parse(
         r#"
@@ -531,28 +531,16 @@ async fn test_regression_sequence_output_channel() {
     engine.load(&program).expect("Failed to load");
 
     // Process first pair
-    engine
-        .process(Event::new("A"))
-        .await
-        .expect("Process A1 failed");
-    engine
-        .process(Event::new("B"))
-        .await
-        .expect("Process B1 failed");
+    engine.process(Event::new("A")).expect("Process A1 failed");
+    engine.process(Event::new("B")).expect("Process B1 failed");
 
     // Verify first output event
     let result1 = rx.try_recv();
     assert!(result1.is_ok(), "First output event should be received");
 
     // Process second pair - channel should still be open
-    engine
-        .process(Event::new("A"))
-        .await
-        .expect("Process A2 failed");
-    engine
-        .process(Event::new("B"))
-        .await
-        .expect("Process B2 failed");
+    engine.process(Event::new("A")).expect("Process A2 failed");
+    engine.process(Event::new("B")).expect("Process B2 failed");
 
     // Verify second output event - this would fail if channel was closed
     let result2 = rx.try_recv();
@@ -566,8 +554,8 @@ async fn test_regression_sequence_output_channel() {
 // Electrical Consumption Scenario Tests
 // =============================================================================
 
-#[tokio::test]
-async fn test_electrical_abnormal_floor_consumption() {
+#[test]
+fn test_electrical_abnormal_floor_consumption() {
     // Test using inline expression instead of user function (functions in where not yet supported)
     let program = r#"
         stream AbnormalFloor = FloorConsumption as fc
@@ -584,7 +572,7 @@ async fn test_electrical_abnormal_floor_consumption() {
         FloorConsumption { site_id: "S1", building_id: "B1", floor_id: "F2", consumption_kwh: 200.0, baseline_kwh: 90.0 }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     // Only F2 should trigger (200 > 90 * 1.5 = 135)
     assert_eq!(results.len(), 1, "Should detect one abnormal floor");
@@ -594,9 +582,9 @@ async fn test_electrical_abnormal_floor_consumption() {
     );
 }
 
-#[tokio::test]
-async fn test_electrical_multiple_buildings() {
-    let (tx, mut rx) = mpsc::channel::<Event>(100);
+#[test]
+fn test_electrical_multiple_buildings() {
+    let (tx, rx) = mpsc::channel::<Event>();
 
     let program = parse(
         r"
@@ -630,8 +618,8 @@ async fn test_electrical_multiple_buildings() {
     e2.data
         .insert("consumption_kwh".into(), varpulis_core::Value::Float(150.0));
 
-    engine.process(e1).await.expect("Process e1");
-    engine.process(e2).await.expect("Process e2");
+    engine.process(e1).expect("Process e1");
+    engine.process(e2).expect("Process e2");
 
     let mut count = 0;
     while let Ok(_) = rx.try_recv() {
@@ -641,8 +629,8 @@ async fn test_electrical_multiple_buildings() {
     assert_eq!(count, 2, "Should emit for both floors");
 }
 
-#[tokio::test]
-async fn test_electrical_consumption_spike_detection() {
+#[test]
+fn test_electrical_consumption_spike_detection() {
     // Test sequence pattern for detecting same floor readings
     let program = r#"
         stream Spike = FloorConsumption as current
@@ -658,7 +646,7 @@ async fn test_electrical_consumption_spike_detection() {
         FloorConsumption { floor_id: "F1", consumption_kwh: 250.0, baseline_kwh: 95.0 }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     // First FloorConsumption -> Second FloorConsumption should trigger
     assert_eq!(results.len(), 1, "Should detect spike sequence");
@@ -668,8 +656,8 @@ async fn test_electrical_consumption_spike_detection() {
     );
 }
 
-#[tokio::test]
-async fn test_electrical_threshold_detection() {
+#[test]
+fn test_electrical_threshold_detection() {
     // Test using inline expression (user functions in where clauses require additional work)
     let program = r#"
         stream OverThreshold = Reading
@@ -685,14 +673,14 @@ async fn test_electrical_threshold_detection() {
         Reading { value: 120.0, baseline: 100.0 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     // Only first reading (200 > 150) should trigger
     assert_eq!(results.len(), 1, "Should detect one over-threshold reading");
 }
 
-#[tokio::test]
-async fn test_user_function_in_where_clause() {
+#[test]
+fn test_user_function_in_where_clause() {
     // Test that user-defined functions work in .where() clauses
     let program = r#"
         fn is_high(value: float, threshold: float) -> bool:
@@ -712,7 +700,7 @@ async fn test_user_function_in_where_clause() {
         Measurement { value: 150.0, threshold: 100.0 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     // First: 100 > 60 (30*2) = true -> emit
     // Second: 50 > 60 = false -> no emit
@@ -724,8 +712,8 @@ async fn test_user_function_in_where_clause() {
     );
 }
 
-#[tokio::test]
-async fn test_builtin_functions_in_where() {
+#[test]
+fn test_builtin_functions_in_where() {
     let program = r#"
         stream AbsCheck = Reading
             .where(abs(delta) > 10.0)
@@ -739,7 +727,7 @@ async fn test_builtin_functions_in_where() {
         Reading { delta: 25.0 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     // abs(5) = 5 > 10 = false
     // abs(-15) = 15 > 10 = true
@@ -752,8 +740,8 @@ async fn test_builtin_functions_in_where() {
     );
 }
 
-#[tokio::test]
-async fn test_nested_function_calls() {
+#[test]
+fn test_nested_function_calls() {
     let program = r#"
         fn add_margin(x: float, pct: float) -> float:
             x * (1.0 + pct / 100.0)
@@ -768,7 +756,7 @@ async fn test_nested_function_calls() {
         Price { current: 104.0, base: 100.0, margin_pct: 5.0 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     // 110 > 100 * 1.05 = 105 -> true
     // 104 > 105 = false
@@ -779,8 +767,8 @@ async fn test_nested_function_calls() {
 // Negation (.not) Tests
 // =============================================================================
 
-#[tokio::test]
-async fn test_sequence_negation_cancels_match() {
+#[test]
+fn test_sequence_negation_cancels_match() {
     // Order -> Payment should match, but Order -> Cancellation -> Payment should not
     let program = r#"
         stream OrderPayment = Order as order
@@ -795,14 +783,14 @@ async fn test_sequence_negation_cancels_match() {
         Payment { order_id: 1 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     // The Cancellation should invalidate the sequence
     assert_eq!(results.len(), 0, "Cancelled order should not emit");
 }
 
-#[tokio::test]
-async fn test_sequence_negation_allows_non_matching() {
+#[test]
+fn test_sequence_negation_allows_non_matching() {
     // Order -> Payment should match when Cancellation is for different order
     let program = r#"
         stream OrderPayment = Order as order
@@ -817,7 +805,7 @@ async fn test_sequence_negation_allows_non_matching() {
         Payment { order_id: 1 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     // Cancellation for order 2 should not affect order 1
     assert_eq!(
@@ -827,8 +815,8 @@ async fn test_sequence_negation_allows_non_matching() {
     );
 }
 
-#[tokio::test]
-async fn test_sequence_without_negation() {
+#[test]
+fn test_sequence_without_negation() {
     // Verify normal sequence works without .not()
     let program = r#"
         stream OrderPayment = Order as order
@@ -842,7 +830,7 @@ async fn test_sequence_without_negation() {
         Payment { order_id: 1 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     // Without .not(), the sequence should complete
     assert_eq!(
@@ -856,8 +844,8 @@ async fn test_sequence_without_negation() {
 // EmitExpr with Calculated Expressions Tests
 // =============================================================================
 
-#[tokio::test]
-async fn test_emit_with_function_call() {
+#[test]
+fn test_emit_with_function_call() {
     let program = r"
         fn calculate_tax(amount: float, rate: float) -> float:
             amount * rate / 100.0
@@ -874,7 +862,7 @@ async fn test_emit_with_function_call() {
         Sale { id: "S1", amount: 100.0, tax_rate: 20.0 }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     assert_eq!(results.len(), 1);
     // Tax should be 100 * 20 / 100 = 20
@@ -885,8 +873,8 @@ async fn test_emit_with_function_call() {
     }
 }
 
-#[tokio::test]
-async fn test_emit_with_builtin_function() {
+#[test]
+fn test_emit_with_builtin_function() {
     let program = r"
         stream AbsoluteValues = Measurement
             .emit(
@@ -899,7 +887,7 @@ async fn test_emit_with_builtin_function() {
         Measurement { id: "M1", reading: -42.5 }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     assert_eq!(results.len(), 1);
     if let Some(varpulis_core::Value::Float(val)) = results[0].data.get("abs_value") {
@@ -912,8 +900,8 @@ async fn test_emit_with_builtin_function() {
     }
 }
 
-#[tokio::test]
-async fn test_emit_with_arithmetic_expression() {
+#[test]
+fn test_emit_with_arithmetic_expression() {
     let program = r"
         stream PriceWithDiscount = Product
             .emit(
@@ -926,7 +914,7 @@ async fn test_emit_with_arithmetic_expression() {
         Product { id: "P1", price: 100.0, discount: 25.0 }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     assert_eq!(results.len(), 1);
     // Final price should be 100 * (1 - 0.25) = 75
@@ -944,8 +932,8 @@ async fn test_emit_with_arithmetic_expression() {
 // MERGE STREAM INTEGRATION TESTS
 // ============================================================================
 
-#[tokio::test]
-async fn test_merge_stream_basic() {
+#[test]
+fn test_merge_stream_basic() {
     let program = r#"
         stream BuildingMetrics = merge(
             stream S1 = SensorEvent .where(sensor_id == "S1"),
@@ -965,14 +953,14 @@ async fn test_merge_stream_basic() {
         SensorEvent { sensor_id: "S3", temperature: 21.5 }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     // S1, S2, S3 should pass (3 alerts), S4 should be filtered out
     assert_eq!(results.len(), 3, "Only S1, S2, S3 should pass merge filter");
 }
 
-#[tokio::test]
-async fn test_merge_with_window_and_aggregation() {
+#[test]
+fn test_merge_with_window_and_aggregation() {
     let program = r#"
         stream BuildingMetrics = merge(
             stream S1 = SensorEvent .where(sensor_id == "S1"),
@@ -998,7 +986,7 @@ async fn test_merge_with_window_and_aggregation() {
         SensorEvent { sensor_id: "S2", temperature: 23.0 }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     // Window may or may not have closed depending on timing
     // Just verify we can process without errors
@@ -1008,8 +996,8 @@ async fn test_merge_with_window_and_aggregation() {
     );
 }
 
-#[tokio::test]
-async fn test_count_distinct_aggregation() {
+#[test]
+fn test_count_distinct_aggregation() {
     let program = r"
         stream SensorStats = SensorEvent
             .window(1m)
@@ -1032,7 +1020,7 @@ async fn test_count_distinct_aggregation() {
         SensorEvent { sensor_id: "S1", temperature: 24.0 }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     // Verify the stream processes without error
     // Full window test would require time manipulation
@@ -1043,8 +1031,8 @@ async fn test_count_distinct_aggregation() {
 // PATTERN MATCHING INTEGRATION TESTS
 // ============================================================================
 
-#[tokio::test]
-async fn test_pattern_simple_count() {
+#[test]
+fn test_pattern_simple_count() {
     let program = r#"
         stream HighVolumeAlert = Trade
             .window(1m)
@@ -1062,7 +1050,7 @@ async fn test_pattern_simple_count() {
         Trade { symbol: "AAPL", price: 153.0, amount: 4000 }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     // Pattern should match when we have > 3 events
     // This depends on window behavior
@@ -1073,8 +1061,8 @@ async fn test_pattern_simple_count() {
 // BUILDING METRICS COMPREHENSIVE TEST
 // ============================================================================
 
-#[tokio::test]
-async fn test_building_metrics_comprehensive() {
+#[test]
+fn test_building_metrics_comprehensive() {
     let program = r#"
         stream BuildingMetrics = merge(
             stream S1 = SensorEvent .where(sensor_id == "S1"),
@@ -1099,7 +1087,7 @@ async fn test_building_metrics_comprehensive() {
         SensorEvent { sensor_id: "S3", temperature: 21.5 }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     // S1: 2 events, S2: 2 events, S3: 2 events = 6 total
     // S4 and S5 should be filtered out
@@ -1139,7 +1127,7 @@ fn test_pattern_sequence_shaped_bodies_are_refused_at_load() {
         let source =
             format!("stream S = EventA\n    .pattern(p: {body})\n    .emit(alert_type: \"x\")\n");
         let program = parse(&source).expect("Failed to parse program");
-        let (tx, _rx) = mpsc::channel::<Event>(1);
+        let (tx, _rx) = mpsc::channel::<Event>();
         let mut engine = Engine::new(tx);
         let err = engine
             .load(&program)
@@ -1152,88 +1140,10 @@ fn test_pattern_sequence_shaped_bodies_are_refused_at_load() {
 // .to() CONNECTOR ROUTING INTEGRATION TESTS
 // =============================================================================
 
-/// Helper to run a scenario with .to() file connector and return (output_events, file_contents)
-async fn run_scenario_with_file_sink(
-    program_source: &str,
-    events_source: &str,
-    output_path: &std::path::Path,
-) -> (Vec<Event>, String) {
-    let (tx, mut rx) = mpsc::channel::<Event>(100);
-
-    let program = parse(program_source).expect("Failed to parse program");
-    let mut engine = Engine::new(tx);
-    engine.load(&program).expect("Failed to load program");
-
-    let events = EventFileParser::parse(events_source).expect("Failed to parse events");
-
-    for timed_event in events {
-        engine
-            .process(timed_event.event)
-            .await
-            .expect("Failed to process event");
-    }
-
-    // Collect output events from the channel
-    let mut results = Vec::new();
-    while let Ok(event) = rx.try_recv() {
-        results.push(event);
-    }
-
-    // Read file sink output
-    let file_contents = std::fs::read_to_string(output_path).unwrap_or_default();
-
-    results_and_file(results, file_contents)
-}
-
-const fn results_and_file(results: Vec<Event>, file_contents: String) -> (Vec<Event>, String) {
-    (results, file_contents)
-}
-
-#[tokio::test]
-async fn test_to_file_connector_basic() {
-    let dir = tempfile::tempdir().unwrap();
-    let output_path = dir.path().join("output.jsonl");
-    let output_path_str = output_path.to_str().unwrap().replace('\\', "/");
-
-    let program = format!(
-        r#"
-        connector FileOut = file(path: "{output_path_str}")
-
-        stream HighTemp = SensorReading
-            .where(temperature > 30.0)
-            .emit(status: "hot", temp: temperature)
-            .to(FileOut)
-    "#
-    );
-
-    let events = r#"
-        SensorReading { temperature: 25.0, zone: "A" }
-        SensorReading { temperature: 35.0, zone: "B" }
-        SensorReading { temperature: 40.0, zone: "C" }
-        SensorReading { temperature: 28.0, zone: "D" }
-    "#;
-
-    let (results, file_contents) =
-        run_scenario_with_file_sink(&program, events, &output_path).await;
-
-    // Two events pass the filter (35.0 and 40.0)
-    assert_eq!(results.len(), 2, "Should emit 2 output events");
-
-    // File sink should have received the same 2 events
-    let lines: Vec<&str> = file_contents.lines().collect();
-    assert_eq!(lines.len(), 2, "File should contain 2 JSON lines");
-
-    // Verify file content is valid JSON with expected fields
-    for line in &lines {
-        let json: serde_json::Value = serde_json::from_str(line).expect("Should be valid JSON");
-        assert_eq!(json["status"], "hot");
-    }
-}
-
 /// `.to()` with an undeclared connector: `varpulis check` refuses it
 /// (E030), and so does the engine; it loaded, and sent nothing there.
-#[tokio::test]
-async fn test_to_connector_not_found() {
+#[test]
+fn test_to_connector_not_found() {
     let program = parse(
         r#"
         stream Output = SensorReading
@@ -1243,7 +1153,7 @@ async fn test_to_connector_not_found() {
     "#,
     )
     .expect("parse");
-    let (tx, _rx) = mpsc::channel(8);
+    let (tx, _rx) = mpsc::channel();
     let err = Engine::new(tx).load(&program).unwrap_err().to_string();
     assert!(
         err.contains("E030") && err.contains("NonExistentConnector"),
@@ -1251,8 +1161,8 @@ async fn test_to_connector_not_found() {
     );
 }
 
-#[tokio::test]
-async fn test_to_console_connector() {
+#[test]
+fn test_to_console_connector() {
     // Console connector should work without errors
     let program = r#"
         connector ConsoleOut = console()
@@ -1268,7 +1178,7 @@ async fn test_to_console_connector() {
         SensorReading { temperature: 40.0, zone: "B" }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     // Both events pass filter and should be emitted
     assert_eq!(results.len(), 2, "Should emit 2 output events");
@@ -1280,123 +1190,16 @@ async fn test_to_console_connector() {
     }
 }
 
-#[tokio::test]
-async fn test_to_file_connector_with_sequence() {
-    let dir = tempfile::tempdir().unwrap();
-    let output_path = dir.path().join("seq_output.jsonl");
-    let output_path_str = output_path.to_str().unwrap().replace('\\', "/");
-
-    let program = format!(
-        r#"
-        connector SeqFile = file(path: "{output_path_str}")
-
-        stream OrderPayment = Order as order
-            -> Payment where order_id == order.id as payment
-            .emit(status: "matched", order_id: order.id)
-            .to(SeqFile)
-    "#
-    );
-
-    let events = r"
-        Order { id: 1 }
-        Payment { order_id: 1, amount: 100.0 }
-        Order { id: 2 }
-        Payment { order_id: 2, amount: 200.0 }
-    ";
-
-    let (results, file_contents) =
-        run_scenario_with_file_sink(&program, events, &output_path).await;
-
-    // Two sequences matched
-    assert_eq!(results.len(), 2, "Should match 2 order-payment sequences");
-
-    // File should also contain 2 events
-    let lines: Vec<&str> = file_contents.lines().collect();
-    assert_eq!(
-        lines.len(),
-        2,
-        "File should contain 2 matched sequence events"
-    );
-
-    for line in &lines {
-        let json: serde_json::Value = serde_json::from_str(line).expect("Should be valid JSON");
-        assert_eq!(json["status"], "matched");
-    }
-}
-
-#[tokio::test]
-async fn test_to_multiple_connectors() {
-    let dir = tempfile::tempdir().unwrap();
-    let path1 = dir.path().join("out1.jsonl");
-    let path2 = dir.path().join("out2.jsonl");
-    let path1_str = path1.to_str().unwrap().replace('\\', "/");
-    let path2_str = path2.to_str().unwrap().replace('\\', "/");
-
-    let program = format!(
-        r#"
-        connector File1 = file(path: "{path1_str}")
-        connector File2 = file(path: "{path2_str}")
-
-        stream Output = SensorReading
-            .where(temperature > 30.0)
-            .emit(status: "hot", temp: temperature)
-            .to(File1)
-            .to(File2)
-    "#
-    );
-
-    let events = r"
-        SensorReading { temperature: 35.0 }
-        SensorReading { temperature: 40.0 }
-    ";
-
-    let (tx, mut rx) = mpsc::channel::<Event>(100);
-    let parsed = parse(&program).expect("Failed to parse program");
-    let mut engine = Engine::new(tx);
-    engine.load(&parsed).expect("Failed to load program");
-
-    let parsed_events = EventFileParser::parse(events).expect("Failed to parse events");
-    for timed_event in parsed_events {
-        engine
-            .process(timed_event.event)
-            .await
-            .expect("Failed to process event");
-    }
-
-    let mut results = Vec::new();
-    while let Ok(event) = rx.try_recv() {
-        results.push(event);
-    }
-
-    assert_eq!(results.len(), 2, "Should emit 2 output events");
-
-    // Both files should have the same 2 events
-    let file1_contents = std::fs::read_to_string(&path1).unwrap_or_default();
-    let file2_contents = std::fs::read_to_string(&path2).unwrap_or_default();
-
-    let lines1: Vec<&str> = file1_contents.lines().collect();
-    let lines2: Vec<&str> = file2_contents.lines().collect();
-
-    assert_eq!(lines1.len(), 2, "File1 should contain 2 events");
-    assert_eq!(lines2.len(), 2, "File2 should contain 2 events");
-}
-
-#[tokio::test]
-async fn test_to_does_not_consume_events() {
-    // .to() is a side-effect: events should continue flowing to the output channel
-    let dir = tempfile::tempdir().unwrap();
-    let output_path = dir.path().join("passthrough.jsonl");
-    let output_path_str = output_path.to_str().unwrap().replace('\\', "/");
-
-    let program = format!(
-        r#"
-        connector FileOut = file(path: "{output_path_str}")
+#[test]
+fn test_to_does_not_consume_events() {
+    // `.to()` names where the host sends the results: they reach the output
+    let program = r#"
+        connector FileOut = file(path: "passthrough.jsonl")
 
         stream Output = SensorReading
             .emit(value: temperature)
             .to(FileOut)
-    "#
-    );
+    "#;
 
     let events = r"
         SensorReading { temperature: 10.0 }
@@ -1404,118 +1207,11 @@ async fn test_to_does_not_consume_events() {
         SensorReading { temperature: 30.0 }
     ";
 
-    let (results, file_contents) =
-        run_scenario_with_file_sink(&program, events, &output_path).await;
+    let results = run_scenario(program, events);
 
-    // All 3 events should reach both the output channel and the file
     assert_eq!(
         results.len(),
         3,
         "All events should pass through to output channel"
     );
-
-    let lines: Vec<&str> = file_contents.lines().collect();
-    assert_eq!(lines.len(), 3, "All events should also be written to file");
-}
-
-#[tokio::test]
-async fn test_to_with_filter_only_matching_events() {
-    let dir = tempfile::tempdir().unwrap();
-    let output_path = dir.path().join("filtered.jsonl");
-    let output_path_str = output_path.to_str().unwrap().replace('\\', "/");
-
-    let program = format!(
-        r#"
-        connector FilteredOut = file(path: "{output_path_str}")
-
-        stream CriticalOnly = SensorReading
-            .where(temperature > 50.0)
-            .emit(severity: "critical", temp: temperature)
-            .to(FilteredOut)
-    "#
-    );
-
-    let events = r"
-        SensorReading { temperature: 25.0 }
-        SensorReading { temperature: 55.0 }
-        SensorReading { temperature: 30.0 }
-        SensorReading { temperature: 60.0 }
-        SensorReading { temperature: 45.0 }
-    ";
-
-    let (results, file_contents) =
-        run_scenario_with_file_sink(&program, events, &output_path).await;
-
-    // Only 2 events (55.0 and 60.0) pass the filter
-    assert_eq!(results.len(), 2, "Only 2 events should pass filter");
-
-    let lines: Vec<&str> = file_contents.lines().collect();
-    assert_eq!(lines.len(), 2, "File should only contain filtered events");
-
-    for line in &lines {
-        let json: serde_json::Value = serde_json::from_str(line).expect("Should be valid JSON");
-        assert_eq!(json["severity"], "critical");
-    }
-}
-
-#[tokio::test]
-async fn test_to_connector_reload() {
-    let dir = tempfile::tempdir().unwrap();
-    let path_v1 = dir.path().join("v1.jsonl");
-    let path_v2 = dir.path().join("v2.jsonl");
-    let path_v1_str = path_v1.to_str().unwrap().replace('\\', "/");
-    let path_v2_str = path_v2.to_str().unwrap().replace('\\', "/");
-
-    // Initial program
-    let program_v1 = format!(
-        r#"
-        connector Output = file(path: "{path_v1_str}")
-
-        stream Temps = SensorReading
-            .emit(temp: temperature)
-            .to(Output)
-    "#
-    );
-
-    // Reloaded program with different file
-    let program_v2 = format!(
-        r#"
-        connector Output = file(path: "{path_v2_str}")
-
-        stream Temps = SensorReading
-            .emit(temp: temperature)
-            .to(Output)
-    "#
-    );
-
-    let (tx, mut rx) = mpsc::channel::<Event>(100);
-    let parsed_v1 = parse(&program_v1).expect("Failed to parse v1");
-    let mut engine = Engine::new(tx);
-    engine.load(&parsed_v1).expect("Failed to load v1");
-
-    // Process event with v1
-    let event1 =
-        varpulis_runtime::event::Event::new("SensorReading").with_field("temperature", 25.0);
-    engine.process(event1).await.unwrap();
-
-    // Reload with v2
-    let parsed_v2 = parse(&program_v2).expect("Failed to parse v2");
-    engine.reload(&parsed_v2).unwrap();
-
-    // Process event with v2
-    let event2 =
-        varpulis_runtime::event::Event::new("SensorReading").with_field("temperature", 35.0);
-    engine.process(event2).await.unwrap();
-
-    // Drain output channel
-    while let Ok(_) = rx.try_recv() {}
-
-    // v1 file should have 1 event, v2 file should have 1 event
-    let v1_contents = std::fs::read_to_string(&path_v1).unwrap_or_default();
-    let v1_count = v1_contents.lines().filter(|l| !l.is_empty()).count();
-    let v2_contents = std::fs::read_to_string(&path_v2).unwrap_or_default();
-    let v2_count = v2_contents.lines().filter(|l| !l.is_empty()).count();
-
-    assert_eq!(v1_count, 1, "v1 file should have 1 event");
-    assert_eq!(v2_count, 1, "v2 file should have 1 event");
 }

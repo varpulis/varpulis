@@ -148,8 +148,8 @@ stream EnrichedTrade = left_join(Trades, Quotes)
     .emit(symbol: symbol, trade_price: trade_price, bid: bid, ask: ask)
 ```
 
-Joins run on the asynchronous engine only: the synchronous path (`Program`,
-`varpulis check`, `varpulis simulate`) refuses them at load (E105). Each Trade
+`varpulis-runtime`'s own `Engine` runs this join; `Program`, `varpulis check`
+and `varpulis simulate` refuse a join at load (E105). Each Trade
 comes out at once, with the latest Quote of its symbol from the 5 seconds
 before it when there is one. A Quote is matched with the latest Trade of its
 symbol alone, so a Trade comes out again with each Quote of its symbol in the
@@ -297,9 +297,8 @@ For security teams writing detection rules, **the line-count and maintenance gap
 - **Single Rust binary, ~15 MB.** No JVM, no Postgres, no external metadata store. Run from a laptop or as a container, scale out via the built-in Coordinator/Workers cluster mode.
 - **SASE+ NFA pattern engine.** Sequences, Kleene closures, negation, partition_by, and temporal windows are first-class — no UDFs required.
 - **Forecasting built in.** `.forecast()` uses Probabilistic Suffix Trees + Hawkes process intensity to predict pattern completion before the final event arrives. Unique among open-source streaming engines.
-- **Connectors as crates.** Build a minimal binary with `--features mqtt,kafka` or include all 20+ connectors in the default release.
-- **State backends**: in-memory, RocksDB, S3 (object-storage checkpoints with optional zstd compression).
-- **Async checkpoint barriers** (Chandy-Lamport), exactly-once sink delivery (Kafka 2PC), dynamic rescaling.
+- **No connector of its own.** The engine is a library that opens no socket; the host that embeds it, [Vejas](https://github.com/cpoder/vejas), owns the bus.
+- **State in memory**, given to the host as a snapshot and restored from one. The host stores the bytes and delivers the results: in Vejas, a snapshot every few seconds and at-least-once delivery.
 
 ### Timeplus Proton
 
@@ -323,11 +322,11 @@ For security teams writing detection rules, **the line-count and maintenance gap
 | **Tumbling / hopping / session windows** | Yes | Yes |
 | **ASOF join** | Via left join + within | **Native `ASOF JOIN`** |
 | **Range / temporal join** | Via `within` clause | **Native `date_diff_within`** |
-| **Lookup / enrichment joins** | `.enrich()` operator | Dictionary joins |
+| **Lookup / enrichment joins** | The host enriches the event before feeding it | Dictionary joins |
 | **SQL surface** | VPL is purpose-built; SQL is not the goal | **1000+ ClickHouse functions** |
 | **Stateful UDFs** | VPL functions, ONNX scoring, WASM UDFs | **JS, Python, SQL, HTTP UDFs** |
 | **Watermarks** | Yes | Yes |
-| **Exactly-once sink delivery** | Kafka 2PC | Not documented in OSS |
+| **Exactly-once sink delivery** | No: at least once, in Vejas | Not documented in OSS |
 | **OSS clustering** | Yes | **Enterprise only** |
 | **Hot historical replay** | Per stream | **`table(stream)` is first-class** |
 | **Vendor independence** | Single-vendor open source | OSS + Timeplus Enterprise/Cloud |

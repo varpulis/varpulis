@@ -4,11 +4,10 @@ Shared event generator for Proton vs Varpulis benchmarks.
 
 Produces TWO files per scenario from the same underlying data:
   - <scenario>.flat.jsonl  — flat JSONL for Proton's JSONEachRow ingestion
-  - <scenario>.varp.jsonl  — Varpulis nested format ({"event_type": ..., "data": {...}})
+  - <scenario>.varp.jsonl  — the same JSONL for Varpulis, with `@timestamp`
 
-The data content is identical; only the serialization layout differs. Both
-engines pay their own parse cost, which is correct (parsing is part of the
-engine's job).
+The data content is identical. Both engines pay their own parse cost, which is
+correct (parsing is part of the engine's job).
 
 Usage:
     python3 generate_events.py <scenario> <count> <output_dir>
@@ -87,10 +86,10 @@ SCENARIOS = {
 
 
 def write_files(scenario, count, out_dir):
-    """Write two files (same data, different layouts):
-      - <scenario>.flat.jsonl  for Proton/Arroyo (flat fields, ts as int64 millis)
-      - <scenario>.varp.jsonl  for Varpulis (nested under "data", with @timestamp
-                                            in RFC3339 so Varpulis preserves event-time)
+    """Write two files (same data, both flat):
+      - <scenario>.flat.jsonl  for Proton/Arroyo (ts as int64 millis)
+      - <scenario>.varp.jsonl  for Varpulis (the same, with the event's time in
+                               RFC 3339 under @timestamp as well)
     """
     from datetime import datetime, timezone
     out_dir = Path(out_dir)
@@ -109,9 +108,8 @@ def write_files(scenario, count, out_dir):
             # the matching `event` declaration.
             flat_evt = {"event_type": event_type, **payload}
             flat.write(json.dumps(flat_evt) + "\n")
-            # Varpulis nested format. Add @timestamp (RFC3339) so Varpulis's
-            # event_file parser preserves event-time instead of stamping with
-            # wall-clock — required for time-based windows to advance.
+            # Varpulis reads the event's time from `@timestamp`, before `ts`.
+            varp_evt = flat_evt
             ts_ms = payload.get("ts", 0)
             if ts_ms:
                 rfc3339 = (
@@ -119,22 +117,8 @@ def write_files(scenario, count, out_dir):
                     .isoformat()
                     .replace("+00:00", "Z")
                 )
-                # Set @timestamp at the top level so the parser picks it up,
-                # AND keep it inside data for VPL field access if needed.
-                varp.write(
-                    json.dumps(
-                        {
-                            "@timestamp": rfc3339,
-                            "event_type": event_type,
-                            "data": payload,
-                        }
-                    )
-                    + "\n"
-                )
-            else:
-                varp.write(
-                    json.dumps({"event_type": event_type, "data": payload}) + "\n"
-                )
+                varp_evt = {"@timestamp": rfc3339, **flat_evt}
+            varp.write(json.dumps(varp_evt) + "\n")
     return flat_path, varp_path
 
 

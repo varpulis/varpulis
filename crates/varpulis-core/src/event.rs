@@ -2,7 +2,7 @@
 //!
 //! This module defines the core `Event` type used throughout the Varpulis
 //! streaming analytics engine. Events are the fundamental unit of data
-//! processed by streams, pattern matchers, and connectors.
+//! processed by streams and pattern matchers.
 
 use std::sync::Arc;
 

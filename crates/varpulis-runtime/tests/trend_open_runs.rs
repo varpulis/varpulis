@@ -14,7 +14,6 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use tokio::sync::mpsc;
 use varpulis_core::ast::Stmt;
 use varpulis_core::Value;
 use varpulis_runtime::codec::{deserialize, serialize, CheckpointFormat};
@@ -52,12 +51,6 @@ fn load(engine: &mut Engine, src: &str) {
     engine
         .load(&program)
         .unwrap_or_else(|e| panic!("{e}\n{src}"));
-}
-
-fn drain(rx: &mut mpsc::Receiver<Event>, out: &mut Vec<Event>) {
-    while let Ok(e) = rx.try_recv() {
-        out.push(e);
-    }
 }
 
 /// What a run of the program gave: its results in order, and where the
@@ -101,32 +94,6 @@ enum Feed {
 
 const FEEDS: [Feed; 2] = [Feed::Each, Feed::Batch];
 
-async fn run_async(src: &str, input: &[Event], feed: Feed) -> Run {
-    let (tx, mut rx) = mpsc::channel(1 << 16);
-    let mut engine = Engine::new(tx);
-    load(&mut engine, src);
-    let mut out = Vec::new();
-    let mut marks = Vec::new();
-    match feed {
-        Feed::Each => {
-            for e in input {
-                engine.process(e.clone()).await.unwrap();
-                drain(&mut rx, &mut out);
-                marks.push(out.len());
-            }
-        }
-        Feed::Batch => {
-            engine.process_batch(input.to_vec()).await.unwrap();
-            drain(&mut rx, &mut out);
-            marks.push(out.len());
-        }
-    }
-    engine.flush_end_of_input().await.unwrap();
-    drain(&mut rx, &mut out);
-    marks.push(out.len());
-    Run { out, marks }
-}
-
 fn run_sync(src: &str, input: &[Event], feed: Feed) -> Run {
     let mut engine = Engine::new_sync();
     load(&mut engine, src);
@@ -150,35 +117,15 @@ fn run_sync(src: &str, input: &[Event], feed: Feed) -> Run {
     Run { out, marks }
 }
 
-/// What `src` gives over `input` on both engines, one event at a time and
-/// in one batch: the matches of `matches`, the same on every path, and
-/// what each call gives one event at a time, the end of the input last.
-async fn on_every_path(
-    src: &str,
-    input: &[Event],
-    matches: &[&str],
-) -> (Vec<String>, Vec<Vec<String>>) {
+/// What `src` gives over `input`, one event at a time and in one batch: the
+/// matches of `matches`, the same both ways, and what each call gives one
+/// event at a time, the end of the input last.
+fn on_every_path(src: &str, input: &[Event], matches: &[&str]) -> (Vec<String>, Vec<Vec<String>>) {
     let one_by_one = run_sync(src, input, Feed::Each);
     let wanted = one_by_one.of(matches);
-    let per_call = calls(&one_by_one, matches);
-    assert_eq!(
-        calls(&run_async(src, input, Feed::Each).await, matches),
-        per_call,
-        "async, one at a time"
-    );
-    for feed in FEEDS {
-        assert_eq!(
-            run_sync(src, input, feed).of(matches),
-            wanted,
-            "sync {feed:?}"
-        );
-        assert_eq!(
-            run_async(src, input, feed).await.of(matches),
-            wanted,
-            "async {feed:?}"
-        );
-    }
-    (wanted, per_call)
+    let batch = run_sync(src, input, Feed::Batch);
+    assert_eq!(batch.of(matches), wanted, "in one batch");
+    (wanted, calls(&one_by_one, matches))
 }
 
 const T1: &str = "event T1:
@@ -238,14 +185,14 @@ fn fall_then_rise() -> Vec<i64> {
 }
 
 /// What `stream R = <pattern>` gives over `input` on every path.
-async fn gives(pattern: &str, input: &[Event]) -> Vec<String> {
-    program_gives(&format!("stream R = {pattern}\n"), input).await
+fn gives(pattern: &str, input: &[Event]) -> Vec<String> {
+    program_gives(&format!("stream R = {pattern}\n"), input)
 }
 
 /// What the stream `R` of `program` gives over `input` on every path.
-async fn program_gives(program: &str, input: &[Event]) -> Vec<String> {
+fn program_gives(program: &str, input: &[Event]) -> Vec<String> {
     let src = format!("{EVENTS}{program}");
-    on_every_path(&src, input, &["R"]).await.0
+    on_every_path(&src, input, &["R"]).0
 }
 
 /// A pattern that starts with a trend of T1, then a U1, read by `R`;
@@ -263,8 +210,8 @@ stream R = P
 /// group that the trend does not take as its first point: the 1 at 13 s,
 /// not above the 1 at 9 s, opens the run that takes the place of the 9 s
 /// one, and that run gives the match, as without the 1 at 9 s.
-#[tokio::test]
-async fn an_event_a_waiting_run_refuses_opens_the_run_that_takes_its_place() {
+#[test]
+fn an_event_a_waiting_run_refuses_opens_the_run_that_takes_its_place() {
     let t1 = |u: &str, v: i64, secs: i64| ev("T1", u, "k", v, secs);
     let patterns = [
         (
@@ -291,7 +238,7 @@ async fn an_event_a_waiting_run_refuses_opens_the_run_that_takes_its_place() {
     for (name, pattern) in patterns {
         let src = format!("{T1}{pattern}");
         let without_a = vec![t1("b", 1, 13), t1("c", 2, 15), t1("z", 0, 40)];
-        let (got, _) = on_every_path(&src, &without_a, &["R"]).await;
+        let (got, _) = on_every_path(&src, &without_a, &["R"]);
         assert_eq!(got, wanted, "{name}, without a");
         let with_a = vec![
             t1("a", 1, 9),
@@ -299,7 +246,7 @@ async fn an_event_a_waiting_run_refuses_opens_the_run_that_takes_its_place() {
             t1("c", 2, 15),
             t1("z", 0, 40),
         ];
-        let (got, _) = on_every_path(&src, &with_a, &["R"]).await;
+        let (got, _) = on_every_path(&src, &with_a, &["R"]);
         assert_eq!(got, wanted, "{name}, with a, whose run takes nothing");
     }
 }
@@ -308,8 +255,8 @@ async fn an_event_a_waiting_run_refuses_opens_the_run_that_takes_its_place() {
 /// the condition compares with the anchor (`v > s.v`) or with the closure's
 /// own alias (`v > t.v`): `g == s.g` makes the groups, and `m`'s run gives
 /// its match, as without `k`'s.
-#[tokio::test]
-async fn a_run_of_one_group_keeps_no_run_of_another_from_opening() {
+#[test]
+fn a_run_of_one_group_keeps_no_run_of_another_from_opening() {
     let t1 = |u: &str, g: &str, v: i64, secs: i64| ev("T1", u, g, v, secs);
     let pattern = |cond: &str| {
         format!(
@@ -335,17 +282,17 @@ async fn a_run_of_one_group_keeps_no_run_of_another_from_opening() {
     ];
     // The condition on `s`: `a` changes nothing.
     let on_s = format!("{T1}{}", pattern("v > s.v"));
-    assert_eq!(on_every_path(&on_s, &without_a, &["R"]).await.0, wanted);
-    assert_eq!(on_every_path(&on_s, &with_a, &["R"]).await.0, wanted);
+    assert_eq!(on_every_path(&on_s, &without_a, &["R"]).0, wanted);
+    assert_eq!(on_every_path(&on_s, &with_a, &["R"]).0, wanted);
     // The condition on `t`, its own alias.
     let on_t = format!("{T1}{}", pattern("v > t.v"));
     assert_eq!(
-        on_every_path(&on_t, &without_a, &["R"]).await.0,
+        on_every_path(&on_t, &without_a, &["R"]).0,
         wanted,
         "without a"
     );
     assert_eq!(
-        on_every_path(&on_t, &with_a, &["R"]).await.0,
+        on_every_path(&on_t, &with_a, &["R"]).0,
         wanted,
         "with a, of another group"
     );
@@ -354,8 +301,8 @@ async fn a_run_of_one_group_keeps_no_run_of_another_from_opening() {
 /// An event of another group leaves a run waiting for its trend as it is:
 /// the run keeps its place, and the run the event opens takes nothing from
 /// it.
-#[tokio::test]
-async fn a_run_waiting_for_its_trend_keeps_its_place_against_another_group() {
+#[test]
+fn a_run_waiting_for_its_trend_keeps_its_place_against_another_group() {
     let t1 = |u: &str, g: &str, v: i64, secs: i64| ev("T1", u, g, v, secs);
     let input = vec![
         t1("a", "k", 1, 9),
@@ -367,26 +314,26 @@ async fn a_run_waiting_for_its_trend_keeps_its_place_against_another_group() {
     -> all T1 where g == s.g and v > t.v as t
     .within(5s)
     .emit(u: s.u, n: count(t))";
-    assert_eq!(gives(keyed, &input).await, ["R@14000ms n=1 u=\"a\""]);
+    assert_eq!(gives(keyed, &input), ["R@14000ms n=1 u=\"a\""]);
     let partitioned = "T1 as s
     -> all T1.increasing(v) as t
     .partition_by(g)
     .within(5s)
     .emit(u: s.u, n: count(t))";
-    assert_eq!(gives(partitioned, &input).await, ["R@14000ms n=1 u=\"a\""]);
+    assert_eq!(gives(partitioned, &input), ["R@14000ms n=1 u=\"a\""]);
 }
 
 /// A fall, then a rise: the rise's run starts at its lowest point, the last
 /// event before its first point. Each point of the fall opened a run that
 /// gave way to the next, lower one.
-#[tokio::test]
-async fn a_trend_starts_at_the_last_event_before_its_first_point() {
+#[test]
+fn a_trend_starts_at_the_last_event_before_its_first_point() {
     let input = series(&fall_then_rise());
     let pattern = "T1 as s
     -> all T1.increasing(v) as t
     .emit(s: s.v, first: first(t).v, top: t.v, n: count(t))";
     assert_eq!(
-        gives(pattern, &input).await,
+        gives(pattern, &input),
         ["R@20000ms first=2 n=10 s=1 top=11"]
     );
     // `within` ends the trend as it ends its run, and the next event
@@ -396,7 +343,7 @@ async fn a_trend_starts_at_the_last_event_before_its_first_point() {
     .within(5s)
     .emit(s: s.v, first: first(t).v, top: t.v, n: count(t))";
     assert_eq!(
-        gives(within, &input).await,
+        gives(within, &input),
         [
             "R@14000ms first=2 n=5 s=1 top=6",
             "R@20000ms first=8 n=4 s=7 top=11"
@@ -408,29 +355,29 @@ async fn a_trend_starts_at_the_last_event_before_its_first_point() {
 /// first point gives way to a lower one, so the trend starts at the last
 /// event before its rise; once the trend has risen, an event that does not
 /// continue it opens no run.
-#[tokio::test]
-async fn a_pattern_that_starts_with_a_trend_starts_it_at_the_last_event_before_its_rise() {
+#[test]
+fn a_pattern_that_starts_with_a_trend_starts_it_at_the_last_event_before_its_rise() {
     let program = trend_then_u("");
     // A rise with dips: the dips open no run.
     assert_eq!(
-        program_gives(&program, &then_u(&[10, 20, 15, 30, 25, 40, 35, 50, 0])).await,
+        program_gives(&program, &then_u(&[10, 20, 15, 30, 25, 40, 35, 50, 0])),
         ["R@9000ms first=10 n=5 top=50"]
     );
     // A fall, then a rise.
     assert_eq!(
-        program_gives(&program, &then_u(&fall_then_rise())).await,
+        program_gives(&program, &then_u(&fall_then_rise())),
         ["R@21000ms first=1 n=11 top=11"]
     );
     // Two rises, the second below the first's top: its points are dips.
     assert_eq!(
-        program_gives(&program, &then_u(&[1, 2, 3, 0, 1, 2, -1])).await,
+        program_gives(&program, &then_u(&[1, 2, 3, 0, 1, 2, -1])),
         ["R@7000ms first=1 n=3 top=3"]
     );
     // `within` bounds the trend's run from its first point: the run of
     // the rise from 1 ends at 14 s, the one from 7 (15 s) does not reach
     // the U at 21 s, and the 0, a dip of the second rise, opens no run.
     assert_eq!(
-        program_gives(&trend_then_u(" within 5s"), &then_u(&fall_then_rise())).await,
+        program_gives(&trend_then_u(" within 5s"), &then_u(&fall_then_rise())),
         Vec::<String>::new()
     );
 }
@@ -439,8 +386,8 @@ async fn a_pattern_that_starts_with_a_trend_starts_it_at_the_last_event_before_i
 /// an alternative of the `or` after the trend: the alternative goes on
 /// without it. The 2 takes the place of the 3, and the trend from the 2
 /// alone reaches the `d`.
-#[tokio::test]
-async fn a_run_that_gives_way_leaves_the_alternatives_it_started() {
+#[test]
+fn a_run_that_gives_way_leaves_the_alternatives_it_started() {
     let program = "pattern P = all T1.increasing(v) as t
     -> ((U1 as u -> U1 as w) or T1 where v < 0 as d)
 stream R = P
@@ -449,37 +396,37 @@ stream R = P
     let t1 = |v: i64, secs: i64| ev("T1", "t", "k", v, secs);
     let input = vec![t1(3, 0), u1("u1", 1), t1(2, 2), t1(4, 3), t1(-1, 4)];
     assert_eq!(
-        program_gives(program, &input).await,
+        program_gives(program, &input),
         ["R@4000ms d=-1 first=2 n=2 top=4"]
     );
 }
 
 /// A rise, then a drop below its base: the base is the last event before
 /// the rise, and the dips of the rise open no run.
-#[tokio::test]
-async fn a_rise_then_a_drop_measures_the_drop_from_the_base_of_the_rise() {
+#[test]
+fn a_rise_then_a_drop_measures_the_drop_from_the_base_of_the_rise() {
     let pattern = "T1 as s
     -> all T1.increasing(v) as t
     -> T1 where v < s.v as d
     .emit(s: s.v, top: t.v, n: count(t), d: d.v)";
     assert_eq!(
-        gives(pattern, &series(&[20, 15, 25, 18, 10])).await,
+        gives(pattern, &series(&[20, 15, 25, 18, 10])),
         ["R@4000ms d=10 n=1 s=15 top=25"]
     );
     assert_eq!(
-        gives(pattern, &series(&[30, 15, 18, 20, 12])).await,
+        gives(pattern, &series(&[30, 15, 18, 20, 12])),
         ["R@4000ms d=12 n=2 s=15 top=20"]
     );
     assert_eq!(
-        gives(pattern, &series(&[10, 20, 15, 30, 25, 40, 5])).await,
+        gives(pattern, &series(&[10, 20, 15, 30, 25, 40, 5])),
         ["R@6000ms d=5 n=3 s=10 top=40"]
     );
 }
 
 /// The event that ends a trend is not in it: under `.stnm()` it opens the
 /// next run, as under the default.
-#[tokio::test]
-async fn under_stnm_the_event_that_ends_a_trend_opens_the_next_run() {
+#[test]
+fn under_stnm_the_event_that_ends_a_trend_opens_the_next_run() {
     for strategy in ["", "\n    .stnm()"] {
         let pattern = format!(
             "T1 as s
@@ -487,7 +434,7 @@ async fn under_stnm_the_event_that_ends_a_trend_opens_the_next_run() {
     .emit(s: s.v, top: t.v, n: count(t))"
         );
         assert_eq!(
-            gives(&pattern, &series(&[10, 20, 15, 30, 25, 40, 35, 50, 0])).await,
+            gives(&pattern, &series(&[10, 20, 15, 30, 25, 40, 35, 50, 0])),
             [
                 "R@2000ms n=1 s=10 top=20",
                 "R@4000ms n=1 s=15 top=30",
@@ -497,7 +444,7 @@ async fn under_stnm_the_event_that_ends_a_trend_opens_the_next_run() {
             "{strategy:?}"
         );
         assert_eq!(
-            gives(&pattern, &series(&[1, 2, 3, 0, 1, 2, -1])).await,
+            gives(&pattern, &series(&[1, 2, 3, 0, 1, 2, -1])),
             ["R@3000ms n=2 s=1 top=3", "R@6000ms n=2 s=0 top=2"],
             "{strategy:?}"
         );
@@ -509,25 +456,25 @@ async fn under_stnm_the_event_that_ends_a_trend_opens_the_next_run() {
 /// `v < s.v + 10`, the 12 rises from the 5, not from the 10 before it. The
 /// 16, too far above the 5, is not the trend's first point: it becomes the
 /// base, and a 20 rises from it, a 14 does not.
-#[tokio::test]
-async fn a_condition_on_the_anchor_reads_the_last_event_before_the_trend() {
+#[test]
+fn a_condition_on_the_anchor_reads_the_last_event_before_the_trend() {
     let pattern = "T1 as s
     -> all T1 where v > t.v and v < s.v + 10 as t
     .emit(s: s.v, top: t.v, n: count(t))";
     assert_eq!(
-        gives(pattern, &series(&[10, 5, 12, 0])).await,
+        gives(pattern, &series(&[10, 5, 12, 0])),
         ["R@3000ms n=1 s=5 top=12"]
     );
     assert_eq!(
-        gives(pattern, &series(&[10, 5, 16, 0])).await,
+        gives(pattern, &series(&[10, 5, 16, 0])),
         Vec::<String>::new()
     );
     assert_eq!(
-        gives(pattern, &series(&[10, 5, 16, 20, 0])).await,
+        gives(pattern, &series(&[10, 5, 16, 20, 0])),
         ["R@4000ms n=1 s=16 top=20"]
     );
     assert_eq!(
-        gives(pattern, &series(&[10, 5, 16, 14, 0])).await,
+        gives(pattern, &series(&[10, 5, 16, 14, 0])),
         Vec::<String>::new()
     );
 }
@@ -536,8 +483,8 @@ async fn a_condition_on_the_anchor_reads_the_last_event_before_the_trend() {
 /// each event that starts the pattern opens a run, whatever runs are open,
 /// and each run takes its own anchor and trend. The trend's comparison
 /// reads no event of another type, though it carries the field compared.
-#[tokio::test]
-async fn an_event_of_another_type_opens_its_run_while_a_trend_lasts() {
+#[test]
+fn an_event_of_another_type_opens_its_run_while_a_trend_lasts() {
     let pattern = "U1 as a
     -> T1 as s
     -> all T1.increasing(v) as t
@@ -554,7 +501,7 @@ async fn an_event_of_another_type_opens_its_run_while_a_trend_lasts() {
         t1(0, 6),
     ];
     assert_eq!(
-        gives(pattern, &input).await,
+        gives(pattern, &input),
         [
             "R@6000ms a=\"a0\" n=3 s=1 top=4",
             "R@6000ms a=\"a1\" n=1 s=3 top=4"
@@ -567,8 +514,8 @@ async fn an_event_of_another_type_opens_its_run_while_a_trend_lasts() {
 /// after the 5, becomes its anchor, and the run keeps its first steps. The
 /// 5 and the 3 also open runs at the first step, as every event that
 /// starts the pattern does, and those wait for a U1.
-#[tokio::test]
-async fn a_run_past_the_first_step_takes_its_new_anchor_in_place() {
+#[test]
+fn a_run_past_the_first_step_takes_its_new_anchor_in_place() {
     let pattern = "T1 as a
     -> U1 as u
     -> T1 as s
@@ -576,7 +523,7 @@ async fn a_run_past_the_first_step_takes_its_new_anchor_in_place() {
     .emit(a: a.v, s: s.v, top: t.v, n: count(t))";
     let t1 = |v: i64, secs: i64| ev("T1", "t", "k", v, secs);
     let input = vec![t1(1, 0), u1("u", 1), t1(5, 2), t1(3, 3), t1(7, 4), t1(0, 5)];
-    assert_eq!(gives(pattern, &input).await, ["R@5000ms a=1 n=1 s=3 top=7"]);
+    assert_eq!(gives(pattern, &input), ["R@5000ms a=1 n=1 s=3 top=7"]);
 }
 
 /// The statements without a value `losses` counts.
@@ -1075,34 +1022,26 @@ fn through_every_entry(src: &str, input: &[Event], in_order: bool) -> (Vec<Strin
 }
 
 /// `src` gives `wanted` over `input` on every way in, and holds at most
-/// `most_runs` runs after any event: on both engines of the runtime, one
-/// event at a time and in one batch; restored from a snapshot after any
-/// number of events (every few events of a long input); and, for a program
-/// that declares no function, through each entry of the engine itself,
-/// with the predicate index and without, on the events' time and, for an
-/// input in time order and a program without a watermark, on the clock's.
-/// The runs the runtime holds at the end of the input.
-async fn case(
-    src: &str,
-    input: &[Event],
-    in_order: bool,
-    wanted: &[&str],
-    most_runs: usize,
-) -> usize {
+/// `most_runs` runs after any event: through the runtime, one event at a
+/// time and in one batch; restored from a snapshot after any number of
+/// events (every few events of a long input); and, for a program that
+/// declares no function, through each entry of the engine itself, with the
+/// predicate index and without, on the events' time and, for an input in
+/// time order and a program without a watermark, on the clock's. The runs
+/// the runtime holds at the end of the input.
+fn case(src: &str, input: &[Event], in_order: bool, wanted: &[&str], most_runs: usize) -> usize {
     let mut wanted: Vec<String> = wanted.iter().map(|w| w.to_string()).collect();
     wanted.sort();
     let mut one_by_one = Vec::new();
     for feed in FEEDS {
-        let sync = numbered_of(&run_sync(src, input, feed).out);
-        let concurrent = numbered_of(&run_async(src, input, feed).await.out);
-        assert_eq!(sync, concurrent, "{feed:?}\n{src}");
-        let mut sorted = sync.clone();
+        let given = numbered_of(&run_sync(src, input, feed).out);
+        let mut sorted = given.clone();
         sorted.sort();
         assert_eq!(sorted, wanted, "{feed:?}\n{src}");
         if feed == Feed::Each {
-            one_by_one = sync;
+            one_by_one = given;
         } else {
-            assert_eq!(sync, one_by_one, "one batch\n{src}");
+            assert_eq!(given, one_by_one, "one batch\n{src}");
         }
     }
     let mut engine = Engine::new_sync();
@@ -1145,8 +1084,8 @@ stream R = P
 /// base, and it opens no run. The 0 stamped at 15 s, while the trend's
 /// latest point is at 30 s, and the 7 stamped at 5 s, before the base at
 /// 10 s, are in no match.
-#[tokio::test]
-async fn an_event_stamped_before_its_group_s_run_opens_no_run() {
+#[test]
+fn an_event_stamped_before_its_group_s_run_opens_no_run() {
     let rise = vec![
         reading(0, 10, 1),
         reading(1, 20, 2),
@@ -1156,10 +1095,10 @@ async fn an_event_stamped_before_its_group_s_run_opens_no_run() {
     ];
     let mut ends = rise.clone();
     ends.push(reading(5, 50, 0));
-    case(FINAL_TREND, &ends, false, &["s=0 ts=[1,2,4]"], 1).await;
+    case(FINAL_TREND, &ends, false, &["s=0 ts=[1,2,4]"], 1);
     let mut followed = rise;
     followed.push(numbered_event("U1", 5, 50));
-    case(FOLLOWED_TREND, &followed, false, &["s=0 ts=[1,2,4] x=5"], 1).await;
+    case(FOLLOWED_TREND, &followed, false, &["s=0 ts=[1,2,4] x=5"], 1);
     let before_the_first_point = [
         reading(0, 10, 5),
         reading(1, 5, 7),
@@ -1172,16 +1111,15 @@ async fn an_event_stamped_before_its_group_s_run_opens_no_run() {
         false,
         &["s=0 ts=[2] x=3"],
         1,
-    )
-    .await;
+    );
 }
 
 /// A reading without the value the trend compares, or whose value is
 /// `null`, says nothing about the trend: it neither moves the base,
 /// continues, ends nor dips the trend, and it opens no run in a group that
 /// has one.
-#[tokio::test]
-async fn an_event_without_the_compared_value_says_nothing_about_the_trend() {
+#[test]
+fn an_event_without_the_compared_value_says_nothing_about_the_trend() {
     for silent in [reading_without_v(3, 4), reading_with_null(3, 4)] {
         let input = [
             reading(0, 1, 1),
@@ -1191,10 +1129,10 @@ async fn an_event_without_the_compared_value_says_nothing_about_the_trend() {
             reading(4, 5, 4),
             numbered_event("U1", 5, 6),
         ];
-        case(FOLLOWED_TREND, &input, true, &["s=0 ts=[1,2,4] x=5"], 1).await;
+        case(FOLLOWED_TREND, &input, true, &["s=0 ts=[1,2,4] x=5"], 1);
         let mut input = input;
         input[5] = reading(5, 6, 0);
-        case(FINAL_TREND, &input, true, &["s=0 ts=[1,2,4]"], 1).await;
+        case(FINAL_TREND, &input, true, &["s=0 ts=[1,2,4]"], 1);
     }
     for silent in [reading_without_v(1, 2), reading_with_null(1, 2)] {
         let input = [
@@ -1203,7 +1141,7 @@ async fn an_event_without_the_compared_value_says_nothing_about_the_trend() {
             reading(2, 3, 6),
             numbered_event("U1", 3, 4),
         ];
-        case(FOLLOWED_TREND, &input, true, &["s=0 ts=[2] x=3"], 1).await;
+        case(FOLLOWED_TREND, &input, true, &["s=0 ts=[2] x=3"], 1);
     }
     // A rise in which every other reading has no value: one run, one match.
     let mut input: Vec<Event> = (0..40)
@@ -1218,14 +1156,14 @@ async fn an_event_without_the_compared_value_says_nothing_about_the_trend() {
     input.push(numbered_event("U1", 40, 40));
     let points: Vec<String> = (2..40).step_by(2).map(|i| i.to_string()).collect();
     let wanted = format!("s=0 ts=[{}] x=40", points.join(","));
-    case(FOLLOWED_TREND, &input, true, &[&wanted], 1).await;
+    case(FOLLOWED_TREND, &input, true, &[&wanted], 1);
 }
 
 /// An absence between the anchor and the trend changes nothing: the 3,
 /// which the trend does not take after the 5, becomes the base, and the
 /// absence is watched from it.
-#[tokio::test]
-async fn an_absence_before_the_trend_lets_its_base_move() {
+#[test]
+fn an_absence_before_the_trend_lets_its_base_move() {
     let src = "pattern P = T1 as s -> NOT X1 -> all T1.increasing(v) as t -> U1 as x within 1m
 stream R = P
     .emit(s: s.i, ts: collect(t.i), x: x.i)
@@ -1236,7 +1174,7 @@ stream R = P
         reading(2, 3, 6),
         numbered_event("U1", 3, 4),
     ];
-    case(src, &input, true, &["s=1 ts=[2] x=3"], 1).await;
+    case(src, &input, true, &["s=1 ts=[2] x=3"], 1);
     // Past the first step, the run watches the absence from its new
     // anchor: an X1 stamped between the 5 and the 3 that took its place is
     // before the anchor, and leaves the run as it is.
@@ -1252,14 +1190,14 @@ stream R = P
         reading(4, 5, 6),
         numbered_event("U1", 5, 6),
     ];
-    case(src, &input, false, &["p=0 s=2 ts=[4] x=5"], 1).await;
+    case(src, &input, false, &["p=0 s=2 ts=[4] x=5"], 1);
 }
 
 /// While the trend lasts, an event of its group that another part of its
 /// condition refuses (`ok == 1`) does not continue it: in a trend followed
 /// by a step, it is a dip, which opens no run.
-#[tokio::test]
-async fn an_event_another_part_refuses_is_a_dip() {
+#[test]
+fn an_event_another_part_refuses_is_a_dip() {
     let src = "pattern P = T1 as s -> all T1.increasing(v) where ok == 1 as t -> U1 as x
 stream R = P
     .emit(s: s.i, ts: collect(t.i), x: x.i)
@@ -1271,15 +1209,15 @@ stream R = P
         reading(3, 4, 3),
         numbered_event("U1", 4, 5),
     ];
-    case(src, &input, true, &["s=0 ts=[1,3] x=4"], 1).await;
+    case(src, &input, true, &["s=0 ts=[1,3] x=4"], 1);
 }
 
 /// Past the pattern's first step, the run takes each new base in place,
 /// keeping its first step: the 9 and the 8, which the trend does not take,
 /// become the anchor in turn. Each run of the step before the anchor is a
 /// group of its own, as the selection opens them: two S1, two matches.
-#[tokio::test]
-async fn past_the_first_step_the_anchor_moves_in_place() {
+#[test]
+fn past_the_first_step_the_anchor_moves_in_place() {
     let src = "pattern P = S1 as p -> T1 as s -> all T1.increasing(v) as t
 stream R = P
     .emit(p: p.i, s: s.i, ts: collect(t.i))
@@ -1293,7 +1231,7 @@ stream R = P
         reading(5, 6, 12),
         reading(6, 7, 11),
     ];
-    case(src, &input, true, &["p=0 s=3 ts=[4,5]"], 1).await;
+    case(src, &input, true, &["p=0 s=3 ts=[4,5]"], 1);
     let input = [
         numbered_event("S1", 0, 1),
         numbered_event("S1", 1, 2),
@@ -1301,14 +1239,14 @@ stream R = P
         reading(3, 4, 12),
         reading(4, 5, 11),
     ];
-    case(src, &input, true, &["p=0 s=2 ts=[3]", "p=1 s=2 ts=[3]"], 2).await;
+    case(src, &input, true, &["p=0 s=2 ts=[3]", "p=1 s=2 ts=[3]"], 2);
 }
 
 /// A key written at the top of the trend's condition (`g == s.g`) makes
 /// groups: a reading of `m` leaves `k`'s trend as it is, whether the trend
 /// ends the pattern or a step follows it, and opens a run of its own.
-#[tokio::test]
-async fn a_key_in_the_condition_keeps_groups_apart() {
+#[test]
+fn a_key_in_the_condition_keeps_groups_apart() {
     let ends = "pattern P = T1 as s -> all T1.increasing(v) where g == s.g as t
 stream R = P
     .emit(s: s.i, ts: collect(t.i))
@@ -1320,7 +1258,7 @@ stream R = P
         reading(3, 4, 3),
         reading(4, 5, 0),
     ];
-    case(ends, &input, true, &["s=0 ts=[1,3]"], 2).await;
+    case(ends, &input, true, &["s=0 ts=[1,3]"], 2);
     let followed =
         "pattern P = T1 as s -> all T1 where g == s.g and v > t.v as t -> U1 where g == s.g as x
 stream R = P
@@ -1332,7 +1270,7 @@ stream R = P
         reading(2, 3, 2),
         numbered_event("U1", 3, 4),
     ];
-    case(followed, &input, true, &["s=0 ts=[2] x=3"], 2).await;
+    case(followed, &input, true, &["s=0 ts=[2] x=3"], 2);
     // A key on the closure's own alias, after a base without `v`: the
     // comparison has no value, the key has one, and the reading of `m` is
     // not the trend's first point.
@@ -1346,15 +1284,15 @@ stream R = P
         reading(2, 3, 3),
         numbered_event("U1", 3, 4),
     ];
-    case(own, &input, true, &["s=0 ts=[2] x=3"], 2).await;
+    case(own, &input, true, &["s=0 ts=[2] x=3"], 2);
 }
 
 /// An anchor of another type than the trend's: each S1 the trend does not
 /// take moves the base, until the trend's first point, unless it is stamped
 /// before the base; while the trend lasts, an S1, which does not continue
 /// it nor takes the step after it, is a dip, and opens no run.
-#[tokio::test]
-async fn an_anchor_of_another_type_moves_and_keeps_the_group() {
+#[test]
+fn an_anchor_of_another_type_moves_and_keeps_the_group() {
     let src = "pattern P = S1 as s -> all T1.increasing(v) as t -> U1 as x
 stream R = P
     .emit(s: s.i, ts: collect(t.i), x: x.i)
@@ -1368,14 +1306,14 @@ stream R = P
         reading(5, 14, 6),
         numbered_event("U1", 6, 15),
     ];
-    case(src, &input, false, &["s=1 ts=[3,5] x=6"], 1).await;
+    case(src, &input, false, &["s=1 ts=[3,5] x=6"], 1);
 }
 
 /// A key inside a function is a condition like any other, and makes no
 /// group: the reading of `m`, which the trend does not take after `k`'s
 /// base, becomes the base, then `k`'s 2 does, and nothing rises after it.
-#[tokio::test]
-async fn a_key_inside_a_function_makes_no_group() {
+#[test]
+fn a_key_inside_a_function_makes_no_group() {
     let src = "fn up(g: str, sg: str, v: int, tv: int) -> bool:
     return g == sg and v > tv
 
@@ -1389,15 +1327,15 @@ stream R = P
         reading(2, 3, 2),
         numbered_event("U1", 3, 4),
     ];
-    case(src, &input, true, &[], 1).await;
+    case(src, &input, true, &[], 1);
 }
 
 /// An anchor that is an `or` at the pattern's first step: the S2, which
 /// the trend does not take after the S1, becomes the base, though the run
 /// it opens stands at the other alternative, and the trend rises from it
 /// alone.
-#[tokio::test]
-async fn an_anchor_of_either_type_moves_the_base() {
+#[test]
+fn an_anchor_of_either_type_moves_the_base() {
     let src = "pattern P = (S1 as p or S2 as s) -> all T1.increasing(v) as t
 stream R = P
     .emit(s: s.i, ts: collect(t.i))
@@ -1409,15 +1347,15 @@ stream R = P
         reading(3, 4, 6),
         reading(4, 5, 0),
     ];
-    case(src, &input, true, &["s=1 ts=[2,3]"], 1).await;
+    case(src, &input, true, &["s=1 ts=[2,3]"], 1);
 }
 
 /// Two trends, one after the other: the first's points are the second's
 /// base, and an event neither takes is a dip of the first. The 3 takes the
 /// 5's place, the 4 and the 6 rise, the second 6 is a dip, the 2 and the 1
 /// fall, and the 3 ends the fall.
-#[tokio::test]
-async fn two_trends_one_after_the_other() {
+#[test]
+fn two_trends_one_after_the_other() {
     let src = "pattern P = T1 as s -> all T1.increasing(v) as t -> all T1.decreasing(v) as d
 stream R = P
     .emit(s: s.i, ts: collect(t.i), ds: collect(d.i))
@@ -1427,7 +1365,7 @@ stream R = P
         .zip(0..)
         .map(|(&v, i)| reading(i, i + 1, v))
         .collect();
-    case(src, &input, true, &["s=1 ts=[2,3] ds=[5,6]"], 1).await;
+    case(src, &input, true, &["s=1 ts=[2,3] ds=[5,6]"], 1);
 }
 
 /// Until the trend's first point, the base moves to each event of its
@@ -1435,8 +1373,8 @@ stream R = P
 /// refuses it: a climb past the anchor's bound (`v < s.v + 10`) moves it
 /// up, a fall below the anchor (`v > s.v`) moves it down, and the trend
 /// starts at the last of them, with one run throughout.
-#[tokio::test]
-async fn the_base_moves_whatever_part_refuses_the_event() {
+#[test]
+fn the_base_moves_whatever_part_refuses_the_event() {
     let bounded = "pattern P = T1 as s -> all T1 where v > t.v and v < s.v + 10 as t -> U1 as x
 stream R = P
     .emit(s: s.i, ts: collect(t.i), x: x.i)
@@ -1447,7 +1385,7 @@ stream R = P
         reading(31, 31, 7),
         numbered_event("U1", 32, 32),
     ]);
-    let held = case(bounded, &input, true, &["s=30 ts=[31] x=32"], 1).await;
+    let held = case(bounded, &input, true, &["s=30 ts=[31] x=32"], 1);
     assert_eq!(held, 0, "the U1 completes the one run");
     let fall_then_rise: Vec<Event> = (0..20)
         .map(|i| reading(i, i, if i < 10 { 10 - i } else { i - 8 }))
@@ -1466,15 +1404,14 @@ stream R = P
         true,
         &[&format!("s=9 ts=[{rise}] x=20")],
         1,
-    )
-    .await;
+    );
     let ends = "pattern P = T1 as s -> all T1 where v > t.v and v > s.v as t
 stream R = P
     .emit(s: s.i, ts: collect(t.i))
 ";
     let mut input = fall_then_rise;
     input.push(reading(20, 20, 0));
-    case(ends, &input, true, &[&format!("s=9 ts=[{rise}]")], 1).await;
+    case(ends, &input, true, &[&format!("s=9 ts=[{rise}]")], 1);
 }
 
 const HEAVY: &str = "fn heavy(k: int) -> int:
@@ -1517,9 +1454,9 @@ fn a_dip_is_read_once_under_a_budget() {
 }
 
 /// The same, under the default budget, on every way in.
-#[tokio::test]
-async fn a_dip_is_read_once() {
-    case(HEAVY, &heavy_dip(), true, &["s=0 ts=[1,3] x=4"], 1).await;
+#[test]
+fn a_dip_is_read_once() {
+    case(HEAVY, &heavy_dip(), true, &["s=0 ts=[1,3] x=4"], 1);
 }
 
 // ------------------------------------- anchor steps of every shape, `within`
@@ -1530,8 +1467,8 @@ async fn a_dip_is_read_once() {
 /// 5, the 7 rises from it and the 0 ends the trend. A T1 the anchor's own
 /// condition refuses, and that starts the other alternative, moves no
 /// base either.
-#[tokio::test]
-async fn a_run_inside_the_anchor_step_moves_no_base() {
+#[test]
+fn a_run_inside_the_anchor_step_moves_no_base() {
     let other = "pattern P = (T1 as s or (U1 as u -> X1 as y)) -> all T1.increasing(v) as t
 stream R = P
     .emit(s: s.i, u: u.i, y: y.i, ts: collect(t.i))
@@ -1542,7 +1479,7 @@ stream R = P
         reading(3, 3, 7),
         reading(4, 4, 0),
     ];
-    case(other, &input, true, &["s=1 ts=[3]"], 2).await;
+    case(other, &input, true, &["s=1 ts=[3]"], 2);
     let refused =
         "pattern P = (T1 where v > 100 as s or (T1 as u -> U1 as y)) -> all T1.increasing(v) as t
 stream R = P
@@ -1554,7 +1491,7 @@ stream R = P
         reading(3, 3, 160),
         reading(4, 4, 0),
     ];
-    case(refused, &input, true, &["s=1 ts=[3]"], 2).await;
+    case(refused, &input, true, &["s=1 ts=[3]"], 2);
 }
 
 /// At the pattern's first step, the sequence alternative completes the
@@ -1563,8 +1500,8 @@ stream R = P
 /// trend lasts opens its run inside the anchor step all the same: once the
 /// 0 has ended the rise from the 5, the X1 completes that run, and the 2
 /// rises from the X1's 1.
-#[tokio::test]
-async fn a_sequence_that_completes_the_anchor_step_takes_the_waiting_run_s_place() {
+#[test]
+fn a_sequence_that_completes_the_anchor_step_takes_the_waiting_run_s_place() {
     let src = "pattern P = (T1 as s or (U1 as u -> X1 as x)) -> all T1.increasing(v) as t
 stream R = P
     .emit(s: s.i, u: u.i, x: x.i, ts: collect(t.i))
@@ -1576,7 +1513,7 @@ stream R = P
         reading(4, 4, 7),
         reading(5, 5, 0),
     ];
-    case(src, &input, true, &["u=2 ts=[4] x=3"], 2).await;
+    case(src, &input, true, &["u=2 ts=[4] x=3"], 2);
     let input = [
         reading(1, 1, 5),
         reading(2, 2, 7),
@@ -1586,7 +1523,7 @@ stream R = P
         reading(6, 6, 2),
         reading(7, 7, 0),
     ];
-    case(src, &input, true, &["s=1 ts=[2]", "u=3 ts=[6] x=5"], 2).await;
+    case(src, &input, true, &["s=1 ts=[2]", "u=3 ts=[6] x=5"], 2);
 }
 
 /// An `and` right before the trend, at the pattern's first step: the U1
@@ -1596,8 +1533,8 @@ stream R = P
 /// its other half and leaves with the U1, and a second rise, with no new
 /// U1, gives no match. The runs inside the `and` follow the selection: one
 /// for each T1 since the last U1.
-#[tokio::test]
-async fn an_and_before_the_trend_gives_one_match_per_rise() {
+#[test]
+fn an_and_before_the_trend_gives_one_match_per_rise() {
     let src = "pattern P = (T1 as s and U1 as u) -> all T1.increasing(v) as t
 stream R = P
     .emit(s: s.i, u: u.i, ts: collect(t.i))
@@ -1605,16 +1542,16 @@ stream R = P
     let mut input: Vec<Event> = (0..6).map(|i| reading(i, i, 20 - i)).collect();
     input.push(numbered_event("U1", 6, 6));
     input.extend([reading(7, 7, 30), reading(8, 8, 31), reading(9, 9, 0)]);
-    case(src, &input, true, &["s=5 u=6 ts=[7,8]"], 6).await;
+    case(src, &input, true, &["s=5 u=6 ts=[7,8]"], 6);
     input.extend([reading(10, 10, 1), reading(11, 11, 2), reading(12, 12, 0)]);
-    case(src, &input, true, &["s=5 u=6 ts=[7,8]"], 6).await;
+    case(src, &input, true, &["s=5 u=6 ts=[7,8]"], 6);
 }
 
 /// Past the pattern's first step, either alternative of an `or` of single
 /// steps takes an event in place of the anchor: the S2 becomes the base,
 /// and the S1 it replaces is in no match. At the first step, the same.
-#[tokio::test]
-async fn either_alternative_of_an_or_moves_the_base() {
+#[test]
+fn either_alternative_of_an_or_moves_the_base() {
     let past = "pattern P = U1 as a -> (S1 as p or S2 as s) -> all T1.increasing(v) as t
 stream R = P
     .emit(a: a.i, p: p.i, s: s.i, ts: collect(t.i))
@@ -1626,12 +1563,12 @@ stream R = P
         reading(3, 3, 7),
         reading(4, 4, 0),
     ];
-    case(past, &input, true, &["a=0 s=2 ts=[3]"], 1).await;
+    case(past, &input, true, &["a=0 s=2 ts=[3]"], 1);
     let first = "pattern P = (S1 as p or S2 as s) -> all T1.increasing(v) as t
 stream R = P
     .emit(p: p.i, s: s.i, ts: collect(t.i))
 ";
-    case(first, &input[1..], true, &["s=2 ts=[3]"], 1).await;
+    case(first, &input[1..], true, &["s=2 ts=[3]"], 1);
 }
 
 /// Past the pattern's first step, an anchor step that holds a sequence, or
@@ -1639,8 +1576,8 @@ stream R = P
 /// event that starts it again moves nothing. The 7 does not rise above the
 /// S1's 10, so the `or` gives no match; the `and` measures the rise from
 /// the S2's 1.
-#[tokio::test]
-async fn past_the_first_step_an_and_or_a_sequence_keeps_its_first_completion() {
+#[test]
+fn past_the_first_step_an_and_or_a_sequence_keeps_its_first_completion() {
     let sequence =
         "pattern P = U1 as a -> (S1 as p or (S2 as q -> S3 as r)) -> all T1.increasing(v) as t
 stream R = P
@@ -1654,7 +1591,7 @@ stream R = P
         reading(4, 4, 7),
         reading(5, 5, 0),
     ];
-    case(sequence, &input, true, &[], 1).await;
+    case(sequence, &input, true, &[], 1);
     let and = "pattern P = U1 as a -> (S1 as p and S2 as s) -> all T1.increasing(v) as t
 stream R = P
     .emit(a: a.i, p: p.i, s: s.i, ts: collect(t.i))
@@ -1668,7 +1605,7 @@ stream R = P
         reading(5, 5, 6),
         reading(6, 6, 0),
     ];
-    case(and, &input, true, &["a=0 p=1 s=2 ts=[5]"], 1).await;
+    case(and, &input, true, &["a=0 p=1 s=2 ts=[5]"], 1);
 }
 
 /// Two sensors that rise in turn, the second U1 completing both.
@@ -1684,8 +1621,8 @@ fn two_groups() -> Vec<Event> {
 
 /// A key on a field path keeps groups apart as a key on a field does,
 /// either side: two sensors that rise in turn give their two matches.
-#[tokio::test]
-async fn a_key_on_a_field_path_keeps_groups_apart() {
+#[test]
+fn a_key_on_a_field_path_keeps_groups_apart() {
     for key in ["g == s.g", "meta.g == s.meta.g", "s.meta.g == meta.g"] {
         let src = format!(
             "pattern P = T1 as s -> all T1 where {key} and v > t.v as t -> U1 as x
@@ -1694,15 +1631,15 @@ stream R = P
 "
         );
         let wanted = ["s=1 ts=[3,5] x=7", "s=2 ts=[4,6] x=7"];
-        case(&src, &two_groups(), true, &wanted, 2).await;
+        case(&src, &two_groups(), true, &wanted, 2);
     }
 }
 
 /// A reading without `v` that the condition takes through `or` is in the
 /// trend: here the 3, with `ok == 2`. The 7 after it finds no `v` in the
 /// trend's last point to compare with, and is a dip.
-#[tokio::test]
-async fn a_reading_the_condition_takes_without_the_compared_value_is_in_the_trend() {
+#[test]
+fn a_reading_the_condition_takes_without_the_compared_value_is_in_the_trend() {
     let src = "pattern P = T1 as s -> all T1 where v > t.v or ok == 2 as t -> U1 as x
 stream R = P
     .emit(s: s.i, ts: collect(t.i), x: x.i)
@@ -1714,21 +1651,21 @@ stream R = P
         reading(4, 4, 7),
         numbered_event("U1", 5, 5),
     ];
-    case(src, &input, true, &["s=1 ts=[2,3] x=5"], 1).await;
+    case(src, &input, true, &["s=1 ts=[2,3] x=5"], 1);
 }
 
 /// A run past its `within` ends at the next event of its group: each S1,
 /// five seconds after the last, ends the run waiting from the last one and
 /// opens the next, so one run is held throughout.
-#[tokio::test]
-async fn a_run_past_its_within_ends_at_its_group_s_next_event() {
+#[test]
+fn a_run_past_its_within_ends_at_its_group_s_next_event() {
     let src = "pattern P = S1 as s -> all T1.increasing(v) as t within 3s
 stream R = P
     .emit(s: s.i, ts: collect(t.i))
 ";
     let mut input = vec![reading(0, 0, 0)];
     input.extend((1..=80).map(|k| valued("S1", k, k * 5, 0)));
-    case(src, &input, true, &[], 1).await;
+    case(src, &input, true, &[], 1);
 }
 
 /// Under a watermark that lets events come ten seconds late, the 3,
@@ -1736,8 +1673,8 @@ stream R = P
 /// would, with its match dated at the end of the `within`, and opens the
 /// next run. The 4, stamped inside the first run's window, is hidden from
 /// the next run, and opens none.
-#[tokio::test]
-async fn a_lagging_watermark_keeps_one_run_per_group() {
+#[test]
+fn a_lagging_watermark_keeps_one_run_per_group() {
     let src = "pattern P = T1 as s -> all T1.increasing(v) as t within 3s
 stream R = P
     .watermark(out_of_order: 10s)
@@ -1751,7 +1688,7 @@ stream R = P
         reading(5, 6, 5),
         reading(6, 7, 0),
     ];
-    case(src, &input, false, &["s=1 ts=[2]", "s=3 ts=[5]"], 1).await;
+    case(src, &input, false, &["s=1 ts=[2]", "s=3 ts=[5]"], 1);
     let dated: Vec<i64> = run_sync(src, &input, Feed::Each)
         .out
         .iter()
@@ -1768,8 +1705,8 @@ stream R = P
 /// stamped inside its window, continues its trend; the 5, of that group and
 /// stamped past the `within`, ends it, its match dated at the end of the
 /// `within`.
-#[tokio::test]
-async fn an_event_of_another_group_leaves_a_run_past_its_within_as_it_is() {
+#[test]
+fn an_event_of_another_group_leaves_a_run_past_its_within_as_it_is() {
     let src = "pattern P = T1 as s -> all T1.increasing(v) where g == s.g as t within 3s
 stream R = P
     .watermark(out_of_order: 10s)
@@ -1782,7 +1719,7 @@ stream R = P
         reading(4, 2, 3),
         reading(5, 9, 0),
     ];
-    case(src, &input, false, &["s=1 ts=[2,4]"], 2).await;
+    case(src, &input, false, &["s=1 ts=[2,4]"], 2);
     let dated: Vec<i64> = run_sync(src, &input, Feed::Each)
         .out
         .iter()
@@ -1799,8 +1736,8 @@ stream R = P
 /// 6 s ends the rise from the T1 at 0 s, its match dated at the end of its
 /// `within`, 5 s; of the two runs the U1 completes, the one the 6 opened
 /// stays, and measures the next rise.
-#[tokio::test]
-async fn a_run_past_its_within_gives_way_to_a_run_that_completes_the_anchor_step() {
+#[test]
+fn a_run_past_its_within_gives_way_to_a_run_that_completes_the_anchor_step() {
     let src =
         "pattern P = (T1 as s and U1 as u) -> all T1 where g == s.g and v > t.v as t within 5s
 stream R = P
@@ -1818,7 +1755,7 @@ stream R = P
         reading(6, 8, 0),
     ];
     let wanted = ["s=0 u=1 ts=[2,3]", "s=3 u=4 ts=[5]"];
-    case(src, &input, true, &wanted, 3).await;
+    case(src, &input, true, &wanted, 3);
     let dated: Vec<i64> = run_sync(src, &input, Feed::Each)
         .out
         .iter()

@@ -2,10 +2,10 @@
 # `contains` is "Available as both functions and methods"
 # (language/builtins.md, String Functions). The registry paths are written
 # with `/`: the fixtures use the keys the filter names without a backslash
-# ("Image File Execution Options", "BootExecute", "AppInit_DLLs"), so no
-# result depends on how an event file reads `\\`, and no value holds a
-# backslash. `AutostartRegistryWrite` has no `.emit()`, so it sends nothing
-# to the output (reference/windows-aggregations.md, When windows close).
+# ("Image File Execution Options", "BootExecute", "AppInit_DLLs"), and no
+# value holds one. `AutostartRegistryWrite` has no `.emit()`, so it sends
+# nothing to the output (reference/windows-aggregations.md, When windows
+# close).
 # `event_type: "KillChainAlert"` is written as one more field of the emit: no
 # page says that an `.emit()` field of that name does anything else (a new
 # doubt, see the report).

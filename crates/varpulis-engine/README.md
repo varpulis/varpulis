@@ -38,8 +38,9 @@ for payload in my_bus.next_batch() {
   `.to()` declarations, for the host to subscribe and publish. Nothing here
   opens a socket.
 - **`Program::feed` / `feed_json` / `feed_batch`** — events in, `Emit`s out.
-  Time is **event time**: a payload's `timestamp` (or `ts`, `@timestamp`) is
-  the event's time, so a replay reproduces the same emits.
+  Time is **event time**: a payload's `@timestamp` (or else its `timestamp`,
+  or else its `ts`) is the event's time, so a replay reproduces the same
+  emits.
 - **`Program::feed_json_with_time`**: `feed_json` with a time the host
   knows for the payload, such as when the log that carried it wrote it.
   `TimeHint::Fallback(t)` comes after the payload's time fields: an event
@@ -47,8 +48,8 @@ for payload in my_bus.next_batch() {
   keeps its order and spacing. An event whose time fields hold no time in
   an accepted form takes `t` too, and is counted in
   `times_unreadable_replaced`. `TimeHint::Override(t)` is the time whatever
-  the fields hold. The payload is still read once.
-- **`Emit::to_json`** — the exact payload the Varpulis NATS sink publishes,
+  the fields hold. The hint costs no second reading.
+- **`Emit::to_json`** — the payload to publish,
   `{"event_type", "timestamp", …fields}`.
 - **`Program::end_of_input`** — close open windows, for bounded input.
 - **`Program::losses`** — what the program let go of without an error:
@@ -66,9 +67,12 @@ for payload in my_bus.next_batch() {
   over a value that was not a list, a map or an integer, a `:=`, a `var`, a
   `let` or a `const` whose value had none: `statements_without_value`),
   timer periods skipped
-  because the clock jumped past them (`timer_periods_skipped`), and events
+  because the clock jumped past them (`timer_periods_skipped`), events
   a sequence's open run did not take because they are stamped before the
-  run's latest event (`sequence_steps_out_of_order`). Counted since the `Program` was
+  run's latest event (`sequence_steps_out_of_order`), and JSON payloads
+  that hold more than an event can (1,024 fields, texts of 262,144 bytes,
+  lists of 10,000 elements, 32 levels), whose event came in without the
+  rest (`inputs_cut`). Counted since the `Program` was
   built, across restores. Publish them; each is a detection that may have
   been missed.
 - **`CompileOptions::eval_budget` / `Program::set_eval_budget`** — what
@@ -125,8 +129,7 @@ compile time with a code instead of being loaded and skipped:
 | `.alert(webhook: ...)` | E104 |
 | `join(...)`, `left_join(...)`, `right_join(...)`, `full_join(...)` | E105 |
 
-A join used to load, and then each event that reached it was an error. Joins
-run on the asynchronous engine, `varpulis-runtime`'s `Engine`.
+`Program` refuses a join for now; `varpulis-runtime`'s own `Engine` runs one.
 
 Not in the language either: `wait`/`at` timers, a `match` expression,
 `try`/`catch`. A sequence is `A -> B`, an absence is `-> NOT B .within()`,

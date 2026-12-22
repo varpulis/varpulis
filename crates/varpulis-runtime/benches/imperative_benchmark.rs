@@ -7,9 +7,9 @@
 //! - Built-in functions
 //! - User-defined functions
 
+use std::hint::black_box;
+
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
-use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
 use varpulis_core::Program;
 use varpulis_parser::parse;
 use varpulis_runtime::{Engine, Event};
@@ -20,8 +20,6 @@ fn parse_program(source: &str) -> Program {
 
 /// Benchmark for loop performance
 fn bench_for_loop(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
-
     let mut group = c.benchmark_group("for_loop");
 
     for size in &[10, 100, 1000] {
@@ -42,13 +40,13 @@ fn bench_for_loop(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::from_parameter(size), size, |b, _| {
             b.iter(|| {
-                rt.block_on(async {
-                    let (tx, mut rx) = mpsc::channel(100);
-                    let mut engine = Engine::new(tx);
-                    engine.load(&program).unwrap();
-                    engine.process(Event::new("Input")).await.unwrap();
-                    let _ = rx.try_recv();
-                });
+                let mut engine = Engine::new_sync();
+                engine.load(&program).unwrap();
+                black_box(
+                    engine
+                        .process_batch_sync_collect(vec![Event::new("Input")])
+                        .unwrap(),
+                );
             });
         });
     }
@@ -58,8 +56,6 @@ fn bench_for_loop(c: &mut Criterion) {
 
 /// Benchmark while loop performance
 fn bench_while_loop(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
-
     let mut group = c.benchmark_group("while_loop");
 
     for iterations in &[10, 100, 1000] {
@@ -83,13 +79,13 @@ fn bench_while_loop(c: &mut Criterion) {
             iterations,
             |b, _| {
                 b.iter(|| {
-                    rt.block_on(async {
-                        let (tx, mut rx) = mpsc::channel(100);
-                        let mut engine = Engine::new(tx);
-                        engine.load(&program).unwrap();
-                        engine.process(Event::new("Input")).await.unwrap();
-                        let _ = rx.try_recv();
-                    });
+                    let mut engine = Engine::new_sync();
+                    engine.load(&program).unwrap();
+                    black_box(
+                        engine
+                            .process_batch_sync_collect(vec![Event::new("Input")])
+                            .unwrap(),
+                    );
                 });
             },
         );
@@ -100,8 +96,6 @@ fn bench_while_loop(c: &mut Criterion) {
 
 /// Benchmark array operations
 fn bench_array_operations(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
-
     let mut group = c.benchmark_group("array_ops");
 
     // Array sum
@@ -118,13 +112,13 @@ fn bench_array_operations(c: &mut Criterion) {
 
     group.bench_function("sum_100", |b| {
         b.iter(|| {
-            rt.block_on(async {
-                let (tx, mut rx) = mpsc::channel(100);
-                let mut engine = Engine::new(tx);
-                engine.load(&program).unwrap();
-                engine.process(Event::new("Input")).await.unwrap();
-                let _ = rx.try_recv();
-            });
+            let mut engine = Engine::new_sync();
+            engine.load(&program).unwrap();
+            black_box(
+                engine
+                    .process_batch_sync_collect(vec![Event::new("Input")])
+                    .unwrap(),
+            );
         });
     });
 
@@ -143,13 +137,13 @@ fn bench_array_operations(c: &mut Criterion) {
 
     group.bench_function("sort_10", |b| {
         b.iter(|| {
-            rt.block_on(async {
-                let (tx, mut rx) = mpsc::channel(100);
-                let mut engine = Engine::new(tx);
-                engine.load(&program).unwrap();
-                engine.process(Event::new("Input")).await.unwrap();
-                let _ = rx.try_recv();
-            });
+            let mut engine = Engine::new_sync();
+            engine.load(&program).unwrap();
+            black_box(
+                engine
+                    .process_batch_sync_collect(vec![Event::new("Input")])
+                    .unwrap(),
+            );
         });
     });
 
@@ -167,13 +161,13 @@ fn bench_array_operations(c: &mut Criterion) {
 
     group.bench_function("contains_100", |b| {
         b.iter(|| {
-            rt.block_on(async {
-                let (tx, mut rx) = mpsc::channel(100);
-                let mut engine = Engine::new(tx);
-                engine.load(&program).unwrap();
-                engine.process(Event::new("Input")).await.unwrap();
-                let _ = rx.try_recv();
-            });
+            let mut engine = Engine::new_sync();
+            engine.load(&program).unwrap();
+            black_box(
+                engine
+                    .process_batch_sync_collect(vec![Event::new("Input")])
+                    .unwrap(),
+            );
         });
     });
 
@@ -182,8 +176,6 @@ fn bench_array_operations(c: &mut Criterion) {
 
 /// Benchmark map operations
 fn bench_map_operations(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
-
     let mut group = c.benchmark_group("map_ops");
 
     // Map access
@@ -200,13 +192,13 @@ fn bench_map_operations(c: &mut Criterion) {
 
     group.bench_function("access", |b| {
         b.iter(|| {
-            rt.block_on(async {
-                let (tx, mut rx) = mpsc::channel(100);
-                let mut engine = Engine::new(tx);
-                engine.load(&program).unwrap();
-                engine.process(Event::new("Input")).await.unwrap();
-                let _ = rx.try_recv();
-            });
+            let mut engine = Engine::new_sync();
+            engine.load(&program).unwrap();
+            black_box(
+                engine
+                    .process_batch_sync_collect(vec![Event::new("Input")])
+                    .unwrap(),
+            );
         });
     });
 
@@ -224,13 +216,13 @@ fn bench_map_operations(c: &mut Criterion) {
 
     group.bench_function("keys", |b| {
         b.iter(|| {
-            rt.block_on(async {
-                let (tx, mut rx) = mpsc::channel(100);
-                let mut engine = Engine::new(tx);
-                engine.load(&program).unwrap();
-                engine.process(Event::new("Input")).await.unwrap();
-                let _ = rx.try_recv();
-            });
+            let mut engine = Engine::new_sync();
+            engine.load(&program).unwrap();
+            black_box(
+                engine
+                    .process_batch_sync_collect(vec![Event::new("Input")])
+                    .unwrap(),
+            );
         });
     });
 
@@ -239,8 +231,6 @@ fn bench_map_operations(c: &mut Criterion) {
 
 /// Benchmark built-in math functions
 fn bench_math_functions(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
-
     let mut group = c.benchmark_group("math_funcs");
 
     // Basic math
@@ -261,13 +251,13 @@ fn bench_math_functions(c: &mut Criterion) {
 
     group.bench_function("basic_math", |b| {
         b.iter(|| {
-            rt.block_on(async {
-                let (tx, mut rx) = mpsc::channel(100);
-                let mut engine = Engine::new(tx);
-                engine.load(&program).unwrap();
-                engine.process(Event::new("Input")).await.unwrap();
-                let _ = rx.try_recv();
-            });
+            let mut engine = Engine::new_sync();
+            engine.load(&program).unwrap();
+            black_box(
+                engine
+                    .process_batch_sync_collect(vec![Event::new("Input")])
+                    .unwrap(),
+            );
         });
     });
 
@@ -287,13 +277,13 @@ fn bench_math_functions(c: &mut Criterion) {
 
     group.bench_function("trig", |b| {
         b.iter(|| {
-            rt.block_on(async {
-                let (tx, mut rx) = mpsc::channel(100);
-                let mut engine = Engine::new(tx);
-                engine.load(&program).unwrap();
-                engine.process(Event::new("Input")).await.unwrap();
-                let _ = rx.try_recv();
-            });
+            let mut engine = Engine::new_sync();
+            engine.load(&program).unwrap();
+            black_box(
+                engine
+                    .process_batch_sync_collect(vec![Event::new("Input")])
+                    .unwrap(),
+            );
         });
     });
 
@@ -302,8 +292,6 @@ fn bench_math_functions(c: &mut Criterion) {
 
 /// Benchmark string functions
 fn bench_string_functions(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
-
     let mut group = c.benchmark_group("string_funcs");
 
     // String operations
@@ -323,13 +311,13 @@ fn bench_string_functions(c: &mut Criterion) {
 
     group.bench_function("basic_string", |b| {
         b.iter(|| {
-            rt.block_on(async {
-                let (tx, mut rx) = mpsc::channel(100);
-                let mut engine = Engine::new(tx);
-                engine.load(&program).unwrap();
-                engine.process(Event::new("Input")).await.unwrap();
-                let _ = rx.try_recv();
-            });
+            let mut engine = Engine::new_sync();
+            engine.load(&program).unwrap();
+            black_box(
+                engine
+                    .process_batch_sync_collect(vec![Event::new("Input")])
+                    .unwrap(),
+            );
         });
     });
 
@@ -348,13 +336,13 @@ fn bench_string_functions(c: &mut Criterion) {
 
     group.bench_function("split_join", |b| {
         b.iter(|| {
-            rt.block_on(async {
-                let (tx, mut rx) = mpsc::channel(100);
-                let mut engine = Engine::new(tx);
-                engine.load(&program).unwrap();
-                engine.process(Event::new("Input")).await.unwrap();
-                let _ = rx.try_recv();
-            });
+            let mut engine = Engine::new_sync();
+            engine.load(&program).unwrap();
+            black_box(
+                engine
+                    .process_batch_sync_collect(vec![Event::new("Input")])
+                    .unwrap(),
+            );
         });
     });
 
@@ -363,8 +351,6 @@ fn bench_string_functions(c: &mut Criterion) {
 
 /// Benchmark user-defined function calls
 fn bench_user_functions(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
-
     let mut group = c.benchmark_group("user_funcs");
 
     // Simple function
@@ -380,16 +366,15 @@ fn bench_user_functions(c: &mut Criterion) {
 
     group.bench_function("simple_call", |b| {
         b.iter(|| {
-            rt.block_on(async {
-                let (tx, mut rx) = mpsc::channel(100);
-                let mut engine = Engine::new(tx);
-                engine.load(&program).unwrap();
+            let mut engine = Engine::new_sync();
+            engine.load(&program).unwrap();
+            black_box(
                 engine
-                    .process(Event::new("Input").with_field("value", 42i64))
-                    .await
-                    .unwrap();
-                let _ = rx.try_recv();
-            });
+                    .process_batch_sync_collect(
+                        vec![Event::new("Input").with_field("value", 42i64)],
+                    )
+                    .unwrap(),
+            );
         });
     });
 
@@ -408,13 +393,13 @@ fn bench_user_functions(c: &mut Criterion) {
 
     group.bench_function("recursive_10", |b| {
         b.iter(|| {
-            rt.block_on(async {
-                let (tx, mut rx) = mpsc::channel(100);
-                let mut engine = Engine::new(tx);
-                engine.load(&program).unwrap();
-                engine.process(Event::new("Input")).await.unwrap();
-                let _ = rx.try_recv();
-            });
+            let mut engine = Engine::new_sync();
+            engine.load(&program).unwrap();
+            black_box(
+                engine
+                    .process_batch_sync_collect(vec![Event::new("Input")])
+                    .unwrap(),
+            );
         });
     });
 
@@ -438,13 +423,13 @@ fn bench_user_functions(c: &mut Criterion) {
 
     group.bench_function("complex", |b| {
         b.iter(|| {
-            rt.block_on(async {
-                let (tx, mut rx) = mpsc::channel(100);
-                let mut engine = Engine::new(tx);
-                engine.load(&program).unwrap();
-                engine.process(Event::new("Input")).await.unwrap();
-                let _ = rx.try_recv();
-            });
+            let mut engine = Engine::new_sync();
+            engine.load(&program).unwrap();
+            black_box(
+                engine
+                    .process_batch_sync_collect(vec![Event::new("Input")])
+                    .unwrap(),
+            );
         });
     });
 
@@ -453,8 +438,6 @@ fn bench_user_functions(c: &mut Criterion) {
 
 /// Benchmark if/else conditionals
 fn bench_conditionals(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
-
     let mut group = c.benchmark_group("conditionals");
 
     // Simple if/else
@@ -475,16 +458,15 @@ fn bench_conditionals(c: &mut Criterion) {
 
     group.bench_function("simple_if", |b| {
         b.iter(|| {
-            rt.block_on(async {
-                let (tx, mut rx) = mpsc::channel(100);
-                let mut engine = Engine::new(tx);
-                engine.load(&program).unwrap();
+            let mut engine = Engine::new_sync();
+            engine.load(&program).unwrap();
+            black_box(
                 engine
-                    .process(Event::new("Input").with_field("value", 75i64))
-                    .await
-                    .unwrap();
-                let _ = rx.try_recv();
-            });
+                    .process_batch_sync_collect(
+                        vec![Event::new("Input").with_field("value", 75i64)],
+                    )
+                    .unwrap(),
+            );
         });
     });
 
@@ -510,13 +492,13 @@ fn bench_conditionals(c: &mut Criterion) {
 
     group.bench_function("nested_if", |b| {
         b.iter(|| {
-            rt.block_on(async {
-                let (tx, mut rx) = mpsc::channel(100);
-                let mut engine = Engine::new(tx);
-                engine.load(&program).unwrap();
-                engine.process(Event::new("Input")).await.unwrap();
-                let _ = rx.try_recv();
-            });
+            let mut engine = Engine::new_sync();
+            engine.load(&program).unwrap();
+            black_box(
+                engine
+                    .process_batch_sync_collect(vec![Event::new("Input")])
+                    .unwrap(),
+            );
         });
     });
 

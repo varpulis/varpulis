@@ -163,8 +163,8 @@ impl WasmEngine {
             }
         };
 
-        // What this engine does not run is refused, and a throwaway load
-        // still runs so that any other error is reported with it.
+        // What this engine does not run is refused, and any other error is
+        // reported with it.
         let unsupported = varpulis_core::validate::support::check_engine_support(
             &program,
             varpulis_core::validate::support::EngineSupport::WITHOUT_TIMERS,
@@ -189,7 +189,7 @@ impl WasmEngine {
         }
         if unsupported.has_errors() {
             let mut error = format!("Load error: {}", unsupported.format(vpl).trim_end());
-            if let Err(e) = Engine::new_sync().load(&program) {
+            if let Some(e) = Engine::new_sync().error_beside(&program) {
                 error.push_str(&format!("\n{e}"));
             }
             return json(&LoadResult {

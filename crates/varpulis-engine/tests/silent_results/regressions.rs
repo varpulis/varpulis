@@ -1072,16 +1072,20 @@ fn a_where_on_the_last_steps_time_picks_the_event_that_completes_the_run() {
 fn a_condition_on_the_time_reads_the_time_with_many_runs_waiting() {
     let vpl = "stream S = Login as l -> Transfer as t\n    .within(1m)\n    \
                .where(t.timestamp >= l.timestamp + 1500)\n    .emit(n: l.n)\n";
+    // The event's time, which comes before a field named `timestamp`:
+    // `seconds` after that of `run`'s first event.
+    let time = |seconds: i64| format!(r#""@timestamp":"2023-11-14T22:13:{}Z""#, 20 + seconds);
     for logins in [3, 10] {
         let fields: Vec<String> = (0..logins)
-            .map(|n| format!(r#""n":{n},"timestamp":100000"#))
+            .map(|n| format!(r#""n":{n},"timestamp":100000,{}"#, time(n)))
             .collect();
         let mut events: Vec<(&str, i64, &str)> = fields
             .iter()
             .zip(0..)
             .map(|(f, s)| ("Login", s, f.as_str()))
             .collect();
-        events.push(("Transfer", 20, r#""n":99,"timestamp":0"#));
+        let transfer = format!(r#""n":99,"timestamp":0,{}"#, time(20));
+        events.push(("Transfer", 20, transfer.as_str()));
         assert_eq!(all(vpl, &events).len(), logins as usize, "{logins} logins");
     }
 }
@@ -2270,18 +2274,12 @@ fn a_partitioned_session_drops_a_chain_that_reaches_back_past_its_bound() {
     assert_eq!(losses.late_events, 1, "{losses:?}");
 }
 
-/// L25. cli-reference.md gives an event file line as `Type { field: value,
-/// ... }`; the reader takes a key written in quotes with its quotes, so the
-/// field reaches the program under another name and every filter on it
-/// drops the event, with no error. Fixed, the reader either refuses the line
-/// or reads the key without its quotes, as a VPL map literal does.
+/// L25. cli-reference.md: the name of a field of an event file may be in
+/// quotes, which are not part of it, as in a VPL map literal.
 #[test]
-#[ignore = "L25: the event file reader keeps the quotes of a quoted key in the field name"]
-fn an_event_file_key_in_quotes_is_read_without_them_or_refused() {
+fn an_event_file_key_in_quotes_is_read_without_them() {
     use varpulis_runtime::event_file::EventFileParser;
-    let Ok(events) = EventFileParser::parse("Proxy { \"c-ip\": \"10.0.0.5\" }\n") else {
-        return;
-    };
+    let events = EventFileParser::parse("Proxy { \"c-ip\": \"10.0.0.5\" }\n").unwrap();
     let keys: Vec<String> = events[0]
         .event
         .data

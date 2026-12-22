@@ -1,5 +1,0 @@
-//! Circuit breaker for sink connectors.
-//!
-//! Re-exported from `varpulis-connector-api` to ensure trait identity across crates.
-
-pub use varpulis_connector_api::circuit_breaker::*;

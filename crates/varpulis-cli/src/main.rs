@@ -1,17 +1,24 @@
 //! `varpulis` — the engine's command line.
 //!
 //! Three things, all offline: check a program, print its syntax tree, run it
-//! over an `.evt` file and print what it emits. Running a program on a bus
+//! over an event file and print what it emits. Running a program on a bus
 //! is a host's job; the reference host is Vejas, where a program is a
 //! `detect` unit.
+//!
+//! Stdout holds the results and nothing else. What there is to say of them
+//! goes to stderr: diagnostics, what the program itself prints and logs, what
+//! the run lost.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use tracing_subscriber::filter::{LevelFilter, Targets};
+use tracing_subscriber::prelude::*;
 use varpulis_engine::{CompileOptions, Program, TimerClock};
-use varpulis_runtime::event_file::EventFileParser;
+use varpulis_runtime::engine::{PROGRAM_LOG_TARGET, VALIDATOR_LOG_TARGET};
+use varpulis_runtime::{Event, StreamingEventReader};
 
 #[derive(Parser)]
 #[command(
@@ -42,7 +49,7 @@ enum Command {
         /// Path to the VPL program (.vpl)
         #[arg(short, long)]
         program: PathBuf,
-        /// Path to the event file (.evt)
+        /// Path to the event file: `Type { field: value }` or JSON lines
         #[arg(short, long)]
         events: PathBuf,
         /// Print every input event on stderr as it is fed
@@ -74,7 +81,60 @@ fn read(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The events of an event file, and how many of them were cut to the limits
+/// of an input. All are read before the first is fed: a line that cannot be
+/// read stops the run before it prints a result.
+fn read_events(path: &Path) -> Result<(Vec<Event>, u64), String> {
+    let in_file = |e: String| format!("{}: {e}", path.display());
+    let mut reader = StreamingEventReader::from_file(path).map_err(in_file)?;
+    let events = reader.by_ref().collect::<Result<_, _>>().map_err(in_file)?;
+    Ok((events, reader.inputs_cut()))
+}
+
+/// Print on stderr what the engine logs: its warnings, and every line the
+/// program writes with `.log()` or `.alert()`. The commands print the
+/// validator's warnings themselves, with their place.
+fn log_to_stderr() {
+    let levels = Targets::new()
+        .with_default(LevelFilter::WARN)
+        .with_target(PROGRAM_LOG_TARGET, LevelFilter::TRACE)
+        .with_target(VALIDATOR_LOG_TARGET, LevelFilter::OFF);
+    let lines = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_target(false)
+        .without_time();
+    tracing_subscriber::registry()
+        .with(lines)
+        .with(levels)
+        .init();
+}
+
+/// What a counter of [`varpulis_runtime::LossCounters`] counts, in few
+/// words.
+fn meaning(counter: &str) -> &'static str {
+    match counter {
+        "runs_dropped" => "pattern runs not opened: the pattern held all it can",
+        "runs_evicted" => "pattern runs closed early to make room",
+        "filters_without_value" => "events dropped because a condition had no value",
+        "timer_periods_skipped" => "timer periods that passed without firing",
+        "calls_cut" => "evaluations cut: calls too deep, or a budget spent",
+        "values_left_out" => "fields and aggregated values left out, having no value",
+        "statements_without_value" => "statements of a function that had no value to decide on",
+        "times_unreadable" => "events with no usable time",
+        "times_unreadable_replaced" => "events that took their host's time, having none usable",
+        "late_events" => "events dropped for coming too late",
+        "streams_reset" => "streams that a reload started over",
+        "sequence_steps_out_of_order" => {
+            "events a sequence did not take: stamped before the last one it took"
+        }
+        "inputs_cut" => "events cut to the limits of an input",
+        _ => "see the documentation of the engine's loss counters",
+    }
+}
+
 fn run() -> Result<(), String> {
+    log_to_stderr();
     match Cli::parse().command {
         Command::Check { file } => {
             let src = read(&file)?;
@@ -112,19 +172,15 @@ fn run() -> Result<(), String> {
             for warning in program.warnings() {
                 eprintln!("{warning}");
             }
-            let file = EventFileParser::parse_file(&events)?;
+            let (events, inputs_cut) = read_events(&events)?;
             let stdout = std::io::stdout();
             let mut out = stdout.lock();
-            let (mut fed, mut emitted) = (0usize, 0usize);
-            for timed in file.events {
+            let (fed, mut emitted) = (events.len(), 0usize);
+            for event in events {
                 if verbose {
-                    eprintln!(
-                        "-> {}",
-                        String::from_utf8_lossy(&timed.event.to_sink_payload())
-                    );
+                    eprintln!("-> {}", String::from_utf8_lossy(&event.to_sink_payload()));
                 }
-                fed += 1;
-                for emit in program.feed(timed.event).map_err(|e| e.to_string())? {
+                for emit in program.feed(event).map_err(|e| e.to_string())? {
                     emitted += 1;
                     writeln!(out, "{}", emit.to_json()).map_err(|e| e.to_string())?;
                 }
@@ -133,8 +189,28 @@ fn run() -> Result<(), String> {
                 emitted += 1;
                 writeln!(out, "{}", emit.to_json()).map_err(|e| e.to_string())?;
             }
+            let mut losses = program.losses();
+            losses.inputs_cut += inputs_cut;
+            for (counter, n) in losses.iter().filter(|(_, n)| *n > 0) {
+                eprintln!("{counter}: {n} ({})", meaning(counter));
+            }
             eprintln!("{fed} events in, {emitted} emitted");
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use varpulis_runtime::LossCounters;
+
+    use super::meaning;
+
+    /// A counter added to the engine gets its words here too.
+    #[test]
+    fn every_loss_counter_has_its_words() {
+        for (counter, _) in LossCounters::default().iter() {
+            assert_ne!(meaning(counter), meaning("no such counter"), "{counter}");
         }
     }
 }

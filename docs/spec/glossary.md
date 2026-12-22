@@ -5,29 +5,18 @@
 ### Aggregation
 Reduction operation on a collection of events (sum, avg, count, etc.).
 
-## B
-
-### Backpressure
-Flow control mechanism when a consumer is slower than the producer.
-
 ## C
 
 ### CEP (Complex Event Processing)
 Complex event processing - pattern detection in real-time event streams.
 
 ### Checkpoint
-System state snapshot enabling recovery after crash.
-
-### Circuit Breaker
-Resilience pattern that "opens the circuit" after multiple failures to avoid overload.
+Snapshot of a program's state, which its host stores and restores after a crash.
 
 ## D
 
 ### DAG (Directed Acyclic Graph)
 Directed graph without cycles, used to represent the execution plan.
-
-### DLQ (Dead Letter Queue)
-Queue for messages that could not be processed.
 
 ## E
 
@@ -65,18 +54,13 @@ Time elapsed between receiving an event and producing the result.
 ## P
 
 ### Partition
-Logical division of a stream to enable parallel processing.
+Division of a stream by the value of a key: the events of each key have their own windows and runs.
 
 ### Pattern
 Detection rule defining a sequence or combination of events to identify.
 
 ### Pest
 PEG (Parsing Expression Grammar) parser generator for Rust, used by VPL.
-
-## R
-
-### RocksDB
-Embedded key-value database, used for state persistence.
 
 ## S
 

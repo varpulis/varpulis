@@ -16,9 +16,12 @@
 
 #![cfg(feature = "onnx")]
 
-use tokio::sync::mpsc;
+mod common;
+
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 use varpulis_runtime::EvalBudget;
 
@@ -28,18 +31,15 @@ const MODEL_PATH: &str = concat!(
 );
 
 /// Helper: parse VPL, create engine, process events, collect outputs.
-async fn run_score_scenario(program_source: &str, events: Vec<Event>) -> Vec<Event> {
-    let (tx, mut rx) = mpsc::channel::<Event>(100);
+fn run_score_scenario(program_source: &str, events: Vec<Event>) -> Vec<Event> {
+    let (tx, rx) = mpsc::channel::<Event>();
 
     let program = parse(program_source).expect("Failed to parse program");
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("Failed to load program");
 
     for event in events {
-        engine
-            .process(event)
-            .await
-            .expect("Failed to process event");
+        engine.process(event).expect("Failed to process event");
     }
 
     let mut results = Vec::new();
@@ -53,8 +53,8 @@ async fn run_score_scenario(program_source: &str, events: Vec<Event>) -> Vec<Eve
 // Basic scoring tests
 // =============================================================================
 
-#[tokio::test]
-async fn test_score_enriches_event_with_fraud_probability() {
+#[test]
+fn test_score_enriches_event_with_fraud_probability() {
     let program = format!(
         r#"stream ScoredTrades = TradeEvent
     .score(model: "{}", inputs: [amount, velocity, distance], outputs: [fraud_prob])
@@ -75,7 +75,7 @@ async fn test_score_enriches_event_with_fraud_probability() {
             .with_field("distance", 800.0f64),
     ];
 
-    let results = run_score_scenario(&program, events).await;
+    let results = run_score_scenario(&program, events);
 
     assert_eq!(results.len(), 2, "Both events should produce output");
 
@@ -106,8 +106,8 @@ async fn test_score_enriches_event_with_fraud_probability() {
 /// output's copy, takes about 1.2 KB. Past the input event's 2 KiB, the
 /// copy is not made, the event goes no further, and it counts in
 /// `calls_cut`.
-#[tokio::test]
-async fn the_copy_a_score_passes_on_comes_off_the_input_events_bytes() {
+#[test]
+fn the_copy_a_score_passes_on_comes_off_the_input_events_bytes() {
     let program = parse(&format!(
         r#"stream Scored = TradeEvent
     .score(model: "{MODEL_PATH}", inputs: [amount, velocity, distance], outputs: [fraud_prob])
@@ -115,7 +115,7 @@ async fn the_copy_a_score_passes_on_comes_off_the_input_events_bytes() {
     ))
     .expect("Failed to parse program");
     for (bytes, sent) in [(64 << 10, 1), (2 << 10, 0)] {
-        let (tx, mut rx) = mpsc::channel::<Event>(100);
+        let (tx, rx) = mpsc::channel::<Event>();
         let mut engine = Engine::new(tx);
         engine.load(&program).expect("Failed to load program");
         engine.set_event_budget(EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), bytes));
@@ -124,10 +124,7 @@ async fn the_copy_a_score_passes_on_comes_off_the_input_events_bytes() {
             .with_field("velocity", 2.0f64)
             .with_field("distance", 10.0f64)
             .with_field("note", "x".repeat(4000));
-        engine
-            .process(event)
-            .await
-            .expect("Failed to process event");
+        engine.process(event).expect("Failed to process event");
         let mut results = Vec::new();
         while let Ok(event) = rx.try_recv() {
             results.push(event);
@@ -137,8 +134,8 @@ async fn the_copy_a_score_passes_on_comes_off_the_input_events_bytes() {
     }
 }
 
-#[tokio::test]
-async fn test_score_followed_by_where_filter() {
+#[test]
+fn test_score_followed_by_where_filter() {
     // Only emit events where fraud_prob > 0.5 (i.e., the suspicious one)
     let program = format!(
         r#"stream FraudAlerts = TradeEvent
@@ -166,7 +163,7 @@ async fn test_score_followed_by_where_filter() {
             .with_field("distance", 8.0f64),
     ];
 
-    let results = run_score_scenario(&program, events).await;
+    let results = run_score_scenario(&program, events);
 
     assert_eq!(
         results.len(),
@@ -188,8 +185,8 @@ async fn test_score_followed_by_where_filter() {
     );
 }
 
-#[tokio::test]
-async fn test_score_with_where_before_score() {
+#[test]
+fn test_score_with_where_before_score() {
     // Pre-filter events before scoring (only score high-amount trades)
     let program = format!(
         r#"stream HighValueScored = TradeEvent
@@ -212,7 +209,7 @@ async fn test_score_with_where_before_score() {
             .with_field("distance", 200.0f64),
     ];
 
-    let results = run_score_scenario(&program, events).await;
+    let results = run_score_scenario(&program, events);
 
     assert_eq!(
         results.len(),
@@ -226,8 +223,8 @@ async fn test_score_with_where_before_score() {
     );
 }
 
-#[tokio::test]
-async fn test_score_with_integer_inputs() {
+#[test]
+fn test_score_with_integer_inputs() {
     // Test that integer event fields are correctly converted to f32 for the model
     let program = format!(
         r#"stream ScoredInt = TradeEvent
@@ -241,7 +238,7 @@ async fn test_score_with_integer_inputs() {
         .with_field("velocity", 20i64)
         .with_field("distance", 800i64)];
 
-    let results = run_score_scenario(&program, events).await;
+    let results = run_score_scenario(&program, events);
 
     assert_eq!(results.len(), 1);
 
@@ -255,8 +252,8 @@ async fn test_score_with_integer_inputs() {
     );
 }
 
-#[tokio::test]
-async fn test_score_missing_field_graceful_degradation() {
+#[test]
+fn test_score_missing_field_graceful_degradation() {
     // Event missing a required field — should pass through without scoring (graceful)
     let program = format!(
         r#"stream Scored = TradeEvent
@@ -272,7 +269,7 @@ async fn test_score_missing_field_graceful_degradation() {
             .with_field("velocity", 5.0f64),
     ];
 
-    let results = run_score_scenario(&program, events).await;
+    let results = run_score_scenario(&program, events);
 
     // The event should pass through (graceful degradation) but without fraud_prob
     assert_eq!(
@@ -286,8 +283,8 @@ async fn test_score_missing_field_graceful_degradation() {
 // Identity model tests (test_model.onnx: 2→2 identity)
 // =============================================================================
 
-#[tokio::test]
-async fn test_score_identity_model() {
+#[test]
+fn test_score_identity_model() {
     let identity_path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/test_model.onnx"
@@ -304,7 +301,7 @@ async fn test_score_identity_model() {
         .with_field("x", 3.0f64)
         .with_field("y", 7.0f64)];
 
-    let results = run_score_scenario(&program, events).await;
+    let results = run_score_scenario(&program, events);
 
     assert_eq!(results.len(), 1);
 
@@ -332,8 +329,8 @@ async fn test_score_identity_model() {
 // Batch inference / GPU config tests
 // =============================================================================
 
-#[tokio::test]
-async fn test_score_batch_inference() {
+#[test]
+fn test_score_batch_inference() {
     // Load model with batch_size: 4, send 4 events, verify results match per-event infer()
     use varpulis_runtime::scoring::{GpuConfig, GpuProvider, OnnxModel};
 
@@ -405,8 +402,8 @@ async fn test_score_batch_inference() {
     }
 }
 
-#[tokio::test]
-async fn test_score_batch_single_event() {
+#[test]
+fn test_score_batch_single_event() {
     use varpulis_runtime::scoring::{GpuConfig, GpuProvider, OnnxModel};
 
     let model = OnnxModel::load(
@@ -438,8 +435,8 @@ async fn test_score_batch_single_event() {
     );
 }
 
-#[tokio::test]
-async fn test_score_batch_empty() {
+#[test]
+fn test_score_batch_empty() {
     use varpulis_runtime::scoring::{GpuConfig, GpuProvider, OnnxModel};
 
     let model = OnnxModel::load(

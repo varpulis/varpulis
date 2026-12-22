@@ -16,14 +16,13 @@
 //! between, absences, closures and sequences, chains of patterns, a
 //! `.watermark()` here and there) run over generated inputs that end
 //! before the first window end and the first deadline, so that the end of
-//! the input closes everything: on both engines, one event at a time and in
-//! one batch, and restored after the input on each, they give what the
-//! model gives, with nothing late.
+//! the input closes everything: one event at a time, in one batch, and
+//! restored after the input, they give what the model gives, with nothing
+//! late.
 
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use tokio::sync::mpsc;
 use varpulis_runtime::codec::{deserialize, serialize, CheckpointFormat};
 use varpulis_runtime::{Engine, Event};
 
@@ -550,12 +549,6 @@ fn load(engine: &mut Engine, src: &str) {
         .unwrap_or_else(|e| panic!("{e}\n{src}"));
 }
 
-fn drain(rx: &mut mpsc::Receiver<Event>, out: &mut Vec<Event>) {
-    while let Ok(e) = rx.try_recv() {
-        out.push(e);
-    }
-}
-
 fn event_of(item: &Item, i: usize) -> Event {
     Event::new(item.ty.as_str())
         .with_timestamp(at_ns(item.at))
@@ -566,91 +559,42 @@ fn event_of(item: &Item, i: usize) -> Event {
 
 #[derive(Clone, Copy, Debug)]
 enum Path {
-    SyncOne,
-    SyncBatch,
-    AsyncOne,
-    AsyncBatch,
-    RestoreSync,
-    RestoreAsync,
+    /// One event at a time.
+    One,
+    /// Every event in one batch.
+    Batch,
+    /// One event at a time, then a restore into an engine just loaded.
+    Restored,
 }
 
-const PATHS: [Path; 6] = [
-    Path::SyncOne,
-    Path::SyncBatch,
-    Path::AsyncOne,
-    Path::AsyncBatch,
-    Path::RestoreSync,
-    Path::RestoreAsync,
-];
+const PATHS: [Path; 3] = [Path::One, Path::Batch, Path::Restored];
 
 /// Everything the path gives (during the input and at its end), and how
 /// many it dropped as late.
-async fn run(src: &str, input: &[Event], path: Path) -> (Vec<Event>, u64) {
-    match path {
-        Path::SyncOne | Path::SyncBatch => {
-            let mut engine = Engine::new_sync();
-            load(&mut engine, src);
-            let mut out = Vec::new();
-            if matches!(path, Path::SyncOne) {
-                for e in input {
-                    out.extend(engine.process_batch_sync_collect(vec![e.clone()]).unwrap());
-                }
-            } else {
-                out.extend(engine.process_batch_sync_collect(input.to_vec()).unwrap());
-            }
-            engine.flush_end_of_input_sync().unwrap();
-            out.extend(engine.take_collected_outputs());
-            (out, engine.loss_counters().late_events)
-        }
-        Path::AsyncOne | Path::AsyncBatch => {
-            let (tx, mut rx) = mpsc::channel(1 << 16);
-            let mut engine = Engine::new(tx);
-            load(&mut engine, src);
-            let mut out = Vec::new();
-            if matches!(path, Path::AsyncOne) {
-                for e in input {
-                    engine.process(e.clone()).await.unwrap();
-                    drain(&mut rx, &mut out);
-                }
-            } else {
-                engine.process_batch(input.to_vec()).await.unwrap();
-                drain(&mut rx, &mut out);
-            }
-            engine.flush_end_of_input().await.unwrap();
-            drain(&mut rx, &mut out);
-            (out, engine.loss_counters().late_events)
-        }
-        Path::RestoreSync | Path::RestoreAsync => {
-            let mut engine = Engine::new_sync();
-            load(&mut engine, src);
-            let mut out = Vec::new();
-            for e in input {
-                out.extend(engine.process_batch_sync_collect(vec![e.clone()]).unwrap());
-            }
-            let bytes = serialize(&engine.create_checkpoint(), CheckpointFormat::Json).unwrap();
-            let late = engine.loss_counters().late_events;
-            if matches!(path, Path::RestoreSync) {
-                let mut engine = Engine::new_sync();
-                load(&mut engine, src);
-                engine
-                    .restore_checkpoint(&deserialize(&bytes).unwrap())
-                    .unwrap();
-                engine.flush_end_of_input_sync().unwrap();
-                out.extend(engine.take_collected_outputs());
-                (out, late + engine.loss_counters().late_events)
-            } else {
-                let (tx, mut rx) = mpsc::channel(1 << 16);
-                let mut engine = Engine::new(tx);
-                load(&mut engine, src);
-                engine
-                    .restore_checkpoint(&deserialize(&bytes).unwrap())
-                    .unwrap();
-                engine.flush_end_of_input().await.unwrap();
-                drain(&mut rx, &mut out);
-                (out, late + engine.loss_counters().late_events)
-            }
+fn run(src: &str, input: &[Event], path: Path) -> (Vec<Event>, u64) {
+    let mut engine = Engine::new_sync();
+    load(&mut engine, src);
+    let mut out = Vec::new();
+    if matches!(path, Path::Batch) {
+        out.extend(engine.process_batch_sync_collect(input.to_vec()).unwrap());
+    } else {
+        for e in input {
+            out.extend(engine.process_batch_sync_collect(vec![e.clone()]).unwrap());
         }
     }
+    let mut late = 0;
+    if matches!(path, Path::Restored) {
+        let bytes = serialize(&engine.create_checkpoint(), CheckpointFormat::Json).unwrap();
+        late = engine.loss_counters().late_events;
+        engine = Engine::new_sync();
+        load(&mut engine, src);
+        engine
+            .restore_checkpoint(&deserialize(&bytes).unwrap())
+            .unwrap();
+    }
+    engine.flush_end_of_input_sync().unwrap();
+    out.extend(engine.take_collected_outputs());
+    (out, late + engine.loss_counters().late_events)
 }
 
 struct Options {
@@ -862,7 +806,7 @@ fn generate(rng: &mut Rng, opts: &Options) -> (Program, Vec<Item>) {
 /// Run `count` generated programs from `seed`: how many the model left out
 /// for ties, how many matches it dates past the last event, and the
 /// failures, each with its program, input, path and the difference.
-async fn campaign(
+fn campaign(
     seed: u64,
     count: usize,
     opts: &Options,
@@ -901,7 +845,7 @@ async fn campaign(
             .filter(|m| m.at > last_input)
             .count();
         for path in PATHS {
-            let (out, late) = run(&src, &events, path).await;
+            let (out, late) = run(&src, &events, path);
             let mut got: Vec<String> = out
                 .iter()
                 .filter(|e| outputs.iter().any(|t| *t == *e.event_type))
@@ -952,8 +896,8 @@ fn options() -> Options {
 
 /// `count` cases of `opts` from `seed` give what the model gives, and at
 /// least `past` of their matches come past the last event.
-async fn holds(seed: u64, count: usize, opts: &Options, past: usize) {
-    let (_, matches_past, failures) = campaign(seed, count, opts, 3).await;
+fn holds(seed: u64, count: usize, opts: &Options, past: usize) {
+    let (_, matches_past, failures) = campaign(seed, count, opts, 3);
     assert!(failures.is_empty(), "{} of {count} failing", failures.len());
     assert!(
         matches_past >= past,
@@ -961,23 +905,23 @@ async fn holds(seed: u64, count: usize, opts: &Options, past: usize) {
     );
 }
 
-#[tokio::test]
-async fn absences_and_sequences_over_events_and_windows() {
-    holds(0x5EED_0001, 300, &options(), 150).await;
+#[test]
+fn absences_and_sequences_over_events_and_windows() {
+    holds(0x5EED_0001, 300, &options(), 150);
 }
 
-#[tokio::test]
-async fn chains_of_patterns_and_closures() {
+#[test]
+fn chains_of_patterns_and_closures() {
     let opts = Options {
         closures: true,
         chains: true,
         ..options()
     };
-    holds(0x5EED_0002, 300, &opts, 40).await;
+    holds(0x5EED_0002, 300, &opts, 40);
 }
 
-#[tokio::test]
-async fn streams_windows_and_process_between() {
+#[test]
+fn streams_windows_and_process_between() {
     let opts = Options {
         betweens: true,
         closures: true,
@@ -986,13 +930,13 @@ async fn streams_windows_and_process_between() {
         process: true,
         ..options()
     };
-    holds(0x5EED_0003, 300, &opts, 40).await;
+    holds(0x5EED_0003, 300, &opts, 40);
 }
 
 /// The first pattern forbids a stream between a window and it; the second
 /// starts on its matches and forbids or takes the window's results.
-#[tokio::test]
-async fn a_pattern_below_reads_the_window_a_pattern_above_reads_through_a_stream_between() {
+#[test]
+fn a_pattern_below_reads_the_window_a_pattern_above_reads_through_a_stream_between() {
     let opts = Options {
         betweens: true,
         closures: true,
@@ -1000,5 +944,5 @@ async fn a_pattern_below_reads_the_window_a_pattern_above_reads_through_a_stream
         shape: true,
         ..options()
     };
-    holds(0x5EED_0004, 300, &opts, 250).await;
+    holds(0x5EED_0004, 300, &opts, 250);
 }

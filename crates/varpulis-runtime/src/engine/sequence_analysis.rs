@@ -82,7 +82,6 @@ fn visit_op(op: &RuntimeOp, cfg: &mut SequenceMatchConfig) {
             }
         }
         RuntimeOp::Pattern(config) => visit_expr(&config.matcher, cfg),
-        RuntimeOp::Enrich(config) => visit_expr(&config.key_expr, cfg),
         RuntimeOp::To(config) => {
             if let Some(TopicSpec::Dynamic(expr)) = &config.topic {
                 visit_expr(expr, cfg);

@@ -1,20 +1,23 @@
-//! The time a window's result carries, on the asynchronous engine: each
-//! close path dates the result of an `.aggregate()` over a time window at
-//! the window's last instant, as a `Program` does (varpulis-engine's
-//! `window_close.rs`), and a join below two partitioned windows drops
-//! nothing as late while its input runs.
+//! The time a window's result carries: each close path dates the result of
+//! an `.aggregate()` over a time window at the window's last instant (an
+//! idle tick in varpulis-engine's `window_close.rs`), and a join below two
+//! partitioned windows drops nothing as late while its input runs.
+
+mod common;
+
+use std::sync::mpsc;
 
 use chrono::{DateTime, Utc};
-use tokio::sync::mpsc;
+use common::Engine;
 use varpulis_parser::parse;
-use varpulis_runtime::{Engine, Event};
+use varpulis_runtime::Event;
 
 /// A second, in nanoseconds.
 const S_NS: i64 = 1_000_000_000;
 
 fn engine_with(code: &str) -> (Engine, mpsc::Receiver<Event>) {
     let program = parse(code).expect("parse");
-    let (tx, rx) = mpsc::channel::<Event>(4096);
+    let (tx, rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
     (engine, rx)
@@ -32,7 +35,7 @@ fn text(event: &Event, field: &str) -> String {
 }
 
 /// What came out: each result as `(stream, its key, nanoseconds)`, sorted.
-fn keyed(rx: &mut mpsc::Receiver<Event>) -> Vec<(String, String, i64)> {
+fn keyed(rx: &mpsc::Receiver<Event>) -> Vec<(String, String, i64)> {
     let mut out = Vec::new();
     while let Ok(e) = rx.try_recv() {
         let ns = e.timestamp.timestamp_nanos_opt().unwrap();
@@ -53,57 +56,28 @@ fn a(u: &str, secs: i64) -> Event {
     Event::new("A").with_field("u", u).with_timestamp(at(secs))
 }
 
-/// Every close path of the asynchronous engine dates a result at its
-/// window's last instant, as a `Program` does: the clock the input moves,
-/// the end of the input, and the sweep of a live host, which closes the
-/// sessions the wall clock has expired.
-#[tokio::test]
-async fn every_close_path_of_the_engine_dates_a_result_at_its_last_instant() {
+/// The clock the input moves and the end of the input date a result at its
+/// window's last instant.
+#[test]
+fn every_close_path_of_the_engine_dates_a_result_at_its_last_instant() {
     let give = |stream: &str, u: &str, ns: i64| (stream.to_string(), u.to_string(), ns);
     let minutes = [give("T", "a", 60 * S_NS - 1), give("T", "b", 80 * S_NS - 1)];
     let sessions = [give("S", "a", 100 * S_NS), give("S", "b", 80 * S_NS)];
     let all: Vec<_> = sessions.iter().chain(&minutes).cloned().collect();
     let started = || [a("a", 0), a("b", 20), a("a", 40)];
 
-    let (mut engine, mut rx) = engine_with(CLOSE_PATHS);
+    let (mut engine, rx) = engine_with(CLOSE_PATHS);
     for event in started() {
-        engine.process(event).await.unwrap();
+        engine.process(event).unwrap();
     }
-    assert!(keyed(&mut rx).is_empty());
-    engine.process(a("c", 1000)).await.unwrap();
-    assert_eq!(keyed(&mut rx), all, "the clock");
+    assert!(keyed(&rx).is_empty());
+    engine.process(a("c", 1000)).unwrap();
+    assert_eq!(keyed(&rx), all, "the clock");
 
-    let (mut engine, mut rx) = engine_with(CLOSE_PATHS);
-    engine.process_batch(started().to_vec()).await.unwrap();
-    engine.flush_end_of_input().await.unwrap();
-    assert_eq!(keyed(&mut rx), all, "the end of the input");
-
-    let (mut engine, mut rx) = engine_with(CLOSE_PATHS);
-    for event in started() {
-        engine.process(event).await.unwrap();
-    }
-    engine.flush_expired_sessions().await.unwrap();
-    assert_eq!(keyed(&mut rx), sessions, "the sweep");
-}
-
-/// The sweep dates a session whose events a `.where()` drops at its last
-/// instant, also when the one event left is early in it, and a session
-/// with no event left gives nothing: no result carries the wall clock.
-#[tokio::test]
-async fn the_sweep_dates_a_filtered_session_at_its_last_instant_or_gives_nothing() {
-    let (mut engine, mut rx) = engine_with(
-        "stream W = A.partition_by(u).window(session: 30s).where(x > 100)\n    \
-         .aggregate(n: count())\n    .emit(u: u, n: n)\n",
-    );
-    for (u, secs, x) in [("a", 0, 1), ("a", 20, 200), ("b", 10, 1)] {
-        let event = a(u, secs).with_field("x", x);
-        engine.process(event).await.unwrap();
-    }
-    engine.flush_expired_sessions().await.unwrap();
-    assert_eq!(
-        keyed(&mut rx),
-        [("W".to_string(), "a".to_string(), 50 * S_NS)]
-    );
+    let (mut engine, rx) = engine_with(CLOSE_PATHS);
+    engine.process_batch(started().to_vec()).unwrap();
+    engine.flush_end_of_input().unwrap();
+    assert_eq!(keyed(&rx), all, "the end of the input");
 }
 
 /// The hvac shape: a join below two partitioned windows, each zone's
@@ -112,9 +86,9 @@ async fn the_sweep_dates_a_filtered_session_at_its_last_instant_or_gives_nothing
 /// which the clock has just passed, so the join drops nothing as late
 /// while the input runs, and pairs the 5-minute windows of each zone that
 /// have closed. The end of the input closes the last window of each zone.
-#[tokio::test]
-async fn a_join_below_two_partitioned_windows_drops_nothing_while_the_input_runs() {
-    let (mut engine, mut rx) = engine_with(
+#[test]
+fn a_join_below_two_partitioned_windows_drops_nothing_while_the_input_runs() {
+    let (mut engine, rx) = engine_with(
         "stream Temps = Temp.partition_by(zone).window(5m)\n    \
          .aggregate(zone: last(zone), t: avg(value), n: count())\n\
          stream Hums = Hum.partition_by(zone).window(5m)\n    \
@@ -132,18 +106,14 @@ async fn a_join_below_two_partitioned_windows_drops_nothing_while_the_input_runs
     for minute in 0..20 {
         for (zone, offset) in [("a", 0), ("b", 20), ("c", 40)] {
             let secs = minute * 60 + offset;
-            engine
-                .process(reading("Temp", zone, secs, minute))
-                .await
-                .unwrap();
+            engine.process(reading("Temp", zone, secs, minute)).unwrap();
             engine
                 .process(reading("Hum", zone, secs + 10, minute))
-                .await
                 .unwrap();
         }
     }
     assert_eq!(engine.loss_counters().late_events, 0);
-    let pairs = |rx: &mut mpsc::Receiver<Event>| {
+    let pairs = |rx: &mpsc::Receiver<Event>| {
         let mut out = Vec::new();
         while let Ok(e) = rx.try_recv() {
             if &*e.event_type == "Comfort" {
@@ -166,7 +136,7 @@ async fn a_join_below_two_partitioned_windows_drops_nothing_while_the_input_runs
     // temperature window, and carries that window's last instant; the
     // averages are of minutes 0 to 4, 5 to 9 and 10 to 14.
     assert_eq!(
-        pairs(&mut rx),
+        pairs(&rx),
         [
             "309 a 2 2",
             "329 b 2 2",
@@ -179,10 +149,7 @@ async fn a_join_below_two_partitioned_windows_drops_nothing_while_the_input_runs
             "949 c 12 12",
         ]
     );
-    engine.flush_end_of_input().await.unwrap();
-    assert_eq!(
-        pairs(&mut rx),
-        ["1209 a 17 17", "1229 b 17 17", "1249 c 17 17"]
-    );
+    engine.flush_end_of_input().unwrap();
+    assert_eq!(pairs(&rx), ["1209 a 17 17", "1229 b 17 17", "1249 c 17 17"]);
     assert_eq!(engine.loss_counters().late_events, 0);
 }

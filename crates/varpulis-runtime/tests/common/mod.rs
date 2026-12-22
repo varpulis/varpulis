@@ -1,40 +1,89 @@
-//! Shared helpers for the broker-backed integration tests.
-//!
-//! Included with `mod common;` rather than published from the crate, because
-//! it is test scaffolding and has no business in the library's public API.
+//! The engine most tests drive: `varpulis_runtime::Engine`, whose results go
+//! to a channel the test reads.
 
 #![allow(dead_code)] // each test binary uses a different subset
 
-/// Record that a test could not run, and fail when the caller said it should
-/// have been able to.
-///
-/// A broker-backed test must never report success because the broker was
-/// absent. These files printed "Skipping test: Kafka not available" and
-/// returned, which libtest scores as a pass — so the suites standing behind
-/// the exactly-once protocol, the TLS handshakes, and the reconnect-after-
-/// outage fixes could all report green having verified nothing.
-///
-/// Every CI job that provisions a broker sets `VARPULIS_REQUIRE_BROKERS=1`;
-/// under that flag a missing broker is a hard failure. Without it — a
-/// developer box with nothing running — the abstention is reported loudly on
-/// stderr and in the GitHub job summary, so nobody mistakes it for a pass.
-///
-/// Mirrors the same helper in the connector suites and the chaos harness
-/// deliberately: one environment variable turns every abstention in the
-/// repository into a failure.
-#[track_caller]
-pub fn abstain(test: &str, reason: &str) {
-    assert!(
-        std::env::var_os("VARPULIS_REQUIRE_BROKERS").is_none(),
-        "VARPULIS_REQUIRE_BROKERS=1 but {test} could not reach its broker: \
-         {reason}. This test stands behind a merged fix — it must not pass by \
-         abstaining. Fix the broker fixture instead of relaxing the gate."
-    );
-    eprintln!("SKIPPED(no-broker) {test}: {reason}");
-    if let Ok(summary) = std::env::var("GITHUB_STEP_SUMMARY") {
-        use std::io::Write as _;
-        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(summary) {
-            let _ = writeln!(f, "- :warning: **SKIPPED (no broker)** `{test}` — {reason}");
+use std::ops::{Deref, DerefMut};
+use std::sync::mpsc::Sender;
+
+use varpulis_runtime::engine::error::EngineError;
+use varpulis_runtime::event::Event;
+
+/// An engine that sends what each call gives, in the order it gives it. For
+/// everything else it is the engine.
+#[derive(Debug)]
+pub struct Engine {
+    engine: varpulis_runtime::Engine,
+    results: Sender<Event>,
+}
+
+impl Engine {
+    pub fn new(results: Sender<Event>) -> Self {
+        Self {
+            engine: varpulis_runtime::Engine::new_sync(),
+            results,
         }
+    }
+
+    /// One event, as a batch of its own.
+    pub fn process(&mut self, event: Event) -> Result<(), EngineError> {
+        self.process_batch(vec![event])
+    }
+
+    pub fn process_batch(&mut self, events: Vec<Event>) -> Result<(), EngineError> {
+        let done = self.engine.process_batch_sync(events);
+        self.send_results();
+        done
+    }
+
+    pub fn flush_watermark(&mut self) -> Result<(), EngineError> {
+        let done = self.engine.flush_watermark_sync();
+        self.send_results();
+        done
+    }
+
+    pub fn flush_final_watermark(&mut self) -> Result<(), EngineError> {
+        let done = self.engine.flush_final_watermark_sync();
+        self.send_results();
+        done
+    }
+
+    pub fn flush_end_of_input(&mut self) -> Result<(), EngineError> {
+        let done = self.engine.flush_end_of_input_sync();
+        self.send_results();
+        done
+    }
+
+    fn send_results(&mut self) {
+        for result in self.engine.take_collected_outputs() {
+            // A test that reads no results has dropped its end.
+            let _ = self.results.send(result);
+        }
+    }
+}
+
+impl Deref for Engine {
+    type Target = varpulis_runtime::Engine;
+
+    fn deref(&self) -> &Self::Target {
+        &self.engine
+    }
+}
+
+impl DerefMut for Engine {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.engine
+    }
+}
+
+/// A call on the engine itself, `process_batch_sync` say, leaves its results
+/// with it, and a test that looks for them on the channel sees none.
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let left = self.engine.take_collected_outputs();
+        assert!(
+            left.is_empty() || std::thread::panicking(),
+            "results that never went to the channel: {left:?}"
+        );
     }
 }

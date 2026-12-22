@@ -6,10 +6,14 @@
 //! - Per-source watermark tracking integration with the engine
 //! - Watermark-triggered window closure
 
+mod common;
+
+use std::sync::mpsc;
+
 use chrono::{Duration, TimeZone, Utc};
-use tokio::sync::mpsc;
+use common::Engine;
 use varpulis_parser::parse;
-use varpulis_runtime::{Engine, Event};
+use varpulis_runtime::Event;
 
 /// Path to the test scenarios directory (relative to workspace root)
 const SCENARIOS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/scenarios");
@@ -24,7 +28,7 @@ fn load_vpl(filename: &str) -> varpulis_core::ast::Program {
 
 /// Helper to create a test engine and output receiver
 fn create_engine() -> (Engine, mpsc::Receiver<Event>) {
-    let (tx, rx) = mpsc::channel::<Event>(1000);
+    let (tx, rx) = mpsc::channel::<Event>();
     (Engine::new(tx), rx)
 }
 
@@ -61,8 +65,8 @@ fn test_watermark_and_lateness_combined_parses() {
     // If load_vpl succeeds, the combined syntax parses correctly
 }
 
-#[tokio::test]
-async fn test_watermark_enables_tracking() {
+#[test]
+fn test_watermark_enables_tracking() {
     // Uses: watermark_basic.vpl
     let program = load_vpl("watermark_basic.vpl");
     let (mut engine, _rx) = create_engine();
@@ -74,15 +78,14 @@ async fn test_watermark_enables_tracking() {
         .with_timestamp(Utc::now());
     engine
         .process(event)
-        .await
         .expect("Should process with watermark tracking");
 }
 
-#[tokio::test]
-async fn test_watermark_advance_triggers_window() {
+#[test]
+fn test_watermark_advance_triggers_window() {
     // Uses: watermark_windowed.vpl + watermark_windowed.evt
     let program = load_vpl("watermark_windowed.vpl");
-    let (mut engine, mut rx) = create_engine();
+    let (mut engine, rx) = create_engine();
     engine.load(&program).expect("Failed to load");
 
     let base_time = Utc::now();
@@ -92,14 +95,14 @@ async fn test_watermark_advance_triggers_window() {
         let event = Event::new("SensorEvent")
             .with_field("value", i)
             .with_timestamp(base_time + Duration::seconds(i));
-        engine.process(event).await.expect("Failed to process");
+        engine.process(event).expect("Failed to process");
     }
 
     // Advance watermark past window boundary
     let event = Event::new("SensorEvent")
         .with_field("value", 99_i64)
         .with_timestamp(base_time + Duration::seconds(8));
-    engine.process(event).await.expect("Failed to process");
+    engine.process(event).expect("Failed to process");
 
     // Collect any output - the key thing is no crash and events are processed
     let mut outputs = Vec::new();
@@ -108,8 +111,8 @@ async fn test_watermark_advance_triggers_window() {
     }
 }
 
-#[tokio::test]
-async fn test_per_source_watermark_with_engine() {
+#[test]
+fn test_per_source_watermark_with_engine() {
     // Uses: watermark_basic.vpl (but configures watermark programmatically for deeper test)
     let program = load_vpl("checkpoint_passthrough.vpl");
     let (mut engine, _rx) = create_engine();
@@ -125,17 +128,13 @@ async fn test_per_source_watermark_with_engine() {
         let event = Event::new("TestEvent")
             .with_field("value", i)
             .with_timestamp(base_time + Duration::seconds(i));
-        engine.process(event).await.expect("Failed to process");
+        engine.process(event).expect("Failed to process");
     }
 }
 
 // =============================================================================
-// Audit C2a — watermark observation + late-data handling were wired ONLY into
-// the single-event `process_inner` path. The batch paths (process_batch /
-// process_batch_sync — the default `run`/`simulate` ingestion) silently skipped
-// them: late events were folded into windows as if on-time, and the watermark
-// never advanced under batch ingestion. Fix: a shared `pre_dispatch_watermark`
-// pre-pass runs on every dispatch path.
+// A batch moves the watermark, and drops what is late, before its events are
+// dispatched (`pre_dispatch_watermark`).
 // =============================================================================
 
 /// Fixed event-time clock (deterministic, no `Utc::now()`).
@@ -146,9 +145,7 @@ fn c2_ts(secs: i64) -> chrono::DateTime<Utc> {
 #[test]
 fn late_event_via_process_batch_sync_is_dropped() {
     // out_of_order:0 + allowed_lateness:0 → any event behind the watermark is
-    // dropped. Feeding a late event through the SYNC batch path must exclude it
-    // from the window aggregate. Before C2a the sync path never checked
-    // lateness, so the count came out 4 instead of 3.
+    // dropped: a late event of the batch stays out of the window's aggregate.
     let code = r"
         stream Windowed = SensorEvent
             .watermark(out_of_order: 0s)
@@ -158,7 +155,7 @@ fn late_event_via_process_batch_sync_is_dropped() {
             .emit(count: n)
     ";
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel::<Event>(1000);
+    let (tx, rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
 
@@ -168,7 +165,7 @@ fn late_event_via_process_batch_sync_is_dropped() {
             .with_timestamp(c2_ts(secs))
     };
     engine
-        .process_batch_sync(vec![
+        .process_batch(vec![
             ev(1, 1),
             ev(2, 2),
             ev(3, 3),  // effective watermark now at t=3s
@@ -188,9 +185,7 @@ fn late_event_via_process_batch_sync_is_dropped() {
 
 #[test]
 fn effective_watermark_advances_via_batch_ingestion() {
-    // The batch paths now observe events into the watermark tracker, so the
-    // effective watermark advances under batch ingestion. Before C2a only the
-    // single-event process() path observed, so this accessor stayed None.
+    // The events of a batch move the effective watermark.
     let code = r"
         stream W = SensorEvent
             .watermark(out_of_order: 0s)
@@ -199,7 +194,7 @@ fn effective_watermark_advances_via_batch_ingestion() {
             .emit(count: n)
     ";
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel::<Event>(1000);
+    let (tx, _rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
 
@@ -214,12 +209,12 @@ fn effective_watermark_advances_via_batch_ingestion() {
             .with_timestamp(c2_ts(secs))
     };
     engine
-        .process_batch_sync(vec![ev(1), ev(2), ev(3)])
+        .process_batch(vec![ev(1), ev(2), ev(3)])
         .expect("process");
 
     assert!(
         engine.effective_watermark().is_some(),
-        "batch ingestion must advance the effective watermark (was None before C2a)"
+        "a batch must advance the effective watermark"
     );
     assert_eq!(
         engine.effective_watermark(),

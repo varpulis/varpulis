@@ -89,16 +89,7 @@ varpulis simulate -p examples/hvac_demo.vpl -e examples/hvac_demo.evt
 ```
 
 Both commands refuse this program as it ships (E105): its `ComfortIndex`
-stream is a join, and joins run on the asynchronous engine only.
-
-## Metrics Exposed
-
-| Metric | Description |
-|--------|-------------|
-| `hvac_alerts_total{type,severity,zone}` | Alert counter |
-| `hvac_health_score{unit_id}` | Current health score |
-| `hvac_comfort_index{zone}` | Comfort index per zone |
-| `hvac_energy_kw{zone}` | Energy consumption |
+stream is a join, which `varpulis-runtime`'s own `Engine` alone runs.
 
 ## See Also
 

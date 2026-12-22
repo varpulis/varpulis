@@ -7,7 +7,6 @@
 //! holds. (The waits the end completes are in `end_of_input_waits.rs`.)
 
 use chrono::{DateTime, TimeZone, Utc};
-use tokio::sync::mpsc;
 use varpulis_runtime::{Engine, Event};
 
 const BASE: i64 = 1_600_010_000;
@@ -78,54 +77,42 @@ fn with_ticks(mut input: Vec<Event>) -> Vec<Event> {
 }
 
 /// What `src` gives over `input` then the end of the input, and over
-/// `input` then one event at [`LATE`], dated before it: in order, on both
-/// engines, one event at a time and in one batch.
-async fn ended_and_on_the_clock(src: &str, input: &[Event]) -> [Vec<Vec<String>>; 2] {
+/// `input` then one event at [`LATE`], dated before it: in order, one
+/// event at a time and in one batch.
+fn ended_and_on_the_clock(src: &str, input: &[Event]) -> [Vec<Vec<String>>; 2] {
     let mut longer = input.to_vec();
     longer.push(sale("late", LATE));
     let program = varpulis_parser::parse(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
     let mut runs = [Vec::new(), Vec::new()];
     for (runs, input) in runs.iter_mut().zip([input, &longer]) {
-        for (batch, sync) in [(false, true), (true, true), (false, false), (true, false)] {
-            let (tx, mut rx) = mpsc::channel(1 << 16);
-            let mut engine = Engine::new(tx);
+        for batch in [false, true] {
+            let mut engine = Engine::new_sync();
             engine
                 .load_with_source(src, &program)
                 .unwrap_or_else(|e| panic!("{e}\n{src}"));
-            match (batch, sync) {
-                (true, true) => engine.process_batch_sync(input.to_vec()).unwrap(),
-                (true, false) => engine.process_batch(input.to_vec()).await.unwrap(),
-                (false, true) => {
-                    for e in input {
-                        engine.process_batch_sync(vec![e.clone()]).unwrap();
-                    }
-                }
-                (false, false) => {
-                    for e in input {
-                        engine.process(e.clone()).await.unwrap();
-                    }
-                }
-            }
-            if sync {
-                engine.flush_end_of_input_sync().unwrap();
+            if batch {
+                engine.process_batch_sync(input.to_vec()).unwrap();
             } else {
-                engine.flush_end_of_input().await.unwrap();
-            }
-            let mut out = Vec::new();
-            while let Ok(e) = rx.try_recv() {
-                if e.timestamp < at(LATE) {
-                    out.push(shown(&e));
+                for e in input {
+                    engine.process_batch_sync(vec![e.clone()]).unwrap();
                 }
             }
-            runs.push(out);
+            engine.flush_end_of_input_sync().unwrap();
+            let out = engine.take_collected_outputs();
+            runs.push(
+                out.iter()
+                    .filter(|e| e.timestamp < at(LATE))
+                    .map(shown)
+                    .collect(),
+            );
         }
     }
     runs
 }
 
 /// The end of the input gives `wanted`, and so does the clock.
-async fn check(src: &str, input: &[Event], wanted: &[&str]) {
-    let [ended, clocked] = ended_and_on_the_clock(src, input).await;
+fn check(src: &str, input: &[Event], wanted: &[&str]) {
+    let [ended, clocked] = ended_and_on_the_clock(src, input);
     for got in &ended {
         assert_eq!(got, wanted, "at the end\n{src}");
     }
@@ -189,8 +176,8 @@ fn pair(name: &str, first: &str, then: &str) -> String {
 /// batch, and a sequence pairs a copy of one with the next copy of the
 /// other: each batch runs through every stream below before the next, so
 /// the sequence pairs the copies of one group, then of the other.
-#[tokio::test]
-async fn each_group_a_window_closes_runs_through_the_streams_below_before_the_next() {
+#[test]
+fn each_group_a_window_closes_runs_through_the_streams_below_before_the_next() {
     let src = [
         TYPES,
         &window("W", "A", 10),
@@ -210,15 +197,15 @@ async fn each_group_a_window_closes_runs_through_the_streams_below_before_the_ne
         r#"Y@9999ms g="b" n=1"#,
         r#"P@9999ms x="b" y="b""#,
     ];
-    check(&src, &input, &wanted).await;
+    check(&src, &input, &wanted);
 }
 
 /// `x` reads a batch and the end of a chain the batch has nothing to do
 /// with, `y` a copy of a copy of the batch. A sequence takes the batch
 /// through `x` first: it took one stream, and through `y` two. The names
 /// of the streams have no part in it.
-#[tokio::test]
-async fn a_result_comes_by_the_streams_it_passed_through() {
+#[test]
+fn a_result_comes_by_the_streams_it_passed_through() {
     for [w, z1, z2, x, z, y] in [
         ["W", "Z1", "Z2", "X", "Z", "Y"],
         ["N", "Z1", "Z2", "X", "M", "Y"],
@@ -245,7 +232,7 @@ async fn a_result_comes_by_the_streams_it_passed_through() {
             r#"P@9999ms x="a" y="a""#.to_string(),
         ];
         let wanted: Vec<&str> = wanted.iter().map(String::as_str).collect();
-        check(&src, &[sale("a", 0)], &wanted).await;
+        check(&src, &[sale("a", 0)], &wanted);
     }
 }
 
@@ -284,8 +271,8 @@ stream {name} = Both
 /// at 35 s, when a session ends too. The match comes from the close due at
 /// 10 s: it comes before what the close due at 35 s gives, whichever of the
 /// two streams comes first by name.
-#[tokio::test]
-async fn a_result_dated_later_than_its_close_comes_before_what_closes_at_its_time() {
+#[test]
+fn a_result_dated_later_than_its_close_comes_before_what_closes_at_its_time() {
     for s in ["B1", "S"] {
         let src = [
             TYPES,
@@ -313,14 +300,14 @@ async fn a_result_dated_later_than_its_close_comes_before_what_closes_at_its_tim
         ];
         let wanted: Vec<&str> = wanted.iter().map(String::as_str).collect();
         let input = [sale("a", 0), sale("b", 30), sale("c", 35)];
-        check(&src, &input, &wanted).await;
+        check(&src, &input, &wanted);
     }
 }
 
 /// The batch completes two matches at once, both dated at the sales they
 /// hold, after it: they run through the streams below breadth first.
-#[tokio::test]
-async fn two_matches_of_one_read_go_breadth_first_whatever_their_time() {
+#[test]
+fn two_matches_of_one_read_go_breadth_first_whatever_their_time() {
     let src = [
         TYPES,
         &held_batch("T"),
@@ -342,13 +329,13 @@ async fn two_matches_of_one_read_go_breadth_first_whatever_their_time() {
         r#"P@35000ms x="c" y="c""#,
         r#"P@35000ms x="d" y="c""#,
     ];
-    check(&src, &input, &wanted).await;
+    check(&src, &input, &wanted);
 }
 
 /// The pairs that the end of the input gives on each path, then those that
 /// the clock gives.
-async fn pairs_of(src: &str, input: &[Event]) -> Vec<Vec<String>> {
-    let mut runs = ended_and_on_the_clock(src, input).await.concat();
+fn pairs_of(src: &str, input: &[Event]) -> Vec<Vec<String>> {
+    let mut runs = ended_and_on_the_clock(src, input).concat();
     for got in &mut runs {
         got.retain(|r| r.contains(" x="));
     }
@@ -359,8 +346,8 @@ async fn pairs_of(src: &str, input: &[Event]) -> Vec<Vec<String>> {
 /// time, once it ends: after what closed at that time, whatever the names of
 /// the streams. A count window passes them on as it reads the batch that
 /// fills it: among what closes then, the streams come in close order.
-#[tokio::test]
-async fn what_a_window_passes_on_comes_after_what_closed_at_its_time() {
+#[test]
+fn what_a_window_passes_on_comes_after_what_closed_at_its_time() {
     let (a, b) = (r#"P@9999ms x="a" y="a""#, r#"P@29999ms x="b" y="b""#);
     for ([w, c, other], counted) in [
         (["W", "C", "B"], &[a][..]),
@@ -376,7 +363,7 @@ async fn what_a_window_passes_on_comes_after_what_closed_at_its_time() {
                 &pair("P", other, c),
             ]
             .concat();
-            for got in pairs_of(&src, &[sale("a", 0), sale("b", 20)]).await {
+            for got in pairs_of(&src, &[sale("a", 0), sale("b", 20)]) {
                 assert_eq!(got, wanted, "{src}");
             }
         }
@@ -388,8 +375,8 @@ async fn what_a_window_passes_on_comes_after_what_closed_at_its_time() {
 /// together at that deadline: all before the batches that close then, or all
 /// after them, as the streams close, and all before what the stream below
 /// makes of them.
-#[tokio::test]
-async fn waits_that_a_read_completes_come_together_at_their_deadline() {
+#[test]
+fn waits_that_a_read_completes_come_together_at_their_deadline() {
     for ([c, z], waits_first) in [(["C", "Z"], false), (["Y", "B"], true)] {
         let program = [
             TYPES,
@@ -413,7 +400,7 @@ async fn waits_that_a_read_completes_come_together_at_their_deadline() {
             ("X", c, false),
         ] {
             let src = [program.as_str(), pair("P", first, then).as_str()].concat();
-            for got in pairs_of(&src, &input).await {
+            for got in pairs_of(&src, &input) {
                 assert_eq!(got.len(), if paired { 3 } else { 0 }, "{got:#?}\n{src}");
             }
         }
@@ -423,8 +410,8 @@ async fn waits_that_a_read_completes_come_together_at_their_deadline() {
 /// `F` waits over what a window passes on once it closes, at 20 s; `G`, over
 /// the same batch, read at its time. Their matches carry one deadline, 10 s:
 /// `G`'s comes first, whatever the names of the two.
-#[tokio::test]
-async fn a_wait_over_what_a_window_passes_on_comes_once_the_window_closes() {
+#[test]
+fn a_wait_over_what_a_window_passes_on_comes_once_the_window_closes() {
     for [f, g] in [["C", "D"], ["D", "C"]] {
         let program = [
             TYPES,
@@ -437,7 +424,7 @@ async fn a_wait_over_what_a_window_passes_on_comes_once_the_window_closes() {
         let input = [quiet(0), sale("a", 0), quiet(100)];
         for (first, then, wanted) in [(g, f, &[r#"P@9999ms x="a" y="a""#][..]), (f, g, &[])] {
             let src = [program.as_str(), pair("P", first, then).as_str()].concat();
-            for got in pairs_of(&src, &input).await {
+            for got in pairs_of(&src, &input) {
                 assert_eq!(got, wanted, "{src}");
             }
         }
@@ -555,8 +542,8 @@ fn generated(rng: &mut Rng) -> String {
 
 /// Over 300 generated programs and inputs, what the end of the input closes
 /// gives what one later event closes: the same results in the same order.
-#[tokio::test]
-async fn the_end_gives_the_results_of_one_instant_in_the_order_of_the_clock() {
+#[test]
+fn the_end_gives_the_results_of_one_instant_in_the_order_of_the_clock() {
     let mut rng = Rng(0x5eed_a11e);
     let (mut pairs, mut tied, mut waits) = (0, 0, 0);
     for case in 0..300 {
@@ -573,7 +560,7 @@ async fn the_end_gives_the_results_of_one_instant_in_the_order_of_the_clock() {
         input.insert(0, quiet(0));
         input.push(quiet(LATE / 2));
         let input = with_ticks(input);
-        let [ended, clocked] = ended_and_on_the_clock(&src, &input).await;
+        let [ended, clocked] = ended_and_on_the_clock(&src, &input);
         let shown_input: Vec<String> = input.iter().map(shown).collect();
         for (path, got) in ended.iter().chain(&clocked).enumerate() {
             assert_eq!(

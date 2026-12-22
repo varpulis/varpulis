@@ -2,7 +2,7 @@
 page: docs/language/builtins.md
 
 example: stream MACD = join(EMA12, EMA26)
-says: Join Operations: "Joins run on the asynchronous engine"; the comments
+says: Join Operations: the comments
   "Inner join (default)" and "Left outer join: each order at once, and again
   when its payment arrives". joins.md: "When an event comes, it is matched
   with the latest event of each other source that has the same key value";
@@ -11,7 +11,7 @@ says: Join Operations: "Joins run on the asynchronous engine"; the comments
   `Payment.paid` leaves it out". EMA12 and EMA26 have no `.emit()` and send
   nothing themselves (W004). The last Ema12Event is 2m50s after the AAPL
   Ema26Event.
-engine: async
+engine: runtime
 events:
 @0s Ema12Event { symbol: "AAPL", ema_12: 101.5 }
 @10s Ema26Event { symbol: "AAPL", ema_26: 100.0 }

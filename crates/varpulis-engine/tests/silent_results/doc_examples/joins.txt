@@ -2,7 +2,7 @@
 page: docs/reference/joins.md
 
 example: stream Settled = join(Order, Payments)
-engine: async
+engine: runtime
 says: Writing a Join: "A source is an event type, or a stream declared above
   the join"; "When an event comes, it is matched with the latest event of
   each other source that has the same key value. An inner join emits one
@@ -27,7 +27,7 @@ stream Settled = join(Order, Payments)
     .on(Order.order_id == Payment.order_id)
     .window(5m)
     .emit(order: Order.order_id, paid: Payment.amount)
-engine: async
+engine: runtime
 says: Writing a Join: "A source may be named by the event type its stream
   reads, `Payment.order_id` for `Payments` above, when no other source reads
   that type"; "The result's fields are read ... by the name `.on()` takes for
@@ -45,7 +45,7 @@ stream Bare = join(Order, Payment)
     .on(Order.order_id == Payment.order_id)
     .window(5m)
     .emit(order_id: order_id, amount: amount, method: method)
-engine: async
+engine: runtime
 says: Writing a Join: "Each field is also given under its bare name, from the
   first source that carries it." Order is first in `join(...)` and first to
   come, so either reading of "first" gives its `amount`.
@@ -68,7 +68,7 @@ stream Covered = join(Order, Payment)
     .window(5m)
     .where(Payment.amount >= Order.amount)
     .emit(order: Order.order_id, amount: Order.amount, paid: Payment.amount)
-engine: async
+engine: runtime
 says: What a join refuses: "A `.where()` after the join tests the match the
   join made, with the latest event of each other source; it does not look
   for another pair in the window." The payment of 20 meets the order of 50,
@@ -128,7 +128,7 @@ Corr { key: "k", first: 1, second: 9 }
 Corr { key: "k", first: 2, second: 9 }
 
 example: stream Result = join(LeftEvent, RightEvent)
-engine: async
+engine: runtime
 says: Inner Join, Behavior: "When a new event arrives, it is matched with the
   latest buffered event of each other source that has its key"; "Unmatched
   events expire when the window has passed"; Window Interaction: "stamped at
@@ -149,7 +149,7 @@ events:
 end
 
 example: stream Result = join(LeftEvent, RightEvent)
-engine: async
+engine: runtime
 says: Window Interaction: "Two keys are one when `==` calls them equal, as
   for a partition: `7` and `7.0` join, `7` and `"7"` do not. An event without
   its key field joins nothing, and counts in `filters_without_value`."
@@ -163,8 +163,8 @@ end
 losses: filters_without_value 1
 
 example: stream Paid = left_join(Order, Payment)
-engine: async
-says: Outer Joins, the table "Measured on the asynchronous engine", column
+engine: runtime
+says: Outer Joins, the table of what each join emits, column
   `left_join`; "An unmatched event comes out at once, with the other side's
   key field `null` and none of the other side's fields ... It is not held
   until the window closes. An `.emit()` that reads `Payment.paid` leaves it
@@ -193,8 +193,8 @@ stream Paid = join(Order, Payment)
         paid: Payment.paid,
         unpaid: Payment.order_id is null
     )
-engine: async
-says: Outer Joins, the table "Measured on the asynchronous engine", column
+engine: runtime
+says: Outer Joins, the table of what each join emits, column
   `join`: "o1, o1, paid 10.0" at 20 ms, "o1, o1, paid 11.0" at 40 ms, and
   nothing at 0, 10 and 30 ms.
 events:
@@ -219,8 +219,8 @@ stream Paid = right_join(Order, Payment)
         paid: Payment.paid,
         unpaid: Payment.order_id is null
     )
-engine: async
-says: Outer Joins, the table "Measured on the asynchronous engine", column
+engine: runtime
+says: Outer Joins, the table of what each join emits, column
   `right_join`: nothing at 0 and 10 ms, "o1, o1, paid 10.0" at 20 ms, "order
   `null`, o3, paid 5.0" at 30 ms, "o1, o1, paid 11.0" at 40 ms; Join Types:
   "Right ... Left key `null`".
@@ -247,8 +247,8 @@ stream Paid = full_join(Order, Payment)
         paid: Payment.paid,
         unpaid: Payment.order_id is null
     )
-engine: async
-says: Outer Joins, the table "Measured on the asynchronous engine", column
+engine: runtime
+says: Outer Joins, the table of what each join emits, column
   `full_join`: "o1, payment `null`, no `paid`, unpaid" at 0 ms, the same for
   o2 at 10 ms, "o1, o1, paid 10.0" at 20 ms, "order `null`, o3, paid 5.0" at
   30 ms, "o1, o1, paid 11.0" at 40 ms; `paid` left out counts in
@@ -302,7 +302,7 @@ end
 => UnpaidOrders { order: "o2", amount: 20.0 }
 
 example: stream Matches = join(Order, Payment)
-engine: async
+engine: runtime
 says: Aggregating Matches: "A match is dated at the latest event of its
   pair, so a window over the join's results closes once the clocks of the
   join's sources pass its end, as a window over any stream does. The join's
@@ -327,7 +327,7 @@ events:
 end
 
 example: stream Fulfilled = join(Order, Shipment, Invoice)
-engine: async
+engine: runtime
 says: Multi-Source Joins: "An event is matched with the latest event of each
   other source that has its key value: the join emits once all three have
   one within the window"; Window Interaction: "stamped at most that long

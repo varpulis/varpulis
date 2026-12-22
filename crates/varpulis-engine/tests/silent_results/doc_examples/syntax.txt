@@ -55,9 +55,8 @@ says: Field names that are not identifiers: "write such a name between
   backticks, wherever an expression reads a field, bare or after a dot";
   builtins.md: `lower(s)` "Convert to lowercase", `contains(s, sub)`
   "Substring check"; sase-patterns.md: the `within` bounds the sequence from
-  its first event. cli-reference.md gives an event file line as `Type {
-  field: value, ... }` and no quoted key; the reader takes `c-ip` bare (a
-  quoted key keeps its quotes in the name: L25).
+  its first event. cli-reference.md, of an event file: a field's name is
+  written bare, `c-ip` too.
 events:
 @0s Login { user: "alice", ip: "10.0.0.5" }
 @1m Proxy { c-ip: "10.0.0.5", cs-method: "POST", cs-uri-query: "f=/up.aspx&CMD=whoami" }
@@ -70,13 +69,13 @@ WebShellProbe { client: "10.0.0.5", query: "f=/up.aspx&CMD=whoami" }
 LoginThenProbe { user: "alice", query: "f=/up.aspx&CMD=whoami" }
 
 example: stream EnrichedOrders = join(OrderEvent, CustomerEvent)
-says: Joins: "Joins run on the asynchronous engine only"; "The result gives
+says: Joins: "The result gives
   each field under its source." joins.md, Writing a Join: "When an event
   comes, it is matched with the latest event of each other source that has
   the same key value. An inner join emits one result per event that finds a
   match on every other source"; Window Interaction: "stamped at most that long
   before it". c2 arrives after its order; o3 comes 10 minutes after c1.
-engine: async
+engine: runtime
 events:
 @0s CustomerEvent { id: "c1", name: "Alice" }
 @10s OrderEvent { id: "o1", customer_id: "c1", amount: 50.0 }
@@ -94,7 +93,7 @@ says: Outer Joins: "LEFT JOIN: every order, at once, and again when its
   gives its key as `null` and none of its other fields". joins.md, Outer
   Joins: "An unmatched event comes out at once ... An `.emit()` that reads
   `Payment.paid` leaves it out", and its table, whose events these are.
-engine: async
+engine: runtime
 events:
 @0ms OrderEvent { order_id: "o1", amount: 10.0 }
 @10ms OrderEvent { order_id: "o2", amount: 20.0 }
@@ -278,3 +277,14 @@ events:
 expect:
 Hot1 { alert: "sensor 1 is hot", value: 90.0 }
 Hot3 { alert: "sensor 3 is hot", value: 95.5 }
+
+example: stream Hot = Reading
+says: Print and Log: "`.print()` and `.log()` write a line for each event
+  that passes, and let it go on down the stream". s1 reads 91.5, past 80.0,
+  and s2 reads 20.0. The lines are on standard error, not among the results.
+events:
+@0s Reading { sensor: "s1", celsius: 91.5 }
+@1s Reading { sensor: "s2", celsius: 20.0 }
+expect:
+Hot { sensor: "s1" }
+losses: none

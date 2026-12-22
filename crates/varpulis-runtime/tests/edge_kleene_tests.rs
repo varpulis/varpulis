@@ -3,15 +3,18 @@
 //! These tests verify Kleene+ behavior through the full engine pipeline:
 //! parse VPL → load engine → process events → verify output.
 
-use tokio::sync::mpsc;
+mod common;
+
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 use varpulis_runtime::event_file::EventFileParser;
 
 /// Helper to run a scenario and collect output events
-async fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
-    let (tx, mut rx) = mpsc::channel::<Event>(1000);
+fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
+    let (tx, rx) = mpsc::channel::<Event>();
 
     let program = parse(program_source).expect("Failed to parse program");
     let mut engine = Engine::new(tx);
@@ -22,7 +25,6 @@ async fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
     for timed_event in events {
         engine
             .process(timed_event.event)
-            .await
             .expect("Failed to process event");
     }
 
@@ -37,8 +39,8 @@ async fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
 // Kleene Plus (`-> all`) Edge Cases
 // =============================================================================
 
-#[tokio::test]
-async fn kleene_plus_zero_matching() {
+#[test]
+fn kleene_plus_zero_matching() {
     // A -> all B -> C: no Bs arrive, just A then C → 0 output
     let program = r#"
         stream KleeneTest = A as a
@@ -52,7 +54,7 @@ async fn kleene_plus_zero_matching() {
         C { id: 2 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert_eq!(
         results.len(),
         0,
@@ -60,8 +62,8 @@ async fn kleene_plus_zero_matching() {
     );
 }
 
-#[tokio::test]
-async fn kleene_plus_single_match() {
+#[test]
+fn kleene_plus_single_match() {
     // A -> all B -> C: exactly 1 B → 1 output
     let program = r#"
         stream KleeneTest = A as a
@@ -76,12 +78,12 @@ async fn kleene_plus_single_match() {
         C { id: 2 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert_eq!(results.len(), 1, "Single B should complete Kleene+ match");
 }
 
-#[tokio::test]
-async fn kleene_plus_many_matches() {
+#[test]
+fn kleene_plus_many_matches() {
     // A -> all B -> C: 15 Bs → output should contain matches
     let program = r#"
         stream KleeneTest = A as a
@@ -97,15 +99,15 @@ async fn kleene_plus_many_matches() {
     }
     events.push_str("C { id: 2 }\n");
 
-    let results = run_scenario(program, &events).await;
+    let results = run_scenario(program, &events);
     assert!(
         !results.is_empty(),
         "15 Bs between A and C should produce at least one match"
     );
 }
 
-#[tokio::test]
-async fn kleene_with_predicate_filter() {
+#[test]
+fn kleene_with_predicate_filter() {
     // -> all B where value > 50: only matching Bs captured
     let program = r#"
         stream FilteredKleene = A as a
@@ -123,7 +125,7 @@ async fn kleene_with_predicate_filter() {
         C { id: 2 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     // Only B(80) and B(90) match the predicate → Kleene should capture those
     assert!(
         !results.is_empty(),
@@ -131,8 +133,8 @@ async fn kleene_with_predicate_filter() {
     );
 }
 
-#[tokio::test]
-async fn kleene_interleaved_unrelated_events() {
+#[test]
+fn kleene_interleaved_unrelated_events() {
     // Unrelated event types between A/B/C are ignored
     let program = r#"
         stream KleeneIgnoreOthers = A as a
@@ -151,15 +153,15 @@ async fn kleene_interleaved_unrelated_events() {
         C { id: 2 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert!(
         !results.is_empty(),
         "Unrelated events should be ignored by Kleene pattern"
     );
 }
 
-#[tokio::test]
-async fn kleene_rapid_burst() {
+#[test]
+fn kleene_rapid_burst() {
     // 100 B events in single batch — no stack overflow
     let program = r#"
         stream BurstKleene = A as a
@@ -175,15 +177,15 @@ async fn kleene_rapid_burst() {
     events.push_str("C { id: 2 }\n");
 
     // Should not panic or OOM — safety caps will limit accumulation
-    let results = run_scenario(program, &events).await;
+    let results = run_scenario(program, &events);
     assert!(
         !results.is_empty(),
         "Burst of 100 Bs should still produce matches (safety-capped)"
     );
 }
 
-#[tokio::test]
-async fn kleene_reset_after_match() {
+#[test]
+fn kleene_reset_after_match() {
     // Two complete A→B+→C sequences produce separate matches
     let program = r#"
         stream KleeneReset = A as a
@@ -202,7 +204,7 @@ async fn kleene_reset_after_match() {
         C { id: 2 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert!(
         results.len() >= 2,
         "Two complete sequences should produce at least 2 matches, got {}",
@@ -210,8 +212,8 @@ async fn kleene_reset_after_match() {
     );
 }
 
-#[tokio::test]
-async fn kleene_mixed_types_no_false_match() {
+#[test]
+fn kleene_mixed_types_no_false_match() {
     // Wrong event type doesn't interfere with accumulation
     let program = r#"
         stream KleeneTypes = A as a
@@ -228,7 +230,7 @@ async fn kleene_mixed_types_no_false_match() {
         C { id: 2 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert_eq!(
         results.len(),
         0,
@@ -236,8 +238,8 @@ async fn kleene_mixed_types_no_false_match() {
     );
 }
 
-#[tokio::test]
-async fn kleene_within_timeout() {
+#[test]
+fn kleene_within_timeout() {
     // -> all B .within(1s) with BATCH timing, pattern expires
     let program = r#"
         stream TimedKleene = A as a
@@ -254,7 +256,7 @@ async fn kleene_within_timeout() {
         B { value: 20 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     // Within window → should have matches
     assert!(
         !results.is_empty(),
@@ -262,8 +264,8 @@ async fn kleene_within_timeout() {
     );
 }
 
-#[tokio::test]
-async fn kleene_within_expired() {
+#[test]
+fn kleene_within_expired() {
     // B arrives too late (5s after A, window is 1s)
     let program = r#"
         stream TimedKleene = A as a
@@ -280,7 +282,7 @@ async fn kleene_within_expired() {
         B { value: 10 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     // The B arrives at 5s, well outside the 1s window.
     // Whether the engine drops the match depends on temporal enforcement.
     // At minimum, this should not panic.
@@ -290,8 +292,8 @@ async fn kleene_within_expired() {
     );
 }
 
-#[tokio::test]
-async fn kleene_simple_two_step() {
+#[test]
+fn kleene_simple_two_step() {
     // Simple A -> all B (no final step C), verifies basic Kleene accumulation
     let program = r#"
         stream SimpleKleene = A as a
@@ -307,7 +309,7 @@ async fn kleene_simple_two_step() {
         B { value: 30 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     // Each B after A triggers incremental Kleene output (SASE+ STAM)
     assert!(
         !results.is_empty(),
@@ -315,8 +317,8 @@ async fn kleene_simple_two_step() {
     );
 }
 
-#[tokio::test]
-async fn kleene_with_emit_fields() {
+#[test]
+fn kleene_with_emit_fields() {
     // Verify emitted fields from Kleene context are accessible
     let program = r"
         stream KleeneEmit = Start as s
@@ -332,7 +334,7 @@ async fn kleene_with_emit_fields() {
         End { id: 99 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert!(
         !results.is_empty(),
         "Should produce match with emitted fields"
@@ -347,8 +349,8 @@ async fn kleene_with_emit_fields() {
     }
 }
 
-#[tokio::test]
-async fn kleene_multiple_closures() {
+#[test]
+fn kleene_multiple_closures() {
     // A -> all B -> all C -> D — two consecutive Kleene ops
     // This tests whether the parser and engine handle adjacent Kleene steps
     let program = r#"
@@ -366,7 +368,7 @@ async fn kleene_multiple_closures() {
         D { id: 2 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert!(
         !results.is_empty(),
         "Kleene followed by final step should match"

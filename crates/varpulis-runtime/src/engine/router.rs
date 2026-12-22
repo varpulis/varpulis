@@ -43,25 +43,9 @@ impl EventRouter {
         self.routes.get(event_type)
     }
 
-    /// Clone the route arc (O(1) atomic increment).
-    /// Returns an empty Arc slice if no routes exist for the event type.
-    #[allow(dead_code)]
-    pub fn clone_routes(&self, event_type: &str) -> Arc<[String]> {
-        self.routes
-            .get(event_type)
-            .cloned()
-            .unwrap_or_else(|| Arc::from([]))
-    }
-
     /// Get all routes for topology building and introspection.
     pub const fn all_routes(&self) -> &FxHashMap<String, Arc<[String]>> {
         &self.routes
-    }
-
-    /// Clear all routes (used during hot reload)
-    #[allow(dead_code)]
-    pub fn clear(&mut self) {
-        self.routes.clear();
     }
 }
 
@@ -111,20 +95,5 @@ mod tests {
     fn test_nonexistent_route() {
         let router = EventRouter::new();
         assert!(router.get_routes("Unknown").is_none());
-    }
-
-    #[test]
-    fn test_clear() {
-        let mut router = EventRouter::new();
-        router.add_route("OrderCreated", "OrderStream");
-        router.clear();
-        assert!(router.get_routes("OrderCreated").is_none());
-    }
-
-    #[test]
-    fn test_clone_routes_empty() {
-        let router = EventRouter::new();
-        let routes = router.clone_routes("Unknown");
-        assert!(routes.is_empty());
     }
 }

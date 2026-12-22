@@ -1370,25 +1370,6 @@ mod tests {
         assert!(err.contains("2:5: error[E020]"), "{err}");
     }
 
-    #[cfg(feature = "async-runtime")]
-    #[tokio::test]
-    async fn a_reload_refuses_what_check_refuses_and_keeps_the_program() {
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let mut engine = crate::engine::Engine::new(tx);
-        let kept =
-            varpulis_parser::parse("stream T = A\n    .where(x > 0)\n    .emit(x: x)\n").unwrap();
-        engine.load(&kept).unwrap();
-        let refused = varpulis_parser::parse(crate::engine::REFUSED_BY_CHECK).unwrap();
-        let err = engine.reload(&refused).unwrap_err().to_string();
-        assert!(err.contains("error[E020]"), "{err}");
-        let err = engine
-            .reload_with_source(crate::engine::REFUSED_BY_CHECK, &refused)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("2:5: error[E020]"), "{err}");
-        assert_eq!(engine.stream_names(), ["T"]);
-    }
-
     #[test]
     fn a_where_before_the_arrow_becomes_the_first_step_condition() {
         let (source, ops) = parse("stream S = A.where(x > 5) -> B as b\n    .emit(x: b.x)\n");
@@ -1520,24 +1501,17 @@ mod tests {
         }
     }
 
-    /// The engine reads `.forecast()` and `.enrich()` as written or refuses
-    /// the load, behind the validator, which refuses each program first
-    /// (E061, E081). A value it could not read fell back to a default. A
-    /// zero timeout is refused at load too (the review of #333, B3).
+    /// The engine reads `.forecast()` as written or refuses the load, behind
+    /// the validator, which refuses each program first (E061). A value it
+    /// could not read fell back to a default.
     #[test]
-    fn forecast_and_enrich_values_are_refused_behind_the_validator() {
+    fn forecast_values_are_refused_behind_the_validator() {
         // Every row is tried, and every one that fails is listed.
         let mut failures = Vec::new();
         let forecast = |args: &str| {
             format!(
                 "stream F = A as a\n    -> B as b\n    .within(5m)\n    .forecast({args})\n    \
                  .emit(p: forecast_probability)\n"
-            )
-        };
-        let enrich = |args: &str| {
-            format!(
-                "connector API = http(url: \"https://example.com/api\")\nstream E = Event\n    \
-                 .enrich(API, key: id, fields: [name], {args})\n    .emit()\n"
             )
         };
         for (vpl, refused) in [
@@ -1567,9 +1541,6 @@ mod tests {
                 forecast("mode: \"fastest\""),
                 "`.forecast(mode: \"fastest\")`",
             ),
-            (enrich("timeout: 5"), "`.enrich(..., timeout: 5)`"),
-            (enrich("timeout: 0s"), "`.enrich(..., timeout: 0s)`"),
-            (enrich("cache_ttl: 300"), "`.enrich(..., cache_ttl: 300)`"),
         ] {
             let program = varpulis_parser::parse(&vpl).unwrap();
             if crate::engine::Engine::validate(None, &program).is_ok() {

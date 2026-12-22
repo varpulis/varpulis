@@ -1245,7 +1245,6 @@ fn all_aggs_default_to_value_field() {
 /// windows PR).
 #[cfg(feature = "arrow")]
 mod columnar_mixes {
-    use tokio::sync::mpsc;
     use varpulis_core::Value;
     use varpulis_runtime::engine::Engine;
     use varpulis_runtime::Event;
@@ -1270,14 +1269,13 @@ mod columnar_mixes {
     /// as its numbers, by name.
     fn run(vpl: &str, events: Vec<Event>) -> Vec<Vec<(String, f64)>> {
         let program = varpulis_parser::parse(vpl).unwrap();
-        let (tx, mut rx) = mpsc::channel::<Event>(64);
-        let mut engine = Engine::new(tx);
+        let mut engine = Engine::new_sync();
         engine.load(&program).unwrap();
-        engine.process_batch_sync(events).unwrap();
+        let mut given = engine.process_batch_sync_collect(events).unwrap();
         engine.flush_end_of_input_sync().unwrap();
-        drop(engine);
+        given.extend(engine.take_collected_outputs());
         let mut out = Vec::new();
-        while let Ok(event) = rx.try_recv() {
+        for event in given {
             let mut numbers: Vec<(String, f64)> = event
                 .data
                 .iter()

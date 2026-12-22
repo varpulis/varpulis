@@ -518,7 +518,7 @@ UserAttacks { alert_type: "UserBruteForce", user: "u1", failures: 3 }
 UserAttacks { alert_type: "UserBruteForce", user: "u1", failures: 2 }
 
 example: stream EnrichedOrders = join(OrderEvent, CustomerEvent)
-engine: async
+engine: runtime
 says: Part 5, Basic Join: "The result gives each field under its source";
   "A join runs `.where()`, `.select()`, `.emit()` and `.to()` on each
   match"; joins.md, Writing a Join: "When an event comes, it is matched
@@ -537,7 +537,7 @@ EnrichedOrders { order_id: "o1", customer_name: "Alicia", order_total: 50.0 }
 EnrichedOrders { order_id: "o2", customer_name: "Bob", order_total: 20.0 }
 
 example: stream FullOrderDetails = join(
-engine: async
+engine: runtime
 says: Part 5, Multi-Stream Join: "Each source has one key, and the
   equalities link every source"; joins.md, Multi-Source Joins: "An event is
   matched with the latest event of each other source that has its key
@@ -568,39 +568,6 @@ events:
 expect:
 AllSensors { total_sensors: 3, avg_value: 20.0 }
 AllSensors { total_sensors: 1, avg_value: 50.0 }
-
-example: stream HeavyAnalytics = SensorReading
-engine: async
-says: Part 6, Contexts: the programs "describe that runtime"; "Remove the
-  contexts and the program runs on one thread"; contexts-tutorial.md: the
-  version without contexts gives the "Same output". `RawFilter` keeps the
-  values above 0; `HeavyAnalytics` reads every reading: the average 3.0 and
-  the sample standard deviation of 2, 4, 6 and 0, sqrt(20/3).
-events:
-@0s SensorReading { sensor_id: "s1", value: 2.0 }
-@10s SensorReading { sensor_id: "s2", value: 4.0 }
-@20s SensorReading { sensor_id: "s3", value: 6.0 }
-@30s SensorReading { sensor_id: "s4", value: 0.0 }
-expect:
-RawFilter { sensor_id: "s1", value: 2.0 }
-RawFilter { sensor_id: "s2", value: 4.0 }
-RawFilter { sensor_id: "s3", value: 6.0 }
-HeavyAnalytics { avg: 3.0, stddev: 2.58198889747 }
-
-example: stream Stats = Filtered
-engine: async
-says: Part 6, Cross-Context Communication: "Send events from one context to
-  another using `context:` in `.emit()`"; contexts-tutorial.md, Part 3,
-  Expected output: a forwarded event carries the emitted fields, without
-  `context`, and comes out. Priority 5 is not above 5.
-events:
-@0s RawEvent { data: "a", priority: 9 }
-@10s RawEvent { data: "b", priority: 5 }
-@20s RawEvent { data: "c", priority: 7 }
-expect:
-Filtered { data: "a", priority: 9 }
-Filtered { data: "c", priority: 7 }
-Stats { count: 2, avg_priority: 8.0 }
 
 example: stream HighTempAlerts = TemperatureReading
 says: Best Practices, 1. Start Simple: a filter, then a window, then

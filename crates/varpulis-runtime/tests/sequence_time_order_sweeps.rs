@@ -12,11 +12,14 @@
 //!     --test sequence_time_order_sweeps
 //! ```
 
+mod common;
+
+use std::sync::mpsc;
+
 use chrono::{DateTime, TimeZone, Utc};
-use tokio::sync::mpsc;
+use common::Engine;
 use varpulis_core::Value;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 
 const T0: i64 = 1_790_000_000;
@@ -65,14 +68,14 @@ fn gen(rng: &mut Rng, kinds: &[&'static str], len: usize, keyed: bool) -> Vec<In
         .collect()
 }
 
-async fn run(code: &str, events: &[In]) -> Vec<Event> {
+fn run(code: &str, events: &[In]) -> Vec<Event> {
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(1 << 16);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
     let mut out = Vec::new();
     for (i, e) in events.iter().enumerate() {
-        engine.process(to_event(i, e)).await.expect("process");
+        engine.process(to_event(i, e)).expect("process");
         while let Ok(mut e) = rx.try_recv() {
             e.data.insert("__at".into(), Value::Int(i as i64));
             out.push(e);
@@ -196,7 +199,7 @@ fn inputs(all: usize) -> usize {
     }
 }
 
-async fn sweep(
+fn sweep(
     name: &str,
     code: &str,
     kinds: &[&'static str],
@@ -210,7 +213,7 @@ async fn sweep(
     for _ in 0..inputs(iters) {
         let len = 6 + rng.below(8) as usize;
         let events = gen(&mut rng, kinds, len, keyed);
-        let out = run(code, &events).await;
+        let out = run(code, &events);
         total += out.len();
         for o in &out {
             if let Err(why) = check(&events, o) {
@@ -241,8 +244,8 @@ fn seq_check(fields: &'static [&'static str]) -> impl Fn(&[In], &Event) -> Resul
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn plain_sequence() {
+#[test]
+fn plain_sequence() {
     let code =
         "stream S = A as a -> B as b -> C as c .within(20s) .emit(a: a.id, b: b.id, c: c.id)";
     sweep(
@@ -252,12 +255,11 @@ async fn plain_sequence() {
         false,
         3000,
         seq_check(&["a", "b", "c"]),
-    )
-    .await;
+    );
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn plain_sequence_partitioned() {
+#[test]
+fn plain_sequence_partitioned() {
     let code = "stream S = A as a -> B as b -> C as c .within(20s) .partition_by(k) .emit(a: a.id, b: b.id, c: c.id)";
     sweep(
         "plain-part",
@@ -266,12 +268,11 @@ async fn plain_sequence_partitioned() {
         true,
         3000,
         seq_check(&["a", "b", "c"]),
-    )
-    .await;
+    );
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn strict_and_stnm() {
+#[test]
+fn strict_and_stnm() {
     for mode in [".strict()", ".stnm()"] {
         let code = format!(
             "stream S = A as a -> B as b -> C as c .within(20s) {mode} .emit(a: a.id, b: b.id, c: c.id)"
@@ -283,13 +284,12 @@ async fn strict_and_stnm() {
             false,
             2000,
             seq_check(&["a", "b", "c"]),
-        )
-        .await;
+        );
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn closures_in_each_mode() {
+#[test]
+fn closures_in_each_mode() {
     for mode in [".each()", ".longest()", ".subsets()"] {
         for part in ["", ".partition_by(k)"] {
             let code = format!(
@@ -302,14 +302,13 @@ async fn closures_in_each_mode() {
                 !part.is_empty(),
                 1500,
                 seq_check(&["a", "bs", "c"]),
-            )
-            .await;
+            );
         }
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn closure_at_the_end() {
+#[test]
+fn closure_at_the_end() {
     for mode in [".each()", ".longest()"] {
         let code = format!(
             "stream S = A as a -> all B as b .within(20s) {mode} .emit(a: a.id, bs: collect(b.id))"
@@ -321,13 +320,12 @@ async fn closure_at_the_end() {
             false,
             1500,
             seq_check(&["a", "bs"]),
-        )
-        .await;
+        );
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn absence_in_the_middle() {
+#[test]
+fn absence_in_the_middle() {
     for part in ["", " partition by k"] {
         let code = format!(
             "pattern P = A as a -> NOT X -> B as b within 20s{part}\n\nstream S = P\n    .emit(a: a.id, b: b.id)"
@@ -345,13 +343,12 @@ async fn absence_in_the_middle() {
                 let key = keyed.then_some(events[a].key);
                 check_absent(events, "X", a, b, events[a].ts, events[a].ts + W, key)
             },
-        )
-        .await;
+        );
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn absence_after_a_closure() {
+#[test]
+fn absence_after_a_closure() {
     let code = "pattern P = A as a -> all Y as y -> NOT X -> C as c within 20s\n\nstream S = P\n    .longest()\n    .emit(a: a.id, ys: collect(y.id), c: c.id)";
     sweep(
         "closure-absence",
@@ -366,12 +363,11 @@ async fn absence_after_a_closure() {
             let c = *seq.last().unwrap();
             check_absent(events, "X", y1, c, events[y1].ts, events[a].ts + W, None)
         },
-    )
-    .await;
+    );
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn not_clause() {
+#[test]
+fn not_clause() {
     for part in ["", ".partition_by(k)"] {
         let code = format!(
             "stream S = A as a -> B as b -> C as c .within(20s) {part} .not(X) .emit(a: a.id, b: b.id, c: c.id)"
@@ -390,13 +386,12 @@ async fn not_clause() {
                 let key = keyed.then_some(events[a].key);
                 check_absent(events, "X", a, c, events[a].ts, events[a].ts + W, key)
             },
-        )
-        .await;
+        );
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn and_after_a_step() {
+#[test]
+fn and_after_a_step() {
     let code = "pattern P = A as a -> (B as b and C as c) within 20s\n\nstream S = P\n    .emit(a: a.id, b: b.id, c: c.id)";
     sweep(
         "and-mid",
@@ -409,12 +404,11 @@ async fn and_after_a_step() {
             check_order(events, out, &["a", "c"])?;
             Ok(())
         },
-    )
-    .await;
+    );
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn leading_and_with_not() {
+#[test]
+fn leading_and_with_not() {
     let code = "pattern P = (A as a and B as b) -> C as c within 20s\n\nstream S = P\n    .not(X)\n    .emit(a: a.id, b: b.id, c: c.id)";
     sweep(
         "and-lead-not",
@@ -431,12 +425,11 @@ async fn leading_and_with_not() {
             let hi = events[c].ts;
             check_absent(events, "X", opener, c, lo, hi, None)
         },
-    )
-    .await;
+    );
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn or_in_the_middle() {
+#[test]
+fn or_in_the_middle() {
     let code = "pattern P = A as a -> (B as b or C as c) -> D as d within 20s\n\nstream S = P\n    .emit(a: a.id, b: b.id, c: c.id, d: d.id)";
     sweep(
         "or",
@@ -449,12 +442,11 @@ async fn or_in_the_middle() {
             check_order(events, out, &["a", "c", "d"])?;
             Ok(())
         },
-    )
-    .await;
+    );
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn not_clause_over_closures() {
+#[test]
+fn not_clause_over_closures() {
     for mode in [".each()", ".longest()", ".subsets()"] {
         let code = format!(
             "stream S = A as a -> all B as b -> C as c .within(20s) {mode} .not(X) .emit(a: a.id, bs: collect(b.id), c: c.id)"
@@ -470,13 +462,12 @@ async fn not_clause_over_closures() {
                 let (a, c) = (seq[0], *seq.last().unwrap());
                 check_absent(events, "X", a, c, events[a].ts, events[a].ts + W, None)
             },
-        )
-        .await;
+        );
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn and_partitioned() {
+#[test]
+fn and_partitioned() {
     let code = "pattern P = A as a -> (B as b and C as c) within 20s partition by k\n\nstream S = P\n    .emit(a: a.id, b: b.id, c: c.id)";
     sweep(
         "and-mid-part",
@@ -493,12 +484,11 @@ async fn and_partitioned() {
             }
             Ok(())
         },
-    )
-    .await;
+    );
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn next_match() {
+#[test]
+fn next_match() {
     for mode in ["", ".stnm()", ".strict()"] {
         for part in ["", ".partition_by(k)"] {
             let code = format!(
@@ -512,8 +502,7 @@ async fn next_match() {
                 keyed,
                 2000,
                 move |events, out| check_next(events, out, &["a", "b", "c"], keyed),
-            )
-            .await;
+            );
         }
     }
 }
@@ -521,8 +510,8 @@ async fn next_match() {
 /// Under `.strict()`, every event that arrives between the run's first and
 /// last steps is a step, or was hidden (stamped before the run's latest
 /// step then), or is stamped past the run's window.
-#[tokio::test(flavor = "current_thread")]
-async fn strict_contiguity() {
+#[test]
+fn strict_contiguity() {
     let code = "stream S = A as a -> B as b -> C as c .within(20s) .strict() .emit(a: a.id, b: b.id, c: c.id)";
     sweep(
         "strict-contig",
@@ -553,14 +542,13 @@ async fn strict_contiguity() {
             }
             Ok(())
         },
-    )
-    .await;
+    );
 }
 
 /// `A -> NOT X within 20s`: completed by the deadline; no X arrived while
 /// the run was open, stamped inside [a, a + 20s].
-#[tokio::test(flavor = "current_thread")]
-async fn trailing_absence() {
+#[test]
+fn trailing_absence() {
     for part in ["", " partition by k"] {
         let code = format!(
             "pattern P = A as a -> NOT X within 20s{part}\n\nstream S = P\n    .emit(a: a.id)"
@@ -578,13 +566,12 @@ async fn trailing_absence() {
                 let until = emitted_at(out);
                 check_absent(events, "X", a, until, events[a].ts, events[a].ts + W, key)
             },
-        )
-        .await;
+        );
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn strict_closures() {
+#[test]
+fn strict_closures() {
     for mode in [".each()", ".longest()"] {
         let code = format!(
             "stream S = A as a -> all B as b -> C as c .within(20s) .strict() {mode} .emit(a: a.id, bs: collect(b.id), c: c.id)"
@@ -596,15 +583,14 @@ async fn strict_closures() {
             false,
             1500,
             seq_check(&["a", "bs", "c"]),
-        )
-        .await;
+        );
     }
 }
 
 /// Steps that name derived streams (filters over the raw types, as a detect
 /// unit's `.from()` streams are): the same checks as on the raw types.
-#[tokio::test(flavor = "current_thread")]
-async fn derived_streams_as_steps() {
+#[test]
+fn derived_streams_as_steps() {
     let code = "
 stream SA = A.where(n >= 0)
 stream SB = B.where(n >= 0)
@@ -623,6 +609,5 @@ stream S = SA as a -> SB as b -> SC as c .within(20s) .emit(a: a.id, b: b.id, c:
             }
             check_next(events, out, &["a", "b", "c"], false)
         },
-    )
-    .await;
+    );
 }
