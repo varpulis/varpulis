@@ -658,12 +658,6 @@ impl Engine {
                     );
                 }
                 Stmt::Config { name, items } => {
-                    warn!(
-                        "DEPRECATED: 'config {}' block syntax is deprecated. \
-                         Use 'connector' declarations instead: \
-                         connector MyConn = {} (...)",
-                        name, name
-                    );
                     let mut values = std::collections::HashMap::new();
                     for item in items {
                         if let ConfigItem::Value(key, val) = item {

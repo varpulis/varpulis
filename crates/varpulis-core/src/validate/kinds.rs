@@ -5,19 +5,21 @@
 //! `or` read an operand that is neither true nor false as false, `not` of one
 //! has no value, and an operation on values it does not take has none. Where
 //! the text of an expression says that it is never true nor false
-//! (`"denied"`, `len(xs)`, `x + 1`), it tests nothing as a condition or as an
-//! operand, and is refused there (E060). So is an operation that has a value
-//! on no event (E062): `b.timestamp - a.timestamp <= 5s` orders a number and
-//! a duration.
+//! (`"denied"`, `len(xs)`, `x + 1`, `null`), it tests nothing as a condition or
+//! as an operand, and is refused there (E060). So is an operation that has a
+//! value on no event (E062): `b.timestamp - a.timestamp <= 5s` orders a number
+//! and a duration. So is one that says the same of every event that has what
+//! it reads, `n != "none"` of a number `n`, and a `for` over what gives it no
+//! pass.
 //!
 //! `not` of a value that is missing is true: `not len(xs)` keeps the events
 //! without `xs`, and no other. It is warned about (W060).
 //!
 //! [`Kinds`] is the set of the kinds of value an expression can have ([`of`]).
 //! A field can have any of them, and so can what a function of the program
-//! gives, and `null`, which a constant holds to say that there is no value:
-//! nothing is refused for want of those. The name of a `.select()`, an
-//! `.aggregate()` or an `.emit()` has those of its expression.
+//! gives, and `null` in an operation, which a constant holds to say that there
+//! is no value: nothing is refused for want of those. The name of a
+//! `.select()`, an `.aggregate()` or an `.emit()` has those of its expression.
 //!
 //! The checker reads the literals that the constants of the program stand
 //! for, and a program may leave an expression out by a constant:
@@ -191,7 +193,9 @@ fn given_by(name: &str) -> Kinds {
         "reverse" => Kinds::LIST.or(Kinds::STRING),
         "set" => Kinds::LIST.or(Kinds::MAP),
         // `first`, `last` and `get` give what a value holds.
-        _ => Kinds::ANY,
+        _ if builtins::signature(name).is_some() => Kinds::ANY,
+        // No function has the name: the call is refused (E050).
+        _ => Kinds::NEVER,
     }
 }
 
@@ -254,7 +258,8 @@ pub(super) fn quoted(e: &Expr) -> String {
 /// Whether `e`, which can be `kinds`, is never true nor false. A lambda has
 /// no value; an operation that never has one is refused as such.
 fn tests_nothing(e: &Expr, kinds: Kinds) -> bool {
-    !kinds.meets(Kinds::TRUTH) && (!kinds.is_never() || matches!(e, Expr::Lambda { .. }))
+    let of_a_kind = !kinds.is_never() || matches!(e, Expr::Lambda { .. });
+    matches!(e, Expr::Null) || (!kinds.meets(Kinds::TRUTH) && of_a_kind)
 }
 
 /// E060 on `e`, which can be `kinds`, and what comes of it.
@@ -277,7 +282,7 @@ fn no_truth(v: &mut Validator, e: &Expr, kinds: Kinds, so: String, hint: String,
 /// keeps an event or drops it.
 pub(super) fn filter(v: &mut Validator, e: &Expr, at: At<'_, '_>, place: &str, span: Span) {
     let kinds = of(v, e, at);
-    if tests_nothing(e, kinds) || matches!(e, Expr::Null) {
+    if tests_nothing(e, kinds) {
         never_holds(v, e, kinds, place, span);
     } else if kinds == Kinds::ANY {
         bare_field(v, e, at, place, span);
@@ -293,7 +298,7 @@ pub(super) fn test(v: &mut Validator, e: &Expr, at: At<'_, '_>, place: &str, spa
 }
 
 fn never_holds(v: &mut Validator, e: &Expr, kinds: Kinds, place: &str, span: Span) {
-    let hint = test_of(e, kinds);
+    let hint = test_of(e, kinds, true);
     no_truth(v, e, kinds, format!("{place} never holds"), hint, span);
 }
 
@@ -344,7 +349,7 @@ pub(super) fn operands(v: &mut Validator, e: &Expr, op: BinOp, at: At<'_, '_>, s
     };
     let hint = match meant(v, e, op, (&chain, idle), at) {
         Some(meant) => format!("write {}", quoted(&meant)),
-        None => test_of(chain[idle], kinds),
+        None => test_of(chain[idle], kinds, true),
     };
     let so = format!("`{}` reads it as false", op.as_str());
     no_truth(v, chain[idle], kinds, so, hint, span);
@@ -385,13 +390,14 @@ fn flatten<'e>(e: &'e Expr, op: BinOp, chain: &mut Vec<&'e Expr>) {
 }
 
 /// The operand `e` of a `not`: refused when it is there on every event, and
-/// warned about when the event may not carry what it reads.
+/// warned about when the event may not carry what it reads. `not null` is
+/// true.
 pub(super) fn negated(v: &mut Validator, e: &Expr, within: At<'_, '_>, span: Span) {
     let kinds = of(v, e, within);
-    if !within.judged() || !tests_nothing(e, kinds) {
+    if !within.judged() || matches!(e, Expr::Null) || !tests_nothing(e, kinds) {
         return;
     }
-    let hint = test_of(e, kinds);
+    let hint = test_of(e, kinds, false);
     if reads_nothing(v, e, &mut false) {
         no_truth(v, e, kinds, "`not` of it has no value".into(), hint, span);
         return;
@@ -459,25 +465,34 @@ const fn compares(op: BinOp) -> bool {
     )
 }
 
-/// A test on `e`, which is none, for a hint.
-fn test_of(e: &Expr, kinds: Kinds) -> String {
+/// A test on `e`, which is none, for a hint: one that `holds` where `e` would,
+/// or, for a `not` of it, one that does not.
+fn test_of(e: &Expr, kinds: Kinds, holds: bool) -> String {
     let x = || Expr::Ident("x".to_string());
-    let test = match e {
+    let (left, does, does_not, right) = match e {
         Expr::Lambda { .. } => {
             return "write the condition alone, on the fields of the event: `x > 5`".to_string();
         }
         Expr::Null => return "write `x is null`".to_string(),
-        Expr::Array(_) | Expr::Map(_) | Expr::Range { .. } => binary(BinOp::In, x(), e.clone()),
-        _ if is_plain(e) => binary(BinOp::Eq, x(), e.clone()),
-        _ if kinds.meets(Kinds::NUMBER) => binary(BinOp::Gt, e.clone(), Expr::Int(0)),
+        Expr::Array(_) | Expr::Map(_) | Expr::Range { .. } => {
+            (x(), BinOp::In, BinOp::NotIn, e.clone())
+        }
+        _ if is_plain(e) => (x(), BinOp::Eq, BinOp::NotEq, e.clone()),
+        _ if kinds.meets(Kinds::NUMBER) => (e.clone(), BinOp::Gt, BinOp::Eq, Expr::Int(0)),
         _ if kinds.meets(Kinds::LIST.or(Kinds::MAP)) => {
-            binary(BinOp::Gt, call("len", vec![e.clone()]), Expr::Int(0))
+            let len = call("len", vec![e.clone()]);
+            (len, BinOp::Gt, BinOp::Eq, Expr::Int(0))
         }
         _ if kinds.meets(Kinds::DURATION) => {
-            binary(BinOp::Gt, e.clone(), Expr::Duration(5_000_000_000))
+            let some = Expr::Duration(5_000_000_000);
+            (e.clone(), BinOp::Gt, BinOp::Le, some)
         }
-        _ => binary(BinOp::Eq, e.clone(), Expr::Str("...".to_string())),
+        _ => {
+            let some = Expr::Str("...".to_string());
+            (e.clone(), BinOp::Eq, BinOp::NotEq, some)
+        }
     };
+    let test = binary(if holds { does } else { does_not }, left, right);
     format!("write a test of it: {}", quoted(&test))
 }
 
@@ -495,6 +510,13 @@ fn meant(
     let ends = !values.is_empty() && idle + values.len() == chain.len();
     if let Some(before) = idle.checked_sub(1).map(|i| chain[i]) {
         return match before {
+            // `status == "failed" or null`.
+            Expr::Binary {
+                op: compared, left, ..
+            } if compares(*compared) && op == BinOp::Or && matches!(chain[idle], Expr::Null) => {
+                let missing = binary(BinOp::Is, (**left).clone(), Expr::Null);
+                Some(binary(op, before.clone(), missing))
+            }
             // `status == "failed" or "denied"`.
             Expr::Binary {
                 op: compared,
@@ -579,7 +601,8 @@ fn compared_with(
 }
 
 /// E062 on `e`, the operation `left op right`, when it has a value on no
-/// event, or compares for equality two values that are never of one kind.
+/// event, or compares for equality two values that are never of one kind, or
+/// looks for one in a list of others.
 pub(super) fn operation(
     v: &mut Validator,
     e: &Expr,
@@ -606,11 +629,19 @@ pub(super) fn operation(
     };
     let on_left = beside(left, on_left, on_right);
     let on_right = beside(right, on_right, on_left);
-    let equality = matches!(op, BinOp::Eq | BinOp::NotEq);
-    let fits = if equality {
-        on_left.meets(on_right)
-    } else {
-        !of_operation(op, on_left, on_right).is_never()
+    // The values that `left` is compared with, one or those of a list. Nothing
+    // is said of an empty one, which a constant holds to be filled.
+    let listed = match (op, right) {
+        (BinOp::In | BinOp::NotIn, Expr::Array(items)) => {
+            let kinds = items.iter().map(|item| of(v, item, within));
+            Some(kinds.fold(Kinds::NEVER, Kinds::or)).filter(|kinds| !kinds.is_never())
+        }
+        (BinOp::Eq | BinOp::NotEq, _) => Some(on_right),
+        _ => None,
+    };
+    let fits = match listed {
+        Some(kinds) => on_left.meets(kinds),
+        None => !of_operation(op, on_left, on_right).is_never(),
     };
     // What never has a value is refused itself, and so is `"ann" or "bob"`.
     let refused = |e: &Expr, kinds: Kinds| match e {
@@ -623,23 +654,32 @@ pub(super) fn operation(
     if fits || refused(left, on_left) || refused(right, on_right) {
         return;
     }
+    let on_right = listed.unwrap_or(on_right);
     let known: Vec<_> = [(left, on_left), (right, on_right)]
         .iter()
         .filter(|(_, kinds)| *kinds != Kinds::ANY)
-        .map(|(e, kinds)| format!("{} is {kinds}", quoted(e)))
+        .map(|(e, kinds)| match e {
+            Expr::Array(_) if listed.is_some() && std::ptr::eq(*e, right) => {
+                format!("each value of {} is {kinds}", quoted(e))
+            }
+            e => format!("{} is {kinds}", quoted(e)),
+        })
         .collect();
     let known = known.join(" and ");
     let written = quoted(e);
-    let message = if equality {
+    let message = if listed.is_some() {
         // For an event without what it reads, it has no value.
-        let never = op == BinOp::Eq;
-        format!("{written} is {never} on no event: {known}")
+        let on = match op {
+            BinOp::Eq | BinOp::In => "true on no event",
+            _ => "true on every event",
+        };
+        format!("{written} is {on}: {known}")
     } else {
         format!("{written} has no value: {known}, where {}", taken_by(op))
     };
     let hint = instead((left, on_left), op, (right, on_right), within.narrow);
     let hint = hint.unwrap_or_else(|| {
-        if equality {
+        if listed.is_some() {
             "compare two values of one kind".to_string()
         } else {
             WITHOUT_A_VALUE.to_string()
@@ -679,6 +719,39 @@ pub(super) fn unary(
         quoted(e),
         quoted(operand),
         op.as_str()
+    );
+    v.emit_with_hint(Severity::Error, span, NO_VALUE, message, hint);
+}
+
+/// E062 on `e`, what a `for` goes through, when that is a list, a map or a
+/// number on no event: the `for` runs no pass.
+pub(super) fn gone_through(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
+    let kinds = of(v, e, at);
+    let taken = Kinds::LIST.or(Kinds::MAP).or(Kinds::NUMBER);
+    if !at.judged() || kinds.meets(taken) || kinds.is_never() {
+        return;
+    }
+    let written = quoted(e);
+    let hint = if kinds == Kinds::STRING {
+        let i = || Expr::Ident("i".to_string());
+        let places = Expr::Range {
+            start: Box::new(Expr::Int(0)),
+            end: Box::new(call("len", vec![e.clone()])),
+            inclusive: false,
+        };
+        let next = binary(BinOp::Add, i(), Expr::Int(1));
+        let one = call("substring", vec![e.clone(), i(), next]);
+        format!(
+            "for each of its characters, write `for i in {}:` and read {}",
+            args::render(&places),
+            quoted(&one)
+        )
+    } else {
+        "a `for` goes through a list, `for x in xs:`, or counts, `for i in 0..10:`".to_string()
+    };
+    let message = format!(
+        "the `for` runs no pass: {written} is {kinds}, where a `for` takes a list, a map or an \
+         integer"
     );
     v.emit_with_hint(Severity::Error, span, NO_VALUE, message, hint);
 }
@@ -804,6 +877,15 @@ fn instead(
             .then(|| write(binary(op, left.clone(), right.clone())))
             .flatten();
     }
+    // `len(tags) in ["1", "2"]`.
+    if let (BinOp::In | BinOp::NotIn, Expr::Array(items)) = (op, right) {
+        let number = |item| as_a_number(item, left).filter(|_| on_left == Kinds::NUMBER);
+        let numbers = items.iter().map(number).collect::<Option<Vec<_>>>()?;
+        let (beside, why) = (numbers[0].beside, numbers[0].why.clone());
+        let numbers = numbers.into_iter().map(|meant| meant.number).collect();
+        let test = again(beside, &Expr::Array(numbers));
+        return Some(format!("{why}write {}", quoted(&test)));
+    }
     // `user in "ann"`.
     if let BinOp::In | BinOp::NotIn = op {
         let equals = if op == BinOp::In {
@@ -826,12 +908,14 @@ fn instead(
     }
     // A number beside another kind, on either side.
     if on_left == Kinds::NUMBER {
-        if let Some((number, why)) = as_a_number(right, left) {
-            return Some(format!("{why}write {}", quoted(&again(left, &number))));
+        if let Some(meant) = as_a_number(right, left) {
+            let test = again(meant.beside, &meant.number);
+            return Some(format!("{}write {}", meant.why, quoted(&test)));
         }
     } else if on_right == Kinds::NUMBER {
-        if let Some((number, why)) = as_a_number(left, right) {
-            return Some(format!("{why}write {}", quoted(&again(&number, right))));
+        if let Some(meant) = as_a_number(left, right) {
+            let test = again(&meant.number, meant.beside);
+            return Some(format!("{}write {}", meant.why, quoted(&test)));
         }
     }
     match left {
@@ -851,57 +935,135 @@ fn instead(
     }
 }
 
+/// The number that a duration, a timestamp or a string is likely meant for.
+struct AsANumber<'e> {
+    number: Expr,
+    /// What to compare it with.
+    beside: &'e Expr,
+    /// What a hint says first.
+    why: String,
+}
+
 /// `e`, a duration, a timestamp or a string beside the number `beside`, as
-/// the number it is likely meant for, and what a hint says first.
-fn as_a_number(e: &Expr, beside: &Expr) -> Option<(Expr, &'static str)> {
-    const MS: u64 = 1_000_000;
+/// the number it is likely meant for.
+fn as_a_number<'e>(e: &Expr, beside: &'e Expr) -> Option<AsANumber<'e>> {
+    let meant = |number, beside, why: &str| {
+        let why = why.to_string();
+        Some(AsANumber {
+            number,
+            beside,
+            why,
+        })
+    };
     let evaluated = args::literal(e);
     match evaluated.as_ref().unwrap_or(e) {
         Expr::Duration(ns) => {
-            let ms = if ns.is_multiple_of(MS) {
-                Expr::Int(i64::try_from(ns / MS).ok()?)
-            } else {
-                Expr::Float(*ns as f64 / MS as f64)
+            let (beside, unit, why) = match (unit(beside), difference(beside)) {
+                (Some(MS), _) => (beside, MS, "a time is a number of milliseconds: ".into()),
+                (Some(unit), _) => {
+                    let of = match unit / MS {
+                        1_000 => "seconds".to_string(),
+                        60_000 => "minutes".to_string(),
+                        3_600_000 => "hours".to_string(),
+                        _ => quoted(&Expr::Duration(unit)),
+                    };
+                    (
+                        beside,
+                        unit,
+                        format!("the time there is a number of {of}: "),
+                    )
+                }
+                (None, Some(time)) => (time, MS, "compare the milliseconds: ".into()),
+                (None, None) => {
+                    let why = "a number has no unit; for one of milliseconds, ";
+                    (beside, MS, why.to_string())
+                }
             };
-            let why = if is_a_time(beside) {
-                "a time is a number of milliseconds: "
+            let number = if ns.is_multiple_of(unit) {
+                Expr::Int(i64::try_from(ns / unit).ok()?)
             } else {
-                "a number has no unit; for one of milliseconds, "
+                Expr::Float(*ns as f64 / unit as f64)
             };
-            Some((ms, why))
+            meant(number, beside, &why)
         }
-        Expr::Timestamp(ns) if is_a_time(beside) => Some((
-            Expr::Int(ns / i64::try_from(MS).ok()?),
-            "a time is a number of milliseconds since 1970: ",
-        )),
+        Expr::Timestamp(ns) if unit(beside) == Some(MS) => {
+            let number = Expr::Int(ns / i64::try_from(MS).ok()?);
+            meant(
+                number,
+                beside,
+                "a time is a number of milliseconds since 1970: ",
+            )
+        }
         Expr::Str(text) => {
             let number = text.parse().map(Expr::Int).ok();
             let number = number.or_else(|| {
                 let float: f64 = text.parse().ok()?;
                 float.is_finite().then_some(Expr::Float(float))
             });
-            Some((number?, ""))
+            meant(number?, beside, "")
         }
         _ => None,
     }
 }
 
-/// Whether `e` reads the time of an event, or the time a match took: a number
-/// of milliseconds.
-fn is_a_time(e: &Expr) -> bool {
+/// A millisecond, in nanoseconds.
+const MS: u64 = 1_000_000;
+
+/// How long one of `e` is, in nanoseconds, when `e` is the time of an event,
+/// the time a match took, or a number made of those: a millisecond for
+/// `b.timestamp - a.timestamp`, a second for a thousandth of it.
+fn unit(e: &Expr) -> Option<u64> {
+    let whole = |e: &Expr| match args::literal(e) {
+        Some(Expr::Int(n)) => u64::try_from(n).ok().filter(|n| *n > 0),
+        Some(Expr::Float(f)) if (1.0..1e15).contains(&f) && f.fract() == 0.0 => Some(f as u64),
+        _ => None,
+    };
     match e {
-        Expr::Ident(name) => name == "timestamp" || name == "match_duration_ms",
-        Expr::Member { member, .. } | Expr::OptionalMember { member, .. }
-            if member == "timestamp" =>
-        {
-            true
+        Expr::Ident(name)
+        | Expr::Member { member: name, .. }
+        | Expr::OptionalMember { member: name, .. } => {
+            matches!(name.as_str(), "timestamp" | "match_duration_ms").then_some(MS)
         }
-        e => {
-            let mut found = false;
-            e.each_child(&mut |child| found |= is_a_time(child));
-            found
-        }
+        Expr::Unary { expr, .. } => unit(expr),
+        Expr::Binary { op, left, right } => match op {
+            BinOp::Add | BinOp::Sub => match (unit(left), unit(right)) {
+                (Some(one), Some(other)) => (one == other).then_some(one),
+                (Some(unit), None) => args::literal(right).map(|_| unit),
+                (None, Some(unit)) => args::literal(left).map(|_| unit),
+                (None, None) => None,
+            },
+            BinOp::Div => unit(left)?.checked_mul(whole(right)?),
+            _ => None,
+        },
+        Expr::Call { func, args } => match (&**func, args.first()?) {
+            (Expr::Ident(name), Arg::Positional(of))
+                if matches!(
+                    name.as_str(),
+                    "abs" | "round" | "floor" | "ceil" | "min" | "max" | "to_int" | "to_float"
+                ) =>
+            {
+                unit(of)
+            }
+            _ => None,
+        },
+        _ => None,
     }
+}
+
+/// The first difference of two times, in milliseconds, that `e` holds.
+fn difference(e: &Expr) -> Option<&Expr> {
+    let of_two_times = |left, right| unit(left) == Some(MS) && unit(right) == Some(MS);
+    match e {
+        Expr::Binary {
+            op: BinOp::Sub,
+            left,
+            right,
+        } if of_two_times(left, right) => return Some(e),
+        _ => {}
+    }
+    let mut found = None;
+    e.each_child(&mut |child| found = found.or_else(|| difference(child)));
+    found
 }
 
 /// E062 on `e`, a call of the aggregate `name` over `value`, when that is a
@@ -945,7 +1107,7 @@ pub(super) fn decided(v: &Validator, stmt: &Stmt) -> bool {
         found
     };
     let one_of = |body: &[Spanned<Stmt>]| body.iter().any(|s| decided(v, &s.node));
-    let tests = |e: &Expr| matches!(e, Expr::Bool(_) | Expr::Null) || decides(e);
+    let tests = |e: &Expr| matches!(e, Expr::Bool(_)) || decides(e);
     match stmt {
         Stmt::StreamDecl { source, ops, .. } => {
             let drops_all = |op: &StreamOp| {

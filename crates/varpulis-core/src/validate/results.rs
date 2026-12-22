@@ -242,12 +242,14 @@ fn reached_from<'a>(
 }
 
 /// The functions of the program that reach an `emit`, through any chain of
-/// calls.
-pub(super) fn functions_that_emit(program: &Program) -> BTreeSet<&str> {
+/// calls, each with the one whose `emit` it is.
+pub(super) fn functions_that_emit(program: &Program) -> BTreeMap<&str, &str> {
     let mut bodies = function_bodies(program);
     mark_what_gives(&mut bodies);
-    let emitting = bodies.into_iter().filter(|(_, body)| body.gives.is_some());
-    emitting.map(|(name, _)| name).collect()
+    let emitting = bodies.into_iter();
+    emitting
+        .filter_map(|(name, body)| Some((name, body.gives?.1)))
+        .collect()
 }
 
 /// Each function's body, by name: a name declared twice reads both.

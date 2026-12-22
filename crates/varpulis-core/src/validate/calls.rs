@@ -16,6 +16,9 @@
 //!   `count(f)`, `f.LEN`, `first(f)`, `f[0]`, `sum(f.x)` are known once the
 //!   match is whole.
 //!
+//! So is the call of a function that reaches an `emit`, anywhere but in a
+//! `.process()`, which alone gives the event (E019).
+//!
 //! The walk is the one of [`super::values`], which visits every expression
 //! of a program; [`super::shapes`] says what an expression can read where it
 //! is written. A field that no declaration types may hold a list, and
@@ -24,9 +27,10 @@
 //! holds once the event declares it. An alias that no call here looks at is
 //! left to [`super::given`].
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::args::render;
+use super::bodies::DOES_NOTHING;
 use super::builtins::{
     self, Gives, Signature, AGGREGATE_FUNCTIONS, BUILTIN_FUNCTIONS, OVER_A_STEP,
 };
@@ -106,6 +110,9 @@ pub(super) struct At<'a, 'p> {
     /// The constants of the program decide a condition of the statement
     /// ([`super::kinds::decided`]).
     decided: bool,
+    /// The functions that reach an `emit`, each with the one whose `emit` it
+    /// is, where no `.process()` gives its event.
+    unheard: Option<&'a BTreeMap<&'a str, &'a str>>,
 }
 
 /// What is done with the value of an expression.
@@ -139,6 +146,13 @@ impl<'a> Bound<'a, '_> {
     }
 }
 
+/// Whether `e` reads a name that `is` one looked for.
+fn reads_any(e: &Expr, is: &dyn Fn(&str) -> bool) -> bool {
+    let mut found = matches!(e, Expr::Ident(name) if is(name));
+    e.each_child(&mut |child| found |= reads_any(child, is));
+    found
+}
+
 /// What a name bound by a lambda or a block stands for.
 #[derive(Clone, Copy)]
 pub(super) enum Bind<'a, 'p> {
@@ -169,6 +183,7 @@ impl<'a, 'p> At<'a, 'p> {
             operand: false,
             narrow: false,
             decided: false,
+            unheard: None,
         }
     }
 
@@ -176,6 +191,15 @@ impl<'a, 'p> At<'a, 'p> {
     /// condition.
     pub(super) fn decided(self, decided: bool) -> Self {
         Self { decided, ..self }
+    }
+
+    /// The same place, where nothing gives the event of an `emit` that the
+    /// functions of `emitting` reach.
+    pub(super) fn unheard(self, emitting: &'a BTreeMap<&'a str, &'a str>) -> Self {
+        Self {
+            unheard: Some(emitting),
+            ..self
+        }
     }
 
     /// The same place, where the grammar reads no list and no `if`.
@@ -524,8 +548,22 @@ impl<'a, 'p> At<'a, 'p> {
     }
 
     /// Whether `e` reads a field that each type of its event declares with a
-    /// type that `is` one looked for.
+    /// type that `is` one looked for, or, of a join's match, each source that
+    /// declares it.
     pub(super) fn declared_as(self, v: &Validator, e: &Expr, is: &dyn Fn(&Type) -> bool) -> bool {
+        let of_a_source = match e {
+            Expr::Ident(name) if !self.binds(name) => Some((None, name)),
+            Expr::Member { expr, member } => match expr.as_ref() {
+                Expr::Ident(source) if !self.binds(source) => Some((Some(&**source), member)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let (Some(event), Some((source, field))) = (self.event(), of_a_source) {
+            if event.joined_as(source, field, is) {
+                return true;
+            }
+        }
         self.field(v, e)
             .is_some_and(|(event, field)| event.fields.declared_as(field, is))
     }
@@ -794,6 +832,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
     /// `f(args)`.
     fn by_name(&mut self, call: &Expr, name: &str, args: &[Arg]) {
         if self.v.symbols.functions.contains_key(name) {
+            self.emits_unheard(call, name);
             return self.of_the_program(call, name, args);
         }
         if name == "distinct" {
@@ -833,6 +872,33 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
         if let ([_, Arg::Positional(second)], true) = (args, said == self.v.diagnostics.len()) {
             super::at_load::second_argument(self.v, name, second, &render(call), self.span);
         }
+    }
+
+    /// E019 on `call`, of a function that reaches an `emit`, where no
+    /// `.process()` gives its event.
+    fn emits_unheard(&mut self, call: &Expr, name: &str) {
+        let Some(&by) = self.at.unheard.and_then(|emitting| emitting.get(name)) else {
+            return;
+        };
+        let reached = if by == name {
+            String::new()
+        } else {
+            format!(", reached by `{name}`,")
+        };
+        // What a lambda binds is read in the lambda alone.
+        let process = if reads_any(call, &|read| self.at.binds(read)) {
+            format!("call `{name}` in a `.process(...)`")
+        } else {
+            format!("write `.process({})`", render(call))
+        };
+        self.refuse(
+            DOES_NOTHING,
+            format!(
+                "the `emit` of `{by}`{reached} does nothing here: a `.process()` alone gives what \
+                 a function emits"
+            ),
+            format!("{process}, or take the `emit` out of `{by}` to call it for its value"),
+        );
     }
 
     /// `name(args)`, `name` a function of the program: an argument for each

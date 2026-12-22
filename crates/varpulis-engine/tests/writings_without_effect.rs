@@ -144,6 +144,27 @@ fn an_operand_is_true_or_false() {
                 ],
                 json!(5.0),
             ),
+            (
+                WHERE,
+                "v > 1 or null",
+                "2:5",
+                &[
+                    "`null` is neither true nor false: `or` reads it as false",
+                    "hint: write `v > 1 or v is null`",
+                ],
+                json!(5.0),
+            ),
+            (
+                WHERE,
+                "null and v > 1",
+                "2:5",
+                &[
+                    "`null` is neither",
+                    "`and` reads it as false",
+                    "hint: write `x is null`",
+                ],
+                json!(5.0),
+            ),
         ],
     );
     // Of another kind than the value before it: a test of something else.
@@ -174,12 +195,22 @@ fn an_operand_is_true_or_false() {
 /// not carry, it is true on those events, and a warning says so.
 #[test]
 fn a_not_is_of_a_condition() {
-    check_refused(
-        &WHERE.replace('@', "not \"abc\""),
-        "2:5",
-        NO_TRUTH,
-        &["`\"abc\"` is a string, neither true nor false: `not` of it has no value"],
-    );
+    for (written, says, hint) in [
+        ("not \"abc\"", "`\"abc\"` is a string", "`x != \"abc\"`"),
+        ("not [1, 2]", "`[1, 2]` is a list", "`x not in [1, 2]`"),
+        (
+            "not timestamp",
+            "`timestamp` is a number",
+            "`timestamp == 0`",
+        ),
+    ] {
+        let program = WHERE.replace('@', written);
+        let says = format!("{says}, neither true nor false: `not` of it has no value");
+        let hint = format!("hint: write a test of it: {hint}");
+        check_refused(&program, "2:5", NO_TRUTH, &[&says, &hint]);
+        once(&program);
+    }
+    check_fair(&WHERE.replace('@', "not null"), &json!(5.0));
     let missing = WHERE.replace('@', "not len(zs)");
     check_warned(
         &missing,
@@ -188,7 +219,7 @@ fn a_not_is_of_a_condition() {
         &[
             "`not len(zs)` is true where `len(zs)` has no value, and has none itself on every \
              other event",
-            "hint: write a test of it: `len(zs) > 0`",
+            "hint: write a test of it: `len(zs) == 0`",
         ],
     );
     check_gives(&missing, &json!(5.0));
@@ -352,13 +383,22 @@ const CONDITIONS: &[(&str, &str, &str, f64)] = &[
 
 #[test]
 fn a_condition_is_true_or_false_wherever_it_is_written() {
-    for (program, place, named, gives) in CONDITIONS {
-        let program = program.replace('@', "len(xs)");
+    for (written, place, named, gives) in CONDITIONS {
+        let program = written.replace('@', "len(xs)");
         let says = format!("`len(xs)` is a number, neither true nor false: {named} never holds");
         let hint = "hint: write a test of it: `len(xs) > 0`";
         check_refused(&program, place, NO_TRUTH, &[&says, hint]);
         once(&program);
         check_gives(&followed(&program, "len(xs)"), &json!(gives));
+        let program = written.replace('@', "null");
+        let says = format!("`null` is neither true nor false: {named} never holds");
+        check_refused(
+            &program,
+            place,
+            NO_TRUTH,
+            &[&says, "hint: write `x is null`"],
+        );
+        once(&program);
     }
     // A lambda takes a parameter that nothing gives it.
     check_refused(
@@ -368,15 +408,6 @@ fn a_condition_is_true_or_false_wherever_it_is_written() {
         &[
             "`e => e > 5` is a lambda, neither true nor false: the `.where()` never holds",
             "hint: write the condition alone, on the fields of the event",
-        ],
-    );
-    check_refused(
-        &WHERE.replace('@', "null"),
-        "2:5",
-        NO_TRUTH,
-        &[
-            "`null` is neither true nor false",
-            "hint: write `x is null`",
         ],
     );
     // The condition of a lambda: an element is kept when it is true.
@@ -530,6 +561,36 @@ fn an_operation_takes_the_values_it_is_given() {
                 ],
                 json!(5.0),
             ),
+            // The same on every event.
+            (
+                WHERE,
+                "len(xs) == \"3\"",
+                "2:5",
+                &[
+                    "`len(xs) == \"3\"` is true on no event: `len(xs)` is a number and `\"3\"` is a \
+                     string",
+                    "hint: write `len(xs) == 3`",
+                ],
+                json!(5.0),
+            ),
+            (
+                WHERE,
+                "len(xs) in [\"3\", \"4\"]",
+                "2:5",
+                &[
+                    "`len(xs) in [\"3\", \"4\"]` is true on no event: `len(xs)` is a number and each \
+                     value of `[\"3\", \"4\"]` is a string",
+                    "hint: write `len(xs) in [3, 4]`",
+                ],
+                json!(5.0),
+            ),
+            (
+                WHERE,
+                "len(xs) not in [\"4\"]",
+                "2:5",
+                &["is true on every event", "hint: write `len(xs) not in [4]`"],
+                json!(5.0),
+            ),
             (
                 EMIT,
                 "\"seen \" + len(xs)",
@@ -580,6 +641,21 @@ fn an_operation_takes_the_values_it_is_given() {
         (
             "v in len(xs)",
             &["`len(xs)` is a number, where `in` looks in a list"],
+        ),
+        (
+            "len(xs) != \"none\"",
+            &[
+                "`len(xs) != \"none\"` is true on every event: `len(xs)` is a number and \
+                 `\"none\"` is a string",
+                "hint: compare two values of one kind",
+            ],
+        ),
+        (
+            "lower(s) in [1, 2]",
+            &[
+                "is true on no event",
+                "hint: compare two values of one kind",
+            ],
         ),
     ];
     for (written, says) in refused_alone {
@@ -637,7 +713,7 @@ fn a_time_is_not_compared_with_a_duration() {
     );
     once(step);
     check_gives(&step.replace("+ 5s", "+ 5000"), &json!(1.0));
-    // An equality is true of the two on no event, or false on none.
+    // An equality is true of the two on no event, or on every one.
     check_refused(
         &WHERE.replace('@', "timestamp == 5s"),
         "2:5",
@@ -649,10 +725,114 @@ fn a_time_is_not_compared_with_a_duration() {
         "2:5",
         NO_VALUE,
         &[
-            "`len(xs) != 5s` is false on no event",
+            "`len(xs) != 5s` is true on every event",
             "a number has no unit",
         ],
     );
+}
+
+/// A hint put in the place of what it is for keeps the events that were meant,
+/// and no other: of two events, or of two matches, one.
+#[test]
+fn a_hint_keeps_what_was_meant() {
+    // A match of one second, then one of three.
+    let events: Events<'_> = &[
+        ("A", r#""v": 1.0, "xs": [1]"#),
+        ("C", r#""v": 7.0"#),
+        ("A", r#""v": 2.0, "xs": []"#),
+        ("D", r#""v": 7.0"#),
+        ("D", r#""v": 7.0"#),
+        ("C", r#""v": 7.0"#),
+    ];
+    let matches = MATCH.replace("c.v", "a.v");
+    for (program, written, hint, kept) in [
+        (
+            &*matches,
+            "c.timestamp - a.timestamp < 2s",
+            "a time is a number of milliseconds: write `c.timestamp - a.timestamp < 2000`",
+            1.0,
+        ),
+        (
+            &*matches,
+            "2s > c.timestamp - a.timestamp",
+            "write `2000 > c.timestamp - a.timestamp`",
+            1.0,
+        ),
+        (
+            &*matches,
+            "c.timestamp - a.timestamp < 1500500us",
+            "write `c.timestamp - a.timestamp < 1500.5`",
+            1.0,
+        ),
+        // The unit is that of what is written beside it.
+        (
+            &*matches,
+            "(c.timestamp - a.timestamp) / 1000 < 2s",
+            "the time there is a number of seconds: write \
+             `(c.timestamp - a.timestamp) / 1000 < 2`",
+            1.0,
+        ),
+        (
+            &*matches,
+            "round(match_duration_ms / 1000.0) >= 2s",
+            "a number of seconds: write `round(match_duration_ms / 1000.0) >= 2`",
+            2.0,
+        ),
+        (
+            &*matches,
+            "abs(c.timestamp - a.timestamp) / 60000 < 2s",
+            "a number of minutes: write `abs(c.timestamp - a.timestamp) / 60000 < \
+             0.03333333333333333`",
+            1.0,
+        ),
+        (
+            &*matches,
+            "(c.timestamp - a.timestamp) / 500 < 2s",
+            "a number of `500ms`: write `(c.timestamp - a.timestamp) / 500 < 4`",
+            1.0,
+        ),
+        // Or, where it cannot be told, that of the times alone.
+        (
+            &*matches,
+            "(c.timestamp - a.timestamp) / c.v < 2s",
+            "compare the milliseconds: write `c.timestamp - a.timestamp < 2000`",
+            1.0,
+        ),
+        (
+            WHERE,
+            "not len(xs)",
+            "write a test of it: `len(xs) == 0`",
+            2.0,
+        ),
+        (WHERE, "len(xs)", "write a test of it: `len(xs) > 0`", 1.0),
+        (WHERE, "len(xs) in [\"1\"]", "write `len(xs) in [1]`", 1.0),
+        (
+            WHERE,
+            "len(xs) not in [\"1\"]",
+            "write `len(xs) not in [1]`",
+            2.0,
+        ),
+        (WHERE, "v > 1 or null", "write `v > 1 or v is null`", 2.0),
+        (
+            WHERE,
+            "xs.map(x => x > 0)",
+            "write a test of it: `len(xs.map(x => x > 0)) > 0`",
+            1.0,
+        ),
+    ] {
+        let program = program.replace('@', written);
+        let said = Program::check_with_warnings(&program);
+        let said = said.map_or_else(|e| e.to_string(), |warned| warned.join("\n"));
+        assert!(said.contains(hint), "{hint}\n{program}\n{said}");
+        let (_, instead) = hint.split_once("write ").unwrap();
+        let instead = instead.split('`').nth(1).unwrap();
+        let followed = program.replace(written, instead);
+        assert_eq!(
+            results(&followed, events),
+            vec![json!({ "x": kept })],
+            "{followed}"
+        );
+    }
 }
 
 /// A match of a join is judged as any event: `A.timestamp` is a number, and a
@@ -712,6 +892,34 @@ fn a_match_of_a_join_is_judged_as_any_event() {
         ONE_NAME,
         &["`total` says two things here: a constant, and what the `.select()` before gives"],
     );
+    // Of a window it does not take, it says what a join takes, and no more.
+    let time = "a join needs a time window, `.window(<duration>)`";
+    for window in ["1m, sliding: 1ms", "session: 0s", "5, sliding: 10", "0"] {
+        let program = joined.replace("window(1m)", &format!("window({window})"));
+        let program = program.replace('@', "A.v > 1");
+        check_refused(&program, "3:5", "E013", &[time]);
+        once(&program);
+    }
+    // A field that a source declares `bool` is a condition.
+    let declared =
+        "event A:\n    k: str\n    v: float\n    ok: @\nevent C:\n    k: str\n    v: float\n";
+    for (program, place) in [(joined, "11:5"), (below, "12:5")] {
+        for field in ["A.ok", "ok"] {
+            let program = format!(
+                "{}{}",
+                declared.replace('@', "bool"),
+                program.replace('@', field)
+            );
+            assert!(warnings(&program).is_empty(), "{:?}", warnings(&program));
+            let program = program.replace("ok: bool", "ok: int");
+            check_warned(
+                &program,
+                place,
+                "W061",
+                &[field, "expected a boolean expression"],
+            );
+        }
+    }
     // Before a `.`, the name of a source is its event, and alone it is none.
     let a_constant = format!("const A = 3\n{joined}");
     check_fair(&a_constant.replace('@', "A.v > 1"), &json!(5.0));
@@ -758,6 +966,23 @@ fn a_result_is_what_its_expression_gives() {
         check(
             NO_TRUTH,
             &[(program, "(n)", place, &["`n` is a number"], json!(2))],
+        );
+    }
+    // An event of the window gives `last()` what the expression has on each.
+    let one =
+        "stream S = A\n    .window(1)\n    .aggregate(l: last(len(s)), f: first(len(s)))\n    \
+               .where(@)\n    .emit(x: l)\n";
+    for written in ["l < 5s", "f < 5s"] {
+        let says = format!("`{}` is a number and `5s` is a duration", &written[..1]);
+        check(
+            NO_VALUE,
+            &[(
+                one,
+                written,
+                "4:5",
+                &[&says, "a number has no unit"],
+                json!(3),
+            )],
         );
     }
     // A field declared a number, too.
@@ -812,7 +1037,10 @@ fn a_fair_operand_loads() {
         "5s > 1s and v > 1",
         "2 * 5s < 1m",
         "len(xs) == 3.0",
-        "null or v > 1",
+        "v in [5, 6]",
+        "len(s) in [\"1\", 3]",
+        "len(s) in [null, 3]",
+        "v in [] or v > 1",
     ];
     let ok = "fn ok(v: float) -> bool:\n    return v > 1\n";
     for condition in where_ {
@@ -852,7 +1080,8 @@ fn a_test_that_a_constant_decides_loads() {
             json!(5.0),
         ),
         (
-            "const EXTRA = null\nstream S = A\n    .where(EXTRA or v > 1)\n    .emit(x: v)\n",
+            "const EXTRA = null\nstream S = A\n    .where(EXTRA is null or v > EXTRA)\n    \
+             .emit(x: v)\n",
             json!(5.0),
         ),
         (
@@ -898,6 +1127,18 @@ fn a_statement_whose_value_nothing_reads_is_refused() {
                 "5:13",
                 &[copy, "hint: write `out := push(out, a * 2)`"],
                 json!([4, 6]),
+            ),
+            // Each pass of the loop gives `a` a value.
+            (
+                IN_A_LOOP,
+                "a.push(1)",
+                "5:13",
+                &[
+                    "it gives a changed copy of `a`, which nothing reads",
+                    "hint: name the copy, `let y = push(a, 1)`, and read `y`: each pass gives `a` \
+                     a value",
+                ],
+                json!([]),
             ),
             (
                 IN_A_BODY,
@@ -1012,6 +1253,157 @@ fn a_declaration_in_a_body_is_refused() {
     }
 }
 
+/// What stands after a `return`, a `break` or a `continue` in its block never
+/// runs.
+#[test]
+fn nothing_stands_after_a_return() {
+    let after = |word: &str| format!("nothing runs after a `{word}`");
+    let hint = |word: &str| format!("hint: write it before the `{word}`, or take it out");
+    let body = "fn f(v: float) -> float:\n    return v\n    let y = 2\n    y + 1\n\
+                stream S = A\n    .emit(x: f(v))\n";
+    let (says, hint_of) = (after("return"), hint("return"));
+    check_refused(body, "3:5", DOES_NOTHING, &[&says, &hint_of]);
+    once(body);
+    let of_a_branch = "fn f(v: float) -> float:\n    if v > 1:\n        return v\n        @\n    \
+                       return 0.0\nstream S = A\n    .emit(x: f(v))\n";
+    let program = of_a_branch.replace('@', "return 1.0");
+    check_refused(&program, "4:9", DOES_NOTHING, &[&says, &hint_of]);
+    once(&program);
+    // The branch ends, and the function goes on without it.
+    check_fair(&of_a_branch.replace("        @\n", ""), &json!(5.0));
+    for word in ["break", "continue"] {
+        let written = |line: &str| IN_A_LOOP.replace('@', &format!("{word}\n{line}"));
+        let program = written("            out := push(out, a)");
+        check_refused(&program, "6:13", DOES_NOTHING, &[&after(word), &hint(word)]);
+        once(&program);
+        check_fair(&written("        out := push(out, a)"), &json!([1]));
+    }
+}
+
+/// A `for` goes through a list, a map or up to an integer: over another value
+/// it runs no pass.
+#[test]
+fn a_for_goes_through_something() {
+    let count = "fn f(k: str, xs: [int]) -> any:\n    var out = []\n    for c in @:\n        \
+                 out := push(out, c)\n    return out\nstream S = A\n    .emit(x: f(s, xs))\n";
+    let passes = "where a `for` takes a list, a map or an integer";
+    for (written, says, hint) in [
+        (
+            "\"abc\"",
+            "`\"abc\"` is a string",
+            "for each of its characters, write `for i in 0..len(\"abc\"):` and read \
+             `substring(\"abc\", i, i + 1)`",
+        ),
+        (
+            "lower(k)",
+            "`lower(k)` is a string",
+            "write `for i in 0..len(lower(k)):` and read `substring(lower(k), i, i + 1)`",
+        ),
+        (
+            "5s",
+            "`5s` is a duration",
+            "a `for` goes through a list, `for x in xs:`, or counts, `for i in 0..10:`",
+        ),
+        (
+            "len(k) > 2",
+            "`len(k) > 2` is true or false",
+            "counts, `for i in 0..10:`",
+        ),
+    ] {
+        let program = count.replace('@', written);
+        let says = format!("the `for` runs no pass: {says}, {passes}");
+        check_refused(&program, "3:5", NO_VALUE, &[&says, hint]);
+        once(&program);
+    }
+    for (written, gives) in [
+        ("xs", json!([1, 2, 3])),
+        ("{a: 1}", json!([["a", 1]])),
+        ("len(k)", json!([0, 1, 2])),
+        ("1..3", json!([1, 2])),
+        ("split(k, \"b\")", json!(["a", "c"])),
+        // An argument can be anything.
+        ("k", json!([])),
+    ] {
+        check_fair(&count.replace('@', written), &gives);
+    }
+    let characters = count
+        .replace("for c in @:", "for i in 0..len(k):")
+        .replace("push(out, c)", "push(out, substring(k, i, i + 1))");
+    check_fair(&characters, &json!(["a", "b", "c"]));
+}
+
+/// A `.process()` gives what a function emits, and nothing else does.
+#[test]
+fn what_a_function_emits_is_given_by_a_process() {
+    let functions = "fn note(x: float) -> float:\n    emit Note(x: x)\n    return x\n\
+                     fn twice(x: float) -> float:\n    return note(x) * 2\n";
+    let says =
+        "the `emit` of `note` does nothing here: a `.process()` alone gives what a function \
+                emits";
+    let through = "the `emit` of `note`, reached by `twice`, does nothing here";
+    let value = "or take the `emit` out of `note` to call it for its value";
+    // Each place where an expression is written: in the body of a function, it
+    // is for what calls it.
+    let conditions = CONDITIONS.iter().map(|(program, ..)| *program);
+    for place in VALUES.iter().copied().chain(conditions) {
+        let program = |call: &str| format!("{functions}{}", place.replace('@', call));
+        let (of_note, of_twice) = (program("note(1.0) > 0"), program("twice(1.0) > 0"));
+        if !place.contains("fn f(") {
+            let error = refused(&of_note);
+            assert!(error.contains(says), "{of_note}\n{error}");
+            assert!(
+                error.contains("hint: write `.process(note(1.0))`, "),
+                "{error}"
+            );
+            assert!(error.contains(value), "{of_note}\n{error}");
+            once(&of_note);
+            let error = refused(&of_twice);
+            assert!(error.contains(through), "{of_twice}\n{error}");
+            assert!(error.contains(value), "{of_twice}\n{error}");
+            once(&of_twice);
+        } else if place.contains(".emit(x: f(") {
+            let error = refused(&of_note);
+            assert!(
+                error.contains("`note`, reached by `f`, does"),
+                "{of_note}\n{error}"
+            );
+            once(&of_note);
+        } else {
+            assert!(Program::compile(&of_note).is_ok(), "{}", refused(&of_note));
+        }
+    }
+    // What a lambda binds is read in the lambda.
+    check_refused(
+        &format!("{functions}{}", EMIT.replace('@', "xs.map(e => note(e))")),
+        "7:5",
+        DOES_NOTHING,
+        &[says, "hint: call `note` in a `.process(...)`, "],
+    );
+    let read = "stream S = Note\n    .emit(x: x)\n";
+    let written = ".emit(y: note(v))";
+    let program = format!("{functions}stream T = A\n    {written}\n{read}");
+    check_refused(&program, "7:5", DOES_NOTHING, &[says, value]);
+    check_fair(&program.replace(written, ".process(note(v))"), &json!(5.0));
+    // A call in a `.process()` leaves the others where they are.
+    let both = format!(
+        "{functions}stream T = A\n    .process(twice(v))\nstream S = A\n    .where(note(v) > 1)\n    \
+         .emit(x: v)\n"
+    );
+    check_refused(&both, "9:5", DOES_NOTHING, &[says]);
+    once(&both);
+    // One that nothing calls, and one with the name of a built-in, which a
+    // method reads.
+    check_fair(
+        &format!("{functions}{}", EMIT.replace('@', "v")),
+        &json!(5.0),
+    );
+    let trim = "fn trim(k: str) -> str:\n    emit Note(x: k)\n    return \"none\"\n";
+    check_fair(
+        &format!("{trim}{}", EMIT.replace('@', "s.trim()")),
+        &json!("abc"),
+    );
+}
+
 #[test]
 fn a_break_is_in_a_loop() {
     for word in ["break", "continue"] {
@@ -1054,6 +1446,26 @@ fn a_name_is_declared_once() {
     }
     // The same line twice says one thing.
     check_fair(&two("const LIMIT = 3", "const LIMIT = 3"), &json!(5.0));
+    // So does a field that an event declares twice with one type.
+    let fields = |types: [&str; 2]| {
+        let [one, other] = types;
+        format!(
+            "event A:\n    v: {one}\n    k: str\n    v: {other}\n{}",
+            EMIT.replace('@', "v")
+        )
+    };
+    let twice = fields(["float", "[int]?"]);
+    check_refused(
+        &twice,
+        "1:1",
+        ONE_NAME,
+        &[
+            "event `A` declares `v` twice, as `float` and as `[int]?`",
+            "hint: keep the one its events carry",
+        ],
+    );
+    once(&twice);
+    check_fair(&fields(["float", "float"]), &json!(5.0));
     // A constant may use an earlier one.
     check_fair(&two("let base = 1\nlet LIMIT = base * 2", ""), &json!(5.0));
 }
@@ -1092,6 +1504,25 @@ const RESULTS: &[(&str, &str, &str)] = &[
     (
         "stream T = A\n    .emit(total: v)\nstream S = T\n    .where(total > 50)\n    .emit(x: 1)\n",
         "5:5",
+        "a result of `T`",
+    ),
+    // The field that a `.select()` gives on by its name.
+    (
+        "stream T = A\n    .emit(total: v)\nstream S = T\n    .select(total, k)\n    \
+         .where(total > 50)\n    .emit(x: 1)\n",
+        "6:5",
+        "what the `.select()` before gives",
+    ),
+    (
+        "stream T = D\n    .emit(total: v)\nstream S = A as a -> C as c\n    \
+         .not(T where total > 50)\n    .within(1m)\n    .emit(x: 1)\n",
+        "5:5",
+        "a result of `T`",
+    ),
+    (
+        "stream T = A\n    .emit(total: v)\nstream S = sequence(t: T where total > 50, c: C)\n    \
+         .within(1m)\n    .emit(x: 1)\n",
+        "4:1",
         "a result of `T`",
     ),
     // Through a stream that passes the events on.
@@ -1147,6 +1578,12 @@ const RESULTS: &[(&str, &str, &str)] = &[
         "stream T = A\n    .emit(total: v)\nstream M = merge(T, C)\nstream S = M\n    \
          .where(total > 50)\n    .emit(x: 1)\n",
         "6:5",
+        "a result that the stream reads",
+    ),
+    (
+        "stream L = A\n    .select(total: total, v)\nstream R = C\n    .select(total: v * 2, v)\n\
+         stream S = merge(L, R)\n    .where(v > total)\n    .emit(x: 1)\n",
+        "7:5",
         "a result that the stream reads",
     ),
     // A block's own `let` is read from there on.
@@ -1289,6 +1726,18 @@ fn a_constant_is_read_where_no_result_has_its_name() {
              .window(1)\n    .aggregate(total: sum(v))\n    .emit(x: most())\n",
             json!(100),
         ),
+        // So does the parameter of a lambda bind its own.
+        (
+            "const x = 100\nstream T = A\n    .emit(x: v, xs: xs)\nstream S = T\n    \
+             .emit(x: xs.map(x => x + 1))\n",
+            json!([2, 3, 4]),
+        ),
+        // The events of a declared type come from outside too.
+        (
+            "const v = 1\nevent A:\n    v: float\nevent T:\n    v: float\nstream T = A\n    \
+             .emit(v: 7)\nstream S = T\n    .where(v < 5)\n    .emit(x: 1)\n",
+            json!(1),
+        ),
         // A computed `let` takes the place of no name: the result is read.
         (
             "let total = max([100, 2])\nstream S = A\n    .window(1)\n    \
@@ -1316,8 +1765,8 @@ fn a_constant_is_read_where_no_result_has_its_name() {
             json!(1),
         ),
         (
-            "const v = 100\nstream S = A as a -> all B.increasing(v) as b\n    .within(1m)\n    \
-             .emit(x: count(b))\n",
+            "const v = 100\nstream S = A as a -> all B.increasing(v) as b -> C as c\n    \
+             .within(1m)\n    .emit(x: count(b))\n",
             json!(2),
         ),
     ];
@@ -1372,11 +1821,27 @@ fn a_function_reads_no_var() {
         "W055",
         &["a function reads a `let` whose value is a literal, and `limit` is computed"],
     );
-    // Its own variable of that name, and a parameter.
+    // Its own variable of that name, a parameter, and that of a `for`.
     check_fair(
         "var seen = 0\nfn f() -> int:\n    var seen = 1\n    seen := seen + 1\n    return seen\n\
          stream S = A\n    .emit(x: f())\n",
         &json!(2),
+    );
+    check_fair(
+        "var seen = 5\nfn f(xs: [int]) -> int:\n    var t = 0\n    for seen in xs:\n        \
+         t := t + seen\n    return t\nstream S = A\n    .emit(x: f(xs))\n",
+        &json!(6),
+    );
+    // One that it gives further down.
+    check_warned(
+        "const top = 5\nfn f(v: float) -> float:\n    let double = top * v\n    let top = 7\n    \
+         return double + top\nstream S = A\n    .emit(x: f(v))\n",
+        "3:5",
+        "W055",
+        &[
+            "`top` has no value here unless the event carries a field `top`",
+            "hint: the function gives `top` a value further down: rename one of the two",
+        ],
     );
 }
 
@@ -1394,6 +1859,16 @@ fn a_map_gives_a_key_once() {
         &EMIT.replace('@', "{a: 1, b: 2, c: {a: v}}"),
         &json!({ "a": 1, "b": 2, "c": { "a": 5.0 } }),
     );
+    // The map of a constant is refused where it is declared, whatever reads it.
+    let read = "stream S = A\n    .where(MAP[\"a\"] < v)\n    .emit(x: MAP)\n";
+    let declared = "const MAP = {a: 1, a: 2}\n";
+    for (program, place) in [
+        (format!("{declared}{read}"), "1:1"),
+        (format!("{read}{declared}"), "4:1"),
+    ] {
+        check_refused(&program, place, "E049", &["a map gives its key `a` twice"]);
+        once(&program);
+    }
 }
 
 #[test]
@@ -1463,6 +1938,23 @@ fn a_word_of_another_language_is_no_field() {
             ),
         ],
     );
+    // Said once, where more is wrong with it.
+    let compared = WHERE.replace('@', "v > None");
+    check_refused(
+        &compared,
+        "2:5",
+        "E055",
+        &[&read("None"), "hint: write `null`"],
+    );
+    once(&compared);
+    let is = WHERE.replace('@', "zs is None");
+    check_refused(
+        &is,
+        "2:5",
+        "E063",
+        &["`zs is None`: `is` compares with `null` only"],
+    );
+    once(&is);
     // A field of that name, once declared, and a parameter.
     let carried: Events<'_> = &[("A", r#""v": 5.0, "None": 3"#)];
     let declared = "event A:\n    v: float\n    None: int\nstream S = A\n    .emit(x: None)\n";
@@ -1493,9 +1985,22 @@ fn a_field_left_out_by_the_program_is_warned_about() {
             "hint: give it there, `score: ...`, or end its type with `?` in `event Al`",
         ],
     );
+    // A `.select()` that gives it on by its name reads it too.
+    let on = program("score: float", "").replace(".emit(x: who, y: score)", ".select(who, score)");
+    let says = "`score` has no value here for the events of `T`";
+    check_warned(&format!("{on}    .emit(x: who)\n"), "10:5", "W055", &[says]);
+    let of_the_event = program("timestamp: int", "").replace("y: score", "y: timestamp");
     for fair in [
         program("score: float", ", score: v"),
         program("score: float?", ""),
+        program("score: [float]?", ""),
+        program("score: {str: int}?", ""),
+        // The time of an event is read on each.
+        of_the_event,
+        // With nothing named, the event has the fields it came with.
+        "event A:\n    who: str\n    v: float\nevent Al:\n    who: str\n    v: float\nstream T = A\n    \
+         .emit as Al()\nstream S = Al\n    .emit(x: who, y: v)\n"
+            .to_string(),
     ] {
         assert!(warnings(&fair).is_empty(), "{fair}\n{:?}", warnings(&fair));
     }
@@ -1504,12 +2009,16 @@ fn a_field_left_out_by_the_program_is_warned_about() {
 /// An absence is known once a time has passed, and a pattern says which.
 #[test]
 fn an_absence_has_a_within() {
+    // Two streams read it: what is missing is in the pattern, once.
     let absence = |within: &str| {
-        format!("pattern P = A as a -> NOT D{within}\nstream S = P\n    .emit(x: a.v)\n")
+        format!(
+            "pattern P = A as a -> NOT D{within}\nstream S = P\n    .emit(x: a.v)\nstream T = P\n    \
+             .emit(y: a.v)\n"
+        )
     };
     check_refused(
         &absence(""),
-        "2:1",
+        "1:1",
         "E045",
         &[
             "`pattern P = ...` ends with `NOT D` and has no `within`: an absence is known once a \
@@ -1745,6 +2254,7 @@ fn an_alias_names_one_step() {
         "stream S = A as t -> C where v < t.v as t\n    .within(1m)\n    .emit(x: t.v)\n",
         // One of the two, whichever came.
         "pattern P = (A as a) or (C as a) within 1m\nstream S = P\n    .emit(x: a.v)\n",
+        "pattern P = A as a -> (C as c or D as c) within 1m\nstream S = P\n    .emit(x: c.v)\n",
     ] {
         check_fair(fair, &json!(1.0));
     }
@@ -1766,6 +2276,17 @@ fn an_alias_is_not_match() {
         ],
     );
     check_gives(program, &json!(5.0));
+    // Its field of the name of one can be anything.
+    let named = program.replace(
+        ".within(1m)",
+        ".within(1m)\n    .where(match.match_count != \"b\")",
+    );
+    check_warned(
+        &named,
+        "1:1",
+        "W047",
+        &["the alias `match` starts the names"],
+    );
 }
 
 /// The events of the tables hold what the rows say of them.

@@ -28,6 +28,7 @@ pub fn pass1_declarations(v: &mut Validator, program: &Program) {
         let span = stmt.span;
         match &stmt.node {
             Stmt::EventDecl { name, fields, .. } => {
+                fields_of_two_types(v, name, fields, span);
                 if let Some(prev) = v.symbols.events.get(name) {
                     v.emit_with_related(
                         Severity::Error,
@@ -153,10 +154,16 @@ pub fn pass1_declarations(v: &mut Validator, program: &Program) {
             }
             Stmt::VarDecl { name, value, .. } | Stmt::ConstDecl { name, value, .. } => {
                 let mutable = matches!(stmt.node, Stmt::VarDecl { mutable: true, .. });
-                if let Some(first) = v.symbols.variables.get(name) {
+                if let Some(declared) = v.symbols.variables.get_mut(name) {
+                    let first = declared.span;
+                    let of_one_kind = declared.mutable == mutable;
+                    if mutable {
+                        // The program reads the `var` under that name.
+                        declared.mutable = true;
+                        v.constants.remove(name);
+                    }
                     // The same line written twice says one thing.
-                    if first.mutable != mutable || values.get(name.as_str()) != Some(&value) {
-                        let first = first.span;
+                    if !of_one_kind || values.get(name.as_str()) != Some(&value) {
                         one_name(
                             v,
                             format!("`{name}` is declared twice, and the program reads one value"),
@@ -235,6 +242,27 @@ fn fits_a_parameter(e: &Expr) -> bool {
     let mut fits = !matches!(e, Expr::Null | Expr::Timestamp(_));
     e.each_child(&mut |child| fits &= fits_a_parameter(child));
     fits
+}
+
+/// E018 on a field that `event` declares twice, with two types: a field has
+/// one.
+fn fields_of_two_types(v: &mut Validator, event: &str, fields: &[Field], span: Span) {
+    let mut declared = HashMap::new();
+    for field in fields {
+        let first = *declared.entry(&field.name).or_insert(&field.ty);
+        if *first != field.ty {
+            v.emit_with_hint(
+                Severity::Error,
+                span,
+                ONE_NAME,
+                format!(
+                    "event `{event}` declares `{}` twice, as `{first}` and as `{}`",
+                    field.name, field.ty
+                ),
+                "keep the one its events carry".to_string(),
+            );
+        }
+    }
 }
 
 /// E018 on a name that says two things: the one of `span`, and the one
@@ -836,8 +864,12 @@ fn check_stream_ops(
                 // buffer capacity, so an absurd literal kills the process on
                 // first run rather than failing to load. The engine rejects it
                 // at compile time; report it here too so `varpulis check`
-                // agrees with what running the program will do.
-                if let Some(Expr::Int(count)) = super::args::literal(&args.duration) {
+                // agrees with what running the program will do. A join takes no
+                // count, whatever its size.
+                let size = super::args::literal(&args.duration);
+                if let (Some(Expr::Int(count)), false) =
+                    (size, matches!(source, StreamSource::Join(_)))
+                {
                     if count <= 0 {
                         v.emit(
                             Severity::Error,
@@ -997,17 +1029,15 @@ fn check_stream_ops(
             } => {
                 if !v.symbols.connectors.contains_key(connector_name) {
                     let suggestion = did_you_mean(connector_name, &v.symbols.connector_names());
-                    // Include existing connector types in hint for context
-                    let available = v
-                        .symbols
-                        .connectors
-                        .values()
-                        .map(|c| c.connector_type.as_str())
-                        .collect::<Vec<_>>();
-                    let avail_hint = if available.is_empty() {
+                    // The types of those there are, for context.
+                    let connectors = v.symbols.connectors.values();
+                    let types: BTreeSet<_> =
+                        connectors.map(|c| c.connector_type.as_str()).collect();
+                    let avail_hint = if types.is_empty() {
                         String::new()
                     } else {
-                        format!(" (declared connector types: {})", available.join(", "))
+                        let types: Vec<_> = types.into_iter().collect();
+                        format!(" (declared connector types: {})", types.join(", "))
                     };
                     v.emit_with_hint(
                         Severity::Error,

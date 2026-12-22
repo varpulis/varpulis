@@ -334,7 +334,8 @@ fn after_emit(v: &mut Validator, op: &StreamOp, span: Span, has_sequence: bool) 
 /// that stream's source, with its filter ([`only_filters`]).
 ///
 /// An absence that ends a named pattern (`A -> NOT B`) is a match once the
-/// `within` has passed with no `B`: with none, the stream never emits (E045).
+/// `within` has passed with no `B`: with none, the stream never emits (E045),
+/// which is said once, at the pattern.
 /// Any other sequence that nothing bounds is warned about (W045), but for one
 /// under `.strict()`, whose runs end at the first event that does not follow.
 pub(super) fn check_closure_end<'p>(
@@ -352,23 +353,28 @@ pub(super) fn check_closure_end<'p>(
                 expr,
                 within,
                 ..
-            } if n == name => Some((expr, within.is_some())),
+            } if n == name => Some((expr, within.is_some(), s.span)),
             _ => None,
         })
     };
-    let Some(pattern) = Compiled::of(source, ops, &|name| declared(name).map(|(expr, _)| expr))
+    let Some(pattern) = Compiled::of(source, ops, &|name| declared(name).map(|(expr, ..)| expr))
     else {
         return;
     };
     let bounded = match &pattern {
         Compiled::Written { .. } => ops.iter().any(|op| matches!(op, StreamOp::Within(_))),
-        Compiled::Named { name, .. } => declared(name).is_some_and(|(_, within)| within),
+        Compiled::Named { name, .. } => declared(name).is_some_and(|(_, within, _)| within),
     };
     if bounded {
         return;
     }
     if let Compiled::Named { name, expr } = &pattern {
         if let Some(absent) = ending_absence(expr) {
+            let span = declared(name).map_or(span, |(.., at)| at);
+            let mut said = v.diagnostics.iter();
+            if said.any(|d| d.code == Some(NEVER_ENDS) && d.span == span) {
+                return;
+            }
             v.emit_with_hint(
                 Severity::Error,
                 span,
@@ -797,6 +803,12 @@ fn acts_on_events(op: &StreamOp) -> Option<&'static str> {
     })
 }
 
+/// Whether `w` is a duration and nothing more, as a join reads.
+fn of_a_join(w: &WindowArgs) -> bool {
+    let by_count = matches!(args::literal(&w.duration), Some(Expr::Int(_)));
+    w.session_gap.is_none() && w.sliding.is_none() && !by_count
+}
+
 /// A join matches two events stamped at most its window apart, in the time
 /// they carry, and reads nothing else of the window but its lag: a join
 /// without a time window, or with a count, a session gap or a slide, is
@@ -808,13 +820,8 @@ fn join_window(v: &mut Validator, ops: &[StreamOp], op_spans: &[Span], span: Spa
     });
     let at = match window {
         None => span,
-        Some((at, w)) => {
-            let by_count = matches!(args::literal(&w.duration), Some(Expr::Int(_)));
-            if w.session_gap.is_none() && w.sliding.is_none() && !by_count {
-                return;
-            }
-            at
-        }
+        Some((_, w)) if of_a_join(w) => return,
+        Some((at, _)) => at,
     };
     v.emit_with_hint(
         Severity::Error,
@@ -1268,6 +1275,10 @@ fn window(v: &mut Validator, w: &WindowArgs, on_join: bool, span: Span) {
              `.watermark(out_of_order: 30s)`"
                 .to_string(),
         );
+    }
+    // A join refuses a count, a slide and a session gap ([`join_window`]).
+    if on_join && !of_a_join(w) {
+        return;
     }
     if let Some(gap) = &w.session_gap {
         if duration(v, gap, ".window(session: {})", span) == Some(0) {

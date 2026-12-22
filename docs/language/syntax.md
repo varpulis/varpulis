@@ -161,8 +161,9 @@ outside that is not declared with one (W055), and in a function (W055), which
 keeps nothing from a call to the next.
 
 A name says one thing. Two `let`, `const` or `var` of one name at the top
-level are refused (E018), unless they are the same line twice. So is the name
-of a constant, read where an `.aggregate()`, an `.emit()` or a
+level are refused (E018), unless they are the same line twice, and so is a
+field that an `event` declares twice, with two types. So is the name of a
+constant, read where an `.aggregate()`, an `.emit()` or a
 `.select(total: ...)` above, or of the stream that is read, gives a result of
 that name:
 
@@ -179,9 +180,10 @@ stream Sums = Sale
 Were the constant named `total`, the `total` of the `.where()` would say
 either of the two: rename one of them. A constant given on under its own name
 is the constant still: `limit: limit`, and in an `.aggregate()` also
-`limit: last(limit)`, or `first`, `min` or `max` of it. A key is the name of a
-field, and is refused where a constant has that name: `.partition_by(user)`
-next to a `const user`.
+`limit: last(limit)`, or `first`, `min` or `max` of it. After a `join()`, a
+result of a source is read under the name of the source, `Sums.total`, and
+`total` alone is the constant. A key is the name of a field, and is refused
+where a constant has that name: `.partition_by(user)` next to a `const user`.
 
 A function's body, the branches of a `merge(...)` and every operator read
 it too: they read a field of that name before, which had no value. A
@@ -239,6 +241,7 @@ when it loads (E060), with what to write:
 | `status == "failed" or "denied"` | `status in ["failed", "denied"]` |
 | `.where(len(tags))` | `.where(len(tags) > 0)` |
 | `user or "unknown"` | `coalesce(user, "unknown")` |
+| `x > 5 or null` | `x > 5 or x is null` |
 | `.where(x => x > 5)` | `.where(x > 5)` |
 
 This holds wherever a condition is written: a `.where()`, a `.having()`, the
@@ -255,6 +258,10 @@ refused too (E062):
 | `(1 < x) < 10` | `1 < x and x < 10` |
 | `port in 1..1024` | `port in (1..1024)` |
 | `sum(x > 7)` | `sum(if x > 7 then 1 else 0)` |
+
+So is a comparison that says the same of every event: `count() == "5"` is true
+on none, `count() != "none"` on each, and `count() in ["1", "2"]` looks for a
+number among strings.
 
 A field may hold a value of any kind, and so may what a function of the
 program gives: nothing is refused for those. A name that an `.aggregate()`, a
@@ -979,9 +986,11 @@ stream Peaks = Reading
 The last statement of a body gives the call its value, as a `return` does, and
 so does the last of each branch of an `if` that ends the body. A call or an
 operation before them whose value nothing reads is refused (E019), `out.push(x)`
-above among them, unless it calls a function that emits. So are a `stream`, an
-`event` or another declaration in a body, where nothing reads it, and a `break`
-or a `continue` outside a loop. Two parameters of one name are refused (E018).
+above among them, unless it calls a function that emits. So are a statement
+that stands after a `return`, a `break` or a `continue` in the same block, and
+never runs; a `stream`, an `event` or another declaration in a body, where
+nothing reads it; and a `break` or a `continue` outside a loop. Two parameters
+of one name are refused (E018).
 
 ### A lambda's block
 
@@ -1023,7 +1032,8 @@ arguments read that event's fields. Each `emit T(...)` statement the call
 runs, in `f` or in a function `f` calls, makes an event of type `T` with
 the fields it names, at the time of the event the call ran for. The
 events a call makes take the place of that event: a call that emits
-nothing drops it.
+nothing drops it. A `.process()` alone gives them: anywhere else, in an
+`.emit()` or a `.where()`, a call that reaches an `emit` is refused (E019).
 
 ```vpl
 event Reading:
@@ -1172,7 +1182,10 @@ A job of `steps: [20.0, 30.5, 40.0, 5.0]` and `tries: 3` gives `used: 50.5`,
 `waited: 60` and `halvings: 6`.
 
 `for` over a range (`0..n`, `0..=n`, `range(a, b)`) or over an integer `n`
-(0 to `n - 1`) counts through it without building a list. Each pass of a
+(0 to `n - 1`) counts through it without building a list. Over a string or a
+duration it would run no pass, and is refused when the program loads (E062):
+`for i in 0..len(s)` goes through the characters of `s`, each
+`substring(s, i, i + 1)`. Each pass of a
 loop is a step of the evaluation's budget, and a loop has no other bound:
 one that runs past the budget is cut. These loops go in a function: at the
 top level, a `for` is a declaration loop.

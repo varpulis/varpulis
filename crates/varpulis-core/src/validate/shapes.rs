@@ -291,9 +291,10 @@ pub(super) struct Shape<'p> {
     /// The branches the `merge()` declares, `stream Big = A .where(...)`:
     /// the name of each, and what it reads, whose name its events keep.
     declared_there: Rc<[(&'p str, &'p str)]>,
-    /// The sources of the `join()` whose match it is: `A.timestamp` is the
-    /// time of the event of `A`, in the streams that read the match too.
-    joined: Rc<[&'p str]>,
+    /// The sources of the `join()` whose match it is, each with its event:
+    /// `A.timestamp` is the time of the event of `A`, in the streams that
+    /// read the match too.
+    joined: Rc<[(&'p str, Rc<Self>)]>,
     /// The fields its type declares and an `.emit as T(...)` of the program
     /// leaves out, each with the stream of the first that does.
     left_out: Rc<BTreeMap<String, &'p str>>,
@@ -371,14 +372,22 @@ impl<'p> Shape<'p> {
         }
     }
 
-    /// What gave the event the field `name`.
+    /// What gave the event the field `name`, when one thing alone does. Of the
+    /// branches of a merge, one may give the constant of that name itself.
     pub(super) fn giver(&self, name: &str) -> Option<&By<'p>> {
-        match &self.names {
+        let givers: Vec<_> = match &self.names {
             Names::Given(all) => {
-                let given = all.iter().find(|given| given.holds.contains_key(name));
-                given.map(|given| &given.by)
+                let gives = all.iter().filter(|given| given.holds.contains_key(name));
+                gives.map(|given| &given.by).collect()
             }
-            Names::Open => self.branches.iter().find_map(|event| event.giver(name)),
+            Names::Open => {
+                let branches = self.branches.iter();
+                branches.filter_map(|event| event.giver(name)).collect()
+            }
+        };
+        match *givers {
+            [giver] => Some(giver),
+            _ => None,
         }
     }
 
@@ -400,7 +409,22 @@ impl<'p> Shape<'p> {
 
     /// Whether `name` is a source of the join whose match it is.
     pub(super) fn joins(&self, name: &str) -> bool {
-        self.joined.contains(&name)
+        self.joined.iter().any(|(source, _)| *source == name)
+    }
+
+    /// Whether the sources of the join that declare `field`, or `source`
+    /// alone, do so with a type that `is` one looked for.
+    pub(super) fn joined_as(
+        &self,
+        source: Option<&str>,
+        field: &str,
+        is: &dyn Fn(&Type) -> bool,
+    ) -> bool {
+        let read = |(name, _): &&(&str, _)| source.is_none_or(|source| source == *name);
+        let declares = |event: &&Rc<Self>| event.fields.declares(field);
+        let read = self.joined.iter().filter(read).map(|(_, event)| event);
+        let mut read = read.filter(declares).peekable();
+        read.peek().is_some() && read.all(|event| event.fields.declared_as(field, is))
     }
 
     /// Whether the event holds the names it was given and no other. One of a
@@ -1077,7 +1101,7 @@ impl<'p> Shapes<'p> {
                 event.branches = Rc::from([]);
                 event.joined = clauses
                     .iter()
-                    .flat_map(|c| [&*c.name, &*c.source])
+                    .flat_map(|c| [&*c.name, &*c.source].map(|name| (name, self.event(&c.source))))
                     .collect();
                 joined
             }

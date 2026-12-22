@@ -66,7 +66,10 @@ as in `.where()`. Two strings compare in code point order (`"2026-01-15" <
 "2026-02-01"`, and `"Z" < "a"`), two timestamps or two durations in time.
 
 `==` and `!=` have a value for any two values: values of different types are
-unequal, so `"5" == 5` is false and `"5" != 5` is true. Only `<`, `<=`, `>`
+unequal, so `"5" == 5` is false and `"5" != 5` is true. Where the program says
+that the two are never of one type, the comparison says nothing, and is refused
+when the program loads (E062): for `n: count()`, `n == "none"` is true on no
+event, and `n != "none"` on every one. Only `<`, `<=`, `>`
 and `>=` have no value for a pair of
 different types (a string and an int, say): the predicate is neither true nor
 false, does not match, and counts in `filters_without_value`. A field the event

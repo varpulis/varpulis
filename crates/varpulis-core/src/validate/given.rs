@@ -626,8 +626,8 @@ pub(super) fn check_topic(
         return;
     };
     let topic = params.iter().find(|param| param.name == args::TOPIC);
-    // What is no topic is refused as such (E061), a constant that is no
-    // literal among them.
+    // What is no topic is refused as such (E061), and so is a constant whose
+    // value no topic can hold.
     let Some(Ok(parts)) = topic.map(|topic| args::topic_parts(&topic.value)) else {
         return;
     };
@@ -635,13 +635,14 @@ pub(super) fn check_topic(
         let TopicPart::Name(name) = part else {
             continue;
         };
-        if a_constant_too(v, name, at, span) {
+        let constant = v.constants.get(&**name).copied();
+        if constant.is_some_and(|c| !c.fits_a_parameter) || a_constant_too(v, name, at, span) {
             continue;
         }
         if v.symbols.variables.get(&**name).is_some_and(|c| !c.mutable) {
             // A constant whose name the parser left: an alias, or the name
             // of a type or a stream that is read here.
-            if let Some(constant) = v.constants.get(&**name).filter(|c| c.fits_a_parameter) {
+            if let Some(constant) = constant {
                 let declared = constant.span;
                 let message =
                     format!("`{name}` says two things here: a constant, and the name of an event");

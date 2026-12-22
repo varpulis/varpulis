@@ -4,15 +4,16 @@
 //! statement, and may `emit` events. It changes nothing else: `push(out, a)`
 //! gives a new list and leaves `out` as it is. So a statement before the last
 //! whose value nothing reads does nothing, unless it calls a function that
-//! emits. A declaration there declares nothing, and a `break` outside a loop
-//! ends the call with no value. Each is refused (E019).
+//! emits. A declaration there declares nothing, a `break` outside a loop ends
+//! the call with no value, and nothing runs after a `return`. Each is refused
+//! (E019).
 //!
 //! A body is one scope: a name holds what a statement before gave it, a
 //! parameter, a constant of the program, or else the field of the event the
 //! function is called for. A `var` of the program is none of these
 //! ([`super::given`]).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::args::render;
 use super::calls::{values_given, At, Use};
@@ -23,8 +24,9 @@ use super::{kinds, results, Severity, Validator};
 use crate::ast::{Arg, BinOp, Expr, Param, Stmt};
 use crate::span::{Span, Spanned};
 
-/// A statement of a function that does nothing.
-const DOES_NOTHING: &str = "E019";
+/// A statement of a function that does nothing, or the `emit` of one that
+/// nothing gives.
+pub(super) const DOES_NOTHING: &str = "E019";
 /// One name for two things, where the second takes the place of the first.
 pub(super) const ONE_NAME: &str = "E018";
 
@@ -54,7 +56,7 @@ pub(super) fn check(
     v: &mut Validator,
     params: &[Param],
     statements: &[Spanned<Stmt>],
-    emitting: &BTreeSet<&str>,
+    emitting: &BTreeMap<&str, &str>,
     decided: bool,
 ) {
     let mut body = Body {
@@ -62,6 +64,7 @@ pub(super) fn check(
         emitting,
         decided,
         in_a_loop: false,
+        of_a_for: HashSet::new(),
     };
     body.statements(v, statements, true);
 }
@@ -92,9 +95,11 @@ pub(super) fn parameters<'n>(
 struct Body<'p> {
     /// The names bound so far.
     names: HashSet<&'p str>,
-    emitting: &'p BTreeSet<&'p str>,
+    emitting: &'p BTreeMap<&'p str, &'p str>,
     decided: bool,
     in_a_loop: bool,
+    /// The variables of the `for`s read so far: each pass gives them a value.
+    of_a_for: HashSet<&'p str>,
 }
 
 impl<'p> Body<'p> {
@@ -103,6 +108,23 @@ impl<'p> Body<'p> {
         for (i, stmt) in statements.iter().enumerate() {
             let last = last && i + 1 == statements.len();
             self.statement(v, &stmt.node, stmt.span, last);
+            if let (Some(word), Some(next)) = (self.ends_by(&stmt.node), statements.get(i + 1)) {
+                let message = format!("nothing runs after a `{word}`");
+                let hint = format!("write it before the `{word}`, or take it out");
+                does_nothing(v, message, hint, next.span);
+                return;
+            }
+        }
+    }
+
+    /// The word by which `stmt` ends the run of its block. A `break` outside a
+    /// loop is refused as such.
+    const fn ends_by(&self, stmt: &Stmt) -> Option<&'static str> {
+        match stmt {
+            Stmt::Return(_) => Some("return"),
+            Stmt::Break if self.in_a_loop => Some("break"),
+            Stmt::Continue if self.in_a_loop => Some("continue"),
+            _ => None,
         }
     }
 
@@ -144,8 +166,14 @@ impl<'p> Body<'p> {
                 }
             }
             Stmt::For { var, iter, body } => {
+                let said = v.diagnostics.len();
                 self.value(v, iter, Use::Read, span);
+                if v.diagnostics.len() == said {
+                    let anywhere = Reads::anywhere();
+                    kinds::gone_through(v, iter, self.at(&anywhere), span);
+                }
                 self.names.insert(var);
+                self.of_a_for.insert(var);
                 self.repeated(v, body);
             }
             Stmt::While { cond, body } => {
@@ -215,14 +243,21 @@ impl<'p> Body<'p> {
                 | Expr::Member { .. }
                 | Expr::OptionalMember { .. }
         );
-        if !computes || called.iter().any(|name| self.emitting.contains(name)) {
+        if !computes || called.iter().any(|name| self.emitting.contains_key(name)) {
             return;
         }
         let written = quoted(e);
         let (why, hint) = match (changed(v, e), e) {
             (Some((name, call)), _) => (
                 format!("it gives a changed copy of `{name}`, which nothing reads"),
-                format!("write `{name} := {call}`"),
+                if self.of_a_for.contains(name.as_str()) {
+                    format!(
+                        "name the copy, `let y = {call}`, and read `y`: each pass gives \
+                         `{name}` a value"
+                    )
+                } else {
+                    format!("write `{name} := {call}`")
+                },
             ),
             (None, Expr::Binary { op, left, right })
                 if *op == BinOp::Eq && matches!(**left, Expr::Ident(_)) =>

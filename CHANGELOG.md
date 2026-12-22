@@ -371,37 +371,46 @@ on any event, with its line and what to write instead.
 - A condition, or an operand of `and` or `or`, that is neither true nor false
   (E060): write `status in ["failed", "denied"]` for
   `status == "failed" or "denied"`, `coalesce(user, "unknown")` for
-  `user or "unknown"`, `.where(len(tags) > 0)` for `.where(len(tags))`. A field
-  loads, and so does what a function of the program gives. See
+  `user or "unknown"`, `.where(len(tags) > 0)` for `.where(len(tags))`,
+  `x > 5 or x is null` for `x > 5 or null`. A field loads, and so does what a
+  function of the program gives. See
   [What a condition is](docs/language/syntax.md#what-a-condition-is).
 - An operation on two values it does not take (E062): write
   `b.timestamp - a.timestamp <= 5000` for `<= 5s`, a difference of two times
   being a number of milliseconds; `x > 1 and y > 2` for `(x > 1) & (y > 2)`;
   `port in (1..1024)` for `port in 1..1024`; `sum(if x > 7 then 1 else 0)` for
-  `sum(x > 7)`. In a stream or a function where a constant decides a test
+  `sum(x > 7)`. So is a comparison of two values that are never of one kind,
+  which says the same of every event: for `n: count()`, `n == "none"` is true
+  on none and `n != "none"` on each, and `n in ["1", "2"]` looks for a number
+  among strings. So is a `for` over a string or a duration, which runs no
+  pass. In a stream or a function where a constant decides a test
   (`LIMIT == "none" or n > LIMIT`), of these two only the conditions of a
   `.where()`, a `.having()` and a `where` are judged, each as a whole.
 - A statement of a function that does nothing (E019): a call or an operation
   before the last statement whose value nothing reads, for which a list or a
-  map is kept by `out := push(out, a)` and not by `out.push(a)`; a `stream`, an
+  map is kept by `out := push(out, a)` and not by `out.push(a)`; one that stands
+  after a `return`, a `break` or a `continue` in its block; a `stream`, an
   `event` or another declaration in a body; a `break` or a `continue` in no
-  loop.
+  loop. So is the call of a function that emits, anywhere but in a
+  `.process()`, which alone gives what a function emits.
 - One name for two things (E018): two `let`, `const` or `var` of one name at
-  the top level, unless they are the same line twice; two parameters of a
-  function or of a lambda, unless they start with `_`; the name of a constant,
+  the top level, unless they are the same line twice; a field that an `event`
+  declares twice, with two types; two parameters of a function or of a lambda,
+  unless they start with `_`; the name of a constant,
   read where an `.aggregate()`, an `.emit()` or a `.select(total: ...)` above,
   or of the stream that is read, gives a result of that name, unless it gives
   the constant itself (`limit: limit`, `limit: last(limit)`); and a key,
   `.partition_by(user)` or `partition by user`, that has the name of a
-  constant. Rename one of the two.
+  constant. Rename one of the two. After a `join()`, a result is read under
+  the name of its source, `Sums.total`, and `total` alone is the constant.
 - A key given twice in a map (E049), and an argument given twice in a
   `connector`, a `.from()`, a `.to()`, a `.log()` or an `.alert()` (E080).
 - `True`, `False`, `None` or `NULL` read as a field that no event declares
   (E055): write `true`, `false` and `null`.
 - A pattern that ends with `NOT B` and has no `within` (E045): an absence is
   known once a time has passed.
-- A count window that slides by more than its size, and a window whose slide
-  puts each event in more than 100,000 windows (E013).
+- A count window that slides by more than its size, and a time window whose
+  slide puts each event in more than 100,000 windows (E013).
 
 `varpulis check` warns about what is right in some programs:
 

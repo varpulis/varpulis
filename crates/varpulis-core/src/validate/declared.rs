@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
-use crate::ast::{Field, Program, Stmt};
+use crate::ast::{Program, Stmt};
 use crate::types::Type;
 
 /// The event types a program declares.
@@ -42,16 +42,12 @@ impl Declared {
             }
             let place = declared.events.len();
             declared.places.insert(name.clone(), place);
-            // `[int]?`, which the parser keeps as a list and an option.
-            let ty = |f: &Field| match (f.optional, &f.ty) {
-                (true, ty) if !matches!(ty, Type::Optional(_)) => {
-                    Type::Optional(Box::new(ty.clone()))
-                }
-                (_, ty) => ty.clone(),
-            };
             declared.events.push(Event {
                 names: fields.iter().map(|f| f.name.clone()).collect(),
-                types: fields.iter().map(|f| (f.name.clone(), ty(f))).collect(),
+                types: fields
+                    .iter()
+                    .map(|f| (f.name.clone(), f.ty.clone()))
+                    .collect(),
                 extends: extends.clone(),
             });
         }
@@ -149,6 +145,7 @@ impl Types {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::ast::Field;
     use crate::span::Spanned;
 
     fn event(name: &str, extends: Option<&str>, fields: &[(&str, Type)]) -> Spanned<Stmt> {

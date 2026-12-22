@@ -24,7 +24,7 @@
 //! side with no match but its key, so `Payment.status == null` holds for no
 //! unmatched order.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::calls::{self, At, Mode, Use};
 use super::kinds::WITHOUT_A_VALUE;
@@ -49,7 +49,12 @@ const GIVEN_TWICE: &str = "E049";
 pub(super) fn check_program(v: &mut Validator, program: &Program) {
     let shapes = Shapes::of(program, v);
     let emitting = results::functions_that_emit(program);
-    for stmt in &program.statements {
+    // The constants first: what is wrong in the value of one is told at its
+    // declaration, wherever the program reads it.
+    let declares =
+        |stmt: &&Spanned<Stmt>| matches!(stmt.node, Stmt::ConstDecl { .. } | Stmt::VarDecl { .. });
+    let (declared, others): (Vec<_>, Vec<_>) = program.statements.iter().partition(declares);
+    for stmt in declared.into_iter().chain(others) {
         if let Stmt::StreamDecl {
             source: StreamSource::Join(clauses),
             ops,
@@ -64,11 +69,12 @@ pub(super) fn check_program(v: &mut Validator, program: &Program) {
 }
 
 /// The checks of `stmt`, a statement of the program, where the functions of
-/// `emitting` reach an `emit`.
+/// `emitting` reach an `emit`: a `.process()` gives its event, and nothing
+/// else does.
 fn statement(
     v: &mut Validator,
     shapes: &Shapes<'_>,
-    emitting: &BTreeSet<&str>,
+    emitting: &BTreeMap<&str, &str>,
     stmt: &Spanned<Stmt>,
 ) {
     let span = stmt.span;
@@ -80,12 +86,8 @@ fn statement(
         | Stmt::ConstDecl { value, .. }
         | Stmt::Assignment { value, .. } => {
             let anywhere = Reads::anywhere();
-            expr(
-                v,
-                value,
-                At::of(&anywhere).decided(decided).using(Use::Given(None)),
-                span,
-            );
+            let at = At::of(&anywhere).decided(decided).unheard(emitting);
+            expr(v, value, at.using(Use::Given(None)), span);
         }
         Stmt::FnDecl {
             name, params, body, ..
@@ -105,6 +107,7 @@ fn statement(
             let events = names::of_the_events(source, ops);
             for (e, reads) in &reads.source {
                 let at = At::of(reads).decided(decided).over(&events);
+                let at = at.unheard(emitting);
                 let place = match (reads, source) {
                     (Reads::Step(step), _) => step.place(),
                     (Reads::Event(_), StreamSource::IdentWithFilterAndAlias { name, .. }) => {
@@ -126,6 +129,10 @@ fn statement(
             for (i, (op, reads)) in ops.iter().zip(&reads.ops).enumerate() {
                 let op_span = op_spans.get(i).copied().unwrap_or(span);
                 let at = At::of(reads).decided(decided).over(&events);
+                let at = match op {
+                    StreamOp::Process(_) => at,
+                    _ => at.unheard(emitting),
+                };
                 match op {
                     StreamOp::Select(items) => {
                         for item in items {
@@ -202,7 +209,7 @@ fn statement(
             for (e, reads) in &shapes.pattern(pattern) {
                 if let Reads::Step(step) = reads {
                     let at = At::of(reads).decided(decided).over(&events);
-                    filter(v, e, at, &step.place(), span);
+                    filter(v, e, at.unheard(emitting), &step.place(), span);
                 }
             }
             for item in pattern.items() {
@@ -406,6 +413,24 @@ fn is_null(v: &Validator, tested: &Expr, is: &str) -> String {
     )
 }
 
+/// E049 on the key `key` of a map, given twice. The map of a constant is
+/// refused at its declaration, and not again where the program reads it.
+fn given_twice(v: &mut Validator, key: &str, span: Span) {
+    let message = format!("a map gives its key `{key}` twice, and keeps the last");
+    let of_a_constant = |at: Span| v.constants.values().any(|constant| constant.span == at);
+    let mut said = v.diagnostics.iter();
+    if !of_a_constant(span) && said.any(|d| d.message == message && of_a_constant(d.span)) {
+        return;
+    }
+    v.emit_with_hint(
+        Severity::Error,
+        span,
+        GIVEN_TWICE,
+        message,
+        "take one out, or give it another name".to_string(),
+    );
+}
+
 /// The checks of `e`, read where `at` says, and of every expression it
 /// holds.
 pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
@@ -545,13 +570,7 @@ pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
             let mut keys = BTreeSet::new();
             for (key, value) in entries {
                 if !keys.insert(key) {
-                    v.emit_with_hint(
-                        Severity::Error,
-                        span,
-                        GIVEN_TWICE,
-                        format!("a map gives its key `{key}` twice, and keeps the last"),
-                        "take one out, or give it another name".to_string(),
-                    );
+                    given_twice(v, key, span);
                 }
                 expr(v, value, within.using(Use::Given(Some(key))), span);
             }
