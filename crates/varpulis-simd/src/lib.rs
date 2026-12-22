@@ -3,15 +3,12 @@
 //! This crate provides vectorized implementations of common operations:
 //! - Aggregations (sum, min, max, avg)
 //! - Batch comparisons for filtering
-//! - Field extraction to contiguous arrays
 //! - Incremental aggregation accumulators
 
 #![allow(unsafe_code)]
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
-
-use varpulis_core::Event;
 
 // =============================================================================
 // SIMD Aggregations (f64)
@@ -349,75 +346,6 @@ unsafe fn compare_lt_f64_avx2(values: &[f64], threshold: f64, result: &mut [bool
         // SAFETY: i is in [base, values.len()), both slices have same length.
         *result.get_unchecked_mut(i) = *values.get_unchecked(i) < threshold;
     }
-}
-
-// =============================================================================
-// Field Extraction
-// =============================================================================
-
-/// Extract float field values from events into a contiguous array
-/// Returns None values as NaN for SIMD processing
-#[inline]
-pub fn extract_field_f64(events: &[Event], field: &str) -> Vec<f64> {
-    let mut values = Vec::with_capacity(events.len());
-    for event in events {
-        values.push(event.get_float(field).unwrap_or(f64::NAN));
-    }
-    values
-}
-
-/// Extract float field values from events, filtering out None values
-/// Returns (values, indices) where indices maps back to original positions
-#[inline]
-pub fn extract_field_f64_filtered(events: &[Event], field: &str) -> (Vec<f64>, Vec<usize>) {
-    let mut values = Vec::with_capacity(events.len());
-    let mut indices = Vec::with_capacity(events.len());
-
-    for (i, event) in events.iter().enumerate() {
-        if let Some(v) = event.get_float(field) {
-            if !v.is_nan() {
-                values.push(v);
-                indices.push(i);
-            }
-        }
-    }
-
-    (values, indices)
-}
-
-// =============================================================================
-// SIMD Aggregation Wrappers
-// =============================================================================
-
-/// Compute sum of a field across events using SIMD
-pub fn simd_sum(events: &[Event], field: &str) -> f64 {
-    let values = extract_field_f64(events, field);
-    // Filter out NaN before summing
-    let valid: Vec<f64> = values.into_iter().filter(|v| !v.is_nan()).collect();
-    sum_f64(&valid)
-}
-
-/// Compute avg of a field across events using SIMD
-pub fn simd_avg(events: &[Event], field: &str) -> Option<f64> {
-    let values = extract_field_f64(events, field);
-    let valid: Vec<f64> = values.into_iter().filter(|v| !v.is_nan()).collect();
-    if valid.is_empty() {
-        None
-    } else {
-        Some(sum_f64(&valid) / valid.len() as f64)
-    }
-}
-
-/// Compute min of a field across events using SIMD
-pub fn simd_min(events: &[Event], field: &str) -> Option<f64> {
-    let (values, _) = extract_field_f64_filtered(events, field);
-    min_f64(&values)
-}
-
-/// Compute max of a field across events using SIMD
-pub fn simd_max(events: &[Event], field: &str) -> Option<f64> {
-    let (values, _) = extract_field_f64_filtered(events, field);
-    max_f64(&values)
 }
 
 // =============================================================================

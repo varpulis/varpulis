@@ -191,7 +191,7 @@ fn compile_agg_expr_in(
                 "percentile" => Box::new(Percentile::new(quantile?)),
                 other => {
                     // Fallback: check UdfRegistry for custom aggregate UDFs
-                    // (checked by compile_agg_expr_with_udfs; standard path logs warning)
+                    // (checked by compile_agg_expr_with_functions; standard path logs warning)
                     warn!("Unknown aggregation function: {}", other);
                     return None;
                 }
@@ -250,20 +250,9 @@ fn compile_agg_expr_in(
     }
 }
 
-/// Compile an aggregate expression, checking the UDF registry for custom aggregates.
-///
-/// Falls through to [`compile_agg_expr`] for built-in functions. When a name
-/// is not recognized as a built-in but exists in the UDF registry as an aggregate,
-/// it is wrapped in an adapter that delegates to the [`Accumulator`](crate::udf::Accumulator).
-pub fn compile_agg_expr_with_udfs(
-    expr: &varpulis_core::ast::Expr,
-    udf_registry: &crate::udf::UdfRegistry,
-) -> Option<(Box<dyn crate::aggregation::AggregateFunc>, Option<String>)> {
-    compile_agg_expr_with_functions(expr, udf_registry, &Functions::default())
-}
-
-/// [`compile_agg_expr_with_udfs`], where an expression evaluated per event
-/// calls the program's `functions`.
+/// The aggregate `expr` writes and the field it reads: a built-in one, else
+/// one of `udf_registry`'s. An expression evaluated per event calls the
+/// program's `functions`.
 pub fn compile_agg_expr_with_functions(
     expr: &varpulis_core::ast::Expr,
     udf_registry: &crate::udf::UdfRegistry,

@@ -78,20 +78,6 @@ impl EventTypeIndex {
         index
     }
 
-    /// Get states that might be interested in this event type
-    pub fn get_candidate_states(&self, event_type: &str) -> impl Iterator<Item = usize> + '_ {
-        let typed = self
-            .state_index
-            .get(event_type)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
-
-        typed
-            .iter()
-            .copied()
-            .chain(self.wildcard_states.iter().copied())
-    }
-
     /// Check if any state in the NFA expects this event type
     pub fn has_interest(&self, event_type: &str) -> bool {
         self.state_index.contains_key(event_type) || !self.wildcard_states.is_empty()

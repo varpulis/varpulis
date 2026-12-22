@@ -493,9 +493,7 @@ fn test_pre_versioning_checkpoint_deserialization() {
 }
 
 // =============================================================================
-// Audit C1 — a fused columnar-aggregate op dropped windowed state on
-// checkpoint/restore, in a build with `arrow`. The op is gone: a window and
-// its aggregate are the same, and kept in a checkpoint, in every build.
+// Audit C1 — a checkpoint keeps a window and its aggregate.
 // =============================================================================
 
 fn c1_ts(ms: i64) -> chrono::DateTime<chrono::Utc> {

@@ -134,11 +134,6 @@ pub(crate) fn preprocess_indentation_mapped(source: &str) -> (String, OffsetMap)
     (result, map)
 }
 
-/// Remove INDENT/DEDENT markers (for clean output)
-pub fn remove_indent_markers(source: &str) -> String {
-    source.replace(INDENT, "").replace(DEDENT, "")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
