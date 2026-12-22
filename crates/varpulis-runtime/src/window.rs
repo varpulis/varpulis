@@ -936,8 +936,12 @@ pub struct Partitioned<W> {
     partition_key: String,
     template: W,
     windows: FxHashMap<PartitionKey, W>,
-    /// When each key's windows next have something to do, earliest first.
+    /// When the windows of each key that holds an event next close, the
+    /// earliest first.
     due: BTreeSet<(DateTime<Utc>, PartitionKey)>,
+    /// When each key whose windows hold nothing can be dropped, the earliest
+    /// first.
+    empty: BTreeSet<(DateTime<Utc>, PartitionKey)>,
     clock: Option<DateTime<Utc>>,
     late_events: u64,
     without_key: u64,
@@ -991,6 +995,7 @@ impl<W: EventTimeWindow> Partitioned<W> {
             template,
             windows: FxHashMap::default(),
             due: BTreeSet::new(),
+            empty: BTreeSet::new(),
             clock: None,
             late_events: 0,
             without_key: 0,
@@ -1018,16 +1023,22 @@ impl<W: EventTimeWindow> Partitioned<W> {
         let clock = self.clock;
         match self.windows.entry(key) {
             Entry::Occupied(mut entry) => {
-                let before = entry.get().wake_at();
-                if !entry.get_mut().admit(event, clock) {
+                let window = entry.get_mut();
+                let (was_empty, before) = (window.is_empty(), window.wake_at());
+                if !window.admit(event, clock) {
                     self.late_events += 1;
                     return false;
                 }
-                let after = entry.get().wake_at();
-                if before != after {
+                let after = window.wake_at();
+                if was_empty || before != after {
                     let key = entry.key().clone();
                     if let Some(at) = before {
-                        self.due.remove(&(at, key.clone()));
+                        let filed = if was_empty {
+                            &mut self.empty
+                        } else {
+                            &mut self.due
+                        };
+                        filed.remove(&(at, key.clone()));
                     }
                     if let Some(at) = after {
                         self.due.insert((at, key));
@@ -1085,6 +1096,17 @@ impl<W: EventTimeWindow> Partitioned<W> {
         self.close_each(wm, true, closed, most, |_, end, events| (end, events));
     }
 
+    /// [`Self::close_onto`], the clock left where it is: the windows take it
+    /// with [`Self::move_clock`], once the event that moved it is read.
+    pub(crate) fn take_closed_onto(
+        &mut self,
+        wm: DateTime<Utc>,
+        closed: &mut Vec<(WindowEnd, Vec<SharedEvent>)>,
+        most: usize,
+    ) {
+        self.close_each(wm, false, closed, most, |_, end, events| (end, events));
+    }
+
     /// [`Self::close_each`] into a list of its own.
     fn close_with<T>(
         &mut self,
@@ -1113,9 +1135,6 @@ impl<W: EventTimeWindow> Partitioned<W> {
         if is_clock {
             self.clock = latest(self.clock, wm);
         }
-        // Only the clock that judges late events can tell when a key's past no
-        // longer matters: a close it did not make drops no key.
-        let mut kept = Vec::new();
         let mut left = most;
         while left > 0 && self.due.first().is_some_and(|(at, _)| *at <= wm) {
             let Some((_, key)) = self.due.pop_first() else {
@@ -1131,11 +1150,10 @@ impl<W: EventTimeWindow> Partitioned<W> {
                 Some(at) if !window.is_empty() => {
                     self.due.insert((at, key.clone()));
                 }
-                Some(at) if at > wm => {
-                    self.due.insert((at, key.clone()));
+                Some(at) => {
+                    self.empty.insert((at, key.clone()));
                 }
-                Some(at) if !is_clock => kept.push((at, key.clone())),
-                _ => {
+                None => {
                     self.windows.remove(&key);
                 }
             }
@@ -1144,7 +1162,21 @@ impl<W: EventTimeWindow> Partitioned<W> {
                 left -= 1;
             }
         }
-        self.due.extend(kept);
+        // Only the clock that judges late events can tell when a key's past no
+        // longer matters: a close it did not make drops no key.
+        if is_clock {
+            self.drop_empty(wm);
+        }
+    }
+
+    /// Drop each key whose windows hold nothing that the clock at `wm` lets
+    /// go ([`EventTimeWindow::wake_at`]).
+    fn drop_empty(&mut self, wm: DateTime<Utc>) {
+        while self.empty.first().is_some_and(|(at, _)| *at <= wm) {
+            if let Some((_, key)) = self.empty.pop_first() {
+                self.windows.remove(&key);
+            }
+        }
     }
 
     /// Events dropped for coming too late.
@@ -1157,18 +1189,20 @@ impl<W: EventTimeWindow> Partitioned<W> {
         self.without_key
     }
 
-    /// The clock at which a close has something to do: close a key's
-    /// window, or drop a key whose window holds nothing
-    /// ([`EventTimeWindow::wake_at`]). `None` while it holds no key.
+    /// The clock at which a close takes a window: the earliest at which the
+    /// window of a key that holds an event closes. `None` while no key
+    /// holds one.
     pub(crate) fn next_close(&self) -> Option<DateTime<Utc>> {
         self.due.first().map(|(at, _)| *at)
     }
 
     /// What a close at `wm` does when nothing is due by then: move the
     /// clock the windows were last closed at, which a key opened from then
-    /// on takes its bound from ([`EventTimeWindow::opened_at`]).
+    /// on takes its bound from ([`EventTimeWindow::opened_at`]), and drop
+    /// the keys it lets go.
     pub(crate) fn move_clock(&mut self, wm: DateTime<Utc>) {
         self.clock = latest(self.clock, wm);
+        self.drop_empty(wm);
     }
 
     pub fn checkpoint(&self) -> WindowCheckpoint {
@@ -1204,6 +1238,7 @@ impl<W: EventTimeWindow> Partitioned<W> {
     pub fn restore(&mut self, cp: &WindowCheckpoint) {
         self.windows.clear();
         self.due.clear();
+        self.empty.clear();
         self.without_key += cp.events.len() as u64;
         for (text, pcp) in &cp.partitions {
             let Some(key) = pcp.key(&self.partition_key, text) else {
@@ -1213,7 +1248,12 @@ impl<W: EventTimeWindow> Partitioned<W> {
             let mut window = self.template.fresh();
             window.restore_partition(pcp);
             if let Some(at) = window.wake_at() {
-                self.due.insert((at, key.clone()));
+                let filed = if window.is_empty() {
+                    &mut self.empty
+                } else {
+                    &mut self.due
+                };
+                filed.insert((at, key.clone()));
                 self.windows.insert(key, window);
             }
         }

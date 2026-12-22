@@ -11,10 +11,8 @@
 //!   one instant in the order the clock would give it ([`Turn`]); before
 //!   each result, it closes what it has due before that result's time: the
 //!   waits of its pattern whose deadline that time has passed, then its
-//!   windows that end by it, as the clock at that time would. A wait that
-//!   a result completes past that result's time, since the pattern's own
-//!   clock has passed its deadline already, is held to its deadline, as in
-//!   a pass (`pass`);
+//!   windows that end by it, as the clock at that time would. A result
+//!   completes no wait itself, as in a pass (`pass`);
 //! - then closes everything the end of the input closes in it
 //!   ([`Engine::close_times`]): every window, and every wait whose deadline
 //!   the latest time its stream read has passed, the results it read at the
@@ -43,18 +41,18 @@ use super::super::pipeline;
 use super::super::trace::TraceEntry;
 use super::super::types::StreamProcessResult;
 use super::{
-    date_aggregates, output_routed, undate_aggregates, CloseAt, CloseTimes, Emitted, Engine,
-    WindowCloser, CLOSES_AT_ONCE,
+    by_deadline, date_aggregates, output_routed, undate_aggregates, CloseAt, CloseTimes, Emitted,
+    Engine, WindowCloser, CLOSES_AT_ONCE,
 };
 use crate::event::{Event, SharedEvent};
 use crate::window::WindowEnd;
 
 /// Where a result comes among those of its instant, as the clock gives them:
-/// one close after another, the earliest due first, upstream first among
-/// those due together, and what a close gives breadth first through the
-/// streams below. A close comes no earlier than what its stream read for
-/// it: what a window passes on, and what the streams below make of it,
-/// comes once the window closes.
+/// one close after another, the earliest due first, among those due together
+/// upstream first, then as the program declares the streams, and what a close
+/// gives breadth first through the streams below. A close comes no earlier
+/// than what its stream read for it: what a window passes on, and what the
+/// streams below make of it, comes once the window closes.
 #[derive(Clone, PartialEq, Eq)]
 struct Turn {
     /// When the close it comes from is due: the last instant of the window,
@@ -331,10 +329,9 @@ impl Engine {
     ) -> Result<(), super::super::error::EngineError> {
         let closers = self.window_close_order();
         let mut drain = self.drain_order(&closers);
-        self.start_holding();
         let ran = self.drain_streams(&closers, &mut drain, inputs);
         emitted.extend(drain.output());
-        self.end_hold(&closers, ran, inputs, emitted)
+        ran
     }
 
     /// Every stream's turn at the end of the input, in order.
@@ -390,19 +387,11 @@ impl Engine {
         Ok(())
     }
 
-    /// The close times of the stream of `closer` that `due` calls for, and
-    /// how far the matches its pattern holds go.
-    fn due_times(
-        &mut self,
-        closer: &WindowCloser,
-        due: Due,
-    ) -> Option<(CloseTimes, DateTime<Utc>)> {
+    /// The close times of the stream of `closer` that `due` calls for.
+    fn due_times(&self, closer: &WindowCloser, due: Due) -> Option<CloseTimes> {
         match due {
-            Due::Before(at) => Some(((at, closer.absences.then_some(at)), at)),
-            Due::End => {
-                let times = self.close_times::<false>(closer, CloseAt::EndOfInput)?;
-                Some((times, DateTime::<Utc>::MAX_UTC))
-            }
+            Due::Before(at) => Some((at, closer.absences.then_some(at))),
+            Due::End => self.close_times::<false>(closer, CloseAt::EndOfInput),
         }
     }
 
@@ -416,7 +405,7 @@ impl Engine {
         drain: &mut Drain,
         inputs: &mut Inputs,
     ) -> Result<(), super::super::error::EngineError> {
-        let Some(((wm, absences_at), held_at)) = self.due_times(closer, due) else {
+        let Some((wm, absences_at)) = self.due_times(closer, due) else {
             return Ok(());
         };
         let name = closer.stream.as_str();
@@ -424,14 +413,16 @@ impl Engine {
             let collected = self
                 .streams
                 .get_mut(name)
-                .and_then(|stream| Self::collect_absences(stream, absences_at, held_at));
+                .and_then(|stream| Self::collect_absences(stream, absences_at));
             if let Some((sequence_idx, matches)) = collected {
                 self.pass_closes += 1;
-                let input = inputs.add();
-                let _input = inputs.lend(input);
-                let skip = pipeline::SkipFlags::none();
-                let run = (matches, sequence_idx + 1, skip, None);
-                self.drain_closed(name, run, input, drain)?;
+                for matches in by_deadline(matches) {
+                    let input = inputs.add();
+                    let _input = inputs.lend(input);
+                    let skip = pipeline::SkipFlags::none();
+                    let run = (matches, sequence_idx + 1, skip, None);
+                    self.drain_closed(name, run, input, drain)?;
+                }
             }
         }
         if !closer.windows {
@@ -439,7 +430,9 @@ impl Engine {
         }
         let mut closed = false;
         while let Some(stream) = self.streams.get_mut(name) {
-            let Some(window_idx) = Self::collect_clock_closes(stream, wm, &mut self.closes) else {
+            let at = CloseAt::EndOfInput;
+            let Some(window_idx) = Self::collect_clock_closes(stream, wm, at, &mut self.closes)
+            else {
                 break;
             };
             closed = true;
@@ -490,6 +483,10 @@ impl Engine {
             undate_aggregates(stream, from);
         }
         let result = result?;
+        if self.trace_collector.is_enabled() {
+            let closed = Some(start_idx - 1);
+            Self::record_trace_for_result(&mut self.trace_collector, stream, &result, closed);
+        }
         let source = drain.close(ended, input);
         self.give_result(result, routed, &source, drain);
         Ok(())
@@ -518,7 +515,7 @@ impl Engine {
         let routed = output_routed(&self.router, stream);
         let result = Self::process_stream_sync(stream, event, &self.functions, !routed)?;
         if self.trace_collector.is_enabled() {
-            Self::record_trace_for_result(&mut self.trace_collector, name, stream, &result);
+            Self::record_trace_for_result(&mut self.trace_collector, stream, &result, None);
         }
         self.give_result(result, routed, &source, drain);
         Ok(())

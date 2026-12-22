@@ -356,44 +356,48 @@ fn a_where_on_the_duration_lets_the_same_matches_through_after_a_restore() {
     }
 }
 
-const LONE: &str = "event Order:\n    id: str\nevent Ack:\n    id: str\n\n\
+const LONE: &str = "event Order:\n    id: str\nevent Ack:\n    id: str\n\
+    event Cancel:\n    id: str\n\n\
     pattern Lone =\n    Order as o\n    -> NOT Ack where id == o.id\n    within 1s\n\n\
-    stream Out = Lone\n    .emit(order: o.id)\n";
+    stream Out = Lone\n    .not(Cancel where id == o.id)\n    .emit(order: o.id)\n";
 
-/// An absence of [`LONE`] whose deadline falls inside its watermark's
-/// millisecond: an ack at 09:00:05.0007 moves the watermark there, then o1
-/// comes late, at 09:00:04.0003, and waits until 09:00:05.0003.
-fn a_late_order_under_the_watermark() -> Program {
+/// The order o1 waits until 09:00:05.0003 on the clocks of the acks and of
+/// the cancels. An ack takes the first past it, inside its millisecond, to
+/// 09:00:05.0007; no cancel has been read.
+fn past_the_acks() -> Program {
     let mut program = detect(LONE);
-    let ack = r#"{"id": "x", "@timestamp": "2026-12-01T09:00:05.0007Z"}"#;
-    assert!(feed_one(&mut program, "Ack", ack, &[]).is_empty());
     let order = r#"{"id": "o1", "@timestamp": "2026-12-01T09:00:04.0003Z"}"#;
     assert!(feed_one(&mut program, "Order", order, &["order"]).is_empty());
+    let ack = r#"{"id": "x", "@timestamp": "2026-12-01T09:00:05.0007Z"}"#;
+    assert!(feed_one(&mut program, "Ack", ack, &["order"]).is_empty());
     program
 }
 
-/// The watermark keeps its nanoseconds: an event with no usable time moves
-/// no watermark, and the next sweep completes o1 at the event that comes
-/// next, after a restore as without one.
+/// A later cancel, of another order.
+const CANCEL: &str = r#"{"id": "x", "@timestamp": "2026-12-01T09:00:06Z"}"#;
+
+/// The clock of a type keeps its nanoseconds: the cancel that takes the
+/// other clock past the deadline brings the alert, after a restore as
+/// without one.
 #[test]
-fn a_restored_watermark_completes_an_absence_at_the_same_event() {
-    let mut program = a_late_order_under_the_watermark();
+fn a_restored_clock_completes_an_absence_at_the_same_event() {
+    let mut program = past_the_acks();
     let mut restored = restored(LONE, &program);
-    let ack = r#"{"id": "y", "@timestamp": "not a time"}"#;
     for p in [&mut program, &mut restored] {
-        assert_eq!(feed_one(p, "Ack", ack, &["order"]), [r#"Out:"o1""#]);
+        assert_eq!(feed_one(p, "Cancel", CANCEL, &["order"]), [r#"Out:"o1""#]);
     }
 }
 
-/// The ack clock keeps its nanoseconds: an ack at 09:00:05.0001 leaves it
-/// at 09:00:05.0007, past o1's deadline, after a restore as without one.
+/// An ack before the deadline leaves the clock of the acks past it, after a
+/// restore as without one.
 #[test]
-fn a_restored_type_clock_completes_an_absence_at_the_same_event() {
-    let mut program = a_late_order_under_the_watermark();
+fn an_older_ack_leaves_a_restored_clock_where_it_is() {
+    let mut program = past_the_acks();
     let mut restored = restored(LONE, &program);
     let ack = r#"{"id": "y", "@timestamp": "2026-12-01T09:00:05.0001Z"}"#;
     for p in [&mut program, &mut restored] {
-        assert_eq!(feed_one(p, "Ack", ack, &["order"]), [r#"Out:"o1""#]);
+        assert!(feed_one(p, "Ack", ack, &["order"]).is_empty());
+        assert_eq!(feed_one(p, "Cancel", CANCEL, &["order"]), [r#"Out:"o1""#]);
     }
 }
 

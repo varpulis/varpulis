@@ -228,9 +228,9 @@ count one:
   result), or one that would open a window its stream's clock has already
   passed, goes in no window. So does, at a partitioned session window, an
   event stamped more than two gaps before the clock at which its key's
-  window opened: at the key's first event, or at its first event once the
-  clock was more than three gaps past the last event of the key's last
-  session.
+  window opened, the one the events before had reached: at the key's first
+  event, or at its first event once the clock was more than three gaps past
+  the last event of the key's last session.
 
 It counts once per event at each place that drops it, each stream and
 each window; a late event sent to a side output does not count. A count
@@ -416,7 +416,10 @@ functions included. A step that names a stream which only filters
 (`stream Failed = Auth.where(status in ["failed", "locked"])`, then
 `Failed as f -> ...`) applies that stream's `.where()` to the events of its
 source type, and leaves the count of that `.where()` to the stream, which
-judges the same events.
+judges the same events. The `.watermark()` of such a stream holds that type
+back in the clock of the stream that has the step, the deadlines of its
+pattern included; where several steps read one type so, the longest of them
+holds it.
 
 A closure reads its first event once (`all B where v > x.v as x`, before
 the closure gives `x` a value). When the event the step before took
@@ -1215,7 +1218,7 @@ are not emitted and do not count. An `emit` statement emits only in a
 `.process()` call: elsewhere it builds its event under the evaluation's
 budget alone, and drops it. An input event is an event given to the engine,
 a window or a session that time closes, or the matches a pattern's absences
-complete at once: 128 000 000 steps and 256 MiB by default.
+complete at one deadline: 128 000 000 steps and 256 MiB by default.
 An evaluation starts with the lesser of its own budget and what its input
 event has left.
 

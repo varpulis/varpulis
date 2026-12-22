@@ -37,14 +37,20 @@ may never happen.
   that delivers late does not see its windows closed by a faster one. A type
   that never arrived does not hold anything back, and a quiet type only holds
   back the windows it feeds.
-- Windows close after each event, whether the events come one at a time,
-  as `varpulis simulate` and a Vejas detect unit feed them, or in batches:
-  a batch gives what its events give one at a time, the same results at
-  the same times and in the same order. The timers due together, in one
-  call to `fire_due` or before one event on event time, run as one batch:
-  a window that one of them closes gives its result before the next one
-  runs. So the clock an event moves judges the events after it in its
-  batch, and one stamped before it can come too late (below).
+- What ended before an event comes before it, in every program: the event
+  moves its type's clock, every window and absence the clocks have passed
+  closes, then the streams read the event. So over `Load =
+  Login.window(10s).aggregate(n: count())`, `Load as l -> Login as x` pairs
+  each count with the login that ended its window. With an idle grace, what
+  a quiet type held back comes after the event being read when the grace
+  runs out: the wall clock moves that type, not the event.
+- Events come one at a time, as `varpulis simulate` and a Vejas detect unit
+  feed them, or in batches: a batch gives what its events give one at a
+  time, the same results at the same times and in the same order. The timers
+  due together, in one call to `fire_due` or before one event on event time,
+  run as one batch: a window that one of them closes gives its result before
+  the next one runs. So the clock an event moves judges the events after it
+  in its batch, and one stamped before it can come too late (below).
   `.watermark(out_of_order: 30s)` holds the windows 30 seconds longer for
   such events.
 - The result of an `.aggregate()` over a time window carries the window's
@@ -55,26 +61,24 @@ may never happen.
   time a date holds. A count window's result carries the time of its last
   event, the one that filled it, through any filter as well; a window
   whose events a filter all drops gives none.
-- One pass closes what the clocks have passed in every stream: after an
-  event, at a watermark a host gives, at an idle tick. When it closes the
-  windows and absences of several streams, it takes them in time order, the
-  earliest last instant first, and at one instant a stream before the
-  streams that read it; an absence takes its place at its deadline, or,
-  when a later result makes it due, right after that result. A wait that a
-  result behind the pattern's own clock starts takes its place at its
-  deadline too, as does a match that such a result completes as it reaches
-  the pattern. What each close gives reaches the streams below, and the
-  output, before the next close. So one pass gives the results of
-  `.aggregate()`s and the matches of absences in time order, but for two
-  things that come after their time. The absences that a later result makes
-  due come right after that result, in time order, before the windows that
-  wait for them. A window whose events go on gives them at their own times
-  when it closes (below), and what they start or feed comes then. Within the
-  pass, a join, a sequence or an absence below two windowed streams takes
-  their results as it takes the same results fed in time order after what
-  the earlier passes gave it, but for those two things. A result behind the
-  clock its type has reached is late, and the lateness rules apply to it as
-  to an input event: for an absence, see
+- One pass closes what the clocks have passed in every stream: before an
+  event is read, at an idle tick. When it closes the windows and absences of
+  several streams, it takes them in time order, the earliest last instant
+  first; an absence takes its place at its deadline. At one instant, a
+  stream comes after those it reads, then in the order the program declares
+  them, whatever their names, as when several streams read one event or
+  several `timer()`s are due. What each close gives reaches the streams
+  below, and the output, before the next close. So one pass gives the
+  results of `.aggregate()`s and the matches of absences in time order, but
+  for two things that come after their time. A window that a `.watermark()`
+  keeps behind an absence above it closes right after the match or the
+  cancellation that lets it. A window whose events go on gives them at their
+  own times when it closes (below), and what they start or feed comes then.
+  Within the pass, a join, a sequence or an absence below two windowed
+  streams takes their results as it takes the same results fed in time order
+  after what the earlier passes gave it, but for those two things. A result
+  behind the clock its type has reached is late, and the lateness rules
+  apply to it as to an input event: for an absence, see
   [Absence](../language/operators.md#absence-not-b). The end of the input
   takes no pass: it takes the streams one after another (below).
 - What a window emits reaches the streams below it before their own windows
@@ -144,28 +148,27 @@ may never happen.
   pattern holds back, such as the absences of a type that has not been read
   yet.
 - At the end of a bounded input (`varpulis simulate`), every window closes.
-  Every absence, and every closure that ends its pattern under
-  `.longest()` or `.subsets()`, completes as well where the latest time
-  read of the types feeding the pattern, or of the events and results the
-  pattern reads, has passed its deadline: the results of the windows the
-  end of the input closes included, whatever `.watermark()` sits above or
-  below the pattern. A wait whose deadline is later stays open, and holds
-  nothing back. The end takes the streams one after another, upstream
-  first, so each stream reads its inputs in time order: it reads a result
-  only once every stream it reads, directly or through others, has given
-  everything it will give before that result's time. So a wait completes
-  before its stream reads the result that passes its deadline, and the
-  streams below a pattern read its matches before any result dated after
-  them, whatever path that result takes. What the end gives comes out in
-  time order too. At one instant, the streams read it, and the output takes
-  it, in the order the clock gives it: one close after another, the one due
-  first before the others, upstream first among those due together, and
-  what each gives breadth first through the streams below. Only below a time
-  window whose events go on can two closes of one instant come the other way
-  round: the clock gives what the first one lets go before the second
-  closes. What a stream does through `.process()` with what it reads at the
-  end happens as it reads, stream by stream. A result the end gives that is
-  dated before an event or a result
+  Every absence, and every closure that ends its pattern under `.longest()`
+  or `.subsets()`, completes as well where the latest time read of the types
+  feeding the pattern, or of the events and results the pattern reads, has
+  passed its deadline: the results of the windows the end of the input
+  closes included, whatever `.watermark()` sits above or below the pattern.
+  A wait whose deadline is later stays open, and holds nothing back. The end
+  takes the streams one after another, upstream first, so each stream reads
+  its inputs in time order: it reads a result only once every stream it
+  reads, directly or through others, has given everything it will give
+  before that result's time. So a wait completes before its stream reads the
+  result that passes its deadline, and the streams below a pattern read its
+  matches before any result dated after them, whatever path that result
+  takes. What the end gives comes out in time order too. At one instant, the
+  streams read it, and the output takes it, in the order the clock gives it:
+  one close after another, the one due first before the others, those due
+  together in the order a pass takes them, and what each gives breadth first
+  through the streams below. Only below a time window whose events go on can
+  two closes of one instant come the other way round: the clock gives what
+  the first one lets go before the second closes. What a stream does through
+  `.process()` with what it reads at the end happens as it reads, stream by
+  stream. A result the end gives that is dated before an event or a result
   its reader took during the input reaches that reader after it, as an event
   that comes late does.
 - An event that comes too late is dropped and counted in `late_events`: one
@@ -179,11 +182,12 @@ may never happen.
   than three gaps past the last event of the key's last session.
 - A key's session window, opened by the key's first event or by its first
   event after the key was forgotten, takes no event stamped more than two
-  gaps before the clock at that moment: such an event is late. Only a
-  chain of events out of order reaches that far and joins a session:
-  events of the key, each at most a gap before the earliest so far. One
-  event cannot, since an event that opens a session is at most a gap
-  behind the clock, and one that joins it at most a gap before that.
+  gaps before the clock that the events before that one had reached: such
+  an event is late. Only a chain of events out of order reaches that far
+  and joins a session: events of the key, each at most a gap before the
+  earliest so far. One event cannot, since an event that opens a session
+  is at most a gap behind the clock, and one that joins it at most a gap
+  before that.
   Without `.partition_by()`, nothing is forgotten and there is no such
   bound.
 - A stream with no `.emit()`, `.to()` or `.process()` sends nothing to the
@@ -239,22 +243,26 @@ clocks, and waits for the one of the type that can cancel it, B: a B that
 comes late, but stamped inside the four hours, still cancels the run,
 however far the other types' clocks have gone. A closure that ends its
 pattern under `.longest()` or `.subsets()` waits likewise for the clock of
-its own type, whose late events still extend it, and both wait for the type
-of each `.not()` clause. A type not read yet holds them too, since its first
-event may still come stamped before a deadline. A type's clock is the latest
-time read of it across all keys: where keys lag differently,
-`.watermark(out_of_order: 30s)` holds each deadline 30 seconds longer. The
-idle grace releases a quiet type live, and a type not read yet from the
-first event the program read. The end of the input releases the quiet types,
-and those not read yet, to the latest time read of the types feeding the
-pattern, or of the events and results the pattern reads, those the end of
-the input gives included. No `.watermark()` holds that back, since nothing
-comes after the end of the input. An absence or a closure whose deadline
-that time has passed completes, and one whose deadline is later does not.
-Each is dated at its deadline, so a stream below the pattern keeps its clock
-behind the earliest deadline of the runs still open: at the end of the
-input, a window below takes the match a later result completes before it
-closes.
+its own type, whose late events still extend it, and so does an absence that
+follows a closure (`-> all C -> NOT B`), for C as for B. Each waits for the
+type of each `.not()` clause too. When a stream makes that type, they wait
+for the slowest clock of the input types feeding it, held back as the clock
+of a window below it is: by the `.watermark()` of each stream on the way,
+and by the length of a window whose events go on. A type not read yet holds
+them too, since its first event may still come stamped before a deadline. A
+type's clock is the latest time read of it across all keys: where keys lag
+differently, `.watermark(out_of_order: 30s)` holds each deadline 30 seconds
+longer. The idle grace releases a quiet type live, and a type not read yet
+from the first event the program read. The end of the input releases the
+quiet types, and those not read yet, to the latest time read of the types
+feeding the pattern, or of the events and results the pattern reads, those
+the end of the input gives included. No `.watermark()` holds that back,
+since nothing comes after the end of the input. An absence or a closure
+whose deadline that time has passed completes, and one whose deadline is
+later does not. Each is dated at its deadline, so a stream below the pattern
+keeps its clock behind the earliest deadline of the runs still open: at the
+end of the input, a window below takes the match a later result completes
+before it closes.
 
 ## Window Types
 

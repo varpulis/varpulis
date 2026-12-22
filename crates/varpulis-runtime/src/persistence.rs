@@ -1167,10 +1167,10 @@ pub struct SaseCheckpoint {
     pub total_runs_dropped: u64,
     /// Cumulative runs evicted
     pub total_runs_evicted: u64,
-    /// The latest time read of each type whose clock holds back the
-    /// deadlines time completes (ms since epoch). Last, since a binary
-    /// snapshot is positional, and `None` in a snapshot written before it
-    /// was kept: the program's source clocks then stand in for it.
+    /// Always `None`, and a restore does not read it: an absence completes
+    /// on the program's own clocks ([`EngineCheckpoint::source_clocks`]). It
+    /// holds the place of the times a snapshot written after v0.11.0 can
+    /// have here, since a binary snapshot is positional.
     #[serde(default)]
     pub type_clocks_ms: Option<HashMap<String, i64>>,
     /// Cumulative events a run hid as steps out of order (H45). Absent from
@@ -1201,10 +1201,7 @@ pub struct SaseCheckpoint {
     /// Absent from older checkpoints, which fall back to the milliseconds.
     #[serde(default)]
     pub max_timestamp_ns: Option<i64>,
-    /// `type_clocks_ms` to the nanosecond, which a restore reads first: an
-    /// absence its type's clock completes completes at the same event after
-    /// a restore. Absent from older checkpoints, which fall back to the
-    /// milliseconds.
+    /// Always `None`, as [`Self::type_clocks_ms`].
     #[serde(default)]
     pub type_clocks_ns: Option<HashMap<String, i64>>,
 }

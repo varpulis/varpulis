@@ -999,7 +999,7 @@ fn a_field_named_as_the_type_is_read_before_it() {
         (
             "stream S = A as a -> all Both as b -> C as c\n    .within(1m)\n    \
              .where(count(b) == 2)\n    .emit(of: collect(b).map(e => e.event_type))\n",
-            vec![json!({ "of": ["Both", 7] })],
+            vec![json!({ "of": [7, "Both"] })],
         ),
         // The type an output is published with, which the stream below reads.
         (
