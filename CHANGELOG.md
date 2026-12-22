@@ -130,9 +130,10 @@ A stream gives its host each event a `.to()` takes, as it is where that
   counts in `values_left_out`.
 - The `topic:` of a `connector` is that of its `.from()`s and of its `.to()`s
   that name none, in `SourceBinding::topic_override` and in
-  `SinkBinding::topic`. A host that picks a topic when a binding has none
-  picks it for fewer of them. No program that Vejas ships declares a topic on
-  a connector.
+  `SinkBinding::topic`, and strings joined by `+` (`topic: "in." + "eu"`)
+  name a topic there as one string does. A host that picks a topic when a
+  binding has none picks it for fewer of them. No program that Vejas ships
+  declares a topic on a connector.
 - `Program::connectors()` gives each `connector` the program declares, in the
   order written: its name, its type, and its parameters with their values.
   They can hold a credential, so a host does not log them.

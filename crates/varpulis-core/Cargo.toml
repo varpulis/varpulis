@@ -22,11 +22,16 @@ description = "Core types and AST for VPL"
 # `#[non_exhaustive]`, since the parser builds `WindowArgs` from its own
 # crate.
 #
+# `validate::names::emitted_types` is gone: an output of the engine says which
+# stream gives it. The function came after 0.11.0, and is missing against
+# `main` alone.
+#
 # `semver_exceptions_expire_with_their_baseline` in src/lib.rs turns red the
 # moment the version moves past 0.11.x, which is when this block must go.
 [package.metadata.cargo-semver-checks.lints]
 enum_variant_added = "allow"
 constructible_struct_adds_field = "allow"
+function_missing = "allow"
 
 [dependencies]
 serde = { workspace = true }

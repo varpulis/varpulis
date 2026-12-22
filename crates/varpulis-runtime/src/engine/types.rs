@@ -826,7 +826,7 @@ pub struct SelectConfig {
 pub struct StreamProcessResult {
     /// What goes out to the host, in order: the events its `.to()`s took,
     /// and its results when they go out.
-    pub given: Vec<super::output::Outgoing>,
+    pub given: super::output::OutgoingEvents,
     /// The stream's results, for the streams that read it.
     pub output_events: Vec<SharedEvent>,
 }

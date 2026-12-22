@@ -12,6 +12,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use tracing::warn;
 use varpulis_core::Value;
 
+use super::output::OutgoingEvents;
 use super::types::*;
 use super::{evaluator, PROGRAM_LOG_TARGET};
 use crate::event::{Event, SharedEvent};
@@ -1395,7 +1396,7 @@ pub fn execute_pipeline_sync(
     }
 
     let mut current_events = initial_events;
-    let mut given = Vec::new();
+    let mut given = OutgoingEvents::new();
     let has_forecast = stream.pst_forecaster.is_some();
     let mut filled_at = None;
 

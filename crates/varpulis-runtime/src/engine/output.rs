@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use varpulis_core::ast::{ConfigValue, ConnectorParam};
 
 use super::evaluator::{self, TopicPart};
@@ -92,7 +93,7 @@ impl Route {
     pub fn give(
         self: &Arc<Self>,
         events: &[SharedEvent],
-        given: &mut Vec<Outgoing>,
+        given: &mut OutgoingEvents,
         calls_cut: &mut u64,
         values_left_out: &mut u64,
     ) {
@@ -235,6 +236,10 @@ pub fn place(stream: &Arc<str>, ops: &mut [RuntimeOp]) -> Option<Arc<Route>> {
     }
     results
 }
+
+/// What one run of a pipeline gives the host: most of the time an event or
+/// none, held without an allocation.
+pub type OutgoingEvents = SmallVec<[Outgoing; 1]>;
 
 /// An event on its way out of the engine.
 #[derive(Debug)]

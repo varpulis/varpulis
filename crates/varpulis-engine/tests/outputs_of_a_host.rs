@@ -1142,8 +1142,9 @@ fn a_parameter_the_load_warns_about_is_given() {
     assert_eq!(hook.params[1], color);
 }
 
-/// The topic of a `.from()` is the one it names, else the one its connector
-/// declares, written above it or below; none when neither names one.
+/// The topic of a `.from()` is the one it names, by a string, a constant or
+/// strings joined, else the one its connector declares, written above it or
+/// below; none when neither names one.
 #[test]
 fn the_topic_of_a_source_is_its_own_or_the_one_its_connector_declares() {
     let program = compile(&format!(
@@ -1152,6 +1153,7 @@ fn the_topic_of_a_source_is_its_own_or_the_one_its_connector_declares() {
          stream R = U.from(Alerts, topic: \"own\")\n    .emit(n: n)\n\n\
          stream Q = V.from(Bus, queue_group: \"g\", batch: 10)\n    .emit(n: n)\n\n\
          stream P = W.from(Bus, topic: IN)\n    .emit(n: n)\n\n\
+         stream N = X.from(Bus, topic: \"in.\" + \"x\")\n    .emit(n: n)\n\n\
          stream O = Y.from(Below)\n    .emit(n: n)\n    .to(Below)\n\n\
          connector Below = mqtt(host: \"h\", topic: \"below\")\n"
     ));
@@ -1173,6 +1175,7 @@ fn the_topic_of_a_source_is_its_own_or_the_one_its_connector_declares() {
             (("U", "Alerts"), Some("own"), none.clone()),
             (("V", "Bus"), None, q),
             (("W", "Bus"), Some("in.w"), none.clone()),
+            (("X", "Bus"), Some("in.x"), none.clone()),
             (("Y", "Below"), Some("below"), none),
         ]
     );
