@@ -68,7 +68,6 @@ EventFlux's ROADMAP.md confirms A+/A* unbounded quantifiers are
 | S11 | Kleene+ exhaustive | `A -> B+ -> C` (all combinations via ZDD) | 10K, 50K |
 | S12 | Kleene* (zero-or-more) | `A -> B* -> C` | 10K, 50K |
 | S13 | Negation (NOT) | `Login -> NOT(Error) -> Logout` | 50K |
-| S14 | PST forecasting | Predict pattern completion | 50K |
 | S16 | Nested Kleene+OR | `(A -> B+) OR (C -> D*)` | 10K |
 
 ---
@@ -233,23 +232,10 @@ stream KleeneExhaustive = A as start
 
 **EventFlux**: Cannot express. A+/A* unbounded quantifiers are "rejected by design" per ROADMAP.md.
 
-### S14: PST Forecasting (Varpulis only)
+### S14 and S15: withdrawn
 
-**Varpulis (VPL)**
-```vpl
-stream FraudForecast = Login as l
-    -> SmallTransaction+ as txns
-    -> LargeWithdrawal as w
-    .within(10m)
-    .forecast(confidence: 0.8, horizon: 2m)
-    .emit(event_type: "FraudPrediction",
-          user_id: l.user_id,
-          predicted_completion: forecast.probability)
-```
-
-**EventFlux**: No forecasting capability exists.
-
-### S15: withdrawn
+S14 is withdrawn: `.forecast()` is refused at load (E090) until it is
+rewritten.
 
 S15 is withdrawn: `.trend_aggregate()` is refused at load (E090) until it is
 rewritten, and its numbers timed the `varpulis-hamlet` crate alone, without
@@ -321,7 +307,6 @@ See [BENCHMARK_RESULTS.md](BENCHMARK_RESULTS.md) for measured results from both 
 |----------|---------|-----------|
 | S11 Kleene+ (ZDD) | 1.5M evt/s | **Cannot express** |
 | S13 Negation | 2.2M evt/s | **Not implemented** |
-| S14 PST Forecast | 51ns/prediction | **No capability** |
 
 ---
 

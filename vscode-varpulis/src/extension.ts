@@ -556,7 +556,6 @@ function provideCompletionItems(
             { label: 'emit', detail: 'Emit to sink', insertText: 'emit(\n    $1\n)' },
             { label: 'pattern', detail: 'Pattern matching', insertText: 'pattern(\n    $1: events => $2\n)' },
             { label: 'to', detail: 'Output destination', insertText: 'to("$1")' },
-            { label: 'forecast', detail: 'PST pattern forecasting', insertText: 'forecast(confidence: ${1:0.7}, horizon: ${2:2m})' },
         ];
 
         for (const op of streamOps) {
@@ -609,7 +608,7 @@ function provideHover(
         'aggregate': '**.aggregate(...)** - Aggregates values in a window\n\n```varpulis\n.aggregate(\n    total: sum(value),\n    average: avg(value),\n    count: count()\n)\n```',
         'pattern': '**.pattern(...)** - Defines a pattern to detect\n\n```varpulis\n.pattern(\n    my_pattern: events =>\n        events.filter(...).count() > threshold\n)\n```',
         'emit': '**.emit(...)** - Emits an alert or output event\n\n```varpulis\n.emit(\n    alert_type: "anomaly",\n    severity: "warning"\n)\n```',
-        'forecast': '**.forecast(...)** - PST-based pattern forecasting\n\nPredicts whether a partially-matched sequence will complete.\n\n```varpulis\n# Zero-config with adaptive warmup\n.forecast()\n\n# With mode preset\n.forecast(mode: \"accurate\")\n\n# Fully configured\n.forecast(confidence: 0.7, horizon: 2m, warmup: 500)\n```\n\n**Modes:** `\"fast\"`, `\"balanced\"` (default), `\"accurate\"`\n\n**Built-in variables:** `forecast_probability`, `forecast_confidence`, `forecast_time`, `forecast_state`, `forecast_lower`, `forecast_upper`',
+        'forecast': '**.forecast(...)** - Not available: the engine refuses it at load (E090) until it is rewritten\n\nTo be warned before a sequence ends, write a stream on its first steps: `A as a -> B as b` warns before the `C` of `A as a -> B as b -> C as c`.',
     };
 
     if (docs[word]) {

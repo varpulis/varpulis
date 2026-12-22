@@ -320,6 +320,20 @@ mod tests {
     }
 
     #[test]
+    fn a_forecast_is_refused_at_its_line() {
+        let vpl = "stream S = A as a\n    -> B as b\n    .within(5m)\n    .forecast()\n    \
+                   .emit(p: forecast_probability)\n";
+        let out = run(vpl, "@0s A { x: 1 }\n@1s B { x: 2 }\n");
+        assert!(!out.ok && out.emits.is_empty(), "{out:?}");
+        let [n] = out.notes.as_slice() else {
+            panic!("{:?}", out.notes);
+        };
+        assert_eq!((n.severity, n.code), ("error", Some("E090")), "{n:?}");
+        assert_eq!((n.line, n.column), (Some(4), Some(5)), "{n:?}");
+        assert!(n.hint.is_some(), "{n:?}");
+    }
+
+    #[test]
     fn an_events_error_points_at_its_line() {
         let out = run(VPL, "@0s T { x: 5 }\n@soon T { x: 1 }\n");
         assert!(!out.ok);

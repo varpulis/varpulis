@@ -114,17 +114,6 @@ pub static ALERT_PARAMS: &[&str] = &["webhook", "message"];
 /// Valid parameter names for `.watermark()`.
 pub static WATERMARK_PARAMS: &[&str] = &["out_of_order"];
 
-/// Built-in variables available after `.forecast()`.
-pub static FORECAST_BUILTIN_VARS: &[&str] = &[
-    "forecast_probability",
-    "forecast_confidence",
-    "forecast_time",
-    "forecast_state",
-    "forecast_context_depth",
-    "forecast_lower",
-    "forecast_upper",
-];
-
 /// Built-in variables available after `.enrich()`.
 pub static ENRICH_BUILTIN_VARS: &[&str] = &["enrich_status", "enrich_latency_ms"];
 
