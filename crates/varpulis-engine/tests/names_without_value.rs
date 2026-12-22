@@ -606,18 +606,30 @@ fn a_hint_reads_what_the_stream_holds() {
         check_gives(&same.replace('@', read), &value);
     }
     // Another alias of the source: the step has its own name.
-    check(vec![row(
-        same.replace("M as b", "M as m"),
-        (
-            "count(m.b)",
-            "4:5",
-            [
-                "`m.b` has no value here: the matches of `M` do not carry it",
-                "`b` is a step of the match: write `count(b)`, `b.x`",
-            ],
+    let own = same.replace("M as b", "M as m");
+    check(vec![
+        row(
+            &*own,
+            (
+                "count(m.b)",
+                "4:5",
+                [
+                    "`m.b` has no value here: the matches of `M` do not carry it",
+                    "`b` is a step of the match: write `count(b)`, `b.x`",
+                ],
+            ),
+            ("count(b)", json!(1)),
         ),
-        ("count(b)", json!(1)),
-    )]);
+        row(
+            &*own,
+            (
+                "m._count_b",
+                "4:5",
+                ["`m._count_b` has no value here", "write `count(b)`"],
+            ),
+            ("count(b)", json!(1)),
+        ),
+    ]);
 }
 
 /// An event taken out of a list holds what the events of the step do, and so
@@ -671,6 +683,34 @@ fn an_event_taken_out_of_a_list_holds_its_names() {
             ("u", json!(5.0)),
         ));
     }
+    // Of the matches of a sequence, what a step took is named before.
+    for (read, reads) in [
+        ("events[0]._count_b", "`n: count(b)`"),
+        ("events[0]._first_b", "`n: first(b)`"),
+        ("events[0]._agg_max_b_v", "`n: max(b.v)`"),
+    ] {
+        rows.push(row(
+            format!("{SEQ}    .window(1)\n    .pattern(p: events => @ > 1)\n    .emit(x: b.v)\n"),
+            (read, "5:5", ["and read `events[0].n`", reads]),
+            ("events[0].b_v", json!(9.0)),
+        ));
+    }
+    // A matcher reads no event by the names every event has.
+    for (name, read) in [
+        ("timestamp", "`events => events[0].timestamp > 0`"),
+        ("event_type", "`events => events[0].event_type > 0`"),
+    ] {
+        rows.push(row(
+            "stream S = A\n    .window(1)\n    .pattern(p: events => to_string(@) != \"\")\n    \
+             .emit(x: v)\n",
+            (
+                name,
+                "3:5",
+                ["reads its parameter, constants and functions", read],
+            ),
+            ("events[0].timestamp", json!(5.0)),
+        ));
+    }
     check(rows);
     // Of the outside, nothing is said.
     check_gives(
@@ -678,6 +718,37 @@ fn an_event_taken_out_of_a_list_holds_its_names() {
          .emit(x: v)\n",
         &json!(5.0),
     );
+}
+
+/// The aggregates of a window go over the matches it holds: the number of
+/// events that a step took, and its first and its last, are of one match.
+#[test]
+fn an_aggregate_of_a_window_is_over_the_matches() {
+    let alone = "`b` has no value here: alone, it stands for an event";
+    let own = format!("{SEQ}    .window(1h)\n    .aggregate(x: @)\n    .emit(x: x)\n");
+    let below = format!(
+        "{}\nstream S = M\n    .window(1h)\n    .aggregate(x: @)\n    .emit(x: x)\n",
+        SEQ.replace("stream S", "stream M")
+    );
+    for (program, place) in [(own, "5:5"), (below, "7:5")] {
+        check(vec![
+            row(
+                &*program,
+                ("count(b)", place, [alone, "write `sum(count(b))`"]),
+                ("sum(count(b))", json!(2.0)),
+            ),
+            row(
+                &*program,
+                ("first(b)", place, [alone, "write `first(first(b))`"]),
+                ("first(first(b).v)", json!(7.0)),
+            ),
+            row(
+                &*program,
+                ("last(b)", place, [alone, "write `last(last(b))`"]),
+                ("last(last(b).v)", json!(9.0)),
+            ),
+        ]);
+    }
 }
 
 /// An alias, the name of an event's type or of a branch stands for the

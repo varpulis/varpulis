@@ -87,8 +87,8 @@ pub(super) struct At<'a, 'p> {
     pub(super) used: Use<'a>,
     /// The names bound around it, by a lambda or a block.
     bound: Option<&'a Bound<'a, 'p>>,
-    /// In the argument of an aggregate function.
-    aggregated: bool,
+    /// The call of an `.aggregate()` that has it in its argument.
+    aggregated: Option<&'a Expr>,
     /// The argument of a `count(...)`, where `distinct(x)` is read.
     counted: bool,
     /// An operand of an operation already looked at whole
@@ -143,7 +143,7 @@ impl<'a, 'p> At<'a, 'p> {
             held: None,
             used: Use::Read,
             bound: None,
-            aggregated: false,
+            aggregated: None,
             counted: false,
             operand: false,
         }
@@ -178,7 +178,7 @@ impl<'a, 'p> At<'a, 'p> {
                         if builtins::is_aggregate_function(name)
                             || v.host.knows_aggregate(name) =>
                     {
-                        at.aggregated = true;
+                        at.aggregated = Some(e);
                         Mode::Event(shape)
                     }
                     _ => Mode::AtLoad,
@@ -187,6 +187,13 @@ impl<'a, 'p> At<'a, 'p> {
             };
         }
         at
+    }
+
+    /// Whether it is an argument of a call of the window's, `x` in
+    /// `.aggregate(n: sum(x))`, and not of a call written in one.
+    pub(super) fn of_the_window(self) -> bool {
+        let held = self.held.map(|(held, _)| held);
+        matches!((self.aggregated, held), (Some(call), Some(held)) if std::ptr::eq(call, held))
     }
 
     /// The same place, for a value used so.
@@ -917,7 +924,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
 
     /// What `name` takes where the call is written, for a message.
     fn takes(&self, name: &str, what: &str) -> String {
-        if self.at.aggregated {
+        if self.at.aggregated.is_some() {
             format!(
                 "the argument of an aggregate is computed on each event, where `{name}` takes \
                  {what}"
@@ -950,7 +957,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
     /// The way to write an aggregate `call`, for a hint: over the events of
     /// a step, or in an `.aggregate()`.
     fn name_it(&self, call: &Expr, name: &str) -> String {
-        if self.at.aggregated {
+        if self.at.aggregated.is_some() {
             return "combine aggregates outside their arguments, as in `max(x) - avg(x)`; to \
                     aggregate what another gives, name it in a first stream's `.aggregate()` and \
                     read the name in a second stream"
@@ -1254,7 +1261,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
     /// for each of them.
     fn of_each_event(&self, call: &Expr, name: &str, of: &Expr) -> Option<String> {
         let steps = match self.at.mode {
-            Mode::Event(shape) if !self.at.aggregated => &shape.matched,
+            Mode::Event(shape) if self.at.aggregated.is_none() => &shape.matched,
             Mode::Step(reads) => &reads.steps,
             Mode::Event(_) | Mode::Item(_) | Mode::AtLoad => return None,
         };

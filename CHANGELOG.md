@@ -34,9 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pattern's `partition by`, under the key's name: `.partition_by(user)`
   gives `user` to what comes after the pattern, the topic of a `.to()`
   included, and to the streams below. A `.window()` or an `.aggregate()`
-  over the matches, in the pattern's own stream, is by that key. To count
-  the matches of every key together, read them in another stream:
-  `stream Pairs = P`, then
+  over the matches, in the pattern's own stream, is by that key, after a
+  `.process()` too, whose events have to carry it. To count the matches of
+  every key together, read them in another stream: `stream Pairs = P`, then
   `stream All = Pairs.window(1h).aggregate(n: count())`.
 - With a key `user_id`, `user_id` reads the key on the match, and `user.id`
   the field `id` of a step `user`. A key named `stream`, `match_count` or
@@ -63,6 +63,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `varpulis check` says nothing of `event_type` nor of `timestamp` on an
   event declared without them (W034, W035). A name such as `_count_b` is
   refused (E055), with `count(b)` to write.
+- Refused at load too (E055): `count(b)`, `first(b)` and `last(b)` as an
+  aggregate of a window, which goes over the matches: `sum(count(b))` is the
+  number of events. And in the matcher of a `.pattern()`, `timestamp` or
+  `event_type` alone: write `events[0].timestamp`.
 - `meta.timestamp == first.meta.timestamp`, in the condition of a trend, is
   a key of its group, as any path into a field is.
 - A run restored from an earlier snapshot gives its match all of this. The

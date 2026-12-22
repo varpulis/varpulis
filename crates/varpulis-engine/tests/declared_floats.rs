@@ -468,6 +468,21 @@ T {"k": 5, "n": 1}
 T {"k": 5, "n": 2}
   S {"half": 2.5, "quarter": 0.5, "key": 2}
 
+# an event that an `.emit()` with no field passes on
+event Low:
+    n: float
+
+stream Low = T
+    .where(n < 10)
+    .emit()
+
+stream S = Low
+    .emit(half: n / 2)
+--
+T {"n": 5}
+  Low {"n": 5.0}
+  S {"half": 2.5}
+
 # the sources of a join, its key, and its match as it is
 event Quote:
     price: float

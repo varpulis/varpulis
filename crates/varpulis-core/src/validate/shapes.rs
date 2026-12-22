@@ -321,9 +321,10 @@ impl<'p> Shape<'p> {
     }
 
     /// Whether `name` may have a value read on the event: a field it may
-    /// carry, or its time or type.
+    /// carry, or its time or type. The matcher of a `.pattern()` reads no
+    /// event by its names.
     pub(super) fn gives(&self, name: &str) -> bool {
-        every_event_has(name)
+        (every_event_has(name) && self.matcher().is_none())
             || matches!(self.names, Names::Open)
             || self.holds(name)
             || self.gives_of_a_step(name)

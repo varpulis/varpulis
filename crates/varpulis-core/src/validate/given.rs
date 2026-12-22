@@ -120,6 +120,9 @@ enum Around<'e> {
     /// It is given under its own name, or names a field by its place:
     /// `.emit(x: x)`, `.select(x)`.
     Field,
+    /// `count`, `first` or `last` of an `.aggregate()` is given it, a step's
+    /// alias.
+    Window(&'e str),
     /// The checks of calls have looked at it.
     Looked,
 }
@@ -151,7 +154,11 @@ fn around<'e>(v: &Validator, at: At<'e, '_>, name: &str) -> Around<'e> {
                 if matches!(function.as_str(), "count" | "first" | "last" | "collect")
                     && of_a_step() =>
             {
-                Around::Looked
+                if at.of_the_window() {
+                    Around::Window(function)
+                } else {
+                    Around::Looked
+                }
             }
             (
                 Expr::Ident(function)
@@ -340,6 +347,14 @@ fn alone(
         (Around::List, Some(_)) => {
             let alias = alias.unwrap_or(name);
             format!("`collect({alias})` is the list of the events `{alias}` took")
+        }
+        (Around::Window(function), Some(_)) => {
+            let over = if function == "count" { "sum" } else { function };
+            let alias = alias.unwrap_or(name);
+            format!(
+                "in an `.aggregate()`, `{function}` is over the matches: write \
+                 `{over}({function}({alias}))`"
+            )
         }
         (Around::Tested, Some(whole)) => format!(
             "`{whole} is null` holds when `{name}` took no event, and `{field} is null` when its \
@@ -817,7 +832,7 @@ fn near_name_of_a_match(name: &str) -> Option<String> {
         .or_else(|| suggest(name, &OF_A_MATCH))
 }
 
-/// How to read what `read`, `_count_b`, `_first_b.x` or `_agg_sum_b_x`, looks
+/// What reads what `read`, `_count_b`, `_first_b.x` or `_agg_sum_b_x`, looks
 /// like: the events of the step `b`, their number, or an aggregate over them,
 /// which are no field of the match.
 fn of_its_events(read: &str, event: &Shape<'_>) -> Option<String> {
@@ -832,7 +847,7 @@ fn of_its_events(read: &str, event: &Shape<'_>) -> Option<String> {
     let of_the_events = read_by.find_map(|(prefix, function)| {
         let step = name.strip_prefix(prefix)?;
         event.step(step)?;
-        Some(format!("write `{function}({step}){of_one}`"))
+        Some(format!("{function}({step}){of_one}"))
     });
     of_the_events.or_else(|| {
         let (function, of) = name.strip_prefix("_agg_")?.split_once('_')?;
@@ -844,7 +859,7 @@ fn of_its_events(read: &str, event: &Shape<'_>) -> Option<String> {
         let mut aliases = event.matched.iter().filter_map(|step| step.alias);
         aliases.find_map(|alias| {
             let field = of.strip_prefix(alias)?.strip_prefix('_')?;
-            Some(format!("write `{function}({alias}.{field})`"))
+            Some(format!("{function}({alias}.{field})"))
         })
     })
 }
@@ -852,6 +867,9 @@ fn of_its_events(read: &str, event: &Shape<'_>) -> Option<String> {
 /// How to read the field `field` of the match `object`: it holds those of
 /// its steps under their aliases.
 fn through(object: &str, field: &str, event: &Shape<'_>) -> String {
+    if let Some(read) = of_its_events(field, event) {
+        return format!("name it in a `.select()` before, `n: {read}`, and read `{object}.n`");
+    }
     if event.step(field).is_some() {
         return format!("the field `x` of its step `{field}` is `{object}.{field}_x`");
     }
@@ -870,13 +888,14 @@ fn through(object: &str, field: &str, event: &Shape<'_>) -> String {
 }
 
 /// How to read a step's field on the match `event`, for `read`: a bare name,
-/// `B.x` with `B` the type of a step's event, or `q.x` with no step `q`.
+/// `B.x` with `B` the type of a step's event, `q.x` with no step `q`, or
+/// `m.x` with `m` the alias of the source.
 fn of_a_step(read: &str, event: &Shape<'_>) -> String {
-    if let Some(hint) = of_its_events(read, event) {
-        return hint;
-    }
     let steps = &event.matched;
     let (of, field) = read.rsplit_once('.').unwrap_or(("", read));
+    if let Some(read) = of_its_events(read, event).or_else(|| of_its_events(field, event)) {
+        return format!("write `{read}`");
+    }
     if let Some(near) = near_name_of_a_match(read) {
         return format!("did you mean `{near}`?");
     }

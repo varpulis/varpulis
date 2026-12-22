@@ -428,6 +428,12 @@ its list for want of the field. They part from a window's in two cases:
   read the value that the last event holds there: `sum(t.sizes)` is the sum
   of its list, when the event declares one.
 
+In an `.aggregate()` over the matches, the outer call is the window's: it
+goes over the matches, and its argument reads a step of each. `sum(count(t))`
+is the number of events that `t` took in all of them, `sum(sum(t.amount))` the
+total of their amounts, and `sum(t.amount)` that of the last event of each.
+`count(t)`, `first(t)` and `last(t)` alone are refused there (E055).
+
 They take the alias or one field of it. The others below have no value,
 and are refused when the program loads (E053):
 
