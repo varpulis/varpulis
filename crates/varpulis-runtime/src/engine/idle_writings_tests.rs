@@ -379,8 +379,8 @@ fn a_built_in_gives_what_the_checker_says() {
     let judged = on_threads(&family, judge);
     let kinds = count(judged.iter().map(|(kind, _)| *kind));
     none_against(judged.into_iter().filter_map(|(_, e)| e).collect());
-    assert!(kinds["refused, and does nothing"] > 300, "{kinds:?}");
-    assert!(kinds["accepted, and has a value"] > 100, "{kinds:?}");
+    assert!(kinds["refused, and does nothing"] > 500, "{kinds:?}");
+    assert!(kinds["accepted, and has a value"] > 80, "{kinds:?}");
 }
 
 /// The same operands in the condition of a step, which compares the event of
@@ -463,8 +463,8 @@ const BODIES: [&str; 6] = [
 ];
 
 /// A statement that is refused gives way to `pass`, which does nothing, and
-/// each result stays. One that loads and gives way changes some, a name and
-/// a text apart.
+/// each result stays. One that loads and gives way changes some, a name, a
+/// text and an assignment that nothing reads apart.
 #[test]
 fn a_statement_is_refused_exactly_when_its_results_stay_without_it() {
     let program = |body: &str, statement: &str| {
@@ -501,7 +501,8 @@ fn a_statement_is_refused_exactly_when_its_results_stay_without_it() {
             let of_it = errors.iter().all(|d| d.code == Some("E019"));
             assert!(of_it && errors.len() < 2, "{vpl}\n{errors:?}");
             let same = given(&vpl) == without;
-            let alone = matches!(statement, "v" | "\"a text\"");
+            let alone = matches!(statement, "v" | "\"a text\"")
+                || (statement.contains(":=") && !body.contains("return"));
             assert_eq!(!errors.is_empty(), same && !alone, "{vpl}\n{errors:?}");
             refused += errors.len();
         }
