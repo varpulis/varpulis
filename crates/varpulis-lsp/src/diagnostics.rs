@@ -3,6 +3,8 @@
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range};
 use varpulis_parser::{parse, ParseError};
 
+use crate::byte_of_column;
+
 /// Convert parser errors and semantic validation results to LSP diagnostics
 pub fn get_diagnostics(text: &str) -> Vec<Diagnostic> {
     match parse(text) {
@@ -273,7 +275,7 @@ fn position_to_line_col(source: &str, position: usize) -> (usize, usize) {
 /// Get the end column for an error, trying to highlight the problematic token
 fn get_error_end_column(source: &str, line: usize, start_col: usize) -> usize {
     if let Some(line_text) = source.lines().nth(line) {
-        let remaining = &line_text[start_col.min(line_text.len())..];
+        let remaining = &line_text[byte_of_column(line_text, start_col)..];
 
         // Find the end of the current token
         let token_len = remaining

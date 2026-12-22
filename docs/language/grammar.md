@@ -121,11 +121,12 @@ an `and` are single events; `NOT` and `all` are steps of their own, outside
 ### Types
 
 ```ebnf
-type            ::= primitive_type
+type            ::= base_type '?'?             (* '?': the value may be null *)
+
+base_type       ::= primitive_type
                   | array_type
                   | map_type
                   | tuple_type
-                  | optional_type
                   | stream_type
                   | IDENTIFIER
 
@@ -136,8 +137,6 @@ array_type      ::= '[' type ']'
 map_type        ::= '{' type ':' type '}'
 
 tuple_type      ::= '(' type (',' type)+ ')'
-
-optional_type   ::= type '?'
 
 stream_type     ::= 'Stream' '<' type '>'
 ```
@@ -283,9 +282,11 @@ map_entry       ::= (STRING | IDENTIFIER) ':' expr
 
 ### Blocks and Control Flow
 
+`INDENT` and `DEDENT` stand before the first and after the last line of a
+block, which its indentation tells: see [Blocks](syntax.md#blocks).
+
 ```ebnf
 block           ::= NEWLINE INDENT statement+ DEDENT
-                  | statement
 
 statement       ::= var_decl
                   | if_stmt

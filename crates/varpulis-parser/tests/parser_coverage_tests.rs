@@ -1583,8 +1583,7 @@ fn test_event_decl_with_extends() {
 
 #[test]
 fn test_event_decl_optional_field() {
-    // `str?` is parsed as optional_type by type_expr, so the field's `ty` is
-    // Type::Optional(Str) and the field's own `optional` flag stays false.
+    // The `?` is the type's: the field's own `optional` flag stays false.
     let src = "event Sensor:\n  id: str\n  label: str?";
     let stmt = parse_first_stmt(src);
     match stmt {
@@ -1867,12 +1866,22 @@ fn test_lambda_multi_params() {
 
 #[test]
 fn test_lambda_no_params() {
-    // Empty-param lambdas `() => 42` are not supported by the grammar.
-    // The grammar requires at least one identifier: `("(" ~ identifier_list? ~ ")") | identifier`.
-    // When identifier_list is empty, the parser cannot distinguish parameters from body.
-    // Verify that this correctly fails to parse rather than panicking.
-    let result = parse("let f = () => 42");
-    assert!(result.is_err(), "Empty-param lambda should fail to parse");
+    for (source, expected) in [
+        ("let f = () => 42", Expr::Int(42)),
+        ("let f = ( ) => a", Expr::Ident("a".to_string())),
+        ("let f = () => {\n    a\n}", Expr::Ident("a".to_string())),
+    ] {
+        match parse_first_stmt(source) {
+            Stmt::VarDecl {
+                value: Expr::Lambda { params, body },
+                ..
+            } => {
+                assert!(params.is_empty(), "{source}: {params:?}");
+                assert_eq!(*body, expected, "{source}");
+            }
+            other => panic!("Expected a lambda, got {other:?}"),
+        }
+    }
 }
 
 // ============================================================================
@@ -3966,11 +3975,10 @@ fn a_window_size_constant_named_session_is_a_size() {
     }
 }
 
-/// A `.log()` on the line of a step's or a source's `where`, glued to its
-/// end or after a space, is the method form of `log()` there: the condition
-/// stopped before it, and the operator that logs the stream took its place
-/// (H41; the spaced form, review of #338). It is refused with the call to
-/// write; on a line of its own, the operator loads.
+/// `log` is a function, `v.log()`, and the operator that logs the stream. A
+/// condition ends where an operator starts, so a `.log()` with no argument on
+/// the line of a step's or a source's `where` is refused, with the call to
+/// write for the function; on a line of its own, it is the operator.
 #[test]
 fn a_log_call_on_the_line_of_a_where_condition_is_refused() {
     for (source, receiver) in [
@@ -3994,6 +4002,15 @@ fn a_log_call_on_the_line_of_a_where_condition_is_refused() {
             "stream S = A where v > base /* why */ .log()\n    .emit(v: v)\n",
             "base",
         ),
+        // The code after a comment is on the line where the comment begins.
+        (
+            "stream S = A where v > base /* why,\n    over lines */ .log()\n    .emit(v: v)\n",
+            "base",
+        ),
+        (
+            "stream S = A where v > \"a\nb\" /* why */ .log()\n    .emit(v: v)\n",
+            "\"a\nb\"",
+        ),
     ] {
         let refused = parse(source).expect_err(source);
         let (line, hint) = match &refused {
@@ -4011,11 +4028,92 @@ fn a_log_call_on_the_line_of_a_where_condition_is_refused() {
         "stream S = A as a\n    -> B where v > a.v\n    .log()\n    .within(1m)\n    .emit(k: a.k)\n",
         "stream S = A where v > base\n    .log()\n    .emit(v: v)\n",
         "stream S = A where v > base # why\n    .log()\n    .emit(v: v)\n",
+        "stream S = A where v > base\n    /* why */ .log()\n    .emit(v: v)\n",
+        "stream S = A where v > base\n    /* why,\n over lines */ .log()\n    .emit(v: v)\n",
+        "stream S = A where v > base /* why,\n over lines */\n    .log()\n    .emit(v: v)\n",
+        "stream S = A where v > base /* why */ # so\n    /* a */ /* b */ .log()\n",
         "stream S = A.where(v > base).log()\n",
         "stream S = A.where(v > base) .log()\n",
     ] {
         let parsed = parse(source);
         assert!(parsed.is_ok(), "{source}: {:?}", parsed.err());
+    }
+}
+
+/// It is so whatever the condition's last term ends with, and whatever stands
+/// between the term and the dot.
+#[test]
+fn a_log_call_after_any_term_of_a_condition_is_refused() {
+    let gaps = [
+        // On the line of the condition.
+        ("", false),
+        (" ", false),
+        ("\t", false),
+        (" /* c */ ", false),
+        (" /* a\n b */ ", false),
+        (" /* c */ /* a\n b */", false),
+        // On a line of its own.
+        ("\n", true),
+        ("\n    ", true),
+        ("\r\n    ", true),
+        ("\n\n    ", true),
+        (" # c .log()\n    ", true),
+        ("\n    # c\n    ", true),
+        (" /* c */\n    ", true),
+        ("\n    /* c */ ", true),
+        ("\n    /* a\n b */ ", true),
+        (" /* a\n b */\n    ", true),
+        ("\n  /* c */ # d\n    ", true),
+    ];
+    for (before, term) in [
+        ("v > ", "a.v"),
+        ("v > ", "a.v.w"),
+        ("v > ", "1"),
+        ("", "(v > 1)"),
+        ("v > ", "len(xs)"),
+        ("v > ", "s.len()"),
+        ("v > ", "s.trim().len()"),
+        ("v > ", "xs[0]"),
+        ("v > ", "a?.b"),
+        ("not ", "v"),
+        ("s == ", "\"x\""),
+        ("v > 1 and w > ", "`v`"),
+        // A term over two lines, told on one.
+        ("v > ", "a\n        .v"),
+        ("v > ", "max(a.v,\n        1)"),
+    ] {
+        let told = term.replace("\n        ", " ");
+        for (gap, on_its_own_line) in gaps {
+            for form in [
+                "stream S = A where ~\n    .emit(x: 1)\n",
+                "stream S = A as a\n    -> B where ~\n    .emit(x: 1)\n",
+            ] {
+                let source = form.replace('~', &format!("{before}{term}{gap}.log()"));
+                let parsed = parse(&source);
+                if on_its_own_line {
+                    assert!(parsed.is_ok(), "{source}: {:?}", parsed.err());
+                    continue;
+                }
+                let error = parsed.expect_err(&source);
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("the condition stops at `{told}`, and `.log()`")),
+                    "{source}: {error}"
+                );
+                assert_eq!(
+                    error.hint(),
+                    Some(
+                        format!(
+                            "for the function, write `log({told})`; for the operator, put `.log()` \
+                             on a line of its own"
+                        )
+                        .as_str()
+                    ),
+                    "{source}"
+                );
+            }
+        }
     }
 }
 
