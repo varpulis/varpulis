@@ -1275,13 +1275,13 @@ const UNANSWERED: &str = "event A:\n    id: int\n    part: int\n\
                           within 1s\n    partition by part\n\n\
                           stream Out = Lone\n    .emit(i: a.id)\n";
 
-/// Two runs of part 1 hold one deadline, 09:00:01. The B at 09:00:03
-/// passes it under budgets that `Spend` spends before the sequence reads
-/// the B: the sweep takes the pair out and ends both runs, which no
-/// condition decides, then part 2's run due at 09:00:02. Restored from a
-/// snapshot taken after that B, the B at 09:00:05 gives what it gives in
-/// the sequence that never stopped: the absence of the A of 09:00:03
-/// alone.
+/// Two runs of part 1 hold one deadline, 09:00:01. The clock of the B at
+/// 09:00:03 passes it, and that of part 2's run, 09:00:02: the sweep takes
+/// the pair out and ends both runs, which no condition decides, then the
+/// third. What each deadline gives has a budget of its own, two steps for
+/// each `.emit()`, whatever `Spend` spends of the B's after it. Restored from
+/// a snapshot taken after that B, the B at 09:00:05 gives what it gives in
+/// the sequence that never stopped: the absence of the A of 09:00:03 alone.
 #[test]
 fn a_sweep_under_a_spent_budget_ends_every_run_that_holds_its_pair() {
     let a = |id: u32, part: u32, secs: u32| a_at(secs, &format!(r#""id": {id}, "part": {part}, "#));
@@ -1292,10 +1292,18 @@ fn a_sweep_under_a_spent_budget_ends_every_run_that_holds_its_pair() {
             feed(&mut program, "A", &a(id, part, secs));
         }
         program.set_event_budget(EvalBudget::new(steps, 1 << 20));
-        // `Spend` reads the B first, and its `.where()` is cut: the
-        // sequence reads the B with no step left, and the `.emit()` of
-        // each absence the sweep completes is cut.
-        assert_eq!(counts(&mut program, "B", &b(3)), (0, 0, 4), "{steps} steps");
+        // The `.where()` of `Spend` is cut, and what the budget of each
+        // deadline does not reach of its `.emit()`s: two, then one.
+        let cut = match steps {
+            1 => 4,
+            2 | 3 => 2,
+            _ => 1,
+        };
+        assert_eq!(
+            counts(&mut program, "B", &b(3)),
+            (0, 0, cut),
+            "{steps} steps"
+        );
         program.set_event_budget(EvalBudget::DEFAULT);
         let mut restored = restored_from(&program, UNANSWERED);
         let never_stopped = outcome(&mut program, "B", &b(5));

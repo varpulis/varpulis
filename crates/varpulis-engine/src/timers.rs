@@ -71,11 +71,11 @@ fn ns_of(t: DateTime<Utc>) -> Option<i64> {
 
 impl Timers {
     /// From the engine's `(interval_ns, initial_delay_ns, event_type)`, in
-    /// event type order so that timers due at the same instant fire in an
-    /// order that does not depend on a hash map.
+    /// the order the program declares them, in which those due at one
+    /// instant fire.
     pub(crate) fn new(configs: Vec<(u64, Option<u64>, String)>, mode: TimerClock) -> Self {
         let to_i64 = |ns: u64| i64::try_from(ns).unwrap_or(i64::MAX);
-        let mut timers: Vec<Timer> = configs
+        let list = configs
             .into_iter()
             .map(|(interval, delay, event_type)| Timer {
                 event_type,
@@ -84,9 +84,8 @@ impl Timers {
                 next_ns: None,
             })
             .collect();
-        timers.sort_by(|a, b| a.event_type.cmp(&b.event_type));
         Self {
-            list: timers,
+            list,
             mode,
             ..Self::default()
         }
@@ -149,7 +148,7 @@ impl Timers {
             t.next_ns = Some(at.saturating_add(t.interval_ns));
             fired.push((at, timer_event(&t.event_type, at)));
         }
-        // Stable: same instant, event type order.
+        // Stable: at one instant, as the program declares them.
         fired.sort_by_key(|(at, _)| *at);
         fired.into_iter().map(|(_, e)| e).collect()
     }

@@ -49,12 +49,12 @@
 //! gives the others). One that carries none has the time at which the page
 //! gives it.
 //!
-//! Windows, `.within()` and `timer()` go by the times of the events, not by
-//! the clock of the page: what is due at a time comes out when the page gives
-//! an event of that time or later. `finish()` ends the input: the time windows
-//! still open give what they hold, as at the end of the file that `varpulis
-//! simulate` reads. A page that does not call it gets what the times of its
-//! events have closed.
+//! Windows, joins, `.within()` and `timer()` go by the times of the events,
+//! not by the clock of the page: what is due at a time comes out when the page
+//! gives an event of that time or later. `finish()` ends the input: the time
+//! windows still open give what they hold, as at the end of the file that
+//! `varpulis simulate` reads. A page that does not call it gets what the times
+//! of its events have closed.
 //!
 //! ## What is left out
 //!

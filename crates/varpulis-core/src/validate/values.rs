@@ -18,14 +18,14 @@
 //! `x` is null or the event does not carry it. `x == null` and `x != null`
 //! are refused (E064): for an event without `x` they have no value, and a
 //! `.where()` drops the event; an outer join leaves out every field of a
-//! side with no match but its key, so `Payment.status == null` kept no
+//! side with no match but its key, so `Payment.status == null` holds for no
 //! unmatched order.
 
 use super::calls::{self, At, Use};
 use super::shapes::{Reads, Shapes};
 use super::{args, given, Severity, Validator};
 use crate::ast::{
-    Arg, BinOp, Expr, FollowedByClause, Program, SelectItem, Stmt, StreamOp, UnaryOp,
+    Arg, BinOp, Expr, FollowedByClause, Program, SelectItem, Stmt, StreamOp, StreamSource, UnaryOp,
 };
 use crate::span::Span;
 use crate::{arith, Value};
@@ -41,7 +41,16 @@ const COMPARED_WITH_NULL: &str = "E064";
 pub(super) fn check_program(v: &mut Validator, program: &Program) {
     let shapes = Shapes::of(program, &v.declared);
     for stmt in &program.statements {
+        if let Stmt::StreamDecl {
+            source: StreamSource::Join(clauses),
+            ops,
+            ..
+        } = &stmt.node
+        {
+            v.join_keys = super::join::keys_by_name(program, clauses, ops);
+        }
         statement(v, &shapes, &stmt.node, stmt.span);
+        v.join_keys.clear();
     }
 }
 
@@ -316,6 +325,31 @@ fn is_takes_null(v: &mut Validator, e: &Expr, span: Span) {
     );
 }
 
+/// What to write in place of a comparison of `tested` with `null`. A source
+/// of a join has no value on its own: its key says whether the match has an
+/// event of it.
+fn is_null(v: &Validator, tested: &Expr, is: &str) -> String {
+    let key = match tested {
+        Expr::Ident(source) => v.join_keys.iter().find(|(name, _)| name == source),
+        _ => None,
+    };
+    if let Some((source, key)) = key {
+        let field = args::render(&Expr::Member {
+            expr: Box::new(Expr::Ident(source.clone())),
+            member: key.clone(),
+        });
+        return format!(
+            "write `{field} {is} null`: `{source}` is a source of the join, and its key is null \
+             where the match has no event of it"
+        );
+    }
+    let written = args::render(tested);
+    format!(
+        "write `{written} {is} null`: `is` holds or fails on every event, and `{written} is null` \
+         holds when the event does not carry it"
+    )
+}
+
 /// The checks of `e`, read where `at` says, and of every expression it
 /// holds.
 fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
@@ -346,10 +380,10 @@ fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
             if matches!(op, BinOp::Eq | BinOp::NotEq)
                 && (matches!(**left, Expr::Null) || matches!(**right, Expr::Null))
             {
-                let written = if matches!(**right, Expr::Null) {
-                    args::render(left)
+                let tested = if matches!(**right, Expr::Null) {
+                    left
                 } else {
-                    args::render(right)
+                    right
                 };
                 let is = if *op == BinOp::Eq { "is" } else { "is not" };
                 v.emit_with_hint(
@@ -361,10 +395,7 @@ fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
                          `null` have no value, and a `.where()` drops the event",
                         args::render(e)
                     ),
-                    format!(
-                        "write `{written} {is} null`: `is` holds or fails on every event, and \
-                         `{written} is null` holds when the event does not carry it"
-                    ),
+                    is_null(v, tested, is),
                 );
             }
             if *op == BinOp::Is && !matches!(**right, Expr::Null) {

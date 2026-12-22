@@ -66,6 +66,18 @@ fn an_event_is_read_as_a_host_reads_it() {
             &[r#"{"event_type": "A", "v": 1, "timestamp": 5000}"#][..],
             json!([{"v": 1, "t": 5000}]),
         ),
+        // Two orders and their payments: 30 seconds later, and five minutes.
+        (
+            "stream S = join(Order, Payment)\n    .on(Order.id == Payment.id)\n    .window(1m)\n    \
+             .emit(id: Order.id, ms: Payment.timestamp - Order.timestamp)\n",
+            &[
+                r#"{"event_type": "Order", "ts": 1000, "id": 1}"#,
+                r#"{"event_type": "Payment", "ts": 31000, "id": 1}"#,
+                r#"{"event_type": "Order", "ts": 100000, "id": 2}"#,
+                r#"{"event_type": "Payment", "ts": 400000, "id": 2}"#,
+            ][..],
+            json!([{"id": 1, "ms": 30000}]),
+        ),
         // An object under `data` is a field like the others.
         (
             "stream S = A\n    .emit(v: v, d: data.v)\n",

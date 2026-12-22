@@ -408,22 +408,23 @@ Sessions { user: "u1" }
 Sessions { user: "u2" }
 
 example: stream Abandoned = AbandonedPayment
-says: Part 4, Negation (`NOT`): "Payment started but not completed", "The
-  deadline is judged in event time"; operators.md, Absence: "The end of a
-  replayed file releases the quiet types ... an absence whose deadline that
-  time has passed is raised, one whose deadline is later is not." p1 is
-  completed in time, p2 never (deadline 6m, input read to 7m), p3's
-  deadline (10m) is after the end. No order comes, so `UnconfirmedOrder`
-  gives nothing. Which clock releases an absence is told three ways (see
-  the report), so the fixture checks the result, not its feed.
+says: Part 4, Negation (`NOT`): "The deadline is judged in event time, on
+  the clock of the type that can cancel the run: the alert comes out with
+  the first `PaymentComplete` stamped past it, of any payment";
+  operators.md, Absence: "The end of a replayed file releases the quiet
+  types ... an absence whose deadline that time has passed is raised, one
+  whose deadline is later is not." p1 is completed in time, p2 never
+  (deadline 6m), and the deadlines of p3 (10m) and p4 (12m) are after the
+  end. No order comes, so `UnconfirmedOrder` gives nothing.
 events:
 @0s PaymentStart { payment_id: "p1" }
 @1m PaymentStart { payment_id: "p2" }
 @2m PaymentComplete { payment_id: "p1" }
 @5m PaymentStart { payment_id: "p3" }
-@7m PaymentComplete { payment_id: "p9" }
-expect:
-Abandoned { alert_type: "Abandoned", payment_id: "p2" }
+@7m PaymentStart { payment_id: "p4" }
+@8m PaymentComplete { payment_id: "p9" }
+=> Abandoned { alert_type: "Abandoned", payment_id: "p2" }
+end
 
 example: stream UploadThenSign = DocumentUploaded
 says: Part 4, Both, in Any Order: "There is no `AND(A, B)`: write one
@@ -518,13 +519,12 @@ UserAttacks { alert_type: "UserBruteForce", user: "u1", failures: 3 }
 UserAttacks { alert_type: "UserBruteForce", user: "u1", failures: 2 }
 
 example: stream EnrichedOrders = join(OrderEvent, CustomerEvent)
-engine: runtime
 says: Part 5, Basic Join: "The result gives each field under its source";
-  "A join runs `.where()`, `.select()`, `.emit()` and `.to()` on each
-  match"; joins.md, Writing a Join: "When an event comes, it is matched
-  with the latest event of each other source that has the same key value";
-  Window Interaction: "stamped at most that long before it". o3's customer
-  is 9.5 minutes old.
+  "A join runs `.where()`, `.select()`, `.emit()`, `.to()`, `.process()` and
+  `.alert()` on each match"; joins.md, Writing a Join: "When an event comes,
+  it is matched with the event of each other source that has the same key
+  value and that the join took last, among those the join holds within its
+  window". o3's customer is 9.5 minutes old.
 events:
 @0s CustomerEvent { id: "c1", name: "Alice" }
 @30s CustomerEvent { id: "c1", name: "Alicia" }
@@ -537,12 +537,12 @@ EnrichedOrders { order_id: "o1", customer_name: "Alicia", order_total: 50.0 }
 EnrichedOrders { order_id: "o2", customer_name: "Bob", order_total: 20.0 }
 
 example: stream FullOrderDetails = join(
-engine: runtime
 says: Part 5, Multi-Stream Join: "Each source has one key, and the
-  equalities link every source"; joins.md, Multi-Source Joins: "An event is
-  matched with the latest event of each other source that has its key
-  value: the join emits once all three have one within the window". o2 has
-  no shipment; the last invoice comes 20 minutes after o1's order.
+  equalities link every source"; "The three events of a match are all within
+  the window of one another"; joins.md, Multi-Source Joins: "The join emits
+  once all three have an event of the key, all within the window of one
+  another". o2 has no shipment; the last invoice comes 20 minutes after o1's
+  order.
 events:
 @0s OrderEvent { order_id: "o1" }
 @1m ShipmentEvent { order_id: "o1", carrier: "DHL" }

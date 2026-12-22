@@ -48,7 +48,7 @@ pub use types::{
 // Re-export internal types for use within the engine module
 use types::{RuntimeOp, RuntimeSource, StreamDefinition, WindowType};
 use varpulis_core::ast::{ConfigItem, Program, Stmt};
-use varpulis_core::validate::support::{check_engine_support, EngineSupport, JOIN_UNSUPPORTED};
+use varpulis_core::validate::support::{check_engine_support, EngineSupport};
 use varpulis_core::validate::ValidationResult;
 use varpulis_core::{time_range, Value};
 
@@ -117,9 +117,10 @@ pub struct Engine {
     pub(super) output_events_emitted: u64,
     /// Per-source watermark tracker for event-time processing
     pub(super) watermark_tracker: Option<PerSourceWatermarkTracker>,
-    /// Each input event type's clock: the latest timestamp read of that type.
-    /// Its first input event with a usable time starts it, even one that
-    /// every stream of the type drops for coming too late.
+    /// The clock of each input event type that a stream reads: the latest
+    /// timestamp read of that type. Its first input event with a usable time
+    /// starts it, even one that every stream of the type drops for coming
+    /// too late.
     /// A time window closes once the clocks of the types feeding it have
     /// passed its end (plus the out-of-orderness its stream declares), on any
     /// event of those types, not only one that reaches the window.
@@ -161,37 +162,23 @@ pub struct Engine {
     /// of a pass. A batch reads whether a pass closed anything from it
     /// (`dispatch::CloseGate`).
     pub(super) pass_closes: u64,
-    /// Where the pass under way stands with the patterns that time
-    /// completes (`dispatch::PassHold`).
-    pub(super) pass_hold: dispatch::PassHold,
     /// The types feeding the streams of the close order, each once, where
     /// a pass reads their clocks (`dispatch::WindowCloser`): worked out with
     /// the close order.
     pub(super) pass_sources: Vec<String>,
-    /// Whether a stream of the close order has a pattern that time
-    /// completes, which holds what a pass gives it (`dispatch::PassHold`):
-    /// worked out with the close order.
-    pub(super) pass_patterns: bool,
     /// The clock of each of `pass_sources`, read as a pass of several
     /// streams starts: no clock moves in a pass. Kept from one pass to the
     /// next so that a pass takes no allocation for them.
     pub(super) pass_clocks: Vec<Option<DateTime<Utc>>>,
-    /// By place in close order, whether the pattern of that stream has read
-    /// every type that holds its deadlines back
-    /// (`SaseEngine::awaits_an_unread_type`): once it has, it has while the
-    /// close order stands, since only a restore takes a type's clock back,
-    /// and a restore works the order out again. Empty while the close order
-    /// has no pattern that time completes (`pass_patterns`).
-    pub(super) patterns_read: Vec<bool>,
     /// What reaches each stream that declares `.allowed_lateness()`, which
     /// its clock waits for (`dispatch::Upstream`); `None` once the streams
     /// have changed, after a restore, and once a type that streams make gets
     /// a clock (`made_unclocked`). An input type is in it before it has a
     /// clock, and holds nothing back until then.
     pub(super) lateness_sources: Option<Arc<FxHashMap<String, dispatch::Upstream>>>,
-    /// Whether a batch may leave out the passes after its events that close
-    /// nothing (`dispatch::GateShape`), worked out with `window_close_order`
-    /// and forgotten with it.
+    /// What an event can make due itself, and which passes a batch may leave
+    /// out (`dispatch::GateShape`): worked out with `window_close_order`, and
+    /// forgotten with it and once a type is first read.
     pub(super) batch_gate_shape: Option<dispatch::GateShape>,
     /// The types that streams make, that a stream reads, and that
     /// `window_close_order` or `lateness_sources` left out for having no
@@ -258,11 +245,8 @@ impl Engine {
             closes: Vec::new(),
             pass_times: Vec::new(),
             pass_closes: 0,
-            pass_hold: dispatch::PassHold::Off,
             pass_sources: Vec::new(),
-            pass_patterns: false,
             pass_clocks: Vec::new(),
-            patterns_read: Vec::new(),
             lateness_sources: None,
             made_unclocked: rustc_hash::FxHashSet::default(),
             window_out_of_order: FxHashMap::default(),
@@ -409,8 +393,7 @@ impl Engine {
     /// line and column of each error in `source`, and so is what the engine
     /// does not run: an `import` (E100), a `context` (E101), a `timer()` it
     /// cannot fire as written (E102), an `.enrich()` (E103) and an
-    /// `.alert(webhook: ...)` (E104). A join, which `check` refuses (E105),
-    /// loads and runs.
+    /// `.alert(webhook: ...)` (E104).
     pub fn load_with_source(
         &mut self,
         source: &str,
@@ -462,13 +445,9 @@ impl Engine {
         Self::validate_hosted(source, program, &self.udf_registry.host_functions())
     }
 
-    /// Refuse what the engine does not run, by the check its hosts run. They
-    /// refuse a join (E105), which this engine runs.
+    /// Refuse what the engine does not run, by the check its hosts run.
     fn check_support(source: Option<&str>, program: &Program) -> Result<(), error::EngineError> {
-        let mut found = check_engine_support(program, EngineSupport::WITH_TIMERS);
-        found
-            .diagnostics
-            .retain(|d| d.code != Some(JOIN_UNSUPPORTED));
+        let found = check_engine_support(program, EngineSupport::WITH_TIMERS);
         Self::refuse_errors(source, &found)
     }
 
@@ -655,13 +634,19 @@ impl Engine {
         // them.
         let results = varpulis_core::validate::results::stream_results(program);
         let named = varpulis_core::validate::results::Results::Name;
+        let carried_names = varpulis_core::validate::join::carried_names(program);
+        let around = compilation::Around {
+            program,
+            carried_names: &carried_names,
+            topics: declared,
+        };
         for stmt in &program.statements {
             match &stmt.node {
                 Stmt::StreamDecl {
                     name, source, ops, ..
                 } => {
                     let given = results.get(name.as_str()).unwrap_or(&named);
-                    self.register_stream(name, source, ops, given, &declared)?;
+                    self.register_stream(name, source, ops, given, &around)?;
                 }
                 Stmt::EventDecl { name, fields, .. } => {
                     info!(
@@ -1026,6 +1011,7 @@ impl Engine {
             if let Some(join) = &stream.join_buffer {
                 c.filters_without_value += join.events_without_key();
                 c.late_events += join.late_events();
+                c.join_events_evicted += join.events_evicted();
             }
             if let Some(sase) = &stream.sase_engine {
                 c.runs_dropped += sase.total_runs_dropped;
@@ -1067,6 +1053,7 @@ impl Engine {
             if let Some(sase) = &mut stream.sase_engine {
                 sase.set_evaluator(std::sync::Arc::new(evaluator::ProgramExprEvaluator::new(
                     std::sync::Arc::clone(&functions),
+                    std::sync::Arc::clone(&stream.step_aliases),
                 )));
             }
         }
@@ -1107,7 +1094,7 @@ impl Engine {
     /// left is cut, and counts in [`LossCounters::calls_cut`]. Each event
     /// given to the engine is an input event, as is each result time gives:
     /// a time window or a session it closes, the matches a pattern's
-    /// absences complete at once.
+    /// absences complete at one deadline.
     pub fn set_event_budget(&mut self, budget: EvalBudget) {
         self.event_budget = budget;
     }
@@ -1205,19 +1192,23 @@ impl Engine {
         self.functions.keys().map(|s| s.as_str()).collect()
     }
 
-    /// Get all timer configurations for spawning timer tasks
+    /// The interval, the initial delay and the event type of each `timer()`
+    /// stream, in the order the program declares them: those due at one
+    /// instant fire in it.
     pub fn get_timers(&self) -> Vec<(u64, Option<u64>, String)> {
         let mut timers = Vec::new();
         for stream in self.streams.values() {
             if let RuntimeSource::Timer(config) = &stream.source {
-                timers.push((
+                let timer = (
                     config.interval_ns,
                     config.initial_delay_ns,
                     config.timer_event_type.clone(),
-                ));
+                );
+                timers.push((stream.declared, timer));
             }
         }
-        timers
+        timers.sort_by_key(|(declared, _)| *declared);
+        timers.into_iter().map(|(_, timer)| timer).collect()
     }
 
     /// Register a native scalar UDF.
@@ -1504,16 +1495,6 @@ impl Engine {
                 match cp.sase_states.get(name) {
                     Some(scp) => {
                         crate::sase_persistence::restore_placing(sase, scp, &placement);
-                        // Written before the pattern kept the clocks of the
-                        // types that hold its deadlines back: the latest
-                        // time the program read of each stands in for it.
-                        if scp.type_clocks_ms.is_none() {
-                            sase.seed_type_clocks(|ty| {
-                                cp.source_clocks
-                                    .get(ty)
-                                    .map(|ns| DateTime::from_timestamp_nanos(*ns))
-                            });
-                        }
                     }
                     None => sase.restore(&crate::persistence::SaseCheckpoint::default()),
                 }
@@ -1534,9 +1515,12 @@ impl Engine {
             (None, None) => {}
         }
 
+        // The types this program reads: a snapshot can hold the clock of
+        // another.
         self.source_clocks = cp
             .source_clocks
             .iter()
+            .filter(|(source, _)| self.router.get_routes(source).is_some())
             .map(|(source, ns)| (source.clone(), DateTime::from_timestamp_nanos(*ns)))
             .collect();
         // The readers of a type that streams make wait on the clock the
@@ -1603,7 +1587,7 @@ impl Engine {
     }
 
     /// Close every window and absence the clocks of the event types feeding
-    /// it have passed, as [`Self::process_batch_sync`] does after each event:
+    /// it have passed, as [`Self::process_batch_sync`] does before each event:
     /// with an idle grace set, a quiet type's clock has moved on too. What is
     /// emitted is collected like the output of a batch.
     pub fn flush_watermark_sync(&mut self) -> Result<(), error::EngineError> {
@@ -1631,13 +1615,12 @@ impl Engine {
     ///
     /// Every time window closes, and every absence, and every closure that ends
     /// its pattern under `.longest()` or `.subsets()`, whose deadline the
-    /// clocks have passed completes, a wait that an event behind the pattern's
-    /// own clock started included: the end of the input takes the clocks of the
-    /// types feeding a stream to the latest time read of them, or of the events
-    /// and results its pattern reads, the results the end gives included. No
-    /// `.watermark()` holds that back: nothing comes after the end of the
-    /// input. A wait whose deadline is later stays open, and holds nothing
-    /// back.
+    /// clocks have passed completes: the end of the input takes the clocks of
+    /// the types feeding a stream to the latest time read of them, or of the
+    /// events and results its pattern reads, the results the end gives
+    /// included. No `.watermark()` holds that back: nothing comes after the end
+    /// of the input. A wait whose deadline is later stays open, and holds
+    /// nothing back.
     ///
     /// The streams take the end one after another, upstream first: each reads
     /// what the streams above it give at the end in time order, closing before
@@ -1650,9 +1633,10 @@ impl Engine {
     /// event clock. What the end gives goes out in time order too, and at one
     /// instant, the streams read it and the output takes it in the order the
     /// clock gives it: one close after another, the one due first before the
-    /// others, upstream first among those due together, and what each gives
-    /// breadth first through the streams below; but below a time window whose
-    /// events go on, two closes of one instant can come the other way round.
+    /// others, among those due together upstream first, then as the program
+    /// declares the streams, and what each gives breadth first through the
+    /// streams below; but below a time window whose events go on, two closes
+    /// of one instant can come the other way round.
     /// What a stream does through `.process()` with what it reads at the end
     /// happens as it reads, stream by stream, each in time order.
     ///
@@ -1671,6 +1655,8 @@ impl Engine {
     /// Beyond-lateness events routed there instead of being dropped. VPL
     /// cannot populate this yet (a `.side_output()` clause is a tracked
     /// follow-up); exposed so embedding hosts and tests can configure it.
+    /// A stream with no `.allowed_lateness()` has no such config, nor has a
+    /// join, which drops by itself what comes too late for it.
     pub fn set_late_data_side_output(&mut self, stream: &str, side_output: &str) {
         if let Some(cfg) = self.late_data_configs.get_mut(stream) {
             cfg.side_output_stream = Some(side_output.to_string());

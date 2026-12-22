@@ -44,6 +44,11 @@ pub struct SequenceContext {
     pub captured: FxHashMap<String, Event>,
     /// Previous event in sequence (accessible as $)
     pub previous: Option<Event>,
+    /// The aliases of the pattern whose step is judged: one under which no
+    /// event is captured has no value, whatever the event at hand carries.
+    /// `None` outside a step's condition.
+    #[doc(hidden)]
+    pub aliases: Option<std::sync::Arc<[String]>>,
 }
 
 /// PERF: Static empty context for read-only operations (avoids allocation)
@@ -74,6 +79,14 @@ impl SequenceContext {
         } else {
             self.captured.get(alias)
         }
+    }
+
+    /// Whether `name` is an alias of the pattern whose step is judged.
+    #[inline]
+    pub(crate) fn is_alias(&self, name: &str) -> bool {
+        self.aliases
+            .as_ref()
+            .is_some_and(|aliases| aliases.iter().any(|alias| alias == name))
     }
 }
 

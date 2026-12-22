@@ -405,12 +405,7 @@ fn firsts_of_fields<'a>(expr: &'a Expr, out: &mut Vec<(&'a str, &'a str, &'a str
 /// after the last step read the match, outside `.aggregate()` and
 /// `.having()`, whose `first(x)` is the window's.
 fn check_first_of_field(v: &mut Validator, sequence: &Sequence<'_>) {
-    let aliases: Vec<&str> = sequence
-        .steps
-        .iter()
-        .filter(|s| !s.negated)
-        .filter_map(|s| s.alias)
-        .collect();
+    let aliases = names_of(&sequence.steps);
     if aliases.is_empty() {
         return;
     }
@@ -460,6 +455,88 @@ fn check_steps(v: &mut Validator, steps: &[Step<'_>]) {
     }
 }
 
+/// Whether `root.k` in a condition of step `i` reads the event a step took
+/// under the alias `root`: an earlier step's, but for a `.not()` clause the
+/// step's that ends the match, or its own in a closure.
+fn reads_alias(steps: &[Step<'_>], i: usize, root: &str) -> bool {
+    let step = &steps[i];
+    steps[..i]
+        .iter()
+        .any(|s| s.binds(root) && !(step.negated && s.ends_run))
+        || (step.closure && step.alias == Some(root))
+}
+
+/// The aliases of a stream's sequence, or of the named pattern it reads,
+/// each the name of a step's event. Empty for a stream with neither.
+pub(super) fn step_names<'a>(
+    program: &'a Program,
+    source: &'a StreamSource,
+    ops: &'a [StreamOp],
+) -> Vec<&'a str> {
+    names_of(&stream_steps(program, source, ops, &[], Span::default()).steps)
+}
+
+/// The aliases `steps` bind.
+fn names_of<'a>(steps: &[Step<'a>]) -> Vec<&'a str> {
+    steps
+        .iter()
+        .filter(|s| !s.negated)
+        .filter_map(|s| s.alias)
+        .collect()
+}
+
+/// The aliases of a stream's sequence, or of the named pattern it reads,
+/// that name a step's event and nothing else in the conditions of the steps.
+///
+/// `alias.k` in a condition has then no value while the step has taken no
+/// event, whatever the event at hand carries: an object of that name, or a
+/// field `alias.k`. Left out is an alias that a condition reads where no step
+/// has bound it yet: `check` takes it there for a field of the event at hand,
+/// which declares it, and refuses it otherwise (E039).
+#[doc(hidden)]
+pub fn step_aliases<'a>(
+    program: &'a Program,
+    source: &'a StreamSource,
+    ops: &'a [StreamOp],
+) -> Vec<&'a str> {
+    let inline = stream_steps(program, source, ops, &[], Span::default());
+    let mut aliases = names_of(&inline.steps);
+    if aliases.is_empty() {
+        return aliases;
+    }
+    let mut fields = roots_read_as_fields(&inline.steps);
+    // The conditions of a named pattern are in its declaration.
+    if let StreamSource::Ident(name) = source {
+        if let Some(steps) =
+            pattern_expr(program, name).and_then(|e| pattern_steps(e, Span::default()))
+        {
+            fields.extend(roots_read_as_fields(&steps));
+        }
+    }
+    aliases.retain(|alias| !fields.contains(alias));
+    aliases
+}
+
+/// The names a condition of `steps` reads a member of where no step has
+/// taken an event under them.
+fn roots_read_as_fields<'a>(steps: &[Step<'a>]) -> Vec<&'a str> {
+    let mut fields = Vec::new();
+    for (i, step) in steps.iter().enumerate() {
+        let conditions = step
+            .filter
+            .into_iter()
+            .chain(step.moved.iter().map(|&(e, _)| e));
+        for condition in conditions {
+            fields.extend(
+                sorted_roots(condition)
+                    .into_iter()
+                    .filter(|root| !reads_alias(steps, i, root)),
+            );
+        }
+    }
+    fields
+}
+
 /// What a condition of step `i` may read as `z.k`: an alias an earlier step
 /// binds, its own alias in a closure, or a field `z` of its own event.
 /// Refused: the step's own alias elsewhere (never bound while the step is
@@ -487,17 +564,13 @@ fn check_condition(
     for root in sorted_roots(condition) {
         let is_field = v.declared.field(step.event_type, root).is_some();
         let ends_run = |s: &Step<'_>| s.binds(root) && s.ends_run;
-        let bound = |s: &Step<'_>| s.binds(root) && !(step.negated && s.ends_run);
-        if is_field || steps[..i].iter().any(bound) {
+        if is_field || reads_alias(steps, i, root) {
             continue;
         }
         if moved && steps.iter().any(|s| s.binds(root)) {
             continue;
         }
         let own = step.alias == Some(root);
-        if own && step.closure {
-            continue;
-        }
         let (severity, code, why, hint) = if own {
             (
                 Severity::Error,
@@ -985,24 +1058,28 @@ pub(super) fn check_pattern_decl(v: &mut Validator, expr: &SasePatternExpr, span
             pattern_misread(v, name, span);
         }
     }
-    // In order for a sequence only: the branches of an `and` or an `or`
-    // bind no alias for each other.
-    if let SasePatternExpr::FollowedBy(_) | SasePatternExpr::Seq(_) = expr {
-        let steps: Vec<Step<'_>> = items
-            .iter()
-            .map(|i| Step {
-                event_type: i.event_type.trim_start_matches('!'),
-                alias: i.alias.as_deref(),
-                closure: matches!(i.kleene, Some(KleeneOp::Plus | KleeneOp::Star)),
-                negated: i.event_type.starts_with('!'),
-                ends_run: false,
-                filter: i.filter.as_ref(),
-                moved: Vec::new(),
-                span,
-            })
-            .collect();
+    if let Some(steps) = pattern_steps(expr, span) {
         check_steps(v, &steps);
     }
+}
+
+/// The steps of a pattern that is a sequence, with their conditions. `None`
+/// for an `and` or an `or`, whose branches bind no alias for each other.
+fn pattern_steps(expr: &SasePatternExpr, span: Span) -> Option<Vec<Step<'_>>> {
+    let (SasePatternExpr::FollowedBy(_) | SasePatternExpr::Seq(_)) = expr else {
+        return None;
+    };
+    let steps = expr.items().into_iter().map(|i| Step {
+        event_type: i.event_type.trim_start_matches('!'),
+        alias: i.alias.as_deref(),
+        closure: matches!(i.kleene, Some(KleeneOp::Plus | KleeneOp::Star)),
+        negated: i.event_type.starts_with('!'),
+        ends_run: false,
+        filter: i.filter.as_ref(),
+        moved: Vec::new(),
+        span,
+    });
+    Some(steps.collect())
 }
 
 /// Streams that read each other in a circle would pass an event round it

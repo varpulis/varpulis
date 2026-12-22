@@ -2356,17 +2356,24 @@ fn lateness_is_refused_on_a_stream_that_reads_what_a_stream_emits() {
             format!("{filters}stream S = merge(W, B)\n    .allowed_lateness(1s)\n    .emit(x: x)\n"),
             true,
         ),
+        // On a join, it is how far behind the join reads the clocks of its
+        // sources, whatever they are.
         (
             "a join branch",
             format!(
                 "{filters}stream S = join(W, B)\n    .on(W.x == B.x)\n    .window(1m)\n    \
                  .allowed_lateness(1s)\n    .emit(x: W.x)\n"
             ),
-            true,
+            false,
         ),
-        // A join reads a source with no operator at the event type it
-        // reads, and the lateness drops a late event of it (N3 of the
-        // recheck of #333).
+        (
+            "a join branch that emits",
+            format!(
+                "{emits}stream S = join(W, B)\n    .on(W.x == B.x)\n    .window(1m)\n    \
+                 .allowed_lateness(1s)\n    .emit(x: W.x)\n"
+            ),
+            false,
+        ),
         (
             "a join branch with no operator",
             "stream W = A\nstream S = join(W, B)\n    .on(W.x == B.x)\n    .window(1m)\n    \
@@ -2386,7 +2393,7 @@ fn lateness_is_refused_on_a_stream_that_reads_what_a_stream_emits() {
             "stream S = join(W, B)\n    .on(W.x == B.x)\n    .window(1m)\n    \
              .allowed_lateness(1s)\n    .emit(x: W.x)\nstream W = A\n"
                 .to_string(),
-            true,
+            false,
         ),
         (
             "no stream",
@@ -2408,10 +2415,9 @@ fn lateness_is_refused_on_a_stream_that_reads_what_a_stream_emits() {
 }
 
 /// H33, H34, H35: a join is keyed as the engine reads it, or refused
-/// (E016). The engine kept one field per source, the last one written,
-/// dropped every other term of `.on()`, keyed a join with no `.on()` by
-/// `symbol`, guessed a key for a source with none, never read the name of
-/// an inline clause, and gave the events of one type to one source only.
+/// (E016): equalities between a field of two sources, joined by `and`, each
+/// source with one field and every source linked, and each event read by one
+/// source. The refusal says what the join would lack.
 #[test]
 fn a_join_is_keyed_as_the_engine_reads_it_or_refused() {
     const STREAMS: &str = "stream L = LeftEvent\nstream R = RightEvent\nstream C = ThirdEvent\n\
@@ -2468,13 +2474,14 @@ fn a_join_is_keyed_as_the_engine_reads_it_or_refused() {
              stream RightEvent = RightEvent.on(LeftEvent.key == RightEvent.key)\n)\n    \
              .window(1m)\n"
                 .to_string(),
-            "the engine does not read a join clause's own `.on()`",
+            "`RightEvent.on(LeftEvent.key == RightEvent.key)` inside a join: one `.on()`, after \
+             the join, keys all its sources",
         ),
         (
             "stream J = join(\n    stream LeftEvent = LeftEvent.on(order_id),\n    \
              stream RightEvent = RightEvent.on(order_id)\n)\n    .window(1m)\n"
                 .to_string(),
-            "a join clause's own `.on()`",
+            "`LeftEvent.on(order_id)` inside a join: one `.on()`",
         ),
         // H35: two plain sources of one type.
         (
@@ -2496,13 +2503,11 @@ fn a_join_is_keyed_as_the_engine_reads_it_or_refused() {
                 .to_string(),
             "`Order` in `.on()` could be `A` or `B`",
         ),
-        // The event type of a stream declared below: the engine has not
-        // loaded it when it loads the join.
+        // A path inside a field.
         (
-            "stream J = join(L, R)\n    .on(LeftEvent.k == R.k)\n    .window(1m)\n\
-             stream L = LeftEvent\nstream R = RightEvent\n"
-                .to_string(),
-            "`LeftEvent` in `.on()` is not a source of this join",
+            join("L, R", "    .on(L.source.ip == R.source.ip)\n"),
+            "`L.source.ip == R.source.ip` in `.on()` is not an equality between a field of two \
+             sources",
         ),
         // `.on()` keys nothing outside a join.
         (
@@ -2510,16 +2515,15 @@ fn a_join_is_keyed_as_the_engine_reads_it_or_refused() {
                 .to_string(),
             "`.on()` keys a join, and this stream reads none",
         ),
-        // H36: what the engine skipped after a join, or ran on each match
-        // alone.
+        // H36: an operator a join does not run on its matches.
         (
             join("L, R", "    .on(L.k == R.k)\n    .aggregate(n: count())\n")
                 .replace(".emit(n: L.n)", ".emit(n: n)"),
-            "`.aggregate()` on a join: it aggregates each match alone",
+            "`.aggregate()` on a join: it would aggregate each match alone",
         ),
         (
             join("L, R", "    .on(L.k == R.k)\n    .print(L.n)\n"),
-            "`.print()` on a join: the engine skips it after a join",
+            "`.print()` on a join: a join does not run it",
         ),
         (
             join("L, R", "    .on(L.k == R.k)\n    .log(message: \"x\")\n"),
@@ -2586,6 +2590,39 @@ fn a_join_is_keyed_as_the_engine_reads_it_or_refused() {
     if has_code(&validate_vpl(windowed), "E016") {
         failures.push(format!("{windowed}\nshould be accepted"));
     }
+    // Each names the operators a join runs, all six.
+    let (_, hint) = hint_of(&join("L, R", "    .on(L.k == R.k)\n    .print(L.n)\n"));
+    let six = "a join runs `.where()`, `.select()`, `.emit()`, `.to()`, `.process()` and \
+               `.alert()` on each match; for another operator, read the join from another stream";
+    if hint != six {
+        failures.push(format!("print on a join: {hint}"));
+    }
+    // The hint on a path inside a field writes the streams that emit it
+    // under a name, and the join of them, which the validator accepts.
+    let path = "stream J = join(Auth, Flow)\n    .on(Auth.source.ip == Flow.source.ip)\n    \
+                .window(1m)\n    .emit(user: Auth.user)\n";
+    let (_, hint) = hint_of(path);
+    for write in [
+        "`stream AuthIp = Auth.emit(ip: source.ip, ...)`",
+        "`stream FlowIp = Flow.emit(ip: source.ip, ...)`",
+        "join `AuthIp` and `FlowIp` in place of `Auth` and `Flow`: `.on(AuthIp.ip == FlowIp.ip)`",
+    ] {
+        if !hint.contains(write) {
+            failures.push(format!("{path}\nshould say {write}: {hint}"));
+        }
+    }
+    let written = "stream AuthIp = Auth.emit(ip: source.ip, user: user)\n\
+                   stream FlowIp = Flow.emit(ip: source.ip)\n\
+                   stream J = join(AuthIp, FlowIp)\n    .on(AuthIp.ip == FlowIp.ip)\n    \
+                   .window(1m)\n    .emit(user: AuthIp.user)\n";
+    if !has_no_errors(&validate_vpl(written)) {
+        failures.push(format!("{written}\nshould be accepted"));
+    }
+    // A name the program has is not given again.
+    let (_, hint) = hint_of(&format!("event AuthIp:\n    ip: str\n\n{path}"));
+    if !hint.contains("`stream AuthIp2 = Auth.emit(ip: source.ip, ...)`") {
+        failures.push(format!("AuthIp is taken: {hint}"));
+    }
     let accepted = [
         join("L, R", "    .on(L.k == R.k)\n"),
         join("L, R", "    .on(R.k == L.k)\n"),
@@ -2602,9 +2639,13 @@ fn a_join_is_keyed_as_the_engine_reads_it_or_refused() {
         "stream J = join(LeftEvent, RightEvent)\n    .on(LeftEvent.k == RightEvent.k)\n    \
          .window(1m)\n    .emit(n: LeftEvent.n)\n"
             .to_string(),
-        // A stream declared below, named as `join(...)` names it.
+        // A stream declared below, named as `join(...)` names it, or as the
+        // event type it reads.
         "stream J = join(L, R)\n    .on(L.k == R.k)\n    .window(1m)\n    .emit(n: L.n)\n\
          stream L = LeftEvent\nstream R = RightEvent\n"
+            .to_string(),
+        "stream J = join(L, R)\n    .on(LeftEvent.k == R.k)\n    .window(1m)\n    \
+         .emit(n: LeftEvent.n)\nstream L = LeftEvent\nstream R = RightEvent\n"
             .to_string(),
         // Two sources of one type through operators: routed by their names.
         "stream A = Order.where(x > 0)\nstream B = Order.where(x < 0)\nstream J = join(A, B)\n    \
@@ -2623,9 +2664,186 @@ fn a_join_is_keyed_as_the_engine_reads_it_or_refused() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n---\n"));
 }
 
+/// An outer join has two sources, a side it keeps and the other: one of more
+/// is refused (E016), and the hint writes the streams that join each source
+/// after the second to the result before it. An inner join takes any number.
+#[test]
+fn an_outer_join_has_two_sources() {
+    let refusal = |vpl: &str| {
+        let program = parse(vpl).unwrap_or_else(|e| panic!("{vpl}: {e}"));
+        validate(vpl, &program)
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| {
+                assert_eq!(d.code, Some("E016"), "{vpl}: {}", d.message);
+                (d.message, d.hint.unwrap_or_default())
+            })
+            .collect::<Vec<(String, String)>>()
+    };
+    let three = |kind: &str| {
+        format!(
+            "stream Shipped = {kind}(Order, Payment, Shipment)\n    \
+             .on(Order.id == Payment.id and Payment.id == Shipment.id)\n    .window(1h)\n    \
+             .emit(id: Order.id)\n"
+        )
+    };
+    let two = "an outer join has two sources: join the third to the result";
+    for kind in ["left_join", "right_join", "full_join"] {
+        assert_eq!(
+            refusal(&three(kind)),
+            [(
+                two.to_string(),
+                format!(
+                    "write `stream OrderPayment = {kind}(Order, Payment)...`, then `stream \
+                     Shipped = {kind}(OrderPayment, Shipment)...`"
+                )
+            )],
+            "{kind}"
+        );
+        // What the hint says to write, whole.
+        let chained = format!(
+            "stream OrderPayment = {kind}(Order, Payment)\n    .on(Order.id == Payment.id)\n    \
+             .window(1h)\n    .emit(id: id, paid: Payment.paid)\n\
+             stream Shipped = {kind}(OrderPayment, Shipment)\n    \
+             .on(OrderPayment.id == Shipment.id)\n    .window(1h)\n    \
+             .emit(id: id, paid: OrderPayment.paid, carrier: Shipment.carrier)\n"
+        );
+        assert!(refusal(&chained).is_empty(), "{kind}");
+    }
+    assert!(refusal(&three("join")).is_empty());
+    // A name the program has is not given again, whether it declares it or
+    // reads it.
+    let declared = ["Order", "Payment", "Shipment", "OrderPayment"]
+        .map(|name| format!("event {name}:\n    id: str\n\n"));
+    for taken in [
+        declared.concat(),
+        "stream Others = OrderPayment.emit(id: id)\n".to_string(),
+    ] {
+        let hint = &refusal(&format!("{taken}{}", three("left_join")))[0].1;
+        assert_eq!(
+            hint,
+            "write `stream OrderPayment2 = left_join(Order, Payment)...`, then `stream Shipped = \
+             left_join(OrderPayment2, Shipment)...`",
+            "{taken}"
+        );
+    }
+    // A `full_join` keyed by two names has its key on one side or on the
+    // other: the first join gives one from both.
+    let two_names = |kind: &str| three(kind).replace("Payment.id", "Payment.order");
+    assert_eq!(
+        refusal(&two_names("full_join")),
+        [(
+            two.to_string(),
+            "write `stream OrderPayment = full_join(Order, Payment)...`, then `stream Shipped = \
+             full_join(OrderPayment, Shipment)...`; the key of the first is on one side or on the \
+             other: end it with `.emit(id: coalesce(Order.id, Payment.order), ...)`"
+                .to_string()
+        )]
+    );
+    assert!(!refusal(&two_names("left_join"))[0].1.contains("coalesce"));
+    let chained = "stream OrderPayment = full_join(Order, Payment)\n    \
+                   .on(Order.id == Payment.order)\n    .window(1h)\n    \
+                   .emit(id: coalesce(Order.id, Payment.order), paid: Payment.paid)\n\
+                   stream Shipped = full_join(OrderPayment, Shipment)\n    \
+                   .on(OrderPayment.id == Shipment.id)\n    .window(1h)\n    \
+                   .emit(id: coalesce(OrderPayment.id, Shipment.id))\n";
+    assert!(refusal(chained).is_empty(), "{chained}");
+    let four = "stream J = left_join(A, B, C, D)\n    \
+                .on(A.k == B.k and B.k == C.k and C.k == D.k)\n    .window(1m)\n    \
+                .emit(k: A.k)\n";
+    assert_eq!(
+        refusal(four),
+        [(
+            two.to_string(),
+            "write `stream AB = left_join(A, B)...`, then `stream ABC = left_join(AB, C)...`, \
+             then join `D` to that result in turn"
+                .to_string()
+        )]
+    );
+}
+
+/// A key that the declared type of a source's events does not have gets the
+/// warning it gets in `.partition_by()` (W035), at the `.on()`: the source is
+/// that type, or a stream that only filters it, by either name. `timestamp`
+/// is the time of the event, which every event has; and what an undeclared
+/// type or another stream has is not known.
+#[test]
+fn a_key_its_source_does_not_declare_gets_a_warning() {
+    let types = "event Order:\n    id: int\n    amount: float\n\n\
+                 event Payment:\n    order: int\n\n";
+    let warned = |vpl: &str| -> Vec<(String, String)> {
+        let vpl = format!("{types}{vpl}");
+        let program = parse(&vpl).unwrap_or_else(|e| panic!("{vpl}: {e}"));
+        let result = validate(&vpl, &program);
+        let at = vpl.find(".on(").unwrap_or(0);
+        let found = result.diagnostics.into_iter();
+        found
+            .map(|d| {
+                assert_eq!(d.code, Some("W035"), "{vpl}: {}", d.message);
+                assert_eq!(d.severity, Severity::Warning, "{vpl}");
+                assert!(
+                    d.span.start <= at + 1 && d.span.end > at,
+                    "{vpl}: {:?}",
+                    d.span
+                );
+                (d.message, d.hint.unwrap_or_default())
+            })
+            .collect()
+    };
+    let join = |above: &str, source: &str, on: &str| {
+        format!(
+            "{above}stream J = join({source}, Payment)\n    .on({on} == Payment.order)\n    \
+             .window(1m)\n    .emit(amount: {source}.amount)\n"
+        )
+    };
+    let big = "stream Big = Order.where(amount > 5.0)\n";
+    let expected = [(
+        "unknown field 'idd' in .on()".to_string(),
+        "available fields of 'Order': id, amount; did you mean 'id'?".to_string(),
+    )];
+    assert_eq!(warned(&join("", "Order", "Order.idd")), expected);
+    assert_eq!(warned(&join(big, "Big", "Big.idd")), expected);
+    assert_eq!(warned(&join(big, "Big", "Order.idd")), expected);
+    for known in [
+        join("", "Order", "Order.id"),
+        join("", "Order", "Order.timestamp"),
+        join(big, "Big", "Order.id"),
+        join(
+            "stream Named = Order.emit(idd: id, amount: amount)\n",
+            "Named",
+            "Named.idd",
+        ),
+    ] {
+        assert!(warned(&known).is_empty(), "{known}");
+    }
+}
+
+/// `Order.timestamp` is the time of the event the join read, as
+/// `a.timestamp` is in a sequence: an event type that does not declare the
+/// field has it all the same.
+#[test]
+fn the_time_of_an_event_is_no_undeclared_field() {
+    let types = "event Order:\n    id: int\n\nevent Payment:\n    id: int\n\n";
+    let join = "stream J = join(Order, Payment)\n    .on(Order.id == Payment.id)\n    \
+                .window(1m)\n    .where(Payment.timestamp > Order.timestamp)\n    \
+                .emit(ms: Payment.timestamp - Order.timestamp)\n";
+    let sequence =
+        "stream S = Order as a -> Payment as b\n    .where(b.timestamp > a.timestamp)\n    \
+                    .within(1m)\n    .emit(ms: b.timestamp - a.timestamp)\n";
+    for read in [join, sequence] {
+        let d = validate_vpl(&format!("{types}{read}"));
+        assert!(d.is_empty(), "{read}: {d:?}");
+        let other = format!("{types}{}", read.replace(".timestamp", ".stamp"));
+        assert!(has_warning(&validate_vpl(&other), "W034"), "{other}");
+    }
+}
+
 /// `x == null`, `null == x` and `x != null` are refused (E064): for an
 /// event that does not carry `x` they have no value, and a `.where()`
-/// dropped it. `is null` holds for it.
+/// drops it. `is null` holds for it. A source of a join has no value on its
+/// own: the hint names its key, which is null where the match has no event
+/// of it.
 #[test]
 fn comparing_with_null_is_refused() {
     for (vpl, hint) in [
@@ -2648,6 +2866,23 @@ fn comparing_with_null_is_refused() {
         (
             "stream S = A\n    .emit(v: if x != null then x else 0)\n",
             "write `x is not null`",
+        ),
+        (
+            "stream S = left_join(Order, Payment)\n    .on(Order.id == Payment.order)\n    \
+             .window(1m)\n    .where(Payment == null)\n    .emit(id: Order.id)\n",
+            "write `Payment.order is null`: `Payment` is a source of the join, and its key is \
+             null where the match has no event of it",
+        ),
+        (
+            "stream Paid = Payment.where(ok)\nstream S = left_join(Order, Paid)\n    \
+             .on(Order.id == Payment.order)\n    .window(1m)\n    \
+             .emit(id: Order.id, paid: null != Payment)\n",
+            "write `Payment.order is not null`",
+        ),
+        (
+            "stream S = left_join(Order, Payment)\n    .on(Order.id == Payment.order)\n    \
+             .window(1m)\n    .where(amount == null)\n    .emit(id: Order.id)\n",
+            "write `amount is null`",
         ),
         (
             "fn f(x: int) -> bool:\n    return x == null\n",
@@ -2674,7 +2909,8 @@ fn comparing_with_null_is_refused() {
 
 /// The second name of a join's source, which the result reads as its own,
 /// is the event type or stream its stream reads, where `.on()` takes that
-/// name for this source alone (J1).
+/// name for this source alone (J1). A stream that reads several events, a
+/// sequence in each way to write it, has none; one of a single step has one.
 #[test]
 fn a_join_source_has_a_second_name_where_on_takes_it_for_it_alone() {
     use varpulis_core::ast::{Stmt, StreamSource};
@@ -2725,13 +2961,110 @@ fn a_join_source_has_a_second_name_where_on_takes_it_for_it_alone() {
     ] {
         assert_eq!(names(vpl), expected, "{vpl}");
     }
+    let join = "stream J = join(Paid, Shipment)\n    .on(Paid.id == Shipment.id)\n    \
+                .window(1m)\n";
+    let one_step = format!("stream Paid = Payment as p\n    .where(p.amount > 5)\n{join}");
+    assert_eq!(names(&one_step), [some("Payment"), None]);
+    for sequence in [
+        "Order as o -> Payment as p",
+        "Order -> Payment",
+        "Order where amount > 1 as o -> Payment as p",
+        "all Order as os -> Payment as p",
+        "sequence(o: Order, p: Payment)",
+    ] {
+        let paid = format!("stream Paid = {sequence}\n    .within(1h)\n{join}");
+        assert_eq!(names(&paid), [None, None], "{paid}");
+    }
+}
+
+/// The names a join asks of each of its sources: those the events of a
+/// stream that gives matches as they are have fields under. A stream that
+/// makes events of its own gives none.
+#[test]
+fn a_stream_that_gives_matches_as_they_are_carries_their_names() {
+    let program = "pattern P = Login as l -> Badge as b within 1m\n\
+                   stream Big = Order.where(amount > 5)\n\
+                   stream Raw = join(Big, Payment)\n    .on(Big.id == Payment.id)\n    \
+                   .window(1m)\n    .where(Payment.ok)\n\
+                   stream Kept = Raw.where(amount > 7)\n\
+                   stream Seq = Card as c -> Raw as m\n    .within(1m)\n\
+                   stream Named = P\n\
+                   stream All = merge(Kept, Seq, Visit)\n    .window(5m)\n\
+                   stream Given = Raw.emit(id: id)\n\
+                   stream Counted = Raw.window(1m).aggregate(n: count())\n\
+                   stream Twice = join(All, Named)\n    .on(All.id == Named.l_id)\n    \
+                   .window(1m)\n    .emit(id: id)\n";
+    let parsed = parse(program).unwrap();
+    let carried = varpulis_core::validate::join::carried_names(&parsed);
+    for (stream, names) in [
+        ("Raw", &["Big", "Order", "Payment"][..]),
+        ("Kept", &["Big", "Order", "Payment"]),
+        ("Seq", &["c", "m"]),
+        ("Named", &["b", "l"]),
+        ("All", &["Big", "Order", "Payment", "c", "m"]),
+        ("Big", &[]),
+        ("Given", &[]),
+        ("Counted", &[]),
+        ("Twice", &[]),
+        ("Order", &[]),
+    ] {
+        let carried: Vec<String> = carried(stream).into_iter().collect();
+        assert_eq!(carried, names, "{stream}");
+    }
+}
+
+/// The aliases a step's condition reads as the pattern's, whatever its event
+/// carries: all of them, but one a condition reads before a step binds it,
+/// which `check` takes there for a field its event declares (E039).
+#[test]
+fn a_step_reads_an_alias_as_the_patterns_but_where_check_takes_it_for_a_field() {
+    use varpulis_core::ast::Stmt;
+    let types = "event Order:\n    k: str\n    payment: map\n\n\
+                 event Refund:\n    k: str\n    payment: map\n\n\
+                 event Payment:\n    k: str\n\n";
+    let aliases = |stream: &str| -> Vec<String> {
+        let vpl = format!("{types}{stream}");
+        let program = parse(&vpl).unwrap_or_else(|e| panic!("{vpl}: {e}"));
+        assert!(has_no_errors(&validate_vpl(&vpl)), "{vpl}");
+        let Some(Stmt::StreamDecl { source, ops, .. }) = program.statements.last().map(|s| &s.node)
+        else {
+            panic!("no stream last: {vpl}");
+        };
+        varpulis_core::validate::names::step_aliases(&program, source, ops)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    };
+    for stream in [
+        "stream S = Order as order -> Payment where k == order.k as payment\n    .within(1m)\n",
+        "stream S = Order as order -> Payment as payment\n    .not(Refund where k == order.k)\n    \
+         .within(1m)\n",
+        "pattern P = Order as order -> Payment where k == order.k as payment within 1m\n\
+         stream S = P\n    .emit(k: order.k)\n",
+        "stream S = sequence(order: Order, payment: Payment)\n    .within(1m)\n",
+    ] {
+        assert_eq!(aliases(stream), ["order", "payment"], "{stream}");
+    }
+    // `payment.k` where no step has bound `payment` yet, in the first step
+    // and in a `.not()`: the field of the order's or the refund's own event.
+    for stream in [
+        "stream S = Order where payment.k == \"x\" as order -> Payment as payment\n    \
+         .within(1m)\n",
+        "stream S = Order as order -> Payment as payment\n    \
+         .not(Refund where payment.k == order.k)\n    .within(1m)\n",
+        "pattern P = Order where payment.k == \"x\" as order -> Payment as payment within 1m\n\
+         stream S = P\n    .emit(k: order.k)\n",
+    ] {
+        assert_eq!(aliases(stream), ["order"], "{stream}");
+    }
+    assert!(aliases("stream S = Order.where(amount > 5)\n").is_empty());
 }
 
 /// R1 of the recheck of #334: the result of a join gives a source's fields
 /// under the names `.on()` takes for it, and a name `.on()` refuses as
-/// ambiguous is refused after the join too (E016). With `Pp = Payment`
-/// next to `Pd = Payment.where(...)`, `Payment.amount` was `Pp`'s, and
-/// with two derived readings it was always left out.
+/// ambiguous is refused after the join too (E016): with `Pp = Payment` next
+/// to `Pd = Payment.where(...)`, or with two derived readings, no field is
+/// `Payment.amount`.
 #[test]
 fn a_name_the_on_refuses_is_refused_in_the_result_too() {
     let join = |above: &str, emit: &str| {
@@ -2787,10 +3120,11 @@ fn a_name_the_on_refuses_is_refused_in_the_result_too() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// L11: a join reads a source with no operator at the event type it reads,
-/// so that source's own `.watermark()` and `.allowed_lateness()` never
-/// reached the join. Each is refused (E024); on the join, or on a source
-/// with an operator, they apply.
+/// L11: a source with no operator gives the join the events it reads as they
+/// come, so its own `.watermark()` and `.allowed_lateness()` would say nothing
+/// of the join. Each is refused (E024), whether the source is declared above
+/// the join or below it; on the join, or on a source with an operator, they
+/// apply.
 #[test]
 fn a_setting_of_a_join_source_with_no_operator_is_refused() {
     let join = |source: &str, settings: &str| {
@@ -2810,6 +3144,17 @@ fn a_setting_of_a_join_source_with_no_operator_is_refused() {
             "a lateness on a plain source",
             join("stream O = Order\n    .allowed_lateness(5s)\n", ""),
             Some("`.allowed_lateness()` on `O` would not apply to this join"),
+        ),
+        (
+            "a watermark on a plain source declared below",
+            format!(
+                "{}stream O = Order\n    .watermark(out_of_order: 10s)\n",
+                join("", "")
+            ),
+            Some(
+                "`.watermark()` on `O` would not apply to this join: `O` has no operator, so the \
+                 join takes `Order` events as they come",
+            ),
         ),
         (
             "a watermark on a source with an operator",

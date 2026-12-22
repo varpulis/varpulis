@@ -74,7 +74,9 @@ also tries a rule from a script, in any language.
   for a host that explains a rule.
 - **`Program::losses`** — what the program let go of without an error:
   pattern runs not opened because a pattern was at its cap
-  (`runs_dropped`), and events a `.where()` discarded because its predicate
+  (`runs_dropped`), events a join let go of at 1,000 of a key, while a match
+  could still take them (`join_events_evicted`), events a `.where()`
+  discarded because its predicate
   had no value (`filters_without_value`), evaluations cut because a
   user-function call nested more than 256 deep (64 in WebAssembly), because
   they went past their budget of steps or bytes or past what their input
@@ -149,9 +151,6 @@ compile time with a code instead of being loaded and skipped:
 | `timer()` compiled without a timer clock, or whose period or delay is not a duration literal, or a zero period | E102 |
 | `.enrich()` | E103 |
 | `.alert(webhook: ...)` | E104 |
-| `join(...)`, `left_join(...)`, `right_join(...)`, `full_join(...)` | E105 |
-
-`Program` refuses a join for now; `varpulis-runtime`'s own `Engine` runs one.
 
 Not in the language either: `wait`/`at` timers, a `match` expression,
 `try`/`catch`. A sequence is `A -> B`, an absence is `-> NOT B .within()`,

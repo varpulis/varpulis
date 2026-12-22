@@ -1,26 +1,37 @@
 //! A join's sources and its `.on()`, as the engine reads them.
 //!
 //! The engine keys each source of a join by one field, and matches an event
-//! with the latest event of each other source whose key is equal. So it reads
-//! an `.on()` as equalities between a field of one source and a field of
+//! with the event of each other source that has the same key. So it reads an
+//! `.on()` as equalities between a field of one source and a field of
 //! another, `L.f == R.g`, joined by `and`, in which each source appears with
 //! one field and every source is linked to the others: `A.k == B.k and
 //! B.k == C.k` keys three sources by `k`.
 //!
-//! Anything else was dropped without a word (H33, H34): a second field of a
-//! source replaced the first, an `or`, a comparison or a constant were not
-//! read, a join with no `.on()` was keyed by a field named `symbol`, and a
-//! source left with no key was keyed by the first of `symbol`, `key`, `id`,
-//! `user_id` and `order_id` its event carried. The name of an inline clause,
-//! `stream Left = LeftEvent` inside `join(...)`, was never read, so `Left.key`
-//! keyed nothing and `Left.n` had no value. Two sources that read the same
-//! event type with no operator were given its events by the engine one way
-//! only, to the last of them, so the join never matched. Each is refused at
-//! load (E016), by `check` and by the engine, which share [`keys`].
+//! A join that says something else is refused at load (E016), by `check` and
+//! by the engine, which share [`keys`]:
+//!
+//! - an `or`, a comparison, a constant or a path inside a field, which are no
+//!   equality between a field of two sources;
+//! - no `.on()`, or a source without a key in it: nothing says which events
+//!   go together;
+//! - a second field of a source, which has one key;
+//! - sources that no equality links to the others: a join matches all its
+//!   sources on one value;
+//! - the name of an inline clause, `stream Left = LeftEvent` inside
+//!   `join(...)`: a source has the name it has outside the join;
+//! - two sources that read one event type with no operator: each event goes
+//!   to one source of a join, so one of them would have none;
+//! - an outer join of more than two sources: it keeps the events of a side
+//!   the other has none for.
+//!
+//! A match gives the fields of its events under the names of its sources
+//! ([`second_names`], [`carried_names`]).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use crate::ast::{BinOp, Expr, JoinClause, Stmt, StreamOp, StreamSource};
+use super::shapes::{naming, Naming};
+use crate::ast::{BinOp, Expr, JoinClause, JoinType, Program, Stmt, StreamOp, StreamSource};
 use crate::span::Spanned;
 
 /// A join whose sources or `.on()` the engine does not read as written.
@@ -35,7 +46,7 @@ pub const FORM: &str = "a join reads `join(A, B)` with the streams or event type
 /// Why a join is refused, and what to write instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
-    /// What the engine would not read.
+    /// What is refused, and why.
     pub message: String,
     /// What to write.
     pub hint: String,
@@ -50,25 +61,109 @@ impl Refused {
     }
 }
 
-/// A source of a join that is a stream declared above the join, as the
-/// engine sees it when it loads the join.
+/// A source of a join that is a stream which reads one event type or
+/// stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Read {
     /// The event type or stream it reads, which an `.on()` may name it by:
     /// `LeftEvent.key` for `stream L = LeftEvent`.
     pub reads: String,
-    /// Whether it has no operator. The engine then gives the join the
-    /// events it reads directly, by their type; a stream with operators
-    /// gives the join its own results, by its name.
+    /// Whether it has no operator. When it is declared above the join, the
+    /// engine then gives the join the events it reads directly, by their
+    /// type. A stream with operators, or declared below, gives the join its
+    /// own results, by its name: [`keys`] takes `false` for it.
     pub plain: bool,
+}
+
+/// Whether the join `stream` has the sources its type takes.
+///
+/// An inner join takes any number, and an outer one two: it keeps the events
+/// of a side the other has none for. A third source is joined to the result
+/// of the first two, so that each part comes out when it arrives.
+///
+/// `taken` says which names the program has already: the hint gives the
+/// streams it writes others.
+///
+/// # Errors
+///
+/// [`Refused`] for an outer join of more, with the streams to write.
+pub(super) fn sides(
+    stream: &str,
+    clauses: &[JoinClause],
+    ops: &[StreamOp],
+    source_of: &dyn Fn(&str) -> Option<Read>,
+    taken: &dyn Fn(&str) -> bool,
+) -> Result<(), Refused> {
+    let kind = match clauses.first().map(|c| c.join_type) {
+        Some(JoinType::Left) => "left_join",
+        Some(JoinType::Right) => "right_join",
+        Some(JoinType::Full) => "full_join",
+        Some(JoinType::Inner) | None => return Ok(()),
+    };
+    let sources: Vec<&str> = clauses.iter().map(|c| c.source.as_str()).collect();
+    let [a, b, c, more @ ..] = &sources[..] else {
+        return Ok(());
+    };
+    let first = free_name(&format!("{a}{b}"), taken);
+    let (second, mut rest) = if more.is_empty() {
+        (stream.to_string(), String::new())
+    } else {
+        let more = more.join("`, `");
+        (
+            free_name(&format!("{first}{c}"), taken),
+            format!(", then join `{more}` to that result in turn"),
+        )
+    };
+    // A `full_join` keeps the events of both sides: the key of its result is
+    // on one of them or on the other.
+    if let (JoinType::Full, Ok([left, right, ..])) = (
+        clauses[0].join_type,
+        keys(clauses, ops, source_of).as_deref(),
+    ) {
+        if left.1 != right.1 {
+            let _ = write!(
+                rest,
+                "; the key of the first is on one side or on the other: end it with \
+                 `.emit(id: coalesce({}, {}), ...)`",
+                key_field(left),
+                key_field(right)
+            );
+        }
+    }
+    Err(Refused {
+        message: "an outer join has two sources: join the third to the result".to_string(),
+        hint: format!(
+            "write `stream {first} = {kind}({a}, {b})...`, then `stream {second} = \
+             {kind}({first}, {c})...`{rest}"
+        ),
+    })
+}
+
+/// `name`, or `name` with the first number that makes it a name the program
+/// does not have.
+fn free_name(name: &str, taken: &dyn Fn(&str) -> bool) -> String {
+    let mut free = name.to_string();
+    let mut n = 1_usize;
+    while taken(&free) {
+        n += 1;
+        free = format!("{name}{n}");
+    }
+    free
+}
+
+/// `source.field`, as a program writes it.
+fn key_field((source, field): &(String, String)) -> String {
+    super::args::render(&Expr::Member {
+        expr: Box::new(Expr::Ident(source.clone())),
+        member: field.clone(),
+    })
 }
 
 /// The field each source of a join is keyed by, in the order of `clauses`:
 /// `(source, field)`, a source named as `join(...)` names it.
 ///
-/// `source_of` says what a source is, when it is a stream declared above
-/// the join, and `None` for any other name: an event type, or a stream
-/// declared below, whose results reach the join by its name.
+/// `source_of` says what a source reads, when it is a stream that reads one
+/// event type or stream ([`declared_read`]), and `None` for any other name.
 ///
 /// # Errors
 ///
@@ -78,6 +173,17 @@ pub fn keys(
     clauses: &[JoinClause],
     ops: &[StreamOp],
     source_of: &dyn Fn(&str) -> Option<Read>,
+) -> Result<Vec<(String, String)>, Refused> {
+    keys_or_hint(clauses, ops, source_of, &|_| false)
+}
+
+/// [`keys`], whose hints give the streams they write names that `taken` says
+/// the program does not have.
+pub(super) fn keys_or_hint(
+    clauses: &[JoinClause],
+    ops: &[StreamOp],
+    source_of: &dyn Fn(&str) -> Option<Read>,
+    taken: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<(String, String)>, Refused> {
     let reads: Vec<Option<Read>> = clauses.iter().map(|c| source_of(&c.source)).collect();
     // What the engine routes to each source: the events of the type a plain
@@ -91,13 +197,13 @@ pub fn keys(
             let read = routed(i);
             let message = if clauses[j].source == clauses[i].source {
                 format!(
-                    "`{read}` is joined with itself: the engine gives each of its events to one \
-                     side only, so the join never matched"
+                    "`{read}` is joined with itself: each event goes to one source of a join, so \
+                     one of the two would have none"
                 )
             } else {
                 format!(
-                    "`{}` and `{}` both read `{read}` events with no operator: the engine gives \
-                     each of these events to one of them only, so the join never matched",
+                    "`{}` and `{}` both read `{read}` events with no operator: each event goes \
+                     to one source of a join, so one of the two would have none",
                     clauses[j].source, clauses[i].source
                 )
             };
@@ -115,9 +221,9 @@ pub fn keys(
         if clause.name != clause.source {
             return Err(Refused {
                 message: format!(
-                    "`stream {} = {}` inside a join: the engine does not read the name `{}`, so \
-                     `{}.field` has no value",
-                    clause.name, clause.source, clause.name, clause.name
+                    "`stream {} = {}` inside a join: a source has the name it has outside the \
+                     join, so `{}.field` would have no value",
+                    clause.name, clause.source, clause.name
                 ),
                 hint: format!(
                     "declare `stream {} = {}` above the join and write `join({}, ...)`, or name \
@@ -129,7 +235,7 @@ pub fn keys(
         if let Some(on) = &clause.on {
             return Err(Refused {
                 message: format!(
-                    "`{}.on({})`: the engine does not read a join clause's own `.on()`",
+                    "`{}.on({})` inside a join: one `.on()`, after the join, keys all its sources",
                     clause.source,
                     super::args::render(on)
                 ),
@@ -149,7 +255,8 @@ pub fn keys(
         .collect();
     if ons.is_empty() {
         return Err(Refused::new(
-            "a join with no `.on()`: the engine keyed it by a field named `symbol`".to_string(),
+            "a join with no `.on()`: nothing says which events of its sources go together"
+                .to_string(),
         ));
     }
     let mut terms = Vec::new();
@@ -168,15 +275,15 @@ pub fn keys(
                 right,
             } => match (field_of(left), field_of(right)) {
                 (Some(l), Some(r)) => (l, r),
-                _ => return Err(not_an_equality(term)),
+                _ => return Err(not_an_equality(term, clauses, &reads, taken)),
             },
-            _ => return Err(not_an_equality(term)),
+            _ => return Err(not_an_equality(term, clauses, &reads, taken)),
         };
         let a = source(clauses, &reads, left.0)?;
         let b = source(clauses, &reads, right.0)?;
         if a == b {
             return Err(Refused::new(format!(
-                "`{}`: both sides are fields of `{}`; the engine matches one source with another",
+                "`{}`: both sides are fields of `{}`, and an equality of `.on()` links two sources",
                 super::args::render(term),
                 clauses[a].source
             )));
@@ -186,9 +293,8 @@ pub fn keys(
                 Some(other) if other != field => {
                     return Err(Refused {
                         message: format!(
-                            "`{}` is keyed by two fields, `{other}` and `{field}`: the engine \
-                             keeps one key for each source, and the last one written replaced \
-                             the other",
+                            "`{}` is keyed by two fields, `{other}` and `{field}`: a source has \
+                             one key",
                             clauses[i].source
                         ),
                         hint: "a key of several fields is not read yet: join on one field, or \
@@ -206,7 +312,7 @@ pub fn keys(
 
     if let Some(i) = key.iter().position(Option::is_none) {
         return Err(Refused::new(format!(
-            "`{}` has no key in `.on()`: the engine guessed one from the fields its event carries",
+            "`{}` has no key in `.on()`: nothing says which of its events go with the others",
             clauses[i].source
         )));
     }
@@ -229,8 +335,7 @@ pub fn keys(
         }
         return Err(Refused::new(format!(
             "`.on()` links {together} on one side and {separate} on the other, with no equality \
-             between them: the engine would match them all on one value, which is stricter than \
-             written"
+             between them, and a join matches all its sources on one value"
         )));
     }
     Ok(clauses
@@ -245,12 +350,8 @@ pub fn keys(
 /// It is the event type or stream the source's stream reads, where `.on()`
 /// takes that name for this source alone: `Payment` for `Payments` in
 /// `stream Payments = Payment.where(...)`, unless a source is named
-/// `Payment` or another source reads `Payment` too.
-///
-/// A join's result gives each source's fields under this name as under
-/// the source's own: `.on(Order.id == Payment.order_id)` keyed `Payments`,
-/// and `Payment.amount` gave nothing in the result when the stream had an
-/// operator (J1).
+/// `Payment` or another source reads `Payment` too. A join's result gives
+/// each source's fields under this name as under the source's own.
 pub fn second_names(
     clauses: &[JoinClause],
     source_of: &dyn Fn(&str) -> Option<Read>,
@@ -271,9 +372,7 @@ pub fn second_names(
 /// refuses as ambiguous. `None` when it names one source or none.
 ///
 /// The result gives each source's fields under its own name and under its
-/// [`second_names`] alone. A source with no operator also gave them under
-/// the event type it reads, a name `.on()` refused when another source
-/// read that type (R1 of the recheck of #334).
+/// [`second_names`] alone.
 pub fn ambiguous(
     clauses: &[JoinClause],
     source_of: &dyn Fn(&str) -> Option<Read>,
@@ -311,14 +410,13 @@ pub fn ambiguous(
     })
 }
 
-/// The stream `name` among `declared`, the statements above a join, as
-/// [`keys`] takes it.
+/// What the stream `name` among `declared` reads, as [`keys`] and
+/// [`second_names`] take it.
 ///
-/// `None` when none of them declares a stream `name`, or when it reads a
-/// join, a merge or a timer, which an `.on()` names by the stream alone and
-/// which the engine routes by its name; and when `is_pattern` says that
-/// what it reads is a named pattern, which the engine names by its first
-/// event type.
+/// `None` when none of them declares a stream `name`; when it reads several
+/// events or types, a sequence, a join or a merge, or a timer, which an
+/// `.on()` names by the stream alone; and when `is_pattern` says that what it
+/// reads is a named pattern.
 pub fn declared_read(
     declared: &[Spanned<Stmt>],
     name: &str,
@@ -333,42 +431,150 @@ pub fn declared_read(
         } if declared == name => Some((source, ops)),
         _ => None,
     })?;
-    let reads = match source {
-        StreamSource::Ident(read) if is_pattern(read) => return None,
-        StreamSource::Ident(read)
-        | StreamSource::IdentWithAlias { name: read, .. }
-        | StreamSource::IdentWithFilterAndAlias { name: read, .. }
-        | StreamSource::AllWithAlias { name: read, .. }
-        | StreamSource::FromConnector {
-            event_type: read, ..
-        } => read.as_str(),
-        StreamSource::Sequence(decl) => decl.steps.first()?.event_type.as_str(),
-        StreamSource::Merge(_) | StreamSource::Join(_) | StreamSource::Timer(_) => return None,
-    };
+    let reads = one_read(source, ops).filter(|read| !is_pattern(read))?;
     // The engine compiles these to no operator of the stream: a context,
     // event-time settings, `.on()`, which only a join reads, and
     // `.partition_by()`, which only a window, an aggregate or a sequence
-    // after it reads. A filter in the source, `Order where x > 1`, and a
-    // closure are operators.
-    let plain = !matches!(
-        source,
-        StreamSource::IdentWithFilterAndAlias { .. }
-            | StreamSource::AllWithAlias { .. }
-            | StreamSource::Sequence(_)
-    ) && ops.iter().all(|op| {
-        matches!(
-            op,
-            StreamOp::Context(_)
-                | StreamOp::Watermark(_)
-                | StreamOp::AllowedLateness(_)
-                | StreamOp::On(_)
-                | StreamOp::PartitionBy(_)
-        )
-    });
+    // after it reads. A filter in the source, `Order where x > 1`, is an
+    // operator.
+    let plain = !matches!(source, StreamSource::IdentWithFilterAndAlias { .. })
+        && ops.iter().all(|op| {
+            matches!(
+                op,
+                StreamOp::Context(_)
+                    | StreamOp::Watermark(_)
+                    | StreamOp::AllowedLateness(_)
+                    | StreamOp::On(_)
+                    | StreamOp::PartitionBy(_)
+            )
+        });
     Some(Read {
         reads: reads.to_string(),
         plain,
     })
+}
+
+/// The event type or stream whose events a stream reads one at a time.
+/// `None` for a sequence, a join or a merge, which read several, and for a
+/// timer.
+fn one_read<'a>(source: &'a StreamSource, ops: &[StreamOp]) -> Option<&'a str> {
+    match source {
+        _ if ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_))) => None,
+        StreamSource::Ident(read)
+        | StreamSource::IdentWithAlias { name: read, .. }
+        | StreamSource::IdentWithFilterAndAlias { name: read, .. }
+        | StreamSource::FromConnector {
+            event_type: read, ..
+        } => Some(read),
+        StreamSource::AllWithAlias { .. }
+        | StreamSource::Sequence(_)
+        | StreamSource::Merge(_)
+        | StreamSource::Join(_)
+        | StreamSource::Timer(_) => None,
+    }
+}
+
+/// What the sources of a join of `program` read: what [`second_names`] takes.
+fn reads_in(program: &Program) -> impl Fn(&str) -> Option<Read> + '_ {
+    let is_pattern = |name: &str| {
+        program
+            .statements
+            .iter()
+            .any(|stmt| matches!(&stmt.node, Stmt::PatternDecl { name: n, .. } if n == name))
+    };
+    move |name| declared_read(&program.statements, name, &is_pattern)
+}
+
+/// The key of each source of a join of `program`, by each name the source
+/// has in the join's operators: `(Payments, order_id)` and `(Payment,
+/// order_id)` for `stream Payments = Payment.where(...)`. Empty for a join
+/// whose `.on()` is refused.
+pub(super) fn keys_by_name(
+    program: &Program,
+    clauses: &[JoinClause],
+    ops: &[StreamOp],
+) -> Vec<(String, String)> {
+    let source_of = reads_in(program);
+    let keys = keys(clauses, ops, &source_of).unwrap_or_default();
+    let second = second_names(clauses, &source_of);
+    let named_second = keys
+        .iter()
+        .zip(second)
+        .filter_map(|((_, field), second)| Some((second?, field.clone())))
+        .collect::<Vec<_>>();
+    keys.into_iter().chain(named_second).collect()
+}
+
+/// For each source of a join of `program`, the names its events give fields
+/// under, `A` in `A.v`: none unless it is a stream that gives matches as they
+/// are.
+///
+/// They are the names of a join's sources, [`second_names`] included, and the
+/// aliases of a sequence; and those of the matches a join reads. A filter, a
+/// window or a merge passes on the matches it reads. A stream that makes
+/// events of its own, with an `.emit()`, a `.select()`, an `.aggregate()` or
+/// a `.process()`, gives none.
+#[doc(hidden)]
+pub fn carried_names(program: &Program) -> impl Fn(&str) -> BTreeSet<String> + '_ {
+    let passing_on = std::cell::OnceCell::new();
+    move |source| {
+        let streams = passing_on.get_or_init(|| passing_on_their_events(program));
+        let mut names = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![source];
+        while let Some(stream) = todo.pop() {
+            if let Some(PassedOn { own, reads }) = streams.get(stream) {
+                if seen.insert(stream) {
+                    names.extend(own.iter().cloned());
+                    todo.extend(reads.iter().copied());
+                }
+            }
+        }
+        names
+    }
+}
+
+/// What a stream that makes no event of its own gives.
+struct PassedOn<'a> {
+    /// The names its own matches give fields under: a join's sources, a
+    /// sequence's steps.
+    own: Vec<String>,
+    /// What it reads, whose events have their own names in what it gives.
+    reads: Vec<&'a str>,
+}
+
+/// The streams of `program` that make no event of their own, by name.
+fn passing_on_their_events(program: &Program) -> BTreeMap<&str, PassedOn<'_>> {
+    let source_of = reads_in(program);
+    // An `.emit()` with no field gives an event with none.
+    let makes_events = |op: &StreamOp| {
+        matches!(op, StreamOp::Emit { .. }) || matches!(naming(op), Naming::Gives | Naming::Unknown)
+    };
+    let mut streams = BTreeMap::new();
+    for stmt in &program.statements {
+        let Stmt::StreamDecl {
+            name, source, ops, ..
+        } = &stmt.node
+        else {
+            continue;
+        };
+        if ops.iter().any(makes_events) {
+            continue;
+        }
+        let steps = super::names::step_names(program, source, ops);
+        let mut own: Vec<String> = steps.into_iter().map(str::to_string).collect();
+        let reads = match source {
+            StreamSource::Join(clauses) => {
+                own.extend(clauses.iter().map(|c| c.source.clone()));
+                own.extend(second_names(clauses, &source_of).into_iter().flatten());
+                clauses.iter().map(|c| c.source.as_str()).collect()
+            }
+            StreamSource::Merge(branches) => branches.iter().map(|b| b.source.as_str()).collect(),
+            _ => one_read(source, ops).into_iter().collect(),
+        };
+        streams.insert(name.as_str(), PassedOn { own, reads });
+    }
+    streams
 }
 
 /// The terms of `e` joined by `and`.
@@ -397,12 +603,92 @@ fn field_of(e: &Expr) -> Option<(&str, &str)> {
     }
 }
 
-fn not_an_equality(term: &Expr) -> Refused {
-    Refused::new(format!(
-        "`{}` in `.on()` is not an equality between a field of two sources: the engine did not \
-         read it",
+/// Why `term` keys nothing. For an equality with a path inside a field,
+/// `Auth.source.ip == Flow.source.ip`, the hint writes the stream that gives
+/// what the path reads a name of its own.
+fn not_an_equality(
+    term: &Expr,
+    clauses: &[JoinClause],
+    reads: &[Option<Read>],
+    taken: &dyn Fn(&str) -> bool,
+) -> Refused {
+    let refused = Refused::new(format!(
+        "`{}` in `.on()` is not an equality between a field of two sources",
         super::args::render(term)
-    ))
+    ));
+    let Expr::Binary {
+        op: BinOp::Eq,
+        left,
+        right,
+    } = term
+    else {
+        return refused;
+    };
+    let (mut streams, mut sources, mut named) = (Vec::new(), Vec::new(), Vec::new());
+    let mut key = |side: &Expr| -> Option<String> {
+        if field_of(side).is_some() {
+            return Some(super::args::render(side));
+        }
+        let (root, path) = path_of(side)?;
+        let source = &clauses[source(clauses, reads, root).ok()?].source;
+        let Expr::Member { member: field, .. } = side else {
+            return None;
+        };
+        let mut capital = field.chars();
+        let capital: String = capital
+            .next()
+            .into_iter()
+            .flat_map(char::to_uppercase)
+            .chain(capital)
+            .filter(|c| c.is_alphanumeric())
+            .collect();
+        let stream = free_name(&format!("{source}{capital}"), taken);
+        let field = super::args::render(&Expr::Ident(field.clone()));
+        streams.push(format!(
+            "`stream {stream} = {source}.emit({field}: {}, ...)`",
+            super::args::render(&path)
+        ));
+        sources.push(format!("`{source}`"));
+        named.push(format!("`{stream}`"));
+        Some(format!("{stream}.{field}"))
+    };
+    let (Some(left), Some(right)) = (key(left), key(right)) else {
+        return refused;
+    };
+    if streams.is_empty() {
+        return refused;
+    }
+    Refused {
+        message: refused.message,
+        hint: format!(
+            "a key is a field of its event, not a path inside one. Above the join, write {}, with \
+             the other fields the join reads, and join {} in place of {}: `.on({left} == {right})`",
+            streams.join(" and "),
+            named.join(" and "),
+            sources.join(" and ")
+        ),
+    }
+}
+
+/// A path inside a field of a source, `Auth.source.ip`: the source, and the
+/// path as the source's own event reads it, `source.ip`.
+fn path_of(e: &Expr) -> Option<(&str, Expr)> {
+    let Expr::Member { expr, member } = e else {
+        return None;
+    };
+    if let Some((root, field)) = field_of(expr) {
+        let inside = Expr::Member {
+            expr: Box::new(Expr::Ident(field.to_string())),
+            member: member.clone(),
+        };
+        return Some((root, inside));
+    }
+    let (root, path) = path_of(expr)?;
+    let inside = Expr::Member {
+        expr: Box::new(path),
+        member: member.clone(),
+    };
+    Some((root, inside))
 }
 
 /// The clause `name` refers to: the source `join(...)` names, or the one

@@ -113,20 +113,23 @@ fn a_clock_that_goes_back_fires_nothing_and_moves_no_deadline() {
 }
 
 #[test]
-fn timers_due_at_the_same_instant_fire_in_time_then_name_order() {
-    let mut program = host(
-        "stream B = timer(10s)\n    .emit(n: 1)\n\
-         stream A = timer(5s)\n    .emit(n: 2)\n",
-    );
-    program.fire_due(t0()).unwrap();
-    assert_eq!(program.next_deadline(), Some(at(5)));
-    let emits = program.fire_due(at(10)).unwrap();
-    // A was due at 5 s and 10 s: it fires once, at 10 s, with B.
-    assert_eq!(
-        when(&emits),
-        vec![("A".to_string(), 10), ("B".to_string(), 10)]
-    );
-    assert_eq!(program.losses().timer_periods_skipped, 1);
+fn timers_due_at_the_same_instant_fire_as_they_are_declared() {
+    for [first, second] in [["A", "B"], ["B", "A"]] {
+        let mut program = host(&format!(
+            "stream {first} = timer(10s)\n    .emit(n: 1)\n\
+             stream {second} = timer(5s)\n    .emit(n: 2)\n"
+        ));
+        program.fire_due(t0()).unwrap();
+        assert_eq!(program.next_deadline(), Some(at(5)));
+        let emits = program.fire_due(at(10)).unwrap();
+        // The second was due at 5 s and 10 s: it fires once, at 10 s, after
+        // the first.
+        assert_eq!(
+            when(&emits),
+            [(first.to_string(), 10), (second.to_string(), 10)]
+        );
+        assert_eq!(program.losses().timer_periods_skipped, 1);
+    }
 }
 
 const ORDERS_AND_BEAT: &str = "event Order:\n    id: str\n\n\

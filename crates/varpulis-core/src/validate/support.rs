@@ -6,8 +6,7 @@
 //! lookup, a `context` moves nothing to another thread, an `import` is logged
 //! and forgotten. A rule that compiles and then silently does less than it
 //! says is worse than one that is refused, so these are refused at load, each
-//! with a code and a hint. So is a join, except by `varpulis-runtime`'s own
-//! `Engine`, which runs one.
+//! with a code and a hint.
 //!
 //! `timer()` is run by `Program` when its host says, at load, which clock
 //! drives the timers; without that it is refused. [`check_engine_support`]
@@ -34,9 +33,6 @@ pub const TIMER_UNSUPPORTED: &str = "E102";
 pub const ENRICH_UNSUPPORTED: &str = "E103";
 /// `.alert(webhook: ...)`: the webhook is not called.
 pub const ALERT_WEBHOOK_UNSUPPORTED: &str = "E104";
-/// `join(...)`: refused for now, though `varpulis-runtime`'s own `Engine`
-/// runs one.
-pub const JOIN_UNSUPPORTED: &str = "E105";
 
 /// Whether an engine fires `timer()` sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,16 +103,6 @@ pub fn check_engine_support(program: &Program, support: EngineSupport) -> Valida
                 op_spans,
                 ..
             } => {
-                if let StreamSource::Join(_) = source {
-                    diagnostics.push(error(
-                        span,
-                        JOIN_UNSUPPORTED,
-                        "a join is not run by this engine: each event it reads would be an error"
-                            .to_string(),
-                        "to correlate two event types here, write a sequence: \
-                         `A as a -> B as b .where(a.k == b.k).within(5m)`",
-                    ));
-                }
                 if let StreamSource::Timer(decl) = source {
                     match support.timers {
                         TimerSupport::Run => check_timer(decl, span, &mut diagnostics),

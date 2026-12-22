@@ -97,6 +97,12 @@ fn field<'a>(e: &'a Event, name: &str) -> Option<&'a Value> {
 /// allowed: an example that emits nothing does not demonstrate anything, which
 /// is exactly the failure this file exists to prevent.
 const EXAMPLE_CASES: &[(&str, &str, usize)] = &[
+    ("examples/hvac_demo.vpl", "examples/hvac_demo.evt", 28),
+    (
+        "examples/financial_markets.vpl",
+        "examples/financial_markets.evt",
+        138,
+    ),
     (
         "examples/vpl-by-example/19_join.vpl",
         "examples/vpl-by-example/19_join.evt",
@@ -260,10 +266,6 @@ const EXAMPLE_CASES: &[(&str, &str, usize)] = &[
 /// intended count. Nothing here is a licence to leave an example unexercised.
 const KNOWN_FAILING_EXAMPLES: &[(&str, &str, usize, usize, &str)] = &[
     // Empty, and it should stay that way.
-    //
-    // `19_join` lived here until #218 made a join give its rows, which is
-    // exactly the event this table exists to force: the guard below went red,
-    // and the entry moved into `EXAMPLE_CASES` with its intended count of 4.
 ];
 
 /// Examples the load refuses, each with the code its header names
@@ -518,39 +520,194 @@ fn negation_example_cancels_the_run_the_cancellation_touched() {
     );
 }
 
-/// `19_join` was a known-failing case until #218.
-///
-/// It must produce a full comfort index: both zones, every field
-/// populated. Counting rows is not enough; a join that drops one side
-/// still counts.
+/// `stream field=value ...` for each output of one of `streams`, the fields
+/// that `fields` names.
+fn shown(out: &[Event], streams: &[&str], fields: &[&str]) -> Vec<String> {
+    let of = out.iter().filter(|e| streams.contains(&&*e.event_type));
+    of.map(|e| {
+        let fields = fields.iter().filter_map(|f| Some((f, field(e, f)?)));
+        let fields: Vec<String> = fields.map(|(f, v)| format!(" {f}={v}")).collect();
+        format!("{}{}", e.event_type, fields.concat())
+    })
+    .collect()
+}
+
+/// Each reading meets the one of the other type that its zone gave last, as
+/// the header of the events says: 100, less 5 for each degree away from 22.
 #[test]
-fn join_example_produces_a_complete_comfort_index() {
+fn the_join_example_gives_the_comfort_of_each_pair() {
     let out = run_example(
         "examples/vpl-by-example/19_join.vpl",
         "examples/vpl-by-example/19_join.evt",
     );
-
-    assert_eq!(out.len(), 4, "expected four joined rows, got {out:?}");
-
-    let mut zones = BTreeSet::new();
-    for row in &out {
-        for field in ["zone", "temperature", "humidity", "comfort"] {
-            assert!(
-                row.data.contains_key(field),
-                "a joined row is missing `{field}`, so one side of the join \
-                 did not contribute: {row:?}"
-            );
-        }
-        if let Some(Value::Str(z)) = row.data.get("zone") {
-            zones.insert(z.to_string());
-        }
-    }
-
     assert_eq!(
-        zones,
-        ["office".to_string(), "server_room".to_string()]
-            .into_iter()
-            .collect::<BTreeSet<_>>(),
-        "both zones must be represented; a join keyed wrongly collapses them"
+        shown(
+            &out,
+            &["ComfortIndex"],
+            &["zone", "temperature", "humidity", "comfort"]
+        ),
+        [
+            "ComfortIndex zone=\"office\" temperature=22 humidity=45 comfort=100",
+            "ComfortIndex zone=\"server_room\" temperature=19 humidity=40 comfort=85",
+            "ComfortIndex zone=\"office\" temperature=23 humidity=45 comfort=95",
+            "ComfortIndex zone=\"office\" temperature=23 humidity=48 comfort=95",
+        ]
     );
+}
+
+/// The building's comfort index joins the temperature and the humidity of
+/// each zone, five minutes by five minutes; its other rules read the same
+/// windows. The values are worked out by hand in the header of the events.
+#[test]
+fn the_building_demo_scores_each_zone_and_raises_its_alerts() {
+    let out = run_example("examples/hvac_demo.vpl", "examples/hvac_demo.evt");
+    let comfort = shown(
+        &out,
+        &["ComfortIndex"],
+        &["zone", "temperature", "humidity", "comfort_score"],
+    );
+    let expected = [
+        ("office", 21.0, 45.0, 92.5),
+        ("reception", 20.0, 40.0, 85.0),
+        ("server_room", 20.0, 40.0, 85.0),
+        ("office", 22.0, 50.0, 100.0),
+        ("reception", 24.0, 40.0, 85.0),
+        ("server_room", 21.0, 40.0, 90.0),
+        ("office", 23.0, 55.0, 92.5),
+        ("reception", 30.0, 60.0, 55.0),
+        ("server_room", 20.0, 28.0, 79.0),
+        ("office", 29.0, 50.0, 65.0),
+        ("reception", 26.0, 60.0, 75.0),
+        ("server_room", 20.0, 40.0, 85.0),
+    ];
+    let row = |(zone, temperature, humidity, score): (&str, f64, f64, f64)| {
+        let [temperature, humidity, score] = [temperature, humidity, score].map(Value::Float);
+        format!(
+            "ComfortIndex zone={} temperature={temperature} humidity={humidity} \
+             comfort_score={score}",
+            Value::from(zone)
+        )
+    };
+    assert_eq!(comfort, expected.map(row));
+
+    let alerts = shown(
+        &out,
+        &[
+            "ServerRoomAlert",
+            "HumidityAnomaly",
+            "TemperatureAnomaly",
+            "CascadeFailure",
+            "CompressorDegradation",
+        ],
+        &[
+            "zone",
+            "temperature",
+            "humidity",
+            "first_zone",
+            "second_zone",
+            "avg_pressure",
+            "avg_power",
+        ],
+    );
+    let texts = [
+        "ServerRoomAlert zone=\"server_room\" temperature=25",
+        "TemperatureAnomaly zone=\"reception\" temperature=30",
+        "HumidityAnomaly zone=\"server_room\" humidity=28",
+        "TemperatureAnomaly zone=\"office\" temperature=29",
+        "CascadeFailure first_zone=\"reception\" second_zone=\"office\"",
+        "CompressorDegradation zone=\"server_room\" avg_pressure=15 avg_power=3.5",
+        "CompressorDegradation zone=\"server_room\" avg_pressure=15.5 avg_power=3.75",
+        "CompressorDegradation zone=\"server_room\" avg_pressure=16 avg_power=4",
+    ];
+    assert_eq!(alerts, texts);
+    let kinds = shown(&out, &["AllAlerts"], &["alert_type"]);
+    assert_eq!(kinds.len(), texts.len(), "{kinds:?}");
+}
+
+/// The market example's indicators, which two joins gather, against their
+/// formulas worked out here from the closes alone, and its signals.
+#[test]
+fn the_market_indicators_are_what_their_formulas_give() {
+    const EVENTS: &str = "examples/financial_markets.evt";
+    let average = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    // The exponential average of a window starts at its first value.
+    let ema = |v: &[f64]| {
+        let k = 2.0 / (v.len() as f64 + 1.0);
+        v[1..].iter().fold(v[0], |e, x| x * k + e * (1.0 - k))
+    };
+    let number = |e: &Event, f: &str| match field(e, f) {
+        Some(Value::Float(x)) => *x,
+        other => panic!("{f} is {other:?} in {e:?}"),
+    };
+    let closes: Vec<f64> = EventFileParser::parse(&load_file(EVENTS))
+        .unwrap()
+        .iter()
+        .filter(|e| &*e.event.event_type == "OHLCV")
+        .map(|e| number(&e.event, "close"))
+        .collect();
+    assert_eq!(closes.len(), 52);
+    // The last `n` values up to the `at`-th.
+    let last = |v: &[f64], at: usize, n: usize| v[at - n..at].to_vec();
+
+    let out = run_example("examples/financial_markets.vpl", EVENTS);
+    let of =
+        |stream: &str| -> Vec<&Event> { out.iter().filter(|e| &*e.event_type == stream).collect() };
+    let near = |stream: &str, f: &str, expected: Vec<f64>| {
+        let given: Vec<f64> = of(stream).iter().map(|e| number(e, f)).collect();
+        assert_eq!(given.len(), expected.len(), "{stream}");
+        for (i, (g, e)) in given.iter().zip(&expected).enumerate() {
+            assert!((g - e).abs() < 1e-9, "{stream}.{f} {i}: {g}, not {e}");
+        }
+    };
+    let from = |first: usize| first..=closes.len();
+    let sma = |n: usize| from(n).map(|at| average(&last(&closes, at, n))).collect();
+    near("SMA20", "sma_20", sma(20));
+    near("SMA50", "sma_50", sma(50));
+
+    let bands = |side: f64| {
+        let band = |at: usize| {
+            let w = last(&closes, at, 20);
+            let m = average(&w);
+            let squares = w.iter().map(|x| (x - m).powi(2)).sum::<f64>();
+            m + side * 2.0 * (squares / 19.0).sqrt()
+        };
+        from(20).map(band).collect::<Vec<f64>>()
+    };
+    near("BollingerBands", "upper_band", bands(1.0));
+    near("BollingerBands", "lower_band", bands(-1.0));
+
+    let changes: Vec<f64> = closes.windows(2).map(|w| w[1] - w[0]).collect();
+    let rsi = (14..=changes.len()).map(|at| {
+        let w = last(&changes, at, 14);
+        let gain = average(&w.iter().map(|x| x.max(0.0)).collect::<Vec<_>>());
+        let loss = average(&w.iter().map(|x| (-x).max(0.0)).collect::<Vec<_>>());
+        100.0 - 100.0 / (1.0 + gain / (loss + 0.0001))
+    });
+    near("RSI", "rsi", rsi.collect());
+
+    let macd: Vec<f64> = from(26)
+        .map(|at| ema(&last(&closes, at, 12)) - ema(&last(&closes, at, 26)))
+        .collect();
+    near("MACDSignal", "macd_line", macd[8..].to_vec());
+    let signal = macd.windows(9).map(ema);
+    near("MACDSignal", "signal_line", signal.collect());
+
+    let signals: Vec<String> = out
+        .iter()
+        .filter(|e| &*e.event_type != "AllSignals")
+        .filter_map(|e| {
+            let candle = e.timestamp.timestamp() / 60;
+            Some(format!("{candle}: {}", field(e, "signal_type")?))
+        })
+        .collect();
+    let expected = [
+        "33: \"NEWS_DRIVEN_SPIKE\"",
+        "35: \"MACD_BULLISH\"",
+        "50: \"RSI_OVERBOUGHT\"",
+        "51: \"RSI_OVERBOUGHT\"",
+        "51: \"GOLDEN_CROSS\"",
+        "52: \"RSI_OVERBOUGHT\"",
+    ];
+    assert_eq!(signals, expected);
+    assert_eq!(of("AllSignals").len(), expected.len());
 }

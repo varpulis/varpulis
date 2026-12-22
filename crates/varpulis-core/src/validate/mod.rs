@@ -190,6 +190,10 @@ struct Validator {
     /// The names of the parameters of each function of the program, in
     /// order.
     parameters: HashMap<String, Vec<String>>,
+    /// While the values of a join's operators are checked, the key of each
+    /// of its sources, by each name the source has
+    /// ([`join::keys_by_name`]).
+    join_keys: Vec<(String, String)>,
 }
 
 impl Validator {
@@ -202,6 +206,7 @@ impl Validator {
             made_types: std::collections::BTreeSet::new(),
             declared: Rc::default(),
             parameters: HashMap::new(),
+            join_keys: Vec::new(),
         }
     }
 
