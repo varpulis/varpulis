@@ -298,10 +298,10 @@ impl Program {
     /// `varpulis check` gives, since [`Program::check`] is this same call.
     ///
     /// So is every construct the language has and this engine does not run:
-    /// `import`, `context`, `.enrich()`, `.alert(webhook: ...)` and a join
-    /// are refused with codes E100, E101, E103, E104 and E105 rather than
-    /// loaded and skipped, or failed on each event, and so is a `timer()`
-    /// (E102): without a clock to drive it, it would never fire.
+    /// `import`, `context`, `.enrich()` and `.alert(webhook: ...)` are
+    /// refused with codes E100, E101, E103 and E104 rather than loaded and
+    /// skipped, or failed on each event, and so is a `timer()` (E102):
+    /// without a clock to drive it, it would never fire.
     /// [`Program::compile_with`] takes one.
     pub fn compile(vpl: &str) -> Result<Self, Error> {
         Self::compile_with(vpl, &CompileOptions::default())
@@ -458,7 +458,9 @@ impl Program {
     /// events whose time fields held no time in an accepted form and that
     /// took the host's time instead (`times_unreadable_replaced`, see
     /// [`Program::feed_json_with_time`]),
-    /// events dropped for coming too late (`late_events`), events a
+    /// events dropped for coming too late (`late_events`), events a join let
+    /// go of while a match could still take them, past the number it holds
+    /// of a key (`join_events_evicted`), events a
     /// sequence's open run did not take because they are stamped before
     /// the run's latest event (`sequence_steps_out_of_order`), and payloads
     /// that a limit of an input cut (`inputs_cut`, see
@@ -1026,32 +1028,6 @@ mod tests {
         let refused = check_engine_support(&program, EngineSupport::WITHOUT_TIMERS);
         assert_eq!(refused.diagnostics.len(), 1);
         assert_eq!(refused.diagnostics[0].code, Some("E102"));
-    }
-
-    /// A join is refused at load (E105), alone: it is otherwise one that
-    /// `varpulis-runtime`'s own `Engine` runs. The hint gives what runs here,
-    /// a sequence, and names no engine that a host of this one, Vejas among
-    /// them, cannot pick.
-    #[test]
-    fn a_join_is_refused_at_load_rather_than_an_error_on_each_event() {
-        let msg = refusal(&format!(
-            "{ORDER}event Payment:\n    id: str\n\nstream A = Order\nstream B = Payment\n\
-             stream J = join(A, B)\n    .on(A.id == B.id)\n    .window(5m)\n"
-        ));
-        assert!(msg.contains("error[E105]"), "{msg}");
-        assert_eq!(msg.matches("error[").count(), 1, "{msg}");
-        assert!(!msg.contains("\nerror: "), "the load itself passes: {msg}");
-        assert!(
-            msg.contains("write a sequence: `A as a -> B as b .where(a.k == b.k).within(5m)`"),
-            "{msg}"
-        );
-        assert!(!msg.contains("varpulis-runtime"), "{msg}");
-        // The sequence the hint gives runs here.
-        Program::compile(&format!(
-            "{ORDER}event Payment:\n    id: str\n\n\
-             stream S = Order as a -> Payment as b .where(a.id == b.id).within(5m)\n"
-        ))
-        .unwrap();
     }
 
     #[test]

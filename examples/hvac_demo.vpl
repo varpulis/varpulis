@@ -1,7 +1,4 @@
 # Varpulis HVAC Building Demo
-# engine-refuses: E105
-#   The varpulis CLI, the varpulis-engine library and the WASM build refuse a
-#   join at load; varpulis-runtime's own Engine runs it.
 # Smart Building Supervision with Threshold-based Degradation Detection
 #
 # This example demonstrates:
@@ -109,17 +106,17 @@ stream ZoneHumidity = Humidity
         count: count()
     )
 
-# Combined comfort index
+# Combined comfort index: the temperature and the humidity of a zone match
+# when their 5 minutes end at most a minute apart
 stream ComfortIndex = join(ZoneTemperatures, ZoneHumidity)
     .on(ZoneTemperatures.zone == ZoneHumidity.zone)
     .window(1m)
-    .select(
+    .emit(
         zone: ZoneTemperatures.zone,
         temperature: ZoneTemperatures.avg_temp,
         humidity: ZoneHumidity.avg_humidity,
         # Simplified comfort index (ideal: temp 20-24°C, humidity 40-60%)
-        comfort_score: 100 - abs(ZoneTemperatures.avg_temp - 22) * 5 - abs(ZoneHumidity.avg_humidity - 50) * 0.5,
-        ts: ZoneTemperatures.ts
+        comfort_score: 100 - abs(ZoneTemperatures.avg_temp - 22) * 5 - abs(ZoneHumidity.avg_humidity - 50) * 0.5
     )
 
 # =============================================================================
@@ -398,5 +395,5 @@ stream AllAlerts = merge(
         EnergyTempCorrelation,
         CompressorShortCycle
     )
-    .emit()
+    .emit(alert_type: alert_type, severity: severity)
 

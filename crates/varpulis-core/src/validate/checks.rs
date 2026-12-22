@@ -207,6 +207,7 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
         let span = stmt.span;
         match &stmt.node {
             Stmt::StreamDecl {
+                name,
                 source,
                 ops,
                 op_spans,
@@ -214,7 +215,7 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
             } => {
                 check_stream_source(v, source, span);
                 check_stream_ops(v, ops, op_spans, source, span);
-                super::at_load::check_stream(v, program, source, ops, op_spans, span);
+                super::at_load::check_stream(v, program, name, source, ops, op_spans, span);
                 super::at_load::check_closure_end(v, program, source, ops, op_spans, span);
                 super::names::check_stream(v, program, source, ops, op_spans, span);
             }
@@ -1172,8 +1173,10 @@ fn check_expr_field_refs(
                 if let Some(event_name) = alias_to_event.get(&root) {
                     // Validate the first field against the event.
                     // Skip `LEN` which is a special accessor for Kleene-bound
-                    // aliases (returns the count of captured events).
-                    if chain[0] != "LEN" {
+                    // aliases (returns the count of captured events), and
+                    // `timestamp`, the time of the event, which has one
+                    // whatever its declaration lists.
+                    if chain[0] != "LEN" && chain[0] != "timestamp" {
                         check_declared_field(v, event_name, &chain[0], span);
                     }
 

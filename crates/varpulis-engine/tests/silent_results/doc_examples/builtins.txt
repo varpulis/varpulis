@@ -5,13 +5,13 @@ example: stream MACD = join(EMA12, EMA26)
 says: Join Operations: the comments
   "Inner join (default)" and "Left outer join: each order at once, and again
   when its payment arrives". joins.md: "When an event comes, it is matched
-  with the latest event of each other source that has the same key value";
-  Window Interaction: "stamped at most that long before it"; Outer Joins: "An
+  with the event of each other source that has the same key value and that
+  the join took last, among those the join holds within its window"; Window
+  Interaction: "stamped at most that far apart, either way"; Outer Joins: "An
   unmatched event comes out at once ... An `.emit()` that reads
   `Payment.paid` leaves it out". EMA12 and EMA26 have no `.emit()` and send
   nothing themselves (W004). The last Ema12Event is 2m50s after the AAPL
   Ema26Event.
-engine: runtime
 events:
 @0s Ema12Event { symbol: "AAPL", ema_12: 101.5 }
 @10s Ema26Event { symbol: "AAPL", ema_26: 100.0 }

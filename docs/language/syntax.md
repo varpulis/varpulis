@@ -190,12 +190,12 @@ judgments: one event that several operators judge (the `.where()` of two
 streams) can count at each of them. An event
 whose time fields hold no time in an accepted form counts once in
 `times_unreadable` (see [The time of an event](#the-time-of-an-event)).
-An event dropped for coming too late counts in `late_events`. Two places
+An event dropped for coming too late counts in `late_events`. Three places
 count one:
 
-- a stream that declares `.allowed_lateness()` drops, before reading it,
-  an event stamped before its clock less that lateness. Its clock, whether
-  it holds a window or not, a join included, is the slowest clock of the
+- a stream that declares `.allowed_lateness()`, a join aside, drops, before
+  reading it, an event stamped before its clock less that lateness. Its
+  clock, whether it holds a window or not, is the slowest clock of the
   types feeding it, each held back by what the streams in between may
   still give, and by the patterns above it that time completes, less its
   `.watermark(out_of_order: ...)`. Its windows close on that clock, but
@@ -210,18 +210,20 @@ count one:
   another stream's `.emit as`, it judges the events of that type that
   come from outside: the results of the stream above are not input
   events. It applies to input events only: on a stream that reads another
-  stream (as its source, a branch of a merge or a join, a step of its
-  sequence, a `.not()`, or a step of the named pattern it reads), it is
-  refused when the program loads (E024). Two exceptions read an event type
-  directly, and the lateness drops a late event of it. A step of the
-  stream's own sequence, the first included, or a `.not()`, that names a
-  stream declared above it which only filters an event type (one
-  `.where()`, settings such as `.watermark()` and `.partition_by()` aside)
-  reads that type with that `.where()` (see below). A join's source
-  declared above it with no operator, settings aside, is read by the event
-  type it reads. On such a join source, `.watermark()` and
-  `.allowed_lateness()` do not reach the join and are refused (E024):
-  declare them on the join;
+  stream (as its source, a branch of a merge, a step of its sequence, a
+  `.not()`, or a step of the named pattern it reads), it is refused when
+  the program loads (E024). One exception reads an event type directly, and
+  the lateness drops a late event of it: a step of the stream's own
+  sequence, the first included, or a `.not()`, that names a stream declared
+  above it which only filters an event type (one `.where()`, settings such
+  as `.watermark()` and `.partition_by()` aside) reads that type with that
+  `.where()` (see below);
+- a join drops an event that comes further behind its sources' clocks than
+  the join waits, whatever its sources are. Its `.watermark(out_of_order:
+  ...)` and its `.allowed_lateness()` are part of that wait (see [How Long
+  a Join Waits](../reference/joins.md#how-long-a-join-waits)). On a source
+  with no operator, whose events the join takes as they come, neither would
+  reach the join, and both are refused (E024): declare them on the join;
 - at a time window (tumbling, sliding or session, partitioned or not), an
   event stamped before the end of a window that has given its result (for
   a session window, within the gap of a session that has given its
@@ -232,8 +234,8 @@ count one:
   event, or at its first event once the clock was more than three gaps past
   the last event of the key's last session.
 
-It counts once per event at each place that drops it, each stream and
-each window; a late event sent to a side output does not count. A count
+It counts once per event at each place that drops it, each stream, each join
+and each window; a late event sent to a side output does not count. A count
 window takes every event, late or not. See
 [When windows close](../reference/windows-aggregations.md#when-windows-close).
 
@@ -268,6 +270,12 @@ deadlines fires once, for the latest, and each of the others counts in
 `timer_periods_skipped`. Two counters stay at 0 under `varpulis simulate`
 and in a host of `Program`: `runs_evicted`, the open runs closed early to
 make room for others, and `streams_reset`, which nothing counts.
+
+A join holds at most 1,000 events of a key for each of its sources. Past
+it, each event it lets go of while a match could still take it counts in
+`join_events_evicted`, once at each join: that match takes another event of
+the source, or is not found. See
+[Events Out of Order](../reference/joins.md#events-out-of-order).
 
 An event that a `.to()` does not give the host because the topic it computes
 has no value counts in `outputs_without_topic`, once at each such `.to()`:
@@ -465,6 +473,10 @@ stream Slow = Request as req
     .within(1m)
     .emit(id: req.id, ms: resp.timestamp - req.timestamp)
 ```
+
+After a join, `Order.timestamp` reads the time of the event that the source
+`Order` gave the match (see
+[The Times of a Match](../reference/joins.md#the-times-of-a-match)).
 
 An event gets its time from the first of these fields that holds one in
 an accepted form, and in no other form:
@@ -827,18 +839,15 @@ stream Payments = merge(
 
 ## Joins
 
-A join names its sources, event types or streams declared above it, keys each
-by one field in `.on()`, and keeps their events for its `.window()`. The
-window may set the join's lag: `.window(5m, lag: 10m)` lets a source run
-behind the newest by up to the lag and the window, and the lag is one window
-when it sets none. The result gives each field under its source. `Program`,
-and with it `varpulis check`, `varpulis simulate`, a Vejas detect unit and
-the browser build, refuses a join at load (E105); `varpulis-runtime`'s own
-`Engine` runs it.
+A join names its sources, event types or streams, keys each by one field in
+`.on()`, and keeps their events for its `.window()`. The window may set the
+join's lag: `.window(5m, lag: 10m)` lets a source run behind the newest by up
+to the lag and the window, and the lag is one window when it sets none. The
+result gives each field under its source, and `OrderEvent.timestamp` is the
+time of that source's event.
 
 ### Inner Join
 
-<!-- engine-refuses: E105 -->
 ```vpl
 stream EnrichedOrders = join(OrderEvent, CustomerEvent)
     .on(OrderEvent.customer_id == CustomerEvent.id)
@@ -852,7 +861,6 @@ stream EnrichedOrders = join(OrderEvent, CustomerEvent)
 
 ### Outer Joins
 
-<!-- engine-refuses: E105 -->
 ```vpl
 # LEFT JOIN: every order, at once, and again when its payment arrives
 stream WithPayments = left_join(OrderEvent, PaymentEvent)
@@ -874,7 +882,8 @@ stream Reconciliation = full_join(OrderEvent, PaymentEvent)
 ```
 
 A side with no match gives its key as `null` and none of its other fields:
-test it with `is null`.
+test it with `is null`. An outer join has two sources; a third is joined to
+the result.
 
 See the [Joins Reference](../reference/joins.md) for complete semantics and the [Outer Joins Tutorial](../tutorials/outer-joins-tutorial.md) for step-by-step examples.
 
@@ -1437,4 +1446,7 @@ string (`topic: "shard-" + N` where `N` is a constant of 3: write
 [hold](#the-names-an-event-holds) where the `.to()` stands (E055): after
 `.emit(n: n)`, `topic: region` reads a field that is no longer there. On the
 match of a sequence, the field `x` of the step `a` is `a_x`, and the key of
-`.partition_by(k)` is `k`: `topic: "alerts." + k` is a topic for each key.
+`.partition_by(k)` is `k`: `topic: "alerts." + k` is a topic for each key. On
+the match of a join, a topic reads a field by its bare name, from the first
+source that carries it: name another source's in a `.select()` before the
+`.to()`, `.select(site: Badge.site)` for `topic: "site." + site`.

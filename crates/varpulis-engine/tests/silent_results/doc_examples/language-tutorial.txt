@@ -519,13 +519,12 @@ UserAttacks { alert_type: "UserBruteForce", user: "u1", failures: 3 }
 UserAttacks { alert_type: "UserBruteForce", user: "u1", failures: 2 }
 
 example: stream EnrichedOrders = join(OrderEvent, CustomerEvent)
-engine: runtime
 says: Part 5, Basic Join: "The result gives each field under its source";
-  "A join runs `.where()`, `.select()`, `.emit()` and `.to()` on each
-  match"; joins.md, Writing a Join: "When an event comes, it is matched
-  with the latest event of each other source that has the same key value";
-  Window Interaction: "stamped at most that long before it". o3's customer
-  is 9.5 minutes old.
+  "A join runs `.where()`, `.select()`, `.emit()`, `.to()`, `.process()` and
+  `.alert()` on each match"; joins.md, Writing a Join: "When an event comes,
+  it is matched with the event of each other source that has the same key
+  value and that the join took last, among those the join holds within its
+  window". o3's customer is 9.5 minutes old.
 events:
 @0s CustomerEvent { id: "c1", name: "Alice" }
 @30s CustomerEvent { id: "c1", name: "Alicia" }
@@ -538,12 +537,12 @@ EnrichedOrders { order_id: "o1", customer_name: "Alicia", order_total: 50.0 }
 EnrichedOrders { order_id: "o2", customer_name: "Bob", order_total: 20.0 }
 
 example: stream FullOrderDetails = join(
-engine: runtime
 says: Part 5, Multi-Stream Join: "Each source has one key, and the
-  equalities link every source"; joins.md, Multi-Source Joins: "An event is
-  matched with the latest event of each other source that has its key
-  value: the join emits once all three have one within the window". o2 has
-  no shipment; the last invoice comes 20 minutes after o1's order.
+  equalities link every source"; "The three events of a match are all within
+  the window of one another"; joins.md, Multi-Source Joins: "The join emits
+  once all three have an event of the key, all within the window of one
+  another". o2 has no shipment; the last invoice comes 20 minutes after o1's
+  order.
 events:
 @0s OrderEvent { order_id: "o1" }
 @1m ShipmentEvent { order_id: "o1", carrier: "DHL" }

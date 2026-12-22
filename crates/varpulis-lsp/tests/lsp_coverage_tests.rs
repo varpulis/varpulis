@@ -198,19 +198,44 @@ fn hover_stream_ops_join() {
     assert!(h.contains("Inner join"));
 }
 
-/// A join's hover says what runs on the shipped engine, which refuses a
-/// join (E105): a sequence. It names no engine a host such as Vejas cannot
-/// pick.
+/// The programs of a join's hover check: the join it shows, the sequence it
+/// gives for what a join does not do, and the join of an outer join's result
+/// with a third source.
 #[test]
-fn a_join_hover_gives_the_sequence_the_shipped_engine_runs() {
+fn what_the_hover_of_a_join_shows_checks() {
+    let shown = |hover: &str, starts: &str| -> String {
+        let quoted = hover.split('`').skip(1).step_by(2);
+        let of: Vec<&str> = quoted.filter(|q| q.starts_with(starts)).collect();
+        assert_eq!(of.len(), 1, "{starts} in {hover}");
+        of[0].to_string()
+    };
     for join in ["join", "left_join", "right_join", "full_join"] {
-        let h = hover_text(&format!("{join} other"), 0, 0).unwrap();
-        assert!(h.contains("refuses a join at load (E105)"), "{join}: {h}");
-        assert!(
-            h.contains("write a sequence: `Order as o -> Payment as p"),
-            "{join}: {h}"
-        );
-        assert!(!h.contains("varpulis-runtime"), "{join}: {h}");
+        let hover = hover_text(&format!("{join} other"), 0, 0).unwrap();
+        let mut programs = vec![format!(
+            "stream Paid = {}\n    .emit(order_id: order_id)\n",
+            shown(&hover, &format!("{join}(Order"))
+        )];
+        if join == "join" {
+            let sequence = shown(&hover, "Order as o");
+            programs.push(format!(
+                "stream S = {sequence}\n    .emit(id: o.order_id)\n"
+            ));
+        } else {
+            programs.push(format!(
+                "{}stream Sent = {}\n    .on(Paid.order_id == Shipment.order_id)\n    \
+                 .window(5m)\n    .emit(id: Paid.order_id)\n",
+                programs[0],
+                shown(&hover, &format!("{join}(Paid"))
+            ));
+        }
+        for program in programs {
+            let errors: Vec<String> = get_diagnostics(&program)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| d.message)
+                .collect();
+            assert!(errors.is_empty(), "{program}\n{errors:?}");
+        }
     }
 }
 
@@ -924,11 +949,9 @@ fn with_defaults(snippet: &str) -> String {
 /// What the editor offers for a window and an aggregate, inserted with its
 /// defaults, is what `check` accepts: no error in the editor's own
 /// diagnostics. It offered `.window(tumbling(5m))`, `.aggregate({ ... })`
-/// and joins with no time window, all refused. It offers no join: the
-/// shipped engine refuses one (E105), and the join it offered named its
-/// clauses inline, a name the engine did not read (H34).
+/// and joins with no time window, all refused.
 #[test]
-fn the_window_and_aggregate_completions_check_and_no_join_is_offered() {
+fn the_window_aggregate_and_join_completions_check() {
     const EVENTS: &str =
         "event Y:\n    x: int\nevent EventA:\n    id: str\nevent EventB:\n    id: str\n";
     let inserted =
@@ -960,11 +983,8 @@ fn the_window_and_aggregate_completions_check_and_no_join_is_offered() {
         ));
     }
     let top = get_completions("", pos(0, 0));
-    assert!(
-        !top.iter()
-            .any(|i| i.insert_text.as_deref().unwrap_or("").contains("join(")),
-        "a join is offered"
-    );
+    let join = top.iter().find(|i| i.label == "stream (join)").unwrap();
+    programs.push(format!("{EVENTS}{}\n", inserted(join)));
     for program in programs {
         assert_eq!(errors(&program), Vec::<String>::new(), "{program}");
     }

@@ -425,7 +425,7 @@ stream PerSensor = Reading
 
 Inner join: emits when every source has an event with the same key within the window, as in `join(Order, Payment).on(Order.order_id == Payment.order_id).window(5m)`. A source is a stream or an event type, and the result's fields are read by source: `Order.amount`. **Variants:** `left_join`, `right_join`, `full_join`
 
-The shipped engine refuses a join at load (E105). To correlate two event types, write a sequence: `Order as o -> Payment as p .where(o.order_id == p.order_id).within(5m)`.",
+An event is matched with the event of its key that each other source gave last, before it or after it. Each `Payment` with every `Order` still waiting, or two events of one type: write a sequence, `Order as o -> Payment as p .where(o.order_id == p.order_id).within(5m)`.",
     ),
     (
         "left_join",
@@ -433,7 +433,7 @@ The shipped engine refuses a join at load (E105). To correlate two event types, 
 
 Left outer join: emits each event of the left source at once, with the right source's key `null` and none of its other fields, and again when its match arrives: `left_join(Order, Payment).on(Order.order_id == Payment.order_id).window(5m)`. Test the missing side with `is null`.
 
-The shipped engine refuses a join at load (E105). To correlate two event types, write a sequence: `Order as o -> Payment as p .where(o.order_id == p.order_id).within(5m)`.",
+An outer join has two sources. A third is joined to the result: `left_join(Paid, Shipment)`.",
     ),
     (
         "right_join",
@@ -441,7 +441,7 @@ The shipped engine refuses a join at load (E105). To correlate two event types, 
 
 Right outer join: emits each event of the right source at once, with the left source's key `null` and none of its other fields, and again when its match arrives: `right_join(Order, Payment).on(Order.order_id == Payment.order_id).window(5m)`. Test the missing side with `is null`.
 
-The shipped engine refuses a join at load (E105). To correlate two event types, write a sequence: `Order as o -> Payment as p .where(o.order_id == p.order_id).within(5m)`.",
+An outer join has two sources. A third is joined to the result: `right_join(Paid, Shipment)`.",
     ),
     (
         "full_join",
@@ -449,7 +449,7 @@ The shipped engine refuses a join at load (E105). To correlate two event types, 
 
 Full outer join: emits each event of either side at once, with the other side's key `null` and none of its other fields, and again when its match arrives: `full_join(Order, Payment).on(Order.order_id == Payment.order_id).window(5m)`. Test the missing side with `is null`.
 
-The shipped engine refuses a join at load (E105). To correlate two event types, write a sequence: `Order as o -> Payment as p .where(o.order_id == p.order_id).within(5m)`.",
+An outer join has two sources. A third is joined to the result: `full_join(Paid, Shipment)`.",
     ),
     // Sequence operators
     (

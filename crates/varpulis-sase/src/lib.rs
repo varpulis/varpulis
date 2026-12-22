@@ -125,13 +125,10 @@ pub trait ExprEvaluator: Send + Sync {
         }
     }
 
-    /// [`ExprEvaluator::eval`] for a reading that counts nothing: an
-    /// expression in a condition a step takes from the stream it names
-    /// ([`Predicate::inherited`]), which the stream counts the losses of,
-    /// and every expression read to check whether a run could have taken
-    /// an event it hides for being stamped before the run's latest event,
-    /// a check that counts only its answer
-    /// ([`SaseEngine::total_steps_out_of_order`]).
+    /// [`ExprEvaluator::eval`] for a reading that counts nothing: every
+    /// expression read to check whether a run could have taken an event it
+    /// hides for being stamped before the run's latest event, a check that
+    /// counts only its answer ([`SaseEngine::total_steps_out_of_order`]).
     /// An implementation that counts what goes wrong in an evaluation (a
     /// value left out, a call cut past a depth limit) counts nothing here.
     /// The default is `eval`.
@@ -142,6 +139,16 @@ pub trait ExprEvaluator: Send + Sync {
         captured: &FxHashMap<String, SharedEvent>,
     ) -> Option<Value> {
         self.eval(expr, event, captured)
+    }
+
+    /// An expression in a condition a step takes from the stream it names
+    /// ([`Predicate::inherited`]): the stream's `.where()`, read on the event
+    /// alone as the stream reads it, so that no name in it is an alias of
+    /// the pattern. The stream counts its losses, and this counts nothing.
+    /// The default is [`ExprEvaluator::eval_uncounted`] with no captured
+    /// event.
+    fn eval_inherited(&self, expr: &varpulis_core::ast::Expr, event: &Event) -> Option<Value> {
+        self.eval_uncounted(expr, event, &FxHashMap::default())
     }
 
     /// Whether this evaluator reads expressions the way the predicate index
