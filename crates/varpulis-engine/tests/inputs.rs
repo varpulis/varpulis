@@ -50,9 +50,13 @@ impl Rng {
 /// The types a line names, each read by a stream of `PASS_ON`.
 const TYPES: [&str; 3] = ["A", "Login", "b_2"];
 
-/// The events of each type a line can have, as they come.
-const PASS_ON: &str = "stream P1 = A\nstream P2 = Login\nstream P3 = b_2\n\
-                       stream P4 = WinEvent4624\nstream P5 = SysmonProcessCreate\n";
+/// Sends on the events of each type a line can have, as they come.
+const PASS_ON: &str = "connector Out = console()\n\n\
+                       stream P1 = A\n    .to(Out)\n\
+                       stream P2 = Login\n    .to(Out)\n\
+                       stream P3 = b_2\n    .to(Out)\n\
+                       stream P4 = WinEvent4624\n    .to(Out)\n\
+                       stream P5 = SysmonProcessCreate\n    .to(Out)\n";
 
 fn long_integer() -> String {
     "9".repeat(400)
