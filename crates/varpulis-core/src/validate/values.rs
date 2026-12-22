@@ -461,6 +461,31 @@ fn given_twice(v: &mut Validator, key: &str, span: Span) {
     );
 }
 
+/// E062 on `e`, the operation `left op right`, when it has a value on no
+/// event: one of two literals is computed, and any other is judged by what
+/// its operands can be.
+fn operation(
+    v: &mut Validator,
+    e: &Expr,
+    (left, op, right): (&Expr, BinOp, &Expr),
+    within: At<'_, '_>,
+    span: Span,
+) {
+    let (Some(l), Some(r)) = (literal(left), literal(right)) else {
+        kinds::operation(v, e, (left, op, right), within, span);
+        return;
+    };
+    if is_arithmetic(op) && arith::binary(op, &l, &r).is_none() {
+        v.emit_with_hint(
+            Severity::Error,
+            span,
+            NO_VALUE,
+            format!("`{}` has no value: {}", args::render(e), why(op, &l, &r)),
+            WITHOUT_A_VALUE.to_string(),
+        );
+    }
+}
+
 /// The checks of `e`, read where `at` says, and of every expression it
 /// holds.
 pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
@@ -473,18 +498,9 @@ pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
     let within = at.within(v, e, refused);
     match e {
         Expr::Binary { op, left, right } => {
-            if let (Some(l), Some(r)) = (literal(left), literal(right)) {
-                if is_arithmetic(*op) && arith::binary(*op, &l, &r).is_none() {
-                    v.emit_with_hint(
-                        Severity::Error,
-                        span,
-                        NO_VALUE,
-                        format!("`{}` has no value: {}", args::render(e), why(*op, &l, &r)),
-                        WITHOUT_A_VALUE.to_string(),
-                    );
-                }
-            } else if !refused {
-                kinds::operation(v, e, (left, *op, right), within, span);
+            // `"a" & 1.5` is refused for the number, once.
+            if !refused {
+                operation(v, e, (left, *op, right), within, span);
             }
             if matches!(op, BinOp::And | BinOp::Or) {
                 kinds::operands(v, e, *op, at, span);

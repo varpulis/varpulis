@@ -965,6 +965,13 @@ fn as_a_number<'e>(e: &Expr, beside: &'e Expr) -> Option<AsANumber<'e>> {
         Expr::Duration(ns) => {
             let (beside, unit, why) = match (unit(beside), difference(beside)) {
                 (Some(MS), _) => (beside, MS, "a time is a number of milliseconds: ".into()),
+                // `/` of two integers gives no fraction of a unit.
+                (Some(unit), _) if !ns.is_multiple_of(unit) => match beside {
+                    Expr::Binary { left, .. } if self::unit(left) == Some(MS) => {
+                        (&**left, MS, "compare the milliseconds: ".into())
+                    }
+                    _ => return None,
+                },
                 (Some(unit), _) => {
                     let of = match unit / MS {
                         1_000 => "seconds".to_string(),
@@ -1189,7 +1196,7 @@ fn reads_nothing(v: &Validator, e: &Expr, found: &mut bool) -> bool {
             }
             _ => false,
         },
-        Expr::If { cond, .. } => matches!(**cond, Expr::Bool(_) | Expr::Null),
+        Expr::If { cond, .. } => matches!(**cond, Expr::Bool(_)),
         _ => false,
     };
     nothing

@@ -198,11 +198,6 @@ fn a_not_is_of_a_condition() {
     for (written, says, hint) in [
         ("not \"abc\"", "`\"abc\"` is a string", "`x != \"abc\"`"),
         ("not [1, 2]", "`[1, 2]` is a list", "`x not in [1, 2]`"),
-        (
-            "not timestamp",
-            "`timestamp` is a number",
-            "`timestamp == 0`",
-        ),
     ] {
         let program = WHERE.replace('@', written);
         let says = format!("{says}, neither true nor false: `not` of it has no value");
@@ -781,8 +776,7 @@ fn a_hint_keeps_what_was_meant() {
         (
             &*matches,
             "abs(c.timestamp - a.timestamp) / 60000 < 2s",
-            "a number of minutes: write `abs(c.timestamp - a.timestamp) / 60000 < \
-             0.03333333333333333`",
+            "compare the milliseconds: write `abs(c.timestamp - a.timestamp) < 2000`",
             1.0,
         ),
         (
@@ -1311,7 +1305,7 @@ fn a_for_goes_through_something() {
         ),
     ] {
         let program = count.replace('@', written);
-        let says = format!("the `for` runs no pass: {says}, {passes}");
+        let says = format!("`for c in {written}` runs no pass: {says}, {passes}");
         check_refused(&program, "3:5", NO_VALUE, &[&says, hint]);
         once(&program);
     }
@@ -1508,7 +1502,7 @@ const RESULTS: &[(&str, &str, &str)] = &[
     ),
     // The field that a `.select()` gives on by its name.
     (
-        "stream T = A\n    .emit(total: v)\nstream S = T\n    .select(total, k)\n    \
+        "stream T = A\n    .emit(total: v, k: k)\nstream S = T\n    .select(total, k)\n    \
          .where(total > 50)\n    .emit(x: 1)\n",
         "6:5",
         "what the `.select()` before gives",

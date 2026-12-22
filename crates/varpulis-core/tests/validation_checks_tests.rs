@@ -329,6 +329,27 @@ fn e030_valid_connector_reference_no_error() {
     assert!(!has_error(&diags, "E030"), "Should have no E030: {diags:?}");
 }
 
+/// The hint names each type of connector that the program declares once, in
+/// the order of the alphabet.
+#[test]
+fn e030_names_each_type_once() {
+    let code = r#"
+connector B = nats(servers: "nats://localhost:4222")
+connector A = mqtt(host: "localhost")
+connector C = nats(servers: "nats://localhost:4222")
+connector D = kafka(brokers: "localhost:9092")
+stream S = Events
+    .to(Missing, topic: "out")
+"#;
+    let said = validate(code, &parse(code).unwrap()).diagnostics;
+    let mut hints = said.iter().filter(|d| d.code == Some("E030"));
+    let hint = hints.next().and_then(|d| d.hint.as_deref()).unwrap();
+    assert!(
+        hint.ends_with("(declared connector types: kafka, mqtt, nats)"),
+        "{hint}"
+    );
+}
+
 // =============================================================================
 // E031: Undefined context reference
 // =============================================================================
@@ -386,6 +407,22 @@ fn e040_mutable_var_assignment_ok() {
 fn e050_unknown_function_in_let() {
     let diags = validate_vpl("let x = totally_fake_fn(42)");
     assert!(has_error(&diags, "E050"), "Expected E050: {diags:?}");
+}
+
+/// A name that is no function is said once: the operations on what it would
+/// give are not judged.
+#[test]
+fn e050_is_said_alone() {
+    for condition in [
+        "timestamp > now() - 1h",
+        "-now() > 5",
+        "now() == \"a\" or x > 1",
+        "len(xs) + now() < 1h",
+    ] {
+        let code = format!("stream S = Events\n    .where({condition})\n    .emit(a: 1)\n");
+        let codes: Vec<_> = validate_vpl(&code).into_iter().map(|(_, c, _)| c).collect();
+        assert_eq!(codes, [Some("E050")], "{condition}");
+    }
 }
 
 #[test]
