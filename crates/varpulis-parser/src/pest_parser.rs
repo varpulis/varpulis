@@ -1086,7 +1086,7 @@ fn format_rule_name(rule: &Rule) -> String {
         Rule::float => "number".to_string(),
         Rule::string => "string".to_string(),
         Rule::primitive_type => "type (int, float, bool, str, timestamp, duration)".to_string(),
-        Rule::type_expr | Rule::base_type => "type".to_string(),
+        Rule::type_expr => "type".to_string(),
         Rule::expr => "expression".to_string(),
         Rule::statement => "statement".to_string(),
         Rule::context_decl => "context declaration".to_string(),
@@ -2586,10 +2586,7 @@ fn parse_type_decl(pair: pest::iterators::Pair<Rule>) -> ParseResult<Stmt> {
 
 fn parse_type(pair: pest::iterators::Pair<Rule>) -> ParseResult<Type> {
     let mut inner = pair.into_inner();
-    let read = inner
-        .expect_next("type")?
-        .into_inner()
-        .expect_next("type")?;
+    let read = inner.expect_next("type")?;
     let ty = match read.as_rule() {
         Rule::primitive_type => match read.as_str() {
             "int" => Type::Int,

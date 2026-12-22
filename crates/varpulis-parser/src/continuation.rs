@@ -493,7 +493,7 @@ impl<'s> Lines<'s> {
             lines(source)
                 .map(|line| {
                     if !line.content {
-                        blanks = line.blanks();
+                        blanks = line.blanks;
                     }
                     (line.start, blanks)
                 })

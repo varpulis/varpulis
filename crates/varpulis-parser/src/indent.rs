@@ -25,7 +25,10 @@ pub(crate) fn opens_block(code: &str) -> Option<&str> {
         .unwrap_or(code.len());
     let (word, rest) = code.split_at(end);
     // The code between the word and the colon, past blanks and comments.
-    let between = lines(rest).next().map_or("", |line| line.code_text());
+    let mut between = rest.trim_start();
+    if between.starts_with("/*") {
+        between = lines(between).next().map_or("", |line| line.code_text());
+    }
     let opens = match word {
         "else" | "config" => between.is_empty(),
         "fn" | "for" | "event" => {
@@ -329,7 +332,7 @@ pub(crate) fn preprocess_indentation_mapped(
         let mut rest = if line.content {
             0
         } else {
-            text.len() - text.trim_start().len()
+            line.blanks.len().min(text.len())
         };
 
         if let (Some((from, _)), Some(_)) = (line.code, line.indentation) {

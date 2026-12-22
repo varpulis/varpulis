@@ -201,18 +201,21 @@ filter_unary_op = { "-" | "~" }
 filter_unary_expr = { filter_unary_op? ~ filter_postfix_expr }
 filter_postfix_expr = { filter_primary_expr ~ filter_postfix_suffix* }
 filter_postfix_suffix = {
-    // A field
-    ("." ~ (!kw_emit ~ identifier | quoted_identifier) ~ !"(")
-    // A method, whose arguments are the next suffix; or the field `emit`
-    | (!operator_start ~ "." ~ (identifier | quoted_identifier))
+    "." ~ (
+        // A field, unless what follows may make it an operator: `(`, or `as`
+        (identifier | quoted_identifier) ~ !("(" | kw_as)
+        // No operator: a field before an `as`, or a method, whose arguments are
+        // the next suffix
+        | !operator_call ~ (identifier | quoted_identifier)
+    )
     | optional_member_access
     | index_access
     | call_args
 }
 filter_primary_expr = { literal | identifier | quoted_identifier | "(" ~ expr ~ ")" }
 
-// Where a `dot_op` starts: its name, then its parenthesis.
-operator_start = _{ "." ~ (operator_name ~ "(" | &kw_emit ~ "emit" ~ emit_type_cast ~ "(") }
+// What a `dot_op` starts with after its dot: its name, then its parenthesis.
+operator_call = _{ operator_name ~ "(" | &kw_emit ~ "emit" ~ emit_type_cast ~ "(" }
 // The names of `dot_op`. Where one starts another, the longer comes first.
 operator_name = @{
     ( "aggregate" | "alert" | "allowed_lateness" | "all" | "any" | "collect"
@@ -397,16 +400,18 @@ type_annotation = { ":" ~ type_expr }
 // type, whatever the type is, so each level of it is read once; the parser
 // refuses a second one. The blanks before a mark are read with it: a type
 // without one ends with its last character.
-type_expr = ${ base_type ~ (type_gap* ~ &"?" ~ optional_mark)* }
-base_type = !{ array_type | map_type | tuple_type | stream_type | primitive_type | named_type }
+type_expr = ${
+    (array_type | map_type | tuple_type | stream_type | primitive_type | named_type)
+    ~ (type_gap* ~ &"?" ~ optional_mark)*
+}
 type_gap = _{ WHITESPACE | COMMENT }
 optional_mark = { "?" }
 
 primitive_type = { (&kw_int ~ "int") | (&kw_float ~ "float") | (&kw_bool ~ "bool") | (&kw_str ~ "str") | (&kw_timestamp ~ "timestamp") | (&kw_duration ~ "duration") }
-array_type = { "[" ~ type_expr ~ "]" }
-map_type = { "{" ~ type_expr ~ ":" ~ type_expr ~ "}" }
-tuple_type = { "(" ~ type_expr ~ ("," ~ type_expr)+ ~ ")" }
-stream_type = { "Stream" ~ "<" ~ type_expr ~ ">" }
+array_type = !{ "[" ~ type_expr ~ "]" }
+map_type = !{ "{" ~ type_expr ~ ":" ~ type_expr ~ "}" }
+tuple_type = !{ "(" ~ type_expr ~ ("," ~ type_expr)+ ~ ")" }
+stream_type = !{ "Stream" ~ "<" ~ type_expr ~ ">" }
 named_type = { identifier }
 
 // ============================================================================

@@ -194,7 +194,7 @@ impl Expansion<'_> {
         let mut at_margin = true;
         while let Some(&line) = lines.peek() {
             if !line.content {
-                at_margin = line.blanks().is_empty();
+                at_margin = line.blanks.is_empty();
             }
             let step = blocks
                 .step(&line)

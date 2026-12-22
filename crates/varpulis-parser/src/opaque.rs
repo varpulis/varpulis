@@ -112,6 +112,8 @@ pub struct Line<'a> {
     /// It begins inside a string or a `/* */` comment that an earlier line
     /// opened: its first bytes are content, not indentation.
     pub content: bool,
+    /// The blanks it begins with, content or not.
+    pub blanks: &'a str,
     /// Where its code starts and ends in `text`: at the first character that
     /// is neither a blank nor in a comment, and after the last. `None` when
     /// it holds no code. A string is code, its blanks included.
@@ -130,11 +132,6 @@ pub struct Line<'a> {
 }
 
 impl<'a> Line<'a> {
-    /// The blanks the line begins with, content or not.
-    pub fn blanks(&self) -> &'a str {
-        &self.text[..self.text.len() - self.text.trim_start().len()]
-    }
-
     /// Its code, from the first character to the last, or nothing.
     pub fn code_text(&self) -> &'a str {
         self.code.map_or("", |(from, to)| &self.text[from..to])
@@ -164,22 +161,26 @@ pub fn lines(text: &str) -> impl Iterator<Item = Line<'_>> {
     let mut begins = 0;
     lines_with_offsets(text).map(move |(start, text_of_line, terminator)| {
         let end = start + text_of_line.len();
+        let own = &text_of_line[..text_of_line.len() - text_of_line.trim_start().len()];
         let mut line = Line {
             start,
             text: text_of_line,
             terminator,
             content: open.is_some(),
+            blanks: own,
             code: None,
             indentation: None,
             begins,
             open: None,
         };
+        let mut at = start;
         if !line.content {
-            blanks = Some(line.blanks());
+            blanks = Some(own);
             begins = start;
             line.begins = start;
+            // The code starts after them.
+            at += own.len();
         }
-        let mut at = start;
         while at < end {
             if let Some(opaque) = open.take().or_else(|| opaque_at(text, at)) {
                 if opaque.kind != Kind::Comment {
